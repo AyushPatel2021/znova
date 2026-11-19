@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/zn-sql",
+  "crates/zn-engine",
+  "crates/zn-testkit",
+  "crates/zn-server",
+  "crates/zn-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# Every third-party crate is declared once, here. Adding one needs a reason in the PR.
+[workspace.dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,310 @@
+//! The compiled module manifest: the contract between module authoring (`@znova/sdk`), the core and
+//! every derived artifact. `spec/manifest.schema.json` describes the same shape for other languages.
+//!
+//! Unknown keys are rejected everywhere, so a typo in a manifest is an error, never a silent default.
+
+use serde::{Deserialize, Serialize};
+
+use crate::filter::Filter;
+
+/// Version of the manifest format itself. Bumped only with a manifest upcaster.
+pub const MANIFEST_FORMAT: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub format: u32,
+    pub module: ModuleInfo,
+    #[serde(default)]
+    pub models: Vec<Model>,
+    /// Fields added to models owned by other modules.
+    #[serde(default)]
+    pub extensions: Vec<ModelExtension>,
+    #[serde(default)]
+    pub roles: Vec<Role>,
+    #[serde(default)]
+    pub access: Vec<ModelAccess>,
+    #[serde(default)]
+    pub rules: Vec<RecordRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleInfo {
+    /// `snake_case`, unique across the catalogue.
+    pub name: String,
+    /// Semver of the module.
+    pub version: String,
+    /// Semver range of compatible framework versions, e.g. `^0.1`.
+    pub framework: String,
+    pub label: String,
+    pub summary: String,
+    #[serde(default)]
+    pub depends: Vec<String>,
+    /// Installs automatically once every dependency is installed.
+    #[serde(default)]
+    pub bridge: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Model {
+    /// `<module>:<entity>`; the module part equals the owning module's name.
+    pub id: String,
+    /// Stable id from `schema.lock.json`, unique within the module, never reused.
+    pub stable_id: u32,
+    pub label: String,
+    pub help: String,
+    pub fields: Vec<Field>,
+    /// Default sort; when empty the engine sorts by `id`.
+    #[serde(default)]
+    pub order: Vec<OrderTerm>,
+    /// Field used to display a record in references and search results.
+    #[serde(default)]
+    pub display: Option<String>,
+    #[serde(default)]
+    pub capabilities: Capabilities,
+    #[serde(default)]
+    pub constraints: Vec<Constraint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelExtension {
+    /// Model id owned by a module listed in `depends`.
+    pub target: String,
+    pub fields: Vec<Field>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent per-field flags, mirrored 1:1 in the JSON contract"
+)]
+pub struct Field {
+    /// `snake_case`; references are named after their target, never with an `_id` suffix.
+    pub name: String,
+    /// Stable id from `schema.lock.json`, unique within the model, never reused.
+    pub stable_id: u32,
+    pub label: String,
+    pub help: String,
+    /// Serialized as `"type": {"kind": "<name>", ...options}`.
+    #[serde(rename = "type")]
+    pub kind: FieldKind,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default)]
+    pub index: bool,
+    /// Personal data. Mandatory on string-like kinds (`zn check` refuses `None` there).
+    #[serde(default)]
+    pub pii: Option<bool>,
+    /// Never returned, logged, exported, embedded or sent to a model provider.
+    #[serde(default)]
+    pub secret: bool,
+    /// JSON default for new records; must match the kind.
+    #[serde(default)]
+    pub default: Option<serde_json::Value>,
+    #[serde(default)]
+    pub compute: Option<Compute>,
+}
+
+/// The storage and behaviour of a field: `{"kind": "<name>", ...options}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FieldKind {
+    String {
+        #[serde(default)]
+        max: Option<u32>,
+    },
+    Text,
+    /// Sanitized HTML.
+    RichText,
+    Email,
+    Phone,
+    Url,
+    Bool,
+    Int,
+    Decimal {
+        precision: u8,
+        scale: u8,
+    },
+    /// Decimal amount whose currency comes from `currency`, a reference field on the same model.
+    Money {
+        currency: String,
+    },
+    Date,
+    Datetime,
+    Enum {
+        values: Vec<EnumValue>,
+    },
+    /// Points to one record of `target`.
+    Ref {
+        target: String,
+        #[serde(default)]
+        on_delete: OnDelete,
+    },
+    /// Points to many records of `target` (stored in a link table).
+    RefMany {
+        target: String,
+    },
+    /// The records of `target` whose `inverse` reference points here. Stores nothing itself.
+    Children {
+        target: String,
+        inverse: String,
+    },
+    Json,
+    File {
+        #[serde(default)]
+        max_bytes: Option<u64>,
+        #[serde(default)]
+        mime: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnumValue {
+    /// `snake_case`; stored as text.
+    pub key: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnDelete {
+    #[default]
+    Restrict,
+    Cascade,
+    SetNull,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Compute {
+    /// Exported function in the module's logic bundle; takes the whole batch.
+    pub function: String,
+    /// Field paths (`lines.amount`) whose change triggers recomputation.
+    pub depends: Vec<String>,
+    /// Stored computes are written to a column and can be filtered and sorted on.
+    #[serde(default)]
+    pub store: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrderTerm {
+    pub field: String,
+    #[serde(default)]
+    pub desc: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent per-field flags, mirrored 1:1 in the JSON contract"
+)]
+pub struct Capabilities {
+    /// Field-level change history.
+    #[serde(default)]
+    pub history: bool,
+    /// Messages and activity feed on each record.
+    #[serde(default)]
+    pub timeline: bool,
+    /// Included in global and full-text search over these fields.
+    #[serde(default)]
+    pub search: Vec<String>,
+    /// Kept in the semantic index over these field paths.
+    #[serde(default)]
+    pub embed: Vec<String>,
+    /// Records may carry attachments.
+    #[serde(default)]
+    pub files: bool,
+    /// Projected to the analytics store when one is configured.
+    #[serde(default)]
+    pub analytics: bool,
+    /// Rows cannot change once `immutable_when` holds (e.g. posted entries).
+    #[serde(default)]
+    pub immutable_when: Option<Filter>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Constraint {
+    Unique {
+        name: String,
+        fields: Vec<String>,
+        message: String,
+    },
+    /// Every row must satisfy `filter` (same-row fields only).
+    Check {
+        name: String,
+        filter: Filter,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Role {
+    /// `<module>:<role>`.
+    pub id: String,
+    pub label: String,
+    pub help: String,
+    /// Roles whose rights this role includes.
+    #[serde(default)]
+    pub implies: Vec<String>,
+}
+
+/// Which operations a role may perform on a model. A user has a right if any of their roles grants it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent per-field flags, mirrored 1:1 in the JSON contract"
+)]
+pub struct ModelAccess {
+    pub model: String,
+    pub role: String,
+    #[serde(default)]
+    pub read: bool,
+    #[serde(default)]
+    pub create: bool,
+    #[serde(default)]
+    pub update: bool,
+    #[serde(default)]
+    pub delete: bool,
+}
+
+/// Row-level rule. Rules with roles grant (a user passes if any of their roles' rules match); rules without roles restrict
+/// everyone (all must match). Both compile to SQL on read, update and delete.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordRule {
+    pub name: String,
+    pub model: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    pub filter: Filter,
+    pub ops: RuleOps,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent per-field flags, mirrored 1:1 in the JSON contract"
+)]
+pub struct RuleOps {
+    #[serde(default)]
+    pub read: bool,
+    #[serde(default)]
+    pub create: bool,
+    #[serde(default)]
+    pub update: bool,
+    #[serde(default)]
+    pub delete: bool,
+}
