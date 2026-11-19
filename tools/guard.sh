@@ -12,6 +12,7 @@
 #   2. No single-file components (.vue .tsx .jsx .svelte): templates, logic and
 #      styles live in separate sibling files.
 #   3. No source file over 500 lines.
+#   4. No embedded repositories or submodules (an accidental `git add` of a nested checkout).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -39,6 +40,9 @@ check_index() {
   hits="$(git ls-files | grep -E -- "$SFC_EXT" || true)"
   [ -z "$hits" ] || report "single-file components are not allowed (use name.html + name.ts + name.css):"$'\n'"$hits"
 
+  hits="$(git ls-files -s | awk '$1 == "160000" {print $4}')"
+  [ -z "$hits" ] || report "embedded repositories are not allowed (git rm --cached them):"$'\n'"$hits"
+
   local f n
   while IFS= read -r f; do
     n="$(git show ":$f" | wc -l)"
@@ -65,6 +69,8 @@ self_test() {
   mkdir "$tmp/$bad_word"; touch "$tmp/$bad_word/x"; git -C "$tmp" add .; expect 1 "banned word in path"
   touch "$tmp/Card.vue";                            git -C "$tmp" add .; expect 1 "single-file component"
   seq 501 > "$tmp/long.ts";                         git -C "$tmp" add .; expect 1 "file over $MAX_LINES lines"
+  git -C "$tmp" update-index --add --cacheinfo 160000,"$(printf "%040d" 1)",nested
+  expect 1 "embedded repository"
   printf 'x\n' | grep -P -i -- "$BANNED" >/dev/null && { echo "self-test FAILED: pattern matches clean text" >&2; exit 1; }
   printf '%s\n' "$bad_word" | grep -P -i -- "$BANNED" >/dev/null || { echo "self-test FAILED: message check" >&2; exit 1; }
   echo "guard self-test passed"
