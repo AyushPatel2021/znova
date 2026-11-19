@@ -111,6 +111,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-schema"
+version = "0.1.0"
+
+[[package]]
 name = "zn-server"
 version = "0.1.0"
 
