@@ -216,4 +216,5 @@ Settled by this review:
 |---|---|
 | RLS `set_config` within a pipelined implicit transaction | spike before the engine's SQL layer |
 | Typst PDF/A-3 with attached XML passing veraPDF | spike before invoicing |
+| Tier-2 sandbox: our own reusable QuickJS-ng WASM build (the measured 110 us call was a one-shot tool limit) | spike before third-party modules |
 | Vendor-published performance numbers | our own benchmarks before anything depends on them |
