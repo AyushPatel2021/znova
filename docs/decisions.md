@@ -65,6 +65,12 @@ Boundary:
 - Types are stripped at build time preserving line and column, so stack traces need no source maps. Hot
   reload swaps a runtime built from bytecode.
 - CI bans the rquickjs `allocator` feature, which silently disables the memory limit.
+- The logic contract stays engine-neutral, so switching engines is a test run, not a rewrite:
+  - plain synchronous ES2023 (no async in computes, constraints or onchange)
+  - no engine globals, only our host set
+  - no `Intl`: formatting and time zones come from the host
+  - data crosses only as columns and JSON values
+  - one conformance suite runs in CI against every engine adapter
 
 ## 3. Data
 
