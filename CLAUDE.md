@@ -30,15 +30,18 @@ Read first: `docs/decisions.md` (what was chosen), `docs/structure.md` (where th
 13. **`#![forbid(unsafe_code)]`** in every crate except `zn-runtime`.
 14. **Migrations follow `docs/decisions.md` section 5:** expand, backfill, contract; soft drops; risk
     levels; no hand-written DDL outside the planner.
-15. **Dependencies are a liability.** Add one only when it is stable, maintained, permissively licensed
-    and clearly cheaper than our own code; wrap it behind our own interface. pgvector is pre-approved.
+15. **Dependencies are a liability** (`docs/decisions.md` section 10). Add one only when it is stable,
+    maintained, permissively licensed and clearly cheaper than our own code; record it in
+    `DEPENDENCIES.md`; use it only through its `zn-*` wrapper; never bypass the 7-day cooldown without a
+    `Security-Bypass:` advisory line. Never run `npx` or `pnpm dlx`. pgvector is pre-approved.
 16. **No compromise on quality.** Strict types, clippy pedantic, lint and format clean, tests for every
     logic file and migration. Never skip, silence or weaken a check to get green; fix the cause.
 
 ## Gates
 
-Enforced now: rules 1, 3 (file types), 4, via `tools/guard.sh` in the pre-commit and commit-msg hooks
-and in CI. Every other rule gets its gate in the same PR that introduces the code it governs; a rule that
+Enforced now: rules 1, 3 (file types), 4 via `tools/guard.sh` in the pre-commit and commit-msg hooks
+and in CI; the 7-day cooldown via `.cargo/config.toml` (only honoured by the pinned toolchain:
+always build inside the repo, where `rust-toolchain.toml` applies). Every other rule gets its gate in the same PR that introduces the code it governs; a rule that
 applies to existing code but has no gate yet is a bug to fix first.
 
 ## Commands

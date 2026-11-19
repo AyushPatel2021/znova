@@ -1,0 +1,5 @@
+# Supply-chain cooldown: never resolve a crate version younger than 7 days.
+# Security fixes bypass it only via CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow plus a
+# Security-Bypass: <advisory> line in the commit message.
+[registry]
+global-min-publish-age = "7 days"

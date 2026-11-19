@@ -141,12 +141,47 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   snapshots, property tests, mutation tests on critical crates, Playwright with accessibility checks.
 - Conventional commits; one shared version; changelog generated from git.
 
-## 10. Open items
+## 10. Dependencies and supply chain
+
+Every 2026 registry compromise arrived through install or build scripts, stolen publish tokens or mutable CI
+references, and was pulled within hours. The policy is built around that:
+
+- **Cooldown:** no version younger than 7 days (`.cargo/config.toml` `global-min-publish-age`, pnpm
+  `minimumReleaseAge: 10080`, Renovate). A security fix may bypass it only with `Security-Bypass: <advisory>`
+  in the commit message.
+- **No scripts, no network:** npm install scripts never run; Rust build scripts only from an allowlist;
+  builds run offline after a separate locked fetch.
+- **Register:** every direct dependency has a row in `DEPENDENCIES.md` (purpose, verdict, wrapper,
+  publishers, licence, review date). The resolved dependency count has a budget that only grows with a
+  register change.
+- **Wrap everything:** third-party crates are used only through their `zn-*` wrapper, and no third-party
+  type appears in a wrapper's public API, so any dependency can be replaced in one crate.
+- **Write it ourselves** when it is under about 300 lines, never for crypto or protocols.
+- **Licences:** permissive allowlist only; AGPL, SSPL, BSL and ELv2 never enter the build.
+- **Releases:** signed artifacts and images, provenance, CycloneDX SBOM, auditable binaries, and an
+  independent rebuild whose hash must match. Actions pinned by SHA; signing only in the release job.
+- **Isolated workers:** the JS engine, PDF and import workers run with no network, credentials or secrets.
+- **Services hardened:** Valkey scripting off with ACLs and TLS; NATS MQTT, WebSocket and leafnode
+  listeners off; dev servers bind to localhost only.
+
+Settled by this review:
+
+| Item | Decision |
+|---|---|
+| `deno_core` | Avoided: Deno acquired, 41 breaking releases in 12 months, repository archived |
+| LLM client crates | None; our own adapter (Anthropic + OpenAI-compatible) |
+| Small utility crates (caches, pools, JSON Schema validators) | Our own code |
+| `tokio-postgres` | Adopted behind `zn-sql`; a ready fork is kept because it has one main maintainer |
+| Sharding (PgDog, Citus) | Both AGPL: only as an unmodified external service, decided when sharding is needed |
+| Self-host file storage | Local filesystem behind `zn-files`; MinIO is archived and never bundled |
+| Headless UI library | Reka UI, used only inside core components |
+| Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register |
+
+## 11. Open items
 
 | Item | Settled by |
 |---|---|
-| Module logic engine (deno_core, rusty_v8, rquickjs, wasmtime) | benchmark spike |
-| Dependency and supply-chain policy | supply-chain review |
+| Module logic engine (wasmtime, rquickjs or V8 directly; never in the core process) | benchmark spike |
 | RLS `set_config` within a pipelined implicit transaction | spike before the engine's SQL layer |
 | Typst PDF/A-3 with attached XML passing veraPDF | spike before invoicing |
 | Vendor-published performance numbers | our own benchmarks before anything depends on them |
