@@ -23,7 +23,7 @@ First applications that prove the framework: Contacts + CRM, Sales + Invoicing, 
 |---|---|
 | Core | Rust 1.100 (pinned in `rust-toolchain.toml`), axum, tokio-postgres with pipelining |
 | Module authoring | TypeScript `defineModule / defineModel / defineView / ...`, compiled to `manifest.json` |
-| Module logic | TypeScript in an embedded engine behind a thin bridge we own (engine choice: open item) |
+| Module logic | TypeScript run by QuickJS-ng (rquickjs) behind a bridge trait we own; see section 2.1 |
 | Client | Vue 3.6 Vapor + TypeScript + Vite 8; every component is a `name.html` + `name.ts` + `name.css` triplet assembled by our own Vite plugin |
 | System of record | PostgreSQL 18 (19 from 19.2) with pgvector, pg_textsearch, pg_trgm |
 | Pooling | PgBouncer; PgDog or Citus when sharding |
@@ -32,6 +32,39 @@ First applications that prove the framework: Contacts + CRM, Sales + Invoicing, 
 | Files | S3-compatible object storage (local disk for self-host); never MinIO |
 | Analytics at scale | ClickHouse fed by CDC, added only when its trigger fires |
 | PDF | Typst in-process; templates `.typ` (layout) + `.ts` (data) |
+
+### 2.1 Module logic engine
+
+Measured on the development laptop (10k orders x 5 lines as columns, results checked against Rust):
+
+| Engine | Start | No-op call | Batch | Memory per runtime | Binary |
+|---|---|---|---|---|---|
+| V8 (`v8` crate) | 3.8 ms | 71 ns | 0.6 ms | 0.7 MB | 50 MB |
+| QuickJS-ng native | 0.3 ms | 42 ns | 5.5 ms | 143 KB | 1.6 MB |
+| QuickJS-ng in wasmtime | 0.03 ms | 110 us | 14 ms | 264 KB | n/a |
+
+Decision: QuickJS-ng, one JS semantics in three tiers.
+
+- **Tier 0:** common computes (sums, related values, formulas) are declarative and run in Rust or SQL with
+  no engine at all.
+- **Tier 1:** first-party and vetted modules run native QuickJS on engine threads.
+- **Tier 2:** untrusted modules run our own QuickJS-ng WASM build in wasmtime, in a confined worker
+  process with no database credentials, network or secrets.
+- Fallback, only if profiling shows JS CPU dominating: the `v8` crate directly behind the same trait,
+  first-party modules only. Never `deno_core`.
+
+Boundary:
+
+- Records cross as columns (typed arrays, offsets for one-to-many, a validity bitmap for nulls).
+- Computes, constraints and onchange handlers are pure: they receive only the fields they declare,
+  prefetched by Rust in one round trip. Batch reads from logic are allowed only in actions and schedules.
+- Rust owns the transaction. Actions return write sets, and every call runs in a savepoint, which also
+  gives AI dry runs.
+- Errors carry stable codes (`logic.timeout`, `logic.memory`, ...). CPU and memory limits are set per
+  call, and a killable worker process is the backstop, because engine limits have known gaps.
+- Types are stripped at build time preserving line and column, so stack traces need no source maps. Hot
+  reload swaps a runtime built from bytecode.
+- CI bans the rquickjs `allocator` feature, which silently disables the memory limit.
 
 ## 3. Data
 
@@ -181,7 +214,6 @@ Settled by this review:
 
 | Item | Settled by |
 |---|---|
-| Module logic engine (wasmtime, rquickjs or V8 directly; never in the core process) | benchmark spike |
 | RLS `set_config` within a pipelined implicit transaction | spike before the engine's SQL layer |
 | Typst PDF/A-3 with attached XML passing veraPDF | spike before invoicing |
 | Vendor-published performance numbers | our own benchmarks before anything depends on them |

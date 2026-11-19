@@ -27,7 +27,7 @@ Read first: `docs/decisions.md` (what was chosen), `docs/structure.md` (where th
     declares `ai: auto | confirm | never`.
 11. **Secrets** never in the repo, env files, logs, exports, embeddings or prompts.
 12. **All outbound HTTP through `zn-egress`.** No other HTTP client.
-13. **`#![forbid(unsafe_code)]`** in every crate except `zn-runtime`.
+13. **`#![forbid(unsafe_code)]`** in every crate except `zn-runtime` (the QuickJS bridge).
 14. **Migrations follow `docs/decisions.md` section 5:** expand, backfill, contract; soft drops; risk
     levels; no hand-written DDL outside the planner.
 15. **Dependencies are a liability** (`docs/decisions.md` section 10). Add one only when it is stable,
