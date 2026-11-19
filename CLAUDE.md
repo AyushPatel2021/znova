@@ -1,0 +1,60 @@
+# znova: rules for working in this repository
+
+Scope: this file governs the files git tracks here. Any untracked folder in this directory is a separate
+project with its own rules; these rules do not apply there and nothing from there is copied in.
+
+Read first: `docs/decisions.md` (what was chosen), `docs/structure.md` (where things go).
+
+## Non-negotiable
+
+1. **Our own vocabulary only.** No product names or terms from other business platforms in code,
+   comments, docs, file names, identifiers or commit messages. `tools/guard.sh` enforces a banned list
+   stored encoded in `config/banned-terms.b64`; never decode it into a tracked file.
+2. **No version labels for znova itself in prose.** It is znova; releases are semver in manifests only.
+3. **Strict separation.** Templates, logic and styles are separate files (`name.html` + `name.ts` +
+   `name.css`). No `.vue/.tsx/.jsx/.svelte`, no inline `style`, no `on*` attributes, no `v-html`, no logic
+   in templates beyond bindings. Views are data; widgets are named and typed.
+4. **Every file under 500 lines.** Split by feature, never by arbitrary chunk.
+5. **Framework never imports a module**, not even `base`. Modules use only `@znova/sdk` and
+   `@znova/client`, and other modules only through their declared public surface.
+6. **Postgres is the only store of facts.** Everything else is a rebuildable projection.
+7. **All SQL comes from `zn-sql`.** No other crate holds a Postgres client or builds SQL strings.
+8. **Tenant isolation:** `tenant_id` leads every key and index, FKs are composite, FORCE RLS is on, every
+   compiled statement is tenant-filtered.
+9. **One access path for every channel** (UI, API, MCP, chat, realtime, export, search, jobs). Unreadable
+   means not found. Filtering or sorting on a field needs read permission on it.
+10. **AI acts as the calling user.** No elevated access on any AI path; writes are proposals; every action
+    declares `ai: auto | confirm | never`.
+11. **Secrets** never in the repo, env files, logs, exports, embeddings or prompts.
+12. **All outbound HTTP through `zn-egress`.** No other HTTP client.
+13. **`#![forbid(unsafe_code)]`** in every crate except `zn-runtime`.
+14. **Migrations follow `docs/decisions.md` section 5:** expand, backfill, contract; soft drops; risk
+    levels; no hand-written DDL outside the planner.
+15. **Dependencies are a liability.** Add one only when it is stable, maintained, permissively licensed
+    and clearly cheaper than our own code; wrap it behind our own interface. pgvector is pre-approved.
+16. **No compromise on quality.** Strict types, clippy pedantic, lint and format clean, tests for every
+    logic file and migration. Never skip, silence or weaken a check to get green; fix the cause.
+
+## Gates
+
+Enforced now: rules 1, 3 (file types), 4, via `tools/guard.sh` in the pre-commit and commit-msg hooks
+and in CI. Every other rule gets its gate in the same PR that introduces the code it governs; a rule that
+applies to existing code but has no gate yet is a bug to fix first.
+
+## Commands
+
+```
+git config core.hooksPath .githooks              once per clone
+tools/guard.sh --self-test && tools/guard.sh     repository guard
+docker compose -f dev/compose.yaml up -d --wait  Postgres 18 :54318, Valkey :63790, NATS :42220
+docker compose -f dev/compose.yaml down          stop (add -v to delete data)
+```
+
+## Working style
+
+- Read the code a change touches end to end before editing; fix root causes in the shared function.
+- New fields with the field group, new functions at the end of their file, one model per file.
+- Shared registration lists (workspace members, module lists, registries): append at the end.
+- Parallel agents get disjoint files; say in each brief who they report to.
+- Commits: conventional commit messages, no `Co-Authored-By` trailers.
+- Close any headless browser you start, and drop scratch databases when done.

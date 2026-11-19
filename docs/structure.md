@@ -1,0 +1,195 @@
+# Structure
+
+How the repository, the framework and every module are laid out, now and as the module catalogue grows.
+`docs/decisions.md` says *what* was chosen; this file says *where things go*. Rules here are enforced by
+`zn check` and CI as each piece lands; a rule without a gate is a bug in this file.
+
+## 1. Three layers, one direction
+
+```
+framework   crates/ + packages/      knows nothing about any module
+   ▲
+base        modules/base             ships with the framework; every module depends on it
+   ▲
+modules     modules/<name>           first-party apps, country packs, integrations
+   ▲
+external    any path on ZN_MODULE_PATH   third-party modules, same layout, sandboxed
+```
+
+- Framework code never imports a module, not even `base`. Modules talk to the framework only through
+  `@znova/sdk` (definitions and logic) and `@znova/client` (UI registries).
+- A module may use another module only if it lists it in `depends`, and only through that module's public
+  surface: its model ids (`crm:lead`), named view nodes, registered widgets and exported logic in
+  `module.ts`. Reaching into another module's files is a check error.
+- The dependency graph is acyclic. A cycle fails the build.
+
+## 2. Repository tree
+
+`●` exists from the first framework phase, `○` arrives with the phase that needs it. Nothing is created
+empty "for later".
+
+```
+znova/
+  Cargo.toml  Cargo.lock  rust-toolchain.toml            ● Rust workspace, pinned toolchain
+  package.json  pnpm-workspace.yaml  pnpm-lock.yaml       ● TS workspace (tooling + packages)
+  justfile  mise.toml  mise.lock  lefthook.yml            ● one entry point, pinned tools, hooks
+  rustfmt.toml  deny.toml  typos.toml  .oxlintrc.json  stylelint.config.js  eslint.config.js
+  CLAUDE.md  README.md  SECURITY.md  LICENSE  CHANGELOG.md
+  config/banned-terms.b64                                 ● guard pattern (encoded)
+  tools/guard.sh                                          ● repository guard (hooks + CI)
+  .githooks/  .github/workflows/                          ● hooks; ci, nightly, release
+  dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
+
+  crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
+    zn-server/                  ● binary: HTTP/WebSocket wiring only, no business logic
+    zn-cli/                     ● `zn`: new, build, check, test, plan, migrate, docs, import, mcp
+    zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities
+    zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client
+    zn-runtime/                 ● module logic bridge + isolate pool (only crate allowed `unsafe`)
+    zn-testkit/                 ● template databases, fixtures (dev-dependency only)
+    zn-jobs/                    ○ queue, leases, schedules
+    zn-egress/                  ○ the only outbound HTTP client (SSRF guard, secret handles)
+    zn-auth/                    ○ sessions, passkeys, passwords, OAuth 2.1 server, API keys
+    zn-mail/  zn-files/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/  zn-ai/   ○
+
+  packages/                     TypeScript
+    sdk/                        ● @znova/sdk: defineModule/Model/View/..., field builders, filter AST, Decimal
+    client/                     ● @znova/client: shell, renderers, record store, registries, tokens
+    vite-plugin/                ● triplet assembler (+ type-checkable shadow files in .gen/)
+
+  modules/                      first-party modules (anatomy in section 3, catalogue in section 5)
+  spec/                         ● manifest.schema.json, filter-ast.schema.json, vectors/ shared by Rust + TS tests
+  recipes/                      ○ framework-upgrade codemods, one folder per release
+  e2e/                          ○ Playwright journeys
+  evals/                        ○ AI authoring and agent evals
+  docs/                         decisions.md, structure.md, guide/ (hand-written), generated/ (ignored)
+  deploy/                       ○ Containerfile, self-host compose, cluster manifests
+```
+
+## 3. Anatomy of a module
+
+Every module, first-party or external, has exactly this shape. Only the folders it needs exist.
+
+```
+modules/<name>/
+  module.ts                 defineModule({ name, version, framework, depends, capabilities, public })
+  models/
+    <entity>.ts             defineModel("<name>:<entity>", ...)       one model per file
+    <module>_<entity>.ts    extendModel("<module>:<entity>", ...)     adds fields to another module's model
+  logic/
+    <entity>.ts             computes, constraints, onchange, actions (batch-first)
+    <entity>.test.ts        runs inside the real engine via `zn test`
+  views/
+    <entity>.ts             defineView(...) and extendView(target, patches on named nodes)
+  security.ts               roles, model access, record rules (filter AST)
+  menus.ts                  navigation entries; also feed the command registry
+  sequences.ts  schedules.ts  hooks.ts                    only when used
+  reports/<report>/
+    <report>.typ            layout only
+    <report>.ts             defineReport: data shaping only
+    <report>.test.ts
+    assets/
+  mail/<template>/
+    <template>.html  <template>.css  <template>.ts         restricted template, CSS inlined at send
+  i18n/
+    en.json                 generated source catalogue (committed)
+    <lang>.json             translations
+  data/                     shipped records with external keys (installed always)
+  demo/                     records installed only with --demo
+  migrations/
+    <version>_<what>.ts     defineMigration + its required test
+  import-maps/              saved import mappings
+  web/                      only for UI the generic renderers cannot express
+    index.ts                registry calls only
+    components/<name>/<name>.html|.ts|.css
+    fields/<name>/<name>.html|.ts|.css        widgets
+    views/<name>/<name>.html|.ts|.css         new view types
+    services/<name>.ts                        plain TypeScript
+    tests/<name>.test.ts
+  schema.lock.json          generated + committed: stable ids for models and fields
+```
+
+The smallest valid module is `module.ts` plus one file in `models/`: default list, form and search views,
+API, permissions scaffold and MCP tools are derived from it.
+
+## 4. Naming
+
+| Thing | Rule | Example |
+|---|---|---|
+| Module | `snake_case`, singular domain noun or app name | `crm`, `sales`, `country_be` |
+| Model id | `<module>:<entity>`, entity `snake_case` singular | `sales:order`, `sales:order_line` |
+| Table | `<module>_<entity>` (generated, never written by hand) | `sales_order_line` |
+| Field | `snake_case`; references end in the target's name, not `_id` | `customer`, `order_lines` |
+| File | the entity or feature it holds, `snake_case` | `models/order_line.ts` |
+| Extension file | `<target module>_<target entity>.ts` | `models/contacts_partner.ts` |
+| View node | `snake_case`, unique within its view | `customer`, `totals_group` |
+| Widget / component folder | `snake_case`, files share the folder name | `fields/money_input/money_input.ts` |
+| Error code | `ZN-<area><number>`, never reused | `ZN-M010` |
+| Design token | `--z-<group>-<name>` | `--z-color-surface`, `--z-space-3` |
+
+## 5. Module catalogue and dependency layers
+
+A module sits on the lowest layer its dependencies allow. Lower layers never depend on higher ones.
+
+```
+L0  base            tenants, users, roles, companies, currencies, countries, languages, units of measure
+L1  master data     contacts · product
+L2  apps            crm · sales · purchase · invoicing · accounting · inventory · project · hr · ...
+L3  bridges         sales_inventory · sales_invoicing · purchase_inventory · inventory_accounting · ...
+L4  country packs   country_<cc>: charts of accounts, taxes, e-invoice formats, payroll rules
+L5  integrations    payment_<provider> · shipping_<carrier> · bank_<feed> · ...
+```
+
+**Bridges** keep apps independent. `sales` knows nothing about stock; `sales_inventory` adds deliveries to
+orders. A bridge declares `bridge: true` and installs automatically when all of its dependencies are
+installed, so users never pick one by hand.
+
+### Build order
+
+| Phase | Modules | What it proves |
+|---|---|---|
+| 1 | base, contacts, product | models, references, default views, security, import |
+| 2 | crm | kanban, activities, timeline, AI search on records |
+| 3 | sales, invoicing, sales_invoicing | sequences, money, taxes, PDF reports, mail, bridges |
+| 4 | accounting, inventory_accounting | double entry, immutability, period locks, scale of journal lines |
+| 5 | inventory, sales_inventory, purchase, purchase_inventory | stock moves, valuation, high write volume |
+| 6 | first country pack, first payment provider | country layer, egress, webhooks |
+
+### Later modules (order decided by demand)
+
+project · timesheets · hr · payroll (per country) · point_of_sale · storefront · subscriptions ·
+helpdesk · manufacturing · quality · maintenance · fleet · field_service · approvals · documents ·
+knowledge · marketing · surveys · events · bi (pivots and dashboards over the analytics projection).
+
+Each one follows section 3 and the rules below; none needs framework changes unless it brings a new
+capability, which then lands in the framework first, for every module.
+
+## 6. Rules every module follows
+
+1. One model per file; every file under 500 lines.
+2. Every field has `help`; every string-like field declares `pii`; every action declares `ai`.
+3. No SQL, no network, no filesystem in module code: data goes through the reader the engine passes in;
+   outbound calls through declared capabilities.
+4. Computes take the whole batch; a per-record query inside a loop is a check error.
+5. Extend other modules only through `extendModel`, `extendView` on named nodes, registries and declared
+   hooks. Never by copying or patching their files.
+6. Every migration has a test; every logic file has a test file.
+7. Translations: user-facing text only through message keys; `en.json` is generated.
+8. UI only when the generic renderers cannot express it, always as triplets, styled with tokens only.
+9. `version` is semver; `framework` is a compatible range; a breaking change bumps major and ships a
+   migration.
+10. `zn check` is clean before a commit, and CI runs it on every module.
+
+## 7. Adding a module
+
+```
+zn new module <name> --depends base,contacts    scaffold module.ts, models/, schema.lock.json
+zn new model <name>:<entity>                    model file + test stub
+zn check <name>                                 every finding with code, file, line, fix
+zn test <name>                                  logic tests inside the engine, migration tests
+zn plan <name>                                  schema and data plan with risk levels
+```
+
+External modules use the same commands from their own folder and are found through `ZN_MODULE_PATH`.
+They run in sandboxed runner processes, and installing or upgrading one shows the tenant admin the
+capabilities it requests.

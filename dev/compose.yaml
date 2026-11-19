@@ -1,0 +1,27 @@
+# Local development services. Bound to 127.0.0.1 only; trust auth is for local use, never deploy this file.
+# Images pinned by digest; bump tag and digest together.
+name: znova-dev
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg18@sha256:38681dc6eaf55308e2a4c6de392d131652dcfac70e1263e35cd9b5ea3fe39782
+    environment:
+      POSTGRES_USER: znova
+      POSTGRES_DB: znova
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports: ["127.0.0.1:54318:5432"]
+    volumes: [pgdata:/var/lib/postgresql]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "znova"]
+      interval: 2s
+      retries: 30
+  valkey:
+    image: valkey/valkey:9.2.0-alpine@sha256:4d67e1af80c653bd46c0bbe8de438c81a6535ab5a39b22f2100028f314005663
+    ports: ["127.0.0.1:63790:6379"]
+  nats:
+    image: nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
+    command: ["-js", "-sd", "/data"]
+    ports: ["127.0.0.1:42220:4222"]
+    volumes: [natsdata:/data]
+volumes:
+  pgdata:
+  natsdata:
