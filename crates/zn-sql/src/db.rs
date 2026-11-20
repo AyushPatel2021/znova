@@ -149,9 +149,21 @@ fn decode_row(r: &tokio_postgres::Row) -> Result<Row, DbError> {
         .map(|i| {
             r.try_get::<_, Cell>(i)
                 .map(|c| c.0)
-                .map_err(|e| DbError::Decode(e.to_string()))
+                .map_err(|e| DbError::Decode(chain(&e)))
         })
         .collect()
+}
+
+/// An error and its sources, `outer: inner: ...`; the client's own message names only the column.
+fn chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        source = s.source();
+    }
+    out
 }
 
 /// The text of the tenant setting on a connection; empty or NULL when nothing is set.

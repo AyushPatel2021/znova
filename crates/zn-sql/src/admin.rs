@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 use tokio_postgres::Client;
 
-use crate::db::{open, parse_config, run};
+use crate::db::{execute, open, parse_config, run};
 use crate::error::DbError;
 use crate::ident::Ident;
 use crate::query::{Statement, Value};
@@ -133,7 +133,7 @@ impl Admin {
     /// # Errors
     /// `ZN-S321`.
     pub async fn end_sessions(&self, name: &Ident) -> Result<(), DbError> {
-        run(
+        execute(
             &self.client,
             &stmt(
                 "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity \
@@ -223,10 +223,11 @@ impl Admin {
     /// # Errors
     /// `ZN-S321`.
     pub async fn lock(&self, key: i64) -> Result<(), DbError> {
-        self.one(stmt(
-            "SELECT pg_advisory_lock($1::int8)",
-            vec![Value::Int(key)],
-        ))
+        // `void` results are not decoded, so these run as commands.
+        execute(
+            &self.client,
+            &stmt("SELECT pg_advisory_lock($1::int8)", vec![Value::Int(key)]),
+        )
         .await
         .map(drop)
     }
@@ -234,10 +235,10 @@ impl Admin {
     /// # Errors
     /// `ZN-S321`.
     pub async fn unlock(&self, key: i64) -> Result<(), DbError> {
-        self.one(stmt(
-            "SELECT pg_advisory_unlock($1::int8)",
-            vec![Value::Int(key)],
-        ))
+        execute(
+            &self.client,
+            &stmt("SELECT pg_advisory_unlock($1::int8)", vec![Value::Int(key)]),
+        )
         .await
         .map(drop)
     }

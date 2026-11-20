@@ -1,0 +1,245 @@
+//! Write transactions and the connection set: insert, update, delete, failure handling, leasing and
+//! reconnecting.
+mod common;
+
+use std::error::Error;
+
+use common::{SETUP, col, firsts, id, leads, table, text};
+use zn_sql::admin::Admin;
+use zn_sql::query::{CmpOp, Cond, Delete, Insert, TenantId, Update, Value};
+use zn_sql::{Db, DbConfig, DbError};
+use zn_testkit::TestDb;
+
+type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+
+fn insert(tenant: i64, emails: &[&str]) -> Insert {
+    Insert {
+        tenant: TenantId(tenant),
+        table: id("crm_lead"),
+        columns: vec![id("email"), id("stage")],
+        rows: emails.iter().map(|e| vec![text(e), None]).collect(),
+        returning: vec![id("id"), id("email")],
+    }
+}
+
+fn ids_of(rows: &[Vec<Option<Value>>]) -> Vec<i64> {
+    rows.iter()
+        .filter_map(|r| match r.first() {
+            Some(Some(Value::Int(i))) => Some(*i),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn emails(db: &Db, tenant: i64) -> Result<Vec<Option<Value>>> {
+    Ok(firsts(
+        db.select(&leads(tenant, &["email"], Cond::True)).await?,
+    ))
+}
+
+#[tokio::test]
+async fn insert_update_delete_in_one_transaction() -> Result {
+    let t = TestDb::new("sql", SETUP).await?;
+    let tx = t.db().begin(TenantId(3)).await?;
+    assert_eq!(tx.tenant(), TenantId(3));
+    let rows = tx.insert(&insert(3, &["a@c", "b@c", "c@c"])).await?;
+    assert_eq!(
+        rows.iter().map(|r| r[1].clone()).collect::<Vec<_>>(),
+        vec![text("a@c"), text("b@c"), text("c@c")]
+    );
+    let ids = ids_of(&rows);
+    // The transaction sees its own writes; other connections do not yet.
+    assert_eq!(
+        firsts(tx.select(&leads(3, &["email"], Cond::True)).await?).len(),
+        3
+    );
+    assert_eq!(emails(t.db(), 3).await?.len(), 0);
+    let changed = tx
+        .update(&Update {
+            tenant: TenantId(3),
+            from: table("crm_lead", "l"),
+            columns: vec![id("name"), id("amount")],
+            rows: vec![
+                (
+                    ids[0],
+                    vec![text("first"), Some(Value::Decimal("1.5".into()))],
+                ),
+                (ids[1], vec![None, None]),
+            ],
+            filter: Cond::True,
+        })
+        .await?;
+    assert_eq!(changed, 2);
+    // The filter is an access rule: rows outside it are not touched and not counted.
+    let guarded = tx
+        .update(&Update {
+            tenant: TenantId(3),
+            from: table("crm_lead", "l"),
+            columns: vec![id("name")],
+            rows: vec![(ids[0], vec![text("x")]), (ids[2], vec![text("y")])],
+            filter: Cond::Cmp {
+                col: col("l", "name"),
+                op: CmpOp::Eq,
+                value: Value::Text("first".into()),
+            },
+        })
+        .await?;
+    assert_eq!(guarded, 1);
+    let deleted = tx
+        .delete(&Delete {
+            tenant: TenantId(3),
+            from: table("crm_lead", "l"),
+            ids: vec![ids[1], ids[2], 999_999],
+            filter: Cond::True,
+        })
+        .await?;
+    assert_eq!(deleted, 2);
+    tx.commit().await?;
+    let rows = t
+        .db()
+        .select(&leads(3, &["name", "amount"], Cond::True))
+        .await?;
+    assert_eq!(
+        rows,
+        vec![vec![text("x"), Some(Value::Decimal("1.5000".into()))]]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn other_tenants_rows_are_out_of_reach() -> Result {
+    let t = TestDb::new("sql", SETUP).await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    // Ids 4 and 5 belong to tenant 2.
+    let upd = Update {
+        tenant: TenantId(1),
+        from: table("crm_lead", "l"),
+        columns: vec![id("name")],
+        rows: vec![(4, vec![text("stolen")])],
+        filter: Cond::True,
+    };
+    assert_eq!(tx.update(&upd).await?, 0);
+    let del = Delete {
+        tenant: TenantId(1),
+        from: table("crm_lead", "l"),
+        ids: vec![4, 5],
+        filter: Cond::True,
+    };
+    assert_eq!(tx.delete(&del).await?, 0);
+    assert!(matches!(
+        tx.update(&Update {
+            tenant: TenantId(2),
+            ..upd
+        })
+        .await,
+        Err(DbError::TenantMismatch {
+            transaction: 1,
+            statement: 2
+        })
+    ));
+    // A reference to another tenant's stage cannot be stored: the foreign key is composite.
+    let mut cross = insert(1, &["x@a"]);
+    cross.rows[0][1] = Some(Value::Int(3));
+    let err = tx.insert(&cross).await.err();
+    assert_eq!(err.as_ref().and_then(DbError::sqlstate), Some("23503"));
+    tx.rollback().await?;
+    assert_eq!(
+        firsts(t.db().select(&leads(2, &["name"], Cond::True)).await?),
+        vec![text("cyd"), text("dee")]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_statement_fails_the_commit() -> Result {
+    let t = TestDb::new("sql", SETUP).await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    tx.insert(&insert(1, &["new@a"])).await?;
+    let dup = tx.insert(&insert(1, &["ada@a"])).await.err();
+    assert_eq!(dup.as_ref().and_then(DbError::sqlstate), Some("23505"));
+    assert!(
+        matches!(&dup, Some(DbError::Query { constraint: Some(c), .. }) if c.contains("email")),
+        "{dup:?}"
+    );
+    let next = tx.select(&leads(1, &["email"], Cond::True)).await.err();
+    assert_eq!(next.as_ref().and_then(DbError::sqlstate), Some("25P02"));
+    let commit = tx.commit().await.err();
+    assert_eq!(commit.as_ref().and_then(DbError::sqlstate), Some("25P02"));
+    assert_eq!(emails(t.db(), 1).await?.len(), 3);
+    // Render errors are reported before anything is sent and do not abort the transaction.
+    let tx = t.db().begin(TenantId(1)).await?;
+    let empty = tx.insert(&insert(1, &[])).await.err();
+    assert_eq!(empty.map(|e| e.code()), Some("ZN-S302"));
+    tx.insert(&insert(1, &["kept@a"])).await?;
+    tx.commit().await?;
+    assert_eq!(emails(t.db(), 1).await?.len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_and_drop_both_discard() -> Result {
+    let t = TestDb::new("sql", SETUP).await?;
+    let tx = t.db().begin(TenantId(5)).await?;
+    tx.insert(&insert(5, &["r@e"])).await?;
+    tx.rollback().await?;
+    let tx = t.db().begin(TenantId(5)).await?;
+    tx.insert(&insert(5, &["d@e"])).await?;
+    drop(tx);
+    assert_eq!(emails(t.db(), 5).await?.len(), 0);
+    // The dropped transaction's slot opens a new connection on the next lease.
+    for _ in 0..3 {
+        let tx = t.db().begin(TenantId(5)).await?;
+        tx.insert(&insert(5, &["k@e"])).await?;
+        tx.rollback().await?;
+    }
+    t.db().check_no_session_tenant().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn writers_are_leased_one_transaction_at_a_time() -> Result {
+    let t = TestDb::new("sql", SETUP).await?;
+    let mut config = DbConfig::new(t.app_url());
+    config.writers = 1;
+    let db = Db::connect(&config).await?;
+    let first = db.begin(TenantId(6)).await?;
+    let waiting = tokio::spawn({
+        let db = db.clone();
+        async move { db.begin(TenantId(7)).await.map(|tx| tx.tenant()) }
+    });
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!waiting.is_finished());
+    first.commit().await?;
+    assert_eq!(waiting.await??, TenantId(7));
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_connections_are_reopened() -> Result {
+    let t = TestDb::new("sql", SETUP).await?;
+    let mut config = DbConfig::new(t.app_url());
+    config.readers = 1;
+    config.writers = 1;
+    let db = Db::connect(&config).await?;
+    assert_eq!(emails(&db, 2).await?.len(), 2);
+    let owner = Admin::connect(t.owner_url()).await?;
+    let kill = "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = 'zn_app' AND datname = current_database()";
+    owner.script(kill).await?;
+    // Let the client notice the closed sockets.
+    tokio::task::yield_now().await;
+    assert_eq!(emails(&db, 2).await?.len(), 2);
+    let tx = db.begin(TenantId(2)).await?;
+    tx.insert(&insert(2, &["back@b"])).await?;
+    tx.commit().await?;
+    assert_eq!(emails(&db, 2).await?.len(), 3);
+    // A bad address is reported with its code.
+    let bad = Db::connect(&DbConfig::new(
+        "host=127.0.0.1 port=1 user=zn_app connect_timeout=2",
+    ))
+    .await
+    .err();
+    assert_eq!(bad.map(|e| e.code()), Some("ZN-S320"));
+    Ok(())
+}
