@@ -106,6 +106,9 @@ Boundary:
   contract. One `commands` registry feeds the command palette, hotkeys, menus and AI tools.
 - **Design** uses layered tokens: framework base, then theme, then tenant brand. Components use tokens
   only, so theme, dark mode, density or a full redesign is a token swap. No utility-class CSS framework.
+- **Own design and motion:** components, layout, tokens and animation are our own code, as light and fast
+  as possible; icons and similar assets may come from outside sources. Visual design is done flow by flow,
+  each starting from inspiration the owner provides.
 - **Strict separation:** templates, logic and styles are separate files. No inline `style`, no `on*`
   attributes, no `v-html`, no logic in templates beyond bindings, no single-file components.
 

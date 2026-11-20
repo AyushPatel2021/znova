@@ -1,0 +1,72 @@
+# Status
+
+The living plan: where the work is, what comes next, and what the owner decided. Read it at the start of
+every session and after every context compaction; update it in the same commit as the work it describes.
+`decisions.md` says what was chosen, `structure.md` says where things go, this file says where we are.
+
+## Owner preferences (standing)
+
+- **No compromise on code.** Strict types, every lint clean, tests for all logic, root-cause fixes only.
+  Never weaken a check to get green.
+- **Speed is a feature** everywhere: request path, database access, UI and build.
+- **Plan is approved.** The owner approved the whole plan (decisions + structure + phases) on 2026-11-20
+  and does not review each step; ask only when a decision is genuinely theirs.
+- **Design goes flow by flow.** Before each UI flow the owner brings design inspiration (apps, look and
+  feel); nothing visual is designed ahead of that.
+- **Own design and motion.** Components, layout, tokens and animation are our own code, kept as light and
+  fast as possible. Icons and other assets may come from outside sources.
+- **Parallel agents are welcome** for independent work; keep batches small enough to finish inside one
+  usage window, commit WIP often.
+- No ticket IDs for this project.
+
+## Phase
+
+**Phase 0: framework core.** Contracts are on `main`; builders were stopped by the usage limit before merging.
+
+| Piece | State |
+|---|---|
+| Repo foundation, guard, CI, dev services, toolchain pins, cooldown | done |
+| Contracts: manifest, filter AST, physical naming, SQL identifiers, query model | done |
+| `zn-sql` renderer, `Db` handle, `zn-testkit` | not started (design ready) |
+| `zn-engine` registry, `check`, filter and access compiler | not started |
+| `zn-sql::ddl` + `zn-schema` planner | DDL op types on branch `worktree-agent-a0cec20708d993971` (does not build yet) |
+| `@znova/sdk` | pnpm scaffolding on branch `worktree-agent-a0151b3de4519a21f` |
+
+## Next, in order
+
+1. Contract changes requested by the builders, before restarting them:
+   - `physical::Catalog` also maps tables per (module, model stable id), and keys fields per (declaring
+     module, owner model) so extension fields never collide; index and constraint naming moves into
+     `physical.rs` (`{table}__{col}__ix|fk|ck`, `{table}__{name}__uq`, hashed when over 63 bytes).
+   - Extension fields get their own stable-id namespace.
+   - `Field` skips default values when serialized, so the SDK emits only what the author set.
+   - Retired required fields get a `DropNotNull` expand step.
+2. Restart the four builders in one batch on the updated contract (handoffs: `notes/handoff/*.md` locally).
+   Merge order: sql, engine, schema (move its test client to `zn-testkit`), sdk.
+3. Register new dependencies in `DEPENDENCIES.md`; add `deny.toml`, the config check and workflow linting.
+4. `zn-server` and the `zn` CLI (`check --json`, `build`, `plan`); the QuickJS logic bridge.
+5. Module `base`, then phase 1 modules (contacts, product) per `structure.md` section 5.
+
+## Findings that shape the next code
+
+- The RLS tenant setting cannot share an implicit transaction with the statement through the Postgres
+  client's public API: every call sends its own Sync. Reads use a single statement that sets the tenant
+  in a subquery; writes use a short explicit transaction (they need one for the outbox row anyway).
+- The development database role is a superuser, which bypasses RLS: isolation tests must run as a
+  non-superuser role.
+- Cargo honours the 7-day cooldown only on the pinned toolchain; build inside the repo.
+
+## Tooling (this machine)
+
+- Node: the repo pins 26.13.1 in `.nvmrc` (`nvm use`); the machine default stays 26.8.2 because global CLIs live there.
+- `.claude/settings.json` (committed) re-injects this file at session start and after every compaction.
+- Personal `.claude/settings.local.json` turns off plugins and skills that do not belong here and blocks claude-flow.
+
+## Waiting on the owner
+
+- Switch the machine's default Node from 26.8.2 to 26.13.1 (the repo already pins 26.13.1 in `.nvmrc`)?
+  Switching requires reinstalling the globally installed CLIs under the new version.
+
+## Release checklist (later)
+
+- Enable GitHub private vulnerability reporting once the repository is public (unavailable while private).

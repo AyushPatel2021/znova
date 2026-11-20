@@ -3,7 +3,15 @@
 Scope: this file governs the files git tracks here. Any untracked folder in this directory is a separate
 project with its own rules; these rules do not apply there and nothing from there is copied in.
 
-Read first: `docs/decisions.md` (what was chosen), `docs/structure.md` (where things go).
+## Start here: every session and after every compaction
+
+1. Read `docs/status.md`: current phase, next steps, open questions and the owner's standing preferences.
+2. Read `docs/decisions.md` (what was chosen) and `docs/structure.md` (where things go) before touching code
+   they govern. Never re-decide something recorded there; change it only by editing the file in the same
+   commit, with the reason.
+3. Keep `docs/status.md` true: update it in the same commit as the work, so the next session, or this one
+   after a compaction, continues without asking.
+4. Decisions, plans and progress live in these files, never only in the conversation.
 
 ## Non-negotiable
 

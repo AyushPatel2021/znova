@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "printf 'znova session context (docs/status.md). Also follow CLAUDE.md; read docs/decisions.md and docs/structure.md before touching code they govern.\\n\\n'; cat \"$CLAUDE_PROJECT_DIR/docs/status.md\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
