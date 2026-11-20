@@ -58,6 +58,29 @@ jobs:
       - run: cargo clippy --frozen --all-targets -- -D warnings
       - run: cargo test --frozen
 
+  typescript:
+    name: typescript typecheck and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # actions/setup-node v7.1.0, pinned by commit SHA
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .nvmrc
+      - name: pnpm (exact version, no install scripts)
+        run: npm install -g --ignore-scripts pnpm@12.20.0
+      - name: typescript workspace
+        if: hashFiles('pnpm-lock.yaml') != ''
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+
   deny:
     name: cargo-deny
     runs-on: ubuntu-24.04

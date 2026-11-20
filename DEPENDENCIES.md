@@ -14,3 +14,4 @@ Verdicts: adopt, adopt-wrapped (only through the named `zn-*` crate), exception 
 |---|---|---|---|---|---|---|
 | cargo-deny | release binary 0.20.2 | licence, ban, source and advisory checks (local `~/.local/bin`, CI checksum-pinned) | adopt | none | MIT OR Apache-2.0 | 2026-11-20 |
 | actions/checkout | GitHub Actions | CI checkout, pinned by commit SHA | adopt | none | MIT | 2026-11-20 |
+| actions/setup-node | GitHub Actions | CI Node from .nvmrc, pinned by commit SHA (v7.1.0) | adopt | none | MIT | 2026-11-20 |

@@ -100,6 +100,9 @@ git config core.hooksPath .githooks              once per clone
 tools/guard.sh --self-test && tools/guard.sh     repository guard
 docker compose -f dev/compose.yaml up -d --wait  Postgres 18 :54318, Valkey :63790, NATS :42220
 docker compose -f dev/compose.yaml down          stop (add -v to delete data)
+nvm use && pnpm install --frozen-lockfile        TypeScript workspace (Node from .nvmrc)
+pnpm typecheck && pnpm test                      SDK type checks and tests
+pnpm build:examples                              rebuild spec/examples manifests
 ```
 
 ## Working style
