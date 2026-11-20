@@ -87,6 +87,8 @@ Commit and push it whenever a report or handoff changes.
 
 ## Release checklist (later)
 
+- Turn on branch protection for `main` (required checks, no force push, linear history): GitHub allows it
+  on private repositories only with Pro. Until then the Bash hook, deny rules and `merge-branch` skill hold it.
 - Choose the project licence (crates are unpublished until then; cargo-deny skips private crates).
 
 - Enable GitHub private vulnerability reporting once the repository is public (unavailable while private).
