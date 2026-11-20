@@ -19,7 +19,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BANNED_B64="$(cat "$ROOT/config/banned-terms.b64")"
 BANNED="$(printf '%s' "$BANNED_B64" | base64 -d)"
 MAX_LINES=500
-SOURCE_EXT='\.(rs|ts|html|css|sql|sh|js|mjs|py)$'
+SOURCE_EXT='\.(rs|ts|html|css|sql|sh|js|mjs|py|json)$'
+# Generated files are exempt from the line limit: built manifests and lockfiles.
+GENERATED='(^|/)dist/|(^|/)schema\.lock\.json$'
 SFC_EXT='\.(vue|tsx|jsx|svelte)$'
 
 fail=0
@@ -47,7 +49,7 @@ check_index() {
   while IFS= read -r f; do
     n="$(git show ":$f" | wc -l)"
     [ "$n" -le "$MAX_LINES" ] || report "$f has $n lines (max $MAX_LINES): split it"
-  done < <(git ls-files | grep -E -- "$SOURCE_EXT" || true)
+  done < <(git ls-files | grep -E -- "$SOURCE_EXT" | grep -v -E -- "$GENERATED" || true)
 }
 
 self_test() {
@@ -69,6 +71,8 @@ self_test() {
   mkdir "$tmp/$bad_word"; touch "$tmp/$bad_word/x"; git -C "$tmp" add .; expect 1 "banned word in path"
   touch "$tmp/Card.vue";                            git -C "$tmp" add .; expect 1 "single-file component"
   seq 501 > "$tmp/long.ts";                         git -C "$tmp" add .; expect 1 "file over $MAX_LINES lines"
+  seq 501 > "$tmp/long.json";                       git -C "$tmp" add .; expect 1 "json over $MAX_LINES lines"
+  mkdir -p "$tmp/m/dist"; seq 501 > "$tmp/m/dist/manifest.json"; git -C "$tmp" add .; expect 0 "generated file exempt"
   git -C "$tmp" update-index --add --cacheinfo 160000,"$(printf "%040d" 1)",nested
   expect 1 "embedded repository"
   printf 'x\n' | grep -P -i -- "$BANNED" >/dev/null && { echo "self-test FAILED: pattern matches clean text" >&2; exit 1; }
