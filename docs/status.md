@@ -44,8 +44,9 @@ every session and after every context compaction; update it in the same commit a
    - Extension fields get their own stable-id namespace.
    - `Field` skips default values when serialized, so the SDK emits only what the author set.
    - Retired required fields get a `DropNotNull` expand step.
-2. Restart the four builders in one batch on the updated contract (handoffs: `notes/handoff/*.md` locally).
-   Merge order: sql, engine, schema (move its test client to `zn-testkit`), sdk.
+2. Builders, at most three per batch (`run-builders` skill; handoffs in `notes/handoff/`):
+   batch A: sql, engine, schema; batch B: sdk, then server + CLI. Merge order inside A: sql, engine,
+   schema (its test client moves to `zn-testkit`).
 3. Register new dependencies in `DEPENDENCIES.md` as builders add them (the docs-sync check enforces it).
 4. `zn-server` and the `zn` CLI (`check --json`, `build`, `plan`); the QuickJS logic bridge.
 5. Module `base`, then phase 1 modules (contacts, product) per `structure.md` section 5.
@@ -73,7 +74,8 @@ every session and after every context compaction; update it in the same commit a
   design, the minimal-code mode, other-domain skills), and enables typescript-lsp, security-guidance and
   context7 for this project only.
 - TypeScript 7 has no tsserver: `~/.local/bin/typescript-language-server` is a shim to `tsc --lsp --stdio`.
-- security-guidance runs an extra model review on every stop and commit; it counts against the usage limit.
+- security-guidance reviews commits only (`ENABLE_STOP_REVIEW=0` in the local settings); each review
+  counts against the usage limit.
 
 ## Waiting on the owner
 
@@ -90,5 +92,4 @@ Commit and push it whenever a report or handoff changes.
 - Turn on branch protection for `main` (required checks, no force push, linear history): GitHub allows it
   on private repositories only with Pro. Until then the Bash hook, deny rules and `merge-branch` skill hold it.
 - Choose the project licence (crates are unpublished until then; cargo-deny skips private crates).
-
 - Enable GitHub private vulnerability reporting once the repository is public (unavailable while private).
