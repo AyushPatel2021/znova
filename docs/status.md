@@ -48,7 +48,7 @@ from batch A is merged into `main` yet. Every branch below lives in `.claude/wor
 |---|---|---|
 | Repo foundation, gates, CI (Rust, TS, cargo-deny), agents, skills, `zn_app` role | main | done |
 | Contracts: manifest (defaults omitted), filter AST, physical names incl. PK and sequence, catalog keys | main | done |
-| `zn-sql` renderer, params, decode, `Db`/`Tx`, admin + `zn-testkit` | `worktree-agent-aa6b84639ed3a2858` @ 3b10445 | complete, rebased on e603e6d, all gates green; review `review-sql` was running at stop |
+| `zn-sql` renderer, params, decode, `Db`/`Tx`, admin + `zn-testkit` | `worktree-agent-aa6b84639ed3a2858` @ 3b10445 | complete, rebased on e603e6d, all gates green. Review: 1 must-fix (a cancelled statement can make `commit()` report success after the server rolled back) + should-fixes 3-9; list in `notes/handoff/sql-core.md` |
 | `@znova/sdk` + `spec/` + contract test | `worktree-agent-aa6daf5f876ff56fd` @ 8e57d4d | review fixes done, all gates green; security re-review `review-sdk-2` was running at stop |
 | `zn-engine` registry, `zn check`, compiler | `worktree-agent-a4ad9015d63d5f6ea` | in the review-fix round (17 items + notes); WIP committed at stop, see its handoff |
 | `zn-sql::ddl` + `zn-schema` planner | `worktree-agent-ad6910e706a23ffd7` | in the review-fix round (10 items + notes); WIP committed at stop, see its handoff |
@@ -57,7 +57,8 @@ from batch A is merged into `main` yet. Every branch below lives in `.claude/wor
 
 1. Read `notes/handoff/{sql-core,sdk-ts,engine-core,schema-planner}.md` and the two reviewers' final
    findings (in the lead handoff `notes/handoff/main.md`).
-2. Merge sql-core first (`merge-branch` skill): apply any must-fix from its review, full gates, CI.
+2. Fix sql-core's review items (must-fix first), then merge it (`merge-branch` skill). Its RLS policy
+   expression becomes a `pub const` contract in zn-sql that the schema planner uses (review item 12).
 3. Resume engine-core and schema-planner (SendMessage to the same agents, or new `rust-builder` agents
    on the same branches) to finish their fix lists; schema moves its live test onto `zn-testkit` and uses
    `zn_sql::TENANT_SETTING`. Then merge engine, schema, sdk in that order.
