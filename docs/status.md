@@ -40,36 +40,44 @@ frontend exists, and are listed here before the backend is declared done:
 
 ## Phase
 
-**Phase 0: framework core.** Contracts are on `main`; builders were stopped by the usage limit before merging.
+**Phase 0: framework core, batch A.** Stopped 2026-11-20 at the usage limit, at a clean fix point. Nothing
+from batch A is merged into `main` yet. Every branch below lives in `.claude/worktrees/agent-<id>`; its
+`HANDOFF.md` is there and copied to `notes/handoff/<name>.md` (private research repo).
 
-| Piece | State |
-|---|---|
-| Repo foundation, guard, CI, dev services, toolchain pins, cooldown | done |
-| Gates: Rust CI (fmt, clippy, tests on PG 18), cargo-deny, config + docs-sync checks, Bash hook | done |
-| Project agents (`rust-builder`, `ts-builder`, `reviewer`, `docs-sync`) and skills (`merge-branch`, `run-builders`) | done |
-| `zn_app` database role (no superuser) so row-level security applies in tests | done |
-| Contracts: manifest, filter AST, physical naming, SQL identifiers, query model | done |
-| `zn-sql` renderer, `Db` handle, `zn-testkit` | not started (design ready) |
-| `zn-engine` registry, `check`, filter and access compiler | not started |
-| `zn-sql::ddl` + `zn-schema` planner | DDL op types on branch `worktree-agent-a0cec20708d993971` (does not build yet) |
-| `@znova/sdk` | pnpm scaffolding on branch `worktree-agent-a0151b3de4519a21f` |
+| Piece | Branch | State |
+|---|---|---|
+| Repo foundation, gates, CI (Rust, TS, cargo-deny), agents, skills, `zn_app` role | main | done |
+| Contracts: manifest (defaults omitted), filter AST, physical names incl. PK and sequence, catalog keys | main | done |
+| `zn-sql` renderer, params, decode, `Db`/`Tx`, admin + `zn-testkit` | `worktree-agent-aa6b84639ed3a2858` @ 3b10445 | complete, rebased on e603e6d, all gates green; review `review-sql` was running at stop |
+| `@znova/sdk` + `spec/` + contract test | `worktree-agent-aa6daf5f876ff56fd` @ 8e57d4d | review fixes done, all gates green; security re-review `review-sdk-2` was running at stop |
+| `zn-engine` registry, `zn check`, compiler | `worktree-agent-a4ad9015d63d5f6ea` | in the review-fix round (17 items + notes); WIP committed at stop, see its handoff |
+| `zn-sql::ddl` + `zn-schema` planner | `worktree-agent-ad6910e706a23ffd7` | in the review-fix round (10 items + notes); WIP committed at stop, see its handoff |
 
-## Next, in order
+## Next, in order (resume here)
 
-1. Done 2026-11-20: contract changes (catalog keys tables per (module, model) and fields per (declaring
-   module, model); index and constraint names in `physical.rs`; manifests omit defaults).
-2. Batch A (running): sql, engine, schema (Rust) + sdk (TypeScript). Merge order: sql, engine, schema,
-   sdk. The schema planner's live-database test is added after `zn-testkit` merges (cargo-deny allows the
-   Postgres client only inside `zn-sql`). Batch B: server + CLI + logic bridge, then base and platform.
-3. Register new dependencies in `DEPENDENCIES.md` as builders add them (the docs-sync check enforces it).
-4. `zn-server` and the `zn` CLI (`check --json`, `build`, `plan`); the QuickJS logic bridge.
-5. Module `base`, then phase 1 modules (contacts, product) per `structure.md` section 5.
-6. `zn ui`: our own browser driver instead of Playwright, built when the client first renders. TypeScript
-   on Node's built-in WebSocket over the Chrome DevTools protocol, no dependencies. One long-lived session
-   per run, JSON-line commands (`open`, `click`, `fill`, `type`, `shot`, `check`, `errors`, `eval`), waits
-   for the page to settle, captures console errors, dark-mode and device-size emulation, stops by itself
-   when idle, and always kills its Chrome and deletes its profile on exit or signal. It grows with every
-   UI feature (see CLAUDE.md, "Nothing goes stale").
+1. Read `notes/handoff/{sql-core,sdk-ts,engine-core,schema-planner}.md` and the two reviewers' final
+   findings (in the lead handoff `notes/handoff/main.md`).
+2. Merge sql-core first (`merge-branch` skill): apply any must-fix from its review, full gates, CI.
+3. Resume engine-core and schema-planner (SendMessage to the same agents, or new `rust-builder` agents
+   on the same branches) to finish their fix lists; schema moves its live test onto `zn-testkit` and uses
+   `zn_sql::TENANT_SETTING`. Then merge engine, schema, sdk in that order.
+4. After merges: tighten the guard so the banned contact word also matches inside identifiers
+   (`contacts_<word>`; `\b` misses it after `_`); add `docs/design.md` to CLAUDE.md "Start here" and the
+   structure docs list; planner GRANTs for `zn_app`; `Catalog` iterator for retired-name reuse.
+5. Batch B: `zn-server` (HTTP API, login, sessions, tenant routing), `zn` CLI, QuickJS logic bridge.
+6. Batch C: module `base`, install/upgrade end to end. Batch D: platform (jobs, files, mail, PDF,
+   sequences, money/i18n, audit/history, webhooks, AI + MCP).
+7. `zn ui` (own Chrome DevTools driver), when the client first renders.
+
+## Decisions made during batch A reviews (recorded or to record on merge)
+
+- Access is monotonic: adding a role never removes rows (engine branch records it in decisions.md).
+- Filters are two-valued: `not`, `!=`, `not_in` keep empty values; In [] is false, NOT IN [] is true.
+- Reserved SQL words are allowed as field names (identifiers are always quoted).
+- `pii` is required on string-like, json, file, date and datetime fields.
+- Primary keys and identity sequences get names from `physical::object_name`; `__` is banned in entity and
+  field names.
+- Own vocabulary: people and organisations are `contacts:contact`.
 
 ## Findings that shape the next code
 
