@@ -13,6 +13,33 @@ project with its own rules; these rules do not apply there and nothing from ther
    after a compaction, continues without asking.
 4. Decisions, plans and progress live in these files, never only in the conversation.
 
+## Nothing goes stale
+
+Every change updates everything that describes it, in the same commit. Before committing, check this map:
+
+| When you change | Also update |
+|---|---|
+| any work item, phase or plan | `docs/status.md` |
+| a choice or a trade-off | `docs/decisions.md` (with the reason) |
+| a crate, package, folder or module layout | `docs/structure.md` |
+| an error code | `docs/error-codes.md` |
+| a dependency (add, bump, remove) | `DEPENDENCIES.md` |
+| a rule, command or gate | this file |
+| a CLI command or its output | its help text, `docs/structure.md` section 7, and any tool that calls it |
+
+Our own tools (`zn` CLI, `zn ui`, guard, checks) evolve with the framework: when a feature lands, extend the
+tool that inspects or tests it in the same change, so no tool lags behind what it checks.
+
+## Agents work as one team
+
+- Each agent gets disjoint files, the contract it builds against, and the name it reports to.
+- A contract change (manifest, filter, query model, physical naming) is made first, alone, then
+  announced to every agent building on it. Nobody changes a shared contract silently.
+- Agents commit work in progress at least every 30 minutes and keep a handoff in their worktree, so a
+  stop (usage limit, crash) loses nothing.
+- Merges happen one at a time with the full gate (fmt, clippy, tests, guard) after each; a broken
+  `main` is fixed before anything else.
+
 ## Non-negotiable
 
 1. **Our own vocabulary only.** No product names or terms from other business platforms in code,

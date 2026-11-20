@@ -56,6 +56,7 @@ znova/
     sdk/                        ● @znova/sdk: defineModule/Model/View/..., field builders, filter AST, Decimal
     client/                     ● @znova/client: shell, renderers, record store, registries, tokens
     vite-plugin/                ● triplet assembler (+ type-checkable shadow files in .gen/)
+    ui-driver/                  ○ `zn ui`: our own Chrome DevTools driver for screenshots and UI checks
 
   modules/                      first-party modules (anatomy in section 3, catalogue in section 5)
   spec/                         ● manifest.schema.json, filter-ast.schema.json, vectors/ shared by Rust + TS tests

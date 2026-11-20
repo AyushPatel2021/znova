@@ -46,6 +46,12 @@ every session and after every context compaction; update it in the same commit a
 3. Register new dependencies in `DEPENDENCIES.md`; add `deny.toml`, the config check and workflow linting.
 4. `zn-server` and the `zn` CLI (`check --json`, `build`, `plan`); the QuickJS logic bridge.
 5. Module `base`, then phase 1 modules (contacts, product) per `structure.md` section 5.
+6. `zn ui`: our own browser driver instead of Playwright, built when the client first renders. TypeScript
+   on Node's built-in WebSocket over the Chrome DevTools protocol, no dependencies. One long-lived session
+   per run, JSON-line commands (`open`, `click`, `fill`, `type`, `shot`, `check`, `errors`, `eval`), waits
+   for the page to settle, captures console errors, dark-mode and device-size emulation, stops by itself
+   when idle, and always kills its Chrome and deletes its profile on exit or signal. It grows with every
+   UI feature (see CLAUDE.md, "Nothing goes stale").
 
 ## Findings that shape the next code
 
@@ -60,12 +66,16 @@ every session and after every context compaction; update it in the same commit a
 
 - Node: the repo pins 26.13.1 in `.nvmrc` (`nvm use`); the machine default stays 26.8.2 because global CLIs live there.
 - `.claude/settings.json` (committed) re-injects this file at session start and after every compaction.
-- Personal `.claude/settings.local.json` turns off plugins and skills that do not belong here and blocks claude-flow.
+- Personal `.claude/settings.local.json` turns off unrelated plugins and skills (SEO, video, marketing
+  design, the minimal-code mode, other-domain skills), and enables typescript-lsp, security-guidance and
+  context7 for this project only.
+- TypeScript 7 has no tsserver: `~/.local/bin/typescript-language-server` is a shim to `tsc --lsp --stdio`.
+- security-guidance runs an extra model review on every stop and commit; it counts against the usage limit.
 
 ## Waiting on the owner
 
-- Switch the machine's default Node from 26.8.2 to 26.13.1 (the repo already pins 26.13.1 in `.nvmrc`)?
-  Switching requires reinstalling the globally installed CLIs under the new version.
+- Nothing blocking. Later: the machine-wide default Node stays 26.8.2 for now (owner, 2026-11-20); the
+  owner deletes the old GitLab project themselves.
 
 ## Release checklist (later)
 
