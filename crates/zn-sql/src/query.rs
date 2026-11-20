@@ -62,8 +62,12 @@ pub enum Cond {
         op: CmpOp,
         value: Value,
     },
-    /// An empty list renders as `False` (negated: `True`). Negated, it is SQL `NOT IN`: a NULL column
-    /// matches neither form, so the engine adds `IsNull` where its semantics include those rows.
+    /// `col IN (values)`, bound as one array parameter (`col = ANY($n::type[])`).
+    ///
+    /// - Empty list: `In []` renders `FALSE`; `NOT IN []` (`negated: true`) renders `TRUE`.
+    /// - Negated, it is plain SQL `NOT IN` (`col <> ALL($n::type[])`) with no `IS NOT TRUE` wrapping:
+    ///   a NULL column matches neither form. The engine always adds `OR col IS NULL` itself where
+    ///   its two-valued semantics include those rows.
     In {
         col: Col,
         values: Vec<Value>,
@@ -73,8 +77,11 @@ pub enum Cond {
         col: Col,
         negated: bool,
     },
-    /// `pattern` uses `%` and `_` wildcards; the engine escapes `%`, `_` and `\` in user text with a
-    /// backslash, and the renderer always writes `ESCAPE E'\\'`.
+    /// `col LIKE pattern` (`ILIKE` when `case_insensitive`). `pattern` uses `%` and `_` wildcards and
+    /// arrives backslash-escaped from the engine: a literal `%`, `_` or `\` in user text is `\%`, `\_`
+    /// or `\\`. The renderer always emits an explicit backslash escape clause, written `ESCAPE E'\\'`
+    /// (an E-string, so it is one backslash under every `standard_conforming_strings` setting).
+    /// Negated, it renders `(col LIKE pattern ESCAPE ...) IS NOT TRUE`, so NULL rows match.
     Like {
         col: Col,
         pattern: String,
@@ -83,6 +90,8 @@ pub enum Cond {
     },
     And(Vec<Cond>),
     Or(Vec<Cond>),
+    /// Renders `(<c>) IS NOT TRUE`, never a bare `NOT`. Filters are two-valued: `Not(owner = 7)` keeps
+    /// rows where `owner` is NULL, matching `Ne` (`IS DISTINCT FROM`). `Not` of a constant folds.
     Not(Box<Cond>),
     /// `EXISTS (SELECT 1 FROM <table> WHERE <table>.tenant_id = $tenant AND <join> AND <filter>)`.
     Exists(Box<Exists>),

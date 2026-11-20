@@ -224,3 +224,39 @@ async fn aggregates_group_in_order() -> Result {
     tx.rollback().await?;
     Ok(())
 }
+
+/// The contract rules on `Cond` (query.rs): `Not` is two-valued like `Ne`, negated `In` is plain
+/// `NOT IN`, empty lists are constants.
+#[tokio::test]
+async fn not_matches_ne_and_empty_lists_are_constants() -> Result {
+    let t = TestDb::new("sql", SETUP).await?;
+    // amount: ada 10.5, bob NULL, the unnamed lead 3.
+    let amount_is_3 = Cond::Cmp {
+        col: col("l", "amount"),
+        op: CmpOp::Eq,
+        value: Value::Decimal("3".into()),
+    };
+    let ne = Cond::Cmp {
+        col: col("l", "amount"),
+        op: CmpOp::Ne,
+        value: Value::Decimal("3".into()),
+    };
+    let not = Cond::Not(Box::new(amount_is_3));
+    assert_eq!(names(&t, not).await?, vec![text("ada"), text("bob")]);
+    assert_eq!(names(&t, ne).await?, vec![text("ada"), text("bob")]);
+    let list = |values: Vec<Value>, negated| Cond::In {
+        col: col("l", "amount"),
+        values,
+        negated,
+    };
+    // Plain NOT IN: the NULL amount is out.
+    let three = || vec![Value::Decimal("3".into())];
+    assert_eq!(names(&t, list(three(), true)).await?, vec![text("ada")]);
+    assert_eq!(names(&t, list(three(), false)).await?, vec![None]);
+    assert_eq!(names(&t, list(vec![], false)).await?.len(), 0);
+    assert_eq!(
+        names(&t, list(vec![], true)).await?,
+        vec![text("ada"), text("bob"), None]
+    );
+    Ok(())
+}
