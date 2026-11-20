@@ -5,8 +5,9 @@ use std::fmt;
 /// Longest identifier Postgres keeps without truncation.
 pub const MAX_IDENT_LEN: usize = 63;
 
-/// A validated identifier: `[a-z_][a-z0-9_]*`, at most 63 bytes, not a reserved word.
-/// Always rendered double-quoted, so validation is defence in depth rather than the only guard.
+/// A validated identifier: `[a-z_][a-z0-9_]*`, at most 63 bytes. Always rendered double-quoted, so
+/// reserved words (`order`, `user`, `group`) are valid names, and the character rule is defence in
+/// depth: a quote can never appear inside one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Ident(String);
 
@@ -16,7 +17,6 @@ pub enum IdentError {
     TooLong(usize),
     InvalidChar(char),
     LeadingDigit,
-    Reserved(String),
 }
 
 impl fmt::Display for IdentError {
@@ -26,94 +26,11 @@ impl fmt::Display for IdentError {
             Self::TooLong(n) => write!(f, "identifier is {n} bytes, max {MAX_IDENT_LEN}"),
             Self::InvalidChar(c) => write!(f, "identifier contains {c:?}; allowed: a-z, 0-9, _"),
             Self::LeadingDigit => write!(f, "identifier starts with a digit"),
-            Self::Reserved(w) => write!(f, "identifier {w:?} is a reserved word"),
         }
     }
 }
 
 impl std::error::Error for IdentError {}
-
-/// Words that are reserved in Postgres in every context (keep sorted for binary search).
-const RESERVED: &[&str] = &[
-    "all",
-    "analyse",
-    "analyze",
-    "and",
-    "any",
-    "array",
-    "as",
-    "asc",
-    "asymmetric",
-    "both",
-    "case",
-    "cast",
-    "check",
-    "collate",
-    "column",
-    "constraint",
-    "create",
-    "current_catalog",
-    "current_date",
-    "current_role",
-    "current_time",
-    "current_timestamp",
-    "current_user",
-    "default",
-    "deferrable",
-    "desc",
-    "distinct",
-    "do",
-    "else",
-    "end",
-    "except",
-    "false",
-    "fetch",
-    "for",
-    "foreign",
-    "from",
-    "grant",
-    "group",
-    "having",
-    "in",
-    "initially",
-    "intersect",
-    "into",
-    "lateral",
-    "leading",
-    "limit",
-    "localtime",
-    "localtimestamp",
-    "not",
-    "null",
-    "offset",
-    "on",
-    "only",
-    "or",
-    "order",
-    "placing",
-    "primary",
-    "references",
-    "returning",
-    "select",
-    "session_user",
-    "some",
-    "symmetric",
-    "system_user",
-    "table",
-    "then",
-    "to",
-    "trailing",
-    "true",
-    "union",
-    "unique",
-    "user",
-    "using",
-    "variadic",
-    "when",
-    "where",
-    "window",
-    "with",
-];
 
 impl Ident {
     /// # Errors
@@ -133,9 +50,6 @@ impl Ident {
             .find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_'))
         {
             return Err(IdentError::InvalidChar(c));
-        }
-        if RESERVED.binary_search(&name).is_ok() {
-            return Err(IdentError::Reserved(name.to_owned()));
         }
         Ok(Self(name.to_owned()))
     }
@@ -158,11 +72,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reserved_list_is_sorted() {
-        assert!(RESERVED.windows(2).all(|w| w[0] < w[1]));
-    }
-
-    #[test]
     fn accepts_and_rejects() {
         assert_eq!(
             Ident::new("sales_order").map(|i| i.to_string()),
@@ -172,10 +81,27 @@ mod tests {
         assert_eq!(Ident::new("1a"), Err(IdentError::LeadingDigit));
         assert_eq!(Ident::new("a\"b"), Err(IdentError::InvalidChar('"')));
         assert_eq!(Ident::new("Name"), Err(IdentError::InvalidChar('N')));
-        assert_eq!(
-            Ident::new("order"),
-            Err(IdentError::Reserved("order".into()))
-        );
+        // Reserved words are fine: every identifier is quoted.
+        for word in ["order", "user", "group", "check", "default", "select"] {
+            assert_eq!(
+                Ident::new(word).map(|i| i.to_string()),
+                Ok(format!("\"{word}\""))
+            );
+        }
         assert_eq!(Ident::new(&"a".repeat(64)), Err(IdentError::TooLong(64)));
+        assert!(Ident::new(&"a".repeat(63)).is_ok());
+    }
+
+    #[test]
+    fn errors_explain_themselves() {
+        let all = [
+            (IdentError::Empty, "empty"),
+            (IdentError::TooLong(70), "70 bytes"),
+            (IdentError::InvalidChar('-'), "'-'"),
+            (IdentError::LeadingDigit, "digit"),
+        ];
+        for (e, part) in all {
+            assert!(e.to_string().contains(part), "{e}");
+        }
     }
 }

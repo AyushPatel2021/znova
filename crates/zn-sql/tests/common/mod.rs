@@ -5,7 +5,7 @@ use zn_sql::Ident;
 use zn_sql::query::{Col, Cond, Select, TableRef, TenantId, Value};
 
 /// Two tenants, row-level security forced on both tables with the policy the schema planner emits.
-pub const SETUP: &str = r"
+pub const SETUP: &str = r#"
 CREATE TABLE crm_stage (
   tenant_id bigint NOT NULL,
   id bigint GENERATED ALWAYS AS IDENTITY,
@@ -25,6 +25,7 @@ CREATE TABLE crm_lead (
   data jsonb,
   stage bigint,
   small int4,
+  "order" int4,
   amount_text text GENERATED ALWAYS AS (amount::text) STORED,
   big numeric,
   big_text text GENERATED ALWAYS AS (big::text) STORED,
@@ -49,7 +50,7 @@ INSERT INTO crm_lead (tenant_id, name, email, amount, stage, active) VALUES
   (1, NULL, 'nil@a', 3, 2, NULL),
   (2, 'cyd', 'cyd@b', 7, 3, true),
   (2, 'dee', 'dee@b', 8, 4, true);
-";
+"#;
 
 pub fn id(s: &str) -> Ident {
     Ident::new(s).unwrap()

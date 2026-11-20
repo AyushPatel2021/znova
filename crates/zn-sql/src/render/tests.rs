@@ -187,7 +187,7 @@ fn in_lists_are_one_array_parameter() {
         values: vec![Value::Text("a".into())],
         negated: true,
     });
-    assert_eq!(sql, r#" AND ("l"."name" = ANY($2::text[])) IS NOT TRUE"#);
+    assert_eq!(sql, r#" AND "l"."name" <> ALL($2::text[])"#);
     let mixed = sel(Cond::In {
         col: col("l", "id"),
         values: vec![Value::Int(1), Value::Text("2".into())],
@@ -214,11 +214,11 @@ fn null_and_like() {
         negated,
     };
     let (sql, params) = where_of(like(false, false));
-    assert_eq!(sql, r#" AND "l"."name" LIKE $2::text"#);
+    assert_eq!(sql, r#" AND "l"."name" LIKE $2::text ESCAPE E'\\'"#);
     assert_eq!(params, vec![Some(Value::Text("a%".into()))]);
     assert_eq!(
         where_of(like(true, true)).0,
-        r#" AND ("l"."name" ILIKE $2::text) IS NOT TRUE"#
+        r#" AND ("l"."name" ILIKE $2::text ESCAPE E'\\') IS NOT TRUE"#
     );
 }
 

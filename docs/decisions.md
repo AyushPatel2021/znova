@@ -85,6 +85,17 @@ Boundary:
 - Every write also writes its outbox row in the same transaction, with a per-record version.
 - Counts are capped ("10,000+") unless the caller asks for an exact count.
 - Money is a decimal type end to end (PG `numeric`, `rust_decimal`, our own TS decimal), sent as strings.
+- SQL identifiers are `[a-z_][a-z0-9_]*`, at most 63 bytes, and always rendered double-quoted, so
+  reserved words (`order`, `user`, `group`, `check`, `default`) are valid table and column names. The
+  character rule stays because a quote can then never appear inside a name. (Changed 2026-11-20: a
+  reserved-word ban blocked natural field names and protected nothing that quoting does not.)
+- Row-level security reads the tenant from the setting `zn.tenant_id`, only ever set with
+  `set_config(.., true)` (transaction-local). A read is one statement that sets it in a lateral
+  subquery evaluated before any policy; a write is an explicit transaction on a connection leased to
+  one request. A session-level setting would leak into the next request on a shared connection, so
+  nothing sets one, and `Db::check_no_session_tenant` proves it on live connections.
+- Values travel as text parameters with explicit casts (`$2::numeric`); results come back binary and
+  decode to the same strings for `numeric`, `date` (`YYYY-MM-DD`) and `timestamptz` (RFC 3339, UTC).
 
 ## 4. Modules, views and UI
 
@@ -228,7 +239,6 @@ Settled by this review:
 
 | Item | Settled by |
 |---|---|
-| RLS `set_config` within a pipelined implicit transaction | spike before the engine's SQL layer |
 | Typst PDF/A-3 with attached XML passing veraPDF | spike before invoicing |
 | Tier-2 sandbox: our own reusable QuickJS-ng WASM build (the measured 110 us call was a one-shot tool limit) | spike before third-party modules |
 | Vendor-published performance numbers | our own benchmarks before anything depends on them |

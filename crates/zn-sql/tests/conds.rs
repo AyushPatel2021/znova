@@ -62,7 +62,16 @@ async fn negations_follow_two_valued_logic() -> Result {
         values: vec![Value::Text("ada".into())],
         negated: true,
     };
-    assert_eq!(names(&t, not_in).await?, vec![text("bob"), None]);
+    // A negated `In` is SQL `NOT IN`: NULL is out unless the engine asks for it.
+    assert_eq!(names(&t, not_in.clone()).await?, vec![text("bob")]);
+    let or_null = Cond::Or(vec![
+        not_in,
+        Cond::IsNull {
+            col: col("l", "name"),
+            negated: false,
+        },
+    ]);
+    assert_eq!(names(&t, or_null).await?, vec![text("bob"), None]);
     let not_like = Cond::Like {
         col: col("l", "name"),
         pattern: "a%".into(),

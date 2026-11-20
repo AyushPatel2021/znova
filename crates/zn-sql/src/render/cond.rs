@@ -84,8 +84,9 @@ fn op(o: CmpOp) -> &'static str {
     }
 }
 
-/// Renders a folded condition. Negations use `(x) IS NOT TRUE`, so a NULL column counts as "not
-/// matching" and its negation matches, as two-valued logic requires.
+/// Renders a folded condition. `Not` and a negated `Like` use `(x) IS NOT TRUE`, so a NULL column
+/// counts as "not matching" and its negation matches, as two-valued logic requires. A negated `In` is
+/// plain SQL `NOT IN` (see the `In` arm).
 fn cond(w: &mut Writer, c: &Cond) -> Result<(), RenderError> {
     match c {
         Cond::True => w.push("TRUE"),
@@ -108,14 +109,13 @@ fn cond(w: &mut Writer, c: &Cond) -> Result<(), RenderError> {
                 )
             };
             let kind = one_kind(values, &at)?;
-            negation(w, *negated, |w| {
-                w.col(col)?;
-                w.push(" = ANY(");
-                // `fold` turned an empty list into a constant, so a kind exists.
-                let cast = kind.map_or("text", |k| k.cast());
-                w.bound(Value::Text(array_text(values)), cast, "[])");
-                Ok(())
-            })?;
+            w.col(col)?;
+            // `<> ALL(list)` is `NOT IN (list)` with the list as one array parameter: a NULL
+            // column matches neither form; the engine adds `IS NULL` where it wants those rows.
+            w.push(if *negated { " <> ALL(" } else { " = ANY(" });
+            // `fold` turned an empty list into a constant, so a kind exists.
+            let cast = kind.map_or("text", |k| k.cast());
+            w.bound(Value::Text(array_text(values)), cast, "[])");
         }
         Cond::IsNull { col, negated } => {
             w.col(col)?;
@@ -134,6 +134,9 @@ fn cond(w: &mut Writer, c: &Cond) -> Result<(), RenderError> {
                 " LIKE "
             });
             w.value(&Value::Text(pattern.clone()));
+            // The engine escapes `%`, `_` and `\` with a backslash. An E-string is a backslash under
+            // every `standard_conforming_strings` setting.
+            w.push(" ESCAPE E'\\\\'");
             Ok(())
         })?,
         Cond::And(cs) => list(w, cs, " AND ")?,

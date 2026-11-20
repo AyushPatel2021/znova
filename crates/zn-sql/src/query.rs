@@ -62,7 +62,8 @@ pub enum Cond {
         op: CmpOp,
         value: Value,
     },
-    /// An empty list renders as `False`.
+    /// An empty list renders as `False` (negated: `True`). Negated, it is SQL `NOT IN`: a NULL column
+    /// matches neither form, so the engine adds `IsNull` where its semantics include those rows.
     In {
         col: Col,
         values: Vec<Value>,
@@ -72,7 +73,8 @@ pub enum Cond {
         col: Col,
         negated: bool,
     },
-    /// `pattern` uses `%` and `_` wildcards; the engine escapes user text before building it.
+    /// `pattern` uses `%` and `_` wildcards; the engine escapes `%`, `_` and `\` in user text with a
+    /// backslash, and the renderer always writes `ESCAPE E'\\'`.
     Like {
         col: Col,
         pattern: String,
