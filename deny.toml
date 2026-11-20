@@ -1,0 +1,48 @@
+# cargo-deny policy (docs/decisions.md section 10). Run: cargo deny check
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "all"
+# Every ignore needs { id, reason } and a matching expiry note in DEPENDENCIES.md.
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+  "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC",
+  "Unicode-3.0", "Zlib", "CC0-1.0", "MPL-2.0",
+]
+confidence-threshold = 0.93
+# Allowed licences not used yet are fine; the list is a ceiling, not a requirement.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Our own crates are never published (publish = false); the project licence is an open item.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Internal path dependencies between our own unpublished crates.
+allow-wildcard-paths = true
+deny = [
+  { crate = "openssl-sys", reason = "rustls is the only TLS stack" },
+  { crate = "native-tls", reason = "rustls is the only TLS stack" },
+  { crate = "sqlx", reason = "one database driver: tokio-postgres behind zn-sql" },
+  { crate = "deno_core", reason = "decided against: docs/decisions.md section 2.1" },
+  # Third-party crates are reachable only through their zn-* wrapper. Rules for wrappers that do not
+  # exist yet warn as unused; they still ban the crate everywhere else, so keep them.
+  { crate = "tokio-postgres", wrappers = ["zn-sql"] },
+  { crate = "reqwest", wrappers = ["zn-egress"] },
+  { crate = "object_store", wrappers = ["zn-files"] },
+  { crate = "rmcp", wrappers = ["zn-ai"] },
+  { crate = "rquickjs", wrappers = ["zn-runtime"] },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

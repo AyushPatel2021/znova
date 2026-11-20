@@ -1,2 +1,5 @@
 #!/usr/bin/env bash
-exec "$(git rev-parse --show-toplevel)/tools/guard.sh"
+set -e
+root="$(git rev-parse --show-toplevel)"
+"$root/tools/guard.sh"
+python3 "$root/tools/check_repo.py" --staged

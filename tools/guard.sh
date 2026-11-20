@@ -19,7 +19,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BANNED_B64="$(cat "$ROOT/config/banned-terms.b64")"
 BANNED="$(printf '%s' "$BANNED_B64" | base64 -d)"
 MAX_LINES=500
-SOURCE_EXT='\.(rs|ts|html|css|sql|sh|js|mjs)$'
+SOURCE_EXT='\.(rs|ts|html|css|sql|sh|js|mjs|py)$'
 SFC_EXT='\.(vue|tsx|jsx|svelte)$'
 
 fail=0

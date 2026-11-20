@@ -11,6 +11,51 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/tools/hooks/pre_bash.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "allow": [
+      "Bash(cargo fmt *)",
+      "Bash(cargo clippy *)",
+      "Bash(cargo test *)",
+      "Bash(cargo check *)",
+      "Bash(cargo build *)",
+      "Bash(cargo deny check *)",
+      "Bash(cargo metadata *)",
+      "Bash(cargo tree *)",
+      "Bash(tools/guard.sh *)",
+      "Bash(python3 tools/check_repo.py *)",
+      "Bash(python3 tools/hooks/pre_bash.py *)",
+      "Bash(git status *)",
+      "Bash(git diff *)",
+      "Bash(git log *)",
+      "Bash(git show *)",
+      "Bash(git branch *)",
+      "Bash(git worktree list *)",
+      "Bash(docker compose -f dev/compose.yaml *)",
+      "Bash(tools/guard.sh)",
+      "Bash(python3 tools/check_repo.py)",
+      "Bash(git status)",
+      "Bash(git diff)",
+      "Bash(git log)"
+    ],
+    "deny": [
+      "Bash(git push --force *)",
+      "Bash(git push -f *)",
+      "Bash(npx *)",
+      "Bash(pnpm dlx *)"
     ]
   }
 }

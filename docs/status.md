@@ -26,6 +26,9 @@ every session and after every context compaction; update it in the same commit a
 | Piece | State |
 |---|---|
 | Repo foundation, guard, CI, dev services, toolchain pins, cooldown | done |
+| Gates: Rust CI (fmt, clippy, tests on PG 18), cargo-deny, config + docs-sync checks, Bash hook | done |
+| Project agents (`rust-builder`, `ts-builder`, `reviewer`, `docs-sync`) and skills (`merge-branch`, `run-builders`) | done |
+| `zn_app` database role (no superuser) so row-level security applies in tests | done |
 | Contracts: manifest, filter AST, physical naming, SQL identifiers, query model | done |
 | `zn-sql` renderer, `Db` handle, `zn-testkit` | not started (design ready) |
 | `zn-engine` registry, `check`, filter and access compiler | not started |
@@ -43,7 +46,7 @@ every session and after every context compaction; update it in the same commit a
    - Retired required fields get a `DropNotNull` expand step.
 2. Restart the four builders in one batch on the updated contract (handoffs: `notes/handoff/*.md` locally).
    Merge order: sql, engine, schema (move its test client to `zn-testkit`), sdk.
-3. Register new dependencies in `DEPENDENCIES.md`; add `deny.toml`, the config check and workflow linting.
+3. Register new dependencies in `DEPENDENCIES.md` as builders add them (the docs-sync check enforces it).
 4. `zn-server` and the `zn` CLI (`check --json`, `build`, `plan`); the QuickJS logic bridge.
 5. Module `base`, then phase 1 modules (contacts, product) per `structure.md` section 5.
 6. `zn ui`: our own browser driver instead of Playwright, built when the client first renders. TypeScript
@@ -77,6 +80,13 @@ every session and after every context compaction; update it in the same commit a
 - Nothing blocking. Later: the machine-wide default Node stays 26.8.2 for now (owner, 2026-11-20); the
   owner deletes the old GitLab project themselves.
 
+## Private research
+
+`notes/` (untracked here) is its own private repo, `znova-research`: research reports and agent handoffs.
+Commit and push it whenever a report or handoff changes.
+
 ## Release checklist (later)
+
+- Choose the project licence (crates are unpublished until then; cargo-deny skips private crates).
 
 - Enable GitHub private vulnerability reporting once the repository is public (unavailable while private).

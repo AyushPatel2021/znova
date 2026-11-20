@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Repository consistency checks: pinned configuration and documentation that never goes stale.
+
+    tools/check_repo.py              check the staged index (pre-commit) or HEAD (CI)
+    tools/check_repo.py --staged     also require docs/status.md when files are added or removed
+    tools/check_repo.py --self-test  prove each rule fails when it should
+
+Standard library only. Reads file contents from the git index, so it checks what is being committed.
+"""
+
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+CODE = re.compile(r"\bZN-[A-Z]\d{3}\b")
+SHA_PIN = re.compile(r"^\s*-?\s*uses:\s*[\w.-]+/[\w./-]+@[0-9a-f]{40}\b")
+USES = re.compile(r"^\s*-?\s*uses:\s*(\S+)")
+EXACT = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+def git(*args: str, cwd: Path) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+def read(path: str, cwd: Path) -> str | None:
+    try:
+        return git("show", f":{path}", cwd=cwd)
+    except subprocess.CalledProcessError:
+        return None
+
+
+def check_config(files: list[str], cwd: Path) -> list[str]:
+    errors = []
+    cargo = read(".cargo/config.toml", cwd) or ""
+    if tomllib.loads(cargo).get("registry", {}).get("global-min-publish-age") != "7 days":
+        errors.append('.cargo/config.toml must set [registry] global-min-publish-age = "7 days"')
+    channel = tomllib.loads(read("rust-toolchain.toml", cwd) or "").get("toolchain", {}).get("channel", "")
+    if not EXACT.match(channel):
+        errors.append(f"rust-toolchain.toml channel must be an exact version, got {channel!r}")
+    nvmrc = (read(".nvmrc", cwd) or "").strip()
+    if not EXACT.match(nvmrc):
+        errors.append(f".nvmrc must be an exact Node version, got {nvmrc!r}")
+    workspace = read("pnpm-workspace.yaml", cwd)
+    if workspace is not None:
+        for line in ("minimumReleaseAge: 10080", "minimumReleaseAgeStrict: true", "strictDepBuilds: true",
+                     "blockExoticSubdeps: true", "trustPolicy: no-downgrade"):
+            if not re.search(rf"^{re.escape(line)}\b", workspace, re.M):
+                errors.append(f"pnpm-workspace.yaml must contain `{line}`")
+    npmrc = read(".npmrc", cwd)
+    if npmrc is not None and not re.search(r"^ignore-scripts=true$", npmrc, re.M):
+        errors.append(".npmrc must contain ignore-scripts=true")
+    for f in files:
+        text = read(f, cwd) or ""
+        if f.startswith(".github/workflows/"):
+            for n, line in enumerate(text.splitlines(), 1):
+                if USES.match(line) and not SHA_PIN.match(line):
+                    errors.append(f"{f}:{n}: actions must be pinned to a full commit SHA")
+        if re.search(r"(^|/)compose[^/]*\.ya?ml$", f):
+            for n, line in enumerate(text.splitlines(), 1):
+                if re.match(r"^\s*image:", line) and "@sha256:" not in line:
+                    errors.append(f"{f}:{n}: images must be pinned by digest (@sha256:)")
+        if f.endswith("package.json"):
+            scripts = json.loads(text).get("scripts", {})
+            for name, cmd in scripts.items():
+                if re.search(r"\b(npx|pnpm dlx)\b", cmd):
+                    errors.append(f"{f}: script {name!r} uses npx or pnpm dlx")
+    return errors
+
+
+def declared_deps(files: list[str], cwd: Path) -> set[str]:
+    deps: set[str] = set()
+    for f in files:
+        if f.endswith("Cargo.toml"):
+            data = tomllib.loads(read(f, cwd) or "")
+            tables = [data.get("workspace", {}).get("dependencies", {})]
+            tables += [data.get(k, {}) for k in ("dependencies", "dev-dependencies", "build-dependencies")]
+            for table in tables:
+                for name, spec in table.items():
+                    local = isinstance(spec, dict) and ("path" in spec or spec.get("workspace"))
+                    if not local:
+                        deps.add(name)
+        elif f.endswith("package.json"):
+            data = json.loads(read(f, cwd) or "{}")
+            for key in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+                for name, spec in data.get(key, {}).items():
+                    if not str(spec).startswith("workspace:"):
+                        deps.add(name)
+    return deps
+
+
+def check_docs(files: list[str], cwd: Path, staged: bool) -> list[str]:
+    errors = []
+    codes_doc = read("docs/error-codes.md", cwd) or ""
+    documented = set(CODE.findall(codes_doc))
+    for f in files:
+        if f.startswith(("crates/", "packages/", "modules/")):
+            for code in sorted(set(CODE.findall(read(f, cwd) or "")) - documented):
+                errors.append(f"{f}: {code} is not listed in docs/error-codes.md")
+    register = read("DEPENDENCIES.md", cwd) or ""
+    listed = set(re.findall(r"^\|\s*([@\w./-]+)\s*\|", register, re.M))
+    for dep in sorted(declared_deps(files, cwd) - listed):
+        errors.append(f"dependency {dep!r} has no row in DEPENDENCIES.md")
+    structure = read("docs/structure.md", cwd) or ""
+    for top in ("crates", "packages"):
+        names = {f.split("/")[1] for f in files if f.startswith(f"{top}/") and f.count("/") >= 2}
+        for name in sorted(names):
+            if f"{name}/" not in structure:
+                errors.append(f"{top}/{name} is not described in docs/structure.md")
+    if staged:
+        changed = git("diff", "--cached", "--name-status", "--no-renames", cwd=cwd).splitlines()
+        structural = [line for line in changed if line[:1] in "AD" and
+                      line.split("\t", 1)[1].startswith(("crates/", "packages/", "modules/"))]
+        touched = any(line.split("\t", 1)[1] == "docs/status.md" for line in changed)
+        if structural and not touched:
+            errors.append("files were added or removed under crates/, packages/ or modules/: "
+                          "update docs/status.md in the same commit")
+    return errors
+
+
+def run(cwd: Path, staged: bool) -> list[str]:
+    files = git("ls-files", cwd=cwd).splitlines()
+    return check_config(files, cwd) + check_docs(files, cwd, staged)
+
+
+def self_test() -> None:
+    good = {
+        ".cargo/config.toml": '[registry]\nglobal-min-publish-age = "7 days"\n',
+        "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.0"\n',
+        ".nvmrc": "26.13.1\n",
+        "docs/error-codes.md": "| ZN-E101 | x |\n",
+        "docs/structure.md": "crates/\n  zn-a/\n",
+        "DEPENDENCIES.md": "| serde | crates.io |\n",
+        "Cargo.toml": '[workspace.dependencies]\nserde = "1"\n',
+        "crates/zn-a/src/lib.rs": "// ZN-E101\n",
+        ".github/workflows/ci.yml": "steps:\n  - uses: actions/checkout@" + "a" * 40 + "\n",
+    }
+    bad = {
+        ".cargo/config.toml": "",
+        "rust-toolchain.toml": '[toolchain]\nchannel = "stable"\n',
+        "crates/zn-a/src/lib.rs": "// ZN-E999\n",
+        "Cargo.toml": '[workspace.dependencies]\nrand = "1"\n',
+        ".github/workflows/ci.yml": "steps:\n  - uses: actions/checkout@v5\n",
+        "dev/compose.yaml": "services:\n  db:\n    image: postgres:18\n",
+        "crates/zn-b/src/lib.rs": "",
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+
+        def stage(contents: dict[str, str]) -> None:
+            for path, text in contents.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text)
+            git("add", "-A", cwd=root)
+
+        stage(good)
+        assert run(root, staged=False) == [], run(root, staged=False)
+        assert run(root, staged=True), "new crate files without docs/status.md must fail when staged"
+        stage(bad)
+        found = "\n".join(run(root, staged=False))
+        for expected in ("global-min-publish-age", "exact version", "ZN-E999", "'rand'", "full commit SHA",
+                         "pinned by digest", "crates/zn-b"):
+            assert expected in found, f"self-test: no error mentioning {expected!r} in:\n{found}"
+    print("check_repo self-test passed")
+
+
+def main() -> int:
+    if "--self-test" in sys.argv:
+        self_test()
+        return 0
+    root = Path(git("rev-parse", "--show-toplevel", cwd=Path.cwd()).strip())
+    errors = run(root, staged="--staged" in sys.argv)
+    for e in errors:
+        print(f"check_repo: {e}", file=sys.stderr)
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

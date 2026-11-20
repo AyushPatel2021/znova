@@ -3,12 +3,19 @@ on:
   push:
     branches: [main]
   pull_request:
-permissions:
-  contents: read
+permissions: {}
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_DENY_VERSION: 0.20.2
+  CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+
 jobs:
-  guard:
+  repo:
+    name: guard and repository checks
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       # actions/checkout v7.0.1, pinned by commit SHA
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -18,3 +25,56 @@ jobs:
       - run: tools/guard.sh --self-test
       - run: tools/guard.sh
       - run: tools/guard.sh --history
+      - run: python3 tools/check_repo.py --self-test
+      - run: python3 tools/check_repo.py
+      - run: python3 tools/hooks/pre_bash.py --self-test
+
+  rust:
+    name: fmt, clippy, test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg18@sha256:38681dc6eaf55308e2a4c6de392d131652dcfac70e1263e35cd9b5ea3fe39782
+        env:
+          POSTGRES_USER: znova
+          POSTGRES_DB: znova
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["54318:5432"]
+        options: >-
+          --health-cmd "pg_isready -U znova" --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: toolchain from rust-toolchain.toml
+        run: rustup toolchain install && rustup show active-toolchain
+      - name: application role (no superuser, so row-level security applies)
+        run: psql -h 127.0.0.1 -p 54318 -U znova -d znova -v ON_ERROR_STOP=1 -f dev/initdb/01-roles.sql
+      - run: cargo fmt --all --check
+      - run: cargo fetch --locked
+      - run: cargo clippy --frozen --all-targets -- -D warnings
+      - run: cargo test --frozen
+
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: install cargo-deny (release binary, checksum verified)
+        run: |
+          set -euo pipefail
+          f="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          base="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}"
+          curl -sSfLO "${base}/${f}.tar.gz"
+          echo "${CARGO_DENY_SHA256}  ${f}.tar.gz" | sha256sum -c -
+          tar xzf "${f}.tar.gz"
+          install -m 755 "${f}/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+      - run: cargo deny check

@@ -38,7 +38,10 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 - Agents commit work in progress at least every 30 minutes and keep a handoff in their worktree, so a
   stop (usage limit, crash) loses nothing.
 - Merges happen one at a time with the full gate (fmt, clippy, tests, guard) after each; a broken
-  `main` is fixed before anything else.
+  `main` is fixed before anything else. Use the `merge-branch` and `run-builders` skills.
+- At most three builders per batch, so a batch finishes inside one usage window. Design-heavy work runs
+  on the `rust-builder` / `ts-builder` agents (Opus); mechanical work (docs sync, renames, test fill-in)
+  on `docs-sync` or a Sonnet agent. Reviews use the read-only `reviewer` agent.
 
 ## Non-negotiable
 
@@ -74,10 +77,20 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 
 ## Gates
 
-Enforced now: rules 1, 3 (file types), 4 via `tools/guard.sh` in the pre-commit and commit-msg hooks
-and in CI; the 7-day cooldown via `.cargo/config.toml` (only honoured by the pinned toolchain:
-always build inside the repo, where `rust-toolchain.toml` applies). Every other rule gets its gate in the same PR that introduces the code it governs; a rule that
-applies to existing code but has no gate yet is a bug to fix first.
+Enforced now:
+- `tools/guard.sh` (pre-commit, commit-msg, CI): rules 1, 3 (file types), 4, no embedded repositories.
+- `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
+  SHAs, image digests, no npx), and docs sync (error codes registered, dependencies registered, crates and
+  packages in `docs/structure.md`, `docs/status.md` touched when files are added or removed).
+- `cargo deny check` (CI): licences, bans, wrappers, sources, advisories. CI also runs fmt, clippy with
+  warnings as errors, and tests against Postgres 18.
+- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes,
+  `npx`/`pnpm dlx`, cooldown bypass and destructive git commands.
+- The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside
+  the repo, where `rust-toolchain.toml` applies.
+
+Every other rule gets its gate in the same change that introduces the code it governs; a rule that applies
+to existing code but has no gate yet is a bug to fix first.
 
 ## Commands
 

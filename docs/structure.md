@@ -45,7 +45,8 @@ znova/
     zn-cli/                     ● `zn`: new, build, check, test, plan, migrate, docs, import, mcp
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client
-    zn-runtime/                 ● module logic bridge + isolate pool (only crate allowed `unsafe`)
+    zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
+    zn-runtime/                 ○ QuickJS logic bridge + runtime pool (only crate allowed `unsafe`)
     zn-testkit/                 ● template databases, fixtures (dev-dependency only)
     zn-jobs/                    ○ queue, leases, schedules
     zn-egress/                  ○ the only outbound HTTP client (SSRF guard, secret handles)
