@@ -1,10 +1,21 @@
 //! The only crate that produces SQL text or talks to Postgres.
 //!
-//! Input is the typed query model in [`query`]; output is a [`query::Statement`] with bound parameters. No other crate
-//! may format SQL or hold a Postgres client.
+//! Input is the typed query model in [`query`]; [`render`] turns it into a [`query::Statement`] with
+//! bound parameters, and [`Db`] runs it with the tenant set for row-level security. [`admin`] is the
+//! owner-side connection for creating databases and running setup scripts (tests, migrations). No other
+//! crate may format SQL or hold a Postgres client.
 
+pub mod admin;
+pub mod db;
 pub mod ddl;
+mod decode;
+mod error;
 pub mod ident;
+mod param;
 pub mod query;
+pub mod render;
 
+pub use db::{Db, DbConfig, Row, Tx, block_on};
+pub use error::{DbError, RenderError};
 pub use ident::{Ident, IdentError};
+pub use render::TENANT_SETTING;

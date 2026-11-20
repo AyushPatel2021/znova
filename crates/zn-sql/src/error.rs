@@ -1,0 +1,258 @@
+//! Typed errors of this crate. Every variant carries a stable `ZN-S3xx` code listed in
+//! `docs/error-codes.md`; messages never contain bound values, so they are safe to log.
+
+use std::fmt;
+
+use crate::query::Agg;
+
+/// A query model value that cannot be rendered. Every one of these is a bug in the caller (the engine
+/// built an impossible statement), never a user input problem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderError {
+    /// `ZN-S301`: `limit` above [`crate::render::MAX_LIMIT`].
+    LimitTooHigh { limit: u32, max: u32 },
+    /// `ZN-S302`: a list that must not be empty is empty (`what` names it).
+    Empty(&'static str),
+    /// `ZN-S303`: a row has a different number of values than the column list.
+    RowWidth {
+        row: usize,
+        expected: usize,
+        got: usize,
+    },
+    /// `ZN-S304`: a table alias or a column appears twice where names must be unique.
+    DuplicateName(String),
+    /// `ZN-S305`: `tenant_id` or `id` in an insert or update column list.
+    SystemColumn(String),
+    /// `ZN-S306`: more bound parameters than the wire protocol allows.
+    TooManyParams(usize),
+    /// `ZN-S307`: a measure other than `count` without a column.
+    MeasureWithoutColumn(Agg),
+    /// `ZN-S308`: values of different kinds in one `In` list or one insert/update column.
+    MixedKinds(String),
+    /// `ZN-S309`: a column refers to an alias that is not in scope.
+    UnknownAlias(String),
+    /// `ZN-S310`: the same record id twice in one batched update.
+    DuplicateId(i64),
+}
+
+impl RenderError {
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::LimitTooHigh { .. } => "ZN-S301",
+            Self::Empty(_) => "ZN-S302",
+            Self::RowWidth { .. } => "ZN-S303",
+            Self::DuplicateName(_) => "ZN-S304",
+            Self::SystemColumn(_) => "ZN-S305",
+            Self::TooManyParams(_) => "ZN-S306",
+            Self::MeasureWithoutColumn(_) => "ZN-S307",
+            Self::MixedKinds(_) => "ZN-S308",
+            Self::UnknownAlias(_) => "ZN-S309",
+            Self::DuplicateId(_) => "ZN-S310",
+        }
+    }
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: ", self.code())?;
+        match self {
+            Self::LimitTooHigh { limit, max } => {
+                write!(f, "limit {limit} exceeds the maximum {max}")
+            }
+            Self::Empty(what) => write!(f, "{what} is empty"),
+            Self::RowWidth { row, expected, got } => {
+                write!(f, "row {row} has {got} values for {expected} columns")
+            }
+            Self::DuplicateName(n) => write!(f, "{n:?} appears twice"),
+            Self::SystemColumn(n) => {
+                write!(f, "{n:?} is written by the framework, not in a column list")
+            }
+            Self::TooManyParams(n) => {
+                write!(f, "{n} parameters exceed the protocol limit of 65535")
+            }
+            Self::MeasureWithoutColumn(a) => write!(f, "{a:?} needs a column"),
+            Self::MixedKinds(at) => write!(f, "values of different kinds in {at}"),
+            Self::UnknownAlias(a) => write!(f, "alias {a:?} is not in scope"),
+            Self::DuplicateId(id) => write!(f, "record id {id} appears twice in one update"),
+        }
+    }
+}
+
+impl std::error::Error for RenderError {}
+
+/// A failure while talking to Postgres or turning its answer into values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbError {
+    /// `ZN-S320`: the connection string is invalid or the server cannot be reached.
+    Connect(String),
+    /// `ZN-S321`: the server rejected a statement. `sqlstate` is the five-character Postgres code
+    /// (`23505` unique violation, `42501` insufficient privilege, ...); `constraint` names the violated
+    /// constraint when there is one. The message never carries bound values or row detail.
+    Query {
+        sqlstate: Option<String>,
+        constraint: Option<String>,
+        message: String,
+    },
+    /// `ZN-S322`: a result column has a type or value that has no [`crate::query::Value`] form.
+    Decode(String),
+    /// `ZN-S323`: a statement for one tenant was run inside a transaction opened for another.
+    TenantMismatch { transaction: i64, statement: i64 },
+    /// `ZN-S324`: the async runtime could not be started.
+    Runtime(String),
+    /// `ZN-S325`: a pooled connection still carries a session-level tenant setting.
+    SessionTenant(String),
+    /// A statement could not be rendered; carries the renderer's own code.
+    Render(RenderError),
+}
+
+impl DbError {
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Connect(_) => "ZN-S320",
+            Self::Query { .. } => "ZN-S321",
+            Self::Decode(_) => "ZN-S322",
+            Self::TenantMismatch { .. } => "ZN-S323",
+            Self::Runtime(_) => "ZN-S324",
+            Self::SessionTenant(_) => "ZN-S325",
+            Self::Render(e) => e.code(),
+        }
+    }
+
+    /// The Postgres SQLSTATE of a rejected statement.
+    #[must_use]
+    pub fn sqlstate(&self) -> Option<&str> {
+        match self {
+            Self::Query { sqlstate, .. } => sqlstate.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Render(e) => return e.fmt(f),
+            _ => write!(f, "{}: ", self.code())?,
+        }
+        match self {
+            Self::Connect(m) => write!(f, "cannot connect to Postgres: {m}"),
+            Self::Query {
+                sqlstate, message, ..
+            } => match sqlstate {
+                Some(s) => write!(f, "statement failed ({s}): {message}"),
+                None => write!(f, "statement failed: {message}"),
+            },
+            Self::Decode(m) => write!(f, "cannot decode a result value: {m}"),
+            Self::TenantMismatch {
+                transaction,
+                statement,
+            } => write!(
+                f,
+                "statement for tenant {statement} in a transaction for tenant {transaction}"
+            ),
+            Self::Runtime(m) => write!(f, "cannot start the async runtime: {m}"),
+            Self::SessionTenant(v) => {
+                write!(
+                    f,
+                    "a pooled connection carries session tenant setting {v:?}"
+                )
+            }
+            Self::Render(_) => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+impl From<RenderError> for DbError {
+    fn from(e: RenderError) -> Self {
+        Self::Render(e)
+    }
+}
+
+impl From<tokio_postgres::Error> for DbError {
+    fn from(e: tokio_postgres::Error) -> Self {
+        match e.as_db_error() {
+            Some(db) => Self::Query {
+                sqlstate: Some(db.code().code().to_owned()),
+                constraint: db.constraint().map(str::to_owned),
+                message: db.message().to_owned(),
+            },
+            None if e.is_closed() => Self::Connect(e.to_string()),
+            None => Self::Query {
+                sqlstate: None,
+                constraint: None,
+                message: e.to_string(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_render_error_has_its_code_in_the_message() {
+        let all = [
+            RenderError::LimitTooHigh { limit: 2, max: 1 },
+            RenderError::Empty("columns"),
+            RenderError::RowWidth {
+                row: 1,
+                expected: 2,
+                got: 3,
+            },
+            RenderError::DuplicateName("a".into()),
+            RenderError::SystemColumn("id".into()),
+            RenderError::TooManyParams(70_000),
+            RenderError::MeasureWithoutColumn(Agg::Sum),
+            RenderError::MixedKinds("in list".into()),
+            RenderError::UnknownAlias("x".into()),
+            RenderError::DuplicateId(7),
+        ];
+        let mut codes: Vec<_> = all.iter().map(RenderError::code).collect();
+        for e in &all {
+            assert!(e.to_string().starts_with(e.code()), "{e}");
+        }
+        codes.dedup();
+        assert_eq!(codes.len(), all.len());
+    }
+
+    #[test]
+    fn every_db_error_has_its_code_in_the_message() {
+        let all = [
+            DbError::Connect("refused".into()),
+            DbError::Query {
+                sqlstate: Some("23505".into()),
+                constraint: Some("k".into()),
+                message: "duplicate".into(),
+            },
+            DbError::Query {
+                sqlstate: None,
+                constraint: None,
+                message: "closed".into(),
+            },
+            DbError::Decode("oid 1".into()),
+            DbError::TenantMismatch {
+                transaction: 1,
+                statement: 2,
+            },
+            DbError::Runtime("io".into()),
+            DbError::SessionTenant("7".into()),
+            DbError::Render(RenderError::Empty("rows")),
+        ];
+        for e in &all {
+            assert!(e.to_string().starts_with(e.code()), "{e}");
+        }
+        assert_eq!(all[1].sqlstate(), Some("23505"));
+        assert_eq!(all[2].sqlstate(), None);
+        assert_eq!(all[0].sqlstate(), None);
+        assert_eq!(all[7].code(), "ZN-S302");
+        assert_eq!(
+            DbError::from(RenderError::DuplicateId(1)),
+            DbError::Render(RenderError::DuplicateId(1))
+        );
+    }
+}

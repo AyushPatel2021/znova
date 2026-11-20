@@ -10,3 +10,9 @@ workspace = true
 
 [dependencies]
 serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-postgres = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+zn-testkit = { path = "../zn-testkit" }

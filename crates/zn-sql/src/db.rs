@@ -1,0 +1,308 @@
+//! The database handle: a small set of connections, tenant-scoped reads and write transactions.
+//!
+//! Two kinds of connection, both opened at [`Db::connect`] and reopened when the server closes them:
+//!
+//! - **Readers** are shared. Concurrent reads pipeline on them, which is safe because every read is
+//!   one statement that sets the tenant transaction-locally ([`crate::render::scoped_select`]): the
+//!   setting ends with the statement's own implicit transaction and cannot reach the next one.
+//! - **Writers** are leased to one transaction at a time ([`Db::begin`]). The transaction sets the
+//!   tenant with `set_config(.., true)`, so it ends at `COMMIT` or `ROLLBACK`. A transaction dropped
+//!   without either closes its connection (the server rolls back) instead of returning it.
+//!
+//! Nothing here ever sets the tenant at session level; [`Db::check_no_session_tenant`] proves it on
+//! the live connections. Every connection runs with `TimeZone=UTC`.
+
+mod tx;
+
+use std::future::Future;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::sync::Semaphore;
+use tokio_postgres::types::{ToSql, Type};
+use tokio_postgres::{Client, Config, NoTls};
+
+pub use tx::Tx;
+
+use crate::decode::Cell;
+use crate::error::DbError;
+use crate::param::Param;
+use crate::query::{Aggregate, Select, Statement, TenantId, Value};
+use crate::render;
+
+/// One result row, values in select-list order; `None` is SQL NULL.
+pub type Row = Vec<Option<Value>>;
+
+/// How to reach the database and how many connections to keep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbConfig {
+    /// A libpq-style connection string: `host=... port=... user=... dbname=...` or a `postgresql://` URL.
+    pub url: String,
+    /// Shared connections for reads (at least one is kept).
+    pub readers: usize,
+    /// Connections leased to write transactions; also the most transactions open at once.
+    pub writers: usize,
+}
+
+impl DbConfig {
+    /// Two readers and four writers.
+    #[must_use]
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            readers: 2,
+            writers: 4,
+        }
+    }
+}
+
+/// A cheap-to-clone handle to the connection set.
+#[derive(Clone)]
+pub struct Db {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    config: Config,
+    readers: Vec<Mutex<Arc<Client>>>,
+    next: AtomicUsize,
+    /// Idle writer connections. A lease takes a permit first, so it never waits on an empty list.
+    idle: Mutex<Vec<Client>>,
+    permits: Arc<Semaphore>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // The guarded data is a plain list of handles; a panic while holding it leaves it valid.
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs a future to completion on a fresh single-threaded runtime, for synchronous callers (the CLI,
+/// test teardown). Must not be called from inside another runtime's thread.
+///
+/// # Errors
+/// `ZN-S324` when the runtime cannot be created.
+pub fn block_on<F: Future>(f: F) -> Result<F::Output, DbError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| DbError::Runtime(e.to_string()))?;
+    Ok(rt.block_on(f))
+}
+
+pub(crate) fn parse_config(url: &str) -> Result<Config, DbError> {
+    let mut config = Config::from_str(url).map_err(|e| DbError::Connect(e.to_string()))?;
+    let options = match config.get_options() {
+        Some(o) if !o.is_empty() => format!("{o} -c TimeZone=UTC"),
+        _ => "-c TimeZone=UTC".to_owned(),
+    };
+    config.options(&options);
+    if config.get_application_name().is_none() {
+        config.application_name("znova");
+    }
+    if config.get_connect_timeout().is_none() {
+        config.connect_timeout(Duration::from_secs(10));
+    }
+    Ok(config)
+}
+
+/// Opens one connection and drives it on the current runtime until the client is dropped.
+pub(crate) async fn open(config: &Config) -> Result<Client, DbError> {
+    // TLS arrives with the deployment work (rustls only, docs/decisions.md section 10); until then
+    // connections are for local and CI databases.
+    let (client, connection) = config
+        .connect(NoTls)
+        .await
+        .map_err(|e| DbError::Connect(e.to_string()))?;
+    tokio::spawn(async move {
+        // The connection ends when the client is dropped or the server closes it; the next use of the
+        // client reports that and the slot reconnects.
+        let _ = connection.await;
+    });
+    Ok(client)
+}
+
+/// Runs a rendered statement and decodes every row.
+pub(crate) async fn run(client: &Client, st: &Statement) -> Result<Vec<Row>, DbError> {
+    let binds: Vec<(Param, Type)> = st.params.iter().map(|p| Param::bind(p.as_ref())).collect();
+    let refs: Vec<(&(dyn ToSql + Sync), Type)> = binds
+        .iter()
+        .map(|(p, t)| (p as &(dyn ToSql + Sync), t.clone()))
+        .collect();
+    let rows = client.query_typed(&st.sql, &refs).await?;
+    rows.iter().map(decode_row).collect()
+}
+
+/// Runs a rendered statement that returns no rows; returns the affected row count.
+pub(crate) async fn execute(client: &Client, st: &Statement) -> Result<u64, DbError> {
+    let binds: Vec<(Param, Type)> = st.params.iter().map(|p| Param::bind(p.as_ref())).collect();
+    let refs: Vec<(&(dyn ToSql + Sync), Type)> = binds
+        .iter()
+        .map(|(p, t)| (p as &(dyn ToSql + Sync), t.clone()))
+        .collect();
+    Ok(client.execute_typed(&st.sql, &refs).await?)
+}
+
+fn decode_row(r: &tokio_postgres::Row) -> Result<Row, DbError> {
+    (0..r.len())
+        .map(|i| {
+            r.try_get::<_, Cell>(i)
+                .map(|c| c.0)
+                .map_err(|e| DbError::Decode(e.to_string()))
+        })
+        .collect()
+}
+
+/// The text of the tenant setting on a connection; empty or NULL when nothing is set.
+const PROBE: &str = "SELECT current_setting('zn.tenant_id', true)";
+
+async fn probe(client: &Client) -> Result<(), DbError> {
+    let rows = run(
+        client,
+        &Statement {
+            sql: PROBE.to_owned(),
+            params: vec![],
+        },
+    )
+    .await?;
+    match rows.first().and_then(|r| r.first()) {
+        Some(Some(Value::Text(v))) if !v.is_empty() => Err(DbError::SessionTenant(v.clone())),
+        _ => Ok(()),
+    }
+}
+
+impl Db {
+    /// Opens every connection of the set.
+    ///
+    /// # Errors
+    /// `ZN-S320` when the connection string is invalid or a connection fails.
+    pub async fn connect(config: &DbConfig) -> Result<Self, DbError> {
+        let pg = parse_config(&config.url)?;
+        let mut readers = Vec::with_capacity(config.readers.max(1));
+        for _ in 0..config.readers.max(1) {
+            readers.push(Mutex::new(Arc::new(open(&pg).await?)));
+        }
+        let mut idle = Vec::with_capacity(config.writers);
+        for _ in 0..config.writers {
+            idle.push(open(&pg).await?);
+        }
+        Ok(Self {
+            inner: Arc::new(Inner {
+                config: pg,
+                readers,
+                next: AtomicUsize::new(0),
+                idle: Mutex::new(idle),
+                permits: Arc::new(Semaphore::new(config.writers)),
+            }),
+        })
+    }
+
+    /// Reads rows for the select's tenant in one statement.
+    ///
+    /// # Errors
+    /// Render errors (`ZN-S301`...), `ZN-S320` connection lost twice, `ZN-S321`, `ZN-S322`.
+    pub async fn select(&self, q: &Select) -> Result<Vec<Row>, DbError> {
+        self.read(&render::scoped_select(q)?).await
+    }
+
+    /// Groups and measures for the aggregate's tenant in one statement.
+    ///
+    /// # Errors
+    /// As [`Db::select`].
+    pub async fn aggregate(&self, q: &Aggregate) -> Result<Vec<Row>, DbError> {
+        self.read(&render::scoped_aggregate(q)?).await
+    }
+
+    /// Opens a write transaction for `tenant` on a leased connection; waits while every writer is
+    /// in use.
+    ///
+    /// # Errors
+    /// `ZN-S320` when no connection can be opened, `ZN-S321` when `BEGIN` fails.
+    pub async fn begin(&self, tenant: TenantId) -> Result<Tx, DbError> {
+        tx::begin(self.inner.clone(), tenant).await
+    }
+
+    /// Fails with `ZN-S325` when any idle connection carries a tenant setting outside a transaction.
+    /// Connections leased to an open transaction are skipped.
+    ///
+    /// # Errors
+    /// `ZN-S325`, or the error of a failed probe.
+    pub async fn check_no_session_tenant(&self) -> Result<(), DbError> {
+        for slot in &self.inner.readers {
+            let client = lock(slot).clone();
+            probe(&client).await?;
+        }
+        let idle: Vec<Client> = std::mem::take(&mut *lock(&self.inner.idle));
+        let mut result = Ok(());
+        for client in &idle {
+            if result.is_ok() {
+                result = probe(client).await;
+            }
+        }
+        lock(&self.inner.idle).extend(idle);
+        result
+    }
+
+    /// Runs a scoped read on the next reader; a read is idempotent, so a closed connection is
+    /// reopened and the read retried once.
+    async fn read(&self, st: &Statement) -> Result<Vec<Row>, DbError> {
+        let i = self.inner.next.fetch_add(1, Ordering::Relaxed) % self.inner.readers.len();
+        let slot = &self.inner.readers[i];
+        let client = lock(slot).clone();
+        if !client.is_closed() {
+            match run(&client, st).await {
+                Err(_) if client.is_closed() => {}
+                done => return done,
+            }
+        }
+        let fresh = Arc::new(open(&self.inner.config).await?);
+        *lock(slot) = fresh.clone();
+        run(&fresh, st).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_defaults_and_session_options() {
+        let c = DbConfig::new("host=localhost");
+        assert_eq!((c.readers, c.writers), (2, 4));
+        let pg = parse_config("host=localhost user=a").ok();
+        let pg = pg.as_ref();
+        assert_eq!(pg.and_then(Config::get_options), Some("-c TimeZone=UTC"));
+        assert_eq!(pg.and_then(Config::get_application_name), Some("znova"));
+        assert!(pg.and_then(Config::get_connect_timeout).is_some());
+        let pg = parse_config("host=localhost options='-c work_mem=4MB' application_name=x").ok();
+        let pg = pg.as_ref();
+        assert_eq!(
+            pg.and_then(Config::get_options),
+            Some("-c work_mem=4MB -c TimeZone=UTC")
+        );
+        assert_eq!(pg.and_then(Config::get_application_name), Some("x"));
+        assert!(matches!(
+            parse_config("host=localhost port=notaport"),
+            Err(DbError::Connect(_))
+        ));
+    }
+
+    #[test]
+    fn block_on_runs_a_future() {
+        assert_eq!(block_on(async { 4 }), Ok(4));
+    }
+
+    #[test]
+    fn poisoned_lock_still_yields() {
+        let m = Arc::new(Mutex::new(1));
+        let m2 = m.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = m2.lock();
+            panic!("poison");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(*lock(&m), 1);
+    }
+}

@@ -1,0 +1,193 @@
+//! Write transactions on a leased connection.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tokio::sync::OwnedSemaphorePermit;
+use tokio_postgres::Client;
+
+use super::{Inner, Row, execute, lock, open, run};
+use crate::error::{DbError, RenderError};
+use crate::query::{Aggregate, Delete, Insert, Select, Statement, TenantId, Update};
+use crate::render;
+
+/// An open transaction for one tenant, on a connection no one else uses until it ends.
+///
+/// Statements for another tenant are refused (`ZN-S323`). After any statement fails the transaction
+/// is aborted: further statements fail and [`Tx::commit`] reports the failure instead of silently
+/// rolling back. Dropping a `Tx` without [`Tx::commit`] or [`Tx::rollback`] closes its connection,
+/// which rolls the transaction back on the server.
+pub struct Tx {
+    inner: Arc<Inner>,
+    client: Option<Client>,
+    tenant: TenantId,
+    failed: AtomicBool,
+    _permit: OwnedSemaphorePermit,
+}
+
+pub(super) async fn begin(inner: Arc<Inner>, tenant: TenantId) -> Result<Tx, DbError> {
+    let permit = inner
+        .permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| DbError::Connect("the connection set is closed".to_owned()))?;
+    let begin = render::begin(tenant);
+    let pooled = lock(&inner.idle).pop().filter(|c| !c.is_closed());
+    let client = match pooled {
+        // Nothing has happened on this connection yet, so a connection lost since its last use is
+        // replaced and `BEGIN` retried once.
+        Some(c) => match c.batch_execute(&begin).await {
+            Ok(()) => c,
+            Err(_) if c.is_closed() => fresh(&inner, &begin).await?,
+            Err(e) => return Err(e.into()),
+        },
+        None => fresh(&inner, &begin).await?,
+    };
+    Ok(Tx {
+        inner,
+        client: Some(client),
+        tenant,
+        failed: AtomicBool::new(false),
+        _permit: permit,
+    })
+}
+
+async fn fresh(inner: &Inner, begin: &str) -> Result<Client, DbError> {
+    let c = open(&inner.config).await?;
+    c.batch_execute(begin).await?;
+    Ok(c)
+}
+
+impl Tx {
+    #[must_use]
+    pub fn tenant(&self) -> TenantId {
+        self.tenant
+    }
+
+    fn client(&self, tenant: TenantId) -> Result<&Client, DbError> {
+        if tenant != self.tenant {
+            return Err(DbError::TenantMismatch {
+                transaction: self.tenant.0,
+                statement: tenant.0,
+            });
+        }
+        if self.failed.load(Ordering::Acquire) {
+            return Err(aborted());
+        }
+        // `client` is `None` only inside `finish` and `drop`, which consume the transaction.
+        self.client.as_ref().ok_or_else(aborted)
+    }
+
+    fn note<T>(&self, r: Result<T, DbError>) -> Result<T, DbError> {
+        if r.is_err() {
+            self.failed.store(true, Ordering::Release);
+        }
+        r
+    }
+
+    async fn rows(
+        &self,
+        tenant: TenantId,
+        st: Result<Statement, RenderError>,
+    ) -> Result<Vec<Row>, DbError> {
+        let client = self.client(tenant)?;
+        let st = st?;
+        self.note(run(client, &st).await)
+    }
+
+    async fn count(
+        &self,
+        tenant: TenantId,
+        st: Result<Statement, RenderError>,
+    ) -> Result<u64, DbError> {
+        let client = self.client(tenant)?;
+        let st = st?;
+        self.note(execute(client, &st).await)
+    }
+
+    /// Reads inside the transaction (sees its own uncommitted writes).
+    ///
+    /// # Errors
+    /// `ZN-S323`, render errors, `ZN-S321`, `ZN-S322`.
+    pub async fn select(&self, q: &Select) -> Result<Vec<Row>, DbError> {
+        self.rows(q.tenant, render::select(q)).await
+    }
+
+    /// # Errors
+    /// As [`Tx::select`].
+    pub async fn aggregate(&self, q: &Aggregate) -> Result<Vec<Row>, DbError> {
+        self.rows(q.tenant, render::aggregate(q)).await
+    }
+
+    /// Inserts rows; returns the `returning` columns of each, in insert order.
+    ///
+    /// # Errors
+    /// As [`Tx::select`].
+    pub async fn insert(&self, q: &Insert) -> Result<Vec<Row>, DbError> {
+        self.rows(q.tenant, render::insert(q)).await
+    }
+
+    /// Updates rows; returns how many matched both their id and the filter.
+    ///
+    /// # Errors
+    /// As [`Tx::select`].
+    pub async fn update(&self, q: &Update) -> Result<u64, DbError> {
+        self.count(q.tenant, render::update(q)).await
+    }
+
+    /// Deletes rows; returns how many matched both their id and the filter.
+    ///
+    /// # Errors
+    /// As [`Tx::select`].
+    pub async fn delete(&self, q: &Delete) -> Result<u64, DbError> {
+        self.count(q.tenant, render::delete(q)).await
+    }
+
+    /// Commits. A transaction in which a statement failed is rolled back and reported as failed.
+    ///
+    /// # Errors
+    /// `ZN-S321` with SQLSTATE `25P02` after an earlier failure, or the server's commit error
+    /// (for example a deferred constraint).
+    pub async fn commit(mut self) -> Result<(), DbError> {
+        if self.failed.load(Ordering::Acquire) {
+            self.finish("ROLLBACK").await?;
+            return Err(aborted());
+        }
+        self.finish("COMMIT").await
+    }
+
+    /// Rolls back.
+    ///
+    /// # Errors
+    /// `ZN-S321` when the server cannot be told; the connection is then closed, which also rolls back.
+    pub async fn rollback(mut self) -> Result<(), DbError> {
+        self.finish("ROLLBACK").await
+    }
+
+    /// Ends the transaction and returns the connection to the idle list, or closes it on failure.
+    async fn finish(&mut self, verb: &str) -> Result<(), DbError> {
+        let Some(client) = self.client.take() else {
+            return Ok(());
+        };
+        client.batch_execute(verb).await?;
+        lock(&self.inner.idle).push(client);
+        Ok(())
+    }
+}
+
+impl Drop for Tx {
+    fn drop(&mut self) {
+        // Closing the connection is the only rollback that needs no await. The permit is released
+        // with this value, and the next lease opens a new connection.
+        drop(self.client.take());
+    }
+}
+
+fn aborted() -> DbError {
+    DbError::Query {
+        sqlstate: Some("25P02".to_owned()),
+        constraint: None,
+        message: "the transaction was aborted by an earlier error".to_owned(),
+    }
+}

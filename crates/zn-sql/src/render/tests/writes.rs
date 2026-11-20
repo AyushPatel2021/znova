@@ -1,0 +1,159 @@
+//! Insert, update and delete rendering.
+
+use super::*;
+
+fn ins() -> Insert {
+    Insert {
+        tenant: TenantId(7),
+        table: id("crm_lead"),
+        columns: vec![id("name"), id("amount")],
+        rows: vec![
+            vec![
+                Some(Value::Text("a".into())),
+                Some(Value::Decimal("1.50".into())),
+            ],
+            vec![Some(Value::Text("b".into())), None],
+        ],
+        returning: vec![id("id"), id("version")],
+    }
+}
+
+#[test]
+fn inserts() {
+    let s = insert(&ins()).unwrap();
+    assert_eq!(
+        s.sql,
+        concat!(
+            r#"INSERT INTO "crm_lead" ("tenant_id", "name", "amount") VALUES ($1::int8, $2::text, $3::numeric),"#,
+            r#" ($1::int8, $4::text, NULL) RETURNING "id", "version""#
+        )
+    );
+    assert_eq!(s.params.len(), 4);
+    let mut q = ins();
+    q.columns.clear();
+    q.rows = vec![vec![], vec![]];
+    q.returning.clear();
+    assert_eq!(
+        insert(&q).unwrap().sql,
+        r#"INSERT INTO "crm_lead" ("tenant_id") VALUES ($1::int8), ($1::int8)"#
+    );
+}
+
+#[test]
+fn insert_errors() {
+    let mut q = ins();
+    q.rows.clear();
+    assert_eq!(insert(&q), Err(RenderError::Empty("insert rows")));
+    let mut q = ins();
+    q.rows[1].pop();
+    assert_eq!(
+        insert(&q),
+        Err(RenderError::RowWidth {
+            row: 1,
+            expected: 2,
+            got: 1
+        })
+    );
+    for sys in ["tenant_id", "id"] {
+        let mut q = ins();
+        q.columns[0] = id(sys);
+        assert_eq!(insert(&q), Err(RenderError::SystemColumn(sys.into())));
+    }
+    let mut q = ins();
+    q.columns[1] = id("name");
+    assert_eq!(insert(&q), Err(RenderError::DuplicateName("name".into())));
+    let mut q = ins();
+    q.rows[1][1] = Some(Value::Int(1));
+    assert_eq!(
+        insert(&q),
+        Err(RenderError::MixedKinds("column amount".into()))
+    );
+    let mut q = ins();
+    q.columns = vec![id("name")];
+    q.rows = vec![vec![Some(Value::Text(String::new()))]; MAX_PARAMS];
+    assert_eq!(insert(&q), Err(RenderError::TooManyParams(MAX_PARAMS + 1)));
+    q.rows.pop();
+    assert!(insert(&q).is_ok());
+}
+
+fn upd() -> Update {
+    Update {
+        tenant: TenantId(7),
+        from: table("crm_lead", "l"),
+        columns: vec![id("name"), id("note"), id("amount")],
+        rows: vec![
+            (10, vec![Some(Value::Text("a".into())), None, None]),
+            (11, vec![None, None, Some(Value::Decimal("2".into()))]),
+        ],
+        filter: cmp("owner", CmpOp::Eq, Value::Int(3)),
+    }
+}
+
+#[test]
+fn updates() {
+    let s = update(&upd()).unwrap();
+    assert_eq!(
+        s.sql,
+        concat!(
+            r#"UPDATE "crm_lead" AS "l" SET "name" = "zn$rows"."name", "note" = NULL, "amount" = "zn$rows"."amount""#,
+            r#" FROM (VALUES ($2::int8, $3::text, NULL), ($4::int8, NULL, $5::numeric)) AS "zn$rows" ("id", "name", "amount")"#,
+            r#" WHERE "l"."tenant_id" = $1::int8 AND "l"."id" = "zn$rows"."id" AND "l"."owner" = $6::int8"#
+        )
+    );
+    assert_eq!(s.params[5], Some(Value::Int(3)));
+}
+
+#[test]
+fn update_errors() {
+    let mut q = upd();
+    q.rows.clear();
+    assert_eq!(update(&q), Err(RenderError::Empty("update rows")));
+    let mut q = upd();
+    q.columns.clear();
+    assert_eq!(update(&q), Err(RenderError::Empty("update columns")));
+    let mut q = upd();
+    q.columns[2] = id("id");
+    assert_eq!(update(&q), Err(RenderError::SystemColumn("id".into())));
+    let mut q = upd();
+    q.rows[0].1.push(None);
+    assert!(matches!(
+        update(&q),
+        Err(RenderError::RowWidth { row: 0, .. })
+    ));
+    let mut q = upd();
+    q.rows[1].0 = 10;
+    assert_eq!(update(&q), Err(RenderError::DuplicateId(10)));
+    let mut q = upd();
+    q.rows[1].1[0] = Some(Value::Bool(true));
+    assert_eq!(
+        update(&q),
+        Err(RenderError::MixedKinds("column name".into()))
+    );
+    let mut q = upd();
+    q.filter = Cond::IsNull {
+        col: col("z", "x"),
+        negated: false,
+    };
+    assert_eq!(update(&q), Err(RenderError::UnknownAlias("z".into())));
+}
+
+#[test]
+fn deletes() {
+    let q = Delete {
+        tenant: TenantId(7),
+        from: table("crm_lead", "l"),
+        ids: vec![3, 1, 3],
+        filter: Cond::True,
+    };
+    let s = delete(&q).unwrap();
+    assert_eq!(
+        s.sql,
+        r#"DELETE FROM "crm_lead" AS "l" WHERE "l"."tenant_id" = $1::int8 AND "l"."id" = ANY($2::int8[])"#
+    );
+    assert_eq!(s.params[1], Some(Value::Text("{3,1,3}".into())));
+    let mut q = q;
+    q.filter = Cond::False;
+    assert!(delete(&q).unwrap().sql.ends_with(" AND FALSE"));
+    q.ids.clear();
+    assert_eq!(delete(&q), Err(RenderError::Empty("delete ids")));
+}

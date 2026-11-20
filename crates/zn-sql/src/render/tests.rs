@@ -1,0 +1,427 @@
+#![allow(clippy::unwrap_used)]
+
+use super::*;
+use crate::query::{CmpOp, Col, Cond, Exists, TableRef};
+
+fn id(s: &str) -> Ident {
+    Ident::new(s).unwrap()
+}
+
+fn col(a: &str, c: &str) -> Col {
+    Col {
+        alias: id(a),
+        column: id(c),
+    }
+}
+
+fn table(t: &str, a: &str) -> TableRef {
+    TableRef {
+        table: id(t),
+        alias: id(a),
+    }
+}
+
+fn sel(filter: Cond) -> Select {
+    Select {
+        tenant: TenantId(7),
+        from: table("crm_lead", "l"),
+        columns: vec![col("l", "id"), col("l", "name")],
+        filter,
+        order: vec![],
+        limit: None,
+        offset: None,
+    }
+}
+
+fn cmp(c: &str, op: CmpOp, v: Value) -> Cond {
+    Cond::Cmp {
+        col: col("l", c),
+        op,
+        value: v,
+    }
+}
+
+const HEAD: &str =
+    r#"SELECT "l"."id", "l"."name" FROM "crm_lead" AS "l" WHERE "l"."tenant_id" = $1::int8"#;
+
+fn where_of(filter: Cond) -> (String, Vec<Option<Value>>) {
+    let s = select(&sel(filter)).unwrap();
+    assert!(s.sql.starts_with(HEAD), "{}", s.sql);
+    assert_eq!(s.params[0], Some(Value::Int(7)));
+    (s.sql[HEAD.len()..].to_owned(), s.params[1..].to_vec())
+}
+
+#[test]
+fn plain_select_with_order_limit_offset() {
+    let mut q = sel(Cond::True);
+    q.order = vec![
+        OrderBy {
+            col: col("l", "name"),
+            dir: Dir::Asc,
+            nulls_first: false,
+        },
+        OrderBy {
+            col: col("l", "id"),
+            dir: Dir::Desc,
+            nulls_first: true,
+        },
+    ];
+    q.limit = Some(80);
+    q.offset = Some(160);
+    let s = select(&q).unwrap();
+    assert_eq!(
+        s.sql,
+        format!(
+            r#"{HEAD} ORDER BY "l"."name" ASC NULLS LAST, "l"."id" DESC NULLS FIRST LIMIT $2::int8 OFFSET $3::int8"#
+        )
+    );
+    assert_eq!(
+        s.params,
+        vec![
+            Some(Value::Int(7)),
+            Some(Value::Int(80)),
+            Some(Value::Int(160))
+        ]
+    );
+}
+
+#[test]
+fn scoped_select_sets_the_tenant_first() {
+    let s = scoped_select(&sel(cmp("name", CmpOp::Eq, Value::Text("a".into())))).unwrap();
+    assert_eq!(
+        s.sql,
+        concat!(
+            r#"SELECT "zn$q".* FROM (SELECT set_config('zn.tenant_id', ($1::int8)::text, true) AS "t") AS "zn$t" "#,
+            r#"CROSS JOIN LATERAL (SELECT "l"."id" AS "c0", "l"."name" AS "c1" FROM "crm_lead" AS "l" "#,
+            r#"WHERE "zn$t"."t" IS NOT NULL AND "l"."tenant_id" = $1::int8 AND "l"."name" = $2::text OFFSET 0) AS "zn$q""#
+        )
+    );
+    let mut q = sel(Cond::True);
+    q.offset = Some(5);
+    let s = scoped_select(&q).unwrap();
+    assert!(
+        s.sql.ends_with(r#"OFFSET $2::int8) AS "zn$q""#),
+        "{}",
+        s.sql
+    );
+    assert!(!s.sql.contains("OFFSET 0"));
+}
+
+#[test]
+fn tenant_setting_is_a_safe_literal() {
+    assert!(
+        TENANT_SETTING
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c == '.' || c == '_')
+    );
+    assert_eq!(
+        begin(TenantId(-3)),
+        "BEGIN; SELECT set_config('zn.tenant_id', '-3', true)"
+    );
+}
+
+#[test]
+fn select_errors() {
+    let mut q = sel(Cond::True);
+    q.limit = Some(MAX_LIMIT);
+    assert!(select(&q).is_ok());
+    q.limit = Some(MAX_LIMIT + 1);
+    assert_eq!(
+        select(&q),
+        Err(RenderError::LimitTooHigh {
+            limit: MAX_LIMIT + 1,
+            max: MAX_LIMIT
+        })
+    );
+    let mut q = sel(Cond::True);
+    q.columns.clear();
+    assert_eq!(select(&q), Err(RenderError::Empty("select columns")));
+    let mut q = sel(Cond::True);
+    q.columns.push(col("x", "id"));
+    assert_eq!(select(&q), Err(RenderError::UnknownAlias("x".into())));
+    let mut q = sel(Cond::True);
+    q.order.push(OrderBy {
+        col: col("x", "id"),
+        dir: Dir::Asc,
+        nulls_first: false,
+    });
+    assert_eq!(
+        scoped_select(&q),
+        Err(RenderError::UnknownAlias("x".into()))
+    );
+}
+
+#[test]
+fn comparisons_bind_with_casts() {
+    let all = [
+        (CmpOp::Eq, Value::Bool(true), " = $2::bool"),
+        (CmpOp::Ne, Value::Int(3), " IS DISTINCT FROM $2::int8"),
+        (CmpOp::Lt, Value::Float(1.5), " < $2::float8"),
+        (CmpOp::Le, Value::Decimal("1.0".into()), " <= $2::numeric"),
+        (CmpOp::Gt, Value::Date("2026-01-01".into()), " > $2::date"),
+        (
+            CmpOp::Ge,
+            Value::Timestamp("2026-01-01T00:00:00Z".into()),
+            " >= $2::timestamptz",
+        ),
+        (CmpOp::Eq, Value::Json(serde_json::json!(1)), " = $2::jsonb"),
+    ];
+    for (op, v, tail) in all {
+        let (sql, params) = where_of(cmp("x", op, v.clone()));
+        assert_eq!(sql, format!(r#" AND "l"."x"{tail}"#));
+        assert_eq!(params, vec![Some(v)]);
+    }
+}
+
+#[test]
+fn in_lists_are_one_array_parameter() {
+    let (sql, params) = where_of(Cond::In {
+        col: col("l", "id"),
+        values: vec![Value::Int(1), Value::Int(2)],
+        negated: false,
+    });
+    assert_eq!(sql, r#" AND "l"."id" = ANY($2::int8[])"#);
+    assert_eq!(params, vec![Some(Value::Text("{\"1\",\"2\"}".into()))]);
+    let (sql, _) = where_of(Cond::In {
+        col: col("l", "name"),
+        values: vec![Value::Text("a".into())],
+        negated: true,
+    });
+    assert_eq!(sql, r#" AND ("l"."name" = ANY($2::text[])) IS NOT TRUE"#);
+    let mixed = sel(Cond::In {
+        col: col("l", "id"),
+        values: vec![Value::Int(1), Value::Text("2".into())],
+        negated: false,
+    });
+    assert_eq!(
+        select(&mixed),
+        Err(RenderError::MixedKinds("the list for l.id".into()))
+    );
+}
+
+#[test]
+fn null_and_like() {
+    let null = |negated| Cond::IsNull {
+        col: col("l", "x"),
+        negated,
+    };
+    assert_eq!(where_of(null(false)).0, r#" AND "l"."x" IS NULL"#);
+    assert_eq!(where_of(null(true)).0, r#" AND "l"."x" IS NOT NULL"#);
+    let like = |case_insensitive, negated| Cond::Like {
+        col: col("l", "name"),
+        pattern: "a%".into(),
+        case_insensitive,
+        negated,
+    };
+    let (sql, params) = where_of(like(false, false));
+    assert_eq!(sql, r#" AND "l"."name" LIKE $2::text"#);
+    assert_eq!(params, vec![Some(Value::Text("a%".into()))]);
+    assert_eq!(
+        where_of(like(true, true)).0,
+        r#" AND ("l"."name" ILIKE $2::text) IS NOT TRUE"#
+    );
+}
+
+#[test]
+fn junctions_and_negation() {
+    let a = || cmp("a", CmpOp::Eq, Value::Int(1));
+    let b = || cmp("b", CmpOp::Eq, Value::Int(2));
+    let (sql, params) = where_of(Cond::And(vec![
+        a(),
+        Cond::Or(vec![b(), Cond::Not(Box::new(a()))]),
+    ]));
+    assert_eq!(
+        sql,
+        r#" AND ("l"."a" = $2::int8 AND ("l"."b" = $3::int8 OR ("l"."a" = $4::int8) IS NOT TRUE))"#
+    );
+    assert_eq!(params.len(), 3);
+}
+
+#[test]
+fn constants_fold_away_with_their_parameters() {
+    let a = || cmp("a", CmpOp::Eq, Value::Int(1));
+    let empty_in = |negated| Cond::In {
+        col: col("l", "a"),
+        values: vec![],
+        negated,
+    };
+    let cases = [
+        (Cond::True, ""),
+        (Cond::False, " AND FALSE"),
+        (Cond::And(vec![]), ""),
+        (Cond::Or(vec![]), " AND FALSE"),
+        (
+            Cond::And(vec![Cond::True, a()]),
+            r#" AND "l"."a" = $2::int8"#,
+        ),
+        (Cond::And(vec![a(), Cond::False]), " AND FALSE"),
+        (Cond::Or(vec![a(), Cond::True]), ""),
+        (
+            Cond::Or(vec![Cond::False, a()]),
+            r#" AND "l"."a" = $2::int8"#,
+        ),
+        (Cond::Not(Box::new(Cond::True)), " AND FALSE"),
+        (Cond::Not(Box::new(Cond::Or(vec![]))), ""),
+        (empty_in(false), " AND FALSE"),
+        (empty_in(true), ""),
+        (
+            Cond::And(vec![a(), Cond::Or(vec![empty_in(false), Cond::False])]),
+            " AND FALSE",
+        ),
+    ];
+    for (c, want) in cases {
+        let (sql, params) = where_of(c.clone());
+        assert_eq!(sql, want, "{c:?}");
+        assert_eq!(params.len(), usize::from(want.contains("$2")), "{c:?}");
+    }
+}
+
+fn stage_exists(filter: Cond) -> Cond {
+    Cond::Exists(Box::new(Exists {
+        from: table("crm_stage", "s"),
+        join: vec![(col("s", "id"), col("l", "stage"))],
+        filter,
+    }))
+}
+
+#[test]
+fn exists_carries_the_tenant_on_the_inner_table() {
+    let (sql, params) = where_of(stage_exists(Cond::Cmp {
+        col: col("s", "name"),
+        op: CmpOp::Eq,
+        value: Value::Text("won".into()),
+    }));
+    assert_eq!(
+        sql,
+        concat!(
+            r#" AND EXISTS (SELECT 1 FROM "crm_stage" AS "s" WHERE "s"."tenant_id" = $1::int8"#,
+            r#" AND "s"."tenant_id" = "l"."tenant_id" AND "s"."id" = "l"."stage""#,
+            r#" AND "s"."name" = $2::text)"#
+        )
+    );
+    assert_eq!(params.len(), 1);
+    // Nested: the inner tenant join refers to the nearest enclosing alias.
+    let nested = stage_exists(Cond::Exists(Box::new(Exists {
+        from: table("crm_team", "t"),
+        join: vec![(col("t", "id"), col("s", "team"))],
+        filter: Cond::True,
+    })));
+    let (sql, _) = where_of(nested);
+    assert!(
+        sql.contains(r#""t"."tenant_id" = $1::int8 AND "t"."tenant_id" = "s"."tenant_id""#),
+        "{sql}"
+    );
+    assert!(sql.ends_with(r#""t"."id" = "s"."team"))"#), "{sql}");
+    assert_eq!(where_of(stage_exists(Cond::False)).0, " AND FALSE");
+    assert_eq!(
+        where_of(Cond::Not(Box::new(stage_exists(Cond::True))))
+            .0
+            .matches("IS NOT TRUE")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn exists_alias_errors() {
+    let shadow = Cond::Exists(Box::new(Exists {
+        from: table("crm_stage", "l"),
+        join: vec![],
+        filter: Cond::True,
+    }));
+    assert_eq!(
+        select(&sel(shadow)),
+        Err(RenderError::DuplicateName("l".into()))
+    );
+    let unknown = stage_exists(Cond::IsNull {
+        col: col("q", "x"),
+        negated: false,
+    });
+    assert_eq!(
+        select(&sel(unknown)),
+        Err(RenderError::UnknownAlias("q".into()))
+    );
+    // The inner alias is gone after the subquery closes.
+    let after = Cond::And(vec![
+        stage_exists(Cond::True),
+        Cond::IsNull {
+            col: col("s", "x"),
+            negated: false,
+        },
+    ]);
+    assert_eq!(
+        select(&sel(after)),
+        Err(RenderError::UnknownAlias("s".into()))
+    );
+}
+
+fn agg() -> Aggregate {
+    Aggregate {
+        tenant: TenantId(7),
+        from: table("sales_order", "o"),
+        group_by: vec![col("o", "state")],
+        measures: vec![(Agg::Count, None), (Agg::Sum, Some(col("o", "total")))],
+        filter: Cond::True,
+        limit: Some(10),
+    }
+}
+
+#[test]
+fn aggregates() {
+    let s = aggregate(&agg()).unwrap();
+    assert_eq!(
+        s.sql,
+        concat!(
+            r#"SELECT "o"."state", count(*), sum("o"."total") FROM "sales_order" AS "o" WHERE "o"."tenant_id" = $1::int8"#,
+            r#" GROUP BY "o"."state" ORDER BY "o"."state" ASC NULLS LAST LIMIT $2::int8"#
+        )
+    );
+    let mut q = agg();
+    q.group_by.clear();
+    q.measures = vec![
+        (Agg::Count, Some(col("o", "x"))),
+        (Agg::Min, Some(col("o", "x"))),
+        (Agg::Max, Some(col("o", "x"))),
+        (Agg::Avg, Some(col("o", "x"))),
+    ];
+    q.limit = None;
+    let s = scoped_aggregate(&q).unwrap();
+    assert!(
+        s.sql.contains(r#"count("o"."x") AS "c0", min("o"."x") AS "c1", max("o"."x") AS "c2", avg("o"."x") AS "c3""#),
+        "{}",
+        s.sql
+    );
+    assert!(s.sql.ends_with(r#"OFFSET 0) AS "zn$q""#));
+    assert!(!s.sql.contains("GROUP BY"));
+}
+
+#[test]
+fn aggregate_errors() {
+    let mut q = agg();
+    q.measures = vec![(Agg::Sum, None)];
+    assert_eq!(
+        aggregate(&q),
+        Err(RenderError::MeasureWithoutColumn(Agg::Sum))
+    );
+    let mut q = agg();
+    q.group_by.clear();
+    q.measures.clear();
+    assert_eq!(
+        aggregate(&q),
+        Err(RenderError::Empty("aggregate groups and measures"))
+    );
+    let mut q = agg();
+    q.limit = Some(MAX_LIMIT + 1);
+    assert!(matches!(
+        aggregate(&q),
+        Err(RenderError::LimitTooHigh { .. })
+    ));
+    let mut q = agg();
+    q.group_by = vec![col("x", "y")];
+    assert_eq!(aggregate(&q), Err(RenderError::UnknownAlias("x".into())));
+    let mut q = agg();
+    q.measures = vec![(Agg::Max, Some(col("x", "y")))];
+    assert_eq!(aggregate(&q), Err(RenderError::UnknownAlias("x".into())));
+}
+
+mod writes;
