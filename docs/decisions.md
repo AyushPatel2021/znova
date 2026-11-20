@@ -112,6 +112,11 @@ Boundary:
 - **Strict separation:** templates, logic and styles are separate files. No inline `style`, no `on*`
   attributes, no `v-html`, no logic in templates beyond bindings, no single-file components.
 
+- **Vocabulary for core business entities is our own.** People and organisations are `contacts:contact`
+  (never the reference platform's word for them); sales vocabulary uses generic terms (lead, stage, quote, order, invoice) without
+  copying another platform's field set or lifecycle (no lead-to-opportunity conversion, stage "fold" or
+  "expected revenue" fields). The guard bans the giveaway terms.
+
 ## 5. Migrations and upgrades
 
 - Declarative by default: the planner diffs the installed manifest against the new one and emits ordered,

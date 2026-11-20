@@ -380,7 +380,7 @@ mod tests {
             {"or": [["stage.name", "icontains", "proposal"], ["fee", ">=", 1000]]},
             {"not": ["owner", "=", {"$ctx": "user"}]},
             ["closed_on", ">=", {"$date": "today-30d"}],
-            ["partner", "=", null]
+            ["customer", "=", null]
         ]});
         let parsed = Filter::from_json(&src).expect("valid filter");
         assert_eq!(parsed.to_json(), src);

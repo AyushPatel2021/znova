@@ -56,13 +56,22 @@ pub fn link_table(table: &Ident, field: &str) -> Result<Ident, IdentError> {
     bounded(&format!("{}__{field}", table.as_str()))
 }
 
-/// What an index or constraint enforces; the suffix of its physical name.
+/// What an index, constraint or sequence is for; the suffix of its physical name.
+///
+/// Every object a table owns is named here, never by Postgres defaults (`<table>_pkey`, `<table>_id_seq`),
+/// because those share one namespace with tables and indexes and are truncated unpredictably.
+/// Entity and field names never contain `__`, the separator of physical names, so a name built here can
+/// never equal a table or link-table name (`zn check` and the planner both refuse `__`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectKind {
     Index,
     ForeignKey,
     Check,
     Unique,
+    /// Primary key constraint; subject `id` (`<table>__id__pk`), or `link` for link tables.
+    PrimaryKey,
+    /// Identity sequence of the `id` column; subject `id` (`<table>__id__seq`).
+    Sequence,
 }
 
 impl ObjectKind {
@@ -72,6 +81,8 @@ impl ObjectKind {
             ObjectKind::ForeignKey => "fk",
             ObjectKind::Check => "ck",
             ObjectKind::Unique => "uq",
+            ObjectKind::PrimaryKey => "pk",
+            ObjectKind::Sequence => "seq",
         }
     }
 }
@@ -216,6 +227,14 @@ mod tests {
             Ok(ident("sales_order__customer__fk"))
         );
         assert_eq!(
+            object_name(&t, "id", ObjectKind::PrimaryKey),
+            Ok(ident("sales_order__id__pk"))
+        );
+        assert_eq!(
+            object_name(&t, "id", ObjectKind::Sequence),
+            Ok(ident("sales_order__id__seq"))
+        );
+        assert_eq!(
             object_name(&t, "number", ObjectKind::Unique),
             Ok(ident("sales_order__number__uq"))
         );
@@ -247,10 +266,7 @@ mod tests {
         let mut catalog = Catalog::default();
         let lead = model("crm", 1);
         catalog.insert_table(lead.clone(), ident("crm_lead"));
-        assert_eq!(
-            catalog.table(&lead, "crm:opportunity"),
-            Ok(ident("crm_lead"))
-        );
+        assert_eq!(catalog.table(&lead, "crm:prospect"), Ok(ident("crm_lead")));
         assert_eq!(
             catalog.table(&model("crm", 2), "crm:stage"),
             Ok(ident("crm_stage"))
