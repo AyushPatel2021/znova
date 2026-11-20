@@ -71,6 +71,8 @@ struct Inner {
     /// Idle writer connections. A lease takes a permit first, so it never waits on an empty list.
     idle: Mutex<Vec<Client>>,
     permits: Arc<Semaphore>,
+    /// Most idle writers kept; extra connections are closed when returned.
+    writers: usize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -206,6 +208,7 @@ impl Db {
                 next: AtomicUsize::new(0),
                 idle: Mutex::new(idle),
                 permits: Arc::new(Semaphore::new(config.writers)),
+                writers: config.writers,
             }),
         })
     }
@@ -241,10 +244,7 @@ impl Db {
     /// # Errors
     /// `ZN-S325`, or the error of a failed probe.
     pub async fn check_no_session_tenant(&self) -> Result<(), DbError> {
-        for slot in &self.inner.readers {
-            let client = lock(slot).clone();
-            probe(&client).await?;
-        }
+        // Idle writers are taken out while probed, so no transaction starts on one mid-probe.
         let idle: Vec<Client> = std::mem::take(&mut *lock(&self.inner.idle));
         let mut result = Ok(());
         for client in &idle {
@@ -252,8 +252,13 @@ impl Db {
                 result = probe(client).await;
             }
         }
-        lock(&self.inner.idle).extend(idle);
-        result
+        self.inner.give_back(idle);
+        result?;
+        for slot in &self.inner.readers {
+            let client = lock(slot).clone();
+            probe(&client).await?;
+        }
+        Ok(())
     }
 
     /// Runs a scoped read on the next reader; a read is idempotent, so a closed connection is
@@ -271,6 +276,20 @@ impl Db {
         let fresh = Arc::new(open(&self.inner.config).await?);
         *lock(slot) = fresh.clone();
         run(&fresh, st).await
+    }
+}
+
+impl Inner {
+    /// Returns writer connections to the idle list, closing any beyond `writers` (a lease that found
+    /// the list empty while [`Db::check_no_session_tenant`] held it opened an extra one) and any the
+    /// server already closed.
+    fn give_back(&self, clients: impl IntoIterator<Item = Client>) {
+        let mut idle = lock(&self.idle);
+        for c in clients {
+            if idle.len() < self.writers && !c.is_closed() {
+                idle.push(c);
+            }
+        }
     }
 }
 

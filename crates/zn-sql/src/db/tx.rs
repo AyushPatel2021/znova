@@ -17,6 +17,9 @@ use crate::render;
 /// is aborted: further statements fail and [`Tx::commit`] reports the failure instead of silently
 /// rolling back. Dropping a `Tx` without [`Tx::commit`] or [`Tx::rollback`] closes its connection,
 /// which rolls the transaction back on the server.
+///
+/// A statement future dropped before it completes may still run on the server; after a cancelled
+/// statement, drop the `Tx` rather than committing it.
 pub struct Tx {
     inner: Arc<Inner>,
     client: Option<Client>,
@@ -171,7 +174,7 @@ impl Tx {
             return Ok(());
         };
         client.batch_execute(verb).await?;
-        lock(&self.inner.idle).push(client);
+        self.inner.give_back([client]);
         Ok(())
     }
 }

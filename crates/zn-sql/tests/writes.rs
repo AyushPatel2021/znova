@@ -243,3 +243,41 @@ async fn lost_connections_are_reopened() -> Result {
     assert_eq!(bad.map(|e| e.code()), Some("ZN-S320"));
     Ok(())
 }
+
+#[tokio::test]
+async fn idle_writers_never_exceed_the_configured_count() -> Result {
+    let t = TestDb::new("sql", SETUP).await?;
+    let mut config = DbConfig::new(format!("{} application_name=capcheck", t.app_url()));
+    config.readers = 1;
+    config.writers = 1;
+    let db = Db::connect(&config).await?;
+    // The check holds the idle writer while the lease finds none and opens an extra connection.
+    let (checked, tx) = tokio::join!(db.check_no_session_tenant(), db.begin(TenantId(1)));
+    checked?;
+    tx?.commit().await?;
+    assert_eq!(
+        open_connections(&t, "capcheck").await?,
+        2,
+        "one reader, one idle writer"
+    );
+    db.select(&leads(1, &["email"], Cond::True)).await?;
+    db.begin(TenantId(1)).await?.commit().await?;
+    Ok(())
+}
+
+/// Sessions with `application_name`, polled until closed ones have left the server.
+async fn open_connections(t: &TestDb, application: &str) -> Result<i64> {
+    let (owner, conn) = tokio_postgres::connect(t.owner_url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let sql = "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1";
+    let mut count = -1;
+    for _ in 0..500 {
+        count = owner.query_one(sql, &[&application]).await?.try_get(0)?;
+        if count <= 2 {
+            break;
+        }
+    }
+    Ok(count)
+}
