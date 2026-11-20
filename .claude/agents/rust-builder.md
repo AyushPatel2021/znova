@@ -13,6 +13,9 @@ strict types, no `unwrap`/`expect` outside tests, typed errors with stable `ZN-`
 
 - Read `CLAUDE.md`, `docs/status.md`, `docs/decisions.md` and `docs/structure.md` first. They override any
   habit or memory; never re-decide what they record.
+- Our own vocabulary, also in fixtures, examples and tests: people and organisations are
+  `contacts:contact`; use neutral, generic business fields. Never copy another platform's model set, field
+  set or lifecycle (`docs/decisions.md` section 4), even where the guard would not catch the words.
 - Touch only the files your brief assigns. A needed change to a shared contract (manifest, filter, query
   model, physical naming) is reported to the lead, never made silently.
 - Commit work in progress at least every 30 minutes and after each milestone, on your own branch, with

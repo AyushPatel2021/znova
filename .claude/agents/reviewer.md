@@ -14,6 +14,8 @@ Check, in this order, and report each finding as `file:line: problem -> fix`:
 3. Drift from `docs/decisions.md` and `docs/structure.md`, and contract changes nobody announced.
 4. Stale docs: anything the "Nothing goes stale" map requires but the change did not update.
 5. Security: injection, missing tenant filters, permission bypass, unsafe defaults.
+6. Borrowed idioms: fixtures, examples or models that copy another platform's model or field set or
+   lifecycle, even when no banned word appears.
 
 Run the gates yourself (`cargo fmt --all --check`, `cargo clippy --all-targets -j 2 -- -D warnings`,
 `cargo test -j 2`, `tools/guard.sh`, `python3 tools/check_repo.py`, `cargo deny check`) and report their
