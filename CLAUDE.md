@@ -39,7 +39,8 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   stop (usage limit, crash) loses nothing.
 - Merges happen one at a time with the full gate (fmt, clippy, tests, guard) after each; a broken
   `main` is fixed before anything else. Use the `merge-branch` and `run-builders` skills.
-- At most three builders per batch, so a batch finishes inside one usage window. Design-heavy work runs
+- At most three Rust builders at once (8 GB machine: compile memory) plus one TypeScript builder, so a
+  batch fits in memory and finishes inside one usage window. Design-heavy work runs
   on the `rust-builder` / `ts-builder` agents (Opus); mechanical work (docs sync, renames, test fill-in)
   on `docs-sync` or a Sonnet agent. Reviews use the read-only `reviewer` agent.
 

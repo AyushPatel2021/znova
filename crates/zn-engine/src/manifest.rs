@@ -7,6 +7,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::filter::Filter;
 
+// Serialization writes only what differs from the default, so a manifest holds exactly what the author
+// set. Deserialization accepts both forms.
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes skip predicates by reference"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Version of the manifest format itself. Bumped only with a manifest upcaster.
 pub const MANIFEST_FORMAT: u32 = 1;
 
@@ -15,16 +25,16 @@ pub const MANIFEST_FORMAT: u32 = 1;
 pub struct Manifest {
     pub format: u32,
     pub module: ModuleInfo,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<Model>,
     /// Fields added to models owned by other modules.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<ModelExtension>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles: Vec<Role>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub access: Vec<ModelAccess>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<RecordRule>,
 }
 
@@ -39,10 +49,10 @@ pub struct ModuleInfo {
     pub framework: String,
     pub label: String,
     pub summary: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends: Vec<String>,
     /// Installs automatically once every dependency is installed.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub bridge: bool,
 }
 
@@ -57,14 +67,14 @@ pub struct Model {
     pub help: String,
     pub fields: Vec<Field>,
     /// Default sort; when empty the engine sorts by `id`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<OrderTerm>,
     /// Field used to display a record in references and search results.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Capabilities::is_empty")]
     pub capabilities: Capabilities,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<Constraint>,
 }
 
@@ -73,6 +83,7 @@ pub struct Model {
 pub struct ModelExtension {
     /// Model id owned by a module listed in `depends`.
     pub target: String,
+    /// Fields this module adds; their stable ids come from this module's lockfile.
     pub fields: Vec<Field>,
 }
 
@@ -85,29 +96,30 @@ pub struct ModelExtension {
 pub struct Field {
     /// `snake_case`; references are named after their target, never with an `_id` suffix.
     pub name: String,
-    /// Stable id from `schema.lock.json`, unique within the model, never reused.
+    /// Stable id from `schema.lock.json`, never reused. Unique within (declaring module, model): an
+    /// extension's fields are numbered by the extending module's own lockfile (`physical::FieldKey`).
     pub stable_id: u32,
     pub label: String,
     pub help: String,
     /// Serialized as `"type": {"kind": "<name>", ...options}`.
     #[serde(rename = "type")]
     pub kind: FieldKind,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub required: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub readonly: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub index: bool,
     /// Personal data. Mandatory on string-like kinds (`zn check` refuses `None` there).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pii: Option<bool>,
     /// Never returned, logged, exported, embedded or sent to a model provider.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub secret: bool,
     /// JSON default for new records; must match the kind.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute: Option<Compute>,
 }
 
@@ -116,7 +128,7 @@ pub struct Field {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FieldKind {
     String {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         max: Option<u32>,
     },
     Text,
@@ -143,7 +155,7 @@ pub enum FieldKind {
     /// Points to one record of `target`.
     Ref {
         target: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "OnDelete::is_default")]
         on_delete: OnDelete,
     },
     /// Points to many records of `target` (stored in a link table).
@@ -157,9 +169,9 @@ pub enum FieldKind {
     },
     Json,
     File {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         mime: Vec<String>,
     },
 }
@@ -189,7 +201,7 @@ pub struct Compute {
     /// Field paths (`lines.amount`) whose change triggers recomputation.
     pub depends: Vec<String>,
     /// Stored computes are written to a column and can be filtered and sorted on.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub store: bool,
 }
 
@@ -197,7 +209,7 @@ pub struct Compute {
 #[serde(deny_unknown_fields)]
 pub struct OrderTerm {
     pub field: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub desc: bool,
 }
 
@@ -209,25 +221,25 @@ pub struct OrderTerm {
 )]
 pub struct Capabilities {
     /// Field-level change history.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub history: bool,
     /// Messages and activity feed on each record.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub timeline: bool,
     /// Included in global and full-text search over these fields.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub search: Vec<String>,
     /// Kept in the semantic index over these field paths.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub embed: Vec<String>,
     /// Records may carry attachments.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub files: bool,
     /// Projected to the analytics store when one is configured.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub analytics: bool,
     /// Rows cannot change once `immutable_when` holds (e.g. posted entries).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub immutable_when: Option<Filter>,
 }
 
@@ -255,7 +267,7 @@ pub struct Role {
     pub label: String,
     pub help: String,
     /// Roles whose rights this role includes.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub implies: Vec<String>,
 }
 
@@ -269,13 +281,13 @@ pub struct Role {
 pub struct ModelAccess {
     pub model: String,
     pub role: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub read: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub create: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub update: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub delete: bool,
 }
 
@@ -286,7 +298,7 @@ pub struct ModelAccess {
 pub struct RecordRule {
     pub name: String,
     pub model: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles: Vec<String>,
     pub filter: Filter,
     pub ops: RuleOps,
@@ -299,12 +311,54 @@ pub struct RecordRule {
     reason = "independent per-field flags, mirrored 1:1 in the JSON contract"
 )]
 pub struct RuleOps {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub read: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub create: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub update: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub delete: bool,
+}
+
+impl Capabilities {
+    /// No capability is turned on.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl OnDelete {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn defaults_are_not_written_and_round_trip() {
+        let src = json!({
+            "format": 1,
+            "module": {"name": "crm", "version": "0.1.0", "framework": "^0.1", "label": "CRM",
+                       "summary": "Leads"},
+            "models": [{"id": "crm:lead", "stable_id": 1, "label": "Lead", "help": "A sales lead",
+                        "fields": [{"name": "name", "stable_id": 1, "label": "Name", "help": "Lead name",
+                                    "type": {"kind": "string", "max": 120}, "required": true,
+                                    "pii": false}]}]
+        });
+        let manifest: Manifest = serde_json::from_value(src.clone()).expect("valid manifest");
+        assert_eq!(serde_json::to_value(&manifest).expect("serializes"), src);
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        let bad = json!({"format": 1, "modul": {}});
+        assert!(serde_json::from_value::<Manifest>(bad).is_err());
+    }
 }

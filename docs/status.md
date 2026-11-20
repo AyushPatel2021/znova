@@ -19,6 +19,25 @@ every session and after every context compaction; update it in the same commit a
   usage window, commit WIP often.
 - No ticket IDs for this project.
 
+## Backend milestone (owner, 2026-11-20)
+
+The whole backend is finished before any frontend work: someone given the framework can write a complete
+module and it works. Core and platform:
+
+- **Core:** every field kind and relation; create, read, write, delete, search, count, group; stored
+  computes, defaults, constraints, actions; access and record rules on every channel; module install,
+  upgrade and migrations; HTTP API with login and sessions; multi-tenancy; the `zn` CLI; module `base`.
+- **Platform:** jobs and schedules, files, mail out and in, PDF reports, sequences, money and i18n,
+  audit and history, webhooks, AI runtime and MCP.
+
+**Held for the frontend.** Functions whose purpose is live behaviour in the UI are built only after the
+frontend exists, and are listed here before the backend is declared done:
+
+- onchange handlers (form values recomputed while the user edits);
+- live (non-stored) computes previewed in the form before save;
+- client-side evaluation of view conditions (visible, readonly, required);
+- realtime subscriptions from the browser (the server side of the change feed is backend work).
+
 ## Phase
 
 **Phase 0: framework core.** Contracts are on `main`; builders were stopped by the usage limit before merging.
@@ -37,16 +56,11 @@ every session and after every context compaction; update it in the same commit a
 
 ## Next, in order
 
-1. Contract changes requested by the builders, before restarting them:
-   - `physical::Catalog` also maps tables per (module, model stable id), and keys fields per (declaring
-     module, owner model) so extension fields never collide; index and constraint naming moves into
-     `physical.rs` (`{table}__{col}__ix|fk|ck`, `{table}__{name}__uq`, hashed when over 63 bytes).
-   - Extension fields get their own stable-id namespace.
-   - `Field` skips default values when serialized, so the SDK emits only what the author set.
-   - Retired required fields get a `DropNotNull` expand step.
-2. Builders, at most three per batch (`run-builders` skill; handoffs in `notes/handoff/`):
-   batch A: sql, engine, schema; batch B: sdk, then server + CLI. Merge order inside A: sql, engine,
-   schema (its test client moves to `zn-testkit`).
+1. Done 2026-11-20: contract changes (catalog keys tables per (module, model) and fields per (declaring
+   module, model); index and constraint names in `physical.rs`; manifests omit defaults).
+2. Batch A (running): sql, engine, schema (Rust) + sdk (TypeScript). Merge order: sql, engine, schema,
+   sdk. The schema planner's live-database test is added after `zn-testkit` merges (cargo-deny allows the
+   Postgres client only inside `zn-sql`). Batch B: server + CLI + logic bridge, then base and platform.
 3. Register new dependencies in `DEPENDENCIES.md` as builders add them (the docs-sync check enforces it).
 4. `zn-server` and the `zn` CLI (`check --json`, `build`, `plan`); the QuickJS logic bridge.
 5. Module `base`, then phase 1 modules (contacts, product) per `structure.md` section 5.
