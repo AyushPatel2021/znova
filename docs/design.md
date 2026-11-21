@@ -50,7 +50,12 @@ components, layout and motion; built for speed first (see `decisions.md` section
   tab; a new tab can go to any app or record. Opening something "in a new tab" works everywhere
   (middle-click, Ctrl/Cmd+click, or a menu entry), so several pieces of work stay open side by side.
 - An **overview of open tabs**, like a desktop's view of all open windows, shows every tab as a live
-  thumbnail to jump between them (also at the top of the app drawer).
+  thumbnail to jump between them (also at the top of the app drawer). Two candidate styles from the
+  owner (2026-11-21), to try both in the prototype:
+  - a **glass strip that slides down from the top edge** with a row of small tab thumbnails over the
+    dimmed workspace;
+  - a **full overview** in the spirit of a desktop Linux activities view: a search field on top, large
+    live previews of every tab side by side, each with its app's icon badged on it.
 
 ## Workspace: movable panes
 
