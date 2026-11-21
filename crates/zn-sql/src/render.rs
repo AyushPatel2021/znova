@@ -192,6 +192,10 @@ fn select_in(q: &Select, scoped: bool) -> Result<Statement, RenderError> {
     }
     from_where(&mut w, &q.from.table, &q.from.alias, scoped);
     and_filter(&mut w, &q.filter)?;
+    // Scoped: ORDER BY and LIMIT stay inside the lateral subquery, which is the inner side of a
+    // nested loop under a single outer row (the set_config subquery), so its order is the output order
+    // and LIMIT applies before the outer select. Outside it, the output columns are positional
+    // aliases and the sort keys need not be selected at all.
     order(&mut w, &q.order)?;
     limit_offset(&mut w, q.limit, q.offset, scoped);
     close(&mut w, scoped);

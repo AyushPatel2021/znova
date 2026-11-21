@@ -1,0 +1,156 @@
+//! The scoped read under every planner choice: with thousands of rows and `enable_seqscan`,
+//! `enable_nestloop` and `enable_hashjoin` toggled, isolation holds, the order is the requested one,
+//! and the plan keeps the `set_config` subquery on the outer side of the top nested loop.
+mod common;
+
+use std::error::Error;
+
+use common::{col, setup, table};
+use tokio_postgres::types::{ToSql, Type};
+use tokio_postgres::{Client, NoTls};
+use zn_sql::query::{CmpOp, Cond, Dir, Exists, OrderBy, Select, Statement, TenantId, Value};
+use zn_sql::render::scoped_select;
+use zn_testkit::TestDb;
+
+type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+
+/// 4,000 more items: even numbers in tenant 1 (groups 1, 2), odd ones in tenant 2 (groups 3, 4).
+const MORE_ROWS: &str = r#"
+INSERT INTO demo_item (tenant_id, name, "group", amount)
+  SELECT 1 + g % 2, 'n' || g, CASE WHEN g % 2 = 0 THEN 1 + (g / 2) % 2 ELSE 3 + (g / 2) % 2 END, g
+  FROM generate_series(1, 4000) g;
+ANALYZE demo_item;
+ANALYZE demo_group;
+"#;
+
+/// Policy-only read: no compiled tenant predicate anywhere, so only row-level security filters.
+const POLICY_ONLY: &str = "SELECT q.* FROM (SELECT set_config('zn.tenant_id', $1::text, true) AS t) AS z \
+     CROSS JOIN LATERAL (SELECT l.tenant_id FROM demo_item AS l WHERE z.t IS NOT NULL AND EXISTS \
+     (SELECT 1 FROM demo_group AS s WHERE s.id = l.\"group\" AND s.name = 'blue') OFFSET 0) AS q";
+
+/// Items in the group named blue, newest id first, at most 500.
+fn blue_items(tenant: i64) -> Select {
+    Select {
+        tenant: TenantId(tenant),
+        from: table("demo_item", "l"),
+        columns: vec![col("l", "tenant_id"), col("l", "id")],
+        filter: Cond::Exists(Box::new(Exists {
+            from: table("demo_group", "s"),
+            join: vec![(col("s", "id"), col("l", "group"))],
+            filter: Cond::Cmp {
+                col: col("s", "name"),
+                op: CmpOp::Eq,
+                value: Value::Text("blue".into()),
+            },
+        })),
+        order: vec![OrderBy {
+            col: col("l", "id"),
+            dir: Dir::Desc,
+            nulls_first: false,
+        }],
+        limit: Some(500),
+        offset: None,
+    }
+}
+
+/// The parameters as the handle binds them: every one `text`.
+fn texts(st: &Statement) -> Result<Vec<Option<String>>> {
+    st.params
+        .iter()
+        .map(|p| match p {
+            None => Ok(None),
+            Some(Value::Int(i)) => Ok(Some(i.to_string())),
+            Some(Value::Text(s)) => Ok(Some(s.clone())),
+            Some(other) => Err(format!("unexpected parameter {other:?}").into()),
+        })
+        .collect()
+}
+
+async fn query(
+    c: &Client,
+    sql: &str,
+    params: &[Option<String>],
+) -> Result<Vec<tokio_postgres::Row>> {
+    let refs: Vec<(&(dyn ToSql + Sync), Type)> = params
+        .iter()
+        .map(|p| (p as &(dyn ToSql + Sync), Type::TEXT))
+        .collect();
+    Ok(c.query_typed(sql, &refs).await?)
+}
+
+#[tokio::test]
+async fn isolation_and_order_hold_under_every_plan() -> Result {
+    let t = TestDb::new("sql", &format!("{}{MORE_ROWS}", setup())).await?;
+    let (c, conn) = tokio_postgres::connect(t.app_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut plans = std::collections::HashSet::new();
+    for combo in 0..8_u8 {
+        let flag = |bit: u8| if combo & bit == 0 { "on" } else { "off" };
+        let settings = format!(
+            "SET enable_seqscan = {}; SET enable_nestloop = {}; SET enable_hashjoin = {}",
+            flag(1),
+            flag(2),
+            flag(4)
+        );
+        c.batch_execute(&settings).await?;
+        for (tenant, blue_total) in [(1_i64, 1002_usize), (2, 1001)] {
+            let st = scoped_select(&blue_items(tenant))?;
+            let params = texts(&st)?;
+            let rows = query(&c, &st.sql, &params).await?;
+            let ids: Vec<i64> = rows
+                .iter()
+                .map(|r| r.try_get(1))
+                .collect::<std::result::Result<_, _>>()?;
+            assert_eq!(ids.len(), 500, "{settings}");
+            assert!(
+                ids.windows(2).all(|w| w[0] > w[1]),
+                "{settings}: not ordered"
+            );
+            for r in &rows {
+                assert_eq!(r.try_get::<_, i64>(0)?, tenant, "{settings}");
+            }
+            let policy = query(&c, POLICY_ONLY, &[Some(tenant.to_string())]).await?;
+            assert_eq!(policy.len(), blue_total, "{settings}");
+            for r in &policy {
+                assert_eq!(r.try_get::<_, i64>(0)?, tenant, "{settings}: policy leaked");
+            }
+            let plan: Vec<String> = query(
+                &c,
+                &format!("EXPLAIN (COSTS OFF, VERBOSE) {}", st.sql),
+                &params,
+            )
+            .await?
+            .iter()
+            .map(|r| r.try_get(0))
+            .collect::<std::result::Result<_, _>>()?;
+            assert_outer_set_config(&plan, &settings);
+            plans.insert(plan.join("\n"));
+        }
+    }
+    assert!(
+        plans.len() > 1,
+        "the toggles must change the plan: {plans:?}"
+    );
+    Ok(())
+}
+
+/// The top node is a nested loop whose first (outer) child is the `Result` computing `set_config`.
+fn assert_outer_set_config(plan: &[String], settings: &str) {
+    let shown = plan.join("\n");
+    assert!(
+        plan.first().is_some_and(|l| l.starts_with("Nested Loop")),
+        "{settings}\n{shown}"
+    );
+    let outer = plan.iter().position(|l| l.trim_start().starts_with("->"));
+    let outer = outer.and_then(|i| plan.get(i..));
+    let Some([node, output, ..]) = outer else {
+        panic!("{settings}: no outer child\n{shown}");
+    };
+    assert!(node.contains("->  Result"), "{settings}\n{shown}");
+    assert!(
+        output.contains("Output: set_config("),
+        "{settings}\n{shown}"
+    );
+}

@@ -93,7 +93,9 @@ pub enum Cond {
     /// Renders `(<c>) IS NOT TRUE`, never a bare `NOT`. Filters are two-valued: `Not(owner = 7)` keeps
     /// rows where `owner` is NULL, matching `Ne` (`IS DISTINCT FROM`). `Not` of a constant folds.
     Not(Box<Cond>),
-    /// `EXISTS (SELECT 1 FROM <table> WHERE <table>.tenant_id = $tenant AND <join> AND <filter>)`.
+    /// `EXISTS (SELECT 1 FROM <table> AS <alias> WHERE <alias>.tenant_id = $tenant AND
+    /// <alias>.tenant_id = <outer>.tenant_id AND <join> AND <filter>)`, where `<outer>` is the nearest
+    /// enclosing alias. The tenant join lets the planner use the composite keys.
     Exists(Box<Exists>),
 }
 
