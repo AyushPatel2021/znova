@@ -51,7 +51,7 @@ frontend exists, and are listed here before the backend is declared done:
 | `@znova/sdk`, `spec/`, contract test | merged (#1, 436dc26) |
 | `zn-sql::ddl` + `zn-schema` planner, grants, `AppRole` | merged (#2, b256568) |
 | `znova.in` coming-soon page (`deploy/landing/`), VM cleaned of old deploys | done |
-| Batch B: `zn-runtime` | PR #3: both review rounds fixed, CI green; a focused re-check (review-runtime-2) was running at stop; merge after it |
+| Batch B: `zn-runtime` | merged (#3). Follow-ups: parsed-JSON memory vs output_bytes (from_js.rs:60), clear the pending exception on detached typed arrays (from_js.rs:258), cap error message/stack size, multi-line allow scan + every workspace member in check_repo, clamp pool threads on >64 cores, document the interrupt-check overrun, stop at the first extra result key; split call.rs (497 lines) |
 | Batch B: `zn-auth` | PR #4: all security-review fixes in (0db399e), CI green; run a focused re-check of the 3 must-fixes, then merge FIRST (it adds the axum wrapper rule) |
 | Batch B: `zn-server` | PR #6 (squashed `feat/zn-server`; #5 closed for a secret-shaped literal): review found 2 must-fix + 9 should-fix, list in notes/handoff/server-core.md; after auth merges: merge main, wire zn-auth (3 framework migrations), switch auth's FrameworkMigration copy to zn_sql::ddl |
 
