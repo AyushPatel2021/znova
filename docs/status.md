@@ -65,7 +65,8 @@ frontend exists, and are listed here before the backend is declared done:
    preferences for dock, widgets and layouts), install/upgrade end to end with the migration executor.
 4. Batch D: platform (jobs, files, mail, PDF, sequences, money/i18n, audit/history, webhooks, search
    providers for the launcher, AI + MCP).
-5. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
+5. Design prototype (in progress, alongside backend work): rebuild the home per docs/design.md "Home screen v2" once the owner's AI wallpaper is in `design/desktop/assets/wallpapers/`; the design agent's branch has the file split and the first fixes (handoff in notes/handoff/design-proto.md).
+6. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
    client, then `zn ui`; then the held UI-realtime functions.
 
 ## Decisions made during batch A reviews (recorded or to record on merge)
