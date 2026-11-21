@@ -51,7 +51,9 @@ frontend exists, and are listed here before the backend is declared done:
 | `@znova/sdk`, `spec/`, contract test | merged (#1, 436dc26) |
 | `zn-sql::ddl` + `zn-schema` planner, grants, `AppRole` | merged (#2, b256568) |
 | `znova.in` coming-soon page (`deploy/landing/`), VM cleaned of old deploys | done |
-| Batch B (2026-11-21, stopped at the usage limit): `zn-server`, `zn-auth`, `zn-runtime` | designs settled, no code merged; runtime scaffold staged in its worktree; handoffs with lead decisions in `notes/handoff/{server-core,auth-core,runtime-core}.md` |
+| Batch B: `zn-runtime` | PR #3: both review rounds fixed, CI green; a focused re-check (review-runtime-2) was running at stop; merge after it |
+| Batch B: `zn-auth` | PR #4: all security-review fixes in (0db399e), CI green; run a focused re-check of the 3 must-fixes, then merge FIRST (it adds the axum wrapper rule) |
+| Batch B: `zn-server` | PR #6 (squashed `feat/zn-server`; #5 closed for a secret-shaped literal): review found 2 must-fix + 9 should-fix, list in notes/handoff/server-core.md; after auth merges: merge main, wire zn-auth (3 framework migrations), switch auth's FrameworkMigration copy to zn_sql::ddl |
 
 ## Next, in order (resume here)
 
