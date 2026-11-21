@@ -1,0 +1,134 @@
+/* znova landing. Tokens first; components use tokens only. */
+:root {
+  --z-color-night: #140b2e;
+  --z-color-dusk: #3b1a6b;
+  --z-color-violet: #7c4dff;
+  --z-color-rose: #ff7ab6;
+  --z-color-text: #f4f0ff;
+  --z-color-text-dim: #c9bfe8;
+  --z-color-live: #6ef2b8;
+  --z-glass-fill: rgb(255 255 255 / 0.08);
+  --z-glass-edge: rgb(255 255 255 / 0.18);
+  --z-glass-blur: 18px;
+  --z-radius-lg: 28px;
+  --z-space-2: 0.5rem;
+  --z-space-3: 0.75rem;
+  --z-space-4: 1rem;
+  --z-space-6: 1.5rem;
+  --z-space-8: 2rem;
+  --z-font: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif;
+  --z-motion-slow: 24s;
+}
+
+* { box-sizing: border-box; margin: 0; }
+
+body {
+  min-height: 100svh;
+  display: grid;
+  place-items: center;
+  grid-template-rows: 1fr auto;
+  padding: var(--z-space-6);
+  font-family: var(--z-font);
+  color: var(--z-color-text);
+  background: linear-gradient(180deg, var(--z-color-night) 0%, var(--z-color-dusk) 70%, #5a2a7a 100%);
+  overflow: hidden;
+}
+
+.sky { position: fixed; inset: 0; z-index: -1; }
+
+.glow {
+  position: absolute;
+  width: 60vmax;
+  height: 60vmax;
+  border-radius: 50%;
+  filter: blur(80px);
+  opacity: 0.55;
+  will-change: transform;
+  animation: drift var(--z-motion-slow) ease-in-out infinite alternate;
+}
+
+.glow-a { background: var(--z-color-violet); top: -25vmax; left: -15vmax; }
+.glow-b { background: var(--z-color-rose); bottom: -30vmax; right: -20vmax; animation-delay: -12s; opacity: 0.35; }
+
+.ridge {
+  position: absolute;
+  inset: auto 0 0 0;
+  height: 32vh;
+  background: linear-gradient(180deg, transparent, rgb(10 5 25 / 0.85));
+  clip-path: polygon(0 60%, 12% 35%, 24% 55%, 38% 20%, 52% 50%, 66% 28%, 80% 52%, 92% 34%, 100% 48%, 100% 100%, 0 100%);
+}
+
+@keyframes drift {
+  from { transform: translate3d(0, 0, 0) scale(1); }
+  to { transform: translate3d(6vmax, 4vmax, 0) scale(1.12); }
+}
+
+.card {
+  max-width: 34rem;
+  padding: var(--z-space-8);
+  border-radius: var(--z-radius-lg);
+  background: var(--z-glass-fill);
+  border: 1px solid var(--z-glass-edge);
+  backdrop-filter: blur(var(--z-glass-blur)) saturate(140%);
+  box-shadow: 0 30px 80px rgb(0 0 0 / 0.35), inset 0 1px 0 rgb(255 255 255 / 0.12);
+  text-align: center;
+}
+
+.mark {
+  font-size: 1.05rem;
+  font-weight: 700;
+  letter-spacing: 0.32em;
+  text-transform: lowercase;
+  color: var(--z-color-text-dim);
+  margin-bottom: var(--z-space-4);
+}
+
+.title {
+  font-size: clamp(1.6rem, 4.5vw, 2.4rem);
+  line-height: 1.15;
+  font-weight: 700;
+  margin-bottom: var(--z-space-4);
+}
+
+.lede {
+  font-size: 1rem;
+  line-height: 1.6;
+  color: var(--z-color-text-dim);
+  margin-bottom: var(--z-space-6);
+}
+
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--z-space-2);
+  padding: var(--z-space-2) var(--z-space-4);
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.1);
+  font-weight: 600;
+  font-size: 0.95rem;
+}
+
+.dot {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: var(--z-color-live);
+  box-shadow: 0 0 12px var(--z-color-live);
+}
+
+.foot {
+  display: flex;
+  gap: var(--z-space-3);
+  align-items: center;
+  font-size: 0.85rem;
+  color: var(--z-color-text-dim);
+  padding-top: var(--z-space-6);
+}
+
+.link { color: var(--z-color-text); text-decoration: none; border-bottom: 1px solid var(--z-glass-edge); }
+.link:hover, .link:focus-visible { border-bottom-color: var(--z-color-text); }
+.link:focus-visible { outline: 2px solid var(--z-color-violet); outline-offset: 4px; border-radius: 4px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .glow { animation: none; }
+}

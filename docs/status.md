@@ -40,34 +40,32 @@ frontend exists, and are listed here before the backend is declared done:
 
 ## Phase
 
-**Phase 0: framework core, batch A.** Stopped 2026-11-20 at the usage limit, at a clean fix point. Nothing
-from batch A is merged into `main` yet. Every branch below lives in `.claude/worktrees/agent-<id>`; its
-`HANDOFF.md` is there and copied to `notes/handoff/<name>.md` (private research repo).
+**Phase 0 batch A: done 2026-11-21.** Every piece is on `main`, reviewed and green in CI.
 
-| Piece | Branch | State |
-|---|---|---|
-| Repo foundation, gates, CI (Rust, TS, cargo-deny), agents, skills, `zn_app` role | main | done |
-| Contracts: manifest (defaults omitted), filter AST, physical names incl. PK and sequence, catalog keys | main | done |
-| `zn-sql` renderer, params, decode, `Db`/`Tx`, admin + `zn-testkit` | main | merged 2026-11-21 (62cf9d8) |
-| `@znova/sdk` + `spec/` + contract test | main | merged 2026-11-21 (#1, 436dc26): sandboxed build, lockfile ids, spec and contract test |
-| `zn-engine` registry, `zn check`, compiler | main | merged 2026-11-21: all 17 review items, monotonic access, caller API `scope`/`scope_json`/`access` |
-| `zn-sql::ddl` + `zn-schema` planner | `worktree-agent-ad6910e706a23ffd7` | review fixes and the sql-core follow-ups done (TENANT_POLICY_EXPR, live test on zn-testkit, planned GRANTs); all gates green, ready to merge |
+| Piece | State |
+|---|---|
+| Repo foundation, gates, CI (Rust, TS, cargo-deny), agents, skills, `zn_app` role | done |
+| Contracts: manifest, filter AST, physical names (incl. PK and sequence), catalog keys | done |
+| `zn-sql` renderer, params, decode, `Db`/`Tx`, `admin` feature + `zn-testkit` | merged (62cf9d8) |
+| `zn-engine` registry, `zn check`, filter/access/order compiler | merged (7a7150a) |
+| `@znova/sdk`, `spec/`, contract test | merged (#1, 436dc26) |
+| `zn-sql::ddl` + `zn-schema` planner, grants, `AppRole` | merged (#2, b256568) |
+| `znova.in` coming-soon page (`deploy/landing/`), VM cleaned of old deploys | done |
 
 ## Next, in order (resume here)
 
-1. Read `notes/handoff/{sql-core,sdk-ts,engine-core,schema-planner}.md` and the two reviewers' final
-   findings (in the lead handoff `notes/handoff/main.md`).
-2. Fix sql-core's review items (must-fix first), then merge it (`merge-branch` skill). Its RLS policy
-   expression becomes a `pub const` contract in zn-sql that the schema planner uses (review item 12).
-3. Merge the schema planner (PR #2: live test on `zn-testkit`, shared policy expression, planned
-   GRANTs are done there).
-4. After merges: tighten the guard so the banned contact word also matches inside identifiers
-   (`contacts_<word>`; `\b` misses it after `_`); add `docs/design.md` to CLAUDE.md "Start here" and the
-   structure docs list; `Catalog` iterator for retired-name reuse.
-5. Batch B: `zn-server` (HTTP API, login, sessions, tenant routing), `zn` CLI, QuickJS logic bridge.
-6. Batch C: module `base`, install/upgrade end to end. Batch D: platform (jobs, files, mail, PDF,
-   sequences, money/i18n, audit/history, webhooks, AI + MCP).
-7. `zn ui` (own Chrome DevTools driver), when the client first renders.
+1. Batch B (rust-builder agents, PR flow): `zn-server` (HTTP API: generic search/read/create/update/
+   delete/group/action endpoints through the engine's `scope` path, login and sessions, tenant routing,
+   security headers), the `zn` CLI (`new`, `build` wrapping zn-build, `check --json`, `plan`, `migrate`,
+   `serve`, `test`), and the QuickJS logic bridge `zn-runtime` (decisions 2.1).
+2. Small follow-ups: `physical::Catalog` iterator (retired-name reuse), a producer for `Plan.warnings`,
+   bundle `spec/manifest.schema.json` with the SDK, register the self-hosted CI runner (`ZN_RUNNER`).
+3. Batch C: module `base` (users, roles, companies, currencies, countries, languages, units, user
+   preferences for dock, widgets and layouts), install/upgrade end to end with the migration executor.
+4. Batch D: platform (jobs, files, mail, PDF, sequences, money/i18n, audit/history, webhooks, search
+   providers for the launcher, AI + MCP).
+5. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
+   client, then `zn ui`; then the held UI-realtime functions.
 
 ## Decisions made during batch A reviews (recorded or to record on merge)
 

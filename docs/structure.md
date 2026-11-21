@@ -67,7 +67,7 @@ znova/
   e2e/                          ○ Playwright journeys
   evals/                        ○ AI authoring and agent evals
   docs/                         decisions.md, structure.md, guide/ (hand-written), generated/ (ignored)
-  deploy/                       ○ Containerfile, self-host compose, cluster manifests
+  deploy/                       ● landing/ (the znova.in coming-soon page); ○ Containerfile, self-host compose, cluster manifests
 ```
 
 ## 3. Anatomy of a module
