@@ -85,6 +85,19 @@ from batch A is merged into `main` yet. Every branch below lives in `.claude/wor
 - The RLS tenant setting cannot share an implicit transaction with the statement through the Postgres
   client's public API: every call sends its own Sync. Reads use a single statement that sets the tenant
   in a subquery; writes use a short explicit transaction (they need one for the outbox row anyway).
+  Proved as `zn_app` in `crates/zn-sql/tests/rls.rs` (also 400 pipelined reads for two tenants on one
+  connection) and `tests/plans.rs` (thousands of rows, planner settings toggled, plan shape checked).
+- Measured 2026-11-21 on the dev laptop under load (`cargo run -p zn-sql --release --example measure`):
+  bare round trip 94-130 us; scoped read (one statement) 340-590 us sequential, 125-175 us/op at 32
+  concurrent tasks; the same read as BEGIN/SELECT/COMMIT 465-740 us and 140-230 us/op; a write
+  transaction with one insert 1.3-2.1 ms sequential (commit flush), 0.45-0.65 ms/op concurrent. Server
+  time of the read is about 0.11 ms warm (0.075 ms planning), so a per-connection statement cache and
+  a client-side profile are the next speed levers. Cloning a 20k-row test database: WAL_LOG 76-246 ms,
+  FILE_COPY 87-387 ms; the testkit uses WAL_LOG.
+- `set_config` is parallel-unsafe, so scoped reads never get a parallel plan; large reports may want
+  the transaction path instead.
+- Tests in other crates use `zn_testkit::TestDb` inside one `zn_sql::block_on` around the test body,
+  so they need no tokio dependency.
 - The development database role is a superuser, which bypasses RLS: isolation tests must run as a
   non-superuser role.
 - Cargo honours the 7-day cooldown only on the pinned toolchain; build inside the repo.
