@@ -217,6 +217,20 @@ async fn rollback_and_drop_both_discard() -> Result {
 }
 
 #[tokio::test]
+async fn zero_writers_still_allow_one_transaction() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let mut config = DbConfig::new(t.app_url());
+    config.readers = 0;
+    config.writers = 0;
+    let db = Db::connect(&config).await?;
+    let tx = db.begin(TenantId(1)).await?;
+    tx.insert(&insert(1, &["zero@a"])).await?;
+    tx.commit().await?;
+    assert_eq!(emails(&db, 1).await?.len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
 async fn writers_are_leased_one_transaction_at_a_time() -> Result {
     let t = TestDb::new("sql", &setup()).await?;
     let mut config = DbConfig::new(t.app_url());

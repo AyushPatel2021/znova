@@ -3,8 +3,8 @@
 //! Results arrive in the binary format. Exact types become the same strings [`Value`] uses on the way
 //! in: `numeric` as its canonical decimal text (`-12.3400`, the scale kept), `date` as `YYYY-MM-DD`,
 //! `timestamptz` as RFC 3339 in UTC (`2026-11-20T09:30:00.25Z`, fraction trimmed). A value with no
-//! such form (NaN or infinite numeric, infinite or BC dates) is a decode error rather than a string
-//! that would not read back.
+//! such form (NaN or infinite numeric, infinite dates, years before 1 or after 9999) is a decode error
+//! rather than a string that would not read back.
 
 use std::error::Error;
 use std::fmt::Write as _;
@@ -157,8 +157,8 @@ fn civil(days: i64) -> (i64, i64, i64) {
 
 fn ymd(days_since_pg_epoch: i64) -> Result<String, BoxError> {
     let (y, m, d) = civil(days_since_pg_epoch + PG_EPOCH_DAYS);
-    if y < 1 {
-        return Err("dates before year 1 have no ISO form here".into());
+    if !(1..=9999).contains(&y) {
+        return Err("dates outside years 1 to 9999 have no four-digit ISO form".into());
     }
     Ok(format!("{y:04}-{m:02}-{d:02}"))
 }
@@ -243,7 +243,10 @@ mod tests {
         assert_eq!(date(-730_119).ok(), Some("0001-01-01".into()));
         assert!(date(-730_120).is_err());
         assert_eq!(date(2_920_000).ok(), Some("9994-09-09".into()));
-        assert_eq!(date(3_000_000).ok(), Some("10213-09-21".into()));
+        // 9999-12-31 is the last day with a four-digit year.
+        assert_eq!(date(2_921_939).ok(), Some("9999-12-31".into()));
+        assert!(date(2_921_940).is_err());
+        assert!(date(3_000_000).is_err());
         assert!(date(i32::MAX).is_err());
         assert!(date(i32::MIN).is_err());
     }

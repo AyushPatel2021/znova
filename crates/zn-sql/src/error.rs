@@ -88,7 +88,9 @@ pub enum DbError {
     Connect(String),
     /// `ZN-S321`: the server rejected a statement. `sqlstate` is the five-character Postgres code
     /// (`23505` unique violation, `42501` insufficient privilege, ...); `constraint` names the violated
-    /// constraint when there is one. The message never carries bound values or row detail.
+    /// constraint when there is one. The message never carries bound values or row detail: the
+    /// server's detail is never kept, and for data exceptions (SQLSTATE class `22`, whose server
+    /// messages quote the offending input) the message is replaced by a generic text.
     Query {
         sqlstate: Option<String>,
         constraint: Option<String>,
@@ -175,11 +177,14 @@ impl From<RenderError> for DbError {
 impl From<tokio_postgres::Error> for DbError {
     fn from(e: tokio_postgres::Error) -> Self {
         match e.as_db_error() {
-            Some(db) => Self::Query {
-                sqlstate: Some(db.code().code().to_owned()),
-                constraint: db.constraint().map(str::to_owned),
-                message: db.message().to_owned(),
-            },
+            Some(db) => {
+                let sqlstate = db.code().code();
+                Self::Query {
+                    sqlstate: Some(sqlstate.to_owned()),
+                    constraint: db.constraint().map(str::to_owned),
+                    message: safe_message(sqlstate, db.message()),
+                }
+            }
             None if e.is_closed() => Self::Connect(e.to_string()),
             None => Self::Query {
                 sqlstate: None,
@@ -187,6 +192,16 @@ impl From<tokio_postgres::Error> for DbError {
                 message: e.to_string(),
             },
         }
+    }
+}
+
+/// The server's message, unless it may echo a bound value: data exceptions (class `22`, e.g.
+/// `invalid input syntax for type numeric: "..."`) get a generic text instead.
+fn safe_message(sqlstate: &str, message: &str) -> String {
+    if sqlstate.starts_with("22") {
+        "a value is invalid for its type or out of range (data exception)".to_owned()
+    } else {
+        message.to_owned()
     }
 }
 
@@ -218,6 +233,14 @@ mod tests {
         }
         codes.dedup();
         assert_eq!(codes.len(), all.len());
+    }
+
+    #[test]
+    fn data_exception_messages_never_echo_values() {
+        let echoed = r#"invalid input syntax for type numeric: "4111-1111""#;
+        assert!(!safe_message("22P02", echoed).contains("4111"));
+        assert!(!safe_message("22003", echoed).contains("4111"));
+        assert_eq!(safe_message("23505", "duplicate key"), "duplicate key");
     }
 
     #[test]

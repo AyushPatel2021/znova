@@ -12,6 +12,7 @@
 //! Nothing here ever sets the tenant at session level; [`Db::check_no_session_tenant`] proves it on
 //! the live connections. Every connection runs with `TimeZone=UTC`.
 
+mod redact;
 mod tx;
 
 use std::future::Future;
@@ -28,21 +29,22 @@ pub use tx::Tx;
 
 use crate::decode::Cell;
 use crate::error::DbError;
-use crate::param::Param;
+use crate::param::texts;
 use crate::query::{Aggregate, Select, Statement, TenantId, Value};
 use crate::render;
 
 /// One result row, values in select-list order; `None` is SQL NULL.
 pub type Row = Vec<Option<Value>>;
 
-/// How to reach the database and how many connections to keep.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// How to reach the database and how many connections to keep. `Debug` hides the password.
+#[derive(Clone, PartialEq, Eq)]
 pub struct DbConfig {
     /// A libpq-style connection string: `host=... port=... user=... dbname=...` or a `postgresql://` URL.
     pub url: String,
     /// Shared connections for reads (at least one is kept).
     pub readers: usize,
-    /// Connections leased to write transactions; also the most transactions open at once.
+    /// Connections leased to write transactions (at least one is kept); also the most transactions
+    /// open at once.
     pub writers: usize,
 }
 
@@ -55,6 +57,16 @@ impl DbConfig {
             readers: 2,
             writers: 4,
         }
+    }
+}
+
+impl std::fmt::Debug for DbConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbConfig")
+            .field("url", &redact::redact_password(&self.url))
+            .field("readers", &self.readers)
+            .field("writers", &self.writers)
+            .finish()
     }
 }
 
@@ -125,24 +137,26 @@ pub(crate) async fn open(config: &Config) -> Result<Client, DbError> {
     Ok(client)
 }
 
+/// Every parameter is declared `text`; the cast in the SQL gives it its type.
+fn text_params(texts: &[Option<String>]) -> Vec<(&(dyn ToSql + Sync), Type)> {
+    texts
+        .iter()
+        .map(|t| (t as &(dyn ToSql + Sync), Type::TEXT))
+        .collect()
+}
+
 /// Runs a rendered statement and decodes every row.
 pub(crate) async fn run(client: &Client, st: &Statement) -> Result<Vec<Row>, DbError> {
-    let binds: Vec<(Param, Type)> = st.params.iter().map(|p| Param::bind(p.as_ref())).collect();
-    let refs: Vec<(&(dyn ToSql + Sync), Type)> = binds
-        .iter()
-        .map(|(p, t)| (p as &(dyn ToSql + Sync), t.clone()))
-        .collect();
+    let texts = texts(&st.params);
+    let refs = text_params(&texts);
     let rows = client.query_typed(&st.sql, &refs).await?;
     rows.iter().map(decode_row).collect()
 }
 
 /// Runs a rendered statement that returns no rows; returns the affected row count.
 pub(crate) async fn execute(client: &Client, st: &Statement) -> Result<u64, DbError> {
-    let binds: Vec<(Param, Type)> = st.params.iter().map(|p| Param::bind(p.as_ref())).collect();
-    let refs: Vec<(&(dyn ToSql + Sync), Type)> = binds
-        .iter()
-        .map(|(p, t)| (p as &(dyn ToSql + Sync), t.clone()))
-        .collect();
+    let texts = texts(&st.params);
+    let refs = text_params(&texts);
     Ok(client.execute_typed(&st.sql, &refs).await?)
 }
 
@@ -197,8 +211,10 @@ impl Db {
         for _ in 0..config.readers.max(1) {
             readers.push(Mutex::new(Arc::new(open(&pg).await?)));
         }
-        let mut idle = Vec::with_capacity(config.writers);
-        for _ in 0..config.writers {
+        // Zero writers would make every `begin` wait forever.
+        let writers = config.writers.max(1);
+        let mut idle = Vec::with_capacity(writers);
+        for _ in 0..writers {
             idle.push(open(&pg).await?);
         }
         Ok(Self {
@@ -207,8 +223,8 @@ impl Db {
                 readers,
                 next: AtomicUsize::new(0),
                 idle: Mutex::new(idle),
-                permits: Arc::new(Semaphore::new(config.writers)),
-                writers: config.writers,
+                permits: Arc::new(Semaphore::new(writers)),
+                writers,
             }),
         })
     }
@@ -317,6 +333,18 @@ mod tests {
             parse_config("host=localhost port=notaport"),
             Err(DbError::Connect(_))
         ));
+    }
+
+    #[test]
+    fn debug_hides_the_password() {
+        let mut c = DbConfig::new("host=h password=secret");
+        c.writers = 0;
+        let shown = format!("{c:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(
+            shown.contains("password=***") && shown.contains("writers: 0"),
+            "{shown}"
+        );
     }
 
     #[test]

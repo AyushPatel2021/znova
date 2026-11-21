@@ -138,23 +138,11 @@ async fn dates_and_instants_read_back_to_the_same_value() -> Result {
     owner_rows(
         &t,
         "due",
-        &[
-            "0001-01-01",
-            "1999-12-31",
-            "2000-02-29",
-            "9999-12-31",
-            "12345-06-07",
-        ],
+        &["0001-01-01", "1999-12-31", "2000-02-29", "9999-12-31"],
     )
     .await?;
     let dates = firsts(t.db().select(&items(9, &["due"], Cond::True)).await?);
-    let want = [
-        "0001-01-01",
-        "1999-12-31",
-        "2000-02-29",
-        "9999-12-31",
-        "12345-06-07",
-    ];
+    let want = ["0001-01-01", "1999-12-31", "2000-02-29", "9999-12-31"];
     assert_eq!(
         dates,
         want.iter()
@@ -228,6 +216,8 @@ async fn values_without_a_string_form_are_decode_errors() -> Result {
         ("due", "infinity"),
         ("due", "0044-03-15 BC"),
         ("seen", "-infinity"),
+        ("due", "12345-06-07"),
+        ("seen", "10000-01-01 00:00:00+00"),
     ] {
         let t = TestDb::new("sql", &setup()).await?;
         owner_rows(&t, column, &[literal]).await?;
@@ -238,5 +228,29 @@ async fn values_without_a_string_form_are_decode_errors() -> Result {
         );
         assert_eq!(err.map(|e| e.code()), Some("ZN-S322"));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_values_are_not_echoed_in_errors() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let tx = t.db().begin(TenantId(9)).await?;
+    let err = tx
+        .insert(&Insert {
+            tenant: TenantId(9),
+            table: id("demo_item"),
+            columns: vec![id("amount")],
+            rows: vec![vec![Some(Value::Decimal("4111-1111-secret".into()))]],
+            returning: vec![],
+        })
+        .await
+        .err();
+    assert_eq!(err.as_ref().and_then(DbError::sqlstate), Some("22P02"));
+    let shown = err.map_or_else(String::new, |e| e.to_string());
+    assert!(
+        !shown.contains("4111") && !shown.contains("secret"),
+        "{shown}"
+    );
+    tx.rollback().await?;
     Ok(())
 }

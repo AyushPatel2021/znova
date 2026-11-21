@@ -1,18 +1,15 @@
 //! Binding [`Value`]s as statement parameters.
 //!
-//! Every parameter is sent in the text format and every placeholder in the SQL carries an explicit cast
-//! (`$3::numeric`), so the server parses each value with the type's own input function. That keeps
-//! decimals, dates and instants exact strings end to end and needs no binary codecs on the way in.
+//! Every parameter is declared `text` and carries the value's text form; every placeholder in the
+//! SQL has a fixed explicit cast (`$3::numeric`), so the server parses each value with the type's own
+//! input function. That keeps decimals, dates and instants exact strings end to end and needs no
+//! codecs of our own on the way in: the client's built-in `text` binding is all that is used.
 
-use std::error::Error;
 use std::fmt::Write as _;
-
-use tokio_postgres::types::private::BytesMut;
-use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
 
 use crate::query::Value;
 
-/// The kind of a value, which fixes its SQL cast and parameter type.
+/// The kind of a value, which fixes its SQL cast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Bool,
@@ -50,19 +47,6 @@ impl Kind {
             Self::Date => "date",
             Self::Timestamp => "timestamptz",
             Self::Json => "jsonb",
-        }
-    }
-
-    fn param_type(self) -> Type {
-        match self {
-            Self::Bool => Type::BOOL,
-            Self::Int => Type::INT8,
-            Self::Float => Type::FLOAT8,
-            Self::Text => Type::TEXT,
-            Self::Decimal => Type::NUMERIC,
-            Self::Date => Type::DATE,
-            Self::Timestamp => Type::TIMESTAMPTZ,
-            Self::Json => Type::JSONB,
         }
     }
 }
@@ -123,42 +107,9 @@ pub(crate) fn id_array_text(ids: &[i64]) -> String {
     out
 }
 
-/// A parameter on the wire: the value's text form, or NULL.
-#[derive(Debug)]
-pub(crate) struct Param(Option<String>);
-
-impl Param {
-    /// The parameter and the type declared for it in the Parse message. NULL is declared `text`; the
-    /// cast in the SQL gives it its real type.
-    pub(crate) fn bind(v: Option<&Value>) -> (Self, Type) {
-        match v {
-            Some(v) => (Self(Some(text(v))), Kind::of(v).param_type()),
-            None => (Self(None), Type::TEXT),
-        }
-    }
-}
-
-impl ToSql for Param {
-    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
-        match &self.0 {
-            Some(s) => {
-                out.extend_from_slice(s.as_bytes());
-                Ok(IsNull::No)
-            }
-            None => Ok(IsNull::Yes),
-        }
-    }
-
-    /// Text input accepts every type, which is the point: the server's parser does the conversion.
-    fn accepts(_: &Type) -> bool {
-        true
-    }
-
-    fn encode_format(&self, _: &Type) -> Format {
-        Format::Text
-    }
-
-    to_sql_checked!();
+/// The text forms of a statement's parameters, `None` for NULL, all bound as `text`.
+pub(crate) fn texts(params: &[Option<Value>]) -> Vec<Option<String>> {
+    params.iter().map(|p| p.as_ref().map(text)).collect()
 }
 
 #[cfg(test)]
@@ -184,24 +135,21 @@ mod tests {
     #[test]
     fn kinds_and_casts() {
         let all = [
-            (Value::Bool(true), "bool", Type::BOOL),
-            (Value::Int(1), "int8", Type::INT8),
-            (Value::Float(1.0), "float8", Type::FLOAT8),
-            (Value::Text(String::new()), "text", Type::TEXT),
-            (Value::Decimal("1".into()), "numeric", Type::NUMERIC),
-            (Value::Date("2026-01-01".into()), "date", Type::DATE),
+            (Value::Bool(true), "bool"),
+            (Value::Int(1), "int8"),
+            (Value::Float(1.0), "float8"),
+            (Value::Text(String::new()), "text"),
+            (Value::Decimal("1".into()), "numeric"),
+            (Value::Date("2026-01-01".into()), "date"),
             (
                 Value::Timestamp("2026-01-01T00:00:00Z".into()),
                 "timestamptz",
-                Type::TIMESTAMPTZ,
             ),
-            (Value::Json(serde_json::Value::Null), "jsonb", Type::JSONB),
+            (Value::Json(serde_json::Value::Null), "jsonb"),
         ];
-        for (v, cast, ty) in all {
+        for (v, cast) in all {
             assert_eq!(Kind::of(&v).cast(), cast);
-            assert_eq!(Param::bind(Some(&v)).1, ty);
         }
-        assert_eq!(Param::bind(None).1, Type::TEXT);
     }
 
     #[test]
@@ -218,15 +166,10 @@ mod tests {
     }
 
     #[test]
-    fn params_encode_as_text_or_null() {
-        let mut buf = BytesMut::new();
-        let (p, ty) = Param::bind(Some(&Value::Int(7)));
-        assert!(matches!(p.encode_format(&ty), Format::Text));
-        assert!(Param::accepts(&Type::POINT));
-        assert!(matches!(p.to_sql(&ty, &mut buf), Ok(IsNull::No)));
-        assert_eq!(&buf[..], b"7");
-        let (n, ty) = Param::bind(None);
-        assert!(matches!(n.to_sql(&ty, &mut buf), Ok(IsNull::Yes)));
-        assert!(matches!(n.to_sql_checked(&ty, &mut buf), Ok(IsNull::Yes)));
+    fn params_are_text_or_null() {
+        assert_eq!(
+            texts(&[Some(Value::Int(7)), None, Some(Value::Bool(true))]),
+            vec![Some("7".to_owned()), None, Some("true".to_owned())]
+        );
     }
 }
