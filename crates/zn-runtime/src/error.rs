@@ -100,6 +100,12 @@ pub const MAX_FRAMES: usize = 32;
 /// Longer messages are cut at a character boundary and end in `...`.
 pub const MAX_MESSAGE: usize = 1024;
 
+/// At most this many bytes of an engine stack trace are read; frames past it are dropped.
+pub const MAX_STACK: usize = 64 << 10;
+
+/// Longer function and file names in a [`Frame`] are cut like messages.
+pub const MAX_NAME: usize = 256;
+
 impl LogicError {
     #[must_use]
     pub fn new(code: LogicCode, message: impl Into<String>) -> Self {
@@ -143,20 +149,37 @@ impl fmt::Display for LogicError {
 
 impl std::error::Error for LogicError {}
 
-fn cap(mut message: String) -> String {
+fn cap(message: String) -> String {
     if message.len() > MAX_MESSAGE {
-        let mut end = MAX_MESSAGE - 3;
-        while !message.is_char_boundary(end) {
-            end -= 1;
-        }
-        message.truncate(end);
-        message.push_str("...");
+        capped(&message, MAX_MESSAGE)
+    } else {
+        message
     }
-    message
+}
+
+/// `text` when it has at most `max` bytes (`max` at least 3), else its longest prefix that leaves room
+/// for `...`, cut at a character boundary, followed by `...`.
+pub(crate) fn capped(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut cut = prefix(text, max.saturating_sub(3)).to_owned();
+    cut.push_str("...");
+    cut
+}
+
+/// The longest prefix of `text` with at most `max` bytes that ends at a character boundary.
+pub(crate) fn prefix(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// Parses an engine stack trace of lines `at name (file:line:col)` or `at file:line:col`. Frames without
-/// a position (native code) are skipped; at most [`MAX_FRAMES`] are kept.
+/// a position (native code) are skipped; at most [`MAX_FRAMES`] are kept, names are cut to [`MAX_NAME`]
+/// bytes.
 #[must_use]
 pub fn parse_stack(stack: &str) -> Vec<Frame> {
     stack
@@ -169,7 +192,7 @@ pub fn parse_stack(stack: &str) -> Vec<Frame> {
 fn parse_frame(line: &str) -> Option<Frame> {
     let rest = line.trim().strip_prefix("at ")?;
     let (function, location) = match rest.strip_suffix(')').and_then(|r| r.rsplit_once(" (")) {
-        Some((name, loc)) => (Some(name.to_owned()), loc),
+        Some((name, loc)) => (Some(name), loc),
         None => (None, rest),
     };
     let (head, column) = location.rsplit_once(':')?;
@@ -178,8 +201,8 @@ fn parse_frame(line: &str) -> Option<Frame> {
         return None;
     }
     Some(Frame {
-        function,
-        file: file.to_owned(),
+        function: function.map(|f| capped(f, MAX_NAME)),
+        file: capped(file, MAX_NAME),
         line: line_no.parse().ok()?,
         column: column.parse().ok()?,
     })
@@ -264,5 +287,32 @@ mod tests {
             placed.to_string(),
             "ZN-L603 logic.error: boom (at a.js:3:5)"
         );
+    }
+
+    #[test]
+    fn prefixes_and_caps_end_at_char_boundaries() {
+        assert_eq!(prefix("abc", 5), "abc");
+        assert_eq!(prefix("abc", 2), "ab");
+        assert_eq!(prefix("aé", 2), "a");
+        assert_eq!(prefix("é", 0), "");
+        assert_eq!(capped("abcdef", 6), "abcdef");
+        assert_eq!(capped("abcdefg", 6), "abc...");
+        assert_eq!(capped("ééé", 5), "é...");
+        assert_eq!(capped("ééé", 4), "...");
+        assert_eq!(capped("aééé", 6), "aé...");
+    }
+
+    #[test]
+    fn long_frame_names_are_cut() {
+        let name = "f".repeat(MAX_NAME * 4);
+        let file = format!("{}.js", "d/".repeat(MAX_NAME));
+        let frames = parse_stack(&format!("at {name} ({file}:3:5)"));
+        let [frame] = frames.as_slice() else {
+            panic!("one frame: {frames:?}");
+        };
+        let function = frame.function.as_deref().unwrap_or_default();
+        assert_eq!((function.len(), frame.file.len()), (MAX_NAME, MAX_NAME));
+        assert!(function.ends_with("...") && frame.file.ends_with("..."));
+        assert_eq!((frame.line, frame.column), (3, 5));
     }
 }

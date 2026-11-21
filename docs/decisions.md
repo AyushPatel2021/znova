@@ -101,8 +101,15 @@ As built in `zn-runtime` (2026-11-21):
   is inside the engine (building input, calling, reading the result, reading an error's `message` and
   `stack`), and once it fires every further instruction is interrupted. Input objects have no prototype
   and are filled with defined properties, so no planted setter runs; `Object.freeze`/`isFrozen` are
-  taken before module code runs. `Limits::output_bytes` caps what is copied out (string bytes, JSON
-  text), and `Limits::max_cpu` caps the deadline a call may ask for.
+  taken before module code runs. `Limits::output_bytes` caps what is copied out (string and key bytes,
+  an upper bound of a JSON result's parsed size, all charged before copying; text must be valid
+  UTF-8), error messages and stacks are capped as they are read (an unpaired surrogate becomes
+  U+FFFD), and `Limits::max_cpu` caps the deadline a call may ask for.
+- **The deadline is polled, not preemptive:** QuickJS-ng checks it every 10,000 interpreter ticks, so
+  plain JavaScript stops about 0.1 ms after it, but one native builtin that never polls runs to its end
+  first (`JSON.stringify` of a 1.5-million-element array ran 0.75 s past a 10 ms deadline on the
+  development laptop). That overrun is bounded only by the runtime's memory limit; the killable worker
+  process is the hard limit. Details on `zn_runtime::Limits`.
 - **State between calls:** module-scope variables and changes a module makes to intrinsic prototypes
   persist across calls within one (tenant, module version) runtime; keeping logic free of such state is
   the author's responsibility (globals cannot be added: the global object is frozen). Prototypes are
@@ -113,11 +120,13 @@ As built in `zn-runtime` (2026-11-21):
   after a call (an out-of-memory error caught by the logic), is discarded, never reused. Memory is
   measured after a call that failed or took 250 us or more, and every 16th call, because measuring
   walks the heap (about 3.5 us on an idle runtime).
-- **Unsafe:** exactly two blocks, both in `crates/zn-runtime/src/quickjs/raw.rs`: loading bytecode,
+- **Unsafe:** exactly three blocks, all in `crates/zn-runtime/src/quickjs/raw.rs`: loading bytecode,
   which the engine trusts (only our own compile in this process makes a `Bytecode`, and it can never be
-  built from stored or received bytes), and copying output typed arrays into a `Vec` with no JavaScript
-  running meanwhile. The copy is unsafe in rquickjs, and the safe alternative, one property read per
-  element, costs about 1 ms per 10k-row column. `tools/check_repo.py` fails on `unsafe` anywhere else and
+  built from stored or received bytes); copying output typed arrays into a `Vec` with no JavaScript
+  running meanwhile (unsafe in rquickjs; the safe alternative, one property read per element, costs
+  about 1 ms per 10k-row column); and borrowing the bytes of an engine string's UTF-8 copy, because
+  `CString::as_str` assumes valid UTF-8 and an unpaired surrogate breaks that, so the bytes are
+  validated first. `tools/check_repo.py` fails on `unsafe` anywhere else and
   on any crate lint table other than the workspace's (zn-runtime's differs only in `unsafe_code = "deny"`
   and clippy `undocumented_unsafe_blocks = "deny"`).
 - **Pool:** a fixed set of engine threads; each (tenant, module) always runs on the same thread, one

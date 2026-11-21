@@ -48,6 +48,7 @@ macro_rules! adapter {
             case!(hostile::output_budget);
             case!(hostile::caught_out_of_memory);
             case!(hostile::deadline_is_clamped);
+            case!(hostile::long_error_text);
         }
     };
 }

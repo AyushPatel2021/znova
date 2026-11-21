@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use zn_runtime::{
     Batch, Call, Children, Column, ColumnType, Expect, Limits, LogicCode, LogicEngine,
-    LogicInstance, Output, Source, Values,
+    LogicInstance, MAX_MESSAGE, MAX_NAME, Output, Source, Values,
 };
 
 use crate::support::{column_of, columns, f64s, fails, limits, load, ok, qty_price, source, spec};
@@ -122,6 +122,29 @@ pub fn odd_results<E: LogicEngine>(engine: &E) {
         LogicCode::Contract,
     );
     assert!(err.message.contains("not JSON"), "{}", err.message);
+    // The first unexpected column met is reported; reading stops there.
+    let err = fails(
+        &mut logic,
+        &Call::new("extra_columns", input(), amount()),
+        LogicCode::Contract,
+    );
+    assert!(
+        err.message.contains("unexpected column \"zz\""),
+        "{}",
+        err.message
+    );
+    // A column over a detached buffer is refused, and the runtime keeps working.
+    let err = fails(
+        &mut logic,
+        &Call::new("detached", input(), amount()),
+        LogicCode::Contract,
+    );
+    assert!(err.message.contains("Float64Array"), "{}", err.message);
+    let out = ok(&mut logic, &Call::new("resizable", input(), amount()));
+    assert_eq!(
+        column_of(&out, "amount").values(),
+        &Values::F64(vec![4.0; 3])
+    );
 }
 
 /// A field may be named like an `Object.prototype` member; presence means an own property.
@@ -162,12 +185,24 @@ pub fn output_budget<E: LogicEngine>(engine: &E) {
         LogicCode::Contract,
     );
     assert!(err.message.contains("output budget"), "{}", err.message);
-    let err = fails(
-        &mut logic,
-        &Call::new("big_json", Batch::new(0), Expect::Json),
-        LogicCode::Contract,
-    );
-    assert!(err.message.contains("output budget"), "{}", err.message);
+    // A huge JSON text, a short one of many tiny values (the parsed value counts), a huge key.
+    let amount = || columns(&[spec("amount", ColumnType::F64, false)]);
+    for (function, expect) in [
+        ("big_json", Expect::Json),
+        ("tiny_values", Expect::Json),
+        ("long_key", amount()),
+    ] {
+        let err = fails(
+            &mut logic,
+            &Call::new(function, Batch::new(0), expect),
+            LogicCode::Contract,
+        );
+        assert!(
+            err.message.contains("output budget"),
+            "{function}: {}",
+            err.message
+        );
+    }
     assert!(!logic.poisoned());
 }
 
@@ -218,4 +253,29 @@ pub fn deadline_is_clamped<E: LogicEngine>(engine: &E) {
         Some(LogicCode::Input),
         "a zero limit would mean no limit"
     );
+}
+
+/// A huge error message and a huge function name in the stack come out capped.
+pub fn long_error_text<E: LogicEngine>(engine: &E) {
+    let mut logic = load(engine, "hostile.js");
+    let err = fails(
+        &mut logic,
+        &Call::new("long_message", Batch::new(0), Expect::Json),
+        LogicCode::Error,
+    );
+    assert_eq!(err.message.len(), MAX_MESSAGE);
+    assert!(err.message.starts_with("mmm") && err.message.ends_with("..."));
+    let err = fails(
+        &mut logic,
+        &Call::new("long_name", Batch::new(0), Expect::Json),
+        LogicCode::Error,
+    );
+    assert_eq!(err.message, "deep");
+    let top = err.stack.first().expect("the throwing frame");
+    let function = top.function.as_deref().unwrap_or_default();
+    assert!(
+        function.len() <= MAX_NAME && function.starts_with("fff") && function.ends_with("..."),
+        "{function}"
+    );
+    assert_eq!(top.file, "logic/hostile.js");
 }

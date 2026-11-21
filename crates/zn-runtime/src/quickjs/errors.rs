@@ -1,8 +1,10 @@
 //! Maps what QuickJS-ng throws to [`LogicError`]s with stable codes.
 
-use rquickjs::{CaughtError, Ctx, Type};
+use rquickjs::convert::Coerced;
+use rquickjs::{CaughtError, Ctx, Exception, Type};
 
-use crate::error::{LogicCode, LogicError, parse_stack};
+use super::raw;
+use crate::error::{LogicCode, LogicError, MAX_MESSAGE, MAX_STACK, capped, parse_stack};
 
 /// QuickJS-ng's message for an allocation over the runtime's memory limit.
 const OUT_OF_MEMORY: &str = "out of memory";
@@ -17,7 +19,8 @@ pub(super) fn timeout() -> LogicError {
 ///
 /// Reading `message` and `stack` may run logic-defined getters, so callers keep the deadline armed while
 /// classifying and turn the result into [`timeout`] when it fired. Any exception such a getter leaves
-/// pending is cleared here.
+/// pending is cleared here. At most [`MAX_MESSAGE`] bytes of a message and [`MAX_STACK`] bytes of a
+/// stack are copied out of the engine, whatever their length there.
 pub(super) fn classify<'js>(
     ctx: &Ctx<'js>,
     err: CaughtError<'js>,
@@ -25,8 +28,8 @@ pub(super) fn classify<'js>(
 ) -> LogicError {
     let error = match err {
         CaughtError::Exception(e) => {
-            let message = e.message().unwrap_or_default();
-            let stack = e.stack().as_deref().map_or_else(Vec::new, parse_stack);
+            let message = text_of(&e, "message", MAX_MESSAGE).unwrap_or_default();
+            let stack = text_of(&e, "stack", MAX_STACK).map_or_else(Vec::new, |s| parse_stack(&s));
             if message == OUT_OF_MEMORY {
                 memory().with_stack(stack)
             } else if message.is_empty() {
@@ -38,7 +41,7 @@ pub(super) fn classify<'js>(
         }
         // When even the error object cannot be allocated, the engine leaves no exception value.
         CaughtError::Value(v) if v.type_of() == Type::Uninitialized => memory(),
-        CaughtError::Value(v) => match v.as_string().and_then(|s| s.to_string().ok()) {
+        CaughtError::Value(v) => match v.as_string().and_then(|s| text(s.clone(), MAX_MESSAGE)) {
             Some(text) if !text.is_empty() => LogicError::new(fallback, text),
             _ => LogicError::new(
                 fallback,
@@ -56,4 +59,25 @@ pub(super) fn classify<'js>(
 
 fn memory() -> LogicError {
     LogicError::new(LogicCode::Memory, "the logic ran out of its memory limit")
+}
+
+/// A property of a thrown error converted to text as `String(value)` would, at most `max` bytes of it
+/// copied out of the engine ([`text`]); `None` when it is absent or cannot be read.
+pub(super) fn text_of(error: &Exception<'_>, key: &str, max: usize) -> Option<String> {
+    let value = error
+        .get::<_, Option<Coerced<rquickjs::String>>>(key)
+        .ok()??;
+    text(value.0, max)
+}
+
+/// At most `max` bytes of an engine string ([`capped`]), with anything that is not valid UTF-8 (an
+/// unpaired surrogate) replaced by U+FFFD. Only a prefix a little longer than `max` is decoded, so a
+/// huge string costs the host no more than a short one; `None` when the engine cannot convert it.
+fn text(s: rquickjs::String<'_>, max: usize) -> Option<String> {
+    let engine = s.to_cstring().ok()?;
+    let bytes = raw::cstring_bytes(&engine);
+    // Decoding never shrinks the text (each invalid sequence of up to 3 bytes becomes a 3-byte U+FFFD),
+    // so a cut source longer than `max` still decodes to more than `max` bytes and is marked `...`.
+    let cut = &bytes[..bytes.len().min(max.saturating_add(4))];
+    Some(capped(&String::from_utf8_lossy(cut), max))
 }

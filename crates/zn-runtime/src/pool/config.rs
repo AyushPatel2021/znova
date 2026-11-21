@@ -27,19 +27,9 @@ pub struct PoolConfig {
 
 impl Default for PoolConfig {
     /// One thread per core, default limits, and as many runtimes per thread as a 4 GiB budget allows.
+    /// See [`PoolConfig::for_cores`].
     fn default() -> Self {
-        let threads = std::thread::available_parallelism().map_or(2, usize::from);
-        let limits = Limits::default();
-        let memory_budget = 4 << 30;
-        Self {
-            threads,
-            limits,
-            idle: Duration::from_secs(600),
-            max_per_thread: (memory_budget / (threads * limits.memory_bytes)).max(1),
-            queue: 1024,
-            thread_stack_bytes: 8 << 20,
-            memory_budget,
-        }
+        Self::for_cores(std::thread::available_parallelism().map_or(2, usize::from))
     }
 }
 
@@ -65,6 +55,25 @@ impl PoolConfig {
         match worst {
             Some(total) if total <= self.memory_budget => Ok(()),
             _ => bad("threads * max_per_thread * limits.memory_bytes exceeds memory_budget"),
+        }
+    }
+
+    /// The default for a machine with `cores` cores: one engine thread per core, but never more threads
+    /// than the 4 GiB budget holds runtimes at the default limits (64 on a larger machine), so the
+    /// default always passes [`PoolConfig::validate`]; then as many runtimes per thread as fit.
+    #[must_use]
+    pub fn for_cores(cores: usize) -> Self {
+        let limits = Limits::default();
+        let memory_budget = 4 << 30;
+        let threads = cores.clamp(1, (memory_budget / limits.memory_bytes).max(1));
+        Self {
+            threads,
+            limits,
+            idle: Duration::from_secs(600),
+            max_per_thread: (memory_budget / (threads * limits.memory_bytes)).max(1),
+            queue: 1024,
+            thread_stack_bytes: 8 << 20,
+            memory_budget,
         }
     }
 }
@@ -106,5 +115,18 @@ mod tests {
                 .map_err(|e| (e.code, e.message.contains(needle)));
             assert_eq!(err, Err((LogicCode::Input, true)), "{needle}");
         }
+    }
+
+    #[test]
+    fn the_default_for_any_core_count_fits_its_budget() {
+        let most = PoolConfig::default().memory_budget / Limits::default().memory_bytes;
+        for cores in [0, 1, 2, 8, 63, 64, 65, 128, 256, 1 << 20] {
+            let config = PoolConfig::for_cores(cores);
+            assert_eq!(config.validate(), Ok(()), "{cores} cores");
+            assert_eq!(config.threads, cores.clamp(1, most), "{cores} cores");
+        }
+        assert_eq!(most, 64);
+        assert_eq!(PoolConfig::for_cores(256).max_per_thread, 1);
+        assert_eq!(PoolConfig::for_cores(8).max_per_thread, 8);
     }
 }

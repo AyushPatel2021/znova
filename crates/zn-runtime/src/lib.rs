@@ -18,7 +18,7 @@
 //! # Unsafe inventory
 //!
 //! This is the only crate allowed `unsafe` (CLAUDE.md rule 13). It denies `unsafe_code` everywhere and
-//! allows it in one file, `src/quickjs/raw.rs`, which holds exactly two blocks, each with its SAFETY note:
+//! allows it in one file, `src/quickjs/raw.rs`, which holds exactly three blocks, each with its SAFETY note:
 //!
 //! 1. `raw::load_module`: `rquickjs::Module::load` reads bytecode, which the engine trusts. Sound
 //!    because a [`Bytecode`] is made only by [`QuickJs`]'s own compile in this process and can never be
@@ -26,7 +26,11 @@
 //! 2. `raw::Element::copy_from` (one macro body, instantiated for `f64`, `i32`, `i64`, `u8`):
 //!    `TypedArray::as_bytes` borrows engine memory to copy an output column into a `Vec`, with no
 //!    JavaScript running while the borrow lives. The safe alternative, one property read per element,
-//!    costs about 1 ms per 10k-row column.
+//!    costs about 1 ms per 10k-row column. The length is checked before anything is copied.
+//! 3. `raw::cstring_bytes`: borrows the bytes of an `rquickjs::CString` (a buffer it owns) as `&[u8]`.
+//!    Needed because `CString::as_str` assumes valid UTF-8, which QuickJS-ng does not guarantee (an
+//!    unpaired surrogate is written as an invalid 3-byte sequence); the bytes are validated, or
+//!    converted lossily for error text, before they become a `str`.
 //!
 //! `tools/check_repo.py` fails if `unsafe` appears in any other file, and clippy's
 //! `undocumented_unsafe_blocks` is denied here.
@@ -47,7 +51,9 @@ pub use call::{
     write_set_from_json,
 };
 pub use engine::{Bytecode, LogicEngine, LogicInstance, Source};
-pub use error::{Frame, LogicCode, LogicError, MAX_FRAMES, MAX_MESSAGE, parse_stack};
+pub use error::{
+    Frame, LogicCode, LogicError, MAX_FRAMES, MAX_MESSAGE, MAX_NAME, MAX_STACK, parse_stack,
+};
 pub use pool::{ModuleKey, Pool, PoolConfig};
 pub use quickjs::{Instance as QuickJsInstance, QuickJs};
 

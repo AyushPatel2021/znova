@@ -187,3 +187,109 @@ fn output_shape_edge_cases() {
         assert!(err.message.contains(needle), "{function}: {}", err.message);
     }
 }
+
+fn f64_spec(name: &str) -> ColumnSpec {
+    ColumnSpec {
+        name: name.into(),
+        ty: ColumnType::F64,
+        nullable: false,
+    }
+}
+
+#[test]
+fn a_detached_column_buffer_is_refused_and_leaves_no_pending_exception() {
+    let runtime = rquickjs::Runtime::new().expect("runtime");
+    let context = rquickjs::Context::full(&runtime).expect("context");
+    context.with(|ctx| {
+        let value: rquickjs::Value = ctx
+            .eval("const a = new Float64Array(2); a.buffer.transfer(); ({ cols: { f: a } })")
+            .expect("evaluates");
+        let mut reader = super::from_js::Reader {
+            ctx: &ctx,
+            rows: 2,
+            budget: 1 << 20,
+        };
+        let err = reader
+            .output(value, &Expect::Columns(vec![f64_spec("f")]))
+            .expect_err("detached");
+        assert_eq!(err.code, LogicCode::Contract);
+        assert!(err.message.contains("Float64Array of 2"), "{}", err.message);
+        assert!(!ctx.has_exception(), "the engine's TypeError is pending");
+    });
+}
+
+#[test]
+fn empty_typed_columns_fit_zero_rows() {
+    let mut logic = load(
+        "export function empty() { return { cols: { f: new Float64Array(0), b: new Uint8Array(0) } }; }\n",
+    );
+    let expect = Expect::Columns(vec![
+        f64_spec("f"),
+        ColumnSpec {
+            name: "b".into(),
+            ty: ColumnType::Bool,
+            nullable: false,
+        },
+    ]);
+    let out = logic.call(&Call::new("empty", Batch::new(0), expect));
+    let want = Batch::new(0)
+        .with("f", Column::new(Values::F64(Vec::new())))
+        .and_then(|b| b.with("b", Column::new(Values::Bool(Vec::new()))))
+        .expect("batch");
+    assert_eq!(out, Ok(Output::Columns(want)));
+}
+
+#[test]
+fn error_text_is_capped_while_read_and_made_valid_utf8() {
+    use crate::error::{MAX_MESSAGE, MAX_STACK};
+
+    let runtime = rquickjs::Runtime::new().expect("runtime");
+    let context = rquickjs::Context::full(&runtime).expect("context");
+    context.with(|ctx| {
+        let error: rquickjs::Exception = ctx
+            .eval("const e = new Error('x\\uD800y'); e.stack = 'at f (a.js:1:1)\\n'.repeat(1 << 16); e")
+            .expect("evaluates");
+        let stack = super::errors::text_of(&error, "stack", MAX_STACK).expect("a stack");
+        assert!(
+            stack.len() <= MAX_STACK && stack.ends_with("..."),
+            "{}",
+            stack.len()
+        );
+        let message = super::errors::text_of(&error, "message", MAX_MESSAGE);
+        assert_eq!(message.as_deref(), Some("x\u{FFFD}\u{FFFD}\u{FFFD}y"));
+        assert_eq!(super::errors::text_of(&error, "absent", MAX_MESSAGE), None);
+    });
+}
+
+#[test]
+fn unpaired_surrogates_never_reach_rust_strings() {
+    let mut logic = load(
+        "export function column() { return { cols: { s: ['\\uD800'] } }; }\nexport function key() { return { cols: { ['\\uDC00']: 1 } }; }\nexport function message() { throw new Error('bad \\uD800'); }\nexport function thrown() { throw '\\uD800'; }\nexport function json() { return { s: 'a\\uD800' }; }\n",
+    );
+    let s = || {
+        Expect::Columns(vec![ColumnSpec {
+            name: "s".into(),
+            ty: ColumnType::Str,
+            nullable: false,
+        }])
+    };
+    for function in ["column", "key"] {
+        let err = logic
+            .call(&Call::new(function, Batch::new(1), s()))
+            .expect_err(function);
+        assert_eq!(err.code, LogicCode::Contract, "{function}");
+        assert!(
+            err.message.contains("unpaired surrogate"),
+            "{function}: {}",
+            err.message
+        );
+    }
+    let err = logic.call(&json_call("message")).expect_err("throws");
+    assert_eq!(err.message, "bad \u{FFFD}\u{FFFD}\u{FFFD}");
+    let err = logic.call(&json_call("thrown")).expect_err("throws");
+    assert_eq!(err.message, "\u{FFFD}\u{FFFD}\u{FFFD}");
+    // JSON.stringify writes a lone surrogate as the escape `\ud800`, which the JSON parser refuses.
+    let err = logic.call(&json_call("json")).expect_err("refused");
+    assert_eq!(err.code, LogicCode::Contract);
+    assert!(err.message.contains("not JSON"), "{}", err.message);
+}

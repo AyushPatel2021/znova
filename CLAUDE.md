@@ -92,7 +92,8 @@ Enforced now:
 - `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
   SHAs, image digests, no npx), and docs sync (error codes registered, dependencies registered, crates and
   packages in `docs/structure.md`, `docs/status.md` touched when files are added or removed), and rule 13
-  (`unsafe` only in `crates/zn-runtime/src/quickjs/raw.rs`; every other crate uses the workspace lints;
+  (`unsafe` only in `crates/zn-runtime/src/quickjs/raw.rs`, scanned across lines in every workspace member
+  read from `Cargo.toml`; every other crate uses the workspace lints;
   zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`).
 - `cargo deny check` (CI): licences, bans, wrappers, feature bans (rquickjs `allocator`/`rust-alloc`), sources, advisories. CI also runs fmt, clippy with
   warnings as errors, and tests against Postgres 18.

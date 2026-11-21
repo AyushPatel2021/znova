@@ -4,17 +4,22 @@
 //! The result is logic-made, so reading it can run logic code (getters, Proxy traps, `toJSON`). The
 //! caller keeps the CPU deadline armed throughout; only own enumerable properties count as present; and
 //! [`Limits::output_bytes`](crate::Limits) caps what is copied out, so a result cannot exhaust host
-//! memory (one string repeated in every row, a huge JSON text).
+//! memory (one string repeated in every row, a huge JSON text, a JSON text of many tiny values, many or
+//! long keys). Each charge is made from the length the engine reports, before the bytes are copied;
+//! typed-array columns must have exactly one element per row, checked before they are copied. Text
+//! must be valid UTF-8: an unpaired surrogate is `logic.contract`.
 
 use std::collections::BTreeSet;
 
-use rquickjs::{CatchResultExt, CaughtError, Ctx, FromJs, Object, Value};
+use rquickjs::{CString, CatchResultExt, CaughtError, Ctx, FromJs, Object, Value};
 
 use super::errors;
-use super::raw::Element;
+use super::raw::{self, Element};
 use crate::batch::{Batch, Column, ColumnType, Values, bitmap_len, set_bit};
-use crate::call::{ColumnSpec, Expect, Output, violations_from_json, write_set_from_json};
-use crate::error::{LogicCode, LogicError};
+use crate::call::{
+    ColumnSpec, Expect, Output, json_cost, violations_from_json, write_set_from_json,
+};
+use crate::error::{LogicCode, LogicError, MAX_NAME, capped};
 
 /// The checked result of one call.
 pub(super) struct Reader<'a, 'js> {
@@ -52,12 +57,10 @@ impl<'js> Reader<'_, 'js> {
             .catch(self.ctx)
             .map_err(|e| self.failed("the result is not JSON", e))?
             .ok_or_else(|| LogicError::contract("the logic returned no JSON value"))?;
-        let text = text
-            .to_string()
-            .catch(self.ctx)
-            .map_err(|e| self.failed("the result is not JSON", e))?;
-        self.spend(text.len())?;
-        serde_json::from_str(&text)
+        let text = self.engine_text(text, "the result is not JSON")?;
+        let bytes = raw::cstring_bytes(&text);
+        self.spend(json_cost(bytes))?;
+        serde_json::from_slice(bytes)
             .map_err(|e| LogicError::contract(format!("the result is not JSON: {e}")))
     }
 
@@ -67,10 +70,11 @@ impl<'js> Reader<'_, 'js> {
             .into_object()
             .filter(|o| !o.is_array())
             .ok_or_else(|| LogicError::contract(shape))?;
-        let root_keys = self.keys(&root)?;
-        if let Some(key) = root_keys.iter().find(|k| *k != "cols" && *k != "valid") {
-            return Err(LogicError::contract(format!("{shape}; found key {key:?}")));
-        }
+        let root_keys = self.keys(
+            &root,
+            |k| k == "cols" || k == "valid",
+            |k| format!("{shape}; found key {k:?}"),
+        )?;
         if !root_keys.contains("cols") {
             return Err(LogicError::contract(shape));
         }
@@ -86,18 +90,18 @@ impl<'js> Reader<'_, 'js> {
         };
 
         let declared: BTreeSet<&str> = spec.iter().map(|s| s.name.as_str()).collect();
-        let col_keys = self.keys(&cols)?;
-        if let Some(extra) = col_keys.iter().find(|k| !declared.contains(k.as_str())) {
-            return Err(LogicError::contract(format!("unexpected column {extra:?}")));
-        }
+        let col_keys = self.keys(
+            &cols,
+            |k| declared.contains(k),
+            |k| format!("unexpected column {k:?}"),
+        )?;
         let valid = match valid {
             Some(obj) => {
-                let keys = self.keys(&obj)?;
-                if let Some(extra) = keys.iter().find(|k| !declared.contains(k.as_str())) {
-                    return Err(LogicError::contract(format!(
-                        "`valid` names unexpected column {extra:?}"
-                    )));
-                }
+                let keys = self.keys(
+                    &obj,
+                    |k| declared.contains(k),
+                    |k| format!("`valid` names unexpected column {k:?}"),
+                )?;
                 Some((obj, keys))
             }
             None => None,
@@ -137,11 +141,13 @@ impl<'js> Reader<'_, 'js> {
         }
         let rows = self.rows;
         let values = match spec.ty {
-            ColumnType::F64 => Values::F64(typed::<f64>(value, name, "Float64Array", rows)?),
-            ColumnType::I32 => Values::I32(typed::<i32>(value, name, "Int32Array", rows)?),
-            ColumnType::I64 => Values::I64(typed::<i64>(value, name, "BigInt64Array", rows)?),
+            ColumnType::F64 => Values::F64(self.typed::<f64>(value, name, "Float64Array", rows)?),
+            ColumnType::I32 => Values::I32(self.typed::<i32>(value, name, "Int32Array", rows)?),
+            ColumnType::I64 => {
+                Values::I64(self.typed::<i64>(value, name, "BigInt64Array", rows)?)
+            }
             ColumnType::Bool => {
-                let bytes = typed::<u8>(value, name, "Uint8Array", rows)?;
+                let bytes = self.typed::<u8>(value, name, "Uint8Array", rows)?;
                 if bytes.iter().any(|&b| b > 1) {
                     return Err(LogicError::contract(format!(
                         "boolean column {name:?} holds a value other than 0 or 1"
@@ -154,7 +160,8 @@ impl<'js> Reader<'_, 'js> {
         match bits {
             None => Ok(Column::new(values)),
             Some(bits) => {
-                let bits = typed::<u8>(bits, name, "Uint8Array validity bitmap", bitmap_len(rows))?;
+                let bits =
+                    self.typed::<u8>(bits, name, "Uint8Array validity bitmap", bitmap_len(rows))?;
                 Column::nullable(values, bits).map_err(|e| LogicError::contract(e.message))
             }
         }
@@ -179,12 +186,7 @@ impl<'js> Reader<'_, 'js> {
                 .catch(self.ctx)
                 .map_err(|e| self.failed(&format!("reading column {name:?}"), e))?;
             if let Some(s) = item.as_string() {
-                let text = s
-                    .to_string()
-                    .catch(self.ctx)
-                    .map_err(|e| self.failed(&format!("reading column {name:?}"), e))?;
-                self.spend(text.len())?;
-                out.push(text);
+                out.push(self.copy_text(s.clone(), &format!("column {name:?} row {i}"))?);
                 set_bit(&mut bits, i);
             } else if item.is_null() && spec.nullable {
                 out.push(String::new());
@@ -216,12 +218,71 @@ impl<'js> Reader<'_, 'js> {
         }
     }
 
-    /// Own enumerable string keys.
-    fn keys(&self, obj: &Object<'js>) -> Result<BTreeSet<String>, LogicError> {
-        obj.keys::<String>()
-            .collect::<rquickjs::Result<BTreeSet<_>>>()
+    /// Own enumerable string keys, every one of which `allowed` accepts. Stops at the first key it
+    /// refuses, which becomes the `logic.contract` message `extra` writes, so a result with a million
+    /// unexpected keys costs no more than one. Key bytes count against the output budget.
+    fn keys(
+        &mut self,
+        obj: &Object<'js>,
+        allowed: impl Fn(&str) -> bool,
+        extra: impl FnOnce(&str) -> String,
+    ) -> Result<BTreeSet<String>, LogicError> {
+        let mut keys = BTreeSet::new();
+        for key in obj.keys::<rquickjs::String>() {
+            let key = key
+                .catch(self.ctx)
+                .map_err(|e| self.failed("reading the result", e))?;
+            let key = self.copy_text(key, "a result key")?;
+            if !allowed(&key) {
+                return Err(LogicError::contract(extra(&capped(&key, MAX_NAME))));
+            }
+            keys.insert(key);
+        }
+        Ok(keys)
+    }
+
+    /// The engine's UTF-8 conversion of a string, still in engine memory: callers charge
+    /// [`CString::len`] against the budget before copying any of it.
+    fn engine_text(
+        &self,
+        s: rquickjs::String<'js>,
+        what: &str,
+    ) -> Result<CString<'js>, LogicError> {
+        s.to_cstring()
             .catch(self.ctx)
-            .map_err(|e| self.failed("reading the result", e))
+            .map_err(|e| self.failed(what, e))
+    }
+
+    /// Copies an engine string out: its length is charged first, and text that is not valid UTF-8 (an
+    /// unpaired surrogate) is `logic.contract`.
+    fn copy_text(&mut self, s: rquickjs::String<'js>, what: &str) -> Result<String, LogicError> {
+        let text = self.engine_text(s, what)?;
+        self.spend(text.len())?;
+        std::str::from_utf8(raw::cstring_bytes(&text))
+            .map(str::to_owned)
+            .map_err(|_| LogicError::contract(format!("{what} holds an unpaired surrogate")))
+    }
+
+    /// The elements of a typed array output column (or bitmap) of exactly `len` elements.
+    fn typed<T: Element>(
+        &self,
+        value: Value<'js>,
+        name: &str,
+        class: &str,
+        len: usize,
+    ) -> Result<Vec<T>, LogicError> {
+        let data = T::copy_from(value, len);
+        // Reading a typed array whose buffer was detached (`buffer.transfer()`) throws inside the engine;
+        // that exception must not stay pending into the next operation.
+        if data.is_none() && self.ctx.has_exception() {
+            drop(self.ctx.catch());
+        }
+        match data {
+            Some(data) if data.len() == len => Ok(data),
+            _ => Err(LogicError::contract(format!(
+                "column {name:?} must be a {class} of {len} elements"
+            ))),
+        }
     }
 
     fn get<V: FromJs<'js>>(&self, obj: &Object<'js>, key: &str) -> Result<V, LogicError> {
@@ -241,24 +302,5 @@ impl<'js> Reader<'_, 'js> {
         } else {
             error
         }
-    }
-}
-
-fn typed<T: Element>(
-    value: Value<'_>,
-    name: &str,
-    class: &str,
-    len: usize,
-) -> Result<Vec<T>, LogicError> {
-    let wrong = || {
-        LogicError::contract(format!(
-            "column {name:?} must be a {class} of {len} elements"
-        ))
-    };
-    let data = T::copy_from(value).ok_or_else(wrong)?;
-    if data.len() == len {
-        Ok(data)
-    } else {
-        Err(wrong())
     }
 }

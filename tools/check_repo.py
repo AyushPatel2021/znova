@@ -23,7 +23,10 @@ EXACT = re.compile(r"^\d+\.\d+\.\d+$")
 # CLAUDE.md rule 13: unsafe code lives in this one file of the one crate allowed it.
 UNSAFE_FILE = "crates/zn-runtime/src/quickjs/raw.rs"
 UNSAFE_CRATE = "crates/zn-runtime/Cargo.toml"
-UNSAFE_CODE = re.compile(r"\bunsafe\s*(\{|fn\b|impl\b|trait\b|extern\b)|\b(allow|expect)\s*\([^)]*\bunsafe_code\b")
+UNSAFE_CODE = re.compile(r"\bunsafe\s*(\{|\(|fn\b|impl\b|trait\b|extern\b)|\b(allow|expect)\s*\([^)]*\bunsafe_code\b"
+                         r"|\b(no_mangle|export_name|link_section)\b")
+# Comments and string, raw-string and char literals: blanked (newlines kept) before the unsafe scan.
+RUST_NOISE = re.compile(r"//[^\n]*|/\*.*?\*/|\b[bc]?r(#*)\".*?\"\1|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])'", re.S)
 # zn-runtime's own lint table: the workspace lints with these overrides, nothing else.
 UNSAFE_CRATE_LINTS = {"rust": {"unsafe_code": "deny"}, "clippy": {"undocumented_unsafe_blocks": "deny"}}
 
@@ -127,20 +130,36 @@ def check_docs(files: list[str], cwd: Path, staged: bool) -> list[str]:
     return errors
 
 
-def check_unsafe(files: list[str], cwd: Path) -> list[str]:
+def rust_crates(files: list[str], cwd: Path) -> tuple[set[str], list[str]]:
+    """Directories of every workspace member (`*` and `?` globs within one path segment) and every crate
+    under crates/, plus an error for each member that matches no Cargo.toml."""
+    manifests = {f.rsplit("/", 1)[0] for f in files if f.endswith("/Cargo.toml")}
+    crates = {d for d in manifests if re.fullmatch(r"crates/[^/]+", d)}
     errors = []
+    for member in tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("members", []):
+        pattern = re.escape(member.rstrip("/")).replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
+        found = {d for d in manifests if re.fullmatch(pattern, d)}
+        if not found:
+            errors.append(f"Cargo.toml: workspace member {member!r} has no Cargo.toml")
+        crates |= found
+    return crates, errors
+
+
+def check_unsafe(files: list[str], cwd: Path) -> list[str]:
+    crates, errors = rust_crates(files, cwd)
     for f in files:
-        if f.startswith("crates/") and f.endswith(".rs") and f != UNSAFE_FILE:
-            for n, line in enumerate((read(f, cwd) or "").splitlines(), 1):
-                if UNSAFE_CODE.search(line.split("//", 1)[0]):
-                    errors.append(f"{f}:{n}: unsafe code is allowed only in {UNSAFE_FILE}")
+        if f.endswith(".rs") and f != UNSAFE_FILE and any(f.startswith(f"{d}/") for d in crates):
+            # The whole file with comments and literals blanked, so attributes and blocks split over lines
+            # match and nothing quoted does.
+            code = RUST_NOISE.sub(lambda m: " " + "\n" * m.group(0).count("\n"), read(f, cwd) or "")
+            for m in UNSAFE_CODE.finditer(code):
+                n = code.count("\n", 0, m.start()) + 1
+                errors.append(f"{f}:{n}: unsafe code is allowed only in {UNSAFE_FILE}")
     workspace = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("lints", {})
     expected = {table: dict(lints) for table, lints in workspace.items()}
     for table, overrides in UNSAFE_CRATE_LINTS.items():
         expected[table] = {**expected.get(table, {}), **overrides}
-    for f in files:
-        if not re.fullmatch(r"crates/[^/]+/Cargo\.toml", f):
-            continue
+    for f in sorted(f"{d}/Cargo.toml" for d in crates):
         lints = tomllib.loads(read(f, cwd) or "").get("lints", {})
         if f == UNSAFE_CRATE:
             if lints != expected:
@@ -164,10 +183,16 @@ def self_test() -> None:
         "docs/error-codes.md": "| ZN-E101 | x |\n",
         "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n",
         "DEPENDENCIES.md": "| serde | crates.io |\n",
-        "Cargo.toml": '[workspace.dependencies]\nserde = "1"\n\n[workspace.lints.rust]\nunsafe_code = "forbid"\n'
+        "Cargo.toml": '[workspace]\nmembers = ["crates/*", "tools/zn-t/"]\n\n'
+                      '[workspace.dependencies]\nserde = "1"\n\n[workspace.lints.rust]\nunsafe_code = "forbid"\n'
                       '\n[workspace.lints.clippy]\npedantic = { level = "warn", priority = -1 }\n',
         "crates/zn-a/Cargo.toml": '[package]\nname = "zn-a"\n\n[lints]\nworkspace = true\n',
-        "crates/zn-a/src/lib.rs": "// ZN-E101\n// an `unsafe { }` block in a comment is fine\n#![deny(unsafe_code)]\n",
+        "crates/zn-a/src/lib.rs": "// ZN-E101\n// an `unsafe { }` block in a comment is fine\n#![deny(unsafe_code)]\n"
+                                  "#[allow(\n    dead_code,\n)]\nfn x() {}\n/* unsafe { } and\n no_mangle */\n"
+                                  "fn y<'a>(a: &'a str) { let q = '\"'; let s = \"unsafe { } \\\" no_mangle\"; "
+                                  "let r = r#\"unsafe fn \"#; }\n",
+        "tools/zn-t/Cargo.toml": '[package]\nname = "zn-t"\n\n[lints]\nworkspace = true\n',
+        "tools/zn-t/src/main.rs": "fn main() {}\n",
         "crates/zn-runtime/Cargo.toml": '[package]\nname = "zn-runtime"\n\n[lints.rust]\nunsafe_code = "deny"\n'
                                         '\n[lints.clippy]\npedantic = { level = "warn", priority = -1 }\n'
                                         'undocumented_unsafe_blocks = "deny"\n',
@@ -178,12 +203,19 @@ def self_test() -> None:
         ".cargo/config.toml": "",
         "rust-toolchain.toml": '[toolchain]\nchannel = "stable"\n',
         "crates/zn-a/src/lib.rs": "// ZN-E999\n",
-        "Cargo.toml": '[workspace.dependencies]\nrand = "1"\n',
+        "Cargo.toml": '[workspace]\nmembers = ["crates/*", "tools/zn-t", "tools/gone"]\n\n'
+                      '[workspace.dependencies]\nrand = "1"\n',
+        "tools/zn-t/Cargo.toml": '[package]\nname = "zn-t"\n',
+        "tools/zn-t/src/main.rs": "#![allow(\n    clippy::all,\n    unsafe_code,\n)]\nfn main() {}\n",
         ".github/workflows/ci.yml": "steps:\n  - uses: actions/checkout@v5\n",
         "dev/compose.yaml": "services:\n  db:\n    image: postgres:18\n",
         "crates/zn-b/src/lib.rs": "",
         "crates/zn-b/Cargo.toml": '[package]\nname = "zn-b"\n',
-        "crates/zn-a/src/sneaky.rs": "fn f() { unsafe { g() } }\n#[allow(unsafe_code)]\nfn h() {}\n",
+        "crates/zn-a/src/sneaky.rs": "fn f() { unsafe { g() } }\n#[allow(unsafe_code)]\nfn h() {}\nfn k() {\n    unsafe\n"
+                                     "    {\n        g()\n    }\n}\n#[expect(\n    unsafe_code\n)]\nfn m() {}\n"
+                                     "fn n() { let u = \"http://x\"; unsafe { g() } }\n#[unsafe(no_mangle)]\n"
+                                     "fn p() { unsafe /* c */ { g() } }\n#[export_name = \"q\"]\n"
+                                     "fn t() { let c = cr\"\\\"; unsafe { g() } }\n",
         "crates/zn-runtime/src/lib.rs": "unsafe impl Send for X {}\n",
         "crates/zn-runtime/Cargo.toml": '[package]\nname = "zn-runtime"\n\n[lints.rust]\nunsafe_code = "allow"\n',
     }
@@ -204,6 +236,11 @@ def self_test() -> None:
         found = "\n".join(run(root, staged=False))
         for expected in ("global-min-publish-age", "exact version", "ZN-E999", "'rand'", "full commit SHA",
                          "pinned by digest", "crates/zn-b", "sneaky.rs:1: unsafe", "sneaky.rs:2: unsafe",
+                         "sneaky.rs:5: unsafe", "sneaky.rs:10: unsafe", "sneaky.rs:14: unsafe",
+                         "sneaky.rs:15: unsafe", "sneaky.rs:16: unsafe", "sneaky.rs:17: unsafe",
+                         "sneaky.rs:18: unsafe",
+                         "zn-t/src/main.rs:1: unsafe",
+                         "zn-t/Cargo.toml: needs [lints]", "member 'tools/gone'",
                          "zn-runtime/src/lib.rs:1: unsafe", "zn-b/Cargo.toml: needs [lints]",
                          "zn-runtime/Cargo.toml: [lints] must equal"):
             assert expected in found, f"self-test: no error mentioning {expected!r} in:\n{found}"

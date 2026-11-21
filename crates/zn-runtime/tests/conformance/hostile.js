@@ -75,3 +75,37 @@ export function hoard() {
     return "caught";
   }
 }
+
+// A short JSON text that grows many times once parsed on the host.
+export function tiny_values() {
+  return new Array(300000).fill(0);
+}
+
+// Both columns are unexpected; the first one met is named, not the smallest.
+export function extra_columns() {
+  return { cols: { zz: 1, aa: 2 } };
+}
+
+export function long_key() {
+  return { cols: { ["k".repeat(1 << 21)]: 1 } };
+}
+
+export function detached(b) {
+  const amount = new Float64Array(b.length);
+  amount.buffer.transfer();
+  return { cols: { amount } };
+}
+
+export function long_message() {
+  throw new Error("m".repeat(1 << 21));
+}
+
+export function long_name() {
+  const name = "f".repeat(1 << 12);
+  const holder = {
+    [name]() {
+      throw new Error("deep");
+    },
+  };
+  return holder[name]();
+}
