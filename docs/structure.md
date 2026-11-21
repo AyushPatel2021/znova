@@ -123,7 +123,7 @@ API, permissions scaffold and MCP tools are derived from it.
 | Table | `<module>_<entity>` (generated, never written by hand) | `sales_order_line` |
 | Field | `snake_case`; references end in the target's name, not `_id` | `customer`, `order_lines` |
 | File | the entity or feature it holds, `snake_case` | `models/order_line.ts` |
-| Extension file | `<target module>_<target entity>.ts` | `models/contacts_partner.ts` |
+| Extension file | `<target module>_<target entity>.ts` | `models/contacts_contact.ts` |
 | View node | `snake_case`, unique within its view | `customer`, `totals_group` |
 | Widget / component folder | `snake_case`, files share the folder name | `fields/money_input/money_input.ts` |
 | Error code | `ZN-<area><number>`, never reused | `ZN-M010` |

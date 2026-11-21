@@ -68,6 +68,8 @@ self_test() {
   bad_word="$(printf 'b2Rvbw==' | base64 -d)"
   echo 'fn main() {}' > "$tmp/ok.rs";              git -C "$tmp" add .; expect 0 "clean file passes"
   echo "// $bad_word" > "$tmp/a.rs";               git -C "$tmp" add .; expect 1 "banned word in content"
+  ident_word="$(printf 'Y29udGFjdHNfcGFydG5lcg==' | base64 -d)"
+  echo "x = $ident_word" > "$tmp/b.rs";            git -C "$tmp" add .; expect 1 "banned word inside an identifier"
   mkdir "$tmp/$bad_word"; touch "$tmp/$bad_word/x"; git -C "$tmp" add .; expect 1 "banned word in path"
   touch "$tmp/Card.vue";                            git -C "$tmp" add .; expect 1 "single-file component"
   seq 501 > "$tmp/long.ts";                         git -C "$tmp" add .; expect 1 "file over $MAX_LINES lines"
