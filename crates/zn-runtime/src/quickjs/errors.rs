@@ -72,7 +72,8 @@ pub(super) fn text_of(error: &Exception<'_>, key: &str, max: usize) -> Option<St
 
 /// At most `max` bytes of an engine string ([`capped`]), with anything that is not valid UTF-8 (an
 /// unpaired surrogate) replaced by U+FFFD. Only a prefix a little longer than `max` is decoded, so a
-/// huge string costs the host no more than a short one; `None` when the engine cannot convert it.
+/// huge string costs the host no more than a short one (the engine converts it whole, inside its own
+/// memory limit); `None` when the engine cannot convert it.
 fn text(s: rquickjs::String<'_>, max: usize) -> Option<String> {
     let engine = s.to_cstring().ok()?;
     let bytes = raw::cstring_bytes(&engine);

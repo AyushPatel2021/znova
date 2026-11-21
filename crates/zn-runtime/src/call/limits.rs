@@ -29,8 +29,9 @@ pub struct Limits {
     /// Largest input batch accepted ([`Batch::byte_size`](crate::Batch::byte_size)).
     pub input_bytes: usize,
     /// Largest result copied out of the engine: the bytes of strings and result keys copied, and for
-    /// JSON results an upper bound of the parsed value's memory (text included), counted before it is
-    /// parsed. Over it is `logic.contract`, so a result can never exhaust host memory.
+    /// JSON results an upper bound of the host memory parsing takes (three times the text, for the
+    /// copied strings and the parser's growing scratch buffer, plus the parsed values), counted before
+    /// it is parsed. Over it is `logic.contract`, so a result can never exhaust host memory.
     pub output_bytes: usize,
     /// Default CPU deadline of a call, and of evaluating the module when it loads. See the type docs for
     /// how far past it a call can run.

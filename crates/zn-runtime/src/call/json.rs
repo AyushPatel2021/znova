@@ -24,8 +24,10 @@ const NODE_COST: usize =
 const KEY_COST: usize = NODE_COST.div_ceil(5);
 
 /// An upper bound of the host memory, in bytes asked of the allocator, that parsing a JSON text into a
-/// `serde_json::Value` takes: twice the text (the strings copied out, and the parser's scratch buffer),
-/// a slot per value (`[`, `{` and `,` outside strings each start at most one more), a minimum buffer
+/// `serde_json::Value` takes: three times the text, which covers the strings copied out plus twice the
+/// longest escaped string (escapes are unescaped into one scratch buffer that doubles as it grows: the
+/// peak of its old and new buffer together, under three times the string, comes before that string is
+/// copied out, and afterwards the buffer, at most twice it, sits beside the copies), a slot per value (`[`, `{` and `,` outside strings each start at most one more), a minimum buffer
 /// per `[`, a node per `{` and a node share per key (`:` outside strings). Counted before parsing, so
 /// a short text of many tiny values (a flat `[0,0,...]` grows about 32 times once parsed, one-key
 /// objects far more) cannot get past the output budget.
@@ -53,7 +55,7 @@ pub(crate) fn json_cost(text: &[u8]) -> usize {
         }
     }
     [
-        (text.len(), 2),
+        (text.len(), 3),
         (values, VALUE_COST),
         (arrays, ARRAY_COST),
         (objects, NODE_COST),
@@ -224,19 +226,19 @@ mod tests {
     #[test]
     fn json_cost_counts_values_and_keys_outside_strings() {
         let cost = |text: &str| json_cost(text.as_bytes());
-        assert_eq!(cost("0"), 2 + VALUE_COST);
-        assert_eq!(cost("[0,0]"), 10 + 3 * VALUE_COST + ARRAY_COST);
+        assert_eq!(cost("0"), 3 + VALUE_COST);
+        assert_eq!(cost("[0,0]"), 15 + 3 * VALUE_COST + ARRAY_COST);
         assert_eq!(
             cost(r#"{"a":1}"#),
-            14 + 2 * VALUE_COST + NODE_COST + KEY_COST
+            21 + 2 * VALUE_COST + NODE_COST + KEY_COST
         );
         // Brackets, commas, colons and escaped quotes inside strings are text only.
         let quoted = r#""[,{:\"]""#;
-        assert_eq!(cost(quoted), 2 * quoted.len() + VALUE_COST);
+        assert_eq!(cost(quoted), 3 * quoted.len() + VALUE_COST);
         let escaped_backslash = r#"["\\",0]"#;
         assert_eq!(
             cost(escaped_backslash),
-            2 * escaped_backslash.len() + 3 * VALUE_COST + ARRAY_COST
+            3 * escaped_backslash.len() + 3 * VALUE_COST + ARRAY_COST
         );
     }
 
@@ -287,6 +289,46 @@ mod tests {
         }
         // Many tiny values: the parsed value is far larger than the text.
         assert!(json_cost(texts[0].as_bytes()) > 16 * texts[0].len());
+    }
+
+    #[test]
+    fn json_cost_covers_the_parser_scratch_buffer() {
+        // An escaped string is unescaped into a scratch buffer that doubles as it grows. While it
+        // reallocates, the old and the new buffer coexist (under 3x the string); once done, the buffer
+        // (up to 2x) sits beside the `String` copied out of it (1x). `held` sees only that `String`,
+        // not the transient buffer, so the scratch is replayed here with a real `Vec<u8>` (the std
+        // growth policy serde_json gets): escapes are pushed, plain runs appended, and every
+        // reallocation counts its old and new buffer. The worst case is a string just past a power of
+        // two with rare escapes: about 98.5 % of the charge (measured with a counting allocator: 3.15
+        // MB against 3.20 MB). Do not trim the factor. Twice the text, the charge before, fell short:
+        // about 2.66 MB peak against 2.04 MB for a 1 MB string of short runs between escapes.
+        let unit = format!("\\n{}", "a".repeat(63));
+        let units = (1 << 20) / 64 + 1;
+        let text = format!("\"{}\"", unit.repeat(units));
+        let parsed: Value = serde_json::from_str(&text).expect("parses");
+        let longest = parsed.as_str().map_or(0, str::len);
+        assert_eq!((longest, held(&parsed)), (units * 64, units * 64));
+
+        let (mut scratch, mut peak) = (Vec::<u8>::new(), 0);
+        let plain = [b'a'; 63];
+        for _ in 0..units {
+            for run in [&b"\n"[..], &plain[..]] {
+                let before = scratch.capacity();
+                scratch.extend_from_slice(run);
+                if scratch.capacity() != before {
+                    peak = peak.max(before + scratch.capacity());
+                }
+            }
+        }
+        let peak = peak.max(scratch.capacity() + longest);
+
+        let cost = json_cost(text.as_bytes());
+        assert_eq!(cost, 3 * text.len() + VALUE_COST);
+        assert!(peak <= cost, "{peak} > {cost}");
+        assert!(
+            peak * 100 > cost * 95,
+            "{peak} is not the worst case of {cost}"
+        );
     }
 
     #[test]

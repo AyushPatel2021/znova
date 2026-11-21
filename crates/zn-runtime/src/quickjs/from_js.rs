@@ -220,7 +220,7 @@ impl<'js> Reader<'_, 'js> {
 
     /// Own enumerable string keys, every one of which `allowed` accepts. Stops at the first key it
     /// refuses, which becomes the `logic.contract` message `extra` writes, so a result with a million
-    /// unexpected keys costs no more than one. Key bytes count against the output budget.
+    /// unexpected keys costs the host no more than one. Key bytes count against the output budget.
     fn keys(
         &mut self,
         obj: &Object<'js>,

@@ -102,9 +102,10 @@ As built in `zn-runtime` (2026-11-21):
   `stack`), and once it fires every further instruction is interrupted. Input objects have no prototype
   and are filled with defined properties, so no planted setter runs; `Object.freeze`/`isFrozen` are
   taken before module code runs. `Limits::output_bytes` caps what is copied out (string and key bytes,
-  an upper bound of a JSON result's parsed size, all charged before copying; text must be valid
-  UTF-8), error messages and stacks are capped as they are read (an unpaired surrogate becomes
-  U+FFFD), and `Limits::max_cpu` caps the deadline a call may ask for.
+  and an upper bound of the host memory a JSON result takes to parse: 3x its text plus its parsed
+  values; all charged before copying; text must be valid UTF-8), error messages and stacks are capped
+  as they are read (an unpaired surrogate becomes U+FFFD), and `Limits::max_cpu` caps the deadline a
+  call may ask for.
 - **The deadline is polled, not preemptive:** QuickJS-ng checks it every 10,000 interpreter ticks, so
   plain JavaScript stops about 0.1 ms after it, but one native builtin that never polls runs to its end
   first (`JSON.stringify` of a 1.5-million-element array ran 0.75 s past a 10 ms deadline on the
