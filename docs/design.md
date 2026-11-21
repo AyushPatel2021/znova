@@ -30,8 +30,19 @@ components, layout and motion; built for speed first (see `decisions.md` section
   app**: each section shows the app's icon and name, a "N more" count, and its best matches (its menus,
   records and actions), like a desktop's search providers. Arrow keys move through apps and results;
   Enter opens.
-- Open question for the navigation flow: how an app's menu and submenus appear once inside it. To be
-  decided with the owner when that flow is designed.
+- **Top bar** (owner, 2026-11-21): a thin glass bar. Left: the **company logo**, then Home / Apps /
+  Workspace. Right: search, theme, notifications, the user's avatar, status and date.
+- **App menus live in the tab, not the top bar.** A desktop-style global app menu would keep changing as
+  the user switches tabs and feel detached from the work. Instead each open app is a glass **app window**
+  whose header carries its own menu as tabs (for example Dashboard, Quotations, Orders, `+`), with the
+  submenus in a slim left sidebar inside that window. The top bar stays the same everywhere.
+- The app drawer can also show **categories** (All apps, Productivity, Business, Development, ...)
+  in a left column, the app grid in the middle and a **detail pane** on the right for the selected app
+  (description, Open, quick actions such as "New quotation"): glass, in the spirit of a desktop Linux
+  launcher.
+- Concept reference (owner, 2026-11-21): a purple/violet dusk landscape wallpaper; the greeting and a
+  large clock centred, with weather, today's events and a quote as small glass chips below; a
+  "Search anything" field with a keyboard shortcut hint under them; the dock centred at the bottom.
 
 ## Tabs
 
