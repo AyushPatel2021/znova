@@ -360,6 +360,51 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
 - **Sessions:** an opaque random token in a `__Host-zn_session` cookie (Secure, HttpOnly, SameSite=Lax);
   only its SHA-256 is stored in `zn_session` with tenant, user, expiry and an auth epoch. Passwords use
   Argon2id (decisions section 7 parameters). API keys and OAuth come later through the same Principal.
+- **zn-auth as built** (2026-11-21):
+  - Tables (`framework_migrations`, ids `auth-0001-credential`, `auth-0002-session`,
+    `auth-0003-login-failure`): `zn_credential` keyed `(tenant_id, login)` with unique `(tenant_id,
+    user)`; `zn_session` keyed `(tenant_id, token_sha256)`; `zn_login_failure` keyed `(tenant_id, user,
+    prefix)`. All have an `id` identity column because the query model keys updates and deletes on
+    `id`, and every such statement also filters on the key columns. Sessions and failure rows reference
+    the credential through `(tenant_id, user)` `ON DELETE CASCADE`. A session is live only while
+    unexpired and its `auth_epoch` equals the credential's in the same tenant (one scoped read with an
+    `Exists`), so bumping the epoch (password change, `revoke_sessions`) ends every session of the
+    user. Epochs start at the creation time in microseconds and only grow, so a deleted and re-created
+    credential never revives an old session (the cascade removes them as well).
+  - Passwords: Argon2id, floor `m=19456 KiB, t=2, p=1`, raised by `HashParams::calibrate`; a weaker stored
+    hash is replaced at the next sign-in. Hashing runs on the blocking pool behind a semaphore with a
+    wait limit (`ZN-A505`); memory times concurrency must fit `hash_memory_budget_kib` (1 GiB), and a
+    stored hash whose own parameters exceed the accepted maximum is refused before any work. New passwords: 15 to 256 code points, 8 with a second factor (NIST
+    SP 800-63B); breached-password checks arrive with `zn-egress`. Logins are trimmed and lowercased.
+  - Sign-in answers `ZN-A501` alike for unknown login, wrong password, locked account and a user
+    whose principal no longer loads (the principal is loaded after the hash, before any session or
+    counter reset; a principal of another tenant is `ZN-A514`). Every `ZN-A501` is held to
+    `failure_floor` (500 ms by default, above one hash plus one write) after the request started, so
+    timing does not tell them apart either. A sign-in whose credential changed after verification
+    (epoch or hash) never writes its rehash and answers `ZN-A501`.
+  - Lockout (lead decision 2026-11-21, ASVS 5.0 level 3). A lock keyed on the login alone lets anyone
+    who knows a login keep its owner out, so locks are keyed on `(tenant, login, client network)`,
+    the network being the /32 of IPv4 and the /64 of IPv6 (one host usually holds a whole /64):
+    10 failures from one network within 15 minutes lock that login for that network for 15 minutes,
+    and the count restarts after the window or the lock, so one attempt every 15 minutes never keeps
+    anyone locked. The user signing in from another network is unaffected. A per-login backstop
+    across all networks limits a distributed attack: from 100 failures within an hour, each further
+    failure locks the login for 1 s, 2 s, 4 s, ... up to 15 minutes, and the hour window restarts, so
+    no lock is permanent. Attempts while locked are refused without verifying or counting. Both
+    counters are compare-and-swap updates, so concurrent failures are all counted.
+  - Rate limits: a token bucket per `(tenant, login, client network)` (10 per 15 minutes) and per client
+    network (30 per minute) refuses with `ZN-A504` and `Retry-After` before any hash. The maps are
+    bounded, pruned at most once a second and fail closed when full; they are per process for now
+    (moves to Valkey when the server scales out). The client address comes from the server's
+    `ClientIp` or the socket; neither is `ZN-A511`, never a shared bucket.
+  - Sessions: 32 random bytes, base64url, only the SHA-256 stored. Idle limit 8 hours (enforced by the
+    server), absolute limit 7 days (also the cookie's `Max-Age`, so the browser never ends an active
+    session early); `last_seen` is written at most once a minute per session.
+  - CSRF: every auth route and every `protect`ed route requires `Sec-Fetch-Site` of `same-origin` or
+    `none`; `same-site` is refused because tenant subdomains are same-site. Without the header, an
+    unsafe method with an `Origin` must match `Host`. Sign-in also requires `application/json`.
+  - HTTP errors use the body shared with zn-server: `{"code", "message", "pointer"?, "fix"?}`, with
+    `Cache-Control: no-store`; server faults send a generic message.
 
 ## 8. Operations
 
@@ -415,6 +460,7 @@ Settled by this review:
 | Self-host file storage | Local filesystem behind `zn-files`; MinIO is archived and never bundled |
 | Headless UI library | Reka UI, used only inside core components |
 | Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register |
+| axum in zn-auth | axum types may appear in `zn-server` and in `zn_auth::http` only (the framework's HTTP layer), so sign-in and session middleware live next to the code they guard. `deny.toml` allows axum only in `zn-auth` and `zn-server`, and argon2, sha2, base64 and getrandom only in `zn-auth` plus the upstream crate that already depends on each (`postgres-protocol` for sha2 and base64, `rand` for getrandom) |
 
 ## 11. Open items
 

@@ -51,7 +51,11 @@ znova/
     zn-testkit/                 ● template databases, `TestDb` clone per test (dev-dependency only)
     zn-jobs/                    ○ queue, leases, schedules
     zn-egress/                  ○ the only outbound HTTP client (SSRF guard, secret handles)
-    zn-auth/                    ● Principal, sessions, passwords; later passkeys, OAuth 2.1 server, API keys
+    zn-auth/                    ● Principal, passwords (Argon2id), sessions, lockout per client network
+                                  plus backstop, sign-in limiter, `zn_credential`/`zn_session`/
+                                  `zn_login_failure` migrations, `http` (the only module with
+                                  axum: login/logout/me routes, `protect`, Fetch Metadata check); later
+                                  passkeys, OAuth 2.1 server, API keys
     zn-mail/  zn-files/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/  zn-ai/   ○
 
   packages/                     TypeScript

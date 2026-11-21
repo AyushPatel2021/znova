@@ -3,6 +3,25 @@
 //! Every channel turns a request into a [`Principal`] before touching data; the engine's `scope` path is
 //! then the only way to read or write. Users and roles are business data in module `base`, reached
 //! through [`PrincipalSource`].
+//!
+//! - [`Auth`] signs in with a password (Argon2id, [`password`]), issues opaque session tokens
+//!   ([`token`]) stored only as SHA-256 in `zn_session`, and turns a token back into a [`Principal`].
+//! - [`http`] exposes it to axum: the login, logout and `me` routes and the `protect` middleware.
+//! - [`framework_migrations`] creates `zn_credential` and `zn_session` (tenant-scoped, FORCE RLS).
+
+mod config;
+mod error;
+pub mod http;
+mod limiter;
+pub mod password;
+mod prefix;
+mod schema;
+mod service;
+mod store;
+#[cfg(test)]
+mod test_db;
+mod time;
+pub mod token;
 
 use std::future::Future;
 
@@ -32,3 +51,9 @@ pub trait PrincipalSource: Send + Sync + 'static {
         user: i64,
     ) -> impl Future<Output = Result<Option<Principal>, zn_sql::DbError>> + Send;
 }
+
+pub use config::AuthConfig;
+pub use error::{AuthError, LoginRule, PasswordRule};
+pub use limiter::{Limiter, Rate};
+pub use schema::{FrameworkMigration, LOGIN_MAX_CHARS, framework_migrations};
+pub use service::{Auth, SignedIn, normalize_login};

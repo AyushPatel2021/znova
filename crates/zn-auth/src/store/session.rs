@@ -1,0 +1,229 @@
+//! Session rows: start, look up, touch and end.
+
+use zn_sql::query::{
+    CmpOp, Cond, Delete, Exists, Insert, Select, TableRef, TenantId, Update, Value,
+};
+use zn_sql::{Db, Ident};
+
+use super::{Credential, NetworkFailures, cmp, col, credentials, eq, finish, instant, int, ts};
+use crate::error::AuthError;
+use crate::schema::Names;
+use crate::time::Micros;
+
+/// A live session as stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Session {
+    pub id: i64,
+    pub user: i64,
+    pub created_at: Micros,
+    pub last_seen: Micros,
+}
+
+fn sessions(n: &Names) -> TableRef {
+    TableRef {
+        table: n.session.clone(),
+        alias: n.s.clone(),
+    }
+}
+
+/// The fields of a new session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NewSession<'a> {
+    pub token_sha256: &'a str,
+    /// The client prefix of the sign-in, and its failure row if any (deleted on success).
+    pub network: Option<&'a NetworkFailures>,
+    pub prefix: &'a str,
+    pub now: Micros,
+    pub expires_at: Micros,
+    /// A fresh hash to store because the old one used weaker parameters.
+    pub rehash: Option<String>,
+}
+
+/// After a successful sign-in, in one transaction: clears the backstop (and stores `rehash`) when
+/// needed, deletes the network's failure row, and inserts the session.
+///
+/// The credential update only applies while its `auth_epoch` and `password_hash` are still the ones
+/// verified, so a sign-in racing a password change can never write the old password's rehash over the
+/// new hash: it answers `ZN-A501` instead. (Without an update, a session carrying the old epoch is
+/// dead on arrival anyway.)
+pub(crate) async fn start_session(
+    db: &Db,
+    n: &Names,
+    tenant: TenantId,
+    cred: &Credential,
+    new: NewSession<'_>,
+) -> Result<(), AuthError> {
+    let mut columns: Vec<(Ident, Option<Value>)> = Vec::new();
+    if cred.failed_count != 0 || cred.failed_since.is_some() || cred.locked_until.is_some() {
+        columns.push((n.failed_count.clone(), Some(Value::Int(0))));
+        columns.push((n.failed_since.clone(), None));
+        columns.push((n.locked_until.clone(), None));
+    }
+    if let Some(hash) = new.rehash {
+        columns.push((n.password_hash.clone(), Some(Value::Text(hash))));
+    }
+    let tx = db.begin(tenant).await?;
+    if !columns.is_empty() {
+        columns.push((n.updated_at.clone(), Some(ts(new.now))));
+        let (names, values): (Vec<Ident>, Vec<Option<Value>>) = columns.into_iter().unzip();
+        let changed = tx
+            .update(&Update {
+                tenant,
+                from: credentials(n),
+                columns: names,
+                rows: vec![(cred.id, values)],
+                filter: Cond::And(vec![
+                    eq(&n.c, &n.login, Value::Text(cred.login.clone())),
+                    eq(&n.c, &n.auth_epoch, Value::Int(cred.auth_epoch)),
+                    eq(
+                        &n.c,
+                        &n.password_hash,
+                        Value::Text(cred.password_hash.clone()),
+                    ),
+                ]),
+            })
+            .await;
+        match changed {
+            Ok(1) => {}
+            Ok(_) => {
+                tx.rollback().await?;
+                return Err(AuthError::InvalidCredentials);
+            }
+            Err(e) => return finish(tx, Err(e)).await,
+        }
+    }
+    if let Some(network) = new.network {
+        let deleted = tx
+            .delete(&Delete {
+                tenant,
+                from: TableRef {
+                    table: n.login_failure.clone(),
+                    alias: n.f.clone(),
+                },
+                ids: vec![network.id],
+                filter: Cond::And(vec![
+                    eq(&n.f, &n.user, Value::Int(cred.user)),
+                    eq(&n.f, &n.prefix, Value::Text(new.prefix.to_owned())),
+                ]),
+            })
+            .await;
+        if let Err(e) = deleted {
+            return finish(tx, Err(e)).await;
+        }
+    }
+    let inserted = tx
+        .insert(&Insert {
+            tenant,
+            table: n.session.clone(),
+            columns: vec![
+                n.token_sha256.clone(),
+                n.user.clone(),
+                n.created_at.clone(),
+                n.last_seen.clone(),
+                n.expires_at.clone(),
+                n.auth_epoch.clone(),
+            ],
+            rows: vec![vec![
+                Some(Value::Text(new.token_sha256.to_owned())),
+                Some(Value::Int(cred.user)),
+                Some(ts(new.now)),
+                Some(ts(new.now)),
+                Some(ts(new.expires_at)),
+                Some(Value::Int(cred.auth_epoch)),
+            ]],
+            returning: vec![],
+        })
+        .await;
+    finish(tx, inserted).await.map(drop)
+}
+
+/// The live session with this token hash: not expired, and its epoch still the credential's in the
+/// same tenant.
+pub(crate) async fn session_by_token(
+    db: &Db,
+    n: &Names,
+    tenant: TenantId,
+    token_sha256: &str,
+    now: Micros,
+) -> Result<Option<Session>, AuthError> {
+    let (s, c) = (&n.s, &n.c);
+    let current_epoch = Cond::Exists(Box::new(Exists {
+        from: credentials(n),
+        join: vec![
+            (col(c, &n.user), col(s, &n.user)),
+            (col(c, &n.auth_epoch), col(s, &n.auth_epoch)),
+        ],
+        filter: Cond::True,
+    }));
+    let rows = db
+        .select(&Select {
+            tenant,
+            from: sessions(n),
+            columns: [&n.id, &n.user, &n.created_at, &n.last_seen]
+                .into_iter()
+                .map(|column| col(s, column))
+                .collect(),
+            filter: Cond::And(vec![
+                eq(s, &n.token_sha256, Value::Text(token_sha256.to_owned())),
+                cmp(s, &n.expires_at, CmpOp::Gt, ts(now)),
+                current_epoch,
+            ]),
+            order: vec![],
+            limit: Some(1),
+            offset: None,
+        })
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let required = |i, what| instant(row, i, what)?.ok_or(AuthError::Corrupt(what));
+    Ok(Some(Session {
+        id: int(row, 0, "zn_session.id")?,
+        user: int(row, 1, "zn_session.user")?,
+        created_at: required(2, "zn_session.created_at")?,
+        last_seen: required(3, "zn_session.last_seen")?,
+    }))
+}
+
+/// Records activity on a session and moves its expiry.
+pub(crate) async fn touch_session(
+    db: &Db,
+    n: &Names,
+    tenant: TenantId,
+    session: &Session,
+    token_sha256: &str,
+    now: Micros,
+    expires_at: Micros,
+) -> Result<(), AuthError> {
+    let tx = db.begin(tenant).await?;
+    let touched = tx
+        .update(&Update {
+            tenant,
+            from: sessions(n),
+            columns: vec![n.last_seen.clone(), n.expires_at.clone()],
+            rows: vec![(session.id, vec![Some(ts(now)), Some(ts(expires_at))])],
+            filter: eq(&n.s, &n.token_sha256, Value::Text(token_sha256.to_owned())),
+        })
+        .await;
+    finish(tx, touched).await.map(drop)
+}
+
+/// Deletes a session; `true` when it existed.
+pub(crate) async fn end_session(
+    db: &Db,
+    n: &Names,
+    tenant: TenantId,
+    id: i64,
+    token_sha256: &str,
+) -> Result<bool, AuthError> {
+    let tx = db.begin(tenant).await?;
+    let deleted = tx
+        .delete(&Delete {
+            tenant,
+            from: sessions(n),
+            ids: vec![id],
+            filter: eq(&n.s, &n.token_sha256, Value::Text(token_sha256.to_owned())),
+        })
+        .await;
+    Ok(finish(tx, deleted).await? == 1)
+}

@@ -1,0 +1,333 @@
+//! Sign-in, sessions and credentials against Postgres 18, as `zn_app`. Lockout is in `lockout.rs`.
+
+mod common;
+
+use std::time::{Duration, Instant, SystemTime};
+
+use common::{
+    ADDRESS, INACTIVE, MISROUTED, PASSWORD, Result, T1, T2, auth, config, database, failed_count,
+};
+use zn_auth::{AuthConfig, AuthError, LoginRule, PasswordRule, Rate};
+use zn_sql::admin::Admin;
+use zn_sql::query::Value;
+
+const LOGIN: &str = "ada@example.org";
+
+#[tokio::test]
+async fn sign_in_authenticate_and_sign_out() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    a.set_password(T1, 7, "  Ada@Example.ORG ", PASSWORD, false)
+        .await?;
+    let signed = a.login(T1, "ADA@example.org", PASSWORD, ADDRESS).await?;
+    assert_eq!(signed.user, 7);
+    assert_eq!(signed.max_age, a.config().session_absolute);
+    let p = a.authenticate(T1, &signed.token).await?;
+    assert_eq!(
+        (p.tenant, p.user, p.roles.as_slice()),
+        (T1, 7, ["contacts:user".to_owned()].as_slice())
+    );
+    // A second sign-in is a second, independent session.
+    let other = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    assert_ne!(other.token, signed.token);
+    assert!(a.logout(T1, &signed.token).await?);
+    assert_eq!(
+        a.authenticate(T1, &signed.token).await,
+        Err(AuthError::NotSignedIn)
+    );
+    assert!(!a.logout(T1, &signed.token).await?, "already ended");
+    assert!(!a.logout(T1, "garbage").await?);
+    assert_eq!(
+        a.authenticate(T1, &other.token).await.map(|p| p.user),
+        Ok(7)
+    );
+    assert_eq!(
+        a.authenticate(T1, "garbage").await,
+        Err(AuthError::NotSignedIn)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn wrong_password_unknown_and_invalid_logins_get_one_answer() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let wrong = a
+        .login(T1, LOGIN, "not the right passphrase", ADDRESS)
+        .await;
+    let unknown = a.login(T1, "nobody@example.org", PASSWORD, ADDRESS).await;
+    let invalid = a.login(T1, "   ", PASSWORD, ADDRESS).await;
+    let too_long = a.login(T1, LOGIN, &"x".repeat(300), ADDRESS).await;
+    for r in [&wrong, &unknown, &invalid, &too_long] {
+        assert_eq!(r.as_ref().err(), Some(&AuthError::InvalidCredentials));
+    }
+    assert_eq!(failed_count(t.db(), T1, LOGIN).await?, 2);
+    // A success clears the count.
+    a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    assert_eq!(failed_count(t.db(), T1, LOGIN).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_refusal_takes_at_least_the_floor() -> Result {
+    let t = database().await?;
+    let floor = Duration::from_millis(300);
+    let a = auth(
+        &t,
+        AuthConfig {
+            failure_floor: floor,
+            ..config()
+        },
+    )?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    for (login, password) in [
+        ("nobody@example.org", PASSWORD),
+        (LOGIN, "not the right passphrase"),
+        ("", PASSWORD),
+    ] {
+        let started = Instant::now();
+        let r = a.login(T1, login, password, ADDRESS).await;
+        assert_eq!(r.err(), Some(AuthError::InvalidCredentials));
+        assert!(
+            started.elapsed() >= floor,
+            "{login:?}: {:?}",
+            started.elapsed()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sessions_slide_with_activity_until_the_absolute_limit() -> Result {
+    let t = database().await?;
+    let hour = Duration::from_hours(1);
+    let a = auth(
+        &t,
+        AuthConfig {
+            session_idle: hour,
+            session_absolute: 3 * hour,
+            ..config()
+        },
+    )?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let t0 = SystemTime::now();
+    let idle = a.login_at(T1, LOGIN, PASSWORD, ADDRESS, t0).await?;
+    let active = a.login_at(T1, LOGIN, PASSWORD, ADDRESS, t0).await?;
+    // Unused for longer than the idle limit: gone.
+    let r = a
+        .authenticate_at(T1, &idle.token, t0 + hour + Duration::from_secs(1))
+        .await;
+    assert_eq!(r, Err(AuthError::NotSignedIn));
+    // Used every 50 minutes: lives on past the first hour...
+    for step in 1..=3 {
+        let at = t0 + step * Duration::from_mins(50);
+        let user = a
+            .authenticate_at(T1, &active.token, at)
+            .await
+            .map(|p| p.user);
+        assert_eq!(user, Ok(7), "step {step}");
+    }
+    // ...but never past the absolute limit.
+    let r = a
+        .authenticate_at(T1, &active.token, t0 + 3 * hour + Duration::from_secs(1))
+        .await;
+    assert_eq!(r, Err(AuthError::NotSignedIn));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_password_change_or_revocation_ends_every_session() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let first = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    let new_password = "quiet harbour eleven owls";
+    a.set_password(T1, 7, "ada.new@example.org", new_password, false)
+        .await?;
+    assert_eq!(
+        a.authenticate(T1, &first.token).await,
+        Err(AuthError::NotSignedIn)
+    );
+    // The login changed with it.
+    let r = a.login(T1, LOGIN, new_password, ADDRESS).await;
+    assert_eq!(r.err(), Some(AuthError::InvalidCredentials));
+    let second = a
+        .login(T1, "ada.new@example.org", new_password, ADDRESS)
+        .await?;
+    assert!(a.revoke_sessions(T1, 7).await?);
+    assert_eq!(
+        a.authenticate(T1, &second.token).await,
+        Err(AuthError::NotSignedIn)
+    );
+    assert!(!a.revoke_sessions(T1, 8).await?, "no credential");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_recreated_credential_never_revives_old_sessions() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let old = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner.script("DELETE FROM zn_credential").await?;
+    common::expect(
+        &owner,
+        "cascade",
+        "SELECT count(*)::text FROM zn_session",
+        "0",
+    )
+    .await?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    assert_eq!(
+        a.authenticate(T1, &old.token).await,
+        Err(AuthError::NotSignedIn)
+    );
+    let epoch = common::credential_value(t.db(), T1, LOGIN, "auth_epoch").await?;
+    assert!(
+        matches!(epoch, Some(Value::Int(e)) if e > 1_700_000_000_000_000),
+        "{epoch:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn new_credentials_are_checked() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let taken = a.set_password(T1, 8, LOGIN, PASSWORD, false).await;
+    assert_eq!(taken, Err(AuthError::LoginTaken), "insert path");
+    let short = a
+        .set_password(T1, 8, "b@example.org", "short phrase", false)
+        .await;
+    assert_eq!(
+        short,
+        Err(AuthError::WeakPassword(PasswordRule::TooShort { min: 15 }))
+    );
+    // Eight characters are enough with a second factor.
+    a.set_password(T1, 8, "b@example.org", "8 chars!", true)
+        .await?;
+    // Renaming user 8 onto user 7's login goes through the update path.
+    let taken = a.set_password(T1, 8, LOGIN, PASSWORD, false).await;
+    assert_eq!(taken, Err(AuthError::LoginTaken), "update path");
+    let bad = a.set_password(T1, 8, "a\tb", PASSWORD, false).await;
+    assert_eq!(bad, Err(AuthError::InvalidLogin(LoginRule::Control)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn sign_in_needs_a_principal() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    // An inactive user gets the generic refusal, and its counters are left alone.
+    a.set_password(T1, INACTIVE, "inactive@example.org", PASSWORD, false)
+        .await?;
+    let r = a.login(T1, "inactive@example.org", PASSWORD, ADDRESS).await;
+    assert_eq!(r.err(), Some(AuthError::InvalidCredentials));
+    assert_eq!(failed_count(t.db(), T1, "inactive@example.org").await?, 0);
+    // A principal source answering for another tenant is a fault, never a sign-in.
+    let misrouted = "misrouted@example.org";
+    a.set_password(T1, MISROUTED, misrouted, PASSWORD, false)
+        .await?;
+    let r = a.login(T1, misrouted, PASSWORD, ADDRESS).await;
+    assert!(matches!(r, Err(AuthError::Corrupt(_))), "{r:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn weaker_hashes_are_replaced_at_sign_in() -> Result {
+    let t = database().await?;
+    let old = auth(&t, config())?;
+    old.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let mut stronger = config();
+    stronger.hash.iterations = 3;
+    let new = auth(&t, stronger)?;
+    new.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    let stored = common::credential_value(t.db(), T1, LOGIN, "password_hash").await?;
+    let Some(Value::Text(stored)) = stored else {
+        return Err("no hash".into());
+    };
+    assert!(stored.contains("t=3"), "{stored}");
+    // The old hasher still verifies it: stronger than its own parameters is fine.
+    old.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_rate_limit_refuses_before_hashing() -> Result {
+    let t = database().await?;
+    let a = auth(
+        &t,
+        AuthConfig {
+            per_login: Rate {
+                burst: 2,
+                per: Duration::from_mins(10),
+            },
+            ..config()
+        },
+    )?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    let r = a.login(T1, LOGIN, PASSWORD, ADDRESS).await;
+    assert!(
+        matches!(r, Err(AuthError::TooManyAttempts { retry_after }) if retry_after.as_secs() >= 299)
+    );
+    // Another network, or another tenant's login of the same name, is another bucket.
+    a.login(T1, LOGIN, PASSWORD, common::ELSEWHERE).await?;
+    a.set_password(T2, 7, LOGIN, PASSWORD, false).await?;
+    a.login(T2, LOGIN, PASSWORD, ADDRESS).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tenants_never_see_each_other() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    // The same login in another tenant belongs to another user.
+    a.set_password(T2, 7, LOGIN, "another tenant's passphrase", false)
+        .await?;
+    let s1 = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    assert_eq!(
+        a.authenticate(T2, &s1.token).await,
+        Err(AuthError::NotSignedIn)
+    );
+    assert!(!a.logout(T2, &s1.token).await?);
+    assert_eq!(
+        a.authenticate(T1, &s1.token).await.map(|p| p.tenant),
+        Ok(T1)
+    );
+    let r = a.login(T2, LOGIN, PASSWORD, ADDRESS).await;
+    assert_eq!(r.err(), Some(AuthError::InvalidCredentials));
+    assert!(!a.revoke_sessions(T2, 8).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_epoch_check_never_crosses_tenants() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    // The same user id with the same epoch in both tenants.
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    a.set_password(T2, 7, LOGIN, PASSWORD, false).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script("UPDATE zn_credential SET auth_epoch = 42")
+        .await?;
+    let s1 = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    let s2 = a.login(T2, LOGIN, PASSWORD, ADDRESS).await?;
+    // Revoking in T1 ends T1's session; T2's credential (user 7, epoch 42) must not keep it alive.
+    assert!(a.revoke_sessions(T1, 7).await?);
+    assert_eq!(
+        a.authenticate(T1, &s1.token).await,
+        Err(AuthError::NotSignedIn)
+    );
+    assert_eq!(
+        a.authenticate(T2, &s2.token).await.map(|p| p.tenant),
+        Ok(T2)
+    );
+    Ok(())
+}

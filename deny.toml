@@ -41,6 +41,13 @@ deny = [
   { crate = "object_store", wrappers = ["zn-files"] },
   { crate = "rmcp", wrappers = ["zn-ai"] },
   { crate = "rquickjs", wrappers = ["zn-runtime"] },
+  # Auth crates (docs/decisions.md 7.1 and 10): only zn-auth uses them directly; postgres-protocol
+  # (behind zn-sql) and rand are the upstream crates that already depend on them.
+  { crate = "argon2", wrappers = ["zn-auth"] },
+  { crate = "axum", wrappers = ["zn-auth", "zn-server"] },
+  { crate = "sha2", wrappers = ["zn-auth", "postgres-protocol"] },
+  { crate = "base64", wrappers = ["zn-auth", "postgres-protocol"] },
+  { crate = "getrandom", wrappers = ["zn-auth", "rand"] },
 ]
 # rquickjs `allocator` and `rust-alloc` swap QuickJS-ng's allocator and silently disable the runtime memory
 # limit (docs/decisions.md section 2.1); the runtime crate re-exports both, so ban them in both crates.

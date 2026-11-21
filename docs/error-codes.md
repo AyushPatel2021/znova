@@ -10,6 +10,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-S3xx` | SQL rendering (`S301`-`S319`) and execution (`S320`-`S349`) |
 | `ZN-M0xx` | schema planning and migrations |
 | `ZN-T9xx` | test databases (`zn-testkit`, tests only) |
+| `ZN-A5xx` | authentication and sessions (`zn-auth`) |
 | `ZN-L6xx` | module logic (`zn-runtime`); each code also has an engine-neutral `logic.*` name |
 
 | Code | Meaning | Fix |
@@ -33,6 +34,24 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-S340` | The application role a plan grants to is `public`, `none`, `current_role`, `current_user`, `session_user` or a `pg_` role, which Postgres reads as PUBLIC or a special role. | Use the role the application connects as (`zn_app`). |
 | `ZN-T901` | A `TestDb` prefix is not `[a-z][a-z0-9_]*` of at most 24 bytes. | Use the crate's short name (`sql`, `schema`, `engine`). |
 | `ZN-T902` | The setup script of a `TestDb` failed while its template was built; the template is dropped. | Fix the script; it runs as the owner in a new database. |
+| `ZN-A501` | Sign-in refused: unknown login, wrong password, locked account (for this client network, or the per-login backstop), a user whose principal no longer loads, or a password changed while signing in (HTTP 401). One answer, held to the same minimum time, by design. | Check the login and password; a network lock ends after 15 minutes, a backstop backoff after at most 15 minutes. |
+| `ZN-A502` | No session cookie, or the session expired, was signed out or revoked (a password change or `revoke_sessions` bumps the auth epoch), or its user no longer loads (HTTP 401). | Sign in again. |
+| `ZN-A503` | Cross-site request refused (HTTP 403): `Sec-Fetch-Site` is `cross-site` or `same-site`, or, without it, an unsafe method's `Origin` differs from `Host`. Tenant subdomains are same-site, so same-site is refused too. | Call the API from the application's own origin. |
+| `ZN-A504` | Too many sign-in attempts for this login from this client network (/32, /64), or from this network overall (HTTP 429, with `Retry-After`). | Wait for the `Retry-After` delay. |
+| `ZN-A505` | Every password-hashing slot stayed busy longer than `hash_wait` (HTTP 503). | Retry shortly; raise `hash_concurrency` only if the machine has the cores and memory. |
+| `ZN-A506` | The sign-in body is not the expected JSON (`{"login": string, "password": string}`); the error carries a pointer (HTTP 400). | Send both fields as strings. |
+| `ZN-A507` | The sign-in body is not declared `Content-Type: application/json` (HTTP 415); this also stops cross-site form posts. | Send `Content-Type: application/json`. |
+| `ZN-A508` | The sign-in body is larger than 8 KiB (HTTP 413). | Send only the login and password. |
+| `ZN-A509` | A new password breaks the length rules: at least 15 characters (8 with a second factor), at most 256 (HTTP 422). | Choose a longer passphrase, or a shorter one when over 256. |
+| `ZN-A510` | A login name is empty, longer than 254 characters, or contains a control character (HTTP 422). | Use a login of printable characters. |
+| `ZN-A511` | A request reached the auth layer without its `TenantId` extension, or a sign-in without a client address (no `ClientIp` extension and no `ConnectInfo`) (HTTP 500). | A server wiring bug: the tenant layer must run before `zn_auth::http`, and the server must serve with connect info or set `ClientIp`. |
+| `ZN-A512` | The database failed during sign-in or session lookup; the message carries the `ZN-S3xx` cause, clients see a generic text (HTTP 503). | Act on the inner `ZN-S3xx` code. |
+| `ZN-A513` | The password hasher failed: invalid parameters, a stored hash that is not a PHC string, or one whose own parameters exceed the accepted maximum (HTTP 500). | Check `AuthConfig::hash`; a corrupt stored hash needs `set_password`. |
+| `ZN-A514` | A stored auth row has an unexpected shape, or the principal source returned another tenant or user (HTTP 500). | A bug or manual data edit: inspect `zn_credential` / `zn_session` and the `PrincipalSource`. |
+| `ZN-A515` | A compare-and-swap update of a failure counter lost to concurrent writers eight times in a row, or a credential vanished between reading and updating it (HTTP 503). | Retry; sustained contention means a client is hammering one account. |
+| `ZN-A516` | The operating system's random source failed (HTTP 500). | Check the host; nothing is issued without secure randomness. |
+| `ZN-A517` | The login name already belongs to another user of the tenant (HTTP 409). | Choose another login. |
+| `ZN-A518` | An `AuthConfig` setting is out of range (named in the message): Argon2id below `m=19456 KiB, t=2, p=1` or absurdly high, memory times concurrency over the budget, zero concurrency, limits or durations, absolute session shorter than idle, backstop below the network threshold. | Fix the named setting. |
 | `ZN-E100` | Manifest format is not the one this framework reads | Rebuild the module with this framework |
 | `ZN-E101` | Module name is not `snake_case` or is over 63 bytes | Rename the module (`sales_invoicing`) |
 | `ZN-E102` | Two manifests declare the same module name | Keep one manifest per module name |

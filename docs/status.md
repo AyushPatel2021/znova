@@ -52,7 +52,7 @@ frontend exists, and are listed here before the backend is declared done:
 | `zn-sql::ddl` + `zn-schema` planner, grants, `AppRole` | merged (#2, b256568) |
 | `znova.in` coming-soon page (`deploy/landing/`), VM cleaned of old deploys | done |
 | Batch B: `zn-runtime` | merged (#3). Follow-ups: parsed-JSON memory vs output_bytes (from_js.rs:60), clear the pending exception on detached typed arrays (from_js.rs:258), cap error message/stack size, multi-line allow scan + every workspace member in check_repo, clamp pool threads on >64 cores, document the interrupt-check overrun, stop at the first extra result key; split call.rs (497 lines) |
-| Batch B: `zn-auth` | PR #4: all security-review fixes in (0db399e), CI green; run a focused re-check of the 3 must-fixes, then merge FIRST (it adds the axum wrapper rule) |
+| Batch B: `zn-auth` | merged (#4): passwords, sessions, lockout per client network plus backstop, limiter, axum routes, `protect`, Fetch Metadata guard, tests as `zn_app`; the 3 security must-fixes re-checked before merge. Follow-ups: the `failure_floor` does not cover `ZN-A505` (a locked account never hashes, so under a saturated hash pool an unknown login can answer A505 where a locked one answers A501); a DB error ending the previous cookie session after a successful sign-in leaves the new session row unused until it expires |
 | Batch B: `zn-server` | PR #6 (squashed `feat/zn-server`; #5 closed for a secret-shaped literal): review found 2 must-fix + 9 should-fix, list in notes/handoff/server-core.md; after auth merges: merge main, wire zn-auth (3 framework migrations), switch auth's FrameworkMigration copy to zn_sql::ddl |
 
 ## Next, in order (resume here)
@@ -63,7 +63,11 @@ frontend exists, and are listed here before the backend is declared done:
    `serve`, `test`), and the QuickJS logic bridge `zn-runtime` (decisions 2.1; built on `feat/zn-runtime`: engine trait, columnar batch, QuickJS-ng adapter, pool, conformance suite, benchmark, deny feature ban; in review as PR #3).
 2. Small follow-ups: the killable worker process as the logic engine's last-resort limit (decisions 2.1)
    and isolated JS workers with no network, credentials or secrets (decisions 10); enforce the build-script allowlist (decisions 10; rquickjs-sys runs `cc`), `physical::Catalog` iterator (retired-name reuse), a producer for `Plan.warnings`,
-   bundle `spec/manifest.schema.json` with the SDK, self-hosted CI runner `znova-vm` (ARM64, label `znova`) is installed and online on the VM; verify one CI run on it, then set the repo variable `ZN_RUNNER` to `["self-hosted","znova"]`.
+   bundle `spec/manifest.schema.json` with the SDK; zn-auth follow-ups: a sweep job for expired and
+   revoked `zn_session` rows and stale `zn_login_failure` rows (with zn-jobs), breached-password checks
+   on new passwords (needs zn-egress), the sign-in limiter to Valkey when the server scales out, NFC
+   normalisation of logins and zeroizing password buffers (each needs a dependency: argon2's `zeroize`
+   feature, a Unicode normalisation crate); self-hosted CI runner `znova-vm` (ARM64, label `znova`) is installed and online on the VM; verify one CI run on it, then set the repo variable `ZN_RUNNER` to `["self-hosted","znova"]`.
 3. Batch C: module `base` (users, roles, companies, currencies, countries, languages, units, user
    preferences for dock, widgets and layouts), install/upgrade end to end with the migration executor.
 4. Batch D: platform (jobs, files, mail, PDF, sequences, money/i18n, audit/history, webhooks, search
