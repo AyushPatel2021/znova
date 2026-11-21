@@ -258,22 +258,33 @@ async fn weaker_hashes_are_replaced_at_sign_in() -> Result {
 #[tokio::test]
 async fn the_rate_limit_refuses_before_hashing() -> Result {
     let t = database().await?;
+    let per_login = Rate {
+        burst: 2,
+        per: Duration::from_mins(10),
+    };
     let a = auth(
         &t,
         AuthConfig {
-            per_login: Rate {
-                burst: 2,
-                per: Duration::from_mins(10),
-            },
+            per_login,
             ..config()
         },
     )?;
     a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    // The limiter reads the real clock, so the wait is bounded by the time the logins took (each one
+    // hashes), not by a fixed margin: one token comes back every `per / burst`, and the bucket was
+    // full no earlier than `started`.
+    let refill = per_login.per / per_login.burst;
+    let started = Instant::now();
     a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
     a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
     let r = a.login(T1, LOGIN, PASSWORD, ADDRESS).await;
+    let earliest = refill.saturating_sub(started.elapsed());
+    let Err(AuthError::TooManyAttempts { retry_after }) = r else {
+        panic!("the third sign-in must be refused: {r:?}");
+    };
     assert!(
-        matches!(r, Err(AuthError::TooManyAttempts { retry_after }) if retry_after.as_secs() >= 299)
+        (earliest..=refill).contains(&retry_after),
+        "{retry_after:?} not in {earliest:?}..={refill:?}"
     );
     // Another network, or another tenant's login of the same name, is another bucket.
     a.login(T1, LOGIN, PASSWORD, common::ELSEWHERE).await?;

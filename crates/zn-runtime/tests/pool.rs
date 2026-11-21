@@ -159,7 +159,8 @@ fn idle_runtimes_are_evicted() {
         .expect("install");
     assert_eq!(json_of(&pool, &key, "count"), json!(1));
     let mut loaded = pool.loaded().expect("loaded");
-    for _ in 0..100 {
+    // Up to 10 s: a loaded runner can stall a thread for over a second; a pass costs about 50 ms.
+    for _ in 0..1000 {
         if loaded == 0 {
             break;
         }
@@ -292,12 +293,24 @@ fn a_full_queue_answers_busy() {
     pool.submit(key.clone(), spin, move |r| {
         first.send(("spin", r)).expect("alive");
     });
-    // Let the thread take the spinning call, so the queue (depth 1) is empty again.
-    std::thread::sleep(Duration::from_millis(300));
-    let queued = tx.clone();
-    pool.submit(key.clone(), json_call("version"), move |r| {
-        queued.send(("queued", r)).expect("alive");
+    // Until the thread takes the spinning call the queue (depth 1) is full, and a submission is
+    // refused at once, on this thread. Retry until one is queued instead of sleeping a fixed time.
+    let queued = (0..2000).find_map(|_| {
+        let (probe, answer) = mpsc::channel();
+        pool.submit(key.clone(), json_call("version"), move |r| {
+            probe.send(r).expect("alive");
+        });
+        match answer.try_recv() {
+            // Busy, not gone: a dead engine thread would answer `unavailable` too, for ever.
+            Ok(Err(e)) if e.code == LogicCode::Unavailable && e.message.contains("busy") => {
+                std::thread::sleep(Duration::from_millis(1));
+                None
+            }
+            Ok(other) => panic!("the probe was answered at once: {other:?}"),
+            Err(_) => Some(answer),
+        }
     });
+    let queued = queued.expect("the engine thread never took the spinning call");
     let refused = tx.clone();
     pool.submit(key.clone(), json_call("version"), move |r| {
         refused.send(("refused", r)).expect("alive");
@@ -305,6 +318,7 @@ fn a_full_queue_answers_busy() {
     drop(tx);
     let mut results: Vec<(&str, Option<LogicCode>)> = rx
         .iter()
+        .chain([("queued", queued.recv().expect("answered"))])
         .map(|(name, r)| (name, r.err().map(|e| e.code)))
         .collect();
     results.sort_by_key(|(name, _)| *name);
