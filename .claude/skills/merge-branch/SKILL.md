@@ -1,20 +1,21 @@
 ---
 name: merge-branch
-description: Merge one znova builder branch into main safely: review, rebase, full gates, docs sync, push, CI check. Use whenever an agent branch is ready to land.
+description: Land one znova branch on main through a pull request: review, rebase, CI on GitHub (or the self-hosted runner), then squash-merge when green. Use whenever an agent branch is ready.
 ---
 
-Merge exactly one branch at a time. Never merge with a red gate.
+One branch at a time. Nothing merges on a red or pending check. Heavy runs happen in CI, not locally.
 
-1. `git worktree list` and `git log --oneline main..<branch>`: know what is landing.
-2. Spawn the `reviewer` agent on the branch diff (`git diff main...<branch>`). Fix or send back every
-   finding marked must-fix before continuing.
-3. In the branch worktree: `git rebase main`. Resolve conflicts by keeping both sides' intent; re-read any
-   shared contract file that conflicted.
-4. Run the full gate in the worktree:
-   `cargo fmt --all --check && cargo clippy --all-targets -j 2 -- -D warnings && cargo test -j 2 &&
-   tools/guard.sh && python3 tools/check_repo.py && cargo deny check`.
-5. Docs: everything the "Nothing goes stale" map in CLAUDE.md names is updated, including
-   `docs/status.md` (move the piece to done, note follow-ups) and `DEPENDENCIES.md` for new crates.
-6. On main: `git merge --ff-only <branch>` (rebase again if main moved), push, then
-   `gh run list --limit 1` and wait for CI to pass. A red main is fixed before anything else.
-7. Remove the worktree and branch (`git worktree remove`, `git branch -d`) and drop its test databases.
+1. `git log --oneline main..<branch>`: know what is landing.
+2. Bring it up to date: in its worktree `git rebase main`. If several commits conflict on the same docs,
+   squash instead: a temporary branch from `main`, `git merge --squash <branch>`, resolve once
+   (keep both sides' intent in docs/error-codes.md and the status table), commit with a full message.
+3. Fast local checks only (fmt, clippy and tests for the touched crates, guard, check_repo).
+4. Push and open the pull request: `git push -u origin <branch>` then
+   `gh pr create --base main --head <branch> --title "<conventional title>" --body "<what and why>"`.
+5. Spawn the `reviewer` agent on the PR diff (`gh pr diff <n>`), in parallel with CI. Every must-fix goes
+   back to the builder; push the fixes to the same branch (CI reruns).
+6. Wait without polling by hand: `gh pr checks <n> --watch --fail-fast`. Red means fix and push again.
+7. Green and no must-fix: `gh pr merge <n> --squash --delete-branch`, then `git pull --ff-only` on main,
+   confirm the push run on main is green (`gh run list --branch main --limit 1`), and record it in
+   `docs/status.md`.
+8. Remove the worktree (`git worktree remove`, `git branch -D`) and drop its test databases.

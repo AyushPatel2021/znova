@@ -22,8 +22,11 @@ strict types, no `unwrap`/`expect` outside tests, typed errors with stable `ZN-`
   conventional messages and no `Co-Authored-By` trailer. Stage explicit paths only.
 - Keep `HANDOFF.md` (untracked) in your worktree current: done, half-done with file:line, next steps,
   open questions. Paste it into your final message too, since writes outside the worktree are blocked.
-- Before reporting done: `cargo fmt --all --check`, `cargo clippy --all-targets -j 2 -- -D warnings`,
-  `cargo test -j 2`, `tools/guard.sh`, `python3 tools/check_repo.py` all pass, and every doc the
-  "Nothing goes stale" map names is updated.
+- Before reporting done, run the FAST local checks for what you touched: `cargo fmt --all --check`,
+  `cargo clippy -p <crate> --all-targets -j 2 -- -D warnings`, `cargo test -p <crate> -j 2`,
+  `tools/guard.sh`, `python3 tools/check_repo.py` (TypeScript: `pnpm typecheck && pnpm test`), and
+  update every doc the "Nothing goes stale" map names. Do not run the whole workspace test suite
+  locally: push your branch (`git push -u origin <branch>`) and open a pull request
+  (`gh pr create --base main --fill`); CI runs the full suite there. Report the PR number.
 - Build with `-j 2` (8 GB machine). Drop every database you create (`zn_t_<agent>_*`); stop anything you start.
 - Final message: branch, what was built and tested, contract changes needed, open questions.

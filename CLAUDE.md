@@ -38,8 +38,14 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   announced to every agent building on it. Nobody changes a shared contract silently.
 - Agents commit work in progress at least every 30 minutes and keep a handoff in their worktree, so a
   stop (usage limit, crash) loses nothing.
-- Merges happen one at a time with the full gate (fmt, clippy, tests, guard) after each; a broken
-  `main` is fixed before anything else. Use the `merge-branch` and `run-builders` skills.
+- **Fast checks locally, full runs in CI.** Locally run only what the change touches: `cargo fmt --all
+  --check`, `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo test -p <crate>`,
+  `tools/guard.sh`, `python3 tools/check_repo.py` (plus `pnpm typecheck && pnpm test` for TypeScript).
+  The full workspace tests, cargo-deny and the long database proofs run in CI on the pull request.
+- **Every branch lands through a pull request:** push the branch, open a PR, the `reviewer` agent finds
+  no must-fix, CI is green, then it is squash-merged into `main`, one at a time. Nothing merges on a red
+  or pending check; a broken `main` is fixed before anything else. Use the `merge-branch` and
+  `run-builders` skills.
 - At most three Rust builders at once (8 GB machine: compile memory) plus one TypeScript builder, so a
   batch fits in memory and finishes inside one usage window. Design-heavy work runs
   on the `rust-builder` / `ts-builder` agents (Opus); mechanical work (docs sync, renames, test fill-in)
