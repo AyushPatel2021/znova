@@ -276,6 +276,29 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
 - Strict CSP with nonces, Trusted Types, Fetch Metadata CSRF checks, uploads on a separate origin.
 - Per-tenant envelope encryption; `pii` declared on every field that can hold personal data (string-like, json, file, date, datetime); hash-chained audit log.
 
+### 7.1 Framework tables, tenants and the caller (batch B contract)
+
+- **Framework-owned tables** use the `zn_` prefix in the same database; the module name `zn` is reserved,
+  so no module table can collide. They are created from code through `zn-sql::ddl` ops (a short,
+  versioned framework migration list), never from a module manifest.
+- **Control tables** (not tenant-scoped, no RLS, readable only by the server's control role):
+  `zn_tenant (id, name, status, created_at)` and `zn_tenant_host (host primary key, tenant_id)`.
+- **Tenant resolution:** the request's `Host` header, lowercased and without port, is looked up in
+  `zn_tenant_host` through an in-process cache with a short TTL. An unknown host is **404** and never
+  falls back to a default tenant. Self-host installs have one tenant and one host.
+- **Tenant-scoped framework tables** (`zn_credential`, `zn_session`, later `zn_audit` and others) follow
+  the module rules: `tenant_id` leads every key, composite foreign keys, FORCE RLS, app-role grants.
+- **The caller** is a `zn_auth::Principal { tenant, user, roles, company, companies }`. Every channel
+  (HTTP, MCP, chat, jobs) builds one before touching data, and every read or write goes through
+  `zn_engine::compile::Compiler::scope` with the principal's role set and the `Ctx` built from it.
+  Nothing else may construct a `Ctx` for a caller.
+- **Users and roles are business data in module `base`** (`base:user`, `base:role`, user-role links).
+  Until `base` exists, `zn_auth::PrincipalSource` is the seam: given (tenant, user id) it returns the
+  role ids, companies and current company. The server depends on the trait, `base` implements it.
+- **Sessions:** an opaque random token in a `__Host-zn_session` cookie (Secure, HttpOnly, SameSite=Lax);
+  only its SHA-256 is stored in `zn_session` with tenant, user, expiry and an auth epoch. Passwords use
+  Argon2id (decisions section 7 parameters). API keys and OAuth come later through the same Principal.
+
 ## 8. Operations
 
 - Packaging: one glibc binary (x86_64, aarch64) with the client embedded; hardened minimal container base.

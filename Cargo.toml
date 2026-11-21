@@ -5,7 +5,7 @@ members = [
   "crates/zn-engine",
   "crates/zn-testkit",
   "crates/zn-server",
-  "crates/zn-cli", "crates/zn-schema",
+  "crates/zn-cli", "crates/zn-schema", "crates/zn-auth",
 ]
 
 [workspace.package]

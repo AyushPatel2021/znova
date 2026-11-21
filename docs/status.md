@@ -54,7 +54,7 @@ frontend exists, and are listed here before the backend is declared done:
 
 ## Next, in order (resume here)
 
-1. Batch B (rust-builder agents, PR flow): `zn-server` (HTTP API: generic search/read/create/update/
+1. Batch B (rust-builder agents, PR flow; contract in decisions 7.1 and `zn-auth`): `zn-server` (HTTP API: generic search/read/create/update/
    delete/group/action endpoints through the engine's `scope` path, login and sessions, tenant routing,
    security headers), the `zn` CLI (`new`, `build` wrapping zn-build, `check --json`, `plan`, `migrate`,
    `serve`, `test`), and the QuickJS logic bridge `zn-runtime` (decisions 2.1).
