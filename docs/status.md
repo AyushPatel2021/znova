@@ -51,7 +51,7 @@ frontend exists, and are listed here before the backend is declared done:
 | `@znova/sdk`, `spec/`, contract test | merged (#1, 436dc26) |
 | `zn-sql::ddl` + `zn-schema` planner, grants, `AppRole` | merged (#2, b256568) |
 | `znova.in` coming-soon page (`deploy/landing/`), VM cleaned of old deploys | done |
-| Batch B (2026-11-21, stopped at the usage limit): `zn-server`, `zn-auth`, `zn-runtime` | WIP branches pushed to origin; handoffs in `notes/handoff/{server-core,auth-core,runtime-core}.md` |
+| Batch B (2026-11-21, stopped at the usage limit): `zn-server`, `zn-auth`, `zn-runtime` | designs settled, no code merged; runtime scaffold staged in its worktree; handoffs with lead decisions in `notes/handoff/{server-core,auth-core,runtime-core}.md` |
 
 ## Next, in order (resume here)
 
@@ -59,7 +59,7 @@ frontend exists, and are listed here before the backend is declared done:
    delete/group/action endpoints through the engine's `scope` path, login and sessions, tenant routing,
    security headers), the `zn` CLI (`new`, `build` wrapping zn-build, `check --json`, `plan`, `migrate`,
    `serve`, `test`), and the QuickJS logic bridge `zn-runtime` (decisions 2.1).
-2. Small follow-ups: `physical::Catalog` iterator (retired-name reuse), a producer for `Plan.warnings`,
+2. Small follow-ups: enforce the build-script allowlist (decisions 10; rquickjs-sys runs `cc`), `physical::Catalog` iterator (retired-name reuse), a producer for `Plan.warnings`,
    bundle `spec/manifest.schema.json` with the SDK, self-hosted CI runner `znova-vm` (ARM64, label `znova`) is installed and online on the VM; verify one CI run on it, then set the repo variable `ZN_RUNNER` to `["self-hosted","znova"]`.
 3. Batch C: module `base` (users, roles, companies, currencies, countries, languages, units, user
    preferences for dock, widgets and layouts), install/upgrade end to end with the migration executor.
