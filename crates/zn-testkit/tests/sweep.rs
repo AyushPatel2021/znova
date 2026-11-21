@@ -23,7 +23,9 @@ fn first_test_db_sweeps_stale_databases() -> Result<(), Box<dyn Error>> {
         let old = Ident::new("zn_t_sweep_tpl_00000000feedface")?;
         let fresh = Ident::new("zn_t_sweep_tpl_00000000cafebabe")?;
         let live_clone = Ident::new(&format!("zn_t_sweep_{}_999", std::process::id()))?;
-        for db in [&dead_clone, &unfinished, &old, &fresh, &live_clone] {
+        // A dead process's clone that someone is still connected to: never forced away.
+        let in_use = Ident::new("zn_t_sweep_4294967294_0")?;
+        for db in [&dead_clone, &unfinished, &old, &fresh, &live_clone, &in_use] {
             admin.drop_database(db).await?;
             admin.create_database(db, None).await?;
         }
@@ -32,6 +34,11 @@ fn first_test_db_sweeps_stale_databases() -> Result<(), Box<dyn Error>> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
         admin.stamp(&fresh, now).await?;
+        let session = Admin::connect(&format!(
+            "host={host} port={port} user={owner} dbname={}",
+            in_use.as_str()
+        ))
+        .await?;
 
         let t = TestDb::new("sweep", "SELECT 1").await?;
 
@@ -40,8 +47,10 @@ fn first_test_db_sweeps_stale_databases() -> Result<(), Box<dyn Error>> {
         assert!(!admin.database_exists(&old).await?);
         assert!(admin.database_exists(&fresh).await?);
         assert!(admin.database_exists(&live_clone).await?);
+        assert!(admin.database_exists(&in_use).await?);
         assert_eq!(admin.stamped(&fresh).await?, Some(now));
-        for db in [&fresh, &live_clone] {
+        drop(session);
+        for db in [&fresh, &live_clone, &in_use] {
             admin.drop_database(db).await?;
         }
         drop(t);

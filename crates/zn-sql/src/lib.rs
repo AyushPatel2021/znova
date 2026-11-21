@@ -1,10 +1,11 @@
 //! The only crate that produces SQL text or talks to Postgres.
 //!
 //! Input is the typed query model in [`query`]; [`render`] turns it into a [`query::Statement`] with
-//! bound parameters, and [`Db`] runs it with the tenant set for row-level security. [`admin`] is the
+//! bound parameters, and [`Db`] runs it with the tenant set for row-level security. `admin` (feature `admin`) is the
 //! owner-side connection for creating databases and running setup scripts (tests, migrations). No other
 //! crate may format SQL or hold a Postgres client.
 
+#[cfg(feature = "admin")]
 pub mod admin;
 pub mod db;
 pub mod ddl;

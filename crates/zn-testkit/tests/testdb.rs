@@ -101,6 +101,30 @@ fn a_failing_setup_reports_and_leaves_no_template() -> Result {
 }
 
 #[test]
+fn the_database_is_dropped_when_a_test_panics() -> Result {
+    let name = std::sync::Mutex::new(String::new());
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        block_on(async {
+            let Ok(t) = TestDb::new("kit", SETUP).await else {
+                return;
+            };
+            if let Ok(mut n) = name.lock() {
+                t.name().clone_into(&mut n);
+            }
+            panic!("a failing test");
+        })
+    }));
+    assert!(outcome.is_err(), "the test body must have panicked");
+    let name = name.into_inner().map_err(|e| e.to_string())?;
+    assert!(name.starts_with("zn_t_kit_"), "{name:?}");
+    block_on(async {
+        let admin = Admin::connect(&maintenance()).await?;
+        assert!(!admin.database_exists(&Ident::new(&name)?).await?);
+        Ok::<(), Box<dyn Error>>(())
+    })?
+}
+
+#[test]
 fn bad_prefixes_are_refused() -> Result {
     block_on(async {
         let err = TestDb::new("Bad", SETUP).await.err();

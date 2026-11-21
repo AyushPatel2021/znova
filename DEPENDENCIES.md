@@ -7,7 +7,7 @@ Verdicts: adopt, adopt-wrapped (only through the named `zn-*` crate), exception 
 |---|---|---|---|---|---|---|
 | serde | crates.io | (de)serialization derive for manifests and API types | adopt | none (derive only) | MIT OR Apache-2.0 | 2026-11-19 |
 | serde_json | crates.io | JSON for manifests, filters and API | adopt | none | MIT OR Apache-2.0 | 2026-11-19 |
-| tokio | crates.io | async runtime and synchronisation for the database handle | adopt-wrapped | zn-sql | MIT | 2026-11-20 |
+| tokio | crates.io | async runtime: the database handle, the HTTP server and async tests | adopt | none | MIT | 2026-11-21 |
 | tokio-postgres | crates.io | Postgres client with pipelining; a ready fork is kept (one main maintainer) | adopt-wrapped | zn-sql | MIT OR Apache-2.0 | 2026-11-20 |
 
 ## Tools and CI

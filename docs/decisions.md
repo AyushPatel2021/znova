@@ -94,6 +94,14 @@ Boundary:
   subquery evaluated before any policy; a write is an explicit transaction on a connection leased to
   one request. A session-level setting would leak into the next request on a shared connection, so
   nothing sets one, and `Db::check_no_session_tenant` proves it on live connections.
+- Every tenant table has one policy, `USING` and `WITH CHECK` both `zn_sql::TENANT_POLICY_EXPR`:
+  `"tenant_id" = (SELECT NULLIF(current_setting('zn.tenant_id', true), '')::bigint)`. The scalar
+  subquery is evaluated once per statement; `missing_ok` and `NULLIF` make an unset tenant see and
+  write nothing. The schema planner emits it and the tests use it, so they cannot drift apart.
+- SQL text is built only in `zn-sql`. The one exception is caller-supplied scripts run through
+  `zn_sql::admin::Admin::script`: test fixtures (a `zn-testkit` setup script) and, later, the
+  migration runner's planner output. `admin` sits behind the `admin` cargo feature, enabled only by
+  `zn-testkit` (and the migration runner when it lands), never on a request path.
 - Values travel as text parameters with explicit casts (`$2::numeric`); results come back binary and
   decode to the same strings for `numeric`, `date` (`YYYY-MM-DD`) and `timestamptz` (RFC 3339, UTC).
 
@@ -138,6 +146,9 @@ Boundary:
 - Every release is expand, then backfill, then contract. Release N works against schema N-1 and N.
   `lock_timeout` 2 s with retry, `CONCURRENTLY`, `NOT VALID` then `VALIDATE`, no in-place type changes.
 - Data migrations are keyset-batched, resumable and idempotent; CI fails one whose second run changes a row.
+- Backfills and data migrations run per tenant with an explicit transaction-local tenant setting, as a
+  role without `BYPASSRLS`. Owning a table does not bypass `FORCE ROW LEVEL SECURITY` (only a
+  superuser or `BYPASSRLS` does), so row-level security stays on for migrations too.
 - Framework upgrades ship a codemod recipe, a manifest upcaster and an eval for every breaking change;
   `zn upgrade` steps one minor version at a time and proves the result with `zn check` and `zn test`.
 - Fleet rollout: internal, 1 % canary, 10 %, 50 %, 100 %, with automatic gates; pause, resume and re-run

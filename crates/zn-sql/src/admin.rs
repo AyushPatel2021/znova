@@ -1,8 +1,12 @@
 //! The owner-side connection: databases, setup scripts, grants and advisory locks.
 //!
-//! Used by test setup (`zn-testkit`) and, later, the migration runner. It connects as the role that
-//! owns the schema, which bypasses row-level security, so it never serves a request. Every statement
-//! it sends is built here; names are [`Ident`]s and values are bound parameters or integers.
+//! Used by test setup (`zn-testkit`) and, later, the migration runner; compiled only with the `admin`
+//! feature, which nothing on a request path enables. It connects as a privileged role and never
+//! serves a request. Owning a table does not bypass row-level security when the table has `FORCE ROW
+//! LEVEL SECURITY`; only a superuser or a `BYPASSRLS` role does (the development `znova` role is a
+//! superuser). Every statement it builds is built here; names are [`Ident`]s and values are bound
+//! parameters or integers. [`Admin::script`] runs caller-supplied SQL: test fixtures and, later,
+//! planner output (see `docs/decisions.md` section 5).
 
 use std::fmt::Write as _;
 
@@ -125,6 +129,22 @@ impl Admin {
     pub async fn drop_database(&self, name: &Ident) -> Result<(), DbError> {
         self.script(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
             .await
+    }
+
+    /// `DROP DATABASE IF EXISTS name` without force: returns `false`, dropping nothing, when another
+    /// session is connected to it (SQLSTATE `55006`), so a database still in use is never cut off.
+    ///
+    /// # Errors
+    /// `ZN-S321` for any other failure.
+    pub async fn drop_database_if_unused(&self, name: &Ident) -> Result<bool, DbError> {
+        match self
+            .script(&format!("DROP DATABASE IF EXISTS {name}"))
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(e) if e.sqlstate() == Some("55006") => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Ends every other session on `name` and waits (up to five seconds each) until they are gone,

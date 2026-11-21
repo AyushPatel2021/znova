@@ -2,14 +2,22 @@
 //! Dev-dependency only.
 //!
 //! ```text
-//! #[tokio::test]
-//! async fn reads_its_own_rows() -> Result<(), Box<dyn std::error::Error>> {
-//!     let t = zn_testkit::TestDb::new("sql", SETUP).await?;
-//!     let rows = t.db().select(&query).await?;          // as `zn_app`: row-level security applies
-//!     let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;  // as the owner: setup only
-//!     Ok(())
-//! }   // dropping `t` drops the clone
+//! #[test]
+//! fn reads_its_own_rows() -> Result<(), Box<dyn std::error::Error>> {
+//!     // One `block_on` around the whole test body: the `Db` connections live on its runtime.
+//!     zn_sql::block_on(async {
+//!         let t = zn_testkit::TestDb::new("sql", SETUP).await?;
+//!         let rows = t.db().select(&query).await?;      // as `zn_app`: row-level security applies
+//!         let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?; // setup only
+//!         Ok::<(), Box<dyn std::error::Error>>(())
+//!     })?                                               // dropping `t` drops the clone
+//! }
 //! ```
+//!
+//! Plain `#[test]` with [`zn_sql::block_on`] needs no tokio dependency. Never nest `block_on` or
+//! call it once per statement: a `TestDb` must not outlive the runtime its connections were opened
+//! on. `#[tokio::test]` works the same way in crates that already depend on tokio. The database is
+//! dropped even when the test panics.
 //!
 //! # API
 //!
@@ -19,8 +27,9 @@
 //! - [`TestDb::db`]: a [`zn_sql::Db`] connected as the application role `zn_app` (no superuser, no
 //!   `BYPASSRLS`), so row-level security filters exactly as in production.
 //! - [`TestDb::app_url`]: the `zn_app` connection string, for a `Db` with another connection count.
-//! - [`TestDb::owner_url`]: the owner connection string (superuser: bypasses row-level security). Use
-//!   it only to arrange data or schema through [`zn_sql::admin::Admin`].
+//! - [`TestDb::owner_url`]: the owner connection string. In development and CI that role is a
+//!   superuser, so it bypasses row-level security even with `FORCE`. Use it only to arrange data or
+//!   schema through [`zn_sql::admin::Admin`] (zn-testkit enables zn-sql's `admin` feature).
 //! - [`TestDb::name`]: the clone's database name.
 //!
 //! # How it works
@@ -35,7 +44,9 @@
 //! - **Drop guard.** Dropping the `TestDb` runs `DROP DATABASE ... WITH (FORCE)` from a helper thread
 //!   with its own runtime, so it works inside an async test.
 //! - **Sweep.** The first `TestDb` of a process removes clones whose process is gone (a test killed
-//!   before its drop ran), unfinished templates, and templates unused for three days.
+//!   before its drop ran), unfinished templates, and templates unused for three days. It never
+//!   forces: a database another session is connected to is skipped. Only the drop guard forces, and
+//!   only on its own clone.
 //!
 //! # Environment
 //!

@@ -16,3 +16,8 @@ tokio-postgres = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 zn-testkit = { path = "../zn-testkit" }
+
+[features]
+# The owner-side `admin` module (databases, scripts, grants). Only zn-testkit enables it, and later the
+# migration runner; nothing on a request path does.
+admin = []

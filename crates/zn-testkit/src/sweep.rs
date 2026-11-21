@@ -85,7 +85,8 @@ pub(crate) async fn once(admin: &Admin, current: &Ident, now: u64) -> Result<(),
             _ => None,
         };
         if stale(&kind, stamp, now, me) {
-            admin.drop_database(&id).await?;
+            // Never forced: a database someone is still connected to is skipped (SQLSTATE 55006).
+            admin.drop_database_if_unused(&id).await?;
         }
     }
     Ok(())
