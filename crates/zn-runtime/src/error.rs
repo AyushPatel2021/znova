@@ -1,0 +1,268 @@
+//! Typed errors of the logic bridge. Every error carries a stable `ZN-L6xx` code and a `logic.*` name, both
+//! listed in `docs/error-codes.md`, so the API, MCP and UI expose them unchanged whatever engine ran.
+
+use std::fmt;
+
+/// The kind of a logic failure. Codes are never renumbered or reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LogicCode {
+    /// `ZN-L601 logic.timeout`: the call ran past its CPU deadline and was interrupted.
+    Timeout,
+    /// `ZN-L602 logic.memory`: the runtime hit its memory limit.
+    Memory,
+    /// `ZN-L603 logic.error`: the logic threw; the error carries the message and the source positions.
+    Error,
+    /// `ZN-L604 logic.contract`: the logic returned something other than the declared output shape.
+    Contract,
+    /// `ZN-L605 logic.not_found`: the module is not installed, or does not export the function.
+    NotFound,
+    /// `ZN-L606 logic.load`: the source does not compile, or the bytecode cannot be loaded or evaluated.
+    Load,
+    /// `ZN-L607 logic.input`: the host built an invalid batch (lengths, names, offsets) or one over budget.
+    Input,
+    /// `ZN-L608 logic.unavailable`: the runtime pool is shut down or a worker thread is gone.
+    Unavailable,
+}
+
+impl LogicCode {
+    /// Every code, in numbering order.
+    pub const ALL: [Self; 8] = [
+        Self::Timeout,
+        Self::Memory,
+        Self::Error,
+        Self::Contract,
+        Self::NotFound,
+        Self::Load,
+        Self::Input,
+        Self::Unavailable,
+    ];
+
+    /// The stable `ZN-L6xx` code.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Timeout => "ZN-L601",
+            Self::Memory => "ZN-L602",
+            Self::Error => "ZN-L603",
+            Self::Contract => "ZN-L604",
+            Self::NotFound => "ZN-L605",
+            Self::Load => "ZN-L606",
+            Self::Input => "ZN-L607",
+            Self::Unavailable => "ZN-L608",
+        }
+    }
+
+    /// The engine-neutral name (`logic.timeout`, ...).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Timeout => "logic.timeout",
+            Self::Memory => "logic.memory",
+            Self::Error => "logic.error",
+            Self::Contract => "logic.contract",
+            Self::NotFound => "logic.not_found",
+            Self::Load => "logic.load",
+            Self::Input => "logic.input",
+            Self::Unavailable => "logic.unavailable",
+        }
+    }
+}
+
+/// One stack frame. Types are stripped preserving line and column, so these are positions in the
+/// module's TypeScript source too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    /// The function name, when the frame has one.
+    pub function: Option<String>,
+    pub file: String,
+    /// 1-based.
+    pub line: u32,
+    /// 1-based.
+    pub column: u32,
+}
+
+/// A failed compile, load or call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogicError {
+    pub code: LogicCode,
+    /// The logic's own error message, or the host's description of the failure. Host-written text never
+    /// contains input values; logic-written text is the module author's and may quote record values the
+    /// calling user can read, so it goes to that user and to logs of that tenant only. At most
+    /// [`MAX_MESSAGE`] bytes.
+    pub message: String,
+    /// Innermost frame first; empty when the failure has no source position.
+    pub stack: Vec<Frame>,
+}
+
+/// At most this many frames are kept (deep recursion would otherwise produce thousands).
+pub const MAX_FRAMES: usize = 32;
+
+/// Longer messages are cut at a character boundary and end in `...`.
+pub const MAX_MESSAGE: usize = 1024;
+
+impl LogicError {
+    #[must_use]
+    pub fn new(code: LogicCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: cap(message.into()),
+            stack: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_stack(mut self, stack: Vec<Frame>) -> Self {
+        self.stack = stack;
+        self
+    }
+
+    pub(crate) fn input(message: impl Into<String>) -> Self {
+        Self::new(LogicCode::Input, message)
+    }
+
+    pub(crate) fn contract(message: impl Into<String>) -> Self {
+        Self::new(LogicCode::Contract, message)
+    }
+}
+
+impl fmt::Display for LogicError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} {}: {}",
+            self.code.code(),
+            self.code.name(),
+            self.message
+        )?;
+        if let Some(top) = self.stack.first() {
+            write!(f, " (at {}:{}:{})", top.file, top.line, top.column)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for LogicError {}
+
+fn cap(mut message: String) -> String {
+    if message.len() > MAX_MESSAGE {
+        let mut end = MAX_MESSAGE - 3;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+        message.push_str("...");
+    }
+    message
+}
+
+/// Parses an engine stack trace of lines `at name (file:line:col)` or `at file:line:col`. Frames without
+/// a position (native code) are skipped; at most [`MAX_FRAMES`] are kept.
+#[must_use]
+pub fn parse_stack(stack: &str) -> Vec<Frame> {
+    stack
+        .lines()
+        .filter_map(parse_frame)
+        .take(MAX_FRAMES)
+        .collect()
+}
+
+fn parse_frame(line: &str) -> Option<Frame> {
+    let rest = line.trim().strip_prefix("at ")?;
+    let (function, location) = match rest.strip_suffix(')').and_then(|r| r.rsplit_once(" (")) {
+        Some((name, loc)) => (Some(name.to_owned()), loc),
+        None => (None, rest),
+    };
+    let (head, column) = location.rsplit_once(':')?;
+    let (file, line_no) = head.rsplit_once(':')?;
+    if file.is_empty() {
+        return None;
+    }
+    Some(Frame {
+        function,
+        file: file.to_owned(),
+        line: line_no.parse().ok()?,
+        column: column.parse().ok()?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_are_distinct_and_numbered() {
+        let mut seen = std::collections::HashSet::new();
+        for (i, code) in LogicCode::ALL.iter().enumerate() {
+            assert_eq!(code.code(), format!("ZN-L6{:02}", i + 1));
+            assert!(code.name().starts_with("logic."));
+            assert!(seen.insert(code.name()));
+        }
+    }
+
+    #[test]
+    fn parses_named_anonymous_and_native_frames() {
+        let stack = "    at f (logic/order.js:3:15)\n    at logic/bad.js:2:2\n    at <native>\n    at g (native)\n";
+        let frames = parse_stack(stack);
+        assert_eq!(
+            frames,
+            vec![
+                Frame {
+                    function: Some("f".into()),
+                    file: "logic/order.js".into(),
+                    line: 3,
+                    column: 15
+                },
+                Frame {
+                    function: None,
+                    file: "logic/bad.js".into(),
+                    line: 2,
+                    column: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_positions() {
+        assert_eq!(parse_stack("at f (a.js:x:1)"), vec![]);
+        assert_eq!(parse_stack("at f (a.js:1:y)"), vec![]);
+        assert_eq!(parse_stack("at :1:2"), vec![]);
+        assert_eq!(parse_stack("not a frame"), vec![]);
+    }
+
+    #[test]
+    fn caps_the_number_of_frames() {
+        let stack = "at d (a.js:1:1)\n".repeat(MAX_FRAMES * 3);
+        assert_eq!(parse_stack(&stack).len(), MAX_FRAMES);
+    }
+
+    #[test]
+    fn long_messages_are_cut_at_a_char_boundary() {
+        assert_eq!(LogicError::new(LogicCode::Error, "short").message, "short");
+        let exact = "a".repeat(MAX_MESSAGE);
+        assert_eq!(
+            LogicError::new(LogicCode::Error, exact.clone()).message,
+            exact
+        );
+        let long = LogicError::new(LogicCode::Error, "é".repeat(MAX_MESSAGE));
+        assert!(long.message.len() <= MAX_MESSAGE && long.message.ends_with("..."));
+        assert!(
+            long.message
+                .trim_end_matches("...")
+                .chars()
+                .all(|c| c == 'é')
+        );
+    }
+
+    #[test]
+    fn display_shows_code_name_message_and_top_position() {
+        let plain = LogicError::new(LogicCode::Timeout, "over 50 ms");
+        assert_eq!(plain.to_string(), "ZN-L601 logic.timeout: over 50 ms");
+        let placed =
+            LogicError::new(LogicCode::Error, "boom").with_stack(parse_stack("at f (a.js:3:5)"));
+        assert_eq!(
+            placed.to_string(),
+            "ZN-L603 logic.error: boom (at a.js:3:5)"
+        );
+    }
+}

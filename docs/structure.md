@@ -47,7 +47,7 @@ znova/
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions), `admin`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
-    zn-runtime/                 ○ QuickJS logic bridge + runtime pool (only crate allowed `unsafe`)
+    zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`
     zn-testkit/                 ● template databases, `TestDb` clone per test (dev-dependency only)
     zn-jobs/                    ○ queue, leases, schedules
     zn-egress/                  ○ the only outbound HTTP client (SSRF guard, secret handles)

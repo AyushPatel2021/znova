@@ -42,6 +42,12 @@ deny = [
   { crate = "rmcp", wrappers = ["zn-ai"] },
   { crate = "rquickjs", wrappers = ["zn-runtime"] },
 ]
+# rquickjs `allocator` and `rust-alloc` swap QuickJS-ng's allocator and silently disable the runtime memory
+# limit (docs/decisions.md section 2.1); the runtime crate re-exports both, so ban them in both crates.
+features = [
+  { crate = "rquickjs", deny = ["allocator", "rust-alloc"] },
+  { crate = "rquickjs-core", deny = ["allocator", "rust-alloc"] },
+]
 
 [sources]
 unknown-registry = "deny"

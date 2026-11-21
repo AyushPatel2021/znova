@@ -91,8 +91,10 @@ Enforced now:
 - `tools/guard.sh` (pre-commit, commit-msg, CI): rules 1, 3 (file types), 4, no embedded repositories.
 - `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
   SHAs, image digests, no npx), and docs sync (error codes registered, dependencies registered, crates and
-  packages in `docs/structure.md`, `docs/status.md` touched when files are added or removed).
-- `cargo deny check` (CI): licences, bans, wrappers, sources, advisories. CI also runs fmt, clippy with
+  packages in `docs/structure.md`, `docs/status.md` touched when files are added or removed), and rule 13
+  (`unsafe` only in `crates/zn-runtime/src/quickjs/raw.rs`; every other crate uses the workspace lints;
+  zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`).
+- `cargo deny check` (CI): licences, bans, wrappers, feature bans (rquickjs `allocator`/`rust-alloc`), sources, advisories. CI also runs fmt, clippy with
   warnings as errors, and tests against Postgres 18.
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes,
   `npx`/`pnpm dlx`, cooldown bypass and destructive git commands.

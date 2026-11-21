@@ -1,0 +1,234 @@
+//! Conformance: errors, limits and the global environment.
+
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use zn_runtime::{
+    Batch, Call, ColumnType, Expect, GLOBALS, Limits, LogicCode, LogicEngine, LogicInstance,
+    Output, Source,
+};
+
+use crate::support::{columns, f64s, fails, limits, load, ok, position, spec};
+
+fn qty(values: Vec<f64>) -> Batch {
+    Batch::new(values.len())
+        .with("qty", f64s(values))
+        .expect("batch")
+}
+
+/// A thrown Error carries its message and a stack whose positions are the source's: the innermost frame
+/// points into the `throw` line, within the thrown expression; the caller's frame is next.
+pub fn thrown_error_position<E: LogicEngine>(engine: &E) {
+    let mut logic = load(engine, "errors.js");
+    let err = fails(
+        &mut logic,
+        &Call::new("validate", qty(vec![1.0, -1.0]), Expect::Violations),
+        LogicCode::Error,
+    );
+    assert_eq!(err.message, "negative quantity");
+    let top = err.stack.first().expect("a frame");
+    let (line, throw_col) = position("errors.js", "throw new Error");
+    let end_col =
+        throw_col + u32::try_from("throw new Error(\"negative quantity\")".len()).expect("short");
+    assert_eq!((top.file.as_str(), top.line), ("logic/errors.js", line));
+    assert!(
+        (throw_col..end_col).contains(&top.column),
+        "column {} not in the throw",
+        top.column
+    );
+    assert_eq!(top.function.as_deref(), Some("check"));
+    let caller = err.stack.get(1).expect("the caller's frame");
+    assert_eq!(
+        (caller.function.as_deref(), caller.line),
+        (Some("validate"), position("errors.js", "check(qty[i])").0)
+    );
+
+    let null = fails(
+        &mut logic,
+        &Call::new("null_access", Batch::new(0), Expect::Json),
+        LogicCode::Error,
+    );
+    assert_eq!(
+        null.stack.first().map(|f| f.line),
+        Some(position("errors.js", "missing.value").0)
+    );
+    let text = fails(
+        &mut logic,
+        &Call::new("throw_string", Batch::new(0), Expect::Json),
+        LogicCode::Error,
+    );
+    assert_eq!(text.message, "plain text");
+    assert!(
+        !logic.poisoned(),
+        "a thrown error does not poison the runtime"
+    );
+}
+
+/// Types stripped to spaces keep every position, so frames point into the TypeScript source.
+pub fn typed_positions<E: LogicEngine>(engine: &E) {
+    let mut logic = load(engine, "typed.js");
+    let err = fails(
+        &mut logic,
+        &Call::new("parse", qty(vec![-1.0]), Expect::Violations),
+        LogicCode::Error,
+    );
+    assert_eq!(err.message, "bad quantity");
+    let (line, col) = position("typed.js", "throw new RangeError");
+    let top = err.stack.first().expect("a frame");
+    assert_eq!(top.line, line);
+    assert!(
+        top.column >= col && top.column < col + 30,
+        "column {}",
+        top.column
+    );
+}
+
+/// A syntax error is `logic.load` with the position of the error.
+pub fn syntax_error<E: LogicEngine>(engine: &E) {
+    let bad = Source::new(
+        "logic/bad.ts",
+        "export function f(batch) {\n  return [;\n}\n",
+    );
+    let err = engine.compile(&bad).expect_err("must not compile");
+    assert_eq!(err.code, LogicCode::Load);
+    let top = err.stack.first().expect("a position");
+    assert_eq!((top.file.as_str(), top.line), ("logic/bad.ts", 2));
+    let import = Source::new(
+        "logic/imp.ts",
+        "import { x } from \"./other.js\";\nexport function f() { return x; }\n",
+    );
+    let err = engine
+        .load(&import, &limits())
+        .err()
+        .expect("imports do not load");
+    assert_eq!(err.code, LogicCode::Load);
+}
+
+/// A runaway loop stops at the deadline, cannot catch the interrupt, and poisons only its runtime.
+pub fn timeout_loop<E: LogicEngine>(engine: &E) {
+    let code = engine
+        .compile(&crate::support::source("limits.js"))
+        .expect("compile");
+    for function in ["spin", "spin_caught"] {
+        let mut logic = engine.instantiate(&code, &limits()).expect("instantiate");
+        let started = Instant::now();
+        let call = Call::new(function, Batch::new(0), Expect::Json).cpu(Duration::from_millis(50));
+        fails(&mut logic, &call, LogicCode::Timeout);
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(50) && took < Duration::from_secs(2),
+            "{function}: {took:?}"
+        );
+        assert!(logic.poisoned());
+        fails(
+            &mut logic,
+            &Call::new("ok", Batch::new(0), Expect::Json),
+            LogicCode::Unavailable,
+        );
+    }
+    let mut fresh = engine.instantiate(&code, &limits()).expect("instantiate");
+    assert_eq!(
+        ok(&mut fresh, &Call::new("ok", Batch::new(0), Expect::Json)),
+        Output::Json(json!("still alive"))
+    );
+
+    let looping = Source::new("logic/top.ts", "for (;;) {}\nexport function f() {}\n");
+    let short = Limits {
+        cpu: Duration::from_millis(50),
+        ..limits()
+    };
+    let err = engine
+        .load(&looping, &short)
+        .err()
+        .expect("module evaluation must stop");
+    assert_eq!(err.code, LogicCode::Timeout);
+}
+
+/// Allocating past the runtime's memory limit is `logic.memory`, and the process survives.
+pub fn memory_exhaustion<E: LogicEngine>(engine: &E) {
+    let small = Limits {
+        memory_bytes: 16 << 20,
+        ..limits()
+    };
+    let mut logic = engine
+        .load(&crate::support::source("limits.js"), &small)
+        .expect("load");
+    fails(
+        &mut logic,
+        &Call::new("hog", Batch::new(0), Expect::Json),
+        LogicCode::Memory,
+    );
+    assert!(logic.poisoned());
+}
+
+/// Unbounded recursion hits the stack limit as a catchable error; the runtime stays usable.
+pub fn stack_overflow<E: LogicEngine>(engine: &E) {
+    let mut logic = load(engine, "limits.js");
+    let call = Call::new("deep", Batch::new(0), Expect::Json).params(json!(0));
+    let err = fails(&mut logic, &call, LogicCode::Error);
+    assert!(err.stack.len() <= zn_runtime::MAX_FRAMES);
+    assert!(!logic.poisoned());
+    assert_eq!(
+        ok(&mut logic, &Call::new("ok", Batch::new(0), Expect::Json)),
+        Output::Json(json!("still alive"))
+    );
+}
+
+/// Logic sees exactly [`GLOBALS`]: no clock, randomness, Intl, Promise or code from strings, and it
+/// cannot add globals for later calls.
+pub fn forbidden_globals<E: LogicEngine>(engine: &E) {
+    let mut logic = load(engine, "globals.js");
+    let names = ok(&mut logic, &Call::new("names", Batch::new(0), Expect::Json));
+    assert_eq!(names, Output::Json(json!(GLOBALS)));
+    let probes = ok(
+        &mut logic,
+        &Call::new("probes", Batch::new(0), Expect::Json),
+    );
+    let undefined = json!("undefined");
+    assert_eq!(
+        probes,
+        Output::Json(json!({
+            "date": undefined, "intl": undefined, "random": undefined, "promise": undefined,
+            "eval": undefined, "performance": undefined, "weak_ref": undefined, "shared": undefined,
+        }))
+    );
+    fails(
+        &mut logic,
+        &Call::new("code_from_string", Batch::new(0), Expect::Json),
+        LogicCode::Error,
+    );
+    fails(
+        &mut logic,
+        &Call::new("set_global", Batch::new(0), Expect::Json),
+        LogicCode::Error,
+    );
+    let err = fails(
+        &mut logic,
+        &Call::new("later", Batch::new(0), Expect::Json),
+        LogicCode::Contract,
+    );
+    assert!(err.message.contains("Promise"), "{}", err.message);
+    let read = fails(
+        &mut logic,
+        &Call::new("read_in_compute", Batch::new(0), Expect::Json),
+        LogicCode::Error,
+    );
+    assert!(read.message.contains("actions only"), "{}", read.message);
+}
+
+/// No `Intl`, and the locale-sensitive built-ins give the same answer everywhere.
+pub fn no_intl<E: LogicEngine>(engine: &E) {
+    let src = Source::new(
+        "logic/intl.ts",
+        "export function f() { return [typeof Intl, (1234.5).toFixed(1), \"b\" > \"a\"]; }\n",
+    );
+    let mut logic = engine.load(&src, &limits()).expect("load");
+    let out = ok(&mut logic, &Call::new("f", Batch::new(0), Expect::Json));
+    assert_eq!(out, Output::Json(json!(["undefined", "1234.5", true])));
+    let spec_only = columns(&[spec("x", ColumnType::F64, false)]);
+    fails(
+        &mut logic,
+        &Call::new("f", Batch::new(0), spec_only),
+        LogicCode::Contract,
+    );
+}

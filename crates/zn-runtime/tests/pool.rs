@@ -1,0 +1,347 @@
+//! The runtime pool: install, hot reload, eviction, poisoned runtimes, concurrency.
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use serde_json::json;
+use zn_runtime::{
+    Batch, Call, Expect, Limits, LogicCode, ModuleKey, Output, Pool, PoolConfig, QuickJs, Source,
+};
+
+fn version_source(n: u32) -> Source {
+    Source::new(
+        "logic/version.ts",
+        format!(
+            "let calls = 0;\nexport function version() {{ return {n}; }}\nexport function count() {{ return ++calls; }}\nexport function spin() {{ for (;;) {{}} }}\n"
+        ),
+    )
+}
+
+fn config(threads: usize) -> PoolConfig {
+    PoolConfig {
+        threads,
+        limits: Limits {
+            cpu: Duration::from_secs(10),
+            ..Limits::default()
+        },
+        idle: Duration::from_secs(600),
+        max_per_thread: 100,
+        queue: 64,
+        thread_stack_bytes: 4 << 20,
+        memory_budget: 64 << 30,
+    }
+}
+
+fn json_call(function: &str) -> Call {
+    Call::new(function, Batch::new(0), Expect::Json)
+}
+
+fn json_of(pool: &Pool<QuickJs>, key: &ModuleKey, function: &str) -> serde_json::Value {
+    match pool.call(key.clone(), json_call(function)) {
+        Ok(Output::Json(v)) => v,
+        other => panic!("{function}: {other:?}"),
+    }
+}
+
+#[test]
+fn install_call_and_hot_reload() {
+    let pool = Pool::new(QuickJs, config(2)).expect("pool");
+    let key = ModuleKey::new(1, "sales");
+    pool.install(key.clone(), "1.0.0", &version_source(1))
+        .expect("install");
+    assert_eq!(json_of(&pool, &key, "version"), json!(1));
+    assert_eq!(json_of(&pool, &key, "count"), json!(1));
+    assert_eq!(
+        json_of(&pool, &key, "count"),
+        json!(2),
+        "the runtime is reused between calls"
+    );
+
+    pool.install(key.clone(), "1.1.0", &version_source(2))
+        .expect("reload");
+    assert_eq!(
+        pool.version(&key).expect("version"),
+        Some("1.1.0".to_owned())
+    );
+    assert_eq!(json_of(&pool, &key, "version"), json!(2));
+    assert_eq!(
+        json_of(&pool, &key, "count"),
+        json!(1),
+        "a reload starts a fresh runtime"
+    );
+
+    let broken = Source::new("logic/version.ts", "export function version( {");
+    let err = pool
+        .install(key.clone(), "1.2.0", &broken)
+        .err()
+        .map(|e| e.code);
+    assert_eq!(err, Some(LogicCode::Load));
+    assert_eq!(
+        json_of(&pool, &key, "version"),
+        json!(2),
+        "a failed install keeps the old version"
+    );
+    assert_eq!(pool.loaded().expect("loaded"), 1);
+}
+
+#[test]
+fn tenants_are_separate_runtimes() {
+    let pool = Pool::new(QuickJs, config(2)).expect("pool");
+    let (a, b) = (ModuleKey::new(1, "sales"), ModuleKey::new(2, "sales"));
+    pool.install(a.clone(), "1.0.0", &version_source(1))
+        .expect("install");
+    pool.install(b.clone(), "2.0.0", &version_source(5))
+        .expect("install");
+    assert_eq!(json_of(&pool, &a, "count"), json!(1));
+    assert_eq!(json_of(&pool, &a, "count"), json!(2));
+    assert_eq!(
+        json_of(&pool, &b, "count"),
+        json!(1),
+        "no state crosses tenants"
+    );
+    assert_eq!(json_of(&pool, &b, "version"), json!(5));
+    assert_eq!(pool.loaded().expect("loaded"), 2);
+}
+
+#[test]
+fn uninstalled_and_unknown_modules_are_not_found() {
+    let pool = Pool::new(QuickJs, config(1)).expect("pool");
+    let key = ModuleKey::new(1, "sales");
+    let missing = pool
+        .call(key.clone(), json_call("version"))
+        .err()
+        .map(|e| e.code);
+    assert_eq!(missing, Some(LogicCode::NotFound));
+    pool.install(key.clone(), "1.0.0", &version_source(1))
+        .expect("install");
+    assert_eq!(json_of(&pool, &key, "version"), json!(1));
+    assert!(pool.uninstall(&key).expect("uninstall"));
+    assert!(!pool.uninstall(&key).expect("uninstall"));
+    let gone = pool
+        .call(key.clone(), json_call("version"))
+        .err()
+        .map(|e| e.code);
+    assert_eq!(gone, Some(LogicCode::NotFound));
+    assert_eq!(
+        pool.loaded().expect("loaded"),
+        0,
+        "the runtime goes with the module"
+    );
+    assert_eq!(pool.version(&key).expect("version"), None);
+}
+
+#[test]
+fn a_runtime_that_hit_a_limit_is_replaced() {
+    let pool = Pool::new(QuickJs, config(1)).expect("pool");
+    let key = ModuleKey::new(1, "sales");
+    pool.install(key.clone(), "1.0.0", &version_source(1))
+        .expect("install");
+    assert_eq!(json_of(&pool, &key, "count"), json!(1));
+    let spin = json_call("spin").cpu(Duration::from_millis(30));
+    let err = pool.call(key.clone(), spin).err().map(|e| e.code);
+    assert_eq!(err, Some(LogicCode::Timeout));
+    assert_eq!(pool.loaded().expect("loaded"), 0);
+    assert_eq!(json_of(&pool, &key, "count"), json!(1), "a fresh runtime");
+}
+
+#[test]
+fn idle_runtimes_are_evicted() {
+    let pool = Pool::new(
+        QuickJs,
+        PoolConfig {
+            idle: Duration::from_millis(40),
+            ..config(1)
+        },
+    )
+    .expect("pool");
+    let key = ModuleKey::new(1, "sales");
+    pool.install(key.clone(), "1.0.0", &version_source(1))
+        .expect("install");
+    assert_eq!(json_of(&pool, &key, "count"), json!(1));
+    let mut loaded = pool.loaded().expect("loaded");
+    for _ in 0..100 {
+        if loaded == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        loaded = pool.loaded().expect("loaded");
+    }
+    assert_eq!(loaded, 0, "the idle sweep dropped the runtime");
+    assert_eq!(json_of(&pool, &key, "count"), json!(1), "rebuilt on demand");
+}
+
+#[test]
+fn a_full_thread_drops_its_least_recently_used_runtime() {
+    let pool = Pool::new(
+        QuickJs,
+        PoolConfig {
+            max_per_thread: 2,
+            ..config(1)
+        },
+    )
+    .expect("pool");
+    let keys: Vec<ModuleKey> = (1..=3).map(|t| ModuleKey::new(t, "sales")).collect();
+    for key in &keys {
+        pool.install(key.clone(), "1.0.0", &version_source(1))
+            .expect("install");
+        assert_eq!(json_of(&pool, key, "count"), json!(1));
+    }
+    assert_eq!(pool.loaded().expect("loaded"), 2);
+    assert_eq!(
+        json_of(&pool, &keys[2], "count"),
+        json!(2),
+        "the newest stayed"
+    );
+    assert_eq!(
+        json_of(&pool, &keys[0], "count"),
+        json!(1),
+        "the oldest was dropped"
+    );
+}
+
+#[test]
+fn many_callers_at_once() {
+    let pool = std::sync::Arc::new(Pool::new(QuickJs, config(3)).expect("pool"));
+    for tenant in 0..6 {
+        pool.install(ModuleKey::new(tenant, "sales"), "1.0.0", &version_source(1))
+            .expect("install");
+    }
+    let (tx, rx) = mpsc::channel();
+    for tenant in 0..6 {
+        for _ in 0..20 {
+            let tx = tx.clone();
+            pool.submit(
+                ModuleKey::new(tenant, "sales"),
+                json_call("count"),
+                move |r| {
+                    tx.send((tenant, r)).expect("collector alive");
+                },
+            );
+        }
+    }
+    drop(tx);
+    let mut max = [0_u64; 6];
+    for (tenant, result) in rx {
+        let Ok(Output::Json(v)) = result else {
+            panic!("{result:?}")
+        };
+        let n = v.as_u64().expect("a count");
+        let slot = &mut max[usize::try_from(tenant).expect("small")];
+        *slot = (*slot).max(n);
+    }
+    assert_eq!(
+        max, [20; 6],
+        "each tenant's calls ran one after another on its own runtime"
+    );
+}
+
+#[test]
+fn a_reload_that_fails_to_load_keeps_the_old_version() {
+    let pool = Pool::new(
+        QuickJs,
+        PoolConfig {
+            limits: Limits {
+                cpu: Duration::from_millis(100),
+                ..Limits::default()
+            },
+            ..config(1)
+        },
+    )
+    .expect("pool");
+    let key = ModuleKey::new(1, "sales");
+    pool.install(key.clone(), "1.0.0", &version_source(1))
+        .expect("install");
+    let throws = Source::new(
+        "logic/version.ts",
+        "throw new Error(\"broken\");\nexport function version() { return 2; }\n",
+    );
+    let loops = Source::new(
+        "logic/version.ts",
+        "for (;;) {}\nexport function version() { return 3; }\n",
+    );
+    for (source, code) in [(throws, LogicCode::Load), (loops, LogicCode::Timeout)] {
+        let err = pool
+            .install(key.clone(), "2.0.0", &source)
+            .err()
+            .map(|e| e.code);
+        assert_eq!(err, Some(code));
+        assert_eq!(
+            pool.version(&key).expect("version"),
+            Some("1.0.0".to_owned())
+        );
+        assert_eq!(json_of(&pool, &key, "version"), json!(1));
+    }
+}
+
+#[test]
+fn a_full_queue_answers_busy() {
+    let pool = Pool::new(
+        QuickJs,
+        PoolConfig {
+            queue: 1,
+            ..config(1)
+        },
+    )
+    .expect("pool");
+    let key = ModuleKey::new(1, "sales");
+    pool.install(key.clone(), "1.0.0", &version_source(1))
+        .expect("install");
+    let (tx, rx) = mpsc::channel();
+    let spin = json_call("spin").cpu(Duration::from_secs(2));
+    let first = tx.clone();
+    pool.submit(key.clone(), spin, move |r| {
+        first.send(("spin", r)).expect("alive");
+    });
+    // Let the thread take the spinning call, so the queue (depth 1) is empty again.
+    std::thread::sleep(Duration::from_millis(300));
+    let queued = tx.clone();
+    pool.submit(key.clone(), json_call("version"), move |r| {
+        queued.send(("queued", r)).expect("alive");
+    });
+    let refused = tx.clone();
+    pool.submit(key.clone(), json_call("version"), move |r| {
+        refused.send(("refused", r)).expect("alive");
+    });
+    drop(tx);
+    let mut results: Vec<(&str, Option<LogicCode>)> = rx
+        .iter()
+        .map(|(name, r)| (name, r.err().map(|e| e.code)))
+        .collect();
+    results.sort_by_key(|(name, _)| *name);
+    assert_eq!(
+        results,
+        vec![
+            ("queued", None),
+            ("refused", Some(LogicCode::Unavailable)),
+            ("spin", Some(LogicCode::Timeout)),
+        ]
+    );
+    assert_eq!(pool.loaded().expect("loaded"), 1);
+}
+
+#[test]
+fn a_panicking_reply_does_not_kill_the_engine_thread() {
+    let pool = Pool::new(QuickJs, config(1)).expect("pool");
+    let key = ModuleKey::new(1, "sales");
+    pool.install(key.clone(), "1.0.0", &version_source(1))
+        .expect("install");
+    pool.submit(key.clone(), json_call("version"), |_| {
+        panic!("a caller bug")
+    });
+    assert_eq!(json_of(&pool, &key, "version"), json!(1));
+    assert_eq!(json_of(&pool, &key, "count"), json!(1));
+}
+
+#[test]
+fn an_invalid_config_is_refused() {
+    let err = Pool::new(
+        QuickJs,
+        PoolConfig {
+            threads: 0,
+            ..config(1)
+        },
+    )
+    .err()
+    .map(|e| e.code);
+    assert_eq!(err, Some(LogicCode::Input));
+}

@@ -60,17 +60,79 @@ Boundary:
   prefetched by Rust in one round trip. Batch reads from logic are allowed only in actions and schedules.
 - Rust owns the transaction. Actions return write sets, and every call runs in a savepoint, which also
   gives AI dry runs.
-- Errors carry stable codes (`logic.timeout`, `logic.memory`, ...). CPU and memory limits are set per
-  call, and a killable worker process is the backstop, because engine limits have known gaps.
+- Errors carry stable codes (`logic.timeout`, `logic.memory`, ...). A CPU deadline is set per call, a
+  memory and a stack limit per runtime, and a killable worker process is the backstop, because engine
+  limits have known gaps.
 - Types are stripped at build time preserving line and column, so stack traces need no source maps. Hot
   reload swaps a runtime built from bytecode.
-- CI bans the rquickjs `allocator` feature, which silently disables the memory limit.
+- CI bans the rquickjs `allocator` and `rust-alloc` features (cargo-deny `bans.features`, on `rquickjs`
+  and `rquickjs-core`), which silently disable the memory limit.
 - The logic contract stays engine-neutral, so switching engines is a test run, not a rewrite:
   - plain synchronous ES2023 (no async in computes, constraints or onchange)
   - no engine globals, only our host set
   - no `Intl`: formatting and time zones come from the host
   - data crosses only as columns and JSON values
   - one conformance suite runs in CI against every engine adapter
+
+As built in `zn-runtime` (2026-11-21):
+
+- **No clock and no randomness in logic:** no `Date` and no `Math.random`. Dates cross as `Int32` days
+  since 1970-01-01 and datetimes as `Float64` epoch milliseconds (UTC); `now` and the user's time zone
+  arrive in the call's JSON params. Reason: `Date` reads the host's wall clock and local time zone, so the
+  same call would give different results on different servers and on a retry; pure calls are what make
+  savepoint retries and AI dry runs trustworthy.
+- **The globals are a fixed list** (`zn_runtime::GLOBALS`): the ES2023 standard objects minus `eval`,
+  `Promise`, `queueMicrotask`, `SharedArrayBuffer`, `Atomics`, `WeakRef`/`FinalizationRegistry`, Annex B
+  `escape`/`unescape`, newer-than-ES2023 globals and engine-specific classes, plus our frozen `host`
+  object (`host.read` is a stub that throws until actions get batch reads). The global object is frozen
+  after the module loads. Runtimes are built from bytecode without the parser entry point, so `eval` and
+  `new Function` throw. The conformance suite compares the list exactly.
+- **Call shape:** `fn(batch, params)`, where `batch` is `{ length, cols, valid }`: numbers are typed
+  arrays (`Float64Array`, `Int32Array`, `BigInt64Array`), booleans `Uint8Array` 0/1, strings an array
+  with `null` for null rows, nulls an Arrow-order validity bitmap (bit `i` of byte `i >> 3`, LSB first,
+  1 = present), one-to-many a nested `{ length, offsets, cols, valid }` with `length + 1` offsets.
+  Computes return `{ cols, valid? }` with exactly the declared columns; constraints an array of
+  `{ row, message, field? }`; actions `{ ops: [create | update | delete], messages? }`. Every result is
+  checked; a wrong shape (or a returned Promise) is `logic.contract`. String columns must be real arrays
+  (a Proxy is refused before any trap runs); a field may be named `constructor`, since presence means an
+  own property.
+- **Module code is hostile to the host:** it can run whenever the host touches a value it made (getters,
+  Proxy traps, `toJSON`, setters on prototypes). So the CPU deadline is armed for the whole time the host
+  is inside the engine (building input, calling, reading the result, reading an error's `message` and
+  `stack`), and once it fires every further instruction is interrupted. Input objects have no prototype
+  and are filled with defined properties, so no planted setter runs; `Object.freeze`/`isFrozen` are
+  taken before module code runs. `Limits::output_bytes` caps what is copied out (string bytes, JSON
+  text), and `Limits::max_cpu` caps the deadline a call may ask for.
+- **State between calls:** module-scope variables and changes a module makes to intrinsic prototypes
+  persist across calls within one (tenant, module version) runtime; keeping logic free of such state is
+  the author's responsibility (globals cannot be added: the global object is frozen). Prototypes are
+  not frozen, because that breaks ordinary code (assigning `error.message` throws once
+  `Error.prototype` is frozen).
+- **Codes:** `ZN-L601`-`ZN-L608` (`logic.timeout`, `memory`, `error`, `contract`, `not_found`, `load`,
+  `input`, `unavailable`). A runtime that hit the CPU or memory limit, or holds 90 % of its memory limit
+  after a call (an out-of-memory error caught by the logic), is discarded, never reused. Memory is
+  measured after a call that failed or took 250 us or more, and every 16th call, because measuring
+  walks the heap (about 3.5 us on an idle runtime).
+- **Unsafe:** exactly two blocks, both in `crates/zn-runtime/src/quickjs/raw.rs`: loading bytecode,
+  which the engine trusts (only our own compile in this process makes a `Bytecode`, and it can never be
+  built from stored or received bytes), and copying output typed arrays into a `Vec` with no JavaScript
+  running meanwhile. The copy is unsafe in rquickjs, and the safe alternative, one property read per
+  element, costs about 1 ms per 10k-row column. `tools/check_repo.py` fails on `unsafe` anywhere else and
+  on any crate lint table other than the workspace's (zn-runtime's differs only in `unsafe_code = "deny"`
+  and clippy `undocumented_unsafe_blocks = "deny"`).
+- **Pool:** a fixed set of engine threads; each (tenant, module) always runs on the same thread, one
+  runtime per (tenant, module version), rebuilt from bytecode on a new version (hot reload), dropped
+  after an idle time or least recently used when a thread is full. Installing trial-loads the module
+  first, so a version whose top-level code throws or loops never replaces the installed one. Each thread
+  queues a bounded number of calls and answers more with `logic.unavailable` (busy); a panic fails only
+  its call. The config is checked: `threads x max_per_thread x memory_bytes` must fit
+  `memory_budget` (4 GiB by default), and the thread stack must be twice the engine's stack limit. Async
+  callers use `Pool::submit` with a reply callback.
+- Measured on the development laptop under load (`cargo run -p zn-runtime --release --example bench`,
+  ranges over runs at load average 3 to 6): runtime from bytecode 0.18-0.47 ms, idle runtime 103 KiB,
+  first 10k-row batch on a cold runtime 1.2-2.6 ms, a no-op call through the bridge 1.4-3.7 us (the bare
+  engine call is 42 ns; the rest is the batch objects, result checking and JSON) and 14-17 us through
+  the pool, 10k rows `qty * price` 0.9-2.0 ms, 10k orders x 5 lines 5.9-10.2 ms.
 
 ## 3. Data
 

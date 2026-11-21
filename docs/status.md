@@ -60,8 +60,9 @@ frontend exists, and are listed here before the backend is declared done:
 1. Finish batch B from the handoffs (resume the same agents, or new `rust-builder` agents on the pushed branches). Decided mid-batch: control tables use a new typed `DdlOp::CreateControlTable` (no RLS, no app grant); zn-server owns the single framework-migration runner (`zn_migration` table, advisory lock) and applies `zn_auth::framework_migrations()`. Scope: `zn-server` (HTTP API: generic search/read/create/update/
    delete/group/action endpoints through the engine's `scope` path, login and sessions, tenant routing,
    security headers), the `zn` CLI (`new`, `build` wrapping zn-build, `check --json`, `plan`, `migrate`,
-   `serve`, `test`), and the QuickJS logic bridge `zn-runtime` (decisions 2.1).
-2. Small follow-ups: enforce the build-script allowlist (decisions 10; rquickjs-sys runs `cc`), `physical::Catalog` iterator (retired-name reuse), a producer for `Plan.warnings`,
+   `serve`, `test`), and the QuickJS logic bridge `zn-runtime` (decisions 2.1; built on `feat/zn-runtime`: engine trait, columnar batch, QuickJS-ng adapter, pool, conformance suite, benchmark, deny feature ban; in review as PR #3).
+2. Small follow-ups: the killable worker process as the logic engine's last-resort limit (decisions 2.1)
+   and isolated JS workers with no network, credentials or secrets (decisions 10); enforce the build-script allowlist (decisions 10; rquickjs-sys runs `cc`), `physical::Catalog` iterator (retired-name reuse), a producer for `Plan.warnings`,
    bundle `spec/manifest.schema.json` with the SDK, self-hosted CI runner `znova-vm` (ARM64, label `znova`) is installed and online on the VM; verify one CI run on it, then set the repo variable `ZN_RUNNER` to `["self-hosted","znova"]`.
 3. Batch C: module `base` (users, roles, companies, currencies, countries, languages, units, user
    preferences for dock, widgets and layouts), install/upgrade end to end with the migration executor.

@@ -10,6 +10,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-S3xx` | SQL rendering (`S301`-`S319`) and execution (`S320`-`S349`) |
 | `ZN-M0xx` | schema planning and migrations |
 | `ZN-T9xx` | test databases (`zn-testkit`, tests only) |
+| `ZN-L6xx` | module logic (`zn-runtime`); each code also has an engine-neutral `logic.*` name |
 
 | Code | Meaning | Fix |
 |---|---|---|
@@ -139,3 +140,11 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-M024` | A required reference uses `on_delete: set_null`. | Use restrict or cascade, or make it optional. |
 | `ZN-M025` | A unique constraint keeps its name but changes its fields. | Give the changed constraint a new name. |
 | `ZN-M060` | Check constraints cannot be planned until the filter compiler renders DDL checks. | Enforce it in a logic constraint for now. |
+| `ZN-L601` | `logic.timeout`: a logic call (or evaluating a module as it loads) ran past its CPU deadline and was interrupted; the runtime is discarded. | Make the logic batch-friendly (no per-row work that grows with the batch squared), or ask for a longer deadline on the call. |
+| `ZN-L602` | `logic.memory`: a logic runtime hit its memory limit; the runtime is discarded. | Process fewer rows per call, or build smaller intermediate arrays. |
+| `ZN-L603` | `logic.error`: the logic threw. The error carries the message and the stack with line and column in the module's TypeScript source. | Fix the logic at the position shown. |
+| `ZN-L604` | `logic.contract`: the logic returned something other than the declared shape (missing, extra or mistyped column, wrong length, a Proxy as a string column, a Promise, a malformed violation list or write set), or a result over the output budget (`Limits::output_bytes`). | Return exactly the declared output; see the shapes in `zn-runtime` `Expect`. |
+| `ZN-L605` | `logic.not_found`: the module is not installed for the tenant, or does not export the function called. | Export the function named in the manifest, and install the module. |
+| `ZN-L606` | `logic.load`: the logic source does not compile (the stack points at the syntax error), the bytecode belongs to another engine, or evaluating the module failed (for example an `import`). | Fix the syntax error; logic files import nothing at run time. |
+| `ZN-L607` | `logic.input`: the host built an invalid batch (column name, length, offsets or validity bitmap) or one over the input budget, or a limit or pool setting is out of range (a zero limit, a pool over its memory budget, a thread stack under twice the engine stack). | A bug in the caller, or split the batch; fix the setting named in the message. |
+| `ZN-L608` | `logic.unavailable`: the engine thread's queue is full (busy), the pool is shut down, an engine thread is gone or recovered from a panic, or a runtime that hit a limit was called again. | Retry later; a persisting error means the pool must be resized or restarted. |
