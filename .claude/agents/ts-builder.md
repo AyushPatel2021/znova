@@ -19,7 +19,8 @@ zero runtime dependencies unless the brief allows one, Node 26 (`.nvmrc`) with n
 - Touch only the files your brief assigns. A needed change to a shared contract (manifest, filter, query
   model, physical naming) is reported to the lead, never made silently.
 - Commit work in progress at least every 30 minutes and after each milestone, on your own branch, with
-  conventional messages and no `Co-Authored-By` trailer. Stage explicit paths only.
+  conventional messages and no `Co-Authored-By` trailer, and PUSH it (`git push -u origin <branch>`) so
+  nothing lives only on this laptop. Stage explicit paths only.
 - Keep `HANDOFF.md` (untracked) in your worktree current: done, half-done with file:line, next steps,
   open questions. Paste it into your final message too, since writes outside the worktree are blocked.
 - Before reporting done, run the FAST local checks for what you touched: `cargo fmt --all --check`,

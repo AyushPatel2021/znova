@@ -36,8 +36,10 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 - Each agent gets disjoint files, the contract it builds against, and the name it reports to.
 - A contract change (manifest, filter, query model, physical naming) is made first, alone, then
   announced to every agent building on it. Nobody changes a shared contract silently.
-- Agents commit work in progress at least every 30 minutes and keep a handoff in their worktree, so a
-  stop (usage limit, crash) loses nothing.
+- Agents commit work in progress at least every 30 minutes AND push it to GitHub
+  (`git push -u origin <branch>`), and keep a handoff in their worktree, so a stop (usage limit, crash,
+  the laptop closing) loses nothing. Handoffs are copied to `notes/handoff/` and pushed to the private
+  research repo.
 - **Fast checks locally, full runs in CI.** Locally run only what the change touches: `cargo fmt --all
   --check`, `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo test -p <crate>`,
   `tools/guard.sh`, `python3 tools/check_repo.py` (plus `pnpm typecheck && pnpm test` for TypeScript).
