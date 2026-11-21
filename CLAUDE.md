@@ -12,6 +12,7 @@ project with its own rules; these rules do not apply there and nothing from ther
 3. Keep `docs/status.md` true: update it in the same commit as the work, so the next session, or this one
    after a compaction, continues without asking.
 4. Decisions, plans and progress live in these files, never only in the conversation.
+5. Before any UI or design work, read `docs/design.md` (the owner's direction for the client).
 
 ## Nothing goes stale
 
