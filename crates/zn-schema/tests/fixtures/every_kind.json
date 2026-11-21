@@ -1,0 +1,80 @@
+[
+  {
+    "format": 1,
+    "module": {"name": "demo", "version": "0.1.0", "framework": "^0.1", "label": "Demo", "summary": "Planner fixture: every field kind"},
+    "models": [
+      {"id": "demo:group", "stable_id": 1, "label": "Group", "help": "Groups items",
+       "fields": [
+         {"name": "name", "stable_id": 1, "label": "Name", "help": "Group name", "type": {"kind": "string", "max": 60}, "required": true, "pii": false},
+         {"name": "rank", "stable_id": 2, "label": "Rank", "help": "Sort rank", "type": {"kind": "int"}, "default": 10},
+         {"name": "hidden", "stable_id": 3, "label": "Hidden", "help": "Left out of lists", "type": {"kind": "bool"}, "default": false}
+       ]},
+      {"id": "demo:item", "stable_id": 2, "label": "Item", "help": "An item's record: quotes ' and backslashes \\ stay text",
+       "fields": [
+         {"name": "title", "stable_id": 1, "label": "Title", "help": "Item title", "type": {"kind": "string", "max": 120}, "required": true, "pii": false},
+         {"name": "email", "stable_id": 2, "label": "Email", "help": "Contact email", "type": {"kind": "email"}, "index": true, "pii": true},
+         {"name": "phone", "stable_id": 3, "label": "Phone", "help": "Contact phone", "type": {"kind": "phone"}, "required": true, "default": "", "pii": true},
+         {"name": "link", "stable_id": 4, "label": "Link", "help": "Web address", "type": {"kind": "url"}, "pii": false},
+         {"name": "body", "stable_id": 5, "label": "Body", "help": "Free text", "type": {"kind": "text"}, "pii": true},
+         {"name": "markup", "stable_id": 6, "label": "Markup", "help": "Formatted text", "type": {"kind": "rich_text"}, "pii": true},
+         {"name": "enabled", "stable_id": 7, "label": "Enabled", "help": "Switched on", "type": {"kind": "bool"}, "default": true},
+         {"name": "weight", "stable_id": 8, "label": "Weight", "help": "Heavier sorts later", "type": {"kind": "int"}, "default": 0},
+         {"name": "ratio", "stable_id": 9, "label": "Ratio", "help": "A fixed-point number", "type": {"kind": "decimal", "precision": 5, "scale": 2}, "default": "10.50"},
+         {"name": "unit", "stable_id": 10, "label": "Unit", "help": "Unit of the amount", "type": {"kind": "ref", "target": "demo:unit"}},
+         {"name": "amount", "stable_id": 11, "label": "Amount", "help": "Measured in the unit", "type": {"kind": "money", "currency": "unit"}, "default": 0},
+         {"name": "due", "stable_id": 12, "label": "Due", "help": "A calendar day", "type": {"kind": "date"}, "default": "2026-12-31", "pii": false},
+         {"name": "seen_at", "stable_id": 13, "label": "Seen at", "help": "An instant", "type": {"kind": "datetime"}, "pii": false},
+         {"name": "state", "stable_id": 14, "label": "State", "help": "One of a few keys", "type": {"kind": "enum", "values": [{"key": "draft", "label": "Draft"}, {"key": "ready", "label": "Ready"}]}, "required": true, "default": "draft"},
+         {"name": "data", "stable_id": 15, "label": "Data", "help": "Free JSON", "type": {"kind": "json"}, "default": {"source": "web's"}, "pii": false},
+         {"name": "attachment", "stable_id": 16, "label": "Attachment", "help": "A stored file", "type": {"kind": "file", "max_bytes": 1000000, "mime": ["application/pdf"]}, "pii": false},
+         {"name": "group", "stable_id": 17, "label": "Group", "help": "Its group, cleared when the group goes", "type": {"kind": "ref", "target": "demo:group", "on_delete": "set_null"}},
+         {"name": "parent", "stable_id": 18, "label": "Parent", "help": "Item it belongs under", "type": {"kind": "ref", "target": "demo:item", "on_delete": "cascade"}},
+         {"name": "tags", "stable_id": 19, "label": "Tags", "help": "Labels", "type": {"kind": "ref_many", "target": "demo:tag"}},
+         {"name": "notes", "stable_id": 20, "label": "Notes", "help": "Notes written on it", "type": {"kind": "children", "target": "demo:note", "inverse": "item"}},
+         {"name": "score", "stable_id": 21, "label": "Score", "help": "Computed when read", "type": {"kind": "int"}, "compute": {"function": "score", "depends": ["weight"]}},
+         {"name": "total", "stable_id": 22, "label": "Total", "help": "Stored compute", "type": {"kind": "int"}, "compute": {"function": "total", "depends": ["weight"], "store": true}},
+         {"name": "origin", "stable_id": 23, "label": "Origin", "help": "Unit it was first measured in", "type": {"kind": "ref", "target": "demo:unit"}}
+       ],
+       "constraints": [
+         {"kind": "unique", "name": "email", "fields": ["email"], "message": "Email already used"}
+       ]},
+      {"id": "demo:unit", "stable_id": 3, "label": "Unit", "help": "A unit of measure",
+       "fields": [
+         {"name": "code", "stable_id": 1, "label": "Code", "help": "Short code", "type": {"kind": "string", "max": 3}, "required": true, "pii": false}
+       ],
+       "constraints": [
+         {"kind": "unique", "name": "code", "fields": ["code"], "message": "Code already used"}
+       ]},
+      {"id": "demo:tag", "stable_id": 4, "label": "Tag", "help": "A label",
+       "fields": [
+         {"name": "name", "stable_id": 1, "label": "Name", "help": "Tag name", "type": {"kind": "string"}, "required": true, "pii": false},
+         {"name": "order", "stable_id": 2, "label": "Order", "help": "A reserved word as a column name", "type": {"kind": "int"}, "index": true}
+       ]},
+      {"id": "demo:note", "stable_id": 5, "label": "Note", "help": "A note on an item",
+       "fields": [
+         {"name": "item", "stable_id": 1, "label": "Item", "help": "The item", "type": {"kind": "ref", "target": "demo:item", "on_delete": "cascade"}, "required": true},
+         {"name": "text", "stable_id": 2, "label": "Text", "help": "What it says", "type": {"kind": "string"}, "pii": true}
+       ]},
+      {"id": "demo:old", "stable_id": 7, "label": "Old", "help": "Retired in the upgrade fixture",
+       "fields": [
+         {"name": "code", "stable_id": 1, "label": "Code", "help": "Old code", "type": {"kind": "string"}, "pii": false},
+         {"name": "tag", "stable_id": 2, "label": "Tag", "help": "Old tag", "type": {"kind": "ref", "target": "demo:tag"}}
+       ]}
+    ]
+  },
+  {
+    "format": 1,
+    "module": {"name": "demo_extra", "version": "0.1.0", "framework": "^0.1", "label": "Demo extra", "summary": "Planner fixture: a second module", "depends": ["demo"]},
+    "models": [
+      {"id": "demo_extra:pin", "stable_id": 1, "label": "Pin", "help": "A pin on an item",
+       "fields": [
+         {"name": "item", "stable_id": 1, "label": "Item", "help": "Pinned item", "type": {"kind": "ref", "target": "demo:item"}}
+       ]}
+    ],
+    "extensions": [
+      {"target": "demo:item", "fields": [
+        {"name": "label", "stable_id": 1, "label": "Label", "help": "Extra label from another module", "type": {"kind": "string", "max": 40}, "pii": false}
+      ]}
+    ]
+  }
+]

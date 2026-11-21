@@ -29,6 +29,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-S323` | A statement for one tenant ran in a transaction opened for another. | Open one transaction per tenant; never reuse a `Tx` across tenants. |
 | `ZN-S324` | The async runtime for a synchronous caller could not be started. | Check the process limits (threads, file descriptors); do not call `block_on` inside another runtime. |
 | `ZN-S325` | An idle pooled connection carries a session-level tenant setting, so a later request could inherit it. | A bug: find the code that set the tenant without `is_local = true` and fix it; restart the process. |
+| `ZN-S340` | The application role a plan grants to is `public`, `none`, `current_role`, `current_user`, `session_user` or a `pg_` role, which Postgres reads as PUBLIC or a special role. | Use the role the application connects as (`zn_app`). |
 | `ZN-T901` | A `TestDb` prefix is not `[a-z][a-z0-9_]*` of at most 24 bytes. | Use the crate's short name (`sql`, `schema`, `engine`). |
 | `ZN-T902` | The setup script of a `TestDb` failed while its template was built; the template is dropped. | Fix the script; it runs as the owner in a new database. |
 | `ZN-E100` | Manifest format is not the one this framework reads | Rebuild the module with this framework |
@@ -121,3 +122,20 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-M035` | an extended model is missing from its owner's `schema.lock.json`, or that lockfile cannot be found | build the owner module first, use the model's current id, or pass `--module-path` |
 | `ZN-M036` | evaluating the definitions crashed, timed out or produced a malformed manifest | fix the error shown; definitions must evaluate to `defineModule` / `defineModel` / ... results |
 | `ZN-M037` | the module folder holds a symbolic link, a hard-linked file, a special file, or more than the copy limit; the build evaluates a private copy and refuses anything that could reach outside the folder | replace links with real files inside the module folder; keep generated or large data out of it |
+| `ZN-M001` | A table, column or constraint name is not a valid identifier, or a model id or field name contains `__`. | Use snake_case of a-z, 0-9 and single `_`. |
+| `ZN-M002` | Two models of one module, or two fields of one (module, model), share a stable id. | Give each its own id from `schema.lock.json`. |
+| `ZN-M003` | A reference or an extension names a model that is not installed (retired, or renamed without updating the reference). | Refer to a model of this module or of a module in `depends`, by its current id. |
+| `ZN-M004` | A unique constraint lists a field that is unknown or has no column. | List fields stored on the model itself. |
+| `ZN-M005` | A default or text value does not fit the field or holds NUL. | Fix the value to match the field kind. |
+| `ZN-M006` | A field would take the name of a system column. | Rename the field. |
+| `ZN-M007` | Two objects would share one physical name (table, column, index, key or sequence), also an old name kept by a rename. | Choose another name. |
+| `ZN-M008` | A retired stable id is in use again. | Take a new id; retired ids are never reused. |
+| `ZN-M009` | Decimal precision or scale is outside what Postgres stores. | Use precision >= 1 and scale <= precision. |
+| `ZN-M010` | A stored model or field vanished while another appeared. | Run `zn rename` if it was renamed, else `zn retire`. |
+| `ZN-M020` | A required field is added to, or made required on, a table that may hold rows. | Give it a default, or backfill in a migration first. |
+| `ZN-M021` | A field changes its kind or storage. | Add a new field, copy values in a migration, retire the old one. |
+| `ZN-M022` | Enum keys are removed while rows may hold them. | Keep them, or migrate rows off them first. |
+| `ZN-M023` | A string max is added or lowered while rows may be longer. | Shorten the values in a migration first. |
+| `ZN-M024` | A required reference uses `on_delete: set_null`. | Use restrict or cascade, or make it optional. |
+| `ZN-M025` | A unique constraint keeps its name but changes its fields. | Give the changed constraint a new name. |
+| `ZN-M060` | Check constraints cannot be planned until the filter compiler renders DDL checks. | Enforce it in a logic constraint for now. |

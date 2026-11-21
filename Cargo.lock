@@ -786,6 +786,12 @@ dependencies = [
 [[package]]
 name = "zn-schema"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "zn-engine",
+ "zn-sql",
+ "zn-testkit",
+]
 
 [[package]]
 name = "zn-server"

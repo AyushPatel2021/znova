@@ -9,3 +9,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+serde_json = { workspace = true }
+zn-engine = { path = "../zn-engine" }
+zn-sql = { path = "../zn-sql" }
+
+[dev-dependencies]
+zn-testkit = { path = "../zn-testkit" }

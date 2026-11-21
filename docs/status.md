@@ -51,7 +51,7 @@ from batch A is merged into `main` yet. Every branch below lives in `.claude/wor
 | `zn-sql` renderer, params, decode, `Db`/`Tx`, admin + `zn-testkit` | main | merged 2026-11-21 (62cf9d8) |
 | `@znova/sdk` + `spec/` + contract test | main | merged 2026-11-21 (#1, 436dc26): sandboxed build, lockfile ids, spec and contract test |
 | `zn-engine` registry, `zn check`, compiler | main | merged 2026-11-21: all 17 review items, monotonic access, caller API `scope`/`scope_json`/`access` |
-| `zn-sql::ddl` + `zn-schema` planner | `worktree-agent-ad6910e706a23ffd7` | in the review-fix round (10 items + notes); WIP committed at stop, see its handoff |
+| `zn-sql::ddl` + `zn-schema` planner | `worktree-agent-ad6910e706a23ffd7` | review fixes and the sql-core follow-ups done (TENANT_POLICY_EXPR, live test on zn-testkit, planned GRANTs); all gates green, ready to merge |
 
 ## Next, in order (resume here)
 
@@ -59,12 +59,11 @@ from batch A is merged into `main` yet. Every branch below lives in `.claude/wor
    findings (in the lead handoff `notes/handoff/main.md`).
 2. Fix sql-core's review items (must-fix first), then merge it (`merge-branch` skill). Its RLS policy
    expression becomes a `pub const` contract in zn-sql that the schema planner uses (review item 12).
-3. Resume engine-core and schema-planner (SendMessage to the same agents, or new `rust-builder` agents
-   on the same branches) to finish their fix lists; schema moves its live test onto `zn-testkit` and uses
-   `zn_sql::TENANT_SETTING`. Then merge engine, schema, sdk in that order.
+3. Merge the schema planner (PR #2: live test on `zn-testkit`, shared policy expression, planned
+   GRANTs are done there).
 4. After merges: tighten the guard so the banned contact word also matches inside identifiers
    (`contacts_<word>`; `\b` misses it after `_`); add `docs/design.md` to CLAUDE.md "Start here" and the
-   structure docs list; planner GRANTs for `zn_app`; `Catalog` iterator for retired-name reuse.
+   structure docs list; `Catalog` iterator for retired-name reuse.
 5. Batch B: `zn-server` (HTTP API, login, sessions, tenant routing), `zn` CLI, QuickJS logic bridge.
 6. Batch C: module `base`, install/upgrade end to end. Batch D: platform (jobs, files, mail, PDF,
    sequences, money/i18n, audit/history, webhooks, AI + MCP).
@@ -104,6 +103,8 @@ from batch A is merged into `main` yet. Every branch below lives in `.claude/wor
 - The engine backslash-escapes `%`, `_` and `\` in `contains`/`icontains`/`starts_with` patterns, and the
   `zn-sql` renderer emits `ESCAPE '\'` on every `LIKE`. `not_in` always compiles to `NOT IN ... OR IS NULL`
   (two-valued, and safe while a column is being made required).
+- `physical::Catalog` has no iterator, so the planner cannot see tables of models, or columns of fields,
+  retired in earlier releases; reusing such a name is caught only by Postgres at apply time.
 
 ## Tooling (this machine)
 

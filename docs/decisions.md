@@ -206,6 +206,34 @@ Boundary:
   typed confirmation. Agents never hold production credentials; apply runs only in the control plane.
 - Import: parse, profile, map, validate, dry-run, commit; every import can be undone and re-importing the
   same file is a no-op.
+- Planner shapes (`zn-schema`): every table starts with the system columns and the key `(tenant_id, id)`.
+  Its primary key and identity sequence are named `<table>__id__pk` and `<table>__id__seq`; a link table
+  is `(tenant_id, source, target)` with key `<link>__link__pk`. Creating a table is one op, run in one
+  transaction: the table, ENABLE + FORCE row-level security with one `tenant` policy on
+  `zn_sql::TENANT_POLICY_EXPR` (`tenant_id = (SELECT NULLIF(current_setting('zn.tenant_id', true),
+  '')::bigint)`), and the grants of the application role (`PlanInput::app_role`, an `AppRole` that is never `public`, a special role or a `pg_` role: `ZN-S340`): `SELECT, INSERT, UPDATE,
+  DELETE` on the table and `USAGE, SELECT` on its id sequence. So a table never exists without isolation or
+  access, and a session without a tenant reads and writes nothing.
+  Strings are `text` with a named length check and enums `text` with a named `IN` check, so raising a max
+  or adding keys swaps a constraint (`NOT VALID`, then `VALIDATE`) and never changes a type. References
+  are composite foreign keys, always indexed; `set_null` clears only the reference column
+  (`SET NULL (col)`); `ref_many` link tables cascade on both sides. Unique constraints are unique indexes
+  on `(tenant_id, columns)` with the default `NULLS DISTINCT`, so many rows may leave a nullable unique
+  field empty. File fields hold their object handle as `jsonb`. Names containing `__` are refused, and
+  every planned table, index, key and sequence name is checked against the installed ones.
+- Planner risk: R0 is metadata only, and any step on a table the same plan creates; R1 scans or builds over
+  existing rows (validate, index build or drop). The planner never emits R2 or R3: data changes are
+  migrations and drops are retirements.
+- Planner phases: a plan has an expand script and a contract script, never applied together (each with
+  `psql -v ON_ERROR_STOP=1` or the executor). Contract holds what the old release would still trip over:
+  removing a default (it may still insert relying on it), dropping the foreign keys of retired fields
+  (metadata only; a retired `restrict` key would keep blocking deletes and a `cascade` key would delete
+  live rows or archived links), and dropping indexes.
+- A model or field that vanishes is retired with no data touched (a required column drops NOT NULL so new
+  code can insert). If another stored one appears in the same module or model at the same time, the plan
+  is refused (`ZN-M010`) until the lockfile records the rename or the retirement. A reference whose target
+  model is gone (retired, or renamed without updating the reference) is refused (`ZN-M003`). Check
+  constraints are refused (`ZN-M060`) until the filter compiler renders DDL checks.
 
 ## 6. AI
 

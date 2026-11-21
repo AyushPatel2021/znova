@@ -1,2 +1,32 @@
 //! Schema planner: compares the installed manifests with new ones and produces ordered, lock-safe
 //! DDL operations (rendered by `zn-sql::ddl`) with a risk level for each.
+//!
+//! The plan only expands: new tables, columns, checks, foreign keys and indexes, each added in the
+//! form that holds the weakest lock (`NOT VALID` then `VALIDATE`, `CONCURRENTLY`). Renames change no
+//! DDL; vanished models and fields are retired (soft drop). A change that would need a data migration
+//! or an in-place type change refuses the plan with a `ZN-M0xx` finding that says what to do instead.
+//! Every physical name comes from `zn_engine::physical`.
+
+pub mod code;
+mod column;
+mod constraint;
+mod diff;
+mod field;
+mod inventory;
+mod names;
+mod objects;
+mod plan;
+mod planner;
+mod retire;
+
+pub use plan::{
+    CatalogChange, LOCK_TIMEOUT_MS, Phase, Plan, PlanError, PlanInput, Retired, Risk, Stage, Step,
+};
+
+/// Plans the DDL that takes the database from `input.installed` to `input.target`.
+///
+/// # Errors
+/// Every finding at once when any of them is an error; warnings alone end up in [`Plan::warnings`].
+pub fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
+    planner::plan(input)
+}
