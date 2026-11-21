@@ -4,7 +4,7 @@ mod common;
 
 use std::error::Error;
 
-use common::{SETUP, col, firsts, id, leads, table, text};
+use common::{SETUP, col, firsts, id, items, table, text};
 use zn_sql::admin::Admin;
 use zn_sql::query::{CmpOp, Cond, Delete, Insert, TenantId, Update, Value};
 use zn_sql::{Db, DbConfig, DbError};
@@ -15,8 +15,8 @@ type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 fn insert(tenant: i64, emails: &[&str]) -> Insert {
     Insert {
         tenant: TenantId(tenant),
-        table: id("crm_lead"),
-        columns: vec![id("email"), id("stage")],
+        table: id("demo_item"),
+        columns: vec![id("email"), id("group")],
         rows: emails.iter().map(|e| vec![text(e), None]).collect(),
         returning: vec![id("id"), id("email")],
     }
@@ -33,7 +33,7 @@ fn ids_of(rows: &[Vec<Option<Value>>]) -> Vec<i64> {
 
 async fn emails(db: &Db, tenant: i64) -> Result<Vec<Option<Value>>> {
     Ok(firsts(
-        db.select(&leads(tenant, &["email"], Cond::True)).await?,
+        db.select(&items(tenant, &["email"], Cond::True)).await?,
     ))
 }
 
@@ -50,14 +50,14 @@ async fn insert_update_delete_in_one_transaction() -> Result {
     let ids = ids_of(&rows);
     // The transaction sees its own writes; other connections do not yet.
     assert_eq!(
-        firsts(tx.select(&leads(3, &["email"], Cond::True)).await?).len(),
+        firsts(tx.select(&items(3, &["email"], Cond::True)).await?).len(),
         3
     );
     assert_eq!(emails(t.db(), 3).await?.len(), 0);
     let changed = tx
         .update(&Update {
             tenant: TenantId(3),
-            from: table("crm_lead", "l"),
+            from: table("demo_item", "l"),
             columns: vec![id("name"), id("amount")],
             rows: vec![
                 (
@@ -74,7 +74,7 @@ async fn insert_update_delete_in_one_transaction() -> Result {
     let guarded = tx
         .update(&Update {
             tenant: TenantId(3),
-            from: table("crm_lead", "l"),
+            from: table("demo_item", "l"),
             columns: vec![id("name")],
             rows: vec![(ids[0], vec![text("x")]), (ids[2], vec![text("y")])],
             filter: Cond::Cmp {
@@ -88,7 +88,7 @@ async fn insert_update_delete_in_one_transaction() -> Result {
     let deleted = tx
         .delete(&Delete {
             tenant: TenantId(3),
-            from: table("crm_lead", "l"),
+            from: table("demo_item", "l"),
             ids: vec![ids[1], ids[2], 999_999],
             filter: Cond::True,
         })
@@ -97,7 +97,7 @@ async fn insert_update_delete_in_one_transaction() -> Result {
     tx.commit().await?;
     let rows = t
         .db()
-        .select(&leads(3, &["name", "amount"], Cond::True))
+        .select(&items(3, &["name", "amount"], Cond::True))
         .await?;
     assert_eq!(
         rows,
@@ -113,7 +113,7 @@ async fn other_tenants_rows_are_out_of_reach() -> Result {
     // Ids 4 and 5 belong to tenant 2.
     let upd = Update {
         tenant: TenantId(1),
-        from: table("crm_lead", "l"),
+        from: table("demo_item", "l"),
         columns: vec![id("name")],
         rows: vec![(4, vec![text("stolen")])],
         filter: Cond::True,
@@ -121,7 +121,7 @@ async fn other_tenants_rows_are_out_of_reach() -> Result {
     assert_eq!(tx.update(&upd).await?, 0);
     let del = Delete {
         tenant: TenantId(1),
-        from: table("crm_lead", "l"),
+        from: table("demo_item", "l"),
         ids: vec![4, 5],
         filter: Cond::True,
     };
@@ -137,14 +137,14 @@ async fn other_tenants_rows_are_out_of_reach() -> Result {
             statement: 2
         })
     ));
-    // A reference to another tenant's stage cannot be stored: the foreign key is composite.
+    // A reference to another tenant's group cannot be stored: the foreign key is composite.
     let mut cross = insert(1, &["x@a"]);
     cross.rows[0][1] = Some(Value::Int(3));
     let err = tx.insert(&cross).await.err();
     assert_eq!(err.as_ref().and_then(DbError::sqlstate), Some("23503"));
     tx.rollback().await?;
     assert_eq!(
-        firsts(t.db().select(&leads(2, &["name"], Cond::True)).await?),
+        firsts(t.db().select(&items(2, &["name"], Cond::True)).await?),
         vec![text("cyd"), text("dee")]
     );
     Ok(())
@@ -161,7 +161,7 @@ async fn a_failed_statement_fails_the_commit() -> Result {
         matches!(&dup, Some(DbError::Query { constraint: Some(c), .. }) if c.contains("email")),
         "{dup:?}"
     );
-    let next = tx.select(&leads(1, &["email"], Cond::True)).await.err();
+    let next = tx.select(&items(1, &["email"], Cond::True)).await.err();
     assert_eq!(next.as_ref().and_then(DbError::sqlstate), Some("25P02"));
     let commit = tx.commit().await.err();
     assert_eq!(commit.as_ref().and_then(DbError::sqlstate), Some("25P02"));
@@ -260,7 +260,7 @@ async fn idle_writers_never_exceed_the_configured_count() -> Result {
         2,
         "one reader, one idle writer"
     );
-    db.select(&leads(1, &["email"], Cond::True)).await?;
+    db.select(&items(1, &["email"], Cond::True)).await?;
     db.begin(TenantId(1)).await?.commit().await?;
     Ok(())
 }

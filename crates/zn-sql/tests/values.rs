@@ -4,7 +4,7 @@ mod common;
 
 use std::error::Error;
 
-use common::{SETUP, col, firsts, id, leads, text};
+use common::{SETUP, col, firsts, id, items, text};
 use zn_sql::DbError;
 use zn_sql::admin::Admin;
 use zn_sql::query::{CmpOp, Cond, Insert, TenantId, Value};
@@ -34,7 +34,7 @@ async fn every_kind_round_trips() -> Result {
     let ids = tx
         .insert(&Insert {
             tenant: TenantId(9),
-            table: id("crm_lead"),
+            table: id("demo_item"),
             columns: cols.iter().map(|c| id(c)).collect(),
             rows: vec![row.clone(), vec![None; cols.len()]],
             returning: vec![id("id")],
@@ -42,7 +42,7 @@ async fn every_kind_round_trips() -> Result {
         .await?;
     assert_eq!(ids.len(), 2);
     tx.commit().await?;
-    let rows = t.db().select(&leads(9, &cols, Cond::True)).await?;
+    let rows = t.db().select(&items(9, &cols, Cond::True)).await?;
     let mut want = row;
     want[3] = Some(Value::Timestamp("2026-11-20T08:30:00.25Z".into()));
     assert_eq!(rows, vec![want, vec![None; cols.len()]]);
@@ -63,7 +63,7 @@ async fn floats_keep_special_values() -> Result {
     let tx = t.db().begin(TenantId(9)).await?;
     tx.insert(&Insert {
         tenant: TenantId(9),
-        table: id("crm_lead"),
+        table: id("demo_item"),
         columns: vec![id("score")],
         rows: values
             .iter()
@@ -73,7 +73,7 @@ async fn floats_keep_special_values() -> Result {
     })
     .await?;
     tx.commit().await?;
-    let got = firsts(t.db().select(&leads(9, &["score"], Cond::True)).await?);
+    let got = firsts(t.db().select(&items(9, &["score"], Cond::True)).await?);
     for (want, got) in values.iter().zip(&got) {
         match got {
             Some(Value::Float(g)) => assert!(
@@ -92,7 +92,7 @@ async fn owner_rows(t: &TestDb, column: &str, literals: &[&str]) -> Result {
     Admin::connect(t.owner_url())
         .await?
         .script(&format!(
-            "INSERT INTO crm_lead (tenant_id, {column}) VALUES {}",
+            "INSERT INTO demo_item (tenant_id, {column}) VALUES {}",
             values.join(", ")
         ))
         .await?;
@@ -120,7 +120,7 @@ async fn numerics_match_the_server_text_form() -> Result {
     owner_rows(&t, "big", &literals).await?;
     let rows = t
         .db()
-        .select(&leads(9, &["big", "big_text"], Cond::True))
+        .select(&items(9, &["big", "big_text"], Cond::True))
         .await?;
     assert_eq!(rows.len(), literals.len());
     for r in rows {
@@ -147,7 +147,7 @@ async fn dates_and_instants_read_back_to_the_same_value() -> Result {
         ],
     )
     .await?;
-    let dates = firsts(t.db().select(&leads(9, &["due"], Cond::True)).await?);
+    let dates = firsts(t.db().select(&items(9, &["due"], Cond::True)).await?);
     let want = [
         "0001-01-01",
         "1999-12-31",
@@ -164,7 +164,7 @@ async fn dates_and_instants_read_back_to_the_same_value() -> Result {
     for d in dates.into_iter().flatten() {
         let found = t
             .db()
-            .select(&leads(
+            .select(&items(
                 9,
                 &["due"],
                 Cond::Cmp {
@@ -189,7 +189,7 @@ async fn dates_and_instants_read_back_to_the_same_value() -> Result {
         ],
     )
     .await?;
-    let seen = firsts(t.db().select(&leads(9, &["seen"], Cond::True)).await?);
+    let seen = firsts(t.db().select(&items(9, &["seen"], Cond::True)).await?);
     let want = [
         "2000-01-01T00:00:00Z",
         "1969-07-20T20:17:40.5Z",
@@ -205,7 +205,7 @@ async fn dates_and_instants_read_back_to_the_same_value() -> Result {
     for s in seen.into_iter().flatten() {
         let found = t
             .db()
-            .select(&leads(
+            .select(&items(
                 9,
                 &["seen"],
                 Cond::Cmp {
@@ -231,7 +231,7 @@ async fn values_without_a_string_form_are_decode_errors() -> Result {
     ] {
         let t = TestDb::new("sql", SETUP).await?;
         owner_rows(&t, column, &[literal]).await?;
-        let err = t.db().select(&leads(9, &[column], Cond::True)).await.err();
+        let err = t.db().select(&items(9, &[column], Cond::True)).await.err();
         assert!(
             matches!(&err, Some(DbError::Decode(_))),
             "{literal}: {err:?}"

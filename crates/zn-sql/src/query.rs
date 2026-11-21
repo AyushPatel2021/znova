@@ -97,11 +97,11 @@ pub enum Cond {
     Exists(Box<Exists>),
 }
 
-/// A correlated subquery used for related-record paths such as `stage.name`.
+/// A correlated subquery used for related-record paths such as `group.name`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Exists {
     pub from: TableRef,
-    /// Join to the outer row, e.g. `inner.id = outer.stage`. Combined with `filter` by AND.
+    /// Join to the outer row, e.g. `inner.id = outer.group`. Combined with `filter` by AND.
     pub join: Vec<(Col, Col)>,
     pub filter: Cond,
 }

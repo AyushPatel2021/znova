@@ -1,18 +1,18 @@
 //! Conditions and aggregates against real rows: two-valued logic around NULL, related-record paths,
-//! paging and grouping. Tenant 1 has leads ada (stage new), bob (won, amount NULL) and a lead with a
-//! NULL name (won); tenant 2 has cyd and dee.
+//! paging and grouping. Tenant 1 has items ada (group red), bob (group blue, amount NULL) and an item
+//! with a NULL name (blue); tenant 2 has cyd (red) and dee (blue).
 mod common;
 
 use std::error::Error;
 
-use common::{SETUP, col, firsts, leads, table, text};
+use common::{SETUP, col, firsts, items, table, text};
 use zn_sql::query::{Agg, Aggregate, CmpOp, Cond, Exists, TenantId, Value};
 use zn_testkit::TestDb;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 async fn names(t: &TestDb, filter: Cond) -> Result<Vec<Option<Value>>> {
-    Ok(firsts(t.db().select(&leads(1, &["name"], filter)).await?))
+    Ok(firsts(t.db().select(&items(1, &["name"], filter)).await?))
 }
 
 fn name_is(op: CmpOp, v: &str) -> Cond {
@@ -23,14 +23,14 @@ fn name_is(op: CmpOp, v: &str) -> Cond {
     }
 }
 
-fn won() -> Cond {
+fn blue() -> Cond {
     Cond::Exists(Box::new(Exists {
-        from: table("crm_stage", "s"),
-        join: vec![(col("s", "id"), col("l", "stage"))],
+        from: table("demo_group", "s"),
+        join: vec![(col("s", "id"), col("l", "group"))],
         filter: Cond::Cmp {
             col: col("s", "name"),
             op: CmpOp::Eq,
-            value: Value::Text("won".into()),
+            value: Value::Text("blue".into()),
         },
     }))
 }
@@ -138,12 +138,12 @@ async fn lists_patterns_and_junctions() -> Result {
 #[tokio::test]
 async fn related_paths_stay_inside_the_tenant() -> Result {
     let t = TestDb::new("sql", SETUP).await?;
-    assert_eq!(names(&t, won()).await?, vec![text("bob"), None]);
+    assert_eq!(names(&t, blue()).await?, vec![text("bob"), None]);
     assert_eq!(
-        names(&t, Cond::Not(Box::new(won()))).await?,
+        names(&t, Cond::Not(Box::new(blue()))).await?,
         vec![text("ada")]
     );
-    let tenant2 = firsts(t.db().select(&leads(2, &["name"], won())).await?);
+    let tenant2 = firsts(t.db().select(&items(2, &["name"], blue())).await?);
     assert_eq!(tenant2, vec![text("dee")]);
     Ok(())
 }
@@ -151,7 +151,7 @@ async fn related_paths_stay_inside_the_tenant() -> Result {
 #[tokio::test]
 async fn paging_is_ordered_and_bounded() -> Result {
     let t = TestDb::new("sql", SETUP).await?;
-    let mut q = leads(1, &["email"], Cond::True);
+    let mut q = items(1, &["email"], Cond::True);
     q.limit = Some(2);
     assert_eq!(
         firsts(t.db().select(&q).await?),
@@ -169,8 +169,8 @@ async fn aggregates_group_in_order() -> Result {
     let t = TestDb::new("sql", SETUP).await?;
     let q = Aggregate {
         tenant: TenantId(1),
-        from: table("crm_lead", "l"),
-        group_by: vec![col("l", "stage")],
+        from: table("demo_item", "l"),
+        group_by: vec![col("l", "group")],
         measures: vec![
             (Agg::Count, None),
             (Agg::Sum, Some(col("l", "amount"))),
@@ -230,7 +230,7 @@ async fn aggregates_group_in_order() -> Result {
 #[tokio::test]
 async fn not_matches_ne_and_empty_lists_are_constants() -> Result {
     let t = TestDb::new("sql", SETUP).await?;
-    // amount: ada 10.5, bob NULL, the unnamed lead 3.
+    // amount: ada 10.5, bob NULL, the unnamed item 3.
     let amount_is_3 = Cond::Cmp {
         col: col("l", "amount"),
         op: CmpOp::Eq,

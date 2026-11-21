@@ -3,7 +3,7 @@ mod common;
 
 use std::error::Error;
 
-use common::{SETUP, col, firsts, id, leads, table, text};
+use common::{SETUP, col, firsts, id, items, table, text};
 use zn_sql::query::{Agg, Aggregate, CmpOp, Cond, Dir, Insert, OrderBy, TenantId, Update, Value};
 use zn_testkit::TestDb;
 
@@ -15,7 +15,7 @@ async fn escaped_patterns_match_literally() -> Result {
     let tx = t.db().begin(TenantId(4)).await?;
     tx.insert(&Insert {
         tenant: TenantId(4),
-        table: id("crm_lead"),
+        table: id("demo_item"),
         columns: vec![id("name")],
         rows: ["50%_off", "50xyoff", r"back\slash", "back_slash"]
             .iter()
@@ -32,7 +32,7 @@ async fn escaped_patterns_match_literally() -> Result {
             case_insensitive: false,
             negated: false,
         };
-        Ok(firsts(t.db().select(&leads(4, &["name"], like)).await?))
+        Ok(firsts(t.db().select(&items(4, &["name"], like)).await?))
     };
     // The engine's escaping: `\%`, `\_` and `\\` are literal characters.
     assert_eq!(found(r"50\%\_off").await?, vec![text("50%_off")]);
@@ -53,7 +53,7 @@ async fn reserved_words_are_valid_column_names() -> Result {
     let rows = tx
         .insert(&Insert {
             tenant: TenantId(4),
-            table: id("crm_lead"),
+            table: id("demo_item"),
             columns: vec![id("order"), id("name")],
             rows: vec![
                 vec![Some(Value::Int(2)), text("second")],
@@ -70,7 +70,7 @@ async fn reserved_words_are_valid_column_names() -> Result {
     let changed = tx
         .update(&Update {
             tenant: TenantId(4),
-            from: table("crm_lead", "l"),
+            from: table("demo_item", "l"),
             columns: vec![id("order")],
             rows: vec![(second, vec![Some(Value::Int(3))])],
             filter: Cond::Cmp {
@@ -82,7 +82,7 @@ async fn reserved_words_are_valid_column_names() -> Result {
         .await?;
     assert_eq!(changed, 1);
     tx.commit().await?;
-    let mut q = leads(
+    let mut q = items(
         4,
         &["name", "order"],
         Cond::Cmp {
@@ -108,7 +108,7 @@ async fn reserved_words_are_valid_column_names() -> Result {
         .db()
         .aggregate(&Aggregate {
             tenant: TenantId(4),
-            from: table("crm_lead", "l"),
+            from: table("demo_item", "l"),
             group_by: vec![order()],
             measures: vec![(Agg::Max, Some(order()))],
             filter: Cond::True,

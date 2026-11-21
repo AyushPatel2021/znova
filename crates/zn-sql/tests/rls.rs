@@ -10,7 +10,7 @@ mod common;
 use std::error::Error;
 use std::sync::Arc;
 
-use common::{SETUP, firsts, leads, text};
+use common::{SETUP, firsts, items, text};
 use tokio::task::JoinSet;
 use tokio_postgres::{Client, NoTls};
 use zn_sql::admin::Admin;
@@ -22,7 +22,7 @@ type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 /// The scoped-read shape with the compiled tenant predicate left out, so only the policy filters.
 const POLICY_ONLY: &str = "SELECT q.* FROM (SELECT set_config('zn.tenant_id', $1::text, true) AS t) AS z \
-     CROSS JOIN LATERAL (SELECT l.tenant_id FROM crm_lead AS l WHERE z.t IS NOT NULL OFFSET 0) AS q";
+     CROSS JOIN LATERAL (SELECT l.tenant_id FROM demo_item AS l WHERE z.t IS NOT NULL OFFSET 0) AS q";
 
 async fn raw(url: &str) -> Result<Client> {
     let (client, conn) = tokio_postgres::connect(url, NoTls).await?;
@@ -66,17 +66,17 @@ async fn the_policy_alone_filters_for_the_app_role() -> Result {
         (me.try_get::<_, bool>(0)?, me.try_get::<_, bool>(1)?),
         (false, false)
     );
-    assert_eq!(count(&c, "SELECT count(*) FROM crm_lead").await?, 0);
+    assert_eq!(count(&c, "SELECT count(*) FROM demo_item").await?, 0);
     c.batch_execute("BEGIN; SELECT set_config('zn.tenant_id', '1', true)")
         .await?;
-    assert_eq!(count(&c, "SELECT count(*) FROM crm_lead").await?, 3);
+    assert_eq!(count(&c, "SELECT count(*) FROM demo_item").await?, 3);
     assert_eq!(
-        count(&c, "SELECT count(*) FROM crm_lead WHERE tenant_id = 2").await?,
+        count(&c, "SELECT count(*) FROM demo_item WHERE tenant_id = 2").await?,
         0
     );
-    assert_eq!(count(&c, "SELECT count(*) FROM crm_stage").await?, 2);
+    assert_eq!(count(&c, "SELECT count(*) FROM demo_group").await?, 2);
     let denied = c
-        .batch_execute("INSERT INTO crm_lead (tenant_id, name) VALUES (2, 'intruder')")
+        .batch_execute("INSERT INTO demo_item (tenant_id, name) VALUES (2, 'intruder')")
         .await
         .err()
         .and_then(|e| e.code().map(|s| s.code().to_owned()));
@@ -84,7 +84,7 @@ async fn the_policy_alone_filters_for_the_app_role() -> Result {
     c.batch_execute("ROLLBACK").await?;
     // The owner, a superuser, bypasses the policy: it is never used to serve requests.
     let owner = raw(t.owner_url()).await?;
-    assert_eq!(count(&owner, "SELECT count(*) FROM crm_lead").await?, 5);
+    assert_eq!(count(&owner, "SELECT count(*) FROM demo_item").await?, 5);
     Ok(())
 }
 
@@ -97,15 +97,15 @@ async fn a_local_setting_never_survives_its_statement() -> Result {
     assert_eq!(policy_only(&c, 2).await?, vec![2, 2]);
     // ...and the next statement on the same connection sees no tenant at all.
     assert_eq!(setting(&c).await?.unwrap_or_default(), "");
-    assert_eq!(count(&c, "SELECT count(*) FROM crm_lead").await?, 0);
+    assert_eq!(count(&c, "SELECT count(*) FROM demo_item").await?, 0);
     // The same holds for the write path's transaction-local setting after COMMIT and ROLLBACK.
     for end in ["COMMIT", "ROLLBACK"] {
         c.batch_execute("BEGIN; SELECT set_config('zn.tenant_id', '2', true)")
             .await?;
-        assert_eq!(count(&c, "SELECT count(*) FROM crm_lead").await?, 2);
+        assert_eq!(count(&c, "SELECT count(*) FROM demo_item").await?, 2);
         c.batch_execute(end).await?;
         assert_eq!(setting(&c).await?.unwrap_or_default(), "");
-        assert_eq!(count(&c, "SELECT count(*) FROM crm_lead").await?, 0);
+        assert_eq!(count(&c, "SELECT count(*) FROM demo_item").await?, 0);
     }
     Ok(())
 }
@@ -143,7 +143,7 @@ async fn pipelined_reads_on_one_connection_stay_apart() -> Result {
         let db = db.clone();
         let tenant = 1 + i % 2;
         set.spawn(async move {
-            let rows = db.select(&leads(tenant, &["tenant_id"], Cond::True)).await;
+            let rows = db.select(&items(tenant, &["tenant_id"], Cond::True)).await;
             (tenant, rows)
         });
     }
@@ -168,7 +168,7 @@ async fn a_session_setting_leaks_and_the_db_never_leaves_one() -> Result {
         .batch_execute("SELECT set_config('zn.tenant_id', '1', false)")
         .await?;
     // ...and the next request on that connection, which set nothing, reads tenant 1's rows.
-    assert_eq!(count(&shared, "SELECT count(*) FROM crm_lead").await?, 3);
+    assert_eq!(count(&shared, "SELECT count(*) FROM demo_item").await?, 3);
     // A correct scoped read only overrides it for its own statement; the leak is back afterwards.
     assert_eq!(policy_only(&shared, 2).await?, vec![2, 2]);
     assert_eq!(setting(&shared).await?.as_deref(), Some("1"));
@@ -178,31 +178,31 @@ async fn a_session_setting_leaks_and_the_db_never_leaves_one() -> Result {
     config.readers = 1;
     config.writers = 1;
     let db = Db::connect(&config).await?;
-    db.select(&leads(1, &["name"], Cond::True)).await?;
-    db.select(&leads(2, &["name"], Cond::True)).await?;
-    let new_lead = |tenant, email: &str| Insert {
+    db.select(&items(1, &["name"], Cond::True)).await?;
+    db.select(&items(2, &["name"], Cond::True)).await?;
+    let new_item = |tenant, email: &str| Insert {
         tenant: TenantId(tenant),
-        table: common::id("crm_lead"),
+        table: common::id("demo_item"),
         columns: vec![common::id("email")],
         rows: vec![vec![text(email)]],
         returning: vec![],
     };
     let tx = db.begin(TenantId(1)).await?;
-    tx.insert(&new_lead(1, "x@a")).await?;
+    tx.insert(&new_item(1, "x@a")).await?;
     tx.commit().await?;
     let tx = db.begin(TenantId(2)).await?;
-    tx.insert(&new_lead(2, "y@b")).await?;
+    tx.insert(&new_item(2, "y@b")).await?;
     tx.rollback().await?;
     let tx = db.begin(TenantId(1)).await?;
-    assert!(tx.insert(&new_lead(1, "x@a")).await.is_err()); // unique violation aborts it
+    assert!(tx.insert(&new_item(1, "x@a")).await.is_err()); // unique violation aborts it
     assert!(tx.commit().await.is_err());
     let tx = db.begin(TenantId(2)).await?;
     assert!(matches!(
-        tx.insert(&new_lead(1, "z@a")).await,
+        tx.insert(&new_item(1, "z@a")).await,
         Err(DbError::TenantMismatch { .. })
     ));
     drop(tx); // never finished: its connection is closed, the server rolls back
-    db.select(&leads(2, &["name"], Cond::True)).await?;
+    db.select(&items(2, &["name"], Cond::True)).await?;
     db.check_no_session_tenant().await?;
     // And the check does catch a session-level tenant: make every new session start with one.
     Admin::connect(t.owner_url())
@@ -218,7 +218,7 @@ async fn a_session_setting_leaks_and_the_db_never_leaves_one() -> Result {
         Err(DbError::SessionTenant("1".into()))
     );
     // Even then a scoped read is exact for its own tenant.
-    let names = firsts(leaky.select(&leads(2, &["name"], Cond::True)).await?);
+    let names = firsts(leaky.select(&items(2, &["name"], Cond::True)).await?);
     assert_eq!(names, vec![text("cyd"), text("dee")]);
     Ok(())
 }

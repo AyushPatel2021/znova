@@ -5,7 +5,7 @@ use super::*;
 fn ins() -> Insert {
     Insert {
         tenant: TenantId(7),
-        table: id("crm_lead"),
+        table: id("demo_item"),
         columns: vec![id("name"), id("amount")],
         rows: vec![
             vec![
@@ -24,7 +24,7 @@ fn inserts() {
     assert_eq!(
         s.sql,
         concat!(
-            r#"INSERT INTO "crm_lead" ("tenant_id", "name", "amount") VALUES ($1::int8, $2::text, $3::numeric),"#,
+            r#"INSERT INTO "demo_item" ("tenant_id", "name", "amount") VALUES ($1::int8, $2::text, $3::numeric),"#,
             r#" ($1::int8, $4::text, NULL) RETURNING "id", "version""#
         )
     );
@@ -35,7 +35,7 @@ fn inserts() {
     q.returning.clear();
     assert_eq!(
         insert(&q).unwrap().sql,
-        r#"INSERT INTO "crm_lead" ("tenant_id") VALUES ($1::int8), ($1::int8)"#
+        r#"INSERT INTO "demo_item" ("tenant_id") VALUES ($1::int8), ($1::int8)"#
     );
 }
 
@@ -79,7 +79,7 @@ fn insert_errors() {
 fn upd() -> Update {
     Update {
         tenant: TenantId(7),
-        from: table("crm_lead", "l"),
+        from: table("demo_item", "l"),
         columns: vec![id("name"), id("note"), id("amount")],
         rows: vec![
             (10, vec![Some(Value::Text("a".into())), None, None]),
@@ -95,7 +95,7 @@ fn updates() {
     assert_eq!(
         s.sql,
         concat!(
-            r#"UPDATE "crm_lead" AS "l" SET "name" = "zn$rows"."name", "note" = NULL, "amount" = "zn$rows"."amount""#,
+            r#"UPDATE "demo_item" AS "l" SET "name" = "zn$rows"."name", "note" = NULL, "amount" = "zn$rows"."amount""#,
             r#" FROM (VALUES ($2::int8, $3::text, NULL), ($4::int8, NULL, $5::numeric)) AS "zn$rows" ("id", "name", "amount")"#,
             r#" WHERE "l"."tenant_id" = $1::int8 AND "l"."id" = "zn$rows"."id" AND "l"."owner" = $6::int8"#
         )
@@ -141,14 +141,14 @@ fn update_errors() {
 fn deletes() {
     let q = Delete {
         tenant: TenantId(7),
-        from: table("crm_lead", "l"),
+        from: table("demo_item", "l"),
         ids: vec![3, 1, 3],
         filter: Cond::True,
     };
     let s = delete(&q).unwrap();
     assert_eq!(
         s.sql,
-        r#"DELETE FROM "crm_lead" AS "l" WHERE "l"."tenant_id" = $1::int8 AND "l"."id" = ANY($2::int8[])"#
+        r#"DELETE FROM "demo_item" AS "l" WHERE "l"."tenant_id" = $1::int8 AND "l"."id" = ANY($2::int8[])"#
     );
     assert_eq!(s.params[1], Some(Value::Text("{3,1,3}".into())));
     let mut q = q;

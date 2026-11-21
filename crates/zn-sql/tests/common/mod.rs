@@ -6,13 +6,13 @@ use zn_sql::query::{Col, Cond, Select, TableRef, TenantId, Value};
 
 /// Two tenants, row-level security forced on both tables with the policy the schema planner emits.
 pub const SETUP: &str = r#"
-CREATE TABLE crm_stage (
+CREATE TABLE demo_group (
   tenant_id bigint NOT NULL,
   id bigint GENERATED ALWAYS AS IDENTITY,
   name text NOT NULL,
   PRIMARY KEY (tenant_id, id)
 );
-CREATE TABLE crm_lead (
+CREATE TABLE demo_item (
   tenant_id bigint NOT NULL,
   id bigint GENERATED ALWAYS AS IDENTITY,
   name text,
@@ -23,7 +23,7 @@ CREATE TABLE crm_lead (
   score float8,
   active bool,
   data jsonb,
-  stage bigint,
+  "group" bigint,
   small int4,
   "order" int4,
   amount_text text GENERATED ALWAYS AS (amount::text) STORED,
@@ -31,20 +31,20 @@ CREATE TABLE crm_lead (
   big_text text GENERATED ALWAYS AS (big::text) STORED,
   PRIMARY KEY (tenant_id, id),
   UNIQUE (tenant_id, email),
-  FOREIGN KEY (tenant_id, stage) REFERENCES crm_stage (tenant_id, id)
+  FOREIGN KEY (tenant_id, "group") REFERENCES demo_group (tenant_id, id)
 );
-ALTER TABLE crm_stage ENABLE ROW LEVEL SECURITY;
-ALTER TABLE crm_stage FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenant ON crm_stage
+ALTER TABLE demo_group ENABLE ROW LEVEL SECURITY;
+ALTER TABLE demo_group FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON demo_group
   USING (tenant_id = (SELECT NULLIF(current_setting('zn.tenant_id', true), '')::bigint))
   WITH CHECK (tenant_id = (SELECT NULLIF(current_setting('zn.tenant_id', true), '')::bigint));
-ALTER TABLE crm_lead ENABLE ROW LEVEL SECURITY;
-ALTER TABLE crm_lead FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenant ON crm_lead
+ALTER TABLE demo_item ENABLE ROW LEVEL SECURITY;
+ALTER TABLE demo_item FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON demo_item
   USING (tenant_id = (SELECT NULLIF(current_setting('zn.tenant_id', true), '')::bigint))
   WITH CHECK (tenant_id = (SELECT NULLIF(current_setting('zn.tenant_id', true), '')::bigint));
-INSERT INTO crm_stage (tenant_id, name) VALUES (1, 'new'), (1, 'won'), (2, 'new'), (2, 'won');
-INSERT INTO crm_lead (tenant_id, name, email, amount, stage, active) VALUES
+INSERT INTO demo_group (tenant_id, name) VALUES (1, 'red'), (1, 'blue'), (2, 'red'), (2, 'blue');
+INSERT INTO demo_item (tenant_id, name, email, amount, "group", active) VALUES
   (1, 'ada', 'ada@a', 10.5, 1, true),
   (1, 'bob', 'bob@a', NULL, 2, false),
   (1, NULL, 'nil@a', 3, 2, NULL),
@@ -70,11 +70,11 @@ pub fn table(t: &str, a: &str) -> TableRef {
     }
 }
 
-/// `SELECT <columns> FROM crm_lead AS l WHERE <filter> ORDER BY l.id`.
-pub fn leads(tenant: i64, columns: &[&str], filter: Cond) -> Select {
+/// `SELECT <columns> FROM demo_item AS l WHERE <filter> ORDER BY l.id`.
+pub fn items(tenant: i64, columns: &[&str], filter: Cond) -> Select {
     Select {
         tenant: TenantId(tenant),
-        from: table("crm_lead", "l"),
+        from: table("demo_item", "l"),
         columns: columns.iter().map(|c| col("l", c)).collect(),
         filter,
         order: vec![zn_sql::query::OrderBy {

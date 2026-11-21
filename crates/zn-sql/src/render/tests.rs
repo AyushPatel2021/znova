@@ -24,7 +24,7 @@ fn table(t: &str, a: &str) -> TableRef {
 fn sel(filter: Cond) -> Select {
     Select {
         tenant: TenantId(7),
-        from: table("crm_lead", "l"),
+        from: table("demo_item", "l"),
         columns: vec![col("l", "id"), col("l", "name")],
         filter,
         order: vec![],
@@ -42,7 +42,7 @@ fn cmp(c: &str, op: CmpOp, v: Value) -> Cond {
 }
 
 const HEAD: &str =
-    r#"SELECT "l"."id", "l"."name" FROM "crm_lead" AS "l" WHERE "l"."tenant_id" = $1::int8"#;
+    r#"SELECT "l"."id", "l"."name" FROM "demo_item" AS "l" WHERE "l"."tenant_id" = $1::int8"#;
 
 fn where_of(filter: Cond) -> (String, Vec<Option<Value>>) {
     let s = select(&sel(filter)).unwrap();
@@ -92,7 +92,7 @@ fn scoped_select_sets_the_tenant_first() {
         s.sql,
         concat!(
             r#"SELECT "zn$q".* FROM (SELECT set_config('zn.tenant_id', ($1::int8)::text, true) AS "t") AS "zn$t" "#,
-            r#"CROSS JOIN LATERAL (SELECT "l"."id" AS "c0", "l"."name" AS "c1" FROM "crm_lead" AS "l" "#,
+            r#"CROSS JOIN LATERAL (SELECT "l"."id" AS "c0", "l"."name" AS "c1" FROM "demo_item" AS "l" "#,
             r#"WHERE "zn$t"."t" IS NOT NULL AND "l"."tenant_id" = $1::int8 AND "l"."name" = $2::text OFFSET 0) AS "zn$q""#
         )
     );
@@ -276,33 +276,33 @@ fn constants_fold_away_with_their_parameters() {
     }
 }
 
-fn stage_exists(filter: Cond) -> Cond {
+fn group_exists(filter: Cond) -> Cond {
     Cond::Exists(Box::new(Exists {
-        from: table("crm_stage", "s"),
-        join: vec![(col("s", "id"), col("l", "stage"))],
+        from: table("demo_group", "s"),
+        join: vec![(col("s", "id"), col("l", "group"))],
         filter,
     }))
 }
 
 #[test]
 fn exists_carries_the_tenant_on_the_inner_table() {
-    let (sql, params) = where_of(stage_exists(Cond::Cmp {
+    let (sql, params) = where_of(group_exists(Cond::Cmp {
         col: col("s", "name"),
         op: CmpOp::Eq,
-        value: Value::Text("won".into()),
+        value: Value::Text("blue".into()),
     }));
     assert_eq!(
         sql,
         concat!(
-            r#" AND EXISTS (SELECT 1 FROM "crm_stage" AS "s" WHERE "s"."tenant_id" = $1::int8"#,
-            r#" AND "s"."tenant_id" = "l"."tenant_id" AND "s"."id" = "l"."stage""#,
+            r#" AND EXISTS (SELECT 1 FROM "demo_group" AS "s" WHERE "s"."tenant_id" = $1::int8"#,
+            r#" AND "s"."tenant_id" = "l"."tenant_id" AND "s"."id" = "l"."group""#,
             r#" AND "s"."name" = $2::text)"#
         )
     );
     assert_eq!(params.len(), 1);
     // Nested: the inner tenant join refers to the nearest enclosing alias.
-    let nested = stage_exists(Cond::Exists(Box::new(Exists {
-        from: table("crm_team", "t"),
+    let nested = group_exists(Cond::Exists(Box::new(Exists {
+        from: table("demo_team", "t"),
         join: vec![(col("t", "id"), col("s", "team"))],
         filter: Cond::True,
     })));
@@ -312,9 +312,9 @@ fn exists_carries_the_tenant_on_the_inner_table() {
         "{sql}"
     );
     assert!(sql.ends_with(r#""t"."id" = "s"."team"))"#), "{sql}");
-    assert_eq!(where_of(stage_exists(Cond::False)).0, " AND FALSE");
+    assert_eq!(where_of(group_exists(Cond::False)).0, " AND FALSE");
     assert_eq!(
-        where_of(Cond::Not(Box::new(stage_exists(Cond::True))))
+        where_of(Cond::Not(Box::new(group_exists(Cond::True))))
             .0
             .matches("IS NOT TRUE")
             .count(),
@@ -325,7 +325,7 @@ fn exists_carries_the_tenant_on_the_inner_table() {
 #[test]
 fn exists_alias_errors() {
     let shadow = Cond::Exists(Box::new(Exists {
-        from: table("crm_stage", "l"),
+        from: table("demo_group", "l"),
         join: vec![],
         filter: Cond::True,
     }));
@@ -333,7 +333,7 @@ fn exists_alias_errors() {
         select(&sel(shadow)),
         Err(RenderError::DuplicateName("l".into()))
     );
-    let unknown = stage_exists(Cond::IsNull {
+    let unknown = group_exists(Cond::IsNull {
         col: col("q", "x"),
         negated: false,
     });
@@ -343,7 +343,7 @@ fn exists_alias_errors() {
     );
     // The inner alias is gone after the subquery closes.
     let after = Cond::And(vec![
-        stage_exists(Cond::True),
+        group_exists(Cond::True),
         Cond::IsNull {
             col: col("s", "x"),
             negated: false,
