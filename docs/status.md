@@ -49,7 +49,7 @@ from batch A is merged into `main` yet. Every branch below lives in `.claude/wor
 | Repo foundation, gates, CI (Rust, TS, cargo-deny), agents, skills, `zn_app` role | main | done |
 | Contracts: manifest (defaults omitted), filter AST, physical names incl. PK and sequence, catalog keys | main | done |
 | `zn-sql` renderer, params, decode, `Db`/`Tx`, admin + `zn-testkit` | main | merged 2026-11-21 (62cf9d8) |
-| `@znova/sdk` + `spec/` + contract test | `worktree-agent-aa6daf5f876ff56fd` | all review rounds fixed (sandboxed build, lockfile hardening, parent re-checks the output); squashed onto main, pull request open |
+| `@znova/sdk` + `spec/` + contract test | main | merged 2026-11-21 (#1, 436dc26): sandboxed build, lockfile ids, spec and contract test |
 | `zn-engine` registry, `zn check`, compiler | main | merged 2026-11-21: all 17 review items, monotonic access, caller API `scope`/`scope_json`/`access` |
 | `zn-sql::ddl` + `zn-schema` planner | `worktree-agent-ad6910e706a23ffd7` | in the review-fix round (10 items + notes); WIP committed at stop, see its handoff |
 
