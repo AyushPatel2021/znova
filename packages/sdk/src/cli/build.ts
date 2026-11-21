@@ -1,0 +1,101 @@
+// zn-build: compile a module folder to dist/manifest.json and keep schema.lock.json current.
+
+import { relative } from "node:path";
+import process from "node:process";
+
+import { build } from "../build.ts";
+import { DefinitionError } from "../errors.ts";
+import type { Decisions } from "../lock.ts";
+
+export const HELP = `usage: zn-build <module-dir> [--rename OLD=NEW]... [--retire KEY]... [--frozen] [--module-path DIR]...
+
+Compiles <module-dir>/module.ts, models/*.ts and security.ts to <module-dir>/dist/manifest.json and
+assigns stable ids in <module-dir>/schema.lock.json (commit it). Definitions are evaluated from a private
+copy of the module folder (links refused, ZN-M037) in a sandboxed Node process that can only read that
+copy: any I/O fails the build (ZN-M034). Needs prlimit (util-linux) to cap the sandbox's memory.
+
+  --rename OLD=NEW  keep the id (and the data) of a renamed model or field:
+                      --rename crm:lead=crm:deal       a model, or a model this module extends
+                      --rename crm:lead.fee=amount     a field (use the current model id)
+  --retire KEY      drop a model or field softly although a new name appeared beside it
+  --frozen          fail instead of changing schema.lock.json (CI)
+  --module-path DIR a folder holding the modules this one extends (their schema.lock.json is
+                    read; every copy found must agree); relative to <module-dir>; default: the
+                    module's parent folder, then ZN_MODULE_PATH
+  --help            show this text
+
+A name that disappears alone is retired. A name that disappears while another appears in the same
+model fails the build until --rename or --retire says which.
+`;
+
+export interface CliArgs {
+  readonly dir: string;
+  readonly decisions: Decisions;
+  readonly frozen: boolean;
+  readonly modulePath: readonly string[] | undefined;
+}
+
+/** Parse arguments; `undefined` means print the help. */
+export function parseArgs(argv: readonly string[]): CliArgs | undefined {
+  const renames = new Map<string, string>();
+  const retires = new Set<string>();
+  let dir: string | undefined;
+  let frozen = false;
+  const modulePath: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] ?? "";
+    const value = (): string => {
+      i += 1;
+      const next = argv[i];
+      if (next === undefined) throw new DefinitionError(`${arg} needs a value`, HELP.split("\n")[0]);
+      return next;
+    };
+    if (arg === "--help" || arg === "-h") return undefined;
+    if (arg === "--frozen") frozen = true;
+    else if (arg === "--rename") {
+      const [oldKey, newKey] = renameKeys(value());
+      if (renames.has(oldKey)) throw new DefinitionError(`${oldKey} is renamed twice`);
+      renames.set(oldKey, newKey);
+    } else if (arg === "--retire") retires.add(value());
+    else if (arg === "--module-path") modulePath.push(value());
+    else if (arg.startsWith("-")) throw new DefinitionError(`unknown option ${arg}`, "run zn-build --help");
+    else if (dir === undefined) dir = arg;
+    else throw new DefinitionError(`one module folder at a time; got ${dir} and ${arg}`);
+  }
+  if (dir === undefined) throw new DefinitionError("no module folder given", HELP.split("\n")[0]);
+  return { dir, decisions: { renames, retires }, frozen, modulePath: modulePath.length > 0 ? modulePath : undefined };
+}
+
+/** `crm:lead.fee=amount` becomes [`crm:lead.fee`, `crm:lead.amount`]. */
+function renameKeys(spec: string): [string, string] {
+  const [oldKey, newKey, extra] = spec.split("=");
+  if (oldKey === undefined || newKey === undefined || extra !== undefined || oldKey === "" || newKey === "") {
+    throw new DefinitionError(`--rename ${spec} is not OLD=NEW`, "e.g. --rename crm:lead.fee=amount");
+  }
+  const dot = oldKey.lastIndexOf(".");
+  if (dot < 0) return [oldKey, newKey];
+  const model = oldKey.slice(0, dot + 1);
+  if (!newKey.includes(".")) return [oldKey, model + newKey];
+  if (!newKey.startsWith(model)) {
+    throw new DefinitionError(`--rename ${spec} moves a field to another model`, "fields keep their model; rename the model separately");
+  }
+  return [oldKey, newKey];
+}
+
+export async function main(argv: readonly string[]): Promise<number> {
+  try {
+    const args = parseArgs(argv);
+    if (args === undefined) {
+      process.stdout.write(HELP);
+      return 0;
+    }
+    const result = await build({ dir: args.dir, decisions: args.decisions, frozen: args.frozen, ...(args.modulePath === undefined ? {} : { modulePath: args.modulePath }) });
+    for (const note of result.notes) process.stdout.write(`${note}\n`);
+    const shown = (path: string): string => relative(process.cwd(), path);
+    process.stdout.write(`wrote ${shown(result.manifestPath)}${result.lockChanged ? ` and ${shown(result.lockPath)}` : ""}\n`);
+    return 0;
+  } catch (error) {
+    process.stderr.write(`zn-build: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+}

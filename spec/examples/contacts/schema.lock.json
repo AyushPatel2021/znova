@@ -1,0 +1,35 @@
+{
+  "format": 1,
+  "models": {
+    "contacts:contact": {
+      "id": 1,
+      "fields": {
+        "name": 1,
+        "kind": 2,
+        "email": 3,
+        "phone": 4,
+        "website": 5,
+        "notes": 6,
+        "birthday": 7,
+        "photo": 8,
+        "company": 9,
+        "owner": 10,
+        "parent": 11,
+        "people": 12,
+        "tags": 13,
+        "extra": 14
+      },
+      "retired_fields": []
+    },
+    "contacts:tag": {
+      "id": 2,
+      "fields": {
+        "name": 1,
+        "color": 2
+      },
+      "retired_fields": []
+    }
+  },
+  "retired_models": [],
+  "extensions": []
+}

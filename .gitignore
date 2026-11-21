@@ -1,6 +1,7 @@
 target/
 node_modules/
 dist/
+!spec/examples/**/dist/
 .gen/
 *.log
 .env

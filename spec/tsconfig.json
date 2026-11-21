@@ -1,0 +1,7 @@
+{
+  "extends": "../packages/sdk/tsconfig.json",
+  "compilerOptions": {
+    "noUnusedLocals": false
+  },
+  "include": ["examples"]
+}

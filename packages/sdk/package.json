@@ -1,0 +1,13 @@
+{
+  "name": "@znova/sdk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Authoring SDK for znova modules: definitions compiled to manifest.json.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "bin": {
+    "zn-build": "./src/cli/zn-build.ts"
+  }
+}

@@ -1,0 +1,122 @@
+// Builds a module folder: evaluates its definitions in the sandbox (`sandbox.ts`), numbers the result
+// through `schema.lock.json`, and writes `dist/manifest.json` and the lockfile. Only this process writes.
+//
+// Fields added to another module's model are numbered per extended model, identified by its owner's
+// stable id; that id is read from the owner's lockfile, found beside this module folder or on
+// `ZN_MODULE_PATH`. Builds share no state, so several may run at once.
+
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import process from "node:process";
+
+import { CODES, DefinitionError } from "./errors.ts";
+import { type Decisions, EMPTY_LOCK, type Lockfile, own, parseLock, reconcile } from "./lock.ts";
+import type { ManifestJson } from "./manifest.ts";
+import { evaluateInSandbox } from "./sandbox.ts";
+import { checkManifest, currentOf, numberTemplate, readTemplate } from "./template.ts";
+
+export interface BuildOptions {
+  /** The module folder (holds `module.ts`). */
+  readonly dir: string;
+  readonly decisions?: Decisions;
+  /** Fail instead of changing `schema.lock.json` (CI). */
+  readonly frozen?: boolean;
+  /** Folders holding other modules; default: the module's parent folder, then `ZN_MODULE_PATH`. */
+  readonly modulePath?: readonly string[];
+}
+
+export interface BuildResult {
+  readonly manifest: ManifestJson;
+  readonly lock: Lockfile;
+  readonly notes: readonly string[];
+  readonly manifestPath: string;
+  readonly lockPath: string;
+  readonly lockChanged: boolean;
+}
+
+type OwnerKey = { readonly module: string; readonly model: number };
+
+export async function build(options: BuildOptions): Promise<BuildResult> {
+  const dir = realpathSync(resolve(options.dir));
+  const decisions = options.decisions ?? { renames: new Map(), retires: new Set() };
+  if (options.frozen === true && (decisions.renames.size > 0 || decisions.retires.size > 0)) {
+    throw new DefinitionError("--rename and --retire change the lockfile and cannot be combined with --frozen", undefined, CODES.badDecision);
+  }
+  const template = readTemplate(await evaluateInSandbox(dir));
+  const lockPath = join(dir, "schema.lock.json");
+  const before = existsSync(lockPath) ? readFileSync(lockPath, "utf8") : undefined;
+  const owners = ownerKeys(
+    dir,
+    template.extensions.map((e) => e.target),
+    options.modulePath ?? defaultModulePath(dir),
+  );
+  const { lock, notes } = reconcile(before === undefined ? EMPTY_LOCK : parseLock(before, lockPath), currentOf(template, owners), decisions);
+  const lockText = toJson(lock);
+  const lockChanged = lockText !== before;
+  if (lockChanged && options.frozen === true) {
+    throw new DefinitionError(
+      `schema.lock.json of ${template.name} is out of date${notes.length > 0 ? `: ${notes.join("; ")}` : ""}`,
+      "run the build without --frozen and commit schema.lock.json",
+      CODES.lockStale,
+    );
+  }
+  const manifest = numberTemplate(template, lock, owners);
+  checkManifest(manifest);
+  const manifestPath = join(dir, "dist", "manifest.json");
+  mkdirSync(join(dir, "dist"), { recursive: true });
+  writeFileSync(manifestPath, toJson(manifest));
+  if (lockChanged) writeFileSync(lockPath, lockText);
+  return { manifest, lock, notes, manifestPath, lockPath, lockChanged };
+}
+
+function defaultModulePath(dir: string): string[] {
+  const extra = (process.env["ZN_MODULE_PATH"] ?? "").split(":").filter((p) => p !== "");
+  return [dirname(dir), ...extra];
+}
+
+/**
+ * The owner key of each extended model, from its owner module's committed lockfile. Every folder on the
+ * module path is searched (relative entries are taken from the module folder, not the working directory);
+ * when several hold the owner they must agree on the model's id, so a stale copy cannot shadow the real one.
+ */
+function ownerKeys(dir: string, targets: readonly string[], modulePath: readonly string[]): Map<string, OwnerKey> {
+  const folders = [...new Set(modulePath.map((p) => resolve(dir, p)))];
+  const locks = new Map<string, { path: string; lock: Lockfile }[]>();
+  const keys = new Map<string, OwnerKey>();
+  for (const target of targets) {
+    const module = target.slice(0, target.indexOf(":"));
+    let found = locks.get(module);
+    if (found === undefined) {
+      const paths = [...new Set(folders.map((f) => join(f, module, "schema.lock.json")).filter((p) => existsSync(p)).map((p) => realpathSync(p)))];
+      if (paths.length === 0) {
+        throw new DefinitionError(
+          `no schema.lock.json for module ${module} in ${folders.join(", ")}`,
+          `build ${module} first, or name the folder that holds it with --module-path`,
+          CODES.ownerUnknown,
+        );
+      }
+      found = paths.map((path) => ({ path, lock: parseLock(readFileSync(path, "utf8"), path) }));
+      locks.set(module, found);
+    }
+    const ids = found.map(({ path, lock }) => ({ path, id: own(lock.models, target)?.id }));
+    const first = ids[0];
+    if (first === undefined || first.id === undefined) {
+      const known = Object.keys(found[0]?.lock.models ?? {});
+      throw new DefinitionError(`${target} is not a model in ${first?.path ?? module}`, `extend one of ${known.join(", ") || "(none)"}`, CODES.ownerUnknown);
+    }
+    if (ids.some((entry) => entry.id !== first.id)) {
+      throw new DefinitionError(
+        `the module path holds disagreeing lockfiles for ${module}: ${ids.map((e) => `${e.path} gives ${target} id ${String(e.id ?? "none")}`).join("; ")}`,
+        "keep one copy of each module on the module path",
+        CODES.ownerUnknown,
+      );
+    }
+    keys.set(target, { module, model: first.id });
+  }
+  return keys;
+}
+
+/** Two-space JSON with a final newline: stable, diff-friendly output. */
+export function toJson(value: unknown): string {
+  return `${JSON.stringify(value, null, 2)}\n`;
+}

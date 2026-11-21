@@ -1,0 +1,154 @@
+// The manifest template comes out of the sandbox, so it is untrusted data: check the parts the build
+// relies on, then set every `stable_id` from the lockfile. The engine's `zn check` validates the rest.
+
+import { fileURLToPath } from "node:url";
+
+import { CODES, DefinitionError, MODEL_ID, SNAKE } from "./errors.ts";
+import { SchemaSet } from "./json-schema.ts";
+import { type Current, type Lockfile, own } from "./lock.ts";
+import type { ManifestJson } from "./manifest.ts";
+
+interface Holder {
+  stable_id?: number;
+  readonly fields: { readonly name: string; stable_id: number }[];
+}
+
+/** A checked template: what the build numbers, with the names reconcile needs. */
+export interface Template {
+  readonly json: ManifestJson;
+  readonly name: string;
+  readonly depends: readonly string[];
+  readonly models: readonly (Holder & { readonly id: string })[];
+  readonly extensions: readonly (Holder & { readonly target: string })[];
+}
+
+export function readTemplate(value: unknown): Template {
+  const bad = (why: string): never => {
+    throw new DefinitionError(`the definitions produced a malformed manifest: ${why}`, undefined, CODES.evaluation);
+  };
+  const obj = (v: unknown, where: string): Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : bad(`${where} must be an object`);
+  const list = (v: unknown, where: string): unknown[] => (v === undefined ? [] : Array.isArray(v) ? v : bad(`${where} must be a list`));
+  const text = (v: unknown, pattern: RegExp, where: string): string =>
+    typeof v === "string" && pattern.test(v) ? v : bad(`${where} is ${JSON.stringify(v)}`);
+
+  const forbidden = forbiddenKey(value, "");
+  if (forbidden !== undefined) bad(`key "__proto__" at ${forbidden}`);
+  const root = obj(value, "the manifest");
+  if (root["format"] !== 1) bad("format must be 1");
+  const module = obj(root["module"], "module");
+  const name = text(module["name"], SNAKE, "module.name");
+  const depends = list(module["depends"], "module.depends").map((d, i) => text(d, SNAKE, `module.depends/${i}`));
+  if (depends.includes(name) || new Set(depends).size !== depends.length) bad(`module ${name} depends on itself or lists a module twice`);
+  const owner = (id: string): string => id.slice(0, id.indexOf(":"));
+  // Every model and role id the manifest names must belong to the module or a module it depends on.
+  const reachable = (v: unknown, where: string): string => {
+    const id = text(v, MODEL_ID, where);
+    if (owner(id) !== name && !depends.includes(owner(id))) bad(`${where} ${id} is outside ${name} and its dependencies`);
+    return id;
+  };
+  const seen = new Set<string>();
+  const holder = (v: unknown, key: "id" | "target", where: string): Holder & Record<"id" | "target", string> => {
+    const h = obj(v, where);
+    const id = text(h[key], MODEL_ID, `${where}.${key}`);
+    if (seen.has(id)) bad(`${id} appears twice`);
+    seen.add(id);
+    if (key === "id" ? owner(id) !== name : !depends.includes(owner(id))) bad(`${where}.${key} ${id} is outside ${name} and its dependencies`);
+    const names = new Set<string>();
+    const fields = list(h["fields"], `${where}.fields`).map((f, i) => {
+      const field = obj(f, `${where}.fields/${i}`);
+      const fieldName = text(field["name"], SNAKE, `${where}.fields/${i}.name`);
+      if (names.has(fieldName)) bad(`${id}.${fieldName} appears twice`);
+      names.add(fieldName);
+      const type = obj(field["type"], `${where}.fields/${i}.type`);
+      if (type["kind"] === "ref" || type["kind"] === "ref_many" || type["kind"] === "children") {
+        reachable(type["target"], `${where}.fields/${i}.type.target`);
+      }
+      return field as { name: string; stable_id: number };
+    });
+    return Object.assign(h, { fields }) as unknown as Holder & Record<"id" | "target", string>;
+  };
+  const models = list(root["models"], "models").map((m, i) => holder(m, "id", `models/${i}`));
+  const extensions = list(root["extensions"], "extensions").map((e, i) => holder(e, "target", `extensions/${i}`));
+  // The parent is the trust boundary: repeat the cross-file checks the sandbox already ran, because
+  // definition code could have tampered with what the sandbox reported.
+  list(root["roles"], "roles").forEach((r, i) => {
+    const role = obj(r, `roles/${i}`);
+    const id = text(role["id"], MODEL_ID, `roles/${i}.id`);
+    if (owner(id) !== name) bad(`roles/${i}.id ${id} must be named ${name}:<role>`);
+    list(role["implies"], `roles/${i}.implies`).forEach((implied, j) => reachable(implied, `roles/${i}.implies/${j}`));
+  });
+  list(root["access"], "access").forEach((a, i) => {
+    const access = obj(a, `access/${i}`);
+    reachable(access["model"], `access/${i}.model`);
+    reachable(access["role"], `access/${i}.role`);
+  });
+  list(root["rules"], "rules").forEach((r, i) => {
+    const rule = obj(r, `rules/${i}`);
+    reachable(rule["model"], `rules/${i}.model`);
+    list(rule["roles"], `rules/${i}.roles`).forEach((role, j) => reachable(role, `rules/${i}.roles/${j}`));
+  });
+  return { json: root as unknown as ManifestJson, name, depends, models, extensions };
+}
+
+/** The names reconcile has to number; `owners` maps each extended model id to its owner's key. */
+export function currentOf(template: Template, owners: ReadonlyMap<string, { readonly module: string; readonly model: number }>): Current {
+  return {
+    models: template.models.map((m) => ({ id: m.id, fields: m.fields.map((f) => f.name) })),
+    extensions: template.extensions.map((e) => {
+      const key = owners.get(e.target);
+      if (key === undefined) throw new DefinitionError(`no owner key for ${e.target}`, undefined, CODES.ownerUnknown);
+      return { ...key, target: e.target, fields: e.fields.map((f) => f.name) };
+    }),
+  };
+}
+
+/** Set every `stable_id` of the template from `lock`, in place, and return the finished manifest. */
+export function numberTemplate(template: Template, lock: Lockfile, owners: ReadonlyMap<string, { readonly module: string; readonly model: number }>): ManifestJson {
+  const missing = (what: string): never => {
+    throw new DefinitionError(`${what} has no stable id in schema.lock.json`, "run the build without --frozen to update the lockfile", CODES.lockStale);
+  };
+  for (const model of template.models) {
+    const entry = own(lock.models, model.id) ?? missing(model.id);
+    model.stable_id = entry.id;
+    for (const field of model.fields) field.stable_id = own(entry.fields, field.name) ?? missing(`${model.id}.${field.name}`);
+  }
+  for (const ext of template.extensions) {
+    const key = owners.get(ext.target);
+    const entry = lock.extensions.find((e) => e.module === key?.module && e.model === key.model) ?? missing(ext.target);
+    for (const field of ext.fields) field.stable_id = own(entry.fields, field.name) ?? missing(`${ext.target}.${field.name}`);
+  }
+  return template.json;
+}
+
+/** JSON pointer of the first `__proto__` key anywhere in `value`, if any. */
+function forbiddenKey(value: unknown, at: string): string | undefined {
+  if (Array.isArray(value)) {
+    for (const [i, item] of value.entries()) {
+      const found = forbiddenKey(item, `${at}/${i}`);
+      if (found !== undefined) return found;
+    }
+  } else if (typeof value === "object" && value !== null) {
+    for (const key of Object.keys(value)) {
+      if (key === "__proto__") return `${at}/${key}`;
+      const found = forbiddenKey((value as Record<string, unknown>)[key], `${at}/${key}`);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+}
+
+const SPEC = fileURLToPath(new URL("../../../spec/", import.meta.url));
+const schemas = new SchemaSet(SPEC);
+
+/** The finished manifest must match `spec/manifest.schema.json` exactly: no unknown keys, right types. */
+export function checkManifest(manifest: ManifestJson): void {
+  const errors = schemas.validate("manifest.schema.json", manifest);
+  if (errors.length > 0) {
+    throw new DefinitionError(
+      `the definitions produced a manifest that does not match spec/manifest.schema.json:\n  - ${errors.slice(0, 20).join("\n  - ")}`,
+      undefined,
+      CODES.evaluation,
+    );
+  }
+}

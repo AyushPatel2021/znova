@@ -1,0 +1,385 @@
+{
+  "format": 1,
+  "module": {
+    "name": "sales",
+    "version": "0.1.0",
+    "framework": "^0.1",
+    "label": "Sales",
+    "summary": "Quotations and sales orders",
+    "depends": [
+      "base",
+      "contacts"
+    ]
+  },
+  "models": [
+    {
+      "id": "sales:order",
+      "stable_id": 1,
+      "label": "Sales order",
+      "help": "A quotation, and once confirmed, an order to deliver and invoice",
+      "fields": [
+        {
+          "name": "number",
+          "stable_id": 1,
+          "label": "Number",
+          "help": "Reference given when the order is created",
+          "type": {
+            "kind": "string",
+            "max": 32
+          },
+          "required": true,
+          "readonly": true,
+          "index": true,
+          "pii": false
+        },
+        {
+          "name": "customer",
+          "stable_id": 2,
+          "label": "Customer",
+          "help": "Contact the order is for",
+          "type": {
+            "kind": "ref",
+            "target": "contacts:contact"
+          },
+          "required": true
+        },
+        {
+          "name": "state",
+          "stable_id": 3,
+          "label": "State",
+          "help": "Where the order is in its life",
+          "type": {
+            "kind": "enum",
+            "values": [
+              {
+                "key": "draft",
+                "label": "Quotation"
+              },
+              {
+                "key": "confirmed",
+                "label": "Confirmed"
+              },
+              {
+                "key": "cancelled",
+                "label": "Cancelled"
+              }
+            ]
+          },
+          "default": "draft"
+        },
+        {
+          "name": "ordered_at",
+          "stable_id": 4,
+          "label": "Ordered at",
+          "help": "When the customer confirmed",
+          "type": {
+            "kind": "datetime"
+          },
+          "pii": false
+        },
+        {
+          "name": "currency",
+          "stable_id": 5,
+          "label": "Currency",
+          "help": "Currency of every amount on the order",
+          "type": {
+            "kind": "ref",
+            "target": "base:currency"
+          },
+          "required": true
+        },
+        {
+          "name": "lines",
+          "stable_id": 6,
+          "label": "Lines",
+          "help": "What is sold",
+          "type": {
+            "kind": "children",
+            "target": "sales:order_line",
+            "inverse": "order"
+          }
+        },
+        {
+          "name": "total",
+          "stable_id": 7,
+          "label": "Total",
+          "help": "Sum of the line amounts",
+          "type": {
+            "kind": "money",
+            "currency": "currency"
+          },
+          "readonly": true,
+          "compute": {
+            "function": "orderTotal",
+            "depends": [
+              "lines.amount"
+            ],
+            "store": true
+          }
+        },
+        {
+          "name": "salesperson",
+          "stable_id": 8,
+          "label": "Salesperson",
+          "help": "User who sells",
+          "type": {
+            "kind": "ref",
+            "target": "base:user"
+          }
+        },
+        {
+          "name": "terms",
+          "stable_id": 9,
+          "label": "Terms",
+          "help": "Terms printed on the quotation",
+          "type": {
+            "kind": "text"
+          },
+          "pii": false
+        }
+      ],
+      "order": [
+        {
+          "field": "ordered_at",
+          "desc": true
+        },
+        {
+          "field": "number"
+        }
+      ],
+      "display": "number",
+      "capabilities": {
+        "history": true,
+        "search": [
+          "number"
+        ],
+        "analytics": true
+      },
+      "constraints": [
+        {
+          "kind": "unique",
+          "name": "number_unique",
+          "fields": [
+            "number"
+          ],
+          "message": "Another order already has this number"
+        },
+        {
+          "kind": "check",
+          "name": "total_positive",
+          "filter": [
+            "total",
+            ">=",
+            0
+          ],
+          "message": "The total cannot be negative"
+        }
+      ]
+    },
+    {
+      "id": "sales:order_line",
+      "stable_id": 2,
+      "label": "Order line",
+      "help": "One thing sold on an order",
+      "fields": [
+        {
+          "name": "order",
+          "stable_id": 1,
+          "label": "Order",
+          "help": "Order the line belongs to",
+          "type": {
+            "kind": "ref",
+            "target": "sales:order",
+            "on_delete": "cascade"
+          },
+          "required": true
+        },
+        {
+          "name": "description",
+          "stable_id": 2,
+          "label": "Description",
+          "help": "What is sold, as printed",
+          "type": {
+            "kind": "text"
+          },
+          "required": true,
+          "pii": false
+        },
+        {
+          "name": "quantity",
+          "stable_id": 3,
+          "label": "Quantity",
+          "help": "How many units",
+          "type": {
+            "kind": "decimal",
+            "precision": 16,
+            "scale": 4
+          },
+          "default": "1"
+        },
+        {
+          "name": "price",
+          "stable_id": 4,
+          "label": "Unit price",
+          "help": "Price of one unit",
+          "type": {
+            "kind": "decimal",
+            "precision": 16,
+            "scale": 4
+          }
+        },
+        {
+          "name": "amount",
+          "stable_id": 5,
+          "label": "Amount",
+          "help": "Quantity times unit price",
+          "type": {
+            "kind": "decimal",
+            "precision": 16,
+            "scale": 2
+          },
+          "readonly": true,
+          "compute": {
+            "function": "lineAmount",
+            "depends": [
+              "quantity",
+              "price"
+            ],
+            "store": true
+          }
+        }
+      ],
+      "constraints": [
+        {
+          "kind": "check",
+          "name": "quantity_positive",
+          "filter": [
+            "quantity",
+            ">",
+            0
+          ],
+          "message": "The quantity must be above zero"
+        }
+      ]
+    }
+  ],
+  "extensions": [
+    {
+      "target": "contacts:contact",
+      "fields": [
+        {
+          "name": "credit_limit",
+          "stable_id": 1,
+          "label": "Credit limit",
+          "help": "Most the customer may owe before orders are held",
+          "type": {
+            "kind": "decimal",
+            "precision": 16,
+            "scale": 2
+          }
+        },
+        {
+          "name": "orders",
+          "stable_id": 2,
+          "label": "Sales orders",
+          "help": "Orders placed by this contact",
+          "type": {
+            "kind": "children",
+            "target": "sales:order",
+            "inverse": "customer"
+          }
+        }
+      ]
+    }
+  ],
+  "roles": [
+    {
+      "id": "sales:user",
+      "label": "Salesperson",
+      "help": "Creates quotations and follows their own orders",
+      "implies": [
+        "contacts:user"
+      ]
+    },
+    {
+      "id": "sales:manager",
+      "label": "Sales manager",
+      "help": "Sees and changes every order",
+      "implies": [
+        "sales:user"
+      ]
+    }
+  ],
+  "access": [
+    {
+      "model": "sales:order",
+      "role": "sales:user",
+      "read": true,
+      "create": true,
+      "update": true
+    },
+    {
+      "model": "sales:order_line",
+      "role": "sales:user",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    },
+    {
+      "model": "sales:order",
+      "role": "sales:manager",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    }
+  ],
+  "rules": [
+    {
+      "name": "own_orders",
+      "model": "sales:order",
+      "roles": [
+        "sales:user"
+      ],
+      "filter": [
+        "salesperson",
+        "=",
+        {
+          "$ctx": "user"
+        }
+      ],
+      "ops": {
+        "read": true,
+        "update": true
+      }
+    },
+    {
+      "name": "confirmed_kept",
+      "model": "sales:order",
+      "filter": [
+        "state",
+        "!=",
+        "confirmed"
+      ],
+      "ops": {
+        "delete": true
+      }
+    },
+    {
+      "name": "customers_of_company",
+      "model": "contacts:contact",
+      "roles": [
+        "sales:user"
+      ],
+      "filter": [
+        "company.name",
+        "!=",
+        null
+      ],
+      "ops": {
+        "read": true
+      }
+    }
+  ]
+}

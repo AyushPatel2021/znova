@@ -1,0 +1,265 @@
+// Field builders: `f.string({ help, pii })`, `f.ref({ target, help })`, ... Each returns a field whose type
+// carries what filters and defaults may do with it. Every field needs `help`; string-like, json, file,
+// date and datetime fields must say whether they hold personal data (`pii`), as `zn check` requires.
+
+import { DefinitionError, requireModelId, requireSnake, requireText, SNAKE } from "./errors.ts";
+import type { CtxList, CtxValue, DateValue, EqOp, ListOp, LooseFields, Op, OrderOp } from "./filter.ts";
+import type { ComputeJson, FieldTypeJson, Json, OnDelete } from "./manifest.ts";
+
+declare const traitsKey: unique symbol;
+
+/** What filters and defaults may do with a field. Compile-time only. */
+export interface Traits {
+  /** The value compared in filters. */
+  readonly value: unknown;
+  /** Operators the field accepts. */
+  readonly ops: Op;
+  /** Placeholders accepted in place of one value. */
+  readonly scalarExtra: unknown;
+  /** Placeholders accepted in place of a list. */
+  readonly listExtra: unknown;
+  /** Whether dotted paths continue through the field (references). */
+  readonly traverse: boolean;
+}
+
+export interface FieldDef<T extends Traits = Traits> {
+  readonly type: FieldTypeJson;
+  readonly label?: string;
+  readonly help: string;
+  readonly required?: true;
+  readonly readonly?: true;
+  readonly index?: true;
+  readonly pii?: boolean;
+  readonly secret?: true;
+  readonly default?: Json;
+  readonly compute?: ComputeJson;
+  readonly [traitsKey]?: T;
+}
+
+export type AnyFields = { readonly [name: string]: FieldDef } | LooseFields;
+
+export type TraitsOf<D> = D extends FieldDef<infer T> ? T : never;
+
+interface Shape<V, O extends Op, S = never, L = never, R extends boolean = false> extends Traits {
+  readonly value: V;
+  readonly ops: O;
+  readonly scalarExtra: S;
+  readonly listExtra: L;
+  readonly traverse: R;
+}
+
+type TextTraits = Shape<string, Op>;
+type NumberTraits<V> = Shape<V, EqOp | OrderOp | ListOp>;
+type DateTraits = Shape<string, EqOp | OrderOp | ListOp, DateValue>;
+type RefTraits = Shape<number, EqOp | ListOp, CtxValue, CtxList, true>;
+/** Only `= null` / `!= null` (has a value or not). */
+type PresenceTraits<R extends boolean = false> = Shape<never, EqOp, never, never, R>;
+
+/** Batch compute: an exported function of the module's logic and the field paths that trigger it. */
+export interface ComputeOptions {
+  readonly function: string;
+  readonly depends: readonly string[];
+  /** Write the result to a column, so it can be filtered and sorted on. */
+  readonly store?: boolean;
+}
+
+interface Common<D> {
+  /** Defaults to the field name in sentence case. */
+  readonly label?: string;
+  /** What the field means, for users, docs and AI tools. */
+  readonly help: string;
+  readonly required?: boolean;
+  readonly readonly?: boolean;
+  readonly index?: boolean;
+  /** Never returned, logged, exported, embedded or sent to a model provider. */
+  readonly secret?: boolean;
+  readonly default?: D;
+  readonly compute?: ComputeOptions;
+}
+
+/** Whether the field holds personal data. Mandatory where it can. */
+interface Pii {
+  readonly pii: boolean;
+}
+interface MaybePii {
+  readonly pii?: boolean;
+}
+
+type TextOptions = Common<string> & Pii;
+type NoDefault = Omit<Common<never>, "default"> & MaybePii;
+type NoDefaultPii = Omit<Common<never>, "default"> & Pii;
+
+export interface EnumOptions<K extends string> extends Common<NoInfer<K>>, MaybePii {
+  /** `{ key: "Label" }` in display order; keys are `snake_case` and stored as text. */
+  readonly values: { readonly [key in K]: string };
+}
+
+const DECIMAL = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const ISO_DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function make<T extends Traits>(type: FieldTypeJson, options: Common<unknown> & MaybePii): FieldDef<T> {
+  requireText("field help", options.help);
+  if (options.label !== undefined) {
+    requireText("field label", options.label);
+  }
+  const field: { -readonly [K in keyof FieldDef]: FieldDef[K] } = { type, help: options.help };
+  if (options.label !== undefined) field.label = options.label;
+  if (options.required === true) field.required = true;
+  if (options.readonly === true) field.readonly = true;
+  if (options.index === true) field.index = true;
+  if (options.pii !== undefined) field.pii = options.pii;
+  if (options.secret === true) field.secret = true;
+  if (options.default !== undefined) field.default = checkDefault(type, options.default);
+  if (options.compute !== undefined) field.compute = computeJson(options.compute);
+  return field as FieldDef<T>;
+}
+
+function computeJson(compute: ComputeOptions): ComputeJson {
+  requireText("compute function", compute.function);
+  for (const path of compute.depends) {
+    requireText("compute dependency", path);
+  }
+  return compute.store === true
+    ? { function: compute.function, depends: [...compute.depends], store: true }
+    : { function: compute.function, depends: [...compute.depends] };
+}
+
+function checkDefault(type: FieldTypeJson, value: unknown): Json {
+  const bad = (expected: string): never => {
+    throw new DefinitionError(`default ${JSON.stringify(value)} does not fit a field of kind ${type.kind}`, `use ${expected}`);
+  };
+  switch (type.kind) {
+    case "bool":
+      return typeof value === "boolean" ? value : bad("true or false");
+    case "int":
+      return Number.isSafeInteger(value) ? (value as number) : bad("a whole number");
+    case "decimal":
+    case "money":
+      return typeof value === "string" && DECIMAL.test(value) ? value : bad('a decimal string such as "0.00"');
+    case "date":
+      return typeof value === "string" && ISO_DATE.test(value) ? value : bad('an ISO date such as "2026-01-31"');
+    case "datetime":
+      return typeof value === "string" && ISO_DATETIME.test(value) ? value : bad("an ISO date-time with an offset");
+    case "enum":
+      return typeof value === "string" && type.values.some((v) => v.key === value)
+        ? value
+        : bad(`one of ${type.values.map((v) => v.key).join(", ")}`);
+    case "json":
+      return value === null ? bad("a JSON value other than null (null means no default)") : (value as Json);
+    case "string":
+    case "text":
+    case "rich_text":
+    case "email":
+    case "phone":
+    case "url":
+      return typeof value === "string" ? value : bad("a string");
+    case "ref":
+    case "ref_many":
+    case "children":
+    case "file":
+      return bad("no default: this kind cannot have one");
+  }
+}
+
+function positiveInt(what: string, value: number, max = Number.MAX_SAFE_INTEGER): void {
+  if (!Number.isSafeInteger(value) || value < 1 || value > max) {
+    throw new DefinitionError(`${what} must be a whole number from 1 to ${max}, got ${value}`);
+  }
+}
+
+function target(id: string): string {
+  requireModelId("reference target", id);
+  return id;
+}
+
+export const f = {
+  string(options: TextOptions & { readonly max?: number }): FieldDef<TextTraits> {
+    if (options.max !== undefined) positiveInt("string max", options.max, 0xffff_ffff);
+    return make(options.max === undefined ? { kind: "string" } : { kind: "string", max: options.max }, options);
+  },
+  text(options: TextOptions): FieldDef<TextTraits> {
+    return make({ kind: "text" }, options);
+  },
+  /** Sanitized HTML. */
+  richText(options: TextOptions): FieldDef<TextTraits> {
+    return make({ kind: "rich_text" }, options);
+  },
+  email(options: TextOptions): FieldDef<TextTraits> {
+    return make({ kind: "email" }, options);
+  },
+  phone(options: TextOptions): FieldDef<TextTraits> {
+    return make({ kind: "phone" }, options);
+  },
+  url(options: TextOptions): FieldDef<TextTraits> {
+    return make({ kind: "url" }, options);
+  },
+  bool(options: Common<boolean> & MaybePii): FieldDef<Shape<boolean, EqOp>> {
+    return make({ kind: "bool" }, options);
+  },
+  int(options: Common<number> & MaybePii): FieldDef<NumberTraits<number>> {
+    return make({ kind: "int" }, options);
+  },
+  /** Exact decimal; values cross the API as strings such as "12.50". */
+  decimal(options: Common<string> & MaybePii & { readonly precision: number; readonly scale: number }): FieldDef<NumberTraits<number | string>> {
+    positiveInt("decimal precision", options.precision, 255);
+    if (!Number.isSafeInteger(options.scale) || options.scale < 0 || options.scale > options.precision) {
+      throw new DefinitionError(`decimal scale must be from 0 to the precision (${options.precision}), got ${options.scale}`);
+    }
+    return make({ kind: "decimal", precision: options.precision, scale: options.scale }, options);
+  },
+  /** An amount in the currency held by `currency`, a reference field on the same model. */
+  money(options: Common<string> & MaybePii & { readonly currency: string }): FieldDef<NumberTraits<number | string>> {
+    requireSnake("money currency field", options.currency);
+    return make({ kind: "money", currency: options.currency }, options);
+  },
+  date(options: Common<string> & Pii): FieldDef<DateTraits> {
+    return make({ kind: "date" }, options);
+  },
+  datetime(options: Common<string> & Pii): FieldDef<DateTraits> {
+    return make({ kind: "datetime" }, options);
+  },
+  enum<const K extends string>(options: EnumOptions<K>): FieldDef<Shape<K, EqOp | ListOp>> {
+    const values = Object.entries<string>(options.values).map(([key, label]) => {
+      if (!SNAKE.test(key)) {
+        throw new DefinitionError(`enum key ${JSON.stringify(key)} is not snake_case`);
+      }
+      requireText(`label of enum key ${key}`, label);
+      return { key, label };
+    });
+    if (values.length === 0) {
+      throw new DefinitionError("an enum needs at least one value");
+    }
+    return make({ kind: "enum", values }, options);
+  },
+  /** One record of `target`. `onDelete` says what happens when that record is deleted (default restrict). */
+  ref(options: NoDefault & { readonly target: string; readonly onDelete?: OnDelete }): FieldDef<RefTraits> {
+    const type: FieldTypeJson =
+      options.onDelete === undefined || options.onDelete === "restrict"
+        ? { kind: "ref", target: target(options.target) }
+        : { kind: "ref", target: target(options.target), on_delete: options.onDelete };
+    return make(type, options);
+  },
+  /** Many records of `target`, kept in a link table. */
+  refMany(options: NoDefault & { readonly target: string }): FieldDef<RefTraits> {
+    return make({ kind: "ref_many", target: target(options.target) }, options);
+  },
+  /** The records of `target` whose reference `inverse` points here. Stores nothing itself. */
+  children(options: NoDefault & { readonly target: string; readonly inverse: string }): FieldDef<PresenceTraits<true>> {
+    requireSnake("children inverse", options.inverse);
+    return make({ kind: "children", target: target(options.target), inverse: options.inverse }, options);
+  },
+  /** Free-form JSON; may hold personal data, so `pii` is mandatory. */
+  json(options: Common<Json> & Pii): FieldDef<PresenceTraits> {
+    return make({ kind: "json" }, options);
+  },
+  /** An uploaded file; may hold personal data, so `pii` is mandatory. */
+  file(options: NoDefaultPii & { readonly maxBytes?: number; readonly mime?: readonly string[] }): FieldDef<PresenceTraits> {
+    if (options.maxBytes !== undefined) positiveInt("file maxBytes", options.maxBytes);
+    for (const mime of options.mime ?? []) requireText("file mime type", mime);
+    const type: { kind: "file"; max_bytes?: number; mime?: readonly string[] } = { kind: "file" };
+    if (options.maxBytes !== undefined) type.max_bytes = options.maxBytes;
+    if (options.mime !== undefined && options.mime.length > 0) type.mime = [...options.mime];
+    return make(type, options);
+  },
+} as const;

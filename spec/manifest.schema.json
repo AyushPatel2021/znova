@@ -1,0 +1,286 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "manifest.schema.json",
+  "title": "znova module manifest",
+  "description": "dist/manifest.json of a module, compiled by @znova/sdk. Mirrors crates/zn-engine/src/manifest.rs, which is the contract. Unknown keys are errors. Optional keys are omitted when they hold their default (false, empty, restrict).",
+  "type": "object",
+  "required": ["format", "module"],
+  "additionalProperties": false,
+  "properties": {
+    "format": { "const": 1 },
+    "module": { "$ref": "#/$defs/module" },
+    "models": { "type": "array", "items": { "$ref": "#/$defs/model" } },
+    "extensions": { "type": "array", "items": { "$ref": "#/$defs/extension" } },
+    "roles": { "type": "array", "items": { "$ref": "#/$defs/role" } },
+    "access": { "type": "array", "items": { "$ref": "#/$defs/access" } },
+    "rules": { "type": "array", "items": { "$ref": "#/$defs/rule" } }
+  },
+  "$defs": {
+    "snake": { "type": "string", "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*$" },
+    "qualified": {
+      "description": "<module>:<name>, e.g. sales:order_line or sales:user.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*:[a-z][a-z0-9]*(_[a-z0-9]+)*$"
+    },
+    "text": { "type": "string", "minLength": 1 },
+    "stable_id": {
+      "description": "From schema.lock.json; never reused.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "names": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "module": {
+      "type": "object",
+      "required": ["name", "version", "framework", "label", "summary"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/snake" },
+        "version": { "description": "Semver of the module.", "type": "string", "minLength": 1 },
+        "framework": { "description": "Semver range of compatible framework versions.", "type": "string", "minLength": 1 },
+        "label": { "$ref": "#/$defs/text" },
+        "summary": { "$ref": "#/$defs/text" },
+        "depends": { "type": "array", "items": { "$ref": "#/$defs/snake" } },
+        "bridge": { "description": "Installs automatically once every dependency is installed.", "type": "boolean" }
+      }
+    },
+    "model": {
+      "type": "object",
+      "required": ["id", "stable_id", "label", "help", "fields"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/qualified" },
+        "stable_id": { "$ref": "#/$defs/stable_id" },
+        "label": { "$ref": "#/$defs/text" },
+        "help": { "$ref": "#/$defs/text" },
+        "fields": { "type": "array", "items": { "$ref": "#/$defs/field" } },
+        "order": { "type": "array", "items": { "$ref": "#/$defs/order_term" } },
+        "display": { "type": "string" },
+        "capabilities": { "$ref": "#/$defs/capabilities" },
+        "constraints": { "type": "array", "items": { "$ref": "#/$defs/constraint" } }
+      }
+    },
+    "extension": {
+      "description": "Fields added to a model owned by a module in depends; their ids come from the extending module's lockfile.",
+      "type": "object",
+      "required": ["target", "fields"],
+      "additionalProperties": false,
+      "properties": {
+        "target": { "$ref": "#/$defs/qualified" },
+        "fields": { "type": "array", "items": { "$ref": "#/$defs/field" } }
+      }
+    },
+    "field": {
+      "type": "object",
+      "required": ["name", "stable_id", "label", "help", "type"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/snake" },
+        "stable_id": { "$ref": "#/$defs/stable_id" },
+        "label": { "$ref": "#/$defs/text" },
+        "help": { "$ref": "#/$defs/text" },
+        "type": { "$ref": "#/$defs/field_type" },
+        "required": { "type": "boolean" },
+        "readonly": { "type": "boolean" },
+        "index": { "type": "boolean" },
+        "pii": { "description": "Personal data; mandatory on string-like kinds.", "type": "boolean" },
+        "secret": { "description": "Never returned, logged, exported, embedded or sent to a model provider.", "type": "boolean" },
+        "default": { "description": "JSON default for new records; must match the kind. null means no default and is not written.", "not": { "type": "null" } },
+        "compute": { "$ref": "#/$defs/compute" }
+      }
+    },
+    "field_type": {
+      "oneOf": [
+        { "$ref": "#/$defs/kind_string" },
+        { "$ref": "#/$defs/kind_plain" },
+        { "$ref": "#/$defs/kind_decimal" },
+        { "$ref": "#/$defs/kind_money" },
+        { "$ref": "#/$defs/kind_enum" },
+        { "$ref": "#/$defs/kind_ref" },
+        { "$ref": "#/$defs/kind_ref_many" },
+        { "$ref": "#/$defs/kind_children" },
+        { "$ref": "#/$defs/kind_file" }
+      ]
+    },
+    "kind_string": {
+      "type": "object",
+      "required": ["kind"],
+      "additionalProperties": false,
+      "properties": { "kind": { "const": "string" }, "max": { "type": "integer", "minimum": 0, "maximum": 4294967295 } }
+    },
+    "kind_plain": {
+      "type": "object",
+      "required": ["kind"],
+      "additionalProperties": false,
+      "properties": { "kind": { "enum": ["text", "rich_text", "email", "phone", "url", "bool", "int", "date", "datetime", "json"] } }
+    },
+    "kind_decimal": {
+      "type": "object",
+      "required": ["kind", "precision", "scale"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "decimal" },
+        "precision": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "scale": { "type": "integer", "minimum": 0, "maximum": 255 }
+      }
+    },
+    "kind_money": {
+      "description": "Decimal amount whose currency comes from currency, a reference field on the same model.",
+      "type": "object",
+      "required": ["kind", "currency"],
+      "additionalProperties": false,
+      "properties": { "kind": { "const": "money" }, "currency": { "type": "string" } }
+    },
+    "kind_enum": {
+      "type": "object",
+      "required": ["kind", "values"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "enum" },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["key", "label"],
+            "additionalProperties": false,
+            "properties": { "key": { "$ref": "#/$defs/snake" }, "label": { "$ref": "#/$defs/text" } }
+          }
+        }
+      }
+    },
+    "kind_ref": {
+      "type": "object",
+      "required": ["kind", "target"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "ref" },
+        "target": { "$ref": "#/$defs/qualified" },
+        "on_delete": { "enum": ["restrict", "cascade", "set_null"] }
+      }
+    },
+    "kind_ref_many": {
+      "type": "object",
+      "required": ["kind", "target"],
+      "additionalProperties": false,
+      "properties": { "kind": { "const": "ref_many" }, "target": { "$ref": "#/$defs/qualified" } }
+    },
+    "kind_children": {
+      "type": "object",
+      "required": ["kind", "target", "inverse"],
+      "additionalProperties": false,
+      "properties": { "kind": { "const": "children" }, "target": { "$ref": "#/$defs/qualified" }, "inverse": { "type": "string" } }
+    },
+    "kind_file": {
+      "type": "object",
+      "required": ["kind"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "file" },
+        "max_bytes": { "type": "integer", "minimum": 0 },
+        "mime": { "$ref": "#/$defs/names" }
+      }
+    },
+    "compute": {
+      "type": "object",
+      "required": ["function", "depends"],
+      "additionalProperties": false,
+      "properties": {
+        "function": { "description": "Exported function of the module's logic; takes the whole batch.", "type": "string", "minLength": 1 },
+        "depends": { "description": "Field paths whose change triggers recomputation.", "$ref": "#/$defs/names" },
+        "store": { "type": "boolean" }
+      }
+    },
+    "order_term": {
+      "type": "object",
+      "required": ["field"],
+      "additionalProperties": false,
+      "properties": { "field": { "type": "string" }, "desc": { "type": "boolean" } }
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "history": { "type": "boolean" },
+        "timeline": { "type": "boolean" },
+        "search": { "$ref": "#/$defs/names" },
+        "embed": { "$ref": "#/$defs/names" },
+        "files": { "type": "boolean" },
+        "analytics": { "type": "boolean" },
+        "immutable_when": { "$ref": "filter-ast.schema.json" }
+      }
+    },
+    "constraint": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "name", "fields", "message"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "unique" },
+            "name": { "type": "string" },
+            "fields": { "$ref": "#/$defs/names" },
+            "message": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "name", "filter", "message"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "check" },
+            "name": { "type": "string" },
+            "filter": { "$ref": "filter-ast.schema.json" },
+            "message": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "role": {
+      "type": "object",
+      "required": ["id", "label", "help"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/qualified" },
+        "label": { "$ref": "#/$defs/text" },
+        "help": { "$ref": "#/$defs/text" },
+        "implies": { "type": "array", "items": { "$ref": "#/$defs/qualified" } }
+      }
+    },
+    "access": {
+      "description": "Operations a role may perform on a model; a user has a right if any of their roles grants it.",
+      "type": "object",
+      "required": ["model", "role"],
+      "additionalProperties": false,
+      "properties": {
+        "model": { "$ref": "#/$defs/qualified" },
+        "role": { "$ref": "#/$defs/qualified" },
+        "read": { "type": "boolean" },
+        "create": { "type": "boolean" },
+        "update": { "type": "boolean" },
+        "delete": { "type": "boolean" }
+      }
+    },
+    "rule": {
+      "description": "Row-level rule. With roles it grants; without roles it restricts everyone.",
+      "type": "object",
+      "required": ["name", "model", "filter", "ops"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "model": { "$ref": "#/$defs/qualified" },
+        "roles": { "type": "array", "items": { "$ref": "#/$defs/qualified" } },
+        "filter": { "$ref": "filter-ast.schema.json" },
+        "ops": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "read": { "type": "boolean" },
+            "create": { "type": "boolean" },
+            "update": { "type": "boolean" },
+            "delete": { "type": "boolean" }
+          }
+        }
+      }
+    }
+  }
+}

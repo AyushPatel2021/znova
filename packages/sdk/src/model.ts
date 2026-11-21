@@ -1,0 +1,161 @@
+// Models and extensions.
+//
+//   export const Lead = defineModel("crm:lead", { label, help, fields: { ... } }, { display, constraints });
+//
+// The second argument declares the fields; the third uses them (display, order, capabilities and
+// constraints), so field names and filters there are checked against the fields just declared.
+
+import { DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
+import type { FieldDef } from "./fields.ts";
+import type { Filter, FilterJson, Path } from "./filter.ts";
+import type { ConstraintJson } from "./manifest.ts";
+
+export type Fields = { readonly [name: string]: FieldDef };
+
+/** Columns every table has; field names may not use them. Mirrors `physical::SYSTEM_COLUMNS`. */
+export const SYSTEM_COLUMNS: readonly string[] = ["tenant_id", "id", "version", "created_at", "updated_at", "created_by", "updated_by"];
+
+export interface ModelDef<F extends Fields> {
+  readonly label: string;
+  readonly help: string;
+  /** In display order. One model per file; the file is named after the entity. */
+  readonly fields: F;
+}
+
+export interface OrderTerm<F extends Fields> {
+  readonly field: keyof F & string;
+  readonly desc?: boolean;
+}
+
+export interface Capabilities<F extends Fields> {
+  /** Field-level change history. */
+  readonly history?: boolean;
+  /** Messages and activity feed on each record. */
+  readonly timeline?: boolean;
+  /** Fields included in global and full-text search. */
+  readonly search?: readonly (keyof F & string)[];
+  /** Field paths kept in the semantic index. */
+  readonly embed?: readonly Path<F>[];
+  /** Records may carry attachments. */
+  readonly files?: boolean;
+  /** Projected to the analytics store when one is configured. */
+  readonly analytics?: boolean;
+  /** Rows cannot change once this holds (e.g. posted entries). */
+  readonly immutableWhen?: Filter<F>;
+}
+
+declare const constraintKey: unique symbol;
+
+export interface Constraint<F extends Fields> {
+  readonly json: ConstraintJson;
+  readonly [constraintKey]?: (fields: F) => F;
+}
+
+export interface ModelOptions<F extends Fields> {
+  /** Field that shows a record in references and search results. */
+  readonly display?: keyof F & string;
+  /** Default sort; the engine sorts by id when there is none. */
+  readonly order?: readonly OrderTerm<F>[];
+  readonly capabilities?: Capabilities<F>;
+  readonly constraints?: readonly Constraint<F>[];
+}
+
+export interface Model<F extends Fields = Fields> {
+  readonly kind: "model";
+  readonly id: string;
+  readonly label: string;
+  readonly help: string;
+  readonly fields: F;
+  readonly options: ModelOptions<F>;
+}
+
+export interface Extension<F extends Fields = Fields> {
+  readonly kind: "extension";
+  /** Model id owned by a module this module depends on. */
+  readonly target: string;
+  readonly fields: F;
+}
+
+export function defineModel<F extends Fields>(id: string, def: ModelDef<F>, options: NoInfer<ModelOptions<F>> = {}): Model<F> {
+  requireModelId("model id", id);
+  requireText(`label of ${id}`, def.label);
+  requireText(`help of ${id}`, def.help);
+  checkFields(id, def.fields, true);
+  const names = Object.keys(def.fields);
+  const known = (what: string, name: string): void => {
+    if (!names.includes(name)) {
+      throw new DefinitionError(`${what} of ${id} names unknown field ${JSON.stringify(name)}`, `use one of ${names.join(", ")}`);
+    }
+  };
+  if (options.display !== undefined) known("display", options.display);
+  for (const term of options.order ?? []) known("order", term.field);
+  for (const name of options.capabilities?.search ?? []) known("search", name);
+  for (const path of options.capabilities?.embed ?? []) known("embed", path.split(".")[0] ?? path);
+  const constraintNames = new Set<string>();
+  for (const constraint of options.constraints ?? []) {
+    if (constraintNames.has(constraint.json.name)) {
+      throw new DefinitionError(`${id} declares constraint ${constraint.json.name} twice`);
+    }
+    constraintNames.add(constraint.json.name);
+    if (constraint.json.kind === "unique") {
+      for (const name of constraint.json.fields) known(`constraint ${constraint.json.name}`, name);
+    }
+  }
+  return { kind: "model", id, label: def.label, help: def.help, fields: def.fields, options };
+}
+
+/** Add fields to a model owned by a module listed in `depends`. File: `models/<module>_<entity>.ts`. */
+export function extendModel<F extends Fields>(target: string, def: { readonly fields: F }): Extension<F> {
+  requireModelId("extension target", target);
+  checkFields(target, def.fields, false);
+  return { kind: "extension", target, fields: def.fields };
+}
+
+/** No two records may share the values of `fields`. */
+export function unique<F extends Fields>(name: string, fields: readonly NoInfer<keyof F & string>[], message: string): Constraint<F> {
+  requireSnake("constraint name", name);
+  requireText(`message of constraint ${name}`, message);
+  if (fields.length === 0) {
+    throw new DefinitionError(`unique constraint ${name} needs at least one field`);
+  }
+  return { json: { kind: "unique", name, fields: [...fields], message } };
+}
+
+/** Every record must satisfy `filter` (fields of the same record only: no dotted paths). */
+export function check<F extends Fields>(name: string, filter: NoInfer<Filter<F>>, message: string): Constraint<F> {
+  requireSnake("constraint name", name);
+  requireText(`message of constraint ${name}`, message);
+  const dotted = paths(filter.ast).filter((path) => path.includes("."));
+  if (dotted.length > 0) {
+    throw new DefinitionError(
+      `check constraint ${name} reads ${dotted.join(", ")} through a reference`,
+      "a check constraint may use fields of the same record only; enforce cross-record rules in logic",
+    );
+  }
+  return { json: { kind: "check", name, filter: filter.ast, message } };
+}
+
+function checkFields(model: string, fields: Fields, owned: boolean): void {
+  const names = Object.keys(fields);
+  if (!owned && names.length === 0) {
+    throw new DefinitionError(`the extension of ${model} adds no fields`);
+  }
+  for (const name of names) {
+    requireSnake(`field of ${model}`, name);
+    if (SYSTEM_COLUMNS.includes(name)) {
+      throw new DefinitionError(`field ${model}.${name} uses a system column name`, `rename it; reserved: ${SYSTEM_COLUMNS.join(", ")}`);
+    }
+    const type = fields[name]?.type;
+    if (owned && type?.kind === "money" && fields[type.currency]?.type.kind !== "ref") {
+      throw new DefinitionError(`money field ${model}.${name} names currency ${JSON.stringify(type.currency)}, which is not a reference field of ${model}`);
+    }
+  }
+}
+
+/** Every field path a filter names. */
+function paths(ast: FilterJson): string[] {
+  if (Array.isArray(ast)) return [(ast as readonly [string, ...unknown[]])[0]];
+  const group = ast as { readonly and?: readonly FilterJson[]; readonly or?: readonly FilterJson[]; readonly not?: FilterJson };
+  if (group.not !== undefined) return paths(group.not);
+  return (group.and ?? group.or ?? []).flatMap(paths);
+}

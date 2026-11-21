@@ -1,0 +1,160 @@
+// The few Node.js APIs the SDK build and its tests use, declared by hand instead of depending on a
+// type package. Only what is called is declared; extend it when a new API is needed.
+
+interface ImportMeta {
+  readonly url: string;
+  readonly dirname: string;
+  readonly filename: string;
+}
+
+declare function setTimeout(callback: () => void, ms: number): unknown;
+declare function clearTimeout(timer: unknown): void;
+
+declare class TextEncoder {
+  encode(text: string): Uint8Array;
+}
+
+declare class URL {
+  constructor(input: string, base?: string | URL);
+  readonly href: string;
+  readonly protocol: string;
+  readonly pathname: string;
+}
+
+declare module "node:fs" {
+  export function readFileSync(path: string, encoding: "utf8"): string;
+  export function writeFileSync(path: string, data: string): void;
+  export function existsSync(path: string): boolean;
+  export function readdirSync(path: string): string[];
+  export function mkdirSync(path: string, options: { recursive: true }): void;
+  export function mkdtempSync(prefix: string): string;
+  export function rmSync(path: string, options: { recursive: true; force: true }): void;
+  export function cpSync(from: string, to: string, options: { recursive: true }): void;
+  export function realpathSync(path: string): string;
+  export function symlinkSync(target: string, path: string): void;
+  export function linkSync(existing: string, path: string): void;
+  export interface Stats {
+    readonly size: number;
+    readonly nlink: number;
+    isFile(): boolean;
+    isDirectory(): boolean;
+    isSymbolicLink(): boolean;
+  }
+  export function lstatSync(path: string): Stats;
+  export function fstatSync(fd: number): Stats;
+  export function openSync(path: string, flags: number): number;
+  export function closeSync(fd: number): void;
+  export function readFileSync(fd: number): Uint8Array;
+  export function writeFileSync(path: string, data: Uint8Array): void;
+  export function writeSync(fd: number, data: Uint8Array, offset: number, length: number): number;
+  export const constants: { readonly O_RDONLY: number; readonly O_NOFOLLOW: number };
+}
+
+declare module "node:crypto" {
+  export function randomUUID(): string;
+}
+
+declare module "node:child_process" {
+  interface Readable {
+    setEncoding(encoding: "utf8"): void;
+    on(event: "data", listener: (chunk: string) => void): void;
+    destroy(): void;
+  }
+  interface Writable {
+    end(data: string): void;
+  }
+  export interface ChildProcess {
+    readonly stdin: Writable;
+    readonly stdout: Readable;
+    readonly stderr: Readable;
+    readonly stdio: readonly [Writable, Readable, Readable, Readable | undefined];
+    kill(signal?: string): boolean;
+    on(event: "close", listener: (code: number | null, signal: string | null) => void): void;
+    on(event: "error", listener: (error: Error) => void): void;
+  }
+  export function spawn(
+    command: string,
+    args: readonly string[],
+    options: { readonly cwd?: string; readonly env: Readonly<Record<string, string>>; readonly stdio: readonly ("pipe")[] },
+  ): ChildProcess;
+}
+
+declare module "node:path" {
+  export function join(...parts: string[]): string;
+  export function resolve(...parts: string[]): string;
+  export function relative(from: string, to: string): string;
+  export function dirname(path: string): string;
+  export function basename(path: string, suffix?: string): string;
+  export function isAbsolute(path: string): boolean;
+  export const sep: string;
+}
+
+declare module "node:url" {
+  export function pathToFileURL(path: string): URL;
+  export function fileURLToPath(url: string | URL): string;
+}
+
+declare module "node:os" {
+  export function tmpdir(): string;
+}
+
+declare module "node:module" {
+  export interface ResolveContext {
+    readonly parentURL?: string;
+  }
+  export interface ResolveResult {
+    readonly url: string;
+    readonly format?: string | null;
+    readonly shortCircuit?: boolean;
+  }
+  export interface Hooks {
+    resolve?: (
+      specifier: string,
+      context: ResolveContext,
+      nextResolve: (specifier: string, context?: ResolveContext) => ResolveResult,
+    ) => ResolveResult;
+  }
+  export function registerHooks(hooks: Hooks): { deregister(): void };
+}
+
+declare module "node:process" {
+  interface Stream {
+    write(text: string): boolean;
+  }
+  const process: {
+    readonly argv: readonly string[];
+    readonly env: Readonly<Record<string, string | undefined>>;
+    readonly execPath: string;
+    exitCode: number | undefined;
+    cwd(): string;
+    exit(code?: number): never;
+    on(event: "uncaughtException" | "unhandledRejection", listener: (error: unknown) => void): void;
+    readonly stdin: AsyncIterable<string> & { setEncoding(encoding: "utf8"): void };
+    readonly stdout: Stream;
+    readonly stderr: Stream;
+  };
+  export default process;
+}
+
+declare module "node:test" {
+  export function test(name: string, fn: () => void | Promise<void>): void;
+}
+
+declare module "node:assert/strict" {
+  interface Assert {
+    (value: unknown, message?: string): asserts value;
+    ok(value: unknown, message?: string): asserts value;
+    equal<T>(actual: unknown, expected: T, message?: string): asserts actual is T;
+    deepEqual<T>(actual: unknown, expected: T, message?: string): asserts actual is T;
+    notEqual(actual: unknown, expected: unknown, message?: string): void;
+    match(value: string, pattern: RegExp, message?: string): void;
+    throws(fn: () => unknown, expected?: RegExp | ((error: unknown) => boolean), message?: string): void;
+    rejects(
+      fn: () => Promise<unknown>,
+      expected?: RegExp | ((error: unknown) => boolean),
+      message?: string,
+    ): Promise<void>;
+  }
+  const assert: Assert;
+  export default assert;
+}

@@ -110,8 +110,31 @@ Boundary:
 - One schema: the compiled `manifest.json` with a published JSON Schema is the contract. Database schema,
   API, OpenAPI, client types, default views, MCP tool schemas and docs are all derived from it.
 - Definitions are pure: evaluated without I/O at build time; a fetch or database call fails the build.
+  `zn-build` enforces it in two layers. First it copies the module folder into a fresh private folder,
+  refusing symbolic links, hard-linked and special files (`ZN-M037`), because Node's read grant follows
+  links. The copy is evaluated in a child Node process under the permission model: read access to the
+  copy and the SDK sources only, no file writes, child processes, workers, addons or network, an empty
+  environment, `prlimit --as` at 2 GiB (V8's heap flag does not cover ArrayBuffers; the build refuses to
+  run without prlimit, so it is Linux-only for now), a 60 s timeout, and 4 MB caps on stdout and stderr.
+  Before any definition loads, the child captures `writeSync`, `JSON.stringify` and the low-level exit,
+  locks the process exit functions, and replaces `fetch`, `WebSocket`, `EventSource`, timers and
+  `process.getBuiltinModule`/`binding`/`dlopen`/`loadEnvFile`/`report`/`kill` with non-configurable
+  throwers (`ZN-M034`); an import hook that is never removed allows only `@znova/sdk` and the copy's own
+  files. The single result goes out on file descriptor 3, which definitions cannot reach; a child killed
+  by a signal or over a cap has its result discarded. The parent alone writes `dist/manifest.json` and
+  `schema.lock.json`, and checks the child's output as untrusted data (definition code can still shape
+  its content; `--frozen-intrinsics` makes prototype tampering throw, as an extra layer only): shape, no
+  `__proto__` keys, no self-dependency, roles named after the module, every referenced model and role
+  within the module or its `depends`, then the numbered manifest against `spec/manifest.schema.json`. The permission model
+  is Node's; a flaw in it is the residual risk, which is why third-party modules also run in their own
+  sandboxed runner at run time (section 7).
 - **Filters** are one JSON AST (explicit and/or/not, placeholder values) used by views, record rules, the
   API, UI conditions and AI queries. There is no string expression language anywhere.
+  In TypeScript, `cond(path, op, value)` takes its model from the type the filter is expected to have,
+  so paths, operators and values are checked against that model's fields (dotted paths through
+  references are left to `zn check`). That inference does not reach into the object literal that
+  declares the fields, so `defineModel(id, { label, help, fields }, { display, order, capabilities,
+  constraints })` takes what uses the fields as a third argument, and rules are `rule(Model, { ... })`.
   Compiled semantics (`zn-engine::compile`): `!=`, `not_in` and `not` are two-valued, so a row
   without a value matches them (`not` renders `(...) IS NOT TRUE`; `not_in` always adds `OR IS NULL`,
   also on required columns, which may hold nulls while a release makes them required); `in []` is false
@@ -159,7 +182,15 @@ Boundary:
 - Declarative by default: the planner diffs the installed manifest against the new one and emits ordered,
   lock-safe operations. Hand-written code only for real data changes (`defineMigration`).
 - Stable ids in a generated, committed `schema.lock.json`; ids are never reused. A rename needs no DDL. A
-  name that vanishes while a new one appears fails the build until `zn rename` or `zn retire` says which.
+  name that vanishes while a new one appears fails the build until `zn-build --rename` or `--retire` says
+  which (the `zn` CLI wraps them as `zn rename` and `zn retire`).
+  Scopes follow `physical.rs`: model ids per module, field ids per (declaring module, model). Fields a
+  module adds to another module's model are numbered in its own lockfile under `extensions`, keyed like
+  `physical::ModelKey` by the owner module and the model's stable id read from the owner's committed
+  `schema.lock.json`, so the owner renaming its model keeps the scope. The next id is one above the
+  highest ever used, retired included, and no scope is ever dropped. A name that vanishes alone is retired.
+  When the owner replaces an extended model (same id, new stable id) the build stops (`ZN-M031`) until
+  `--retire <model id>` confirms. Every copy of the owner's lockfile on the module path must agree.
 - Drops are soft: retire first, archive values for 30 days, purge only in an explicit, human-approved step.
 - Every release is expand, then backfill, then contract. Release N works against schema N-1 and N.
   `lock_timeout` 2 s with retry, `CONCURRENTLY`, `NOT VALID` then `VALIDATE`, no in-place type changes.

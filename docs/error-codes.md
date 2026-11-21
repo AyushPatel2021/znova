@@ -113,3 +113,11 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-F214` | Caller filter has too many groups and conditions | Simplify the filter |
 | `ZN-F215` | Caller filter list, or all its lists, hold too many values | Split the request |
 | `ZN-F216` | Declared filter names a field of a module not in `depends` | Add that module to `depends` |
+| `ZN-M030` | `zn-build --frozen`: `schema.lock.json` would change (a model or field was added, renamed or removed) | build without `--frozen` and commit `schema.lock.json` |
+| `ZN-M031` | a name disappeared while another appeared in the same scope: a rename or a drop plus an add? | `zn-build --rename <old>=<new>` keeps the id and data; `--retire <old>` drops it softly |
+| `ZN-M032` | a `--rename` or `--retire` cannot apply: unknown key, target not defined or already present, name still defined, or combined with `--frozen` | correct the key (models `crm:lead`, fields `crm:lead.fee` under the current model id) |
+| `ZN-M033` | a `schema.lock.json` is malformed | restore it from git; it is generated, never edited by hand |
+| `ZN-M034` | a module definition tried I/O, a timer, a process API or an import outside `@znova/sdk` and its own folder | definitions are pure data: move the work into logic files |
+| `ZN-M035` | an extended model is missing from its owner's `schema.lock.json`, or that lockfile cannot be found | build the owner module first, use the model's current id, or pass `--module-path` |
+| `ZN-M036` | evaluating the definitions crashed, timed out or produced a malformed manifest | fix the error shown; definitions must evaluate to `defineModule` / `defineModel` / ... results |
+| `ZN-M037` | the module folder holds a symbolic link, a hard-linked file, a special file, or more than the copy limit; the build evaluates a private copy and refuses anything that could reach outside the folder | replace links with real files inside the module folder; keep generated or large data out of it |

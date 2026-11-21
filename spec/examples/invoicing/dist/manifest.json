@@ -1,0 +1,117 @@
+{
+  "format": 1,
+  "module": {
+    "name": "invoicing",
+    "version": "0.1.0",
+    "framework": "^0.1",
+    "label": "Invoicing",
+    "summary": "Customer invoices",
+    "depends": [
+      "base",
+      "contacts"
+    ]
+  },
+  "models": [
+    {
+      "id": "invoicing:invoice",
+      "stable_id": 1,
+      "label": "Invoice",
+      "help": "A request for payment sent to a customer",
+      "fields": [
+        {
+          "name": "number",
+          "stable_id": 1,
+          "label": "Number",
+          "help": "Number given when the invoice is posted",
+          "type": {
+            "kind": "string"
+          },
+          "readonly": true,
+          "pii": false
+        },
+        {
+          "name": "customer",
+          "stable_id": 2,
+          "label": "Customer",
+          "help": "Contact who pays",
+          "type": {
+            "kind": "ref",
+            "target": "contacts:contact"
+          },
+          "required": true
+        },
+        {
+          "name": "state",
+          "stable_id": 3,
+          "label": "State",
+          "help": "Draft invoices can change; posted ones cannot",
+          "type": {
+            "kind": "enum",
+            "values": [
+              {
+                "key": "draft",
+                "label": "Draft"
+              },
+              {
+                "key": "posted",
+                "label": "Posted"
+              }
+            ]
+          },
+          "default": "draft"
+        },
+        {
+          "name": "invoiced_on",
+          "stable_id": 4,
+          "label": "Invoiced on",
+          "help": "Date printed on the invoice",
+          "type": {
+            "kind": "date"
+          },
+          "pii": false
+        },
+        {
+          "name": "currency",
+          "stable_id": 5,
+          "label": "Currency",
+          "help": "Currency of the amount",
+          "type": {
+            "kind": "ref",
+            "target": "base:currency"
+          },
+          "required": true
+        },
+        {
+          "name": "amount",
+          "stable_id": 6,
+          "label": "Amount",
+          "help": "Amount due",
+          "type": {
+            "kind": "money",
+            "currency": "currency"
+          },
+          "required": true
+        },
+        {
+          "name": "secret_note",
+          "stable_id": 7,
+          "label": "Secret note",
+          "help": "Internal remark never shown outside the team",
+          "type": {
+            "kind": "text"
+          },
+          "pii": false,
+          "secret": true
+        }
+      ],
+      "display": "number",
+      "capabilities": {
+        "immutable_when": [
+          "state",
+          "=",
+          "posted"
+        ]
+      }
+    }
+  ]
+}

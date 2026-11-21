@@ -1,0 +1,143 @@
+{
+  "format": 1,
+  "module": {
+    "name": "base",
+    "version": "0.1.0",
+    "framework": "^0.1",
+    "label": "Base",
+    "summary": "Users, companies and currencies for the spec examples"
+  },
+  "models": [
+    {
+      "id": "base:company",
+      "stable_id": 1,
+      "label": "Company",
+      "help": "A legal entity that owns records",
+      "fields": [
+        {
+          "name": "name",
+          "stable_id": 1,
+          "label": "Name",
+          "help": "Registered name",
+          "type": {
+            "kind": "string"
+          },
+          "required": true,
+          "pii": false
+        }
+      ],
+      "display": "name"
+    },
+    {
+      "id": "base:currency",
+      "stable_id": 2,
+      "label": "Currency",
+      "help": "A currency amounts are kept in",
+      "fields": [
+        {
+          "name": "code",
+          "stable_id": 1,
+          "label": "ISO code",
+          "help": "Three-letter ISO 4217 code",
+          "type": {
+            "kind": "string",
+            "max": 3
+          },
+          "required": true,
+          "pii": false
+        },
+        {
+          "name": "rounding",
+          "stable_id": 2,
+          "label": "Rounding",
+          "help": "Smallest unit amounts are rounded to",
+          "type": {
+            "kind": "decimal",
+            "precision": 12,
+            "scale": 6
+          },
+          "default": "0.01"
+        }
+      ],
+      "order": [
+        {
+          "field": "code"
+        }
+      ],
+      "display": "code",
+      "constraints": [
+        {
+          "kind": "unique",
+          "name": "code_unique",
+          "fields": [
+            "code"
+          ],
+          "message": "This currency already exists"
+        },
+        {
+          "kind": "check",
+          "name": "rounding_positive",
+          "filter": [
+            "rounding",
+            ">",
+            0
+          ],
+          "message": "Rounding must be above zero"
+        }
+      ]
+    },
+    {
+      "id": "base:user",
+      "stable_id": 3,
+      "label": "User",
+      "help": "A person who signs in",
+      "fields": [
+        {
+          "name": "name",
+          "stable_id": 1,
+          "label": "Name",
+          "help": "Full name",
+          "type": {
+            "kind": "string",
+            "max": 200
+          },
+          "required": true,
+          "pii": true
+        },
+        {
+          "name": "login",
+          "stable_id": 2,
+          "label": "Login",
+          "help": "Sign-in address",
+          "type": {
+            "kind": "email"
+          },
+          "required": true,
+          "index": true,
+          "pii": true
+        },
+        {
+          "name": "active",
+          "stable_id": 3,
+          "label": "Active",
+          "help": "Can sign in",
+          "type": {
+            "kind": "bool"
+          },
+          "default": true
+        }
+      ],
+      "display": "name",
+      "constraints": [
+        {
+          "kind": "unique",
+          "name": "login_unique",
+          "fields": [
+            "login"
+          ],
+          "message": "Another user already signs in with this address"
+        }
+      ]
+    }
+  ]
+}

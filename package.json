@@ -1,0 +1,19 @@
+{
+  "name": "znova",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.20.0+sha512.6ccc74997ccef4e67999788e18dbfbfa583e2a849668668db4707b6a8306662f47156e650232a985bd3ec24cf9364c1aa154d37e51ed7aac62c1cd1e3afc80c3",
+  "engines": {
+    "node": "26.13.1",
+    "pnpm": "12.20.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p packages/sdk && tsc -p spec",
+    "test": "node --test \"packages/sdk/test/*.test.ts\"",
+    "build:examples": "node packages/sdk/src/cli/zn-build.ts spec/examples/base && node packages/sdk/src/cli/zn-build.ts spec/examples/contacts && node packages/sdk/src/cli/zn-build.ts spec/examples/sales && node packages/sdk/src/cli/zn-build.ts spec/examples/invoicing && node packages/sdk/src/cli/zn-build.ts spec/examples/sales_invoicing"
+  },
+  "devDependencies": {
+    "@znova/sdk": "workspace:*",
+    "typescript": "7.0.2"
+  }
+}

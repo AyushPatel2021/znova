@@ -1,0 +1,187 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import process from "node:process";
+import { test } from "node:test";
+
+import { build } from "../src/build.ts";
+import { HELP, parseArgs } from "../src/cli/build.ts";
+import { copyExample, EXAMPLES, MODEL_TS, MODULE_TS, readJson, SPEC, withScratch, writeModule } from "./helpers.ts";
+
+test("every committed example manifest and lockfile is what the build produces, built concurrently", async () => {
+  await withScratch(async (dir) => {
+    const copies = EXAMPLES.map((name) => copyExample(name, dir));
+    for (const copy of copies) rmSync(join(copy, "dist"), { recursive: true, force: true });
+    // Builds share no state: all five at once must give the same result as one by one.
+    const results = await Promise.all(copies.map((copy) => build({ dir: copy, frozen: true })));
+    results.forEach((result, i) => {
+      const name = EXAMPLES[i] ?? "";
+      assert.equal(result.lockChanged, false, `${name}: schema.lock.json is stale; run pnpm build:examples`);
+      assert.equal(
+        readFileSync(result.manifestPath, "utf8"),
+        readFileSync(join(SPEC, "examples", name, "dist/manifest.json"), "utf8"),
+        `${name}: dist/manifest.json is stale; run pnpm build:examples`,
+      );
+    });
+  });
+});
+
+test("loadModule refuses a second evaluation while one runs", async () => {
+  const { loadModule } = await import("../src/load.ts");
+  const dir = join(SPEC, "examples", "base");
+  const first = loadModule(dir);
+  await assert.rejects(() => loadModule(dir), /ZN-M036: loadModule is already evaluating/);
+  await first;
+});
+
+test("a first build writes the lockfile; --frozen refuses to", async () => {
+  await withScratch(async (dir) => {
+    const root = writeModule(join(dir, "crm"), { "module.ts": MODULE_TS("crm"), "models/lead.ts": MODEL_TS("crm:lead", ["name"]) });
+    await assert.rejects(() => build({ dir: root, frozen: true }), /ZN-M030: schema\.lock\.json of crm is out of date: new crm:lead/);
+    const first = await build({ dir: root });
+    assert.equal(first.lockChanged, true);
+    assert.deepEqual(readJson(first.lockPath), first.lock);
+    const second = await build({ dir: root, frozen: true });
+    assert.equal(second.lockChanged, false);
+  });
+});
+
+test("a rename needs a decision, and the decision keeps the stable id", async () => {
+  await withScratch(async (dir) => {
+    const root = writeModule(join(dir, "crm"), { "module.ts": MODULE_TS("crm"), "models/lead.ts": MODEL_TS("crm:lead", ["name", "fee"]) });
+    await build({ dir: root });
+    writeFileSync(join(root, "models/lead.ts"), MODEL_TS("crm:lead", ["name", "amount"]));
+    await assert.rejects(() => build({ dir: root }), /ZN-M031: [^]*--rename crm:lead\.fee=crm:lead\.amount/);
+    const args = parseArgs([root, "--rename", "crm:lead.fee=amount"]);
+    assert.ok(args !== undefined);
+    const result = await build({ dir: root, decisions: args.decisions });
+    const fields = result.manifest.models?.[0]?.fields.map((field) => [field.name, field.stable_id]);
+    assert.deepEqual(fields, [
+      ["name", 1],
+      ["amount", 2],
+    ]);
+  });
+});
+
+test("definitions are pure: every way out fails with ZN-M034", async () => {
+  await withScratch(async (dir) => {
+    const any = "(globalThis as any)";
+    const marker = JSON.stringify(join(dir, "escaped"));
+    const cases: readonly [string, string, RegExp | undefined][] = [
+      ["import-fs", `import { readFileSync } from "node:fs";\nvoid readFileSync;\n`, /ZN-M034: models\/lead\.ts importing "node:fs" is not allowed/],
+      ["import-outside", `import "../../outside.ts";\n`, /ZN-M034: .*outside\.ts/],
+      ["dynamic-import", `await import("node:child_process");\n`, /ZN-M034: models\/lead\.ts importing "node:child_process"/],
+      ["get-builtin-module", `${any}.process.getBuiltinModule("node:child_process").execFileSync("touch", [${marker}]);\n`, /ZN-M034: process\.getBuiltinModule is not allowed/],
+      ["process-binding", `${any}.process.binding("fs");\n`, /ZN-M034: process\.binding is not allowed/],
+      ["timer", `${any}.setTimeout(() => ${any}.fetch("https://example.com"), 0);\n`, /ZN-M034: setTimeout is not allowed/],
+      ["immediate", `${any}.setImmediate(() => undefined);\n`, /ZN-M034: setImmediate is not allowed/],
+      ["websocket", `new ${any}.WebSocket("ws://127.0.0.1:9/");\n`, /ZN-M034: WebSocket is not allowed/],
+      ["fetch", `await ${any}.fetch("https://example.com");\n`, /ZN-M034: fetch is not allowed/],
+      ["env", `if (Object.keys(${any}.process.env).length > 0) throw new Error("the sandbox leaks the environment");\n`, undefined],
+    ];
+    writeFileSync(join(dir, "outside.ts"), "export {};\n");
+    for (const [name, code, message] of cases) {
+      const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), "models/lead.ts": `${MODEL_TS("crm:lead", ["name"])}${code}` });
+      if (message === undefined) {
+        await build({ dir: root });
+      } else {
+        await assert.rejects(() => build({ dir: root }), message, name);
+      }
+    }
+    assert.equal(existsSync(join(dir, "escaped")), false, "no definition ran a command");
+  });
+});
+
+test("the permission model alone confines the sandbox, without the in-process guards", async () => {
+  const { spawn } = await import("node:child_process");
+  const { sandboxFlags } = await import("../src/sandbox.ts");
+  await withScratch(async (dir) => {
+    // Run a probe directly under the sandbox flags: no import hook, no replaced globals.
+    writeFileSync(
+      join(dir, "probe.ts"),
+      `const p = (globalThis as any).process;
+const tries: Record<string, () => unknown> = {
+  write: () => p.getBuiltinModule("node:fs").writeFileSync(${JSON.stringify(join(dir, "written"))}, "x"),
+  readOutside: () => p.getBuiltinModule("node:fs").readFileSync("/etc/hostname"),
+  childProcess: () => p.getBuiltinModule("node:child_process").execFileSync("true"),
+  worker: () => new (p.getBuiltinModule("node:worker_threads").Worker)("1", { eval: true }),
+  binding: () => p.binding("fs"),
+  dns: () => p.getBuiltinModule("node:dns").promises.lookup("localhost"),
+  connect: () => new Promise((resolve, reject) => {
+    const socket = p.getBuiltinModule("node:net").connect(9, "127.0.0.1");
+    socket.on("error", reject);
+    socket.on("connect", resolve);
+  }),
+};
+const out: Record<string, string> = {};
+for (const [name, fn] of Object.entries(tries)) {
+  try { await fn(); out[name] = "allowed"; } catch (e) { out[name] = (e as { code?: string }).code ?? String(e); }
+}
+p.stdout.write(JSON.stringify(out));
+`,
+    );
+    const child = spawn(process.execPath, [...sandboxFlags(dir), join(dir, "probe.ts")], { cwd: dir, env: {}, stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      out += chunk;
+    });
+    child.stdin.end("");
+    await new Promise<void>((resolve) => child.on("close", () => resolve()));
+    assert.deepEqual(JSON.parse(out), {
+      write: "ERR_ACCESS_DENIED",
+      readOutside: "ERR_ACCESS_DENIED",
+      childProcess: "ERR_ACCESS_DENIED",
+      worker: "ERR_ACCESS_DENIED",
+      binding: "ERR_ACCESS_DENIED",
+      dns: "ERR_ACCESS_DENIED",
+      connect: "ERR_ACCESS_DENIED",
+    });
+  });
+});
+
+test("module layout and cross-module rules are enforced", async () => {
+  await withScratch(async (dir) => {
+    const ext = `import { extendModel, f } from "@znova/sdk";\nexport const E = extendModel("contacts:contact", { fields: { x: f.int({ help: "x" }) } });\n`;
+    const ref = `import { defineModel, f } from "@znova/sdk";\nexport const M = defineModel("crm:lead", { label: "L", help: "h", fields: { customer: f.ref({ help: "x", target: "contacts:contact" }) } });\n`;
+    const cases: readonly [string, Record<string, string>, RegExp][] = [
+      ["no-module", { "models/lead.ts": MODEL_TS("crm:lead", ["name"]) }, /has no module\.ts/],
+      ["bad-default", { "module.ts": "export default 1;\n" }, /module\.ts has no default export of a module definition/],
+      ["file-name", { "module.ts": MODULE_TS("crm"), "models/leads.ts": MODEL_TS("crm:lead", ["name"]) }, /move it to models\/lead\.ts/],
+      ["two-per-file", { "module.ts": MODULE_TS("crm"), "models/lead.ts": `${MODEL_TS("crm:lead", ["name"])}export const N = M;\nexport const O = { ...M };\n` }, /exports 2 model definitions/],
+      ["foreign-id", { "module.ts": MODULE_TS("crm"), "models/lead.ts": MODEL_TS("sales:lead", ["name"]) }, /model sales:lead must be named crm:<entity>/],
+      ["no-depends-ext", { "module.ts": MODULE_TS("crm"), "models/contacts_contact.ts": ext }, /extended model contacts:contact belongs to module contacts, which crm does not depend on/],
+      ["no-depends-ref", { "module.ts": MODULE_TS("crm"), "models/lead.ts": ref }, /target of crm:lead\.customer contacts:contact belongs to module contacts/],
+    ];
+    for (const [name, files, message] of cases) {
+      await assert.rejects(() => build({ dir: writeModule(join(dir, name), files) }), message, name);
+    }
+    // An extension needs its owner's lockfile, found beside the module or on the module path.
+    const lonely = writeModule(join(dir, "alone", "crm"), { "module.ts": MODULE_TS("crm", ["contacts"]), "models/contacts_contact.ts": ext });
+    await assert.rejects(() => build({ dir: lonely }), /ZN-M035: no schema\.lock\.json for module contacts/);
+    copyExample("contacts", dir);
+    const nobody = ext.replace("contacts:contact", "contacts:nobody");
+    const missing = writeModule(join(dir, "missing"), { "module.ts": MODULE_TS("crm", ["contacts"]), "models/contacts_nobody.ts": nobody });
+    await assert.rejects(() => build({ dir: missing }), /ZN-M035: contacts:nobody is not a model in .*contacts\/schema\.lock\.json/);
+    const viaPath = await build({ dir: lonely, modulePath: [dir] });
+    assert.deepEqual(viaPath.lock.extensions, [{ module: "contacts", model: 1, target: "contacts:contact", fields: { x: 1 }, retired_fields: [] }]);
+    const ok = writeModule(join(dir, "ok"), { "module.ts": MODULE_TS("crm", ["contacts"]), "models/contacts_contact.ts": ext, "models/lead.ts": ref });
+    const result = await build({ dir: ok });
+    assert.deepEqual(result.manifest.extensions?.[0]?.fields[0]?.stable_id, 1);
+  });
+});
+
+test("zn-build arguments", () => {
+  assert.equal(parseArgs(["--help"]), undefined);
+  assert.match(HELP, /^usage: zn-build <module-dir>/);
+  const args = parseArgs(["mod", "--rename", "crm:lead=crm:deal", "--rename", "crm:deal.fee=crm:deal.amount", "--retire", "crm:deal.notes", "--frozen"]);
+  assert.deepEqual(args?.decisions.renames, new Map([["crm:lead", "crm:deal"], ["crm:deal.fee", "crm:deal.amount"]]));
+  assert.deepEqual(args?.decisions.retires, new Set(["crm:deal.notes"]));
+  assert.equal(args?.frozen, true);
+  assert.throws(() => parseArgs([]), /no module folder given/);
+  assert.throws(() => parseArgs(["a", "b"]), /one module folder at a time/);
+  assert.throws(() => parseArgs(["a", "--rename"]), /--rename needs a value/);
+  assert.throws(() => parseArgs(["a", "--rename", "x"]), /is not OLD=NEW/);
+  assert.throws(() => parseArgs(["a", "--rename", "crm:lead.fee=crm:deal.fee"]), /moves a field to another model/);
+  assert.throws(() => parseArgs(["a", "--force"]), /unknown option --force/);
+});

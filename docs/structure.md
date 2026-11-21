@@ -61,7 +61,8 @@ znova/
     ui-driver/                  ○ `zn ui`: our own Chrome DevTools driver for screenshots and UI checks
 
   modules/                      first-party modules (anatomy in section 3, catalogue in section 5)
-  spec/                         ● manifest.schema.json, filter-ast.schema.json, vectors/ shared by Rust + TS tests
+  spec/                         ● manifest.schema.json, filter-ast.schema.json, vectors/ shared by Rust + TS tests;
+                                  examples/ modules built by the SDK, read by zn-engine's contract test
   recipes/                      ○ framework-upgrade codemods, one folder per release
   e2e/                          ○ Playwright journeys
   evals/                        ○ AI authoring and agent evals
@@ -191,7 +192,15 @@ zn new model <name>:<entity>                    model file + test stub
 zn check <name>                                 every finding with code, file, line, fix
 zn test <name>                                  logic tests inside the engine, migration tests
 zn plan <name>                                  schema and data plan with risk levels
+zn-build <dir> [--rename A=B] [--retire K] [--frozen] [--module-path D]   @znova/sdk: manifest + lockfile
 ```
+
+`zn-build` is the SDK's compiler (`packages/sdk/src/cli/build.ts`, help text there); `zn build` will call
+it. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:lead=crm:deal` a model's,
+`--retire` drops softly, `--frozen` fails instead of changing the lockfile (CI). Definitions run from a
+private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux); an extension reads
+its owner's `schema.lock.json` from the module's parent folder, `--module-path` (relative to the module
+folder) or `ZN_MODULE_PATH`, and every copy found must agree.
 
 External modules use the same commands from their own folder and are found through `ZN_MODULE_PATH`.
 They run in sandboxed runner processes, and installing or upgrading one shows the tenant admin the

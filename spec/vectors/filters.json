@@ -1,0 +1,46 @@
+{
+  "valid": [
+    ["name", "=", "Ada"],
+    ["state", "in", ["new", "won"]],
+    ["state", "not_in", []],
+    ["customer", "=", null],
+    ["customer", "!=", null],
+    ["active", "=", true],
+    ["fee", ">=", 1000],
+    ["fee", "<", "12.50"],
+    ["stage.name", "icontains", "proposal"],
+    ["name", "contains", "%_"],
+    ["name", "starts_with", "A"],
+    ["owner", "=", {"$ctx": "user"}],
+    ["company", "in", {"$ctx": "companies"}],
+    ["company", "=", {"$ctx": "company"}],
+    ["closed_on", ">=", {"$date": "today-30d"}],
+    ["closed_on", "<", {"$date": "today+1m"}],
+    ["due_on", "=", {"$date": "today"}],
+    {"and": []},
+    {"or": []},
+    {"not": ["active", "=", false]},
+    {"and": [
+      ["state", "in", ["new", "won"]],
+      {"or": [["stage.name", "icontains", "proposal"], ["fee", ">=", 1000]]},
+      {"not": ["owner", "=", {"$ctx": "user"}]}
+    ]}
+  ],
+  "invalid": [
+    {"filter": {"and": [["a", "=", 1], ["b", "~", 2]]}, "pointer": "/and/1/1"},
+    {"filter": {"and": [], "or": []}, "pointer": ""},
+    {"filter": {"xor": []}, "pointer": ""},
+    {"filter": ["a", "in", 3], "pointer": "/2"},
+    {"filter": ["a", "<", null], "pointer": "/2"},
+    {"filter": ["a", ">", true], "pointer": "/2"},
+    {"filter": ["a", "=", [1]], "pointer": "/2"},
+    {"filter": ["a", "in", [[1]]], "pointer": "/2/0"},
+    {"filter": {"not": ["a..b", "=", 1]}, "pointer": "/not/0"},
+    {"filter": ["", "=", 1], "pointer": "/0"},
+    {"filter": [1, "=", 1], "pointer": "/0"},
+    {"filter": ["a", "=", {"$ctx": "root"}], "pointer": "/2"},
+    {"filter": ["a", "=", {"$ctx": "user", "$date": "today"}], "pointer": "/2"},
+    {"filter": ["a", "="], "pointer": ""},
+    {"filter": "a = 1", "pointer": ""}
+  ]
+}
