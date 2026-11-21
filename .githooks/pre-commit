@@ -3,3 +3,7 @@ set -e
 root="$(git rev-parse --show-toplevel)"
 "$root/tools/guard.sh"
 python3 "$root/tools/check_repo.py" --staged
+# Formatting is fast and the most common CI failure: check it before every commit.
+if git diff --cached --name-only | grep -q '\.rs$'; then
+  (cd "$root" && cargo fmt --all --check) || { echo "pre-commit: run 'cargo fmt --all' and stage the result" >&2; exit 1; }
+fi

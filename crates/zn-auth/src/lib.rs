@@ -6,8 +6,8 @@
 
 use std::future::Future;
 
-use zn_sql::query::TenantId;
 use zn_sql::Db;
+use zn_sql::query::TenantId;
 
 /// Who is calling: the tenant, the user, and what the user may do.
 #[derive(Debug, Clone, PartialEq, Eq)]
