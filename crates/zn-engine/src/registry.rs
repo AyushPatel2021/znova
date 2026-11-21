@@ -1,0 +1,370 @@
+//! The resolved installation: every module in install order, every model with its table, every field
+//! with its column (a `ref_many` with its link table), kind and target, and the access entries and
+//! record rules of each model. The API, the compiler and the schema planner all read this one value.
+//!
+//! Lookups by model id, model key, field name, role id and module name are hash lookups.
+
+mod build;
+mod graph;
+mod security;
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::Value as Json;
+use zn_sql::Ident;
+
+pub(crate) use build::build;
+pub use graph::install_set;
+
+use crate::check::Finding;
+use crate::filter::Filter;
+use crate::manifest::{Capabilities, Compute, Constraint, FieldKind, Manifest, OrderTerm, RuleOps};
+use crate::physical::{Catalog, FieldKey, ModelKey};
+
+/// Where a resolved item was declared: its module and the JSON pointer into that module's manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    pub module: String,
+    pub pointer: String,
+}
+
+/// Handle to a model of one registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ModelRef(usize);
+
+/// Handle to a role of one registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RoleRef(usize);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Module {
+    pub name: String,
+    pub version: String,
+    pub depends: Vec<String>,
+    pub bridge: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Model {
+    pub id: String,
+    pub key: ModelKey,
+    pub table: Ident,
+    pub label: String,
+    pub help: String,
+    pub order: Vec<OrderTerm>,
+    pub display: Option<String>,
+    pub capabilities: Capabilities,
+    pub constraints: Vec<Constraint>,
+    pub origin: Origin,
+    handle: ModelRef,
+    /// Owner fields first, then extension fields in install order.
+    fields: Vec<Field>,
+    field_index: HashMap<String, usize>,
+    grants: Vec<Grant>,
+    rules: Vec<Rule>,
+    /// Fields that failed to resolve (already reported); paths through them are not reported again.
+    broken: HashSet<String>,
+}
+
+/// How a field is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Storage {
+    /// A column of the model's table.
+    Column(Ident),
+    /// A `ref_many` link table with `source` and `target` columns.
+    Link(Ident),
+    /// Nothing stored: `children` and computes without `store`.
+    Virtual,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent per-field flags, mirrored from the manifest"
+)]
+pub struct Field {
+    pub name: String,
+    pub key: FieldKey,
+    pub label: String,
+    pub help: String,
+    pub kind: FieldKind,
+    pub storage: Storage,
+    /// The model a `ref`, `ref_many` or `children` field points to.
+    pub target: Option<ModelRef>,
+    pub required: bool,
+    pub readonly: bool,
+    pub index: bool,
+    pub pii: bool,
+    pub secret: bool,
+    pub default: Option<Json>,
+    pub compute: Option<Compute>,
+    pub origin: Origin,
+}
+
+/// Model-level rights one role has, from one access entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent per-operation flags, mirrored from the manifest"
+)]
+pub struct Grant {
+    pub role: RoleRef,
+    pub read: bool,
+    pub create: bool,
+    pub update: bool,
+    pub delete: bool,
+    pub origin: Origin,
+}
+
+/// A record rule. With roles it grants; without roles it restricts everyone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rule {
+    pub name: String,
+    pub roles: Vec<RoleRef>,
+    pub filter: Filter,
+    pub ops: RuleOps,
+    pub origin: Origin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Role {
+    pub id: String,
+    pub label: String,
+    pub help: String,
+    pub implies: Vec<RoleRef>,
+    pub origin: Origin,
+}
+
+/// The roles a caller holds, with everything they imply. Membership is a bit test.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RoleSet(Vec<bool>);
+
+/// What a statement does to the rows of a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Operation {
+    Read,
+    Create,
+    Update,
+    Delete,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Registry {
+    modules: Vec<Module>,
+    module_index: HashMap<String, usize>,
+    inactive_bridges: Vec<String>,
+    models: Vec<Model>,
+    model_index: HashMap<String, ModelRef>,
+    key_index: HashMap<ModelKey, ModelRef>,
+    roles: Vec<Role>,
+    role_index: HashMap<String, RoleRef>,
+    /// Models that failed to resolve (already reported).
+    broken_models: HashSet<String>,
+    warnings: Vec<Finding>,
+}
+
+impl Registry {
+    /// Resolve an installation from its manifests and the physical names already installed.
+    ///
+    /// # Errors
+    /// Every finding of `zn check` when at least one of them is an error.
+    pub fn load(manifests: &[Manifest], catalog: &Catalog) -> Result<Registry, Vec<Finding>> {
+        let (mut registry, findings) = crate::check::run(manifests, catalog);
+        if findings.iter().any(Finding::is_error) {
+            return Err(findings);
+        }
+        registry.warnings = findings;
+        Ok(registry)
+    }
+
+    /// Modules in install order: every module after all of its dependencies.
+    #[must_use]
+    pub fn modules(&self) -> &[Module] {
+        &self.modules
+    }
+
+    #[must_use]
+    pub fn module(&self, name: &str) -> Option<&Module> {
+        self.module_index
+            .get(name)
+            .and_then(|&i| self.modules.get(i))
+    }
+
+    /// Bridges left out because one of their dependencies is not installed.
+    #[must_use]
+    pub fn inactive_bridges(&self) -> &[String] {
+        &self.inactive_bridges
+    }
+
+    /// Models in install order of their owning modules.
+    #[must_use]
+    pub fn models(&self) -> &[Model] {
+        &self.models
+    }
+
+    #[must_use]
+    pub fn model(&self, id: &str) -> Option<&Model> {
+        self.model_index.get(id).and_then(|&r| self.get(r))
+    }
+
+    #[must_use]
+    pub fn model_by_key(&self, key: &ModelKey) -> Option<&Model> {
+        self.key_index.get(key).and_then(|&r| self.get(r))
+    }
+
+    #[must_use]
+    pub fn get(&self, model: ModelRef) -> Option<&Model> {
+        self.models.get(model.0)
+    }
+
+    #[must_use]
+    pub fn roles(&self) -> &[Role] {
+        &self.roles
+    }
+
+    #[must_use]
+    pub fn role(&self, id: &str) -> Option<RoleRef> {
+        self.role_index.get(id).copied()
+    }
+
+    #[must_use]
+    pub fn role_at(&self, role: RoleRef) -> Option<&Role> {
+        self.roles.get(role.0)
+    }
+
+    /// The roles named in `ids` plus every role they imply, transitively. Unknown ids (roles of a
+    /// module that is no longer installed) grant nothing and are skipped.
+    #[must_use]
+    pub fn role_set<'a>(&self, ids: impl IntoIterator<Item = &'a str>) -> RoleSet {
+        let mut set = vec![false; self.roles.len()];
+        let mut todo: Vec<RoleRef> = ids.into_iter().filter_map(|id| self.role(id)).collect();
+        while let Some(r) = todo.pop() {
+            if let Some(slot) = set.get_mut(r.0)
+                && !*slot
+            {
+                *slot = true;
+                if let Some(role) = self.roles.get(r.0) {
+                    todo.extend(role.implies.iter().copied());
+                }
+            }
+        }
+        RoleSet(set)
+    }
+
+    /// Warnings found while loading (empty for a registry built by [`build`] inside `zn check`).
+    #[must_use]
+    pub fn warnings(&self) -> &[Finding] {
+        &self.warnings
+    }
+
+    /// Whether module `from` may use what module `owner` declares: its own items and those of the
+    /// modules it lists directly in `depends`.
+    #[must_use]
+    pub fn sees(&self, from: &str, owner: &str) -> bool {
+        from == owner
+            || self
+                .module(from)
+                .is_some_and(|m| m.depends.iter().any(|d| d == owner))
+    }
+
+    pub(crate) fn is_broken_model(&self, id: &str) -> bool {
+        self.broken_models.contains(id)
+    }
+}
+
+impl Model {
+    #[must_use]
+    pub fn handle(&self) -> ModelRef {
+        self.handle
+    }
+
+    /// Owner fields first, then extension fields in install order.
+    #[must_use]
+    pub fn fields(&self) -> &[Field] {
+        &self.fields
+    }
+
+    #[must_use]
+    pub fn field(&self, name: &str) -> Option<&Field> {
+        self.field_index.get(name).and_then(|&i| self.fields.get(i))
+    }
+
+    #[must_use]
+    pub fn grants(&self) -> &[Grant] {
+        &self.grants
+    }
+
+    #[must_use]
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
+
+    /// Whether any role in `roles` has the model-level right for `op`. No access entry means no right.
+    #[must_use]
+    pub fn allows(&self, roles: &RoleSet, op: Operation) -> bool {
+        self.grants
+            .iter()
+            .any(|g| roles.contains(g.role) && op.granted_by(g))
+    }
+
+    pub(crate) fn is_broken_field(&self, name: &str) -> bool {
+        self.broken.contains(name)
+    }
+}
+
+impl Field {
+    /// The column of a field stored in its model's table.
+    #[must_use]
+    pub fn column(&self) -> Option<&Ident> {
+        match &self.storage {
+            Storage::Column(c) => Some(c),
+            Storage::Link(_) | Storage::Virtual => None,
+        }
+    }
+}
+
+impl RoleSet {
+    #[must_use]
+    pub fn contains(&self, role: RoleRef) -> bool {
+        self.0.get(role.0).copied().unwrap_or(false)
+    }
+}
+
+impl Operation {
+    pub const ALL: [Operation; 4] = [
+        Operation::Read,
+        Operation::Create,
+        Operation::Update,
+        Operation::Delete,
+    ];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Operation::Read => "read",
+            Operation::Create => "create",
+            Operation::Update => "update",
+            Operation::Delete => "delete",
+        }
+    }
+
+    #[must_use]
+    pub fn granted_by(self, grant: &Grant) -> bool {
+        match self {
+            Operation::Read => grant.read,
+            Operation::Create => grant.create,
+            Operation::Update => grant.update,
+            Operation::Delete => grant.delete,
+        }
+    }
+
+    #[must_use]
+    pub fn in_rule(self, ops: RuleOps) -> bool {
+        match self {
+            Operation::Read => ops.read,
+            Operation::Create => ops.create,
+            Operation::Update => ops.update,
+            Operation::Delete => ops.delete,
+        }
+    }
+}

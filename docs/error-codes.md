@@ -31,3 +31,85 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-S325` | An idle pooled connection carries a session-level tenant setting, so a later request could inherit it. | A bug: find the code that set the tenant without `is_local = true` and fix it; restart the process. |
 | `ZN-T901` | A `TestDb` prefix is not `[a-z][a-z0-9_]*` of at most 24 bytes. | Use the crate's short name (`sql`, `schema`, `engine`). |
 | `ZN-T902` | The setup script of a `TestDb` failed while its template was built; the template is dropped. | Fix the script; it runs as the owner in a new database. |
+| `ZN-E100` | Manifest format is not the one this framework reads | Rebuild the module with this framework |
+| `ZN-E101` | Module name is not `snake_case` or is over 63 bytes | Rename the module (`sales_invoicing`) |
+| `ZN-E102` | Two manifests declare the same module name | Keep one manifest per module name |
+| `ZN-E103` | Module version is not semver | Write `MAJOR.MINOR.PATCH`, e.g. `0.1.0` |
+| `ZN-E104` | Framework range is not a version range | Write a range such as `^0.1` or `>=0.1 <0.3` |
+| `ZN-E105` | A dependency is not installed (or is an inactive bridge) | Install it or remove it from `depends` |
+| `ZN-E106` | Modules depend on each other in a cycle | Move shared models lower, or join them with a bridge |
+| `ZN-E107` | A `depends` entry names the module itself or repeats | Remove the entry |
+| `ZN-E108` | A bridge lists fewer than two dependencies | List both modules it joins, or set `bridge` to false |
+| `ZN-E109` | Warning: a bridge stays inactive until its dependencies are installed | Install the missing modules |
+| `ZN-E110` | Model id is not `<module>:<entity>` in `snake_case` | Write `<module>:<entity>` |
+| `ZN-E111` | Model id names another module | Rename it, or extend that module's model |
+| `ZN-E112` | Model id declared twice | Give the model its own id, or use an extension |
+| `ZN-E113` | Two models of one module share a stable id | Regenerate `schema.lock.json` |
+| `ZN-E114` | Model id gives an invalid table name (too long, reserved) | Shorten or rename the entity |
+| `ZN-E115` | Two models map to the same table name | Rename one entity |
+| `ZN-E117` | `display` names an unknown or undisplayable field | Use a stored, readable field |
+| `ZN-E118` | Default `order` names an unknown, unsortable or unstored field | Sort on a stored field of the model |
+| `ZN-E119` | A label, help, summary or message is blank | Write a short sentence |
+| `ZN-E120` | Field name is not `snake_case`, contains `__` or is over 63 bytes | Rename the field |
+| `ZN-E121` | Field name already exists on the model (own or extension) | Choose a free name |
+| `ZN-E122` | Field name is a system column or a hidden Postgres column (`xmin`, `ctid`, ...) | Choose another name |
+| `ZN-E123` | Two fields of one module on one model share a stable id | Regenerate `schema.lock.json` |
+| `ZN-E124` | A field name ends in `_id` or `_ids` | Name it by what it holds (a reference after its target) |
+| `ZN-E125` | A string-like, json, file, date or datetime field does not declare `pii` | Set `pii` to true or false |
+| `ZN-E126` | Decimal precision or scale is invalid | Use precision >= 1 and scale <= precision |
+| `ZN-E127` | String `max` is 0 | Remove `max` or set the longest length |
+| `ZN-E128` | Money `currency` is not a reference on the same model | Name a reference field of the model |
+| `ZN-E129` | Enum values empty, not `snake_case` or repeated | List distinct `snake_case` keys |
+| `ZN-E130` | Relation target model is unknown | Use one of the listed visible models |
+| `ZN-E131` | Relation target belongs to a module not in `depends` | Add that module to `depends` |
+| `ZN-E132` | `children` inverse is not a reference back to this model | Use one of the listed references |
+| `ZN-E133` | Required reference with `on_delete: set_null` | Use restrict or cascade, or make it optional |
+| `ZN-E134` | Default does not match the field type | Use a value of the field's type |
+| `ZN-E135` | Default on a reference, file, children or computed field | Remove the default |
+| `ZN-E136` | Compute function is not a function name | Name an exported logic function |
+| `ZN-E137` | Compute dependency path does not resolve | Use a field path of the model |
+| `ZN-E138` | File `max_bytes` is 0 or a `mime` entry is malformed | Fix the size or write `type/subtype` |
+| `ZN-E139` | Secret field misused (kind, index, default, display, order, search, embed) | Keep secrets out of those places |
+| `ZN-E140` | Search capability names a field that is not stored text | Use a listed text field |
+| `ZN-E141` | Embed capability path is not a text field path | Use a text field or a path to one |
+| `ZN-E142` | Constraint name invalid or repeated on the model | Use a distinct `snake_case` name |
+| `ZN-E143` | Unique constraint fields empty, repeated or not stored columns | List stored fields once each |
+| `ZN-E144` | Check constraint reads another model, a `ref_many`/`children` field, or uses `$ctx`/`$date` | Use same-row fields and literals |
+| `ZN-E150` | Extension target model is unknown | Use one of the listed visible models |
+| `ZN-E151` | Extension target belongs to a module not in `depends` | Add that module to `depends` |
+| `ZN-E152` | Extension targets the module's own model | Declare the fields on the model |
+| `ZN-E153` | Extension adds no fields | Add fields or remove it |
+| `ZN-E160` | Role id is not `<module>:<role>` of this module | Write `<module>:<role>` |
+| `ZN-E161` | Role id declared twice | Give each role its own id |
+| `ZN-E162` | `implies` names an unknown or invisible role | Use one of the listed roles |
+| `ZN-E163` | Roles imply each other in a cycle | Remove one `implies` entry |
+| `ZN-E164` | Access entry model unknown or not visible | Use a listed model; add its module to `depends` |
+| `ZN-E165` | Access entry role unknown or not visible | Use a listed role |
+| `ZN-E166` | Warning: access entry grants nothing | Set an operation or remove it |
+| `ZN-E167` | Two access entries for the same model and role | Merge them |
+| `ZN-E168` | Rule name is not `snake_case` | Use lowercase words joined by single underscores |
+| `ZN-E169` | Rule model unknown or not visible | Use a listed model |
+| `ZN-E170` | Rule role unknown or not visible | Use a listed role |
+| `ZN-E171` | Rule applies to no operation | Set `ops` |
+| `ZN-E172` | Warning: no role has access to the model | Add an access entry |
+| `ZN-F200` | Filter JSON does not match the grammar | Follow `spec/filter-ast.schema.json` |
+| `ZN-F201` | Path names an unknown field | Use one of the listed fields |
+| `ZN-F202` | Path continues past a field that is not a relation | End the path at that field |
+| `ZN-F203` | Operator does not apply to the field kind | Use one of the listed operators |
+| `ZN-F204` | Value does not match the field kind | Use a value of the stated type |
+| `ZN-F205` | Value is not a key of the enum | Use one of the listed keys |
+| `ZN-F206` | `$date` expression is invalid or out of range | Write `today`, `today-30d`, `today+1m`, ... (units d w m y) |
+| `ZN-F207` | `$ctx` value does not fit the field or operator | Use `$ctx` ids with int and reference fields; `companies` with `in` |
+| `ZN-F208` | Field is computed on read and not stored | Store the compute to filter or sort on it |
+| `ZN-F209` | Field or model is not readable by the caller (or secret) | Filter and sort only on readable fields |
+| `ZN-F210` | Path crosses more than four relations | Filter on a closer model |
+| `ZN-F211` | `in` list holds null | Drop null; add `= null` in an `or` |
+| `ZN-F212` | Sort on a related path | Sort on a field of the model |
+| `ZN-F213` | Field kind has no order | Sort on a text, number, date, enum, bool or reference field |
+| `ZN-F299` | Internal compiler invariant broken | Report a bug |
+| `ZN-E116` | Two fields map to the same physical column or link table | Rename one field |
+| `ZN-E173` | Two record rules on one model share a name | Give each rule its own name |
+| `ZN-E174` | Warning: a module grants rights to a role it does not own | Grant only own roles, or confirm the intent |
+| `ZN-F214` | Caller filter has too many groups and conditions | Simplify the filter |
+| `ZN-F215` | Caller filter list, or all its lists, hold too many values | Split the request |
+| `ZN-F216` | Declared filter names a field of a module not in `depends` | Add that module to `depends` |

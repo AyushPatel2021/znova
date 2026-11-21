@@ -170,7 +170,7 @@ capability, which then lands in the framework first, for every module.
 ## 6. Rules every module follows
 
 1. One model per file; every file under 500 lines.
-2. Every field has `help`; every string-like field declares `pii`; every action declares `ai`.
+2. Every field has `help`; every string-like, json, file, date and datetime field declares `pii`; every action declares `ai`.
 3. No SQL, no network, no filesystem in module code: data goes through the reader the engine passes in;
    outbound calls through declared capabilities.
 4. Computes take the whole batch; a per-record query inside a loop is a check error.

@@ -110,7 +110,8 @@ pub struct Field {
     pub readonly: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub index: bool,
-    /// Personal data. Mandatory on string-like kinds (`zn check` refuses `None` there).
+    /// Personal data. Mandatory on string-like, json, file, date and datetime kinds (`zn check` refuses
+    /// `None` there).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pii: Option<bool>,
     /// Never returned, logged, exported, embedded or sent to a model provider.

@@ -112,6 +112,24 @@ Boundary:
 - Definitions are pure: evaluated without I/O at build time; a fetch or database call fails the build.
 - **Filters** are one JSON AST (explicit and/or/not, placeholder values) used by views, record rules, the
   API, UI conditions and AI queries. There is no string expression language anywhere.
+  Compiled semantics (`zn-engine::compile`): `!=`, `not_in` and `not` are two-valued, so a row
+  without a value matches them (`not` renders `(...) IS NOT TRUE`; `not_in` always adds `OR IS NULL`,
+  also on required columns, which may hold nulls while a release makes them required); `in []` is false
+  and `not_in []` true; a dotted path through `ref`, `ref_many` or `children` is an `EXISTS` (at most
+  four hops); on `ref_many` and `children`, `=`/`in` mean "contains", `!=`/`not_in` "does not contain",
+  `= null` "has none"; `contains`/`starts_with` escape `%`, `_` and `\` and render with `ESCAPE '\'`;
+  `$date` is `today[+|-]<n><d|w|m|y>` and months clamp to the month end; a date (or `$date`) compared
+  with a datetime means that whole day in the user's time zone (`=` is `[midnight, next midnight)`).
+  Sorts put nulls last and always end in `id`. Caller filters are capped (200 nodes, 1000 values per
+  list, 5000 in total) so a statement stays far below Postgres' 65535 parameters.
+- **Visibility:** a module references models, roles and fields of its own and of the modules it lists
+  directly in `depends`; transitive dependencies are not enough, and a module never sees fields a
+  dependent module added to its models (also inside its record rules and constraints). A bridge with a
+  missing dependency is inactive (a warning), never an error.
+- **Names:** SQL reserved words (`order`, `user`, `group`) are valid model and field names, because
+  every identifier is quoted. Refused: `__` (the separator of physical names), the system columns, the
+  hidden Postgres columns (`xmin`, `xmax`, `cmin`, `cmax`, `ctid`, `tableoid`), an `_id`/`_ids` suffix,
+  and names over 63 bytes.
 - **Views** are TypeScript `defineView()` files compiled to JSON. A model without views gets generated
   list, form and search views. Modules extend another module's view only through stable named nodes
   (`after / before / inside / replace / hide`), applied in dependency order; a patch aimed at a missing
@@ -184,12 +202,20 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
 - Passkeys first; Argon2id passwords checked against breached-password data; TOTP; no SMS factors.
 - Opaque `__Host-` session cookies, revocation over NATS with an auth epoch per user.
 - znova is its own OAuth 2.1 server per tenant; PASETO v4 access tokens; rotating refresh tokens.
-- One access compiler for every channel (UI, API, MCP, chat, realtime, export, RAG, jobs).
+- One access compiler for every channel (UI, API, MCP, chat, realtime, export, RAG, jobs), with one
+  entry for callers (`Compiler::scope`; sorting needs the scope it returns). Rows a caller may touch for
+  an operation = AND(rules without roles) AND OR over each of the caller's roles (implied roles
+  included) that holds the model right for the operation, where a role contributes the OR of its own
+  grant rules, or TRUE when it has none. No such role means deny. Reason: access is monotonic, so
+  adding a role never removes rows, and no "see everything" workaround rule is needed for managers.
+  A caller may filter or sort only on fields it can read: every model on a path readable, no secret
+  field, and related rows (also `ref_many` targets) cut by their own read rules. Declared filters
+  (rules, constraints) are trusted and skip these read checks.
 - Tenant isolation proven five ways: composite FKs, FORCE RLS, a compiler tenant check on every
   statement, a runtime per-row check, and a two-tenant canary suite.
 - Third-party modules run in sandboxed runner processes, never in the core process.
 - Strict CSP with nonces, Trusted Types, Fetch Metadata CSRF checks, uploads on a separate origin.
-- Per-tenant envelope encryption; `pii` declared on every string-like field; hash-chained audit log.
+- Per-tenant envelope encryption; `pii` declared on every field that can hold personal data (string-like, json, file, date, datetime); hash-chained audit log.
 
 ## 8. Operations
 

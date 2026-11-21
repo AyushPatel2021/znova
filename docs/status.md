@@ -48,9 +48,9 @@ from batch A is merged into `main` yet. Every branch below lives in `.claude/wor
 |---|---|---|
 | Repo foundation, gates, CI (Rust, TS, cargo-deny), agents, skills, `zn_app` role | main | done |
 | Contracts: manifest (defaults omitted), filter AST, physical names incl. PK and sequence, catalog keys | main | done |
-| `zn-sql` renderer, params, decode, `Db`/`Tx`, admin + `zn-testkit` | `worktree-agent-aa6b84639ed3a2858` | review fixes done (2026-11-21): must-fix 2, items 3-14 and notes; all gates green; ready to merge first |
+| `zn-sql` renderer, params, decode, `Db`/`Tx`, admin + `zn-testkit` | main | merged 2026-11-21 (62cf9d8) |
 | `@znova/sdk` + `spec/` + contract test | `worktree-agent-aa6daf5f876ff56fd` @ 8e57d4d | review fixes done, all gates green; security re-review `review-sdk-2` was running at stop |
-| `zn-engine` registry, `zn check`, compiler | `worktree-agent-a4ad9015d63d5f6ea` | in the review-fix round (17 items + notes); WIP committed at stop, see its handoff |
+| `zn-engine` registry, `zn check`, compiler | main | merged 2026-11-21: all 17 review items, monotonic access, caller API `scope`/`scope_json`/`access` |
 | `zn-sql::ddl` + `zn-schema` planner | `worktree-agent-ad6910e706a23ffd7` | in the review-fix round (10 items + notes); WIP committed at stop, see its handoff |
 
 ## Next, in order (resume here)
@@ -101,6 +101,9 @@ from batch A is merged into `main` yet. Every branch below lives in `.claude/wor
 - The development database role is a superuser, which bypasses RLS: isolation tests must run as a
   non-superuser role.
 - Cargo honours the 7-day cooldown only on the pinned toolchain; build inside the repo.
+- The engine backslash-escapes `%`, `_` and `\` in `contains`/`icontains`/`starts_with` patterns, and the
+  `zn-sql` renderer emits `ESCAPE '\'` on every `LIKE`. `not_in` always compiles to `NOT IN ... OR IS NULL`
+  (two-valued, and safe while a column is being made required).
 
 ## Tooling (this machine)
 

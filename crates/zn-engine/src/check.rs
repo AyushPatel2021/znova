@@ -1,8 +1,119 @@
 //! `zn check`: validates a set of manifests and reports every finding, never only the first.
+//!
+//! Checks run in three passes over one installation:
+//! 1. each manifest on its own ([`local`]): names, ids, field options, defaults, security entries;
+//! 2. the installation as a whole, while the [`Registry`] is built: dependency order, cycles, missing
+//!    dependencies, bridges, targets across modules, merged extensions, physical names;
+//! 3. against the resolved registry ([`models`], [`filters`]): display, order, capabilities,
+//!    constraints, compute dependencies, and every filter type-checked by the real compiler.
+//!
+//! Every finding carries a stable code from [`code`], a JSON pointer into its module's manifest and a
+//! concrete fix that lists the valid names where there are any.
+
+mod fields;
+mod filters;
+mod local;
+mod models;
+pub(crate) mod names;
 
 use serde::Serialize;
 
 use crate::manifest::Manifest;
+use crate::physical::Catalog;
+use crate::registry::Registry;
+
+/// Every stable code `zn check` emits. Each one is listed in `docs/error-codes.md`.
+pub mod code {
+    // Module and dependency graph.
+    pub const FORMAT: &str = "ZN-E100";
+    pub const MODULE_NAME: &str = "ZN-E101";
+    pub const DUPLICATE_MODULE: &str = "ZN-E102";
+    pub const VERSION: &str = "ZN-E103";
+    pub const FRAMEWORK: &str = "ZN-E104";
+    pub const MISSING_DEPENDENCY: &str = "ZN-E105";
+    pub const DEPENDENCY_CYCLE: &str = "ZN-E106";
+    pub const DEPENDS_ENTRY: &str = "ZN-E107";
+    pub const BRIDGE_DEPENDS: &str = "ZN-E108";
+    pub const BRIDGE_INACTIVE: &str = "ZN-E109";
+    // Models.
+    pub const MODEL_ID: &str = "ZN-E110";
+    pub const MODEL_OWNER: &str = "ZN-E111";
+    pub const DUPLICATE_MODEL: &str = "ZN-E112";
+    pub const DUPLICATE_MODEL_STABLE_ID: &str = "ZN-E113";
+    pub const TABLE_NAME: &str = "ZN-E114";
+    pub const TABLE_COLLISION: &str = "ZN-E115";
+    pub const COLUMN_COLLISION: &str = "ZN-E116";
+    pub const DISPLAY: &str = "ZN-E117";
+    pub const ORDER: &str = "ZN-E118";
+    pub const BLANK_TEXT: &str = "ZN-E119";
+    // Fields.
+    pub const FIELD_NAME: &str = "ZN-E120";
+    pub const DUPLICATE_FIELD: &str = "ZN-E121";
+    pub const SYSTEM_COLUMN: &str = "ZN-E122";
+    pub const DUPLICATE_FIELD_STABLE_ID: &str = "ZN-E123";
+    pub const REF_ID_SUFFIX: &str = "ZN-E124";
+    pub const PII_MISSING: &str = "ZN-E125";
+    pub const DECIMAL_OPTIONS: &str = "ZN-E126";
+    pub const STRING_MAX: &str = "ZN-E127";
+    pub const MONEY_CURRENCY: &str = "ZN-E128";
+    pub const ENUM_VALUES: &str = "ZN-E129";
+    pub const UNKNOWN_TARGET: &str = "ZN-E130";
+    pub const TARGET_NOT_VISIBLE: &str = "ZN-E131";
+    pub const CHILDREN_INVERSE: &str = "ZN-E132";
+    pub const SET_NULL_REQUIRED: &str = "ZN-E133";
+    pub const DEFAULT_MISMATCH: &str = "ZN-E134";
+    pub const DEFAULT_NOT_ALLOWED: &str = "ZN-E135";
+    pub const COMPUTE_FUNCTION: &str = "ZN-E136";
+    pub const COMPUTE_DEPENDS: &str = "ZN-E137";
+    pub const FILE_OPTIONS: &str = "ZN-E138";
+    pub const SECRET_MISUSE: &str = "ZN-E139";
+    // Capabilities and constraints.
+    pub const SEARCH_FIELD: &str = "ZN-E140";
+    pub const EMBED_PATH: &str = "ZN-E141";
+    pub const CONSTRAINT_NAME: &str = "ZN-E142";
+    pub const UNIQUE_FIELDS: &str = "ZN-E143";
+    pub const CHECK_SAME_ROW: &str = "ZN-E144";
+    // Extensions.
+    pub const EXTENSION_TARGET: &str = "ZN-E150";
+    pub const EXTENSION_NOT_VISIBLE: &str = "ZN-E151";
+    pub const EXTENSION_OWN_MODEL: &str = "ZN-E152";
+    pub const EXTENSION_EMPTY: &str = "ZN-E153";
+    // Roles, access and record rules.
+    pub const ROLE_ID: &str = "ZN-E160";
+    pub const DUPLICATE_ROLE: &str = "ZN-E161";
+    pub const ROLE_IMPLIES: &str = "ZN-E162";
+    pub const ROLE_CYCLE: &str = "ZN-E163";
+    pub const ACCESS_MODEL: &str = "ZN-E164";
+    pub const ACCESS_ROLE: &str = "ZN-E165";
+    pub const ACCESS_EMPTY: &str = "ZN-E166";
+    pub const DUPLICATE_ACCESS: &str = "ZN-E167";
+    pub const RULE_NAME: &str = "ZN-E168";
+    pub const RULE_MODEL: &str = "ZN-E169";
+    pub const RULE_ROLE: &str = "ZN-E170";
+    pub const RULE_OPS: &str = "ZN-E171";
+    pub const NO_ACCESS: &str = "ZN-E172";
+    pub const DUPLICATE_RULE: &str = "ZN-E173";
+    pub const FOREIGN_ROLE_ACCESS: &str = "ZN-E174";
+    // Filters (also returned by the compiler at run time).
+    pub const FILTER_SYNTAX: &str = "ZN-F200";
+    pub const UNKNOWN_FIELD: &str = "ZN-F201";
+    pub const NOT_A_RELATION: &str = "ZN-F202";
+    pub const OPERATOR: &str = "ZN-F203";
+    pub const VALUE_TYPE: &str = "ZN-F204";
+    pub const ENUM_KEY: &str = "ZN-F205";
+    pub const DATE_EXPR: &str = "ZN-F206";
+    pub const CTX_KIND: &str = "ZN-F207";
+    pub const NOT_STORED: &str = "ZN-F208";
+    pub const NOT_READABLE: &str = "ZN-F209";
+    pub const PATH_DEPTH: &str = "ZN-F210";
+    pub const NULL_IN_LIST: &str = "ZN-F211";
+    pub const SORT_PATH: &str = "ZN-F212";
+    pub const NOT_SORTABLE: &str = "ZN-F213";
+    pub const FILTER_SIZE: &str = "ZN-F214";
+    pub const LIST_SIZE: &str = "ZN-F215";
+    pub const FIELD_NOT_VISIBLE: &str = "ZN-F216";
+    pub const INTERNAL: &str = "ZN-F299";
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,9 +137,65 @@ pub struct Finding {
     pub fix: Option<String>,
 }
 
-/// Validate `manifests` as one installation (dependencies resolved among them).
+impl Finding {
+    pub(crate) fn error(
+        code: &'static str,
+        module: &str,
+        pointer: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            severity: Severity::Error,
+            module: module.to_owned(),
+            pointer: pointer.into(),
+            message: message.into(),
+            fix: None,
+        }
+    }
+
+    pub(crate) fn warning(
+        code: &'static str,
+        module: &str,
+        pointer: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            severity: Severity::Warning,
+            ..Self::error(code, module, pointer, message)
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn fix(mut self, fix: impl Into<String>) -> Self {
+        self.fix = Some(fix.into());
+        self
+    }
+
+    #[must_use]
+    pub fn is_error(&self) -> bool {
+        self.severity == Severity::Error
+    }
+}
+
+/// Validate `manifests` as one new installation (dependencies resolved among them, no installed
+/// physical names).
 #[must_use]
 pub fn check(manifests: &[Manifest]) -> Vec<Finding> {
-    let _ = manifests;
-    Vec::new()
+    run(manifests, &Catalog::default()).1
+}
+
+/// Validate `manifests` against the physical names already installed, returning the registry built on
+/// the way. The registry is complete only when no finding is an error.
+pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<Finding>) {
+    let mut findings = Vec::new();
+    for manifest in manifests {
+        local::check(manifest, &mut findings);
+    }
+    let registry = crate::registry::build(manifests, catalog, &mut findings);
+    models::check(&registry, &mut findings);
+    filters::check(&registry, &mut findings);
+    findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
+    findings.dedup();
+    (registry, findings)
 }

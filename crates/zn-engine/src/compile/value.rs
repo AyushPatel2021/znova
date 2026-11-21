@@ -1,0 +1,457 @@
+//! Type checks per field kind and the conversion of filter values into bound query values.
+
+use zn_sql::query::{CmpOp, Col, Cond, Value};
+
+use super::Compiler;
+use super::date::{self, parse_date};
+use super::filter::Walk;
+use crate::check::code;
+use crate::check::names::list;
+use crate::filter::{CtxKey, FilterValue, Op};
+use crate::manifest::{EnumValue, FieldKind};
+
+/// How a stored value compares.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Class<'k> {
+    Text,
+    Enum(&'k [EnumValue]),
+    Bool,
+    Int,
+    Decimal,
+    Date,
+    Datetime,
+    /// A record id: `id`, a `ref` column, a link table's `target`.
+    Id,
+    /// `json` and `file`: only tested for a value.
+    Opaque,
+}
+
+impl<'k> Class<'k> {
+    /// The class of a column-stored kind (`ref_many` and `children` are never columns).
+    pub(crate) fn of(kind: &'k FieldKind) -> Class<'k> {
+        match kind {
+            FieldKind::String { .. }
+            | FieldKind::Text
+            | FieldKind::RichText
+            | FieldKind::Email
+            | FieldKind::Phone
+            | FieldKind::Url => Class::Text,
+            FieldKind::Bool => Class::Bool,
+            FieldKind::Int => Class::Int,
+            FieldKind::Decimal { .. } | FieldKind::Money { .. } => Class::Decimal,
+            FieldKind::Date => Class::Date,
+            FieldKind::Datetime => Class::Datetime,
+            FieldKind::Enum { values } => Class::Enum(values),
+            FieldKind::Ref { .. } | FieldKind::RefMany { .. } | FieldKind::Children { .. } => {
+                Class::Id
+            }
+            FieldKind::Json | FieldKind::File { .. } => Class::Opaque,
+        }
+    }
+
+    fn ops(self) -> &'static [Op] {
+        use Op::{Contains, Eq, Ge, Gt, IContains, In, Le, Lt, Ne, NotIn, StartsWith};
+        match self {
+            Class::Text => &[
+                Eq, Ne, Lt, Le, Gt, Ge, In, NotIn, Contains, IContains, StartsWith,
+            ],
+            Class::Int | Class::Decimal | Class::Date | Class::Datetime => {
+                &[Eq, Ne, Lt, Le, Gt, Ge, In, NotIn]
+            }
+            Class::Enum(_) | Class::Id => &[Eq, Ne, In, NotIn],
+            Class::Bool | Class::Opaque => &[Eq, Ne],
+        }
+    }
+
+    /// What a value compared with this class looks like, for messages.
+    fn expected(self) -> &'static str {
+        match self {
+            Class::Text | Class::Enum(_) => "a string",
+            Class::Bool => "true or false",
+            Class::Int | Class::Id => "a whole number (or $ctx)",
+            Class::Decimal => {
+                "a decimal such as \"12.50\" (write large or precise values as strings)"
+            }
+            Class::Date => "a date \"YYYY-MM-DD\" or $date",
+            Class::Datetime => "an RFC 3339 instant, a date or $date",
+            Class::Opaque => "null only",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Class::Text => "text",
+            Class::Enum(_) => "enum",
+            Class::Bool => "bool",
+            Class::Int => "int",
+            Class::Decimal => "decimal",
+            Class::Date => "date",
+            Class::Datetime => "datetime",
+            Class::Id => "reference",
+            Class::Opaque => "json or file",
+        }
+    }
+}
+
+/// `%`, `_` and `\` escaped with `\`, the default `LIKE` escape character.
+pub(crate) fn like_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `-?digits(.digits)?`: the canonical decimal form bound as `numeric`.
+pub(crate) fn is_decimal(s: &str) -> bool {
+    let body = s.strip_prefix('-').unwrap_or(s);
+    let (int, frac) = body.split_once('.').unwrap_or((body, "0"));
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit());
+    digits(int) && digits(frac)
+}
+
+/// RFC 3339 instant: `YYYY-MM-DDTHH:MM:SS[.fraction](Z|+HH:MM|-HH:MM)`.
+pub(crate) fn is_timestamp(s: &str) -> bool {
+    let (Some(day), Some(rest)) = (s.get(..10), s.get(10..)) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('T') else {
+        return false;
+    };
+    let two = |p: Option<&str>, max: u32| {
+        p.is_some_and(|p| {
+            p.len() == 2
+                && p.bytes().all(|c| c.is_ascii_digit())
+                && p.parse::<u32>().is_ok_and(|n| n <= max)
+        })
+    };
+    let hms = rest.get(..8);
+    let time_ok = hms.is_some_and(|t| {
+        t.as_bytes().get(2) == Some(&b':')
+            && t.as_bytes().get(5) == Some(&b':')
+            && two(t.get(0..2), 23)
+            && two(t.get(3..5), 59)
+            && two(t.get(6..8), 59)
+    });
+    let mut zone = rest.get(8..).unwrap_or("");
+    if let Some(frac) = zone.strip_prefix('.') {
+        let n = frac.bytes().take_while(u8::is_ascii_digit).count();
+        if n == 0 || n > 9 {
+            return false;
+        }
+        zone = frac.get(n..).unwrap_or("");
+    }
+    let zone_ok = zone == "Z"
+        || (zone.len() == 6
+            && matches!(zone.as_bytes().first(), Some(b'+' | b'-'))
+            && zone.as_bytes().get(3) == Some(&b':')
+            && two(zone.get(1..3), 23)
+            && two(zone.get(4..6), 59));
+    parse_date(day).is_some() && time_ok && zone_ok
+}
+
+impl Compiler<'_> {
+    /// One non-null value of `class`, or `None` with an error at `at`.
+    fn scalar(&mut self, class: Class, v: &FilterValue, at: &str) -> Option<Value> {
+        let wrong = |what: &str| format!("a {} field compares with {what}", class.name());
+        let value = match (class, v) {
+            (Class::Text, FilterValue::String(s)) => Value::Text(s.clone()),
+            (Class::Enum(values), FilterValue::String(s)) => {
+                if !values.iter().any(|e| &e.key == s) {
+                    let keys = list(values.iter().map(|e| e.key.as_str()));
+                    self.error(
+                        code::ENUM_KEY,
+                        at,
+                        format!("{s:?} is not a value of this enum"),
+                        Some(format!("use one of: {keys}")),
+                    );
+                    return None;
+                }
+                Value::Text(s.clone())
+            }
+            (Class::Bool, FilterValue::Bool(b)) => Value::Bool(*b),
+            (Class::Int | Class::Id, FilterValue::Number(n)) if n.is_i64() => {
+                Value::Int(n.as_i64()?)
+            }
+            (Class::Int | Class::Id, FilterValue::Ctx(key)) => match key {
+                CtxKey::User => Value::Int(self.ctx.user),
+                CtxKey::Company => Value::Int(self.ctx.company),
+                CtxKey::Tenant => Value::Int(self.ctx.tenant),
+                CtxKey::Companies => {
+                    self.error(
+                        code::CTX_KIND,
+                        at,
+                        "$ctx companies is a list of ids",
+                        Some("compare it with in or not_in".to_owned()),
+                    );
+                    return None;
+                }
+            },
+            (_, FilterValue::Ctx(key)) => {
+                let message = format!(
+                    "$ctx {} is an id; a {} field cannot compare with it",
+                    key.as_str(),
+                    class.name()
+                );
+                self.error(
+                    code::CTX_KIND,
+                    at,
+                    message,
+                    Some("use $ctx only with int and reference fields".to_owned()),
+                );
+                return None;
+            }
+            (Class::Decimal, FilterValue::Number(n)) if is_decimal(&n.to_string()) => {
+                Value::Decimal(n.to_string())
+            }
+            (Class::Decimal, FilterValue::String(s)) if is_decimal(s) => Value::Decimal(s.clone()),
+            (Class::Date, FilterValue::String(s)) if parse_date(s).is_some() => {
+                Value::Date(s.clone())
+            }
+            (Class::Datetime, FilterValue::String(s)) if is_timestamp(s) => {
+                Value::Timestamp(s.clone())
+            }
+            (Class::Datetime, FilterValue::String(s)) if parse_date(s).is_some() => {
+                Value::Timestamp(self.midnight(s))
+            }
+            (Class::Date | Class::Datetime, FilterValue::Date(expr)) => {
+                match date::relative(expr, self.ctx.today) {
+                    Ok(day) if matches!(class, Class::Date) => Value::Date(day.to_string()),
+                    Ok(day) => Value::Timestamp(self.midnight(&day.to_string())),
+                    Err(message) => {
+                        self.error(code::DATE_EXPR, at, message, Some("write today, or today with an offset such as today-30d, today+2w, today+1m, today-1y".to_owned()));
+                        return None;
+                    }
+                }
+            }
+            (_, FilterValue::Date(_)) => {
+                self.error(
+                    code::VALUE_TYPE,
+                    at,
+                    wrong("a value, not $date"),
+                    Some("use $date only with date and datetime fields".to_owned()),
+                );
+                return None;
+            }
+            _ => {
+                let expected = class.expected();
+                self.error(
+                    code::VALUE_TYPE,
+                    at,
+                    wrong(expected),
+                    Some(format!("use {expected}")),
+                );
+                return None;
+            }
+        };
+        Some(value)
+    }
+
+    /// `YYYY-MM-DD` at the user's local midnight, as an RFC 3339 instant.
+    pub(crate) fn midnight(&self, day: &str) -> String {
+        let off = self.ctx.utc_offset_minutes;
+        if off == 0 {
+            return format!("{day}T00:00:00Z");
+        }
+        let sign = if off < 0 { '-' } else { '+' };
+        let abs = off.unsigned_abs();
+        format!("{day}T00:00:00{sign}{:02}:{:02}", abs / 60, abs % 60)
+    }
+
+    /// The values of an `in` / `not_in` list.
+    fn values(&mut self, class: Class, v: &FilterValue, at: &str) -> Option<Vec<Value>> {
+        match v {
+            FilterValue::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                let mut ok = true;
+                for (k, item) in items.iter().enumerate() {
+                    let at = format!("{at}/{k}");
+                    if *item == FilterValue::Null {
+                        self.error(
+                            code::NULL_IN_LIST,
+                            at,
+                            "a list cannot hold null",
+                            Some(
+                                "drop null from the list and add [path, \"=\", null] in an or"
+                                    .to_owned(),
+                            ),
+                        );
+                        ok = false;
+                    } else if let Some(value) = self.scalar(class, item, &at) {
+                        out.push(value);
+                    } else {
+                        ok = false;
+                    }
+                }
+                ok.then_some(out)
+            }
+            FilterValue::Ctx(CtxKey::Companies) if matches!(class, Class::Int | Class::Id) => {
+                Some(self.ctx.companies.iter().map(|c| Value::Int(*c)).collect())
+            }
+            other => {
+                // The parser accepts only lists and $ctx companies here; a wrong class lands here.
+                self.scalar(class, other, at).map(|v| vec![v])
+            }
+        }
+    }
+
+    /// The condition `col <op> value` for a column of `class`.
+    pub(crate) fn leaf(&mut self, class: Class, col: Col, w: Walk<'_>) -> Cond {
+        let (c, at) = (w.c, w.at);
+        if !class.ops().contains(&c.op) {
+            let valid = list(class.ops().iter().map(|o| o.as_str()));
+            let message = format!(
+                "\"{}\" does not apply to a {} field",
+                c.op.as_str(),
+                class.name()
+            );
+            self.error(
+                code::OPERATOR,
+                format!("{at}/1"),
+                message,
+                Some(format!("use one of: {valid}")),
+            );
+            return Cond::False;
+        }
+        let vat = format!("{at}/2");
+        if matches!(class, Class::Datetime)
+            && let Some(cond) = self.days(&col, c, &vat)
+        {
+            return cond;
+        }
+        match (c.op, &c.value) {
+            (Op::Eq | Op::Ne, FilterValue::Null) => Cond::IsNull {
+                col,
+                negated: c.op == Op::Ne,
+            },
+            (Op::In | Op::NotIn, v) => {
+                let Some(values) = self.values(class, v, &vat) else {
+                    return Cond::False;
+                };
+                match (c.op, values.is_empty()) {
+                    (Op::In, true) => Cond::False,
+                    (_, true) => Cond::True,
+                    (Op::In, false) => Cond::In {
+                        col,
+                        values,
+                        negated: false,
+                    },
+                    // Two-valued like `!=`: a row without a value is not in the list. Added for
+                    // required columns too, which may still hold nulls while a release makes them
+                    // required.
+                    (_, false) => Cond::Or(vec![
+                        Cond::In {
+                            col: col.clone(),
+                            values,
+                            negated: true,
+                        },
+                        Cond::IsNull {
+                            col,
+                            negated: false,
+                        },
+                    ]),
+                }
+            }
+            (Op::Contains | Op::IContains | Op::StartsWith, FilterValue::String(s)) => {
+                let text = like_escape(s.as_str());
+                let pattern = if c.op == Op::StartsWith {
+                    format!("{text}%")
+                } else {
+                    format!("%{text}%")
+                };
+                Cond::Like {
+                    col,
+                    pattern,
+                    case_insensitive: c.op == Op::IContains,
+                    negated: false,
+                }
+            }
+            (Op::Contains | Op::IContains | Op::StartsWith, _) => {
+                self.error(
+                    code::VALUE_TYPE,
+                    vat,
+                    format!("\"{}\" takes a string", c.op.as_str()),
+                    Some("use a string value".to_owned()),
+                );
+                Cond::False
+            }
+            (op, v) => {
+                let Some(value) = self.scalar(class, v, &vat) else {
+                    return Cond::False;
+                };
+                Cond::Cmp {
+                    col,
+                    op: cmp(op),
+                    value,
+                }
+            }
+        }
+    }
+}
+
+fn cmp(op: Op) -> CmpOp {
+    match op {
+        Op::Ne => CmpOp::Ne,
+        Op::Lt => CmpOp::Lt,
+        Op::Le => CmpOp::Le,
+        Op::Gt => CmpOp::Gt,
+        Op::Ge => CmpOp::Ge,
+        _ => CmpOp::Eq,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_like_wildcards() {
+        assert_eq!(like_escape(r"50%_off\now"), r"50\%\_off\\now");
+        assert_eq!(like_escape("plain"), "plain");
+    }
+
+    #[test]
+    fn decimals() {
+        for ok in [
+            "0",
+            "-1",
+            "12.50",
+            "0.001",
+            "123456789012345678901234567890",
+        ] {
+            assert!(is_decimal(ok), "{ok}");
+        }
+        for bad in ["", "-", "1.", ".5", "1e5", "+1", "1.2.3", "1,5", "NaN"] {
+            assert!(!is_decimal(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn timestamps() {
+        for ok in [
+            "2026-11-20T09:30:00Z",
+            "2026-11-20T23:59:59.123456789+05:30",
+            "2026-11-20T00:00:00-08:00",
+        ] {
+            assert!(is_timestamp(ok), "{ok}");
+        }
+        for bad in [
+            "2026-11-20",
+            "2026-11-20 09:30:00Z",
+            "2026-11-20T24:00:00Z",
+            "2026-11-20T09:60:00Z",
+            "2026-11-20T09:30:00",
+            "2026-11-20T09:30:00.Z",
+            "2026-11-20T09:30:00.1234567890Z",
+            "2026-11-20T09:30:00+0530",
+            "2026-11-20T09:30:00+24:00",
+            "2026-02-30T09:30:00Z",
+            "2026-11-20T9:30:00Z",
+        ] {
+            assert!(!is_timestamp(bad), "{bad}");
+        }
+    }
+}

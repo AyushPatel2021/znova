@@ -1,0 +1,453 @@
+//! Filter to `Cond`: groups, dotted paths through relations (each hop an `Exists`), leaves.
+
+use zn_sql::Ident;
+use zn_sql::query::{Col, Cond, Exists, TableRef};
+
+use super::value::Class;
+use super::{CompileError, Compiler, Reader, and};
+use crate::check::code;
+use crate::check::names::list;
+use crate::filter::{Condition, Filter, FilterValue, Op};
+use crate::manifest::FieldKind;
+use crate::physical::{LINK_SOURCE, LINK_TARGET, SYSTEM_COLUMNS};
+use crate::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
+
+/// Most relations one path may cross (`a.b.c.d.e` crosses four).
+pub const MAX_HOPS: usize = 4;
+
+/// System columns a filter or order may name (`tenant_id` is structural, never named).
+const SYSTEM: [(&str, Class<'static>); 6] = [
+    ("id", Class::Id),
+    ("version", Class::Int),
+    ("created_at", Class::Datetime),
+    ("updated_at", Class::Datetime),
+    ("created_by", Class::Id),
+    ("updated_by", Class::Id),
+];
+
+pub(crate) enum Segment<'a> {
+    System(&'static str, Class<'static>),
+    Field(&'a Field),
+    /// Declared by a module the viewing module does not list in `depends`.
+    Hidden(&'a Field),
+    /// Failed to resolve and already reported by `zn check`.
+    Broken,
+    Unknown,
+}
+
+/// Resolve `name` on `model` as seen from module `viewer` (`None`: a caller, who sees every module).
+pub(crate) fn segment<'a>(
+    reg: &Registry,
+    model: &'a Model,
+    name: &str,
+    viewer: Option<&str>,
+) -> Segment<'a> {
+    if let Some(f) = model.field(name) {
+        match viewer {
+            Some(from) if !reg.sees(from, &f.origin.module) => Segment::Hidden(f),
+            _ => Segment::Field(f),
+        }
+    } else if let Some(&(n, class)) = SYSTEM.iter().find(|(n, _)| *n == name) {
+        Segment::System(n, class)
+    } else if model.is_broken_field(name) {
+        Segment::Broken
+    } else {
+        Segment::Unknown
+    }
+}
+
+/// Names a path may use on `model`, for fix texts.
+pub(crate) fn field_names(model: &Model) -> String {
+    let system = SYSTEM_COLUMNS.iter().copied().filter(|c| *c != "tenant_id");
+    list(model.fields().iter().map(|f| f.name.as_str()).chain(system))
+}
+
+/// The error for a field declared by a module the viewer does not depend on.
+pub(crate) fn hidden(f: &Field, viewer: &str) -> (String, String) {
+    (
+        format!(
+            "{:?} is declared by {:?}, which {viewer:?} does not list in depends",
+            f.name, f.origin.module
+        ),
+        format!("add {:?} to /module/depends of {viewer:?}", f.origin.module),
+    )
+}
+
+/// What one condition carries down its path.
+#[derive(Clone, Copy)]
+pub(crate) struct Walk<'c> {
+    pub c: &'c Condition,
+    /// Pointer of the condition in the filter.
+    pub at: &'c str,
+    pub reader: Reader<'c>,
+}
+
+impl Walk<'_> {
+    fn pat(&self) -> String {
+        format!("{}/0", self.at)
+    }
+
+    fn viewer(&self) -> Option<&str> {
+        match self.reader {
+            Reader::Declared(m) => Some(m),
+            Reader::Roles(_) => None,
+        }
+    }
+}
+
+/// One relation crossed: the row it starts from and the related model.
+struct Hop<'a> {
+    /// Alias of the row the relation starts from.
+    from: Ident,
+    target: &'a Model,
+}
+
+fn col(alias: &Ident, column: Ident) -> Col {
+    Col {
+        alias: alias.clone(),
+        column,
+    }
+}
+
+impl<'a> Compiler<'a> {
+    /// Compile a filter declared by module `declared_by` (a record rule, check constraint or
+    /// `immutable_when`) on `model` at [`super::ROOT_ALIAS`]. Declared filters are trusted: no read
+    /// checks, but they may name only fields of `declared_by` and the modules it lists in `depends`.
+    ///
+    /// # Errors
+    /// Every problem found, each with a code and a pointer into the filter.
+    pub fn filter(
+        &mut self,
+        model: ModelRef,
+        filter: &Filter,
+        declared_by: &str,
+    ) -> Result<Cond, Vec<CompileError>> {
+        let cond = self.root_filter(model, filter, Reader::Declared(declared_by));
+        self.finish(cond)
+    }
+
+    pub(crate) fn root_filter(
+        &mut self,
+        model: ModelRef,
+        filter: &Filter,
+        reader: Reader<'_>,
+    ) -> Cond {
+        match (self.model(model), self.ident(super::ROOT_ALIAS)) {
+            (Some(m), Some(root)) => {
+                if let Reader::Roles(roles) = reader
+                    && !m.allows(roles, Operation::Read)
+                {
+                    let id = m.id.clone();
+                    self.error(
+                        code::NOT_READABLE,
+                        "",
+                        format!("model {id:?} is not readable"),
+                        None,
+                    );
+                }
+                self.node(m, &root, filter, "", reader)
+            }
+            _ => Cond::False,
+        }
+    }
+
+    pub(crate) fn node(
+        &mut self,
+        model: &'a Model,
+        alias: &Ident,
+        f: &Filter,
+        at: &str,
+        reader: Reader<'_>,
+    ) -> Cond {
+        match f {
+            Filter::And(items) | Filter::Or(items) => {
+                let key = if matches!(f, Filter::And(_)) {
+                    "and"
+                } else {
+                    "or"
+                };
+                let parts: Vec<Cond> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        self.node(model, alias, item, &format!("{at}/{key}/{i}"), reader)
+                    })
+                    .collect();
+                match (key, parts.len()) {
+                    ("and", 0) => Cond::True,
+                    (_, 0) => Cond::False,
+                    (_, 1) => parts.into_iter().next().unwrap_or(Cond::False),
+                    ("and", _) => Cond::And(parts),
+                    _ => Cond::Or(parts),
+                }
+            }
+            // Two-valued: the renderer emits `(inner) IS NOT TRUE`, so rows where `inner` is unknown
+            // (a null compared) match the negation.
+            Filter::Not(inner) => Cond::Not(Box::new(self.node(
+                model,
+                alias,
+                inner,
+                &format!("{at}/not"),
+                reader,
+            ))),
+            Filter::Cond(c) => {
+                let segments: Vec<&str> = c.path.split('.').collect();
+                let w = Walk { c, at, reader };
+                if segments.len() > MAX_HOPS + 1 {
+                    let message = format!("{:?} crosses more than {MAX_HOPS} relations", c.path);
+                    self.error(
+                        code::PATH_DEPTH,
+                        w.pat(),
+                        message,
+                        Some("filter on a closer model, or split the query".to_owned()),
+                    );
+                    return Cond::False;
+                }
+                self.path(model, alias, &segments, w)
+            }
+        }
+    }
+
+    fn path(&mut self, model: &'a Model, alias: &Ident, segments: &[&str], w: Walk<'_>) -> Cond {
+        let Some((&name, rest)) = segments.split_first() else {
+            return Cond::False;
+        };
+        let field = match segment(self.reg, model, name, w.viewer()) {
+            Segment::Broken => return Cond::False,
+            Segment::Unknown => {
+                let valid = field_names(model);
+                self.error(
+                    code::UNKNOWN_FIELD,
+                    w.pat(),
+                    format!("{:?} has no field {name:?}", model.id),
+                    Some(format!("use one of: {valid}")),
+                );
+                return Cond::False;
+            }
+            Segment::Hidden(f) => {
+                let (message, fix) = hidden(f, w.viewer().unwrap_or_default());
+                self.error(code::FIELD_NOT_VISIBLE, w.pat(), message, Some(fix));
+                return Cond::False;
+            }
+            Segment::System(column, class) => {
+                if !rest.is_empty() {
+                    self.not_a_relation(name, w);
+                    return Cond::False;
+                }
+                let Some(column) = self.ident(column) else {
+                    return Cond::False;
+                };
+                return self.leaf(class, col(alias, column), w);
+            }
+            Segment::Field(f) => f,
+        };
+        if field.secret && matches!(w.reader, Reader::Roles(_)) {
+            self.error(
+                code::NOT_READABLE,
+                w.pat(),
+                format!("{name:?} is secret and cannot be filtered on"),
+                None,
+            );
+            return Cond::False;
+        }
+        if field.compute.as_ref().is_some_and(|k| !k.store) {
+            self.error(
+                code::NOT_STORED,
+                w.pat(),
+                format!("{name:?} is computed on read and not stored"),
+                Some("store the compute (store: true) to filter on it".to_owned()),
+            );
+            return Cond::False;
+        }
+        self.field_path(alias, field, rest, w)
+    }
+
+    fn not_a_relation(&mut self, name: &str, w: Walk<'_>) {
+        let message = format!("{name:?} is not a relation, so the path cannot continue past it");
+        self.error(code::NOT_A_RELATION, w.pat(), message, None);
+    }
+
+    /// The rest of a path that starts at a declared field.
+    fn field_path(&mut self, alias: &Ident, field: &'a Field, rest: &[&str], w: Walk<'_>) -> Cond {
+        let target = field.target.and_then(|t| self.reg.get(t));
+        let hop = |target| Hop {
+            from: alias.clone(),
+            target,
+        };
+        match (&field.kind, rest, target, &field.storage) {
+            (FieldKind::RefMany { .. }, _, Some(target), Storage::Link(link)) => {
+                self.link(&hop(target), link, rest, w)
+            }
+            (FieldKind::Children { inverse, .. }, _, Some(target), _) => {
+                self.children(&hop(target), inverse, rest, w)
+            }
+            (FieldKind::Ref { .. }, [] | ["id"], _, Storage::Column(c)) => {
+                self.leaf(Class::Id, col(alias, c.clone()), w)
+            }
+            (FieldKind::Ref { .. }, _, Some(target), Storage::Column(c)) => {
+                let Some((a, id)) = self.next_alias().zip(self.ident("id")) else {
+                    return Cond::False;
+                };
+                let inner = self.path(target, &a, rest, w);
+                let filter = self.guard(target, &a, inner, w);
+                exists(
+                    &target.table,
+                    &a,
+                    vec![(col(&a, id), col(alias, c.clone()))],
+                    filter,
+                )
+            }
+            (kind, [], _, Storage::Column(c)) => {
+                self.leaf(Class::of(kind), col(alias, c.clone()), w)
+            }
+            (_, [_, ..], _, _) => {
+                self.not_a_relation(&field.name, w);
+                Cond::False
+            }
+            _ => Cond::False, // a target that failed to resolve, already reported
+        }
+    }
+
+    /// Restrict related rows to those the caller may read; declared filters see every row.
+    fn guard(&mut self, target: &'a Model, alias: &Ident, inner: Cond, w: Walk<'_>) -> Cond {
+        let Reader::Roles(roles) = w.reader else {
+            return inner;
+        };
+        if !target.allows(roles, Operation::Read) {
+            let id = target.id.clone();
+            self.error(
+                code::NOT_READABLE,
+                w.pat(),
+                format!("the path reaches {id:?}, which is not readable"),
+                None,
+            );
+            return Cond::False;
+        }
+        let visible = self.rules_at(target, alias, roles, Operation::Read);
+        and(vec![visible, inner])
+    }
+
+    /// `ref_many`: through the link table, then into the target. A caller sees only links to target
+    /// rows it may read.
+    fn link(&mut self, hop: &Hop<'a>, link: &Ident, rest: &[&str], w: Walk<'_>) -> Cond {
+        let (Some(l), Some(source), Some(tcol), Some(id)) = (
+            self.next_alias(),
+            self.ident(LINK_SOURCE),
+            self.ident(LINK_TARGET),
+            self.ident("id"),
+        ) else {
+            return Cond::False;
+        };
+        let join = vec![(col(&l, source), col(&hop.from, id.clone()))];
+        let target_col = col(&l, tcol);
+        let leaf = matches!(rest, [] | ["id"]);
+        let found = if leaf {
+            self.many(&l, link, join, target_col.clone(), w)
+        } else {
+            Cond::Exists(Box::new(Exists {
+                from: TableRef {
+                    table: link.clone(),
+                    alias: l.clone(),
+                },
+                join,
+                filter: Cond::True,
+            }))
+        };
+        if leaf && matches!(w.reader, Reader::Declared(_)) {
+            return found;
+        }
+        let Some(t) = self.next_alias() else {
+            return Cond::False;
+        };
+        let inner = if leaf {
+            Cond::True
+        } else {
+            self.path(hop.target, &t, rest, w)
+        };
+        let filter = self.guard(hop.target, &t, inner, w);
+        if leaf && filter == Cond::True {
+            return found;
+        }
+        let into_target = exists(
+            &hop.target.table,
+            &t,
+            vec![(col(&t, id), target_col)],
+            filter,
+        );
+        and_into_exists(found, into_target)
+    }
+
+    /// `children`: the target rows whose inverse reference points here.
+    fn children(&mut self, hop: &Hop<'a>, inverse: &str, rest: &[&str], w: Walk<'_>) -> Cond {
+        let Some(inv) = hop.target.field(inverse).and_then(Field::column).cloned() else {
+            return Cond::False; // reported by zn check
+        };
+        let (Some(a), Some(id)) = (self.next_alias(), self.ident("id")) else {
+            return Cond::False;
+        };
+        let join = vec![(col(&a, inv), col(&hop.from, id.clone()))];
+        if rest.is_empty() || rest == ["id"] {
+            let guarded = self.guard(hop.target, &a, Cond::True, w);
+            let cond = self.many(&a, &hop.target.table, join, col(&a, id), w);
+            return and_into_exists(cond, guarded);
+        }
+        let inner = self.path(hop.target, &a, rest, w);
+        let filter = self.guard(hop.target, &a, inner, w);
+        exists(&hop.target.table, &a, join, filter)
+    }
+
+    /// A multi-valued relation compared as a whole: `= null` has none, `= 5` / `in` contains,
+    /// `!= 5` / `not_in` does not contain.
+    fn many(
+        &mut self,
+        a: &Ident,
+        table: &Ident,
+        join: Vec<(Col, Col)>,
+        col: Col,
+        w: Walk<'_>,
+    ) -> Cond {
+        let c = w.c;
+        let (negated, op) = match (c.op, &c.value) {
+            (Op::Eq, FilterValue::Null) => (true, Op::Ne),
+            (Op::Ne, FilterValue::Null) => (false, Op::Ne),
+            (Op::Ne, _) => (true, Op::Eq),
+            (Op::NotIn, _) => (true, Op::In),
+            (op, _) => (false, op),
+        };
+        let probe = Condition { op, ..c.clone() };
+        let filter = if probe.value == FilterValue::Null {
+            Cond::True
+        } else {
+            self.leaf(Class::Id, col, Walk { c: &probe, ..w })
+        };
+        let found = exists(table, a, join, filter);
+        if negated {
+            Cond::Not(Box::new(found))
+        } else {
+            found
+        }
+    }
+}
+
+fn exists(table: &Ident, alias: &Ident, join: Vec<(Col, Col)>, filter: Cond) -> Cond {
+    Cond::Exists(Box::new(Exists {
+        from: TableRef {
+            table: table.clone(),
+            alias: alias.clone(),
+        },
+        join,
+        filter,
+    }))
+}
+
+/// Add `extra` to the filter of the `Exists` inside `cond` (possibly under one `Not`).
+fn and_into_exists(cond: Cond, extra: Cond) -> Cond {
+    match cond {
+        Cond::Exists(mut e) => {
+            e.filter = and(vec![std::mem::replace(&mut e.filter, Cond::True), extra]);
+            Cond::Exists(e)
+        }
+        Cond::Not(inner) => Cond::Not(Box::new(and_into_exists(*inner, extra))),
+        other => other,
+    }
+}
