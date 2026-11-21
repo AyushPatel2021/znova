@@ -281,12 +281,18 @@ fn orders_need_a_scope_and_end_in_id() {
         order(
             m,
             "sales:order",
-            &[("customer", false), ("created_at", true)]
+            &[("currency", false), ("created_at", true)]
         ),
         Ok(
-            "t0.customer ASC NULLS LAST, t0.created_at DESC NULLS LAST, t0.id ASC NULLS LAST"
+            "t0.currency ASC NULLS LAST, t0.created_at DESC NULLS LAST, t0.id ASC NULLS LAST"
                 .to_owned()
         )
+    );
+    // Contacts of other companies are out of everyone's reach, so the order of customer ids would
+    // disclose them.
+    assert_eq!(
+        order(m, "sales:order", &[("customer", false)]),
+        Err(vec![(code::NOT_READABLE, "/0/field".to_owned())])
     );
     assert_eq!(
         order(
@@ -308,4 +314,167 @@ fn orders_need_a_scope_and_end_in_id() {
             (code::NOT_READABLE, "/4/field".to_owned()),
         ])
     );
+}
+
+#[test]
+fn caller_conditions_on_a_ref_treat_hidden_targets_as_empty() {
+    let reg = registry();
+    let user = |filter: Json| {
+        scoped(
+            &reg,
+            &["sales:user"],
+            "sales:order",
+            Operation::Read,
+            Some(&filter),
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"))
+    };
+    let rules = "EXISTS(contacts_contact t1 ON t1.id = t0.customer WHERE t1.owner = 7)";
+    let seen = "EXISTS(contacts_contact t2 ON t2.id = t0.customer WHERE (t2.company IN [3, 4] AND t2.owner = 7))";
+    // Positive comparisons hold only on a readable customer.
+    assert_eq!(
+        user(json!(["customer", "=", 5])),
+        format!("({rules} AND ({seen} AND t0.customer = 5))")
+    );
+    assert_eq!(
+        user(json!(["customer.id", "in", [5, 6]])),
+        format!("({rules} AND ({seen} AND t0.customer IN [5, 6]))")
+    );
+    // Empty, and the two-valued negations, also hold on a hidden customer.
+    assert_eq!(
+        user(json!(["customer", "=", null])),
+        format!("({rules} AND (t0.customer IS NULL OR NOT {seen}))")
+    );
+    assert_eq!(
+        user(json!(["customer", "!=", 5])),
+        format!("({rules} AND (t0.customer != 5 OR NOT {seen}))")
+    );
+    assert_eq!(
+        user(json!(["customer", "!=", null])),
+        format!("({rules} AND ({seen} AND t0.customer IS NOT NULL))")
+    );
+    // A target without read rules needs no guard: its foreign key keeps every id readable.
+    assert_eq!(
+        user(json!(["currency", "=", 2])),
+        format!("({rules} AND t0.currency = 2)")
+    );
+    assert_eq!(
+        user(json!(["customer", "not_in", [5]])),
+        format!("({rules} AND ((t0.customer NOT IN [5] OR t0.customer IS NULL) OR NOT {seen}))")
+    );
+    // `not` negates the guarded condition as a whole (two-valued: `IS NOT TRUE`).
+    assert_eq!(
+        user(json!({"not": ["customer", "=", 5]})),
+        format!("({rules} AND NOT ({seen} AND t0.customer = 5))")
+    );
+    assert_eq!(
+        user(json!({"not": ["customer", "=", null]})),
+        format!("({rules} AND NOT (t0.customer IS NULL OR NOT {seen}))")
+    );
+    // Constant lists need no guard.
+    assert_eq!(user(json!(["customer", "in", []])), "FALSE");
+    assert_eq!(user(json!(["customer", "not_in", []])), rules);
+    // A context value is compared like any id.
+    assert_eq!(
+        user(json!(["customer", "=", {"$ctx": "user"}])),
+        format!("({rules} AND ({seen} AND t0.customer = 7))")
+    );
+    // Through a hop: the order is cut to readable orders, then its customer guarded inside.
+    let line = |filter: Json| {
+        scoped(
+            &reg,
+            &["sales:user"],
+            "sales:order_line",
+            Operation::Read,
+            Some(&filter),
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"))
+    };
+    assert_eq!(
+        line(json!(["order.customer", "=", 5])),
+        "EXISTS(sales_order t1 ON t1.id = t0.order WHERE (EXISTS(contacts_contact t3 ON t3.id = t1.customer WHERE t3.owner = 7) AND (EXISTS(contacts_contact t2 ON t2.id = t1.customer WHERE (t2.company IN [3, 4] AND t2.owner = 7)) AND t1.customer = 5)))"
+    );
+    // Declared filters are trusted.
+    assert_eq!(
+        compile(&reg, "sales:order", &json!(["customer", "=", 5]), "sales"),
+        "t0.customer = 5"
+    );
+}
+
+#[test]
+fn a_ref_to_an_unreadable_model_compares_as_empty() {
+    // Without the right on currencies, every currency of an order is hidden from a salesperson.
+    let mut manifests = common::all_json();
+    for m in &mut manifests {
+        if let Some(access) = m.get_mut("access").and_then(Json::as_array_mut) {
+            access.retain(|a| a["model"] != "sales:currency");
+        }
+    }
+    let manifests: Vec<_> = manifests.into_iter().map(common::manifest).collect();
+    let reg = Registry::load(&manifests, &zn_engine::physical::Catalog::default())
+        .unwrap_or_else(|f| panic!("{f:?}"));
+    let user = |filter: Json| {
+        scoped(
+            &reg,
+            &["sales:user"],
+            "sales:order",
+            Operation::Read,
+            Some(&filter),
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"))
+    };
+    let rules = "EXISTS(contacts_contact t1 ON t1.id = t0.customer WHERE t1.owner = 7)";
+    assert_eq!(user(json!(["currency", "=", 2])), "FALSE");
+    assert_eq!(user(json!(["currency", "=", null])), rules);
+    assert_eq!(user(json!(["currency", "!=", 2])), rules);
+    assert_eq!(user(json!(["currency", "in", []])), "FALSE");
+}
+
+#[test]
+fn grouping_on_a_ref_needs_every_target_readable() {
+    let reg = registry();
+    let ctx = ctx();
+    let set = reg.role_set(["sales:manager"]);
+    let mut c = Compiler::new(&reg, &ctx);
+    let model = handle(&reg, "sales:order");
+    let Ok(Access::Allow(scope)) = c.scope(model, &set, Operation::Read, None) else {
+        panic!("the manager reads orders");
+    };
+    let field = |name: &str| {
+        reg.get(model)
+            .and_then(|m| m.field(name))
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    assert!(c.sees_every_target_of(&scope, field("currency")));
+    assert!(!c.sees_every_target_of(&scope, field("customer")));
+    assert!(!c.sees_every_target_of(&scope, field("lines")), "not a ref");
+    let line_currency = reg
+        .model("sales:order_line")
+        .and_then(|m| m.field("currency"))
+        .unwrap_or_else(|| panic!("line currency"));
+    assert!(
+        !c.sees_every_target_of(&scope, line_currency),
+        "a field of another model"
+    );
+    // The probes leave no errors behind.
+    assert!(c.order(&scope, &[]).is_ok());
+}
+
+#[test]
+fn zn_check_refuses_a_reference_in_a_default_order() {
+    let mut manifests = common::all_json();
+    for m in &mut manifests {
+        let models = m.get_mut("models").and_then(Json::as_array_mut);
+        for model in models.into_iter().flatten() {
+            if model["id"] == "sales:order" {
+                model["order"] = json!([{"field": "customer"}, {"field": "number"}]);
+            }
+        }
+    }
+    let manifests: Vec<_> = manifests.into_iter().map(common::manifest).collect();
+    let found = Registry::load(&manifests, &zn_engine::physical::Catalog::default())
+        .err()
+        .unwrap_or_default();
+    let codes: Vec<(&str, &str)> = found.iter().map(|f| (f.code, f.pointer.as_str())).collect();
+    assert_eq!(codes, [(code::REF_ORDER, "/models/1/order/0/field")]);
 }

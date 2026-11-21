@@ -340,8 +340,19 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   grant rules, or TRUE when it has none. No such role means deny. Reason: access is monotonic, so
   adding a role never removes rows, and no "see everything" workaround rule is needed for managers.
   A caller may filter or sort only on fields it can read: every model on a path readable, no secret
-  field, and related rows (also `ref_many` targets) cut by their own read rules. Declared filters
-  (rules, constraints) are trusted and skip these read checks.
+  field, and related rows (also `ref_many` targets) cut by their own read rules. A caller's condition
+  on a `ref` value treats a target it cannot read as empty: positive comparisons also need the
+  target readable (`EXISTS` under its read rules), and so does `!= null`, while `= null`, `!=` a
+  value and `not_in` also hold on a hidden target; a target with no read rule for the caller needs no
+  guard (its foreign key keeps every id readable). The `ref` value belongs to the caller's readable
+  model, so comparing it (also as `customer.id`) is allowed even when the target model is unreadable
+  (it then compares as empty); a dotted path to any other field of the target reads the target and
+  needs that model readable (`ZN-F209`). Sorting on a `ref` needs every
+  target readable (`ZN-F209` otherwise), since the order of hidden ids would show, so a default
+  order may not name a `ref` (`ZN-E175`); a channel grouping on a `ref` asks
+  `Compiler::sees_every_target_of` first. Reason: no channel may disclose an id the caller cannot
+  read, by value, by comparison or by position. Declared filters (rules, constraints) are trusted and
+  skip these read checks.
 - Tenant isolation proven five ways: composite FKs, FORCE RLS, a compiler tenant check on every
   statement, a runtime per-row check, and a two-tenant canary suite.
 - Third-party modules run in sandboxed runner processes, never in the core process.

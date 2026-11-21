@@ -102,7 +102,7 @@ struct Hop<'a> {
     target: &'a Model,
 }
 
-fn col(alias: &Ident, column: Ident) -> Col {
+pub(crate) fn col(alias: &Ident, column: Ident) -> Col {
     Col {
         alias: alias.clone(),
         column,
@@ -282,7 +282,8 @@ impl<'a> Compiler<'a> {
                 self.children(&hop(target), inverse, rest, w)
             }
             (FieldKind::Ref { .. }, [] | ["id"], _, Storage::Column(c)) => {
-                self.leaf(Class::Id, col(alias, c.clone()), w)
+                let leaf = self.leaf(Class::Id, col(alias, c.clone()), w);
+                self.ref_leaf(target, col(alias, c.clone()), leaf, w)
             }
             (FieldKind::Ref { .. }, _, Some(target), Storage::Column(c)) => {
                 let Some((a, id)) = self.next_alias().zip(self.ident("id")) else {
@@ -429,7 +430,7 @@ impl<'a> Compiler<'a> {
     }
 }
 
-fn exists(table: &Ident, alias: &Ident, join: Vec<(Col, Col)>, filter: Cond) -> Cond {
+pub(crate) fn exists(table: &Ident, alias: &Ident, join: Vec<(Col, Col)>, filter: Cond) -> Cond {
     Cond::Exists(Box::new(Exists {
         from: TableRef {
             table: table.clone(),

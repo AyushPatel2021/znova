@@ -153,12 +153,21 @@ impl Models<'_, '_> {
     fn order(&mut self) {
         let base = format!("{}/order", self.base());
         for (k, term) in self.model.order.iter().enumerate() {
-            if self.model.field(&term.field).is_some_and(|f| f.secret) {
+            let field = self.model.field(&term.field);
+            if field.is_some_and(|f| f.secret) {
                 self.error(
                     code::SECRET_MISUSE,
                     format!("{base}/{k}/field"),
                     format!("default order uses the secret field {:?}", term.field),
                     "sort on a field that is not secret".to_owned(),
+                );
+            }
+            if field.is_some_and(|f| matches!(f.kind, FieldKind::Ref { .. })) {
+                self.error(
+                    code::REF_ORDER,
+                    format!("{base}/{k}/field"),
+                    format!("default order uses the reference {:?}: callers who cannot read every record it points at may not sort on it", term.field),
+                    "sort on a text, number, date, enum or bool field of this model".to_owned(),
                 );
             }
         }

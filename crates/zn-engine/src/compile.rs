@@ -8,7 +8,10 @@
 //!   access rules and the caller's own filter together, and [`Compiler::order`] takes the [`Scope`] it
 //!   returns. A caller may filter or sort only on fields it can read: every model along a path must be
 //!   readable and no field may be secret; related rows are also cut to those its record rules let it
-//!   read. Caller filters are capped in size ([`MAX_FILTER_NODES`], [`MAX_LIST_VALUES`]).
+//!   read, and a `ref` value naming a target it cannot read compares as empty. Sorting on a `ref`
+//!   needs every target readable, and a channel grouping on a `ref` must ask
+//!   [`Compiler::sees_every_target_of`] first. Caller filters are capped in size
+//!   ([`MAX_FILTER_NODES`], [`MAX_LIST_VALUES`]).
 //! - Declared filters (record rules, constraints, `immutable_when`) are trusted and compile through
 //!   [`Compiler::filter`] with the declaring module: no read checks, but they see only fields declared
 //!   by that module or the modules it lists in `depends`.
@@ -21,6 +24,7 @@ mod days;
 mod filter;
 mod limits;
 mod order;
+mod refs;
 mod value;
 
 use std::fmt;

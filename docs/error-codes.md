@@ -122,7 +122,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-F206` | `$date` expression is invalid or out of range | Write `today`, `today-30d`, `today+1m`, ... (units d w m y) |
 | `ZN-F207` | `$ctx` value does not fit the field or operator | Use `$ctx` ids with int and reference fields; `companies` with `in` |
 | `ZN-F208` | Field is computed on read and not stored | Store the compute to filter or sort on it |
-| `ZN-F209` | Field or model is not readable by the caller (or secret) | Filter and sort only on readable fields |
+| `ZN-F209` | Field or model is not readable by the caller (or secret), or the caller sorts on a reference whose targets it cannot all read | Filter and sort only on readable fields; filter on such a reference instead of sorting on it |
 | `ZN-F210` | Path crosses more than four relations | Filter on a closer model |
 | `ZN-F211` | `in` list holds null | Drop null; add `= null` in an `or` |
 | `ZN-F212` | Sort on a related path | Sort on a field of the model |
@@ -131,6 +131,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-E116` | Two fields map to the same physical column or link table | Rename one field |
 | `ZN-E173` | Two record rules on one model share a name | Give each rule its own name |
 | `ZN-E174` | Warning: a module grants rights to a role it does not own | Grant only own roles, or confirm the intent |
+| `ZN-E175` | A model's default `order` sorts on a reference: a caller who cannot read every record it points at may not sort on it (`ZN-F209`), and a default order must work for every caller | Sort on a text, number, date, enum or bool field of the model |
 | `ZN-F214` | Caller filter has too many groups and conditions | Simplify the filter |
 | `ZN-F215` | Caller filter list, or all its lists, hold too many values | Split the request |
 | `ZN-F216` | Declared filter names a field of a module not in `depends` | Add that module to `depends` |

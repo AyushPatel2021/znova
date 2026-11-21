@@ -368,3 +368,19 @@ impl Operation {
         }
     }
 }
+
+#[cfg(test)]
+impl Registry {
+    /// A model to change in a unit test, for states `zn check` would refuse.
+    pub(crate) fn model_mut(&mut self, model: ModelRef) -> Option<&mut Model> {
+        self.models.get_mut(model.0)
+    }
+}
+
+#[cfg(test)]
+impl Model {
+    /// The record rules, to break one in a unit test.
+    pub(crate) fn rules_mut(&mut self) -> &mut Vec<Rule> {
+        &mut self.rules
+    }
+}

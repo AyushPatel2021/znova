@@ -94,6 +94,7 @@ pub mod code {
     pub const NO_ACCESS: &str = "ZN-E172";
     pub const DUPLICATE_RULE: &str = "ZN-E173";
     pub const FOREIGN_ROLE_ACCESS: &str = "ZN-E174";
+    pub const REF_ORDER: &str = "ZN-E175";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";

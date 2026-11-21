@@ -428,3 +428,36 @@ fn aggregate_errors() {
 }
 
 mod writes;
+
+#[test]
+fn a_hidden_reference_compares_as_empty() {
+    // The engine's `!=` on a reference whose target the caller may not read: the comparison, or a
+    // target outside the read rules. A NULL reference makes the EXISTS false, so the negation holds.
+    let hidden = Cond::Exists(Box::new(Exists {
+        from: table("demo_unit", "t1"),
+        join: vec![(col("t1", "id"), col("l", "unit"))],
+        filter: cmp_at("t1", "owner", Value::Int(7)),
+    }));
+    let (sql, params) = where_of(Cond::Or(vec![
+        cmp("unit", CmpOp::Ne, Value::Int(5)),
+        Cond::Not(Box::new(hidden)),
+    ]));
+    assert_eq!(
+        sql,
+        concat!(
+            r#" AND ("l"."unit" IS DISTINCT FROM $2::int8 OR (EXISTS (SELECT 1 FROM "demo_unit" "#,
+            r#"AS "t1" WHERE "t1"."tenant_id" = $1::int8 AND "t1"."tenant_id" = "l"."tenant_id" "#,
+            r#"AND "t1"."id" = "l"."unit" "#,
+            r#"AND "t1"."owner" = $3::int8)) IS NOT TRUE)"#
+        )
+    );
+    assert_eq!(params, [Some(Value::Int(5)), Some(Value::Int(7))]);
+}
+
+fn cmp_at(alias: &str, c: &str, v: Value) -> Cond {
+    Cond::Cmp {
+        col: col(alias, c),
+        op: CmpOp::Eq,
+        value: v,
+    }
+}

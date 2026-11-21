@@ -13,7 +13,8 @@ use crate::registry::{Model, ModelRef, Operation};
 impl Compiler<'_> {
     /// Sort for a caller: `terms` (or the model's default order when empty) on the scope's model at
     /// [`super::ROOT_ALIAS`], each field readable by the scope's roles. Nulls sort last in both
-    /// directions, and the order always ends in `id`.
+    /// directions, and the order always ends in `id`. A `ref` term of the default order is left out
+    /// for a caller who cannot read every record it points at; asked for explicitly, it is refused.
     ///
     /// # Errors
     /// Unknown, related, unsortable, unstored or unreadable fields, with pointers `/<index>/field`.
@@ -50,7 +51,10 @@ impl Compiler<'_> {
                 None,
             );
         }
-        let terms = if terms.is_empty() { &m.order } else { terms };
+        // The model's default order never fails a caller: a term it may not sort on is left out
+        // (`zn check` refuses references there, ZN-E175, so this only guards older manifests).
+        let default = terms.is_empty();
+        let terms = if default { &m.order } else { terms };
         let mut out = Vec::with_capacity(terms.len() + 1);
         for (k, term) in terms.iter().enumerate() {
             let at = format!("/{k}/field");
@@ -59,7 +63,7 @@ impl Compiler<'_> {
                 self.error(code::SORT_PATH, at, format!("cannot sort on the related path {name:?}"), Some("sort on a field of this model; store the related value with a compute to sort on it".to_owned()));
                 continue;
             }
-            let Some(column) = self.sort_column(m, name, &at, reader) else {
+            let Some(column) = self.sort_column(m, name, &at, reader, default) else {
                 continue;
             };
             out.push(OrderBy {
@@ -81,13 +85,15 @@ impl Compiler<'_> {
         self.finish(out)
     }
 
-    /// The column to sort on for field `name`, or `None` with an error at `at`.
+    /// The column to sort on for field `name`, or `None` with an error at `at` (none for a reference
+    /// of the `default` order the caller may not sort on: that term is left out).
     fn sort_column(
         &mut self,
         m: &Model,
         name: &str,
         at: &str,
         reader: Reader<'_>,
+        default: bool,
     ) -> Option<Ident> {
         let viewer = match reader {
             Reader::Declared(module) => Some(module),
@@ -135,6 +141,20 @@ impl Compiler<'_> {
             );
             return None;
         }
+        if let (Reader::Roles(roles), FieldKind::Ref { .. }, Some(column)) =
+            (reader, &f.kind, f.column())
+            && !self.sees_every_target(f, column, roles)
+        {
+            if default {
+                return None;
+            }
+            let message = format!(
+                "{name:?} may point at records you cannot read, and sorting on it would reveal their order"
+            );
+            let fix = "filter on it instead, or sort on another field".to_owned();
+            self.error(code::NOT_READABLE, at, message, Some(fix));
+            return None;
+        }
         let column = f.column().cloned();
         if column.is_none() {
             let fix = "store the compute (store: true) to sort on it".to_owned();
@@ -146,5 +166,106 @@ impl Compiler<'_> {
             );
         }
         column
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile::{Access, Ctx, Date};
+    use crate::manifest::Manifest;
+    use crate::physical::Catalog;
+    use crate::registry::Registry;
+
+    fn registry() -> Registry {
+        let manifests: Vec<Manifest> = [
+            include_str!("../../tests/fixtures/contacts.json"),
+            include_str!("../../tests/fixtures/sales.json"),
+        ]
+        .into_iter()
+        .filter_map(|src| serde_json::from_str(src).ok())
+        .collect();
+        Registry::load(&manifests, &Catalog::default()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_default_order_term_the_caller_may_not_sort_on_is_left_out() {
+        // A state `zn check` refuses (ZN-E175), so only an older manifest could hold it.
+        let mut reg = registry();
+        let Some(order) = reg.model("sales:order").map(Model::handle) else {
+            panic!("fixtures");
+        };
+        if let Some(m) = reg.model_mut(order) {
+            m.order = ["customer", "currency"]
+                .into_iter()
+                .map(|f| OrderTerm {
+                    field: f.to_owned(),
+                    desc: true,
+                })
+                .collect();
+        }
+        let ctx = Ctx {
+            user: 7,
+            company: 3,
+            companies: vec![3, 4],
+            tenant: 1,
+            today: Date::UNIX_EPOCH,
+            utc_offset_minutes: 0,
+        };
+        let roles = reg.role_set(["sales:user"]);
+        let mut c = Compiler::new(&reg, &ctx);
+        let Ok(Access::Allow(scope)) = c.scope(order, &roles, Operation::Read, None) else {
+            panic!("the salesperson reads orders");
+        };
+        let columns = |o: Vec<OrderBy>| -> Vec<(String, bool)> {
+            o.iter()
+                .map(|t| (t.col.column.as_str().to_owned(), t.dir == Dir::Desc))
+                .collect()
+        };
+        assert_eq!(
+            c.order(&scope, &[]).map(columns).map_err(|e| e.len()),
+            Ok(vec![
+                ("currency".to_owned(), true),
+                ("id".to_owned(), false)
+            ])
+        );
+    }
+
+    #[test]
+    fn a_target_rule_that_does_not_compile_fails_closed() {
+        // `own_company` broken so that it still reduces to TRUE, but with an error.
+        let mut reg = registry();
+        let (Some(contact), Some(order)) = (
+            reg.model("contacts:contact").map(Model::handle),
+            reg.model("sales:order").map(Model::handle),
+        ) else {
+            panic!("fixtures");
+        };
+        let broken: crate::filter::Filter =
+            serde_json::from_value(serde_json::json!({"or": [["nope", "=", 1], {"and": []}]}))
+                .unwrap_or_else(|e| panic!("{e}"));
+        if let Some(m) = reg.model_mut(contact) {
+            for rule in m.rules_mut().iter_mut().filter(|r| r.name == "own_company") {
+                rule.filter = broken.clone();
+            }
+        }
+        let ctx = Ctx {
+            user: 7,
+            company: 3,
+            companies: vec![3, 4],
+            tenant: 1,
+            today: Date::UNIX_EPOCH,
+            utc_offset_minutes: 0,
+        };
+        let roles = reg.role_set(["sales:manager"]);
+        let mut c = Compiler::new(&reg, &ctx);
+        let Ok(Access::Allow(scope)) = c.scope(order, &roles, Operation::Read, None) else {
+            panic!("the manager reads orders");
+        };
+        let Some(customer) = reg.get(order).and_then(|m| m.field("customer")) else {
+            panic!("customer");
+        };
+        assert!(!c.sees_every_target_of(&scope, customer));
+        assert!(c.errors.is_empty(), "the probe keeps its errors to itself");
     }
 }

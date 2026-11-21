@@ -76,6 +76,17 @@ frontend exists, and are listed here before the backend is declared done:
 6. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
    client, then `zn ui`; then the held UI-realtime functions.
 
+## Engine contract changes during batch B
+
+- Caller conditions on a `ref` treat an unreadable target as empty; sorting on a `ref` needs every
+  target readable, default orders may not name one (`ZN-E175`). Recorded in decisions 7.
+  Follow-ups: grouping on a `ref` lives in the server (`records/group.rs` on PR #6), which blanks
+  hidden keys after the fact, so each hidden id keeps its own group; PR #6 (N1) makes it call
+  `sees_every_target_of` for every `ref` group key and refuse `ref` measures; an engine aggregate
+  compile, when it comes, must do the same. Record reads must return null for a hidden `ref` on
+  every channel (PR #6 adds this for the HTTP API). `created_by`/`updated_by` are user ids compared
+  and sorted without a guard: guard them like refs once module `base` gives users read rules.
+
 ## Decisions made during batch A reviews (recorded or to record on merge)
 
 - Access is monotonic: adding a role never removes rows (engine branch records it in decisions.md).
