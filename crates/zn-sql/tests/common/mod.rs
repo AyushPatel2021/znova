@@ -5,7 +5,7 @@ use zn_sql::Ident;
 use zn_sql::query::{Col, Cond, Select, TableRef, TenantId, Value};
 
 /// Two tenants, row-level security forced on both tables with the policy the schema planner emits.
-pub const SETUP: &str = r#"
+const SCHEMA: &str = r#"
 CREATE TABLE demo_group (
   tenant_id bigint NOT NULL,
   id bigint GENERATED ALWAYS AS IDENTITY,
@@ -35,14 +35,10 @@ CREATE TABLE demo_item (
 );
 ALTER TABLE demo_group ENABLE ROW LEVEL SECURITY;
 ALTER TABLE demo_group FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenant ON demo_group
-  USING (tenant_id = (SELECT NULLIF(current_setting('zn.tenant_id', true), '')::bigint))
-  WITH CHECK (tenant_id = (SELECT NULLIF(current_setting('zn.tenant_id', true), '')::bigint));
+CREATE POLICY tenant ON demo_group USING ({policy}) WITH CHECK ({policy});
 ALTER TABLE demo_item ENABLE ROW LEVEL SECURITY;
 ALTER TABLE demo_item FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenant ON demo_item
-  USING (tenant_id = (SELECT NULLIF(current_setting('zn.tenant_id', true), '')::bigint))
-  WITH CHECK (tenant_id = (SELECT NULLIF(current_setting('zn.tenant_id', true), '')::bigint));
+CREATE POLICY tenant ON demo_item USING ({policy}) WITH CHECK ({policy});
 INSERT INTO demo_group (tenant_id, name) VALUES (1, 'red'), (1, 'blue'), (2, 'red'), (2, 'blue');
 INSERT INTO demo_item (tenant_id, name, email, amount, "group", active) VALUES
   (1, 'ada', 'ada@a', 10.5, 1, true),
@@ -51,6 +47,11 @@ INSERT INTO demo_item (tenant_id, name, email, amount, "group", active) VALUES
   (2, 'cyd', 'cyd@b', 7, 3, true),
   (2, 'dee', 'dee@b', 8, 4, true);
 "#;
+
+/// The setup script: [`SCHEMA`] with [`zn_sql::TENANT_POLICY_EXPR`] as the policy.
+pub fn setup() -> String {
+    SCHEMA.replace("{policy}", zn_sql::TENANT_POLICY_EXPR)
+}
 
 pub fn id(s: &str) -> Ident {
     Ident::new(s).unwrap()

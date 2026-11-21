@@ -118,6 +118,9 @@ fn tenant_setting_is_a_safe_literal() {
         begin(TenantId(-3)),
         "BEGIN; SELECT set_config('zn.tenant_id', '-3', true)"
     );
+    // The policy reads the same setting the reads and writes set.
+    assert!(TENANT_POLICY_EXPR.contains(&format!("current_setting('{TENANT_SETTING}', true)")));
+    assert!(TENANT_POLICY_EXPR.starts_with("\"tenant_id\" = (SELECT NULLIF("));
 }
 
 #[test]

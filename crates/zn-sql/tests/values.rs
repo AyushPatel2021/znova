@@ -4,7 +4,7 @@ mod common;
 
 use std::error::Error;
 
-use common::{SETUP, col, firsts, id, items, text};
+use common::{col, firsts, id, items, setup, text};
 use zn_sql::DbError;
 use zn_sql::admin::Admin;
 use zn_sql::query::{CmpOp, Cond, Insert, TenantId, Value};
@@ -14,7 +14,7 @@ type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 #[tokio::test]
 async fn every_kind_round_trips() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let cols = [
         "name", "amount", "due", "seen", "score", "active", "data", "small",
     ];
@@ -51,7 +51,7 @@ async fn every_kind_round_trips() -> Result {
 
 #[tokio::test]
 async fn floats_keep_special_values() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let values = [
         f64::NAN,
         f64::INFINITY,
@@ -101,7 +101,7 @@ async fn owner_rows(t: &TestDb, column: &str, literals: &[&str]) -> Result {
 
 #[tokio::test]
 async fn numerics_match_the_server_text_form() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let literals = [
         "0",
         "-0.0001",
@@ -134,7 +134,7 @@ async fn numerics_match_the_server_text_form() -> Result {
 
 #[tokio::test]
 async fn dates_and_instants_read_back_to_the_same_value() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     owner_rows(
         &t,
         "due",
@@ -177,7 +177,7 @@ async fn dates_and_instants_read_back_to_the_same_value() -> Result {
         assert_eq!(found.len(), 1, "{d:?}");
     }
 
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     owner_rows(
         &t,
         "seen",
@@ -229,7 +229,7 @@ async fn values_without_a_string_form_are_decode_errors() -> Result {
         ("due", "0044-03-15 BC"),
         ("seen", "-infinity"),
     ] {
-        let t = TestDb::new("sql", SETUP).await?;
+        let t = TestDb::new("sql", &setup()).await?;
         owner_rows(&t, column, &[literal]).await?;
         let err = t.db().select(&items(9, &[column], Cond::True)).await.err();
         assert!(

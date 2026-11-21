@@ -5,7 +5,7 @@ mod common;
 
 use std::error::Error;
 
-use common::{SETUP, col, firsts, items, table, text};
+use common::{col, firsts, items, setup, table, text};
 use zn_sql::query::{Agg, Aggregate, CmpOp, Cond, Exists, TenantId, Value};
 use zn_testkit::TestDb;
 
@@ -37,7 +37,7 @@ fn blue() -> Cond {
 
 #[tokio::test]
 async fn negations_follow_two_valued_logic() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let all = vec![text("ada"), text("bob"), None];
     assert_eq!(names(&t, Cond::True).await?, all);
     assert_eq!(
@@ -89,7 +89,7 @@ async fn negations_follow_two_valued_logic() -> Result {
 
 #[tokio::test]
 async fn lists_patterns_and_junctions() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let by_name = Cond::In {
         col: col("l", "name"),
         values: vec![
@@ -137,7 +137,7 @@ async fn lists_patterns_and_junctions() -> Result {
 
 #[tokio::test]
 async fn related_paths_stay_inside_the_tenant() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     assert_eq!(names(&t, blue()).await?, vec![text("bob"), None]);
     assert_eq!(
         names(&t, Cond::Not(Box::new(blue()))).await?,
@@ -150,7 +150,7 @@ async fn related_paths_stay_inside_the_tenant() -> Result {
 
 #[tokio::test]
 async fn paging_is_ordered_and_bounded() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let mut q = items(1, &["email"], Cond::True);
     q.limit = Some(2);
     assert_eq!(
@@ -166,7 +166,7 @@ async fn paging_is_ordered_and_bounded() -> Result {
 
 #[tokio::test]
 async fn aggregates_group_in_order() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let q = Aggregate {
         tenant: TenantId(1),
         from: table("demo_item", "l"),
@@ -229,7 +229,7 @@ async fn aggregates_group_in_order() -> Result {
 /// `NOT IN`, empty lists are constants.
 #[tokio::test]
 async fn not_matches_ne_and_empty_lists_are_constants() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     // amount: ada 10.5, bob NULL, the unnamed item 3.
     let amount_is_3 = Cond::Cmp {
         col: col("l", "amount"),

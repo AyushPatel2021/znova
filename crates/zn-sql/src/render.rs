@@ -37,6 +37,12 @@ pub const MAX_LIMIT: u32 = 10_000;
 /// The session setting row-level security policies read the tenant from.
 pub const TENANT_SETTING: &str = "zn.tenant_id";
 
+/// The row-level security expression every tenant table uses for both `USING` and `WITH CHECK`.
+/// A scalar subquery, so it is evaluated once per statement as an init plan; `missing_ok` and
+/// `NULLIF` make an unset or empty setting match no row instead of raising an error.
+pub const TENANT_POLICY_EXPR: &str =
+    "\"tenant_id\" = (SELECT NULLIF(current_setting('zn.tenant_id', true), '')::bigint)";
+
 /// Alias of the `VALUES` list in a batched update; `$` cannot occur in an [`Ident`], so it never
 /// collides with a model alias.
 const ROWS: &str = "\"zn$rows\"";

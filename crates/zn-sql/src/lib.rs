@@ -18,4 +18,4 @@ pub mod render;
 pub use db::{Db, DbConfig, Row, Tx, block_on};
 pub use error::{DbError, RenderError};
 pub use ident::{Ident, IdentError};
-pub use render::TENANT_SETTING;
+pub use render::{TENANT_POLICY_EXPR, TENANT_SETTING};

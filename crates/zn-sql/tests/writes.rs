@@ -4,7 +4,7 @@ mod common;
 
 use std::error::Error;
 
-use common::{SETUP, col, firsts, id, items, table, text};
+use common::{col, firsts, id, items, setup, table, text};
 use zn_sql::admin::Admin;
 use zn_sql::query::{CmpOp, Cond, Delete, Insert, TenantId, Update, Value};
 use zn_sql::{Db, DbConfig, DbError};
@@ -39,7 +39,7 @@ async fn emails(db: &Db, tenant: i64) -> Result<Vec<Option<Value>>> {
 
 #[tokio::test]
 async fn insert_update_delete_in_one_transaction() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let tx = t.db().begin(TenantId(3)).await?;
     assert_eq!(tx.tenant(), TenantId(3));
     let rows = tx.insert(&insert(3, &["a@c", "b@c", "c@c"])).await?;
@@ -108,7 +108,7 @@ async fn insert_update_delete_in_one_transaction() -> Result {
 
 #[tokio::test]
 async fn other_tenants_rows_are_out_of_reach() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let tx = t.db().begin(TenantId(1)).await?;
     // Ids 4 and 5 belong to tenant 2.
     let upd = Update {
@@ -151,8 +151,28 @@ async fn other_tenants_rows_are_out_of_reach() -> Result {
 }
 
 #[tokio::test]
+async fn a_cancelled_statement_fails_the_commit() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    tx.insert(&insert(1, &["kept@a"])).await?;
+    // Poll the duplicate insert once (that sends it), then drop it, as a cancelled request would.
+    let duplicate = insert(1, &["ada@a"]);
+    tokio::select! {
+        biased;
+        _ = tx.insert(&duplicate) => return Err("the insert finished in one poll".into()),
+        () = std::future::ready(()) => {}
+    }
+    // The server ran it and aborted the transaction; commit must not report success.
+    let commit = tx.commit().await.err();
+    assert_eq!(commit.as_ref().and_then(DbError::sqlstate), Some("25P02"));
+    assert_eq!(emails(t.db(), 1).await?.len(), 3);
+    t.db().check_no_session_tenant().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_failed_statement_fails_the_commit() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let tx = t.db().begin(TenantId(1)).await?;
     tx.insert(&insert(1, &["new@a"])).await?;
     let dup = tx.insert(&insert(1, &["ada@a"])).await.err();
@@ -178,7 +198,7 @@ async fn a_failed_statement_fails_the_commit() -> Result {
 
 #[tokio::test]
 async fn rollback_and_drop_both_discard() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let tx = t.db().begin(TenantId(5)).await?;
     tx.insert(&insert(5, &["r@e"])).await?;
     tx.rollback().await?;
@@ -198,7 +218,7 @@ async fn rollback_and_drop_both_discard() -> Result {
 
 #[tokio::test]
 async fn writers_are_leased_one_transaction_at_a_time() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let mut config = DbConfig::new(t.app_url());
     config.writers = 1;
     let db = Db::connect(&config).await?;
@@ -218,7 +238,7 @@ async fn writers_are_leased_one_transaction_at_a_time() -> Result {
 
 #[tokio::test]
 async fn lost_connections_are_reopened() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let mut config = DbConfig::new(t.app_url());
     config.readers = 1;
     config.writers = 1;
@@ -246,7 +266,7 @@ async fn lost_connections_are_reopened() -> Result {
 
 #[tokio::test]
 async fn idle_writers_never_exceed_the_configured_count() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let mut config = DbConfig::new(format!("{} application_name=capcheck", t.app_url()));
     config.readers = 1;
     config.writers = 1;

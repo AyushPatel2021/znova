@@ -3,7 +3,7 @@ mod common;
 
 use std::error::Error;
 
-use common::{SETUP, col, firsts, id, items, table, text};
+use common::{col, firsts, id, items, setup, table, text};
 use zn_sql::query::{Agg, Aggregate, CmpOp, Cond, Dir, Insert, OrderBy, TenantId, Update, Value};
 use zn_testkit::TestDb;
 
@@ -11,7 +11,7 @@ type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 #[tokio::test]
 async fn escaped_patterns_match_literally() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let tx = t.db().begin(TenantId(4)).await?;
     tx.insert(&Insert {
         tenant: TenantId(4),
@@ -47,7 +47,7 @@ async fn escaped_patterns_match_literally() -> Result {
 
 #[tokio::test]
 async fn reserved_words_are_valid_column_names() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let order = || col("l", "order");
     let tx = t.db().begin(TenantId(4)).await?;
     let rows = tx

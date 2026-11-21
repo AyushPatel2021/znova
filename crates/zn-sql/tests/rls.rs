@@ -10,7 +10,7 @@ mod common;
 use std::error::Error;
 use std::sync::Arc;
 
-use common::{SETUP, firsts, items, text};
+use common::{firsts, items, setup, text};
 use tokio::task::JoinSet;
 use tokio_postgres::{Client, NoTls};
 use zn_sql::admin::Admin;
@@ -54,7 +54,7 @@ async fn policy_only(c: &Client, tenant: i64) -> Result<Vec<i64>> {
 
 #[tokio::test]
 async fn the_policy_alone_filters_for_the_app_role() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let c = raw(t.app_url()).await?;
     let me = c
         .query_one(
@@ -90,7 +90,7 @@ async fn the_policy_alone_filters_for_the_app_role() -> Result {
 
 #[tokio::test]
 async fn a_local_setting_never_survives_its_statement() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let c = raw(t.app_url()).await?;
     // The one-statement read sets the tenant before the policy reads it...
     assert_eq!(policy_only(&c, 1).await?, vec![1, 1, 1]);
@@ -112,7 +112,7 @@ async fn a_local_setting_never_survives_its_statement() -> Result {
 
 #[tokio::test]
 async fn pipelined_reads_on_one_connection_stay_apart() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     let c = Arc::new(raw(t.app_url()).await?);
     let mut set = JoinSet::new();
     for i in 0..400_i64 {
@@ -161,7 +161,7 @@ async fn pipelined_reads_on_one_connection_stay_apart() -> Result {
 
 #[tokio::test]
 async fn a_session_setting_leaks_and_the_db_never_leaves_one() -> Result {
-    let t = TestDb::new("sql", SETUP).await?;
+    let t = TestDb::new("sql", &setup()).await?;
     // The mistake the handle is built to avoid: one request sets the tenant for the session...
     let shared = raw(t.app_url()).await?;
     shared

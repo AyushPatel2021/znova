@@ -18,8 +18,8 @@ use crate::render;
 /// rolling back. Dropping a `Tx` without [`Tx::commit`] or [`Tx::rollback`] closes its connection,
 /// which rolls the transaction back on the server.
 ///
-/// A statement future dropped before it completes may still run on the server; after a cancelled
-/// statement, drop the `Tx` rather than committing it.
+/// A statement future dropped before it completes (a cancelled request) may still run, and fail, on
+/// the server, so it marks the transaction failed as well: [`Tx::commit`] then rolls back and errs.
 pub struct Tx {
     inner: Arc<Inner>,
     client: Option<Client>,
@@ -82,13 +82,6 @@ impl Tx {
         self.client.as_ref().ok_or_else(aborted)
     }
 
-    fn note<T>(&self, r: Result<T, DbError>) -> Result<T, DbError> {
-        if r.is_err() {
-            self.failed.store(true, Ordering::Release);
-        }
-        r
-    }
-
     async fn rows(
         &self,
         tenant: TenantId,
@@ -96,7 +89,10 @@ impl Tx {
     ) -> Result<Vec<Row>, DbError> {
         let client = self.client(tenant)?;
         let st = st?;
-        self.note(run(client, &st).await)
+        let guard = Pending::arm(&self.failed);
+        let r = run(client, &st).await;
+        guard.settle(r.is_ok());
+        r
     }
 
     async fn count(
@@ -106,7 +102,10 @@ impl Tx {
     ) -> Result<u64, DbError> {
         let client = self.client(tenant)?;
         let st = st?;
-        self.note(execute(client, &st).await)
+        let guard = Pending::arm(&self.failed);
+        let r = execute(client, &st).await;
+        guard.settle(r.is_ok());
+        r
     }
 
     /// Reads inside the transaction (sees its own uncommitted writes).
@@ -192,5 +191,54 @@ fn aborted() -> DbError {
         sqlstate: Some("25P02".to_owned()),
         constraint: None,
         message: "the transaction was aborted by an earlier error".to_owned(),
+    }
+}
+
+/// Marks the transaction failed unless the statement it guards completes successfully: an error, or
+/// the future being dropped mid-flight, leaves the flag set. The flag only ever goes false to true.
+struct Pending<'a> {
+    failed: &'a AtomicBool,
+    armed: bool,
+}
+
+impl<'a> Pending<'a> {
+    fn arm(failed: &'a AtomicBool) -> Self {
+        Self {
+            failed,
+            armed: true,
+        }
+    }
+
+    /// The statement finished; `ok` says whether it succeeded.
+    fn settle(mut self, ok: bool) {
+        self.armed = !ok;
+    }
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.failed.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_sets_the_flag_unless_settled_ok() {
+        let failed = AtomicBool::new(false);
+        Pending::arm(&failed).settle(true);
+        assert!(!failed.load(Ordering::Acquire));
+        drop(Pending::arm(&failed)); // cancelled mid-flight
+        assert!(failed.load(Ordering::Acquire));
+        let failed = AtomicBool::new(false);
+        Pending::arm(&failed).settle(false);
+        assert!(failed.load(Ordering::Acquire));
+        // Never reset: a later success leaves it set.
+        Pending::arm(&failed).settle(true);
+        assert!(failed.load(Ordering::Acquire));
     }
 }

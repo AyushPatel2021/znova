@@ -29,9 +29,7 @@ CREATE TABLE bench_item (
 );
 ALTER TABLE bench_item ENABLE ROW LEVEL SECURITY;
 ALTER TABLE bench_item FORCE ROW LEVEL SECURITY;
-CREATE POLICY tenant ON bench_item
-  USING (tenant_id = (SELECT NULLIF(current_setting('zn.tenant_id', true), '')::bigint))
-  WITH CHECK (tenant_id = (SELECT NULLIF(current_setting('zn.tenant_id', true), '')::bigint));
+CREATE POLICY tenant ON bench_item USING ({policy}) WITH CHECK ({policy});
 INSERT INTO bench_item (tenant_id, name, amount)
   SELECT 1 + g % 10, 'item ' || g, g / 7.0 FROM generate_series(1, 20000) g;
 ANALYZE bench_item;
@@ -181,7 +179,11 @@ async fn clones(t: &TestDb, strategy: CopyStrategy, label: &str) -> Result {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> Result {
-    let t = TestDb::new("bench", SETUP).await?;
+    let t = TestDb::new(
+        "bench",
+        &SETUP.replace("{policy}", zn_sql::TENANT_POLICY_EXPR),
+    )
+    .await?;
     let mut config = DbConfig::new(t.app_url());
     config.readers = 2;
     config.writers = 4;
