@@ -22,6 +22,10 @@ RULES = [
      "no npx / pnpm dlx: add the tool as an exact-pinned devDependency and run it through a script"),
     (r"CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE\s*=\s*allow",
      "bypassing the 7-day cooldown needs the owner's approval and a Security-Bypass: <advisory> line"),
+    (r"\bgh\s+pr\s+merge\b(?!.*--squash)",
+     "pull requests land only as squash merges, after review and green CI (merge-branch skill)"),
+    (r"\bgh\s+pr\s+merge\b.*--admin",
+     "never bypass checks with --admin; wait for green CI"),
     (r"\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f)",
      "destructive git operation: ask the owner first"),
 ]
@@ -43,9 +47,9 @@ def self_test() -> None:
     blocked = ["git add -A", "cd x && git add .", "git add --all", "git commit --no-verify -m x",
                "git commit -n -m x", "git push --force", "git push -f origin main", "npx foo",
                "pnpm dlx foo", "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update",
-               "git reset --hard HEAD~1", "git clean -fd"]
+               "git reset --hard HEAD~1", "git clean -fd", "gh pr merge 5", "gh pr merge 5 --squash --admin"]
     allowed = ["git add docs/status.md", "git add ./tools/guard.sh", "git commit -m 'no -n here'",
-               "git push", "git commit -m \"fix: -A and --force in text\"", "pnpm install", "cargo build", "git status --short", "echo npxs"]
+               "git push", "git commit -m \"fix: -A and --force in text\"", "pnpm install", "cargo build", "git status --short", "echo npxs", "gh pr merge 5 --squash --delete-branch"]
     for cmd in blocked:
         assert verdict(cmd), f"should block: {cmd}"
     for cmd in allowed:
