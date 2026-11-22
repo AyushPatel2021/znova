@@ -102,7 +102,7 @@ impl fmt::Display for StartError {
             Self::Exposed(role) => write!(
                 f,
                 "ZN-H434: the application role {role:?} can reach a control table \
-                 (zn_tenant, zn_tenant_host or zn_migration); revoke it"
+                 (zn_tenant, zn_tenant_host or zn_migration) or the tenant id sequence; revoke it"
             ),
             Self::Db(e) => e.fmt(f),
             Self::PoolRole(m) => write!(

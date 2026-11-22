@@ -576,8 +576,19 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   migrations; the control role (`ZN_CONTROL_DATABASE_URL`, `ZN_CONTROL_ROLE`, `zn_control` by
   default) holds the control tables and serves host lookups, tenant management and readiness; the
   application role serves requests. The server refuses to start (`ZN-H434`) when the application role
-  holds any privilege on a control table. Reason: least privilege; a request path never runs as the
-  owner, and a stray grant cannot silently expose the tenant list.
+  holds any privilege on a control table or the tenant id sequence, directly, through a column grant or
+  through a role it can switch to. Reason: least privilege; a request path never runs as the owner, and a
+  stray grant cannot silently expose the tenant list.
+- **The request pool must be filtered by row-level security:** at startup the server reads the pool's
+  `current_user` with its `rolsuper` / `rolbypassrls` (checking `session_user` too is a recorded
+  follow-up), and refuses to start (`ZN-H435`)
+  when the pool connects as another role than `ZN_APP_ROLE`, or as a superuser or `BYPASSRLS` role.
+  Reason: a superuser or owner URL would run every request with RLS silently bypassed.
+- **Readiness is cheap; the deep check runs in the background.** `/health/ready` is two pings (one reader
+  and the control connection). A background probe checks every 60 s that no idle pooled connection carries a
+  session tenant (`ZN-S325`); if one ever does, the process reports not ready (`ZN-H420`) for good and
+  must be restarted. Reason: a probe flood must not churn the writer pool, while a leaked tenant setting
+  must never be served.
 - **Tenant resolution:** the request target's authority (HTTP/2 `:authority`, absolute-form targets),
   else the `Host` header, lowercased, without port and without a trailing dot, is looked up in
   `zn_tenant_host` through an in-process cache with a short TTL. Hosts are ASCII only: an

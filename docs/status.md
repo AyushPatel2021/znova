@@ -75,11 +75,10 @@ green in CI. Batch C has started with its two contracts (#12, #14); its builders
    match by the owner key instead. Same cause in `installed_after`: a kept extension keeps its old
    `target` when the owner renames the model in the same plan, and the next plan is refused; rewrite it
    to the owner's current id through the stable key. Final-review follow-ups of #6 (notes/handoff/server-core.md): test
-   the session-tenant probe path;
-   record ZN-H435 and the readiness design in decisions 7.1; ZN-H434 text names the tenant id sequence;
-   the ref_many pointer index; check session_user too; retry 40P01.
-2. Server follow-ups from the PR #6 review: the uncapped count still reads `count(*)` over a
-   `LIMIT 10001` page of ids (one `count(*)` over a limited subquery is cheaper); deep `offset` paging
+   the session-tenant probe path; the ref_many pointer index; check session_user too; retry 40P01.
+2. Server follow-ups from the PR #6 review: the uncapped count pulls up to 10,000 ids to the server
+   (`records/read.rs`) and then probes one row at offset 10,000 (one `count(*)` over a limited subquery
+   is cheaper); deep `offset` paging
    needs a cap or keyset paging; hyper header-read timeouts and connection limits are set at
    deployment (proxy) until the server sets them; `rich_text` sanitising and `email`/`url` validation
    on write; cap the links loaded per `ref_many` field per page (or a row budget, signalled in the
