@@ -149,6 +149,7 @@ test("module layout and cross-module rules are enforced", async () => {
   await withScratch(async (dir) => {
     const ext = `import { extendModel, f } from "@znova/sdk";\nexport const E = extendModel("contacts:contact", { fields: { x: f.int({ help: "x" }) } });\n`;
     const ref = `import { defineModel, f } from "@znova/sdk";\nexport const M = defineModel("crm:lead", { label: "L", help: "h", fields: { customer: f.ref({ help: "x", target: "contacts:contact" }) } });\n`;
+    const param = `import { action, defineModel, f } from "@znova/sdk";\nexport const M = defineModel("crm:lead", { label: "L", help: "h", fields: { name: f.string({ help: "x", pii: false }) } }, { actions: [action({ name: "assign", label: "Assign", help: "Assigns", function: "assign", ai: "never", records: "one", params: { customer: f.ref({ help: "x", target: "contacts:contact" }) } })] });\n`;
     const cases: readonly [string, Record<string, string>, RegExp][] = [
       ["no-module", { "models/lead.ts": MODEL_TS("crm:lead", ["name"]) }, /has no module\.ts/],
       ["bad-default", { "module.ts": "export default 1;\n" }, /module\.ts has no default export of a module definition/],
@@ -157,6 +158,7 @@ test("module layout and cross-module rules are enforced", async () => {
       ["foreign-id", { "module.ts": MODULE_TS("crm"), "models/lead.ts": MODEL_TS("sales:lead", ["name"]) }, /model sales:lead must be named crm:<entity>/],
       ["no-depends-ext", { "module.ts": MODULE_TS("crm"), "models/contacts_contact.ts": ext }, /extended model contacts:contact belongs to module contacts, which crm does not depend on/],
       ["no-depends-ref", { "module.ts": MODULE_TS("crm"), "models/lead.ts": ref }, /target of crm:lead\.customer contacts:contact belongs to module contacts/],
+      ["no-depends-param", { "module.ts": MODULE_TS("crm"), "models/lead.ts": param }, /target of argument customer of action crm:lead\.assign contacts:contact belongs to module contacts, which crm does not depend on/],
     ];
     for (const [name, files, message] of cases) {
       await assert.rejects(() => build({ dir: writeModule(join(dir, name), files) }), message, name);

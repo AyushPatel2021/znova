@@ -149,7 +149,7 @@ pub struct Role {
 }
 
 /// An action of a model (manifest `actions`), its roles resolved.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Action {
     pub name: String,
     pub label: String,
@@ -162,7 +162,27 @@ pub struct Action {
     pub roles: Vec<RoleRef>,
     /// Field paths loaded into the batch besides `id`.
     pub reads: Vec<String>,
+    /// Arguments in display order; the host checks a call's arguments against them with the field
+    /// validators and passes them as `params.args`.
+    pub params: Vec<Param>,
     pub origin: Origin,
+}
+
+/// An argument of an action (manifest `params`), its reference target resolved. Never stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    pub name: String,
+    pub label: String,
+    pub help: String,
+    pub kind: FieldKind,
+    /// The caller must give a non-null value.
+    pub required: bool,
+    pub pii: bool,
+    /// Used when the caller omits the argument.
+    pub default: Option<Json>,
+    /// The model a `ref` argument points at; `None` for other kinds (and for a target `zn check`
+    /// reported as unknown or not visible).
+    pub target: Option<ModelRef>,
 }
 
 /// The resolved principal declaration: where the framework reads users. Every name is a field of

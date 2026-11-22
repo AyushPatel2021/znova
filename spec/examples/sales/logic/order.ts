@@ -1,6 +1,6 @@
 import type { Batch, ColumnsResult, Nested, Params, TextColumn, Violation, WriteOp, WriteSet } from "@znova/sdk";
 
-import { fromUnits, toUnits } from "./decimal.ts";
+import { add, compare, round } from "@znova/sdk/decimal";
 
 /** total = the sum of the line amounts. */
 export function orderTotal(batch: Batch): ColumnsResult {
@@ -8,12 +8,12 @@ export function orderTotal(batch: Batch): ColumnsResult {
   const amounts = lines.cols["amount"] as TextColumn;
   const total: string[] = [];
   for (let i = 0; i < batch.length; i += 1) {
-    let sum = 0n;
+    let sum = "0";
     for (let j = lines.offsets[i] ?? 0; j < (lines.offsets[i + 1] ?? 0); j += 1) {
       const amount = amounts[j];
-      if (amount != null) sum += toUnits(amount, 2);
+      if (amount != null) sum = add(sum, amount);
     }
-    total.push(fromUnits(sum, 2));
+    total.push(round(sum, 2));
   }
   return { cols: { total } };
 }
@@ -33,7 +33,7 @@ export function withinCreditLimit(batch: Batch): Violation[] {
     const first = customer.offsets[i] ?? 0;
     const max = (customer.offsets[i + 1] ?? 0) > first ? limit[first] : null;
     const value = total[i];
-    if (max != null && value != null && toUnits(value, 2) > toUnits(max, 2)) {
+    if (max != null && value != null && compare(value, max) > 0) {
       violations.push({ row: i, field: "total", message: `The total ${value} is above the customer's credit limit of ${max}` });
     }
   }
@@ -55,4 +55,22 @@ export function confirmOrders(batch: Batch, params: Params): WriteSet {
     }
   }
   return skipped.length === 0 ? { ops } : { ops, messages: [`Already past the quotation stage: ${skipped.join(", ")}`] };
+}
+
+/** Cancels the selected orders not cancelled yet and keeps the caller's reason on each. */
+export function cancelOrders(batch: Batch, params: Params): WriteSet {
+  const ids = batch.cols["id"] as BigInt64Array;
+  const state = batch.cols["state"] as TextColumn;
+  const number = batch.cols["number"] as TextColumn;
+  const reason = params.args?.["reason"] ?? null;
+  const ops: WriteOp[] = [];
+  const skipped: string[] = [];
+  for (let i = 0; i < batch.length; i += 1) {
+    if (state[i] === "cancelled") {
+      skipped.push(number[i] ?? String(ids[i]));
+    } else {
+      ops.push({ op: "update", model: "sales:order", id: String(ids[i]), values: { state: "cancelled", cancel_reason: reason } });
+    }
+  }
+  return skipped.length === 0 ? { ops } : { ops, messages: [`Already cancelled: ${skipped.join(", ")}`] };
 }

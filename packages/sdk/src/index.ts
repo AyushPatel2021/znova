@@ -16,4 +16,4 @@ export type { Access, ModelRef, Ops, Role, Rule, RuleDef, Security } from "./sec
 export type { AiMode, ManifestJson, RecordsMode } from "./manifest.ts";
 export { action, logic } from "./logic.ts";
 export type { Action, ActionDef, PrincipalOptions } from "./logic.ts";
-export type { Batch, Column, ColumnsResult, Id, Nested, Params, TextColumn, TypedColumn, Values, Violation, WriteOp, WriteSet } from "./logic-types.ts";
+export type { Batch, Column, ColumnsResult, Id, Nested, Params, TextColumn, TmpRef, TypedColumn, Values, Violation, WriteOp, WriteSet } from "./logic-types.ts";

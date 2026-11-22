@@ -97,6 +97,9 @@ test("enabled definitions may not refer to a disabled model", async () => {
       () => build({ dir: root }),
       /ZN-M042: enabled definitions of crm refer to what disabled files define:\n {2}- crm:lead\.note refers to crm:note[^]*take the file off disabled in module\.ts \(now: models\/note\.ts\)/,
     );
+    const argument = `import { action, defineModel, f } from "@znova/sdk";\nexport const M = defineModel("crm:lead", { label: "L", help: "h", fields: { name: f.string({ help: "x", pii: false }) } }, { actions: [action({ name: "attach", label: "Attach", help: "Attaches a note", function: "attach", ai: "never", records: "one", params: { note: f.ref({ help: "Note", target: "crm:note" }) } })] });\n`;
+    writeModule(root, { "models/lead.ts": argument, "logic/lead.ts": "export function attach() { return { ops: [] }; }\n" });
+    await assert.rejects(() => build({ dir: root }), /ZN-M042: [^]*argument note of action crm:lead\.attach refers to crm:note/);
   });
 });
 

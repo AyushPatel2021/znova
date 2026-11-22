@@ -2,12 +2,14 @@
 // code; whatever they try, they can only read a private copy of their own folder and the SDK sources, and
 // their output is data the build checks before using.
 //
-// Confinement: Node's permission model (no grant beyond reading the copy and the SDK), an empty
+// Confinement: Node's permission model (no grant beyond reading the copy, the SDK and the `typescript`
+// package whose scanner the logic bundle uses), an empty
 // environment, `prlimit --as` on the address space (V8's heap flag does not cover ArrayBuffers), a
 // wall-clock timeout, and caps on everything the child prints.
 
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
@@ -30,14 +32,16 @@ const ECHO_BYTES = 16 * 1024;
 const PRLIMIT_PATHS = ["/usr/bin/prlimit", "/bin/prlimit"];
 
 /**
- * Node flags of the sandbox: the permission model with read access to `dir` and the SDK sources only.
- * Without a grant there are no file writes, child processes, workers, addons, WASI, inspector or network.
+ * Node flags of the sandbox: the permission model with read access to `dir`, the SDK sources and the
+ * `typescript` package (`scan.ts`) only. Without a grant there are no file writes, child processes,
+ * workers, addons, WASI, inspector or network.
  */
 export function sandboxFlags(dir: string): string[] {
   return [
     "--permission",
     `--allow-fs-read=${dir}`,
     `--allow-fs-read=${SDK_SRC}`,
+    ...typescriptFolders().map((folder) => `--allow-fs-read=${folder}/`),
     "--disallow-code-generation-from-strings",
     // Built-in prototypes are frozen, so a definition cannot tamper with Object.prototype and friends;
     // the parent still re-checks the result, this is an extra layer. Its startup warning is silenced so
@@ -46,6 +50,20 @@ export function sandboxFlags(dir: string): string[] {
     "--disable-warning=ExperimentalWarning",
     "--max-old-space-size=256",
   ];
+}
+
+/**
+ * The `typescript` package as Node's resolver reaches it from the SDK sources: the `node_modules` link
+ * it reads first and the real folder the link points to, both of which the permission model checks.
+ */
+function typescriptFolders(): string[] {
+  for (let dir = dirname(SDK_SRC); ; dir = dirname(dir)) {
+    const linked = join(dir, "node_modules", "typescript");
+    if (existsSync(linked)) return [...new Set([linked, realpathSync(linked)])];
+    if (dirname(dir) === dir) {
+      throw new DefinitionError(`the typescript package was not found in a node_modules folder above ${SDK_SRC}`, "run pnpm install", CODES.evaluation);
+    }
+  }
 }
 
 /** `prlimit` from util-linux, which caps the child's address space; the build refuses to run without it. */

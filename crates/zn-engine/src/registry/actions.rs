@@ -1,10 +1,11 @@
-//! Model actions with their roles resolved. Names, texts and function names are checked per manifest
-//! (`check::bundle`), field paths against the registry (`check::logic`).
+//! Model actions with their roles and the targets of their `ref` arguments resolved. Names, texts and
+//! function names are checked per manifest (`check::bundle`, arguments in `check::params`), field paths
+//! against the registry (`check::logic`).
 
-use super::Action;
 use super::build::{Builder, origin};
+use super::{Action, Param};
 use crate::check::code;
-use crate::manifest::Manifest;
+use crate::manifest::{self, FieldKind, Manifest};
 
 impl Builder<'_> {
     pub(super) fn actions(&mut self, m: &Manifest) {
@@ -40,6 +41,7 @@ impl Builder<'_> {
                     records: action.records,
                     roles,
                     reads: action.reads.clone(),
+                    params: self.params(module, &action.params, &at),
                     origin: origin(module, &at),
                 });
             }
@@ -47,5 +49,35 @@ impl Builder<'_> {
                 slot.actions = actions;
             }
         }
+    }
+
+    /// The arguments of one action; a `ref` argument's target must be a model the module sees.
+    fn params(&mut self, module: &str, params: &[manifest::Param], at: &str) -> Vec<Param> {
+        params
+            .iter()
+            .enumerate()
+            .map(|(p, param)| {
+                let target = match &param.kind {
+                    FieldKind::Ref { target, .. } => self.resolve_model(
+                        module,
+                        target,
+                        &format!("{at}/params/{p}/type/target"),
+                        code::UNKNOWN_TARGET,
+                        code::TARGET_NOT_VISIBLE,
+                    ),
+                    _ => None,
+                };
+                Param {
+                    name: param.name.clone(),
+                    label: param.label.clone(),
+                    help: param.help.clone(),
+                    kind: param.kind.clone(),
+                    required: param.required,
+                    pii: param.pii.unwrap_or(false),
+                    default: param.default.clone(),
+                    target,
+                }
+            })
+            .collect()
     }
 }

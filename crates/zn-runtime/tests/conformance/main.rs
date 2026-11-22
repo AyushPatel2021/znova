@@ -33,6 +33,7 @@ macro_rules! adapter {
             case!(compute::contract_breaches);
             case!(compute::columns_are_copies);
             case!(compute::host_side_checks);
+            case!(compute::spec_example_bundle);
             case!(faults::thrown_error_position);
             case!(faults::typed_positions);
             case!(faults::syntax_error);
@@ -40,6 +41,7 @@ macro_rules! adapter {
             case!(faults::memory_exhaustion);
             case!(faults::stack_overflow);
             case!(faults::forbidden_globals);
+            case!(faults::no_module_loader);
             case!(faults::no_intl);
             case!(hostile::hostile_getters);
             case!(hostile::prototype_setters);

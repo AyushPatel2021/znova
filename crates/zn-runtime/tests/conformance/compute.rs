@@ -2,8 +2,8 @@
 
 use serde_json::json;
 use zn_runtime::{
-    Batch, Call, Children, Column, ColumnType, Expect, LogicCode, LogicEngine, LogicInstance,
-    Output, Values, Violation, WriteOp,
+    Batch, Call, Children, Column, ColumnType, Expect, IdRef, LogicCode, LogicEngine,
+    LogicInstance, Output, Values, Violation, WriteOp,
 };
 
 use crate::support::{column_of, columns, f64s, fails, load, ok, qty_price, source, spec};
@@ -147,12 +147,44 @@ pub fn action_write_set<E: LogicEngine>(engine: &E) {
                     values.get("checked_at"),
                     Some(&json!(1_700_000_000_000_i64))
                 );
-                *id
+                match id {
+                    IdRef::Id(id) => *id,
+                    IdRef::Tmp(label) => panic!("stored id expected: {label}"),
+                }
             }
             other => panic!("update expected: {other:?}"),
         })
         .collect();
     assert_eq!(ids, vec![7, 9_007_199_254]);
+
+    let call = Call::new("order_with_lines", Batch::new(0), Expect::WriteSet)
+        .params(json!({ "note": "n" }));
+    let Output::WriteSet(ws) = ok(&mut logic, &call) else {
+        panic!("write set")
+    };
+    let labels = ws.labels();
+    assert_eq!(ws.ops.len(), 4);
+    for (i, op) in ws.ops.iter().enumerate().skip(1).take(2) {
+        let WriteOp::Create { values, .. } = op else {
+            panic!("create expected: {op:?}")
+        };
+        let order = values.get("order").expect("order value");
+        assert_eq!(
+            labels.id(i, order, "sales:order"),
+            Ok(IdRef::Tmp("order".into()))
+        );
+    }
+    assert!(
+        matches!(&ws.ops[3], WriteOp::Delete { id: IdRef::Tmp(t), .. } if t == "line1"),
+        "{:?}",
+        ws.ops[3]
+    );
+    let forward = fails(
+        &mut logic,
+        &Call::new("forward_label", Batch::new(0), Expect::WriteSet),
+        LogicCode::Contract,
+    );
+    assert!(forward.message.contains("op order"), "{}", forward.message);
 
     let read = fails(
         &mut logic,
@@ -269,4 +301,25 @@ pub fn host_side_checks<E: LogicEngine>(engine: &E) {
     );
     let err = fails(&mut logic, &call, LogicCode::Input);
     assert!(err.message.contains("budget"), "{}", err.message);
+}
+
+/// The sales example's bundle runs as built: its inlined decimal library computes exactly.
+pub fn spec_example_bundle<E: LogicEngine>(engine: &E) {
+    let mut logic = load(engine, "sales.js");
+    let text = |values: [Option<&str>; 3]| Column::str_opt(values.map(|v| v.map(str::to_owned)));
+    let input = Batch::new(3)
+        .with("quantity", text([Some("2.5000"), Some("3"), None]))
+        .and_then(|b| b.with("price", text([Some("19.9900"), Some("0.1"), Some("1")])))
+        .expect("batch");
+    let call = Call::new(
+        "lineAmount",
+        input,
+        columns(&[spec("amount", ColumnType::Str, true)]),
+    );
+    let amount = column_of(&ok(&mut logic, &call), "amount");
+    assert_eq!(
+        amount.values(),
+        &Values::Str(vec!["49.98".into(), "0.30".into(), String::new()])
+    );
+    assert!(!amount.is_valid(2));
 }

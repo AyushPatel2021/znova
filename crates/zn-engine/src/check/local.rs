@@ -51,6 +51,9 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
             }
             c.text(message, &format!("{cat}/message"));
         }
+        for (k, action) in model.actions.iter().enumerate() {
+            c.params(action, &format!("{at}/actions/{k}"));
+        }
     }
     for (e, ext) in m.extensions.iter().enumerate() {
         let at = format!("/extensions/{e}");

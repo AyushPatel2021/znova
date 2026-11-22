@@ -66,8 +66,9 @@ znova/
     zn-mail/  zn-files/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/  zn-ai/   ○
 
   packages/                     TypeScript
-    sdk/                        ● @znova/sdk: defineModule/Model/View/..., field builders, filter AST, actions,
-                                  logic bundle (`zn-build`), types for logic files; ○ Decimal helpers
+    sdk/                        ● @znova/sdk: defineModule/Model/View/..., field builders, filter AST, actions
+                                  and their arguments, logic bundle (`zn-build`), types for logic files;
+                                  `@znova/sdk/decimal` (exact decimal arithmetic, inlined into bundles)
     client/                     ● @znova/client: shell, renderers, record store, registries, tokens
     vite-plugin/                ● triplet assembler (+ type-checkable shadow files in .gen/)
     ui-driver/                  ○ `zn ui`: our own Chrome DevTools driver for screenshots and UI checks
@@ -99,7 +100,8 @@ modules/<name>/
   logic/
     <entity>.ts             computes, function defaults, logic constraints, actions (batch-first);
                             flat, snake_case names; imports only named functions of other logic files
-                            and types; all files share one scope in the bundle (decisions 2.2)
+                            and of SDK libraries (`@znova/sdk/decimal`, inlined), and types; all files
+                            share one scope in the bundle (decisions 2.2)
     <entity>.test.ts        runs inside the real engine via `zn test`; never bundled
   views/
     <entity>.ts             defineView(...) structure and extendView(target, patches on any named node)
@@ -226,8 +228,9 @@ private copy of the folder in a sandboxed Node process (needs `prlimit`, util-li
 its owner's `schema.lock.json` from the module's parent folder, `--module-path` (relative to the module
 folder) or `ZN_MODULE_PATH`, and every copy found must agree. Inside the same sandbox, before any
 definition loads, `logic/*.ts` is bundled into `dist/logic.js` (`packages/sdk/src/bundle.ts`): types
-stripped in place, the imports at the top blanked, files joined in import order, the bundle evaluated
-once to read its exports. The build prints every file it wrote (`wrote dist/manifest.json,
+stripped in place, the imports at the top blanked (`import()` and `import.meta` refused, found with the
+TypeScript scanner, `scan.ts`), the SDK libraries the files import inlined at the top
+(`libraries.ts`), files joined in import order, the bundle evaluated once to read its exports. The build prints every file it wrote (`wrote dist/manifest.json,
 dist/logic.js, schema.lock.json`) and fails when a named logic function is not exported (`ZN-M039`).
 
 External modules use the same commands from their own folder and are found through `ZN_MODULE_PATH`.

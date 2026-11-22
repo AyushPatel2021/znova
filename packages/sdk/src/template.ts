@@ -100,6 +100,10 @@ export function readTemplate(value: unknown): Template {
     list(obj(m, `models/${i}`)["actions"], `models/${i}.actions`).forEach((a, k) => {
       const where = `models/${i}.actions/${k}`;
       list(obj(a, where)["roles"], `${where}.roles`).forEach((role, j) => reachable(role, `${where}.roles/${j}`));
+      list(obj(a, where)["params"], `${where}.params`).forEach((p, j) => {
+        const type = obj(obj(p, `${where}.params/${j}`)["type"], `${where}.params/${j}.type`);
+        if (type["kind"] === "ref") reachable(type["target"], `${where}.params/${j}.type.target`);
+      });
     });
   });
   if (Object.hasOwn(root, "logic")) bad("logic is written by the build from logic/*.ts, never by definitions");
@@ -179,7 +183,8 @@ export interface LogicResult {
   readonly exports: readonly string[];
 }
 
-const LOGIC_PATH = /^logic\/[a-z][a-z0-9]*(?:_[a-z0-9]+)*\.ts$/;
+/** A logic file, or an SDK library the bundle inlines (`libraries.ts`). */
+const LOGIC_PATH = /^(?:logic\/[a-z][a-z0-9]*(?:_[a-z0-9]+)*\.ts|@znova\/sdk\/[a-z][a-z0-9]*(?:_[a-z0-9]+)*)$/;
 
 /** Check the logic bundle the sandbox reported (untrusted, like the template); `undefined`: no logic. */
 export function readLogic(value: unknown): LogicResult | undefined {

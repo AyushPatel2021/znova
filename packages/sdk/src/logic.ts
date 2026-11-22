@@ -4,12 +4,15 @@
 //
 //   defineModel("sales:order", { ... }, {
 //     constraints: [logic("within_credit", { function: "withinCredit", depends: ["total", "customer.credit_limit"] }, "...")],
-//     actions: [action({ name: "confirm", label, help, function: "confirmOrders", ai: "confirm", records: "many" })],
+//     actions: [action({ name: "cancel", label, help, function: "cancelOrders", ai: "confirm", records: "many",
+//                         params: { reason: f.text({ help: "Why the orders are cancelled", pii: false }) } })],
 //   });
 
+import { sentence } from "./emit.ts";
 import { DefinitionError, requireFunction, requireModelId, requireSnake, requireText } from "./errors.ts";
+import type { FieldDef } from "./fields.ts";
 import type { Path } from "./filter.ts";
-import type { ActionJson, AiMode, PrincipalJson, RecordsMode } from "./manifest.ts";
+import type { ActionJson, AiMode, ParamJson, PrincipalJson, RecordsMode } from "./manifest.ts";
 import type { Constraint, Fields } from "./model.ts";
 import type { Role } from "./security.ts";
 
@@ -31,6 +34,12 @@ export interface ActionDef<F extends Fields> {
   readonly roles?: readonly (Role | string)[];
   /** Field paths loaded into the batch besides `id`. */
   readonly reads?: readonly Path<F>[];
+  /**
+   * Arguments the caller gives, built with the field builders (`reason: f.text({ help, pii })`), in
+   * display order. The host checks them like field values and passes them as `params.args`; `ai:
+   * confirm` shows them. Not secret, readonly, indexed or computed, and no file, refMany or children.
+   */
+  readonly params?: { readonly [name: string]: FieldDef };
 }
 
 export interface Action<F extends Fields> {
@@ -63,6 +72,7 @@ export function action<F extends Fields>(def: NoInfer<ActionDef<F>>): Action<F> 
   if (def.records === "none" && reads.length > 0) {
     throw new DefinitionError(`action ${def.name} runs on no records but reads ${reads.join(", ")}`, 'remove reads, or set records to "one" or "many"');
   }
+  const params = paramsJson(def.name, def.params ?? {});
   return {
     json: {
       name: def.name,
@@ -73,6 +83,7 @@ export function action<F extends Fields>(def: NoInfer<ActionDef<F>>): Action<F> 
       records: def.records,
       ...(roles.length > 0 ? { roles } : {}),
       ...(reads.length > 0 ? { reads } : {}),
+      ...(params.length > 0 ? { params } : {}),
     },
   };
 }
@@ -142,4 +153,40 @@ export function principalJson(model: string, fields: Fields, options: PrincipalO
   }
   const json = { model, login: options.login, active: options.active, roles: options.roles, company: options.company, companies: options.companies };
   return options.tz === undefined ? json : { ...json, tz: options.tz };
+}
+
+// ── Action arguments ──
+
+/** Kinds an argument cannot have: logic never receives a file, and a list of records is not one value. */
+const NO_PARAM_KINDS: readonly string[] = ["file", "ref_many", "children"];
+
+/** The `params` of action `action` as manifest entries, checked as far as one action allows. */
+function paramsJson(action: string, params: { readonly [name: string]: FieldDef }): ParamJson[] {
+  const entries = Object.entries(params);
+  return entries.map(([name, def]): ParamJson => {
+    requireSnake(`argument of action ${action}`, name);
+    const what = `argument ${name} of action ${action}`;
+    if (def.secret === true) throw new DefinitionError(`${what} is secret`, "an argument is shown to the user and in AI proposals; pass secrets through a secret field instead");
+    const stored = (["readonly", "index", "compute", "defaultFunction"] as const).filter((key) => def[key] !== undefined);
+    if (stored.length > 0) throw new DefinitionError(`${what} sets ${stored.join(", ")}`, "an argument is never stored: keep help, label, required, pii and a literal default");
+    if (def.type.kind === "ref" && def.type.on_delete !== undefined) {
+      throw new DefinitionError(`${what} sets onDelete`, "an argument is never stored, so nothing happens when its record is deleted: remove onDelete");
+    }
+    if (NO_PARAM_KINDS.includes(def.type.kind)) {
+      throw new DefinitionError(`${what} is a ${def.type.kind}, which an action cannot take`, "take a ref argument per record, or attach files to the record before the action");
+    }
+    if (def.type.kind === "money") {
+      const currency = def.type.currency;
+      if (!Object.hasOwn(params, currency) || params[currency]?.type.kind !== "ref") throw new DefinitionError(`${what} takes its currency from ${currency}, which is not a ref argument of the action`, "add a ref argument to the currency model and name it in currency");
+    }
+    return {
+      name,
+      label: def.label ?? sentence(name),
+      help: def.help,
+      type: def.type,
+      ...(def.required === true ? { required: true as const } : {}),
+      ...(def.pii !== undefined ? { pii: def.pii } : {}),
+      ...(def.default !== undefined ? { default: def.default } : {}),
+    };
+  });
 }

@@ -1,0 +1,476 @@
+//! Checks an action's write set given as JSON, including the temporary labels that let one write set
+//! create related records (an order with its lines, docs/decisions.md section 2.2).
+//!
+//! A `create` op may carry `tmp: "<label>"`. A later op of the same set writes `{ "tmp": "<label>" }`
+//! wherever an id is expected: an update or delete target (checked here, with the op's model), a `ref`
+//! value or a `ref_many` entry (checked by the host through [`Labels::id`], since only the host knows
+//! which fields are references: in a `json` field the same object is plain JSON). Labels resolve in op
+//! order inside the one transaction; an unknown, repeated or forward label is `logic.contract`. A label
+//! whose record an earlier op deleted still resolves here; the write that then finds no record fails
+//! when the host applies it, like any write to a deleted id.
+
+use std::collections::HashMap;
+
+use serde_json::{Map, Value};
+
+use super::json::{no_extra, object, text};
+use super::{IdRef, WriteOp, WriteSet};
+use crate::error::LogicError;
+
+/// The largest integer a JavaScript number holds exactly (2^53 - 1); larger ids cross as decimal text.
+const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
+
+/// Checks an action result given as JSON.
+///
+/// # Errors
+/// `logic.contract` unless the value has the [`Expect::WriteSet`](super::Expect::WriteSet) shape, every
+/// `tmp` label is declared once, and every update or delete target names a stored id or the label of
+/// an earlier `create` of the same model.
+pub fn write_set_from_json(value: Value) -> Result<WriteSet, LogicError> {
+    let mut root = object(value, "an action result")?;
+    let Some(Value::Array(ops)) = root.remove("ops") else {
+        return Err(LogicError::contract(
+            "an action must return `{ ops: [...] }`",
+        ));
+    };
+    let messages = match root.remove("messages") {
+        None => Vec::new(),
+        Some(Value::Array(m)) => m
+            .into_iter()
+            .map(|m| text(Some(m), "`messages` entry"))
+            .collect::<Result<_, _>>()?,
+        Some(_) => {
+            return Err(LogicError::contract(
+                "`messages` must be an array of strings",
+            ));
+        }
+    };
+    no_extra(&root, "an action result")?;
+    let ops = ops
+        .into_iter()
+        .enumerate()
+        .map(|(i, op)| write_op(op, i))
+        .collect::<Result<Vec<_>, _>>()?;
+    let set = WriteSet { ops, messages };
+    let labels = declared(&set.ops)?;
+    for (i, op) in set.ops.iter().enumerate() {
+        if let WriteOp::Update { model, id, .. } | WriteOp::Delete { model, id } = op
+            && let IdRef::Tmp(label) = id
+        {
+            labels.resolve(i, label, model, &format!("op {i}: `id`"))?;
+        }
+    }
+    Ok(set)
+}
+
+/// The `tmp` labels a write set declares, for resolving ids in op order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Labels {
+    /// Label to the index and model of the `create` op declaring it.
+    by_label: HashMap<String, (usize, String)>,
+}
+
+impl WriteSet {
+    /// The labels the set's `create` ops declare. A set from [`write_set_from_json`] declares each
+    /// label once; in a set built by hand the first declaration counts.
+    #[must_use]
+    pub fn labels(&self) -> Labels {
+        index(&self.ops).0
+    }
+}
+
+impl Labels {
+    /// The id `value` stands for in op `op`, where the host expects a record of `target`: a `ref`
+    /// value or one `ref_many` entry. A stored id is a positive safe integer or its decimal text (any
+    /// positive `int8`); `{ "tmp": "<label>" }` names the record an earlier `create` of `target` in the
+    /// same set made.
+    ///
+    /// # Errors
+    /// `logic.contract` for any other value, a label no op declares, a label declared by this op or a
+    /// later one, and a label whose `create` is of another model.
+    pub fn id(&self, op: usize, value: &Value, target: &str) -> Result<IdRef, LogicError> {
+        let at = format!("op {op}");
+        match id_ref(value, &at)? {
+            IdRef::Tmp(label) => {
+                self.resolve(op, &label, target, &at)?;
+                Ok(IdRef::Tmp(label))
+            }
+            id @ IdRef::Id(_) => Ok(id),
+        }
+    }
+
+    /// The index of the `create` op declaring `label`, checked against op `op` and its model.
+    ///
+    /// # Errors
+    /// `logic.contract` as for [`Labels::id`].
+    pub fn resolve(
+        &self,
+        op: usize,
+        label: &str,
+        target: &str,
+        at: &str,
+    ) -> Result<usize, LogicError> {
+        let Some((declared, model)) = self.by_label.get(label) else {
+            return Err(LogicError::contract(format!(
+                "{at}: tmp label {label:?} is declared by no create op of this write set"
+            )));
+        };
+        if *declared >= op {
+            return Err(LogicError::contract(format!(
+                "{at}: tmp label {label:?} is declared by op {declared}; labels resolve in op order, so \
+                 only a later op may use it"
+            )));
+        }
+        if model != target {
+            return Err(LogicError::contract(format!(
+                "{at}: tmp label {label:?} is a {model} record, a {target} is expected"
+            )));
+        }
+        Ok(*declared)
+    }
+}
+
+/// Every label once, or `logic.contract` naming the op that repeats one.
+fn declared(ops: &[WriteOp]) -> Result<Labels, LogicError> {
+    match index(ops) {
+        (labels, None) => Ok(labels),
+        (_, Some((first, again, label))) => Err(LogicError::contract(format!(
+            "op {again}: tmp label {label:?} is already declared by op {first}"
+        ))),
+    }
+}
+
+/// The labels by their first declaration, and the first repeat: `(first op, repeating op, label)`.
+fn index(ops: &[WriteOp]) -> (Labels, Option<(usize, usize, String)>) {
+    let mut by_label: HashMap<String, (usize, String)> = HashMap::new();
+    let mut repeat = None;
+    for (i, op) in ops.iter().enumerate() {
+        if let WriteOp::Create {
+            model,
+            tmp: Some(label),
+            ..
+        } = op
+        {
+            match by_label.get(label) {
+                Some(&(first, _)) => {
+                    repeat.get_or_insert((first, i, label.clone()));
+                }
+                None => {
+                    by_label.insert(label.clone(), (i, model.clone()));
+                }
+            }
+        }
+    }
+    (Labels { by_label }, repeat)
+}
+
+/// A stored id or a `{ "tmp": "<label>" }` reference, unchecked against the labels.
+fn id_ref(value: &Value, at: &str) -> Result<IdRef, LogicError> {
+    let wrong = || {
+        LogicError::contract(format!(
+            "{at}: an id must be a positive safe integer, its decimal text, or {{ \"tmp\": \"<label>\" }}"
+        ))
+    };
+    match value {
+        Value::Number(n) => n
+            .as_i64()
+            .filter(|&id| (1..=MAX_SAFE_INTEGER).contains(&id))
+            .map(IdRef::Id)
+            .ok_or_else(wrong),
+        Value::String(s) => {
+            let digits = s.bytes().all(|b| b.is_ascii_digit());
+            (digits && !s.starts_with('0'))
+                .then(|| s.parse::<i64>().ok())
+                .flatten()
+                .map(IdRef::Id)
+                .ok_or_else(wrong)
+        }
+        Value::Object(map) => match (map.len(), map.get("tmp")) {
+            (1, Some(Value::String(label))) if !label.trim().is_empty() => {
+                Ok(IdRef::Tmp(label.clone()))
+            }
+            _ => Err(wrong()),
+        },
+        _ => Err(wrong()),
+    }
+}
+
+fn write_op(value: Value, i: usize) -> Result<WriteOp, LogicError> {
+    let at = format!("op {i}");
+    let mut obj = object(value, &at)?;
+    let kind = text(obj.remove("op"), &format!("{at}: `op`"))?;
+    let model = text(obj.remove("model"), &format!("{at}: `model`"))?;
+    if !model.contains(':') {
+        return Err(LogicError::contract(format!(
+            "{at}: `model` must be a model id `<module>:<entity>`"
+        )));
+    }
+    let id = |obj: &mut Map<String, Value>| match obj.remove("id") {
+        Some(v) => id_ref(&v, &format!("{at}: `id`")),
+        None => Err(LogicError::contract(format!("{at}: `id` is missing"))),
+    };
+    let values = |obj: &mut Map<String, Value>| match obj.remove("values") {
+        Some(Value::Object(v)) => Ok(v),
+        _ => Err(LogicError::contract(format!(
+            "{at}: `values` must be an object"
+        ))),
+    };
+    let op = match kind.as_str() {
+        "create" => WriteOp::Create {
+            model,
+            tmp: obj
+                .remove("tmp")
+                .map(|t| text(Some(t), &format!("{at}: `tmp`")))
+                .transpose()?,
+            values: values(&mut obj)?,
+        },
+        "update" => WriteOp::Update {
+            model,
+            id: id(&mut obj)?,
+            values: values(&mut obj)?,
+        },
+        "delete" => WriteOp::Delete {
+            model,
+            id: id(&mut obj)?,
+        },
+        _ => {
+            return Err(LogicError::contract(format!(
+                "{at}: `op` must be create, update or delete"
+            )));
+        }
+    };
+    no_extra(&obj, &at)?;
+    Ok(op)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::error::LogicCode;
+
+    fn contract_message<T: std::fmt::Debug>(r: Result<T, LogicError>) -> String {
+        match r {
+            Err(e) if e.code == LogicCode::Contract => e.message,
+            other => panic!("expected logic.contract, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn write_sets_parse_every_op() {
+        let ws = write_set_from_json(json!({
+            "ops": [
+                { "op": "create", "model": "sales:order", "values": { "note": "a" } },
+                { "op": "update", "model": "sales:order", "id": 4, "values": {} },
+                { "op": "delete", "model": "sales:order", "id": "9007199254740993" },
+            ],
+            "messages": ["done"],
+        }));
+        let mut note = Map::new();
+        note.insert("note".into(), json!("a"));
+        assert_eq!(
+            ws,
+            Ok(WriteSet {
+                ops: vec![
+                    WriteOp::Create {
+                        model: "sales:order".into(),
+                        tmp: None,
+                        values: note
+                    },
+                    WriteOp::Update {
+                        model: "sales:order".into(),
+                        id: IdRef::Id(4),
+                        values: Map::new()
+                    },
+                    WriteOp::Delete {
+                        model: "sales:order".into(),
+                        id: IdRef::Id(9_007_199_254_740_993)
+                    },
+                ],
+                messages: vec!["done".into()],
+            })
+        );
+        assert_eq!(
+            write_set_from_json(json!({ "ops": [] })),
+            Ok(WriteSet::default())
+        );
+    }
+
+    #[test]
+    fn write_sets_refuse_malformed_shapes() {
+        let op = |o: Value| json!({ "ops": [o] });
+        let cases = [
+            (json!([]), "must be an object"),
+            (json!({}), "ops"),
+            (json!({ "ops": [], "messages": "x" }), "messages"),
+            (json!({ "ops": [], "messages": [1] }), "messages"),
+            (json!({ "ops": [], "other": 1 }), "unknown key"),
+            (
+                op(json!({ "op": "create", "model": "order", "values": {} })),
+                "model id",
+            ),
+            (
+                op(json!({ "op": "upsert", "model": "a:b" })),
+                "create, update or delete",
+            ),
+            (
+                op(json!({ "op": "create", "model": "a:b", "values": [] })),
+                "values",
+            ),
+            (
+                op(json!({ "op": "update", "model": "a:b", "id": 0, "values": {} })),
+                "positive",
+            ),
+            (op(json!({ "op": "delete", "model": "a:b" })), "missing"),
+            (
+                op(json!({ "op": "delete", "model": "a:b", "id": 9_007_199_254_740_992_i64 })),
+                "safe integer",
+            ),
+            (
+                op(json!({ "op": "delete", "model": "a:b", "id": 1.5 })),
+                "safe integer",
+            ),
+            (
+                op(json!({ "op": "delete", "model": "a:b", "id": "01" })),
+                "decimal text",
+            ),
+            (
+                op(json!({ "op": "delete", "model": "a:b", "id": "-1" })),
+                "decimal text",
+            ),
+            (
+                op(json!({ "op": "delete", "model": "a:b", "id": "" })),
+                "decimal text",
+            ),
+            (
+                op(json!({ "op": "delete", "model": "a:b", "id": "9223372036854775808" })),
+                "decimal text",
+            ),
+            (
+                op(json!({ "op": "delete", "model": "a:b", "id": true })),
+                "positive",
+            ),
+            (
+                op(json!({ "op": "delete", "model": "a:b", "id": 1, "x": 1 })),
+                "unknown key",
+            ),
+            (
+                op(json!({ "op": "update", "model": "a:b", "id": 1, "tmp": "x", "values": {} })),
+                "unknown key",
+            ),
+            (op(json!({ "model": "a:b" })), "`op`"),
+        ];
+        for (value, expected) in cases {
+            let msg = contract_message(write_set_from_json(value));
+            assert!(msg.contains(expected), "{msg}");
+        }
+    }
+
+    fn create(model: &str, tmp: &str) -> Value {
+        json!({ "op": "create", "model": model, "tmp": tmp, "values": {} })
+    }
+
+    #[test]
+    fn tmp_labels_name_records_earlier_ops_create() {
+        let ws = write_set_from_json(json!({ "ops": [
+            create("sales:order", "o"),
+            { "op": "create", "model": "sales:order_line", "tmp": "l",
+              "values": { "order": { "tmp": "o" } } },
+            { "op": "update", "model": "sales:order_line", "id": { "tmp": "l" }, "values": {} },
+            { "op": "delete", "model": "sales:order", "id": { "tmp": "o" } },
+        ]}))
+        .expect("valid write set");
+        assert!(
+            matches!(&ws.ops[0], WriteOp::Create { tmp: Some(t), .. } if t == "o"),
+            "{:?}",
+            ws.ops[0]
+        );
+        assert!(
+            matches!(&ws.ops[2], WriteOp::Update { id: IdRef::Tmp(t), .. } if t == "l"),
+            "{:?}",
+            ws.ops[2]
+        );
+        let labels = ws.labels();
+        assert_eq!(labels.resolve(3, "o", "sales:order", "x"), Ok(0));
+        // A `ref` value: the host knows the field refers to sales:order.
+        let order = json!({ "tmp": "o" });
+        assert_eq!(
+            labels.id(1, &order, "sales:order"),
+            Ok(IdRef::Tmp("o".into()))
+        );
+        assert_eq!(labels.id(1, &json!(7), "sales:order"), Ok(IdRef::Id(7)));
+        assert_eq!(labels.id(0, &json!("7"), "sales:order"), Ok(IdRef::Id(7)));
+        let refused = [
+            (labels.id(0, &order, "sales:order"), "declared by op 0"),
+            (
+                labels.id(2, &json!({ "tmp": "z" }), "sales:order"),
+                "no create",
+            ),
+            (
+                labels.id(2, &json!({ "tmp": "l" }), "sales:order"),
+                "sales:order_line record",
+            ),
+            (
+                labels.id(2, &json!({ "tmp": "o", "x": 1 }), "sales:order"),
+                "tmp",
+            ),
+            (labels.id(2, &json!({ "tmp": " " }), "sales:order"), "tmp"),
+            (labels.id(2, &json!([1]), "sales:order"), "positive"),
+        ];
+        for (result, expected) in refused {
+            let msg = contract_message(result);
+            assert!(msg.contains(expected), "{msg}");
+        }
+    }
+
+    #[test]
+    fn tmp_labels_refuse_unknown_repeated_forward_and_foreign_labels() {
+        let target = |id: Value| json!({ "op": "delete", "model": "sales:order", "id": id });
+        let cases = [
+            (
+                vec![create("sales:order", "o"), create("sales:order", "o")],
+                "already declared by op 0",
+            ),
+            (
+                vec![target(json!({ "tmp": "o" })), create("sales:order", "o")],
+                "declared by op 1",
+            ),
+            (vec![target(json!({ "tmp": "o" }))], "no create"),
+            (
+                vec![
+                    create("sales:order_line", "o"),
+                    target(json!({ "tmp": "o" })),
+                ],
+                "sales:order_line record",
+            ),
+            (
+                vec![json!({ "op": "create", "model": "a:b", "tmp": "", "values": {} })],
+                "`tmp`",
+            ),
+            (
+                vec![json!({ "op": "create", "model": "a:b", "tmp": 1, "values": {} })],
+                "`tmp`",
+            ),
+        ];
+        for (ops, expected) in cases {
+            let msg = contract_message(write_set_from_json(json!({ "ops": ops })));
+            assert!(msg.contains(expected), "{msg}");
+        }
+    }
+
+    #[test]
+    fn labels_of_a_hand_built_set_keep_the_first_declaration() {
+        let create = |tmp: Option<&str>| WriteOp::Create {
+            model: "a:b".into(),
+            tmp: tmp.map(Into::into),
+            values: Map::new(),
+        };
+        let ws = WriteSet {
+            ops: vec![create(None), create(Some("x")), create(Some("x"))],
+            messages: Vec::new(),
+        };
+        assert_eq!(ws.labels().resolve(3, "x", "a:b", "op 3"), Ok(1));
+        assert_eq!(Labels::default(), WriteSet::default().labels());
+    }
+}

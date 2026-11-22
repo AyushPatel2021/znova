@@ -22,6 +22,7 @@ mod local;
 mod logic;
 mod models;
 pub(crate) mod names;
+mod params;
 
 use serde::Serialize;
 
@@ -115,6 +116,8 @@ pub mod code {
     pub const DISABLED_MODEL: &str = "ZN-E184";
     pub const DISABLED_ENTRY: &str = "ZN-E185";
     pub const DEV_BUILD: &str = "ZN-E186";
+    // Action arguments.
+    pub const ACTION_PARAM: &str = "ZN-E187";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";

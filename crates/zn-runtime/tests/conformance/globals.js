@@ -32,3 +32,31 @@ export async function later() {
 export function read_in_compute() {
   return host.read("sales:order", [1], ["note"]);
 }
+
+// There is no module loader: `import()` only hands back a promise, and the job that would load the
+// module never runs (calls run no pending jobs), so nothing is loaded and the promise never settles.
+export function dynamic_import() {
+  return import("./globals.js");
+}
+
+let imported = "never";
+
+export function start_import() {
+  import/**/("./globals.js").then(
+    () => {
+      imported = "loaded";
+    },
+    (error) => {
+      imported = `refused: ${error.message}`;
+    },
+  );
+  return imported;
+}
+
+export function import_state() {
+  return imported;
+}
+
+export function import_meta() {
+  return JSON.stringify(import.meta);
+}

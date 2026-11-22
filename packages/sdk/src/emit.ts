@@ -53,6 +53,9 @@ export function validateParts(parts: ModuleParts): void {
   for (const model of parts.models) {
     for (const { json } of model.options.actions ?? []) {
       for (const role of json.roles ?? []) if (!reachable(role)) unreachable(`role of action ${model.id}.${json.name}`, role);
+      for (const param of json.params ?? []) {
+        if (param.type.kind === "ref" && !reachable(param.type.target)) unreachable(`target of argument ${param.name} of action ${model.id}.${json.name}`, param.type.target);
+      }
     }
   }
   const principals = parts.models.filter((m) => m.options.principal !== undefined).map((m) => m.id);

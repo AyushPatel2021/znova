@@ -182,6 +182,18 @@ export interface ActionJson {
   readonly records: RecordsMode;
   readonly roles?: readonly string[];
   readonly reads?: readonly string[];
+  readonly params?: readonly ParamJson[];
+}
+
+/** One argument of an action: a value of a field kind, never stored. */
+export interface ParamJson {
+  readonly name: string;
+  readonly label: string;
+  readonly help: string;
+  readonly type: FieldTypeJson;
+  readonly required?: true;
+  readonly pii?: boolean;
+  readonly default?: Json;
 }
 
 /** The bundle file, relative to the module folder; the only value `logic.file` takes. */
@@ -195,7 +207,7 @@ export interface LogicJson {
 }
 
 export interface LogicFileJson {
-  /** `logic/<name>.ts`. */
+  /** `logic/<name>.ts`, or `@znova/sdk/<library>` for an SDK library inlined into the bundle. */
   readonly path: string;
   /** Bundle line of the file's first line, from 1. */
   readonly line: number;

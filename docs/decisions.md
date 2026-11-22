@@ -163,10 +163,11 @@ Values in logic (contract, 2026-11-22). One table for every call that builds a b
 - **Decimals and money cross as decimal strings.** Reason: `f64` cannot hold 0.1, and a scaled
   `BigInt64Array` caps money (Postgres `numeric` without scale) at 18 digits and wraps silently when
   logic writes a larger value into it. Strings are the form the API and `zn-sql` already use
-  (section 3), unbounded, and checked on return. Logic computes exactly with `BigInt` counts of
-  10^-scale units (`spec/examples/sales/logic/decimal.ts` shows the helpers; an SDK helper library
-  inlined into bundles can come later). `int` and ids are `BigInt` because `int8` ids above 2^53 lose
-  precision as numbers.
+  (section 3), unbounded, and checked on return. Logic computes exactly with `@znova/sdk/decimal`
+  (exact `add` and `sub`; `mul`, `div` and `round` to a scale with a rounding mode; `compare`, `isDecimal`;
+  `BigInt` counts of 10^-scale units inside; modes `half_up` (default), `half_even`, `down`, `up`,
+  `floor`, `ceiling`; a scale up to 16383, Postgres' limit), which `zn-build` inlines into the bundle
+  (section 2.2). `int` and ids are `BigInt` because `int8` ids above 2^53 lose precision as numbers.
 - **Returned values are checked like an API write** (the same validators as the record API): a decimal
   with more fraction digits than the field's scale, a string over its `max`, an unknown enum key or a
   malformed decimal is `logic.contract`; the host never rounds, except datetimes to the microsecond.
@@ -175,17 +176,21 @@ Values in logic (contract, 2026-11-22). One table for every call that builds a b
   the principal's declared `tz` field (section 7.1); without one, or for a null value or a name the
   host's time-zone data does not know, it is `UTC`. Computes receive `{}`,
   so a stored value never depends on who wrote it or when; function defaults, logic constraints and
-  actions receive the full params.
+  actions receive the full params. Actions also receive `args`: one entry per declared argument
+  (section 2.2), in the JSON column of the table above, `null` for one omitted without a default.
 - **Runtime changes this asks of the logic wiring:** `write_set_from_json` accepts an `id` given as a
-  decimal string as well as a positive safe integer (an `int` value above 2^53 in `values` arrives as a
-  decimal string too, which the host's int validator accepts); the `ColumnType::F64` doc ("decimals and money")
-  becomes datetimes only; a stack frame in a bundle is mapped through `logic.files` to `logic/<file>.ts`
-  (line minus the file's first bundle line plus one, same column) before an error is shown.
+  decimal string as well as a positive safe integer (done with the write-set labels of section 2.2; an
+  `int` value above 2^53 in `values` arrives as a decimal string too, which the host's int validator
+  accepts); the `ColumnType::F64` doc ("decimals and money") becomes datetimes only; a stack frame in a
+  bundle is mapped through `logic.files` to its source, `logic/<file>.ts` or an inlined
+  `@znova/sdk/<library>` (line minus the entry's first bundle line plus one, same column; the first line
+  of a library also carries the binding of the imported names, so its column shifts) before an error is
+  shown.
 
 ### 2.2 Module logic contract (2026-11-22)
 
 What a module declares and ships so the framework can run its logic; checked by `zn-build` (`ZN-M038`
-to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E136`, `ZN-E137`, `ZN-E139`).
+to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-E137`, `ZN-E139`).
 
 - **The bundle.** A module's `logic/*.ts` files (flat in `logic/`, `snake_case` names, `*.test.ts`
   and files `module.ts` lists in `disabled` excluded, section 5) become one ES module, `dist/logic.js`,
@@ -198,9 +203,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E136`, `ZN-E137`, `ZN-
   install. Types are stripped by Node's `stripTypeScriptTypes` in strip mode, which leaves spaces, so every line and column stays (erasable syntax only: no `enum`, `namespace` or
   parameter properties, `ZN-M040`). The imports at the top of each file are blanked in place and the
   files are joined in import order (independent files by name; a cycle is `ZN-M038`). Allowed imports:
-  `import { a, b } from "./<file>.ts"` of another logic file, and types (`import type`; anything from
-  `@znova/sdk` must be a type). No `as`, default, namespace or side-effect imports, no packages, no import
-  after other statements, no `export default` (`ZN-M038`). The files share one module scope, so their
+  `import { a, b } from "./<file>.ts"` of another logic file, `import { add, mul } from
+  "@znova/sdk/decimal"` of an SDK library, and types (`import type`; anything from `@znova/sdk` itself
+  must be a type). No `as`, default, namespace or side-effect imports, no other packages, no import
+  after other statements, no `export default`, no `import()` or `import.meta` (`ZN-M038`). The files share one module scope, so their
   top-level names must differ (`ZN-M040` names the clash). The bundle is evaluated once in the sandbox
   (as a `data:` module whose imports are refused) and its function exports, classes excluded, are read
   off the module namespace. Reason: no new dependency (Node 26 ships the stripper; TypeScript 7 has no
@@ -214,9 +220,30 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E136`, `ZN-E137`, `ZN-
   code can never shape what is installed. The build evaluates in V8, the runtime is QuickJS with the
   fixed globals of section 2.1, so logic using `Intl`, `Date` or newer syntax passes `zn-build`: the
   install executor trial-loads every bundle with `zn-runtime` and checks `exports()`, and `zn check` /
-  `zn test` compile it with `zn-runtime` too.
+  `zn test` compile it with `zn-runtime` too. SDK libraries (2026-11-22): a library a file imports is inlined
+  once, before the files, as `const { <imported names> } = (() => {<library, types stripped, export
+  blanked>return { <names> };\n})();`, so its private helpers keep their own scope and only the imported
+  names enter the shared one (a logic file declaring one of them is `ZN-M040`); `logic.files` lists it
+  first as `@znova/sdk/<library>`, so positions inside it map back too. Reason: logic loads nothing at
+  run time, and modules stop carrying their own copies of decimal arithmetic; inlining only what is
+  used keeps names a module defines (`round`) free. `import()` and `import.meta` are found with the
+  TypeScript scanner (`typescript/unstable/ast`, already in the workspace), not a pattern: text in
+  strings, comments, templates and regular expressions never counts, and `import/**/(` is caught. A
+  `/` divides after a name, a literal, `)`, `]`, `}` and every keyword but those an expression follows
+  (`return`, `typeof`, `in`, ...), since the scanner returns keywords for words used as names (`type`,
+  `of`). A `/` after `)` or `}` is read as division, the one lexer ambiguity left (a regular expression
+  holding a quote right after `if (...)` or a block could hide an import). That is accepted because the runtime has no
+  module loader: in QuickJS-ng `import()` only returns a promise whose loading job never runs (calls run
+  no pending jobs), and `import.meta` is `{}` (the conformance suite asserts both). The scanner is from
+  the pinned TypeScript, under its `unstable` entry: the scan tests catch a change on upgrade, and the
+  build sandbox may read the package (read-only grant). Trade-off against section 10 ("write it
+  ourselves under about 300 lines"): a lexer for strings, comments, templates and regular expressions
+  is about that size, but the package is already a pinned workspace dependency with no added supply
+  chain, and its scanner tracks the language as TypeScript does; ours would have to be kept in step
+  by hand.
 - **In the manifest:** `logic: { file: "dist/logic.js", sha256, exports, files: [{ path, line }] }`,
-  written by the build only (definitions cannot set it). `sha256` covers the bundle's bytes; the install
+  written by the build only (definitions cannot set it); a `path` is `logic/<file>.ts` or an inlined
+  `@znova/sdk/<library>`. `sha256` covers the bundle's bytes; the install
   executor refuses a bundle whose hash differs, and a compiled module whose `exports()` lacks one of
   `exports`. `files` lists the sources in bundle order with the bundle line each starts on (the first on
   line 1). Every function named by a compute, a function default, a logic constraint or an action must be
@@ -264,11 +291,48 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E136`, `ZN-E137`, `ZN-
   may set a `readonly` field only when the action's module declared that field (readonly limits direct
   edits, not the declaring module's own logic), never computed fields, system columns or `children`;
   `confirm` and AI dry runs roll the savepoint back and show the diff. Names are `snake_case`, unique per model (`ZN-E179`); roles must be visible (`ZN-E180`).
+- **Action arguments** (2026-11-22): an action may declare `params: [{ name, label, help, type,
+  required?, pii?, default? }]` in display order, written in the SDK as `params: { reason: f.text({ help,
+  pii, required }) }` with the field builders. An argument is a value of a field kind, never stored: it
+  is checked like a field (name, texts, `pii`, kind options, literal default) and may not be a `file`,
+  `ref_many` or `children`, nor repeat a name (`ZN-E187`); a `money` argument's `currency` names a `ref`
+  argument of the same action (`ZN-E128`); a `ref` argument's target must be visible (`ZN-E130`,
+  `ZN-E131`) and resolves in the registry (`registry::Param::target`). There is no `secret`,
+  `readonly`, `index`, `compute` or `default_function` key (the manifest refuses them; the SDK says
+  why). The host validates the caller's arguments before the call with the same validators as a
+  record write and the JSON encoding of section 2.1 (an unknown name, a missing required one or a
+  wrong value answers like an invalid write; a `ref` argument the caller cannot read answers not
+  found), fills omitted ones with their default or `null`, and passes them as `params.args`; the HTTP
+  action endpoint takes them as `args` in the request body. `ai: confirm` shows them in the proposal,
+  and `pii` arguments are kept out of logs like `pii` fields. Reason: actions such as cancelling with a
+  reason or moving to a date need input the records do not hold; reusing the field kinds gives one
+  validator, one encoding and the same widgets later. Trade-off: no list arguments; an action on many
+  records takes them as its records.
+- **Write sets that create related records** (2026-11-22): a `create` op may carry `tmp: "<label>"`
+  (a non-blank string). Later ops of the same write set write `{ "tmp": "<label>" }` wherever an id is
+  expected: an update or delete target (`id`), a `ref` value, a `ref_many` entry. Labels resolve in op
+  order inside the one transaction, to the id the `create` produced. A label declared twice, used by no
+  earlier `create` (unknown, or declared by the same or a later op), or naming a record of another
+  model than the one expected, is `logic.contract`. `zn_runtime::write_set_from_json` checks the shape,
+  the declarations and every update or delete target (`WriteOp::{Update, Delete}.id` is an `IdRef`:
+  `Id(i64)` or `Tmp(label)`; a stored id is a positive safe integer or its decimal text); a `ref` value
+  and a `ref_many` entry are checked by the host as it applies each op with `WriteSet::labels()` then
+  `Labels::id(op, value, target_model)`, because only the host knows which fields are references (in a
+  `json` field the same object is plain JSON). Example, an order with its lines: `{ op: "create",
+  model: "sales:order", tmp: "o", values: {...} }, { op: "create", model: "sales:order_line", values:
+  { order: { tmp: "o" }, ... } }`. Reason: an action must be able to create a record and its children in
+  one savepoint, without a round trip to learn ids. **HTTP record API counterpart** (specified here,
+  built with the record API): a create body may give a `children` field an array of new child records,
+  `{ "lines": [{ "description": "...", "quantity": "2" }] }`; they are created in the same transaction
+  after the parent, the child's inverse `ref` filled by the host (giving it is an error), each child
+  checked with the caller's create access on the child model, and the response holds the parent with
+  the new child ids. Updates of `children` through the parent stay out until the API needs them.
 - **Paths logic receives** (compute and constraint `depends`, action `reads`) must resolve (`ZN-E137`)
   and never reach a secret (`ZN-E139`; CLAUDE.md rule 11) or a file field (`ZN-E137`).
 - **Authoring in the SDK:** `f.<kind>({ defaultFunction })`, `logic(name, { function, depends },
-  message)` among the constraints, `action({ ... })` in the model options, and types for logic files
-  (`Batch`, `Params`, `ColumnsResult`, `Violation`, `WriteSet`) exported as types from `@znova/sdk`.
+  message)` among the constraints, `action({ ..., params })` in the model options, types for logic files
+  (`Batch`, `Params` with `args`, `ColumnsResult`, `Violation`, `WriteSet`, `TmpRef`) exported as types
+  from `@znova/sdk`, and `@znova/sdk/decimal` for exact decimal arithmetic.
 
 ## 3. Data
 
@@ -668,7 +732,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   the request body. Bodies must be `application/json` (also a CSRF barrier); unknown keys are refused.
   The host cache keeps hits 30 s and misses at most 5 s, each kind with its own bound (a flood of
   unknown hosts can never evict a known one), and concurrent lookups of one host share one query.
-  The tenant layer runs before the auth layer.
+  The tenant layer runs before the auth layer. Nested creates of `children` in one create body, and
+  `args` in the body of the action endpoint, are specified in section 2.2 (write sets, action
+  arguments).
   Reason: one access path for every channel, no existence leaks, and errors an agent can act on.
   Accepted trade-off: constraints hold tenant-wide, so a write refused by a unique constraint
   (`409 ZN-H416`) or a delete refused because other records still point at it (`409 ZN-H417`) tells

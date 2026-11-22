@@ -1,8 +1,10 @@
 //! The module logic contract in the manifest (docs/decisions.md section 2.2): the logic bundle, model
-//! actions and the principal declaration. Function defaults (`Field::default_function`) and logic
+//! actions with their arguments, and the principal declaration. Function defaults (`Field::default_function`) and logic
 //! constraints (`Constraint::Logic`) live with the field and constraint types.
 
 use serde::{Deserialize, Serialize};
+
+use super::FieldKind;
 
 /// Where the build writes the bundle, relative to the module folder; the only value `logic.file` takes.
 pub const LOGIC_FILE: &str = "dist/logic.js";
@@ -26,14 +28,15 @@ pub struct Logic {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogicFile {
-    /// `logic/<name>.ts`, relative to the module folder.
+    /// `logic/<name>.ts`, relative to the module folder, or `@znova/sdk/<library>` for an SDK library
+    /// the build inlined (`@znova/sdk/decimal`), which opens the bundle.
     pub path: String,
     /// Bundle line of the file's first line, from 1.
     pub line: u32,
 }
 
 /// An operation on records of a model, run by a user or by AI as that user.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
     /// `snake_case`, unique on the model.
@@ -53,6 +56,35 @@ pub struct Action {
     /// Field paths loaded into the batch besides `id`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reads: Vec<String>,
+    /// Arguments the caller gives, in display order; the host checks them with the field validators
+    /// and passes them to the function as `params.args`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<Param>,
+}
+
+/// One argument of an action: a value of a field kind, never stored. Secrets, files and many-valued
+/// relations are not arguments (`zn check` refuses `file`, `ref_many` and `children`; there is no
+/// `secret` key).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Param {
+    /// `snake_case`, unique on the action; the key in `params.args`.
+    pub name: String,
+    pub label: String,
+    pub help: String,
+    /// Serialized as `"type": {"kind": "<name>", ...options}`, as on a field. A `money` argument's
+    /// `currency` names a `ref` argument of the same action.
+    #[serde(rename = "type")]
+    pub kind: FieldKind,
+    /// The caller must give a non-null value.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub required: bool,
+    /// Personal data, as on a field; mandatory on the same kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pii: Option<bool>,
+    /// The value used when the caller omits the argument; must match the kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<serde_json::Value>,
 }
 
 /// What AI may do with an action (docs/decisions.md section 6).
@@ -123,6 +155,31 @@ mod tests {
         let mut bad = src;
         bad["ai"] = json!("sometimes");
         assert!(serde_json::from_value::<Action>(bad).is_err());
+    }
+
+    #[test]
+    fn action_params_round_trip_and_refuse_field_only_keys() {
+        let src = json!({"name": "cancel", "label": "Cancel", "help": "Cancels orders",
+                         "function": "cancelOrders", "ai": "confirm", "records": "many",
+                         "params": [{"name": "reason", "label": "Reason", "help": "Why",
+                                     "type": {"kind": "text"}, "required": true, "pii": false}]});
+        let action: Action = serde_json::from_value(src.clone()).expect("valid action");
+        assert_eq!(action.params.len(), 1);
+        assert_eq!(action.params[0].kind, FieldKind::Text);
+        assert!(action.params[0].required);
+        assert_eq!(serde_json::to_value(&action).expect("serializes"), src);
+        for key in [
+            "secret",
+            "stable_id",
+            "compute",
+            "default_function",
+            "readonly",
+            "index",
+        ] {
+            let mut bad = src.clone();
+            bad["params"][0][key] = json!(true);
+            assert!(serde_json::from_value::<Action>(bad).is_err(), "{key}");
+        }
     }
 
     #[test]

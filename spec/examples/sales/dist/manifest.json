@@ -138,6 +138,17 @@
           "pii": false
         },
         {
+          "name": "cancel_reason",
+          "stable_id": 11,
+          "label": "Cancel reason",
+          "help": "Why the order was cancelled",
+          "type": {
+            "kind": "text"
+          },
+          "readonly": true,
+          "pii": false
+        },
+        {
           "name": "quoted_on",
           "stable_id": 10,
           "label": "Quoted on",
@@ -210,6 +221,33 @@
           "reads": [
             "state",
             "number"
+          ]
+        },
+        {
+          "name": "cancel",
+          "label": "Cancel",
+          "help": "Cancels the selected orders and records why",
+          "function": "cancelOrders",
+          "ai": "confirm",
+          "records": "many",
+          "roles": [
+            "sales:user"
+          ],
+          "reads": [
+            "state",
+            "number"
+          ],
+          "params": [
+            {
+              "name": "reason",
+              "label": "Reason",
+              "help": "Why the orders are cancelled, kept on each order",
+              "type": {
+                "kind": "text"
+              },
+              "required": true,
+              "pii": false
+            }
           ]
         }
       ]
@@ -422,29 +460,27 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "2fdf629119152033f8094cb8c67e7eac2bf42b7be68efa4b88f20f47c79d4b95",
+    "sha256": "3f1012d033dcc481b9b455b8bd6850f94cb0a37121db0fc933e891b0aa0c633a",
     "exports": [
+      "cancelOrders",
       "confirmOrders",
-      "divRound",
-      "fromUnits",
       "lineAmount",
       "orderTotal",
       "quoteDate",
-      "toUnits",
       "withinCreditLimit"
     ],
     "files": [
       {
-        "path": "logic/decimal.ts",
+        "path": "@znova/sdk/decimal",
         "line": 1
       },
       {
         "path": "logic/order.ts",
-        "line": 29
+        "line": 149
       },
       {
         "path": "logic/order_line.ts",
-        "line": 87
+        "line": 225
       }
     ]
   }

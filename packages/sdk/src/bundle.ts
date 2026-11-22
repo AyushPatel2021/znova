@@ -5,10 +5,14 @@
 // 1. Types are stripped by Node's own stripper in "strip" mode, which replaces them with spaces, so
 //    every line and column stays where it was in the TypeScript file.
 // 2. The imports at the top of each file are blanked the same way. A logic file may import only named
-//    functions of other logic files (`import { roundDiv } from "./decimal.ts"`) and types.
-// 3. The files are concatenated, every file after those it imports, and the bundle line each starts
-//    on is recorded, so a bundle position maps back to `logic/<file>.ts` line and column. The files
-//    share one module scope: their top-level names must differ, which evaluating the bundle checks.
+//    functions of other logic files (`import { roundDiv } from "./money.ts"`), named functions of an
+//    SDK library (`import { add } from "@znova/sdk/decimal"`, `libraries.ts`) and types. `import()` and
+//    `import.meta` are found with the TypeScript scanner (`scan.ts`).
+// 3. The libraries the files use open the bundle, then the files are concatenated, every file after
+//    those it imports, and the bundle line each starts on is recorded, so a bundle position maps back
+//    to `logic/<file>.ts` (or the library) line and column. The files share one module scope: their
+//    top-level names, and the library functions they import, must differ, which evaluating the bundle
+//    checks.
 // 4. The bundle is evaluated once, imports refused, and its function exports are read off the
 //    module namespace: the real engine decides what is exported, not a parser of ours.
 
@@ -18,7 +22,9 @@ import { join } from "node:path";
 import process from "node:process";
 
 import { CODES, DefinitionError } from "./errors.ts";
+import { isLibrary, loadLibrary, prelude } from "./libraries.ts";
 import type { LogicFileJson } from "./manifest.ts";
+import { findDynamicImport } from "./scan.ts";
 
 export interface Bundle {
   readonly text: string;
@@ -39,9 +45,7 @@ const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const IMPORT = /^import\s*\{([^}]*)\}\s*from\s*(["'])([^"'\r\n]*)\2[ \t]*;?/;
 /** An import statement starting a line below the top of the file. */
 const LATE_IMPORT = /^[ \t]*import\s*(?:[\w$*{][^\n;]*\bfrom\s*)?["'][^"'\n]*["']/m;
-/** `import(...)` or `import.meta` anywhere: logic loads nothing at run time and has no module URL. */
-const DYNAMIC_IMPORT = /(?:^|[^\w$.])import\s*(?:\(|\.\s*meta\b)/m;
-const IMPORT_FIX = 'import named functions of other logic files at the top of the file: import { name } from "./file.ts"; types with import type';
+const IMPORT_FIX = 'import named functions of other logic files or SDK libraries at the top of the file: import { name } from "./file.ts" or "@znova/sdk/decimal"; types with import type';
 const DATA_URL = "data:text/javascript;charset=utf-8,";
 
 const form = (reason: string, fix = IMPORT_FIX): DefinitionError => new DefinitionError(reason, fix, CODES.logicForm);
@@ -85,11 +89,12 @@ export function splitImports(
   text: string,
   logicFiles: ReadonlySet<string>,
   disabled: ReadonlySet<string> = new Set(),
-): { text: string; deps: string[]; names: string[] } {
+): { text: string; deps: string[]; names: string[]; libraries: Map<string, string[]> } {
   let out = text;
   let i = 0;
   const deps: string[] = [];
   const names: string[] = [];
+  const libraries = new Map<string, string[]>();
   for (;;) {
     i = skipTrivia(out, i);
     if (!out.startsWith("import", i) || IDENT.test(out.charAt(i + 6))) break;
@@ -102,7 +107,10 @@ export function splitImports(
       if (!IDENT.test(name)) throw form(`${where} imports ${JSON.stringify(name)}: renaming imports (as) is not supported, logic files share one scope`);
     }
     if (specifier === "@znova/sdk") {
-      if (imported.length > 0) throw form(`${where} imports ${imported.join(", ")} from @znova/sdk: logic runs without the SDK`, "import only types from @znova/sdk (import type { ... })");
+      if (imported.length > 0) throw form(`${where} imports ${imported.join(", ")} from @znova/sdk: logic runs without the SDK`, "import only types from @znova/sdk (import type { ... }); functions from an SDK library such as @znova/sdk/decimal");
+    } else if (isLibrary(specifier)) {
+      // `import { type Rounding }` leaves no name: nothing to inline.
+      if (imported.length > 0) libraries.set(specifier, [...(libraries.get(specifier) ?? []), ...imported]);
     } else {
       const target = /^\.\/([a-z][a-z0-9_]*)\.ts$/.exec(specifier)?.[1];
       if (target !== undefined && disabled.has(target)) {
@@ -119,11 +127,11 @@ export function splitImports(
   }
   const late = LATE_IMPORT.exec(out.slice(i));
   if (late !== null) throw form(`${file}:${lineOf(out, i + late.index)} imports after other statements`);
-  const dynamic = DYNAMIC_IMPORT.exec(out);
-  if (dynamic !== null) {
-    throw form(`${file}:${lineOf(out, dynamic.index + dynamic[0].search(/import/))} uses import() or import.meta`, "logic loads nothing at run time: import named functions of other logic files at the top");
+  const dynamic = findDynamicImport(out);
+  if (dynamic >= 0) {
+    throw form(`${file}:${lineOf(out, dynamic)} uses import() or import.meta`, "logic loads nothing at run time: import named functions of other logic files at the top");
   }
-  return { text: out, deps, names };
+  return { text: out, deps, names, libraries };
 }
 
 /**
@@ -148,7 +156,7 @@ export function bundleLogic(dir: string, disabled: ReadonlySet<string> = new Set
   }
   if (stripped.size === 0) return undefined;
   const logicFiles = new Set(stripped.keys());
-  const parsed = new Map<string, { text: string; deps: string[]; names: string[] }>();
+  const parsed = new Map<string, ReturnType<typeof splitImports>>();
   for (const [name, text] of stripped) parsed.set(name, splitImports(`logic/${name}.ts`, text, logicFiles, disabled));
   const order: string[] = [];
   const state = new Map<string, "visiting" | "done">();
@@ -167,6 +175,16 @@ export function bundleLogic(dir: string, disabled: ReadonlySet<string> = new Set
   let line = 1;
   const files: LogicFileJson[] = [];
   const imports: { file: string; names: string[] }[] = [];
+  for (const [specifier, names] of libraryImports(parsed)) {
+    const library = loadLibrary(specifier, stripQuietly);
+    for (const [file, name] of names) {
+      if (!library.exports.includes(name)) throw form(`logic/${file}.ts imports ${name} from ${specifier}, which exports ${library.exports.join(", ")}`);
+    }
+    const body = prelude(library, [...new Set(names.map(([, name]) => name))]);
+    files.push({ path: specifier, line });
+    text += body;
+    line += lineOf(body, body.length) - 1;
+  }
   for (const name of order) {
     const entry = parsed.get(name);
     if (entry === undefined) continue;
@@ -177,6 +195,17 @@ export function bundleLogic(dir: string, disabled: ReadonlySet<string> = new Set
     line += lineOf(body, body.length) - 1;
   }
   return { text, files, imports };
+}
+
+/** Per SDK library the files use, sorted by specifier: each `[file, name]` imported from it. */
+function libraryImports(parsed: ReadonlyMap<string, ReturnType<typeof splitImports>>): [string, [string, string][]][] {
+  const found = new Map<string, [string, string][]>();
+  for (const [file, entry] of parsed) {
+    for (const [specifier, names] of entry.libraries) {
+      found.set(specifier, [...(found.get(specifier) ?? []), ...names.map((name): [string, string] => [file, name])]);
+    }
+  }
+  return [...found].sort(([a], [b]) => (a < b ? -1 : 1));
 }
 
 /**

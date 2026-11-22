@@ -13,7 +13,8 @@
         "total": 7,
         "salesperson": 8,
         "terms": 9,
-        "quoted_on": 10
+        "quoted_on": 10,
+        "cancel_reason": 11
       },
       "retired_fields": []
     },

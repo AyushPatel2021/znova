@@ -216,6 +216,24 @@ pub fn forbidden_globals<E: LogicEngine>(engine: &E) {
     assert!(read.message.contains("actions only"), "{}", read.message);
 }
 
+/// No module loader: `import()` loads nothing (its promise is a `logic.contract` result and never
+/// settles, even across calls), and `import.meta` holds nothing.
+pub fn no_module_loader<E: LogicEngine>(engine: &E) {
+    let mut logic = load(engine, "globals.js");
+    let call = |name: &str| Call::new(name, Batch::new(0), Expect::Json);
+    let err = fails(&mut logic, &call("dynamic_import"), LogicCode::Contract);
+    assert!(err.message.contains("Promise"), "{}", err.message);
+    let never = Output::Json(json!("never"));
+    assert_eq!(ok(&mut logic, &call("start_import")), never);
+    assert_eq!(ok(&mut logic, &call("import_state")), never);
+    assert_eq!(ok(&mut logic, &call("names")), Output::Json(json!(GLOBALS)));
+    assert_eq!(ok(&mut logic, &call("import_state")), never);
+    assert_eq!(
+        ok(&mut logic, &call("import_meta")),
+        Output::Json(json!("{}"))
+    );
+}
+
 /// No `Intl`, and the locale-sensitive built-ins give the same answer everywhere.
 pub fn no_intl<E: LogicEngine>(engine: &E) {
     let src = Source::new(

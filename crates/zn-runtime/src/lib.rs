@@ -47,8 +47,8 @@ pub use batch::{
     Batch, Children, Column, ColumnType, Values, bitmap_len, get_bit, is_field_name, set_bit,
 };
 pub use call::{
-    Call, ColumnSpec, Expect, Limits, Output, Violation, WriteOp, WriteSet, violations_from_json,
-    write_set_from_json,
+    Call, ColumnSpec, Expect, IdRef, Labels, Limits, Output, Violation, WriteOp, WriteSet,
+    violations_from_json, write_set_from_json,
 };
 pub use engine::{Bytecode, LogicEngine, LogicInstance, Source};
 pub use error::{

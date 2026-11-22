@@ -59,6 +59,7 @@ green in CI. Batch C has started with its two contracts (#12, #14); its builders
 | Batch B: `zn-server` (`zn-sql` `DeleteLinks`, `DdlOp::CreateControlTable`, `ddl::FrameworkMigration`, `zn_sql::control` with `migrator`; config, migration runner, tenant layer, record API, hardening, health, shutdown) | merged (#6, 10c1aaa); review follow-ups in Next item 1 |
 | Batch C started: module logic contract (decisions 2.1, 2.2, 7.1) | merged (#12, reviewed twice): manifest `logic`, `principal`, `default_function`, model `actions`, constraint kind `logic`; `zn_engine::encoding`; registry and `zn check` codes `ZN-E176`-`ZN-E183`; SDK `bundle.ts` (logic bundle built in the sandbox), `logic.ts` (`action`, `logic`, principal), `logic-types.ts`, build codes `ZN-M038`-`ZN-M040`; examples: base declares the principal, sales has logic |
 | Contract: `module.ts` `disabled` (owner-approved debugging switch, decisions 5) | merged (#14, fe46833): SDK skips listed `models/`/`logic/` files, keeps their lockfile entries, `ZN-M041`/`ZN-M042`; manifest `module.disabled`; `zn check` `ZN-E184`-`ZN-E186`; planner keeps disabled models and extension fields with warning `ZN-M011` (first producer of `Plan.warnings`); `Plan::has_disabled`, `Registry::has_disabled` and `zn_schema::installed_after` for the install executor, which refuses a dev build on a non-dev database |
+| Contract Step 0: write-set `tmp` labels, action `params`, `@znova/sdk/decimal`, scanner import check | done (branch `contract/write-sets-action-params`, decisions 2.1/2.2): `zn_runtime` `IdRef`, `WriteSet::labels`/`Labels::id`, string ids in write sets; manifest `actions[].params` (registry `Param`, `zn check` `ZN-E187`); SDK `action({ params })`, `Params.args`, `TmpRef`; `@znova/sdk/decimal` inlined by zn-build (`logic.files` entry `@znova/sdk/decimal`); `import()` found with the TypeScript scanner; sales example gains `cancel` (`reason`) and uses the library. HTTP `children` nested creates specified, not built |
 | Tooling: generated code map (`tools/code_map.py`), rust-analyzer LSP; CI on GitHub-hosted runners | merged (#11, e72e5e9); CI moved off the VM runner 2026-11-22 |
 | Decisions: views are structure plus templates, reports (Typst) and mail, no fixed line limit | merged (#13, b0fb008) |
 
@@ -100,9 +101,11 @@ green in CI. Batch C has started with its two contracts (#12, #14); its builders
    `logic.sha256` and the compiled exports, keeps role records in step with installed roles); (c) logic
    wiring in the server write path (function defaults, stored computes, logic constraints, the action
    endpoint, the `PrincipalSource` reader and the credential sync, plus the small `zn-runtime` changes
-   listed in decisions 2.1); (d) module `base` (declares the principal). Open: how a write set refers
-   to a record an earlier op of the same set creates (orders with lines); action arguments (a declared
-   `params` shape); an SDK decimal helper library inlined into bundles; first-user bootstrap per tenant.
+   listed in decisions 2.1); (d) module `base` (declares the principal). Step 0 (write-set `tmp` labels, action `params`,
+   `@znova/sdk/decimal`, scanner import check) is done, row above; logic wiring builds on it: resolve
+   `tmp` labels with `Labels::id` while applying a write set, validate `params.args`, map stack frames
+   through `logic.files` (including `@znova/sdk/<library>`). Open: first-user bootstrap per tenant
+   (`zn tenant create`, CLI builder); nested `children` creates in the record API (decisions 2.2).
 4. Batch D: platform (jobs, files, mail, PDF, sequences, money/i18n, audit/history, webhooks, search
    providers for the launcher, AI + MCP).
 5. Design prototype (alongside backend work, branch `design/desktop-prototype`): the home is built per docs/design.md (owner photo, liquid glass, minimal clock, desktop-style dock, light/dark sheets); the logo is parked. Views are now "structure plus templates" and reports/mail are recorded in decisions (owner, 2026-11-22).

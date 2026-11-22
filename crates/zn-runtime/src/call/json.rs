@@ -1,9 +1,9 @@
-//! Checks results that cross as JSON: constraint violations and action write sets, plus the memory a
-//! JSON result costs the host once parsed.
+//! Checks results that cross as JSON: constraint violations (action write sets in `write_set.rs`), plus
+//! the memory a JSON result costs the host once parsed.
 
 use serde_json::{Map, Value};
 
-use super::{Violation, WriteOp, WriteSet};
+use super::Violation;
 use crate::error::LogicError;
 
 /// One value's slot in an array: a growing vector holds at most twice its length, and while it grows
@@ -106,92 +106,14 @@ pub fn violations_from_json(value: Value, rows: usize) -> Result<Vec<Violation>,
         .collect()
 }
 
-/// Checks an action result given as JSON.
-///
-/// # Errors
-/// `logic.contract` unless the value has the [`Expect::WriteSet`](super::Expect::WriteSet) shape.
-pub fn write_set_from_json(value: Value) -> Result<WriteSet, LogicError> {
-    let mut root = object(value, "an action result")?;
-    let Some(Value::Array(ops)) = root.remove("ops") else {
-        return Err(LogicError::contract(
-            "an action must return `{ ops: [...] }`",
-        ));
-    };
-    let messages = match root.remove("messages") {
-        None => Vec::new(),
-        Some(Value::Array(m)) => m
-            .into_iter()
-            .map(|m| text(Some(m), "`messages` entry"))
-            .collect::<Result<_, _>>()?,
-        Some(_) => {
-            return Err(LogicError::contract(
-                "`messages` must be an array of strings",
-            ));
-        }
-    };
-    no_extra(&root, "an action result")?;
-    let ops = ops
-        .into_iter()
-        .enumerate()
-        .map(|(i, op)| write_op(op, i))
-        .collect::<Result<_, _>>()?;
-    Ok(WriteSet { ops, messages })
-}
-
-fn write_op(value: Value, i: usize) -> Result<WriteOp, LogicError> {
-    let at = format!("op {i}");
-    let mut obj = object(value, &at)?;
-    let kind = text(obj.remove("op"), &format!("{at}: `op`"))?;
-    let model = text(obj.remove("model"), &format!("{at}: `model`"))?;
-    if !model.contains(':') {
-        return Err(LogicError::contract(format!(
-            "{at}: `model` must be a model id `<module>:<entity>`"
-        )));
-    }
-    let id = |obj: &mut Map<String, Value>| {
-        obj.remove("id")
-            .and_then(|v| v.as_i64())
-            .filter(|&id| id > 0)
-            .ok_or_else(|| LogicError::contract(format!("{at}: `id` must be a positive integer")))
-    };
-    let values = |obj: &mut Map<String, Value>| match obj.remove("values") {
-        Some(Value::Object(v)) => Ok(v),
-        _ => Err(LogicError::contract(format!(
-            "{at}: `values` must be an object"
-        ))),
-    };
-    let op = match kind.as_str() {
-        "create" => WriteOp::Create {
-            model,
-            values: values(&mut obj)?,
-        },
-        "update" => WriteOp::Update {
-            model,
-            id: id(&mut obj)?,
-            values: values(&mut obj)?,
-        },
-        "delete" => WriteOp::Delete {
-            model,
-            id: id(&mut obj)?,
-        },
-        _ => {
-            return Err(LogicError::contract(format!(
-                "{at}: `op` must be create, update or delete"
-            )));
-        }
-    };
-    no_extra(&obj, &at)?;
-    Ok(op)
-}
-
-fn object(value: Value, what: &str) -> Result<Map<String, Value>, LogicError> {
+pub(super) fn object(value: Value, what: &str) -> Result<Map<String, Value>, LogicError> {
     match value {
         Value::Object(map) => Ok(map),
         _ => Err(LogicError::contract(format!("{what} must be an object"))),
     }
 }
 
-fn text(value: Option<Value>, what: &str) -> Result<String, LogicError> {
+pub(super) fn text(value: Option<Value>, what: &str) -> Result<String, LogicError> {
     match value {
         Some(Value::String(s)) if !s.trim().is_empty() => Ok(s),
         _ => Err(LogicError::contract(format!(
@@ -200,7 +122,7 @@ fn text(value: Option<Value>, what: &str) -> Result<String, LogicError> {
     }
 }
 
-fn no_extra(obj: &Map<String, Value>, what: &str) -> Result<(), LogicError> {
+pub(super) fn no_extra(obj: &Map<String, Value>, what: &str) -> Result<(), LogicError> {
     match obj.keys().next() {
         None => Ok(()),
         Some(key) => Err(LogicError::contract(format!(
@@ -366,86 +288,6 @@ mod tests {
         ];
         for (value, expected) in cases {
             let msg = contract_message(violations_from_json(value, 2));
-            assert!(msg.contains(expected), "{msg}");
-        }
-    }
-
-    #[test]
-    fn write_sets_parse_every_op() {
-        let ws = write_set_from_json(json!({
-            "ops": [
-                { "op": "create", "model": "sales:order", "values": { "note": "a" } },
-                { "op": "update", "model": "sales:order", "id": 4, "values": {} },
-                { "op": "delete", "model": "sales:order", "id": 5 },
-            ],
-            "messages": ["done"],
-        }));
-        let mut note = Map::new();
-        note.insert("note".into(), json!("a"));
-        assert_eq!(
-            ws,
-            Ok(WriteSet {
-                ops: vec![
-                    WriteOp::Create {
-                        model: "sales:order".into(),
-                        values: note
-                    },
-                    WriteOp::Update {
-                        model: "sales:order".into(),
-                        id: 4,
-                        values: Map::new()
-                    },
-                    WriteOp::Delete {
-                        model: "sales:order".into(),
-                        id: 5
-                    },
-                ],
-                messages: vec!["done".into()],
-            })
-        );
-        assert_eq!(
-            write_set_from_json(json!({ "ops": [] })),
-            Ok(WriteSet::default())
-        );
-    }
-
-    #[test]
-    fn write_sets_refuse_malformed_shapes() {
-        let op = |o: Value| json!({ "ops": [o] });
-        let cases = [
-            (json!([]), "must be an object"),
-            (json!({}), "ops"),
-            (json!({ "ops": [], "messages": "x" }), "messages"),
-            (json!({ "ops": [], "messages": [1] }), "messages"),
-            (json!({ "ops": [], "other": 1 }), "unknown key"),
-            (
-                op(json!({ "op": "create", "model": "order", "values": {} })),
-                "model id",
-            ),
-            (
-                op(json!({ "op": "upsert", "model": "a:b" })),
-                "create, update or delete",
-            ),
-            (
-                op(json!({ "op": "create", "model": "a:b", "values": [] })),
-                "values",
-            ),
-            (
-                op(json!({ "op": "update", "model": "a:b", "id": 0, "values": {} })),
-                "positive",
-            ),
-            (
-                op(json!({ "op": "delete", "model": "a:b", "id": "1" })),
-                "positive",
-            ),
-            (
-                op(json!({ "op": "delete", "model": "a:b", "id": 1, "x": 1 })),
-                "unknown key",
-            ),
-            (op(json!({ "model": "a:b" })), "`op`"),
-        ];
-        for (value, expected) in cases {
-            let msg = contract_message(write_set_from_json(value));
             assert!(msg.contains(expected), "{msg}");
         }
     }

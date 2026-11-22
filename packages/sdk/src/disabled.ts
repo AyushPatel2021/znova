@@ -80,9 +80,9 @@ export function keptByDisabled(lock: Lockfile, module: string, disabled: readonl
 }
 
 /**
- * Enabled definitions may not refer to what a disabled file defined: a model (reference targets,
- * extensions, access entries, record rules) or a field a disabled extension adds (paths in the record
- * rules on its model). `kept` is what the lockfile says the disabled files hold. Throws ZN-M042 listing
+ * Enabled definitions may not refer to what a disabled file defined: a model (reference targets, action
+ * arguments, extensions, access entries, record rules) or a field a disabled extension adds (paths in
+ * the record rules on its model). `kept` is what the lockfile says the disabled files hold. Throws ZN-M042 listing
  * every reference.
  */
 export function requireNoDisabledReferences(manifest: ManifestJson, disabled: readonly string[], kept: Current): void {
@@ -96,6 +96,13 @@ export function requireNoDisabledReferences(manifest: ManifestJson, disabled: re
       const type = field.type;
       if ((type.kind === "ref" || type.kind === "ref_many" || type.kind === "children") && offModels.has(type.target)) {
         found.push(`${id}.${field.name} refers to ${type.target}`);
+      }
+    }
+  }
+  for (const model of manifest.models ?? []) {
+    for (const action of model.actions ?? []) {
+      for (const param of action.params ?? []) {
+        if (param.type.kind === "ref" && offModels.has(param.type.target)) found.push(`argument ${param.name} of action ${model.id}.${action.name} refers to ${param.type.target}`);
       }
     }
   }

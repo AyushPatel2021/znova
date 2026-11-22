@@ -7,7 +7,7 @@ mod logic;
 
 use serde::{Deserialize, Serialize};
 
-pub use logic::{Action, Ai, LOGIC_FILE, Logic, LogicFile, Principal, Records};
+pub use logic::{Action, Ai, LOGIC_FILE, Logic, LogicFile, Param, Principal, Records};
 
 use crate::filter::Filter;
 

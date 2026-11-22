@@ -281,7 +281,7 @@ fn encoding_vectors_match_the_engine() {
 }
 
 /// Every manifest that names a logic bundle ships it: `dist/logic.js` beside the manifest, each export
-/// declared in it, each source file present. (Its SHA-256 is checked by the SDK tests; the install
+/// declared in it, each source file present (an inlined SDK library in `packages/sdk/src`). (Its SHA-256 is checked by the SDK tests; the install
 /// executor checks it before installing.)
 #[test]
 fn logic_bundles_exist_and_declare_their_exports() {
@@ -307,11 +307,13 @@ fn logic_bundles_exist_and_declare_their_exports() {
             );
         }
         for file in &logic.files {
-            assert!(
-                dir.join(&name).join(&file.path).is_file(),
-                "{name}: {} is missing",
-                file.path
-            );
+            let source = match file.path.strip_prefix("@znova/sdk/") {
+                Some(library) => spec()
+                    .join("../packages/sdk/src")
+                    .join(format!("{library}.ts")),
+                None => dir.join(&name).join(&file.path),
+            };
+            assert!(source.is_file(), "{name}: {} is missing", file.path);
         }
     }
     assert!(bundles > 0, "no spec example has logic");
@@ -331,6 +333,19 @@ fn examples_cover_the_logic_contract() {
         "one principal"
     );
     assert!(models().any(|m| !m.actions.is_empty()), "no example action");
+    assert!(
+        models()
+            .flat_map(|m| &m.actions)
+            .any(|a| !a.params.is_empty()),
+        "no example action argument"
+    );
+    assert!(
+        manifests
+            .iter()
+            .flat_map(|m| m.logic.iter().flat_map(|l| &l.files))
+            .any(|f| f.path.starts_with("@znova/sdk/")),
+        "no example inlines an SDK library"
+    );
     assert!(
         models().any(|m| m
             .constraints

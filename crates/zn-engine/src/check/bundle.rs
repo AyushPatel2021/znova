@@ -55,10 +55,11 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
     }
 }
 
-/// `logic/<snake_case>.ts`.
+/// `logic/<snake_case>.ts`, or `@znova/sdk/<snake_case>`: an SDK library the build inlined.
 fn is_logic_path(path: &str) -> bool {
     path.strip_prefix("logic/")
         .and_then(|p| p.strip_suffix(".ts"))
+        .or_else(|| path.strip_prefix("@znova/sdk/"))
         .is_some_and(is_snake)
 }
 
@@ -118,7 +119,10 @@ impl Bundle<'_> {
         for (i, file) in logic.files.iter().enumerate() {
             let at = format!("/logic/files/{i}");
             if !is_logic_path(&file.path) || !paths.insert(file.path.as_str()) {
-                let message = format!("{:?} is not a logic/<name>.ts path listed once", file.path);
+                let message = format!(
+                    "{:?} is not a logic/<name>.ts or @znova/sdk/<library> path listed once",
+                    file.path
+                );
                 self.error(code::LOGIC_ENTRY, format!("{at}/path"), message, rebuild);
             }
             let ordered = match i.checked_sub(1).and_then(|p| logic.files.get(p)) {

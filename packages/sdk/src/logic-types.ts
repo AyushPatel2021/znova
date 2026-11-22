@@ -1,11 +1,14 @@
 // Types for logic files (`logic/*.ts`). Import them with `import type { ... } from "@znova/sdk"`: they
-// vanish when the build strips types, and logic imports nothing from the SDK at run time. The value
-// encoding is docs/decisions.md section 2.1 ("Values in logic"), also in spec/vectors/encoding.json.
+// vanish when the build strips types; at run time logic has only the SDK libraries the build inlines
+// (`@znova/sdk/decimal`). The value encoding is docs/decisions.md section 2.1 ("Values in logic"), also
+// in spec/vectors/encoding.json.
 //
 //   export function lineAmount(batch: Batch): ColumnsResult { ... }               a compute
 //   export function quoteDate(batch: Batch, params: Params): ColumnsResult { ... } a function default
 //   export function withinCredit(batch: Batch, params: Params): Violation[] { ... } a logic constraint
 //   export function confirmOrders(batch: Batch, params: Params): WriteSet { ... }  an action
+
+import type { Json } from "./manifest.ts";
 
 /**
  * Text, enum keys, decimals and money (canonical decimal strings such as "-12.50", never floats) and
@@ -59,6 +62,11 @@ export interface Params {
   readonly user: string;
   readonly company: string;
   readonly companies: readonly string[];
+  /**
+   * Actions only: the caller's arguments, one entry per declared `params` name (null when omitted
+   * without a default), checked like field values and in the JSON encoding of write-set values.
+   */
+  readonly args?: Readonly<Record<string, Json>>;
 }
 
 /**
@@ -77,22 +85,34 @@ export interface Violation {
   readonly field?: string;
 }
 
-/** A record id in a write set: a safe integer, or the decimal string of any id (`String(ids[i])`). */
-export type Id = number | string;
+/**
+ * A record id in a write set: a safe integer, the decimal string of any id (`String(ids[i])`), or
+ * `{ tmp: "<label>" }` naming the record an earlier `create` op with that `tmp` label makes.
+ */
+export type Id = number | string | TmpRef;
+
+/** The record an earlier `create` op of the same write set makes, by its `tmp` label. */
+export interface TmpRef {
+  readonly tmp: string;
+}
 
 /**
  * Field values in a write set, in the column encoding as JSON: strings for text, enum keys, decimals and
  * money; `true`/`false`; numbers or decimal strings for int and ids; days for dates; epoch milliseconds
- * for datetimes; an id list for `ref_many`; any JSON value for json.
+ * for datetimes; an id list for `ref_many`; any JSON value for json. A `ref` value or `ref_many` entry
+ * may be a {@link TmpRef} (in a json field the same object is plain JSON).
  */
 export type Values = Readonly<Record<string, unknown>>;
 
 export type WriteOp =
-  | { readonly op: "create"; readonly model: string; readonly values: Values }
+  | { readonly op: "create"; readonly model: string; readonly tmp?: string; readonly values: Values }
   | { readonly op: "update"; readonly model: string; readonly id: Id; readonly values: Values }
   | { readonly op: "delete"; readonly model: string; readonly id: Id };
 
-/** What actions return; the host applies the writes in a savepoint as the calling user. */
+/**
+ * What actions return; the host applies the writes in op order, in one savepoint, as the calling user.
+ * A `tmp` label is declared once and used only by later ops.
+ */
 export interface WriteSet {
   readonly ops: readonly WriteOp[];
   readonly messages?: readonly string[];

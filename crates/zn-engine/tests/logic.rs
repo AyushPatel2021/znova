@@ -188,7 +188,36 @@ const CASES: &[Case] = &[
     (code::ACTION_ROLE, "sales", "/models/1/actions/0/roles/0", |m| set(m, SALES, "/models/1/actions/0/roles/0", json!("invoicing:user"))),
     (code::LOGIC_ENTRY, "sales", "/logic/files/1/path", |m| push(m, SALES, "/logic/files", json!({"path": "logic/order.ts", "line": 9}))),
     (code::COMPUTE_DEPENDS, "sales", "/models/1/constraints/1/depends", |m| set(m, SALES, "/models/1/constraints/1/depends", json!([]))),
+    (code::ACTION_PARAM, "sales", "/models/1/actions/0/params/1/type", |m| params(m, &[reason(), json!({"name": "scan", "label": "Scan", "help": "A scan", "type": {"kind": "file"}, "pii": false})])),
+    (code::ACTION_PARAM, "sales", "/models/1/actions/0/params/0/type", |m| params(m, &[json!({"name": "lines", "label": "Lines", "help": "Lines", "type": {"kind": "ref_many", "target": "sales:order_line"}})])),
+    (code::ACTION_PARAM, "sales", "/models/1/actions/0/params/0/type", |m| params(m, &[json!({"name": "lines", "label": "Lines", "help": "Lines", "type": {"kind": "children", "target": "sales:order_line", "inverse": "order"}})])),
+    (code::ACTION_PARAM, "sales", "/models/1/actions/0/params/1/name", |m| params(m, &[reason(), reason()])),
+    (code::MONEY_CURRENCY, "sales", "/models/1/actions/0/params/1/type/currency", |m| params(m, &[reason(), json!({"name": "fee", "label": "Fee", "help": "A fee", "type": {"kind": "money", "currency": "reason"}})])),
+    (code::UNKNOWN_TARGET, "sales", "/models/1/actions/0/params/0/type/target", |m| params(m, &[json!({"name": "customer", "label": "Customer", "help": "Who", "type": {"kind": "ref", "target": "sales:nope"}})])),
+    (code::TARGET_NOT_VISIBLE, "sales", "/models/1/actions/0/params/0/type/target", |m| params(m, &[json!({"name": "user", "label": "User", "help": "Who", "type": {"kind": "ref", "target": "people:user"}})])),
+    (code::PII_MISSING, "sales", "/models/1/actions/0/params/0/pii", |m| { let mut r = reason(); r.as_object_mut().map(|o| o.remove("pii")); params(m, &[r]); }),
+    (code::DEFAULT_MISMATCH, "sales", "/models/1/actions/0/params/0/default", |m| params(m, &[json!({"name": "copies", "label": "Copies", "help": "How many", "type": {"kind": "int"}, "default": "two"})])),
+    (code::FIELD_NAME, "sales", "/models/1/actions/0/params/0/name", |m| { let mut r = reason(); r["name"] = json!("Reason"); params(m, &[r]); }),
+    (code::BLANK_TEXT, "sales", "/models/1/actions/0/params/0/label", |m| { let mut r = reason(); r["label"] = json!(" "); params(m, &[r]); }),
+    (code::ACTION_PARAM, "sales", "/models/1/actions/0/params/0/type/on_delete", |m| params(m, &[json!({"name": "customer", "label": "Customer", "help": "Who", "required": true, "type": {"kind": "ref", "target": "contacts:contact", "on_delete": "set_null"}})])),
+    (code::LOGIC_ENTRY, "sales", "/logic/files/1/path", |m| push(m, SALES, "/logic/files", json!({"path": "@znova/sdk/Decimal", "line": 9}))),
+    (code::ENUM_VALUES, "sales", "/models/1/actions/0/params/0/type/values", |m| params(m, &[json!({"name": "why", "label": "Why", "help": "Why", "type": {"kind": "enum", "values": []}, "pii": false})])),
 ];
+
+/// A valid argument: a text the caller gives.
+fn reason() -> Json {
+    json!({"name": "reason", "label": "Reason", "help": "Why", "type": {"kind": "text"}, "pii": false})
+}
+
+/// Give the order's `confirm` action these arguments.
+fn params(m: &mut [Json], list: &[Json]) {
+    set(
+        m,
+        SALES,
+        "/models/1/actions/0/params",
+        Json::Array(list.to_vec()),
+    );
+}
 
 fn findings_of(mutate: fn(&mut Vec<Json>)) -> Vec<(&'static str, String, String)> {
     let mut m = installation();
@@ -262,6 +291,73 @@ fn the_clean_installation_resolves_logic_actions_and_the_principal() {
     let logic = reg.logic("sales").unwrap_or_else(|| panic!("no logic"));
     assert_eq!(logic.exports.len(), 4);
     assert!(reg.logic("people").is_none());
+}
+
+/// An argument may not point at a model whose file its owner switched off (a dev build of `notes`).
+#[test]
+fn an_action_argument_may_not_name_a_disabled_model() {
+    let mut m = installation();
+    m.push(json!({"format": 1,
+        "module": {"name": "notes", "version": "0.1.0", "framework": "^0.1", "label": "Notes",
+                   "summary": "Notes", "disabled": ["models/note.ts"]}}));
+    push(&mut m, SALES, "/module/depends", json!("notes"));
+    params(
+        &mut m,
+        &[
+            json!({"name": "note", "label": "Note", "help": "A note", "type": {"kind": "ref", "target": "notes:note"}}),
+        ],
+    );
+    let manifests: Vec<_> = m.into_iter().map(manifest).collect();
+    let disabled: Vec<_> = check(&manifests)
+        .into_iter()
+        .filter(|f| f.code == code::DISABLED_MODEL)
+        .map(|f| (f.module, f.pointer))
+        .collect();
+    assert_eq!(
+        disabled,
+        [(
+            "sales".to_owned(),
+            "/models/1/actions/0/params/0/type/target".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn action_params_resolve_with_their_reference_targets() {
+    let mut m = installation();
+    params(
+        &mut m,
+        &[
+            reason(),
+            json!({"name": "customer", "label": "Customer", "help": "Who", "required": true,
+                   "type": {"kind": "ref", "target": "contacts:contact"}}),
+            json!({"name": "fee", "label": "Fee", "help": "A fee", "default": "0.00",
+                   "type": {"kind": "money", "currency": "customer"}}),
+        ],
+    );
+    let manifests: Vec<_> = m.into_iter().map(manifest).collect();
+    let found: Vec<_> = check(&manifests)
+        .into_iter()
+        .filter(|f| f.code != code::NO_ACCESS)
+        .collect();
+    assert!(found.is_empty(), "{found:#?}");
+    let reg = Registry::load(&manifests, &Catalog::default()).unwrap_or_else(|e| panic!("{e:#?}"));
+    let confirm = reg
+        .model("sales:order")
+        .and_then(|o| o.action("confirm"))
+        .unwrap_or_else(|| panic!("no action"));
+    let names: Vec<_> = confirm.params.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["reason", "customer", "fee"]);
+    let contact = reg
+        .model("contacts:contact")
+        .map(zn_engine::registry::Model::handle);
+    assert_eq!(confirm.params[1].target, contact);
+    assert!(confirm.params[1].required && !confirm.params[0].required);
+    assert_eq!(
+        (confirm.params[0].target, confirm.params[0].pii),
+        (None, false)
+    );
+    assert_eq!(confirm.params[2].default, Some(json!("0.00")));
 }
 
 #[test]

@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { build, sha256 } from "../src/build.ts";
 import { sourceOf, splitImports } from "../src/bundle.ts";
 import { action, defineModel, f, type Fields, logic, type ModelOptions, unique } from "../src/index.ts";
-import { MODULE_TS, readJson, SPEC, withScratch, writeModule } from "./helpers.ts";
+import { MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 test("logic definitions write their manifest form", () => {
   const confirm = action({ name: "confirm", label: "Confirm", help: "Confirms", function: "confirmOrders", ai: "confirm", records: "many", roles: ["sales:user"], reads: ["state"] });
@@ -119,6 +119,9 @@ test("the imports at the top of a logic file are blanked in place", () => {
   assert.deepEqual(splitImports("logic/order.ts", "const importance = 1;\nconst text = `\nimportant`;\n", files).deps, []);
   assert.equal(sourceOf([{ path: "logic/a.ts", line: 1 }, { path: "logic/b.ts", line: 10 }], 12), "logic/b.ts:3");
   assert.equal(sourceOf([{ path: "logic/a.ts", line: 3 }], 2), "bundle line 2");
+  const typeOnly = stripTypeScriptTypes('import { type Rounding } from "@znova/sdk/decimal";\nexport const r: Rounding = "up";\n', { mode: "strip" });
+  assert.deepEqual(splitImports("logic/order.ts", typeOnly, files).libraries, new Map(), "a type-only library import inlines nothing");
+  assert.deepEqual(splitImports("logic/order.ts", 'import { add } from "@znova/sdk/decimal";\n', files).libraries, new Map([["@znova/sdk/decimal", ["add"]]]));
 });
 
 /** Every line of each example logic file sits at its recorded bundle line, stripped in place. */
@@ -128,11 +131,16 @@ test("bundle positions map back to the TypeScript source", () => {
   const bundle = readFileSync(join(sales, "dist/logic.js"), "utf8");
   assert.equal(sha256(bundle), manifest.logic.sha256);
   const lines = bundle.split("\n");
+  assert.equal(manifest.logic.files[0]?.path, "@znova/sdk/decimal", "the library opens the bundle");
   for (const file of manifest.logic.files) {
-    const text = readFileSync(join(sales, file.path), "utf8");
+    const library = file.path.startsWith("@znova/sdk/");
+    const text = readFileSync(library ? join(REPO, "packages/sdk/src/decimal.ts") : join(sales, file.path), "utf8");
     const source = (text.endsWith("\n") ? text.slice(0, -1) : text).split("\n");
-    source.forEach((line, i) => {
+    source.forEach((original, i) => {
       const at = lines[file.line - 1 + i] ?? "";
+      // The library's first line follows the binding of the names the files import; its exports are blanked.
+      if (library && i === 0) return assert.ok(at.startsWith("const { ") && at.endsWith(`=> {${original}`), at);
+      const line = library ? original.replace(/^export /, "       ") : original;
       assert.equal(at.length, line.length, `${file.path}:${i + 1}`);
       const word = /\b(export function \w+|const \w+|return)\b/.exec(line);
       if (word !== null && !line.trimStart().startsWith("import")) assert.equal(at.indexOf(word[0]), word.index, `${file.path}:${i + 1}`);
@@ -197,10 +205,71 @@ test("logic the bundle cannot keep or load fails the build with its code and pos
       ["enum", { "logic/a.ts": "enum Colour { Red }\nexport function a() { return Colour.Red; }\n" }, /ZN-M040: logic\/a\.ts cannot be stripped to JavaScript/],
       ["folder", { "logic/sub/a.ts": "export function a() { return 1; }\n" }, /ZN-M038: logic\/sub is a folder/],
       ["name", { "logic/Order.ts": "export function a() { return 1; }\n" }, /ZN-M038: logic\/Order\.ts is not a snake_case \.ts file/],
+      ["hidden-dynamic", { "logic/a.ts": "export function a() {\n  return import/**/(\"./b.ts\");\n}\n" }, /ZN-M038: logic\/a\.ts:2 uses import\(\) or import\.meta/],
+      ["library-name", { "logic/a.ts": 'import { addAll } from "@znova/sdk/decimal";\nexport function a() { return addAll(); }\n' }, /ZN-M038: logic\/a\.ts imports addAll from @znova\/sdk\/decimal, which exports add, compare, div/],
+      ["library-clash", { "logic/a.ts": 'import { add } from "@znova/sdk/decimal";\nexport function a() { return add("1", "2"); }\n', "logic/b.ts": "export function add() { return 2; }\n" }, /ZN-M040: the logic bundle does not compile: Identifier 'add' has already been declared/],
+      ["library-alias", { "logic/a.ts": 'import { add as plus } from "@znova/sdk/decimal";\nexport function a() { return plus("1", "2"); }\n' }, /ZN-M038: logic\/a\.ts:1 imports "add as plus": renaming imports/],
     ];
     for (const [name, files, message] of cases) {
       const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), "models/lead.ts": MODEL_PLAIN, ...files });
       await assert.rejects(() => build({ dir: root }), message, name);
     }
   });
+});
+
+test("logic imports SDK libraries by value: the build inlines them in their own scope", async () => {
+  await withScratch(async (dir) => {
+    const root = writeModule(join(dir, "crm"), {
+      "module.ts": MODULE_TS("crm"),
+      "models/lead.ts": MODEL_PLAIN,
+      "logic/lead.ts": 'import { add } from "@znova/sdk/decimal";\nimport { half } from "./math.ts";\n\nexport function total(a: string): string {\n  return add(a, half());\n}\n',
+      "logic/math.ts": 'import { compare, div } from "@znova/sdk/decimal";\n// A private helper of the library has the same name: the library keeps its own scope.\nconst parse = 1;\nexport function half(): string {\n  return compare("1", "2") < parse ? div("1", "2", 2) : "0";\n}\n',
+    });
+    const result = await build({ dir: root });
+    const text = readFileSync(join(root, "dist/logic.js"), "utf8");
+    const files = result.manifest.logic?.files ?? [];
+    assert.deepEqual(files.map((f) => f.path), ["@znova/sdk/decimal", "logic/math.ts", "logic/lead.ts"]);
+    assert.equal(files[0]?.line, 1);
+    assert.ok(text.startsWith("const { add, compare, div } = (() => {// @znova/sdk/decimal"), text.slice(0, 80));
+    assert.deepEqual(result.manifest.logic?.exports, ["half", "total"], "library functions are not exports");
+    const mathLine = files[1]?.line ?? 0;
+    assert.equal(text.split("\n")[mathLine - 1 + 3], "export function half()         {");
+    const bundle = (await import(`data:text/javascript,${encodeURIComponent(text)}`)) as { total: (a: string) => string };
+    assert.equal(bundle.total("1.25"), "1.75");
+    assert.equal(sourceOf(files, 5), "@znova/sdk/decimal:5");
+  });
+});
+
+test("action arguments are field values the caller gives", () => {
+  const ok = { name: "cancel", label: "Cancel", help: "Cancels", function: "cancelOrders", ai: "confirm", records: "many" } as const;
+  const cancel = action({
+    ...ok,
+    params: {
+      reason: f.text({ help: "Why", pii: false, required: true }),
+      notify_by: f.date({ label: "Notify by", help: "Last day to tell the customer", pii: false, default: "2026-01-31" }),
+      currency: f.ref({ help: "Currency", target: "base:currency" }),
+      fee: f.money({ help: "Fee", currency: "currency" }),
+    },
+  });
+  assert.deepEqual(cancel.json.params, [
+    { name: "reason", label: "Reason", help: "Why", type: { kind: "text" }, required: true, pii: false },
+    { name: "notify_by", label: "Notify by", help: "Last day to tell the customer", type: { kind: "date" }, pii: false, default: "2026-01-31" },
+    { name: "currency", label: "Currency", help: "Currency", type: { kind: "ref", target: "base:currency" } },
+    { name: "fee", label: "Fee", help: "Fee", type: { kind: "money", currency: "currency" } },
+  ]);
+  assert.equal("params" in action(ok).json, false, "no params, no key");
+  const cases: readonly [() => unknown, RegExp][] = [
+    [() => action({ ...ok, params: { Reason: f.text({ help: "Why", pii: false }) } }), /"Reason" is not snake_case/],
+    [() => action({ ...ok, params: { token: f.string({ help: "Token", pii: false, secret: true }) } }), /argument token of action cancel is secret/],
+    [() => action({ ...ok, params: { n: f.int({ help: "N", readonly: true }) } }), /argument n of action cancel sets readonly/],
+    [() => action({ ...ok, params: { n: f.int({ help: "N", index: true, defaultFunction: "count" }) } }), /sets index, defaultFunction/],
+    [() => action({ ...ok, params: { n: f.int({ help: "N", compute: { function: "count", depends: [] } }) } }), /sets compute/],
+    [() => action({ ...ok, params: { scan: f.file({ help: "Scan", pii: false }) } }), /argument scan of action cancel is a file, which an action cannot take/],
+    [() => action({ ...ok, params: { tags: f.refMany({ help: "Tags", target: "a:b" }) } }), /is a ref_many/],
+    [() => action({ ...ok, params: { lines: f.children({ help: "Lines", target: "a:b", inverse: "c" }) } }), /is a children/],
+    [() => action({ ...ok, params: { fee: f.money({ help: "Fee", currency: "currency" }) } }), /takes its currency from currency, which is not a ref argument/],
+    [() => action({ ...ok, params: { fee: f.money({ help: "Fee", currency: "constructor" }) } }), /takes its currency from constructor, which is not a ref argument/],
+    [() => action({ ...ok, params: { who: f.ref({ help: "Who", target: "a:b", onDelete: "cascade" }) } }), /argument who of action cancel sets onDelete/],
+  ];
+  for (const [fn, message] of cases) assert.throws(fn, message);
 });

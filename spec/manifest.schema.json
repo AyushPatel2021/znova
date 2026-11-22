@@ -279,7 +279,23 @@
         "ai": { "description": "auto: applied without asking (unless the session read untrusted content); confirm: dry run, applied on confirmation; never: not offered to AI.", "enum": ["auto", "confirm", "never"] },
         "records": { "description": "How many records it runs on; none is a model-level action with an empty batch.", "enum": ["one", "many", "none"] },
         "roles": { "description": "Any one of them may run it; empty means every role that reads the model.", "type": "array", "items": { "$ref": "#/$defs/qualified" } },
-        "reads": { "description": "Field paths loaded into the batch besides id.", "$ref": "#/$defs/names" }
+        "reads": { "description": "Field paths loaded into the batch besides id.", "$ref": "#/$defs/names" },
+        "params": { "description": "Arguments the caller gives, in display order; checked like field values and passed as params.args.", "type": "array", "items": { "$ref": "#/$defs/param" } }
+      }
+    },
+    "param": {
+      "description": "One action argument: a value of a field kind, never stored. file, ref_many and children are refused by zn check; a money argument's currency names a ref argument of the same action.",
+      "type": "object",
+      "required": ["name", "label", "help", "type"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/snake" },
+        "label": { "$ref": "#/$defs/text" },
+        "help": { "$ref": "#/$defs/text" },
+        "type": { "$ref": "#/$defs/field_type" },
+        "required": { "type": "boolean" },
+        "pii": { "description": "Personal data; mandatory on the same kinds as on a field.", "type": "boolean" },
+        "default": { "description": "Used when the caller omits the argument; must match the kind.", "not": { "type": "null" } }
       }
     },
     "logic": {
@@ -300,7 +316,7 @@
             "required": ["path", "line"],
             "additionalProperties": false,
             "properties": {
-              "path": { "type": "string", "pattern": "^logic/[a-z][a-z0-9]*(_[a-z0-9]+)*\\.ts$" },
+              "path": { "description": "logic/<file>.ts, or @znova/sdk/<library> for an SDK library inlined into the bundle.", "type": "string", "pattern": "^(logic/[a-z][a-z0-9]*(_[a-z0-9]+)*\\.ts|@znova/sdk/[a-z][a-z0-9]*(_[a-z0-9]+)*)$" },
               "line": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
             }
           }

@@ -8,6 +8,7 @@
 
 mod json;
 mod limits;
+mod write_set;
 
 use std::time::Duration;
 
@@ -15,8 +16,9 @@ use serde_json::{Map, Value};
 
 use crate::batch::{Batch, ColumnType};
 pub(crate) use json::json_cost;
-pub use json::{violations_from_json, write_set_from_json};
+pub use json::violations_from_json;
 pub use limits::Limits;
+pub use write_set::{Labels, write_set_from_json};
 
 /// One output column a compute declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,8 +37,10 @@ pub enum Expect {
     Columns(Vec<ColumnSpec>),
     /// Constraints: an array of `{ row, message, field? }`, empty when every row passes.
     Violations,
-    /// Actions: `{ ops: [{ op: "create", model, values } | { op: "update", model, id, values } |
-    /// { op: "delete", model, id }], messages?: [string] }`. The host applies it in a savepoint.
+    /// Actions: `{ ops: [{ op: "create", model, tmp?, values } | { op: "update", model, id, values } |
+    /// { op: "delete", model, id }], messages?: [string] }`. An `id` is a positive safe integer, its
+    /// decimal text, or `{ tmp: "<label>" }` naming the record an earlier `create` with that `tmp` makes
+    /// (see [`Labels`]). The host applies it in a savepoint.
     WriteSet,
     /// Any JSON value (small helper results).
     Json,
@@ -92,17 +96,30 @@ pub struct Violation {
 pub enum WriteOp {
     Create {
         model: String,
+        /// A label later ops of the same set use, as `{ "tmp": "<label>" }`, for the new record's id.
+        tmp: Option<String>,
+        /// Field values as JSON. A `ref` value or `ref_many` entry may be `{ "tmp": "<label>" }`; the host
+        /// resolves it with [`Labels::id`], knowing which fields are references.
         values: Map<String, Value>,
     },
     Update {
         model: String,
-        id: i64,
+        id: IdRef,
         values: Map<String, Value>,
     },
     Delete {
         model: String,
-        id: i64,
+        id: IdRef,
     },
+}
+
+/// An id where a write set expects one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdRef {
+    /// A stored record.
+    Id(i64),
+    /// The record the `create` op with this `tmp` label makes, earlier in the same set.
+    Tmp(String),
 }
 
 /// The writes of an action, applied by the host through the normal access path.

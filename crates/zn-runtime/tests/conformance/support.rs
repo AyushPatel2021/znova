@@ -22,6 +22,8 @@ pub fn source(file: &str) -> Source {
         "nulls.js" => include_str!("nulls.js"),
         "setters.js" => include_str!("setters.js"),
         "typed.js" => include_str!("typed.js"),
+        // The sales example as zn-build bundles it, with @znova/sdk/decimal inlined.
+        "sales.js" => include_str!("../../../../spec/examples/sales/dist/logic.js"),
         other => panic!("no fixture {other}"),
     };
     Source::new(format!("logic/{file}"), text)
