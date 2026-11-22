@@ -803,6 +803,11 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   module that declares the principal grants update on its model to administrator roles only, and keeps
   data users edit about themselves (preferences, dock, widgets) in a separate model they own. A
   self-service rule on the principal model would let a user give themselves roles.
+- **Administrators are account-wide** (owner, 2026-11-22): the administrator role of the module that
+  declares the principal (`base:admin`) reads and manages every company and user of its tenant, whether
+  or not it is a member of those companies; ordinary users stay limited to their own companies. Reason:
+  someone must be able to administer the whole account without joining every company; tenants stay
+  isolated from each other by row-level security regardless.
 - **Role records:** the install and upgrade executor keeps one role-model record per role an installed
   module declares, matched on the key, created when missing with the display field set to the role's
   label (unless the display is the key or there is none), never deleted (an undeclared key grants
