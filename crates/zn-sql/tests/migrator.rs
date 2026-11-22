@@ -156,3 +156,41 @@ async fn a_resumed_entry_skips_every_op_already_in_place() -> Result {
     m.unlock().await?;
     Ok(())
 }
+
+/// `apply_op` says whether the op ran, and refuses to build an index over another relation of the
+/// same name (`IF NOT EXISTS` would pass silently and leave the index unbuilt).
+#[tokio::test]
+async fn an_index_name_held_by_another_relation_is_refused() -> Result {
+    let t = TestDb::new("sql", "SELECT 1").await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script("CREATE TABLE zn_probe (name text); CREATE TABLE zn_probe__name__ix (x int)")
+        .await?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    let index = DdlOp::CreateIndex(Index {
+        name: id("zn_probe__name__ix"),
+        table: id("zn_probe"),
+        columns: vec![id("name")],
+        unique: false,
+    });
+    let refused = m.apply_op(&index).await.err();
+    assert_eq!(refused.as_ref().and_then(|e| e.sqlstate()), Some("42P07"));
+    owner
+        .script(
+            "DROP TABLE zn_probe__name__ix; CREATE TABLE zn_other (name text); \
+             CREATE INDEX zn_probe__name__ix ON zn_other (name)",
+        )
+        .await?;
+    let elsewhere = m.apply_op(&index).await.err();
+    assert_eq!(
+        elsewhere.as_ref().and_then(|e| e.sqlstate()),
+        Some("42P07"),
+        "an index of another table is not ours"
+    );
+    owner.script("DROP INDEX zn_probe__name__ix").await?;
+    assert!(m.apply_op(&index).await?, "built");
+    assert!(!m.apply_op(&index).await?, "in place: skipped");
+    m.unlock().await?;
+    Ok(())
+}

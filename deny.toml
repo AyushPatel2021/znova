@@ -45,7 +45,7 @@ deny = [
   # (behind zn-sql) and rand are the upstream crates that already depend on them.
   { crate = "argon2", wrappers = ["zn-auth"] },
   { crate = "axum", wrappers = ["zn-auth", "zn-server"] },
-  { crate = "sha2", wrappers = ["zn-auth", "postgres-protocol"] },
+  { crate = "sha2", wrappers = ["zn-auth", "zn-install", "postgres-protocol"] },
   { crate = "base64", wrappers = ["zn-auth", "postgres-protocol"] },
   { crate = "getrandom", wrappers = ["zn-auth", "rand"] },
   { crate = "tracing-subscriber", wrappers = ["zn-server"] },

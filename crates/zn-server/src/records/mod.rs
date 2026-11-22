@@ -156,7 +156,13 @@ pub(crate) fn path_id(id: &str) -> Result<i64, ApiError> {
 /// The registry of `tests/fixtures/demo.json`, for unit tests.
 #[cfg(test)]
 pub(crate) fn demo() -> zn_engine::registry::Registry {
-    match crate::load_registry(include_str!("../../tests/fixtures/demo.json")) {
+    let text = include_str!("../../tests/fixtures/demo.json");
+    let manifests: Vec<zn_engine::manifest::Manifest> = match serde_json::from_str(text) {
+        Ok(m) => m,
+        Err(e) => panic!("the demo fixture must parse: {e}"),
+    };
+    let catalog = zn_engine::physical::Catalog::default();
+    match crate::load_registry(&manifests, &catalog, false) {
         Ok(r) => r,
         Err(e) => panic!("the demo fixture must load: {e}"),
     }

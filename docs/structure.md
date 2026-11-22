@@ -43,7 +43,8 @@ znova/
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
     zn-server/                  ● HTTP wiring only, no business logic: config from env, the framework-
-                                  migration runner (control + auth lists), startup checks (control
+                                  migration runner (control + auth + install lists), module install at startup through
+                                  `zn-install` (`ZN_MODULE_PATH`), startup checks (control
                                   isolation, pool role) and the background session probe,
                                   tenant layer, zn-auth wiring (`/api/v1/auth`), record API,
                                   hardening, health
@@ -56,6 +57,10 @@ znova/
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
     zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`
     zn-testkit/                 ● template databases, `TestDb` clone per test (dev-dependency only)
+    zn-install/                 ● module install/upgrade executor: modules from `ZN_MODULE_PATH`, bundle
+                                  checks (SHA-256, trial load, exports), the schema plan applied once per
+                                  database (`zn_schema_release`, `zn_flag`), per tenant role records,
+                                  recomputes and `zn_module` records
     zn-jobs/                    ○ queue, leases, schedules
     zn-egress/                  ○ the only outbound HTTP client (SSRF guard, secret handles)
     zn-auth/                    ● Principal, passwords (Argon2id), sessions, lockout per client network

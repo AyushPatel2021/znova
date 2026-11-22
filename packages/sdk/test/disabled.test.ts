@@ -2,7 +2,7 @@
 // nothing enabled may refer to what they define.
 
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -192,5 +192,42 @@ test("the parent refuses a template that lost a model file which is not disabled
     assert.throws(() => requireModelFiles(root, template), /ZN-M036: the sandbox reported no definition for models\/note\.ts, which module\.ts does not disable/);
     requireModelFiles(root, { ...template, disabled: ["models/note.ts"] });
     requireModelFiles(join(dir, "empty"), template);
+  });
+});
+
+test("a disabled extension follows its owner's rename through the owner's stable key", async () => {
+  await withScratch(async (dir) => {
+    const crm = writeModule(join(dir, "crm"), {
+      "module.ts": MODULE_OFF("crm", []),
+      "models/lead.ts": MODEL_TS("crm:lead", ["name"]),
+    });
+    await build({ dir: crm });
+    const extension = (target: string): string =>
+      `import { extendModel, f } from "@znova/sdk";\nexport const E = extendModel(${JSON.stringify(target)}, { fields: { note: f.string({ help: "x", pii: false }), memo: f.string({ help: "x", pii: false }) } });\n`;
+    const ext = writeModule(join(dir, "ext"), {
+      "module.ts": MODULE_OFF("ext", [], ["crm"]),
+      "models/crm_lead.ts": extension("crm:lead"),
+    });
+    const first = await build({ dir: ext });
+    assert.deepEqual(first.lock.extensions[0]?.fields, { note: 1, memo: 2 });
+
+    // The owner renames its model; the extending module renames its file along and switches it off.
+    rmSync(join(crm, "models/lead.ts"), { recursive: true, force: true });
+    writeModule(crm, { "models/deal.ts": MODEL_TS("crm:deal", ["name"]) });
+    await build({ dir: crm, decisions: { renames: new Map([["crm:lead", "crm:deal"]]), retires: new Set() } });
+    rmSync(join(ext, "models/crm_lead.ts"), { recursive: true, force: true });
+    writeModule(ext, { "models/crm_deal.ts": BROKEN, "module.ts": MODULE_OFF("ext", ["models/crm_deal.ts"], ["crm"]) });
+    const off = await build({ dir: ext });
+    assert.deepEqual(
+      off.lock.extensions.map((e) => ({ target: e.target, fields: e.fields, retired: e.retired_fields })),
+      [{ target: "crm:deal", fields: { note: 1, memo: 2 }, retired: [] }],
+      "kept, not retired, and its informative target follows the owner",
+    );
+    assert.equal(off.manifest.extensions, undefined);
+
+    // Switched back on under the new name: the same ids, nothing renumbered.
+    writeModule(ext, { "models/crm_deal.ts": extension("crm:deal"), "module.ts": MODULE_OFF("ext", [], ["crm"]) });
+    const back = await build({ dir: ext, frozen: true });
+    assert.deepEqual(back.manifest.extensions?.[0]?.fields.map((f) => [f.name, f.stable_id]), [["note", 1], ["memo", 2]]);
   });
 });

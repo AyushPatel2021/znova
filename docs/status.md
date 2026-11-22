@@ -62,6 +62,7 @@ green in CI. Batch C has started with its two contracts (#12, #14); its builders
 | Contract Step 0: write-set `tmp` labels, action `params`, `@znova/sdk/decimal`, scanner import check | done (branch `contract/write-sets-action-params`, decisions 2.1/2.2): `zn_runtime` `IdRef`, `WriteSet::labels`/`Labels::id`, string ids in write sets; manifest `actions[].params` (registry `Param`, `zn check` `ZN-E187`); SDK `action({ params })`, `Params.args`, `TmpRef`; `@znova/sdk/decimal` inlined by zn-build (`logic.files` entry `@znova/sdk/decimal`); `import()` found with the TypeScript scanner; sales example gains `cancel` (`reason`) and uses the library. HTTP `children` nested creates specified, not built |
 | Tooling: generated code map (`tools/code_map.py`), rust-analyzer LSP; CI on GitHub-hosted runners | merged (#11, e72e5e9); CI moved off the VM runner 2026-11-22 |
 | Decisions: views are structure plus templates, reports (Typst) and mail, no fixed line limit | merged (#13, b0fb008) |
+| Batch C: install/upgrade executor (`zn-install`) | merged (#19, reviewed three times): `crates/zn-install` (decisions 5 "The install executor", 7.1 install tables and role records): modules from `ZN_MODULE_PATH` (replaces `ZN_MANIFESTS`), bundle checks, the schema planned once per database (`zn_schema_release`, dev flag in `zn_flag`), per tenant role records, recomputes and `zn_module`; zn-server startup installs only through it, `load_registry` logs warnings and refuses a dev build (`ZN-H436`); `ZN-M070`-`ZN-M083`; the migration lock now polls (a blocking wait deadlocked with `CREATE INDEX CONCURRENTLY`); `installed_after` follows owner renames by stable key (Rust and SDK); removal and downgrade need `Options::downgrade` (`ZN-M084`/`M085`), a release is recorded `expanding` first and resumes only toward its own target (`ZN-M086`), dependent stored computes recompute in dependency order |
 
 ## Next, in order (resume here)
 
@@ -69,13 +70,10 @@ green in CI. Batch C has started with its two contracts (#12, #14); its builders
    contract #12). The `disabled: [...]` contract is done (row above, decisions 5): `models/` and `logic/`
    files today, `views/` joins the allowed folders when views land. The install executor must call
    `Plan::has_disabled()` and refuse a dev build on a non-dev database, and record
-   `zn_schema::installed_after(installed, target)` as the installed state. `zn-server`'s
-   `load_registry` drops registry warnings and serves a dev build on any database: refuse it unless a
-   dev setting is on (or at least log `ZN-E186`). Open: a disabled extension is matched by the
-   lockfile's informative `target`, so an owner rename plus a renamed disabled file retires its fields;
-   match by the owner key instead. Same cause in `installed_after`: a kept extension keeps its old
-   `target` when the owner renames the model in the same plan, and the next plan is refused; rewrite it
-   to the owner's current id through the stable key. Final-review follow-ups of #6 (notes/handoff/server-core.md): test
+   `zn_schema::installed_after(installed, target)` as the installed state: done in `zn-install`
+   (row above), which also fixed owner renames for disabled extensions by the owner's stable key, in
+   `installed_after` and in the SDK (`keptByDisabled` gets the owners' current ids from their
+   lockfiles, `build.ts` `ownerIds`). Final-review follow-ups of #6 (notes/handoff/server-core.md): test
    the session-tenant probe path; the ref_many pointer index; retry 40P01; an app role that is a member of the owner or of a
    superuser could still `SET ROLE` at runtime (refuse such memberships at startup).
 2. Server follow-ups from the PR #6 review: the uncapped count pulls up to 10,000 ids to the server
@@ -97,8 +95,28 @@ green in CI. Batch C has started with its two contracts (#12, #14); its builders
 3. Batch C: module `base` (users, roles, companies, currencies, countries, languages, units, user
    preferences for dock, widgets and layouts), install/upgrade end to end with the migration executor.
    The module logic contract landed first (decisions 2.1 "Values in logic", 2.2, 7.1 principal). Next,
-   in parallel, each against that contract: (a) the `zn` CLI; (b) the install/upgrade executor (checks
-   `logic.sha256` and the compiled exports, keeps role records in step with installed roles); (c) logic
+   in parallel, each against that contract: (a) the `zn` CLI (`zn migrate` and `zn plan` call
+   `zn_install`; `zn tenant create` must run `Executor::run` for the new tenant, since startup moves only
+   the tenants that exist then; a `zn` command sets the dev flag through `Executor::mark_dev`); (b) the
+   install/upgrade executor (row above). Executor follow-ups (PR #19 review): a retired field keeps its
+   index until a purge; `logic-wiring` moves `recompute/load.rs`, `values.rs` and `calendar.rs` into
+   `crates/zn-logic` and unifies them with `records/values.rs` (the fourth date implementation goes with
+   it); a recompute page is read and written without a row lock, so once computes also run on write a
+   concurrent edit between read and write can be overwritten (lock the page, or write only where the
+   depends still hold what was read); rows the previous release writes after their page was recomputed
+   keep stale values for new stored computes until the next recompute (re-run release N's recomputes when
+   it is contracted); QuickJS compile and calls run on the async thread (`spawn_blocking` once the CLI or
+   concurrent callers use the executor); every start walks every tenant under the migration lock even
+   when nothing changed (skip when the release and every tenant's SHAs match); the migration-lock wait
+   logs nothing while it polls; a module removed with `Options::downgrade` and later added back plans
+   `CREATE TABLE` over its retired tables (keep removed modules' retired ids in the release state); the
+   manifest SHA hashes the serialised struct, so a new manifest field recomputes everything; shipped
+   data files (`data/`, format agreed with `base-module`) need a loader and a `zn_module_data` table;
+   an `expanding` release that fails the same way every run has no way out but a hand edit: add an
+   explicit abandon (`zn migrate --abandon <id>`: drop the objects it created that the settled catalog
+   lacks, refuse when one holds data, mark the row abandoned; this also covers a first install that
+   stopped part way, when no release is settled yet and any changed target gets `ZN-M086`);
+   (c) logic
    wiring in the server write path (function defaults, stored computes, logic constraints, the action
    endpoint, the `PrincipalSource` reader and the credential sync, plus the small `zn-runtime` changes
    listed in decisions 2.1); (d) module `base` (declares the principal). Step 0 (write-set `tmp` labels, action `params`,

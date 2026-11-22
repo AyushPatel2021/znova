@@ -1,0 +1,25 @@
+[package]
+name = "zn-install"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+tracing = { workspace = true }
+zn-engine = { path = "../zn-engine" }
+zn-runtime = { path = "../zn-runtime" }
+zn-schema = { path = "../zn-schema" }
+zn-sql = { path = "../zn-sql" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+zn-sql = { path = "../zn-sql", features = ["admin"] }
+zn-testkit = { path = "../zn-testkit" }

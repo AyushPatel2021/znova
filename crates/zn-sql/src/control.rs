@@ -27,7 +27,10 @@ use crate::query::{Statement, TenantId, Value};
 
 pub mod migrator;
 
-pub use migrator::{MIGRATION_LOCK, Migrator, ledger};
+pub use migrator::{
+    DEV, FLAG_TABLE, MIGRATION_LOCK, Migrator, RELEASE_TABLE, Release, ReleasePhase, ledger,
+    release_tables,
+};
 
 /// `zn_tenant (id, name, status, created_at)`.
 pub const TENANT_TABLE: &str = "zn_tenant";
@@ -49,6 +52,7 @@ const CREATE_TENANT: &str =
 const ADD_HOST: &str =
     "INSERT INTO \"zn_tenant_host\" (\"host\", \"tenant_id\") VALUES ($1::text, $2::int8)";
 const PING: &str = "SELECT true";
+const TENANT_IDS: &str = "SELECT \"id\" FROM \"zn_tenant\" ORDER BY \"id\"";
 /// Reads no row, but needs the privilege to read the host table.
 const HOSTS_READABLE: &str = "SELECT 1 FROM \"zn_tenant_host\" LIMIT 0";
 /// Whether role `$1`, or any role it may `SET ROLE` to (also through `NOINHERIT` membership), holds
@@ -57,7 +61,9 @@ const HOSTS_READABLE: &str = "SELECT 1 FROM \"zn_tenant_host\" LIMIT 0";
 const ROLE_REACHES_CONTROL: &str = "SELECT EXISTS (SELECT 1 FROM pg_roles AS r, pg_class AS c \
      WHERE (r.rolname = $1::text OR pg_has_role($1::text, r.oid, 'SET')) \
      AND c.oid IN (to_regclass('\"zn_tenant\"'), to_regclass('\"zn_tenant_host\"'), \
-     to_regclass('\"zn_migration\"'), to_regclass('\"zn_tenant__id__seq\"')) \
+     to_regclass('\"zn_migration\"'), to_regclass('\"zn_schema_release\"'), \
+     to_regclass('\"zn_flag\"'), to_regclass('\"zn_tenant__id__seq\"'), \
+     to_regclass('\"zn_schema_release__id__seq\"')) \
      AND CASE WHEN c.relkind = 'S' \
      THEN has_sequence_privilege(r.oid, c.oid, 'USAGE, SELECT, UPDATE') \
      ELSE has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
@@ -191,8 +197,9 @@ impl Control {
         .map(drop)
     }
 
-    /// Whether `role` can reach any control table (`zn_tenant`, `zn_tenant_host`, `zn_migration`) or
-    /// the tenant id sequence in any way: itself, through a column grant, or through a role it may
+    /// Whether `role` can reach any control table (`zn_tenant`, `zn_tenant_host`, `zn_migration`,
+    /// `zn_schema_release`, `zn_flag`; a role that could set `dev` could get a dev build applied) or
+    /// their id sequences in any way: itself, through a column grant, or through a role it may
     /// switch to. The server refuses to start when the application role can: it would let a request
     /// list other tenants.
     ///
@@ -225,6 +232,22 @@ impl Control {
     /// `ZN-S320`, `ZN-S321`.
     pub async fn ping(&self) -> Result<(), DbError> {
         self.read(&stmt(PING, vec![])).await.map(drop)
+    }
+
+    /// Every tenant, active or not, by id: the install executor moves each one's data to the
+    /// installed release.
+    ///
+    /// # Errors
+    /// `ZN-S320` connection lost twice, `ZN-S321`.
+    pub async fn tenant_ids(&self) -> Result<Vec<TenantId>, DbError> {
+        let rows = self.read(&stmt(TENANT_IDS, vec![])).await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| match r.first() {
+                Some(Some(Value::Int(id))) => Some(TenantId(*id)),
+                _ => None,
+            })
+            .collect())
     }
 }
 

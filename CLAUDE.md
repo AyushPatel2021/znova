@@ -121,7 +121,7 @@ nvm use && pnpm install --frozen-lockfile        TypeScript workspace (Node from
 pnpm typecheck && pnpm test                      SDK type checks and tests
 pnpm build:examples                              rebuild spec/examples manifests
 cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL,
-                                                 ZN_CONTROL_DATABASE_URL, ZN_MANIFESTS
+                                                 ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH
                                                  (+ optional, zn_server::config::Config)
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
 ```

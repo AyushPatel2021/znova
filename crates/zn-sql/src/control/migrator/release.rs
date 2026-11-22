@@ -1,0 +1,277 @@
+//! The schema release record and the database flags, on the owner connection (`docs/decisions.md`
+//! sections 5 and 7.1).
+//!
+//! Module tables are shared by every tenant of a database, so the schema is planned and applied once
+//! per database. Each applied plan appends one row to `zn_schema_release`: its phase (`expanding`
+//! before its expand steps run, `expanded` once they all ran, `contracted` once the contract steps ran
+//! too), the SHA-256 of its plan and
+//! the install executor's state (the installed manifests, the physical catalog, the target and the
+//! retired ids) as one JSON document this crate never looks into. The newest row is the installed
+//! schema. `zn_flag` holds named switches of the database; `dev` marks a dev database, the only kind a
+//! dev build (files switched off in `module.ts`) is ever applied to. Both are control tables: no
+//! tenant column, no row-level security, `REVOKE ALL FROM PUBLIC`, readable by the owner only.
+
+use super::{Migrator, stmt};
+use crate::db::{execute, run};
+use crate::ddl::{
+    self, Check, ColumnType, CreateControlTable, DdlOp, DefaultExpr, Identity, NamedCheck,
+    PrimaryKey, SqlText, TableColumn,
+};
+use crate::error::DbError;
+use crate::ident::{Ident, IdentError};
+use crate::query::Value;
+
+/// `zn_schema_release (id, phase, plan_sha256, state, created_at)`: one row per applied schema plan.
+pub const RELEASE_TABLE: &str = "zn_schema_release";
+/// `zn_flag (name, set_at)`: named switches of the database.
+pub const FLAG_TABLE: &str = "zn_flag";
+/// The flag of a dev database.
+pub const DEV: &str = "dev";
+
+const LATEST: &str = "SELECT \"id\", \"phase\", \"plan_sha256\", \"state\" \
+     FROM \"zn_schema_release\" ORDER BY \"id\" DESC LIMIT $1::int8";
+const INSERT: &str = "INSERT INTO \"zn_schema_release\" (\"phase\", \"plan_sha256\", \"state\") \
+     VALUES ($1::text, $2::text, $3::jsonb) RETURNING \"id\"";
+const SET_PHASE: &str =
+    "UPDATE \"zn_schema_release\" SET \"phase\" = $2::text WHERE \"id\" = $1::int8";
+const HAS_FLAG: &str = "SELECT EXISTS (SELECT 1 FROM \"zn_flag\" WHERE \"name\" = $1::text)";
+const SET_FLAG: &str =
+    "INSERT INTO \"zn_flag\" (\"name\") VALUES ($1::text) ON CONFLICT (\"name\") DO NOTHING";
+
+/// How far a release got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleasePhase {
+    /// Recorded before its expand steps run; they have not all run yet. Only the same target may
+    /// resume it.
+    Expanding,
+    /// The expand steps ran; the contract steps wait until the previous release has stopped.
+    Expanded,
+    /// Every step ran.
+    Contracted,
+}
+
+impl ReleasePhase {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Expanding => "expanding",
+            Self::Expanded => "expanded",
+            Self::Contracted => "contracted",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "expanding" => Some(Self::Expanding),
+            "expanded" => Some(Self::Expanded),
+            "contracted" => Some(Self::Contracted),
+            _ => None,
+        }
+    }
+}
+
+/// One row of `zn_schema_release`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Release {
+    pub id: i64,
+    pub phase: ReleasePhase,
+    pub plan_sha256: String,
+    /// The install executor's state, opaque here.
+    pub state: serde_json::Value,
+}
+
+/// The ops creating `zn_schema_release` and `zn_flag`, owner only. The install executor's framework
+/// migration list holds them.
+///
+/// # Errors
+/// Never in practice: the names are fixed and valid.
+pub fn release_tables() -> Result<Vec<DdlOp>, IdentError> {
+    let id = Ident::new;
+    let column = |name: &str, ty, default| -> Result<TableColumn, IdentError> {
+        Ok(TableColumn::Plain(ddl::Column {
+            name: id(name)?,
+            ty,
+            not_null: true,
+            default,
+        }))
+    };
+    let one_of = |table: &str, col: &str, values: &[&str]| -> Result<NamedCheck, IdentError> {
+        Ok(NamedCheck {
+            name: id(&format!("{table}__{col}__ck"))?,
+            check: Check::OneOf {
+                column: id(col)?,
+                values: values.iter().filter_map(|v| SqlText::new(v)).collect(),
+            },
+        })
+    };
+    let release = CreateControlTable {
+        table: id(RELEASE_TABLE)?,
+        columns: vec![
+            TableColumn::Identity(Identity {
+                column: id("id")?,
+                sequence: id("zn_schema_release__id__seq")?,
+                start: 1,
+            }),
+            column("phase", ColumnType::Text, None)?,
+            column("plan_sha256", ColumnType::Text, None)?,
+            column("state", ColumnType::Jsonb, None)?,
+            column(
+                "created_at",
+                ColumnType::Timestamptz,
+                Some(DefaultExpr::Now),
+            )?,
+        ],
+        primary_key: PrimaryKey {
+            name: id("zn_schema_release__id__pk")?,
+            columns: vec![id("id")?],
+        },
+        checks: vec![one_of(
+            RELEASE_TABLE,
+            "phase",
+            &[
+                ReleasePhase::Expanding.as_str(),
+                ReleasePhase::Expanded.as_str(),
+                ReleasePhase::Contracted.as_str(),
+            ],
+        )?],
+        control_role: None,
+    };
+    let flag = CreateControlTable {
+        table: id(FLAG_TABLE)?,
+        columns: vec![
+            column("name", ColumnType::Text, None)?,
+            column("set_at", ColumnType::Timestamptz, Some(DefaultExpr::Now))?,
+        ],
+        primary_key: PrimaryKey {
+            name: id("zn_flag__name__pk")?,
+            columns: vec![id("name")?],
+        },
+        checks: vec![one_of(FLAG_TABLE, "name", &[DEV])?],
+        control_role: None,
+    };
+    Ok(vec![
+        DdlOp::CreateControlTable(release),
+        DdlOp::CreateControlTable(flag),
+    ])
+}
+
+impl Migrator {
+    /// The newest `n` releases, newest first.
+    ///
+    /// # Errors
+    /// `ZN-S321` (`42P01` before the table exists); `ZN-S322` for a row this code did not write.
+    pub async fn latest_releases(&self, n: i64) -> Result<Vec<Release>, DbError> {
+        let rows = run(&self.client, &stmt(LATEST, vec![Value::Int(n)])).await?;
+        rows.into_iter()
+            .map(|row| match row.as_slice() {
+                [
+                    Some(Value::Int(id)),
+                    Some(Value::Text(phase)),
+                    Some(Value::Text(sha)),
+                    Some(Value::Json(state)),
+                ] => Ok(Release {
+                    id: *id,
+                    phase: ReleasePhase::parse(phase)
+                        .ok_or_else(|| DbError::Decode(format!("release phase {phase:?}")))?,
+                    plan_sha256: sha.clone(),
+                    state: state.clone(),
+                }),
+                _ => Err(DbError::Decode(
+                    "a release row has another shape".to_owned(),
+                )),
+            })
+            .collect()
+    }
+
+    /// Appends a release; returns its id.
+    ///
+    /// # Errors
+    /// `ZN-S321`; `ZN-S322` when no id comes back.
+    pub async fn insert_release(
+        &self,
+        phase: ReleasePhase,
+        plan_sha256: &str,
+        state: serde_json::Value,
+    ) -> Result<i64, DbError> {
+        let params = vec![
+            Value::Text(phase.as_str().to_owned()),
+            Value::Text(plan_sha256.to_owned()),
+            Value::Json(state),
+        ];
+        let rows = run(&self.client, &stmt(INSERT, params)).await?;
+        match rows.first().and_then(|r| r.first()) {
+            Some(Some(Value::Int(id))) => Ok(*id),
+            _ => Err(DbError::Decode(
+                "recording a release returned no id".to_owned(),
+            )),
+        }
+    }
+
+    /// Moves release `id` to `phase`.
+    ///
+    /// # Errors
+    /// `ZN-S321`.
+    pub async fn set_release_phase(&self, id: i64, phase: ReleasePhase) -> Result<(), DbError> {
+        let params = vec![Value::Int(id), Value::Text(phase.as_str().to_owned())];
+        execute(&self.client, &stmt(SET_PHASE, params))
+            .await
+            .map(drop)
+    }
+
+    /// Whether flag `name` is set.
+    ///
+    /// # Errors
+    /// `ZN-S321` (`42P01` before the table exists).
+    pub async fn has_flag(&self, name: &str) -> Result<bool, DbError> {
+        Ok(self
+            .flag(HAS_FLAG, vec![Value::Text(name.to_owned())])
+            .await?
+            == Some(true))
+    }
+
+    /// Sets flag `name`; setting it again changes nothing.
+    ///
+    /// # Errors
+    /// `ZN-S321` (`23514` for a name the table does not allow).
+    pub async fn set_flag(&self, name: &str) -> Result<(), DbError> {
+        execute(
+            &self.client,
+            &stmt(SET_FLAG, vec![Value::Text(name.to_owned())]),
+        )
+        .await
+        .map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phases_round_trip() {
+        for phase in [
+            ReleasePhase::Expanding,
+            ReleasePhase::Expanded,
+            ReleasePhase::Contracted,
+        ] {
+            assert_eq!(ReleasePhase::parse(phase.as_str()), Some(phase));
+        }
+        assert_eq!(ReleasePhase::parse("other"), None);
+    }
+
+    #[test]
+    fn the_tables_are_owner_only_control_tables() {
+        let ops = release_tables().unwrap_or_else(|e| panic!("{e}"));
+        let statements: Vec<String> = ops.iter().flat_map(DdlOp::statements).collect();
+        assert_eq!(statements.len(), 4, "{statements:#?}");
+        assert!(statements[0].contains("CONSTRAINT \"zn_schema_release__phase__ck\""));
+        assert!(statements[0].contains("\"state\" jsonb NOT NULL"));
+        assert_eq!(
+            statements[1],
+            "REVOKE ALL ON \"zn_schema_release\" FROM PUBLIC"
+        );
+        assert!(statements[2].contains("'dev'"), "{}", statements[2]);
+        assert_eq!(statements[3], "REVOKE ALL ON \"zn_flag\" FROM PUBLIC");
+        assert!(statements.iter().all(|s| !s.contains("GRANT")));
+    }
+}

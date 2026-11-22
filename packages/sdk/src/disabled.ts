@@ -61,9 +61,19 @@ export function disabledNames(disabled: readonly string[], folder: string): Set<
 /**
  * The lockfile's models and extensions whose files are disabled, as reconcile takes them: kept with all
  * their fields, so the build neither retires nor renumbers them. `current` is what the enabled files
- * define; an extension it already holds (same owner model) is not kept twice.
+ * define; an extension it already holds (same owner model) is not kept twice. An extension is matched to
+ * its file by the owner's stable key: `ownerIds` maps `<owner module>#<model stable id>` to the model's
+ * current id in the owner's lockfile, so after the owner renames the model the extension is found under
+ * its renamed file and kept with the current id as its `target` (the lockfile's `target` is informative
+ * only; it is still matched too).
  */
-export function keptByDisabled(lock: Lockfile, module: string, disabled: readonly string[], current: Current): Current {
+export function keptByDisabled(
+  lock: Lockfile,
+  module: string,
+  disabled: readonly string[],
+  current: Current,
+  ownerIds: ReadonlyMap<string, string> = new Map(),
+): Current {
   const names = disabledNames(disabled, "models");
   const byId = (fields: { readonly [name: string]: number }): string[] =>
     Object.entries(fields)
@@ -73,9 +83,10 @@ export function keptByDisabled(lock: Lockfile, module: string, disabled: readonl
     .filter(([id]) => id.startsWith(`${module}:`) && names.has(id.slice(module.length + 1)))
     .map(([id, entry]) => ({ id, fields: byId(entry.fields) }));
   const extensions = lock.extensions
-    .filter((ext) => names.has(ext.target.replace(":", "_")))
-    .filter((ext) => !current.extensions.some((c) => c.module === ext.module && c.model === ext.model))
-    .map((ext) => ({ module: ext.module, model: ext.model, target: ext.target, fields: byId(ext.fields) }));
+    .map((ext) => ({ ext, target: ownerIds.get(ownerKey(ext.module, ext.model)) ?? ext.target }))
+    .filter(({ ext, target }) => names.has(target.replace(":", "_")) || names.has(ext.target.replace(":", "_")))
+    .filter(({ ext }) => !current.extensions.some((c) => c.module === ext.module && c.model === ext.model))
+    .map(({ ext, target }) => ({ module: ext.module, model: ext.model, target, fields: byId(ext.fields) }));
   return { models, extensions };
 }
 
@@ -132,4 +143,9 @@ function filterPaths(filter: FilterJson): string[] {
   if ("or" in filter) return filter.or.flatMap(filterPaths);
   if ("not" in filter) return filterPaths(filter.not);
   return [filter[0]];
+}
+
+/** The key of an extended model in `keptByDisabled`'s `ownerIds`: owner module and model stable id. */
+export function ownerKey(module: string, model: number): string {
+  return `${module}#${String(model)}`;
 }

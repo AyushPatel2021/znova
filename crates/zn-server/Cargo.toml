@@ -17,6 +17,7 @@ tracing-subscriber = { workspace = true }
 zn-auth = { path = "../zn-auth" }
 zn-engine = { path = "../zn-engine" }
 zn-sql = { path = "../zn-sql" }
+zn-install = { path = "../zn-install" }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

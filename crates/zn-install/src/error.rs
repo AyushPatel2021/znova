@@ -1,0 +1,270 @@
+//! Typed errors of the install executor, each with a stable `ZN-M07x`/`ZN-M08x` code
+//! (`docs/error-codes.md`).
+
+use std::fmt;
+
+use zn_engine::check::Finding;
+use zn_runtime::LogicError;
+use zn_schema::{PlanError, Risk};
+use zn_sql::DbError;
+
+/// Why an install or upgrade did not happen, or stopped. Every variant names what to fix; an upgrade
+/// that stopped part way is resumed by running it again.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InstallError {
+    /// `ZN-M070`: the target holds a dev build (files switched off in `module.ts`) and the database is
+    /// not marked as a dev database.
+    DevBuild { modules: Vec<String> },
+    /// `ZN-M071`: the plan's risk is above the level applied without approval, and the approval given
+    /// (if any) is not for this plan.
+    Risk {
+        risk: Risk,
+        allowed: Risk,
+        plan_sha256: String,
+    },
+    /// `ZN-M072`: a module's logic bundle is missing or unreadable.
+    BundleMissing { module: String, message: String },
+    /// `ZN-M073`: the bundle's SHA-256 differs from the manifest's `logic.sha256`.
+    BundleHash {
+        module: String,
+        expected: String,
+        found: String,
+    },
+    /// `ZN-M074`: the bundle does not compile or load in the runtime.
+    BundleLoad { module: String, error: LogicError },
+    /// `ZN-M075`: the loaded bundle does not export a function the manifest lists.
+    BundleExports {
+        module: String,
+        missing: Vec<String>,
+    },
+    /// `ZN-M076`: a module folder on the module path cannot be read, holds an invalid manifest, or a
+    /// module name appears twice.
+    Source { path: String, message: String },
+    /// `ZN-M077`: the target manifests do not load (`zn check` errors).
+    Manifests(Vec<Finding>),
+    /// `ZN-M078`: the schema planner refused the plan.
+    Plan(PlanError),
+    /// `ZN-M079`: the installed record in the database cannot be read back.
+    Record(String),
+    /// `ZN-M080`: a database step failed; `step` says which.
+    Db { step: String, error: DbError },
+    /// `ZN-M081`: a stored compute failed while recomputing.
+    Logic {
+        module: String,
+        function: String,
+        error: LogicError,
+    },
+    /// `ZN-M082`: a module's `schema.lock.json` cannot be read.
+    Lockfile { module: String, message: String },
+    /// `ZN-M083`: a recomputed value does not fit its field.
+    Value {
+        model: String,
+        field: String,
+        message: String,
+    },
+    /// `ZN-M084`: the target drops installed modules.
+    Removed { modules: Vec<String> },
+    /// `ZN-M085`: the target lowers the version of installed modules while raising others.
+    Downgrade { modules: Vec<String> },
+    /// `ZN-M086`: a run toward another target stopped part way (release `release` is `expanding`).
+    Unfinished { release: i64 },
+    /// `ZN-M087`: the data connection is not filtered by row-level security (a superuser, a
+    /// `BYPASSRLS` role, or a login that switched roles).
+    DataRole(String),
+}
+
+impl InstallError {
+    /// The stable code.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::DevBuild { .. } => "ZN-M070",
+            Self::Risk { .. } => "ZN-M071",
+            Self::BundleMissing { .. } => "ZN-M072",
+            Self::BundleHash { .. } => "ZN-M073",
+            Self::BundleLoad { .. } => "ZN-M074",
+            Self::BundleExports { .. } => "ZN-M075",
+            Self::Source { .. } => "ZN-M076",
+            Self::Manifests(_) => "ZN-M077",
+            Self::Plan(_) => "ZN-M078",
+            Self::Record(_) => "ZN-M079",
+            Self::Db { .. } => "ZN-M080",
+            Self::Logic { .. } => "ZN-M081",
+            Self::Lockfile { .. } => "ZN-M082",
+            Self::Value { .. } => "ZN-M083",
+            Self::Removed { .. } => "ZN-M084",
+            Self::Downgrade { .. } => "ZN-M085",
+            Self::Unfinished { .. } => "ZN-M086",
+            Self::DataRole(_) => "ZN-M087",
+        }
+    }
+
+    pub(crate) fn db(step: impl Into<String>) -> impl FnOnce(DbError) -> Self {
+        let step = step.into();
+        move |error| Self::Db { step, error }
+    }
+}
+
+impl fmt::Display for InstallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: ", self.code())?;
+        match self {
+            Self::DevBuild { modules } => write!(
+                f,
+                "{} is a dev build (files switched off in module.ts) and this database is not a \
+                 dev database; re-enable the files, or mark a development database as dev",
+                modules.join(", ")
+            ),
+            Self::Risk {
+                risk,
+                allowed,
+                plan_sha256,
+            } => write!(
+                f,
+                "the plan is {risk:?}, above {allowed:?}; approve plan {plan_sha256} to apply it"
+            ),
+            Self::BundleMissing { module, message } => {
+                write!(f, "the logic bundle of {module} cannot be read: {message}")
+            }
+            Self::BundleHash {
+                module,
+                expected,
+                found,
+            } => write!(
+                f,
+                "the logic bundle of {module} has SHA-256 {found}, the manifest says {expected}; \
+                 rebuild the module"
+            ),
+            Self::BundleLoad { module, error } => {
+                write!(f, "the logic bundle of {module} does not load: {error}")
+            }
+            Self::BundleExports { module, missing } => write!(
+                f,
+                "the logic bundle of {module} does not export {}",
+                missing.join(", ")
+            ),
+            Self::Source { path, message } => write!(f, "{path}: {message}"),
+            Self::Manifests(findings) => {
+                let errors: Vec<&Finding> = findings.iter().filter(|x| x.is_error()).collect();
+                write!(f, "the modules do not load: {} error(s)", errors.len())?;
+                for e in errors {
+                    write!(f, "\n{} {}{}: {}", e.code, e.module, e.pointer, e.message)?;
+                }
+                Ok(())
+            }
+            Self::Plan(e) => e.fmt(f),
+            Self::Record(m) => write!(f, "the installed record cannot be read: {m}"),
+            Self::Db { step, error } => write!(f, "{step}: {error}"),
+            Self::Logic {
+                module,
+                function,
+                error,
+            } => write!(f, "recomputing {module} {function}: {error}"),
+            Self::Lockfile { module, message } => {
+                write!(f, "schema.lock.json of {module}: {message}")
+            }
+            Self::Value {
+                model,
+                field,
+                message,
+            } => write!(f, "recomputed {model}.{field}: {message}"),
+            Self::Removed { modules } => write!(
+                f,
+                "the target no longer holds the installed module(s) {}; put them back on the \
+                 module path, or remove them explicitly (zn migrate --downgrade)",
+                modules.join(", ")
+            ),
+            Self::Downgrade { modules } => write!(
+                f,
+                "the target lowers the version of {} while raising others; deploy one release, \
+                 or downgrade explicitly (zn migrate --downgrade)",
+                modules.join(", ")
+            ),
+            Self::Unfinished { release } => write!(
+                f,
+                "release {release} stopped part way toward other modules; run the install of \
+                 those modules again to finish it first"
+            ),
+            Self::DataRole(m) => write!(
+                f,
+                "the data steps must run as a role row-level security filters: {m}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for InstallError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zn_runtime::LogicCode;
+
+    #[test]
+    fn every_error_starts_with_its_code() {
+        let logic = LogicError::new(LogicCode::Load, "x");
+        let all = [
+            InstallError::DevBuild {
+                modules: vec!["demo".into()],
+            },
+            InstallError::Risk {
+                risk: Risk::R1,
+                allowed: Risk::R0,
+                plan_sha256: "ab".into(),
+            },
+            InstallError::BundleMissing {
+                module: "m".into(),
+                message: "x".into(),
+            },
+            InstallError::BundleHash {
+                module: "m".into(),
+                expected: "a".into(),
+                found: "b".into(),
+            },
+            InstallError::BundleLoad {
+                module: "m".into(),
+                error: logic.clone(),
+            },
+            InstallError::BundleExports {
+                module: "m".into(),
+                missing: vec!["f".into()],
+            },
+            InstallError::Source {
+                path: "p".into(),
+                message: "x".into(),
+            },
+            InstallError::Manifests(vec![]),
+            InstallError::Plan(PlanError { findings: vec![] }),
+            InstallError::Record("x".into()),
+            InstallError::db("step")(DbError::Connect("x".into())),
+            InstallError::Logic {
+                module: "m".into(),
+                function: "f".into(),
+                error: logic,
+            },
+            InstallError::Lockfile {
+                module: "m".into(),
+                message: "x".into(),
+            },
+            InstallError::Value {
+                model: "m".into(),
+                field: "f".into(),
+                message: "x".into(),
+            },
+            InstallError::Removed {
+                modules: vec!["m".into()],
+            },
+            InstallError::Downgrade {
+                modules: vec!["m".into()],
+            },
+            InstallError::Unfinished { release: 3 },
+            InstallError::DataRole("x".into()),
+        ];
+        let mut codes: Vec<&str> = all.iter().map(InstallError::code).collect();
+        for e in &all {
+            assert!(e.to_string().starts_with(e.code()), "{e}");
+        }
+        codes.dedup();
+        assert_eq!(codes.len(), all.len(), "codes are distinct");
+    }
+}

@@ -14,7 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 
 import type { Bundle } from "./bundle.ts";
-import { keptByDisabled, requireNoDisabledReferences } from "./disabled.ts";
+import { keptByDisabled, ownerKey, requireNoDisabledReferences } from "./disabled.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 import { type Decisions, EMPTY_LOCK, type Lockfile, own, parseLock, reconcile } from "./lock.ts";
 import { requireDisabledFiles, requireModelFiles } from "./load.ts";
@@ -59,15 +59,18 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
   requireModelFiles(dir, template);
   const lockPath = join(dir, "schema.lock.json");
   const before = existsSync(lockPath) ? readFileSync(lockPath, "utf8") : undefined;
+  const modulePath = options.modulePath ?? defaultModulePath(dir);
   const owners = ownerKeys(
     dir,
     template.extensions.map((e) => e.target),
-    options.modulePath ?? defaultModulePath(dir),
+    modulePath,
   );
   const previous = before === undefined ? EMPTY_LOCK : parseLock(before, lockPath);
   const current = currentOf(template, owners);
-  // What disabled files defined keeps its lockfile entries unchanged: not retired, not renumbered.
-  const kept = keptByDisabled(previous, template.name, template.disabled, current);
+  // What disabled files defined keeps its lockfile entries unchanged: not retired, not renumbered. A
+  // disabled extension is matched through its owner's stable key, so an owner rename is followed.
+  const ids = template.disabled.length === 0 ? new Map<string, string>() : ownerIds(dir, previous, modulePath);
+  const kept = keptByDisabled(previous, template.name, template.disabled, current, ids);
   const { lock, notes } = reconcile(previous, { models: [...current.models, ...kept.models], extensions: [...current.extensions, ...kept.extensions] }, decisions);
   const lockText = toJson(lock);
   const lockChanged = lockText !== before;
@@ -185,4 +188,33 @@ function requireExports(manifest: ManifestJson, logic: LogicResult | undefined):
     (logic === undefined ? "export them from files in logic/" : `export them from a file in logic/; exported now: ${logic.exports.join(", ") || "(none)"}`) + reenable,
     CODES.notExported,
   );
+}
+
+/**
+ * The current id of every model the lockfile's extensions extend, keyed by `ownerKey`, read from the
+ * owners' lockfiles on the module path. An owner whose lockfile is not found, or that no longer has the
+ * model, is left out (the lockfile's own `target` is used then); copies that disagree are refused like
+ * in `ownerKeys`.
+ */
+function ownerIds(dir: string, lock: Lockfile, modulePath: readonly string[]): Map<string, string> {
+  const folders = [...new Set(modulePath.map((p) => resolve(dir, p)))];
+  const ids = new Map<string, string>();
+  for (const ext of lock.extensions) {
+    const paths = [...new Set(folders.map((f) => join(f, ext.module, "schema.lock.json")).filter((p) => existsSync(p)).map((p) => realpathSync(p)))];
+    const names = paths.map((path) => {
+      const owner = parseLock(readFileSync(path, "utf8"), path);
+      return { path, id: Object.entries(owner.models).find(([, m]) => m.id === ext.model)?.[0] };
+    });
+    const first = names[0];
+    if (first?.id === undefined) continue;
+    if (names.some((n) => n.id !== first.id)) {
+      throw new DefinitionError(
+        `the module path holds disagreeing lockfiles for ${ext.module}: ${names.map((n) => `${n.path} names model ${String(ext.model)} ${n.id ?? "(none)"}`).join("; ")}`,
+        "keep one copy of each module on the module path",
+        CODES.ownerUnknown,
+      );
+    }
+    ids.set(ownerKey(ext.module, ext.model), first.id);
+  }
+  return ids;
 }

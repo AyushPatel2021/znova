@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 serde_json = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 tokio-postgres = { workspace = true }
 
 [dev-dependencies]

@@ -262,3 +262,72 @@ async fn the_pool_tells_its_role_and_the_control_connection_its_reach() -> Resul
     assert_eq!(denied.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
     Ok(())
 }
+
+#[tokio::test]
+async fn schema_releases_and_flags_are_owner_only_records() -> Result {
+    let (t, m) = migrated().await?;
+    m.apply(&FrameworkMigration {
+        id: "test-0002-release",
+        ops: control::release_tables()?,
+    })
+    .await?;
+    assert_eq!(m.latest_releases(2).await?.len(), 0);
+    assert!(!m.has_flag(control::DEV).await?);
+    m.set_flag(control::DEV).await?;
+    m.set_flag(control::DEV).await?;
+    assert!(m.has_flag(control::DEV).await?);
+    let other = m.set_flag("other").await.err();
+    assert_eq!(other.as_ref().and_then(|e| e.sqlstate()), Some("23514"));
+    let first = m
+        .insert_release(
+            control::ReleasePhase::Expanded,
+            "a",
+            serde_json::json!({"n": 1}),
+        )
+        .await?;
+    let second = m
+        .insert_release(
+            control::ReleasePhase::Expanded,
+            "b",
+            serde_json::json!({"n": 2}),
+        )
+        .await?;
+    m.set_release_phase(first, control::ReleasePhase::Contracted)
+        .await?;
+    let latest = m.latest_releases(5).await?;
+    let seen: Vec<(i64, control::ReleasePhase, &str)> = latest
+        .iter()
+        .map(|r| (r.id, r.phase, r.plan_sha256.as_str()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (second, control::ReleasePhase::Expanded, "b"),
+            (first, control::ReleasePhase::Contracted, "a")
+        ]
+    );
+    assert_eq!(latest[0].state, serde_json::json!({"n": 2}));
+    m.unlock().await?;
+
+    let c = Control::connect(t.owner_url()).await?;
+    let acme = c.create_tenant("Acme").await?;
+    let beta = c.create_tenant("Beta").await?;
+    assert_eq!(c.tenant_ids().await?, [acme, beta]);
+    let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
+    assert!(!c.role_reaches_control_tables(&id(&app)).await?);
+    let admin = Admin::connect(t.owner_url()).await?;
+    admin
+        .script(&format!("GRANT INSERT ON zn_flag TO {app}"))
+        .await?;
+    assert!(
+        c.role_reaches_control_tables(&id(&app)).await?,
+        "a role that could flag the database dev is found out"
+    );
+    admin
+        .script(&format!(
+            "REVOKE INSERT ON zn_flag FROM {app}; GRANT SELECT ON zn_schema_release TO {app}"
+        ))
+        .await?;
+    assert!(c.role_reaches_control_tables(&id(&app)).await?);
+    Ok(())
+}

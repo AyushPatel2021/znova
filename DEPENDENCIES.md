@@ -10,7 +10,7 @@ Verdicts: adopt, adopt-wrapped (only through the named `zn-*` crate), exception 
 | tokio | crates.io | async runtime: the database handle, the HTTP server and async tests | adopt | none | MIT | 2026-11-21 |
 | tokio-postgres | crates.io | Postgres client with pipelining; a ready fork is kept (one main maintainer) | adopt-wrapped | zn-sql | MIT OR Apache-2.0 | 2026-11-20 |
 | argon2 | crates.io | Argon2id password hashing (RustCrypto); no default features, salts from getrandom | adopt-wrapped | zn-auth | MIT OR Apache-2.0 | 2026-11-21 |
-| sha2 | crates.io | SHA-256 of session tokens (only the hash is stored) | adopt-wrapped | zn-auth | MIT OR Apache-2.0 | 2026-11-21 |
+| sha2 | crates.io | SHA-256 of session tokens (only the hash is stored), of logic bundles and installed manifests | adopt-wrapped | zn-auth, zn-install | MIT OR Apache-2.0 | 2026-11-21 |
 | base64 | crates.io | base64url encoding of session tokens | adopt-wrapped | zn-auth | MIT OR Apache-2.0 | 2026-11-21 |
 | getrandom | crates.io | operating-system randomness for tokens and salts | adopt-wrapped | zn-auth | MIT OR Apache-2.0 | 2026-11-21 |
 | axum | crates.io 0.8.9 | HTTP routing, middleware and serving (hyper underneath), default features off; `zn-server` enables `http1` and `tokio`; axum types appear only in `zn-server` and `zn_auth::http` | adopt-wrapped | zn-server, zn-auth | MIT | 2026-11-21 |

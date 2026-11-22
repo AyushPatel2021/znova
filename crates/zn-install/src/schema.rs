@@ -1,0 +1,189 @@
+//! The framework tables of the install executor and their migrations (`docs/decisions.md` 5 and 7.1).
+//!
+//! - `zn_schema_release` and `zn_flag` (control tables, owner only; `zn_sql::control::release_tables`):
+//!   the installed schema of the database, one row per applied plan, and the `dev` flag.
+//! - `zn_module` (tenant-scoped): what each tenant has installed, one row per (tenant, module):
+//!   `version`, `manifest_sha256` (of the manifest as installed), `installed` (the tenant's record of the
+//!   manifest, `zn_schema::installed_after`), `logic_sha256` (null without logic) and `installed_at`.
+//!   The tenant's data steps (role records, recomputes) compare against it.
+//! - `zn_module_step` (tenant-scoped): the progress of a data step still running for a tenant, keyed
+//!   `(tenant_id, module, step)`, with the last id done (`cursor`). Written in the same transaction as
+//!   each batch, so a stopped run resumes after the last batch that committed; removed when the module's
+//!   steps are done.
+//!
+//! Both tenant tables lead every key with `tenant_id`, force row-level security and grant DML to the
+//! application role, like module tables; they have an `id` identity column because the query model
+//! keys updates and deletes on `id`.
+
+use zn_sql::Ident;
+use zn_sql::IdentError;
+use zn_sql::control::release_tables;
+use zn_sql::ddl::{
+    AppRole, Column, ColumnType, CreateTable, DdlOp, DefaultExpr, FrameworkMigration, Identity,
+    PrimaryKey, TENANT_COLUMN, TableColumn,
+};
+
+/// `zn_module`.
+pub const MODULE_TABLE: &str = "zn_module";
+/// `zn_module_step`.
+pub const STEP_TABLE: &str = "zn_module_step";
+
+/// Every name the tenant tables use, validated once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Names {
+    pub module_table: Ident,
+    pub step_table: Ident,
+    pub id: Ident,
+    pub tenant: Ident,
+    pub module: Ident,
+    pub version: Ident,
+    pub manifest_sha256: Ident,
+    pub installed: Ident,
+    pub logic_sha256: Ident,
+    pub installed_at: Ident,
+    pub step: Ident,
+    pub cursor: Ident,
+    /// The alias of every statement on these tables.
+    pub m: Ident,
+}
+
+impl Names {
+    pub(crate) fn new() -> Result<Self, IdentError> {
+        Ok(Self {
+            module_table: Ident::new(MODULE_TABLE)?,
+            step_table: Ident::new(STEP_TABLE)?,
+            id: Ident::new("id")?,
+            tenant: Ident::new(TENANT_COLUMN)?,
+            module: Ident::new("module")?,
+            version: Ident::new("version")?,
+            manifest_sha256: Ident::new("manifest_sha256")?,
+            installed: Ident::new("installed")?,
+            logic_sha256: Ident::new("logic_sha256")?,
+            installed_at: Ident::new("installed_at")?,
+            step: Ident::new("step")?,
+            cursor: Ident::new("cursor")?,
+            m: Ident::new("m")?,
+        })
+    }
+}
+
+fn plain(name: &Ident, ty: ColumnType, not_null: bool) -> TableColumn {
+    TableColumn::Plain(Column {
+        name: name.clone(),
+        ty,
+        not_null,
+        default: None,
+    })
+}
+
+fn object(table: &Ident, subject: &str, kind: &str) -> Result<Ident, IdentError> {
+    Ident::new(&format!("{}__{subject}__{kind}", table.as_str()))
+}
+
+fn identity(table: &Ident, n: &Names) -> Result<TableColumn, IdentError> {
+    Ok(TableColumn::Identity(Identity {
+        column: n.id.clone(),
+        sequence: object(table, "id", "seq")?,
+        start: 1,
+    }))
+}
+
+fn module_tables(n: &Names, app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
+    let t = &n.module_table;
+    let modules = CreateTable {
+        table: t.clone(),
+        columns: vec![
+            identity(t, n)?,
+            plain(&n.tenant, ColumnType::Bigint, true),
+            plain(&n.module, ColumnType::Text, true),
+            plain(&n.version, ColumnType::Text, true),
+            plain(&n.manifest_sha256, ColumnType::Text, true),
+            plain(&n.installed, ColumnType::Jsonb, true),
+            plain(&n.logic_sha256, ColumnType::Text, false),
+            TableColumn::Plain(Column {
+                name: n.installed_at.clone(),
+                ty: ColumnType::Timestamptz,
+                not_null: true,
+                default: Some(DefaultExpr::Now),
+            }),
+        ],
+        primary_key: PrimaryKey {
+            name: object(t, "module", "pk")?,
+            columns: vec![n.tenant.clone(), n.module.clone()],
+        },
+        checks: vec![],
+        app_role: app_role.clone(),
+    };
+    let s = &n.step_table;
+    let steps = CreateTable {
+        table: s.clone(),
+        columns: vec![
+            identity(s, n)?,
+            plain(&n.tenant, ColumnType::Bigint, true),
+            plain(&n.module, ColumnType::Text, true),
+            plain(&n.step, ColumnType::Text, true),
+            plain(&n.cursor, ColumnType::Bigint, true),
+        ],
+        primary_key: PrimaryKey {
+            name: object(s, "step", "pk")?,
+            columns: vec![n.tenant.clone(), n.module.clone(), n.step.clone()],
+        },
+        checks: vec![],
+        app_role: app_role.clone(),
+    };
+    Ok(vec![DdlOp::CreateTable(modules), DdlOp::CreateTable(steps)])
+}
+
+/// The migrations that create this crate's tables, in order, granting DML on the tenant tables to
+/// `app_role`. The server's framework-migration runner applies each id once, after the server's and
+/// zn-auth's lists.
+///
+/// # Errors
+/// Never in practice: every name is a constant the tests prove valid.
+pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration>, IdentError> {
+    let n = Names::new()?;
+    Ok(vec![
+        FrameworkMigration {
+            id: "install-0001-release",
+            ops: release_tables()?,
+        },
+        FrameworkMigration {
+            id: "install-0002-module",
+            ops: module_tables(&n, app_role)?,
+        },
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tenant_tables_force_isolation_and_grant_the_app_role() {
+        let role = Ident::new("zn_app").ok().and_then(|i| AppRole::new(i).ok());
+        let Some(role) = role else {
+            panic!("role");
+        };
+        let lists = framework_migrations(&role).map_err(|e| e.to_string());
+        let Ok(lists) = lists else {
+            panic!("{lists:?}");
+        };
+        let ids: Vec<&str> = lists.iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["install-0001-release", "install-0002-module"]);
+        let sql: Vec<String> = lists[1].ops.iter().flat_map(DdlOp::statements).collect();
+        let all = sql.join("\n");
+        assert!(
+            all.contains(
+                "CONSTRAINT \"zn_module__module__pk\" PRIMARY KEY (\"tenant_id\", \"module\")"
+            ),
+            "{all}"
+        );
+        assert!(
+            all.contains("PRIMARY KEY (\"tenant_id\", \"module\", \"step\")"),
+            "{all}"
+        );
+        assert_eq!(all.matches("FORCE ROW LEVEL SECURITY").count(), 2, "{all}");
+        assert!(all.contains("TO \"zn_app\""), "{all}");
+        assert!(lists.iter().flat_map(|m| &m.ops).all(DdlOp::in_transaction));
+    }
+}

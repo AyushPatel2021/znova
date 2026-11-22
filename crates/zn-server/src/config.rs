@@ -1,5 +1,5 @@
 //! Server configuration from environment variables. Every setting has a safe default except the three
-//! database URLs and the manifest file; `Debug` never prints a URL (they may hold passwords).
+//! database URLs and the module path; `Debug` never prints a URL (they may hold passwords).
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -30,7 +30,7 @@ pub struct Config {
     pub listen: SocketAddr,
     /// `ZN_DATABASE_URL`: the application role (no superuser, no `BYPASSRLS`) that serves requests.
     pub database_url: String,
-    /// `ZN_ADMIN_DATABASE_URL`: the owner, for framework migrations only.
+    /// `ZN_ADMIN_DATABASE_URL`: the owner, for framework migrations and module installs (DDL) only.
     pub admin_database_url: String,
     /// `ZN_CONTROL_DATABASE_URL`: the control role, for host lookups, tenants and readiness.
     pub control_database_url: String,
@@ -39,8 +39,9 @@ pub struct Config {
     pub control_role: AppRole,
     /// `ZN_APP_ROLE`: the role framework migrations grant table access to, `zn_app` by default.
     pub app_role: AppRole,
-    /// `ZN_MANIFESTS`: a JSON file holding the list of installed module manifests.
-    pub manifests: PathBuf,
+    /// `ZN_MODULE_PATH`: folders holding built module folders, `:`-separated (the layout `zn-build`
+    /// reads). Startup installs or upgrades what they hold through the install executor.
+    pub module_path: Vec<PathBuf>,
     /// `ZN_DB_READERS` (2) and `ZN_DB_WRITERS` (4): connections of the request pool.
     pub readers: usize,
     pub writers: usize,
@@ -63,7 +64,7 @@ impl fmt::Debug for Config {
             .field("control_database_url", &"<set>")
             .field("app_role", &self.app_role)
             .field("control_role", &self.control_role)
-            .field("manifests", &self.manifests)
+            .field("module_path", &self.module_path)
             .field("readers", &self.readers)
             .field("writers", &self.writers)
             .field("request_timeout", &self.request_timeout)
@@ -158,7 +159,11 @@ impl Config {
             control_database_url: required("ZN_CONTROL_DATABASE_URL")?,
             app_role,
             control_role,
-            manifests: PathBuf::from(required("ZN_MANIFESTS")?),
+            module_path: required("ZN_MODULE_PATH")?
+                .split(':')
+                .filter(|p| !p.trim().is_empty())
+                .map(PathBuf::from)
+                .collect(),
             readers: usize_of(number(&get, "ZN_DB_READERS", 2, 1, 64)?, "ZN_DB_READERS")?,
             writers: usize_of(number(&get, "ZN_DB_WRITERS", 4, 1, 256)?, "ZN_DB_WRITERS")?,
             request_timeout: Duration::from_millis(number(
@@ -201,7 +206,7 @@ mod tests {
                 "ZN_CONTROL_DATABASE_URL",
                 "host=h user=zn_control dbname=url_marker",
             ),
-            ("ZN_MANIFESTS", "/srv/manifests.json"),
+            ("ZN_MODULE_PATH", "/srv/modules:/srv/extra"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -229,6 +234,10 @@ mod tests {
         assert_eq!(c.app_role.ident().as_str(), "zn_app");
         assert_eq!(c.control_role.ident().as_str(), "zn_control");
         assert_eq!(c.log, "info");
+        assert_eq!(
+            c.module_path,
+            [PathBuf::from("/srv/modules"), PathBuf::from("/srv/extra")]
+        );
         let shown = format!("{c:?}");
         assert!(!shown.contains("url_marker"), "{shown}");
     }
@@ -253,7 +262,11 @@ mod tests {
                 "",
                 "ZN-H430: ZN_DATABASE_URL: is required",
             ),
-            ("ZN_MANIFESTS", " ", "ZN-H430: ZN_MANIFESTS: is required"),
+            (
+                "ZN_MODULE_PATH",
+                " ",
+                "ZN-H430: ZN_MODULE_PATH: is required",
+            ),
             (
                 "ZN_CONTROL_DATABASE_URL",
                 "",

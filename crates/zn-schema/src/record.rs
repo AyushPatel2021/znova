@@ -4,6 +4,10 @@
 //! leaves out models and extension fields whose tables, columns and data stay in the database, so the
 //! record keeps their previous definitions: when the file is switched back on, the next plan sees an
 //! existing model (and plans only what the file changed meanwhile), never a new one whose table exists.
+//!
+//! A kept extension is matched to its owner's model by the owner's stable key, not by the model id it
+//! was written against: when the owner renames the model in the same plan, the kept extension is
+//! rewritten to the model's current id, so the next plan still finds its target.
 
 use zn_engine::manifest::Manifest;
 
@@ -28,15 +32,43 @@ pub fn installed_after(installed: &[Manifest], target: &[Manifest]) -> Vec<Manif
                     .filter(|m| manifest.disables_model(&m.id))
                     .filter(|m| !manifest.models.iter().any(|r| r.stable_id == m.stable_id));
                 record.models.extend(kept_models.cloned());
-                let kept_extensions = before
-                    .extensions
-                    .iter()
-                    .filter(|e| manifest.disables_model(&e.target))
-                    .filter(|e| !manifest.extensions.iter().any(|r| r.target == e.target));
-                record.extensions.extend(kept_extensions.cloned());
+                for extension in &before.extensions {
+                    let current = current_id(installed, target, &extension.target);
+                    let off = manifest.disables_model(&current)
+                        || manifest.disables_model(&extension.target);
+                    let loaded = manifest.extensions.iter().any(|r| r.target == current);
+                    if off && !loaded {
+                        let mut kept = extension.clone();
+                        kept.target = current;
+                        record.extensions.push(kept);
+                    }
+                }
             }
             record.module.disabled.clear();
             record
         })
         .collect()
+}
+
+/// The id `model_id` (an installed model) has among `target`: found through its owner's stable id, so
+/// a rename in the same plan is followed; `model_id` itself when the owner or the model is gone.
+fn current_id(installed: &[Manifest], target: &[Manifest], model_id: &str) -> String {
+    let Some((owner, _)) = model_id.split_once(':') else {
+        return model_id.to_owned();
+    };
+    let stable = installed
+        .iter()
+        .filter(|m| m.module.name == owner)
+        .flat_map(|m| &m.models)
+        .find(|m| m.id == model_id)
+        .map(|m| m.stable_id);
+    stable
+        .and_then(|stable| {
+            target
+                .iter()
+                .filter(|m| m.module.name == owner)
+                .flat_map(|m| &m.models)
+                .find(|m| m.stable_id == stable)
+        })
+        .map_or_else(|| model_id.to_owned(), |m| m.id.clone())
 }

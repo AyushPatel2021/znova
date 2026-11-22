@@ -7,15 +7,21 @@
 //! - [`watch_sessions`]: every [`SESSION_PROBE_EVERY`], idle pooled connections are probed for a
 //!   session-level tenant setting (`ZN-S325`); one found marks the process unsafe, and readiness
 //!   answers `503` from then on so it is taken out of service.
+//! - [`install`]: the modules on `ZN_MODULE_PATH` are installed or upgraded through the install
+//!   executor for every tenant, and the registry is built from what is installed.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
+use zn_engine::registry::Registry;
+use zn_install::{Executor, Options};
 use zn_sql::control::Control;
 use zn_sql::ddl::AppRole;
 use zn_sql::{Db, DbError};
 
 use crate::StartError;
+use crate::config::Config;
 use crate::state::AppState;
 
 /// How often [`watch_sessions`] probes the pool.
@@ -96,5 +102,60 @@ pub fn watch_sessions(state: AppState, every: Duration) -> JoinHandle<()> {
             tick.tick().await;
             probe_sessions(&state).await;
         }
+    })
+}
+
+/// What startup installed: the registry it serves, the checked logic bundle text of each module with
+/// logic (module name to `dist/logic.js`), and the schema release this start recorded, if any.
+#[derive(Debug)]
+pub struct Installed {
+    pub registry: Registry,
+    pub bundles: HashMap<String, String>,
+    pub release: Option<i64>,
+}
+
+/// Installs or upgrades the modules on the module path for every tenant through the install executor
+/// (expand only: the contract of a release runs when the next one is applied, since an older release
+/// may still be serving), then loads the registry of what is installed. An older release starting
+/// while a newer one is installed (a rolling deploy) plans nothing and serves against the newer schema.
+///
+/// # Errors
+/// The executor's `ZN-M` error, `ZN-H432`, `ZN-H436`, or the database error listing tenants.
+pub async fn install(config: &Config, control: &Control, db: &Db) -> Result<Installed, StartError> {
+    let modules = zn_install::load_path(&config.module_path).map_err(StartError::Install)?;
+    let tenants = control.tenant_ids().await.map_err(StartError::Db)?;
+    let executor = Executor::new(
+        config.admin_database_url.clone(),
+        config.app_role.clone(),
+        db.clone(),
+    );
+    let outcome = executor
+        .run(&modules, &tenants, &Options::default())
+        .await
+        .map_err(StartError::Install)?;
+    if outcome.older {
+        tracing::warn!("a newer release of the modules is installed; serving without installing");
+    }
+    tracing::info!(
+        modules = modules.len(),
+        tenants = tenants.len(),
+        release = ?outcome.release,
+        ran = outcome.ran,
+        "modules installed"
+    );
+    let catalog = outcome.state.catalog().map_err(StartError::Install)?;
+    let mut manifests = Vec::with_capacity(modules.len());
+    let mut bundles = HashMap::new();
+    for module in modules {
+        if let Some(text) = module.bundle {
+            bundles.insert(module.manifest.module.name.clone(), text);
+        }
+        manifests.push(module.manifest);
+    }
+    let registry = crate::load_registry(&manifests, &catalog, outcome.dev)?;
+    Ok(Installed {
+        registry,
+        bundles,
+        release: outcome.release,
     })
 }

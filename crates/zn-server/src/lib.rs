@@ -8,9 +8,10 @@
 //! for every read and write. Health checks sit outside the tenant layer.
 //!
 //! Startup ([`serve`]): framework migrations on the owner connection, the control connection as the
-//! control role, a refusal to start when the application role can reach a control table, the
-//! installed manifests into a registry, the request pool as the application role, then serving until
-//! SIGTERM or Ctrl-C, letting requests in flight finish.
+//! control role, a refusal to start when the application role can reach a control table, the request
+//! pool as the application role, the modules on `ZN_MODULE_PATH` installed or upgraded through the
+//! install executor (`zn_install`, the only way modules reach the database), the installed modules
+//! into a registry, then serving until SIGTERM or Ctrl-C, letting requests in flight finish.
 
 pub mod caller;
 pub mod clock;
@@ -76,7 +77,7 @@ pub enum StartError {
     Config(config::ConfigError),
     /// `ZN-H431`.
     Migrate(migrate::MigrateError),
-    /// `ZN-H432`: the manifest file cannot be read or does not load.
+    /// `ZN-H432`: the installed modules do not load into a registry.
     Manifests(String),
     /// `ZN-H433`: the listen address cannot be bound, or serving failed.
     Serve(String),
@@ -86,6 +87,11 @@ pub enum StartError {
     PoolRole(String),
     /// The sign-in machinery cannot start, with its own `ZN-A` code.
     Auth(AuthError),
+    /// The modules could not be installed or upgraded, with the executor's own `ZN-M` code.
+    Install(zn_install::InstallError),
+    /// `ZN-H436`: the installed modules are a dev build (files switched off in `module.ts`) and the
+    /// database is not flagged `dev`.
+    DevBuild(Vec<String>),
     /// A database error with its own `ZN-S` code (the pool or control connection).
     Db(DbError),
 }
@@ -96,13 +102,14 @@ impl fmt::Display for StartError {
             Self::Config(e) => e.fmt(f),
             Self::Migrate(e) => e.fmt(f),
             Self::Manifests(m) => {
-                write!(f, "ZN-H432: the installed manifests cannot be loaded: {m}")
+                write!(f, "ZN-H432: the installed modules cannot be loaded: {m}")
             }
             Self::Serve(m) => write!(f, "ZN-H433: cannot serve: {m}"),
             Self::Exposed(role) => write!(
                 f,
                 "ZN-H434: the application role {role:?} can reach a control table \
-                 (zn_tenant, zn_tenant_host or zn_migration) or the tenant id sequence; revoke it"
+                 (zn_tenant, zn_tenant_host, zn_migration, zn_schema_release or zn_flag) or an id \
+                 sequence of one; revoke it"
             ),
             Self::Db(e) => e.fmt(f),
             Self::PoolRole(m) => write!(
@@ -110,22 +117,31 @@ impl fmt::Display for StartError {
                 "ZN-H435: row-level security would not apply to the request pool: {m}"
             ),
             Self::Auth(e) => e.fmt(f),
+            Self::Install(e) => e.fmt(f),
+            Self::DevBuild(modules) => write!(
+                f,
+                "ZN-H436: {} is a dev build (files switched off in module.ts) and this database is \
+                 not a dev database; re-enable the files and rebuild",
+                modules.join(", ")
+            ),
         }
     }
 }
 
 impl std::error::Error for StartError {}
 
-/// The registry of the manifests in `text` (a JSON list).
+/// The registry of the installed `manifests`, their physical names resolved through `catalog` (the
+/// installed schema release). Every registry warning is logged. A dev build (`module.disabled`) is
+/// served only on a database flagged `dev`, with a `ZN-E186` warning.
 ///
 /// # Errors
-/// `ZN-H432` with the first problem.
-pub fn load_registry(text: &str) -> Result<Registry, StartError> {
-    let manifests: Vec<Manifest> =
-        serde_json::from_str(text).map_err(|e| StartError::Manifests(e.to_string()))?;
-    // ponytail: physical names come from the installed catalog once module install (batch C) records
-    // it; until then every name is the derived one, which is what a fresh install creates.
-    Registry::load(&manifests, &Catalog::default()).map_err(|findings| {
+/// `ZN-H432` with the first error finding; `ZN-H436` for a dev build on a database that is not `dev`.
+pub fn load_registry(
+    manifests: &[Manifest],
+    catalog: &Catalog,
+    dev: bool,
+) -> Result<Registry, StartError> {
+    let registry = Registry::load(manifests, catalog).map_err(|findings| {
         let first = findings
             .iter()
             .find(|f| f.is_error())
@@ -133,7 +149,27 @@ pub fn load_registry(text: &str) -> Result<Registry, StartError> {
                 format!("{} {}{}: {}", f.code, f.module, f.pointer, f.message)
             });
         StartError::Manifests(format!("{} finding(s); first: {first}", findings.len()))
-    })
+    })?;
+    for w in registry.warnings() {
+        tracing::warn!(code = w.code, module = %w.module, pointer = %w.pointer, "{}", w.message);
+    }
+    if registry.has_disabled() {
+        let modules: Vec<String> = registry
+            .modules()
+            .iter()
+            .filter(|m| !m.disabled.is_empty())
+            .map(|m| m.name.clone())
+            .collect();
+        if !dev {
+            return Err(StartError::DevBuild(modules));
+        }
+        tracing::warn!(
+            code = "ZN-E186",
+            modules = %modules.join(", "),
+            "serving a dev build: files are switched off in module.ts"
+        );
+    }
+    Ok(registry)
 }
 
 /// Waits for SIGTERM or Ctrl-C.
@@ -170,14 +206,13 @@ pub async fn serve<S: PrincipalSource>(config: Config, source: S) -> Result<(), 
         migrate::control(&config.control_role).map_err(StartError::Migrate)?,
         zn_auth::framework_migrations(&config.app_role)
             .map_err(|e| StartError::Migrate(e.into()))?,
+        zn_install::framework_migrations(&config.app_role)
+            .map_err(|e| StartError::Migrate(e.into()))?,
     ];
     let applied = migrate::run(&config.admin_database_url, &lists)
         .await
         .map_err(StartError::Migrate)?;
     tracing::info!(count = applied.len(), "framework migrations up to date");
-    let text = std::fs::read_to_string(&config.manifests)
-        .map_err(|e| StartError::Manifests(format!("{}: {e}", config.manifests.display())))?;
-    let registry = load_registry(&text)?;
     let control = Control::connect(&config.control_database_url)
         .await
         .map_err(StartError::Db)?;
@@ -187,6 +222,8 @@ pub async fn serve<S: PrincipalSource>(config: Config, source: S) -> Result<(), 
     db.writers = config.writers;
     let db = Db::connect(&db).await.map_err(StartError::Db)?;
     startup::check_pool(&db, &config.app_role).await?;
+    // `installed.bundles` holds each module's checked logic for the runtime once logic is wired.
+    let registry = startup::install(&config, &control, &db).await?.registry;
     let auth = Auth::new(db.clone(), source, AuthConfig::default()).map_err(StartError::Auth)?;
     let state = AppState::new(db, control, registry, config.tenant_cache);
     let watch = startup::watch_sessions(state.clone(), startup::SESSION_PROBE_EVERY);

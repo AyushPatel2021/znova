@@ -1,0 +1,401 @@
+//! The schema half of an install or upgrade, once per database, on the owner connection under the
+//! migration advisory lock (`docs/decisions.md` section 5).
+//!
+//! 1. The newest settled release is the installed state (none on a fresh database). A target equal to
+//!    its target plans nothing and records nothing. A release still `expanding` (a run that stopped
+//!    part way) is resumed only toward its own target (`ZN-M086`), since ops already in place are
+//!    skipped by name and a different target could bind to them. A target that drops an installed
+//!    module (`ZN-M084`) or lowers a version alongside raised ones (`ZN-M085`) is refused unless
+//!    [`Gate::downgrade`]; a target that only lowers versions is an older release starting during a
+//!    rolling deploy, which plans nothing.
+//! 2. The plan from the installed state to the target is refused for a dev build on a database not
+//!    flagged `dev` (`ZN-M070`), and above the risk applied without approval unless that exact plan
+//!    (its SHA-256) was approved (`ZN-M071`).
+//! 3. A contract still pending from the newest release runs first: the release before the current one
+//!    has stopped by the time a newer one is applied. It is planned again from the release before and
+//!    the newest release's target, so no DDL is stored, and must hash to the plan that release
+//!    recorded (`ZN-M079`).
+//! 4. The expand steps run op by op, each skipped when already in place, each retried while its table
+//!    locks are busy (`55P03`). The release is recorded `expanding` before the first step and becomes
+//!    `expanded` once every step is in place; a run that stopped part way resumes on the next run.
+//!    When asked, the contract steps run and it becomes `contracted`.
+
+use std::time::Duration;
+
+use zn_engine::manifest::Manifest;
+use zn_schema::{Phase, Plan, PlanInput, Retired, Risk, Step};
+use zn_sql::control::{DEV, Migrator, Release, ReleasePhase};
+use zn_sql::ddl::AppRole;
+
+use crate::bundle::sha256_hex;
+use crate::error::InstallError;
+use crate::release::State;
+
+/// SQLSTATE `lock_not_available`: a table lock was not granted within `lock_timeout`.
+const LOCK_BUSY: &str = "55P03";
+
+/// How often a step whose table locks were busy is tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retry {
+    /// Tries in all, at least one.
+    pub attempts: u32,
+    /// The wait after the first failed try; doubled after each, up to `max_delay`.
+    pub first_delay: Duration,
+    pub max_delay: Duration,
+}
+
+impl Retry {
+    /// Ten tries over about half a minute, like the framework-migration runner.
+    pub const DEFAULT: Self = Self {
+        attempts: 10,
+        first_delay: Duration::from_millis(250),
+        max_delay: Duration::from_secs(5),
+    };
+
+    /// The wait after failed try number `n` (from 0).
+    #[must_use]
+    pub fn delay(&self, n: u32) -> Duration {
+        self.first_delay
+            .saturating_mul(2u32.saturating_pow(n))
+            .min(self.max_delay)
+    }
+}
+
+/// What the schema half did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Schema {
+    /// The installed state after this run.
+    pub state: State,
+    pub dev: bool,
+    /// The plan from the previous state; empty when the target was already installed.
+    pub plan: Plan,
+    pub plan_sha256: String,
+    /// The release recorded by this run, if any.
+    pub release: Option<i64>,
+    /// The release whose contract steps ran in this run, if any.
+    pub contracted: Option<i64>,
+    /// Ops that ran (ops already in place are skipped).
+    pub ran: usize,
+    /// The target is an older release of the installed modules (a rolling deploy restarting an older
+    /// process): nothing was planned or applied, and the per-tenant steps are skipped.
+    pub older: bool,
+}
+
+/// The approval rules and the shape of the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gate {
+    /// The highest risk applied without approval.
+    pub allowed: Risk,
+    /// The SHA-256 of a plan a human approved (`Plan` scripts, see [`plan_sha256`]).
+    pub approved: Option<String>,
+    /// Run the contract steps right after the expand steps (no older release is running).
+    pub contract: bool,
+    /// Accept a target that drops an installed module or lowers its version.
+    pub downgrade: bool,
+    pub retry: Retry,
+}
+
+/// The SHA-256 a human approves: of the expand script, a newline and the contract script.
+#[must_use]
+pub fn plan_sha256(plan: &Plan) -> String {
+    let text = format!(
+        "{}\n{}",
+        plan.script(Phase::Expand),
+        plan.script(Phase::Contract)
+    );
+    sha256_hex(text.as_bytes())
+}
+
+/// The recorded releases a run starts from.
+pub(crate) struct Releases {
+    /// The newest release whose expand steps all ran, and its state (empty on a fresh database).
+    pub settled: Option<Release>,
+    pub state: State,
+    /// The state of the release before `settled`, which its contract is planned from.
+    pub before: State,
+    /// A release whose expand steps stopped part way: its id, plan SHA-256 and state.
+    pub expanding: Option<(i64, String, State)>,
+}
+
+/// The newest releases: the one in progress, if any, and the settled ones before it.
+pub(crate) async fn releases(m: &Migrator) -> Result<Releases, InstallError> {
+    let mut latest = m
+        .latest_releases(3)
+        .await
+        .map_err(InstallError::db("reading the schema release"))?
+        .into_iter()
+        .peekable();
+    let expanding = match latest.next_if(|r| r.phase == ReleasePhase::Expanding) {
+        Some(r) => Some((r.id, r.plan_sha256, State::from_json(r.state)?)),
+        None => None,
+    };
+    let settled = latest.next();
+    let state = match &settled {
+        Some(r) => State::from_json(r.state.clone())?,
+        None => State::default(),
+    };
+    let before = match latest.next() {
+        Some(r) => State::from_json(r.state)?,
+        None => State::default(),
+    };
+    Ok(Releases {
+        settled,
+        state,
+        before,
+        expanding,
+    })
+}
+
+/// How the target's module versions compare with the installed ones.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Versions {
+    removed: Vec<String>,
+    lower: Vec<String>,
+    higher: Vec<String>,
+}
+
+fn semver(v: &str) -> Option<(u64, u64, u64)> {
+    let core = v.split(['-', '+']).next()?;
+    let mut parts = core.split('.').map(str::parse::<u64>);
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(a)), Some(Ok(b)), Some(Ok(c)), None) => Some((a, b, c)),
+        _ => None,
+    }
+}
+
+fn versions(installed: &[Manifest], target: &[Manifest]) -> Versions {
+    let mut out = Versions::default();
+    for old in installed {
+        let name = &old.module.name;
+        match target.iter().find(|m| &m.module.name == name) {
+            None => out.removed.push(name.clone()),
+            Some(new) => match (semver(&old.module.version), semver(&new.module.version)) {
+                (Some(a), Some(b)) if b < a => out.lower.push(name.clone()),
+                (Some(a), Some(b)) if b > a => out.higher.push(name.clone()),
+                _ => {}
+            },
+        }
+    }
+    out
+}
+
+/// Plans and applies the schema for `target` under the lock `m` holds.
+pub(crate) async fn schema(
+    m: &Migrator,
+    target: &[Manifest],
+    retired: &Retired,
+    app_role: &AppRole,
+    gate: &Gate,
+) -> Result<Schema, InstallError> {
+    let dev = m
+        .has_flag(DEV)
+        .await
+        .map_err(InstallError::db("reading the dev flag"))?;
+    let r = releases(m).await?;
+    let state = r.state.clone();
+    let mut out = Schema {
+        state: state.clone(),
+        dev,
+        plan: empty_plan(),
+        plan_sha256: String::new(),
+        release: None,
+        contracted: None,
+        ran: 0,
+        older: false,
+    };
+    if serves_as_is(&r, &state, target, gate)? {
+        out.older = true;
+        return Ok(out);
+    }
+    let plan = plan_for(&state, target, retired, app_role)?;
+    let sha = plan_sha256(&plan);
+    if let Some((release, recorded, _)) = &r.expanding
+        && *recorded != sha
+    {
+        // Same manifests, another plan (different retired ids, or another planner): resuming would
+        // bind it to objects the recorded plan half-built.
+        return Err(InstallError::Unfinished { release: *release });
+    }
+    out.plan = plan.clone();
+    out.plan_sha256.clone_from(&sha);
+    let changed = r.expanding.is_some() || r.settled.is_none() || state.target != target;
+    if changed {
+        if plan.has_disabled() && !dev {
+            return Err(InstallError::DevBuild {
+                modules: plan.disabled.clone(),
+            });
+        }
+        if plan.risk() > gate.allowed && gate.approved.as_deref() != Some(sha.as_str()) {
+            return Err(InstallError::Risk {
+                risk: plan.risk(),
+                allowed: gate.allowed,
+                plan_sha256: sha,
+            });
+        }
+    }
+    let pending = r
+        .settled
+        .as_ref()
+        .filter(|s| s.phase == ReleasePhase::Expanded);
+    if let Some(release) = pending
+        && (changed || gate.contract)
+    {
+        let previous = plan_for(&r.before, &state.target, &state.retired(), app_role)?;
+        if plan_sha256(&previous) != release.plan_sha256 {
+            return Err(InstallError::Record(format!(
+                "the contract of release {} planned again differs from the plan it recorded",
+                release.id
+            )));
+        }
+        out.ran += run(m, &previous, Phase::Contract, gate.retry).await?;
+        set_phase(m, release.id, ReleasePhase::Contracted).await?;
+        out.contracted = Some(release.id);
+    }
+    if !changed {
+        return Ok(out);
+    }
+    let next = state.next(target, retired, &plan.catalog);
+    let id = match r.expanding {
+        Some((id, _, _)) => id,
+        // Recorded first, so a run that stops part way can only be resumed toward this target.
+        None => m
+            .insert_release(ReleasePhase::Expanding, &sha, next.to_json()?)
+            .await
+            .map_err(InstallError::db("recording the schema release"))?,
+    };
+    out.ran += run(m, &plan, Phase::Expand, gate.retry).await?;
+    set_phase(m, id, ReleasePhase::Expanded).await?;
+    out.release = Some(id);
+    if gate.contract {
+        out.ran += run(m, &plan, Phase::Contract, gate.retry).await?;
+        set_phase(m, id, ReleasePhase::Contracted).await?;
+        out.contracted = Some(id);
+    }
+    out.state = next;
+    Ok(out)
+}
+
+fn empty_plan() -> Plan {
+    Plan {
+        lock_timeout_ms: zn_schema::LOCK_TIMEOUT_MS,
+        steps: vec![],
+        catalog: vec![],
+        warnings: vec![],
+        disabled: vec![],
+    }
+}
+
+fn plan_for(
+    state: &State,
+    target: &[Manifest],
+    retired: &Retired,
+    app_role: &AppRole,
+) -> Result<Plan, InstallError> {
+    let catalog = state.catalog()?;
+    zn_schema::plan(&PlanInput {
+        installed: &state.installed,
+        catalog: &catalog,
+        target,
+        retired,
+        app_role,
+    })
+    .map_err(InstallError::Plan)
+}
+
+async fn set_phase(m: &Migrator, id: i64, phase: ReleasePhase) -> Result<(), InstallError> {
+    m.set_release_phase(id, phase)
+        .await
+        .map_err(InstallError::db("recording the release phase"))
+}
+
+/// Applies the steps of `phase` in order; returns how many ran.
+async fn run(m: &Migrator, plan: &Plan, phase: Phase, retry: Retry) -> Result<usize, InstallError> {
+    let mut ran = 0;
+    for step in plan.steps.iter().filter(|s| s.phase == phase) {
+        if apply(m, step, retry).await? {
+            ran += 1;
+        }
+    }
+    Ok(ran)
+}
+
+async fn apply(m: &Migrator, step: &Step, retry: Retry) -> Result<bool, InstallError> {
+    let mut tried = 0;
+    loop {
+        match m.apply_op(&step.op).await {
+            Ok(ran) => return Ok(ran),
+            Err(error) if tried + 1 < retry.attempts && error.sqlstate() == Some(LOCK_BUSY) => {
+                let wait = retry.delay(tried);
+                tracing::warn!(step = %step.note(), ?wait, "tables busy; trying again");
+                tokio::time::sleep(wait).await;
+                tried += 1;
+            }
+            Err(error) => {
+                return Err(InstallError::Db {
+                    step: step.note(),
+                    error,
+                });
+            }
+        }
+    }
+}
+
+/// Whether `target` is the settled release or an older one that must serve without planning, and
+/// the refusals for targets that drop, lower or race installed modules.
+fn serves_as_is(
+    r: &Releases,
+    state: &State,
+    target: &[Manifest],
+    gate: &Gate,
+) -> Result<bool, InstallError> {
+    let compared = versions(&state.installed, target);
+    let only_lower =
+        compared.removed.is_empty() && compared.higher.is_empty() && !compared.lower.is_empty();
+    if let Some((release, _, newer)) = &r.expanding
+        && newer.target != target
+    {
+        // The settled release (or an older one) restarting while a newer one stopped part way: it
+        // serves, since a half-applied expand only adds what it must tolerate anyway. Anything else
+        // would bind to the newer release's half-built objects.
+        if r.settled.is_some() && (state.target == target || only_lower) {
+            return Ok(true);
+        }
+        return Err(InstallError::Unfinished { release: *release });
+    }
+    if gate.downgrade {
+        return Ok(false);
+    }
+    if !compared.removed.is_empty() {
+        return Err(InstallError::Removed {
+            modules: compared.removed,
+        });
+    }
+    if only_lower {
+        // An older release starting while a newer one is installed (a rolling deploy): it serves
+        // against the newer schema, which still holds what it needs, and plans nothing.
+        return Ok(true);
+    }
+    if !compared.lower.is_empty() {
+        return Err(InstallError::Downgrade {
+            modules: compared.lower,
+        });
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_back_off_up_to_a_cap() {
+        let r = Retry {
+            attempts: 5,
+            first_delay: Duration::from_millis(100),
+            max_delay: Duration::from_millis(350),
+        };
+        let waits: Vec<u128> = (0..4).map(|n| r.delay(n).as_millis()).collect();
+        assert_eq!(waits, [100, 200, 350, 350]);
+        assert_eq!(Retry::DEFAULT.delay(40), Retry::DEFAULT.max_delay);
+    }
+}

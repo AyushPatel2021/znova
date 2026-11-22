@@ -1193,6 +1193,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-install"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "zn-engine",
+ "zn-runtime",
+ "zn-schema",
+ "zn-sql",
+ "zn-testkit",
+]
+
+[[package]]
 name = "zn-runtime"
 version = "0.1.0"
 dependencies = [
@@ -1222,6 +1238,7 @@ dependencies = [
  "tracing-subscriber",
  "zn-auth",
  "zn-engine",
+ "zn-install",
  "zn-schema",
  "zn-sql",
  "zn-testkit",

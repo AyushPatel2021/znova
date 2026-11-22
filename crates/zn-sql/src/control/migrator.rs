@@ -6,6 +6,8 @@
 //! retry therefore skips every op that is already in place and drops an index a failed concurrent
 //! build left `INVALID` before building it again.
 
+use std::time::Duration;
+
 use tokio_postgres::Client;
 
 use super::{LEDGER_TABLE, stmt};
@@ -18,13 +20,20 @@ use crate::error::DbError;
 use crate::ident::Ident;
 use crate::query::Value;
 
+mod release;
+
+pub use release::{DEV, FLAG_TABLE, RELEASE_TABLE, Release, ReleasePhase, release_tables};
+
 /// The advisory lock that serialises framework migrations across server processes.
 pub const MIGRATION_LOCK: i64 = 0x7a6e_5f6d_6967_7261;
 
 const LEDGER_EXISTS: &str = "SELECT to_regclass('\"zn_migration\"') IS NOT NULL";
 const APPLIED: &str = "SELECT \"id\" FROM \"zn_migration\" ORDER BY \"id\"";
 const RECORD: &str = "INSERT INTO \"zn_migration\" (\"id\") VALUES ($1::text)";
-const LOCK: &str = "SELECT pg_advisory_lock($1::int8)";
+const TRY_LOCK: &str = "SELECT pg_try_advisory_lock($1::int8)";
+/// The first and the longest pause between two tries of [`TRY_LOCK`].
+const LOCK_POLL_FIRST: Duration = Duration::from_millis(50);
+const LOCK_POLL_MAX: Duration = Duration::from_secs(1);
 const UNLOCK: &str = "SELECT pg_advisory_unlock($1::int8)";
 /// Waiting for the advisory lock is never cut short, whatever the role or database default is.
 const NO_LOCK_TIMEOUT: &str = "SET lock_timeout = 0";
@@ -37,9 +46,11 @@ const COLUMN_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM pg_attribute \
      AND attnum > 0 AND NOT attisdropped)";
 const CONSTRAINT_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM pg_constraint \
      WHERE conrelid = to_regclass(quote_ident($1::text)) AND conname = $2::text)";
-/// `true` valid, `false` left `INVALID` by a failed concurrent build, no row: absent.
-const INDEX_VALID: &str =
-    "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(quote_ident($1::text))";
+/// `true` valid, `false` left `INVALID` by a failed concurrent build, no row: no index of this name
+/// on table `$2` (absent, or another relation holds the name).
+const INDEX_VALID: &str = "SELECT indisvalid FROM pg_index \
+     WHERE indexrelid = to_regclass(quote_ident($1::text)) \
+     AND indrelid = to_regclass(quote_ident($2::text))";
 
 /// The ledger table as a control table: `id text` primary key and `applied_at`.
 ///
@@ -107,12 +118,23 @@ impl Migrator {
     /// Waits for [`MIGRATION_LOCK`] as long as another runner holds it, then sets the DDL
     /// `lock_timeout`. Held until [`Migrator::unlock`] or the connection ends.
     ///
+    /// The wait polls with short `pg_try_advisory_lock` statements (50 ms, doubling up to 1 s) rather
+    /// than one blocking `pg_advisory_lock`: a waiting statement holds a snapshot, and the holder's
+    /// `CREATE INDEX CONCURRENTLY` waits for every older snapshot, so a blocking wait deadlocks.
+    ///
     /// # Errors
     /// `ZN-S321`.
     pub async fn lock(&self) -> Result<(), DbError> {
         self.client.batch_execute(NO_LOCK_TIMEOUT).await?;
-        let st = stmt(LOCK, vec![Value::Int(MIGRATION_LOCK)]);
-        execute(&self.client, &st).await?;
+        let mut wait = LOCK_POLL_FIRST;
+        while self
+            .flag(TRY_LOCK, vec![Value::Int(MIGRATION_LOCK)])
+            .await?
+            != Some(true)
+        {
+            tokio::time::sleep(wait).await;
+            wait = wait.saturating_mul(2).min(LOCK_POLL_MAX);
+        }
         Ok(self
             .client
             .batch_execute(&ddl::set_lock_timeout(self.lock_timeout_ms))
@@ -189,22 +211,7 @@ impl Migrator {
             return done;
         }
         for op in &migration.ops {
-            let step = self.step(op).await?;
-            if step == Step::Skip {
-                continue;
-            }
-            if let (Step::Rebuild, DdlOp::CreateIndex(index)) = (step, op) {
-                let drop = DdlOp::DropIndex {
-                    name: index.name.clone(),
-                };
-                self.client.batch_execute(&drop.unit()).await?;
-            }
-            if let Err(e) = self.client.batch_execute(&op.unit()).await {
-                // A unit of several statements opened its own transaction, which the error left
-                // aborted; outside a transaction this only warns.
-                let _ = self.client.batch_execute("ROLLBACK").await;
-                return Err(e.into());
-            }
+            self.apply_op(op).await?;
         }
         execute(&self.client, &record).await.map(drop)
     }
@@ -251,13 +258,27 @@ impl Migrator {
                 });
             }
             DdlOp::CreateIndex(index) => {
-                return Ok(
-                    match self.flag(INDEX_VALID, vec![text(&index.name)]).await? {
-                        Some(true) => Step::Skip,
-                        Some(false) => Step::Rebuild,
-                        None => Step::Run,
-                    },
-                );
+                let params = vec![text(&index.name), text(&index.table)];
+                return match self.flag(INDEX_VALID, params).await? {
+                    Some(true) => Ok(Step::Skip),
+                    Some(false) => Ok(Step::Rebuild),
+                    // `CREATE INDEX ... IF NOT EXISTS` would pass silently over another relation of
+                    // the name (or an index of another table) and leave the index unbuilt.
+                    None if self.flag(RELATION_EXISTS, vec![text(&index.name)]).await?
+                        == Some(true) =>
+                    {
+                        Err(DbError::Query {
+                            sqlstate: Some("42P07".to_owned()),
+                            constraint: None,
+                            message: format!(
+                                "relation {} exists and is not an index of {}",
+                                index.name.as_str(),
+                                index.table.as_str()
+                            ),
+                        })
+                    }
+                    None => Ok(Step::Run),
+                };
             }
             _ => None,
         };
@@ -265,6 +286,34 @@ impl Migrator {
             Some(params) => Ok(skip_if(self.flag(RELATION_EXISTS, params).await?)),
             None => Ok(Step::Run),
         }
+    }
+
+    /// Applies one op unless it is already in place (from the catalog), as its own unit: the
+    /// statements of an op that runs in a transaction commit together. A retry after a failure part
+    /// way therefore resumes where it stopped, and an index a failed concurrent build left `INVALID`
+    /// is dropped and built again. Returns whether the op ran. Call under [`Migrator::lock`].
+    ///
+    /// # Errors
+    /// `ZN-S321` from the failing statement (`55P03` when its table locks were not granted within the
+    /// lock timeout: the op left nothing behind and may be tried again).
+    pub async fn apply_op(&self, op: &DdlOp) -> Result<bool, DbError> {
+        let step = self.step(op).await?;
+        if step == Step::Skip {
+            return Ok(false);
+        }
+        if let (Step::Rebuild, DdlOp::CreateIndex(index)) = (step, op) {
+            let drop = DdlOp::DropIndex {
+                name: index.name.clone(),
+            };
+            self.client.batch_execute(&drop.unit()).await?;
+        }
+        if let Err(e) = self.client.batch_execute(&op.unit()).await {
+            // A unit of several statements opened its own transaction, which the error left
+            // aborted; outside a transaction this only warns.
+            let _ = self.client.batch_execute("ROLLBACK").await;
+            return Err(e.into());
+        }
+        Ok(true)
     }
 }
 

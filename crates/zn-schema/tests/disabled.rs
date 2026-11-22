@@ -200,3 +200,58 @@ fn a_dev_build_of_a_module_installed_for_the_first_time_records_nothing_extra() 
     let record = installed_after(&[], &target);
     assert_eq!(record, [manifest("demo", &json!([item()]), &json!([]))]);
 }
+
+/// The owner renames `demo:item` to `demo:article` (same stable id) while the extending module has its
+/// file off (renamed along to `models/demo_article.ts`): the kept extension follows the owner's stable
+/// key, is rewritten to the current id, and the next plan from the record is not refused.
+#[test]
+fn a_kept_extension_follows_an_owner_rename() {
+    let ext = |target: &str, on: bool| {
+        let extensions = if on {
+            json!([{"target": target, "fields": [text("note", 1)]}])
+        } else {
+            json!([])
+        };
+        manifest("ext", &json!([]), &extensions)
+    };
+    let demo = manifest("demo", &json!([item()]), &json!([]));
+    let article = manifest(
+        "demo",
+        &json!([model(
+            "demo:article",
+            1,
+            &json!([text("name", 1)]),
+            &json!({})
+        )]),
+        &json!([]),
+    );
+    let installed = [demo, ext("demo:item", true)];
+    let catalog = catalog_after(&fresh(&installed), &zn_engine::physical::Catalog::default());
+    let dev = [
+        article.clone(),
+        disabling(ext("demo:article", false), &["models/demo_article.ts"]),
+    ];
+    let plan = run(&installed, &catalog, &dev, &Retired::default()).expect("dev plan");
+    assert!(
+        !plan
+            .catalog
+            .iter()
+            .any(|c| matches!(c, CatalogChange::RetireField { .. })),
+        "{:?}",
+        plan.catalog
+    );
+    let record = installed_after(&installed, &dev);
+    let kept: Vec<&str> = record[1]
+        .extensions
+        .iter()
+        .map(|e| e.target.as_str())
+        .collect();
+    assert_eq!(
+        kept,
+        ["demo:article"],
+        "rewritten to the owner's current id"
+    );
+    let back = [article, ext("demo:article", true)];
+    let next = run(&record, &catalog, &back, &Retired::default()).expect("not refused");
+    assert!(next.steps.is_empty() && next.catalog.is_empty(), "{next:?}");
+}

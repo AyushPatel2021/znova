@@ -551,6 +551,74 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   `disabled` is a dev build:** `zn check` warns (`ZN-E186`), `Plan::has_disabled()` and
   `Registry::has_disabled()` report it, and the install executor refuses to apply such a plan to a
   database that is not marked as a dev database.
+- **The install executor (2026-11-22, `crates/zn-install`).** Modules reach the database only through
+  it: the server runs it at startup for every module on `ZN_MODULE_PATH` (folders holding built module
+  folders, the layout `zn-build` reads; it replaces `ZN_MANIFESTS`), and the `zn` CLI will call the same
+  library. A run is: (1) every logic bundle checked before anything is applied (section 2.2: SHA-256,
+  trial load in `zn-runtime`, exports; `ZN-M072`-`ZN-M075`) and the target loaded by `zn check`
+  (`ZN-M077`); (2) under the migration advisory lock, the schema planned **once per database**, from
+  the installed release to the target; (3) per tenant, the data steps. Reason for (2): module tables
+  are shared by every tenant of a database (`tenant_id` leads every key), so a plan per tenant would
+  create the same table twice, and a column name reused after a retirement would silently bind to the
+  retired column. Installing a module for one tenant therefore extends the shared schema for all
+  tenants; "installed for a tenant" governs that tenant's data steps, menus and access, not whether the
+  tables exist. Upgrades are per database, and every tenant moves to the new release together. As built,
+  every tenant gets every module on the module path; choosing modules per tenant is an open item
+  (section 11).
+  - **The installed schema** is the newest row of the control table `zn_schema_release (id, phase,
+    plan_sha256, state, created_at)` (owner only): `state` holds the target manifests, the installed
+    record (`zn_schema::installed_after`), the retired ids it was planned with (read from each module's
+    `schema.lock.json`) and the physical catalog (table and column of every model and field by stable
+    key; a renamed model keeps its table, so the registry resolves names through it). No DDL is
+    stored: a pending contract is planned again from the release before and the newest release's
+    target, and must hash to the plan that release recorded (`ZN-M079`). A target equal to the
+    newest release's target plans and records nothing.
+  - **Gates, before anything runs:** a dev build on a database not flagged `dev` is refused
+    (`ZN-M070`); a plan whose risk is above `Options::allowed` (R1 by default, since the planner emits
+    only R0 and R1) needs the SHA-256 of exactly that plan (`zn_install::plan_sha256`: of the expand
+    script, a newline and the contract script) approved by a human (`ZN-M071`). A target that no longer
+    holds an installed module is refused (`ZN-M084`), and so is one that lowers a module's version while
+    raising another (`ZN-M085`), unless `Options::downgrade` (an explicit `zn` decision, never startup).
+    Reason: an empty or mistyped module path would otherwise retire every model with an R0 plan. A
+    target that only lowers versions is an older release starting during a rolling deploy: it plans,
+    applies and syncs nothing and serves against the installed (newer, not yet contracted) schema. A
+    module with models or extensions must ship its `schema.lock.json` (`ZN-M082`), since the retired ids
+    tell a retirement from an unrecorded rename. The data connection must be a role row-level security
+    filters (`ZN-M087`).
+  - **Applying:** expand steps run op by op on the owner connection, each skipped when already in
+    place (from the catalog; an index name held by another relation is refused, since `IF NOT EXISTS`
+    would pass silently), each retried with backoff while its table locks are busy (`55P03`, ten tries
+    over about half a minute). The release row is written `expanding` before the first step, with the
+    state it leads to, and becomes `expanded` once every step is in place. A run that stopped resumes on
+    the next run, but only toward the same target and plan (`ZN-M086`): ops are skipped by name, so a
+    different target could bind to half-built objects of the first one. The settled release, or an
+    older one, still starts meanwhile and serves without planning (a half-applied expand only adds). Reason for recording first: the reviewer
+    of PR #19 found that otherwise an edited target after a failed install silently reuses them. Its contract steps run when the
+    next, different target is applied (the release before it has stopped by then), or at once when
+    asked (`Options::contract`: one process, or `zn migrate --contract`); then it is `contracted`. The
+    server's startup applies expand only, because an older release may still be serving.
+  - **The dev flag** is a row `dev` in the control table `zn_flag (name, set_at)` (owner only, a check
+    allows only known names), set by an explicit owner action (`Executor::mark_dev`, later a `zn`
+    command), never from the environment or a default. The application role reaching `zn_flag` or
+    `zn_schema_release` stops the server (`ZN-H434`), since a role that could set `dev` could get a
+    dev build applied. `load_registry` refuses a dev build on a database not flagged `dev` (`ZN-H436`)
+    and serves it on a dev database with a `ZN-E186` warning; every registry warning is logged.
+  - **Per tenant, as the application role** (row-level security on, section 5 above): role records
+    (section 7.1), then for each module whose manifest changed for the tenant its stored computes
+    (section 2.2), then its `zn_module` record. A stored compute of any module that reads a field a due
+    compute writes (directly or through a path) is due too, and computes run in dependency order (a
+    compute after every due compute whose fields it reads); every module is recorded only after all of
+    them ran, so a stopped run recomputes the same set again. A module the tenant had and the target lacks
+    (only with `Options::downgrade`) is forgotten (its tables and data stay, retired). Recomputes are
+    keyset pages in id order, one
+    transaction per page writing the changed values and the step's cursor (`zn_module_step`) together,
+    so a failed recompute resumes after its last committed page and a second run writes nothing (only
+    values that differ are written; decimals compare by value). The step key includes the SHA-256 of
+    the whole target (every module with its manifest's SHA-256), so progress toward another target is
+    never reused. Computes receive empty
+    params; framework writes leave `version`, `updated_at` and `updated_by` alone (no user changed the
+    record). A logic constraint added by an upgrade checks no existing row.
+  - Codes `ZN-M070`-`ZN-M087`.
 
 ## 6. AI
 
@@ -624,7 +692,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   tenants, so a tenant policy cannot apply, and the request role must never list other tenants.
   Default privileges for the application role would undo this, so deployments never set any.
 - **Framework migrations** are ordered lists of `zn_sql::ddl::FrameworkMigration { id, ops }`, one per
-  crate that owns framework tables (the server's control tables, then `zn_auth::framework_migrations`).
+  crate that owns framework tables (the server's control tables, then `zn_auth::framework_migrations`,
+  then `zn_install::framework_migrations`).
   Ids read `<owner>-<NNNN>-<name>` (`server-0001-tenants`, `auth-0001-credential`) and are never
   reused or renamed once released.
   The server is the one runner: at startup, on the owner connection, it takes an advisory lock
@@ -719,6 +788,23 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   nothing). The key is readonly (`ZN-E183`), so nobody can rename a role record into a more powerful
   role. It is a
   trusted framework write per tenant. `created_by` and `updated_by` hold principal record ids.
+  As built (2026-11-22, `zn_install::roles`): every run brings each tenant's records in step; a record
+  whose display differs from the declared label gets the label (the label is the module's, like the
+  key; translations come with i18n); a record whose key no installed module declares any more is
+  soft-retired: kept untouched and reported, never deleted. The principal contract has no field to
+  mark a record retired, so the record itself does not show it; it simply grants nothing. The writes
+  leave `version` and the `created_*`/`updated_*` columns to their defaults.
+- **Install tables** (`crates/zn-install`, framework migrations `install-0001-release`,
+  `install-0002-module`, applied after the server's and zn-auth's lists): the control tables
+  `zn_schema_release` and `zn_flag` (section 5), and the tenant tables `zn_module (tenant_id, module)`
+  (`version`, `manifest_sha256` of the manifest as installed, `installed`: the tenant's record of the
+  manifest, `logic_sha256`, `installed_at`) and `zn_module_step (tenant_id, module, step)` (`cursor`:
+  the last id a running data step finished). Both tenant tables have an `id` identity column for the
+  query model, force row-level security and grant DML to the application role.
+- **The migration lock waits by polling** (2026-11-22): `pg_try_advisory_lock` every 50 ms, doubling up to
+  1 s, instead of a blocking `pg_advisory_lock`. Reason: a blocking wait is a running statement with a
+  snapshot, and the holder's `CREATE INDEX CONCURRENTLY` waits for every older snapshot, so two runners
+  starting together deadlocked (found by the executor's concurrent-run test).
 - **Sessions:** an opaque random token in a `__Host-zn_session` cookie (Secure, HttpOnly, SameSite=Lax);
   only its SHA-256 is stored in `zn_session` with tenant, user, expiry and an auth epoch. Passwords use
   Argon2id (decisions section 7 parameters). API keys and OAuth come later through the same Principal.
@@ -855,3 +941,4 @@ Settled by this review:
 | Typst PDF/A-3 with attached XML passing veraPDF | spike before invoicing |
 | Tier-2 sandbox: our own reusable QuickJS-ng WASM build (the measured 110 us call was a one-shot tool limit) | spike before third-party modules |
 | Vendor-published performance numbers | our own benchmarks before anything depends on them |
+| Choosing modules per tenant (today every tenant gets every module on `ZN_MODULE_PATH`; decisions 5, install executor) | before the first tenant that needs a different module set |

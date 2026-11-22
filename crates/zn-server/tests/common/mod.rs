@@ -182,7 +182,8 @@ impl Server {
         let beta = control.create_tenant("Beta").await?;
         control.add_host(ACME, acme).await?;
         control.add_host(BETA, beta).await?;
-        let registry = zn_server::load_registry(FIXTURE)?;
+        let manifests: Vec<Manifest> = serde_json::from_str(FIXTURE)?;
+        let registry = zn_server::load_registry(&manifests, &Catalog::default(), false)?;
         let state = AppState::new(db.db().clone(), control, registry, Duration::from_secs(30));
         let auth = if signed {
             Some(Auth::new(
