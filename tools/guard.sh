@@ -11,17 +11,12 @@
 #      The pattern lives encoded in config/banned-terms.b64 so the repo never contains the words.
 #   2. No single-file components (.vue .tsx .jsx .svelte): templates, logic and
 #      styles live in separate sibling files.
-#   3. No source file over 500 lines.
-#   4. No embedded repositories or submodules (an accidental `git add` of a nested checkout).
+#   3. No embedded repositories or submodules (an accidental `git add` of a nested checkout).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BANNED_B64="$(cat "$ROOT/config/banned-terms.b64")"
 BANNED="$(printf '%s' "$BANNED_B64" | base64 -d)"
-MAX_LINES=500
-SOURCE_EXT='\.(rs|ts|html|css|sql|sh|js|mjs|py|json)$'
-# Generated files are exempt from the line limit: built manifests and lockfiles.
-GENERATED='(^|/)dist/|(^|/)schema\.lock\.json$'
 SFC_EXT='\.(vue|tsx|jsx|svelte)$'
 
 fail=0
@@ -45,11 +40,6 @@ check_index() {
   hits="$(git ls-files -s | awk '$1 == "160000" {print $4}')"
   [ -z "$hits" ] || report "embedded repositories are not allowed (git rm --cached them):"$'\n'"$hits"
 
-  local f n
-  while IFS= read -r f; do
-    n="$(git show ":$f" | wc -l)"
-    [ "$n" -le "$MAX_LINES" ] || report "$f has $n lines (max $MAX_LINES): split it"
-  done < <(git ls-files | grep -E -- "$SOURCE_EXT" | grep -v -E -- "$GENERATED" || true)
 }
 
 self_test() {
@@ -72,9 +62,7 @@ self_test() {
   echo "x = $ident_word" > "$tmp/b.rs";            git -C "$tmp" add .; expect 1 "banned word inside an identifier"
   mkdir "$tmp/$bad_word"; touch "$tmp/$bad_word/x"; git -C "$tmp" add .; expect 1 "banned word in path"
   touch "$tmp/Card.vue";                            git -C "$tmp" add .; expect 1 "single-file component"
-  seq 501 > "$tmp/long.ts";                         git -C "$tmp" add .; expect 1 "file over $MAX_LINES lines"
-  seq 501 > "$tmp/long.json";                       git -C "$tmp" add .; expect 1 "json over $MAX_LINES lines"
-  mkdir -p "$tmp/m/dist"; seq 501 > "$tmp/m/dist/manifest.json"; git -C "$tmp" add .; expect 0 "generated file exempt"
+  seq 5000 > "$tmp/long.ts";                        git -C "$tmp" add .; expect 0 "no line limit (owner, 2026-11-22)"
   git -C "$tmp" update-index --add --cacheinfo 160000,"$(printf "%040d" 1)",nested
   expect 1 "embedded repository"
   printf 'x\n' | grep -P -i -- "$BANNED" >/dev/null && { echo "self-test FAILED: pattern matches clean text" >&2; exit 1; }

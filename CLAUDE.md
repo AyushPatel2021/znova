@@ -64,8 +64,10 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 2. **No version labels for znova itself in prose.** It is znova; releases are semver in manifests only.
 3. **Strict separation.** Templates, logic and styles are separate files (`name.html` + `name.ts` +
    `name.css`). No `.vue/.tsx/.jsx/.svelte`, no inline `style`, no `on*` attributes, no `v-html`, no logic
-   in templates beyond bindings. Views are data; widgets are named and typed.
-4. **Every file under 500 lines.** Split by feature, never by arbitrary chunk.
+   in templates beyond bindings. Views are structure plus templates (decisions); widgets are named and typed.
+4. **Split by feature.** Keep each file focused on one feature and readable; split when a file mixes
+   features, never by arbitrary chunk. There is no fixed line limit (owner, 2026-11-22); for this
+   repository this overrides the 500-line rule in the machine-wide /home/erp/CLAUDE.md.
 5. **Framework never imports a module**, not even `base`. Modules use only `@znova/sdk` and
    `@znova/client`, and other modules only through their declared public surface.
 6. **Postgres is the only store of facts.** Everything else is a rebuildable projection.
@@ -91,7 +93,7 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 ## Gates
 
 Enforced now:
-- `tools/guard.sh` (pre-commit, commit-msg, CI): rules 1, 3 (file types), 4, no embedded repositories.
+- `tools/guard.sh` (pre-commit, commit-msg, CI): rules 1, 3 (file types), no embedded repositories.
 - `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
   SHAs, image digests, no npx), and docs sync (error codes registered, dependencies registered, crates and
   packages in `docs/structure.md`, `docs/status.md` touched when files are added or removed), and rule 13

@@ -99,8 +99,11 @@ modules/<name>/
                             and types; all files share one scope in the bundle (decisions 2.2)
     <entity>.test.ts        runs inside the real engine via `zn test`; never bundled
   views/
-    <entity>.ts             defineView(...) and extendView(target, patches on named nodes)
-  security.ts               roles, model access, record rules (filter AST)
+    <entity>.ts             defineView(...) structure and extendView(target, patches on any named node)
+    <name>/<name>.html|.css free-layout templates (kanban cards, form regions) with z- tags; patchable
+                            through z-name like any node (decisions: "Views are structure plus templates")
+  security.ts               roles, model access, record rules (filter AST); may import from security/*.ts
+                            when it grows, staying the single entry point
   menus.ts                  navigation entries; also feed the command registry
   sequences.ts  schedules.ts  hooks.ts                    only when used
   reports/<report>/
@@ -117,8 +120,8 @@ modules/<name>/
   demo/                     records installed only with --demo
   migrations/
     <version>_<what>.ts     defineMigration + its required test
-  import-maps/              saved import mappings
-  web/                      only for UI the generic renderers cannot express
+  import-maps/              saved column mappings for data imports (spreadsheet column -> field)
+  web/                      only for UI that structure and templates cannot express (most modules have none)
     index.ts                registry calls only
     components/<name>/<name>.html|.ts|.css
     fields/<name>/<name>.html|.ts|.css        widgets
@@ -188,7 +191,7 @@ capability, which then lands in the framework first, for every module.
 
 ## 6. Rules every module follows
 
-1. One model per file; every file under 500 lines.
+1. One model per file; files split by feature (no fixed line limit).
 2. Every field has `help`; every string-like, json, file, date and datetime field declares `pii`; every action declares `ai`.
 3. No SQL, no network, no filesystem in module code: data goes through the reader the engine passes in;
    outbound calls through declared capabilities.
@@ -197,7 +200,7 @@ capability, which then lands in the framework first, for every module.
    hooks. Never by copying or patching their files.
 6. Every migration has a test; every logic file has a test file.
 7. Translations: user-facing text only through message keys; `en.json` is generated.
-8. UI only when the generic renderers cannot express it, always as triplets, styled with tokens only.
+8. UI only when structure and templates cannot express it, always as triplets, styled with tokens only.
 9. `version` is semver; `framework` is a compatible range; a breaking change bumps major and ships a
    migration.
 10. `zn check` is clean before a commit, and CI runs it on every module.

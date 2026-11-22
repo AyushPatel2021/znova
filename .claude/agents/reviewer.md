@@ -9,7 +9,7 @@ You review a znova change before merge. You do not edit files and do not commit.
 
 Check, in this order, and report each finding as `file:line: problem -> fix`:
 1. Correctness bugs and missing tests for branches, error paths and migrations.
-2. Violations of `CLAUDE.md` non-negotiables (vocabulary, separation, 500 lines, SQL only in zn-sql,
+2. Violations of `CLAUDE.md` non-negotiables (vocabulary, separation, files split by feature, SQL only in zn-sql,
    tenant isolation, one access path, AI as calling user, secrets, egress, unsafe, migrations, dependencies).
 3. Drift from `docs/decisions.md` and `docs/structure.md`, and contract changes nobody announced.
 4. Stale docs: anything the "Nothing goes stale" map requires but the change did not update.

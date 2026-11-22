@@ -18,6 +18,8 @@ every session and after every context compaction; update it in the same commit a
 - **Parallel agents are welcome** for independent work; keep batches small enough to finish inside one
   usage window, commit WIP often.
 - No ticket IDs for this project.
+- **No fixed line limit** (2026-11-22): files are split by feature and kept readable; the guard no
+  longer counts lines.
 
 ## Backend milestone (owner, 2026-11-20)
 
@@ -53,15 +55,19 @@ frontend exists, and are listed here before the backend is declared done:
 | `znova.in` coming-soon page (`deploy/landing/`), VM cleaned of old deploys | done |
 | Batch B: `zn-runtime` | merged (#3); follow-ups merged (#7, 3ce5e9d); json_cost charges 3x the text for the parser scratch buffer (#9). Follow-up: ban serde_json `preserve_order`, `arbitrary_precision` and `float_roundtrip` in deny.toml (they change what json_cost bounds) |
 | Batch B: `zn-auth` | merged (#4): passwords, sessions, lockout per client network plus backstop, limiter, axum routes, `protect`, Fetch Metadata guard, tests as `zn_app`; the 3 security must-fixes re-checked before merge. Follow-ups: the `failure_floor` does not cover `ZN-A505` (a locked account never hashes, so under a saturated hash pool an unknown login can answer A505 where a locked one answers A501); a DB error ending the previous cookie session after a successful sign-in leaves the new session row unused until it expires |
-| Batch B: `zn-server` (`zn-sql` `DeleteLinks`, `DdlOp::CreateControlTable`, `ddl::FrameworkMigration`, `zn_sql::control` with `migrator`; config, migration runner, tenant layer, record API, hardening, health, shutdown) | PR #6 (squashed `feat/zn-server`; #5 closed for a secret-shaped literal): review fixes done (`ref_many` updates keep links the caller cannot see, unreadable `ref` targets read as null also as group keys, host cache split by hits and misses with shared lookups, control role connection `ZN_CONTROL_DATABASE_URL` and the `ZN-H434` startup gate, lock before `lock_timeout`, resumable op-by-op entries, JSON NUL walk); main merged and zn-auth wired (`with_auth`: `protect` on the record API, sign-in routes under `/api/v1/auth`, `ClientIp` from the socket, auth framework migrations in the runner, a real sign-in test); the binary uses `NoUsers` as its principal source until module `base`; second review: startup refuses a pool role RLS would not filter (`ZN-H435`), control-table check covers switchable roles, readiness is two pings with a background session probe (`startup.rs`), migrations retry busy tables (`55P03`) without a statement timeout, every resume step tested (`zn-sql/tests/migrator.rs`), migration ids `<owner>-NNNN-<name>` |
+| Batch B: `zn-server` (`zn-sql` `DeleteLinks`, `DdlOp::CreateControlTable`, `ddl::FrameworkMigration`, `zn_sql::control` with `migrator`; config, migration runner, tenant layer, record API, hardening, health, shutdown) | merged (#6, 10c1aaa); review follow-ups in Next item 1 |
 | Batch C started: module logic contract (decisions 2.1, 2.2, 7.1) | merged (#12, reviewed twice): manifest `logic`, `principal`, `default_function`, model `actions`, constraint kind `logic`; `zn_engine::encoding`; registry and `zn check` codes `ZN-E176`-`ZN-E183`; SDK `bundle.ts` (logic bundle built in the sandbox), `logic.ts` (`action`, `logic`, principal), `logic-types.ts`, build codes `ZN-M038`-`ZN-M040`; examples: base declares the principal, sales has logic |
 
 ## Next, in order (resume here)
 
-1. Finish batch B from the handoffs (resume the same agents, or new `rust-builder` agents on the pushed branches). Decided mid-batch: control tables use a new typed `DdlOp::CreateControlTable` (no RLS, no app grant); zn-server owns the single framework-migration runner (`zn_migration` table, advisory lock) and applies `zn_auth::framework_migrations()`. Scope: `zn-server` (HTTP API: generic search/read/create/update/
-   delete/group/action endpoints through the engine's `scope` path, login and sessions, tenant routing,
-   security headers), the `zn` CLI (`new`, `build` wrapping zn-build, `check --json`, `plan`, `migrate`,
-   `serve`, `test`), and the QuickJS logic bridge `zn-runtime` (decisions 2.1; built on `feat/zn-runtime`: engine trait, columnar batch, QuickJS-ng adapter, pool, conformance suite, benchmark, deny feature ban; in review as PR #3).
+1. Batch B is done (auth #4, server #6, runtime #7/#9/#10, engine ref guard #8, code map #11, logic
+   contract #12). Next, first and alone: a small contract PR for the owner-approved `disabled: [...]` list
+   in `module.ts` (switch model or view files off while debugging). A disabled file is "not loaded, keep
+   its table and data": the planner neither creates nor retires it, any reference to it fails the build
+   clearly, and the server refuses to apply a build with disabled entries to a non-dev database.
+   Final-review follow-ups of #6 (notes/handoff/server-core.md): test the session-tenant probe path;
+   record ZN-H435 and the readiness design in decisions 7.1; ZN-H434 text names the tenant id sequence;
+   the ref_many pointer index; check session_user too; retry 40P01.
 2. Server follow-ups from the PR #6 review: the uncapped count still reads `count(*)` over a
    `LIMIT 10001` page of ids (one `count(*)` over a limited subquery is cheaper); deep `offset` paging
    needs a cap or keyset paging; hyper header-read timeouts and connection limits are set at
@@ -89,7 +95,7 @@ frontend exists, and are listed here before the backend is declared done:
    `params` shape); an SDK decimal helper library inlined into bundles; first-user bootstrap per tenant.
 4. Batch D: platform (jobs, files, mail, PDF, sequences, money/i18n, audit/history, webhooks, search
    providers for the launcher, AI + MCP).
-5. Design prototype (in progress, alongside backend work): rebuild the home per docs/design.md "Home screen v2" once the owner's AI wallpaper is in `design/desktop/assets/wallpapers/`; the design agent's branch has the file split and the first fixes (handoff in notes/handoff/design-proto.md).
+5. Design prototype (alongside backend work, branch `design/desktop-prototype`): the home is built per docs/design.md (owner photo, liquid glass, minimal clock, desktop-style dock, light/dark sheets); the logo is parked. Views are now "structure plus templates" and reports/mail are recorded in decisions (owner, 2026-11-22).
 6. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
    client, then `zn ui`; then the held UI-realtime functions.
 
