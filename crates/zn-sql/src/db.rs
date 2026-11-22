@@ -182,8 +182,9 @@ fn chain(e: &dyn std::error::Error) -> String {
     out
 }
 
-/// The connected role, and whether it is a superuser or bypasses row-level security.
-const ROLE: &str = "SELECT current_user::text, r.rolsuper, r.rolbypassrls \
+/// The connected role, whether it is a superuser or bypasses row-level security, and the role the
+/// session logged in as (which differs when the connection switched roles, e.g. `options=-c role=`).
+const ROLE: &str = "SELECT current_user::text, r.rolsuper, r.rolbypassrls, session_user::text \
      FROM pg_roles AS r WHERE r.rolname = current_user";
 
 /// The role a [`Db`] connects as ([`Db::role`]). Requests must run as a role that row-level security
@@ -193,6 +194,8 @@ pub struct PoolRole {
     pub name: String,
     pub superuser: bool,
     pub bypass_rls: bool,
+    /// The login role (`session_user`); equal to `name` unless the connection switched roles.
+    pub session: String,
 }
 
 /// The text of the tenant setting on a connection; empty or NULL when nothing is set.
@@ -318,11 +321,13 @@ impl Db {
                     Some(Value::Text(name)),
                     Some(Value::Bool(superuser)),
                     Some(Value::Bool(bypass)),
+                    Some(Value::Text(session)),
                 ],
             ) => Ok(PoolRole {
                 name: name.clone(),
                 superuser: *superuser,
                 bypass_rls: *bypass,
+                session: session.clone(),
             }),
             _ => Err(DbError::Decode("the pool role has no row".to_owned())),
         }

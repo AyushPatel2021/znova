@@ -317,6 +317,13 @@ fn a_pool_that_row_level_security_would_not_filter_stops_the_start() -> Result {
         zn_server::startup::check_pool(s.db.db(), &app).await?;
         let owner = zn_sql::Db::connect(&zn_sql::DbConfig::new(s.db.owner_url())).await?;
         let control = common::control_role()?;
+        // Logging in as the owner and switching to the application role must not pass either.
+        let switched = zn_sql::Db::connect(&zn_sql::DbConfig::new(format!(
+            "{} options='-c role={}'",
+            s.db.owner_url(),
+            app.ident().as_str()
+        )))
+        .await?;
         for (db, role) in [(&owner, &app), (s.db.db(), &control)] {
             let e = zn_server::startup::check_pool(db, role).await.err();
             assert!(
@@ -325,6 +332,16 @@ fn a_pool_that_row_level_security_would_not_filter_stops_the_start() -> Result {
                 "{e:?}"
             );
         }
+        // The switch must be caught by its own check, not by the role-name check: the role option
+        // really applied, so only the login role differs.
+        let e = zn_server::startup::check_pool(&switched, &app).await.err();
+        assert!(
+            e.as_ref().is_some_and(|e| {
+                let text = e.to_string();
+                text.starts_with("ZN-H435") && text.contains("switches to")
+            }),
+            "{e:?}"
+        );
         Ok(())
     })?
 }

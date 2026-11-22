@@ -43,14 +43,20 @@ pub async fn check_isolation(control: &Control, app_role: &AppRole) -> Result<()
 }
 
 /// Refuses a request pool that row-level security would not filter: another role than `app_role`, a
-/// superuser, or a `BYPASSRLS` role.
+/// superuser, a `BYPASSRLS` role, or a connection that logged in as another role and switched to it
+/// (a superuser login could switch back).
 ///
 /// # Errors
 /// `ZN-H435`, or the database error of the check.
 pub async fn check_pool(db: &Db, app_role: &AppRole) -> Result<(), StartError> {
     let role = db.role().await.map_err(StartError::Db)?;
     let expected = app_role.ident().as_str();
-    let problem = if role.name != expected {
+    let problem = if role.session != role.name {
+        Some(format!(
+            "it logs in as {:?} and switches to {:?}; connect as the application role itself",
+            role.session, role.name
+        ))
+    } else if role.name != expected {
         Some(format!(
             "it connects as {:?}, not ZN_APP_ROLE {expected:?}",
             role.name

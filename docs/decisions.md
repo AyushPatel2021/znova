@@ -580,10 +580,10 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   through a role it can switch to. Reason: least privilege; a request path never runs as the owner, and a
   stray grant cannot silently expose the tenant list.
 - **The request pool must be filtered by row-level security:** at startup the server reads the pool's
-  `current_user` with its `rolsuper` / `rolbypassrls` (checking `session_user` too is a recorded
-  follow-up), and refuses to start (`ZN-H435`)
-  when the pool connects as another role than `ZN_APP_ROLE`, or as a superuser or `BYPASSRLS` role.
-  Reason: a superuser or owner URL would run every request with RLS silently bypassed.
+  `current_user` with its `rolsuper` / `rolbypassrls` and `session_user`, and refuses to start (`ZN-H435`)
+  when the pool connects as another role than `ZN_APP_ROLE`, as a superuser or `BYPASSRLS` role, or
+  logged in as one role and switched to another. Reason: a superuser or owner URL would run every
+  request with RLS silently bypassed, and a superuser login that switched roles could switch back.
 - **Readiness is cheap; the deep check runs in the background.** `/health/ready` is two pings (one reader
   and the control connection). A background probe checks every 60 s that no idle pooled connection carries a
   session tenant (`ZN-S325`); if one ever does, the process reports not ready (`ZN-H420`) for good and
