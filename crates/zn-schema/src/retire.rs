@@ -27,6 +27,12 @@ impl Planner<'_> {
             .map(|(k, e)| (k.clone(), *e))
             .collect();
         for (key, entry) in vanished {
+            if self.disabled_by(&key.module, &[&entry.model.id]) {
+                let id = &entry.model.id;
+                let what = format!("model {id} (stable id {})", key.stable_id);
+                self.keep_disabled(&key.module, &what);
+                continue;
+            }
             let appeared: Vec<&str> = self
                 .new
                 .models
@@ -86,6 +92,16 @@ impl Planner<'_> {
             return;
         };
         let subject = format!("{}.{}", model.model.id, entry.field.name);
+        let installed_id = self.old.models.get(&key.model).map(|m| m.model.id.as_str());
+        let ids: Vec<&str> = [Some(model.model.id.as_str()), installed_id]
+            .into_iter()
+            .flatten()
+            .collect();
+        if key.declared_by != key.model.module && self.disabled_by(&key.declared_by, &ids) {
+            let what = format!("field {subject} (stable id {})", key.stable_id);
+            self.keep_disabled(&key.declared_by, &what);
+            return;
+        }
         // Only fields that store something can be renamed into one another.
         let stores = |f: &Field| storage(f) != Storage::None;
         let appeared: Vec<&str> = self
@@ -164,5 +180,26 @@ impl Planner<'_> {
                 "retired reference",
             );
         }
+    }
+
+    /// Whether `module`, as it is to be installed, switched off the file that defines one of `ids`
+    /// (a model's installed and current id).
+    fn disabled_by(&self, module: &str, ids: &[&str]) -> bool {
+        self.target
+            .iter()
+            .filter(|m| m.module.name == module)
+            .any(|m| ids.iter().any(|id| m.disables_model(id)))
+    }
+
+    /// A vanished model or field whose file is disabled: neither created nor retired, its table or
+    /// column and its data stay as they are; the plan says so in a warning.
+    fn keep_disabled(&mut self, module: &str, what: &str) {
+        self.findings.push(code::warning(
+            code::DISABLED_KEPT,
+            module,
+            "/module/disabled",
+            format!("{what} is not loaded: its file is disabled, so it is kept as installed"),
+            Some("re-enable the file before shipping; a dev build is never applied to a non-dev database".into()),
+        ));
     }
 }

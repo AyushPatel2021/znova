@@ -26,6 +26,10 @@ export const CODES = {
   notExported: "ZN-M039",
   /** The logic bundle does not load: unstrippable syntax, a syntax error, a name clash, a throw. */
   logicLoad: "ZN-M040",
+  /** A `disabled` entry in module.ts is malformed, repeated, or names no file the build loads. */
+  disabledEntry: "ZN-M041",
+  /** Enabled definitions refer to a model or extension field whose file is disabled. */
+  disabledReference: "ZN-M042",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

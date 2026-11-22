@@ -13,6 +13,8 @@ struct Bundle<'a> {
     /// The bundle's exports; `None` when the module has no logic.
     exports: Option<BTreeSet<&'a str>>,
     findings: &'a mut Vec<Finding>,
+    /// Logic files switched off in module.ts: a function they held is missing from the bundle.
+    disabled_logic: Vec<&'a str>,
 }
 
 pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
@@ -23,6 +25,13 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
             .as_ref()
             .map(|l| l.exports.iter().map(String::as_str).collect()),
         findings,
+        disabled_logic: m
+            .module
+            .disabled
+            .iter()
+            .map(String::as_str)
+            .filter(|p| p.starts_with("logic/"))
+            .collect(),
     };
     if let Some(logic) = &m.logic {
         b.entry(logic);
@@ -137,7 +146,7 @@ impl Bundle<'_> {
             }
             return;
         }
-        let (message, fix) = match &self.exports {
+        let (message, mut fix) = match &self.exports {
             Some(exports) if exports.contains(name) => return,
             Some(exports) => (
                 format!("{name:?} is not exported by the module's logic"),
@@ -151,6 +160,12 @@ impl Bundle<'_> {
                 format!("export function {name} from a file in logic/ and rebuild the module"),
             ),
         };
+        if !self.disabled_logic.is_empty() {
+            fix = format!(
+                "{fix}, or take its file off module.ts disabled (now: {})",
+                self.disabled_logic.join(", ")
+            );
+        }
         self.error(code::NOT_EXPORTED, at.to_owned(), message, fix);
     }
 

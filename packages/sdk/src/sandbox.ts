@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 
 import { type Bundle, bundleLogic } from "./bundle.ts";
 import { copyDefinitions, removeCopy } from "./copy.ts";
+import { disabledNames, disabledOf } from "./disabled.ts";
 import { type Code, CODES, DefinitionError } from "./errors.ts";
 import type { SandboxError } from "./evaluate.ts";
 
@@ -74,7 +75,8 @@ export interface Evaluated extends SandboxResult {
 
 /**
  * Evaluate the module folder `dir`: the sandbox's manifest template and logic report (unchecked), and
- * the logic bundle rebuilt here from the same private copy. Bundling is pure (file reads and Node's type
+ * the logic bundle rebuilt here from the same private copy, less the logic files the reported
+ * `module.disabled` lists. Bundling is pure (file reads and Node's type
  * stripper), so the two must agree; the build writes this process's text and takes only the exports
  * from the sandbox, which evaluated it.
  */
@@ -83,7 +85,7 @@ export async function evaluateInSandbox(dir: string): Promise<Evaluated> {
   const copy = copyDefinitions(dir);
   try {
     const reported = await run(prlimit, copy, dir);
-    return { ...reported, bundle: bundleLogic(copy) };
+    return { ...reported, bundle: bundleLogic(copy, disabledNames(disabledOf(reported.template), "logic")) };
   } finally {
     removeCopy(copy);
   }

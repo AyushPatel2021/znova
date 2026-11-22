@@ -188,9 +188,14 @@ What a module declares and ships so the framework can run its logic; checked by 
 to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E136`, `ZN-E137`, `ZN-E139`).
 
 - **The bundle.** A module's `logic/*.ts` files (flat in `logic/`, `snake_case` names, `*.test.ts`
-  excluded) become one ES module, `dist/logic.js`, built by `zn-build` inside the definition sandbox
-  before any definition code runs. Types are stripped by Node's `stripTypeScriptTypes` in strip mode,
-  which leaves spaces, so every line and column stays (erasable syntax only: no `enum`, `namespace` or
+  and files `module.ts` lists in `disabled` excluded, section 5) become one ES module, `dist/logic.js`,
+  built by `zn-build` inside the definition sandbox once `module.ts` is evaluated and before any model
+  file runs. Trade-off (2026-11-22): `module.ts` must run first, because it says which logic files are
+  disabled, so it could in principle set globals the bundle's top-level code sees, or shape the exports
+  the sandbox reports. That is accepted because `module.ts` is one `defineModule` call under sealed
+  globals and frozen intrinsics, the parent rebuilds the bundle from the files and writes its own text
+  (the reported text must match), and the runtime trial-loads the bundle and checks its exports at
+  install. Types are stripped by Node's `stripTypeScriptTypes` in strip mode, which leaves spaces, so every line and column stays (erasable syntax only: no `enum`, `namespace` or
   parameter properties, `ZN-M040`). The imports at the top of each file are blanked in place and the
   files are joined in import order (independent files by name; a cycle is `ZN-M038`). Allowed imports:
   `import { a, b } from "./<file>.ts"` of another logic file, and types (`import type`; anything from
@@ -456,6 +461,32 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E136`, `ZN-E137`, `ZN-
   is refused (`ZN-M010`) until the lockfile records the rename or the retirement. A reference whose target
   model is gone (retired, or renamed without updating the reference) is refused (`ZN-M003`). Check
   constraints are refused (`ZN-M060`) until the filter compiler renders DDL checks.
+- **Disabled files (owner, 2026-11-22): a debugging switch, never a drop.** `defineModule({ disabled:
+  ["models/order_line.ts", "logic/order.ts"] })` switches module files off temporarily. Each entry names an
+  existing file in a folder the build loads (`models/`, `logic/`; `views/` once views exist); a malformed,
+  repeated or missing entry fails the build (`ZN-M041`, which lists the files that exist). A listed file
+  is not evaluated (models) or bundled (logic); what it defined is known from the file name the build
+  already requires (`models/<entity>.ts` is `<module>:<entity>`, `models/<owner>_<entity>.ts` the
+  extension of `<owner>:<entity>`). Its `schema.lock.json` entries stay exactly as they were, so nothing
+  is retired or renumbered and a `--frozen` build passes. The manifest records `module.disabled`, sorted.
+  Nothing enabled may refer to what a disabled file defines. The build refuses an import of a disabled
+  file (so it is never evaluated), reference targets, access entries and record rules on a disabled
+  model, and record-rule paths whose first segment is a field of a disabled extension (`ZN-M042`); `zn
+  check` refuses references, extensions, access entries and record rules on a disabled model across
+  modules (`ZN-E184`, once the owner is in `depends`) and a malformed or inconsistent list (`ZN-E185`).
+  Other uses (dotted paths into a disabled extension field through a reference, compute `depends`) fail
+  as unknown fields in `zn check`. A function named by enabled definitions must still be exported by the
+  enabled logic files (`ZN-M039`/`ZN-E176`, whose fix names the disabled files), and an enabled logic
+  file importing from a disabled one is `ZN-M038`. `defineModule` freezes its result, and the parent
+  refuses a template that is missing a model file that is not disabled (`ZN-M036`), so definitions
+  cannot shrink the list to have a model retired. The planner treats an installed model or extension
+  field whose file is disabled as skipped: it neither creates nor retires it, its table, columns and data
+  stay, and the plan warns (`ZN-M011`). After a dev plan is applied, the installed record keeps the
+  previous definitions of what was skipped (`zn_schema::installed_after`), so switching the file back on
+  plans only what changed while it was off, never a second `CREATE TABLE`. **A manifest with a non-empty
+  `disabled` is a dev build:** `zn check` warns (`ZN-E186`), `Plan::has_disabled()` and
+  `Registry::has_disabled()` report it, and the install executor refuses to apply such a plan to a
+  database that is not marked as a dev database.
 
 ## 6. AI
 

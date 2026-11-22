@@ -3,6 +3,7 @@
 
 import { fileURLToPath } from "node:url";
 
+import { disabledNames, disabledOf } from "./disabled.ts";
 import { CODES, DefinitionError, FUNCTION_NAME, MODEL_ID, SNAKE } from "./errors.ts";
 import { SchemaSet } from "./json-schema.ts";
 import { type Current, type Lockfile, own } from "./lock.ts";
@@ -20,6 +21,8 @@ export interface Template {
   readonly depends: readonly string[];
   readonly models: readonly (Holder & { readonly id: string })[];
   readonly extensions: readonly (Holder & { readonly target: string })[];
+  /** `module.disabled`, checked and sorted. */
+  readonly disabled: readonly string[];
 }
 
 export function readTemplate(value: unknown): Template {
@@ -40,6 +43,8 @@ export function readTemplate(value: unknown): Template {
   const name = text(module["name"], SNAKE, "module.name");
   const depends = list(module["depends"], "module.depends").map((d, i) => text(d, SNAKE, `module.depends/${i}`));
   if (depends.includes(name) || new Set(depends).size !== depends.length) bad(`module ${name} depends on itself or lists a module twice`);
+  const disabled = disabledOf(root);
+  if (JSON.stringify(disabled) !== JSON.stringify(module["disabled"] ?? [])) bad("module.disabled is not sorted");
   const owner = (id: string): string => id.slice(0, id.indexOf(":"));
   // Every model and role id the manifest names must belong to the module or a module it depends on.
   const reachable = (v: unknown, where: string): string => {
@@ -70,6 +75,9 @@ export function readTemplate(value: unknown): Template {
   };
   const models = list(root["models"], "models").map((m, i) => holder(m, "id", `models/${i}`));
   const extensions = list(root["extensions"], "extensions").map((e, i) => holder(e, "target", `extensions/${i}`));
+  const off = disabledNames(disabled, "models");
+  for (const model of models) if (off.has(model.id.slice(name.length + 1))) bad(`${model.id} comes from a disabled file`);
+  for (const ext of extensions) if (off.has(ext.target.replace(":", "_"))) bad(`the extension of ${ext.target} comes from a disabled file`);
   // The parent is the trust boundary: repeat the cross-file checks the sandbox already ran, because
   // definition code could have tampered with what the sandbox reported.
   list(root["roles"], "roles").forEach((r, i) => {
@@ -99,7 +107,7 @@ export function readTemplate(value: unknown): Template {
     const model = text(obj(root["principal"], "principal")["model"], MODEL_ID, "principal.model");
     if (owner(model) !== name) bad(`principal.model ${model} must be a model of ${name}`);
   }
-  return { json: root as unknown as ManifestJson, name, depends, models, extensions };
+  return { json: root as unknown as ManifestJson, name, depends, models, extensions, disabled };
 }
 
 /** The names reconcile has to number; `owners` maps each extended model id to its owner's key. */

@@ -76,8 +76,16 @@ function skipTrivia(text: string, at: number): number {
   }
 }
 
-/** Blank the imports at the top of one stripped file; the logic files it imports, and the names. */
-export function splitImports(file: string, text: string, logicFiles: ReadonlySet<string>): { text: string; deps: string[]; names: string[] } {
+/**
+ * Blank the imports at the top of one stripped file; the logic files it imports, and the names. An
+ * import from a `disabled` file is a ZN-M038 that says so.
+ */
+export function splitImports(
+  file: string,
+  text: string,
+  logicFiles: ReadonlySet<string>,
+  disabled: ReadonlySet<string> = new Set(),
+): { text: string; deps: string[]; names: string[] } {
   let out = text;
   let i = 0;
   const deps: string[] = [];
@@ -97,6 +105,9 @@ export function splitImports(file: string, text: string, logicFiles: ReadonlySet
       if (imported.length > 0) throw form(`${where} imports ${imported.join(", ")} from @znova/sdk: logic runs without the SDK`, "import only types from @znova/sdk (import type { ... })");
     } else {
       const target = /^\.\/([a-z][a-z0-9_]*)\.ts$/.exec(specifier)?.[1];
+      if (target !== undefined && disabled.has(target)) {
+        throw form(`${where} imports from logic/${target}.ts, which module.ts disables`, `take logic/${target}.ts off disabled, or disable ${file} too`);
+      }
       if (target === undefined || !logicFiles.has(target) || `logic/${target}.ts` === file) {
         throw form(`${where} imports ${JSON.stringify(specifier)}, which is not another file in logic/`);
       }
@@ -115,13 +126,16 @@ export function splitImports(file: string, text: string, logicFiles: ReadonlySet
   return { text: out, deps, names };
 }
 
-/** Bundle `<dir>/logic/*.ts` (test files excluded); `undefined` when the module has no logic. */
-export function bundleLogic(dir: string): Bundle | undefined {
+/**
+ * Bundle `<dir>/logic/*.ts` (test files and the `disabled` names excluded); `undefined` when the module
+ * has no logic left.
+ */
+export function bundleLogic(dir: string, disabled: ReadonlySet<string> = new Set()): Bundle | undefined {
   const logicDir = join(dir, "logic");
   if (!existsSync(logicDir)) return undefined;
   const stripped = new Map<string, string>();
   for (const name of readdirSync(logicDir).sort()) {
-    if (name.endsWith(".test.ts")) continue;
+    if (name.endsWith(".test.ts") || disabled.has(name.slice(0, -".ts".length))) continue;
     if (lstatSync(join(logicDir, name)).isDirectory()) throw form(`logic/${name} is a folder`, "keep logic files directly in logic/");
     if (!FILE.test(name)) throw form(`logic/${name} is not a snake_case .ts file`, "name logic files after their entity, e.g. logic/order_line.ts");
     const source = readFileSync(join(logicDir, name), "utf8");
@@ -135,7 +149,7 @@ export function bundleLogic(dir: string): Bundle | undefined {
   if (stripped.size === 0) return undefined;
   const logicFiles = new Set(stripped.keys());
   const parsed = new Map<string, { text: string; deps: string[]; names: string[] }>();
-  for (const [name, text] of stripped) parsed.set(name, splitImports(`logic/${name}.ts`, text, logicFiles));
+  for (const [name, text] of stripped) parsed.set(name, splitImports(`logic/${name}.ts`, text, logicFiles, disabled));
   const order: string[] = [];
   const state = new Map<string, "visiting" | "done">();
   const visit = (name: string, path: readonly string[]): void => {

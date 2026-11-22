@@ -89,7 +89,10 @@ Every module, first-party or external, has exactly this shape. Only the folders 
 
 ```
 modules/<name>/
-  module.ts                 defineModule({ name, version, framework, depends, capabilities, public })
+  module.ts                 defineModule({ name, version, framework, depends, capabilities, public,
+                            disabled }); disabled: files switched off while debugging, e.g.
+                            ["models/order_line.ts", "logic/order.ts"]: not loaded, tables and data
+                            kept, a dev build (decisions 5)
   models/
     <entity>.ts             defineModel("<name>:<entity>", ...)       one model per file
     <module>_<entity>.ts    extendModel("<module>:<entity>", ...)     adds fields to another module's model

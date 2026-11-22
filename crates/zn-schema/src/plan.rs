@@ -147,6 +147,9 @@ pub struct Plan {
     pub steps: Vec<Step>,
     pub catalog: Vec<CatalogChange>,
     pub warnings: Vec<Finding>,
+    /// Target modules that are dev builds (files switched off in `module.ts`), sorted. Such a plan is
+    /// applied only to a dev database (docs/decisions.md section 5); see [`Plan::has_disabled`].
+    pub disabled: Vec<String>,
 }
 
 impl Plan {
@@ -170,6 +173,13 @@ impl Plan {
                 .map(String::as_str)
                 .zip(steps.iter().map(|s| &s.op)),
         )
+    }
+
+    /// Whether a target module is a dev build. The install executor refuses such a plan on a database
+    /// that is not marked as a dev database (docs/decisions.md section 5).
+    #[must_use]
+    pub fn has_disabled(&self) -> bool {
+        !self.disabled.is_empty()
     }
 }
 

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use zn_engine::check::{Finding, Severity};
-use zn_engine::manifest::{Constraint, FieldKind};
+use zn_engine::manifest::{Constraint, FieldKind, Manifest};
 use zn_engine::physical::{Catalog, FieldKey, LINK_TARGET, ModelKey, ObjectKind, object_name};
 use zn_sql::Ident;
 use zn_sql::ddl::{AppRole, CommentOn, CreateTable, DdlOp, PrimaryKey, TENANT_COLUMN};
@@ -38,6 +38,8 @@ pub(crate) struct Planner<'a> {
     pub relations: HashMap<Ident, String>,
     /// Who holds each column of each table.
     pub taken_columns: HashMap<Ident, HashMap<Ident, String>>,
+    /// The manifests to install, for what each module switched off (`module.disabled`).
+    pub target: &'a [Manifest],
 }
 
 pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
@@ -58,6 +60,7 @@ pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
         pending: BTreeMap::new(),
         relations: HashMap::new(),
         taken_columns: HashMap::new(),
+        target: input.target,
     };
     planner
         .findings
@@ -285,11 +288,19 @@ impl Planner<'_> {
                 findings: self.findings,
             });
         }
+        let mut disabled: Vec<String> = self
+            .target
+            .iter()
+            .filter(|m| m.is_dev_build())
+            .map(|m| m.module.name.clone())
+            .collect();
+        disabled.sort();
         Ok(Plan {
             lock_timeout_ms: LOCK_TIMEOUT_MS,
             steps: self.steps,
             catalog: self.changes,
             warnings: self.findings,
+            disabled,
         })
     }
 

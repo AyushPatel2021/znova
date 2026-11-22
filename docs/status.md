@@ -57,15 +57,22 @@ frontend exists, and are listed here before the backend is declared done:
 | Batch B: `zn-auth` | merged (#4): passwords, sessions, lockout per client network plus backstop, limiter, axum routes, `protect`, Fetch Metadata guard, tests as `zn_app`; the 3 security must-fixes re-checked before merge. Follow-ups: the `failure_floor` does not cover `ZN-A505` (a locked account never hashes, so under a saturated hash pool an unknown login can answer A505 where a locked one answers A501); a DB error ending the previous cookie session after a successful sign-in leaves the new session row unused until it expires |
 | Batch B: `zn-server` (`zn-sql` `DeleteLinks`, `DdlOp::CreateControlTable`, `ddl::FrameworkMigration`, `zn_sql::control` with `migrator`; config, migration runner, tenant layer, record API, hardening, health, shutdown) | merged (#6, 10c1aaa); review follow-ups in Next item 1 |
 | Batch C started: module logic contract (decisions 2.1, 2.2, 7.1) | merged (#12, reviewed twice): manifest `logic`, `principal`, `default_function`, model `actions`, constraint kind `logic`; `zn_engine::encoding`; registry and `zn check` codes `ZN-E176`-`ZN-E183`; SDK `bundle.ts` (logic bundle built in the sandbox), `logic.ts` (`action`, `logic`, principal), `logic-types.ts`, build codes `ZN-M038`-`ZN-M040`; examples: base declares the principal, sales has logic |
+| Contract: `module.ts` `disabled` (owner-approved debugging switch, decisions 5) | PR #14: SDK skips listed `models/`/`logic/` files, keeps their lockfile entries, `ZN-M041`/`ZN-M042`; manifest `module.disabled`; `zn check` `ZN-E184`-`ZN-E186`; planner keeps disabled models and extension fields with warning `ZN-M011` (first producer of `Plan.warnings`); `Plan::has_disabled`, `Registry::has_disabled` and `zn_schema::installed_after` for the install executor, which refuses a dev build on a non-dev database |
 
 ## Next, in order (resume here)
 
 1. Batch B is done (auth #4, server #6, runtime #7/#9/#10, engine ref guard #8, code map #11, logic
-   contract #12). Next, first and alone: a small contract PR for the owner-approved `disabled: [...]` list
-   in `module.ts` (switch model or view files off while debugging). A disabled file is "not loaded, keep
-   its table and data": the planner neither creates nor retires it, any reference to it fails the build
-   clearly, and the server refuses to apply a build with disabled entries to a non-dev database.
-   Final-review follow-ups of #6 (notes/handoff/server-core.md): test the session-tenant probe path;
+   contract #12). The `disabled: [...]` contract is done (row above, decisions 5): `models/` and `logic/`
+   files today, `views/` joins the allowed folders when views land. The install executor must call
+   `Plan::has_disabled()` and refuse a dev build on a non-dev database, and record
+   `zn_schema::installed_after(installed, target)` as the installed state. `zn-server`'s
+   `load_registry` drops registry warnings and serves a dev build on any database: refuse it unless a
+   dev setting is on (or at least log `ZN-E186`). Open: a disabled extension is matched by the
+   lockfile's informative `target`, so an owner rename plus a renamed disabled file retires its fields;
+   match by the owner key instead. Same cause in `installed_after`: a kept extension keeps its old
+   `target` when the owner renames the model in the same plan, and the next plan is refused; rewrite it
+   to the owner's current id through the stable key. Final-review follow-ups of #6 (notes/handoff/server-core.md): test
+   the session-tenant probe path;
    record ZN-H435 and the readiness design in decisions 7.1; ZN-H434 text names the tenant id sequence;
    the ref_many pointer index; check session_user too; retry 40P01.
 2. Server follow-ups from the PR #6 review: the uncapped count still reads `count(*)` over a
@@ -77,7 +84,7 @@ frontend exists, and are listed here before the backend is declared done:
    exists, treat `created_by`/`updated_by` as refs in `records/fields.rs` `Selection` so reads hide
    users the caller cannot read.
    Small follow-ups: the killable worker process as the logic engine's last-resort limit (decisions 2.1)
-   and isolated JS workers with no network, credentials or secrets (decisions 10); enforce the build-script allowlist (decisions 10; rquickjs-sys runs `cc`), `physical::Catalog` iterator (retired-name reuse), a producer for `Plan.warnings`,
+   and isolated JS workers with no network, credentials or secrets (decisions 10); enforce the build-script allowlist (decisions 10; rquickjs-sys runs `cc`), `physical::Catalog` iterator (retired-name reuse),
    bundle `spec/manifest.schema.json` with the SDK; zn-auth follow-ups: a sweep job for expired and
    revoked `zn_session` rows and stale `zn_login_failure` rows (with zn-jobs), breached-password checks
    on new passwords (needs zn-egress), the sign-in limiter to Valkey when the server scales out, NFC
@@ -154,8 +161,8 @@ frontend exists, and are listed here before the backend is declared done:
   and regenerates `docs/generated/code-map.md` (`tools/code_map.py`): a per-file overview for agents.
 - Code navigation: the typescript-lsp and rust-analyzer-lsp plugins (local settings; rust-analyzer from the
   pinned toolchain) give go-to-definition and find-references.
-- CI's heavy Rust job runs on the self-hosted VM runner `znova-vm` (repo variable `ZN_RUNNER`, set
-  2026-11-22; the runner's `.path` includes `~/.cargo/bin`).
+- CI runs on GitHub-hosted runners. The self-hosted VM runner `znova-vm` stays installed as a fallback:
+  set the repo variable `ZN_RUNNER` to `["self-hosted","znova"]` to use it.
 - Personal `.claude/settings.local.json` turns off unrelated plugins and skills (SEO, video, marketing
   design, the minimal-code mode, other-domain skills), and enables typescript-lsp, rust-analyzer-lsp, security-guidance and
   context7 for this project only.

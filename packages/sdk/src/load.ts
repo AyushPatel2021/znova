@@ -2,12 +2,13 @@
 // Node's permission model already confines; the guards here are a second layer that turns any attempt at
 // I/O into a clear ZN-M034 error instead of a raw access-denied failure.
 
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { registerHooks } from "node:module";
-import { basename, join, resolve } from "node:path";
+import { basename, join, relative, resolve, sep } from "node:path";
 import process from "node:process";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { disabledNames } from "./disabled.ts";
 import type { ModuleParts } from "./emit.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 import type { Extension, Model } from "./model.ts";
@@ -18,6 +19,11 @@ const SDK_URL = new URL("./index.ts", import.meta.url).href;
 const PURE_FIX = "module definitions are pure data: declare fields, filters and rules, and do the work in logic files";
 
 let loading = false;
+/**
+ * Files of the module folder `module.ts` disables, relative to it; set once module.ts is evaluated, so
+ * an import made by module.ts itself is not refused (module.ts only declares the module).
+ */
+let refusedImports: ReadonlySet<string> = new Set();
 
 export function impure(what: string): DefinitionError {
   return new DefinitionError(`${what} is not allowed while module definitions are evaluated`, PURE_FIX, CODES.impure);
@@ -54,8 +60,12 @@ export function freezeExit(): void {
   }
 }
 
-/** Evaluate `module.ts`, every `models/*.ts` and `security.ts` of `dir`. One evaluation at a time. */
-export async function loadModule(dir: string): Promise<ModuleParts> {
+/**
+ * Evaluate `module.ts`, every `models/*.ts` it does not list in `disabled`, and `security.ts` of `dir`.
+ * `afterModule` runs once `module.ts` is evaluated, before any model file (the sandbox bundles the logic
+ * there, leaving out disabled logic files). One evaluation at a time.
+ */
+export async function loadModule(dir: string, afterModule?: (module: Module) => Promise<void>): Promise<ModuleParts> {
   if (loading) {
     throw new DefinitionError("loadModule is already evaluating a module in this process", "evaluate one module per sandbox process", CODES.evaluation);
   }
@@ -70,10 +80,19 @@ export async function loadModule(dir: string): Promise<ModuleParts> {
       throw new DefinitionError(`${root} has no module.ts`, "create module.ts with `export default defineModule({ ... })`");
     }
     const module = expectKind<Module>(await importDefault(modulePath), "module", "module.ts", "export default defineModule({ ... })");
+    requireDisabledFiles(root, module.name, module.disabled);
+    // From here on, an import of a disabled file is refused: a listed file is never evaluated.
+    refusedImports = new Set(module.disabled);
+    await afterModule?.(module);
     const models: Model[] = [];
     const extensions: Extension[] = [];
     const modelsDir = join(root, "models");
-    const files = existsSync(modelsDir) ? readdirSync(modelsDir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).sort() : [];
+    const off = disabledNames(module.disabled, "models");
+    const files = existsSync(modelsDir)
+      ? readdirSync(modelsDir)
+          .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts") && !off.has(f.slice(0, -".ts".length)))
+          .sort()
+      : [];
     for (const file of files) {
       const definition = await importDefinition(join(modelsDir, file));
       if (definition.kind === "model") {
@@ -154,7 +173,65 @@ function guardImports(root: string): void {
       if (!resolved.url.startsWith(rootUrl)) {
         throw impure(`${parent.slice(rootUrl.length)} importing ${JSON.stringify(specifier)}`);
       }
+      // Decided on the resolved file (query, fragment and path spelling removed), so no way of
+      // writing the import reaches a disabled file.
+      const file = relative(root, fileURLToPath(resolved.url.replace(/[?#].*$/, ""))).split(sep).join("/");
+      if (refusedImports.has(file)) {
+        throw new DefinitionError(
+          `${parent.slice(rootUrl.length)} imports ${file}, which module.ts disables`,
+          `take ${file} off disabled in module.ts, or remove the import while it is off`,
+          CODES.disabledReference,
+        );
+      }
       return resolved;
     },
   });
+}
+
+/** Every `disabled` entry names an existing file of the module folder `dir`; a typo is ZN-M041 listing the files there. */
+export function requireDisabledFiles(dir: string, module: string, disabled: readonly string[]): void {
+  for (const entry of disabled) {
+    const path = join(dir, entry);
+    if (existsSync(path) && lstatSync(path).isFile()) continue;
+    const folder = entry.slice(0, entry.indexOf("/"));
+    const files = existsSync(join(dir, folder))
+      ? readdirSync(join(dir, folder))
+          .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))
+          .sort()
+          .map((f) => `${folder}/${f}`)
+      : [];
+    throw new DefinitionError(
+      `disabled of ${module} names ${entry}, which is not a file of the module`,
+      `name one of: ${files.join(", ") || `(no files in ${folder}/)`}`,
+      CODES.disabledEntry,
+    );
+  }
+}
+
+/**
+ * Every `models/*.ts` file of the real folder `dir` either produced its model or extension in the
+ * template the sandbox reported, or is disabled. Run by the parent, which trusts neither the reported
+ * list nor the reported definitions: a file that silently vanished would have its lockfile entry
+ * retired. A mismatch is ZN-M036.
+ */
+export function requireModelFiles(
+  dir: string,
+  template: { readonly name: string; readonly models: readonly { readonly id: string }[]; readonly extensions: readonly { readonly target: string }[]; readonly disabled: readonly string[] },
+): void {
+  const modelsDir = join(dir, "models");
+  if (!existsSync(modelsDir)) return;
+  const produced = new Set([...template.models.map((m) => m.id.slice(template.name.length + 1)), ...template.extensions.map((e) => e.target.replace(":", "_"))]);
+  const off = disabledNames(template.disabled, "models");
+  const missing = readdirSync(modelsDir)
+    .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))
+    .map((f) => f.slice(0, -".ts".length))
+    .filter((name) => !produced.has(name) && !off.has(name))
+    .sort();
+  if (missing.length > 0) {
+    throw new DefinitionError(
+      `the sandbox reported no definition for ${missing.map((n) => `models/${n}.ts`).join(", ")}, which module.ts does not disable`,
+      "a definition changed what the build reports; remove the code that does it",
+      CODES.evaluation,
+    );
+  }
 }

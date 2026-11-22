@@ -1,5 +1,6 @@
 // `module.ts` of every module: `export default defineModule({ ... })`.
 
+import { requireDisabled } from "./disabled.ts";
 import { DefinitionError, requireSnake, requireText } from "./errors.ts";
 
 const SEMVER = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
@@ -17,11 +18,19 @@ export interface ModuleDef {
   readonly depends?: readonly string[];
   /** Installs automatically once every dependency is installed. */
   readonly bridge?: boolean;
+  /**
+   * Module files to switch off while debugging, e.g. `["models/order_line.ts", "logic/order.ts"]`. They
+   * are not loaded, but their tables and data stay; nothing enabled may refer to what they define. A
+   * module that lists any is a dev build, which is never installed on a non-dev database.
+   */
+  readonly disabled?: readonly string[];
 }
 
 export interface Module extends ModuleDef {
   readonly kind: "module";
   readonly depends: readonly string[];
+  /** Sorted. */
+  readonly disabled: readonly string[];
 }
 
 export function defineModule(def: ModuleDef): Module {
@@ -42,5 +51,7 @@ export function defineModule(def: ModuleDef): Module {
   if (def.bridge === true && depends.length < 2) {
     throw new DefinitionError(`bridge ${def.name} must depend on at least two modules`, "a bridge joins modules that stay independent of each other");
   }
-  return { ...def, kind: "module", depends };
+  // Frozen: model files may import module.ts, and must not change what the loader already read.
+  const disabled = Object.freeze(requireDisabled(def.name, def.disabled ?? []));
+  return Object.freeze({ ...def, kind: "module", depends: Object.freeze([...depends]), disabled });
 }

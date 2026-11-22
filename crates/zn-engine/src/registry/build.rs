@@ -66,6 +66,7 @@ pub(crate) fn build(
             depends: m.module.depends.clone(),
             bridge: m.module.bridge,
             logic: m.logic.clone(),
+            disabled: m.module.disabled.clone(),
         });
     }
     for m in &ordered {
@@ -142,7 +143,28 @@ impl Builder<'_> {
             }
             return Some(r);
         }
-        if !self.reg.is_broken_model(id) {
+        // Only for a module the caller may see: otherwise the missing dependency is the first fix.
+        let disabled_by = id.split_once(':').and_then(|(owner, _)| {
+            if !self.visible(from, owner) {
+                return None;
+            }
+            let file = manifest::model_file(owner, id)?;
+            let module = self.reg.module(owner)?;
+            module.disabled.contains(&file).then_some((owner, file))
+        });
+        if let Some((owner, file)) = disabled_by {
+            self.findings.push(
+                Finding::error(
+                    code::DISABLED_MODEL,
+                    from,
+                    at,
+                    format!("model {id:?} is switched off: {owner} disables {file}"),
+                )
+                .fix(format!(
+                    "take {file} off disabled in {owner}'s module.ts, or stop referring to {id} while it is off"
+                )),
+            );
+        } else if !self.reg.is_broken_model(id) {
             self.findings.push(
                 Finding::error(unknown, from, at, format!("unknown model {id:?}"))
                     .fix(format!("use one of: {}", self.visible_models(from))),

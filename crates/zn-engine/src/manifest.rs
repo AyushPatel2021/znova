@@ -64,6 +64,11 @@ pub struct ModuleInfo {
     /// Installs automatically once every dependency is installed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub bridge: bool,
+    /// Module files switched off for debugging (`models/<name>.ts`, `logic/<name>.ts`), sorted. Their
+    /// definitions are not loaded, but their tables and data stay: a manifest that lists any is a dev
+    /// build, which is never applied to a non-dev database (docs/decisions.md section 5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -363,6 +368,35 @@ impl OnDelete {
     }
 }
 
+/// Folders whose files `disabled` may name: the folders the build loads definitions and logic from.
+pub const DISABLED_FOLDERS: [&str; 2] = ["models", "logic"];
+
+impl Manifest {
+    /// A dev build: the module has files switched off. Installing it on a non-dev database is refused.
+    #[must_use]
+    pub fn is_dev_build(&self) -> bool {
+        !self.module.disabled.is_empty()
+    }
+
+    /// Whether this module switched off the file that defines `model_id` ([`model_file`]).
+    #[must_use]
+    pub fn disables_model(&self, model_id: &str) -> bool {
+        model_file(&self.module.name, model_id).is_some_and(|f| self.module.disabled.contains(&f))
+    }
+}
+
+/// The file of `module` that defines `model_id`: `models/<entity>.ts` for its own model,
+/// `models/<owner>_<entity>.ts` for its extension of another module's model. `None` for a malformed id.
+#[must_use]
+pub fn model_file(module: &str, model_id: &str) -> Option<String> {
+    let (owner, entity) = model_id.split_once(':')?;
+    Some(if owner == module {
+        format!("models/{entity}.ts")
+    } else {
+        format!("models/{owner}_{entity}.ts")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +415,27 @@ mod tests {
         });
         let manifest: Manifest = serde_json::from_value(src.clone()).expect("valid manifest");
         assert_eq!(serde_json::to_value(&manifest).expect("serializes"), src);
+    }
+
+    #[test]
+    fn disabled_files_name_own_models_and_extensions() {
+        let src = json!({
+            "format": 1,
+            "module": {"name": "sales", "version": "0.1.0", "framework": "^0.1", "label": "Sales",
+                       "summary": "Orders", "disabled": ["logic/order.ts", "models/contacts_contact.ts",
+                                                         "models/order_line.ts"]}
+        });
+        let manifest: Manifest = serde_json::from_value(src.clone()).expect("valid manifest");
+        assert_eq!(serde_json::to_value(&manifest).expect("serializes"), src);
+        assert!(manifest.is_dev_build());
+        assert!(manifest.disables_model("sales:order_line"));
+        assert!(manifest.disables_model("contacts:contact"));
+        assert!(!manifest.disables_model("sales:order"));
+        assert!(!manifest.disables_model("order_line"));
+        let mut plain = manifest.clone();
+        plain.module.disabled.clear();
+        assert!(!plain.is_dev_build());
+        assert!(!plain.disables_model("sales:order_line"));
     }
 
     #[test]

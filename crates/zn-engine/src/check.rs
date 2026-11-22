@@ -111,6 +111,10 @@ pub mod code {
     pub const PRINCIPAL_TWICE: &str = "ZN-E181";
     pub const PRINCIPAL_MODEL: &str = "ZN-E182";
     pub const PRINCIPAL_FIELD: &str = "ZN-E183";
+    // Disabled files (module.ts `disabled`).
+    pub const DISABLED_MODEL: &str = "ZN-E184";
+    pub const DISABLED_ENTRY: &str = "ZN-E185";
+    pub const DEV_BUILD: &str = "ZN-E186";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";

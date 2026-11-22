@@ -6,7 +6,7 @@ use zn_sql::{IdentError, ident::MAX_IDENT_LEN};
 
 use super::names::{is_blank, is_semver, is_snake, is_version_range, scoped};
 use super::{Finding, code};
-use crate::manifest::{MANIFEST_FORMAT, Manifest};
+use crate::manifest::{DISABLED_FOLDERS, MANIFEST_FORMAT, Manifest};
 use crate::physical;
 
 pub(super) struct Local<'a> {
@@ -79,6 +79,7 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
         }
     }
     c.security(m);
+    c.disabled(m);
 }
 
 impl Local<'_> {
@@ -260,5 +261,73 @@ impl Local<'_> {
                 );
             }
         }
+    }
+
+    /// `module.disabled`: well-formed sorted entries naming files the build loads, none of which
+    /// produced anything in the manifest; a dev build is reported as a warning.
+    fn disabled(&mut self, m: &Manifest) {
+        let disabled = &m.module.disabled;
+        if disabled.is_empty() {
+            return;
+        }
+        let rebuild = "rebuild the module: the build writes this list from module.ts, sorted";
+        for (i, path) in disabled.iter().enumerate() {
+            let at = format!("/module/disabled/{i}");
+            let well_formed = path.split_once('/').is_some_and(|(folder, file)| {
+                DISABLED_FOLDERS.contains(&folder) && file.strip_suffix(".ts").is_some_and(is_snake)
+            });
+            if !well_formed {
+                let message = format!("disabled entry {path:?} is not a file the build loads");
+                let fix = format!(
+                    "name a file as <folder>/<snake_case>.ts, folder one of: {}",
+                    DISABLED_FOLDERS.join(", ")
+                );
+                self.error(code::DISABLED_ENTRY, at, message, fix);
+            } else if i > 0 && disabled.get(i - 1).is_some_and(|prev| prev >= path) {
+                let message = format!("disabled entry {path:?} is out of order or repeated");
+                self.error(code::DISABLED_ENTRY, at, message, rebuild);
+            }
+        }
+        let loaded = m
+            .models
+            .iter()
+            .enumerate()
+            .map(|(i, model)| (format!("/models/{i}"), model.id.as_str()))
+            .chain(
+                m.extensions
+                    .iter()
+                    .enumerate()
+                    .map(|(e, ext)| (format!("/extensions/{e}"), ext.target.as_str())),
+            );
+        for (at, id) in loaded.collect::<Vec<_>>() {
+            if m.disables_model(id) {
+                let message = format!("{id} is in the manifest, but its file is disabled");
+                self.error(code::DISABLED_ENTRY, at, message, rebuild);
+            }
+        }
+        for (i, file) in m.logic.iter().flat_map(|l| l.files.iter()).enumerate() {
+            if disabled.contains(&file.path) {
+                let message = format!("{} is in the logic bundle, but it is disabled", file.path);
+                self.error(
+                    code::DISABLED_ENTRY,
+                    format!("/logic/files/{i}/path"),
+                    message,
+                    rebuild,
+                );
+            }
+        }
+        self.findings.push(
+            Finding::warning(
+                code::DEV_BUILD,
+                self.module,
+                "/module/disabled",
+                format!(
+                    "{} is a dev build: {} switched off; it is never installed on a non-dev database",
+                    self.module,
+                    disabled.join(", ")
+                ),
+            )
+            .fix("remove disabled from module.ts and rebuild before shipping the module"),
+        );
     }
 }

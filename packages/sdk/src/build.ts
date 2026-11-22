@@ -14,8 +14,10 @@ import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 
 import type { Bundle } from "./bundle.ts";
+import { keptByDisabled, requireNoDisabledReferences } from "./disabled.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 import { type Decisions, EMPTY_LOCK, type Lockfile, own, parseLock, reconcile } from "./lock.ts";
+import { requireDisabledFiles, requireModelFiles } from "./load.ts";
 import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
 import { evaluateInSandbox } from "./sandbox.ts";
 import { checkManifest, currentOf, functionReferences, type LogicResult, numberTemplate, readLogic, readTemplate } from "./template.ts";
@@ -52,6 +54,9 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
   const evaluated = await evaluateInSandbox(dir);
   const template = readTemplate(evaluated.template);
   const logic = sameBundle(readLogic(evaluated.logic), evaluated.bundle);
+  // The parent is the trust boundary: the files must exist in the real folder, not only in the copy.
+  requireDisabledFiles(dir, template.name, template.disabled);
+  requireModelFiles(dir, template);
   const lockPath = join(dir, "schema.lock.json");
   const before = existsSync(lockPath) ? readFileSync(lockPath, "utf8") : undefined;
   const owners = ownerKeys(
@@ -59,7 +64,11 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
     template.extensions.map((e) => e.target),
     options.modulePath ?? defaultModulePath(dir),
   );
-  const { lock, notes } = reconcile(before === undefined ? EMPTY_LOCK : parseLock(before, lockPath), currentOf(template, owners), decisions);
+  const previous = before === undefined ? EMPTY_LOCK : parseLock(before, lockPath);
+  const current = currentOf(template, owners);
+  // What disabled files defined keeps its lockfile entries unchanged: not retired, not renumbered.
+  const kept = keptByDisabled(previous, template.name, template.disabled, current);
+  const { lock, notes } = reconcile(previous, { models: [...current.models, ...kept.models], extensions: [...current.extensions, ...kept.extensions] }, decisions);
   const lockText = toJson(lock);
   const lockChanged = lockText !== before;
   if (lockChanged && options.frozen === true) {
@@ -70,6 +79,7 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
     );
   }
   const numbered = numberTemplate(template, lock, owners);
+  requireNoDisabledReferences(numbered, template.disabled, kept);
   requireExports(numbered, logic);
   const manifest: ManifestJson =
     logic === undefined
@@ -168,9 +178,11 @@ function requireExports(manifest: ManifestJson, logic: LogicResult | undefined):
   const missing = functionReferences(manifest).filter((r) => !exported.has(r.name));
   if (missing.length === 0) return;
   const list = missing.map((r) => `${r.name} (${r.where})`).join(", ");
+  const off = (manifest.module.disabled ?? []).filter((p) => p.startsWith("logic/"));
+  const reenable = off.length === 0 ? "" : `, or take their file off disabled in module.ts (now: ${off.join(", ")})`;
   throw new DefinitionError(
     logic === undefined ? `${manifest.module.name} names logic functions but has no logic/*.ts files: ${list}` : `the logic of ${manifest.module.name} does not export ${list}`,
-    logic === undefined ? "export them from files in logic/" : `export them from a file in logic/; exported now: ${logic.exports.join(", ") || "(none)"}`,
+    (logic === undefined ? "export them from files in logic/" : `export them from a file in logic/; exported now: ${logic.exports.join(", ") || "(none)"}`) + reenable,
     CODES.notExported,
   );
 }

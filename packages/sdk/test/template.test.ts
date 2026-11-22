@@ -31,6 +31,14 @@ test("the template from the sandbox is checked before it is used", () => {
     [template({ models: [{ id: "crm:lead", fields: [{ ...field("owner"), type: { kind: "ref", target: "base:user" } }] }] }), /type\.target base:user is outside crm/],
     [template({ models: [{ id: "crm:lead", fields: [{ ...field("tags"), type: { kind: "ref_many", target: "tags:tag" } }] }] }), /type\.target tags:tag is outside crm/],
     [template({ models: [{ id: "crm:lead", fields: [{ ...field("lines"), type: { kind: "children", target: "sales:line", inverse: "lead" } }] }] }), /type\.target sales:line is outside crm/],
+    // A tampered `module.disabled`: unsorted, malformed, or not matching what was loaded.
+    [template({ module: { ...header, disabled: ["models/b.ts", "models/a.ts"] } }), /ZN-M036: [^]*module\.disabled is not sorted/],
+    [template({ module: { ...header, disabled: ["views/a.ts"] } }), /ZN-M041/],
+    [template({ module: { ...header, disabled: ["models/lead.ts"] } }), /ZN-M036: [^]*crm:lead comes from a disabled file/],
+    [
+      template({ module: { ...header, depends: ["contacts"], disabled: ["models/contacts_contact.ts"] }, extensions: [{ target: "contacts:contact", fields: [field("rank")] }] }),
+      /ZN-M036: [^]*the extension of contacts:contact comes from a disabled file/,
+    ],
   ];
   for (const [value, message] of bad) {
     assert.throws(() => readTemplate(value), message);

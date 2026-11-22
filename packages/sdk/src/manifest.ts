@@ -29,6 +29,8 @@ export interface ModuleInfoJson {
   readonly summary: string;
   readonly depends?: readonly string[];
   readonly bridge?: true;
+  /** Module files switched off for debugging (`models/<file>.ts`, `logic/<file>.ts`), sorted. */
+  readonly disabled?: readonly string[];
 }
 
 export interface ModelJson {

@@ -17,7 +17,10 @@ mod names;
 mod objects;
 mod plan;
 mod planner;
+mod record;
 mod retire;
+
+pub use record::installed_after;
 
 pub use plan::{
     CatalogChange, LOCK_TIMEOUT_MS, Phase, Plan, PlanError, PlanInput, Retired, Risk, Stage, Step,

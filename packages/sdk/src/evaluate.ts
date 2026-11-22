@@ -3,7 +3,8 @@
 // folder and to the SDK sources, nothing else: no writes, child processes, workers, addons or network),
 // with an empty environment and a capped address space. Reads `{"dir"}` on stdin and writes exactly one
 // JSON result, `{"template", "logic"?}` or `{"error"}`, to file descriptor 3, then exits at once. The
-// module's `logic/*.ts` files are bundled and evaluated (`bundle.ts`) before the definitions load.
+// module's `logic/*.ts` files, less those `module.ts` disables, are bundled and evaluated (`bundle.ts`)
+// after `module.ts` and before the model definitions load.
 //
 // Everything the result path needs is captured before any definition loads: `writeSync`, `JSON.stringify`
 // and the process's low-level exit. Definition code cannot reach fd 3 (no `fs`, no bindings) and cannot
@@ -16,6 +17,7 @@ import { writeSync } from "node:fs";
 import process from "node:process";
 
 import { bundleLogic, type EvaluatedBundle, evaluateBundle } from "./bundle.ts";
+import { disabledNames } from "./disabled.ts";
 import { emitTemplate, validateParts } from "./emit.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 import { freezeExit, impure, loadModule, sealGlobals } from "./load.ts";
@@ -79,10 +81,13 @@ const request = JSON.parse(input) as { dir: string };
 freezeExit();
 sealGlobals();
 try {
-  // Logic first: it is bundled before any definition code runs, so definitions cannot change it.
-  const bundle = bundleLogic(request.dir);
-  const logic = bundle === undefined ? undefined : await evaluateBundle(bundle);
-  const parts = await loadModule(request.dir);
+  // Logic is bundled once module.ts has said which logic files are disabled, before any model file
+  // runs. The parent rebuilds the bundle from the files and writes its own text (`sandbox.ts`).
+  let logic: EvaluatedBundle | undefined;
+  const parts = await loadModule(request.dir, async (module) => {
+    const bundle = bundleLogic(request.dir, disabledNames(module.disabled, "logic"));
+    logic = bundle === undefined ? undefined : await evaluateBundle(bundle);
+  });
   validateParts(parts);
   finish({ template: emitTemplate(parts), ...(logic === undefined ? {} : { logic }) });
 } catch (error) {

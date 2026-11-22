@@ -36,6 +36,8 @@ pub const SET_NULL_REQUIRED: &str = "ZN-M024";
 pub const UNIQUE_CHANGED: &str = "ZN-M025";
 /// Check constraints need the filter compiler's DDL output, which does not exist yet.
 pub const CHECK_UNSUPPORTED: &str = "ZN-M060";
+/// Warning: an installed model or extension field is absent because its file is disabled; kept as is.
+pub const DISABLED_KEPT: &str = "ZN-M011";
 
 pub(crate) fn error(
     code: &'static str,
@@ -51,5 +53,18 @@ pub(crate) fn error(
         pointer: pointer.to_owned(),
         message,
         fix,
+    }
+}
+
+pub(crate) fn warning(
+    code: &'static str,
+    module: &str,
+    pointer: &str,
+    message: String,
+    fix: Option<String>,
+) -> Finding {
+    Finding {
+        severity: Severity::Warning,
+        ..error(code, module, pointer, message, fix)
     }
 }

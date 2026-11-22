@@ -49,6 +49,8 @@ pub struct Module {
     pub bridge: bool,
     /// The logic bundle, when the module has logic.
     pub logic: Option<Logic>,
+    /// Files switched off in module.ts (`manifest.module.disabled`); non-empty in a dev build.
+    pub disabled: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -336,6 +338,13 @@ impl Registry {
     #[must_use]
     pub fn logic(&self, module: &str) -> Option<&Logic> {
         self.module(module).and_then(|m| m.logic.as_ref())
+    }
+
+    /// Whether some module of the installation is a dev build (files switched off in module.ts). The
+    /// installer refuses to apply such an installation to a non-dev database (docs/decisions.md 5).
+    #[must_use]
+    pub fn has_disabled(&self) -> bool {
+        self.modules.iter().any(|m| !m.disabled.is_empty())
     }
 }
 

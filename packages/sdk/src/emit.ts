@@ -81,6 +81,7 @@ export function emitTemplate(parts: ModuleParts): ManifestJson {
     summary: module.summary,
     ...(module.depends.length > 0 ? { depends: [...module.depends] } : {}),
     ...(module.bridge === true ? { bridge: true as const } : {}),
+    ...(module.disabled.length > 0 ? { disabled: [...module.disabled] } : {}),
   };
   const models = parts.models.map(modelJson);
   const extensions = parts.extensions.map((e): ModelExtensionJson => ({ target: e.target, fields: fieldsJson(e.fields) }));

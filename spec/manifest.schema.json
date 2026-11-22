@@ -43,7 +43,13 @@
         "label": { "$ref": "#/$defs/text" },
         "summary": { "$ref": "#/$defs/text" },
         "depends": { "type": "array", "items": { "$ref": "#/$defs/snake" } },
-        "bridge": { "description": "Installs automatically once every dependency is installed.", "type": "boolean" }
+        "bridge": { "description": "Installs automatically once every dependency is installed.", "type": "boolean" },
+        "disabled": {
+          "description": "Module files switched off for debugging, sorted and unique (order and uniqueness enforced by the build and zn check, ZN-E185): their definitions are not loaded, their tables and data stay. Non-empty means a dev build, never applied to a non-dev database.",
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "pattern": "^(models|logic)/[a-z][a-z0-9]*(_[a-z0-9]+)*\\.ts$" }
+        }
       }
     },
     "model": {
