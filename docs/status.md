@@ -161,8 +161,8 @@ green in CI. Batch C has started with its two contracts (#12, #14); its builders
    the review: admins hold no rights on other users' `user_preference` (a user's workspace is theirs;
    deleting the user cascades). Owner questions: `base:admin` reads and writes every company and user
    of the tenant whatever its own `companies` (a tenant-wide administrator; decisions 7.1 does not say
-   so yet); whether the LGPL of Debian iso-codes needs a notice for the ISO codes and names
-   `tools/base_data.py` extracts from it (DEPENDENCIES.md "Data sources").
+   so yet). Done: module base's shipped data is now generated from Unicode CLDR 49.0.0 (permissive,
+   notice in `modules/base/NOTICE`) instead of the LGPL Debian iso-codes (DEPENDENCIES.md "Data sources").
 4. Batch D: platform (jobs, files, mail, PDF, sequences, money/i18n, audit/history, webhooks, search
    providers for the launcher, AI + MCP).
 5. Design prototype (alongside backend work, branch `design/desktop-prototype`): the home is built per docs/design.md (owner photo, liquid glass, minimal clock, desktop-style dock, light/dark sheets); the logo is parked. Views are now "structure plus templates" and reports/mail are recorded in decisions (owner, 2026-11-22).

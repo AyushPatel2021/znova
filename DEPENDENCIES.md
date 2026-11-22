@@ -35,13 +35,16 @@ Verdicts: adopt, adopt-wrapped (only through the named `zn-*` crate), exception 
 
 Reference data shipped in module records, not code. Each source, what was taken, and its licence.
 
-- **Debian iso-codes** (4.16.0, `/usr/share/iso-codes/json`, LGPL-2.1-or-later), read at generation time by
-  `tools/base_data.py`, never shipped or depended on: only the ISO 3166-1 alpha-2 codes and short names
-  and the ISO 4217 alphabetic codes and names, which transcribe the ISO standards (facts, not creative
-  content; no translations, flags or other fields are taken). Whether the LGPL needs a notice for these
-  extracted facts is an owner decision (docs/status.md open questions).
+- **Unicode CLDR** (cldr-json 49.0.0, released 2026-10-22, Unicode License v3, SPDX `Unicode-3.0`,
+  permissive), archive `cldr-49.0.0-json-full.zip`, sha256
+  `3b1f5d684d29c541d3acf91fe834b3fe36ae0f34775e3ee50e93558bf14ca174`. `tools/base_data.py` downloads it
+  from `github.com/unicode-org/cldr-json` into a temporary directory, verifies that hash and reads three
+  files from it (the archive itself is never shipped or depended on): the English currency display names, the English
+  territory names, and the current legal-tender and minor-unit data (the latter only cross-checks the ISO
+  4217 digits kept by hand). The ISO 4217 / ISO 3166-1 alpha-2 codes stay the record keys. The licence
+  requires its notice to accompany copies of the data: `modules/base/NOTICE` carries it.
 - **Written by hand in `tools/base_data.py`** (our own): ISO 4217 minor units, the selection rule (legal
   tender only: no fund codes BOV CHE CHW CLF COU MXV USN UYI UYW, no metal, testing or other X* units
-  except XAF XCD XCG XOF XPF, no withdrawn codes ANG BGN CUC HRK SLL ZWL), codes issued after that release
-  (XCG, ZWG), the country-to-currency mapping (BG and HR on EUR), five readable country names, the
+  except XAF XCD XCG XOF XPF; withdrawn codes drop out through CLDR's tender dates, SVC and VED are kept
+  so record keys stay stable), the country-to-currency mapping (BG and HR on EUR), nine readable country names (CLDR's formal-style names such as "St. Lucia" and "Congo - Brazzaville" are kept otherwise), the
   currency symbols, the language endonyms, and units with their exact SI and international factors.
