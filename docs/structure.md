@@ -37,6 +37,7 @@ znova/
   CLAUDE.md  README.md  SECURITY.md  LICENSE  CHANGELOG.md
   config/banned-terms.b64                                 ● guard pattern (encoded)
   tools/guard.sh                                          ● repository guard (hooks + CI)
+  tools/code_map.py                                       ● generated code map (docs/generated/code-map.md)
   .githooks/  .github/workflows/                          ● hooks; ci, nightly, release
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
 
@@ -75,7 +76,8 @@ znova/
   recipes/                      ○ framework-upgrade codemods, one folder per release
   e2e/                          ○ Playwright journeys
   evals/                        ○ AI authoring and agent evals
-  docs/                         decisions.md, structure.md, guide/ (hand-written), generated/ (ignored)
+  docs/                         decisions.md, structure.md, guide/ (hand-written), generated/ (ignored:
+                                code-map.md, rebuilt at session start)
   deploy/                       ● landing/ (the znova.in coming-soon page); ○ Containerfile, self-host compose, cluster manifests
 ```
 

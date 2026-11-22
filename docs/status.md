@@ -75,7 +75,7 @@ frontend exists, and are listed here before the backend is declared done:
    revoked `zn_session` rows and stale `zn_login_failure` rows (with zn-jobs), breached-password checks
    on new passwords (needs zn-egress), the sign-in limiter to Valkey when the server scales out, NFC
    normalisation of logins and zeroizing password buffers (each needs a dependency: argon2's `zeroize`
-   feature, a Unicode normalisation crate); self-hosted CI runner `znova-vm` (ARM64, label `znova`) is installed and online on the VM; verify one CI run on it, then set the repo variable `ZN_RUNNER` to `["self-hosted","znova"]`.
+   feature, a Unicode normalisation crate).
 3. Batch C: module `base` (users, roles, companies, currencies, countries, languages, units, user
    preferences for dock, widgets and layouts), install/upgrade end to end with the migration executor.
 4. Batch D: platform (jobs, files, mail, PDF, sequences, money/i18n, audit/history, webhooks, search
@@ -135,9 +135,14 @@ frontend exists, and are listed here before the backend is declared done:
 ## Tooling (this machine)
 
 - Node: the repo pins 26.13.1 in `.nvmrc` (`nvm use`); the machine default stays 26.8.2 because global CLIs live there.
-- `.claude/settings.json` (committed) re-injects this file at session start and after every compaction.
+- `.claude/settings.json` (committed) re-injects this file at session start and after every compaction,
+  and regenerates `docs/generated/code-map.md` (`tools/code_map.py`): a per-file overview for agents.
+- Code navigation: the typescript-lsp and rust-analyzer-lsp plugins (local settings; rust-analyzer from the
+  pinned toolchain) give go-to-definition and find-references.
+- CI's heavy Rust job runs on the self-hosted VM runner `znova-vm` (repo variable `ZN_RUNNER`, set
+  2026-11-22; the runner's `.path` includes `~/.cargo/bin`).
 - Personal `.claude/settings.local.json` turns off unrelated plugins and skills (SEO, video, marketing
-  design, the minimal-code mode, other-domain skills), and enables typescript-lsp, security-guidance and
+  design, the minimal-code mode, other-domain skills), and enables typescript-lsp, rust-analyzer-lsp, security-guidance and
   context7 for this project only.
 - TypeScript 7 has no tsserver: `~/.local/bin/typescript-language-server` is a shim to `tsc --lsp --stdio`.
 - security-guidance reviews commits only (`ENABLE_STOP_REVIEW=0` in the local settings); each review

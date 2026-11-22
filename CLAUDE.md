@@ -13,6 +13,9 @@ project with its own rules; these rules do not apply there and nothing from ther
    after a compaction, continues without asking.
 4. Decisions, plans and progress live in these files, never only in the conversation.
 5. Before any UI or design work, read `docs/design.md` (the owner's direction for the client).
+6. For an overview of every file (purpose, public items, crate dependencies) read
+   `docs/generated/code-map.md`, regenerated at session start and after compaction (`tools/code_map.py`;
+   rerun it after adding or renaming files). Use it to find the right file, then read that file itself.
 
 ## Nothing goes stale
 
@@ -118,6 +121,7 @@ pnpm build:examples                              rebuild spec/examples manifests
 cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL,
                                                  ZN_CONTROL_DATABASE_URL, ZN_MANIFESTS
                                                  (+ optional, zn_server::config::Config)
+python3 tools/code_map.py                        regenerate docs/generated/code-map.md
 ```
 
 ## Working style

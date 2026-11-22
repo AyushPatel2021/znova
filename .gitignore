@@ -9,3 +9,6 @@ dist/
 !.env.example
 .claude/worktrees/
 HANDOFF.md
+
+# Generated overviews (tools/code_map.py), rebuilt at session start
+docs/generated/

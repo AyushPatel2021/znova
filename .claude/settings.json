@@ -6,8 +6,13 @@
         "hooks": [
           {
             "type": "command",
-            "command": "printf 'znova session context (docs/status.md). Also follow CLAUDE.md; read docs/decisions.md and docs/structure.md before touching code they govern.\\n\\n'; cat \"$CLAUDE_PROJECT_DIR/docs/status.md\"",
+            "command": "printf 'znova session context (docs/status.md). Also follow CLAUDE.md; read docs/decisions.md and docs/structure.md before touching code they govern. For an overview of every file read docs/generated/code-map.md (regenerated now).\\n\\n'; cat \"$CLAUDE_PROJECT_DIR/docs/status.md\"",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && python3 tools/code_map.py >/dev/null 2>&1 || true",
+            "timeout": 10
           }
         ]
       }
@@ -58,7 +63,9 @@
       "Bash(gh pr merge *)",
       "Bash(gh run list *)",
       "Bash(gh run view *)",
-      "Bash(gh run watch *)"
+      "Bash(gh run watch *)",
+      "Bash(python3 tools/code_map.py)",
+      "Bash(python3 tools/code_map.py *)"
     ],
     "deny": [
       "Bash(git push --force *)",
