@@ -53,7 +53,7 @@ frontend exists, and are listed here before the backend is declared done:
 | `znova.in` coming-soon page (`deploy/landing/`), VM cleaned of old deploys | done |
 | Batch B: `zn-runtime` | merged (#3); follow-ups merged (#7, 3ce5e9d); json_cost charges 3x the text for the parser scratch buffer (#9). Follow-up: ban serde_json `preserve_order`, `arbitrary_precision` and `float_roundtrip` in deny.toml (they change what json_cost bounds) |
 | Batch B: `zn-auth` | merged (#4): passwords, sessions, lockout per client network plus backstop, limiter, axum routes, `protect`, Fetch Metadata guard, tests as `zn_app`; the 3 security must-fixes re-checked before merge. Follow-ups: the `failure_floor` does not cover `ZN-A505` (a locked account never hashes, so under a saturated hash pool an unknown login can answer A505 where a locked one answers A501); a DB error ending the previous cookie session after a successful sign-in leaves the new session row unused until it expires |
-| Batch B: `zn-server` | PR #6 (squashed `feat/zn-server`; #5 closed for a secret-shaped literal): review found 2 must-fix + 9 should-fix, list in notes/handoff/server-core.md; after auth merges: merge main, wire zn-auth (3 framework migrations), switch auth's FrameworkMigration copy to zn_sql::ddl |
+| Batch B: `zn-server` (`zn-sql` `DeleteLinks`, `DdlOp::CreateControlTable`, `ddl::FrameworkMigration`, `zn_sql::control` with `migrator`; config, migration runner, tenant layer, record API, hardening, health, shutdown) | PR #6 (squashed `feat/zn-server`; #5 closed for a secret-shaped literal): review fixes done (`ref_many` updates keep links the caller cannot see, unreadable `ref` targets read as null also as group keys, host cache split by hits and misses with shared lookups, control role connection `ZN_CONTROL_DATABASE_URL` and the `ZN-H434` startup gate, lock before `lock_timeout`, resumable op-by-op entries, JSON NUL walk); main merged and zn-auth wired (`with_auth`: `protect` on the record API, sign-in routes under `/api/v1/auth`, `ClientIp` from the socket, auth framework migrations in the runner, a real sign-in test); the binary uses `NoUsers` as its principal source until module `base`; second review: startup refuses a pool role RLS would not filter (`ZN-H435`), control-table check covers switchable roles, readiness is two pings with a background session probe (`startup.rs`), migrations retry busy tables (`55P03`) without a statement timeout, every resume step tested (`zn-sql/tests/migrator.rs`), migration ids `<owner>-NNNN-<name>` |
 
 ## Next, in order (resume here)
 
@@ -61,7 +61,15 @@ frontend exists, and are listed here before the backend is declared done:
    delete/group/action endpoints through the engine's `scope` path, login and sessions, tenant routing,
    security headers), the `zn` CLI (`new`, `build` wrapping zn-build, `check --json`, `plan`, `migrate`,
    `serve`, `test`), and the QuickJS logic bridge `zn-runtime` (decisions 2.1; built on `feat/zn-runtime`: engine trait, columnar batch, QuickJS-ng adapter, pool, conformance suite, benchmark, deny feature ban; in review as PR #3).
-2. Small follow-ups: the killable worker process as the logic engine's last-resort limit (decisions 2.1)
+2. Server follow-ups from the PR #6 review: the uncapped count still reads `count(*)` over a
+   `LIMIT 10001` page of ids (one `count(*)` over a limited subquery is cheaper); deep `offset` paging
+   needs a cap or keyset paging; hyper header-read timeouts and connection limits are set at
+   deployment (proxy) until the server sets them; `rich_text` sanitising and `email`/`url` validation
+   on write; cap the links loaded per `ref_many` field per page (or a row budget, signalled in the
+   response), since `records/links.rs` reads every link of up to 10,000 sources; once `base:user`
+   exists, treat `created_by`/`updated_by` as refs in `records/fields.rs` `Selection` so reads hide
+   users the caller cannot read.
+   Small follow-ups: the killable worker process as the logic engine's last-resort limit (decisions 2.1)
    and isolated JS workers with no network, credentials or secrets (decisions 10); enforce the build-script allowlist (decisions 10; rquickjs-sys runs `cc`), `physical::Catalog` iterator (retired-name reuse), a producer for `Plan.warnings`,
    bundle `spec/manifest.schema.json` with the SDK; zn-auth follow-ups: a sweep job for expired and
    revoked `zn_session` rows and stale `zn_login_failure` rows (with zn-jobs), breached-password checks
@@ -80,11 +88,11 @@ frontend exists, and are listed here before the backend is declared done:
 
 - Caller conditions on a `ref` treat an unreadable target as empty; sorting on a `ref` needs every
   target readable, default orders may not name one (`ZN-E175`). Recorded in decisions 7.
-  Follow-ups: grouping on a `ref` lives in the server (`records/group.rs` on PR #6), which blanks
-  hidden keys after the fact, so each hidden id keeps its own group; PR #6 (N1) makes it call
-  `sees_every_target_of` for every `ref` group key and refuse `ref` measures; an engine aggregate
-  compile, when it comes, must do the same. Record reads must return null for a hidden `ref` on
-  every channel (PR #6 adds this for the HTTP API). `created_by`/`updated_by` are user ids compared
+  Grouping on a `ref` lives in the server (`records/group.rs`): it calls `sees_every_target_of` for
+  every `ref` group key and counted field and refuses hidden targets (`ZN-H421`); an engine
+  aggregate compile, when it comes, must do the same. Follow-up: once `zn-sql` `Aggregate` can group
+  by an expression, put hidden targets into one null group instead of refusing. Record reads return
+  null for a hidden `ref` in the HTTP API (`links::hide`); every other channel must too. `created_by`/`updated_by` are user ids compared
   and sorted without a guard: guard them like refs once module `base` gives users read rules.
 
 ## Decisions made during batch A reviews (recorded or to record on merge)

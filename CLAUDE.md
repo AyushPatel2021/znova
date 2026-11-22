@@ -115,6 +115,9 @@ docker compose -f dev/compose.yaml down          stop (add -v to delete data)
 nvm use && pnpm install --frozen-lockfile        TypeScript workspace (Node from .nvmrc)
 pnpm typecheck && pnpm test                      SDK type checks and tests
 pnpm build:examples                              rebuild spec/examples manifests
+cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL,
+                                                 ZN_CONTROL_DATABASE_URL, ZN_MANIFESTS
+                                                 (+ optional, zn_server::config::Config)
 ```
 
 ## Working style

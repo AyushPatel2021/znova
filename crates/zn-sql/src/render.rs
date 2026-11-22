@@ -28,7 +28,8 @@ use crate::error::RenderError;
 use crate::ident::Ident;
 use crate::param::{Kind, id_array_text};
 use crate::query::{
-    Agg, Aggregate, Delete, Dir, Insert, OrderBy, Select, Statement, TenantId, Update, Value,
+    Agg, Aggregate, Delete, DeleteLinks, Dir, Insert, OrderBy, Select, Statement, TenantId, Update,
+    Value,
 };
 
 /// Highest `limit` a read may ask for.
@@ -436,6 +437,31 @@ pub fn delete(q: &Delete) -> Result<Statement, RenderError> {
     w.push(".\"id\" = ANY(");
     w.bound(Value::Text(id_array_text(&q.ids)), "int8", "[])");
     and_filter(&mut w, &q.filter)?;
+    w.finish()
+}
+
+/// `DELETE FROM link WHERE "tenant_id" = $1 AND "source" = $2::int8 AND "target" = ANY($3::int8[])`;
+/// the targets are one array parameter whatever their number.
+///
+/// # Errors
+/// `ZN-S302` no target ids.
+pub fn delete_links(q: &DeleteLinks) -> Result<Statement, RenderError> {
+    if q.target_ids.is_empty() {
+        return Err(RenderError::Empty("delete link targets"));
+    }
+    let mut w = Writer::new(q.tenant.0);
+    w.push("DELETE FROM ");
+    w.ident(&q.table);
+    w.push(" WHERE \"tenant_id\" = ");
+    w.push(TENANT);
+    w.push(" AND ");
+    w.ident(&q.source);
+    w.push(" = ");
+    w.value(&Value::Int(q.source_id));
+    w.push(" AND ");
+    w.ident(&q.target);
+    w.push(" = ANY(");
+    w.bound(Value::Text(id_array_text(&q.target_ids)), "int8", "[])");
     w.finish()
 }
 

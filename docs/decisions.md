@@ -172,8 +172,13 @@ As built in `zn-runtime` (2026-11-21):
   write nothing. The schema planner emits it and the tests use it, so they cannot drift apart.
 - SQL text is built only in `zn-sql`. The one exception is caller-supplied scripts run through
   `zn_sql::admin::Admin::script`: test fixtures (a `zn-testkit` setup script) and, later, the
-  migration runner's planner output. `admin` sits behind the `admin` cargo feature, enabled only by
-  `zn-testkit` (and the migration runner when it lands), never on a request path.
+  module-plan executor's planner output. `admin` sits behind the `admin` cargo feature, enabled only
+  by `zn-testkit` (and later the module-plan executor), never on a request path. The framework
+  migration runner needs no `admin`: it applies typed `zn_sql::ddl` ops through
+  `zn_sql::control::Migrator`.
+- `ref_many` links are rows `(tenant_id, source, target)`: added with a plain `Insert`, removed with
+  `query::DeleteLinks` (one source id, an array of target ids, tenant-bound like every statement).
+  Changing a record's links needs only its update scope, which the caller checks first.
 - Values travel as text parameters with explicit casts (`$2::numeric`); results come back binary and
   decode to the same strings for `numeric`, `date` (`YYYY-MM-DD`) and `timestamptz` (RFC 3339, UTC).
 
@@ -350,7 +355,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   needs that model readable (`ZN-F209`). Sorting on a `ref` needs every
   target readable (`ZN-F209` otherwise), since the order of hidden ids would show, so a default
   order may not name a `ref` (`ZN-E175`); a channel grouping on a `ref` asks
-  `Compiler::sees_every_target_of` first. Reason: no channel may disclose an id the caller cannot
+  `Compiler::sees_every_target_of` first. Today a group key or counted field that is a `ref` with
+  hidden targets is refused (`ZN-H421` in the HTTP API); once `zn-sql` `Aggregate` can group by an
+  expression, hidden targets will fall into one null group instead. Reason: no channel may disclose an id the caller cannot
   read, by value, by comparison or by position. Declared filters (rules, constraints) are trusted and
   skip these read checks.
 - Tenant isolation proven five ways: composite FKs, FORCE RLS, a compiler tenant check on every
@@ -366,9 +373,36 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   versioned framework migration list), never from a module manifest.
 - **Control tables** (not tenant-scoped, no RLS, readable only by the server's control role):
   `zn_tenant (id, name, status, created_at)` and `zn_tenant_host (host primary key, tenant_id)`.
-- **Tenant resolution:** the request's `Host` header, lowercased and without port, is looked up in
-  `zn_tenant_host` through an in-process cache with a short TTL. An unknown host is **404** and never
-  falls back to a default tenant. Self-host installs have one tenant and one host.
+  They are created with the typed `zn_sql::ddl::DdlOp::CreateControlTable`: no `tenant_id`, no
+  row-level security, no application-role grant; it renders `REVOKE ALL ... FROM PUBLIC` and grants
+  only to an optional control role (none means the owner alone). Reason: tenant rows describe
+  tenants, so a tenant policy cannot apply, and the request role must never list other tenants.
+  Default privileges for the application role would undo this, so deployments never set any.
+- **Framework migrations** are ordered lists of `zn_sql::ddl::FrameworkMigration { id, ops }`, one per
+  crate that owns framework tables (the server's control tables, then `zn_auth::framework_migrations`).
+  Ids read `<owner>-<NNNN>-<name>` (`server-0001-tenants`, `auth-0001-credential`) and are never
+  reused or renamed once released.
+  The server is the one runner: at startup, on the owner connection, it takes an advisory lock
+  (waiting without a timeout; the DDL `lock_timeout` is set only once it holds the lock), creates the
+  `zn_migration (id, applied_at)` control table if missing, and applies every entry whose id is not
+  recorded. An entry whose ops all run in a transaction is applied with its record in one
+  transaction; one holding a concurrent index runs op by op and records itself last, and a retry
+  skips the ops already in place (from the catalog) and drops an index a failed concurrent build left
+  `INVALID` before building it again. The migration connection has no statement timeout; an entry
+  that cannot get its table locks within the `lock_timeout` (`55P03`) is tried again with backoff
+  (ten tries over about half a minute), so busy tables never queue every request behind one DDL.
+- **Three connections, three roles:** the owner (`ZN_ADMIN_DATABASE_URL`) only runs framework
+  migrations; the control role (`ZN_CONTROL_DATABASE_URL`, `ZN_CONTROL_ROLE`, `zn_control` by
+  default) holds the control tables and serves host lookups, tenant management and readiness; the
+  application role serves requests. The server refuses to start (`ZN-H434`) when the application role
+  holds any privilege on a control table. Reason: least privilege; a request path never runs as the
+  owner, and a stray grant cannot silently expose the tenant list.
+- **Tenant resolution:** the request target's authority (HTTP/2 `:authority`, absolute-form targets),
+  else the `Host` header, lowercased, without port and without a trailing dot, is looked up in
+  `zn_tenant_host` through an in-process cache with a short TTL. Hosts are ASCII only: an
+  internationalised name is served in its A-label (`xn--`) form, and a Unicode host is **404**.
+  An unknown host is **404** and never falls back to a default tenant. Self-host installs have one
+  tenant and one host. Reason: one canonical spelling per host, so the cache and the table agree.
 - **Tenant-scoped framework tables** (`zn_credential`, `zn_session`, later `zn_audit` and others) follow
   the module rules: `tenant_id` leads every key, composite foreign keys, FORCE RLS, app-role grants.
 - **The caller** is a `zn_auth::Principal { tenant, user, roles, company, companies }`. Every channel
@@ -381,6 +415,23 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
 - **Sessions:** an opaque random token in a `__Host-zn_session` cookie (Secure, HttpOnly, SameSite=Lax);
   only its SHA-256 is stored in `zn_session` with tenant, user, expiry and an auth epoch. Passwords use
   Argon2id (decisions section 7 parameters). API keys and OAuth come later through the same Principal.
+- **The HTTP record API** (`zn-server`, `/api/v1/models/{model}/...`): search, read, count, group,
+  create, update, delete for every model, all through `Compiler::scope`. A model without the right, or
+  a record outside the scope, answers exactly like one that does not exist (`404`). Writes run in one
+  transaction: every referenced record must be readable by the caller (`422`, so ids cannot be
+  probed); update compares and bumps `version` (`409` on a mismatch); after the write the row must
+  still lie in the caller's create or update scope, else the transaction rolls back (`403`). Errors
+  share one flat JSON body with `zn-auth`: `{"code", "message", "pointer"?, "fix"?}`, the pointer into
+  the request body. Bodies must be `application/json` (also a CSRF barrier); unknown keys are refused.
+  The host cache keeps hits 30 s and misses at most 5 s, each kind with its own bound (a flood of
+  unknown hosts can never evict a known one), and concurrent lookups of one host share one query.
+  The tenant layer runs before the auth layer.
+  Reason: one access path for every channel, no existence leaks, and errors an agent can act on.
+  Accepted trade-off: constraints hold tenant-wide, so a write refused by a unique constraint
+  (`409 ZN-H416`) or a delete refused because other records still point at it (`409 ZN-H417`) tells
+  the caller that such a record exists, even one it cannot read. Hiding it would need a constraint
+  per access scope, which no database can enforce; the message names only the constraint, never the
+  other record.
 - **zn-auth as built** (2026-11-21):
   - Tables (`framework_migrations`, ids `auth-0001-credential`, `auth-0002-session`,
     `auth-0003-login-failure`): `zn_credential` keyed `(tenant_id, login)` with unique `(tenant_id,
@@ -482,6 +533,7 @@ Settled by this review:
 | Headless UI library | Reka UI, used only inside core components |
 | Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register |
 | axum in zn-auth | axum types may appear in `zn-server` and in `zn_auth::http` only (the framework's HTTP layer), so sign-in and session middleware live next to the code they guard. `deny.toml` allows axum only in `zn-auth` and `zn-server`, and argon2, sha2, base64 and getrandom only in `zn-auth` plus the upstream crate that already depends on each (`postgres-protocol` for sha2 and base64, `rand` for getrandom) |
+| `tracing`, `tracing-subscriber` | Logs to stderr now; the OpenTelemetry export (section 8) plugs into the same subscriber later |
 
 ## 11. Open items
 

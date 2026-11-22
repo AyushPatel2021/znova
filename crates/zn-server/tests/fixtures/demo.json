@@ -1,0 +1,113 @@
+[
+  {
+    "format": 1,
+    "module": {"name": "demo", "version": "0.1.0", "framework": "^0.1", "label": "Demo",
+               "summary": "Server fixture: every field kind, two roles, record rules"},
+    "models": [
+      {"id": "demo:unit", "stable_id": 1, "label": "Unit", "help": "A unit of measure", "display": "code",
+       "fields": [
+         {"name": "code", "stable_id": 1, "label": "Code", "help": "Short code",
+          "type": {"kind": "string", "max": 3}, "required": true, "pii": false}
+       ],
+       "constraints": [
+         {"kind": "unique", "name": "code", "fields": ["code"], "message": "Code already used"}
+       ]},
+      {"id": "demo:group", "stable_id": 2, "label": "Group", "help": "Groups items",
+       "fields": [
+         {"name": "name", "stable_id": 1, "label": "Name", "help": "Group name",
+          "type": {"kind": "string", "max": 60}, "required": true, "pii": false}
+       ]},
+      {"id": "demo:tag", "stable_id": 3, "label": "Tag", "help": "A label",
+       "fields": [
+         {"name": "name", "stable_id": 1, "label": "Name", "help": "Tag name",
+          "type": {"kind": "string"}, "required": true, "pii": false}
+       ]},
+      {"id": "demo:item", "stable_id": 4, "label": "Item", "help": "A record with every field kind",
+       "order": [{"field": "title"}],
+       "constraints": [
+         {"kind": "unique", "name": "email", "fields": ["email"], "message": "Email already used"}
+       ],
+       "fields": [
+         {"name": "title", "stable_id": 1, "label": "Title", "help": "Item title",
+          "type": {"kind": "string", "max": 20}, "required": true, "pii": false},
+         {"name": "body", "stable_id": 2, "label": "Body", "help": "Free text",
+          "type": {"kind": "text"}, "pii": true},
+         {"name": "email", "stable_id": 3, "label": "Email", "help": "Contact email",
+          "type": {"kind": "email"}, "pii": true},
+         {"name": "enabled", "stable_id": 4, "label": "Enabled", "help": "Switched on",
+          "type": {"kind": "bool"}, "default": true},
+         {"name": "weight", "stable_id": 5, "label": "Weight", "help": "A whole number",
+          "type": {"kind": "int"}, "default": 0},
+         {"name": "ratio", "stable_id": 6, "label": "Ratio", "help": "A fixed-point number",
+          "type": {"kind": "decimal", "precision": 5, "scale": 2}},
+         {"name": "unit", "stable_id": 7, "label": "Unit", "help": "Unit of the amount",
+          "type": {"kind": "ref", "target": "demo:unit"}},
+         {"name": "amount", "stable_id": 8, "label": "Amount", "help": "Measured in the unit",
+          "type": {"kind": "money", "currency": "unit"}},
+         {"name": "due", "stable_id": 9, "label": "Due", "help": "A calendar day",
+          "type": {"kind": "date"}, "pii": false},
+         {"name": "seen_at", "stable_id": 10, "label": "Seen at", "help": "An instant",
+          "type": {"kind": "datetime"}, "pii": false},
+         {"name": "state", "stable_id": 11, "label": "State", "help": "One of a few keys",
+          "type": {"kind": "enum", "values": [{"key": "draft", "label": "Draft"},
+                                              {"key": "ready", "label": "Ready"},
+                                              {"key": "locked", "label": "Locked"}]},
+          "required": true, "default": "draft"},
+         {"name": "data", "stable_id": 12, "label": "Data", "help": "Free JSON",
+          "type": {"kind": "json"}, "pii": false},
+         {"name": "attachment", "stable_id": 13, "label": "Attachment", "help": "A stored file",
+          "type": {"kind": "file"}, "pii": false},
+         {"name": "group", "stable_id": 14, "label": "Group", "help": "Its group",
+          "type": {"kind": "ref", "target": "demo:group", "on_delete": "set_null"}},
+         {"name": "tags", "stable_id": 15, "label": "Tags", "help": "Labels",
+          "type": {"kind": "ref_many", "target": "demo:tag"}},
+         {"name": "notes", "stable_id": 16, "label": "Notes", "help": "Notes written on it",
+          "type": {"kind": "children", "target": "demo:note", "inverse": "item"}},
+         {"name": "score", "stable_id": 17, "label": "Score", "help": "Computed when read",
+          "type": {"kind": "int"}, "compute": {"function": "score", "depends": ["weight"]}},
+         {"name": "total", "stable_id": 18, "label": "Total", "help": "Stored compute",
+          "type": {"kind": "int"}, "compute": {"function": "total", "depends": ["weight"], "store": true}},
+         {"name": "code", "stable_id": 19, "label": "Code", "help": "Set by the system",
+          "type": {"kind": "string"}, "readonly": true, "pii": false},
+         {"name": "token", "stable_id": 20, "label": "Token", "help": "A secret value",
+          "type": {"kind": "string"}, "secret": true, "pii": false}
+       ]},
+      {"id": "demo:note", "stable_id": 5, "label": "Note", "help": "A note on an item",
+       "fields": [
+         {"name": "item", "stable_id": 1, "label": "Item", "help": "The item",
+          "type": {"kind": "ref", "target": "demo:item", "on_delete": "cascade"}, "required": true},
+         {"name": "text", "stable_id": 2, "label": "Text", "help": "What it says",
+          "type": {"kind": "string"}, "pii": true}
+       ]},
+      {"id": "demo:vault", "stable_id": 6, "label": "Vault", "help": "Only managers see it",
+       "fields": [
+         {"name": "name", "stable_id": 1, "label": "Name", "help": "Vault name",
+          "type": {"kind": "string"}, "pii": false}
+       ]}
+    ],
+    "roles": [
+      {"id": "demo:user", "label": "Demo user", "help": "Works on own items"},
+      {"id": "demo:manager", "label": "Demo manager", "help": "Works on every item",
+       "implies": ["demo:user"]}
+    ],
+    "access": [
+      {"model": "demo:item", "role": "demo:user", "read": true, "create": true, "update": true, "delete": true},
+      {"model": "demo:item", "role": "demo:manager", "read": true, "create": true, "update": true, "delete": true},
+      {"model": "demo:tag", "role": "demo:user", "read": true},
+      {"model": "demo:tag", "role": "demo:manager", "read": true, "create": true, "update": true, "delete": true},
+      {"model": "demo:group", "role": "demo:user", "read": true, "create": true, "delete": true},
+      {"model": "demo:unit", "role": "demo:user", "read": true, "create": true, "delete": true},
+      {"model": "demo:note", "role": "demo:user", "read": true, "create": true, "update": true, "delete": true},
+      {"model": "demo:vault", "role": "demo:manager", "read": true, "create": true}
+    ],
+    "rules": [
+      {"name": "own_items", "model": "demo:item", "roles": ["demo:user"],
+       "filter": ["created_by", "=", {"$ctx": "user"}],
+       "ops": {"read": true, "create": true, "update": true, "delete": true}},
+      {"name": "locked_stays", "model": "demo:item",
+       "filter": ["state", "!=", "locked"], "ops": {"update": true, "delete": true}},
+      {"name": "hidden_tags", "model": "demo:tag",
+       "filter": ["name", "!=", "hidden"], "ops": {"read": true}}
+    ]
+  }
+]

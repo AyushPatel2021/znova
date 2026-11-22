@@ -454,3 +454,5 @@ fn the_policy_compares_the_tenant_column_with_the_tenant_setting() {
         "{expr}"
     );
 }
+
+mod control;

@@ -5,7 +5,7 @@
 //!
 //! - [`Auth::routes`]: `POST /login` (`{"login", "password"}` as JSON, sets the session cookie),
 //!   `POST /logout` (ends the session, clears the cookie, always `204`), `GET /me` (the principal).
-//!   The server nests them where it likes (`/api/auth`).
+//!   The server nests them under `/api/v1/auth` (`zn_server::with_auth`).
 //! - [`Auth::protect`]: wraps every route of a router; requests without a live session get `401`.
 //!
 //! Every request through either first passes the Fetch Metadata check: `Sec-Fetch-Site` must be

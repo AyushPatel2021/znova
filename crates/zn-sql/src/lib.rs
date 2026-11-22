@@ -2,11 +2,13 @@
 //!
 //! Input is the typed query model in [`query`]; [`render`] turns it into a [`query::Statement`] with
 //! bound parameters, and [`Db`] runs it with the tenant set for row-level security. `admin` (feature `admin`) is the
-//! owner-side connection for creating databases and running setup scripts (tests, migrations). No other
+//! owner-side connection for creating databases and running setup scripts (tests). [`control`] is the
+//! connection to the framework control tables (tenants, hosts, the migration ledger). No other
 //! crate may format SQL or hold a Postgres client.
 
 #[cfg(feature = "admin")]
 pub mod admin;
+pub mod control;
 pub mod db;
 pub mod ddl;
 mod decode;
@@ -16,7 +18,7 @@ mod param;
 pub mod query;
 pub mod render;
 
-pub use db::{Db, DbConfig, Row, Tx, block_on};
+pub use db::{Db, DbConfig, PoolRole, Row, Tx, block_on};
 pub use error::{DbError, RenderError};
 pub use ident::{Ident, IdentError};
 pub use render::{TENANT_POLICY_EXPR, TENANT_SETTING};

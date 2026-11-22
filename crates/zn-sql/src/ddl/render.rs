@@ -1,9 +1,9 @@
 //! SQL text for [`DdlOp`]. Names are always quoted idents, values always typed literals.
 
 use super::{
-    AppRole, Check, Column, ColumnType, CommentOn, CreateTable, DdlOp, DefaultExpr, ForeignKey,
-    Identity, Index, Literal, NamedCheck, OnDelete, SqlText, TENANT_COLUMN, TENANT_POLICY,
-    TableColumn,
+    AppRole, Check, Column, ColumnType, CommentOn, CreateControlTable, DdlOp, DefaultExpr,
+    ForeignKey, Identity, Index, Literal, NamedCheck, OnDelete, PrimaryKey, SqlText, TENANT_COLUMN,
+    TENANT_POLICY, TableColumn,
 };
 use crate::TENANT_POLICY_EXPR;
 use crate::ident::Ident;
@@ -11,16 +11,20 @@ use crate::ident::Ident;
 pub(super) fn statements(op: &DdlOp) -> Vec<String> {
     match op {
         DdlOp::CreateTable(create) => {
-            let mut out = with_rls(create_table(create), &create.table, &create.app_role);
-            out.extend(create.columns.iter().filter_map(|c| match c {
-                TableColumn::Identity(identity) => Some(format!(
-                    "GRANT USAGE, SELECT ON SEQUENCE {} TO {}",
-                    identity.sequence, create.app_role
-                )),
-                TableColumn::Plain(_) => None,
-            }));
+            let mut out = with_rls(
+                create_table(
+                    &create.table,
+                    &create.columns,
+                    &create.primary_key,
+                    &create.checks,
+                ),
+                &create.table,
+                &create.app_role,
+            );
+            out.extend(sequence_grants(&create.columns, &create.app_role));
             out
         }
+        DdlOp::CreateControlTable(create) => control_table(create),
         DdlOp::CreateLinkTable {
             table,
             source,
@@ -75,32 +79,30 @@ pub(super) fn statements(op: &DdlOp) -> Vec<String> {
     }
 }
 
-fn create_table(create: &CreateTable) -> String {
-    let mut parts: Vec<String> = create
-        .columns
+fn create_table(
+    table: &Ident,
+    columns: &[TableColumn],
+    pk: &PrimaryKey,
+    checks: &[NamedCheck],
+) -> String {
+    let mut parts: Vec<String> = columns
         .iter()
         .map(|c| match c {
             TableColumn::Plain(column) => column_def(column),
             TableColumn::Identity(identity) => identity_def(identity),
         })
         .collect();
-    let pk = &create.primary_key;
     parts.push(format!(
         "CONSTRAINT {} PRIMARY KEY ({})",
         pk.name,
         list(&pk.columns)
     ));
     parts.extend(
-        create
-            .checks
+        checks
             .iter()
             .map(|c| format!("CONSTRAINT {} CHECK ({})", c.name, check(&c.check))),
     );
-    format!(
-        "CREATE TABLE {} (\n  {}\n)",
-        create.table,
-        parts.join(",\n  ")
-    )
+    format!("CREATE TABLE {table} (\n  {}\n)", parts.join(",\n  "))
 }
 
 fn column_def(column: &Column) -> String {
@@ -251,4 +253,34 @@ fn list(names: &[Ident]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// `USAGE, SELECT` on the identity sequence of every identity column, for `role`.
+fn sequence_grants<'a>(
+    columns: &'a [TableColumn],
+    role: &'a AppRole,
+) -> impl Iterator<Item = String> + 'a {
+    columns.iter().filter_map(move |c| match c {
+        TableColumn::Identity(identity) => Some(format!(
+            "GRANT USAGE, SELECT ON SEQUENCE {} TO {role}",
+            identity.sequence
+        )),
+        TableColumn::Plain(_) => None,
+    })
+}
+
+/// The table, no row-level security, nothing for PUBLIC, and the control role's grants when set.
+fn control_table(create: &CreateControlTable) -> Vec<String> {
+    let table = &create.table;
+    let mut out = vec![
+        create_table(table, &create.columns, &create.primary_key, &create.checks),
+        format!("REVOKE ALL ON {table} FROM PUBLIC"),
+    ];
+    if let Some(role) = &create.control_role {
+        out.push(format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON {table} TO {role}"
+        ));
+        out.extend(sequence_grants(&create.columns, role));
+    }
+    out
 }

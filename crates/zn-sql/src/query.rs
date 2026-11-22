@@ -193,3 +193,21 @@ pub struct Statement {
     pub sql: String,
     pub params: Vec<Option<Value>>,
 }
+
+/// Removes rows of a `ref_many` link table, `(tenant_id, source, target)`: the links from one source
+/// record to the listed targets. Like every statement it carries its tenant, so it can only remove the
+/// tenant's own links. Access is the caller's job: the engine checks the source record's update scope
+/// before building one. Adding links is a plain [`Insert`] of `(source, target)` rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteLinks {
+    pub tenant: TenantId,
+    /// The link table.
+    pub table: Ident,
+    /// Its source and target columns (`zn_engine::physical::LINK_SOURCE` / `LINK_TARGET`).
+    pub source: Ident,
+    pub target: Ident,
+    /// The record the links start from.
+    pub source_id: i64,
+    /// Bound as one array parameter whatever their number; must not be empty.
+    pub target_ids: Vec<i64>,
+}

@@ -13,10 +13,12 @@ Verdicts: adopt, adopt-wrapped (only through the named `zn-*` crate), exception 
 | sha2 | crates.io | SHA-256 of session tokens (only the hash is stored) | adopt-wrapped | zn-auth | MIT OR Apache-2.0 | 2026-11-21 |
 | base64 | crates.io | base64url encoding of session tokens | adopt-wrapped | zn-auth | MIT OR Apache-2.0 | 2026-11-21 |
 | getrandom | crates.io | operating-system randomness for tokens and salts | adopt-wrapped | zn-auth | MIT OR Apache-2.0 | 2026-11-21 |
-| axum | crates.io | HTTP routing and middleware; axum types appear only in `zn-server` and `zn_auth::http` | adopt-wrapped | zn-server, zn-auth | MIT | 2026-11-21 |
+| axum | crates.io 0.8.9 | HTTP routing, middleware and serving (hyper underneath), default features off; `zn-server` enables `http1` and `tokio`; axum types appear only in `zn-server` and `zn_auth::http` | adopt-wrapped | zn-server, zn-auth | MIT | 2026-11-21 |
 | tower | crates.io | `ServiceExt::oneshot` to drive routers in tests (dev only in zn-auth) | adopt | none (dev) | MIT | 2026-11-21 |
 | http-body | crates.io | the body trait, to stream a chunked request in zn-auth's tests (dev only; already in the tree through axum) | adopt | none (dev) | MIT | 2026-11-21 |
 | rquickjs | crates.io | QuickJS-ng engine for module logic (tier 1, native); exact pin, features `std` + `array-buffer` only; `allocator`/`rust-alloc` banned (they disable the memory limit). QuickJS-ng CVEs are not in RustSec: watch github.com/quickjs-ng/quickjs security advisories and releases, a fix is a same-day bump | adopt-wrapped | zn-runtime | MIT | 2026-11-21 |
+| tracing | crates.io 0.1.44 | structured logs and spans from the server | adopt | none | MIT | 2026-11-21 |
+| tracing-subscriber | crates.io 0.3.23 | writes those logs to stderr with a level from `ZN_LOG`; features `fmt`, `std` only | adopt | zn-server | MIT | 2026-11-21 |
 | typescript | npm 7.0.2 | type checking of the SDK, spec examples and modules (`tsc --noEmit`); dev only, never shipped: Node strips types at run time | adopt | none (dev tool) | Apache-2.0 | 2026-11-20 |
 | @typescript/typescript-<os>-<arch> | npm 7.0.2 | the native `tsc` binary for each platform, pulled by typescript as optional dependencies (only the matching one installs) | adopt | none (dev tool) | Apache-2.0 | 2026-11-20 |
 

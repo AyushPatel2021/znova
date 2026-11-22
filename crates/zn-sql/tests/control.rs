@@ -1,0 +1,264 @@
+//! The control connection and the migration ledger against Postgres: tenants and hosts resolve only
+//! for the owner, never for `zn_app`; a failed framework migration leaves nothing behind, or is
+//! retried from where it stopped; a second runner waits for the first.
+mod common;
+
+use std::error::Error;
+
+use common::id;
+use zn_sql::admin::Admin;
+use zn_sql::control::{self, Control, Migrator};
+use zn_sql::ddl::{AppRole, DdlOp, FrameworkMigration, Index};
+use zn_sql::query::TenantId;
+use zn_testkit::TestDb;
+
+type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+
+/// A clone where the owner's later tables are not granted to `zn_app` (zn-testkit grants them by
+/// default privileges, which a deployment never sets), with the tenant tables migrated.
+async fn migrated() -> Result<(TestDb, Migrator)> {
+    let t = TestDb::new("sql", "SELECT 1").await?;
+    let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
+    Admin::connect(t.owner_url())
+        .await?
+        .script(&format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM {app};\
+             ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM {app}"
+        ))
+        .await?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    m.ensure_ledger().await?;
+    assert_eq!(m.applied().await?, Vec::<String>::new());
+    m.apply(&FrameworkMigration {
+        id: "test-0001-tenants",
+        ops: control::tenant_tables(None)?,
+    })
+    .await?;
+    Ok((t, m))
+}
+
+#[tokio::test]
+async fn hosts_resolve_to_active_tenants_only() -> Result {
+    let (t, m) = migrated().await?;
+    m.unlock().await?;
+    let c = Control::connect(t.owner_url()).await?;
+    c.ping().await?;
+    let acme = c.create_tenant("Acme").await?;
+    let beta = c.create_tenant("Beta").await?;
+    assert_ne!(acme, beta);
+    c.add_host("Acme.Example.", acme).await?;
+    c.add_host("beta.example", beta).await?;
+    c.add_host("localhost", beta).await?;
+    assert_eq!(c.tenant_for_host("acme.example").await?, Some(acme));
+    assert_eq!(c.tenant_for_host("ACME.EXAMPLE").await?, Some(acme));
+    assert_eq!(c.tenant_for_host("localhost").await?, Some(beta));
+    assert_eq!(c.tenant_for_host("other.example").await?, None);
+    assert_eq!(c.tenant_for_host("bad host").await?, None);
+    let taken = c.add_host("acme.example", beta).await.err();
+    assert_eq!(taken.as_ref().and_then(|e| e.sqlstate()), Some("23505"));
+    let malformed = c.add_host("a/b", beta).await.err();
+    assert_eq!(malformed.as_ref().and_then(|e| e.sqlstate()), Some("22023"));
+    let missing = c.add_host("ghost.example", TenantId(999)).await.err();
+    assert_eq!(missing.as_ref().and_then(|e| e.sqlstate()), Some("23503"));
+    Admin::connect(t.owner_url())
+        .await?
+        .script(&format!(
+            "UPDATE zn_tenant SET status = 'suspended' WHERE id = {}",
+            beta.0
+        ))
+        .await?;
+    assert_eq!(c.tenant_for_host("beta.example").await?, None);
+    // The application role cannot read control tables at all.
+    let app = Control::connect(t.app_url()).await?;
+    let denied = app.tenant_for_host("acme.example").await.err();
+    assert_eq!(denied.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
+    let denied = app.create_tenant("Gamma").await.err();
+    assert_eq!(denied.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn migrations_are_recorded_and_a_failed_one_leaves_nothing() -> Result {
+    let (t, m) = migrated().await?;
+    // A new table shaped like the ledger.
+    let probe = match control::ledger()? {
+        DdlOp::CreateControlTable(mut c) => {
+            c.table = id("zn_probe");
+            c.primary_key.name = id("zn_probe__id__pk");
+            DdlOp::CreateControlTable(c)
+        }
+        other => other,
+    };
+    // Both ops run in one transaction with the record: the second fails (zn_tenant exists), so the
+    // first is undone and nothing is recorded.
+    let failing = FrameworkMigration {
+        id: "test-0002-broken",
+        ops: vec![probe.clone(), control::tenant_tables(None)?.remove(0)],
+    };
+    let err = m.apply(&failing).await.err();
+    assert_eq!(err.as_ref().and_then(|e| e.sqlstate()), Some("42P07"));
+    // A concurrent index cannot share a transaction: ops run one by one, the record last. Here the
+    // table is already there and holds duplicates, so the unique build fails and leaves its index
+    // INVALID; nothing is recorded.
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner.script(&probe.unit()).await?;
+    owner
+        .script(
+            "INSERT INTO zn_probe (id, applied_at) VALUES ('a', '2026-01-01'), ('b', '2026-01-01')",
+        )
+        .await?;
+    let indexed = FrameworkMigration {
+        id: "test-0003-indexed",
+        ops: vec![
+            probe,
+            DdlOp::CreateIndex(Index {
+                name: id("zn_probe__applied_at__ix"),
+                table: id("zn_probe"),
+                columns: vec![id("applied_at")],
+                unique: true,
+            }),
+        ],
+    };
+    let duplicate = m.apply(&indexed).await.err();
+    assert_eq!(duplicate.as_ref().and_then(|e| e.sqlstate()), Some("23505"));
+    assert_eq!(m.applied().await?, ["test-0001-tenants"]);
+    owner
+        .script(
+            "DO $$ BEGIN IF (SELECT indisvalid FROM pg_index \
+             WHERE indexrelid = 'zn_probe__applied_at__ix'::regclass) THEN \
+             RAISE EXCEPTION 'expected an invalid index'; END IF; END $$",
+        )
+        .await?;
+    // The retry skips the table, drops the invalid index and builds it again.
+    owner.script("DELETE FROM zn_probe WHERE id = 'b'").await?;
+    m.apply(&indexed).await?;
+    assert_eq!(
+        m.applied().await?,
+        ["test-0001-tenants", "test-0003-indexed"]
+    );
+    owner
+        .script(
+            "DO $$ BEGIN IF NOT (SELECT indisvalid FROM pg_index \
+             WHERE indexrelid = 'zn_probe__applied_at__ix'::regclass) THEN \
+             RAISE EXCEPTION 'expected a valid index'; END IF; END $$",
+        )
+        .await?;
+    // A failing multi-statement op (a grant to a missing role) is rolled back, so the connection
+    // stays usable and the table is not left behind.
+    let mut lonely = control::ledger()?;
+    if let DdlOp::CreateControlTable(c) = &mut lonely {
+        c.table = id("zn_lonely");
+        c.primary_key.name = id("zn_lonely__id__pk");
+        c.control_role = Some(AppRole::new(id("zn_t_nobody"))?);
+    }
+    let broken = FrameworkMigration {
+        id: "test-0004-broken-grant",
+        ops: vec![
+            lonely,
+            DdlOp::DropIndex {
+                name: id("zn_lonely__ix"),
+            },
+        ],
+    };
+    let missing = m.apply(&broken).await.err();
+    assert_eq!(missing.as_ref().and_then(|e| e.sqlstate()), Some("42704"));
+    assert_eq!(m.applied().await?.len(), 2);
+    owner
+        .script(
+            "DO $$ BEGIN IF to_regclass('zn_lonely') IS NOT NULL THEN \
+             RAISE EXCEPTION 'zn_lonely was left behind'; END IF; END $$",
+        )
+        .await?;
+    m.unlock().await?;
+    drop(t);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_runner_waits_for_the_first_past_the_lock_timeout() -> Result {
+    let (t, first) = migrated().await?;
+    let second = Migrator::connect(t.owner_url(), 50).await?;
+    let waiting = tokio::spawn(async move {
+        second.lock().await?;
+        let applied = second.applied().await?;
+        second.unlock().await?;
+        Ok::<_, zn_sql::DbError>(applied)
+    });
+    // Well past the second runner's 50 ms lock timeout, it is still waiting rather than failed.
+    Admin::connect(t.owner_url())
+        .await?
+        .script("SELECT pg_sleep(0.3)")
+        .await?;
+    assert!(!waiting.is_finished(), "the second runner gave up");
+    first.unlock().await?;
+    assert_eq!(waiting.await??, ["test-0001-tenants"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_application_role_is_found_out_when_it_reaches_a_control_table() -> Result {
+    let (t, m) = migrated().await?;
+    m.unlock().await?;
+    let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
+    let c = Control::connect(t.owner_url()).await?;
+    let owner = std::env::var("ZN_TEST_PG_OWNER").unwrap_or_else(|_| "znova".to_owned());
+    assert!(!c.role_reaches_control_tables(&id(&app)).await?);
+    assert!(c.role_reaches_control_tables(&id(&owner)).await?);
+    let admin = Admin::connect(t.owner_url()).await?;
+    admin
+        .script(&format!("GRANT SELECT (name) ON zn_tenant TO {app}"))
+        .await?;
+    assert!(c.role_reaches_control_tables(&id(&app)).await?);
+    admin
+        .script(&format!(
+            "REVOKE SELECT (name) ON zn_tenant FROM {app}; GRANT INSERT ON zn_migration TO {app}"
+        ))
+        .await?;
+    assert!(c.role_reaches_control_tables(&id(&app)).await?);
+    admin
+        .script(&format!(
+            "REVOKE INSERT ON zn_migration FROM {app}; GRANT USAGE ON SEQUENCE zn_tenant__id__seq TO {app}"
+        ))
+        .await?;
+    assert!(c.role_reaches_control_tables(&id(&app)).await?);
+    admin
+        .script(&format!(
+            "REVOKE USAGE ON SEQUENCE zn_tenant__id__seq FROM {app}"
+        ))
+        .await?;
+    assert!(!c.role_reaches_control_tables(&id(&app)).await?);
+    let unknown = c
+        .role_reaches_control_tables(&id("zn_t_nobody"))
+        .await
+        .err();
+    assert_eq!(unknown.as_ref().and_then(|e| e.sqlstate()), Some("42704"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_pool_tells_its_role_and_the_control_connection_its_reach() -> Result {
+    let (t, m) = migrated().await?;
+    m.unlock().await?;
+    let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
+    t.db().ping().await?;
+    let role = t.db().role().await?;
+    assert_eq!(
+        (role.name.as_str(), role.superuser, role.bypass_rls),
+        (app.as_str(), false, false)
+    );
+    let owner = zn_sql::Db::connect(&zn_sql::DbConfig::new(t.owner_url())).await?;
+    assert!(owner.role().await?.superuser);
+    Control::connect(t.owner_url())
+        .await?
+        .check_hosts_readable()
+        .await?;
+    let denied = Control::connect(t.app_url())
+        .await?
+        .check_hosts_readable()
+        .await
+        .err();
+    assert_eq!(denied.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
+    Ok(())
+}

@@ -87,7 +87,7 @@ struct Inner {
     writers: usize,
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // The guarded data is a plain list of handles; a panic while holding it leaves it valid.
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -180,6 +180,19 @@ fn chain(e: &dyn std::error::Error) -> String {
         source = s.source();
     }
     out
+}
+
+/// The connected role, and whether it is a superuser or bypasses row-level security.
+const ROLE: &str = "SELECT current_user::text, r.rolsuper, r.rolbypassrls \
+     FROM pg_roles AS r WHERE r.rolname = current_user";
+
+/// The role a [`Db`] connects as ([`Db::role`]). Requests must run as a role that row-level security
+/// applies to: neither a superuser nor `BYPASSRLS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolRole {
+    pub name: String,
+    pub superuser: bool,
+    pub bypass_rls: bool,
 }
 
 /// The text of the tenant setting on a connection; empty or NULL when nothing is set.
@@ -275,6 +288,44 @@ impl Db {
             probe(&client).await?;
         }
         Ok(())
+    }
+
+    /// One round trip on the next reader, for readiness checks.
+    ///
+    /// # Errors
+    /// `ZN-S320` connection lost twice, `ZN-S321`.
+    pub async fn ping(&self) -> Result<(), DbError> {
+        let st = Statement {
+            sql: "SELECT true".to_owned(),
+            params: vec![],
+        };
+        self.read(&st).await.map(drop)
+    }
+
+    /// The role the pool connects as, and whether row-level security can apply to it.
+    ///
+    /// # Errors
+    /// `ZN-S320` connection lost twice, `ZN-S321`; `ZN-S322` when the answer has another shape.
+    pub async fn role(&self) -> Result<PoolRole, DbError> {
+        let st = Statement {
+            sql: ROLE.to_owned(),
+            params: vec![],
+        };
+        let rows = self.read(&st).await?;
+        match rows.first().map(Vec::as_slice) {
+            Some(
+                [
+                    Some(Value::Text(name)),
+                    Some(Value::Bool(superuser)),
+                    Some(Value::Bool(bypass)),
+                ],
+            ) => Ok(PoolRole {
+                name: name.clone(),
+                superuser: *superuser,
+                bypass_rls: *bypass,
+            }),
+            _ => Err(DbError::Decode("the pool role has no row".to_owned())),
+        }
     }
 
     /// Runs a scoped read on the next reader; a read is idempotent, so a closed connection is

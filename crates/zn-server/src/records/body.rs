@@ -1,0 +1,220 @@
+//! Reading request bodies with exact pointers: unknown keys are refused, so a typo is an error and
+//! never a silently ignored option.
+
+use serde_json::{Map, Value as Json};
+use zn_engine::manifest::OrderTerm;
+
+use crate::error::ApiError;
+
+pub type Object = Map<String, Json>;
+
+/// The body as an object holding only `allowed` keys.
+///
+/// # Errors
+/// `400 ZN-H402` for another JSON type or an unknown key.
+pub fn object<'a>(json: &'a Json, allowed: &[&str]) -> Result<&'a Object, ApiError> {
+    let Some(map) = json.as_object() else {
+        return Err(ApiError::shape("", "the body must be a JSON object"));
+    };
+    if let Some(key) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(
+            ApiError::shape(format!("/{}", escape(key)), format!("unknown key {key:?}"))
+                .fix(format!("use only: {}", allowed.join(", "))),
+        );
+    }
+    Ok(map)
+}
+
+/// A key as one JSON pointer segment (RFC 6901: `~` is `~0`, `/` is `~1`).
+#[must_use]
+pub fn escape(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
+}
+
+/// An optional whole number in `0..=u32::MAX`.
+///
+/// # Errors
+/// `400 ZN-H402` for anything else.
+pub fn opt_u32(map: &Object, key: &str) -> Result<Option<u32>, ApiError> {
+    match map.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                ApiError::shape(format!("/{key}"), "expected a whole number of at least 0")
+            }),
+    }
+}
+
+/// An optional boolean, `false` when absent.
+///
+/// # Errors
+/// `400 ZN-H402` for anything else.
+pub fn opt_bool(map: &Object, key: &str) -> Result<bool, ApiError> {
+    match map.get(key) {
+        None | Some(Json::Null) => Ok(false),
+        Some(Json::Bool(b)) => Ok(*b),
+        Some(_) => Err(ApiError::shape(format!("/{key}"), "expected true or false")),
+    }
+}
+
+/// An optional list of strings.
+///
+/// # Errors
+/// `400 ZN-H402` for anything else.
+pub fn opt_names<'a>(map: &'a Object, key: &str) -> Result<Option<Vec<&'a str>>, ApiError> {
+    let Some(v) = map.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(items) = v.as_array() else {
+        return Err(ApiError::shape(
+            format!("/{key}"),
+            "expected a list of field names",
+        ));
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            item.as_str()
+                .ok_or_else(|| ApiError::shape(format!("/{key}/{i}"), "expected a field name"))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// `order`: a list of `{"field": name, "desc"?: bool}`.
+///
+/// # Errors
+/// `400 ZN-H402` with the pointer of the first malformed term.
+pub fn order(map: &Object) -> Result<Vec<OrderTerm>, ApiError> {
+    let Some(v) = map.get("order").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = v.as_array() else {
+        return Err(ApiError::shape(
+            "/order",
+            "expected a list of {\"field\", \"desc\"} terms",
+        ));
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let at = format!("/order/{i}");
+            let term = item.as_object().ok_or_else(|| {
+                ApiError::shape(&at, "expected {\"field\": name, \"desc\": bool}")
+            })?;
+            if let Some(key) = term
+                .keys()
+                .find(|k| !matches!(k.as_str(), "field" | "desc"))
+            {
+                return Err(ApiError::shape(
+                    format!("{at}/{}", escape(key)),
+                    format!("unknown key {key:?}"),
+                ));
+            }
+            let field = term
+                .get("field")
+                .and_then(Json::as_str)
+                .ok_or_else(|| ApiError::shape(format!("{at}/field"), "expected a field name"))?;
+            let desc = match term.get("desc") {
+                None => false,
+                Some(Json::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(ApiError::shape(
+                        format!("{at}/desc"),
+                        "expected true or false",
+                    ));
+                }
+            };
+            Ok(OrderTerm {
+                field: field.to_owned(),
+                desc,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn pointer(r: Result<impl std::fmt::Debug, ApiError>) -> Option<String> {
+        r.err().and_then(|e| e.pointer)
+    }
+
+    #[test]
+    fn objects_refuse_unknown_keys() {
+        let body = json!({"limit": 2, "fliter": {}});
+        assert_eq!(
+            pointer(object(&body, &["limit", "filter"])),
+            Some("/fliter".into())
+        );
+        assert_eq!(
+            pointer(object(&json!({"a/b~": 1}), &[])),
+            Some("/a~1b~0".into())
+        );
+        assert_eq!(pointer(object(&json!([]), &[])), Some(String::new()));
+        assert!(object(&json!({"limit": 2}), &["limit"]).is_ok());
+    }
+
+    #[test]
+    fn scalars_and_lists_are_checked() {
+        let m = json!({"n": 5, "neg": -1, "big": 5_000_000_000_u64, "b": true, "s": "x",
+                       "names": ["a", "b"], "mixed": ["a", 1], "nul": null});
+        let m = m.as_object().cloned().unwrap_or_default();
+        assert_eq!(opt_u32(&m, "n").ok(), Some(Some(5)));
+        assert_eq!(opt_u32(&m, "nul").ok(), Some(None));
+        assert_eq!(opt_u32(&m, "none").ok(), Some(None));
+        assert_eq!(pointer(opt_u32(&m, "neg")), Some("/neg".into()));
+        assert_eq!(pointer(opt_u32(&m, "big")), Some("/big".into()));
+        assert_eq!(opt_bool(&m, "b").ok(), Some(true));
+        assert_eq!(opt_bool(&m, "none").ok(), Some(false));
+        assert_eq!(pointer(opt_bool(&m, "s")), Some("/s".into()));
+        assert_eq!(opt_names(&m, "names").ok(), Some(Some(vec!["a", "b"])));
+        assert_eq!(opt_names(&m, "nul").ok(), Some(None));
+        assert_eq!(pointer(opt_names(&m, "mixed")), Some("/mixed/1".into()));
+        assert_eq!(pointer(opt_names(&m, "s")), Some("/s".into()));
+    }
+
+    #[test]
+    fn order_terms_parse_with_pointers() {
+        let m = |v: Json| json!({"order": v}).as_object().cloned().unwrap_or_default();
+        let terms = order(&m(
+            json!([{"field": "name"}, {"field": "id", "desc": true}]),
+        ));
+        assert_eq!(
+            terms.ok(),
+            Some(vec![
+                OrderTerm {
+                    field: "name".into(),
+                    desc: false
+                },
+                OrderTerm {
+                    field: "id".into(),
+                    desc: true
+                }
+            ])
+        );
+        assert_eq!(order(&Object::new()).ok(), Some(vec![]));
+        assert_eq!(pointer(order(&m(json!("name")))), Some("/order".into()));
+        assert_eq!(pointer(order(&m(json!(["name"])))), Some("/order/0".into()));
+        assert_eq!(
+            pointer(order(&m(json!([{"field": 1}])))),
+            Some("/order/0/field".into())
+        );
+        assert_eq!(
+            pointer(order(&m(json!([{"field": "a", "desc": 1}])))),
+            Some("/order/0/desc".into())
+        );
+        assert_eq!(
+            pointer(order(&m(json!([{"field": "a", "dir": "up"}])))),
+            Some("/order/0/dir".into())
+        );
+    }
+}

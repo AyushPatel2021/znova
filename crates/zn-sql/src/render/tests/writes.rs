@@ -157,3 +157,37 @@ fn deletes() {
     q.ids.clear();
     assert_eq!(delete(&q), Err(RenderError::Empty("delete ids")));
 }
+
+#[test]
+fn deletes_links() {
+    let q = DeleteLinks {
+        tenant: TenantId(7),
+        table: id("demo_item__tags"),
+        source: id("source"),
+        target: id("target"),
+        source_id: 4,
+        target_ids: vec![9, 2],
+    };
+    let s = delete_links(&q).unwrap();
+    assert_eq!(
+        s.sql,
+        concat!(
+            r#"DELETE FROM "demo_item__tags" WHERE "tenant_id" = $1::int8"#,
+            r#" AND "source" = $2::int8 AND "target" = ANY($3::int8[])"#
+        )
+    );
+    assert_eq!(
+        s.params,
+        vec![
+            Some(Value::Int(7)),
+            Some(Value::Int(4)),
+            Some(Value::Text("{9,2}".into()))
+        ]
+    );
+    let mut q = q;
+    q.target_ids.clear();
+    assert_eq!(
+        delete_links(&q),
+        Err(RenderError::Empty("delete link targets"))
+    );
+}

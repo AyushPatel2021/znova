@@ -20,8 +20,9 @@
 use zn_sql::Ident;
 use zn_sql::IdentError;
 use zn_sql::ddl::{
-    AppRole, Check, Column, ColumnType, CreateTable, DdlOp, DefaultExpr, ForeignKey, Identity,
-    Index, Literal, NamedCheck, OnDelete, PrimaryKey, TENANT_COLUMN, TableColumn,
+    AppRole, Check, Column, ColumnType, CreateTable, DdlOp, DefaultExpr, ForeignKey,
+    FrameworkMigration, Identity, Index, Literal, NamedCheck, OnDelete, PrimaryKey, TENANT_COLUMN,
+    TableColumn,
 };
 
 /// Most code points of a login name.
@@ -30,17 +31,6 @@ pub const LOGIN_MAX_CHARS: usize = 254;
 const HASH_MAX_CHARS: u32 = 512;
 /// Most characters of a stored client prefix (`ffff:ffff:ffff:ffff::/64` has 24).
 const PREFIX_MAX_CHARS: u32 = 64;
-
-/// One step of the framework's own schema, applied once per database in list order.
-///
-/// ponytail: the server agent defines the identical `zn_sql::ddl::FrameworkMigration` in this batch;
-/// switch to it (and delete this one) when that lands on `main`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FrameworkMigration {
-    /// Stable, never reused: `auth-0001-credential`.
-    pub id: &'static str,
-    pub ops: Vec<DdlOp>,
-}
 
 /// Every name this crate puts into SQL, validated once.
 #[derive(Debug, Clone, PartialEq, Eq)]

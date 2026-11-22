@@ -10,13 +10,14 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-S3xx` | SQL rendering (`S301`-`S319`) and execution (`S320`-`S349`) |
 | `ZN-M0xx` | schema planning and migrations |
 | `ZN-T9xx` | test databases (`zn-testkit`, tests only) |
+| `ZN-H4xx` | HTTP server (`zn-server`): requests (`H400`-`H429`, `H499`) and startup (`H430`-`H449`) |
 | `ZN-A5xx` | authentication and sessions (`zn-auth`) |
 | `ZN-L6xx` | module logic (`zn-runtime`); each code also has an engine-neutral `logic.*` name |
 
 | Code | Meaning | Fix |
 |---|---|---|
 | `ZN-S301` | A read asks for more rows than `render::MAX_LIMIT` (10,000). | Page with keyset or offset; the engine caps `limit` before rendering. |
-| `ZN-S302` | A list that must not be empty is empty: select columns, insert or update rows, update columns, delete ids, or both groups and measures of an aggregate. | Skip the statement when there is nothing to do, or supply the missing list. |
+| `ZN-S302` | A list that must not be empty is empty: select columns, insert or update rows, update columns, delete ids, delete-link targets, or both groups and measures of an aggregate. | Skip the statement when there is nothing to do, or supply the missing list. |
 | `ZN-S303` | An insert or update row has a different number of values than the column list. | Build every row from the same column list; use `None` for NULL. |
 | `ZN-S304` | A name appears twice where it must be unique: a table alias inside one statement (an `Exists` alias shadowing an outer one), or a column in an insert or update list. | Give every table reference its own alias; list each column once. |
 | `ZN-S305` | `tenant_id` or `id` appears in an insert or update column list. | Leave them out: the renderer writes `tenant_id`, `id` comes from the sequence and keys updates. |
@@ -160,6 +161,35 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-M024` | A required reference uses `on_delete: set_null`. | Use restrict or cascade, or make it optional. |
 | `ZN-M025` | A unique constraint keeps its name but changes its fields. | Give the changed constraint a new name. |
 | `ZN-M060` | Check constraints cannot be planned until the filter compiler renders DDL checks. | Enforce it in a logic constraint for now. |
+| `ZN-H400` | 400: the request body is not valid JSON or cannot be read. | Send one JSON document; the message gives line and column. |
+| `ZN-H401` | 401: the request is not signed in, or its session belongs to another tenant than the host. | Sign in on this host (`/api/v1/auth/login`) and send the session cookie. |
+| `ZN-H402` | 400: the body does not have the expected shape: an unknown key, a missing key or a wrong JSON type (the pointer says where). | Follow the endpoint's shape in `zn_server::records`; remove unknown keys. |
+| `ZN-H403` | 403: the write would leave the record outside the caller's own create or update scope; it is rolled back. | Keep the values the access rules require (for example the owner or the state). |
+| `ZN-H404` | 404: no tenant is served at the request's host (unknown, malformed or inactive). There is no default tenant. | Use a host registered in `zn_tenant_host`, or register it. |
+| `ZN-H405` | 404: the model does not exist, or the caller has no right on it for this operation; the two look the same. | Check the model id (`<module>:<entity>`) and the caller's roles. |
+| `ZN-H406` | 404: the record does not exist, or the caller may not touch it; the two look the same. | Check the id; search first to find readable records. |
+| `ZN-H407` | 400: a field name is unknown, secret, or computed on read (pointer to it). | Use a readable stored field of the model. |
+| `ZN-H408` | 400: a field cannot be written: a system column, computed, read-only, `children` or a file. | Leave it out; write `children` through their own records, files through the files endpoint. |
+| `ZN-H409` | 422: a value does not fit its field (kind, length, enum key, decimal digits, date or instant form). | Send the value in the field's form; decimals, dates and instants are strings. |
+| `ZN-H410` | 422: a required field is missing or null. | Send a value for it. |
+| `ZN-H411` | 422: a referenced record does not exist or the caller cannot read it. | Reference a record the caller can read. |
+| `ZN-H412` | 400: a list in the body is longer than allowed (1000 ids, 8 group terms). | Split the request. |
+| `ZN-H413` | 413: the body is larger than `ZN_BODY_LIMIT_BYTES`. | Split the request. |
+| `ZN-H414` | 415: the body is not declared as JSON. | Send `Content-Type: application/json`. |
+| `ZN-H415` | 409: the record changed since the caller read it (version mismatch). | Read it again and repeat the change on the new version. |
+| `ZN-H416` | 409: a unique constraint is violated; the message is the constraint's own and the pointer names its first field. | Choose another value. |
+| `ZN-H417` | 409: the record cannot be deleted while other records still refer to it. | Remove or change those references first. |
+| `ZN-H418` | 404 or 405: no endpoint has this path, or it does not accept this method. | Check the path and method. |
+| `ZN-H419` | 503: the request ran past `ZN_REQUEST_TIMEOUT_MS` and was stopped (its transaction rolled back). | Narrow the request or retry later. |
+| `ZN-H420` | 503: the database does not answer (also the readiness check, which also fails for good once the background probe found a pooled connection carrying a session tenant, `ZN-S325`). | Retry later; check that Postgres runs; after a `ZN-S325` in the log, restart the process and fix the cause. |
+| `ZN-H421` | 403: a group key or a counted field is a reference whose records the caller cannot all read, so the groups or the count would reveal them (pointer to it). | Filter on the reference instead (a hidden record compares as empty), or group on another field. |
+| `ZN-H430` | Startup: a configuration variable is missing or malformed (the message names it). | Set the variable (see `zn_server::config::Config`). |
+| `ZN-H431` | Startup: framework migrations failed (the message names the entry), or two entries share an id. | Fix the database state the error names, then restart; applied entries stay applied. |
+| `ZN-H432` | Startup: the installed manifests file cannot be read or does not load (the first finding is shown). | Point `ZN_MANIFESTS` at a JSON list of manifests that passes `zn check`. |
+| `ZN-H433` | Startup: the listen address cannot be bound, the runtime cannot start, or serving stopped with an error. | Free the port or change `ZN_LISTEN`. |
+| `ZN-H434` | Startup: the application role holds a privilege on a control table (`zn_tenant`, `zn_tenant_host`, `zn_migration`), directly, through a column grant or a role it belongs to. | Revoke it (and any default privileges that granted it); only the control role and the owner may reach these tables. |
+| `ZN-H435` | Startup: the request pool (`ZN_DATABASE_URL`) connects as another role than `ZN_APP_ROLE`, or as a superuser or `BYPASSRLS` role, so row-level security would not filter it. | Connect as the application role, created `NOSUPERUSER NOBYPASSRLS` (see `dev/initdb/01-roles.sql`). |
+| `ZN-H499` | 500: an internal error; details are logged, never returned. | Report it with the time of the request. |
 | `ZN-L601` | `logic.timeout`: a logic call (or evaluating a module as it loads) ran past its CPU deadline and was interrupted; the runtime is discarded. | Make the logic batch-friendly (no per-row work that grows with the batch squared), or ask for a longer deadline on the call. |
 | `ZN-L602` | `logic.memory`: a logic runtime hit its memory limit; the runtime is discarded. | Process fewer rows per call, or build smaller intermediate arrays. |
 | `ZN-L603` | `logic.error`: the logic threw. The error carries the message and the stack with line and column in the module's TypeScript source. | Fix the logic at the position shown. |

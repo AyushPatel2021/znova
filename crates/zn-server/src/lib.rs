@@ -1,0 +1,244 @@
+//! The HTTP server of znova: wiring only, no business logic (`docs/structure.md` section 2).
+//!
+//! Layers, outermost first: hardening (security headers, the request deadline, the body limit), then
+//! for `/api/v1` the client address ([`zn_auth::http::ClientIp`]), the tenant layer (host to tenant,
+//! `404` for an unknown host), then the auth layer (inserts the `zn_auth::Principal`; plugged in
+//! through `protect`, [`with_auth`] in production, with the sign-in routes under `/api/v1/auth`), then
+//! the handlers, which turn the principal into a [`caller::Caller`] and go through `Compiler::scope`
+//! for every read and write. Health checks sit outside the tenant layer.
+//!
+//! Startup ([`serve`]): framework migrations on the owner connection, the control connection as the
+//! control role, a refusal to start when the application role can reach a control table, the
+//! installed manifests into a registry, the request pool as the application role, then serving until
+//! SIGTERM or Ctrl-C, letting requests in flight finish.
+
+pub mod caller;
+pub mod clock;
+pub mod config;
+pub mod error;
+pub mod harden;
+pub mod health;
+pub mod migrate;
+pub mod records;
+pub mod startup;
+pub mod state;
+pub mod tenant;
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request};
+use axum::middleware::{Next, from_fn, from_fn_with_state};
+use axum::response::Response;
+use axum::routing::get;
+use zn_auth::http::ClientIp;
+use zn_auth::{Auth, AuthConfig, AuthError, Principal, PrincipalSource};
+use zn_engine::manifest::Manifest;
+use zn_engine::physical::Catalog;
+use zn_engine::registry::Registry;
+use zn_sql::control::Control;
+use zn_sql::query::TenantId;
+use zn_sql::{Db, DbConfig, DbError};
+
+use crate::config::Config;
+pub use crate::startup::check_isolation;
+use crate::state::AppState;
+
+/// The application: health checks, and the record API under `/api/v1` behind the tenant layer and
+/// whatever `protect` adds (the auth layer and its routes). `protect` receives the API router with
+/// its state applied; without an auth layer every API request is `401`.
+pub fn app(
+    state: AppState,
+    deadline: Duration,
+    body_limit: usize,
+    protect: impl FnOnce(Router) -> Router,
+) -> Router {
+    let api = protect(records::routes().with_state(state.clone()))
+        .layer(from_fn_with_state(state.clone(), tenant::layer))
+        .layer(from_fn(client_ip));
+    Router::new()
+        .route("/health/live", get(health::live))
+        .route("/health/ready", get(health::ready))
+        .with_state(state)
+        .nest("/api/v1", api)
+        .fallback(harden::no_route)
+        .method_not_allowed_fallback(harden::no_method)
+        .layer(DefaultBodyLimit::max(body_limit))
+        .layer(from_fn_with_state(deadline, harden::layer))
+}
+
+/// A startup failure, with a stable code.
+#[derive(Debug)]
+pub enum StartError {
+    /// `ZN-H430`.
+    Config(config::ConfigError),
+    /// `ZN-H431`.
+    Migrate(migrate::MigrateError),
+    /// `ZN-H432`: the manifest file cannot be read or does not load.
+    Manifests(String),
+    /// `ZN-H433`: the listen address cannot be bound, or serving failed.
+    Serve(String),
+    /// `ZN-H434`: the application role (named) can reach a control table.
+    Exposed(String),
+    /// `ZN-H435`: the request pool connects as the wrong role, a superuser or a `BYPASSRLS` role.
+    PoolRole(String),
+    /// The sign-in machinery cannot start, with its own `ZN-A` code.
+    Auth(AuthError),
+    /// A database error with its own `ZN-S` code (the pool or control connection).
+    Db(DbError),
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(e) => e.fmt(f),
+            Self::Migrate(e) => e.fmt(f),
+            Self::Manifests(m) => {
+                write!(f, "ZN-H432: the installed manifests cannot be loaded: {m}")
+            }
+            Self::Serve(m) => write!(f, "ZN-H433: cannot serve: {m}"),
+            Self::Exposed(role) => write!(
+                f,
+                "ZN-H434: the application role {role:?} can reach a control table \
+                 (zn_tenant, zn_tenant_host or zn_migration); revoke it"
+            ),
+            Self::Db(e) => e.fmt(f),
+            Self::PoolRole(m) => write!(
+                f,
+                "ZN-H435: row-level security would not apply to the request pool: {m}"
+            ),
+            Self::Auth(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+/// The registry of the manifests in `text` (a JSON list).
+///
+/// # Errors
+/// `ZN-H432` with the first problem.
+pub fn load_registry(text: &str) -> Result<Registry, StartError> {
+    let manifests: Vec<Manifest> =
+        serde_json::from_str(text).map_err(|e| StartError::Manifests(e.to_string()))?;
+    // ponytail: physical names come from the installed catalog once module install (batch C) records
+    // it; until then every name is the derived one, which is what a fresh install creates.
+    Registry::load(&manifests, &Catalog::default()).map_err(|findings| {
+        let first = findings
+            .iter()
+            .find(|f| f.is_error())
+            .map_or_else(String::new, |f| {
+                format!("{} {}{}: {}", f.code, f.module, f.pointer, f.message)
+            });
+        StartError::Manifests(format!("{} finding(s); first: {first}", findings.len()))
+    })
+}
+
+/// Waits for SIGTERM or Ctrl-C.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {},
+        () = term => {},
+    }
+    tracing::info!("shutting down: finishing requests in flight");
+}
+
+/// Runs the server until a shutdown signal.
+///
+/// # Errors
+/// [`StartError`] when startup fails or serving stops with an error.
+pub async fn serve<S: PrincipalSource>(config: Config, source: S) -> Result<(), StartError> {
+    let lists = vec![
+        migrate::control(&config.control_role).map_err(StartError::Migrate)?,
+        zn_auth::framework_migrations(&config.app_role)
+            .map_err(|e| StartError::Migrate(e.into()))?,
+    ];
+    let applied = migrate::run(&config.admin_database_url, &lists)
+        .await
+        .map_err(StartError::Migrate)?;
+    tracing::info!(count = applied.len(), "framework migrations up to date");
+    let text = std::fs::read_to_string(&config.manifests)
+        .map_err(|e| StartError::Manifests(format!("{}: {e}", config.manifests.display())))?;
+    let registry = load_registry(&text)?;
+    let control = Control::connect(&config.control_database_url)
+        .await
+        .map_err(StartError::Db)?;
+    check_isolation(&control, &config.app_role).await?;
+    let mut db = DbConfig::new(config.database_url.clone());
+    db.readers = config.readers;
+    db.writers = config.writers;
+    let db = Db::connect(&db).await.map_err(StartError::Db)?;
+    startup::check_pool(&db, &config.app_role).await?;
+    let auth = Auth::new(db.clone(), source, AuthConfig::default()).map_err(StartError::Auth)?;
+    let state = AppState::new(db, control, registry, config.tenant_cache);
+    let watch = startup::watch_sessions(state.clone(), startup::SESSION_PROBE_EVERY);
+    let router = app(
+        state,
+        config.request_timeout,
+        config.body_limit,
+        with_auth(&auth),
+    );
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .map_err(|e| StartError::Serve(format!("{}: {e}", config.listen)))?;
+    tracing::info!(listen = %config.listen, "serving");
+    let served = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .map_err(|e| StartError::Serve(e.to_string()));
+    watch.abort();
+    served
+}
+
+/// The production `protect` hook for [`app`]: session authentication on every record route, and the
+/// sign-in routes (`POST /login`, `POST /logout`, `GET /me`) under `/auth`.
+pub fn with_auth<S: PrincipalSource>(auth: &Auth<S>) -> impl FnOnce(Router) -> Router + use<S> {
+    let auth = auth.clone();
+    move |records| auth.protect(records).nest("/auth", auth.routes())
+}
+
+/// Puts the client address into the request as a [`ClientIp`], from the socket.
+// ponytail: behind a trusted proxy, its forwarding header decides instead (deployment setting).
+async fn client_ip(mut req: Request, next: Next) -> Response {
+    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>().copied() {
+        req.extensions_mut().insert(ClientIp(addr.ip()));
+    }
+    next.run(req).await
+}
+
+/// The [`PrincipalSource`] of the plain binary until module `base` (users and roles) provides the
+/// real one: it knows no user, so every sign-in is refused like a wrong password.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoUsers;
+
+impl PrincipalSource for NoUsers {
+    fn load(
+        &self,
+        _db: &Db,
+        _tenant: TenantId,
+        _user: i64,
+    ) -> impl Future<Output = Result<Option<Principal>, DbError>> + Send {
+        std::future::ready(Ok(None))
+    }
+}

@@ -1,0 +1,403 @@
+//! Every request error carries its code, and a pointer into the body when one part of it is at fault;
+//! hardening headers are on every answer; framework migrations run once; the server refuses to start
+//! when the application role can reach a control table.
+mod common;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{Method, StatusCode, header};
+use common::{ACME, BETA, MANAGER, Result, Server, USER, err};
+use serde_json::{Value as Json, json};
+
+/// `[verb, body, status, code, pointer]` cases, each a bad `POST /api/v1/models/demo:item/<verb>`.
+const BAD_REQUESTS: &str = include_str!("fixtures/bad_requests.json");
+
+#[test]
+fn bodies_values_and_filters_point_at_the_fault() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let cases: Vec<(String, Json, u16, String, String)> = serde_json::from_str(BAD_REQUESTS)?;
+        for (verb, body, status, code, pointer) in &cases {
+            let answer = s.post(ACME, USER, "demo:item", verb, body).await?;
+            let expected = (
+                StatusCode::from_u16(*status)?,
+                code.as_str(),
+                Some(pointer.as_str()),
+            );
+            assert_eq!(err(&answer), expected, "{verb} {body}: {}", answer.1);
+        }
+        let ids: Vec<i64> = (1..=1001).collect();
+        let answer = s
+            .post(ACME, USER, "demo:item", "read", &json!({ "ids": ids }))
+            .await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::BAD_REQUEST, "ZN-H412", Some("/ids"))
+        );
+        Ok(())
+    })?
+}
+
+/// `PATCH demo:item/<id>` on acme as the plain user.
+async fn edit(s: &Server, id: i64, body: Json) -> Result<(StatusCode, Json)> {
+    s.patch(ACME, USER, "demo:item", id, &body).await
+}
+
+#[test]
+fn versions_and_unique_values_conflict() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let mail = json!({"title": "One", "email": "a@b.example"});
+        let id = s.create(ACME, USER, "demo:item", &mail).await?;
+        let answer = s
+            .post(
+                ACME,
+                USER,
+                "demo:item",
+                "records",
+                &json!({ "values": mail }),
+            )
+            .await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::CONFLICT, "ZN-H416", Some("/values/email"))
+        );
+        assert_eq!(answer.1["message"], "Email already used");
+        // Each tenant has its own unique space.
+        s.create(BETA, USER, "demo:item", &mail).await?;
+        let stale = edit(&s, id, json!({"version": 3, "values": {"title": "x"}})).await?;
+        assert_eq!(err(&stale), (StatusCode::CONFLICT, "ZN-H415", None));
+        let ok = edit(&s, id, json!({"version": 1, "values": {"title": "Uno"}})).await?;
+        assert_eq!(ok.0, StatusCode::OK, "{}", ok.1);
+        let again = edit(&s, id, json!({"version": 1, "values": {"title": "x"}})).await?;
+        assert_eq!(err(&again), (StatusCode::CONFLICT, "ZN-H415", None));
+        let other = s
+            .create(ACME, USER, "demo:item", &json!({"title": "Other"}))
+            .await?;
+        let taken = edit(
+            &s,
+            other,
+            json!({"version": 1, "values": {"email": "a@b.example"}}),
+        )
+        .await?;
+        assert_eq!(
+            err(&taken),
+            (StatusCode::CONFLICT, "ZN-H416", Some("/values/email"))
+        );
+        let empty = edit(&s, other, json!({"version": 1, "values": {}})).await?;
+        assert_eq!(
+            err(&empty),
+            (StatusCode::BAD_REQUEST, "ZN-H402", Some("/values"))
+        );
+        let unversioned = edit(&s, other, json!({"values": {"title": "y"}})).await?;
+        assert_eq!(
+            err(&unversioned),
+            (StatusCode::BAD_REQUEST, "ZN-H402", Some("/version"))
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_referenced_record_cannot_be_deleted() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let unit = s
+            .create(ACME, USER, "demo:unit", &json!({"code": "kg"}))
+            .await?;
+        s.create(
+            ACME,
+            USER,
+            "demo:item",
+            &json!({"title": "Weighed", "unit": unit}),
+        )
+        .await?;
+        let answer = s.delete(ACME, USER, "demo:unit", unit).await?;
+        assert_eq!(err(&answer), (StatusCode::CONFLICT, "ZN-H417", None));
+        let answer = s
+            .post(
+                ACME,
+                MANAGER,
+                "demo:unit",
+                "records",
+                &json!({"values": {"code": "kg"}}),
+            )
+            .await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::CONFLICT, "ZN-H416", Some("/values/code"))
+        );
+        // Deleting the group an item points to clears the reference (set null).
+        let group = s
+            .create(ACME, USER, "demo:group", &json!({"name": "G"}))
+            .await?;
+        let item = s
+            .create(
+                ACME,
+                USER,
+                "demo:item",
+                &json!({"title": "Grouped", "group": group}),
+            )
+            .await?;
+        assert_eq!(
+            s.delete(ACME, USER, "demo:group", group).await?.0,
+            StatusCode::NO_CONTENT
+        );
+        let (_, body) = s.get(ACME, USER, "demo:item", item).await?;
+        assert_eq!(body["record"]["group"], Json::Null);
+        Ok(())
+    })?
+}
+
+#[test]
+fn transport_errors_and_hardening_headers() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let search = "/api/v1/models/demo:item/search";
+        let raw = |content_type: Option<&'static str>, body: Vec<u8>| -> Result<Request<Body>> {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri(search)
+                .header(header::HOST, ACME)
+                .header("x-test-user", USER);
+            if let Some(t) = content_type {
+                req = req.header(header::CONTENT_TYPE, t);
+            }
+            Ok(req.body(Body::from(body))?)
+        };
+        let code = |a: &(StatusCode, axum::http::HeaderMap, Json)| {
+            (a.0, a.2["code"].as_str().map(str::to_owned))
+        };
+        let answer = s.send(raw(Some("text/plain"), b"{}".to_vec())?).await?;
+        assert_eq!(
+            code(&answer),
+            (StatusCode::UNSUPPORTED_MEDIA_TYPE, Some("ZN-H414".into()))
+        );
+        let answer = s
+            .send(raw(Some("application/json"), b"{\"a\":".to_vec())?)
+            .await?;
+        assert_eq!(
+            code(&answer),
+            (StatusCode::BAD_REQUEST, Some("ZN-H400".into()))
+        );
+        let answer = s
+            .send(raw(Some("application/json"), vec![b' '; 70 * 1024])?)
+            .await?;
+        assert_eq!(
+            code(&answer),
+            (StatusCode::PAYLOAD_TOO_LARGE, Some("ZN-H413".into()))
+        );
+        let (status, headers, body) = s
+            .send(raw(Some("application/json"), b"{}".to_vec())?)
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for (name, value) in [
+            ("x-content-type-options", "nosniff"),
+            ("x-frame-options", "DENY"),
+            ("cache-control", "no-store"),
+            ("referrer-policy", "no-referrer"),
+            ("content-type", "application/json"),
+        ] {
+            assert_eq!(
+                headers.get(name).and_then(|v| v.to_str().ok()),
+                Some(value),
+                "{name}"
+            );
+        }
+        assert!(headers.contains_key("content-security-policy"));
+        let answer = s
+            .call(Method::GET, ACME, "/nowhere", Some(USER), None)
+            .await?;
+        assert_eq!(err(&answer), (StatusCode::NOT_FOUND, "ZN-H418", None));
+        let answer = s
+            .call(Method::PUT, ACME, search, Some(USER), Some(&json!({})))
+            .await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::METHOD_NOT_ALLOWED, "ZN-H418", None)
+        );
+        let answer = s
+            .call(
+                Method::GET,
+                ACME,
+                "/api/v1/models/demo:item/records/abc",
+                Some(USER),
+                None,
+            )
+            .await?;
+        assert_eq!(err(&answer), (StatusCode::NOT_FOUND, "ZN-H406", None));
+        Ok(())
+    })?
+}
+
+#[test]
+fn framework_migrations_run_once_and_share_the_planner_lock_timeout() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let lists = vec![zn_server::migrate::control(&common::control_role()?)?];
+        assert_eq!(
+            zn_server::migrate::run(s.db.owner_url(), &lists).await?,
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            zn_server::migrate::LOCK_TIMEOUT_MS,
+            zn_schema::LOCK_TIMEOUT_MS
+        );
+        let doubled = vec![
+            zn_server::migrate::control(&common::control_role()?)?,
+            zn_server::migrate::control(&common::control_role()?)?,
+        ];
+        let e = zn_server::migrate::run(s.db.owner_url(), &doubled)
+            .await
+            .err();
+        assert!(e.is_some_and(|e| e.to_string().starts_with("ZN-H431")));
+        Ok(())
+    })?
+}
+
+#[test]
+fn an_application_role_that_reaches_a_control_table_stops_the_start() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let control = zn_sql::control::Control::connect(&common::control_url(&s.db)?).await?;
+        let app = common::app_role()?;
+        zn_server::check_isolation(&control, &app).await?;
+        for grant in [
+            "GRANT SELECT ON zn_tenant_host TO",
+            "GRANT SELECT (name) ON zn_tenant TO",
+        ] {
+            s.owner(&format!("{grant} \"{}\"", app.ident().as_str()))
+                .await?;
+            let e = zn_server::check_isolation(&control, &app).await.err();
+            assert!(
+                e.as_ref()
+                    .is_some_and(|e| e.to_string().starts_with("ZN-H434")),
+                "{grant}: {e:?}"
+            );
+        }
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_role_the_application_role_may_switch_to_counts_as_its_own() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let control = zn_sql::control::Control::connect(&common::control_url(&s.db)?).await?;
+        let app = common::app_role()?;
+        let app = app.ident().as_str();
+        // A role of this process only: membership is cluster-wide, its grant lives in this database.
+        let side = format!("zn_t_side_{}", std::process::id());
+        s.owner(&format!(
+            "DROP ROLE IF EXISTS {side}; CREATE ROLE {side} NOLOGIN; \
+             GRANT SELECT ON zn_tenant TO {side}; GRANT {side} TO \"{app}\""
+        ))
+        .await?;
+        let found = zn_server::check_isolation(&control, &common::app_role()?).await;
+        s.owner(&format!(
+            "REVOKE {side} FROM \"{app}\"; REVOKE SELECT ON zn_tenant FROM {side}; DROP ROLE {side}"
+        ))
+        .await?;
+        let e = found.err();
+        assert!(
+            e.as_ref()
+                .is_some_and(|e| e.to_string().starts_with("ZN-H434")),
+            "{e:?}"
+        );
+        zn_server::check_isolation(&control, &common::app_role()?).await?;
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_pool_that_row_level_security_would_not_filter_stops_the_start() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let app = common::app_role()?;
+        zn_server::startup::check_pool(s.db.db(), &app).await?;
+        let owner = zn_sql::Db::connect(&zn_sql::DbConfig::new(s.db.owner_url())).await?;
+        let control = common::control_role()?;
+        for (db, role) in [(&owner, &app), (s.db.db(), &control)] {
+            let e = zn_server::startup::check_pool(db, role).await.err();
+            assert!(
+                e.as_ref()
+                    .is_some_and(|e| e.to_string().starts_with("ZN-H435")),
+                "{e:?}"
+            );
+        }
+        Ok(())
+    })?
+}
+
+#[test]
+fn readiness_is_cheap_and_ends_once_the_pool_is_found_unsafe() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let ready = || s.call(Method::GET, ACME, "/health/ready", None, None);
+        assert_eq!(ready().await?.0, StatusCode::OK);
+        // A clean pool stays in service.
+        zn_server::startup::probe_sessions(&s.state).await;
+        assert_eq!(ready().await?.0, StatusCode::OK);
+        s.state.mark_unsafe();
+        let answer = ready().await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::SERVICE_UNAVAILABLE, "ZN-H420", None)
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_migration_waits_out_busy_tables_in_short_tries() -> Result {
+    use zn_server::migrate::{Retry, run_with};
+    use zn_sql::admin::Admin;
+    use zn_sql::ddl::{CommentOn, DdlOp, FrameworkMigration, SqlText};
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let note = |id| -> Result<Vec<FrameworkMigration>> {
+            Ok(vec![FrameworkMigration {
+                id,
+                ops: vec![DdlOp::Comment {
+                    on: CommentOn::Table(zn_sql::Ident::new("zn_tenant")?),
+                    text: SqlText::new("tenants").ok_or("comment text")?,
+                }],
+            }])
+        };
+        let holder = Admin::connect(s.db.owner_url()).await?;
+        holder
+            .script("BEGIN; LOCK TABLE zn_tenant IN ACCESS EXCLUSIVE MODE")
+            .await?;
+        let once = Retry {
+            attempts: 1,
+            first_delay: std::time::Duration::from_millis(10),
+            max_delay: std::time::Duration::from_millis(10),
+        };
+        let e = run_with(s.db.owner_url(), &[note("test-0001-busy")?], 50, once)
+            .await
+            .err();
+        assert!(
+            e.as_ref().is_some_and(|e| e.to_string().contains("55P03")),
+            "{e:?}"
+        );
+        let patient = Retry {
+            attempts: 20,
+            first_delay: std::time::Duration::from_millis(20),
+            max_delay: std::time::Duration::from_millis(100),
+        };
+        let release = async {
+            Admin::connect(s.db.owner_url())
+                .await?
+                .script("SELECT pg_sleep(0.3)")
+                .await?;
+            holder.script("COMMIT").await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let lists = [note("test-0001-busy")?];
+        let (applied, released) =
+            tokio::join!(run_with(s.db.owner_url(), &lists, 50, patient), release);
+        released?;
+        assert_eq!(applied?, ["test-0001-busy"]);
+        Ok(())
+    })?
+}

@@ -55,5 +55,5 @@ pub trait PrincipalSource: Send + Sync + 'static {
 pub use config::AuthConfig;
 pub use error::{AuthError, LoginRule, PasswordRule};
 pub use limiter::{Limiter, Rate};
-pub use schema::{FrameworkMigration, LOGIN_MAX_CHARS, framework_migrations};
+pub use schema::{LOGIN_MAX_CHARS, framework_migrations};
 pub use service::{Auth, SignedIn, normalize_login};

@@ -41,11 +41,16 @@ znova/
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
-    zn-server/                  ● binary: HTTP/WebSocket wiring only, no business logic
+    zn-server/                  ● HTTP wiring only, no business logic: config from env, the framework-
+                                  migration runner (control + auth lists), startup checks (control
+                                  isolation, pool role) and the background session probe,
+                                  tenant layer, zn-auth wiring (`/api/v1/auth`), record API,
+                                  hardening, health
     zn-cli/                     ● `zn`: new, build, check, test, plan, migrate, docs, import, mcp
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
-                                  renderer, DDL, `Db` (tenant-scoped reads, write transactions), `admin`
+                                  renderer, DDL, `Db` (tenant-scoped reads, write transactions), `control`
+                                  (tenants, hosts; `control::migrator`: ledger, lock), `admin`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
     zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`
     zn-testkit/                 ● template databases, `TestDb` clone per test (dev-dependency only)

@@ -173,6 +173,8 @@ pub enum CommentOn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DdlOp {
     CreateTable(CreateTable),
+    /// A framework control table: no tenant, no row-level security, no application-role grant.
+    CreateControlTable(CreateControlTable),
     /// `(tenant_id, source, target)`, all `bigint NOT NULL`, primary key `primary_key` over all three,
     /// with row-level security and table grants like [`CreateTable`].
     CreateLinkTable {
@@ -257,7 +259,9 @@ impl DdlOp {
     #[must_use]
     pub fn lock(&self) -> Lock {
         match self {
-            Self::CreateTable(_) | Self::CreateLinkTable { .. } => Lock::NewObject,
+            Self::CreateTable(_) | Self::CreateControlTable(_) | Self::CreateLinkTable { .. } => {
+                Lock::NewObject
+            }
             Self::CreateIndex(_)
             | Self::DropIndex { .. }
             | Self::ValidateConstraint { .. }
@@ -298,4 +302,31 @@ pub fn script<'a>(
         out.push_str(";\n");
     }
     out
+}
+
+/// A framework control table (`docs/decisions.md` section 7.1), such as `zn_tenant`: it describes
+/// tenants rather than belonging to one, so it has no `tenant_id`, no row-level security and no grant
+/// to the application role. It renders the table, `REVOKE ALL ... FROM PUBLIC`, then the grants of
+/// `control_role` when one is set: `SELECT, INSERT, UPDATE, DELETE` on the table and `USAGE, SELECT` on
+/// its identity sequence. Default privileges granted to the application role would still reach it, so
+/// a deployment never sets any (the planner grants explicitly).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateControlTable {
+    pub table: Ident,
+    pub columns: Vec<TableColumn>,
+    pub primary_key: PrimaryKey,
+    pub checks: Vec<NamedCheck>,
+    /// The role that serves control lookups when it does not own the table; `None` leaves access to
+    /// the owner alone.
+    pub control_role: Option<AppRole>,
+}
+
+/// One entry of a framework migration list: a stable id, recorded once applied and never reused, and
+/// its ops in order. Each crate that owns framework tables publishes an ordered list (the server its
+/// control tables, `zn_auth::framework_migrations` its own); the server runner applies the entries not
+/// yet recorded, under an advisory lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameworkMigration {
+    pub id: &'static str,
+    pub ops: Vec<DdlOp>,
 }

@@ -1,0 +1,42 @@
+//! Health checks for load balancers and orchestrators; they need no tenant and no sign-in.
+//!
+//! - `GET /health/live`: the process answers (`200 {"status": "live"}`).
+//! - `GET /health/ready`: one pooled reader and the control connection answer, and the background
+//!   session probe has not marked the pool unsafe (`200 {"status": "ready"}`); otherwise
+//!   `503 ZN-H420`. Two round trips, cheap enough for frequent probes.
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::Response;
+use serde_json::json;
+
+use crate::error::{ApiError, code, json as respond};
+use crate::state::AppState;
+
+pub async fn live() -> Response {
+    respond(StatusCode::OK, &json!({"status": "live"}))
+}
+
+pub async fn ready(State(state): State<AppState>) -> Response {
+    let checked = if state.is_unsafe() {
+        Err("the pool was found unsafe".to_owned())
+    } else {
+        match state.db().ping().await {
+            Ok(()) => state.control().ping().await.map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        }
+    };
+    match checked {
+        Ok(()) => respond(StatusCode::OK, &json!({"status": "ready"})),
+        Err(e) => {
+            tracing::warn!(error = %e, "not ready");
+            let body = ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                code::UNAVAILABLE,
+                "not ready: the database does not answer",
+            )
+            .body();
+            respond(StatusCode::SERVICE_UNAVAILABLE, &body)
+        }
+    }
+}

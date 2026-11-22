@@ -1,0 +1,196 @@
+//! The generic record API: search, read, count, group, create, update and delete on every model, all
+//! through `Compiler::scope` with the caller's roles (`docs/decisions.md` section 7). A model or record
+//! the caller may not touch looks exactly like one that does not exist.
+//!
+//! ```text
+//! POST   /api/v1/models/{model}/search        {filter?, order?, fields?, limit?, offset?}
+//! POST   /api/v1/models/{model}/read          {ids, fields?}
+//! POST   /api/v1/models/{model}/count         {filter?, exact?}
+//! POST   /api/v1/models/{model}/group         {filter?, group_by, measures?, limit?}
+//! POST   /api/v1/models/{model}/records       {values}
+//! GET    /api/v1/models/{model}/records/{id}
+//! PATCH  /api/v1/models/{model}/records/{id}  {version, values}
+//! DELETE /api/v1/models/{model}/records/{id}
+//! ```
+
+mod body;
+mod changes;
+mod fields;
+mod group;
+mod links;
+mod read;
+mod values;
+mod write;
+
+use axum::Router;
+use axum::routing::{get, post};
+use zn_engine::compile::{Access, Compiler, ROOT_ALIAS, Scope};
+use zn_engine::registry::{Model, ModelRef, Operation};
+use zn_sql::Ident;
+use zn_sql::query::{Col, Cond, TableRef, Value};
+
+use crate::caller::Caller;
+use crate::error::ApiError;
+use crate::state::AppState;
+
+/// Rows a search returns when the caller sets no limit.
+pub const DEFAULT_LIMIT: u32 = 80;
+/// Most ids one request may list (`read`, a `ref_many` value).
+pub const MAX_IDS: usize = 1000;
+/// Counts stop here unless the caller asks for an exact count (`docs/decisions.md` section 3).
+pub const COUNT_CAP: u32 = 10_000;
+
+/// The record routes, to nest under `/api/v1`.
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/models/{model}/search", post(read::search))
+        .route("/models/{model}/read", post(read::read_many))
+        .route("/models/{model}/count", post(read::count))
+        .route("/models/{model}/group", post(group::group))
+        .route("/models/{model}/records", post(write::create))
+        .route(
+            "/models/{model}/records/{id}",
+            get(read::read_one)
+                .patch(write::update)
+                .delete(write::delete),
+        )
+}
+
+/// A name this crate builds; an error only if a framework invariant broke.
+pub(crate) fn ident(name: &str) -> Result<Ident, ApiError> {
+    Ident::new(name).map_err(|e| ApiError::internal(&format!("name {name:?}: {e}")))
+}
+
+/// `<root alias>.<column>`.
+pub(crate) fn col(column: &Ident) -> Result<Col, ApiError> {
+    Ok(Col {
+        alias: ident(ROOT_ALIAS)?,
+        column: column.clone(),
+    })
+}
+
+/// A system column (`id`, `version`, ...) of the root table.
+pub(crate) fn sys(name: &str) -> Result<Col, ApiError> {
+    col(&ident(name)?)
+}
+
+/// The model's table as the statement root.
+pub(crate) fn root(model: &Model) -> Result<TableRef, ApiError> {
+    Ok(TableRef {
+        table: model.table.clone(),
+        alias: ident(ROOT_ALIAS)?,
+    })
+}
+
+/// `<root>.<column> IN (ids)`.
+pub(crate) fn id_in(column: Col, ids: &[i64]) -> Cond {
+    Cond::In {
+        col: column,
+        values: ids.iter().map(|i| Value::Int(*i)).collect(),
+        negated: false,
+    }
+}
+
+/// `<root>.id = id`.
+pub(crate) fn id_is(id: i64) -> Result<Cond, ApiError> {
+    Ok(Cond::Cmp {
+        col: sys("id")?,
+        op: zn_sql::query::CmpOp::Eq,
+        value: Value::Int(id),
+    })
+}
+
+/// The model named in the path. Unknown is `404 ZN-H405`, like a model the caller has no right on.
+pub(crate) fn model<'a>(state: &'a AppState, id: &str) -> Result<&'a Model, ApiError> {
+    state
+        .registry()
+        .model(id)
+        .ok_or_else(|| ApiError::no_model(id))
+}
+
+/// The rows of `model` the caller may `op`, narrowed by the caller's JSON `filter`. No right is
+/// `404 ZN-H405`; filter problems keep their `ZN-F2xx` code with pointers under `/filter`.
+pub(crate) fn scope(
+    state: &AppState,
+    caller: &Caller,
+    model: &Model,
+    op: Operation,
+    filter: Option<&serde_json::Value>,
+) -> Result<Scope, ApiError> {
+    let filter = filter.filter(|f| !f.is_null());
+    let mut compiler = Compiler::new(state.registry(), &caller.ctx);
+    match compiler.scope_json(model.handle(), &caller.roles, op, filter) {
+        Ok(Access::Allow(scope)) => Ok(scope),
+        Ok(Access::Deny) => Err(ApiError::no_model(&model.id)),
+        Err(errors) => Err(ApiError::compile(&errors, "/filter")),
+    }
+}
+
+/// [`scope`] without a caller filter for a related model: `None` when the caller has no right on it.
+pub(crate) fn related_scope(
+    state: &AppState,
+    caller: &Caller,
+    model: ModelRef,
+    op: Operation,
+) -> Result<Option<Scope>, ApiError> {
+    let mut compiler = Compiler::new(state.registry(), &caller.ctx);
+    match compiler.access(model, &caller.roles, op) {
+        Ok(Access::Allow(scope)) => Ok(Some(scope)),
+        Ok(Access::Deny) => Ok(None),
+        Err(errors) => Err(ApiError::compile(&errors, "")),
+    }
+}
+
+/// A record id from the path; anything but a positive whole number is a record that does not exist.
+pub(crate) fn path_id(id: &str) -> Result<i64, ApiError> {
+    match id.parse::<i64>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(ApiError::new(
+            axum::http::StatusCode::NOT_FOUND,
+            crate::error::code::NO_RECORD,
+            "record is not found",
+        )),
+    }
+}
+
+/// The registry of `tests/fixtures/demo.json`, for unit tests.
+#[cfg(test)]
+pub(crate) fn demo() -> zn_engine::registry::Registry {
+    match crate::load_registry(include_str!("../../tests/fixtures/demo.json")) {
+        Ok(r) => r,
+        Err(e) => panic!("the demo fixture must load: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_ids_are_positive_numbers() {
+        assert_eq!(path_id("12").ok(), Some(12));
+        for bad in ["0", "-1", "x", "", "1.5", "99999999999999999999"] {
+            assert_eq!(path_id(bad).err().map(|e| e.code), Some("ZN-H406"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn helpers_build_root_columns() {
+        let c = sys("version").map_err(|e| e.message);
+        assert_eq!(
+            c.map(|c| (c.alias.as_str().to_owned(), c.column.as_str().to_owned())),
+            Ok(("t0".into(), "version".into()))
+        );
+        assert_eq!(ident("bad name").err().map(|e| e.code), Some("ZN-H499"));
+        let cond = id_in(
+            Col {
+                alias: Ident::new("t0").unwrap_or_else(|e| panic!("{e}")),
+                column: Ident::new("id").unwrap_or_else(|e| panic!("{e}")),
+            },
+            &[3],
+        );
+        assert!(
+            matches!(cond, Cond::In { values, negated: false, .. } if values == [Value::Int(3)])
+        );
+    }
+}

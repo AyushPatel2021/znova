@@ -8,7 +8,7 @@ use tokio_postgres::Client;
 
 use super::{Inner, Row, execute, lock, open, run};
 use crate::error::{DbError, RenderError};
-use crate::query::{Aggregate, Delete, Insert, Select, Statement, TenantId, Update};
+use crate::query::{Aggregate, Delete, DeleteLinks, Insert, Select, Statement, TenantId, Update};
 use crate::render;
 
 /// An open transaction for one tenant, on a connection no one else uses until it ends.
@@ -175,6 +175,14 @@ impl Tx {
         client.batch_execute(verb).await?;
         self.inner.give_back([client]);
         Ok(())
+    }
+
+    /// Removes links of a `ref_many` field; returns how many existed.
+    ///
+    /// # Errors
+    /// As [`Tx::select`].
+    pub async fn delete_links(&self, q: &DeleteLinks) -> Result<u64, DbError> {
+        self.count(q.tenant, render::delete_links(q)).await
     }
 }
 
