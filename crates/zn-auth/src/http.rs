@@ -280,6 +280,7 @@ pub fn principal_json(p: &Principal) -> Value {
         "roles": p.roles,
         "company": p.company,
         "companies": p.companies,
+        "tz": p.tz,
     })
 }
 

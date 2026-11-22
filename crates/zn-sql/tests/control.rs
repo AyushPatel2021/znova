@@ -248,8 +248,23 @@ async fn the_pool_tells_its_role_and_the_control_connection_its_reach() -> Resul
         (role.name.as_str(), role.superuser, role.bypass_rls),
         (app.as_str(), false, false)
     );
+    assert_eq!(
+        role.escalation, None,
+        "zn_app reaches no owner or superuser"
+    );
     let owner = zn_sql::Db::connect(&zn_sql::DbConfig::new(t.owner_url())).await?;
-    assert!(owner.role().await?.superuser);
+    let owner_role = owner.role().await?;
+    assert!(owner_role.superuser);
+    assert_eq!(
+        owner_role.escalation.as_deref(),
+        Some(owner_role.name.as_str())
+    );
+    // Time zones come from the server's time-zone data; names only, never abbreviations.
+    assert_eq!(t.db().zone_offset("UTC").await?, Some(0));
+    let tokyo = t.db().zone_offset("Asia/Tokyo").await?;
+    assert_eq!(tokyo, Some(9 * 3600));
+    assert_eq!(t.db().zone_offset("Nowhere/Atlantis").await?, None);
+    assert_eq!(t.db().zone_offset("XYZ+3").await?, None);
     Control::connect(t.owner_url())
         .await?
         .check_hosts_readable()

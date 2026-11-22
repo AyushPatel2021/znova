@@ -1,7 +1,7 @@
 //! The caller of a request: the [`Principal`] the auth layer inserted, its expanded role set and the
 //! `Ctx` filters resolve against (`docs/decisions.md` section 7.1: nothing else builds a `Ctx`).
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use axum::extract::FromRequestParts;
 use axum::http::StatusCode;
@@ -24,18 +24,23 @@ pub struct Caller {
 }
 
 impl Caller {
-    /// The caller for `principal` today.
+    /// The caller for `principal` at `now`, whose time zone is `offset` seconds from UTC now.
     #[must_use]
-    pub fn new(registry: &Registry, principal: Principal, now: SystemTime) -> Self {
+    pub fn new(registry: &Registry, principal: Principal, now: SystemTime, offset: i32) -> Self {
         let roles = registry.role_set(principal.roles.iter().map(String::as_str));
+        let shift = Duration::from_secs(u64::from(offset.unsigned_abs()));
+        let local = if offset >= 0 {
+            now.checked_add(shift)
+        } else {
+            now.checked_sub(shift)
+        };
         let ctx = Ctx {
             user: principal.user,
             company: principal.company,
             companies: principal.companies.clone(),
             tenant: principal.tenant.0,
-            // ponytail: the user's time zone from module `base`; until then every user is on UTC.
-            today: clock::date(now),
-            utc_offset_minutes: 0,
+            today: clock::date(local.unwrap_or(now)),
+            utc_offset_minutes: i16::try_from(offset / 60).unwrap_or(0),
         };
         Self {
             principal,
@@ -66,12 +71,28 @@ impl FromRequestParts<AppState> for Caller {
         parts: &mut Parts,
         state: &AppState,
     ) -> impl Future<Output = Result<Self, ApiError>> + Send {
-        std::future::ready(Self::from_parts(parts, state.registry()))
+        let principal = Self::principal(parts);
+        let state = state.clone();
+        async move {
+            let principal = principal?;
+            let offset = state
+                .zones()
+                .offset(state.db(), &principal.tz)
+                .await?
+                .unwrap_or(0);
+            Ok(Self::new(
+                state.registry(),
+                principal,
+                SystemTime::now(),
+                offset,
+            ))
+        }
     }
 }
 
 impl Caller {
-    fn from_parts(parts: &Parts, registry: &Registry) -> Result<Self, ApiError> {
+    /// The principal of the request when it belongs to the host's tenant.
+    fn principal(parts: &Parts) -> Result<Principal, ApiError> {
         let tenant = parts.extensions.get::<TenantId>().copied();
         let Some(principal) = parts.extensions.get::<Principal>().cloned() else {
             return Err(not_signed_in());
@@ -84,7 +105,7 @@ impl Caller {
             );
             return Err(not_signed_in());
         }
-        Ok(Self::new(registry, principal, SystemTime::now()))
+        Ok(principal)
     }
 }
 
@@ -103,6 +124,7 @@ mod tests {
             roles: vec!["demo:none".into()],
             company: 2,
             companies: vec![2, 3],
+            tz: zn_auth::UTC.to_owned(),
         }
     }
 
@@ -120,12 +142,7 @@ mod tests {
 
     #[test]
     fn only_a_principal_of_the_hosts_tenant_is_a_caller() {
-        let reg = Registry::default();
-        let code = |p: &Parts| {
-            Caller::from_parts(p, &reg)
-                .map(|c| c.ctx.user)
-                .map_err(|e| e.code)
-        };
+        let code = |p: &Parts| Caller::principal(p).map(|c| c.user).map_err(|e| e.code);
         assert_eq!(code(&parts(Some(TenantId(9)), Some(principal()))), Ok(4));
         let refused = Err(code::NOT_SIGNED_IN);
         assert_eq!(
@@ -150,7 +167,7 @@ mod tests {
     fn the_ctx_comes_from_the_principal() {
         let principal = principal();
         let now = UNIX_EPOCH + Duration::from_secs(86_400 * 3 + 5);
-        let c = Caller::new(&Registry::default(), principal, now);
+        let c = Caller::new(&Registry::default(), principal.clone(), now, 0);
         assert_eq!(
             (
                 c.ctx.user,
@@ -164,5 +181,16 @@ mod tests {
         assert_eq!(c.ctx.utc_offset_minutes, 0);
         assert_eq!(c.tenant(), TenantId(9));
         assert_eq!(c.roles, RoleSet::default());
+        // Five seconds into day 3 UTC is still day 2 an hour west, and the offset is in minutes.
+        let west = Caller::new(&Registry::default(), principal.clone(), now, -3600);
+        assert_eq!(
+            (west.ctx.today.to_string(), west.ctx.utc_offset_minutes),
+            ("1970-01-03".to_owned(), -60)
+        );
+        let east = Caller::new(&Registry::default(), principal, now, 5 * 3600 + 1800);
+        assert_eq!(
+            (east.ctx.today.to_string(), east.ctx.utc_offset_minutes),
+            ("1970-01-04".to_owned(), 330)
+        );
     }
 }

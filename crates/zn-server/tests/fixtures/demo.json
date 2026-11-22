@@ -67,7 +67,7 @@
          {"name": "score", "stable_id": 17, "label": "Score", "help": "Computed when read",
           "type": {"kind": "int"}, "compute": {"function": "score", "depends": ["weight"]}},
          {"name": "total", "stable_id": 18, "label": "Total", "help": "Stored compute",
-          "type": {"kind": "int"}, "compute": {"function": "total", "depends": ["weight"], "store": true}},
+          "type": {"kind": "int"}, "compute": {"function": "total", "depends": ["group", "weight"], "store": true}},
          {"name": "code", "stable_id": 19, "label": "Code", "help": "Set by the system",
           "type": {"kind": "string"}, "readonly": true, "pii": false},
          {"name": "token", "stable_id": 20, "label": "Token", "help": "A secret value",

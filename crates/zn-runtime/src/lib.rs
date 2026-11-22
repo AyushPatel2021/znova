@@ -42,6 +42,7 @@ mod engine;
 mod error;
 mod pool;
 mod quickjs;
+mod source_map;
 
 pub use batch::{
     Batch, Children, Column, ColumnType, Values, bitmap_len, get_bit, is_field_name, set_bit,
@@ -56,6 +57,7 @@ pub use error::{
 };
 pub use pool::{ModuleKey, Pool, PoolConfig};
 pub use quickjs::{Instance as QuickJsInstance, QuickJs};
+pub use source_map::SourceMap;
 
 /// The global names logic may see, sorted: ES2023 standard objects minus the nondeterministic,
 /// asynchronous and code-from-string ones, plus our host set (`host`). Part of the engine-neutral

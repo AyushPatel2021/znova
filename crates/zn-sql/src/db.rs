@@ -184,8 +184,23 @@ fn chain(e: &dyn std::error::Error) -> String {
 
 /// The connected role, whether it is a superuser or bypasses row-level security, and the role the
 /// session logged in as (which differs when the connection switched roles, e.g. `options=-c role=`).
-const ROLE: &str = "SELECT current_user::text, r.rolsuper, r.rolbypassrls, session_user::text \
+/// The pool's role, and the first role it is a member of (or is) through which row-level security
+/// could be switched off: a superuser, a `BYPASSRLS` role, the database owner, or the owner of a table
+/// or other relation outside the system schemas (an owner may `ALTER TABLE ... NO FORCE ROW LEVEL
+/// SECURITY`). `MEMBER` counts every membership, with or without `INHERIT` or `SET`, since `SET ROLE`
+/// at run time is enough.
+const ROLE: &str = "SELECT current_user::text, r.rolsuper, r.rolbypassrls, session_user::text, \
+     (SELECT min(m.rolname)::text FROM pg_roles AS m \
+      WHERE pg_has_role(r.oid, m.oid, 'MEMBER') \
+      AND (m.rolsuper OR m.rolbypassrls \
+       OR EXISTS (SELECT 1 FROM pg_database AS d WHERE d.datname = current_database() AND d.datdba = m.oid) \
+       OR EXISTS (SELECT 1 FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace \
+                  WHERE c.relowner = m.oid AND n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'))) \
      FROM pg_roles AS r WHERE r.rolname = current_user";
+
+/// The offset of one time zone now, in whole seconds.
+const ZONE: &str = "SELECT EXTRACT(EPOCH FROM z.utc_offset)::int4 FROM pg_timezone_names AS z \
+     WHERE z.name = $1";
 
 /// The role a [`Db`] connects as ([`Db::role`]). Requests must run as a role that row-level security
 /// applies to: neither a superuser nor `BYPASSRLS`.
@@ -196,6 +211,10 @@ pub struct PoolRole {
     pub bypass_rls: bool,
     /// The login role (`session_user`); equal to `name` unless the connection switched roles.
     pub session: String,
+    /// A role through which this one could escape row-level security, when there is one: a
+    /// superuser, `BYPASSRLS` role, the database owner or a table owner that it is a member of (and
+    /// could `SET ROLE` to at run time), or `name` itself when it owns the database or a table.
+    pub escalation: Option<String>,
 }
 
 /// The text of the tenant setting on a connection; empty or NULL when nothing is set.
@@ -322,14 +341,42 @@ impl Db {
                     Some(Value::Bool(superuser)),
                     Some(Value::Bool(bypass)),
                     Some(Value::Text(session)),
+                    escalation,
                 ],
             ) => Ok(PoolRole {
                 name: name.clone(),
                 superuser: *superuser,
                 bypass_rls: *bypass,
                 session: session.clone(),
+                escalation: match escalation {
+                    Some(Value::Text(role)) => Some(role.clone()),
+                    _ => None,
+                },
             }),
             _ => Err(DbError::Decode("the pool role has no row".to_owned())),
+        }
+    }
+
+    /// The current offset from UTC, in seconds, of the IANA time zone `name` as the server's time-zone
+    /// data knows it (`pg_timezone_names`, which lists real zone names only, never abbreviations or
+    /// POSIX rules); `None` for a name it does not know. Reads every zone file, so callers cache it.
+    ///
+    /// # Errors
+    /// `ZN-S320` connection lost twice, `ZN-S321`; `ZN-S322` when the answer has another shape.
+    pub async fn zone_offset(&self, name: &str) -> Result<Option<i32>, DbError> {
+        let st = Statement {
+            sql: ZONE.to_owned(),
+            params: vec![Some(Value::Text(name.to_owned()))],
+        };
+        let rows = self.read(&st).await?;
+        match rows.first().map(Vec::as_slice) {
+            None => Ok(None),
+            Some([Some(Value::Int(seconds))]) => i32::try_from(*seconds)
+                .map(Some)
+                .map_err(|_| DbError::Decode("a time zone offset out of range".to_owned())),
+            Some(_) => Err(DbError::Decode(
+                "a time zone offset has another shape".to_owned(),
+            )),
         }
     }
 

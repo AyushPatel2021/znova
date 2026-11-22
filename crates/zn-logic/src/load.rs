@@ -1,0 +1,511 @@
+//! Loads the batch a stored compute receives: the declared `depends` paths of a page of records, as
+//! columns (`docs/decisions.md` section 2.1). A path through a relation (`lines.amount`,
+//! `customer.credit_limit`) crosses as a nested batch whose child rows carry `id` plus the sub-paths:
+//! `children` are the target rows whose inverse points at the parent, `ref_many` the link table's
+//! targets, a `ref` its one target (none when null). Child rows are in id order per parent.
+//!
+//! Every read is one statement per model or link table per level, inside the caller's transaction,
+//! which row-level security scopes to the tenant. Computes, function defaults and logic constraints
+//! load as a trusted framework read ([`Trusted`]: no caller, no rules); actions load through the
+//! caller's read scope ([`Visible`]), so a related row the caller cannot read is left out (a `ref` to
+//! one reads as null). [`load_new`] builds the batch of rows not inserted yet from their values.
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+
+use zn_engine::compile::ROOT_ALIAS;
+use zn_engine::encoding::system_encoding;
+use zn_engine::manifest::FieldKind;
+use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
+use zn_engine::registry::{Model, Registry, Storage};
+use zn_runtime::{Batch, Children, Column, Values};
+use zn_sql::query::{Col, Cond, Dir, OrderBy, Select, TableRef, Value};
+use zn_sql::{Ident, Tx};
+
+use crate::error::LogicFault;
+use crate::values;
+
+/// Paths as a tree: each name with the sub-paths read through it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tree(pub BTreeMap<String, Tree>);
+
+impl Tree {
+    #[must_use]
+    pub fn of<'a>(paths: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut root = Self::default();
+        for path in paths {
+            let mut node = &mut root;
+            for part in path.split('.') {
+                node = node.0.entry(part.to_owned()).or_default();
+            }
+        }
+        root
+    }
+}
+
+/// Which rows of a model a load may include.
+pub trait Visible: Sync {
+    /// The condition, on the alias [`ROOT_ALIAS`], a row of `model` must meet; `None` when no row of
+    /// it is visible. [`Cond::True`] skips the check.
+    fn rows(&self, model: &Model) -> Option<Cond>;
+}
+
+/// Every row: the trusted framework read of computes, function defaults and logic constraints.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Trusted;
+
+impl Visible for Trusted {
+    fn rows(&self, _model: &Model) -> Option<Cond> {
+        Some(Cond::True)
+    }
+}
+
+type Loading<'a> = Pin<Box<dyn Future<Output = Result<Batch, LogicFault>> + Send + 'a>>;
+
+fn shape(model: &Model, field: &str, message: impl Into<String>) -> LogicFault {
+    LogicFault::Value {
+        model: model.id.clone(),
+        field: field.to_owned(),
+        message: message.into(),
+    }
+}
+
+fn ident(model: &Model, s: &str) -> Result<Ident, LogicFault> {
+    Ident::new(s).map_err(|e| shape(model, s, e.to_string()))
+}
+
+fn ints(ids: &[i64]) -> Vec<Value> {
+    ids.iter().map(|&i| Value::Int(i)).collect()
+}
+
+fn offset(model: &Model, field: &str, n: usize) -> Result<u32, LogicFault> {
+    u32::try_from(n).map_err(|_| shape(model, field, "too many related rows"))
+}
+
+/// Reads `columns` of the rows `ids` of `table`; rows by id.
+async fn rows_by_id(
+    tx: &Tx,
+    model: &Model,
+    table: &Ident,
+    columns: &[Ident],
+    ids: &[i64],
+) -> Result<HashMap<i64, Vec<Option<Value>>>, LogicFault> {
+    let alias = ident(model, "r")?;
+    let col = |c: &Ident| Col {
+        alias: alias.clone(),
+        column: c.clone(),
+    };
+    let id = ident(model, "id")?;
+    let mut select_cols = vec![col(&id)];
+    select_cols.extend(columns.iter().map(col));
+    let q = Select {
+        tenant: tx.tenant(),
+        from: TableRef {
+            table: table.clone(),
+            alias: alias.clone(),
+        },
+        columns: select_cols,
+        filter: Cond::In {
+            col: col(&id),
+            values: ints(ids),
+            negated: false,
+        },
+        order: vec![],
+        limit: None,
+        offset: None,
+    };
+    let rows = tx
+        .select(&q)
+        .await
+        .map_err(LogicFault::db(format!("reading {}", model.id)))?;
+    let mut out = HashMap::new();
+    for mut row in rows {
+        if let Some(Some(Value::Int(id))) = row.first().cloned() {
+            row.remove(0);
+            out.insert(id, row);
+        }
+    }
+    Ok(out)
+}
+
+/// `(parent, child)` pairs of a relation read from `table`, ordered by child id.
+async fn pairs(
+    tx: &Tx,
+    model: &Model,
+    table: &Ident,
+    parent: &Ident,
+    child: &Ident,
+    parents: &[i64],
+) -> Result<Vec<(i64, i64)>, LogicFault> {
+    let alias = ident(model, "r")?;
+    let col = |c: &Ident| Col {
+        alias: alias.clone(),
+        column: c.clone(),
+    };
+    let q = Select {
+        tenant: tx.tenant(),
+        from: TableRef {
+            table: table.clone(),
+            alias: alias.clone(),
+        },
+        columns: vec![col(parent), col(child)],
+        filter: Cond::In {
+            col: col(parent),
+            values: ints(parents),
+            negated: false,
+        },
+        order: vec![OrderBy {
+            col: col(child),
+            dir: Dir::Asc,
+            nulls_first: false,
+        }],
+        limit: None,
+        offset: None,
+    };
+    let rows = tx.select(&q).await.map_err(LogicFault::db(format!(
+        "reading the relations of {}",
+        model.id
+    )))?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| match r.as_slice() {
+            [Some(Value::Int(p)), Some(Value::Int(c))] => Some((*p, *c)),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Offsets and child ids, children grouped per parent in the order of `parents`.
+fn group(
+    model: &Model,
+    field: &str,
+    parents: &[i64],
+    pairs: &[(i64, i64)],
+) -> Result<(Vec<u32>, Vec<i64>), LogicFault> {
+    let mut by_parent: HashMap<i64, Vec<i64>> = HashMap::new();
+    for &(p, c) in pairs {
+        by_parent.entry(p).or_default().push(c);
+    }
+    let mut offsets = vec![0];
+    let mut children = Vec::new();
+    for p in parents {
+        if let Some(c) = by_parent.get(p) {
+            children.extend_from_slice(c);
+        }
+        offsets.push(offset(model, field, children.len())?);
+    }
+    Ok((offsets, children))
+}
+
+/// One relation of a [`load`] level: `name` of `model` to `target`, for the rows `ids` (`unique` the
+/// same ids once each, `refs` the value of a `ref` per row).
+struct Relation<'a> {
+    model: &'a Model,
+    target: &'a Model,
+    name: &'a str,
+    ids: &'a [i64],
+    unique: &'a [i64],
+    refs: &'a [Option<i64>],
+}
+
+/// The offsets per row and the related ids, in row order, that the load may see.
+async fn related(
+    tx: &Tx,
+    f: &zn_engine::registry::Field,
+    r: &Relation<'_>,
+    visible: &dyn Visible,
+) -> Result<(Vec<u32>, Vec<i64>), LogicFault> {
+    let (model, name) = (r.model, r.name);
+    match (&f.kind, &f.storage) {
+        (FieldKind::Ref { .. }, _) => {
+            let targets: Vec<i64> = r.refs.iter().flatten().copied().collect();
+            let seen = seen(tx, r.target, &targets, visible).await?;
+            let mut offsets = vec![0];
+            let mut children = Vec::new();
+            for t in r.refs {
+                if let Some(t) = t
+                    && seen.as_ref().is_none_or(|s| s.contains(t))
+                {
+                    children.push(*t);
+                }
+                offsets.push(offset(model, name, children.len())?);
+            }
+            Ok((offsets, children))
+        }
+        (FieldKind::RefMany { .. }, Storage::Link(link)) => {
+            let (source, target_col) = (ident(model, LINK_SOURCE)?, ident(model, LINK_TARGET)?);
+            let found = pairs(tx, model, link, &source, &target_col, r.unique).await?;
+            let found = keep(tx, r.target, found, visible).await?;
+            group(model, name, r.ids, &found)
+        }
+        (FieldKind::Children { inverse, .. }, _) => {
+            let Some(column) = r.target.field(inverse).and_then(|i| i.column()) else {
+                return Err(shape(model, name, "the inverse reference has no column"));
+            };
+            let id = ident(model, "id")?;
+            let found = pairs(tx, r.target, &r.target.table, column, &id, r.unique).await?;
+            let found = keep(tx, r.target, found, visible).await?;
+            group(model, name, r.ids, &found)
+        }
+        _ => Err(shape(model, name, "only relations have sub-paths")),
+    }
+}
+
+/// The batch of `tree` for the rows `ids` of `model`, in that order (an id may repeat); `with_id` puts
+/// the ids in as `id` (nested batches always have it).
+pub fn load<'a>(
+    tx: &'a Tx,
+    registry: &'a Registry,
+    model: &'a Model,
+    ids: &'a [i64],
+    tree: &'a Tree,
+    with_id: bool,
+    visible: &'a dyn Visible,
+) -> Loading<'a> {
+    Box::pin(async move {
+        let mut columns: Vec<(String, Ident)> = Vec::new();
+        for name in tree.0.keys() {
+            match model.field(name) {
+                Some(f) => {
+                    if let Storage::Column(c) = &f.storage {
+                        columns.push((name.clone(), c.clone()));
+                    }
+                }
+                None if system_encoding(name).is_some() => {
+                    columns.push((name.clone(), ident(model, name)?));
+                }
+                None => return Err(shape(model, name, "no such field")),
+            }
+        }
+        let mut unique = ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let idents: Vec<Ident> = columns.iter().map(|(_, c)| c.clone()).collect();
+        let rows = if idents.is_empty() {
+            HashMap::new()
+        } else {
+            rows_by_id(tx, model, &model.table, &idents, &unique).await?
+        };
+        let value_of = |id: i64, name: &str| -> Option<Value> {
+            let at = columns.iter().position(|(n, _)| n == name)?;
+            rows.get(&id).and_then(|r| r.get(at).cloned().flatten())
+        };
+        let mut batch = Batch::new(ids.len());
+        let push = |batch: &mut Batch, name: &str, column: Column| {
+            batch
+                .push(name, column)
+                .map_err(|e| shape(model, name, e.message))
+        };
+        if with_id {
+            push(&mut batch, "id", Column::new(Values::I64(ids.to_vec())))?;
+        }
+        for (name, sub) in &tree.0 {
+            if with_id && name == "id" {
+                // A path naming `id` itself: the ids are in already.
+                continue;
+            }
+            let field = model.field(name);
+            let kind = field.map(|f| &f.kind);
+            let nested = !sub.0.is_empty()
+                || matches!(
+                    kind,
+                    Some(FieldKind::RefMany { .. } | FieldKind::Children { .. })
+                );
+            if !nested {
+                let vals: Vec<Option<Value>> = ids.iter().map(|&id| value_of(id, name)).collect();
+                let column = values::column(values::encoding_of(kind, name), &vals)
+                    .map_err(|m| shape(model, name, m))?;
+                push(&mut batch, name, column)?;
+                continue;
+            }
+            let Some(f) = field else {
+                return Err(shape(model, name, "a system column has no sub-paths"));
+            };
+            let Some(target) = f.target.and_then(|t| registry.get(t)) else {
+                return Err(shape(model, name, "the related model is not installed"));
+            };
+            let refs: Vec<Option<i64>> = ids
+                .iter()
+                .map(|&id| match value_of(id, name) {
+                    Some(Value::Int(t)) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            let rel = Relation {
+                model,
+                target,
+                name,
+                ids,
+                unique: &unique,
+                refs: &refs,
+            };
+            let (offsets, child_ids) = related(tx, f, &rel, visible).await?;
+            let child = load(tx, registry, target, &child_ids, sub, true, visible).await?;
+            let children =
+                Children::new(offsets, child).map_err(|e| shape(model, name, e.message))?;
+            push(&mut batch, name, Column::new(Values::Children(children)))?;
+        }
+        Ok(batch)
+    })
+}
+
+/// The ids among `ids` of `model` rows `visible` lets the load see; `None` when it sees every row
+/// (no statement).
+async fn seen(
+    tx: &Tx,
+    model: &Model,
+    ids: &[i64],
+    visible: &dyn Visible,
+) -> Result<Option<std::collections::HashSet<i64>>, LogicFault> {
+    let Some(cond) = visible.rows(model) else {
+        return Ok(Some(std::collections::HashSet::new()));
+    };
+    if cond == Cond::True {
+        return Ok(None);
+    }
+    if ids.is_empty() {
+        return Ok(Some(std::collections::HashSet::new()));
+    }
+    let alias = ident(model, ROOT_ALIAS)?;
+    let id = Col {
+        alias: alias.clone(),
+        column: ident(model, "id")?,
+    };
+    let rows = tx
+        .select(&Select {
+            tenant: tx.tenant(),
+            from: TableRef {
+                table: model.table.clone(),
+                alias,
+            },
+            columns: vec![id.clone()],
+            filter: Cond::And(vec![
+                cond,
+                Cond::In {
+                    col: id,
+                    values: ints(ids),
+                    negated: false,
+                },
+            ]),
+            order: vec![],
+            limit: None,
+            offset: None,
+        })
+        .await
+        .map_err(LogicFault::db(format!("reading {}", model.id)))?;
+    Ok(Some(
+        rows.iter()
+            .filter_map(|r| match r.first() {
+                Some(Some(Value::Int(i))) => Some(*i),
+                _ => None,
+            })
+            .collect(),
+    ))
+}
+
+/// `pairs` without those whose child row of `model` the load may not see.
+async fn keep(
+    tx: &Tx,
+    model: &Model,
+    pairs: Vec<(i64, i64)>,
+    visible: &dyn Visible,
+) -> Result<Vec<(i64, i64)>, LogicFault> {
+    let children: Vec<i64> = pairs.iter().map(|p| p.1).collect();
+    Ok(match seen(tx, model, &children, visible).await? {
+        None => pairs,
+        Some(s) => pairs.into_iter().filter(|p| s.contains(&p.1)).collect(),
+    })
+}
+
+/// A row about to be created: its column values by field name (absent: not given), and the targets of
+/// its `ref_many` fields.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NewRow {
+    pub values: BTreeMap<String, Option<Value>>,
+    pub links: BTreeMap<String, Vec<i64>>,
+}
+
+/// The batch of `tree` for rows not inserted yet: own columns from their values, a `ref` path through
+/// the row it names, a `ref_many` through the targets given, and `children` empty (nothing can point
+/// at a row before it exists). No `id` column.
+///
+/// # Errors
+/// A path the model cannot load, a value that does not cross, or a database error.
+pub async fn load_new(
+    tx: &Tx,
+    registry: &Registry,
+    model: &Model,
+    rows: &[NewRow],
+    tree: &Tree,
+) -> Result<Batch, LogicFault> {
+    let mut batch = Batch::new(rows.len());
+    let push = |batch: &mut Batch, name: &str, column: Column| {
+        batch
+            .push(name, column)
+            .map_err(|e| shape(model, name, e.message))
+    };
+    for (name, sub) in &tree.0 {
+        let Some(f) = model.field(name) else {
+            // System columns hold nothing before the insert.
+            let encoding =
+                system_encoding(name).ok_or_else(|| shape(model, name, "no such field"))?;
+            let column = values::column(encoding, &vec![None; rows.len()])
+                .map_err(|m| shape(model, name, m))?;
+            push(&mut batch, name, column)?;
+            continue;
+        };
+        let value = |row: &NewRow| row.values.get(name).cloned().flatten();
+        let nested = !sub.0.is_empty()
+            || matches!(
+                f.kind,
+                FieldKind::RefMany { .. } | FieldKind::Children { .. }
+            );
+        if !nested {
+            let vals: Vec<Option<Value>> = rows.iter().map(value).collect();
+            let column = values::column(values::encoding_of(Some(&f.kind), name), &vals)
+                .map_err(|m| shape(model, name, m))?;
+            push(&mut batch, name, column)?;
+            continue;
+        }
+        let Some(target) = f.target.and_then(|t| registry.get(t)) else {
+            return Err(shape(model, name, "the related model is not installed"));
+        };
+        let mut offsets = vec![0];
+        let mut child_ids = Vec::new();
+        for row in rows {
+            match &f.kind {
+                FieldKind::Ref { .. } => {
+                    if let Some(Value::Int(t)) = value(row) {
+                        child_ids.push(t);
+                    }
+                }
+                FieldKind::RefMany { .. } => {
+                    child_ids.extend(row.links.get(name).into_iter().flatten().copied());
+                }
+                _ => {}
+            }
+            offsets.push(offset(model, name, child_ids.len())?);
+        }
+        let child = load(tx, registry, target, &child_ids, sub, true, &Trusted).await?;
+        let children = Children::new(offsets, child).map_err(|e| shape(model, name, e.message))?;
+        push(&mut batch, name, Column::new(Values::Children(children)))?;
+    }
+    Ok(batch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_become_a_tree() {
+        let tree = Tree::of(["quantity", "lines.amount", "lines.product.name", "lines"]);
+        let names: Vec<&String> = tree.0.keys().collect();
+        assert_eq!(names, ["lines", "quantity"]);
+        let lines = &tree.0["lines"];
+        assert_eq!(lines.0.keys().collect::<Vec<_>>(), ["amount", "product"]);
+        assert!(tree.0["quantity"].0.is_empty());
+        assert_eq!(lines.0["product"].0.keys().collect::<Vec<_>>(), ["name"]);
+    }
+}

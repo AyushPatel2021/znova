@@ -179,6 +179,9 @@ pub struct Refs<'a> {
     pub field: &'a Field,
     pub pointer: String,
     pub ids: Vec<i64>,
+    /// For a `ref_many` list: where each of `ids` stands in the list as sent, which may repeat ids
+    /// (`ids` holds each once), so an error points at the entry the caller wrote.
+    pub positions: Vec<usize>,
 }
 
 /// Fails with `422 ZN-H411` at the first value naming a record the caller cannot read, so a write
@@ -191,7 +194,8 @@ pub async fn check(state: &AppState, caller: &Caller, refs: &[Refs<'_>]) -> Resu
         let visible = readable(state, caller, target_of(r.field)?, &r.ids).await?;
         if let Some(missing) = r.ids.iter().position(|id| !visible.contains(id)) {
             let pointer = if matches!(r.field.kind, FieldKind::RefMany { .. }) {
-                format!("{}/{missing}", r.pointer)
+                let at = r.positions.get(missing).copied().unwrap_or(missing);
+                format!("{}/{at}", r.pointer)
             } else {
                 r.pointer.clone()
             };

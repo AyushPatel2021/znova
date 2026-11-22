@@ -252,6 +252,34 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   that declares the field (`Field::origin`; an extension field's in the extending module's bundle);
   logic constraints and actions in the bundle of the model's owner. Calls are grouped by (model,
   declaring module, function), never by function name alone: two modules may export the same name.
+- **Where logic execution lives** (2026-11-22): `crates/zn-logic`, never under the installer. The
+  server's write path uses all of it (batch loading, value checks, the runtime holder, call grouping,
+  recomputes and constraints); the install executor shares the batch loading, the value checks and
+  the calendar so far, and keeps its own page-wise recompute (`zn_install::recompute`, resumable
+  per page) until it moves onto `zn_logic::plan` (status follow-up).
+- **On the write path, as built** (2026-11-22): each `depends` path of a stored compute or logic
+  constraint is watched at every model it passes through (`zn_logic::plan`): a change to the field
+  the path reads next there, or past a `children` hop to the child's inverse reference (new, moved and
+  deleted children), makes the owner rows reached by walking the path back due. A write notes its
+  changes before (rows it is about to move or delete) and after; recomputes run to a fixed point
+  (at most 256 rounds, else `logic.contract`), then logic constraints, all before commit. A
+  recompute writes only the computed columns and leaves `version`, `updated_at` and `updated_by`
+  alone, like the executor's: no user edited that record. Deletes recompute what pointed at the
+  deleted rows too: a path ending in a relation is watched for deletes of what it reaches, and
+  before a delete the server notes every row the database will delete with it (`on_delete:
+  cascade`, recursively) and every reference it will empty (`set_null`). The update notes include
+  `version`, `updated_at` and `updated_by`, and a create's own computes reading system columns run
+  again after the insert. Recomputes run in rounds (everything due, each model's groups in
+  dependency order), at most 256. A value the database itself refuses after a recompute (a check
+  constraint, a numeric overflow) answers `422 ZN-H409`. Actions run in the request's transaction,
+  not a savepoint of their own: the HTTP path has nothing to keep when the action fails (the
+  savepoint arrives with `confirm` dry runs). Accepted trade-off: a message a compute, function
+  default or constraint writes (thrown, or a violation's) goes to the caller although the logic read
+  without the caller's scope, so the module author decides what it quotes; a violation on a row the
+  caller cannot read shows only the rule (above). A value logic returns that does not fit its field, and a write-set op that breaks
+  the rules, answer `ZN-H423` carrying `logic.contract`; broken constraints answer `422 ZN-H422`
+  with every violation (`{model, constraint, record, field?, message}`, only `{model, constraint,
+  message}` for a row the caller cannot read).
 - **Whose access loads a batch:** computes, function defaults and logic constraints read their batch as
   a trusted, tenant-scoped framework read (no caller scope, no record rules), so a stored value or a
   verdict never depends on who wrote the row. Only actions load through the caller's scope.
@@ -738,6 +766,11 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   when the pool connects as another role than `ZN_APP_ROLE`, as a superuser or `BYPASSRLS` role, or
   logged in as one role and switched to another. Reason: a superuser or owner URL would run every
   request with RLS silently bypassed, and a superuser login that switched roles could switch back.
+  Also refused (2026-11-22): an application role that owns the database or any table outside the
+  system schemas, or is a member (`pg_has_role ... 'MEMBER'`, whatever its `INHERIT` and `SET`
+  options) of a superuser, a `BYPASSRLS` role or such an owner (`zn_sql::PoolRole::escalation`).
+  Reason: a `SET ROLE` at run time, or an owner's `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY`,
+  would escape row-level security as surely as a superuser URL.
 - **Readiness is cheap; the deep check runs in the background.** `/health/ready` is two pings (one reader
   and the control connection). A background probe checks every 60 s that no idle pooled connection carries a
   session tenant (`ZN-S325`); if one ever does, the process reports not ready (`ZN-H420`) for good and
@@ -799,6 +832,13 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   creates the credential, answering `ZN-A517` when the normalised login is taken: the module's unique
   constraint is on the raw value, so two records differing only in case can exist, but only one can
   sign in.
+- **The principal reader as built** (2026-11-22, `zn-server` `principal.rs`): the user row, the
+  company links and the role keys are three concurrent scoped reads; the role keys come in one
+  statement (role records with an `Exists` on the user's links). The time zone is checked against the
+  database's own time-zone data (`pg_timezone_names` through `zn_sql::Db::zone_offset`, real zone
+  names only, never abbreviations or POSIX rules), cached per name until the next quarter hour of
+  UTC (offsets change only at transitions); the caller's `Ctx` takes its `today` and UTC offset from
+  it. Reason: no time-zone dependency, and Postgres already ships the data the server would need.
 - **Who may write the principal:** `roles`, `companies`, `active` and `login` grant access, so the
   module that declares the principal grants update on its model to administrator roles only, and keeps
   data users edit about themselves (preferences, dock, widgets) in a separate model they own. A
@@ -846,7 +886,12 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   unknown hosts can never evict a known one), and concurrent lookups of one host share one query.
   The tenant layer runs before the auth layer. Nested creates of `children` in one create body, and
   `args` in the body of the action endpoint, are specified in section 2.2 (write sets, action
-  arguments).
+  arguments). As built (2026-11-22): the body may carry one more member when an error is many at
+  once, `violations` of `422 ZN-H422` (section 2.2); the create answer lists the new child ids under
+  each `children` field it gave; `POST /api/v1/models/{model}/actions/{name}` takes `{ids?, args?}`
+  (args in the record API's JSON form, like a write) and answers `{action, ai, created, updated,
+  deleted, messages}`; `POST /api/v1/models/{model}/records/{id}/password` takes `{password}` for a
+  record of the principal model the caller may update (`ZN-H425` otherwise).
   Reason: one access path for every channel, no existence leaks, and errors an agent can act on.
   Accepted trade-off: constraints hold tenant-wide, so a write refused by a unique constraint
   (`409 ZN-H416`) or a delete refused because other records still point at it (`409 ZN-H417`) tells

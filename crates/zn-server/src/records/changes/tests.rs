@@ -38,6 +38,8 @@ fn values_split_into_columns_links_and_references() {
         assert_eq!(c.values[0], None);
         assert_eq!(c.links.len(), 1);
         assert_eq!(c.links[0].1, [2, 3]);
+        let tags = c.refs.iter().find(|r| r.field.name == "tags");
+        assert_eq!(tags.map(|r| r.positions.clone()), Some(vec![0, 1]));
         let refs: Vec<(&str, &str, Vec<i64>)> = c
             .refs
             .iter()
@@ -76,7 +78,12 @@ fn unwritable_unknown_and_missing_fields_are_refused() {
         ),
         (
             json!({"title": "A", "notes": [1]}),
-            "ZN-H408",
+            "ZN-H402",
+            "/values/notes/0",
+        ),
+        (
+            json!({"title": "A", "notes": {}}),
+            "ZN-H402",
             "/values/notes",
         ),
         (
@@ -102,6 +109,32 @@ fn unwritable_unknown_and_missing_fields_are_refused() {
     }
     // An update need not repeat required fields.
     assert_eq!(refusal_of(&json!({"weight": 1}), false), None);
+    // Children are created with their parent only; an update writes them through their own model.
+    assert_eq!(
+        refusal_of(&json!({"notes": [{}]}), false),
+        Some(("ZN-H408", Some("/values/notes".to_owned())))
+    );
+    with_item(|m| {
+        let c = read(
+            m,
+            Some(&json!({"title": "A", "notes": [{}, {"x": 1}]})),
+            true,
+        );
+        let nested = c.map(|c| {
+            c.children
+                .iter()
+                .map(|(f, rows)| (f.name.clone(), rows.len()))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(nested.ok(), Some(vec![("notes".to_owned(), 2)]));
+        let many = json!({"title": "A", "notes": vec![json!({}); MAX_IDS + 1]});
+        assert_eq!(
+            read(m, Some(&many), true)
+                .err()
+                .map(|e| (e.code, e.pointer)),
+            Some(("ZN-H412", Some("/values/notes".to_owned())))
+        );
+    });
     assert_eq!(
         refusal_of(&json!([1]), false),
         Some(("ZN-H402", Some("/values".to_owned())))

@@ -4,11 +4,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use zn_runtime::{
-    Batch, Call, ColumnType, Expect, GLOBALS, Limits, LogicCode, LogicEngine, LogicInstance,
-    Output, Source,
+    Batch, Call, Column, ColumnType, Expect, GLOBALS, Limits, LogicCode, LogicEngine,
+    LogicInstance, Output, Source, SourceMap,
 };
 
-use crate::support::{columns, f64s, fails, limits, load, ok, position, spec};
+use crate::support::{columns, f64s, fails, limits, load, ok, position, source, spec};
 
 fn qty(values: Vec<f64>) -> Batch {
     Batch::new(values.len())
@@ -249,4 +249,55 @@ pub fn no_intl<E: LogicEngine>(engine: &E) {
         &Call::new("f", Batch::new(0), spec_only),
         LogicCode::Contract,
     );
+}
+
+/// A throw inside an inlined SDK library maps back to the library, and the calling frame to the logic
+/// file, through the manifest's `logic.files` (docs/decisions.md section 2.1).
+pub fn spec_frames_map_to_sources<E: LogicEngine>(engine: &E) {
+    let manifest: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../spec/examples/sales/dist/manifest.json"
+    ))
+    .expect("manifest");
+    let files: Vec<(&str, u32)> = manifest["logic"]["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .map(|f| {
+            let line = f["line"].as_u64().and_then(|l| u32::try_from(l).ok());
+            (f["path"].as_str().expect("path"), line.expect("line"))
+        })
+        .collect();
+    let bundle = source("sales.js");
+    let map = SourceMap::new(bundle.file.clone(), &bundle.text, files);
+    let mut logic = load(engine, "sales.js");
+    let text = |v: &str| Column::str_opt(vec![Some(v.to_owned())]);
+    let input = Batch::new(1)
+        .with("quantity", text("not a number"))
+        .and_then(|b| b.with("price", text("1")))
+        .expect("batch");
+    let call = Call::new(
+        "lineAmount",
+        input,
+        columns(&[spec("amount", ColumnType::Str, true)]),
+    );
+    let error = map.error(fails(&mut logic, &call, LogicCode::Error));
+    let top = error.stack.first().expect("a frame");
+    assert_eq!(top.file, "@znova/sdk/decimal", "{error:?}");
+    let library = include_str!("../../../../packages/sdk/src/decimal.ts");
+    let thrown = library
+        .lines()
+        .position(|l| l.contains("is not a decimal string"))
+        .expect("the throw");
+    assert_eq!(top.line as usize, thrown + 1, "{error:?}");
+    let caller = error
+        .stack
+        .iter()
+        .find(|f| f.file == "logic/order_line.ts")
+        .expect("the logic frame");
+    let logic_file = include_str!("../../../../spec/examples/sales/logic/order_line.ts");
+    let call_line = logic_file
+        .lines()
+        .position(|l| l.contains("mul(q, p, 2)"))
+        .expect("the call");
+    assert_eq!(caller.line as usize, call_line + 1, "{error:?}");
 }

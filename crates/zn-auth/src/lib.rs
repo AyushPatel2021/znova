@@ -10,6 +10,7 @@
 //! - [`framework_migrations`] creates `zn_credential` and `zn_session` (tenant-scoped, FORCE RLS).
 
 mod config;
+pub mod credential;
 mod error;
 pub mod http;
 mod limiter;
@@ -39,9 +40,16 @@ pub struct Principal {
     pub company: i64,
     /// Every company the user may work in; always contains `company`.
     pub companies: Vec<i64>,
+    /// The user's IANA time zone (`Europe/Brussels`); [`UTC`] when the principal declares none, or the
+    /// value is null or a zone the host does not know (docs/decisions.md 7.1).
+    pub tz: String,
 }
 
-/// Loads a user's roles and companies. Module `base` implements it; until then tests use fixtures.
+/// The time zone of a principal without a known one of its own.
+pub const UTC: &str = "UTC";
+
+/// Loads a user's roles, companies and time zone. The server implements it from the installed
+/// principal declaration (docs/decisions.md 7.1); tests use fixtures.
 pub trait PrincipalSource: Send + Sync + 'static {
     /// The principal for `user` in `tenant`, or `None` when the user does not exist or is inactive.
     fn load(

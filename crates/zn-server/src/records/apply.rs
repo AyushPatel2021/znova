@@ -1,0 +1,616 @@
+//! The write path shared by the record API and actions: creates, updates and deletes inside one
+//! transaction for the caller's tenant, with module logic around them (docs/decisions.md 2.2).
+//!
+//! - Create: literal defaults for omitted fields, function defaults, stored computes, insert, links.
+//! - Update: the version compare and bump, the write, links; a login change of a principal record
+//!   renames its credential (`ZN-A517` on a clash).
+//! - Delete: the delete; a principal record's credential goes with it.
+//! - Every change is noted for [`zn_logic::Effects`]; [`Writer::settle`] then recomputes what depends
+//!   on it and checks logic constraints, failing with `422 ZN-H422` when one is broken.
+//!
+//! Access stays the caller's: the handler checks each record against the caller's scope after its
+//! write ([`Writer::in_scope`]) before anything commits.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::time::SystemTime;
+
+use axum::http::StatusCode;
+use serde_json::{Value as Json, json};
+use zn_engine::compile::{ROOT_ALIAS, Scope};
+use zn_engine::manifest::Constraint;
+use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
+use zn_engine::registry::{Field, Model, ModelRef, Operation, Storage};
+use zn_logic::{Broken, Change, Create, Effects, LogicFault, NewRow, prepare};
+use zn_sql::query::{CmpOp, Cond, Delete, DeleteLinks, Insert, Select, TableRef, Update, Value};
+use zn_sql::{Ident, Tx};
+
+use super::changes::{self, Changes};
+use super::values::from_json;
+use super::{col, id_in, id_is, ident, related_scope, root, sys};
+use crate::caller::Caller;
+use crate::clock;
+use crate::error::{ApiError, code};
+use crate::state::AppState;
+
+pub(crate) fn int(v: Option<&Option<Value>>) -> Option<i64> {
+    match v {
+        Some(Some(Value::Int(i))) => Some(*i),
+        _ => None,
+    }
+}
+
+pub(crate) fn out_of_scope() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        code::OUT_OF_SCOPE,
+        "the change would put the record out of your reach",
+    )
+    .fix("keep the values your access rules require")
+}
+
+pub(crate) fn conflict(id: i64) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        code::VERSION,
+        format!("record {id} was changed by someone else"),
+    )
+    .fix("read the record again and repeat the change on its new version")
+}
+
+/// The params of function defaults, logic constraints and actions (docs/decisions.md 2.1): `now` in
+/// epoch milliseconds, `today` in days in the caller's time zone `tz`, ids as decimal text.
+pub(crate) fn params(caller: &Caller, now: SystemTime) -> Json {
+    let millis = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let today = zn_logic::calendar::parse_date(&caller.ctx.today.to_string()).unwrap_or(0);
+    let p = &caller.principal;
+    json!({
+        "now": u64::try_from(millis).unwrap_or(u64::MAX),
+        "today": today,
+        "tz": p.tz,
+        "user": p.user.to_string(),
+        "company": p.company.to_string(),
+        "companies": p.companies.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    })
+}
+
+/// A logic failure as an answer: the logic's own error (`422` when it threw, `503` when it ran out
+/// of time, memory or engine threads, `500` for anything that is a module or framework bug).
+pub(crate) fn fault(e: LogicFault) -> ApiError {
+    match e {
+        LogicFault::Db { step, error } => match error.sqlstate() {
+            Some(s) if s == "23514" || s.starts_with("22") => ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code::BAD_VALUE,
+                "a computed value does not fit its field",
+            ),
+            _ => {
+                tracing::warn!(step, error = %error, "module logic: database error");
+                ApiError::db(&error)
+            }
+        },
+        LogicFault::Value { .. } => ApiError::internal(&e.to_string()),
+        LogicFault::Logic {
+            module,
+            function,
+            error,
+        } => {
+            use zn_runtime::LogicCode as L;
+            let status = match error.code {
+                L::Error => StatusCode::UNPROCESSABLE_ENTITY,
+                L::Timeout | L::Memory | L::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                L::Contract | L::NotFound | L::Load | L::Input => {
+                    tracing::error!(module, function, error = %error, "module logic failed");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            };
+            ApiError::new(status, code::LOGIC, format!("{module} {function}: {error}"))
+        }
+    }
+}
+
+fn link_table(field: &Field) -> Result<TableRef, ApiError> {
+    match &field.storage {
+        Storage::Link(table) => Ok(TableRef {
+            table: table.clone(),
+            alias: ident(ROOT_ALIAS)?,
+        }),
+        _ => Err(ApiError::internal(&format!(
+            "{} has no link table",
+            field.name
+        ))),
+    }
+}
+
+/// A record to create: its values by field name (absent: not given) and its `ref_many` targets.
+pub(crate) struct Draft<'a> {
+    pub values: BTreeMap<String, Option<Value>>,
+    pub links: Vec<(&'a Field, Vec<i64>)>,
+}
+
+impl<'a> Draft<'a> {
+    pub fn of(changes: &Changes<'a>) -> Self {
+        Self {
+            values: changes
+                .fields
+                .iter()
+                .zip(&changes.values)
+                .map(|(f, v)| (f.name.clone(), v.clone()))
+                .collect(),
+            links: changes.links.clone(),
+        }
+    }
+}
+
+/// One write transaction with its pending logic.
+pub(crate) struct Writer<'a> {
+    pub state: &'a AppState,
+    pub tx: &'a Tx,
+    pub caller: &'a Caller,
+    params: Json,
+    effects: Effects<'a>,
+}
+
+impl<'a> Writer<'a> {
+    pub fn new(state: &'a AppState, tx: &'a Tx, caller: &'a Caller) -> Self {
+        let params = params(caller, SystemTime::now());
+        let effects = Effects::new(
+            tx,
+            state.registry(),
+            state.plan(),
+            state.runtime(),
+            params.clone(),
+        );
+        Self {
+            state,
+            tx,
+            caller,
+            params,
+            effects,
+        }
+    }
+
+    /// The caller's params for logic.
+    pub fn params(&self) -> &Json {
+        &self.params
+    }
+
+    /// Whether record `id` of `model` lies inside `scope`, seen from inside the transaction.
+    ///
+    /// # Errors
+    /// Database errors.
+    pub async fn in_scope(&self, model: &Model, scope: &Scope, id: i64) -> Result<bool, ApiError> {
+        let rows = self
+            .tx
+            .select(&Select {
+                tenant: self.caller.tenant(),
+                from: root(model)?,
+                columns: vec![sys("id")?],
+                filter: Cond::And(vec![scope.rows.clone(), id_is(id)?]),
+                order: vec![],
+                limit: Some(1),
+                offset: None,
+            })
+            .await?;
+        Ok(!rows.is_empty())
+    }
+
+    /// Creates `drafts` of `model` together and returns their ids, in order.
+    ///
+    /// # Errors
+    /// Write errors mapped onto the values, logic failures.
+    pub async fn create(
+        &mut self,
+        model: &Model,
+        drafts: Vec<Draft<'_>>,
+    ) -> Result<Vec<i64>, ApiError> {
+        if drafts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut rows: Vec<NewRow> = Vec::with_capacity(drafts.len());
+        for draft in &drafts {
+            let mut row = NewRow {
+                values: draft.values.clone(),
+                links: draft
+                    .links
+                    .iter()
+                    .map(|(f, t)| (f.name.clone(), t.clone()))
+                    .collect(),
+            };
+            for f in model.fields() {
+                if let (Some(default), None, true) = (&f.default, &f.compute, f.column().is_some())
+                    && !row.values.contains_key(&f.name)
+                {
+                    let value = from_json(f, default, "").map_err(|e| {
+                        ApiError::internal(&format!("default of {}: {e:?}", f.name))
+                    })?;
+                    row.values.insert(f.name.clone(), value);
+                }
+            }
+            rows.push(row);
+        }
+        let create = Create {
+            tx: self.tx,
+            registry: self.state.registry(),
+            plan: self.state.plan(),
+            runtime: self.state.runtime(),
+            params: &self.params,
+        };
+        prepare(&create, model, &mut rows).await.map_err(fault)?;
+        let names: BTreeSet<&String> = rows.iter().flat_map(|r| r.values.keys()).collect();
+        let mut columns = Vec::with_capacity(names.len() + 2);
+        for name in &names {
+            match model.field(name).and_then(Field::column) {
+                Some(c) => columns.push(c.clone()),
+                None => return Err(ApiError::internal(&format!("{name} has no column"))),
+            }
+        }
+        columns.extend([ident("created_by")?, ident("updated_by")?]);
+        let user = Some(Value::Int(self.caller.principal.user));
+        let values: Vec<Vec<Option<Value>>> = rows
+            .iter()
+            .map(|r| {
+                let mut v: Vec<Option<Value>> = names
+                    .iter()
+                    .map(|n| r.values.get(*n).cloned().flatten())
+                    .collect();
+                v.extend([user.clone(), user.clone()]);
+                v
+            })
+            .collect();
+        let inserted = self
+            .tx
+            .insert(&Insert {
+                tenant: self.caller.tenant(),
+                table: model.table.clone(),
+                columns,
+                rows: values,
+                returning: vec![ident("id")?],
+            })
+            .await
+            .map_err(|e| changes::db_error(&e, model, false))?;
+        let ids: Vec<i64> = inserted.iter().filter_map(|r| int(r.first())).collect();
+        if ids.len() != drafts.len() {
+            return Err(ApiError::internal("insert returned another number of ids"));
+        }
+        for (draft, &id) in drafts.iter().zip(&ids) {
+            for (field, targets) in &draft.links {
+                self.set_links(model, field, id, targets).await?;
+            }
+        }
+        self.effects
+            .note(model.handle(), &ids, &Change::Created)
+            .await
+            .map_err(fault)?;
+        Ok(ids)
+    }
+
+    /// Writes `changes` to record `id` of `model` inside `scope`: compares `version` when given,
+    /// bumps it, sets `updated_at` and `updated_by`.
+    ///
+    /// # Errors
+    /// `ZN-H406` not in scope, `ZN-H415` version, `ZN-A517` a principal's login taken, write errors.
+    pub async fn update(
+        &mut self,
+        model: &Model,
+        scope: &Scope,
+        id: i64,
+        version: Option<i64>,
+        changes: Changes<'_>,
+    ) -> Result<(), ApiError> {
+        let rows = self
+            .tx
+            .select(&Select {
+                tenant: self.caller.tenant(),
+                from: root(model)?,
+                columns: vec![sys("version")?],
+                filter: Cond::And(vec![scope.rows.clone(), id_is(id)?]),
+                order: vec![],
+                limit: Some(1),
+                offset: None,
+            })
+            .await?;
+        let Some(current) = rows.first().and_then(|r| int(r.first())) else {
+            return Err(ApiError::no_record(id));
+        };
+        if version.is_some_and(|v| v != current) {
+            return Err(conflict(id));
+        }
+        // The server bumps these on every update; computes may read them.
+        let mut written = changes.names();
+        written.extend(["version", "updated_at", "updated_by"].map(String::from));
+        let names = Change::Fields(written);
+        self.effects
+            .note(model.handle(), &[id], &names)
+            .await
+            .map_err(fault)?;
+        let login = self.login_change(model, &changes);
+        let Changes {
+            mut columns,
+            mut values,
+            links: link_sets,
+            ..
+        } = changes;
+        columns.extend([
+            ident("version")?,
+            ident("updated_at")?,
+            ident("updated_by")?,
+        ]);
+        values.extend([
+            Some(Value::Int(current + 1)),
+            Some(Value::Timestamp(clock::instant(SystemTime::now()))),
+            Some(Value::Int(self.caller.principal.user)),
+        ]);
+        let same_version = Cond::Cmp {
+            col: sys("version")?,
+            op: CmpOp::Eq,
+            value: Value::Int(current),
+        };
+        let affected = self
+            .tx
+            .update(&Update {
+                tenant: self.caller.tenant(),
+                from: root(model)?,
+                columns,
+                rows: vec![(id, values)],
+                filter: Cond::And(vec![scope.rows.clone(), same_version]),
+            })
+            .await
+            .map_err(|e| changes::db_error(&e, model, false))?;
+        if affected == 0 {
+            return Err(conflict(id));
+        }
+        for (field, targets) in &link_sets {
+            self.set_links(model, field, id, targets).await?;
+        }
+        if let Some(login) = login {
+            zn_auth::credential::rename(self.tx, id, &login)
+                .await
+                .map_err(|e| auth_error(&e))?;
+        }
+        self.effects
+            .note(model.handle(), &[id], &names)
+            .await
+            .map_err(fault)?;
+        Ok(())
+    }
+
+    /// Deletes record `id` of `model` inside `scope`; `false` when it is not there.
+    ///
+    /// # Errors
+    /// `ZN-H417` still referenced, database errors.
+    pub async fn delete(
+        &mut self,
+        model: &Model,
+        scope: &Scope,
+        id: i64,
+    ) -> Result<bool, ApiError> {
+        if !self.in_scope(model, scope, id).await? {
+            return Ok(false);
+        }
+        self.effects
+            .deleting(model.handle(), &[id])
+            .await
+            .map_err(fault)?;
+        if self.is_principal(model) {
+            zn_auth::credential::remove(self.tx, id)
+                .await
+                .map_err(|e| auth_error(&e))?;
+        }
+        let deleted = self
+            .tx
+            .delete(&Delete {
+                tenant: self.caller.tenant(),
+                from: root(model)?,
+                ids: vec![id],
+                filter: scope.rows.clone(),
+            })
+            .await
+            .map_err(|e| changes::db_error(&e, model, true))?;
+        Ok(deleted > 0)
+    }
+
+    /// Runs the logic the writes made due; `422 ZN-H422` with every broken logic constraint. When the
+    /// first broken row is `root` (the record the request wrote), the pointer names its field.
+    ///
+    /// # Errors
+    /// `ZN-H422`, logic failures, database errors.
+    pub async fn settle(&mut self, root: Option<(ModelRef, i64)>) -> Result<(), ApiError> {
+        let broken = self.effects.settle().await.map_err(fault)?;
+        if broken.is_empty() {
+            return Ok(());
+        }
+        Err(self.violations(&broken, root).await?)
+    }
+
+    fn is_principal(&self, model: &Model) -> bool {
+        self.state
+            .registry()
+            .principal()
+            .is_some_and(|p| p.model == model.handle())
+    }
+
+    /// The new login when `changes` write the login of a principal record.
+    fn login_change(&self, model: &Model, changes: &Changes<'_>) -> Option<String> {
+        let p = self.state.registry().principal()?;
+        if p.model != model.handle() {
+            return None;
+        }
+        changes
+            .fields
+            .iter()
+            .zip(&changes.values)
+            .find_map(|(f, v)| match v {
+                Some(Value::Text(login)) if f.name == p.login => Some(login.clone()),
+                _ => None,
+            })
+    }
+
+    /// The answer for broken logic constraints: each violation's own message for a row the caller
+    /// may read, only the constraint's message for one it may not (docs/decisions.md 2.2).
+    async fn violations(
+        &self,
+        broken: &[Broken],
+        root: Option<(ModelRef, i64)>,
+    ) -> Result<ApiError, ApiError> {
+        let mut by_model: BTreeMap<ModelRef, Vec<i64>> = BTreeMap::new();
+        for b in broken {
+            by_model.entry(b.model).or_default().push(b.id);
+        }
+        let mut seen: HashSet<(ModelRef, i64)> = HashSet::new();
+        for (m, ids) in by_model {
+            for id in self.readable(m, &ids).await? {
+                seen.insert((m, id));
+            }
+        }
+        let registry = self.state.registry();
+        let mut list = Vec::with_capacity(broken.len());
+        let mut title = None;
+        for b in broken {
+            let Some(model) = registry.get(b.model) else {
+                continue;
+            };
+            let Some(Constraint::Logic { name, message, .. }) = model.constraints.get(b.constraint)
+            else {
+                continue;
+            };
+            title.get_or_insert_with(|| message.clone());
+            if seen.contains(&(b.model, b.id)) {
+                let mut v = json!({
+                    "model": model.id, "constraint": name, "record": b.id, "message": b.message,
+                });
+                if let Some(f) = &b.field {
+                    v["field"] = json!(f);
+                }
+                list.push(v);
+            } else {
+                list.push(json!({ "model": model.id, "constraint": name, "message": message }));
+            }
+        }
+        let mut err = ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            code::CONSTRAINT,
+            title.unwrap_or_else(|| "a rule of the model is broken".into()),
+        )
+        .fix("change the values the listed rules name");
+        if let (Some(first), Some(root)) = (broken.first(), root)
+            && (first.model, first.id) == root
+            && seen.contains(&root)
+            && let Some(field) = &first.field
+        {
+            err = err.at(format!("/values/{}", super::body::escape(field)));
+        }
+        err.extra = Some(Box::new(("violations", Json::Array(list))));
+        Ok(err)
+    }
+
+    /// The ids among `ids` of `model` the caller may read, seen from inside the transaction.
+    pub async fn readable(&self, model: ModelRef, ids: &[i64]) -> Result<Vec<i64>, ApiError> {
+        let Some(scope) = related_scope(self.state, self.caller, model, Operation::Read)? else {
+            return Ok(Vec::new());
+        };
+        let Some(m) = self.state.registry().get(model) else {
+            return Err(ApiError::internal("model handle from another registry"));
+        };
+        let rows = self
+            .tx
+            .select(&Select {
+                tenant: self.caller.tenant(),
+                from: root(m)?,
+                columns: vec![sys("id")?],
+                filter: Cond::And(vec![scope.rows, id_in(sys("id")?, ids)]),
+                order: vec![],
+                limit: None,
+                offset: None,
+            })
+            .await?;
+        Ok(rows.iter().filter_map(|r| int(r.first())).collect())
+    }
+
+    /// Makes the links of `source` for `field` that the caller can see exactly `targets`: removes the
+    /// other visible ones, adds the new ones. Links to targets the caller cannot read are left alone,
+    /// since the caller never saw them and could not have meant to drop them.
+    async fn set_links(
+        &self,
+        model: &Model,
+        field: &Field,
+        source: i64,
+        targets: &[i64],
+    ) -> Result<(), ApiError> {
+        let mapped = |e: zn_sql::DbError| changes::db_error(&e, model, false);
+        let table = link_table(field)?;
+        let (s, t): (Ident, Ident) = (ident(LINK_SOURCE)?, ident(LINK_TARGET)?);
+        let rows = self
+            .tx
+            .select(&Select {
+                tenant: self.caller.tenant(),
+                from: table.clone(),
+                columns: vec![col(&t)?],
+                filter: Cond::Cmp {
+                    col: col(&s)?,
+                    op: CmpOp::Eq,
+                    value: Value::Int(source),
+                },
+                order: vec![],
+                limit: None,
+                offset: None,
+            })
+            .await?;
+        let current: HashSet<i64> = rows.iter().filter_map(|r| int(r.first())).collect();
+        let wanted: HashSet<i64> = targets.iter().copied().collect();
+        let target = field
+            .target
+            .ok_or_else(|| ApiError::internal(&format!("{} has no target", field.name)))?;
+        let seen: Vec<i64> = current.difference(&wanted).copied().collect();
+        let visible = self.readable(target, &seen).await?;
+        let gone: Vec<i64> = seen.into_iter().filter(|id| visible.contains(id)).collect();
+        if !gone.is_empty() {
+            self.tx
+                .delete_links(&DeleteLinks {
+                    tenant: self.caller.tenant(),
+                    table: table.table.clone(),
+                    source: s.clone(),
+                    target: t.clone(),
+                    source_id: source,
+                    target_ids: gone,
+                })
+                .await
+                .map_err(mapped)?;
+        }
+        let new: Vec<Vec<Option<Value>>> = targets
+            .iter()
+            .filter(|id| !current.contains(id))
+            .map(|id| vec![Some(Value::Int(source)), Some(Value::Int(*id))])
+            .collect();
+        if !new.is_empty() {
+            self.tx
+                .insert(&Insert {
+                    tenant: self.caller.tenant(),
+                    table: table.table,
+                    columns: vec![s, t],
+                    rows: new,
+                    returning: vec![],
+                })
+                .await
+                .map_err(mapped)?;
+        }
+        Ok(())
+    }
+}
+
+/// A credential error of the write path as an answer, keeping its `ZN-A5xx` code.
+pub(crate) fn auth_error(e: &zn_auth::AuthError) -> ApiError {
+    let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if status.is_server_error() {
+        return ApiError::internal(&e.to_string());
+    }
+    let mut err = ApiError::new(status, e.code(), e.public_message());
+    if let Some(p) = e.pointer() {
+        err = err.at(p);
+    }
+    match e.fix() {
+        Some(fix) => err.fix(fix),
+        None => err,
+    }
+}

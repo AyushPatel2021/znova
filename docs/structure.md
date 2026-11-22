@@ -47,8 +47,10 @@ znova/
                                   migration runner (control + auth + install lists), module install at startup through
                                   `zn-install` (`ZN_MODULE_PATH`), startup checks (control
                                   isolation, pool role) and the background session probe,
-                                  tenant layer, zn-auth wiring (`/api/v1/auth`), record API,
-                                  hardening, health
+                                  tenant layer, zn-auth wiring (`/api/v1/auth`), record API with
+                                  module logic on its write path (`zn-logic`), nested `children`
+                                  creates, the action endpoint and the password route, the principal
+                                  reader and users' time zones, hardening, health
     zn-cli/                     ● `zn`: new, build, check, test, plan, migrate, docs, import, mcp
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities,
                                   logic contract checks and `encoding` (how values cross into logic)
@@ -62,6 +64,13 @@ znova/
                                   checks (SHA-256, trial load, exports), the schema plan applied once per
                                   database (`zn_schema_release`, `zn_flag`), per tenant role records,
                                   recomputes and `zn_module` records
+    zn-logic/                   ● module logic against stored records, shared by the server's write path
+                                  and `zn-install`: batch loading (trusted, or cut to the caller's
+                                  reads), values between the database, columns and logic JSON, the
+                                  runtime holder (bundles compiled once, loaded per tenant), call
+                                  grouping and watches (`plan`), function defaults and computes before
+                                  an insert (`prepare`), recomputes and logic constraints after a write
+                                  (`effects`)
     zn-jobs/                    ○ queue, leases, schedules
     zn-egress/                  ○ the only outbound HTTP client (SSRF guard, secret handles)
     zn-auth/                    ● Principal, passwords (Argon2id), sessions, lockout per client network

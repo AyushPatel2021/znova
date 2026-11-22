@@ -1,4 +1,5 @@
-//! Request errors and their JSON body, shared with `zn-auth`: `{"code", "message", "pointer"?, "fix"?}`.
+//! Request errors and their JSON body, shared with `zn-auth`: `{"code", "message", "pointer"?, "fix"?}`,
+//! plus one list for errors that are many at once (`violations` of logic constraints).
 //!
 //! Every error has a stable `ZN-H4xx` code (`docs/error-codes.md`); filter and order problems keep
 //! their `ZN-F2xx` code. Messages never carry stored values. Anything unexpected is logged with its
@@ -20,6 +21,8 @@ pub struct ApiError {
     /// JSON pointer into the request body (`/values/name`), when one part of it is at fault.
     pub pointer: Option<String>,
     pub fix: Option<String>,
+    /// One extra member of the body, `(key, value)`: the `violations` of `ZN-H422`.
+    pub extra: Option<Box<(&'static str, Json)>>,
 }
 
 /// The stable codes of this crate.
@@ -46,6 +49,10 @@ pub mod code {
     pub const TIMEOUT: &str = "ZN-H419";
     pub const UNAVAILABLE: &str = "ZN-H420";
     pub const HIDDEN_TARGETS: &str = "ZN-H421";
+    pub const CONSTRAINT: &str = "ZN-H422";
+    pub const LOGIC: &str = "ZN-H423";
+    pub const NO_ACTION: &str = "ZN-H424";
+    pub const NOT_A_USER: &str = "ZN-H425";
     pub const INTERNAL: &str = "ZN-H499";
 }
 
@@ -57,6 +64,7 @@ impl ApiError {
             message: message.into(),
             pointer: None,
             fix: None,
+            extra: None,
         }
     }
 
@@ -149,6 +157,9 @@ impl ApiError {
         }
         if let Some(f) = &self.fix {
             body.insert("fix".into(), Json::from(f.as_str()));
+        }
+        if let Some((key, value)) = self.extra.as_deref() {
+            body.insert((*key).into(), value.clone());
         }
         Json::Object(body)
     }

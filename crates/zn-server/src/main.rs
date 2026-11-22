@@ -31,8 +31,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // ponytail: module `base` provides the PrincipalSource once it lands; until then nobody signs in.
-    match runtime.block_on(zn_server::serve(config, zn_server::NoUsers)) {
+    match runtime.block_on(zn_server::serve(config)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!(error = %e, "stopped");

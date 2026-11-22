@@ -1,0 +1,270 @@
+//! Sign-in end to end with the spec examples (docs/decisions.md 7.1): the principal reader built from
+//! `base`'s declaration (roles from the role records, companies, the time zone), passwords set
+//! through the record API, and the credential kept in step with the user record on login changes,
+//! deactivation and deletion.
+mod common;
+
+use std::net::SocketAddr;
+
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Request};
+use axum::http::{Method, StatusCode, header};
+use common::shop::{RICH, order, shop};
+use common::{ACME, Result, Server};
+use serde_json::{Value as Json, json};
+
+const LOGIN: &str = "/api/v1/auth/login";
+const ME: &str = "/api/v1/auth/me";
+const USER: &str = "/api/v1/models/base:user/records";
+
+/// A same-origin request from a client socket.
+async fn call(
+    s: &Server,
+    method: Method,
+    path: &str,
+    cookie: Option<&str>,
+    body: Option<&Json>,
+) -> Result<(StatusCode, Option<String>, Json)> {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, ACME)
+        .header("sec-fetch-site", "same-origin");
+    if let Some(c) = cookie {
+        req = req.header(header::COOKIE, c);
+    }
+    let mut req = match body {
+        Some(b) => req
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(b.to_string()))?,
+        None => req.body(Body::empty())?,
+    };
+    let addr: SocketAddr = "192.0.2.10:50000".parse()?;
+    req.extensions_mut().insert(ConnectInfo(addr));
+    let (status, headers, body) = s.send(req).await?;
+    let cookie = headers
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(|c| c.trim().to_owned());
+    Ok((status, cookie, body))
+}
+
+fn secret(who: &str) -> String {
+    ["fixture", who, "opaque", "value"].join("-")
+}
+
+/// Signs in; the session cookie, or the error body.
+async fn sign_in(s: &Server, login: &str, who: &str) -> Result<std::result::Result<String, Json>> {
+    let body = json!({ "login": login, "password": secret(who) });
+    let (status, cookie, answer) = call(s, Method::POST, LOGIN, None, Some(&body)).await?;
+    Ok(match (status, cookie) {
+        (StatusCode::OK, Some(c)) => Ok(c),
+        _ => Err(answer),
+    })
+}
+
+#[test]
+fn an_example_user_signs_in_and_reads_records() -> Result {
+    zn_sql::block_on(async {
+        let (s, auth) = shop(true).await?;
+        let auth = auth.ok_or("no auth")?;
+        // The first password comes from outside the API (tenant creation does it later).
+        auth.set_password(s.acme, 3, "mia@example.org", &secret("mia"), false)
+            .await?;
+        let mia = sign_in(&s, "MIA@example.org", "mia")
+            .await?
+            .map_err(|e| e.to_string())?;
+        let (_, _, me) = call(&s, Method::GET, ME, Some(&mia), None).await?;
+        assert_eq!(
+            me,
+            json!({ "tenant": s.acme.0, "user": 3, "roles": ["sales:manager"], "company": 1,
+                    "companies": [1], "tz": "Asia/Tokyo" })
+        );
+        // Mia manages users: she sets Alice's and Bob's passwords; the login comes from the record.
+        for (id, who) in [(1, "alice"), (2, "bob")] {
+            let path = format!("{USER}/{id}/password");
+            let (status, _, body) = call(
+                &s,
+                Method::POST,
+                &path,
+                Some(&mia),
+                Some(&json!({ "password": secret(who) })),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        }
+        // Alice signs in with her login in any case, holds her role and reads her own orders.
+        let alice = sign_in(&s, "alice@example.org", "alice")
+            .await?
+            .map_err(|e| e.to_string())?;
+        let (_, _, me) = call(&s, Method::GET, ME, Some(&alice), None).await?;
+        assert_eq!(
+            (&me["roles"], &me["tz"]),
+            (&json!(["sales:user"]), &json!("UTC"))
+        );
+        let create = json!({ "values": order("P1", RICH, &[("Pen", "1", "2")]) });
+        let (status, _, created) = call(
+            &s,
+            Method::POST,
+            "/api/v1/models/sales:order/records",
+            Some(&alice),
+            Some(&create),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["record"]["created_by"], json!(1));
+        let (status, _, found) = call(
+            &s,
+            Method::POST,
+            "/api/v1/models/sales:order/search",
+            Some(&alice),
+            Some(&json!({})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(
+            found["records"].as_array().map(Vec::len),
+            Some(1),
+            "{found}"
+        );
+        // Bob's zone is unknown to the database: he works in UTC.
+        let bob = sign_in(&s, "bob@example.org", "bob")
+            .await?
+            .map_err(|e| e.to_string())?;
+        let (_, _, me) = call(&s, Method::GET, ME, Some(&bob), None).await?;
+        assert_eq!(me["tz"], json!("UTC"));
+        // Alice's order is not Bob's to read.
+        let (_, _, found) = call(
+            &s,
+            Method::POST,
+            "/api/v1/models/sales:order/search",
+            Some(&bob),
+            Some(&json!({})),
+        )
+        .await?;
+        assert_eq!(found["records"], json!([]));
+        Ok(())
+    })?
+}
+
+#[test]
+fn the_credential_follows_the_user_record() -> Result {
+    zn_sql::block_on(async {
+        let (s, auth) = shop(true).await?;
+        let auth = auth.ok_or("no auth")?;
+        for (id, login, who) in [
+            (3, "mia@example.org", "mia"),
+            (1, "alice@example.org", "alice"),
+            (2, "bob@example.org", "bob"),
+        ] {
+            auth.set_password(s.acme, id, login, &secret(who), false)
+                .await?;
+        }
+        let mia = sign_in(&s, "mia@example.org", "mia")
+            .await?
+            .map_err(|e| e.to_string())?;
+        let edit = |id: i64, version: i64, values: Json| {
+            (
+                format!("{USER}/{id}"),
+                json!({ "version": version, "values": values }),
+            )
+        };
+        // A login another user signs in with (in another case) is refused and nothing changes.
+        let (path, body) = edit(1, 1, json!({ "login": "MIA@example.org" }));
+        let (status, _, answer) = call(&s, Method::PATCH, &path, Some(&mia), Some(&body)).await?;
+        assert_eq!(
+            (status, &answer["code"]),
+            (StatusCode::CONFLICT, &json!("ZN-A517")),
+            "{answer}"
+        );
+        assert!(sign_in(&s, "alice@example.org", "alice").await?.is_ok());
+        // A new login renames the credential.
+        let (path, body) = edit(1, 1, json!({ "login": "Alice.New@Example.org" }));
+        let (status, _, answer) = call(&s, Method::PATCH, &path, Some(&mia), Some(&body)).await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(sign_in(&s, "alice@example.org", "alice").await?.is_err());
+        assert!(sign_in(&s, "alice.new@example.org", "alice").await?.is_ok());
+        // An inactive user's sessions end at the next request and sign-in is refused.
+        let bob = sign_in(&s, "bob@example.org", "bob")
+            .await?
+            .map_err(|e| e.to_string())?;
+        let (path, body) = edit(2, 1, json!({ "active": false }));
+        let (status, _, answer) = call(&s, Method::PATCH, &path, Some(&mia), Some(&body)).await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let (status, _, _) = call(&s, Method::GET, ME, Some(&bob), None).await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let refused = sign_in(&s, "bob@example.org", "bob").await?;
+        assert_eq!(
+            refused.err().map(|e| e["code"].clone()),
+            Some(json!("ZN-A501"))
+        );
+        // Deleting the user deletes the credential.
+        let (status, _, answer) =
+            call(&s, Method::DELETE, &format!("{USER}/1"), Some(&mia), None).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+        let (status, _, _) = call(
+            &s,
+            Method::POST,
+            "/api/v1/models/base:user/records/1/password",
+            Some(&mia),
+            Some(&json!({ "password": secret("x") })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            sign_in(&s, "alice.new@example.org", "alice")
+                .await?
+                .is_err()
+        );
+        let tx = s.db.db().begin(s.acme).await?;
+        assert!(
+            !zn_auth::credential::remove(&tx, 1).await?,
+            "already removed"
+        );
+        tx.rollback().await?;
+        Ok(())
+    })?
+}
+
+#[test]
+fn the_password_route_checks_the_model_and_the_password() -> Result {
+    zn_sql::block_on(async {
+        let (s, auth) = shop(true).await?;
+        let auth = auth.ok_or("no auth")?;
+        auth.set_password(s.acme, 3, "mia@example.org", &secret("mia"), false)
+            .await?;
+        let mia = sign_in(&s, "mia@example.org", "mia")
+            .await?
+            .map_err(|e| e.to_string())?;
+        let weak = call(
+            &s,
+            Method::POST,
+            &format!("{USER}/1/password"),
+            Some(&mia),
+            Some(&json!({ "password": secret("x").chars().take(5).collect::<String>() })),
+        )
+        .await?;
+        assert_eq!(
+            (weak.0, &weak.2["code"], &weak.2["pointer"]),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &json!("ZN-A509"),
+                &json!("/password")
+            )
+        );
+        let other = call(
+            &s,
+            Method::POST,
+            "/api/v1/models/sales:order/records/1/password",
+            Some(&mia),
+            Some(&json!({ "password": secret("x") })),
+        )
+        .await?;
+        assert_eq!(
+            (other.0, &other.2["code"]),
+            (StatusCode::NOT_FOUND, &json!("ZN-H425"))
+        );
+        Ok(())
+    })?
+}

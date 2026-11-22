@@ -11,9 +11,6 @@
 //!
 //! A new logic constraint does not check existing rows; it holds from the next write of each.
 
-mod load;
-mod values;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
@@ -25,6 +22,8 @@ use zn_runtime::{
 };
 use zn_sql::query::{CmpOp, Col, Cond, Dir, OrderBy, Select, TableRef, Update, Value};
 use zn_sql::{Db, Ident};
+
+use zn_logic::{load, values};
 
 use crate::error::InstallError;
 use crate::record;
@@ -237,7 +236,16 @@ pub(crate) async fn run(job: &Job<'_>, group: &Group) -> Result<u64, InstallErro
                 .map_err(InstallError::db("ending a read"))?;
             break;
         };
-        let batch = load::load(&tx, job.registry, model, &page.ids, &tree, false).await?;
+        let batch = load::load(
+            &tx,
+            job.registry,
+            model,
+            &page.ids,
+            &tree,
+            false,
+            &load::Trusted,
+        )
+        .await?;
         let result = compute(job, group, &specs, batch)?;
         let rows = changed(model, &fields, &specs, &result, &page)?;
         if !rows.is_empty() {

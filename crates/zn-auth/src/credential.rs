@@ -1,0 +1,115 @@
+//! Keeps `zn_credential` in step with the principal records (docs/decisions.md 7.1). The credential has
+//! no foreign key to the module's user table (framework migrations run before any module exists), so
+//! the record write path calls these inside its own transaction: a login change renames the
+//! credential, a delete removes it (its sessions and failure rows cascade). A principal record created
+//! without a password has no credential; [`crate::Auth::set_password`] creates one.
+
+use std::time::SystemTime;
+
+use zn_sql::Tx;
+use zn_sql::query::{Col, Delete, Select, TableRef, Update, Value};
+
+use crate::error::AuthError;
+use crate::schema::Names;
+use crate::service::normalize_login;
+use crate::store::{eq, is_unique_violation, ts};
+use crate::time;
+
+fn names() -> Result<Names, AuthError> {
+    Names::new().map_err(|_| AuthError::Config("table names"))
+}
+
+/// The id and login of `user`'s credential, read inside `tx`.
+async fn of_user(tx: &Tx, n: &Names, user: i64) -> Result<Option<(i64, String)>, AuthError> {
+    let rows = tx
+        .select(&Select {
+            tenant: tx.tenant(),
+            from: TableRef {
+                table: n.credential.clone(),
+                alias: n.c.clone(),
+            },
+            columns: vec![
+                Col {
+                    alias: n.c.clone(),
+                    column: n.id.clone(),
+                },
+                Col {
+                    alias: n.c.clone(),
+                    column: n.login.clone(),
+                },
+            ],
+            filter: eq(&n.c, &n.user, Value::Int(user)),
+            order: vec![],
+            limit: Some(1),
+            offset: None,
+        })
+        .await?;
+    match rows.first().map(Vec::as_slice) {
+        None => Ok(None),
+        Some([Some(Value::Int(id)), Some(Value::Text(login))]) => Ok(Some((*id, login.clone()))),
+        Some(_) => Err(AuthError::Corrupt("zn_credential")),
+    }
+}
+
+/// Gives `user`'s credential the login `raw` (normalised), inside `tx`. `false` when the user has no
+/// credential (nothing to keep in step) or it already holds that login.
+///
+/// # Errors
+/// `ZN-A510` the login cannot be normalised, `ZN-A517` another credential of the tenant holds it
+/// (the transaction is then aborted: roll it back), `ZN-A512`, `ZN-A514`.
+pub async fn rename(tx: &Tx, user: i64, raw: &str) -> Result<bool, AuthError> {
+    let n = names()?;
+    let login = normalize_login(raw)?;
+    let Some((id, current)) = of_user(tx, &n, user).await? else {
+        return Ok(false);
+    };
+    if current == login {
+        return Ok(false);
+    }
+    let now = time::micros(SystemTime::now());
+    let changed = tx
+        .update(&Update {
+            tenant: tx.tenant(),
+            from: TableRef {
+                table: n.credential.clone(),
+                alias: n.c.clone(),
+            },
+            columns: vec![n.login.clone(), n.updated_at.clone()],
+            rows: vec![(id, vec![Some(Value::Text(login)), Some(ts(now))])],
+            filter: eq(&n.c, &n.user, Value::Int(user)),
+        })
+        .await
+        .map_err(AuthError::from)
+        .map_err(|e| {
+            if is_unique_violation(&e) {
+                AuthError::LoginTaken
+            } else {
+                e
+            }
+        })?;
+    Ok(changed == 1)
+}
+
+/// Deletes `user`'s credential inside `tx`, with its sessions and failure rows; `false` when there
+/// was none.
+///
+/// # Errors
+/// `ZN-A512`, `ZN-A514`.
+pub async fn remove(tx: &Tx, user: i64) -> Result<bool, AuthError> {
+    let n = names()?;
+    let Some((id, _)) = of_user(tx, &n, user).await? else {
+        return Ok(false);
+    };
+    let deleted = tx
+        .delete(&Delete {
+            tenant: tx.tenant(),
+            from: TableRef {
+                table: n.credential.clone(),
+                alias: n.c.clone(),
+            },
+            ids: vec![id],
+            filter: eq(&n.c, &n.user, Value::Int(user)),
+        })
+        .await?;
+    Ok(deleted == 1)
+}

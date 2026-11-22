@@ -105,6 +105,32 @@ impl InstallError {
     }
 }
 
+impl From<zn_logic::LogicFault> for InstallError {
+    fn from(e: zn_logic::LogicFault) -> Self {
+        match e {
+            zn_logic::LogicFault::Db { step, error } => Self::Db { step, error },
+            zn_logic::LogicFault::Value {
+                model,
+                field,
+                message,
+            } => Self::Value {
+                model,
+                field,
+                message,
+            },
+            zn_logic::LogicFault::Logic {
+                module,
+                function,
+                error,
+            } => Self::Logic {
+                module,
+                function,
+                error,
+            },
+        }
+    }
+}
+
 impl fmt::Display for InstallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: ", self.code())?;

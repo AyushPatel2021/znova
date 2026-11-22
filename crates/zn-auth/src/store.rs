@@ -57,11 +57,11 @@ fn cmp(alias: &Ident, column: &Ident, op: CmpOp, value: Value) -> Cond {
     }
 }
 
-fn eq(alias: &Ident, column: &Ident, value: Value) -> Cond {
+pub(crate) fn eq(alias: &Ident, column: &Ident, value: Value) -> Cond {
     cmp(alias, column, CmpOp::Eq, value)
 }
 
-fn ts(t: Micros) -> Value {
+pub(crate) fn ts(t: Micros) -> Value {
     Value::Timestamp(time::format(t))
 }
 
@@ -91,7 +91,7 @@ fn has_sqlstate(e: &AuthError, wanted: &str) -> bool {
     matches!(e, AuthError::Database(DbError::Query { sqlstate: Some(code), .. }) if code == wanted)
 }
 
-fn is_unique_violation(e: &AuthError) -> bool {
+pub(crate) fn is_unique_violation(e: &AuthError) -> bool {
     has_sqlstate(e, UNIQUE_VIOLATION)
 }
 

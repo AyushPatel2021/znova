@@ -1,13 +1,15 @@
-//! Writes: create, update and delete, each in one transaction for the caller's tenant.
+//! Writes: create, update and delete, each in one transaction for the caller's tenant, through the
+//! shared write path ([`super::apply::Writer`]) with module logic around it.
 //!
 //! - Every referenced record must be readable by the caller (`ZN-H411`), checked first.
 //! - Update compares the record's version (`ZN-H415`) and bumps it; `updated_at` and `updated_by`
 //!   are set by the server, `created_by` on create.
-//! - After the write the row must still lie inside the create or update scope, or the transaction is
-//!   rolled back with `403 ZN-H403`: a caller cannot write a record out of its own reach.
-
-use std::collections::HashSet;
-use std::time::SystemTime;
+//! - A create may list new child records under a `children` field (docs/decisions.md 2.2): they are
+//!   created after the parent in the same transaction, their inverse reference filled by the server,
+//!   each checked against the caller's create access on the child model.
+//! - After the write the rows must still lie inside the caller's create or update scope, or the
+//!   transaction is rolled back with `403 ZN-H403`: a caller cannot write a record out of its own
+//!   reach. A broken logic constraint rolls back with `422 ZN-H422`.
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -15,155 +17,28 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value as Json, json};
-use zn_engine::compile::{ROOT_ALIAS, Scope};
-use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
-use zn_engine::registry::{Field, Model, Operation, Storage};
+use zn_engine::compile::Scope;
+use zn_engine::manifest::FieldKind;
+use zn_engine::registry::{Field, Model, Operation};
 use zn_sql::Tx;
-use zn_sql::query::{CmpOp, Cond, Delete, DeleteLinks, Insert, Select, TableRef, Update, Value};
 
-use super::changes::{self, Changes};
+use super::apply::{Draft, Writer, out_of_scope};
+use super::body::escape;
+use super::changes::{self, Changes, Place};
 use super::read::one;
-use super::{body, col, id_is, ident, links, model, path_id, root, scope, sys};
+use super::{body, links, model, path_id, scope};
 use crate::caller::Caller;
-use crate::clock;
-use crate::error::{ApiError, code, json as respond};
+use crate::error::{ApiError, json as respond};
 use crate::harden::json_body;
 use crate::state::AppState;
 
-fn out_of_scope() -> ApiError {
-    ApiError::new(
-        StatusCode::FORBIDDEN,
-        code::OUT_OF_SCOPE,
-        "the change would put the record out of your reach",
-    )
-    .fix("keep the values your access rules require")
-}
-
-fn int(v: Option<&Option<Value>>) -> Option<i64> {
-    match v {
-        Some(Some(Value::Int(i))) => Some(*i),
-        _ => None,
+/// Commits, or rolls back and fails when a record left its scope.
+async fn finish(w: &Writer<'_>, checks: &[(&Model, &Scope, i64)]) -> Result<(), ApiError> {
+    for (model, scope, id) in checks {
+        if !w.in_scope(model, scope, *id).await? {
+            return Err(out_of_scope());
+        }
     }
-}
-
-/// Whether record `id` lies inside `scope`, seen from inside the transaction.
-async fn in_scope(
-    tx: &Tx,
-    caller: &Caller,
-    model: &Model,
-    scope: &Scope,
-    id: i64,
-) -> Result<bool, ApiError> {
-    let rows = tx
-        .select(&Select {
-            tenant: caller.tenant(),
-            from: root(model)?,
-            columns: vec![sys("id")?],
-            filter: Cond::And(vec![scope.rows.clone(), id_is(id)?]),
-            order: vec![],
-            limit: Some(1),
-            offset: None,
-        })
-        .await?;
-    Ok(!rows.is_empty())
-}
-
-fn link_table(field: &Field) -> Result<TableRef, ApiError> {
-    match &field.storage {
-        Storage::Link(table) => Ok(TableRef {
-            table: table.clone(),
-            alias: ident(ROOT_ALIAS)?,
-        }),
-        _ => Err(ApiError::internal(&format!(
-            "{} has no link table",
-            field.name
-        ))),
-    }
-}
-
-/// Makes the links of `source` for `field` that the caller can see exactly `targets`: removes the
-/// other visible ones, adds the new ones. Links to targets the caller cannot read are left alone,
-/// since the caller never saw them and could not have meant to drop them.
-async fn set_links(
-    state: &AppState,
-    tx: &Tx,
-    caller: &Caller,
-    model: &Model,
-    field: &Field,
-    source: i64,
-    targets: &[i64],
-) -> Result<(), ApiError> {
-    let mapped = |e: zn_sql::DbError| changes::db_error(&e, model, false);
-    let table = link_table(field)?;
-    let (s, t) = (ident(LINK_SOURCE)?, ident(LINK_TARGET)?);
-    let rows = tx
-        .select(&Select {
-            tenant: caller.tenant(),
-            from: table.clone(),
-            columns: vec![col(&t)?],
-            filter: Cond::Cmp {
-                col: col(&s)?,
-                op: CmpOp::Eq,
-                value: Value::Int(source),
-            },
-            order: vec![],
-            limit: None,
-            offset: None,
-        })
-        .await?;
-    let current: HashSet<i64> = rows.iter().filter_map(|r| int(r.first())).collect();
-    let wanted: HashSet<i64> = targets.iter().copied().collect();
-    let target = field
-        .target
-        .ok_or_else(|| ApiError::internal(&format!("{} has no target", field.name)))?;
-    let seen: Vec<i64> = current.difference(&wanted).copied().collect();
-    let visible = links::readable(state, caller, target, &seen).await?;
-    let gone: Vec<i64> = seen.into_iter().filter(|id| visible.contains(id)).collect();
-    if !gone.is_empty() {
-        tx.delete_links(&DeleteLinks {
-            tenant: caller.tenant(),
-            table: table.table.clone(),
-            source: s.clone(),
-            target: t.clone(),
-            source_id: source,
-            target_ids: gone,
-        })
-        .await
-        .map_err(mapped)?;
-    }
-    let new: Vec<Vec<Option<Value>>> = targets
-        .iter()
-        .filter(|id| !current.contains(id))
-        .map(|id| vec![Some(Value::Int(source)), Some(Value::Int(*id))])
-        .collect();
-    if !new.is_empty() {
-        tx.insert(&Insert {
-            tenant: caller.tenant(),
-            table: table.table,
-            columns: vec![s, t],
-            rows: new,
-            returning: vec![],
-        })
-        .await
-        .map_err(mapped)?;
-    }
-    Ok(())
-}
-
-/// Commits, or rolls back and fails when the record left `scope`.
-async fn finish(
-    tx: Tx,
-    caller: &Caller,
-    model: &Model,
-    scope: &Scope,
-    id: i64,
-) -> Result<(), ApiError> {
-    if !in_scope(&tx, caller, model, scope, id).await? {
-        tx.rollback().await?;
-        return Err(out_of_scope());
-    }
-    // ponytail: the outbox row for this change is written here once the outbox table lands.
-    tx.commit().await?;
     Ok(())
 }
 
@@ -181,7 +56,74 @@ async fn answer(
     Ok(respond(status, &json!({ "record": record })))
 }
 
-/// `POST /models/{model}/records` with `{"values": {...}}`: `201` and the new record.
+/// Rolls back and returns `e`.
+pub(crate) async fn rollback(tx: Tx, e: ApiError) -> ApiError {
+    // Dropping the transaction would roll back too; telling the server keeps the connection.
+    let _ = tx.rollback().await;
+    e
+}
+
+/// New child records of one `children` field, read and checked before the transaction.
+struct Nested<'a> {
+    /// The `children` field of the parent.
+    field: &'a Field,
+    model: &'a Model,
+    scope: Scope,
+    inverse: &'a Field,
+    rows: Vec<Changes<'a>>,
+}
+
+/// Reads the new child records `changes` lists, with the caller's create access on each child model.
+async fn nested<'a>(
+    state: &'a AppState,
+    caller: &Caller,
+    children: &[(&'a Field, Vec<Json>)],
+) -> Result<Vec<Nested<'a>>, ApiError> {
+    let mut out = Vec::with_capacity(children.len());
+    for (field, items) in children {
+        let at = format!("/values/{}", escape(&field.name));
+        let (FieldKind::Children { inverse, .. }, Some(target)) = (&field.kind, field.target)
+        else {
+            return Err(ApiError::internal(&format!(
+                "{} is not children",
+                field.name
+            )));
+        };
+        let (Some(child), Some(inv)) = (
+            state.registry().get(target),
+            state.registry().get(target).and_then(|m| m.field(inverse)),
+        ) else {
+            return Err(ApiError::internal(&format!(
+                "{} has no inverse",
+                field.name
+            )));
+        };
+        let scope = scope(state, caller, child, Operation::Create, None).map_err(|e| e.at(&at))?;
+        let mut rows = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            let place = Place {
+                at: &format!("{at}/{i}"),
+                creating: true,
+                nested: false,
+                filled: Some(inverse),
+            };
+            let c = changes::read_at(child, Some(item), &place)?;
+            links::check(state, caller, &c.refs).await?;
+            rows.push(c);
+        }
+        out.push(Nested {
+            field,
+            model: child,
+            scope,
+            inverse: inv,
+            rows,
+        });
+    }
+    Ok(out)
+}
+
+/// `POST /models/{model}/records` with `{"values": {...}}`: `201` and the new record, with the ids of
+/// the child records it created under each `children` field it gave.
 pub async fn create(
     State(state): State<AppState>,
     caller: Caller,
@@ -193,50 +135,67 @@ pub async fn create(
     let json = json_body(&headers, bytes)?;
     let b = body::object(&json, &["values"])?;
     let scope = scope(&state, &caller, model, Operation::Create, None)?;
-    let Changes {
-        mut columns,
-        mut values,
-        links: link_sets,
-        refs,
-    } = changes::read(model, b.get("values"), true)?;
-    links::check(&state, &caller, &refs).await?;
-    let user = Some(Value::Int(caller.principal.user));
-    columns.extend([ident("created_by")?, ident("updated_by")?]);
-    values.extend([user.clone(), user]);
+    let changes = changes::read(model, b.get("values"), true)?;
+    links::check(&state, &caller, &changes.refs).await?;
+    let children = nested(&state, &caller, &changes.children).await?;
     let tx = state.db().begin(caller.tenant()).await?;
-    let write = async {
-        let rows = tx
-            .insert(&Insert {
-                tenant: caller.tenant(),
-                table: model.table.clone(),
-                columns,
-                rows: vec![values],
-                returning: vec![ident("id")?],
-            })
-            .await
-            .map_err(|e| changes::db_error(&e, model, false))?;
-        let Some(id) = rows.first().and_then(|r| int(r.first())) else {
-            return Err(ApiError::internal("insert returned no id"));
-        };
-        for (field, targets) in &link_sets {
-            set_links(&state, &tx, &caller, model, field, id, targets).await?;
+    let mut w = Writer::new(&state, &tx, &caller);
+    let (id, made) = match create_in(&mut w, model, &scope, &changes, &children).await {
+        Ok(done) => done,
+        Err(e) => {
+            drop(w);
+            return Err(rollback(tx, e).await);
         }
-        Ok(id)
-    }
-    .await;
-    let id = match write {
-        Ok(id) => id,
-        Err(e) => return Err(rollback(tx, e).await),
     };
-    finish(tx, &caller, model, &scope, id).await?;
-    answer(&state, &caller, model, id, StatusCode::CREATED).await
+    drop(w);
+    // ponytail: the outbox row for this change is written here once the outbox table lands.
+    tx.commit().await?;
+    let mut record = one(&state, &caller, model, id, None)
+        .await?
+        .unwrap_or_else(|| json!({ "id": id }));
+    for (field, ids) in made {
+        record[field] = json!(ids);
+    }
+    Ok(respond(StatusCode::CREATED, &json!({ "record": record })))
 }
 
-/// Rolls back and returns `e`.
-async fn rollback(tx: Tx, e: ApiError) -> ApiError {
-    // Dropping the transaction would roll back too; telling the server keeps the connection.
-    let _ = tx.rollback().await;
-    e
+async fn create_in(
+    w: &mut Writer<'_>,
+    model: &Model,
+    scope: &Scope,
+    changes: &Changes<'_>,
+    children: &[Nested<'_>],
+) -> Result<(i64, Vec<(String, Vec<i64>)>), ApiError> {
+    let ids = w.create(model, vec![Draft::of(changes)]).await?;
+    let Some(&id) = ids.first() else {
+        return Err(ApiError::internal("insert returned no id"));
+    };
+    let mut checks = vec![(model, scope, id)];
+    let mut created = Vec::new();
+    for n in children {
+        let drafts = n
+            .rows
+            .iter()
+            .map(|c| {
+                let mut d = Draft::of(c);
+                d.values
+                    .insert(n.inverse.name.clone(), Some(zn_sql::query::Value::Int(id)));
+                d
+            })
+            .collect();
+        let ids = w.create(n.model, drafts).await?;
+        created.push((n, ids));
+    }
+    for (n, ids) in &created {
+        checks.extend(ids.iter().map(|&i| (n.model, &n.scope, i)));
+    }
+    w.settle(Some((model.handle(), id))).await?;
+    finish(w, &checks).await?;
+    let made = created
+        .into_iter()
+        .map(|(n, ids)| (n.field.name.clone(), ids))
+        .collect();
+    Ok((id, made))
 }
 
 /// `PATCH /models/{model}/records/{id}` with `{"version": n, "values": {...}}`.
@@ -264,105 +223,19 @@ pub async fn update(
     }
     links::check(&state, &caller, &changes.refs).await?;
     let tx = state.db().begin(caller.tenant()).await?;
-    let w = Write {
-        state: &state,
-        tx: &tx,
-        caller: &caller,
-        model,
-    };
-    match apply_update(w, &scope, id, version, changes).await {
-        Ok(()) => {}
-        Err(e) => return Err(rollback(tx, e).await),
+    let mut w = Writer::new(&state, &tx, &caller);
+    let done = async {
+        w.update(model, &scope, id, Some(version), changes).await?;
+        w.settle(Some((model.handle(), id))).await?;
+        finish(&w, &[(model, &scope, id)]).await
     }
-    finish(tx, &caller, model, &scope, id).await?;
+    .await;
+    drop(w);
+    if let Err(e) = done {
+        return Err(rollback(tx, e).await);
+    }
+    tx.commit().await?;
     answer(&state, &caller, model, id, StatusCode::OK).await
-}
-
-/// The parts of one write request that every step of it needs.
-struct Write<'a> {
-    state: &'a AppState,
-    tx: &'a Tx,
-    caller: &'a Caller,
-    model: &'a Model,
-}
-
-async fn apply_update(
-    w: Write<'_>,
-    scope: &Scope,
-    id: i64,
-    version: i64,
-    changes: Changes<'_>,
-) -> Result<(), ApiError> {
-    let Write {
-        state,
-        tx,
-        caller,
-        model,
-    } = w;
-    let rows = tx
-        .select(&Select {
-            tenant: caller.tenant(),
-            from: root(model)?,
-            columns: vec![sys("version")?],
-            filter: Cond::And(vec![scope.rows.clone(), id_is(id)?]),
-            order: vec![],
-            limit: Some(1),
-            offset: None,
-        })
-        .await?;
-    let Some(current) = rows.first().map(|r| int(r.first())) else {
-        return Err(ApiError::no_record(id));
-    };
-    if current != Some(version) {
-        return Err(conflict(id));
-    }
-    let Changes {
-        mut columns,
-        mut values,
-        links: link_sets,
-        ..
-    } = changes;
-    columns.extend([
-        ident("version")?,
-        ident("updated_at")?,
-        ident("updated_by")?,
-    ]);
-    values.extend([
-        Some(Value::Int(version + 1)),
-        Some(Value::Timestamp(clock::instant(SystemTime::now()))),
-        Some(Value::Int(caller.principal.user)),
-    ]);
-    let same_version = Cond::Cmp {
-        col: sys("version")?,
-        op: CmpOp::Eq,
-        value: Value::Int(version),
-    };
-    let affected = tx
-        .update(&Update {
-            tenant: caller.tenant(),
-            from: root(model)?,
-            columns,
-            rows: vec![(id, values)],
-            filter: Cond::And(vec![scope.rows.clone(), same_version]),
-        })
-        .await
-        .map_err(|e| changes::db_error(&e, model, false))?;
-    if affected == 0 {
-        return Err(conflict(id));
-    }
-    for (field, targets) in &link_sets {
-        set_links(state, tx, caller, model, field, id, targets).await?;
-    }
-    Ok(())
-}
-
-fn conflict(id: i64) -> ApiError {
-    ApiError::new(
-        StatusCode::CONFLICT,
-        code::VERSION,
-        format!("record {id} was changed by someone else"),
-    )
-    .fix("read the record again and repeat the change on its new version")
 }
 
 /// `DELETE /models/{model}/records/{id}`: `204`.
@@ -375,21 +248,19 @@ pub async fn delete(
     let id = path_id(&id)?;
     let scope = scope(&state, &caller, model, Operation::Delete, None)?;
     let tx = state.db().begin(caller.tenant()).await?;
-    let deleted = tx
-        .delete(&Delete {
-            tenant: caller.tenant(),
-            from: root(model)?,
-            ids: vec![id],
-            filter: scope.rows,
-        })
-        .await;
-    match deleted {
-        Ok(0) => Err(rollback(tx, ApiError::no_record(id)).await),
-        Ok(_) => {
-            // ponytail: the outbox row for this delete is written here once the outbox table lands.
-            tx.commit().await?;
-            Ok(StatusCode::NO_CONTENT.into_response())
+    let mut w = Writer::new(&state, &tx, &caller);
+    let done = async {
+        if !w.delete(model, &scope, id).await? {
+            return Err(ApiError::no_record(id));
         }
-        Err(e) => Err(rollback(tx, changes::db_error(&e, model, true)).await),
+        w.settle(None).await
     }
+    .await;
+    drop(w);
+    if let Err(e) = done {
+        return Err(rollback(tx, e).await);
+    }
+    // ponytail: the outbox row for this delete is written here once the outbox table lands.
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }

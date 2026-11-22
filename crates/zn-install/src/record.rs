@@ -314,6 +314,6 @@ fn now() -> Result<String, InstallError> {
         .ok()
         .and_then(|d| i64::try_from(d.as_micros()).ok());
     micros
-        .and_then(crate::calendar::format_instant)
+        .and_then(zn_logic::calendar::format_instant)
         .ok_or_else(|| InstallError::Record("the system clock is outside years 1 to 9999".into()))
 }

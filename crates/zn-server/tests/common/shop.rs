@@ -1,0 +1,258 @@
+//! The spec examples (`base`, `contacts`, `sales`) installed with their logic bundle, for the write
+//! path, the action endpoint and sign-in. Test-only changes to the manifests, each named below:
+//!
+//! - `check` constraints are left out: the schema planner cannot render them yet (`ZN-M060`);
+//! - `sales:order.number` is writable (the example gives it from a sequence that does not exist yet),
+//!   so the record API can create orders;
+//! - `sales:user` may read currencies and users, `sales:manager` may update users (the example `base`
+//!   declares no access);
+//! - two test functions are appended to the bundle with their actions: `quick_order` creates an order
+//!   with two lines through `tmp` labels, `rename_role` writes a read-only field of another module,
+//!   `bad_op` returns the write set its `case` argument names (or throws).
+//!
+//! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
+//! nobody reads it.
+//!
+//! Data in tenant `acme.test`: company 1, currency 1, role records `sales:user` (1) and
+//! `sales:manager` (2), users Alice (1, `sales:user`), Bob (2, `sales:user`) and Mia (3,
+//! `sales:manager`, time zone `Asia/Tokyo`), customers Rich (1, credit limit 1000) and Tight (2,
+//! credit limit 20), owned by Alice.
+#![allow(dead_code, reason = "each test file uses a different subset")]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::middleware::from_fn;
+use serde_json::{Value as Json, json};
+use zn_auth::{Auth, AuthConfig};
+use zn_engine::manifest::Manifest;
+use zn_engine::physical::Catalog;
+use zn_logic::Runtime;
+use zn_runtime::PoolConfig;
+use zn_server::principal::Principals;
+use zn_server::state::AppState;
+use zn_sql::admin::Admin;
+use zn_sql::control::Control;
+use zn_testkit::TestDb;
+
+use super::{ACME, BETA, Result, Server, app_role, control_role, control_url, install_all};
+
+pub const ALICE: &str = "1;sales:user";
+pub const BOB: &str = "2;sales:user";
+pub const MIA: &str = "3;sales:manager";
+/// A caller holding no sales role.
+pub const STRANGER: &str = "1;contacts:user";
+pub const RICH: i64 = 1;
+pub const TIGHT: i64 = 2;
+pub const CURRENCY: i64 = 1;
+
+const EXTRA_LOGIC: &str = r#"
+export function quickOrder(batch, params) {
+  const a = params.args;
+  return { ops: [
+    { op: "create", model: "sales:order", tmp: "o", values: { number: a.number, customer: a.customer, currency: a.currency, salesperson: params.user } },
+    { op: "create", model: "sales:order_line", values: { order: { tmp: "o" }, description: "First", quantity: "2", price: "3.5" } },
+    { op: "create", model: "sales:order_line", values: { order: { tmp: "o" }, description: "Second", quantity: "1", price: "10" } },
+  ], messages: ["created " + a.number] };
+}
+export function renameRole() {
+  return { ops: [{ op: "update", model: "base:role", id: 1, values: { key: "sales:root" } }] };
+}
+export function badOp(batch, params) {
+  const order = { op: "create", model: "sales:order", tmp: "o", values: { number: "B1", customer: 1, currency: 1, salesperson: params.user } };
+  const update = (values) => ({ op: "update", model: "sales:order", id: { tmp: "o" }, values });
+  switch (params.args.case) {
+    case "computed": return { ops: [order, update({ total: "1" })] };
+    case "unknown": return { ops: [order, update({ nope: 1 })] };
+    case "system": return { ops: [order, update({ version: 9 })] };
+    case "empty": return { ops: [order, update({})] };
+    case "label": return { ops: [update({ terms: "x" })] };
+    case "hidden": return { ops: [order, update({ customer: params.args.target })] };
+    case "throw": throw new Error("no stock for B1");
+    default: return { ops: [] };
+  }
+}
+"#;
+
+fn example(module: &str) -> Result<Json> {
+    let path = format!(
+        "{}/../../spec/examples/{module}/dist/manifest.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+}
+
+/// The three manifests with the test changes, and the sales bundle with the test functions.
+pub fn manifests() -> Result<(Vec<Manifest>, String)> {
+    let base = example("base")?;
+    let contacts = example("contacts")?;
+    let mut sales = example("sales")?;
+    let order = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+        .ok_or("no sales:order")?;
+    for f in order["fields"].as_array_mut().ok_or("no fields")? {
+        if f["name"] == "number" {
+            f["readonly"] = json!(false);
+        }
+    }
+    order["actions"]
+        .as_array_mut()
+        .ok_or("no actions")?
+        .extend([
+            json!({
+                "name": "quick_order", "label": "Quick order", "help": "Creates an order with two lines",
+                "function": "quickOrder", "ai": "auto", "records": "none", "roles": ["sales:user"],
+                "params": [
+                    { "name": "number", "label": "Number", "help": "Order number",
+                      "type": { "kind": "string", "max": 32 }, "required": true, "pii": false },
+                    { "name": "customer", "label": "Customer", "help": "Who buys",
+                      "type": { "kind": "ref", "target": "contacts:contact" }, "required": true },
+                    { "name": "currency", "label": "Currency", "help": "Currency of the order",
+                      "type": { "kind": "ref", "target": "base:currency" }, "required": true },
+                ],
+            }),
+            json!({
+                "name": "rename_role", "label": "Rename role", "help": "Breaks the write-set rules",
+                "function": "renameRole", "ai": "never", "records": "none",
+            }),
+            json!({
+                "name": "bad_op", "label": "Bad op", "help": "Returns the write set the case names",
+                "function": "badOp", "ai": "never", "records": "none", "roles": ["sales:user"],
+                "params": [
+                    { "name": "case", "label": "Case", "help": "Which write set",
+                      "type": { "kind": "string", "max": 16 }, "required": true, "pii": false },
+                    { "name": "target", "label": "Target", "help": "A plain record id",
+                      "type": { "kind": "int" } },
+                ],
+            }),
+        ]);
+    let exports = sales["logic"]["exports"]
+        .as_array_mut()
+        .ok_or("no exports")?;
+    exports.extend([json!("quickOrder"), json!("renameRole"), json!("badOp")]);
+    exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    sales["access"]
+        .as_array_mut()
+        .ok_or("no access")?
+        .extend([
+            json!({ "model": "base:currency", "role": "sales:user", "read": true }),
+            json!({ "model": "base:user", "role": "sales:user", "read": true }),
+            json!({ "model": "base:user", "role": "sales:manager", "read": true, "update": true, "delete": true }),
+        ]);
+    let mut manifests = Vec::new();
+    for mut m in [base, contacts, sales] {
+        for model in m["models"].as_array_mut().ok_or("no models")? {
+            if let Some(list) = model.get_mut("constraints").and_then(Json::as_array_mut) {
+                list.retain(|c| c["kind"] != "check");
+            }
+        }
+        manifests.push(serde_json::from_value(m)?);
+    }
+    let bundle = std::fs::read_to_string(format!(
+        "{}/../../spec/examples/sales/dist/logic.js",
+        env!("CARGO_MANIFEST_DIR")
+    ))?;
+    Ok((manifests, format!("{bundle}{EXTRA_LOGIC}")))
+}
+
+/// The installed examples with their data. `signed`: the real auth layer with the principal reader
+/// (and the auth service, to set passwords); else the `x-test-user` header layer.
+pub async fn shop(signed: bool) -> Result<(Server, Option<Auth<Principals>>)> {
+    let db = TestDb::new("shop", "SELECT 1").await?;
+    let owner = Admin::connect(db.owner_url()).await?;
+    let app = app_role()?;
+    let app = app.ident().as_str();
+    owner
+        .script(&format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM \"{app}\";\
+             ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM \"{app}\""
+        ))
+        .await?;
+    let lists = vec![
+        zn_server::migrate::control(&control_role()?)?,
+        zn_auth::framework_migrations(&app_role()?)?,
+    ];
+    zn_server::migrate::run(db.owner_url(), &lists).await?;
+    let (manifests, bundle) = manifests()?;
+    install_all(&owner, &manifests).await?;
+    let control = Control::connect(&control_url(&db)?).await?;
+    let acme = control.create_tenant("Acme").await?;
+    let beta = control.create_tenant("Beta").await?;
+    control.add_host(ACME, acme).await?;
+    control.add_host(BETA, beta).await?;
+    owner.script(&data(acme.0)).await?;
+    let registry = zn_server::load_registry(&manifests, &Catalog::default(), false)?;
+    let config = PoolConfig {
+        threads: 2,
+        ..PoolConfig::default()
+    };
+    let bundles = HashMap::from([("sales".to_owned(), bundle)]);
+    let runtime = Arc::new(Runtime::new(config, &registry, &bundles)?);
+    let state = AppState::with_logic(
+        db.db().clone(),
+        control,
+        registry,
+        Duration::from_secs(30),
+        runtime,
+    );
+    let deadline = Duration::from_secs(20);
+    let (app, auth) = if signed {
+        let source = Principals::new(state.clone()).ok_or("no principal declared")?;
+        let auth = Auth::new(db.db().clone(), source, AuthConfig::default())?;
+        state.set_passwords(Arc::new(auth.clone()));
+        let app = zn_server::app(
+            state.clone(),
+            deadline,
+            64 * 1024,
+            zn_server::with_auth(&auth),
+        );
+        (app, Some(auth))
+    } else {
+        let app = zn_server::app(state.clone(), deadline, 64 * 1024, |r| {
+            r.layer(from_fn(super::test_principal))
+        });
+        (app, None)
+    };
+    Ok((
+        Server {
+            db,
+            app,
+            state,
+            acme,
+            beta,
+        },
+        auth,
+    ))
+}
+
+/// The example data of tenant `t`.
+fn data(t: i64) -> String {
+    format!(
+        "INSERT INTO base_company (tenant_id, name) VALUES ({t}, 'Acme Trading'), ({t}, 'Other Trading');
+         INSERT INTO base_currency (tenant_id, code) VALUES ({t}, 'EUR');
+         INSERT INTO base_role (tenant_id, key, label) VALUES ({t}, 'sales:user', 'Salesperson'),
+           ({t}, 'sales:manager', 'Sales manager');
+         INSERT INTO base_user (tenant_id, name, login, active, company, tz) VALUES
+           ({t}, 'Alice', 'Alice@Example.org', true, 1, NULL),
+           ({t}, 'Bob', 'bob@example.org', true, 1, 'Nowhere/Atlantis'),
+           ({t}, 'Mia', 'mia@example.org', true, NULL, 'Asia/Tokyo');
+         INSERT INTO base_user__roles (tenant_id, source, target) VALUES ({t}, 1, 1), ({t}, 2, 1), ({t}, 3, 2);
+         INSERT INTO base_user__companies (tenant_id, source, target) VALUES ({t}, 1, 1), ({t}, 2, 1), ({t}, 3, 1);
+         INSERT INTO contacts_contact (tenant_id, name, owner, credit_limit) VALUES
+           ({t}, 'Rich', 1, 1000), ({t}, 'Tight', 1, 20), ({t}, 'Elsewhere', 2, 5);
+         INSERT INTO contacts_contact (tenant_id, name, company) VALUES ({t}, 'Hidden', 2);"
+    )
+}
+
+/// An order of `customer` for Alice with `lines` as `(description, quantity, price)`.
+pub fn order(number: &str, customer: i64, lines: &[(&str, &str, &str)]) -> Json {
+    let lines: Vec<Json> = lines
+        .iter()
+        .map(|(d, q, p)| json!({ "description": d, "quantity": q, "price": p }))
+        .collect();
+    json!({
+        "number": number, "customer": customer, "currency": CURRENCY, "salesperson": 1, "lines": lines,
+    })
+}

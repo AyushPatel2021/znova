@@ -10,7 +10,8 @@ use crate::error::LogicError;
 /// The value type of a column that logic can return.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ColumnType {
-    /// `Float64Array`: decimals and money (rounded by the host on write), datetimes as epoch ms (UTC).
+    /// `Float64Array`: datetimes as epoch milliseconds (UTC), microseconds in the fraction. Never
+    /// decimals or money: those cross as decimal strings ([`ColumnType::Str`], docs/decisions.md 2.1).
     F64,
     /// `Int32Array`: small integers and dates as days since 1970-01-01.
     I32,

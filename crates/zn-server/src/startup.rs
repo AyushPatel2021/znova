@@ -3,7 +3,8 @@
 //! - [`check_isolation`]: the application role must not reach a control table in any way (`ZN-H434`),
 //!   and the control connection must read the host table.
 //! - [`check_pool`]: the request pool connects as the configured application role, which is neither
-//!   a superuser nor `BYPASSRLS`, so row-level security applies (`ZN-H435`).
+//!   a superuser nor `BYPASSRLS`, owns no table or the database, and is no member of a role that is
+//!   or does (it could `SET ROLE` to it at run time), so row-level security applies (`ZN-H435`).
 //! - [`watch_sessions`]: every [`SESSION_PROBE_EVERY`], idle pooled connections are probed for a
 //!   session-level tenant setting (`ZN-S325`); one found marks the process unsafe, and readiness
 //!   answers `503` from then on so it is taken out of service.
@@ -49,8 +50,10 @@ pub async fn check_isolation(control: &Control, app_role: &AppRole) -> Result<()
 }
 
 /// Refuses a request pool that row-level security would not filter: another role than `app_role`, a
-/// superuser, a `BYPASSRLS` role, or a connection that logged in as another role and switched to it
-/// (a superuser login could switch back).
+/// superuser, a `BYPASSRLS` role, a connection that logged in as another role and switched to it (a
+/// superuser login could switch back), or a role that owns the database or a table, or is a member
+/// of a superuser, `BYPASSRLS` or owning role (a `SET ROLE` at run time would escape row-level
+/// security, and an owner may turn it off).
 ///
 /// # Errors
 /// `ZN-H435`, or the database error of the check.
@@ -72,7 +75,17 @@ pub async fn check_pool(db: &Db, app_role: &AppRole) -> Result<(), StartError> {
     } else if role.bypass_rls {
         Some(format!("{:?} has BYPASSRLS", role.name))
     } else {
-        None
+        role.escalation.map(|other| {
+            if other == role.name {
+                format!("{other:?} owns the database or a table; let another role own them")
+            } else {
+                format!(
+                    "{:?} is a member of {other:?}, a superuser, BYPASSRLS or owning role it could \
+                     SET ROLE to; revoke that membership",
+                    role.name
+                )
+            }
+        })
     };
     match problem {
         Some(p) => Err(StartError::PoolRole(p)),

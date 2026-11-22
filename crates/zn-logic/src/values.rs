@@ -12,7 +12,8 @@ use zn_sql::query::Value;
 use crate::calendar;
 
 /// How a loaded value crosses: the field's encoding, or a system column's.
-pub(crate) fn encoding_of(kind: Option<&FieldKind>, name: &str) -> Encoding {
+#[must_use]
+pub fn encoding_of(kind: Option<&FieldKind>, name: &str) -> Encoding {
     match kind {
         Some(kind) => encoding(kind),
         None => system_encoding(name).unwrap_or(Encoding::Unavailable),
@@ -21,7 +22,10 @@ pub(crate) fn encoding_of(kind: Option<&FieldKind>, name: &str) -> Encoding {
 
 /// The batch column of `rows` (one value per row, `None` for null) in `encoding`; `Err` names what
 /// could not cross.
-pub(crate) fn column(encoding: Encoding, rows: &[Option<Value>]) -> Result<Column, String> {
+///
+/// # Errors
+/// A message naming what could not cross.
+pub fn column(encoding: Encoding, rows: &[Option<Value>]) -> Result<Column, String> {
     let bad = |v: &Value| format!("a stored {v:?} does not cross as {encoding:?}");
     Ok(match encoding {
         Encoding::Text | Encoding::Decimal => Column::str_opt(
@@ -89,7 +93,8 @@ pub(crate) fn column(encoding: Encoding, rows: &[Option<Value>]) -> Result<Colum
 }
 
 /// The output column a stored compute of `kind` returns; `None` for a kind no compute may have.
-pub(crate) fn spec(name: &str, kind: &FieldKind, required: bool) -> Option<ColumnSpec> {
+#[must_use]
+pub fn spec(name: &str, kind: &FieldKind, required: bool) -> Option<ColumnSpec> {
     let ty = match encoding(kind) {
         Encoding::Text | Encoding::Decimal | Encoding::JsonText => ColumnType::Str,
         Encoding::Bool => ColumnType::Bool,
@@ -106,7 +111,10 @@ pub(crate) fn spec(name: &str, kind: &FieldKind, required: bool) -> Option<Colum
 }
 
 /// The value row `i` of a returned column holds for a field of `kind`, checked like an API write.
-pub(crate) fn read(kind: &FieldKind, column: &Column, i: usize) -> Result<Option<Value>, String> {
+///
+/// # Errors
+/// A message saying why the value does not fit (the caller adds the model and field).
+pub fn read(kind: &FieldKind, column: &Column, i: usize) -> Result<Option<Value>, String> {
     if !column.is_valid(i) {
         return Ok(None);
     }
@@ -140,7 +148,8 @@ pub(crate) fn read(kind: &FieldKind, column: &Column, i: usize) -> Result<Option
     Ok(Some(value))
 }
 
-fn text(kind: &FieldKind, s: &str) -> Result<Value, String> {
+/// A string logic returned for a field of `kind`, checked like an API write.
+pub(crate) fn text(kind: &FieldKind, s: &str) -> Result<Value, String> {
     match kind {
         FieldKind::String { max } => {
             if let Some(max) = max
@@ -218,7 +227,8 @@ fn decimal(s: &str, digits: Option<(u8, u8)>) -> Result<(), String> {
 }
 
 /// Whether two stored values are the same, decimals compared by value (`1.50` is `1.5`).
-pub(crate) fn same(a: Option<&Value>, b: Option<&Value>) -> bool {
+#[must_use]
+pub fn same(a: Option<&Value>, b: Option<&Value>) -> bool {
     match (a, b) {
         (Some(Value::Decimal(x)), Some(Value::Decimal(y))) => canonical(x) == canonical(y),
         _ => a == b,
@@ -248,7 +258,8 @@ fn canonical(s: &str) -> String {
     }
 }
 
-fn holds_nul(value: &serde_json::Value) -> bool {
+/// Whether any string or object key inside `value` holds a NUL character, which `jsonb` refuses.
+pub(crate) fn holds_nul(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::String(s) => s.contains('\0'),
         serde_json::Value::Array(items) => items.iter().any(holds_nul),

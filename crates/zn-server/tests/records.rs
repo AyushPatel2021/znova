@@ -45,7 +45,7 @@ fn every_kind_is_written_and_read_back() -> Result {
             "enabled": false, "weight": 12, "ratio": "-123.45", "unit": unit, "amount": "1234567.8900",
             "due": "2026-02-28", "seen_at": "2026-01-31T08:30:00.5Z", "state": "ready",
             "data": {"nested": [1, "two", null]}, "attachment": null, "group": group,
-            "total": null, "code": null
+            "total": 121, "code": null
         });
         for (k, v) in expected.as_object().into_iter().flatten() {
             assert_eq!(&r[k], v, "{k} in {r}");
@@ -340,4 +340,58 @@ fn sorted_ids(list: &Json) -> Vec<i64> {
         .collect();
     ids.sort_unstable();
     ids
+}
+
+#[test]
+fn a_repeated_id_keeps_the_pointer_on_the_entry_as_sent() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let (_, _, [red, _, hidden]) = basics(&s).await?;
+        let values = json!({"title": "Tagged", "tags": [red, red, hidden]});
+        let answer = s
+            .post(
+                ACME,
+                USER,
+                "demo:item",
+                "records",
+                &json!({ "values": values }),
+            )
+            .await?;
+        assert_eq!(
+            err(&answer),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ZN-H411",
+                Some("/values/tags/2")
+            )
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_delete_the_database_carries_on_recomputes_what_read_it() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let (_, group, _) = basics(&s).await?;
+        let id = s
+            .create(
+                ACME,
+                USER,
+                "demo:item",
+                &json!({"title": "Grouped", "weight": 2, "group": group}),
+            )
+            .await?;
+        let (_, body) = s.get(ACME, USER, "demo:item", id).await?;
+        assert_eq!(body["record"]["total"], json!(21));
+        // Deleting the group empties the item's `set_null` reference behind the API's back.
+        let (status, _) = s.delete(ACME, USER, "demo:group", group).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, body) = s.get(ACME, USER, "demo:item", id).await?;
+        assert_eq!(
+            (&body["record"]["group"], &body["record"]["total"]),
+            (&Json::Null, &json!(20))
+        );
+        Ok(())
+    })?
 }

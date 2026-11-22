@@ -20,10 +20,12 @@ pub mod error;
 pub mod harden;
 pub mod health;
 pub mod migrate;
+pub mod principal;
 pub mod records;
 pub mod startup;
 pub mod state;
 pub mod tenant;
+pub mod zones;
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -92,6 +94,8 @@ pub enum StartError {
     /// `ZN-H436`: the installed modules are a dev build (files switched off in `module.ts`) and the
     /// database is not flagged `dev`.
     DevBuild(Vec<String>),
+    /// `ZN-H437`: a module's logic bundle does not compile or the logic engine cannot start.
+    Logic(String),
     /// A database error with its own `ZN-S` code (the pool or control connection).
     Db(DbError),
 }
@@ -124,6 +128,7 @@ impl fmt::Display for StartError {
                  not a dev database; re-enable the files and rebuild",
                 modules.join(", ")
             ),
+            Self::Logic(m) => write!(f, "ZN-H437: the module logic cannot start: {m}"),
         }
     }
 }
@@ -201,7 +206,7 @@ async fn shutdown_signal() {
 ///
 /// # Errors
 /// [`StartError`] when startup fails or serving stops with an error.
-pub async fn serve<S: PrincipalSource>(config: Config, source: S) -> Result<(), StartError> {
+pub async fn serve(config: Config) -> Result<(), StartError> {
     let lists = vec![
         migrate::control(&config.control_role).map_err(StartError::Migrate)?,
         zn_auth::framework_migrations(&config.app_role)
@@ -222,10 +227,41 @@ pub async fn serve<S: PrincipalSource>(config: Config, source: S) -> Result<(), 
     db.writers = config.writers;
     let db = Db::connect(&db).await.map_err(StartError::Db)?;
     startup::check_pool(&db, &config.app_role).await?;
-    // `installed.bundles` holds each module's checked logic for the runtime once logic is wired.
-    let registry = startup::install(&config, &control, &db).await?.registry;
-    let auth = Auth::new(db.clone(), source, AuthConfig::default()).map_err(StartError::Auth)?;
-    let state = AppState::new(db, control, registry, config.tenant_cache);
+    let installed = startup::install(&config, &control, &db).await?;
+    let (registry, runtime) = compile_logic(installed.registry, installed.bundles).await?;
+    let state = AppState::with_logic(db.clone(), control, registry, config.tenant_cache, runtime);
+    // The principal reader holds the state and the state holds the password setter (the auth
+    // service holding the reader): a cycle that lives exactly as long as the process.
+    if let Some(source) = principal::Principals::new(state.clone()) {
+        listen(config, state, Auth::new(db, source, AuthConfig::default())).await
+    } else {
+        tracing::warn!("no installed module declares a principal: nobody can sign in");
+        listen(config, state, Auth::new(db, NoUsers, AuthConfig::default())).await
+    }
+}
+
+/// Compiles every installed module's logic once, off the async reactor.
+async fn compile_logic(
+    registry: Registry,
+    bundles: std::collections::HashMap<String, String>,
+) -> Result<(Registry, std::sync::Arc<zn_logic::Runtime>), StartError> {
+    tokio::task::spawn_blocking(move || {
+        zn_logic::Runtime::new(zn_runtime::PoolConfig::default(), &registry, &bundles)
+            .map(|r| (registry, std::sync::Arc::new(r)))
+            .map_err(|e| StartError::Logic(e.to_string()))
+    })
+    .await
+    .map_err(|e| StartError::Logic(e.to_string()))?
+}
+
+/// Serves `state` behind `auth` until a shutdown signal.
+async fn listen<S: PrincipalSource>(
+    config: Config,
+    state: AppState,
+    auth: Result<Auth<S>, AuthError>,
+) -> Result<(), StartError> {
+    let auth = auth.map_err(StartError::Auth)?;
+    state.set_passwords(std::sync::Arc::new(auth.clone()));
     let watch = startup::watch_sessions(state.clone(), startup::SESSION_PROBE_EVERY);
     let router = app(
         state,

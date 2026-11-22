@@ -19,7 +19,6 @@
 
 pub mod apply;
 pub mod bundle;
-mod calendar;
 pub mod error;
 pub mod recompute;
 pub mod record;

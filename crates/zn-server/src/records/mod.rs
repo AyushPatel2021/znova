@@ -11,13 +11,20 @@
 //! GET    /api/v1/models/{model}/records/{id}
 //! PATCH  /api/v1/models/{model}/records/{id}  {version, values}
 //! DELETE /api/v1/models/{model}/records/{id}
+//! POST   /api/v1/models/{model}/records/{id}/password  {password}
+//! POST   /api/v1/models/{model}/actions/{name}         {ids?, args?}
 //! ```
 
+mod action;
+mod apply;
+mod args;
 mod body;
 mod changes;
 mod fields;
 mod group;
 mod links;
+mod ops;
+mod password;
 mod read;
 mod values;
 mod write;
@@ -54,6 +61,8 @@ pub fn routes() -> Router<AppState> {
                 .patch(write::update)
                 .delete(write::delete),
         )
+        .route("/models/{model}/records/{id}/password", post(password::set))
+        .route("/models/{model}/actions/{name}", post(action::run))
 }
 
 /// A name this crate builds; an error only if a framework invariant broke.

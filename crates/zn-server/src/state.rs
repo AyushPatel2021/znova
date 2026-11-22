@@ -1,15 +1,21 @@
-//! What every handler shares: the request pool, the control connection, the installed registry and
-//! the limits. Cheap to clone.
+//! What every handler shares: the request pool, the control connection, the installed registry, the
+//! module logic and the limits. Cheap to clone.
 
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use zn_auth::{AuthError, PrincipalSource};
 use zn_engine::registry::Registry;
+use zn_logic::{Plan, Runtime};
 use zn_sql::Db;
 use zn_sql::control::Control;
+use zn_sql::query::TenantId;
 
 use crate::tenant::TenantCache;
+use crate::zones::Zones;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -21,20 +27,50 @@ struct Inner {
     control: Control,
     registry: Registry,
     tenants: TenantCache,
+    zones: Zones,
+    /// What logic runs when records change.
+    plan: Plan,
+    runtime: Arc<Runtime>,
+    /// Sets passwords; the sign-in machinery, once it exists ([`AppState::set_passwords`]).
+    passwords: OnceLock<Arc<dyn Passwords>>,
     /// Set once the pool was found unsafe ([`crate::startup::watch_sessions`]); never cleared.
     unsafe_pool: AtomicBool,
 }
 
 impl AppState {
-    /// `tenant_cache` is how long a resolved host is trusted (zero turns the cache off).
+    /// `tenant_cache` is how long a resolved host is trusted (zero turns the cache off). No module
+    /// logic runs: see [`AppState::with_logic`].
     #[must_use]
     pub fn new(db: Db, control: Control, registry: Registry, tenant_cache: Duration) -> Self {
+        Self::with_logic(
+            db,
+            control,
+            registry,
+            tenant_cache,
+            Arc::new(Runtime::empty()),
+        )
+    }
+
+    /// [`AppState::new`] with the modules' logic compiled in `runtime`.
+    #[must_use]
+    pub fn with_logic(
+        db: Db,
+        control: Control,
+        registry: Registry,
+        tenant_cache: Duration,
+        runtime: Arc<Runtime>,
+    ) -> Self {
+        let plan = Plan::new(&registry);
         Self {
             inner: Arc::new(Inner {
                 db,
                 control,
                 registry,
                 tenants: TenantCache::new(tenant_cache),
+                zones: Zones::new(),
+                plan,
+                runtime,
+                passwords: OnceLock::new(),
                 unsafe_pool: AtomicBool::new(false),
             }),
         }
@@ -69,5 +105,61 @@ impl AppState {
     #[must_use]
     pub fn is_unsafe(&self) -> bool {
         self.inner.unsafe_pool.load(Ordering::Relaxed)
+    }
+
+    /// Users' time zones and their offsets.
+    #[must_use]
+    pub fn zones(&self) -> &Zones {
+        &self.inner.zones
+    }
+
+    /// What logic runs when records change.
+    #[must_use]
+    pub fn plan(&self) -> &Plan {
+        &self.inner.plan
+    }
+
+    /// The modules' compiled logic.
+    #[must_use]
+    pub fn runtime(&self) -> &Arc<Runtime> {
+        &self.inner.runtime
+    }
+
+    /// Plugs in the password setter; only the first one counts.
+    pub fn set_passwords(&self, passwords: Arc<dyn Passwords>) {
+        // A second call would replace a working setter with another; the first one stays.
+        let _ = self.inner.passwords.set(passwords);
+    }
+
+    /// The password setter, once the sign-in machinery exists.
+    #[must_use]
+    pub fn passwords(&self) -> Option<&Arc<dyn Passwords>> {
+        self.inner.passwords.get()
+    }
+}
+
+/// A future [`Passwords::set`] returns.
+pub type Setting<'a> = Pin<Box<dyn Future<Output = Result<(), AuthError>> + Send + 'a>>;
+
+/// Sets a user's password, creating the credential under `login` (docs/decisions.md 7.1).
+pub trait Passwords: Send + Sync {
+    fn set<'a>(
+        &'a self,
+        tenant: TenantId,
+        user: i64,
+        login: &'a str,
+        password: &'a str,
+    ) -> Setting<'a>;
+}
+
+impl<S: PrincipalSource> Passwords for zn_auth::Auth<S> {
+    fn set<'a>(
+        &'a self,
+        tenant: TenantId,
+        user: i64,
+        login: &'a str,
+        password: &'a str,
+    ) -> Setting<'a> {
+        Box::pin(self.set_password(tenant, user, login, password, false))
     }
 }

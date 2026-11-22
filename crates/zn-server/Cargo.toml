@@ -18,6 +18,8 @@ zn-auth = { path = "../zn-auth" }
 zn-engine = { path = "../zn-engine" }
 zn-sql = { path = "../zn-sql" }
 zn-install = { path = "../zn-install" }
+zn-logic = { path = "../zn-logic" }
+zn-runtime = { path = "../zn-runtime" }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

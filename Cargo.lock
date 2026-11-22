@@ -1202,8 +1202,21 @@ dependencies = [
  "tokio",
  "tracing",
  "zn-engine",
+ "zn-logic",
  "zn-runtime",
  "zn-schema",
+ "zn-sql",
+ "zn-testkit",
+]
+
+[[package]]
+name = "zn-logic"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "zn-engine",
+ "zn-runtime",
  "zn-sql",
  "zn-testkit",
 ]
@@ -1239,6 +1252,8 @@ dependencies = [
  "zn-auth",
  "zn-engine",
  "zn-install",
+ "zn-logic",
+ "zn-runtime",
  "zn-schema",
  "zn-sql",
  "zn-testkit",

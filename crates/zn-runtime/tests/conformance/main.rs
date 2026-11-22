@@ -34,6 +34,7 @@ macro_rules! adapter {
             case!(compute::columns_are_copies);
             case!(compute::host_side_checks);
             case!(compute::spec_example_bundle);
+            case!(faults::spec_frames_map_to_sources);
             case!(faults::thrown_error_position);
             case!(faults::typed_positions);
             case!(faults::syntax_error);

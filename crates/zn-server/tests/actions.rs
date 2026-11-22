@@ -1,0 +1,266 @@
+//! The action endpoint with the spec examples (docs/decisions.md 2.2): roles and read access, record
+//! ids through the caller's scope, arguments, write sets applied as the caller (with `tmp` labels),
+//! and the rules on what an action may write.
+mod common;
+
+use axum::http::StatusCode;
+use common::shop::{ALICE, BOB, CURRENCY, RICH, STRANGER, TIGHT, order, shop};
+use common::{ACME, Result, Server, err};
+use serde_json::{Value as Json, json};
+
+async fn act(s: &Server, user: &str, name: &str, body: &Json) -> Result<(StatusCode, Json)> {
+    s.post(ACME, user, "sales:order", &format!("actions/{name}"), body)
+        .await
+}
+
+/// Creates an order for Alice and returns its id.
+async fn alice_order(s: &Server, number: &str) -> Result<i64> {
+    s.create(
+        ACME,
+        ALICE,
+        "sales:order",
+        &order(number, RICH, &[("Pen", "1", "2")]),
+    )
+    .await
+}
+
+#[test]
+fn confirm_and_cancel_write_through_the_callers_access() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let a = alice_order(&s, "A1").await?;
+        let b = alice_order(&s, "A2").await?;
+        let (status, done) = act(&s, ALICE, "confirm", &json!({ "ids": [a] })).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(
+            done["updated"],
+            json!([{ "model": "sales:order", "id": a }])
+        );
+        assert_eq!(
+            (&done["ai"], &done["action"]),
+            (&json!("confirm"), &json!("confirm"))
+        );
+        assert_eq!(done["messages"], json!([]));
+        let (_, read) = s.get(ACME, ALICE, "sales:order", a).await?;
+        assert_eq!(read["record"]["state"], json!("confirmed"));
+        assert!(read["record"]["ordered_at"].is_string(), "{read}");
+        assert_eq!(read["record"]["version"], json!(2));
+        // An order past the quotation stage is named, not changed.
+        let (status, done) = act(&s, ALICE, "confirm", &json!({ "ids": [a, b] })).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(
+            done["messages"],
+            json!(["Already past the quotation stage: A1"])
+        );
+        // Cancel takes its required reason; the action's own module may set the read-only field.
+        let answer = act(&s, ALICE, "cancel", &json!({ "ids": [b] })).await?;
+        assert_eq!(
+            err(&answer),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ZN-H410",
+                Some("/args/reason")
+            )
+        );
+        let answer = act(
+            &s,
+            ALICE,
+            "cancel",
+            &json!({ "ids": [b], "args": { "why": "x" } }),
+        )
+        .await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::BAD_REQUEST, "ZN-H407", Some("/args/why"))
+        );
+        let answer = act(
+            &s,
+            ALICE,
+            "cancel",
+            &json!({ "ids": [b], "args": { "reason": 4 } }),
+        )
+        .await?;
+        assert_eq!(
+            err(&answer),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ZN-H409",
+                Some("/args/reason")
+            )
+        );
+        let (status, done) = act(
+            &s,
+            ALICE,
+            "cancel",
+            &json!({ "ids": [b], "args": { "reason": "Out of stock" } }),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        let (_, read) = s.get(ACME, ALICE, "sales:order", b).await?;
+        assert_eq!(
+            (&read["record"]["state"], &read["record"]["cancel_reason"]),
+            (&json!("cancelled"), &json!("Out of stock"))
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn records_and_roles_are_checked_before_anything_runs() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let a = alice_order(&s, "R1").await?;
+        // Bob cannot read Alice's order: the whole call is not found, nothing runs.
+        let answer = act(&s, BOB, "confirm", &json!({ "ids": [a] })).await?;
+        assert_eq!(err(&answer), (StatusCode::NOT_FOUND, "ZN-H406", None));
+        let (_, read) = s.get(ACME, ALICE, "sales:order", a).await?;
+        assert_eq!(read["record"]["state"], json!("draft"));
+        // Without one of the action's roles, or for an unknown action or model, it does not exist.
+        for (user, model, name) in [
+            (STRANGER, "sales:order", "confirm"),
+            (ALICE, "sales:order", "nope"),
+            (ALICE, "sales:nope", "confirm"),
+        ] {
+            let path = format!("actions/{name}");
+            let answer = s
+                .post(ACME, user, model, &path, &json!({ "ids": [a] }))
+                .await?;
+            assert_eq!(
+                err(&answer),
+                (StatusCode::NOT_FOUND, "ZN-H424", None),
+                "{user} {model} {name}"
+            );
+        }
+        // The number of ids follows `records`.
+        let answer = act(&s, ALICE, "confirm", &json!({})).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::BAD_REQUEST, "ZN-H402", Some("/ids"))
+        );
+        let answer = act(&s, ALICE, "quick_order", &json!({ "ids": [a] })).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::BAD_REQUEST, "ZN-H402", Some("/ids"))
+        );
+        let answer = act(&s, ALICE, "confirm", &json!({ "ids": [a], "extra": 1 })).await?;
+        assert_eq!(err(&answer).1, "ZN-H402");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_write_set_creates_an_order_with_its_lines_through_labels() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let args = json!({ "number": "Q1", "customer": RICH, "currency": CURRENCY });
+        let (status, done) = act(&s, ALICE, "quick_order", &json!({ "args": args })).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(done["messages"], json!(["created Q1"]));
+        let created = done["created"].as_array().ok_or("created")?;
+        assert_eq!(created.len(), 3);
+        let order = created[0]["id"].as_i64().ok_or("order id")?;
+        let (_, read) = s.get(ACME, ALICE, "sales:order", order).await?;
+        // Defaults, computes through the new lines and the salesperson from params.
+        assert_eq!(
+            (
+                &read["record"]["total"],
+                &read["record"]["salesperson"],
+                &read["record"]["state"]
+            ),
+            (&json!("17.00"), &json!(1), &json!("draft"))
+        );
+        assert!(read["record"]["quoted_on"].is_string());
+        // The credit limit holds for action writes too: everything rolls back.
+        s.owner(&format!(
+            "UPDATE contacts_contact SET credit_limit = 10 WHERE id = {TIGHT}"
+        ))
+        .await?;
+        let args = json!({ "number": "Q2", "customer": TIGHT, "currency": CURRENCY });
+        let answer = act(&s, ALICE, "quick_order", &json!({ "args": args })).await?;
+        assert_eq!(err(&answer).1, "ZN-H422", "{}", answer.1);
+        let (_, count) = s
+            .post(ACME, ALICE, "sales:order", "count", &json!({}))
+            .await?;
+        assert_eq!(count["count"], json!(1));
+        // A `ref` argument the caller cannot read is not found.
+        let args = json!({ "number": "Q3", "customer": 999, "currency": CURRENCY });
+        let answer = act(&s, ALICE, "quick_order", &json!({ "args": args })).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::NOT_FOUND, "ZN-H406", Some("/args/customer"))
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn an_op_outside_the_rules_is_a_contract_breach() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let answer = act(&s, ALICE, "rename_role", &json!({})).await?;
+        assert_eq!(err(&answer).0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err(&answer).1, "ZN-H423");
+        let message = answer.1["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("ZN-L604")
+                && message.contains("read-only and declared by another module"),
+            "{message}"
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn write_set_rules_and_logic_failures_answer_with_their_codes() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let bad = |case: &str| json!({ "args": { "case": case } });
+        for case in ["computed", "unknown", "system", "empty", "label"] {
+            let answer = act(&s, ALICE, "bad_op", &bad(case)).await?;
+            assert_eq!(err(&answer).0, StatusCode::INTERNAL_SERVER_ERROR, "{case}");
+            assert_eq!(err(&answer).1, "ZN-H423", "{case}");
+            let message = answer.1["message"].as_str().unwrap_or_default();
+            assert!(message.contains("ZN-L604"), "{case}: {message}");
+        }
+        let answer = act(&s, ALICE, "bad_op", &bad("throw")).await?;
+        assert_eq!(
+            (err(&answer).0, err(&answer).1),
+            (StatusCode::UNPROCESSABLE_ENTITY, "ZN-H423")
+        );
+        let message = answer.1["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("no stock for B1") && message.contains("ZN-L603"),
+            "{message}"
+        );
+        let (_, count) = s
+            .post(ACME, ALICE, "sales:order", "count", &json!({}))
+            .await?;
+        assert_eq!(count["count"], json!(0), "nothing written");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_stored_id_equal_to_a_new_records_id_is_still_checked() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        // Orders 1 to 3 exist, so the action's new order gets id 4: the id of the contact nobody
+        // may read. Naming that contact by its plain id must still be refused.
+        for n in ["H1", "H2", "H3"] {
+            alice_order(&s, n).await?;
+        }
+        let body = json!({ "args": { "case": "hidden", "target": 4 } });
+        let answer = act(&s, ALICE, "bad_op", &body).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::NOT_FOUND, "ZN-H406", None),
+            "{}",
+            answer.1
+        );
+        let (_, count) = s
+            .post(ACME, ALICE, "sales:order", "count", &json!({}))
+            .await?;
+        assert_eq!(count["count"], json!(3));
+        Ok(())
+    })?
+}

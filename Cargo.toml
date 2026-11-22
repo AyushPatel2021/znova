@@ -8,6 +8,7 @@ members = [
   "crates/zn-cli", "crates/zn-schema", "crates/zn-auth",
   "crates/zn-runtime",
   "crates/zn-install",
+  "crates/zn-logic",
 ]
 
 [workspace.package]

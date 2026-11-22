@@ -96,12 +96,13 @@ impl PrincipalSource for DemoUsers {
             roles: vec![role.to_owned()],
             company: 1,
             companies: vec![1],
+            tz: zn_auth::UTC.to_owned(),
         })))
     }
 }
 
 /// Inserts the test principal named by `x-test-user`.
-async fn test_principal(mut req: Request, next: Next) -> Response {
+pub async fn test_principal(mut req: Request, next: Next) -> Response {
     let tenant = req.extensions().get::<TenantId>().copied();
     let user = req
         .headers()
@@ -116,18 +117,40 @@ async fn test_principal(mut req: Request, next: Next) -> Response {
             roles: roles.split(',').map(str::to_owned).collect(),
             company: 1,
             companies: vec![1],
+            tz: zn_auth::UTC.to_owned(),
         });
     }
     next.run(req).await
 }
 
+/// The demo fixture's logic (`fixtures/demo.js`) on two engine threads.
+pub fn demo_logic(manifests: &[Manifest]) -> Result<std::sync::Arc<zn_logic::Runtime>> {
+    let registry = zn_server::load_registry(manifests, &Catalog::default(), false)?;
+    let bundles = std::collections::HashMap::from([(
+        "demo".to_owned(),
+        include_str!("../fixtures/demo.js").to_owned(),
+    )]);
+    let config = zn_runtime::PoolConfig {
+        threads: 2,
+        ..zn_runtime::PoolConfig::default()
+    };
+    Ok(std::sync::Arc::new(zn_logic::Runtime::new(
+        config, &registry, &bundles,
+    )?))
+}
+
 /// Installs the fixture's tables as the owner, one op at a time like the executor.
 async fn install(owner: &Admin) -> Result {
     let manifests: Vec<Manifest> = serde_json::from_str(FIXTURE)?;
+    install_all(owner, &manifests).await
+}
+
+/// Installs the tables of `manifests` as the owner, one op at a time like the executor.
+pub async fn install_all(owner: &Admin, manifests: &[Manifest]) -> Result {
     let plan = zn_schema::plan(&PlanInput {
         installed: &[],
         catalog: &Catalog::default(),
-        target: &manifests,
+        target: manifests,
         retired: &Retired::default(),
         app_role: &app_role()?,
     })?;
@@ -184,7 +207,13 @@ impl Server {
         control.add_host(BETA, beta).await?;
         let manifests: Vec<Manifest> = serde_json::from_str(FIXTURE)?;
         let registry = zn_server::load_registry(&manifests, &Catalog::default(), false)?;
-        let state = AppState::new(db.db().clone(), control, registry, Duration::from_secs(30));
+        let state = AppState::with_logic(
+            db.db().clone(),
+            control,
+            registry,
+            Duration::from_secs(30),
+            demo_logic(&manifests)?,
+        );
         let auth = if signed {
             Some(Auth::new(
                 db.db().clone(),
@@ -350,3 +379,5 @@ pub fn err(answer: &(StatusCode, Json)) -> (StatusCode, &str, Option<&str>) {
         answer.1["pointer"].as_str(),
     )
 }
+
+pub mod shop;

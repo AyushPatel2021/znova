@@ -92,10 +92,23 @@ fn decimal(json: &Json, pointer: &str, digits: Option<(u8, u8)>) -> Result<Value
 /// # Errors
 /// `422 ZN-H409` at `pointer` when the value does not fit the field's kind.
 pub fn from_json(field: &Field, json: &Json, pointer: &str) -> Result<Option<Value>, ApiError> {
+    kind_from_json(&field.kind, &field.name, json, pointer)
+}
+
+/// [`from_json`] for a value of `kind` named `name` (a field or an action argument).
+///
+/// # Errors
+/// As [`from_json`].
+pub fn kind_from_json(
+    kind: &FieldKind,
+    name: &str,
+    json: &Json,
+    pointer: &str,
+) -> Result<Option<Value>, ApiError> {
     if json.is_null() {
         return Ok(None);
     }
-    let value = match &field.kind {
+    let value = match kind {
         FieldKind::String { max } => {
             let s = text(json, pointer, "text")?;
             if let Some(max) = max
@@ -165,10 +178,7 @@ pub fn from_json(field: &Field, json: &Json, pointer: &str) -> Result<Option<Val
             Value::Json(json.clone())
         }
         FieldKind::RefMany { .. } | FieldKind::Children { .. } | FieldKind::File { .. } => {
-            return Err(ApiError::internal(&format!(
-                "{} has no column value",
-                field.name
-            )));
+            return Err(ApiError::internal(&format!("{name} has no column value")));
         }
     };
     Ok(Some(value))

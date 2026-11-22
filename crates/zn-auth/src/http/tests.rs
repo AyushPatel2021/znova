@@ -167,10 +167,11 @@ fn principal_as_json() {
         roles: vec!["contacts:manager".to_owned()],
         company: 3,
         companies: vec![3, 4],
+        tz: "Europe/Brussels".to_owned(),
     };
     assert_eq!(
         principal_json(&p),
-        json!({"tenant": 1, "user": 7, "roles": ["contacts:manager"], "company": 3, "companies": [3, 4]})
+        json!({"tenant": 1, "user": 7, "roles": ["contacts:manager"], "company": 3, "companies": [3, 4], "tz": "Europe/Brussels"})
     );
 }
 

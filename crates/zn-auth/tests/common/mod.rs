@@ -52,6 +52,7 @@ impl PrincipalSource for Fixture {
             roles: vec!["contacts:user".to_owned()],
             company: 1,
             companies: vec![1],
+            tz: zn_auth::UTC.to_owned(),
         });
         std::future::ready(Ok(principal))
     }
