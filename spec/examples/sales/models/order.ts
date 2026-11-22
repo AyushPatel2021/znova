@@ -1,4 +1,4 @@
-import { check, cond, defineModel, f, unique } from "@znova/sdk";
+import { action, check, cond, defineModel, f, logic, unique } from "@znova/sdk";
 
 export const Order = defineModel(
   "sales:order",
@@ -20,6 +20,7 @@ export const Order = defineModel(
       }),
       salesperson: f.ref({ help: "User who sells", target: "base:user" }),
       terms: f.text({ help: "Terms printed on the quotation", pii: false }),
+      quoted_on: f.date({ help: "Date of the quotation", pii: false, defaultFunction: "quoteDate" }),
     },
   },
   {
@@ -29,6 +30,19 @@ export const Order = defineModel(
     constraints: [
       unique("number_unique", ["number"], "Another order already has this number"),
       check("total_positive", cond("total", ">=", 0), "The total cannot be negative"),
+      logic("within_credit_limit", { function: "withinCreditLimit", depends: ["total", "customer.credit_limit"] }, "The total stays within the customer's credit limit"),
+    ],
+    actions: [
+      action({
+        name: "confirm",
+        label: "Confirm",
+        help: "Turns the selected quotations into confirmed orders",
+        function: "confirmOrders",
+        ai: "confirm",
+        records: "many",
+        roles: ["sales:user"],
+        reads: ["state", "number"],
+      }),
     ],
   },
 );

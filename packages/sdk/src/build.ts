@@ -1,19 +1,24 @@
-// Builds a module folder: evaluates its definitions in the sandbox (`sandbox.ts`), numbers the result
-// through `schema.lock.json`, and writes `dist/manifest.json` and the lockfile. Only this process writes.
+// Builds a module folder: evaluates its definitions and bundles its logic in the sandbox
+// (`sandbox.ts`, `bundle.ts`), numbers the result through `schema.lock.json`, and writes
+// `dist/manifest.json`, `dist/logic.js` and the lockfile. Only this process writes. Every logic function
+// the manifest names must be exported by the bundle (ZN-M039); the manifest records the bundle's
+// SHA-256, so the installer can refuse a bundle that changed after the build.
 //
 // Fields added to another module's model are numbered per extended model, identified by its owner's
 // stable id; that id is read from the owner's lockfile, found beside this module folder or on
 // `ZN_MODULE_PATH`. Builds share no state, so several may run at once.
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 
+import type { Bundle } from "./bundle.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 import { type Decisions, EMPTY_LOCK, type Lockfile, own, parseLock, reconcile } from "./lock.ts";
-import type { ManifestJson } from "./manifest.ts";
+import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
 import { evaluateInSandbox } from "./sandbox.ts";
-import { checkManifest, currentOf, numberTemplate, readTemplate } from "./template.ts";
+import { checkManifest, currentOf, functionReferences, type LogicResult, numberTemplate, readLogic, readTemplate } from "./template.ts";
 
 export interface BuildOptions {
   /** The module folder (holds `module.ts`). */
@@ -32,6 +37,8 @@ export interface BuildResult {
   readonly manifestPath: string;
   readonly lockPath: string;
   readonly lockChanged: boolean;
+  /** `dist/logic.js`, when the module has logic. */
+  readonly logicPath: string | undefined;
 }
 
 type OwnerKey = { readonly module: string; readonly model: number };
@@ -42,7 +49,9 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
   if (options.frozen === true && (decisions.renames.size > 0 || decisions.retires.size > 0)) {
     throw new DefinitionError("--rename and --retire change the lockfile and cannot be combined with --frozen", undefined, CODES.badDecision);
   }
-  const template = readTemplate(await evaluateInSandbox(dir));
+  const evaluated = await evaluateInSandbox(dir);
+  const template = readTemplate(evaluated.template);
+  const logic = sameBundle(readLogic(evaluated.logic), evaluated.bundle);
   const lockPath = join(dir, "schema.lock.json");
   const before = existsSync(lockPath) ? readFileSync(lockPath, "utf8") : undefined;
   const owners = ownerKeys(
@@ -60,13 +69,24 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
       CODES.lockStale,
     );
   }
-  const manifest = numberTemplate(template, lock, owners);
+  const numbered = numberTemplate(template, lock, owners);
+  requireExports(numbered, logic);
+  const manifest: ManifestJson =
+    logic === undefined
+      ? numbered
+      : {
+          ...numbered,
+          logic: { file: LOGIC_FILE, sha256: sha256(logic.text), exports: [...logic.exports], files: logic.files.map((f) => ({ path: f.path, line: f.line })) },
+        };
   checkManifest(manifest);
   const manifestPath = join(dir, "dist", "manifest.json");
+  const logicPath = join(dir, LOGIC_FILE);
   mkdirSync(join(dir, "dist"), { recursive: true });
   writeFileSync(manifestPath, toJson(manifest));
+  if (logic === undefined) rmSync(logicPath, { recursive: true, force: true });
+  else writeFileSync(logicPath, logic.text);
   if (lockChanged) writeFileSync(lockPath, lockText);
-  return { manifest, lock, notes, manifestPath, lockPath, lockChanged };
+  return { manifest, lock, notes, manifestPath, lockPath, lockChanged, logicPath: logic === undefined ? undefined : logicPath };
 }
 
 function defaultModulePath(dir: string): string[] {
@@ -119,4 +139,38 @@ function ownerKeys(dir: string, targets: readonly string[], modulePath: readonly
 /** Two-space JSON with a final newline: stable, diff-friendly output. */
 export function toJson(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+/**
+ * The sandbox's logic report, accepted only when its text and files are exactly the bundle this process
+ * built from the same copy: module code in the sandbox can shape what it reports, so the text written
+ * to `dist/logic.js` always comes from the files, and only the exports come from the evaluation.
+ */
+function sameBundle(reported: LogicResult | undefined, own: Bundle | undefined): LogicResult | undefined {
+  const same =
+    reported === undefined
+      ? own === undefined
+      : own !== undefined && reported.text === own.text && JSON.stringify(reported.files) === JSON.stringify(own.files);
+  if (!same) {
+    throw new DefinitionError("the sandbox reported a logic bundle that differs from the files in logic/", "a definition changed what the build reports; remove the code that does it", CODES.evaluation);
+  }
+  return reported === undefined || own === undefined ? undefined : { text: own.text, files: own.files, exports: reported.exports };
+}
+
+/** SHA-256 of the bundle's UTF-8 bytes, as the manifest records it. */
+export function sha256(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+/** Every logic function the manifest names must be one the bundle exports. */
+function requireExports(manifest: ManifestJson, logic: LogicResult | undefined): void {
+  const exported = new Set(logic?.exports ?? []);
+  const missing = functionReferences(manifest).filter((r) => !exported.has(r.name));
+  if (missing.length === 0) return;
+  const list = missing.map((r) => `${r.name} (${r.where})`).join(", ");
+  throw new DefinitionError(
+    logic === undefined ? `${manifest.module.name} names logic functions but has no logic/*.ts files: ${list}` : `the logic of ${manifest.module.name} does not export ${list}`,
+    logic === undefined ? "export them from files in logic/" : `export them from a file in logic/; exported now: ${logic.exports.join(", ") || "(none)"}`,
+    CODES.notExported,
+  );
 }

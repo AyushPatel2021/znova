@@ -5,6 +5,7 @@
 
 import { DefinitionError } from "./errors.ts";
 import type { FieldDef } from "./fields.ts";
+import { principalJson } from "./logic.ts";
 import type { CapabilitiesJson, FieldJson, ManifestJson, ModelExtensionJson, ModelJson, RoleJson } from "./manifest.ts";
 import { MANIFEST_FORMAT } from "./manifest.ts";
 import type { Capabilities, Extension, Fields, Model } from "./model.ts";
@@ -49,6 +50,13 @@ export function validateParts(parts: ModuleParts): void {
     if (!reachable(json.model)) unreachable("model", json.model);
     for (const role of "role" in json ? [json.role] : (json.roles ?? [])) if (!reachable(role)) unreachable("role", role);
   }
+  for (const model of parts.models) {
+    for (const { json } of model.options.actions ?? []) {
+      for (const role of json.roles ?? []) if (!reachable(role)) unreachable(`role of action ${model.id}.${json.name}`, role);
+    }
+  }
+  const principals = parts.models.filter((m) => m.options.principal !== undefined).map((m) => m.id);
+  if (principals.length > 1) errors.push(`principal is declared on ${principals.join(" and ")}: users live in one model`);
   if (errors.length > 0) {
     throw new DefinitionError(`module ${name} is inconsistent:\n  - ${errors.join("\n  - ")}`);
   }
@@ -81,6 +89,8 @@ export function emitTemplate(parts: ModuleParts): ManifestJson {
   );
   const access = (parts.security?.access ?? []).map((a) => a.json);
   const rules = (parts.security?.rules ?? []).map((r) => r.json);
+  const holder = parts.models.find((m) => m.options.principal !== undefined);
+  const principal = holder?.options.principal === undefined ? undefined : principalJson(holder.id, holder.fields, holder.options.principal);
   return {
     format: MANIFEST_FORMAT,
     module: info,
@@ -89,6 +99,7 @@ export function emitTemplate(parts: ModuleParts): ManifestJson {
     ...(roles.length > 0 ? { roles } : {}),
     ...(access.length > 0 ? { access } : {}),
     ...(rules.length > 0 ? { rules } : {}),
+    ...(principal !== undefined ? { principal } : {}),
   };
 }
 
@@ -97,6 +108,7 @@ function modelJson(model: Model): ModelJson {
   const order = (options.order ?? []).map((t) => (t.desc === true ? { field: t.field, desc: true as const } : { field: t.field }));
   const capabilities = capabilitiesJson(options.capabilities ?? {});
   const constraints = (options.constraints ?? []).map((c) => c.json);
+  const actions = (options.actions ?? []).map((a) => a.json);
   return {
     id: model.id,
     stable_id: 0,
@@ -107,6 +119,7 @@ function modelJson(model: Model): ModelJson {
     ...(options.display !== undefined ? { display: options.display } : {}),
     ...(Object.keys(capabilities).length > 0 ? { capabilities } : {}),
     ...(constraints.length > 0 ? { constraints } : {}),
+    ...(actions.length > 0 ? { actions } : {}),
   };
 }
 
@@ -140,6 +153,7 @@ function fieldJson(name: string, def: FieldDef): FieldJson {
     ...(def.secret === true ? { secret: true as const } : {}),
     ...(def.default !== undefined ? { default: def.default } : {}),
     ...(def.compute !== undefined ? { compute: def.compute } : {}),
+    ...(def.defaultFunction !== undefined ? { default_function: def.defaultFunction } : {}),
   };
 }
 

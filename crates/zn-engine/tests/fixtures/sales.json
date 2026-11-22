@@ -11,11 +11,19 @@
      ]},
     {"id": "sales:order", "stable_id": 2, "label": "Order", "help": "A customer order",
      "display": "number",
-     "order": [{"field": "date_order", "desc": true}],
+     "order": [{"field": "ordered_on", "desc": true}],
      "capabilities": {"immutable_when": ["state", "=", "done"], "timeline": true},
      "constraints": [
        {"kind": "unique", "name": "number_unique", "fields": ["number"],
-        "message": "Order numbers are unique"}
+        "message": "Order numbers are unique"},
+       {"kind": "logic", "name": "within_credit", "function": "withinCredit",
+        "depends": ["total", "customer.credit_limit"],
+        "message": "The order total stays within the customer's credit limit"}
+     ],
+     "actions": [
+       {"name": "confirm", "label": "Confirm", "help": "Confirms draft orders",
+        "function": "confirmOrders", "ai": "confirm", "records": "many", "roles": ["sales:user"],
+        "reads": ["state", "lines.subtotal"]}
      ],
      "fields": [
        {"name": "number", "stable_id": 1, "label": "Number", "help": "Order reference",
@@ -27,11 +35,11 @@
                                             {"key": "confirmed", "label": "Confirmed"},
                                             {"key": "done", "label": "Done"}]},
         "required": true, "default": "draft"},
-       {"name": "date_order", "stable_id": 4, "label": "Order date", "help": "When it was ordered",
-        "type": {"kind": "date"}, "pii": false},
+       {"name": "ordered_on", "stable_id": 4, "label": "Order date", "help": "When it was ordered",
+        "type": {"kind": "date"}, "pii": false, "default_function": "today"},
        {"name": "currency", "stable_id": 5, "label": "Currency", "help": "Currency of the amounts",
         "type": {"kind": "ref", "target": "sales:currency"}, "required": true},
-       {"name": "amount_total", "stable_id": 6, "label": "Total", "help": "Sum of the lines",
+       {"name": "total", "stable_id": 6, "label": "Total", "help": "Sum of the lines",
         "type": {"kind": "money", "currency": "currency"}, "readonly": true,
         "compute": {"function": "computeTotal", "depends": ["lines.subtotal"], "store": true}},
        {"name": "lines", "stable_id": 7, "label": "Lines", "help": "What was ordered",
@@ -77,5 +85,9 @@
   "rules": [
     {"name": "own_customers", "model": "sales:order", "roles": ["sales:user"],
      "filter": ["customer.owner", "=", {"$ctx": "user"}], "ops": {"read": true, "update": true}}
-  ]
+  ],
+  "logic": {"file": "dist/logic.js",
+            "sha256": "5f2b8c0e6a1d4f3b9e7c2a8d0b6f4e1c3a5d7b9f2e4c6a8b0d1f3e5a7c9b2d4f",
+            "exports": ["computeTotal", "confirmOrders", "today", "withinCredit"],
+            "files": [{"path": "logic/order.ts", "line": 1}]}
 }

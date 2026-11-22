@@ -31,7 +31,8 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
         let mut names = HashSet::new();
         for (k, constraint) in model.constraints.iter().enumerate() {
             let (crate::manifest::Constraint::Unique { name, message, .. }
-            | crate::manifest::Constraint::Check { name, message, .. }) = constraint;
+            | crate::manifest::Constraint::Check { name, message, .. }
+            | crate::manifest::Constraint::Logic { name, message, .. }) = constraint;
             let cat = format!("{at}/constraints/{k}");
             if !is_snake(name) {
                 c.error(

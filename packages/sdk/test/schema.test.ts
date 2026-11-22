@@ -31,6 +31,7 @@ test("the schema rejects malformed manifests", () => {
       ...manifest,
       models: [{ id: "contacts:x", stable_id: 1, label: "X", help: "h", fields: [{ name: "a", stable_id: 1, label: "A", help: "h", type: { kind: "int" }, default: null }] }],
     },
+    ...logicCases(),
   ];
   for (const value of bad) {
     assert.notEqual(schemas.validate("manifest.schema.json", value).length, 0, JSON.stringify(value).slice(0, 200));
@@ -70,3 +71,26 @@ test("the examples use every field kind", () => {
   }
   assert.deepEqual([...used].sort(), [...FIELD_KINDS].sort());
 });
+
+/** Logic parts of the sales example, each broken once: a missing ai, a bad bundle entry, a bad principal. */
+function logicCases(): unknown[] {
+  const sales = readJson(join(SPEC, "examples", "sales", "dist/manifest.json")) as Record<string, unknown> & { models: Record<string, unknown>[]; logic: Record<string, unknown> };
+  const base = readJson(join(SPEC, "examples", "base", "dist/manifest.json")) as Record<string, unknown> & { principal: Record<string, unknown> };
+  const order = sales.models[0] ?? {};
+  const confirm = (order["actions"] as Record<string, unknown>[] | undefined)?.[0] ?? {};
+  const { ai: _ai, ...withoutAi } = confirm;
+  const withOrder = (patch: Record<string, unknown>): unknown => ({ ...sales, models: [{ ...order, ...patch }, ...sales.models.slice(1)] });
+  return [
+    withOrder({ actions: [withoutAi] }),
+    withOrder({ actions: [{ ...confirm, ai: "maybe" }] }),
+    withOrder({ actions: [{ ...confirm, records: "all" }] }),
+    withOrder({ actions: [{ ...confirm, function: "confirm orders" }] }),
+    withOrder({ constraints: [{ kind: "logic", name: "x", function: "f", message: "m" }] }),
+    { ...sales, logic: { ...sales.logic, file: "logic.js" } },
+    { ...sales, logic: { ...sales.logic, sha256: "ABC" } },
+    { ...sales, logic: { ...sales.logic, files: [] } },
+    { ...sales, logic: { ...sales.logic, files: [{ path: "src/order.ts", line: 1 }] } },
+    { ...base, principal: { ...base.principal, roles: "roles" } },
+    { ...base, principal: { ...base.principal, extra: "x" } },
+  ];
+}

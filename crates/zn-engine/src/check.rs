@@ -4,15 +4,22 @@
 //! 1. each manifest on its own ([`local`]): names, ids, field options, defaults, security entries;
 //! 2. the installation as a whole, while the [`Registry`] is built: dependency order, cycles, missing
 //!    dependencies, bridges, targets across modules, merged extensions, physical names;
-//! 3. against the resolved registry ([`models`], [`filters`]): display, order, capabilities,
-//!    constraints, compute dependencies, and every filter type-checked by the real compiler.
+//! 3. against the resolved registry ([`models`], [`filters`], [`logic`]): display, order,
+//!    capabilities, constraints, compute dependencies, logic field paths, and every filter
+//!    type-checked by the real compiler.
+//!
+//! The module logic contract (docs/decisions.md section 2.2) is checked per manifest in [`bundle`]
+//! (the bundle entry, every function named is exported, function defaults, action names) and against
+//! the registry in [`logic`]; the principal declaration while the registry is built.
 //!
 //! Every finding carries a stable code from [`code`], a JSON pointer into its module's manifest and a
 //! concrete fix that lists the valid names where there are any.
 
+mod bundle;
 mod fields;
 mod filters;
 mod local;
+mod logic;
 mod models;
 pub(crate) mod names;
 
@@ -95,6 +102,15 @@ pub mod code {
     pub const DUPLICATE_RULE: &str = "ZN-E173";
     pub const FOREIGN_ROLE_ACCESS: &str = "ZN-E174";
     pub const REF_ORDER: &str = "ZN-E175";
+    // Module logic and the principal.
+    pub const NOT_EXPORTED: &str = "ZN-E176";
+    pub const LOGIC_ENTRY: &str = "ZN-E177";
+    pub const LOGIC_TARGET: &str = "ZN-E178";
+    pub const ACTION_NAME: &str = "ZN-E179";
+    pub const ACTION_ROLE: &str = "ZN-E180";
+    pub const PRINCIPAL_TWICE: &str = "ZN-E181";
+    pub const PRINCIPAL_MODEL: &str = "ZN-E182";
+    pub const PRINCIPAL_FIELD: &str = "ZN-E183";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";
@@ -192,10 +208,12 @@ pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<F
     let mut findings = Vec::new();
     for manifest in manifests {
         local::check(manifest, &mut findings);
+        bundle::check(manifest, &mut findings);
     }
     let registry = crate::registry::build(manifests, catalog, &mut findings);
     models::check(&registry, &mut findings);
     filters::check(&registry, &mut findings);
+    logic::check(&registry, &mut findings);
     findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
     findings.dedup();
     (registry, findings)

@@ -21,7 +21,19 @@
       "fields": {
         "name": 1,
         "login": 2,
-        "active": 3
+        "active": 3,
+        "roles": 4,
+        "company": 5,
+        "companies": 6,
+        "tz": 7
+      },
+      "retired_fields": []
+    },
+    "base:role": {
+      "id": 4,
+      "fields": {
+        "key": 1,
+        "label": 2
       },
       "retired_fields": []
     }

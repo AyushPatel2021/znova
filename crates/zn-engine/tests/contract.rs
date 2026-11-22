@@ -1,15 +1,19 @@
 //! The contract between `@znova/sdk` and the engine. The SDK compiles every module in `spec/examples/` to
 //! `dist/manifest.json` (committed); this test proves the engine reads each one and writes it back
-//! unchanged, that they pass `zn check`, that the filter vectors parse as both sides expect, and that
-//! `spec/*.schema.json` lists exactly the field kinds and operators the Rust types know.
+//! unchanged, that they pass `zn check`, that the filter vectors parse as both sides expect, that
+//! `spec/*.schema.json` lists exactly the field kinds and operators the Rust types know, that every
+//! logic bundle the manifests name is there, and that `spec/vectors/encoding.json` matches
+//! `zn_engine::encoding`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use zn_engine::check::{Severity, check};
+use zn_engine::encoding::{encoding, is_logic_decimal, system_encoding};
 use zn_engine::filter::{Filter, Op};
-use zn_engine::manifest::{FieldKind, Manifest};
+use zn_engine::manifest::{Constraint, FieldKind, LOGIC_FILE, Manifest};
+use zn_engine::physical::SYSTEM_COLUMNS;
 
 fn spec() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec")
@@ -222,4 +226,122 @@ fn filter_vectors() {
             "{case}: {err}"
         );
     }
+}
+
+/// A field kind of each wire name, with the options it needs.
+fn sample_kind(name: &str) -> FieldKind {
+    let options = match name {
+        "decimal" => json!({"kind": name, "precision": 12, "scale": 2}),
+        "money" => json!({"kind": name, "currency": "currency"}),
+        "enum" => json!({"kind": name, "values": [{"key": "a", "label": "A"}]}),
+        "ref" | "ref_many" => json!({"kind": name, "target": "a:b"}),
+        "children" => json!({"kind": name, "target": "a:b", "inverse": "c"}),
+        _ => json!({"kind": name}),
+    };
+    serde_json::from_value(options).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+#[test]
+fn encoding_vectors_match_the_engine() {
+    let vectors = read_json(&spec().join("vectors/encoding.json"));
+    let kinds = vectors["kinds"]
+        .as_object()
+        .unwrap_or_else(|| panic!("kinds must be an object"));
+    assert_eq!(
+        kinds.len(),
+        KINDS.len(),
+        "encoding.json kinds differ from FieldKind"
+    );
+    for name in KINDS {
+        let kind = sample_kind(name);
+        assert_eq!(kind_name(&kind), name);
+        let engine = serde_json::to_value(encoding(&kind)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(kinds.get(name), Some(&engine), "{name}");
+    }
+    let system = vectors["system"]
+        .as_object()
+        .unwrap_or_else(|| panic!("system must be an object"));
+    for column in SYSTEM_COLUMNS {
+        let engine = system_encoding(column).map(|e| serde_json::to_value(e).ok());
+        assert_eq!(engine.flatten().as_ref(), system.get(column), "{column}");
+    }
+    assert_eq!(
+        system.len(),
+        SYSTEM_COLUMNS.len() - 1,
+        "every system column but tenant_id"
+    );
+    for (list, want) in [("valid", true), ("invalid", false)] {
+        for case in vectors["decimals"][list].as_array().into_iter().flatten() {
+            let text = case
+                .as_str()
+                .unwrap_or_else(|| panic!("{case} is not a string"));
+            assert_eq!(is_logic_decimal(text), want, "{text:?}");
+        }
+    }
+}
+
+/// Every manifest that names a logic bundle ships it: `dist/logic.js` beside the manifest, each export
+/// declared in it, each source file present. (Its SHA-256 is checked by the SDK tests; the install
+/// executor checks it before installing.)
+#[test]
+fn logic_bundles_exist_and_declare_their_exports() {
+    let dir = spec().join("examples");
+    let mut bundles = 0;
+    for (name, json) in examples() {
+        let Some(logic) = parse(&name, &json).logic else {
+            continue;
+        };
+        bundles += 1;
+        assert_eq!(logic.file, LOGIC_FILE, "{name}");
+        let path = dir.join(&name).join(&logic.file);
+        let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        for export in &logic.exports {
+            let declared = [
+                format!("export function {export}("),
+                format!("export const {export} ="),
+            ];
+            assert!(
+                declared.iter().any(|d| text.contains(d.as_str())),
+                "{name}: {export} is not declared in {}",
+                logic.file
+            );
+        }
+        for file in &logic.files {
+            assert!(
+                dir.join(&name).join(&file.path).is_file(),
+                "{name}: {} is missing",
+                file.path
+            );
+        }
+    }
+    assert!(bundles > 0, "no spec example has logic");
+}
+
+/// The examples use every part of the logic contract, so the SDK emits each one and the engine reads it.
+#[test]
+fn examples_cover_the_logic_contract() {
+    let manifests: Vec<Manifest> = examples()
+        .iter()
+        .map(|(name, json)| parse(name, json))
+        .collect();
+    let models = || manifests.iter().flat_map(|m| &m.models);
+    assert_eq!(
+        manifests.iter().filter(|m| m.principal.is_some()).count(),
+        1,
+        "one principal"
+    );
+    assert!(models().any(|m| !m.actions.is_empty()), "no example action");
+    assert!(
+        models().any(|m| m
+            .constraints
+            .iter()
+            .any(|c| matches!(c, Constraint::Logic { .. }))),
+        "no example logic constraint"
+    );
+    assert!(
+        models()
+            .flat_map(|m| &m.fields)
+            .any(|f| f.default_function.is_some()),
+        "no example function default"
+    );
 }

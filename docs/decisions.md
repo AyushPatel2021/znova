@@ -144,6 +144,127 @@ As built in `zn-runtime` (2026-11-21):
   engine call is 42 ns; the rest is the batch objects, result checking and JSON) and 14-17 us through
   the pool, 10k rows `qty * price` 0.9-2.0 ms, 10k orders x 5 lines 5.9-10.2 ms.
 
+Values in logic (contract, 2026-11-22). One table for every call that builds a batch or reads a result
+(computes, function defaults, logic constraints, actions); `zn_engine::encoding` and
+`spec/vectors/encoding.json` hold it, and the contract test keeps them equal.
+
+| Field kind | Column in the batch | Null | In JSON (write sets) |
+|---|---|---|---|
+| `string`, `text`, `rich_text`, `email`, `phone`, `url`, `enum` (the key) | array of strings | `null` entry | string |
+| `decimal`, `money` | array of plain decimal strings `-?(0\|[1-9][0-9]*)(\.[0-9]+)?` (trailing zeros allowed) | `null` entry | the same string |
+| `json` | array of JSON texts | `null` entry (SQL null; a stored JSON null is the text `null`) | the JSON value |
+| `bool` | `Uint8Array` of 0 and 1 | bitmap | `true` / `false` |
+| `int`, a `ref` read as its id, system `id`, `version`, `created_by`, `updated_by` | `BigInt64Array` | bitmap | a number when it is a safe integer, else its decimal string (any int8 value) |
+| `date` | `Int32Array`, days since 1970-01-01 | bitmap | integer days |
+| `datetime`, system `created_at`, `updated_at` | `Float64Array`, epoch milliseconds UTC, microseconds in the fraction | bitmap | number |
+| `ref_many`, `children`, and a `ref` the call declares a path through | nested batch: `offsets` (`Uint32Array`, length + 1) and a child batch holding `id` plus the declared sub-paths | never null; an empty relation (or null `ref`) owns no child rows | `ref_many`: the full id list; `children`: not writable |
+| `file` | not available to logic (`zn check` refuses the path) | | refused |
+
+- **Decimals and money cross as decimal strings.** Reason: `f64` cannot hold 0.1, and a scaled
+  `BigInt64Array` caps money (Postgres `numeric` without scale) at 18 digits and wraps silently when
+  logic writes a larger value into it. Strings are the form the API and `zn-sql` already use
+  (section 3), unbounded, and checked on return. Logic computes exactly with `BigInt` counts of
+  10^-scale units (`spec/examples/sales/logic/decimal.ts` shows the helpers; an SDK helper library
+  inlined into bundles can come later). `int` and ids are `BigInt` because `int8` ids above 2^53 lose
+  precision as numbers.
+- **Returned values are checked like an API write** (the same validators as the record API): a decimal
+  with more fraction digits than the field's scale, a string over its `max`, an unknown enum key or a
+  malformed decimal is `logic.contract`; the host never rounds, except datetimes to the microsecond.
+- **Params** (`params`, the call's JSON): `{ now, today, tz, user, company, companies }`: `now` epoch
+  milliseconds, `today` days in the user's time zone `tz`, ids as decimal strings. `tz` is the value of
+  the principal's declared `tz` field (section 7.1); without one, or for a null value or a name the
+  host's time-zone data does not know, it is `UTC`. Computes receive `{}`,
+  so a stored value never depends on who wrote it or when; function defaults, logic constraints and
+  actions receive the full params.
+- **Runtime changes this asks of the logic wiring:** `write_set_from_json` accepts an `id` given as a
+  decimal string as well as a positive safe integer (an `int` value above 2^53 in `values` arrives as a
+  decimal string too, which the host's int validator accepts); the `ColumnType::F64` doc ("decimals and money")
+  becomes datetimes only; a stack frame in a bundle is mapped through `logic.files` to `logic/<file>.ts`
+  (line minus the file's first bundle line plus one, same column) before an error is shown.
+
+### 2.2 Module logic contract (2026-11-22)
+
+What a module declares and ships so the framework can run its logic; checked by `zn-build` (`ZN-M038`
+to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E136`, `ZN-E137`, `ZN-E139`).
+
+- **The bundle.** A module's `logic/*.ts` files (flat in `logic/`, `snake_case` names, `*.test.ts`
+  excluded) become one ES module, `dist/logic.js`, built by `zn-build` inside the definition sandbox
+  before any definition code runs. Types are stripped by Node's `stripTypeScriptTypes` in strip mode,
+  which leaves spaces, so every line and column stays (erasable syntax only: no `enum`, `namespace` or
+  parameter properties, `ZN-M040`). The imports at the top of each file are blanked in place and the
+  files are joined in import order (independent files by name; a cycle is `ZN-M038`). Allowed imports:
+  `import { a, b } from "./<file>.ts"` of another logic file, and types (`import type`; anything from
+  `@znova/sdk` must be a type). No `as`, default, namespace or side-effect imports, no packages, no import
+  after other statements, no `export default` (`ZN-M038`). The files share one module scope, so their
+  top-level names must differ (`ZN-M040` names the clash). The bundle is evaluated once in the sandbox
+  (as a `data:` module whose imports are refused) and its function exports, classes excluded, are read
+  off the module namespace. Reason: no new dependency (Node 26 ships the stripper; TypeScript 7 has no
+  stable JavaScript emit API; the stripper is still marked experimental, so the pinned Node and the
+  position test in `packages/sdk/test/logic.test.ts` catch any change); one module is what
+  `zn_runtime::Source` loads; positions survive, so
+  stack traces still need no source map (section 2.1); the JavaScript engine, not a parser of ours,
+  decides what is exported. Trade-off: one scope, so a private helper may need renaming. The sandbox
+  only reports what it evaluated: the build rebuilds the bundle from the same private copy in its own
+  process, writes that text, and refuses a report whose text or files differ (`ZN-M036`), so module
+  code can never shape what is installed. The build evaluates in V8, the runtime is QuickJS with the
+  fixed globals of section 2.1, so logic using `Intl`, `Date` or newer syntax passes `zn-build`: the
+  install executor trial-loads every bundle with `zn-runtime` and checks `exports()`, and `zn check` /
+  `zn test` compile it with `zn-runtime` too.
+- **In the manifest:** `logic: { file: "dist/logic.js", sha256, exports, files: [{ path, line }] }`,
+  written by the build only (definitions cannot set it). `sha256` covers the bundle's bytes; the install
+  executor refuses a bundle whose hash differs, and a compiled module whose `exports()` lacks one of
+  `exports`. `files` lists the sources in bundle order with the bundle line each starts on (the first on
+  line 1). Every function named by a compute, a function default, a logic constraint or an action must be
+  in `exports`: `ZN-M039` at build, `ZN-E176` in `zn check`; a malformed entry is `ZN-E177`.
+- **Which bundle runs a call:** a field's compute and function default run in the bundle of the module
+  that declares the field (`Field::origin`; an extension field's in the extending module's bundle);
+  logic constraints and actions in the bundle of the model's owner. Calls are grouped by (model,
+  declaring module, function), never by function name alone: two modules may export the same name.
+- **Whose access loads a batch:** computes, function defaults and logic constraints read their batch as
+  a trusted, tenant-scoped framework read (no caller scope, no record rules), so a stored value or a
+  verdict never depends on who wrote the row. Only actions load through the caller's scope.
+- **Computes:** one call per (model, declaring module, function) per batch of changed rows; the batch
+  holds the union of the `depends` of every field naming that function, and the result exactly those
+  fields' columns (nullable unless the field is required). On an upgrade that adds a stored compute,
+  changes its `depends`, or changes the module's `logic.sha256`, the executor recomputes the module's
+  stored computes as a keyset-batched data migration (section 5, R1). A compute or function default on a `ref_many`, `children` or
+  `file` field is refused (`ZN-E178`).
+- **Function defaults:** the field key `default_function` names an export; exclusive with `default` and
+  `compute`, never on a secret field (`ZN-E178`, `ZN-E139`). On create, one call per (model, declaring
+  module, function) over all rows created together: the batch is `{ length, cols: {}, valid: {} }`, params are full, and
+  the result holds one column per field naming the function; a row's value is used only where that row
+  omitted the field (an explicit null stays null). Order of a create: function defaults, stored
+  computes, insert, logic constraints. Reason for a separate key rather than `default: { function }`: a
+  `json` field's literal default may be any object, so an object default would be ambiguous.
+- **Logic constraints:** a model constraint `{ kind: "logic", name, function, depends, message }`.
+  Evaluated after the write and its computes, before commit: one call per constraint over the created or
+  updated rows whose `depends` changed (on create all of them; changes through relations are tracked
+  as for stored computes). The batch holds the `depends` paths, params are full, the result is
+  `[{ row, message, field? }]`; any violation rolls the write back and reports every violation. The
+  manifest `message` summarises the rule (docs, AI tools, the error title); each violation's message
+  is shown for its row, but a violation on a row the caller cannot read (re-checked because a related
+  record changed) reports only the manifest `message`, with no row id or data (rule 9). `depends` may
+  not be empty (`ZN-E137`): such a rule could read nothing and would never be checked again. A logic
+  constraint added by an upgrade does not validate existing rows; it holds from the next write of each.
+- **Actions:** `actions: [{ name, label, help, function, ai, records, roles?, reads? }]` on a model.
+  `ai` is required (`auto`, `confirm`, `never`; section 6). `records`: `one` (exactly one id), `many`
+  (1 to 1,000 ids), `none` (an empty batch, model-level; `reads` refused, `ZN-E137`). The batch holds
+  `id` plus the `reads` paths, loaded through the caller's read scope: one unreadable id makes the
+  whole call answer not found (nothing runs), and a `reads` path the caller may not read makes the
+  action unavailable to that caller (it answers like one that does not exist). The caller needs read
+  on the model and, when `roles` is set, one of them (implied roles count), otherwise the action
+  answers like one that does not exist. The result `{ ops, messages? }` is applied in a savepoint
+  through the normal write path as the caller: every op is access-checked; ops may target only models
+  of the action's module and of the modules it lists in `depends` (rule 5), else `logic.contract`; an op
+  may set a `readonly` field only when the action's module declared that field (readonly limits direct
+  edits, not the declaring module's own logic), never computed fields, system columns or `children`;
+  `confirm` and AI dry runs roll the savepoint back and show the diff. Names are `snake_case`, unique per model (`ZN-E179`); roles must be visible (`ZN-E180`).
+- **Paths logic receives** (compute and constraint `depends`, action `reads`) must resolve (`ZN-E137`)
+  and never reach a secret (`ZN-E139`; CLAUDE.md rule 11) or a file field (`ZN-E137`).
+- **Authoring in the SDK:** `f.<kind>({ defaultFunction })`, `logic(name, { function, depends },
+  message)` among the constraints, `action({ ... })` in the model options, and types for logic files
+  (`Batch`, `Params`, `ColumnsResult`, `Violation`, `WriteSet`) exported as types from `@znova/sdk`.
+
 ## 3. Data
 
 - PostgreSQL is the only store of facts. Cache, search and vector indexes, analytics and client copies are
@@ -321,8 +442,13 @@ As built in `zn-runtime` (2026-11-21):
   OAuth 2.1). About 12 generic tools, never one per model. Off until an admin enables it; read-only per
   user; writes and deletes need their own groups.
 - Every AI call runs as the human user; no elevated access on any AI path.
-- Each module action declares `ai: auto | confirm | never`; the checker refuses a missing one.
-- Writes are proposals: executed in a rolled-back transaction, the diff is shown, applied on confirm.
+- Each module action declares `ai: auto | confirm | never`; the manifest format refuses a missing one.
+  `never`: not in the AI tool catalog and refused on AI paths. `confirm`: a dry run in a rolled-back
+  savepoint, the diff shown, applied on the user's confirmation. `auto`: run and applied without asking,
+  as the user, unless the session has read untrusted content (then as `confirm`); module authors use it
+  only for actions whose writes a user would not want to review.
+- Writes are proposals: executed in a rolled-back transaction, the diff is shown, applied on confirm
+  (every AI write path except an `auto` action, above).
   Once a session has read untrusted content, every write needs confirmation.
 - Audit: `zn_ai_run`, `zn_ai_step`, `zn_ai_proposal`; applied writes carry the run id.
 - RAG: pgvector plus full-text in the tenant database; every hit is re-read as the calling user.
@@ -405,13 +531,64 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   tenant and one host. Reason: one canonical spelling per host, so the cache and the table agree.
 - **Tenant-scoped framework tables** (`zn_credential`, `zn_session`, later `zn_audit` and others) follow
   the module rules: `tenant_id` leads every key, composite foreign keys, FORCE RLS, app-role grants.
-- **The caller** is a `zn_auth::Principal { tenant, user, roles, company, companies }`. Every channel
+- **The caller** is a `zn_auth::Principal { tenant, user, roles, company, companies, tz }`, `tz` a
+  `String` holding the IANA zone and already `UTC` when the declaration has none or the value is null or
+  unknown (the field is added with the principal reader; changed 2026-11-22 for the logic params of
+  section 2.1). Every channel
   (HTTP, MCP, chat, jobs) builds one before touching data, and every read or write goes through
   `zn_engine::compile::Compiler::scope` with the principal's role set and the `Ctx` built from it.
   Nothing else may construct a `Ctx` for a caller.
 - **Users and roles are business data in module `base`** (`base:user`, `base:role`, user-role links).
-  Until `base` exists, `zn_auth::PrincipalSource` is the seam: given (tenant, user id) it returns the
-  role ids, companies and current company. The server depends on the trait, `base` implements it.
+  `zn_auth::PrincipalSource` is the seam: given (tenant, user id) it returns the role ids, companies,
+  current company and time zone. The server implements it from the principal declaration below, never from
+  `base` itself (changed 2026-11-22: "base implements it" would have the framework import a module,
+  CLAUDE.md rule 5); until a module declares one the server uses `NoUsers`.
+- **The principal declaration** (contract, 2026-11-22). Exactly one installed module declares
+  `principal: { model, login, active, roles, company, companies }` (`ZN-E181` for a second one),
+  naming a model of its own (`ZN-E182`) and fields it declares on it itself (`ZN-E183`): `login` a
+  required, non-secret `string` or `email` field with a unique constraint on it alone; `active` a
+  `bool`; `roles` a path `<ref_many field>.<key field>` to a role model of the same module, whose key is
+  a required, readonly `string` with a unique constraint on it alone holding role ids (`sales:manager`), which
+  displays the key or a text field and defaults every other required field; `company` a `ref`;
+  `companies` a `ref_many` to the model of `company`; optional `tz` a non-secret `string` field with the
+  user's IANA time zone. `Registry::principal()` returns it resolved (with the role model); no
+  declaration means nobody signs in.
+- **The principal reader** (a `PrincipalSource` the server builds from the registry): for (tenant,
+  user) it is a trusted framework read through the `zn-sql` query model, tenant-scoped by row-level
+  security (the `Db` scoped read as the application role), never `Compiler::scope` and without record
+  rules, so a user who may not read users still signs in. It reads (1) the user row by id: `active` and
+  `company`; (2) the key of every role-model row that is a target of the user's `roles` links; (3) the
+  targets of the user's `companies` links, and (4) the declared `tz` field when there is one. It answers
+  `None` when the row is missing or `active` is not `true` (null is not true). `companies` is the links
+  only; `company` is the field's value when it is one of them, else the lowest linked id; no links is
+  `None` (a user works in some company). Reason: `company` is a preference the user may switch, so it
+  must never widen what `$ctx companies` grants. Roles
+  are the key values; a key no installed module declares grants nothing (`Registry::role_set` skips
+  unknown ids). Tables, columns and link tables come from the registry (`Model::table`,
+  `Field::column`, `Storage::Link`).
+- **Sign-in and the credential link:** the login is normalised (`normalize_login`) and looked up in
+  `zn_credential` by (tenant, login); its `user` is the id of the principal record; after the password
+  verifies, `PrincipalSource::load` must answer, else `ZN-A501` (a session whose principal no longer
+  loads is `ZN-A502`). `zn_credential` has no foreign key to the module's table (framework migrations
+  run before any module exists), so the write path keeps the two in step in the same transaction:
+  creating a principal record creates no credential (it has no password yet); an update that changes
+  the login of a record that has a credential sets the credential's login to the normalised value
+  (`ZN-A517` and a rollback when another credential holds it); deleting a principal record deletes its
+  credential (sessions and failure rows cascade); `active = false` keeps the credential and ends every
+  session at its next request. Setting a password takes the login from the principal record and
+  creates the credential, answering `ZN-A517` when the normalised login is taken: the module's unique
+  constraint is on the raw value, so two records differing only in case can exist, but only one can
+  sign in.
+- **Who may write the principal:** `roles`, `companies`, `active` and `login` grant access, so the
+  module that declares the principal grants update on its model to administrator roles only, and keeps
+  data users edit about themselves (preferences, dock, widgets) in a separate model they own. A
+  self-service rule on the principal model would let a user give themselves roles.
+- **Role records:** the install and upgrade executor keeps one role-model record per role an installed
+  module declares, matched on the key, created when missing with the display field set to the role's
+  label (unless the display is the key or there is none), never deleted (an undeclared key grants
+  nothing). The key is readonly (`ZN-E183`), so nobody can rename a role record into a more powerful
+  role. It is a
+  trusted framework write per tenant. `created_by` and `updated_by` hold principal record ids.
 - **Sessions:** an opaque random token in a `__Host-zn_session` cookie (Secure, HttpOnly, SameSite=Lax);
   only its SHA-256 is stored in `zn_session` with tenant, user, expiry and an auth epoch. Passwords use
   Argon2id (decisions section 7 parameters). API keys and OAuth come later through the same Principal.

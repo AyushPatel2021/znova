@@ -2,12 +2,14 @@
 //
 //   export const Lead = defineModel("crm:lead", { label, help, fields: { ... } }, { display, constraints });
 //
-// The second argument declares the fields; the third uses them (display, order, capabilities and
-// constraints), so field names and filters there are checked against the fields just declared.
+// The second argument declares the fields; the third uses them (display, order, capabilities,
+// constraints, actions and the principal declaration), so field names and filters there are checked
+// against the fields just declared.
 
 import { DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
 import type { FieldDef } from "./fields.ts";
 import type { Filter, FilterJson, Path } from "./filter.ts";
+import { type Action, type PrincipalOptions, principalJson } from "./logic.ts";
 import type { ConstraintJson } from "./manifest.ts";
 
 export type Fields = { readonly [name: string]: FieldDef };
@@ -58,6 +60,10 @@ export interface ModelOptions<F extends Fields> {
   readonly order?: readonly OrderTerm<F>[];
   readonly capabilities?: Capabilities<F>;
   readonly constraints?: readonly Constraint<F>[];
+  /** Operations on the model's records, each naming an exported logic function (`action(...)`). */
+  readonly actions?: readonly Action<F>[];
+  /** This model holds the users: which of its fields are the login, active flag, roles and companies. */
+  readonly principal?: PrincipalOptions<F>;
 }
 
 export interface Model<F extends Fields = Fields> {
@@ -99,6 +105,25 @@ export function defineModel<F extends Fields>(id: string, def: ModelDef<F>, opti
     constraintNames.add(constraint.json.name);
     if (constraint.json.kind === "unique") {
       for (const name of constraint.json.fields) known(`constraint ${constraint.json.name}`, name);
+    }
+    if (constraint.json.kind === "logic") {
+      for (const path of constraint.json.depends) known(`constraint ${constraint.json.name}`, path.split(".")[0] ?? path);
+    }
+  }
+  const actionNames = new Set<string>();
+  for (const { json } of options.actions ?? []) {
+    if (actionNames.has(json.name)) {
+      throw new DefinitionError(`${id} declares action ${json.name} twice`);
+    }
+    actionNames.add(json.name);
+    for (const path of json.reads ?? []) known(`action ${json.name}`, path.split(".")[0] ?? path);
+  }
+  if (options.principal !== undefined) {
+    principalJson(id, def.fields, options.principal);
+    const login = options.principal.login;
+    const unique = (options.constraints ?? []).some((c) => c.json.kind === "unique" && c.json.fields.length === 1 && c.json.fields[0] === login);
+    if (!unique) {
+      throw new DefinitionError(`principal login ${login} of ${id} has no unique constraint on it alone`, `add unique("${login}_unique", ["${login}"], "...") to the constraints`);
     }
   }
   return { kind: "model", id, label: def.label, help: def.help, fields: def.fields, options };

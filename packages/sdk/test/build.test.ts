@@ -22,6 +22,11 @@ test("every committed example manifest and lockfile is what the build produces, 
         readFileSync(join(SPEC, "examples", name, "dist/manifest.json"), "utf8"),
         `${name}: dist/manifest.json is stale; run pnpm build:examples`,
       );
+      const committed = join(SPEC, "examples", name, "dist/logic.js");
+      assert.equal(result.logicPath !== undefined, existsSync(committed), `${name}: dist/logic.js is stale; run pnpm build:examples`);
+      if (result.logicPath !== undefined) {
+        assert.equal(readFileSync(result.logicPath, "utf8"), readFileSync(committed, "utf8"), `${name}: dist/logic.js is stale; run pnpm build:examples`);
+      }
     });
   });
 });

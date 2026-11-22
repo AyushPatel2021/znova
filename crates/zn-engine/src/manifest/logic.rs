@@ -1,0 +1,144 @@
+//! The module logic contract in the manifest (docs/decisions.md section 2.2): the logic bundle, model
+//! actions and the principal declaration. Function defaults (`Field::default_function`) and logic
+//! constraints (`Constraint::Logic`) live with the field and constraint types.
+
+use serde::{Deserialize, Serialize};
+
+/// Where the build writes the bundle, relative to the module folder; the only value `logic.file` takes.
+pub const LOGIC_FILE: &str = "dist/logic.js";
+
+/// The module's logic: every `logic/*.ts` file of the module, types stripped (line and column kept),
+/// joined into one ES module by the build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Logic {
+    /// [`LOGIC_FILE`].
+    pub file: String,
+    /// SHA-256 of the bundle's bytes, 64 lowercase hex digits; installing refuses a bundle that differs.
+    pub sha256: String,
+    /// The exported functions, sorted; every function the manifest names must be one of them.
+    pub exports: Vec<String>,
+    /// The source files in bundle order with the bundle line each starts on (the first on line 1), so
+    /// a position in the bundle maps back to `logic/<file>.ts` line and column.
+    pub files: Vec<LogicFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogicFile {
+    /// `logic/<name>.ts`, relative to the module folder.
+    pub path: String,
+    /// Bundle line of the file's first line, from 1.
+    pub line: u32,
+}
+
+/// An operation on records of a model, run by a user or by AI as that user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Action {
+    /// `snake_case`, unique on the model.
+    pub name: String,
+    pub label: String,
+    pub help: String,
+    /// Exported logic function; returns `{ ops, messages? }`.
+    pub function: String,
+    /// What AI may do with the action. Required: there is no default (CLAUDE.md rule 10).
+    pub ai: Ai,
+    /// How many records the action runs on.
+    pub records: Records,
+    /// Roles allowed to run it (any one, implied roles included); empty means every role that can read
+    /// the model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    /// Field paths loaded into the batch besides `id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<String>,
+}
+
+/// What AI may do with an action (docs/decisions.md section 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ai {
+    /// Applied without asking, unless the session has read untrusted content.
+    Auto,
+    /// Run as a dry run in a rolled-back savepoint, applied on the user's confirmation.
+    Confirm,
+    /// Never offered to or run by AI.
+    Never,
+}
+
+/// How many records an action runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Records {
+    /// Exactly one record.
+    One,
+    /// One or more records.
+    Many,
+    /// No record: a model-level action, called with an empty batch.
+    #[serde(rename = "none")]
+    NoRecords,
+}
+
+/// The model the framework reads users from, and which of its own fields mean what. Lets the server
+/// build a `Principal` without importing any module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Principal {
+    /// A model of the declaring module.
+    pub model: String,
+    /// Required `string` or `email` field, unique on its own: the sign-in name.
+    pub login: String,
+    /// `bool` field; only `true` signs in.
+    pub active: String,
+    /// `<ref_many field>.<key field>`: the user's role records and the field of the role model that
+    /// holds a role id (`sales:manager`).
+    pub roles: String,
+    /// `ref` field: the company the user works in now.
+    pub company: String,
+    /// `ref_many` field to the same model as `company`: every company the user may work in.
+    pub companies: String,
+    /// Optional `string` field holding the user's IANA time zone (`Europe/Brussels`); without it, or
+    /// for a null or unknown value, calls use `UTC`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn actions_require_ai_and_round_trip_without_defaults() {
+        let src = json!({"name": "confirm", "label": "Confirm", "help": "Confirms orders",
+                         "function": "confirmOrders", "ai": "confirm", "records": "many"});
+        let action: Action = serde_json::from_value(src.clone()).expect("valid action");
+        assert_eq!((action.ai, action.records), (Ai::Confirm, Records::Many));
+        assert_eq!(serde_json::to_value(&action).expect("serializes"), src);
+        let mut no_ai = src.clone();
+        no_ai.as_object_mut().map(|o| o.remove("ai"));
+        assert!(serde_json::from_value::<Action>(no_ai).is_err());
+        let mut bad = src;
+        bad["ai"] = json!("sometimes");
+        assert!(serde_json::from_value::<Action>(bad).is_err());
+    }
+
+    #[test]
+    fn logic_and_principal_refuse_unknown_keys() {
+        let logic = json!({"file": LOGIC_FILE, "sha256": "0".repeat(64), "exports": ["f"],
+                           "files": [{"path": "logic/order.ts", "line": 1}]});
+        let parsed: Logic = serde_json::from_value(logic.clone()).expect("valid logic");
+        assert_eq!(serde_json::to_value(&parsed).expect("serializes"), logic);
+        let mut extra = logic;
+        extra["entry"] = json!("x");
+        assert!(serde_json::from_value::<Logic>(extra).is_err());
+        let principal = json!({"model": "base:user", "login": "login", "active": "active",
+                               "roles": "roles.key", "company": "company", "companies": "companies"});
+        assert!(serde_json::from_value::<Principal>(principal.clone()).is_ok());
+        let mut missing = principal;
+        missing.as_object_mut().map(|o| o.remove("companies"));
+        assert!(serde_json::from_value::<Principal>(missing).is_err());
+    }
+}

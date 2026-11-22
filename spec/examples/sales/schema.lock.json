@@ -12,7 +12,8 @@
         "lines": 6,
         "total": 7,
         "salesperson": 8,
-        "terms": 9
+        "terms": 9,
+        "quoted_on": 10
       },
       "retired_fields": []
     },

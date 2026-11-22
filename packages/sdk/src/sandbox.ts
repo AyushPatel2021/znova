@@ -11,6 +11,7 @@ import { existsSync } from "node:fs";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import { type Bundle, bundleLogic } from "./bundle.ts";
 import { copyDefinitions, removeCopy } from "./copy.ts";
 import { type Code, CODES, DefinitionError } from "./errors.ts";
 import type { SandboxError } from "./evaluate.ts";
@@ -59,18 +60,36 @@ export function prlimitPath(): string {
   return found;
 }
 
-/** Evaluate the module folder `dir` and return its manifest template, unchecked. */
-export async function evaluateInSandbox(dir: string): Promise<unknown> {
+/** What the sandbox reported, unchecked: the manifest template and the evaluated logic bundle, if any. */
+export interface SandboxResult {
+  readonly template: unknown;
+  readonly logic: unknown;
+}
+
+/** The sandbox's report plus the bundle this process built from the same private copy. */
+export interface Evaluated extends SandboxResult {
+  /** Built here from the copy's `logic/`, so the text written never comes from module code. */
+  readonly bundle: Bundle | undefined;
+}
+
+/**
+ * Evaluate the module folder `dir`: the sandbox's manifest template and logic report (unchecked), and
+ * the logic bundle rebuilt here from the same private copy. Bundling is pure (file reads and Node's type
+ * stripper), so the two must agree; the build writes this process's text and takes only the exports
+ * from the sandbox, which evaluated it.
+ */
+export async function evaluateInSandbox(dir: string): Promise<Evaluated> {
   const prlimit = prlimitPath();
   const copy = copyDefinitions(dir);
   try {
-    return await run(prlimit, copy, dir);
+    const reported = await run(prlimit, copy, dir);
+    return { ...reported, bundle: bundleLogic(copy) };
   } finally {
     removeCopy(copy);
   }
 }
 
-function run(prlimit: string, copy: string, original: string): Promise<unknown> {
+function run(prlimit: string, copy: string, original: string): Promise<SandboxResult> {
   const args = [`--as=${ADDRESS_SPACE_BYTES}`, "--", process.execPath, ...sandboxFlags(copy), EVALUATE];
   const child = spawn(prlimit, args, { cwd: copy, env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
   const resultPipe = child.stdio[3];
@@ -120,7 +139,8 @@ function run(prlimit: string, copy: string, original: string): Promise<unknown> 
         return reject(failed(`exited with code ${String(code)} and no readable result`));
       }
       if (code === 0 && typeof parsed === "object" && parsed !== null && Object.hasOwn(parsed, "template")) {
-        return resolve((parsed as { template: unknown }).template);
+        const { template, logic } = parsed as { template: unknown; logic?: unknown };
+        return resolve({ template, logic });
       }
       if (code === 1 && typeof parsed === "object" && parsed !== null && Object.hasOwn(parsed, "error")) {
         return reject(rebuild((parsed as { error: SandboxError }).error, shownPaths));

@@ -136,6 +136,17 @@
             "kind": "text"
           },
           "pii": false
+        },
+        {
+          "name": "quoted_on",
+          "stable_id": 10,
+          "label": "Quoted on",
+          "help": "Date of the quotation",
+          "type": {
+            "kind": "date"
+          },
+          "pii": false,
+          "default_function": "quoteDate"
         }
       ],
       "order": [
@@ -173,6 +184,33 @@
             0
           ],
           "message": "The total cannot be negative"
+        },
+        {
+          "kind": "logic",
+          "name": "within_credit_limit",
+          "function": "withinCreditLimit",
+          "depends": [
+            "total",
+            "customer.credit_limit"
+          ],
+          "message": "The total stays within the customer's credit limit"
+        }
+      ],
+      "actions": [
+        {
+          "name": "confirm",
+          "label": "Confirm",
+          "help": "Turns the selected quotations into confirmed orders",
+          "function": "confirmOrders",
+          "ai": "confirm",
+          "records": "many",
+          "roles": [
+            "sales:user"
+          ],
+          "reads": [
+            "state",
+            "number"
+          ]
         }
       ]
     },
@@ -381,5 +419,33 @@
         "read": true
       }
     }
-  ]
+  ],
+  "logic": {
+    "file": "dist/logic.js",
+    "sha256": "2fdf629119152033f8094cb8c67e7eac2bf42b7be68efa4b88f20f47c79d4b95",
+    "exports": [
+      "confirmOrders",
+      "divRound",
+      "fromUnits",
+      "lineAmount",
+      "orderTotal",
+      "quoteDate",
+      "toUnits",
+      "withinCreditLimit"
+    ],
+    "files": [
+      {
+        "path": "logic/decimal.ts",
+        "line": 1
+      },
+      {
+        "path": "logic/order.ts",
+        "line": 29
+      },
+      {
+        "path": "logic/order_line.ts",
+        "line": 87
+      }
+    ]
+  }
 }

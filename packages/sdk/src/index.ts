@@ -1,5 +1,6 @@
-// @znova/sdk: define a module in TypeScript; `zn-build` compiles it to `dist/manifest.json`.
-// Definitions are pure data: no I/O, no network, no imports beyond this package.
+// @znova/sdk: define a module in TypeScript; `zn-build` compiles it to `dist/manifest.json` and bundles
+// its `logic/*.ts` files into `dist/logic.js`. Definitions are pure data: no I/O, no network, no imports
+// beyond this package. Logic files import only types from here (`logic-types.ts`).
 
 export { DefinitionError } from "./errors.ts";
 export { f } from "./fields.ts";
@@ -12,4 +13,7 @@ export { defineModule } from "./module.ts";
 export type { Module, ModuleDef } from "./module.ts";
 export { allow, defineRole, defineSecurity, modelRef, rule } from "./security.ts";
 export type { Access, ModelRef, Ops, Role, Rule, RuleDef, Security } from "./security.ts";
-export type { ManifestJson } from "./manifest.ts";
+export type { AiMode, ManifestJson, RecordsMode } from "./manifest.ts";
+export { action, logic } from "./logic.ts";
+export type { Action, ActionDef, PrincipalOptions } from "./logic.ts";
+export type { Batch, Column, ColumnsResult, Id, Nested, Params, TextColumn, TypedColumn, Values, Violation, WriteOp, WriteSet } from "./logic-types.ts";

@@ -14,6 +14,12 @@ assigns stable ids in <module-dir>/schema.lock.json (commit it). Definitions are
 copy of the module folder (links refused, ZN-M037) in a sandboxed Node process that can only read that
 copy: any I/O fails the build (ZN-M034). Needs prlimit (util-linux) to cap the sandbox's memory.
 
+Bundles <module-dir>/logic/*.ts (not *.test.ts) into <module-dir>/dist/logic.js: types stripped in
+place, the named imports between logic files at the top of each file blanked, the files joined in import
+order (ZN-M038 for other imports, ZN-M040 when the bundle does not load). Every function a compute,
+function default, logic constraint or action names must be exported (ZN-M039). The manifest records the
+bundle's SHA-256, its exports and the line each source file starts on.
+
   --rename OLD=NEW  keep the id (and the data) of a renamed model or field:
                       --rename crm:lead=crm:deal       a model, or a model this module extends
                       --rename crm:lead.fee=amount     a field (use the current model id)
@@ -92,7 +98,8 @@ export async function main(argv: readonly string[]): Promise<number> {
     const result = await build({ dir: args.dir, decisions: args.decisions, frozen: args.frozen, ...(args.modulePath === undefined ? {} : { modulePath: args.modulePath }) });
     for (const note of result.notes) process.stdout.write(`${note}\n`);
     const shown = (path: string): string => relative(process.cwd(), path);
-    process.stdout.write(`wrote ${shown(result.manifestPath)}${result.lockChanged ? ` and ${shown(result.lockPath)}` : ""}\n`);
+    const written = [result.manifestPath, ...(result.logicPath === undefined ? [] : [result.logicPath]), ...(result.lockChanged ? [result.lockPath] : [])];
+    process.stdout.write(`wrote ${written.map(shown).join(", ")}\n`);
     return 0;
   } catch (error) {
     process.stderr.write(`zn-build: ${error instanceof Error ? error.message : String(error)}\n`);

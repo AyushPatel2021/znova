@@ -74,5 +74,9 @@
      "ops": {"read": true, "create": true, "update": true, "delete": true}},
     {"name": "own_contacts", "model": "contacts:contact", "roles": ["contacts:user"],
      "filter": ["owner", "=", {"$ctx": "user"}], "ops": {"read": true, "update": true}}
-  ]
+  ],
+  "logic": {"file": "dist/logic.js",
+            "sha256": "0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d",
+            "exports": ["computeScore"],
+            "files": [{"path": "logic/contact.ts", "line": 1}]}
 }

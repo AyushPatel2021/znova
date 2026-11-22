@@ -16,6 +16,9 @@ export interface ManifestJson {
   readonly roles?: readonly RoleJson[];
   readonly access?: readonly ModelAccessJson[];
   readonly rules?: readonly RecordRuleJson[];
+  readonly principal?: PrincipalJson;
+  /** Written by the build from `logic/*.ts`, never by definitions. */
+  readonly logic?: LogicJson;
 }
 
 export interface ModuleInfoJson {
@@ -38,6 +41,7 @@ export interface ModelJson {
   readonly display?: string;
   readonly capabilities?: CapabilitiesJson;
   readonly constraints?: readonly ConstraintJson[];
+  readonly actions?: readonly ActionJson[];
 }
 
 export interface ModelExtensionJson {
@@ -58,6 +62,7 @@ export interface FieldJson {
   readonly secret?: true;
   readonly default?: Json;
   readonly compute?: ComputeJson;
+  readonly default_function?: string;
 }
 
 export type OnDelete = "restrict" | "cascade" | "set_null";
@@ -126,7 +131,8 @@ export interface CapabilitiesJson {
 
 export type ConstraintJson =
   | { readonly kind: "unique"; readonly name: string; readonly fields: readonly string[]; readonly message: string }
-  | { readonly kind: "check"; readonly name: string; readonly filter: FilterJson; readonly message: string };
+  | { readonly kind: "check"; readonly name: string; readonly filter: FilterJson; readonly message: string }
+  | { readonly kind: "logic"; readonly name: string; readonly function: string; readonly depends: readonly string[]; readonly message: string };
 
 export interface RoleJson {
   readonly id: string;
@@ -157,4 +163,49 @@ export interface RuleOpsJson {
   readonly create?: true;
   readonly update?: true;
   readonly delete?: true;
+}
+
+/** What AI may do with an action: apply it, dry-run it for confirmation, or never touch it. */
+export type AiMode = "auto" | "confirm" | "never";
+
+/** How many records an action runs on; `none` is a model-level action with an empty batch. */
+export type RecordsMode = "one" | "many" | "none";
+
+export interface ActionJson {
+  readonly name: string;
+  readonly label: string;
+  readonly help: string;
+  readonly function: string;
+  readonly ai: AiMode;
+  readonly records: RecordsMode;
+  readonly roles?: readonly string[];
+  readonly reads?: readonly string[];
+}
+
+/** The bundle file, relative to the module folder; the only value `logic.file` takes. */
+export const LOGIC_FILE = "dist/logic.js";
+
+export interface LogicJson {
+  readonly file: string;
+  readonly sha256: string;
+  readonly exports: readonly string[];
+  readonly files: readonly LogicFileJson[];
+}
+
+export interface LogicFileJson {
+  /** `logic/<name>.ts`. */
+  readonly path: string;
+  /** Bundle line of the file's first line, from 1. */
+  readonly line: number;
+}
+
+export interface PrincipalJson {
+  readonly model: string;
+  readonly login: string;
+  readonly active: string;
+  /** `<ref_many field>.<key field of the role model>`. */
+  readonly roles: string;
+  readonly company: string;
+  readonly companies: string;
+  readonly tz?: string;
 }

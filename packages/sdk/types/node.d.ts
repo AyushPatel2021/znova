@@ -52,6 +52,7 @@ declare module "node:fs" {
 
 declare module "node:crypto" {
   export function randomUUID(): string;
+  export function createHash(algorithm: "sha256"): { update(data: string, encoding: "utf8"): { digest(encoding: "hex"): string } };
 }
 
 declare module "node:child_process" {
@@ -115,6 +116,8 @@ declare module "node:module" {
     ) => ResolveResult;
   }
   export function registerHooks(hooks: Hooks): { deregister(): void };
+  /** Experimental in Node; "strip" mode replaces types with spaces, so positions stay. */
+  export function stripTypeScriptTypes(code: string, options: { mode: "strip" }): string;
 }
 
 declare module "node:process" {
@@ -126,6 +129,7 @@ declare module "node:process" {
     readonly env: Readonly<Record<string, string | undefined>>;
     readonly execPath: string;
     exitCode: number | undefined;
+    emitWarning: (warning: string | Error, ...rest: unknown[]) => void;
     cwd(): string;
     exit(code?: number): never;
     on(event: "uncaughtException" | "unhandledRejection", listener: (error: unknown) => void): void;

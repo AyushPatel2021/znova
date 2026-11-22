@@ -336,6 +336,7 @@ fn every_code_has_a_test() {
         include_str!("golden.rs"),
         include_str!("access.rs"),
         include_str!("registry.rs"),
+        include_str!("logic.rs"),
     ]
     .concat();
     let docs = include_str!("../../../docs/error-codes.md");

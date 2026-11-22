@@ -1,0 +1,35 @@
+{
+  "description": "How field values cross into and out of module logic (docs/decisions.md 2.1, Values in logic). Mirrors zn_engine::encoding (the contract test checks it); every implementation that builds batches or reads results follows it. kinds: the encoding of each field kind when a call names the field itself; system: the system columns logic may read.",
+  "kinds": {
+    "string": "text",
+    "text": "text",
+    "rich_text": "text",
+    "email": "text",
+    "phone": "text",
+    "url": "text",
+    "bool": "bool",
+    "int": "int64",
+    "decimal": "decimal",
+    "money": "decimal",
+    "date": "days",
+    "datetime": "epoch_millis",
+    "enum": "text",
+    "ref": "int64",
+    "ref_many": "nested",
+    "children": "nested",
+    "json": "json_text",
+    "file": "unavailable"
+  },
+  "system": {
+    "id": "int64",
+    "version": "int64",
+    "created_at": "epoch_millis",
+    "updated_at": "epoch_millis",
+    "created_by": "int64",
+    "updated_by": "int64"
+  },
+  "decimals": {
+    "valid": ["0", "12", "-12", "12.5", "12.50", "-0.001", "1000000000000000000000.25"],
+    "invalid": ["", "+1", "01", "-01.5", "1.", ".5", "1e3", "1,5", "-", "NaN", "Infinity", " 1", "1 ", "1.5.0", "١٢"]
+  }
+}

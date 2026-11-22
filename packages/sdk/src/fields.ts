@@ -2,7 +2,7 @@
 // carries what filters and defaults may do with it. Every field needs `help`; string-like, json, file,
 // date and datetime fields must say whether they hold personal data (`pii`), as `zn check` requires.
 
-import { DefinitionError, requireModelId, requireSnake, requireText, SNAKE } from "./errors.ts";
+import { DefinitionError, requireFunction, requireModelId, requireSnake, requireText, SNAKE } from "./errors.ts";
 import type { CtxList, CtxValue, DateValue, EqOp, ListOp, LooseFields, Op, OrderOp } from "./filter.ts";
 import type { ComputeJson, FieldTypeJson, Json, OnDelete } from "./manifest.ts";
 
@@ -33,6 +33,7 @@ export interface FieldDef<T extends Traits = Traits> {
   readonly secret?: true;
   readonly default?: Json;
   readonly compute?: ComputeJson;
+  readonly defaultFunction?: string;
   readonly [traitsKey]?: T;
 }
 
@@ -75,6 +76,12 @@ interface Common<D> {
   readonly secret?: boolean;
   readonly default?: D;
   readonly compute?: ComputeOptions;
+  /**
+   * An exported logic function that gives new records their value when the create omits the field,
+   * called once per batch of new rows with the call params (`now`, `today`, `user`, `company`, ...).
+   * Exclusive with `default` and `compute`.
+   */
+  readonly defaultFunction?: string;
 }
 
 /** Whether the field holds personal data. Mandatory where it can. */
@@ -87,7 +94,9 @@ interface MaybePii {
 
 type TextOptions = Common<string> & Pii;
 type NoDefault = Omit<Common<never>, "default"> & MaybePii;
-type NoDefaultPii = Omit<Common<never>, "default"> & Pii;
+/** Kinds logic cannot return: no default of any source. */
+type NoValueSource = Omit<Common<never>, "default" | "defaultFunction"> & MaybePii;
+type NoDefaultPii = Omit<Common<never>, "default" | "defaultFunction"> & Pii;
 
 export interface EnumOptions<K extends string> extends Common<NoInfer<K>>, MaybePii {
   /** `{ key: "Label" }` in display order; keys are `snake_case` and stored as text. */
@@ -111,12 +120,30 @@ function make<T extends Traits>(type: FieldTypeJson, options: Common<unknown> & 
   if (options.pii !== undefined) field.pii = options.pii;
   if (options.secret === true) field.secret = true;
   if (options.default !== undefined) field.default = checkDefault(type, options.default);
-  if (options.compute !== undefined) field.compute = computeJson(options.compute);
+  if (options.compute !== undefined) {
+    if (type.kind === "ref_many" || type.kind === "children" || type.kind === "file") {
+      throw new DefinitionError(`logic cannot return a ${type.kind} value, so the field cannot be computed`, "compute a scalar field (text, number, date, enum, bool, ref or json)");
+    }
+    field.compute = computeJson(options.compute);
+  }
+  if (options.defaultFunction !== undefined) field.defaultFunction = checkDefaultFunction(type, options);
   return field as FieldDef<T>;
 }
 
+function checkDefaultFunction(type: FieldTypeJson, options: Common<unknown>): string {
+  const name = options.defaultFunction;
+  requireFunction("defaultFunction", name);
+  const fix = "keep one source of the value: a literal default, a function default or a compute";
+  if (options.default !== undefined) throw new DefinitionError(`a field has both default and defaultFunction ${name}`, fix);
+  if (options.compute !== undefined) throw new DefinitionError(`a computed field cannot have defaultFunction ${name}`, fix);
+  if (type.kind === "ref_many" || type.kind === "children" || type.kind === "file") {
+    throw new DefinitionError(`logic cannot return a ${type.kind} value, so defaultFunction ${name} is not allowed`, fix);
+  }
+  return name;
+}
+
 function computeJson(compute: ComputeOptions): ComputeJson {
-  requireText("compute function", compute.function);
+  requireFunction("compute function", compute.function);
   for (const path of compute.depends) {
     requireText("compute dependency", path);
   }
@@ -241,11 +268,11 @@ export const f = {
     return make(type, options);
   },
   /** Many records of `target`, kept in a link table. */
-  refMany(options: NoDefault & { readonly target: string }): FieldDef<RefTraits> {
+  refMany(options: NoValueSource & { readonly target: string }): FieldDef<RefTraits> {
     return make({ kind: "ref_many", target: target(options.target) }, options);
   },
   /** The records of `target` whose reference `inverse` points here. Stores nothing itself. */
-  children(options: NoDefault & { readonly target: string; readonly inverse: string }): FieldDef<PresenceTraits<true>> {
+  children(options: NoValueSource & { readonly target: string; readonly inverse: string }): FieldDef<PresenceTraits<true>> {
     requireSnake("children inverse", options.inverse);
     return make({ kind: "children", target: target(options.target), inverse: options.inverse }, options);
   },

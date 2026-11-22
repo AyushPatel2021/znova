@@ -1,0 +1,246 @@
+// The logic bundle (docs/decisions.md section 2.2): every `logic/*.ts` file of a module joined into one
+// ES module, which the runtime compiles once per module version. Runs inside the sandbox process,
+// before any definition loads, so module code cannot change how its logic is bundled.
+//
+// 1. Types are stripped by Node's own stripper in "strip" mode, which replaces them with spaces, so
+//    every line and column stays where it was in the TypeScript file.
+// 2. The imports at the top of each file are blanked the same way. A logic file may import only named
+//    functions of other logic files (`import { roundDiv } from "./decimal.ts"`) and types.
+// 3. The files are concatenated, every file after those it imports, and the bundle line each starts
+//    on is recorded, so a bundle position maps back to `logic/<file>.ts` line and column. The files
+//    share one module scope: their top-level names must differ, which evaluating the bundle checks.
+// 4. The bundle is evaluated once, imports refused, and its function exports are read off the
+//    module namespace: the real engine decides what is exported, not a parser of ours.
+
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { registerHooks, stripTypeScriptTypes } from "node:module";
+import { join } from "node:path";
+import process from "node:process";
+
+import { CODES, DefinitionError } from "./errors.ts";
+import type { LogicFileJson } from "./manifest.ts";
+
+export interface Bundle {
+  readonly text: string;
+  readonly files: readonly LogicFileJson[];
+  /** Names each file imports from other logic files, for the export check. */
+  readonly imports: readonly { readonly file: string; readonly names: readonly string[] }[];
+}
+
+export interface EvaluatedBundle {
+  readonly text: string;
+  readonly files: readonly LogicFileJson[];
+  /** Exported functions, sorted. */
+  readonly exports: readonly string[];
+}
+
+const FILE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*\.ts$/;
+const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const IMPORT = /^import\s*\{([^}]*)\}\s*from\s*(["'])([^"'\r\n]*)\2[ \t]*;?/;
+/** An import statement starting a line below the top of the file. */
+const LATE_IMPORT = /^[ \t]*import\s*(?:[\w$*{][^\n;]*\bfrom\s*)?["'][^"'\n]*["']/m;
+/** `import(...)` or `import.meta` anywhere: logic loads nothing at run time and has no module URL. */
+const DYNAMIC_IMPORT = /(?:^|[^\w$.])import\s*(?:\(|\.\s*meta\b)/m;
+const IMPORT_FIX = 'import named functions of other logic files at the top of the file: import { name } from "./file.ts"; types with import type';
+const DATA_URL = "data:text/javascript;charset=utf-8,";
+
+const form = (reason: string, fix = IMPORT_FIX): DefinitionError => new DefinitionError(reason, fix, CODES.logicForm);
+const load = (reason: string, fix?: string): DefinitionError => new DefinitionError(reason, fix, CODES.logicLoad);
+
+/** Line (from 1) of offset `at` in `text`. */
+function lineOf(text: string, at: number): number {
+  let line = 1;
+  for (let i = 0; i < at; i += 1) if (text.charCodeAt(i) === 10) line += 1;
+  return line;
+}
+
+/** Spaces in place of every character but line breaks, so nothing after it moves. */
+function blank(text: string): string {
+  return text.replace(/[^\r\n]/g, " ");
+}
+
+/** Offset of the first character after whitespace and comments from `at`. */
+function skipTrivia(text: string, at: number): number {
+  let i = at;
+  for (;;) {
+    while (i < text.length && /\s/.test(text.charAt(i))) i += 1;
+    if (text.startsWith("//", i)) {
+      const end = text.indexOf("\n", i);
+      i = end < 0 ? text.length : end + 1;
+    } else if (text.startsWith("/*", i)) {
+      const end = text.indexOf("*/", i + 2);
+      i = end < 0 ? text.length : end + 2;
+    } else {
+      return i;
+    }
+  }
+}
+
+/** Blank the imports at the top of one stripped file; the logic files it imports, and the names. */
+export function splitImports(file: string, text: string, logicFiles: ReadonlySet<string>): { text: string; deps: string[]; names: string[] } {
+  let out = text;
+  let i = 0;
+  const deps: string[] = [];
+  const names: string[] = [];
+  for (;;) {
+    i = skipTrivia(out, i);
+    if (!out.startsWith("import", i) || IDENT.test(out.charAt(i + 6))) break;
+    const match = IMPORT.exec(out.slice(i));
+    const where = `${file}:${lineOf(out, i)}`;
+    if (match === null) throw form(`${where} imports in a form the logic bundle cannot keep`);
+    const [statement, list = "", , specifier = ""] = match;
+    const imported = list.split(",").map((n) => n.trim()).filter((n) => n !== "");
+    for (const name of imported) {
+      if (!IDENT.test(name)) throw form(`${where} imports ${JSON.stringify(name)}: renaming imports (as) is not supported, logic files share one scope`);
+    }
+    if (specifier === "@znova/sdk") {
+      if (imported.length > 0) throw form(`${where} imports ${imported.join(", ")} from @znova/sdk: logic runs without the SDK`, "import only types from @znova/sdk (import type { ... })");
+    } else {
+      const target = /^\.\/([a-z][a-z0-9_]*)\.ts$/.exec(specifier)?.[1];
+      if (target === undefined || !logicFiles.has(target) || `logic/${target}.ts` === file) {
+        throw form(`${where} imports ${JSON.stringify(specifier)}, which is not another file in logic/`);
+      }
+      deps.push(target);
+      names.push(...imported);
+    }
+    out = out.slice(0, i) + blank(statement) + out.slice(i + statement.length);
+    i += statement.length;
+  }
+  const late = LATE_IMPORT.exec(out.slice(i));
+  if (late !== null) throw form(`${file}:${lineOf(out, i + late.index)} imports after other statements`);
+  const dynamic = DYNAMIC_IMPORT.exec(out);
+  if (dynamic !== null) {
+    throw form(`${file}:${lineOf(out, dynamic.index + dynamic[0].search(/import/))} uses import() or import.meta`, "logic loads nothing at run time: import named functions of other logic files at the top");
+  }
+  return { text: out, deps, names };
+}
+
+/** Bundle `<dir>/logic/*.ts` (test files excluded); `undefined` when the module has no logic. */
+export function bundleLogic(dir: string): Bundle | undefined {
+  const logicDir = join(dir, "logic");
+  if (!existsSync(logicDir)) return undefined;
+  const stripped = new Map<string, string>();
+  for (const name of readdirSync(logicDir).sort()) {
+    if (name.endsWith(".test.ts")) continue;
+    if (lstatSync(join(logicDir, name)).isDirectory()) throw form(`logic/${name} is a folder`, "keep logic files directly in logic/");
+    if (!FILE.test(name)) throw form(`logic/${name} is not a snake_case .ts file`, "name logic files after their entity, e.g. logic/order_line.ts");
+    const source = readFileSync(join(logicDir, name), "utf8");
+    try {
+      stripped.set(name.slice(0, -3), stripQuietly(source));
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw load(`logic/${name} cannot be stripped to JavaScript: ${reason}`, "use erasable TypeScript only: no enum, namespace or parameter properties");
+    }
+  }
+  if (stripped.size === 0) return undefined;
+  const logicFiles = new Set(stripped.keys());
+  const parsed = new Map<string, { text: string; deps: string[]; names: string[] }>();
+  for (const [name, text] of stripped) parsed.set(name, splitImports(`logic/${name}.ts`, text, logicFiles));
+  const order: string[] = [];
+  const state = new Map<string, "visiting" | "done">();
+  const visit = (name: string, path: readonly string[]): void => {
+    if (state.get(name) === "done") return;
+    if (state.get(name) === "visiting") {
+      throw form(`logic files import each other in a cycle: ${[...path, name].map((n) => `${n}.ts`).join(" -> ")}`, "move the shared functions into a file both import");
+    }
+    state.set(name, "visiting");
+    for (const dep of [...(parsed.get(name)?.deps ?? [])].sort()) visit(dep, [...path, name]);
+    state.set(name, "done");
+    order.push(name);
+  };
+  for (const name of logicFiles) visit(name, []);
+  let text = "";
+  let line = 1;
+  const files: LogicFileJson[] = [];
+  const imports: { file: string; names: string[] }[] = [];
+  for (const name of order) {
+    const entry = parsed.get(name);
+    if (entry === undefined) continue;
+    const body = entry.text.endsWith("\n") ? entry.text : `${entry.text}\n`;
+    files.push({ path: `logic/${name}.ts`, line });
+    imports.push({ file: `logic/${name}.ts`, names: entry.names });
+    text += body;
+    line += lineOf(body, body.length) - 1;
+  }
+  return { text, files, imports };
+}
+
+/**
+ * Node's stripper, without its one-time "experimental" warning on stderr: the build runs it in its own
+ * process too (`sandbox.ts` rebuilds the bundle to check the sandbox's report), where no flag hides it.
+ */
+function stripQuietly(source: string): string {
+  const emit = process.emitWarning;
+  process.emitWarning = (warning: string | Error, ...rest: unknown[]): void => {
+    if (!String(warning instanceof Error ? warning.message : warning).includes("stripTypeScriptTypes")) emit.call(process, warning, ...rest);
+  };
+  try {
+    return stripTypeScriptTypes(source, { mode: "strip" });
+  } finally {
+    process.emitWarning = emit;
+  }
+}
+
+/** Where a bundle line comes from: `logic/<file>.ts:<line>`. */
+export function sourceOf(files: readonly LogicFileJson[], line: number): string {
+  let found: LogicFileJson | undefined;
+  for (const file of files) if (file.line <= line) found = file;
+  return found === undefined ? `bundle line ${line}` : `${found.path}:${line - found.line + 1}`;
+}
+
+let guarded = false;
+
+/** Any import made by the bundle (a data: module) is a ZN-M038; the hook stays for the process. */
+function guardBundleImports(): void {
+  if (guarded) return;
+  guarded = true;
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (context.parentURL?.startsWith("data:") === true) {
+        throw form(`a logic file imports ${JSON.stringify(specifier)} after other statements or in a form the bundle cannot keep`);
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+}
+
+/** Evaluate the bundle once and read its exported functions. */
+export async function evaluateBundle(bundle: Bundle): Promise<EvaluatedBundle> {
+  guardBundleImports();
+  let namespace: Record<string, unknown>;
+  try {
+    namespace = (await import(DATA_URL + encodeURIComponent(bundle.text))) as Record<string, unknown>;
+  } catch (error) {
+    throw describeLoad(error, bundle.files);
+  }
+  const keys = Object.keys(namespace);
+  if (keys.includes("default")) throw form("a logic file has export default", "export named functions: export function confirmOrders(batch, params) { ... }");
+  for (const { file, names } of bundle.imports) {
+    for (const name of names) if (!keys.includes(name)) throw form(`${file} imports ${name}, which no logic file exports`);
+  }
+  const exports = keys
+    .filter((key) => {
+      const value = namespace[key];
+      return typeof value === "function" && !Function.prototype.toString.call(value).startsWith("class");
+    })
+    .sort();
+  return { text: bundle.text, files: bundle.files, exports };
+}
+
+function describeLoad(error: unknown, files: readonly LogicFileJson[]): DefinitionError {
+  if (error instanceof DefinitionError) return error;
+  const name = error instanceof Error ? error.name : "Error";
+  const message = error instanceof Error ? error.message : String(error);
+  if (name === "SyntaxError") {
+    const clash = /already been declared|Duplicate export/.test(message);
+    return load(
+      `the logic bundle does not compile: ${message}`,
+      clash ? "logic files share one scope: rename one of the two declarations, or import it from the other file" : undefined,
+    );
+  }
+  const stack = error instanceof Error ? String(error.stack) : "";
+  const top = stack.split("\n").find((l) => l.includes("data:text/javascript"));
+  const frame = top === undefined ? null : /:(\d+):(\d+)\)?$/.exec(top.trim());
+  const at = frame === null ? "" : ` at ${sourceOf(files, Number(frame[1]))}:${frame[2] ?? "?"}`;
+  return load(`the top-level code of the logic threw${at}: ${name}: ${message}`, "logic files declare functions; keep top-level code to constants");
+}

@@ -71,12 +71,12 @@ impl Local<'_> {
                     "only string, text and json fields can be secret",
                     "store the secret in a string, text or json field",
                 );
-            } else if f.index || f.default.is_some() {
+            } else if f.index || f.default.is_some() || f.default_function.is_some() {
                 self.error(
                     code::SECRET_MISUSE,
                     format!("{at}/secret"),
                     "a secret field cannot be indexed or have a default",
-                    "remove index and default from the secret field",
+                    "remove index, default and default_function from the secret field",
                 );
             }
         }

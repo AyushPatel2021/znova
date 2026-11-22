@@ -3,7 +3,11 @@
 //!
 //! Unknown keys are rejected everywhere, so a typo in a manifest is an error, never a silent default.
 
+mod logic;
+
 use serde::{Deserialize, Serialize};
+
+pub use logic::{Action, Ai, LOGIC_FILE, Logic, LogicFile, Principal, Records};
 
 use crate::filter::Filter;
 
@@ -36,6 +40,12 @@ pub struct Manifest {
     pub access: Vec<ModelAccess>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<RecordRule>,
+    /// Where the framework finds users; at most one installed module declares it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<Principal>,
+    /// The module's logic bundle, written by the build when the module has `logic/*.ts` files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logic: Option<Logic>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -76,6 +86,9 @@ pub struct Model {
     pub capabilities: Capabilities,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<Constraint>,
+    /// Operations users (and AI, as the user) run on the model's records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -122,6 +135,10 @@ pub struct Field {
     pub default: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute: Option<Compute>,
+    /// Exported logic function that gives a new record its value when the create omits the field;
+    /// called once per batch of new rows. Exclusive with `default` and `compute`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_function: Option<String>,
 }
 
 /// The storage and behaviour of a field: `{"kind": "<name>", ...options}`.
@@ -256,6 +273,15 @@ pub enum Constraint {
     Check {
         name: String,
         filter: Filter,
+        message: String,
+    },
+    /// An exported logic function returns the rows that break the rule (`[{ row, message, field? }]`);
+    /// `message` summarises the rule for docs, tools and the error title.
+    Logic {
+        name: String,
+        function: String,
+        /// Field paths the function receives; a change to one of them checks the row again.
+        depends: Vec<String>,
         message: String,
     },
 }

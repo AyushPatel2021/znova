@@ -2,7 +2,8 @@
 // Started only by `sandbox.ts`, under Node's permission model (read access to a private copy of the module
 // folder and to the SDK sources, nothing else: no writes, child processes, workers, addons or network),
 // with an empty environment and a capped address space. Reads `{"dir"}` on stdin and writes exactly one
-// JSON result, `{"template"}` or `{"error"}`, to file descriptor 3, then exits at once.
+// JSON result, `{"template", "logic"?}` or `{"error"}`, to file descriptor 3, then exits at once. The
+// module's `logic/*.ts` files are bundled and evaluated (`bundle.ts`) before the definitions load.
 //
 // Everything the result path needs is captured before any definition loads: `writeSync`, `JSON.stringify`
 // and the process's low-level exit. Definition code cannot reach fd 3 (no `fs`, no bindings) and cannot
@@ -14,6 +15,7 @@
 import { writeSync } from "node:fs";
 import process from "node:process";
 
+import { bundleLogic, type EvaluatedBundle, evaluateBundle } from "./bundle.ts";
 import { emitTemplate, validateParts } from "./emit.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 import { freezeExit, impure, loadModule, sealGlobals } from "./load.ts";
@@ -32,7 +34,7 @@ export interface SandboxError {
 let finished = false;
 
 /** Write the result synchronously, all of it, then leave without running exit handlers. */
-function finish(result: { readonly template: unknown } | { readonly error: SandboxError }): never {
+function finish(result: { readonly template: unknown; readonly logic?: EvaluatedBundle } | { readonly error: SandboxError }): never {
   if (!finished) {
     finished = true;
     let bytes: Uint8Array;
@@ -77,9 +79,12 @@ const request = JSON.parse(input) as { dir: string };
 freezeExit();
 sealGlobals();
 try {
+  // Logic first: it is bundled before any definition code runs, so definitions cannot change it.
+  const bundle = bundleLogic(request.dir);
+  const logic = bundle === undefined ? undefined : await evaluateBundle(bundle);
   const parts = await loadModule(request.dir);
   validateParts(parts);
-  finish({ template: emitTemplate(parts) });
+  finish({ template: emitTemplate(parts), ...(logic === undefined ? {} : { logic }) });
 } catch (error) {
   finish({ error: describe(error) });
 }

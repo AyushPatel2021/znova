@@ -54,6 +54,7 @@ frontend exists, and are listed here before the backend is declared done:
 | Batch B: `zn-runtime` | merged (#3); follow-ups merged (#7, 3ce5e9d); json_cost charges 3x the text for the parser scratch buffer (#9). Follow-up: ban serde_json `preserve_order`, `arbitrary_precision` and `float_roundtrip` in deny.toml (they change what json_cost bounds) |
 | Batch B: `zn-auth` | merged (#4): passwords, sessions, lockout per client network plus backstop, limiter, axum routes, `protect`, Fetch Metadata guard, tests as `zn_app`; the 3 security must-fixes re-checked before merge. Follow-ups: the `failure_floor` does not cover `ZN-A505` (a locked account never hashes, so under a saturated hash pool an unknown login can answer A505 where a locked one answers A501); a DB error ending the previous cookie session after a successful sign-in leaves the new session row unused until it expires |
 | Batch B: `zn-server` (`zn-sql` `DeleteLinks`, `DdlOp::CreateControlTable`, `ddl::FrameworkMigration`, `zn_sql::control` with `migrator`; config, migration runner, tenant layer, record API, hardening, health, shutdown) | PR #6 (squashed `feat/zn-server`; #5 closed for a secret-shaped literal): review fixes done (`ref_many` updates keep links the caller cannot see, unreadable `ref` targets read as null also as group keys, host cache split by hits and misses with shared lookups, control role connection `ZN_CONTROL_DATABASE_URL` and the `ZN-H434` startup gate, lock before `lock_timeout`, resumable op-by-op entries, JSON NUL walk); main merged and zn-auth wired (`with_auth`: `protect` on the record API, sign-in routes under `/api/v1/auth`, `ClientIp` from the socket, auth framework migrations in the runner, a real sign-in test); the binary uses `NoUsers` as its principal source until module `base`; second review: startup refuses a pool role RLS would not filter (`ZN-H435`), control-table check covers switchable roles, readiness is two pings with a background session probe (`startup.rs`), migrations retry busy tables (`55P03`) without a statement timeout, every resume step tested (`zn-sql/tests/migrator.rs`), migration ids `<owner>-NNNN-<name>` |
+| Batch C started: module logic contract (decisions 2.1, 2.2, 7.1) | merged (#12, reviewed twice): manifest `logic`, `principal`, `default_function`, model `actions`, constraint kind `logic`; `zn_engine::encoding`; registry and `zn check` codes `ZN-E176`-`ZN-E183`; SDK `bundle.ts` (logic bundle built in the sandbox), `logic.ts` (`action`, `logic`, principal), `logic-types.ts`, build codes `ZN-M038`-`ZN-M040`; examples: base declares the principal, sales has logic |
 
 ## Next, in order (resume here)
 
@@ -78,6 +79,14 @@ frontend exists, and are listed here before the backend is declared done:
    feature, a Unicode normalisation crate).
 3. Batch C: module `base` (users, roles, companies, currencies, countries, languages, units, user
    preferences for dock, widgets and layouts), install/upgrade end to end with the migration executor.
+   The module logic contract landed first (decisions 2.1 "Values in logic", 2.2, 7.1 principal). Next,
+   in parallel, each against that contract: (a) the `zn` CLI; (b) the install/upgrade executor (checks
+   `logic.sha256` and the compiled exports, keeps role records in step with installed roles); (c) logic
+   wiring in the server write path (function defaults, stored computes, logic constraints, the action
+   endpoint, the `PrincipalSource` reader and the credential sync, plus the small `zn-runtime` changes
+   listed in decisions 2.1); (d) module `base` (declares the principal). Open: how a write set refers
+   to a record an earlier op of the same set creates (orders with lines); action arguments (a declared
+   `params` shape); an SDK decimal helper library inlined into bundles; first-user bootstrap per tenant.
 4. Batch D: platform (jobs, files, mail, PDF, sequences, money/i18n, audit/history, webhooks, search
    providers for the launcher, AI + MCP).
 5. Design prototype (in progress, alongside backend work): rebuild the home per docs/design.md "Home screen v2" once the owner's AI wallpaper is in `design/desktop/assets/wallpapers/`; the design agent's branch has the file split and the first fixes (handoff in notes/handoff/design-proto.md).

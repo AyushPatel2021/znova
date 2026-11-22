@@ -1,0 +1,206 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
+import { join } from "node:path";
+import { test } from "node:test";
+
+import { build, sha256 } from "../src/build.ts";
+import { sourceOf, splitImports } from "../src/bundle.ts";
+import { action, defineModel, f, type Fields, logic, type ModelOptions, unique } from "../src/index.ts";
+import { MODULE_TS, readJson, SPEC, withScratch, writeModule } from "./helpers.ts";
+
+test("logic definitions write their manifest form", () => {
+  const confirm = action({ name: "confirm", label: "Confirm", help: "Confirms", function: "confirmOrders", ai: "confirm", records: "many", roles: ["sales:user"], reads: ["state"] });
+  assert.deepEqual(confirm.json, { name: "confirm", label: "Confirm", help: "Confirms", function: "confirmOrders", ai: "confirm", records: "many", roles: ["sales:user"], reads: ["state"] });
+  const bare = action({ name: "recount", label: "Recount", help: "Recounts", function: "recount", ai: "never", records: "none" });
+  assert.deepEqual(bare.json, { name: "recount", label: "Recount", help: "Recounts", function: "recount", ai: "never", records: "none" });
+  assert.deepEqual(logic("credit", { function: "withinCredit", depends: ["total"] }, "Within credit").json, {
+    kind: "logic",
+    name: "credit",
+    function: "withinCredit",
+    depends: ["total"],
+    message: "Within credit",
+  });
+  assert.deepEqual(f.date({ help: "Day", pii: false, defaultFunction: "today" }), { type: { kind: "date" }, help: "Day", pii: false, defaultFunction: "today" });
+  assert.equal(f.ref({ help: "Company", target: "base:company", defaultFunction: "myCompany" }).defaultFunction, "myCompany");
+});
+
+test("logic definitions reject what the engine would refuse", () => {
+  const ok = { name: "confirm", label: "Confirm", help: "Confirms", function: "confirmOrders", ai: "confirm", records: "one" } as const;
+  const cases: readonly [() => unknown, RegExp][] = [
+    [() => action({ ...ok, name: "Confirm" }), /action name "Confirm" is not snake_case/],
+    [() => action({ ...ok, help: " " }), /help of action confirm must be a non-empty string/],
+    [() => action({ ...ok, function: "confirm-orders" }), /is not a function name/],
+    [() => action({ ...ok, ai: "sometimes" as "auto" }), /every action declares ai/],
+    [() => action({ ...ok, records: "all" as "one" }), /use "one", "many" or "none"/],
+    [() => action({ ...ok, roles: ["manager"] }), /is not a model id/],
+    [() => action({ ...ok, records: "none", reads: ["state"] }), /runs on no records but reads state/],
+    [() => logic("Bad", { function: "f", depends: ["a"] }, "m"), /not snake_case/],
+    [() => logic("ok", { function: "1f", depends: ["a"] }, "m"), /is not a function name/],
+    [() => logic("ok", { function: "f", depends: [] }, "m"), /logic constraint ok depends on no field/],
+    [() => f.date({ help: "x", pii: false, default: "2026-01-31", defaultFunction: "today" }), /both default and defaultFunction/],
+    [() => f.int({ help: "x", compute: { function: "count", depends: [] }, defaultFunction: "zero" }), /computed field cannot have defaultFunction/],
+    [() => f.int({ help: "x", defaultFunction: "zero()" }), /is not a function name/],
+    [() => f.refMany({ help: "x", target: "a:b", ...({ defaultFunction: "all" } as object) }), /cannot return a ref_many value/],
+    [() => f.children({ help: "x", target: "a:b", inverse: "c", compute: { function: "kids", depends: [] } }), /cannot return a children value/],
+    [() => f.int({ help: "x", compute: { function: "count total", depends: [] } }), /is not a function name/],
+  ];
+  for (const [fn, message] of cases) assert.throws(fn, message);
+});
+
+const userFields = {
+  login: f.email({ help: "Login", pii: true, required: true }),
+  active: f.bool({ help: "Active" }),
+  roles: f.refMany({ help: "Roles", target: "base:role" }),
+  company: f.ref({ help: "Company", target: "base:company" }),
+  companies: f.refMany({ help: "Companies", target: "base:company" }),
+  other: f.refMany({ help: "Others", target: "base:other" }),
+  zone: f.string({ help: "Time zone", pii: false }),
+  token: f.string({ help: "Token", pii: false, secret: true }),
+};
+const principal = { login: "login", active: "active", roles: "roles.key", company: "company", companies: "companies" } as const;
+
+test("defineModel checks actions, logic constraints and the principal against its fields", () => {
+  const unique_login = unique<typeof userFields>("login_unique", ["login"], "Once");
+  const user = defineModel("base:user", { label: "User", help: "Signs in", fields: userFields }, { constraints: [unique_login], principal });
+  assert.deepEqual(user.options.principal, principal);
+  const zoned = defineModel("base:user", { label: "User", help: "Signs in", fields: userFields }, { constraints: [unique_login], principal: { ...principal, tz: "zone" } });
+  assert.equal(zoned.options.principal?.tz, "zone");
+  const model = (options: object): unknown => defineModel("base:user", { label: "User", help: "Signs in", fields: userFields as Fields }, options as ModelOptions<Fields>);
+  const act = action({ name: "go", label: "Go", help: "Goes", function: "go", ai: "auto", records: "one" });
+  const cases: readonly [object, RegExp][] = [
+    [{ actions: [act, act] }, /declares action go twice/],
+    [{ actions: [action({ name: "go", label: "Go", help: "Goes", function: "go", ai: "auto", records: "one", reads: ["nope.name"] })] }, /action go of base:user names unknown field "nope"/],
+    [{ constraints: [logic("credit", { function: "c", depends: ["nope"] }, "m")] }, /constraint credit of base:user names unknown field "nope"/],
+    [{ principal }, /has no unique constraint on it alone/],
+    [{ constraints: [unique_login], principal: { ...principal, login: "active" } }, /principal login of base:user names "active", which is not a string or email field/],
+    [{ constraints: [unique_login], principal: { ...principal, active: "login" } }, /principal active of base:user names "login", which is not a bool field/],
+    [{ constraints: [unique_login], principal: { ...principal, roles: "company.key" } }, /principal roles of base:user names "company", which is not a ref_many field/],
+    [{ constraints: [unique_login], principal: { ...principal, roles: "roles" } }, /write <ref_many field>\.<key field of the role model>/],
+    [{ constraints: [unique_login], principal: { ...principal, roles: "roles.Key" } }, /role key of the principal of base:user "Key" is not snake_case/],
+    [{ constraints: [unique_login], principal: { ...principal, company: "companies" } }, /principal company of base:user names "companies", which is not a ref field/],
+    [{ constraints: [unique_login], principal: { ...principal, companies: "other" } }, /principal companies of base:user points at base:other, company at base:company/],
+    [{ constraints: [unique_login], principal: { ...principal, tz: "active" } }, /principal tz of base:user names "active", which is not a string field/],
+    [{ constraints: [unique_login], principal: { ...principal, tz: "token" } }, /principal tz token of base:user cannot be secret/],
+  ];
+  for (const [options, message] of cases) assert.throws(() => model(options), message);
+  const optional = { ...userFields, login: f.email({ help: "Login", pii: true }) };
+  assert.throws(
+    () => defineModel("base:user", { label: "User", help: "Signs in", fields: optional as Fields }, { constraints: [unique("login_unique", ["login"], "Once")], principal }),
+    /principal login login of base:user must be required/,
+  );
+});
+
+test("the imports at the top of a logic file are blanked in place", () => {
+  const files = new Set(["decimal", "order"]);
+  const source = 'import type { Batch } from "@znova/sdk";\n// helpers\nimport { toUnits, type Units } from "./decimal.ts";\n/* more */ import { fromUnits } from \'./decimal.ts\'\nexport function f(b: Batch) { return toUnits(b); }\n';
+  const stripped = stripTypeScriptTypes(source, { mode: "strip" });
+  const { text, deps, names } = splitImports("logic/order.ts", stripped, files);
+  assert.deepEqual([deps, names], [["decimal", "decimal"], ["toUnits", "fromUnits"]]);
+  assert.equal(text.length, source.length, "every character keeps its offset");
+  assert.deepEqual(text.split("\n").map((l) => l.length), source.split("\n").map((l) => l.length));
+  assert.equal(text.split("\n")[4]?.indexOf("export function f"), 0);
+  assert.ok(!/import/.test(text), "no import is left");
+  const refused: readonly [string, RegExp][] = [
+    ['import { a as b } from "./decimal.ts";\n', /renaming imports \(as\) is not supported/],
+    ['import d from "./decimal.ts";\n', /imports in a form the logic bundle cannot keep/],
+    ['import * as d from "./decimal.ts";\n', /imports in a form the logic bundle cannot keep/],
+    ['import "./decimal.ts";\n', /imports in a form the logic bundle cannot keep/],
+    ['import { a } from "./other.ts";\n', /imports "\.\/other\.ts", which is not another file in logic\//],
+    ['import { a } from "./order.ts";\n', /imports "\.\/order\.ts", which is not another file in logic\//],
+    ['import { a } from "lodash";\n', /imports "lodash", which is not another file in logic\//],
+    ['import { a } from "./sub/decimal.ts";\n', /which is not another file in logic\//],
+    ['import { defineModel } from "@znova/sdk";\n', /logic runs without the SDK/],
+  ];
+  for (const [line, message] of refused) {
+    assert.throws(() => splitImports("logic/order.ts", line, files), (e: unknown) => e instanceof Error && /ZN-M038/.test(e.message) && message.test(e.message), line);
+  }
+  assert.throws(() => splitImports("logic/order.ts", "const importance = 1;\n  import { a } from './decimal.ts';\n", files), /ZN-M038: logic\/order\.ts:2 imports after other statements/);
+  assert.deepEqual(splitImports("logic/order.ts", "const importance = 1;\nconst text = `\nimportant`;\n", files).deps, []);
+  assert.equal(sourceOf([{ path: "logic/a.ts", line: 1 }, { path: "logic/b.ts", line: 10 }], 12), "logic/b.ts:3");
+  assert.equal(sourceOf([{ path: "logic/a.ts", line: 3 }], 2), "bundle line 2");
+});
+
+/** Every line of each example logic file sits at its recorded bundle line, stripped in place. */
+test("bundle positions map back to the TypeScript source", () => {
+  const sales = join(SPEC, "examples", "sales");
+  const manifest = readJson(join(sales, "dist/manifest.json")) as { logic: { files: { path: string; line: number }[]; sha256: string } };
+  const bundle = readFileSync(join(sales, "dist/logic.js"), "utf8");
+  assert.equal(sha256(bundle), manifest.logic.sha256);
+  const lines = bundle.split("\n");
+  for (const file of manifest.logic.files) {
+    const text = readFileSync(join(sales, file.path), "utf8");
+    const source = (text.endsWith("\n") ? text.slice(0, -1) : text).split("\n");
+    source.forEach((line, i) => {
+      const at = lines[file.line - 1 + i] ?? "";
+      assert.equal(at.length, line.length, `${file.path}:${i + 1}`);
+      const word = /\b(export function \w+|const \w+|return)\b/.exec(line);
+      if (word !== null && !line.trimStart().startsWith("import")) assert.equal(at.indexOf(word[0]), word.index, `${file.path}:${i + 1}`);
+    });
+  }
+});
+
+const MODEL_PLAIN = `import { defineModel, f } from "@znova/sdk";\nexport const M = defineModel("crm:lead", { label: "L", help: "h", fields: { score: f.int({ help: "x" }) } });\n`;
+const MODEL = (compute: string): string =>
+  `import { defineModel, f } from "@znova/sdk";\nexport const M = defineModel("crm:lead", { label: "L", help: "h", fields: { score: f.int({ help: "x", compute: { function: ${JSON.stringify(compute)}, depends: [] } }) } });\n`;
+
+test("the build bundles logic/*.ts, records it and checks every function the manifest names", async () => {
+  await withScratch(async (dir) => {
+    const root = writeModule(join(dir, "crm"), {
+      "module.ts": MODULE_TS("crm"),
+      "models/lead.ts": MODEL("score"),
+      "logic/lead.ts": 'import type { Batch } from "@znova/sdk";\nimport { half } from "./math.ts";\n\nexport function score(batch: Batch) {\n  return { cols: { score: new BigInt64Array(batch.length).fill(half(2n)) } };\n}\nexport class Helper {}\nexport const LIMIT = 3;\n',
+      "logic/math.ts": "export function half(n: bigint): bigint {\n  return n / 2n;\n}\n",
+      "logic/lead.test.ts": "this is not even code",
+    });
+    const result = await build({ dir: root });
+    const text = readFileSync(join(root, "dist/logic.js"), "utf8");
+    assert.equal(result.logicPath, join(root, "dist/logic.js"));
+    assert.deepEqual(result.manifest.logic, {
+      file: "dist/logic.js",
+      sha256: sha256(text),
+      exports: ["half", "score"],
+      files: [
+        { path: "logic/math.ts", line: 1 },
+        { path: "logic/lead.ts", line: 4 },
+      ],
+    });
+    assert.equal(text.split("\n")[6], "export function score(batch       ) {");
+
+    writeFileSync(join(root, "models/lead.ts"), MODEL("rank"));
+    await assert.rejects(() => build({ dir: root }), /ZN-M039: the logic of crm does not export rank \(compute of crm:lead\.score\)[^]*exported now: half, score/);
+
+    rmSync(join(root, "logic"), { recursive: true, force: true });
+    await assert.rejects(() => build({ dir: root }), /ZN-M039: crm names logic functions but has no logic\/\*\.ts files: rank/);
+    writeFileSync(join(root, "models/lead.ts"), MODEL_PLAIN);
+    const plain = await build({ dir: root });
+    assert.equal(plain.manifest.logic, undefined);
+    assert.equal(existsSync(join(root, "dist/logic.js")), false, "a stale bundle is removed");
+  });
+});
+
+
+test("logic the bundle cannot keep or load fails the build with its code and position", async () => {
+  await withScratch(async (dir) => {
+    const cases: readonly [string, Record<string, string>, RegExp][] = [
+      ["cycle", { "logic/a.ts": 'import { b } from "./b.ts";\nexport function a() { return b(); }\n', "logic/b.ts": 'import { a } from "./a.ts";\nexport function b() { return a(); }\n' }, /ZN-M038: logic files import each other in a cycle: a\.ts -> b\.ts -> a\.ts/],
+      ["late-import", { "logic/a.ts": 'export function a() { return 1; }\nimport { b } from "./b.ts";\n', "logic/b.ts": "export function b() { return 2; }\n" }, /ZN-M038: logic\/a\.ts:2 imports after other statements/],
+      ["default", { "logic/a.ts": "export default function a() { return 1; }\n" }, /ZN-M038: a logic file has export default/],
+      ["reexport", { "logic/a.ts": 'export function a() { return 1; }\nexport * from "./b.ts";\n', "logic/b.ts": "export function b() { return 2; }\n" }, /ZN-M038: a logic file imports "\.\/b\.ts" after other statements/],
+      ["named-reexport", { "logic/a.ts": 'export function a() { return 1; }\nexport { c } from "./b.ts";\n', "logic/b.ts": "export function b() { return 2; }\n" }, /ZN-M038: a logic file imports "\.\/b\.ts"/],
+      ["same-line", { "logic/a.ts": 'export function a() { return 1; } import { zz } from "./b.ts";\n', "logic/b.ts": "export function b() { return 2; }\n" }, /ZN-M038: a logic file imports "\.\/b\.ts"/],
+      ["dynamic", { "logic/a.ts": 'export function a() {\n  return import("./b.ts");\n}\n', "logic/b.ts": "export function b() { return 2; }\n" }, /ZN-M038: logic\/a\.ts:2 uses import\(\) or import\.meta/],
+      ["meta", { "logic/a.ts": "export function a() { return import.meta.url; }\n" }, /ZN-M038: logic\/a\.ts:1 uses import\(\) or import\.meta/],
+      ["missing-export", { "logic/a.ts": 'import { nothing } from "./b.ts";\nexport function a() { return 1; }\n', "logic/b.ts": "export function b() { return 2; }\n" }, /ZN-M038: logic\/a\.ts imports nothing, which no logic file exports/],
+      ["clash", { "logic/a.ts": "const rate = 1;\nexport function a() { return rate; }\n", "logic/b.ts": "const rate = 2;\nexport function b() { return rate; }\n" }, /ZN-M040: the logic bundle does not compile: Identifier 'rate' has already been declared[^]*share one scope/],
+      ["throws", { "logic/a.ts": "export function a() { return 1; }\n", "logic/b.ts": "export function b() { return 2; }\n\nthrow new RangeError('no');\n" }, /ZN-M040: the top-level code of the logic threw at logic\/b\.ts:3:\d+: RangeError: no/],
+      ["enum", { "logic/a.ts": "enum Colour { Red }\nexport function a() { return Colour.Red; }\n" }, /ZN-M040: logic\/a\.ts cannot be stripped to JavaScript/],
+      ["folder", { "logic/sub/a.ts": "export function a() { return 1; }\n" }, /ZN-M038: logic\/sub is a folder/],
+      ["name", { "logic/Order.ts": "export function a() { return 1; }\n" }, /ZN-M038: logic\/Order\.ts is not a snake_case \.ts file/],
+    ];
+    for (const [name, files, message] of cases) {
+      const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), "models/lead.ts": MODEL_PLAIN, ...files });
+      await assert.rejects(() => build({ dir: root }), message, name);
+    }
+  });
+});

@@ -1,0 +1,99 @@
+// Types for logic files (`logic/*.ts`). Import them with `import type { ... } from "@znova/sdk"`: they
+// vanish when the build strips types, and logic imports nothing from the SDK at run time. The value
+// encoding is docs/decisions.md section 2.1 ("Values in logic"), also in spec/vectors/encoding.json.
+//
+//   export function lineAmount(batch: Batch): ColumnsResult { ... }               a compute
+//   export function quoteDate(batch: Batch, params: Params): ColumnsResult { ... } a function default
+//   export function withinCredit(batch: Batch, params: Params): Violation[] { ... } a logic constraint
+//   export function confirmOrders(batch: Batch, params: Params): WriteSet { ... }  an action
+
+/**
+ * Text, enum keys, decimals and money (canonical decimal strings such as "-12.50", never floats) and
+ * JSON (as JSON text): one entry per row, `null` for a null row.
+ */
+export type TextColumn = readonly (string | null)[];
+
+/**
+ * Numbers and flags, with nulls in the batch's `valid` bitmap: `BigInt64Array` for int, ids and refs,
+ * `Int32Array` for dates (days since 1970-01-01), `Float64Array` for datetimes (epoch milliseconds,
+ * UTC), `Uint8Array` of 0 and 1 for bool.
+ */
+export type TypedColumn = BigInt64Array | Int32Array | Float64Array | Uint8Array;
+
+/**
+ * A relation: `ref_many` and `children` always, a `ref` when the call declares paths through it. Parent
+ * row `i` owns child rows `offsets[i]` to `offsets[i + 1]`; the child columns hold `id` and the declared
+ * sub-paths.
+ */
+export interface Nested {
+  readonly length: number;
+  readonly offsets: Uint32Array;
+  readonly cols: Readonly<Record<string, Column>>;
+  readonly valid: Readonly<Record<string, Uint8Array>>;
+}
+
+export type Column = TextColumn | TypedColumn | Nested;
+
+/**
+ * What every logic function receives first. Validity bitmaps are Arrow-ordered: row `i` holds a value
+ * when bit `i & 7` of byte `i >> 3` is 1. A column without a bitmap has no nulls.
+ */
+export interface Batch {
+  readonly length: number;
+  readonly cols: Readonly<Record<string, Column>>;
+  readonly valid: Readonly<Record<string, Uint8Array>>;
+}
+
+/**
+ * What function defaults, logic constraints and actions receive second (computes receive `{}`, so a
+ * stored value never depends on who wrote or when). Ids are decimal strings (`BigInt(params.user)`),
+ * since JSON numbers lose precision above 2^53.
+ */
+export interface Params {
+  /** Milliseconds since the Unix epoch (UTC) when the request started. */
+  readonly now: number;
+  /** Days since 1970-01-01 of `now` in the user's time zone. */
+  readonly today: number;
+  /** The user's IANA time zone, e.g. "Europe/Brussels". */
+  readonly tz: string;
+  readonly user: string;
+  readonly company: string;
+  readonly companies: readonly string[];
+}
+
+/**
+ * What computes and function defaults return: exactly the columns of their fields, one row per input
+ * row. `valid` is for typed columns only; a text column marks nulls with `null` entries.
+ */
+export interface ColumnsResult {
+  readonly cols: Readonly<Record<string, TextColumn | TypedColumn>>;
+  readonly valid?: Readonly<Record<string, Uint8Array>>;
+}
+
+/** A row that breaks a logic constraint; `field` points the user at the field to fix. */
+export interface Violation {
+  readonly row: number;
+  readonly message: string;
+  readonly field?: string;
+}
+
+/** A record id in a write set: a safe integer, or the decimal string of any id (`String(ids[i])`). */
+export type Id = number | string;
+
+/**
+ * Field values in a write set, in the column encoding as JSON: strings for text, enum keys, decimals and
+ * money; `true`/`false`; numbers or decimal strings for int and ids; days for dates; epoch milliseconds
+ * for datetimes; an id list for `ref_many`; any JSON value for json.
+ */
+export type Values = Readonly<Record<string, unknown>>;
+
+export type WriteOp =
+  | { readonly op: "create"; readonly model: string; readonly values: Values }
+  | { readonly op: "update"; readonly model: string; readonly id: Id; readonly values: Values }
+  | { readonly op: "delete"; readonly model: string; readonly id: Id };
+
+/** What actions return; the host applies the writes in a savepoint as the calling user. */
+export interface WriteSet {
+  readonly ops: readonly WriteOp[];
+  readonly messages?: readonly string[];
+}

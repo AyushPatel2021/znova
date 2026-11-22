@@ -1,0 +1,219 @@
+//! Per-manifest checks of the module logic contract (docs/decisions.md section 2.2): the `logic`
+//! entry, every function the manifest names is one the bundle exports, function defaults, logic
+//! constraint and action names and texts. Field paths and roles are checked against the registry.
+
+use std::collections::{BTreeSet, HashSet};
+
+use super::names::{is_blank, is_js_ident, is_snake, list};
+use super::{Finding, code};
+use crate::manifest::{Constraint, Field, FieldKind, LOGIC_FILE, Logic, Manifest, Model};
+
+struct Bundle<'a> {
+    module: &'a str,
+    /// The bundle's exports; `None` when the module has no logic.
+    exports: Option<BTreeSet<&'a str>>,
+    findings: &'a mut Vec<Finding>,
+}
+
+pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
+    let mut b = Bundle {
+        module: &m.module.name,
+        exports: m
+            .logic
+            .as_ref()
+            .map(|l| l.exports.iter().map(String::as_str).collect()),
+        findings,
+    };
+    if let Some(logic) = &m.logic {
+        b.entry(logic);
+    }
+    for (i, model) in m.models.iter().enumerate() {
+        let at = format!("/models/{i}");
+        for (j, field) in model.fields.iter().enumerate() {
+            b.field(field, &format!("{at}/fields/{j}"));
+        }
+        for (k, constraint) in model.constraints.iter().enumerate() {
+            if let Constraint::Logic { function, .. } = constraint {
+                b.function(function, &format!("{at}/constraints/{k}/function"), true);
+            }
+        }
+        b.actions(model, &at);
+    }
+    for (e, ext) in m.extensions.iter().enumerate() {
+        for (j, field) in ext.fields.iter().enumerate() {
+            b.field(field, &format!("/extensions/{e}/fields/{j}"));
+        }
+    }
+}
+
+/// `logic/<snake_case>.ts`.
+fn is_logic_path(path: &str) -> bool {
+    path.strip_prefix("logic/")
+        .and_then(|p| p.strip_suffix(".ts"))
+        .is_some_and(is_snake)
+}
+
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+impl Bundle<'_> {
+    fn error(&mut self, code: &'static str, at: String, message: String, fix: impl Into<String>) {
+        self.findings
+            .push(Finding::error(code, self.module, at, message).fix(fix));
+    }
+
+    fn entry(&mut self, logic: &Logic) {
+        let rebuild =
+            "rebuild the module with zn-build; the logic entry is generated, never edited";
+        if logic.file != LOGIC_FILE {
+            let message = format!("logic.file is {:?}, not {LOGIC_FILE:?}", logic.file);
+            self.error(
+                code::LOGIC_ENTRY,
+                "/logic/file".to_owned(),
+                message,
+                rebuild,
+            );
+        }
+        if !is_sha256(&logic.sha256) {
+            let message = "logic.sha256 is not 64 lowercase hex digits".to_owned();
+            self.error(
+                code::LOGIC_ENTRY,
+                "/logic/sha256".to_owned(),
+                message,
+                rebuild,
+            );
+        }
+        for (i, name) in logic.exports.iter().enumerate() {
+            let at = format!("/logic/exports/{i}");
+            if !is_js_ident(name) {
+                let message = format!("export {name:?} is not a function name");
+                self.error(code::LOGIC_ENTRY, at, message, rebuild);
+            } else if i > 0 && logic.exports.get(i - 1).is_some_and(|prev| prev >= name) {
+                let message = format!("export {name:?} is out of order or repeated");
+                self.error(code::LOGIC_ENTRY, at, message, rebuild);
+            }
+        }
+        if logic.files.is_empty() {
+            let message = "logic lists no source files".to_owned();
+            self.error(
+                code::LOGIC_ENTRY,
+                "/logic/files".to_owned(),
+                message,
+                rebuild,
+            );
+        }
+        let mut paths = HashSet::new();
+        for (i, file) in logic.files.iter().enumerate() {
+            let at = format!("/logic/files/{i}");
+            if !is_logic_path(&file.path) || !paths.insert(file.path.as_str()) {
+                let message = format!("{:?} is not a logic/<name>.ts path listed once", file.path);
+                self.error(code::LOGIC_ENTRY, format!("{at}/path"), message, rebuild);
+            }
+            let ordered = match i.checked_sub(1).and_then(|p| logic.files.get(p)) {
+                None => file.line == 1,
+                Some(prev) => file.line > prev.line,
+            };
+            if !ordered {
+                let message = format!(
+                    "{:?} starts on bundle line {}; the first file starts on line 1 and every next one later",
+                    file.path, file.line
+                );
+                self.error(code::LOGIC_ENTRY, format!("{at}/line"), message, rebuild);
+            }
+        }
+    }
+
+    /// A function the manifest names. `syntax`: also report a name that is not an identifier (the
+    /// compute function's syntax is checked with the field).
+    fn function(&mut self, name: &str, at: &str, syntax: bool) {
+        if !is_js_ident(name) {
+            if syntax {
+                let message = format!("{name:?} is not a function name");
+                let fix = "name an exported function of the module's logic, e.g. confirmOrders";
+                self.error(code::COMPUTE_FUNCTION, at.to_owned(), message, fix);
+            }
+            return;
+        }
+        let (message, fix) = match &self.exports {
+            Some(exports) if exports.contains(name) => return,
+            Some(exports) => (
+                format!("{name:?} is not exported by the module's logic"),
+                format!(
+                    "export function {name} from a file in logic/ and rebuild; exported now: {}",
+                    list(exports.iter())
+                ),
+            ),
+            None => (
+                format!("{name:?} is named here, but the module has no logic"),
+                format!("export function {name} from a file in logic/ and rebuild the module"),
+            ),
+        };
+        self.error(code::NOT_EXPORTED, at.to_owned(), message, fix);
+    }
+
+    fn field(&mut self, f: &Field, at: &str) {
+        let unreturnable = matches!(
+            f.kind,
+            FieldKind::RefMany { .. } | FieldKind::Children { .. } | FieldKind::File { .. }
+        );
+        if let Some(compute) = &f.compute {
+            self.function(&compute.function, &format!("{at}/compute/function"), false);
+            if unreturnable {
+                let message = format!("{:?} is computed, but logic cannot return its kind", f.name);
+                let fix = "compute a scalar field (text, number, date, enum, bool, ref or json)";
+                self.error(code::LOGIC_TARGET, format!("{at}/compute"), message, fix);
+            }
+        }
+        let Some(function) = &f.default_function else {
+            return;
+        };
+        let dat = format!("{at}/default_function");
+        self.function(function, &dat, true);
+        let problem = if f.default.is_some() {
+            Some("has both default and default_function")
+        } else if f.compute.is_some() {
+            Some("is computed, so it takes no default")
+        } else if unreturnable {
+            Some("is of a kind logic cannot return (ref_many, children, file)")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            let message = format!("{:?} {problem}", f.name);
+            let fix =
+                "keep one source of the value: a literal default, a function default or a compute";
+            self.error(code::LOGIC_TARGET, dat, message, fix);
+        }
+    }
+
+    fn actions(&mut self, model: &Model, at: &str) {
+        let mut names = HashSet::new();
+        for (k, action) in model.actions.iter().enumerate() {
+            let aat = format!("{at}/actions/{k}");
+            if !is_snake(&action.name) {
+                let message = format!("action name {:?} is not snake_case", action.name);
+                let fix = "use lowercase words joined by single underscores, e.g. confirm";
+                self.error(code::ACTION_NAME, format!("{aat}/name"), message, fix);
+            } else if !names.insert(action.name.as_str()) {
+                let message = format!("action {:?} is declared twice on this model", action.name);
+                self.error(
+                    code::ACTION_NAME,
+                    format!("{aat}/name"),
+                    message,
+                    "give each action its own name",
+                );
+            }
+            for (key, text) in [("label", &action.label), ("help", &action.help)] {
+                if is_blank(text) {
+                    let message = "text is blank".to_owned();
+                    let fix = "write a short sentence for people and agents reading it";
+                    self.error(code::BLANK_TEXT, format!("{aat}/{key}"), message, fix);
+                }
+            }
+            self.function(&action.function, &format!("{aat}/function"), true);
+        }
+    }
+}

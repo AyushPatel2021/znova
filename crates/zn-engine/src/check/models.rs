@@ -377,7 +377,7 @@ impl Models<'_, '_> {
     }
 }
 
-enum Walk<'a> {
+pub(super) enum Walk<'a> {
     Field(&'a Field),
     System,
     Broken,
@@ -385,7 +385,7 @@ enum Walk<'a> {
 }
 
 /// Follow a dotted path through `ref`, `ref_many` and `children` fields, as module `viewer` sees it.
-fn walk<'a>(reg: &'a Registry, model: &'a Model, path: &str, viewer: &str) -> Walk<'a> {
+pub(super) fn walk<'a>(reg: &'a Registry, model: &'a Model, path: &str, viewer: &str) -> Walk<'a> {
     let mut at = model;
     let mut segments = path.split('.').peekable();
     while let Some(name) = segments.next() {

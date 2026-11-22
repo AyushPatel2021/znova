@@ -20,6 +20,12 @@ export const CODES = {
   evaluation: "ZN-M036",
   /** The module folder holds a symlink, a hard-linked or special file, or is too large to copy. */
   unsafeTree: "ZN-M037",
+  /** A logic file imports or exports in a form the bundle cannot keep, or logic files import in a cycle. */
+  logicForm: "ZN-M038",
+  /** A function the manifest names is not exported by the module's logic. */
+  notExported: "ZN-M039",
+  /** The logic bundle does not load: unstrippable syntax, a syntax error, a name clash, a throw. */
+  logicLoad: "ZN-M040",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];
@@ -70,5 +76,14 @@ export function requireModelId(what: string, id: string): void {
 export function requireText(what: string, text: unknown): asserts text is string {
   if (typeof text !== "string" || text.trim() === "") {
     throw new DefinitionError(`${what} must be a non-empty string`);
+  }
+}
+
+/** A JavaScript export name, as `zn check` accepts it for logic functions. */
+export const FUNCTION_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+export function requireFunction(what: string, name: unknown): asserts name is string {
+  if (typeof name !== "string" || !FUNCTION_NAME.test(name)) {
+    throw new DefinitionError(`${what} ${JSON.stringify(name)} is not a function name`, "name a function exported by a file in logic/, e.g. confirmOrders");
   }
 }

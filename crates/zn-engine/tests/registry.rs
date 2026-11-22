@@ -109,12 +109,8 @@ fn fields_resolve_to_storage_kind_and_target() {
     let score = contact.field("score").expect("score");
     assert_eq!(score.storage, Storage::Virtual, "computed on read");
     let order = reg.model("sales:order").expect("order");
-    let total = order.field("amount_total").expect("total");
-    assert_eq!(
-        total.column(),
-        Some(&ident("amount_total")),
-        "stored compute"
-    );
+    let total = order.field("total").expect("total");
+    assert_eq!(total.column(), Some(&ident("total")), "stored compute");
     assert!(matches!(total.kind, FieldKind::Money { .. }));
     assert!(contact.field("name").is_some_and(|f| f.pii && f.required));
     assert!(contact.field("api_token").is_some_and(|f| f.secret));

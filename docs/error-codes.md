@@ -88,10 +88,10 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-E133` | Required reference with `on_delete: set_null` | Use restrict or cascade, or make it optional |
 | `ZN-E134` | Default does not match the field type | Use a value of the field's type |
 | `ZN-E135` | Default on a reference, file, children or computed field | Remove the default |
-| `ZN-E136` | Compute function is not a function name | Name an exported logic function |
-| `ZN-E137` | Compute dependency path does not resolve | Use a field path of the model |
+| `ZN-E136` | A logic function name (compute, function default, logic constraint, action) is not a JavaScript identifier | Name an exported logic function |
+| `ZN-E137` | A logic field path (compute or logic constraint `depends`, action `reads`) does not resolve or reaches a file field, a logic constraint has no `depends`, or an action on no records declares `reads` | Use a field path of the model; read files through the files service |
 | `ZN-E138` | File `max_bytes` is 0 or a `mime` entry is malformed | Fix the size or write `type/subtype` |
-| `ZN-E139` | Secret field misused (kind, index, default, display, order, search, embed) | Keep secrets out of those places |
+| `ZN-E139` | Secret field misused (kind, index, default or function default, display, order, search, embed, a logic field path) | Keep secrets out of those places; logic never receives a secret |
 | `ZN-E140` | Search capability names a field that is not stored text | Use a listed text field |
 | `ZN-E141` | Embed capability path is not a text field path | Use a text field or a path to one |
 | `ZN-E142` | Constraint name invalid or repeated on the model | Use a distinct `snake_case` name |
@@ -133,6 +133,14 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-E173` | Two record rules on one model share a name | Give each rule its own name |
 | `ZN-E174` | Warning: a module grants rights to a role it does not own | Grant only own roles, or confirm the intent |
 | `ZN-E175` | A model's default `order` sorts on a reference: a caller who cannot read every record it points at may not sort on it (`ZN-F209`), and a default order must work for every caller | Sort on a text, number, date, enum or bool field of the model |
+| `ZN-E176` | A function named by a compute, function default, logic constraint or action is not in the module's `logic.exports`, or the module has no `logic` | Export the function from a file in `logic/` and rebuild the module |
+| `ZN-E177` | The `logic` entry is malformed: `file` is not `dist/logic.js`, `sha256` is not 64 lowercase hex digits, `exports` are not sorted JavaScript identifiers listed once, or `files` is empty or not `logic/<snake_case>.ts` paths listed once whose bundle lines start at 1 and increase | Rebuild the module with `zn-build`; the entry is generated, never edited |
+| `ZN-E178` | A field's value has two sources or one logic cannot produce: `default_function` together with `default` or `compute`, or a function default or compute on a `ref_many`, `children` or `file` field | Keep one source (literal default, function default or compute) on a scalar field |
+| `ZN-E179` | An action name is not `snake_case` or is declared twice on the model | Give each action its own `snake_case` name |
+| `ZN-E180` | An action role is unknown or belongs to a module not in `depends` | Use one of the listed roles |
+| `ZN-E181` | More than one installed module declares `principal` | Keep the declaration in one module (users live in one model) |
+| `ZN-E182` | The `principal` model is unknown or belongs to another module | Name one of the declaring module's own models |
+| `ZN-E183` | A `principal` field is wrong: not a stored field the declaring module declares on the model, `login` not a required non-secret `string`/`email` field with a unique constraint on it alone, `active` not `bool`, `company` not `ref`, `companies` not a `ref_many` to the model of `company`, or `roles` not `<ref_many>.<key>` whose role model belongs to the module, keeps role ids in a required, readonly, unique `string` key, displays the key or a text field, and defaults every other required field, or `tz` not a non-secret `string` field | Point each entry at the field the message names; the fix lists the candidates |
 | `ZN-F214` | Caller filter has too many groups and conditions | Simplify the filter |
 | `ZN-F215` | Caller filter list, or all its lists, hold too many values | Split the request |
 | `ZN-F216` | Declared filter names a field of a module not in `depends` | Add that module to `depends` |
@@ -144,6 +152,9 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-M035` | an extended model is missing from its owner's `schema.lock.json`, or that lockfile cannot be found | build the owner module first, use the model's current id, or pass `--module-path` |
 | `ZN-M036` | evaluating the definitions crashed, timed out or produced a malformed manifest | fix the error shown; definitions must evaluate to `defineModule` / `defineModel` / ... results |
 | `ZN-M037` | the module folder holds a symbolic link, a hard-linked file, a special file, or more than the copy limit; the build evaluates a private copy and refuses anything that could reach outside the folder | replace links with real files inside the module folder; keep generated or large data out of it |
+| `ZN-M038` | a logic file imports or exports in a form the bundle cannot keep: an import that is not at the top of the file, not `import { a, b } from "./<file>.ts"` of another logic file (no `as`, default, namespace or side-effect imports, no packages; `@znova/sdk` only for types), `export default`, a re-export (`export ... from`), `import()` or `import.meta`, a folder or a name that is not `snake_case.ts` in `logic/`, or logic files importing each other in a cycle | import named functions of other logic files at the top; export named functions; keep logic files flat in `logic/` |
+| `ZN-M039` | a function named by a compute, function default, logic constraint or action is not exported by the module's logic (`logic/*.ts`) | export the function from a logic file, or fix the name |
+| `ZN-M040` | the logic bundle does not load: a TypeScript construct that cannot be stripped (enum, namespace, parameter property), a syntax error, two logic files declaring the same top-level name (they share one scope), or top-level code that throws | fix the file shown (with its line for a throw); rename one of two clashing names, which the message names |
 | `ZN-M001` | A table, column or constraint name is not a valid identifier, or a model id or field name contains `__`. | Use snake_case of a-z, 0-9 and single `_`. |
 | `ZN-M002` | Two models of one module, or two fields of one (module, model), share a stable id. | Give each its own id from `schema.lock.json`. |
 | `ZN-M003` | A reference or an extension names a model that is not installed (retired, or renamed without updating the reference). | Refer to a model of this module or of a module in `depends`, by its current id. |

@@ -29,6 +29,8 @@ impl Planner<'_> {
             for (index, constraint) in entry.model.constraints.iter().enumerate() {
                 let at = format!("{pointer}/constraints/{index}");
                 match constraint {
+                    // Checked by logic on write; nothing in the schema.
+                    Constraint::Logic { .. } => {}
                     Constraint::Check { name, .. } => self.findings.push(code::error(
                         code::CHECK_UNSUPPORTED,
                         entry.module,

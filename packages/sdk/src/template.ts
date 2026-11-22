@@ -3,10 +3,10 @@
 
 import { fileURLToPath } from "node:url";
 
-import { CODES, DefinitionError, MODEL_ID, SNAKE } from "./errors.ts";
+import { CODES, DefinitionError, FUNCTION_NAME, MODEL_ID, SNAKE } from "./errors.ts";
 import { SchemaSet } from "./json-schema.ts";
 import { type Current, type Lockfile, own } from "./lock.ts";
-import type { ManifestJson } from "./manifest.ts";
+import type { LogicFileJson, ManifestJson } from "./manifest.ts";
 
 interface Holder {
   stable_id?: number;
@@ -88,6 +88,17 @@ export function readTemplate(value: unknown): Template {
     reachable(rule["model"], `rules/${i}.model`);
     list(rule["roles"], `rules/${i}.roles`).forEach((role, j) => reachable(role, `rules/${i}.roles/${j}`));
   });
+  list(root["models"], "models").forEach((m, i) => {
+    list(obj(m, `models/${i}`)["actions"], `models/${i}.actions`).forEach((a, k) => {
+      const where = `models/${i}.actions/${k}`;
+      list(obj(a, where)["roles"], `${where}.roles`).forEach((role, j) => reachable(role, `${where}.roles/${j}`));
+    });
+  });
+  if (Object.hasOwn(root, "logic")) bad("logic is written by the build from logic/*.ts, never by definitions");
+  if (root["principal"] !== undefined) {
+    const model = text(obj(root["principal"], "principal")["model"], MODEL_ID, "principal.model");
+    if (owner(model) !== name) bad(`principal.model ${model} must be a model of ${name}`);
+  }
   return { json: root as unknown as ManifestJson, name, depends, models, extensions };
 }
 
@@ -151,4 +162,61 @@ export function checkManifest(manifest: ManifestJson): void {
       CODES.evaluation,
     );
   }
+}
+
+/** The evaluated logic bundle as the sandbox reported it, checked. */
+export interface LogicResult {
+  readonly text: string;
+  readonly files: readonly LogicFileJson[];
+  readonly exports: readonly string[];
+}
+
+const LOGIC_PATH = /^logic\/[a-z][a-z0-9]*(?:_[a-z0-9]+)*\.ts$/;
+
+/** Check the logic bundle the sandbox reported (untrusted, like the template); `undefined`: no logic. */
+export function readLogic(value: unknown): LogicResult | undefined {
+  if (value === undefined) return undefined;
+  const bad = (why: string): never => {
+    throw new DefinitionError(`the sandbox reported a malformed logic bundle: ${why}`, undefined, CODES.evaluation);
+  };
+  const root = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : bad("not an object");
+  const text = typeof root["text"] === "string" ? root["text"] : bad("text is not a string");
+  const files = Array.isArray(root["files"]) ? (root["files"] as unknown[]) : bad("files is not a list");
+  const exports = Array.isArray(root["exports"]) ? (root["exports"] as unknown[]) : bad("exports is not a list");
+  if (files.length === 0) bad("files is empty");
+  const checkedFiles = files.map((f, i): LogicFileJson => {
+    const file = typeof f === "object" && f !== null ? (f as Record<string, unknown>) : bad(`files/${i} is not an object`);
+    const path = typeof file["path"] === "string" && LOGIC_PATH.test(file["path"]) ? file["path"] : bad(`files/${i}.path`);
+    const line = Number.isSafeInteger(file["line"]) ? (file["line"] as number) : bad(`files/${i}.line`);
+    return { path, line };
+  });
+  checkedFiles.forEach((f, i) => {
+    const previous = checkedFiles[i - 1];
+    if (previous === undefined ? f.line !== 1 : f.line <= previous.line) bad(`files/${i} starts on line ${f.line}`);
+  });
+  const checkedExports = exports.map((e, i) => (typeof e === "string" && FUNCTION_NAME.test(e) ? e : bad(`exports/${i}`)));
+  checkedExports.forEach((e, i) => {
+    const previous = checkedExports[i - 1];
+    if (previous !== undefined && previous >= e) bad(`exports/${i} ${e} is out of order or repeated`);
+  });
+  return { text, files: checkedFiles, exports: checkedExports };
+}
+
+/** Every logic function the manifest names, with where it is named. */
+export function functionReferences(manifest: ManifestJson): { readonly name: string; readonly where: string }[] {
+  const found: { name: string; where: string }[] = [];
+  const holders = [...(manifest.models ?? []).map((m) => ({ id: m.id, fields: m.fields })), ...(manifest.extensions ?? []).map((e) => ({ id: e.target, fields: e.fields }))];
+  for (const { id, fields } of holders) {
+    for (const field of fields) {
+      if (field.compute !== undefined) found.push({ name: field.compute.function, where: `compute of ${id}.${field.name}` });
+      if (field.default_function !== undefined) found.push({ name: field.default_function, where: `defaultFunction of ${id}.${field.name}` });
+    }
+  }
+  for (const model of manifest.models ?? []) {
+    for (const constraint of model.constraints ?? []) {
+      if (constraint.kind === "logic") found.push({ name: constraint.function, where: `constraint ${constraint.name} of ${model.id}` });
+    }
+    for (const action of model.actions ?? []) found.push({ name: action.function, where: `action ${action.name} of ${model.id}` });
+  }
+  return found;
 }

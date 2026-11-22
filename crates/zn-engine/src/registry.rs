@@ -1,11 +1,14 @@
 //! The resolved installation: every module in install order, every model with its table, every field
 //! with its column (a `ref_many` with its link table), kind and target, and the access entries and
-//! record rules of each model. The API, the compiler and the schema planner all read this one value.
+//! record rules of each model, the actions of each model, the logic bundle of each module and the
+//! principal declaration. The API, the compiler and the schema planner all read this one value.
 //!
 //! Lookups by model id, model key, field name, role id and module name are hash lookups.
 
+mod actions;
 mod build;
 mod graph;
+mod principal;
 mod security;
 
 use std::collections::{HashMap, HashSet};
@@ -18,7 +21,9 @@ pub use graph::install_set;
 
 use crate::check::Finding;
 use crate::filter::Filter;
-use crate::manifest::{Capabilities, Compute, Constraint, FieldKind, Manifest, OrderTerm, RuleOps};
+use crate::manifest::{
+    Ai, Capabilities, Compute, Constraint, FieldKind, Logic, Manifest, OrderTerm, Records, RuleOps,
+};
 use crate::physical::{Catalog, FieldKey, ModelKey};
 
 /// Where a resolved item was declared: its module and the JSON pointer into that module's manifest.
@@ -42,6 +47,8 @@ pub struct Module {
     pub version: String,
     pub depends: Vec<String>,
     pub bridge: bool,
+    /// The logic bundle, when the module has logic.
+    pub logic: Option<Logic>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +63,8 @@ pub struct Model {
     pub capabilities: Capabilities,
     pub constraints: Vec<Constraint>,
     pub origin: Origin,
+    /// Actions declared by the model's owner, with their roles resolved.
+    pub actions: Vec<Action>,
     handle: ModelRef,
     /// Owner fields first, then extension fields in install order.
     fields: Vec<Field>,
@@ -99,6 +108,8 @@ pub struct Field {
     pub default: Option<Json>,
     pub compute: Option<Compute>,
     pub origin: Origin,
+    /// Exported logic function giving new records a value when the create omits the field.
+    pub default_function: Option<String>,
 }
 
 /// Model-level rights one role has, from one access entry.
@@ -135,6 +146,49 @@ pub struct Role {
     pub origin: Origin,
 }
 
+/// An action of a model (manifest `actions`), its roles resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Action {
+    pub name: String,
+    pub label: String,
+    pub help: String,
+    /// Exported function of the owner module's logic bundle.
+    pub function: String,
+    pub ai: Ai,
+    pub records: Records,
+    /// Any one of them may run it (implied roles count); empty means any role that reads the model.
+    pub roles: Vec<RoleRef>,
+    /// Field paths loaded into the batch besides `id`.
+    pub reads: Vec<String>,
+    pub origin: Origin,
+}
+
+/// The resolved principal declaration: where the framework reads users. Every name is a field of
+/// `model` declared by `module` (the role key a field of the role model), checked by `zn check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Principal {
+    /// The declaring module.
+    pub module: String,
+    /// The user model.
+    pub model: ModelRef,
+    /// Required `string`/`email` field, unique on its own.
+    pub login: String,
+    /// `bool` field; only `true` signs in.
+    pub active: String,
+    /// `ref_many` field to the role model.
+    pub roles: String,
+    /// The role model.
+    pub role_model: ModelRef,
+    /// Required `string` field of the role model holding role ids, unique on its own.
+    pub role_key: String,
+    /// `ref` field: the current company.
+    pub company: String,
+    /// `ref_many` field to the company model.
+    pub companies: String,
+    /// `string` field with the user's IANA time zone, when declared.
+    pub tz: Option<String>,
+}
+
 /// The roles a caller holds, with everything they imply. Membership is a bit test.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RoleSet(Vec<bool>);
@@ -161,6 +215,7 @@ pub struct Registry {
     /// Models that failed to resolve (already reported).
     broken_models: HashSet<String>,
     warnings: Vec<Finding>,
+    principal: Option<Principal>,
 }
 
 impl Registry {
@@ -270,6 +325,18 @@ impl Registry {
     pub(crate) fn is_broken_model(&self, id: &str) -> bool {
         self.broken_models.contains(id)
     }
+
+    /// Where users live, when an installed module declares it. `None` means nobody can sign in.
+    #[must_use]
+    pub fn principal(&self) -> Option<&Principal> {
+        self.principal.as_ref()
+    }
+
+    /// The logic bundle of `module`, when it has one.
+    #[must_use]
+    pub fn logic(&self, module: &str) -> Option<&Logic> {
+        self.module(module).and_then(|m| m.logic.as_ref())
+    }
 }
 
 impl Model {
@@ -309,6 +376,11 @@ impl Model {
 
     pub(crate) fn is_broken_field(&self, name: &str) -> bool {
         self.broken.contains(name)
+    }
+
+    #[must_use]
+    pub fn action(&self, name: &str) -> Option<&Action> {
+        self.actions.iter().find(|a| a.name == name)
     }
 }
 

@@ -172,7 +172,7 @@ pub fn db_error(e: &DbError, model: &Model, deleting: bool) -> ApiError {
                     let physical = object_name(&model.table, name, ObjectKind::Unique).ok()?;
                     (constraint.as_deref() == Some(physical.as_str())).then_some((fields, message))
                 }
-                Constraint::Check { .. } => None,
+                Constraint::Check { .. } | Constraint::Logic { .. } => None,
             });
             match hit {
                 Some((fields, message)) => {

@@ -22,6 +22,8 @@ pub(super) struct Builder<'a> {
     /// Physical columns taken per table (system columns included) and link tables taken overall.
     pub(super) columns: HashMap<Ident, HashSet<String>>,
     pub(super) links: HashSet<Ident>,
+    /// The first module that declared `principal`, valid or not.
+    pub(super) principal_by: Option<String>,
 }
 
 pub(crate) fn build(
@@ -52,6 +54,7 @@ pub(crate) fn build(
         tables: HashMap::new(),
         columns: HashMap::new(),
         links: HashSet::new(),
+        principal_by: None,
     };
     for m in &ordered {
         b.reg
@@ -62,6 +65,7 @@ pub(crate) fn build(
             version: m.module.version.clone(),
             depends: m.module.depends.clone(),
             bridge: m.module.bridge,
+            logic: m.logic.clone(),
         });
     }
     for m in &ordered {
@@ -79,6 +83,12 @@ pub(crate) fn build(
     }
     for m in &ordered {
         b.security(m);
+    }
+    for m in &ordered {
+        b.actions(m);
+    }
+    for m in &ordered {
+        b.principal(m);
     }
     b.reg
 }
@@ -209,6 +219,7 @@ impl Builder<'_> {
                 capabilities: model.capabilities.clone(),
                 constraints: model.constraints.clone(),
                 origin: origin(module, &at),
+                actions: Vec::new(),
                 handle,
                 fields: Vec::new(),
                 field_index: HashMap::new(),
@@ -341,6 +352,7 @@ impl Builder<'_> {
             default: field.default.clone(),
             compute: field.compute.clone(),
             origin: origin(module, at),
+            default_function: field.default_function.clone(),
         };
         if let Some(model) = self.reg.models.get_mut(owner.0) {
             model

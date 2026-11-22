@@ -1,6 +1,7 @@
 [
   {
     "format": 1,
+    "logic": {"file": "dist/logic.js", "sha256": "1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c5b6a7988", "exports": ["score", "total"], "files": [{"path": "logic/item.ts", "line": 1}]},
     "module": {"name": "demo", "version": "0.2.0", "framework": "^0.1", "label": "Demo", "summary": "Planner fixture: every field kind"},
     "models": [
       {"id": "demo:group", "stable_id": 1, "label": "Group", "help": "Groups items; shown as a column",
