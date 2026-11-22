@@ -1,0 +1,5 @@
+{
+  "extends": "../packages/sdk/tsconfig.json",
+  "include": [".", "../packages/sdk/types"],
+  "exclude": ["*/dist"]
+}

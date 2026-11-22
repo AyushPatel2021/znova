@@ -619,6 +619,27 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     params; framework writes leave `version`, `updated_at` and `updated_by` alone (no user changed the
     record). A logic constraint added by an upgrade checks no existing row.
   - Codes `ZN-M070`-`ZN-M087`.
+- **Shipped data** (2026-11-22, agreed between module `base` and the install executor). A module ships
+  records in `data/*.json` (and `demo/*.json`, installed only with `--demo`) in the format of
+  structure.md section 3: one model per file, a `snake_case` `key` per record, values in the record
+  API's create encoding, references as `{"$key": "<module>.<key>"}`. The executor loads them per tenant,
+  after role records and before recomputes, as a trusted framework write through the normal write
+  validators (no caller scope or record rules), files after the files they reference. A tenant table
+  `zn_module_data (tenant_id, module, model, key) -> record id` with the values last shipped per field
+  records what was loaded. Install creates every record. Upgrade creates missing keys and, for a key
+  already loaded, writes only the fields whose shipped value changed since the last load, so a tenant's
+  edits to other fields stay. A key that leaves the file is forgotten, never deleted; a record the tenant
+  deleted is not created again. A module ships records of its own models only (changed in the PR #20
+  review: a file for a dependency's model would let any module, also a third-party one, create rows
+  there in every tenant as a trusted write, past the owner's access rules, such as companies or
+  memberships that grant rights; when a real need appears, the owner model will have to opt in).
+  References may still point at records a dependency ships. Records of the principal model and its
+  role model are refused: users come from tenant bootstrap, role records from the install step. Reason:
+  reference data (currencies, countries, units) must reach every tenant and follow corrections in later
+  releases without overwriting what a tenant changed; per-field tracking is what tells the two apart.
+  Data is not part of the manifest: `modules/data_check.ts` checks the files against the compiled
+  manifest and the module's logic constraints today; moving that check into `zn-build` or `zn check` is
+  a follow-up. The loader is a follow-up of `crates/zn-install`.
 
 ## 6. AI
 

@@ -1,0 +1,183 @@
+// The shipped data of every module in modules/ passes `checkData`, and `checkData` refuses each kind of
+// bad file (fixtures in a scratch folder, so a checker that passed everything would fail here).
+
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+
+import { checkData, type DataRecord, renderDataFile } from "./data_check.ts";
+
+test("shipped data of modules/ passes", async () => {
+  assert.deepEqual(await checkData(import.meta.dirname), []);
+});
+
+// ── Fixtures ──
+
+const LOGIC = [
+  "export function codeUpper(batch) {",
+  '  return batch.cols.code.flatMap((c, row) => (c !== null && c !== c.toUpperCase() ? [{ row, field: "code", message: `${c} is not upper case` }] : []));',
+  "}",
+  "export function levelOk(batch) {",
+  '  return Array.from(batch.cols.level).flatMap((l, row) => (l > 10n ? [{ row, field: "level", message: `level ${l} is above 10` }] : []));',
+  "}",
+  "",
+].join("\n");
+
+const field = (name: string, type: object, extra: object = {}): object => ({ name, stable_id: 1, label: name, help: name, type, ...extra });
+const text = (name: string, extra: object = {}): object => field(name, { kind: "string", max: 8 }, { pii: false, ...extra });
+const ref = (name: string, target: string, extra: object = {}): object => field(name, { kind: "ref", target }, extra);
+const model = (id: string, fields: readonly object[], extra: object = {}): object => ({ id, stable_id: 1, label: id, help: id, fields, ...extra });
+
+interface Variant {
+  readonly depends?: readonly string[];
+  /** Extra constraints on shop:color. */
+  readonly constraints?: readonly object[];
+}
+
+function manifest(variant: Variant): object {
+  const depends = variant.depends ?? [];
+  const color = [
+    text("code", { required: true }),
+    text("name", { required: true }),
+    field("active", { kind: "bool" }, { default: true }),
+    field("count", { kind: "int" }, { compute: { function: "codeUpper", depends: ["code"] } }),
+    ref("best", "shop:shade"),
+    field("level", { kind: "int" }),
+    field("weight", { kind: "decimal", precision: 4, scale: 2 }),
+    field("tone", { kind: "enum", values: [{ key: "warm", label: "Warm" }] }),
+    field("since", { kind: "date" }, { pii: false }),
+    field("at", { kind: "datetime" }, { pii: false }),
+  ];
+  return {
+    format: 1,
+    module: { name: "shop", version: "0.1.0", framework: "^0.1", label: "shop", summary: "shop", ...(depends.length > 0 ? { depends } : {}) },
+    models: [
+      model("shop:color", color, {
+        constraints: [
+          { kind: "unique", name: "code_unique", fields: ["code"], message: "Codes are unique" },
+          { kind: "logic", name: "code_upper", function: "codeUpper", depends: ["code"], message: "Codes are upper case" },
+          { kind: "logic", name: "level_ok", function: "levelOk", depends: ["level"], message: "Levels are at most 10" },
+          ...(variant.constraints ?? []),
+        ],
+      }),
+      model("shop:shade", [ref("color", "shop:color", { required: true }), text("name"), ref("parent", "shop:shade")]),
+      model("shop:member", [text("login", { required: true }), field("grants", { kind: "ref_many", target: "shop:grant" })]),
+      model("shop:grant", [text("key", { required: true })]),
+    ],
+    principal: { model: "shop:member", login: "login", active: "login", roles: "grants.key", company: "login", companies: "login" },
+    logic: { file: "dist/logic.js", sha256: createHash("sha256").update(LOGIC, "utf8").digest("hex"), exports: ["codeUpper", "levelOk"], files: [{ path: "logic/color.ts", line: 1 }] },
+  };
+}
+
+type Body = { model: string; records: DataRecord[] } | string;
+
+const GOOD: Record<string, Body> = {
+  "data/color.json": {
+    model: "shop:color",
+    records: [
+      { key: "red", values: { code: "RED", name: "Red", level: 3, weight: "12.50", tone: "warm", since: "2026-01-31", at: "2026-01-31T10:00:00Z" } },
+      { key: "blue", values: { code: "BLUE", name: "Blue", active: false } },
+    ],
+  },
+  "data/shade.json": { model: "shop:shade", records: [{ key: "dark_red", values: { color: { $key: "shop.red" }, name: "Dark" } }, { key: "darker_red", values: { color: { $key: "shop.red" }, parent: { $key: "shop.dark_red" } } }] },
+  "demo/shade.json": { model: "shop:shade", records: [{ key: "pale_blue", values: { color: { $key: "shop.blue" } } }] },
+};
+
+/** Findings for module `shop` holding GOOD with `change` applied (`null` removes a file; a path may leave `shop/`). */
+async function findings(change: Record<string, Body | null> = {}, variant: Variant = {}): Promise<string[]> {
+  const root = mkdtempSync(join(tmpdir(), "zn-data-test-"));
+  try {
+    for (const name of ["shop", "other"]) {
+      mkdirSync(join(root, name, "dist"), { recursive: true });
+      writeFileSync(join(root, name, "module.ts"), "");
+    }
+    writeFileSync(join(root, "shop", "dist", "manifest.json"), JSON.stringify(manifest(variant)));
+    writeFileSync(join(root, "shop", "dist", "logic.js"), LOGIC);
+    writeFileSync(join(root, "other", "dist", "manifest.json"), JSON.stringify({ format: 1, module: { name: "other", version: "0.1.0", framework: "^0.1", label: "o", summary: "o" } }));
+    for (const [path, body] of Object.entries({ ...GOOD, ...change })) {
+      if (body === null) continue;
+      const file = join(root, "shop", path);
+      mkdirSync(join(file, ".."), { recursive: true });
+      writeFileSync(file, typeof body === "string" ? body : renderDataFile(body.model, body.records));
+    }
+    return await checkData(root);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const colors = (...records: DataRecord[]): Body => ({ model: "shop:color", records });
+const shades = (...records: DataRecord[]): Body => ({ model: "shop:shade", records });
+const red = (values: Readonly<Record<string, unknown>>): DataRecord => ({ key: "red", values: { code: "RED", name: "Red", ...values } });
+
+test("the good fixture passes", async () => {
+  assert.deepEqual(await findings(), []);
+});
+
+test("checkData refuses each kind of bad data file", async () => {
+  const cases: readonly [string, Record<string, Body | null>, RegExp, Variant?][] = [
+    ["forward reference", { "data/shade.json": shades({ key: "a", values: { color: { $key: "shop.red" }, parent: { $key: "shop.b" } } }, { key: "b", values: { color: { $key: "shop.red" } } }) }, /b comes later in the same file/],
+    ["cycle between files", { "data/color.json": colors(red({ best: { $key: "shop.dark_red" } })) }, /reference each other in a cycle/],
+    ["demo hides no data cycle", { "data/color.json": colors(red({ best: { $key: "shop.dark_red" } })), "demo/color.json": colors({ key: "green", values: { code: "GREEN", name: "Green" } }) }, /reference each other in a cycle/],
+    [
+      "demo cycle beside data files",
+      {
+        "demo/color.json": colors({ key: "green", values: { code: "GREEN", name: "Green", best: { $key: "shop.pale_green" } } }),
+        "demo/shade.json": shades({ key: "pale_green", values: { color: { $key: "shop.green" } } }),
+      },
+      /reference each other in a cycle/,
+    ],
+    ["principal model", { "data/member.json": { model: "shop:member", records: [{ key: "a", values: { login: "a" } }] } }, /principal or its role model/],
+    ["role model", { "data/grant.json": { model: "shop:grant", records: [{ key: "a", values: { key: "shop:user" } }] } }, /principal or its role model/],
+    ["unknown field", { "data/color.json": colors(red({ shade: "x" })) }, /has no field shade/],
+    ["system field", { "data/color.json": colors(red({ id: 4 })) }, /id is a system column/],
+    ["computed field", { "data/color.json": colors(red({ count: 1 })) }, /count is computed or secret/],
+    ["file named after another model", { "data/colors.json": colors(red({})) }, /holds shop:color; a module ships records of its own models only/],
+    ["file name not snake_case", { "data/Color.json": colors(red({})) }, /data files are <entity>.json/],
+    ["model the module lacks", { "data/thing.json": { model: "shop:thing", records: [] } }, /shop has no model shop:thing/],
+    ["another module's model", { "data/other_thing.json": { model: "other:thing", records: [] } }, /own models only/],
+    ["not JSON", { "data/color.json": "{" }, /not JSON/],
+    ["$key outside depends", { "data/shade.json": shades({ key: "a", values: { color: { $key: "other.red" } } }) }, /other.red names neither this module nor one in its depends/],
+    ["missing target", { "data/shade.json": shades({ key: "a", values: { color: { $key: "shop.green" } } }) }, /shop.green is no shop:color record/],
+    ["data into demo", { "data/shade.json": shades({ key: "a", values: { color: { $key: "shop.red" }, parent: { $key: "shop.pale_blue" } } }) }, /shop.pale_blue is no shop:shade record in modules\/shop\/data$/],
+    ["duplicate key", { "data/color.json": colors(red({}), { key: "red", values: { code: "ROSE", name: "Rose" } }) }, /key red appears twice/],
+    ["key in data and demo", { "demo/color.json": colors({ key: "red", values: { code: "ROSE", name: "Rose" } }) }, /key red is also in modules\/shop\/data\/color.json/],
+    ["unique broken", { "data/color.json": colors(red({}), { key: "rose", values: { code: "RED", name: "Rose" } }) }, /rose: breaks code_unique/],
+    ["unique broken across data and demo", { "demo/color.json": colors({ key: "rose", values: { code: "RED", name: "Rose" } }) }, /demo\/color.json rose: breaks code_unique/],
+    ["required missing", { "data/color.json": colors({ key: "red", values: { code: "RED" } }) }, /required name is missing/],
+    ["required null", { "data/color.json": colors(red({ name: null })) }, /required name is null/],
+    ["bool", { "data/color.json": colors(red({ active: "yes" })) }, /active: true or false/],
+    ["int, not run by logic", { "data/color.json": colors(red({ level: 2.5 })) }, /level: a whole number/],
+    ["decimal", { "data/color.json": colors(red({ weight: 12.5 })) }, /weight: a decimal string/],
+    ["decimal fit", { "data/color.json": colors(red({ weight: "123.4" })) }, /123.4 does not fit decimal\(4, 2\)/],
+    ["decimal scale", { "data/color.json": colors(red({ weight: "1.234" })) }, /1.234 does not fit decimal\(4, 2\)/],
+    ["enum", { "data/color.json": colors(red({ tone: "cold" })) }, /tone: one of warm/],
+    ["date", { "data/color.json": colors(red({ since: "31/01/2026" })) }, /since: an ISO date/],
+    ["datetime", { "data/color.json": colors(red({ at: "2026-01-31T10:00" })) }, /at: an ISO date-time with an offset/],
+    ["too long", { "data/color.json": colors(red({ code: "REDREDRED" })) }, /code: longer than 8 characters/],
+    ["bad key", { "data/color.json": colors({ key: "Red", values: { code: "RED", name: "Red" } }) }, /key "Red" is not snake_case/],
+    ["logic constraint", { "data/color.json": colors(red({ code: "Red" })) }, /red: breaks code_upper: Red is not upper case/],
+    ["logic constraint on an int", { "data/color.json": colors(red({ level: 11 })) }, /red: breaks level_ok: level 11 is above 10/],
+    ["constraint it cannot batch", {}, /constraint best_named depends on best.name, which modules\/data_check.ts cannot build a batch for/, { constraints: [{ kind: "logic", name: "best_named", function: "codeUpper", depends: ["best.name"], message: "m" }] }],
+    ["function not exported", {}, /missingFunction is not exported by dist\/logic.js/, { constraints: [{ kind: "logic", name: "gone", function: "missingFunction", depends: ["code"], message: "m" }] }],
+    ["layout", { "data/color.json": JSON.stringify({ format: 1, ...(colors(red({})) as object) }, null, 2) }, /not in the canonical layout/],
+    ["shape", { "data/color.json": '{"format": 2, "model": "shop:color", "records": []}\n' }, /a data file is/],
+    ["stale bundle", { "dist/logic.js": `${LOGIC}\n` }, /does not match the manifest's sha256/],
+    ["module not built", { "../ghost/module.ts": "" }, /modules\/ghost: not built/],
+  ];
+  for (const [name, change, expected, variant] of cases) {
+    const found = await findings(change, variant);
+    assert.ok(
+      found.some((f) => expected.test(f)),
+      `${name}: expected ${String(expected)} in ${JSON.stringify(found)}`,
+    );
+  }
+});
+
+test("a reference into a module listed in depends passes the visibility check", async () => {
+  const found = await findings({ "data/shade.json": shades({ key: "a", values: { color: { $key: "other.red" } } }) }, { depends: ["other"] });
+  assert.deepEqual(found, ["modules/shop/data/shade.json a: other.red is no shop:color record in modules/other/data"]);
+});

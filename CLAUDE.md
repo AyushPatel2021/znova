@@ -100,6 +100,9 @@ Enforced now:
   (`unsafe` only in `crates/zn-runtime/src/quickjs/raw.rs`, scanned across lines in every workspace member
   read from `Cargo.toml`; every other crate uses the workspace lints;
   zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`).
+- Modules (CI): every module in `modules/` builds with `zn-build --frozen` and matches its committed
+  `dist/`; `zn check` passes over all of them (`crates/zn-engine/tests/modules.rs`); shipped data is
+  checked by `modules/data.test.ts`.
 - `cargo deny check` (CI): licences, bans, wrappers, feature bans (rquickjs `allocator`/`rust-alloc`), sources, advisories. CI also runs fmt, clippy with
   warnings as errors, and tests against Postgres 18.
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes,
@@ -120,6 +123,8 @@ docker compose -f dev/compose.yaml down          stop (add -v to delete data)
 nvm use && pnpm install --frozen-lockfile        TypeScript workspace (Node from .nvmrc)
 pnpm typecheck && pnpm test                      SDK type checks and tests
 pnpm build:examples                              rebuild spec/examples manifests
+pnpm build:modules [--frozen]                    rebuild every module in modules/ (CI: --frozen,
+                                                 no diff allowed)
 cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL,
                                                  ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH
                                                  (+ optional, zn_server::config::Config)

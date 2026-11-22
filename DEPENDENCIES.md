@@ -30,3 +30,18 @@ Verdicts: adopt, adopt-wrapped (only through the named `zn-*` crate), exception 
 | actions/checkout | GitHub Actions | CI checkout, pinned by commit SHA | adopt | none | MIT | 2026-11-20 |
 | actions/setup-node | GitHub Actions | CI Node from .nvmrc, pinned by commit SHA (v7.1.0) | adopt | none | MIT | 2026-11-20 |
 | pnpm | npm 12.20.0 | package manager, pinned by `packageManager` with its sha512; runs the supply-chain settings in `pnpm-workspace.yaml` (7-day cooldown, no scripts) | adopt | none | MIT | 2026-11-20 |
+
+## Data sources
+
+Reference data shipped in module records, not code. Each source, what was taken, and its licence.
+
+- **Debian iso-codes** (4.16.0, `/usr/share/iso-codes/json`, LGPL-2.1-or-later), read at generation time by
+  `tools/base_data.py`, never shipped or depended on: only the ISO 3166-1 alpha-2 codes and short names
+  and the ISO 4217 alphabetic codes and names, which transcribe the ISO standards (facts, not creative
+  content; no translations, flags or other fields are taken). Whether the LGPL needs a notice for these
+  extracted facts is an owner decision (docs/status.md open questions).
+- **Written by hand in `tools/base_data.py`** (our own): ISO 4217 minor units, the selection rule (legal
+  tender only: no fund codes BOV CHE CHW CLF COU MXV USN UYI UYW, no metal, testing or other X* units
+  except XAF XCD XCG XOF XPF, no withdrawn codes ANG BGN CUC HRK SLL ZWL), codes issued after that release
+  (XCG, ZWG), the country-to-currency mapping (BG and HR on EUR), five readable country names, the
+  currency symbols, the language endonyms, and units with their exact SI and international factors.
