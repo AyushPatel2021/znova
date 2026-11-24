@@ -2,8 +2,6 @@
 
 use std::process::ExitCode;
 
-use tracing_subscriber::filter::LevelFilter;
-
 fn main() -> ExitCode {
     let config = match zn_server::config::Config::from_env() {
         Ok(c) => c,
@@ -12,15 +10,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let level = config
-        .log
-        .parse::<LevelFilter>()
-        .unwrap_or(LevelFilter::INFO);
-    tracing_subscriber::fmt()
-        .with_max_level(level)
-        .with_writer(std::io::stderr)
-        .with_target(false)
-        .init();
+    zn_server::logging::init(Some(&config.log), tracing::Level::INFO);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -1182,6 +1182,20 @@ dependencies = [
 [[package]]
 name = "zn-cli"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "tracing",
+ "zn-auth",
+ "zn-engine",
+ "zn-install",
+ "zn-logic",
+ "zn-runtime",
+ "zn-schema",
+ "zn-server",
+ "zn-sql",
+ "zn-testkit",
+]
 
 [[package]]
 name = "zn-engine"

@@ -68,6 +68,10 @@ const ROLE_REACHES_CONTROL: &str = "SELECT EXISTS (SELECT 1 FROM pg_roles AS r, 
      THEN has_sequence_privilege(r.oid, c.oid, 'USAGE, SELECT, UPDATE') \
      ELSE has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
      OR has_any_column_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES') END)";
+/// A tenant and its first host in one statement, so neither exists without the other.
+const CREATE_TENANT_WITH_HOST: &str = "WITH t AS (INSERT INTO \"zn_tenant\" (\"name\") \
+     VALUES ($1::text) RETURNING \"id\"), h AS (INSERT INTO \"zn_tenant_host\" (\"host\", \"tenant_id\") \
+     SELECT $2::text, t.\"id\" FROM t) SELECT \"id\" FROM t";
 
 fn stmt(sql: &str, params: Vec<Value>) -> Statement {
     Statement {
@@ -248,6 +252,42 @@ impl Control {
                 _ => None,
             })
             .collect())
+    }
+
+    /// Creates an active tenant with `host` pointing at it, atomically: when the host is taken or
+    /// malformed, no tenant is created either.
+    ///
+    /// # Errors
+    /// `ZN-S321` with SQLSTATE `22023` for a malformed host, `23505` when the host is taken;
+    /// `ZN-S320`; `ZN-S322` when no id comes back.
+    pub async fn create_tenant_with_host(
+        &self,
+        name: &str,
+        host: &str,
+    ) -> Result<TenantId, DbError> {
+        let Some(host) = normal_host(host) else {
+            return Err(DbError::Query {
+                sqlstate: Some("22023".to_owned()),
+                constraint: None,
+                message: "a host is letters, digits, '-', '.' and ':' only, at most 253 bytes"
+                    .to_owned(),
+            });
+        };
+        let client = self.client().await?;
+        let rows = run(
+            &client,
+            &stmt(
+                CREATE_TENANT_WITH_HOST,
+                vec![Value::Text(name.to_owned()), Value::Text(host)],
+            ),
+        )
+        .await?;
+        match rows.first().and_then(|r| r.first()) {
+            Some(Some(Value::Int(id))) => Ok(TenantId(*id)),
+            _ => Err(DbError::Decode(
+                "creating a tenant returned no id".to_owned(),
+            )),
+        }
     }
 }
 

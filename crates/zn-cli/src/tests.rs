@@ -1,0 +1,149 @@
+//! Shared helpers of the unit tests (scratch folders, built fixture modules) and the dispatch tests.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use serde_json::{Value, json};
+
+use crate::{Env, Io};
+
+/// A scratch folder, removed when dropped.
+pub struct Scratch(pub PathBuf);
+
+impl Scratch {
+    pub fn new(tag: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("zn-cli-unit-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            panic!("{}: {e}", dir.display());
+        }
+        Self(dir)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The manifest of a module without models.
+pub fn manifest(name: &str, depends: &[&str]) -> Value {
+    json!({"format": 1, "module": {"name": name, "version": "1.0.0", "framework": "^0.1",
+        "label": "Fixture", "summary": "A fixture module", "depends": depends}})
+}
+
+/// Writes `manifest` as the built module `<root>/<folder>` (and `logic` as its bundle).
+pub fn write_module(root: &Path, folder: &str, manifest: &Value, logic: Option<&str>) -> PathBuf {
+    let dir = root.join(folder);
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir.join("dist"))?;
+        std::fs::write(dir.join("module.ts"), "")?;
+        std::fs::write(dir.join("dist/manifest.json"), format!("{manifest:#}\n"))?;
+        if let Some(text) = logic {
+            std::fs::write(dir.join("dist/logic.js"), text)?;
+        }
+        Ok(())
+    };
+    if let Err(e) = write() {
+        panic!("{}: {e}", dir.display());
+    }
+    dir
+}
+
+/// Runs `zn args` in `cwd` with `vars`; returns the status, stdout and stderr.
+pub fn zn(args: &[&str], cwd: &Path, vars: &[(&str, &str)]) -> (u8, String, String) {
+    let env = Env::new(
+        cwd.to_path_buf(),
+        vars.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    );
+    let args: Vec<String> = args.iter().map(|&a| a.to_owned()).collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let status = match zn_sql::block_on(async {
+        let mut io = Io {
+            out: &mut out,
+            err: &mut err,
+        };
+        crate::run(&args, &env, &mut io).await
+    }) {
+        Ok(s) => s,
+        Err(e) => panic!("{e}"),
+    };
+    (
+        status,
+        String::from_utf8_lossy(&out).into_owned(),
+        String::from_utf8_lossy(&err).into_owned(),
+    )
+}
+
+#[test]
+fn help_for_every_command() {
+    let dir = Scratch::new("help");
+    let (status, out, _) = zn(&[], dir.path(), &[]);
+    assert_eq!((status, out.as_str()), (0, crate::help::MAIN));
+    for (args, text) in [
+        (&["help"][..], crate::help::MAIN),
+        (&["--help"], crate::help::MAIN),
+        (&["help", "check"], crate::help::CHECK),
+        (&["new", "--help"], crate::help::NEW),
+        (&["build", "-h"], crate::help::BUILD),
+        (&["check", "--help"], crate::help::CHECK),
+        (&["test", "--help"], crate::help::TEST),
+        (&["plan", "--help"], crate::help::PLAN),
+        (&["migrate", "--help"], crate::help::MIGRATE),
+        (&["serve", "--help"], crate::help::SERVE),
+        (&["tenant", "create", "--help"], crate::help::TENANT),
+        (&["help", "help"], crate::help::MAIN),
+    ] {
+        let (status, out, err) = zn(args, dir.path(), &[]);
+        assert_eq!(
+            (status, out.as_str(), err.as_str()),
+            (0, text, ""),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn unknown_commands_are_usage_errors() {
+    let dir = Scratch::new("unknown");
+    for args in [
+        &["frobnicate"][..],
+        &["help", "frobnicate"],
+        &["frobnicate", "--help"],
+    ] {
+        let (status, out, err) = zn(args, dir.path(), &[]);
+        assert_eq!(status, 2, "{args:?}");
+        assert_eq!(out, "");
+        assert!(
+            err.starts_with("ZN-C701: unknown command \"frobnicate\""),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn module_path_resolves_against_the_working_folder() {
+    let env = Env::new(
+        PathBuf::from("/w"),
+        [("ZN_MODULE_PATH".to_owned(), "a::/b".to_owned())]
+            .into_iter()
+            .collect(),
+    );
+    assert_eq!(
+        env.module_path(),
+        [PathBuf::from("/w/a"), PathBuf::from("/b")]
+    );
+    assert_eq!(env.cwd(), Path::new("/w"));
+    assert_eq!(Env::default().module_path(), Vec::<PathBuf>::new());
+    assert!(Env::from_process().is_ok());
+}

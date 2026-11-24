@@ -19,6 +19,8 @@ pub mod config;
 pub mod error;
 pub mod harden;
 pub mod health;
+pub mod local;
+pub mod logging;
 pub mod migrate;
 pub mod principal;
 pub mod records;

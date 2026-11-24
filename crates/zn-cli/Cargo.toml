@@ -8,4 +8,22 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "zn"
+path = "src/main.rs"
+
 [dependencies]
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+tracing = { workspace = true }
+zn-auth = { path = "../zn-auth" }
+zn-engine = { path = "../zn-engine" }
+zn-install = { path = "../zn-install" }
+zn-logic = { path = "../zn-logic" }
+zn-runtime = { path = "../zn-runtime" }
+zn-schema = { path = "../zn-schema" }
+zn-server = { path = "../zn-server" }
+zn-sql = { path = "../zn-sql" }
+
+[dev-dependencies]
+zn-testkit = { path = "../zn-testkit" }

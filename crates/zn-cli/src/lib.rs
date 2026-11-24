@@ -1,0 +1,170 @@
+//! `zn`, the znova command line (`docs/structure.md` section 7).
+//!
+//! Every command is a library call, so tests run them in-process: [`run`] takes the arguments, an
+//! [`Env`] (working folder and environment) and the two output streams, and returns the exit status.
+//! Commands only orchestrate: checks come from `zn-engine`, installs from `zn-install`, plans from
+//! `zn-schema`, the server from `zn-server`, logic from `zn-runtime`; module builds and test bundles
+//! from the SDK (Node.js). No SQL is built here.
+//!
+//! - [`scaffold`]: `zn new module|model`.
+//! - [`build`]: `zn build`, the SDK's zn-build on the pinned Node.js ([`node`]).
+//! - [`check`]: `zn check`, the engine's checks plus the bundle loaded in `QuickJS`.
+//! - [`logic_test`]: `zn test`, the module's logic tests in `QuickJS` against its bundle.
+//! - [`database`]: `zn plan`, `zn migrate`, `zn serve`.
+//! - [`tenant`]: `zn tenant create`, a tenant with its first administrator.
+#![forbid(unsafe_code)]
+
+pub mod args;
+pub mod build;
+pub mod check;
+pub mod database;
+pub mod error;
+pub mod help;
+pub mod logic_test;
+pub mod modules;
+pub mod node;
+pub mod scaffold;
+pub mod tenant;
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+pub use error::CliError;
+
+/// The working folder and environment a command sees.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Env {
+    cwd: PathBuf,
+    vars: BTreeMap<String, String>,
+}
+
+impl Env {
+    /// `cwd` with exactly `vars` (tests).
+    #[must_use]
+    pub fn new(cwd: PathBuf, vars: BTreeMap<String, String>) -> Self {
+        Self { cwd, vars }
+    }
+
+    /// The process's working folder and environment (variables that are not UTF-8 are left out).
+    ///
+    /// # Errors
+    /// `ZN-C710` when the working folder cannot be read.
+    pub fn from_process() -> Result<Self, CliError> {
+        Ok(Self {
+            cwd: std::env::current_dir()?,
+            vars: std::env::vars().collect(),
+        })
+    }
+
+    #[must_use]
+    pub fn var(&self, name: &str) -> Option<String> {
+        self.vars.get(name).cloned()
+    }
+
+    /// Every variable, for a child process.
+    pub fn vars(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.vars.iter()
+    }
+
+    #[must_use]
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// `path` resolved against the working folder.
+    #[must_use]
+    pub fn path(&self, path: &str) -> PathBuf {
+        self.cwd.join(path)
+    }
+
+    /// The folders of `ZN_MODULE_PATH` (`:`-separated, empty entries skipped), resolved against the
+    /// working folder.
+    #[must_use]
+    pub fn module_path(&self) -> Vec<PathBuf> {
+        self.var("ZN_MODULE_PATH")
+            .unwrap_or_default()
+            .split(':')
+            .filter(|p| !p.is_empty())
+            .map(|p| self.path(p))
+            .collect()
+    }
+}
+
+/// Where a command writes: its result on `out`, diagnostics on `err`.
+pub struct Io<'a> {
+    pub out: &'a mut dyn Write,
+    pub err: &'a mut dyn Write,
+}
+
+/// Runs `zn` with `args` (without the program name); returns the exit status: 0 success, 1 failure
+/// (an error, an error finding, a failed test), 2 a usage error. Errors are written to `io.err`.
+pub async fn run(args: &[String], env: &Env, io: &mut Io<'_>) -> u8 {
+    match dispatch(args, env, io).await {
+        Ok(status) => status,
+        Err(e) => {
+            // Nothing else can be done when the error stream is closed too.
+            let _ = writeln!(io.err, "{e}");
+            e.status()
+        }
+    }
+}
+
+async fn dispatch(args: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, CliError> {
+    let (command, rest) = match args.split_first() {
+        Some((c, rest)) => (c.as_str(), rest),
+        None => ("help", &[][..]),
+    };
+    let help = |text: &str, io: &mut Io<'_>| -> Result<u8, CliError> {
+        io.out.write_all(text.as_bytes())?;
+        Ok(0)
+    };
+    if args::wants_help(rest) && command != "build" {
+        return help(topic(command)?, io);
+    }
+    match command {
+        "help" | "--help" | "-h" => match rest.first() {
+            Some(c) => help(topic(c)?, io),
+            None => help(help::MAIN, io),
+        },
+        "new" => scaffold::run(rest, env, io),
+        "build" => {
+            if args::wants_help(rest.get(..1).unwrap_or_default()) {
+                return help(help::BUILD, io);
+            }
+            build::run(rest, env, io)
+        }
+        "check" => check::run(rest, env, io),
+        "test" => logic_test::run(rest, env, io),
+        "plan" => database::plan(rest, env, io).await,
+        "migrate" => database::migrate(rest, env, io).await,
+        "serve" => database::serve(rest, env).await,
+        "tenant" => tenant::run(rest, env, io).await,
+        other => Err(CliError::Usage(format!(
+            "unknown command {other:?}; run zn help for the list"
+        ))),
+    }
+}
+
+/// The help text of `command`.
+fn topic(command: &str) -> Result<&'static str, CliError> {
+    Ok(match command {
+        "help" | "--help" | "-h" => help::MAIN,
+        "new" => help::NEW,
+        "build" => help::BUILD,
+        "check" => help::CHECK,
+        "test" => help::TEST,
+        "plan" => help::PLAN,
+        "migrate" => help::MIGRATE,
+        "serve" => help::SERVE,
+        "tenant" => help::TENANT,
+        other => {
+            return Err(CliError::Usage(format!(
+                "unknown command {other:?}; run zn help for the list"
+            )));
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,329 @@
+//! `zn tenant create` and `zn tenant token` against the dev Postgres with the real `modules/base`
+//! (its company needs a currency, given as the shipped record `{"$key": "base.eur"}`):
+//!
+//! - before `zn migrate` nothing is installed, so a tenant is refused;
+//! - a run that fails after the tenant and its host exist (an unknown shipped key) is resumed by the
+//!   next run on the same tenant;
+//! - the printed token is an administrator session: it reads the administrator, sets their password
+//!   once through the record API and ends there, after which the password signs in;
+//! - a host whose tenant has users is refused, and `zn tenant token` signs its administrator in
+//!   again, ending their other sessions.
+
+mod common;
+
+use common::{Result, control, database, env, modules, server, zn};
+use serde_json::json;
+use zn_cli::Env;
+use zn_server::local::Local;
+use zn_sql::query::TenantId;
+
+const HOST: &str = "example.test";
+const ADMIN: &str = "admin@example.test";
+const EUR: &str = r#"{"currency": {"$key": "base.eur"}}"#;
+
+/// The ids and the token printed after the tenant line (`create`) or first (`token`).
+fn printed(out: &str) -> Result<(Option<i64>, i64, String)> {
+    let lines: Vec<&str> = out.lines().collect();
+    let tenant = lines
+        .first()
+        .and_then(|l| l.strip_prefix("tenant "))
+        .and_then(|l| l.split(' ').next())
+        .map(str::parse)
+        .transpose()?;
+    let user = lines
+        .iter()
+        .find_map(|l| l.split(", user ").nth(1))
+        .and_then(|l| l.split(' ').next())
+        .ok_or("no user line")?
+        .parse()?;
+    let token = lines
+        .iter()
+        .position(|l| l.starts_with("sign-in token, shown once"))
+        .and_then(|i| lines.get(i + 1))
+        .ok_or("no token")?;
+    Ok((tenant, user, (*token).to_owned()))
+}
+
+fn create(values: &str) -> [&str; 11] {
+    [
+        "tenant",
+        "create",
+        "Example",
+        "--host",
+        HOST,
+        "--admin",
+        ADMIN,
+        "--admin-name",
+        "Example Admin",
+        "--company-values",
+        values,
+    ]
+}
+
+#[test]
+fn create_resume_sign_in_and_reissue() -> Result {
+    zn_sql::block_on(async {
+        let db = database().await?;
+        let env = env(&db, &modules())?;
+
+        // Nothing is installed yet.
+        let (status, out, err) = zn(&create(EUR), &env).await;
+        assert_eq!((status, out.as_str()), (1, ""));
+        assert!(
+            err.starts_with("ZN-C708: no modules are installed yet: run zn migrate first"),
+            "{err}"
+        );
+        let (status, _, err) = zn(&["migrate"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""));
+        let control = control(&env).await?;
+        assert_eq!(
+            control.tenant_ids().await?,
+            [],
+            "the refusal created nothing"
+        );
+
+        // A run that fails after the tenant and host exist...
+        let (status, out, err) =
+            zn(&create(r#"{"currency": {"$key": "base.nowhere"}}"#), &env).await;
+        assert_eq!((status, out.as_str()), (1, ""));
+        assert!(
+            err.starts_with("ZN-C708: --company-values currency: no base:currency record is shipped as base.nowhere"),
+            "{err}"
+        );
+        let tenants = control.tenant_ids().await?;
+        assert_eq!(tenants.len(), 1);
+        // ...is resumed on the same tenant.
+        let (status, out, err) = zn(&create(EUR), &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        let (tenant, user, token) = printed(&out)?;
+        assert_eq!(tenant.map(TenantId), tenants.first().copied());
+        assert_eq!(control.tenant_ids().await?, tenants);
+        assert!(out.contains("with role base:admin"), "{out}");
+
+        let tenant = TenantId(tenant.ok_or("no tenant line")?);
+        let secret = signs_in_once(&env, tenant, user, &token).await?;
+
+        // The tenant has a user now: create refuses and points at zn tenant token.
+        let (status, out, err) = zn(&create(EUR), &env).await;
+        assert_eq!((status, out.as_str()), (1, ""));
+        assert!(
+            err.starts_with("ZN-C707: the host example.test already belongs to tenant"),
+            "{err}"
+        );
+        assert!(
+            err.contains("zn tenant token example.test --admin <login>"),
+            "{err}"
+        );
+
+        reissues(&env, tenant, user, &secret).await
+    })?
+}
+
+/// The token reads the administrator and sets their password (204); then it is dead and the
+/// password signs in.
+async fn signs_in_once(env: &Env, tenant: TenantId, user: i64, token: &str) -> Result<String> {
+    let (state, auth) = server(env).await?;
+    let app = Local::with_auth(state, HOST, &auth);
+    let principal = auth.authenticate(tenant, token).await?;
+    assert_eq!(principal.user, user);
+    assert_eq!(principal.roles, ["base:admin"]);
+    assert_eq!(principal.companies, [principal.company]);
+
+    let me = app
+        .post(
+            "/api/v1/models/base:user/search",
+            &json!({"fields": ["login", "name", "company"]}),
+            Some(token),
+        )
+        .await?;
+    assert_eq!(me.status, 200, "{}", me.text);
+    assert_eq!(me.json["records"][0]["login"], ADMIN, "{}", me.text);
+    assert_eq!(
+        me.json["records"][0]["name"], "Example Admin",
+        "{}",
+        me.text
+    );
+    let company = app
+        .post(
+            "/api/v1/models/base:company/search",
+            &json!({"fields": ["name", "currency"]}),
+            Some(token),
+        )
+        .await?;
+    assert_eq!(company.status, 200, "{}", company.text);
+    let records = company.json["records"].as_array().map_or(0, Vec::len);
+    assert_eq!(
+        records, 1,
+        "one company, also after the resumed run: {}",
+        company.text
+    );
+    assert_eq!(
+        company.json["records"][0]["name"], "Example",
+        "{}",
+        company.text
+    );
+    assert!(
+        company.json["records"][0]["currency"].is_i64(),
+        "{}",
+        company.text
+    );
+
+    let secret = zn_auth::token::Token::generate()?.value;
+    let set = app
+        .post(
+            &format!("/api/v1/models/base:user/records/{user}/password"),
+            &json!({ "password": secret }),
+            Some(token),
+        )
+        .await?;
+    assert_eq!(set.status, 204, "{}", set.text);
+    assert!(
+        auth.authenticate(tenant, token).await.is_err(),
+        "the token outlived the password change"
+    );
+    let again = app
+        .post(
+            &format!("/api/v1/models/base:user/records/{user}/password"),
+            &json!({ "password": secret }),
+            Some(token),
+        )
+        .await?;
+    assert_eq!(again.status, 401, "{}", again.text);
+    let login = app
+        .post(
+            "/api/v1/auth/login",
+            &json!({ "login": ADMIN, "password": secret }),
+            None,
+        )
+        .await?;
+    assert_eq!(login.status, 200, "{}", login.text);
+    assert_eq!(login.json["user"], user);
+    Ok(secret)
+}
+
+/// Whether `secret` signs the administrator in.
+async fn signs_in(env: &Env, secret: &str) -> Result<bool> {
+    let (state, auth) = server(env).await?;
+    let login = Local::with_auth(state, HOST, &auth)
+        .post(
+            "/api/v1/auth/login",
+            &json!({ "login": ADMIN, "password": secret }),
+            None,
+        )
+        .await?;
+    Ok(login.status == 200)
+}
+
+/// `zn tenant token` replaces the password only with `--reset-password`, then signs the
+/// administrator in again; wrong hosts and logins are refused.
+async fn reissues(env: &Env, tenant: TenantId, user: i64, secret: &str) -> Result {
+    let (status, out, err) = zn(&["tenant", "token", HOST, "--admin", ADMIN], env).await;
+    assert_eq!((status, out.as_str()), (1, ""));
+    assert!(
+        err.starts_with(&format!(
+            "ZN-C708: zn tenant token replaces the password of {ADMIN} with a random one nobody \
+             sees and ends every session of that user; pass --reset-password"
+        )),
+        "{err}"
+    );
+    assert!(
+        signs_in(env, secret).await?,
+        "the refusal kept the password"
+    );
+
+    let (status, out, err) = zn(
+        &[
+            "tenant",
+            "token",
+            HOST,
+            "--admin",
+            ADMIN,
+            "--reset-password",
+        ],
+        env,
+    )
+    .await;
+    assert_eq!((status, err.as_str()), (0, ""), "{out}");
+    assert!(
+        !signs_in(env, secret).await?,
+        "the old password still signs in"
+    );
+    let (none, again, token) = printed(&out)?;
+    assert_eq!((none, again), (None, user));
+    let (state, auth) = server(env).await?;
+    assert_eq!(auth.authenticate(tenant, &token).await?.user, user);
+    let refused = Local::with_auth(state.clone(), "nowhere.test", &auth)
+        .post("/api/v1/auth/login", &json!({}), None)
+        .await?;
+    assert_eq!(refused.status, 404, "{}", refused.text);
+    let bad = Local::with_auth(state, "bad\nhost", &auth)
+        .post("/api/v1/auth/login", &json!({}), None)
+        .await
+        .err()
+        .map(|e| e.to_string());
+    assert!(
+        bad.as_deref()
+            .is_some_and(|e| e.starts_with("ZN-H438: POST /api/v1/auth/login")),
+        "{bad:?}"
+    );
+
+    refuses_wrong_targets(env).await
+}
+
+/// A host without a tenant, a login without a user, and a role that may not create are refused.
+async fn refuses_wrong_targets(env: &Env) -> Result {
+    let (status, _, err) = zn(
+        &[
+            "tenant",
+            "token",
+            "other.test",
+            "--admin",
+            ADMIN,
+            "--reset-password",
+        ],
+        env,
+    )
+    .await;
+    assert_eq!(status, 1);
+    assert!(
+        err.starts_with("ZN-C707: no active tenant has the host other.test"),
+        "{err}"
+    );
+    let (status, _, err) = zn(
+        &[
+            "tenant",
+            "token",
+            HOST,
+            "--admin",
+            "nobody@example.test",
+            "--reset-password",
+        ],
+        env,
+    )
+    .await;
+    assert_eq!(status, 1);
+    assert!(
+        err.starts_with("ZN-C708: no base:user record of tenant"),
+        "{err}"
+    );
+    let (status, _, err) = zn(
+        &[
+            "tenant",
+            "token",
+            HOST,
+            "--admin",
+            ADMIN,
+            "--role",
+            "base:user",
+            "--reset-password",
+        ],
+        env,
+    )
+    .await;
+    assert_eq!(status, 1);
+    assert!(
+        err.starts_with("ZN-C708: the role base:user may not create"),
+        "{err}"
+    );
+    Ok(())
+}

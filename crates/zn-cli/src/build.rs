@@ -1,0 +1,83 @@
+//! `zn build [dir] [zn-build options]`: the SDK's compiler, `zn-build`, on the pinned Node.js
+//! ([`crate::node`]). Every argument after the module folder goes to zn-build unchanged (its options
+//! and help text live in `packages/sdk/src/cli/build.ts`); its output and exit status are passed on.
+
+use crate::error::CliError;
+use crate::{Env, Io, node};
+
+/// `zn build`.
+///
+/// # Errors
+/// `ZN-C704` (no Node.js or SDK), `ZN-C705` (it could not start or was killed), `ZN-C710`.
+pub fn run(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, CliError> {
+    let (dir, pass) = match rest.split_first() {
+        Some((first, pass)) if !first.starts_with('-') => (first.clone(), pass),
+        _ => (".".to_owned(), rest),
+    };
+    let folder = env.path(&dir);
+    let script = node::sdk_script("zn-build.ts")?;
+    let binary = node::binary(env, &script)?;
+    let mut args = vec![folder.display().to_string()];
+    args.extend(pass.iter().cloned());
+    let out = node::run(env, &binary, &script, &args)?;
+    io.out.write_all(&out.stdout)?;
+    io.err.write_all(&out.stderr)?;
+    node::status("zn-build", &out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::tests::{Scratch, zn};
+
+    fn repo() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn vars() -> Vec<(&'static str, String)> {
+        ["PATH", "HOME", "NVM_DIR"]
+            .into_iter()
+            .filter_map(|k| std::env::var(k).ok().map(|v| (k, v)))
+            .collect()
+    }
+
+    #[test]
+    fn builds_a_module_and_passes_options_and_failures_through() {
+        let vars = vars();
+        let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        // A copy of the repository's base module, built frozen: its lockfile must not change.
+        let s = Scratch::new("build");
+        let root = repo();
+        let dir = s.path().join("modules/base");
+        if let Err(e) = std::fs::create_dir_all(s.path().join("modules")) {
+            panic!("{e}");
+        }
+        let copied = std::process::Command::new("cp")
+            .arg("-R")
+            .arg(root.join("modules/base"))
+            .arg(&dir)
+            .status();
+        assert!(copied.is_ok_and(|s| s.success()));
+        // The SDK is found from the module upwards: link the repository's packages next to it.
+        let linked = std::os::unix::fs::symlink(root.join("packages"), s.path().join("packages"));
+        assert!(linked.is_ok());
+        assert!(std::fs::copy(root.join(".nvmrc"), s.path().join(".nvmrc")).is_ok());
+        let linked =
+            std::os::unix::fs::symlink(root.join("node_modules"), s.path().join("node_modules"));
+        assert!(linked.is_ok());
+        let (status, out, err) = zn(&["build", "modules/base", "--frozen"], s.path(), &vars);
+        assert_eq!(status, 0, "{out}{err}");
+        assert!(out.contains("wrote"), "{out}");
+        let (status, _, err) = zn(
+            &["build", "modules/base", "--no-such-option"],
+            s.path(),
+            &vars,
+        );
+        assert_ne!(status, 0);
+        assert_ne!(err, "");
+        let (status, _, err) = zn(&["build"], &dir, &[]);
+        assert_eq!(status, 1);
+        assert!(err.starts_with("ZN-C704"), "{err}");
+    }
+}

@@ -50,8 +50,13 @@ znova/
                                   tenant layer, zn-auth wiring (`/api/v1/auth`), record API with
                                   module logic on its write path (`zn-logic`), nested `children`
                                   creates, the action endpoint and the password route, the principal
-                                  reader and users' time zones, hardening, health
-    zn-cli/                     ● `zn`: new, build, check, test, plan, migrate, docs, import, mcp
+                                  reader and users' time zones, hardening, health; `local`: the
+                                  router driven in-process for tools (`zn tenant create`, tests),
+                                  as a fixed principal or behind the auth layer, no axum types in
+                                  its surface; `logging`: the binaries' stderr logs (`zn-server`,
+                                  `zn`), the only `tracing-subscriber` setup
+    zn-cli/                     ● `zn`: new, build, check, test, plan, migrate, tenant, serve (planned:
+                                  docs, import, mcp; migration tests in `zn test`)
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities,
                                   logic contract checks and `encoding` (how values cross into logic)
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
@@ -272,15 +277,48 @@ capability, which then lands in the framework first, for every module.
 ## 7. Adding a module
 
 ```
-zn new module <name> --depends base,contacts    scaffold module.ts, models/, schema.lock.json
-zn new model <name>:<entity>                    model file + test stub
-zn check <name>                                 every finding with code, file, line, fix
-zn test <name>                                  logic tests inside the engine, migration tests
-zn plan <name>                                  schema and data plan with risk levels
+zn new module <name> [--depends a,b] [--dir P]  scaffold module.ts and models/
+zn new model <module>:<entity> [--dir M]        models/<entity>.ts and logic/<entity>.test.ts
+zn build [dir] [zn-build options]               the SDK's zn-build: manifest, logic bundle, lockfile
+zn check [dir...] [--json]                      engine checks plus the bundle loaded in QuickJS:
+                                                every finding with code, file, line, fix
+zn test [dir] [--json]                          logic tests in QuickJS against the built bundle
+zn plan [--json]                                schema plan of ZN_MODULE_PATH, risk levels, SHA-256
+zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev]
+                                                framework migrations, then install or upgrade
+zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
+         [--company-values JSON] [--role R]     tenant, host, modules, company, first administrator
+                                                and a sign-in token (installed release only)
+zn tenant token <host> --admin LOGIN --reset-password [--role R]
+                                                a new sign-in token; replaces the password
+zn serve                                        the HTTP server (zn-server)
 zn-build <dir> [--rename A=B] [--retire K] [--frozen] [--module-path D]   @znova/sdk: manifest, logic bundle, lockfile
 ```
 
-`zn-build` is the SDK's compiler (`packages/sdk/src/cli/build.ts`, help text there); `zn build` will call
+`zn` is `crates/zn-cli` (help text in `src/help.rs`, `zn help` and `zn <command> --help`; errors
+`ZN-C701`-`ZN-C710`). Database commands read `ZN_DATABASE_URL`, `ZN_ADMIN_DATABASE_URL`,
+`ZN_CONTROL_DATABASE_URL` and `ZN_MODULE_PATH` like zn-server. `zn build` and `zn test` run the SDK
+next to `zn` (above its binary, or in the repository it was built in; never one in the module folder)
+on the Node.js pinned in the `.nvmrc` above it (`ZN_NODE`, else `node` on PATH at that version, else
+`$NVM_DIR`'s, `~/.nvm` by default), passing it only `PATH`, `HOME`, `NVM_DIR`, `ZN_NODE`, `ZN_LOG`,
+`ZN_MODULE_PATH` and `TMPDIR`; `zn check` runs no Node.js. `zn check` points each finding at the source file and line
+(`check/locate.rs`: the model, security or principal file, else the line in `dist/manifest.json`).
+`zn test` checks the bundle as an install does, has the SDK build a test module (`tests.ts`: the bundle,
+a `node:test`/`node:assert/strict` stand-in from `test-engine.ts`, each test file), and runs each case
+in QuickJS under the engine's limits, a fresh runtime after a case that hit one; frames map back to the
+test or logic file. `zn tenant create` (decisions 7.1 "First user of a tenant") checks the principal
+declaration and that the installed release is the one on `ZN_MODULE_PATH` (`zn migrate` first),
+creates the tenant and host in one statement, syncs the modules for that tenant, and creates the
+company (`{"$key": "<module>.<key>"}` values resolved to shipped records) and the administrator
+through the record API as user 0 with the administrator role (`tenant/bootstrap.rs`); a rerun resumes
+a tenant without users. The printed token is a full administrator session from a random password
+nobody sees: it ends when the password is set; 60 minutes if unused, but once used it lasts like any
+session (8 h idle, 7 days at most), so the output says to set the password first. `zn tenant token`
+replaces a lost token the same way: it replaces the user's password and ends every session of
+theirs, so it needs `--reset-password` and logs a warning (user, tenant, `$USER`, machine; never the
+token); it checks only that the installed users are the ones on `ZN_MODULE_PATH`.
+
+`zn-build` is the SDK's compiler (`packages/sdk/src/cli/build.ts`, help text there); `zn build` calls
 it. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:lead=crm:deal` a model's,
 `--retire` drops softly, `--frozen` fails instead of changing the lockfile (CI). Definitions run from a
 private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux); an extension reads

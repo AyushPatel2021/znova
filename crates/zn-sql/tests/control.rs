@@ -346,3 +346,28 @@ async fn schema_releases_and_flags_are_owner_only_records() -> Result {
     assert!(c.role_reaches_control_tables(&id(&app)).await?);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_tenant_and_its_host_are_created_together_or_not_at_all() -> Result {
+    let (t, m) = migrated().await?;
+    m.unlock().await?;
+    let c = Control::connect(t.owner_url()).await?;
+    let acme = c.create_tenant_with_host("Acme", "Acme.Example.").await?;
+    assert_eq!(c.tenant_for_host("acme.example").await?, Some(acme));
+    let before = c.tenant_ids().await?;
+    let taken = c
+        .create_tenant_with_host("Again", "acme.example")
+        .await
+        .err();
+    assert_eq!(taken.as_ref().and_then(|e| e.sqlstate()), Some("23505"));
+    let malformed = c.create_tenant_with_host("Bad", "a/b").await.err();
+    assert_eq!(malformed.as_ref().and_then(|e| e.sqlstate()), Some("22023"));
+    assert_eq!(c.tenant_ids().await?, before, "no tenant without its host");
+    let app = Control::connect(t.app_url()).await?;
+    let denied = app
+        .create_tenant_with_host("Gamma", "gamma.example")
+        .await
+        .err();
+    assert_eq!(denied.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
+    Ok(())
+}

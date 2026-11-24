@@ -1,0 +1,248 @@
+//! Typed errors of the `zn` CLI, each with a stable code (`docs/error-codes.md`): its own `ZN-C7xx`
+//! codes, and the codes of the libraries it calls (`ZN-M` install, `ZN-S` database, `ZN-H` server,
+//! `ZN-A` sign-in), which it passes through unchanged.
+
+use std::fmt;
+
+use zn_auth::AuthError;
+use zn_install::InstallError;
+use zn_server::StartError;
+use zn_server::config::ConfigError;
+use zn_server::migrate::MigrateError;
+use zn_sql::DbError;
+
+/// A failed command.
+#[derive(Debug)]
+pub enum CliError {
+    /// `ZN-C701`: unknown command or option, a missing or extra argument.
+    Usage(String),
+    /// `ZN-C702`: a folder is not a built module, or a module cannot be read.
+    Module(String),
+    /// `ZN-C703`: a module a checked module depends on is on no searched folder, or the modules depend
+    /// on each other in a cycle.
+    Depends(String),
+    /// `ZN-C704`: no Node.js of the pinned version, or no SDK, was found.
+    Node(String),
+    /// `ZN-C705`: a child process could not be started or was ended by a signal.
+    Spawn(String),
+    /// `ZN-C706`: `zn new` refused: a bad name or a file that exists already.
+    Scaffold(String),
+    /// `ZN-C707`: `zn tenant create` refused the tenant or its host (taken, or not a host name).
+    Tenant(String),
+    /// `ZN-C708`: the first user of a tenant could not be created: no module declares the principal,
+    /// the role is unknown, or the record API refused a record (its answer is quoted).
+    Bootstrap(String),
+    /// `ZN-C709`: the logic tests could not be built or loaded into the engine.
+    Tests(String),
+    /// `ZN-C710`: writing the output or a file failed.
+    Io(String),
+    /// The configuration from the environment, with its own `ZN-H430`.
+    Config(ConfigError),
+    /// Framework migrations, with their own `ZN-H431`.
+    Migrate(MigrateError),
+    /// The install executor, with its own `ZN-M` code.
+    Install(InstallError),
+    /// A database error, with its own `ZN-S` code.
+    Db(DbError),
+    /// The server's start, with its own `ZN-H` code.
+    Start(StartError),
+    /// Sign-in machinery, with its own `ZN-A` code.
+    Auth(AuthError),
+}
+
+impl CliError {
+    /// The stable code.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Usage(_) => "ZN-C701",
+            Self::Module(_) => "ZN-C702",
+            Self::Depends(_) => "ZN-C703",
+            Self::Node(_) => "ZN-C704",
+            Self::Spawn(_) => "ZN-C705",
+            Self::Scaffold(_) => "ZN-C706",
+            Self::Tenant(_) => "ZN-C707",
+            Self::Bootstrap(_) => "ZN-C708",
+            Self::Tests(_) => "ZN-C709",
+            Self::Io(_) => "ZN-C710",
+            Self::Config(_) => "ZN-H430",
+            Self::Migrate(_) => "ZN-H431",
+            Self::Install(e) => e.code(),
+            Self::Db(e) => e.code(),
+            Self::Start(e) => start_code(e),
+            Self::Auth(e) => e.code(),
+        }
+    }
+
+    /// The exit status: 2 for a usage error, 1 for everything else.
+    #[must_use]
+    pub fn status(&self) -> u8 {
+        if matches!(self, Self::Usage(_)) { 2 } else { 1 }
+    }
+
+    /// `ZN-C710` for `e` on `path`, naming the path.
+    #[must_use]
+    pub fn io(path: &std::path::Path, e: &std::io::Error) -> Self {
+        Self::Io(format!("{}: {e}", path.display()))
+    }
+}
+
+/// The code of a server start failure (its text starts with it too).
+fn start_code(e: &StartError) -> &'static str {
+    match e {
+        StartError::Config(_) => "ZN-H430",
+        StartError::Migrate(_) => "ZN-H431",
+        StartError::Manifests(_) => "ZN-H432",
+        StartError::Serve(_) => "ZN-H433",
+        StartError::Exposed(_) => "ZN-H434",
+        StartError::PoolRole(_) => "ZN-H435",
+        StartError::DevBuild(_) => "ZN-H436",
+        StartError::Logic(_) => "ZN-H437",
+        StartError::Auth(e) => e.code(),
+        StartError::Install(e) => e.code(),
+        StartError::Db(e) => e.code(),
+    }
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage(m)
+            | Self::Module(m)
+            | Self::Depends(m)
+            | Self::Node(m)
+            | Self::Spawn(m)
+            | Self::Scaffold(m)
+            | Self::Tenant(m)
+            | Self::Bootstrap(m)
+            | Self::Tests(m)
+            | Self::Io(m) => write!(f, "{}: {m}", self.code()),
+            // These carry their own code in their text.
+            Self::Config(e) => e.fmt(f),
+            Self::Migrate(e) => e.fmt(f),
+            Self::Install(e) => e.fmt(f),
+            Self::Db(e) => e.fmt(f),
+            Self::Start(e) => e.fmt(f),
+            Self::Auth(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+impl From<std::io::Error> for CliError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.to_string())
+    }
+}
+
+impl From<InstallError> for CliError {
+    fn from(e: InstallError) -> Self {
+        Self::Install(e)
+    }
+}
+
+impl From<DbError> for CliError {
+    fn from(e: DbError) -> Self {
+        Self::Db(e)
+    }
+}
+
+impl From<MigrateError> for CliError {
+    fn from(e: MigrateError) -> Self {
+        Self::Migrate(e)
+    }
+}
+
+impl From<ConfigError> for CliError {
+    fn from(e: ConfigError) -> Self {
+        Self::Config(e)
+    }
+}
+
+impl From<StartError> for CliError {
+    fn from(e: StartError) -> Self {
+        Self::Start(e)
+    }
+}
+
+impl From<AuthError> for CliError {
+    fn from(e: AuthError) -> Self {
+        Self::Auth(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_errors_carry_their_code_and_status() {
+        let cases = [
+            (CliError::Usage("x".into()), "ZN-C701", 2),
+            (CliError::Module("x".into()), "ZN-C702", 1),
+            (CliError::Depends("x".into()), "ZN-C703", 1),
+            (CliError::Node("x".into()), "ZN-C704", 1),
+            (CliError::Spawn("x".into()), "ZN-C705", 1),
+            (CliError::Scaffold("x".into()), "ZN-C706", 1),
+            (CliError::Tenant("x".into()), "ZN-C707", 1),
+            (CliError::Bootstrap("x".into()), "ZN-C708", 1),
+            (CliError::Tests("x".into()), "ZN-C709", 1),
+            (CliError::Io("x".into()), "ZN-C710", 1),
+        ];
+        for (e, code, status) in cases {
+            assert_eq!((e.code(), e.status()), (code, status));
+            assert_eq!(e.to_string(), format!("{code}: x"));
+        }
+    }
+
+    #[test]
+    fn wrapped_errors_keep_their_own_code() {
+        let e = CliError::from(DbError::Connect("down".into()));
+        assert_eq!(e.code(), "ZN-S320");
+        assert!(e.to_string().contains("down"));
+        let e = CliError::from(InstallError::Unfinished { release: 3 });
+        assert_eq!(e.code(), "ZN-M086");
+        let e = CliError::from(MigrateError::Build("x".into()));
+        assert_eq!(e.code(), "ZN-H431");
+        assert!(e.to_string().starts_with("ZN-H431"));
+        let e = CliError::from(std::io::Error::other("closed"));
+        assert_eq!(e.code(), "ZN-C710");
+        let e = CliError::from(AuthError::NotSignedIn);
+        assert_eq!(e.code(), "ZN-A502");
+        let e = CliError::from(ConfigError {
+            var: "ZN_DATABASE_URL",
+            reason: "is required".into(),
+        });
+        assert_eq!(e.code(), "ZN-H430");
+        for (start, code) in [
+            (StartError::Serve("x".into()), "ZN-H433"),
+            (StartError::Manifests("x".into()), "ZN-H432"),
+            (StartError::Exposed("x".into()), "ZN-H434"),
+            (StartError::PoolRole("x".into()), "ZN-H435"),
+            (StartError::DevBuild(vec!["m".into()]), "ZN-H436"),
+            (StartError::Logic("x".into()), "ZN-H437"),
+            (StartError::Db(DbError::Connect("x".into())), "ZN-S320"),
+            (StartError::Auth(AuthError::NotSignedIn), "ZN-A502"),
+            (
+                StartError::Install(InstallError::Unfinished { release: 1 }),
+                "ZN-M086",
+            ),
+            (
+                StartError::Migrate(MigrateError::Build("x".into())),
+                "ZN-H431",
+            ),
+            (
+                StartError::Config(ConfigError {
+                    var: "ZN_LOG",
+                    reason: "x".into(),
+                }),
+                "ZN-H430",
+            ),
+        ] {
+            let e = CliError::from(start);
+            assert_eq!(e.code(), code);
+            assert!(e.to_string().starts_with(code), "{e}");
+        }
+    }
+}

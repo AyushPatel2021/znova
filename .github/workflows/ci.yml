@@ -61,6 +61,15 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
       - name: application role (no superuser, so row-level security applies)
         run: psql -h 127.0.0.1 -p 54318 -U znova -d znova -v ON_ERROR_STOP=1 -f dev/initdb/01-roles.sql
+      # zn build, zn check and zn test (crates/zn-cli) run the pinned Node.js and the SDK.
+      # actions/setup-node v7.1.0, pinned by commit SHA
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .nvmrc
+      - name: pnpm (exact version, no install scripts) and the TypeScript workspace
+        run: |
+          npm install -g --ignore-scripts pnpm@12.20.0
+          pnpm install --frozen-lockfile
       - run: cargo fmt --all --check
       - run: cargo fetch --locked
       - run: cargo clippy --frozen --all-targets -- -D warnings

@@ -1,0 +1,198 @@
+//! Help text of every command (`zn help`, `zn <command> --help`). `docs/structure.md` section 7 lists
+//! the same commands; change both together.
+
+/// `zn` without a command, `zn help`, `zn --help`.
+pub const MAIN: &str = "\
+zn: the znova command line
+
+Usage: zn <command> [arguments] [options]
+
+Modules
+  new module <name> [--depends a,b]   scaffold a module folder (module.ts, models/)
+  new model <module>:<entity>         a model file and its logic test stub
+  build [dir] [zn-build options]      build a module with the SDK's zn-build (manifest, logic, lockfile)
+  check [dir...] [--json]             zn check, plus the logic bundle loaded in the real engine
+  test [dir] [--json]                 the module's logic tests, run in the real engine on its bundle
+
+Database
+  plan [--json]                       what migrate would change, with risk levels and the plan SHA-256
+  migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev]
+                                      framework migrations, then install or upgrade the modules
+  tenant create <name> --host <host> --admin <login>
+                                      a tenant, its host, its modules and its first administrator
+  tenant token <host> --admin <login> --reset-password
+                                      a new sign-in token for an administrator who lost theirs
+  serve                               run the HTTP server
+
+Run `zn <command> --help` for the options of one command.
+Database commands read ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and
+ZN_MODULE_PATH (and the optional settings of zn-server) from the environment.
+";
+
+pub const NEW: &str = "\
+zn new module <name> [--depends a,b] [--dir <parent>]
+zn new model <module>:<entity> [--dir <module folder>]
+
+new module: creates <parent>/<name>/ (the current folder by default) with module.ts declaring the
+  module (version 0.1.0, the dependencies given) and an empty models/ folder. Build it with zn build
+  once it has a model; zn-build writes schema.lock.json and dist/.
+new model: creates models/<entity>.ts (defineModel(\"<module>:<entity>\") with a required name field)
+  and logic/<entity>.test.ts (a test stub zn test and node:test both run) in the module folder: --dir,
+  else ./<module> when it exists, else the current folder when its module.ts is <module>.
+
+Names are snake_case (a lowercase letter, then lowercase letters, digits and single underscores).
+Nothing is overwritten: an existing file stops the command (ZN-C706).
+";
+
+pub const BUILD: &str = "\
+zn build [dir] [zn-build options]
+
+Builds the module in dir (the current folder by default) with the SDK's compiler, zn-build:
+dist/manifest.json, dist/logic.js and schema.lock.json. Every option after dir goes to zn-build
+unchanged:
+  --rename A=B      keep a field's or model's stable id under a new name (crm:lead.fee=amount)
+  --retire K        retire a model or field softly
+  --frozen          fail instead of changing schema.lock.json (CI)
+  --module-path D   where the owners of extended models are (relative to the module folder)
+
+The SDK is the one next to zn (above the zn binary, or the repository zn was built in:
+packages/sdk, or node_modules/@znova/sdk), never one in the module folder. Runs Node.js of the
+version pinned in the .nvmrc above the SDK: ZN_NODE when set, else `node` on PATH when it is that
+version, else $NVM_DIR/versions/node/v<version>/bin/node ($NVM_DIR defaults to ~/.nvm). Node.js
+sees only PATH, HOME, NVM_DIR, ZN_NODE, ZN_LOG, ZN_MODULE_PATH and TMPDIR. Exits with zn-build's
+status.
+";
+
+pub const CHECK: &str = "\
+zn check [dir...] [--json]
+
+Checks the built modules in each dir (the current folder by default) as one installation, together
+with the modules they depend on, found in each dir's parent folder and then on ZN_MODULE_PATH:
+  - zn check of the engine over every manifest (codes ZN-E, ZN-F);
+  - the logic bundle: its SHA-256 against the manifest, compiled and loaded in QuickJS (the engine
+    logic runs in; the build evaluated it in V8 only), its exports against the manifest (ZN-M072 to
+    ZN-M075).
+Every finding has a code, a severity, the file and line it points at (the TypeScript source when it
+can be found, else dist/manifest.json), the manifest pointer, the message and a fix.
+--json prints one JSON array of findings instead of text.
+Exits 1 when any finding is an error, 0 otherwise (warnings only).
+";
+
+pub const TEST: &str = "\
+zn test [dir] [--json]
+
+Runs the logic tests (logic/*.test.ts) of the built module in dir (the current folder by default)
+inside QuickJS, the engine production runs logic in, against the module's built bundle
+(dist/logic.js; rebuild with zn build first). The SDK turns the tests into one engine module (types
+stripped, line and column kept); they import node:test (test, describe, it) and
+node:assert/strict, and functions the bundle exports. Failures show the test file and line.
+--json prints {module, passed, failed, skipped, tests: [{file, name, ok, skip, message, at}]}
+(message and at are null when there is none).
+Node.js and the SDK are found as for zn build.
+Exits 1 when a test fails.
+";
+
+pub const PLAN: &str = "\
+zn plan [--json]
+
+Shows what zn migrate would do to the database, changing nothing: the framework migrations still to
+apply, then the schema plan from the installed modules to the ones on ZN_MODULE_PATH, step by step
+with its risk (R0 metadata only, R1 scans or index builds; R2 and R3 need a human), the phase
+(expand now, contract at the next release), the warnings and the plan's SHA-256, which
+zn migrate --confirm-risk takes when the risk is above R1.
+Reads the configuration zn migrate reads (ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL,
+ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH): the migration ledger over ZN_ADMIN_DATABASE_URL, the
+installed release over ZN_DATABASE_URL. Writes nothing.
+";
+
+pub const MIGRATE: &str = "\
+zn migrate [--confirm-risk <plan sha256>] [--contract] [--downgrade] [--mark-dev]
+
+Applies the framework migrations, then installs or upgrades the modules on ZN_MODULE_PATH for every
+tenant through the install executor (the same library the server's start uses):
+  --confirm-risk SHA  approve exactly the plan with this SHA-256 (from zn plan) when its risk is
+                      above R1
+  --contract          also run the contract steps now (no older release is still serving)
+  --downgrade         accept a target that removes installed modules or lowers their version
+  --mark-dev          flag the database as a dev database first, the only kind a dev build (files
+                      switched off in module.ts) is applied to; never do this in production
+Prints the release recorded, the steps run and what each tenant's data steps did.
+";
+
+pub const SERVE: &str = "\
+zn serve
+
+Runs the HTTP server (zn-server) with its configuration from the environment: ZN_DATABASE_URL,
+ZN_ADMIN_DATABASE_URL, ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH, and optionally ZN_LISTEN,
+ZN_APP_ROLE, ZN_CONTROL_ROLE, ZN_DB_READERS, ZN_DB_WRITERS, ZN_REQUEST_TIMEOUT_MS,
+ZN_BODY_LIMIT_BYTES, ZN_TENANT_CACHE_SECONDS, ZN_LOG. Stops on SIGTERM or Ctrl-C after the requests
+in flight finish.
+";
+
+pub const TENANT: &str = "\
+zn tenant create <name> --host <host> --admin <login> [options]
+zn tenant token <host> --admin <login> --reset-password [--role <role id>]
+
+create: a tenant and its first administrator, on the installed release only (run zn migrate first;
+an older release on ZN_MODULE_PATH is refused, ZN-C708):
+  1. the tenant and its host together (ZN-C707 when the host is taken or not a host name);
+  2. the modules synced for it (zn migrate's executor, this tenant only: roles, shipped data);
+  3. through the record API, as that administrator: a company (the model the principal's companies
+     point at), then the user (the principal model) with the role, the company and the login;
+  4. a sign-in token, printed once and never logged.
+A run that stopped part way is resumed by running it again: a host whose tenant has no user yet is
+reused, and its company is found by name (the --company text, else the tenant name), so a company
+of that name is reused rather than made twice. A host whose tenant has users is refused (ZN-C707).
+
+token: a new token for the administrator with that login on the tenant of that host. It REPLACES
+their password with a random one nobody sees and ENDS EVERY SESSION of theirs, so it refuses
+without --reset-password (ZN-C708), and it logs a warning with the user, the tenant, $USER and the
+machine (never the token). It needs only the installed users (the principal on ZN_MODULE_PATH as
+installed), not the whole release, so it works during a broken upgrade.
+
+The token is a full administrator session that ends when the password is set; 60 minutes if unused,
+but once used it lasts like any session (8 h idle, 7 days at most): set the password first, with
+the token as the session cookie, from stdin so the password is never on a command line:
+  curl https://<host>/api/v1/models/<user model>/records/<id>/password \\
+    -H 'Cookie: __Host-zn_session=<token>' -H 'Content-Type: application/json' \\
+    -H 'Sec-Fetch-Site: same-origin' --data-binary @-
+There is no default password.
+
+Options
+  --host <host>             the host name the tenant is served on (lowercase ASCII, no port)
+  --admin <login>           the administrator's login
+  --admin-name <text>       the user's display field when it is not the login (default: the login)
+  --company <text>          the company's display field (default: the tenant name)
+  --company-values <json>   more values of the company, in the record API's create form; a
+                            reference takes a record id or a shipped record,
+                            '{\"currency\": {\"$key\": \"base.eur\"}}'
+  --role <role id>          the administrator role (default: <principal module>:admin)
+  --reset-password          (token) consent to replacing the user's password
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_command_is_in_the_overview() {
+        for command in [
+            "new module",
+            "new model",
+            "build",
+            "check",
+            "test",
+            "plan",
+            "migrate",
+            "tenant create",
+            "tenant token",
+            "serve",
+        ] {
+            assert!(MAIN.contains(&format!("  {command}")), "{command}");
+        }
+        for text in [NEW, BUILD, CHECK, TEST, PLAN, MIGRATE, SERVE, TENANT] {
+            assert!(text.starts_with("zn "), "{text}");
+            assert!(text.ends_with('\n'));
+        }
+    }
+}

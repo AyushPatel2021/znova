@@ -101,8 +101,10 @@ Enforced now:
   read from `Cargo.toml`; every other crate uses the workspace lints;
   zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`).
 - Modules (CI): every module in `modules/` builds with `zn-build --frozen` and matches its committed
-  `dist/`; `zn check` passes over all of them (`crates/zn-engine/tests/modules.rs`); shipped data is
-  checked by `modules/data.test.ts`.
+  `dist/`; `zn check` passes over all of them (`crates/zn-engine/tests/modules.rs`, and through the
+  `zn` CLI in `crates/zn-cli/tests/modules.rs`), and so does `zn test` (every module's logic tests in
+  QuickJS against its bundle; the rust job has the pinned Node); shipped data is checked by
+  `modules/data.test.ts`.
 - `cargo deny check` (CI): licences, bans, wrappers, feature bans (rquickjs `allocator`/`rust-alloc`), sources, advisories. CI also runs fmt, clippy with
   warnings as errors, and tests against Postgres 18.
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes,
@@ -129,6 +131,9 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH
                                                  (+ optional, zn_server::config::Config)
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
+cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
+                                                 tenant create|token, serve (zn help;
+                                                 docs/structure.md section 7)
 ```
 
 ## Working style

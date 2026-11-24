@@ -59,12 +59,12 @@ function lineOf(text: string, at: number): number {
 }
 
 /** Spaces in place of every character but line breaks, so nothing after it moves. */
-function blank(text: string): string {
+export function blank(text: string): string {
   return text.replace(/[^\r\n]/g, " ");
 }
 
 /** Offset of the first character after whitespace and comments from `at`. */
-function skipTrivia(text: string, at: number): number {
+export function skipTrivia(text: string, at: number): number {
   let i = at;
   for (;;) {
     while (i < text.length && /\s/.test(text.charAt(i))) i += 1;
@@ -212,7 +212,7 @@ function libraryImports(parsed: ReadonlyMap<string, ReturnType<typeof splitImpor
  * Node's stripper, without its one-time "experimental" warning on stderr: the build runs it in its own
  * process too (`sandbox.ts` rebuilds the bundle to check the sandbox's report), where no flag hides it.
  */
-function stripQuietly(source: string): string {
+export function stripQuietly(source: string): string {
   const emit = process.emitWarning;
   process.emitWarning = (warning: string | Error, ...rest: unknown[]): void => {
     if (!String(warning instanceof Error ? warning.message : warning).includes("stripTypeScriptTypes")) emit.call(process, warning, ...rest);

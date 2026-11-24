@@ -992,6 +992,27 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     unsafe method with an `Origin` must match `Host`. Sign-in also requires `application/json`.
   - HTTP errors use the body shared with zn-server: `{"code", "message", "pointer"?, "fix"?}`, with
     `Cache-Control: no-store`; server faults send a generic message.
+- **First user of a tenant** (`zn tenant create`, 2026-11-24): records are created only through the
+  record API, the first administrator too, never by direct SQL or an HTTP bootstrap endpoint. The CLI drives the server's router in-process (`zn_server::local`) as user 0 (no user
+  exists yet) holding the administrator role given (default `<principal module>:admin`) in the new
+  tenant, so access, defaults, computes and logic constraints apply as to any request; the company
+  and the user it creates carry `created_by = 0`, which marks bootstrap records. The tenant and its
+  host are created in one statement (`Control::create_tenant_with_host`), and a tenant is added only
+  to the installed release (`zn migrate` first; an older module path is refused), so creating one
+  never changes the schema the other tenants run on. The user's credential gets a random
+  43-character password nobody sees, and one sign-in makes a full administrator session whose token
+  is printed once on stdout only (never logged, redacted from `Debug`). It lasts 60 minutes unused;
+  once used it lasts like any session (8 h idle, 7 days at most), and setting the password ends it,
+  so the output says to set the password first. A run that stopped before the user was created is
+  resumed on the host's tenant (its company found by name, so a company of that name made by hand
+  in between is reused). `zn tenant token --reset-password` replaces a lost token: it replaces the
+  user's password with a new random one and ends every session of theirs, so it refuses without the
+  switch, and it writes a warning naming the user, tenant, operator (`$USER`) and machine (never
+  the token) to stderr, the only record until `zn_audit` exists. It checks only that the users on
+  `ZN_MODULE_PATH` are the installed ones and reads the installed schema, so an administrator gets
+  back in during a broken upgrade. Reason: no default password, no unauthenticated endpoint,
+  one access path (CLAUDE.md rule 9). The token can do more than set the password until zn-auth has
+  a setup-only scope (follow-up in `docs/status.md`).
 
 ## 8. Operations
 
