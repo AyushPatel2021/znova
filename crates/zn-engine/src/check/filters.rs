@@ -7,12 +7,13 @@ use crate::filter::{Filter, FilterValue};
 use crate::manifest::{Constraint, FieldKind};
 use crate::registry::{Model, Registry};
 
-/// Placeholder values for type-checking; checks never depend on them.
+/// Placeholder values for type-checking; checks never depend on them, and nothing compiled with them
+/// runs. Keeps the `Ctx` invariants (the company among a non-empty `companies`).
 pub(super) fn check_ctx() -> Ctx {
     Ctx {
-        user: 0,
+        user: None,
         company: 0,
-        companies: Vec::new(),
+        companies: vec![0],
         tenant: 0,
         today: Date::UNIX_EPOCH,
         utc_offset_minutes: 0,
@@ -45,7 +46,10 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
         }
         if let Some(filter) = &model.capabilities.immutable_when {
             let at = format!("{base}/capabilities/immutable_when");
-            compile(reg, &ctx, model, filter, module, &at, findings);
+            let mut compiler = Compiler::new(reg, &ctx);
+            if let Err(errors) = compiler.denying_filter(model.handle(), filter, module) {
+                findings.extend(errors.into_iter().map(|e| finding(e, module, &at)));
+            }
         }
     }
 }

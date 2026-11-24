@@ -154,7 +154,8 @@ pub(crate) fn is_timestamp(s: &str) -> bool {
 }
 
 impl Compiler<'_> {
-    /// One non-null value of `class`, or `None` with an error at `at`.
+    /// One non-null value of `class`, or `None` with an error at `at` (or, for `$ctx user` with no
+    /// user, without one: that condition never binds a value).
     fn scalar(&mut self, class: Class, v: &FilterValue, at: &str) -> Option<Value> {
         let wrong = |what: &str| format!("a {} field compares with {what}", class.name());
         let value = match (class, v) {
@@ -177,7 +178,10 @@ impl Compiler<'_> {
                 Value::Int(n.as_i64()?)
             }
             (Class::Int | Class::Id, FilterValue::Ctx(key)) => match key {
-                CtxKey::User => Value::Int(self.ctx.user),
+                // No user: nothing to bind. `node` replaces the whole condition by its no-user
+                // constant; `None` without an error keeps this leaf `False` should anything else
+                // ever reach it.
+                CtxKey::User => Value::Int(self.ctx.user?),
                 CtxKey::Company => Value::Int(self.ctx.company),
                 CtxKey::Tenant => Value::Int(self.ctx.tenant),
                 CtxKey::Companies => {

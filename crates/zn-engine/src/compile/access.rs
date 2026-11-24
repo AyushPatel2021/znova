@@ -53,7 +53,7 @@ impl<'a> Compiler<'a> {
         }
         let rows = self.rules_at(m, &root, roles, op);
         let own = match filter {
-            Some(f) => self.root_filter(model, f, Reader::Roles(roles)),
+            Some(f) => self.root_filter(model, f, Reader::Roles(roles), false),
             None => Cond::True,
         };
         let scope = Scope {
@@ -146,6 +146,7 @@ impl<'a> Compiler<'a> {
             &rule.filter,
             "",
             Reader::Declared(&rule.origin.module),
+            false,
         );
         for e in self.errors.iter_mut().skip(before) {
             e.pointer = format!("{}/filter{}", rule.origin.pointer, e.pointer);

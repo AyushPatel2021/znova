@@ -205,7 +205,7 @@ mod tests {
                 .collect();
         }
         let ctx = Ctx {
-            user: 7,
+            user: Some(7),
             company: 3,
             companies: vec![3, 4],
             tenant: 1,
@@ -250,7 +250,7 @@ mod tests {
             }
         }
         let ctx = Ctx {
-            user: 7,
+            user: Some(7),
             company: 3,
             companies: vec![3, 4],
             tenant: 1,

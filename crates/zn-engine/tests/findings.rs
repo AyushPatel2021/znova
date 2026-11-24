@@ -6,6 +6,8 @@ mod common;
 use common::{all_json, manifest};
 use serde_json::{Value as Json, json};
 use zn_engine::check::{Severity, check, code};
+use zn_engine::physical::Catalog;
+use zn_engine::registry::Registry;
 
 /// Fixture indices.
 const CONTACTS: usize = 0;
@@ -360,5 +362,39 @@ fn every_code_has_a_test() {
             docs.contains(&format!("`{value}`")),
             "{value} is not in docs/error-codes.md"
         );
+    }
+}
+
+/// A path segment the registry could not resolve compiles to `False` with no error, which a `not`
+/// would turn into `TRUE`; that is safe only because `Registry::load` refuses every installation with
+/// one. Each shape that marks a field or model broken, loaded for real (`ZN-E184` disabled targets in
+/// `disabled.rs`, `ZN-E116` column collisions in `registry.rs`).
+#[test]
+fn broken_segments_never_load() {
+    let broken = [
+        code::UNKNOWN_TARGET,
+        code::TARGET_NOT_VISIBLE,
+        code::FIELD_NAME,
+        code::SYSTEM_COLUMN,
+        code::DUPLICATE_FIELD_STABLE_ID,
+        code::DUPLICATE_MODEL_STABLE_ID,
+        code::TABLE_COLLISION,
+    ];
+    let mut seen = Vec::new();
+    for (i, (code, _, _, mutate)) in CASES.iter().enumerate() {
+        if !broken.contains(code) {
+            continue;
+        }
+        let mut m = all_json();
+        mutate(&mut m);
+        let manifests: Vec<_> = m.into_iter().map(manifest).collect();
+        match Registry::load(&manifests, &Catalog::default()) {
+            Ok(_) => panic!("case {i} {code} loaded"),
+            Err(found) => assert!(found.iter().any(|f| f.code == *code), "case {i} {code}"),
+        }
+        seen.push(*code);
+    }
+    for code in broken {
+        assert!(seen.contains(&code), "no case for {code}");
     }
 }

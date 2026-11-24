@@ -24,9 +24,16 @@ pub struct Caller {
 }
 
 impl Caller {
-    /// The caller for `principal` at `now`, whose time zone is `offset` seconds from UTC now.
+    /// The caller for `principal` at `now`, whose time zone is `offset` seconds from UTC now; `None`
+    /// when the principal's current company is not among its companies (`Ctx::for_user` fails closed;
+    /// the principal reader never yields one).
     #[must_use]
-    pub fn new(registry: &Registry, principal: Principal, now: SystemTime, offset: i32) -> Self {
+    pub fn new(
+        registry: &Registry,
+        principal: Principal,
+        now: SystemTime,
+        offset: i32,
+    ) -> Option<Self> {
         let roles = registry.role_set(principal.roles.iter().map(String::as_str));
         let shift = Duration::from_secs(u64::from(offset.unsigned_abs()));
         let local = if offset >= 0 {
@@ -34,19 +41,19 @@ impl Caller {
         } else {
             now.checked_sub(shift)
         };
-        let ctx = Ctx {
-            user: principal.user,
-            company: principal.company,
-            companies: principal.companies.clone(),
-            tenant: principal.tenant.0,
-            today: clock::date(local.unwrap_or(now)),
-            utc_offset_minutes: i16::try_from(offset / 60).unwrap_or(0),
-        };
-        Self {
+        let ctx = Ctx::for_user(
+            principal.tenant.0,
+            principal.user,
+            principal.company,
+            principal.companies.clone(),
+            clock::date(local.unwrap_or(now)),
+            i16::try_from(offset / 60).unwrap_or(0),
+        )?;
+        Some(Self {
             principal,
             roles,
             ctx,
-        }
+        })
     }
 
     #[must_use]
@@ -66,7 +73,8 @@ fn not_signed_in() -> ApiError {
 impl FromRequestParts<AppState> for Caller {
     type Rejection = ApiError;
 
-    /// `401 ZN-H401` without a principal, or with one for another tenant than the host's.
+    /// `401 ZN-H401` without a principal, with one for another tenant than the host's, or with one
+    /// whose current company is not among its companies.
     fn from_request_parts(
         parts: &mut Parts,
         state: &AppState,
@@ -80,12 +88,15 @@ impl FromRequestParts<AppState> for Caller {
                 .offset(state.db(), &principal.tz)
                 .await?
                 .unwrap_or(0);
-            Ok(Self::new(
-                state.registry(),
-                principal,
-                SystemTime::now(),
-                offset,
-            ))
+            let (tenant, user) = (principal.tenant.0, principal.user);
+            Self::new(state.registry(), principal, SystemTime::now(), offset).ok_or_else(|| {
+                tracing::warn!(
+                    tenant,
+                    user,
+                    "principal's company is not among its companies"
+                );
+                not_signed_in()
+            })
         }
     }
 }
@@ -163,34 +174,54 @@ mod tests {
         assert_eq!(code(&parts(None, None)), refused);
     }
 
+    fn caller(principal: Principal, now: SystemTime, offset: i32) -> Caller {
+        Caller::new(&Registry::default(), principal, now, offset)
+            .unwrap_or_else(|| panic!("the principal's company is among its companies"))
+    }
+
     #[test]
     fn the_ctx_comes_from_the_principal() {
         let principal = principal();
         let now = UNIX_EPOCH + Duration::from_secs(86_400 * 3 + 5);
-        let c = Caller::new(&Registry::default(), principal.clone(), now, 0);
+        let c = caller(principal.clone(), now, 0);
         assert_eq!(
             (
-                c.ctx.user,
-                c.ctx.company,
-                c.ctx.tenant,
-                c.ctx.companies.clone()
+                c.ctx.user(),
+                c.ctx.company(),
+                c.ctx.tenant(),
+                c.ctx.companies().to_vec()
             ),
-            (4, 2, 9, vec![2, 3])
+            (Some(4), 2, 9, vec![2, 3])
         );
-        assert_eq!(c.ctx.today.to_string(), "1970-01-04");
-        assert_eq!(c.ctx.utc_offset_minutes, 0);
+        assert_eq!(c.ctx.today().to_string(), "1970-01-04");
+        assert_eq!(c.ctx.utc_offset_minutes(), 0);
         assert_eq!(c.tenant(), TenantId(9));
         assert_eq!(c.roles, RoleSet::default());
         // Five seconds into day 3 UTC is still day 2 an hour west, and the offset is in minutes.
-        let west = Caller::new(&Registry::default(), principal.clone(), now, -3600);
+        let west = caller(principal.clone(), now, -3600);
         assert_eq!(
-            (west.ctx.today.to_string(), west.ctx.utc_offset_minutes),
+            (west.ctx.today().to_string(), west.ctx.utc_offset_minutes()),
             ("1970-01-03".to_owned(), -60)
         );
-        let east = Caller::new(&Registry::default(), principal, now, 5 * 3600 + 1800);
+        let east = caller(principal, now, 5 * 3600 + 1800);
         assert_eq!(
-            (east.ctx.today.to_string(), east.ctx.utc_offset_minutes),
+            (east.ctx.today().to_string(), east.ctx.utc_offset_minutes()),
             ("1970-01-04".to_owned(), 330)
         );
+    }
+
+    #[test]
+    fn a_company_outside_the_companies_is_no_caller() {
+        let now = UNIX_EPOCH;
+        let stray = Principal {
+            company: 5,
+            ..principal()
+        };
+        assert!(Caller::new(&Registry::default(), stray, now, 0).is_none());
+        let none = Principal {
+            companies: Vec::new(),
+            ..principal()
+        };
+        assert!(Caller::new(&Registry::default(), none, now, 0).is_none());
     }
 }

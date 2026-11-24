@@ -202,3 +202,12 @@ fn a_disabled_model_outside_depends_is_an_unknown_model_first() {
             .any(|(c, m, _)| *c == code::DISABLED_MODEL && m == "invoicing")
     );
 }
+
+/// A reference to a disabled model is broken, so the installation never loads (see
+/// `broken_segments_never_load` in `findings.rs`).
+#[test]
+fn a_disabled_target_never_loads() {
+    let manifests: Vec<_> = tag_disabled().into_iter().map(manifest).collect();
+    let found = Registry::load(&manifests, &Catalog::default()).expect_err("refused");
+    assert!(found.iter().any(|f| f.code == code::DISABLED_MODEL));
+}

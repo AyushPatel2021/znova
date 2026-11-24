@@ -42,15 +42,24 @@ pub fn registry() -> Registry {
     }
 }
 
+/// The fixture day: 2024-01-31.
+pub fn today() -> Date {
+    Date::new(2024, 1, 31).unwrap_or(Date::UNIX_EPOCH)
+}
+
+/// User 7 of tenant 1, working in company 3 of 3 and 4, an hour east of UTC.
 pub fn ctx() -> Ctx {
-    Ctx {
-        user: 7,
-        company: 3,
-        companies: vec![3, 4],
-        tenant: 1,
-        today: Date::new(2024, 1, 31).unwrap_or(Date::UNIX_EPOCH),
-        utc_offset_minutes: 60,
-    }
+    user_ctx(7)
+}
+
+pub fn user_ctx(user: i64) -> Ctx {
+    Ctx::for_user(1, user, 3, vec![3, 4], today(), 60)
+        .unwrap_or_else(|| panic!("company 3 is among 3 and 4"))
+}
+
+/// A run as a role in tenant 1 with companies 3 and 4.
+pub fn role_ctx() -> Ctx {
+    Ctx::role_run(1, vec![3, 4], today()).unwrap_or_else(|| panic!("two companies"))
 }
 
 pub fn handle(reg: &Registry, model: &str) -> ModelRef {

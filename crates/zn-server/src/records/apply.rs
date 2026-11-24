@@ -63,7 +63,7 @@ pub(crate) fn params(caller: &Caller, now: SystemTime) -> Json {
     let millis = now
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let today = zn_logic::calendar::parse_date(&caller.ctx.today.to_string()).unwrap_or(0);
+    let today = zn_logic::calendar::parse_date(&caller.ctx.today().to_string()).unwrap_or(0);
     let p = &caller.principal;
     json!({
         "now": u64::try_from(millis).unwrap_or(u64::MAX),

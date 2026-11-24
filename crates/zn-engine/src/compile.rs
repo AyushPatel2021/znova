@@ -12,9 +12,15 @@
 //!   needs every target readable, and a channel grouping on a `ref` must ask
 //!   [`Compiler::sees_every_target_of`] first. Caller filters are capped in size
 //!   ([`MAX_FILTER_NODES`], [`MAX_LIST_VALUES`]).
-//! - Declared filters (record rules, constraints, `immutable_when`) are trusted and compile through
-//!   [`Compiler::filter`] with the declaring module: no read checks, but they see only fields declared
-//!   by that module or the modules it lists in `depends`.
+//! - Declared filters are trusted and compile with the declaring module: no read checks, but they see
+//!   only fields declared by that module or the modules it lists in `depends`. A filter whose match
+//!   lets rows in (record rules, check constraints) goes through [`Compiler::filter`]; one whose match
+//!   refuses (`immutable_when`) through [`Compiler::denying_filter`].
+//! - With no user ([`Ctx::user`] `None`, a run as a role, built only by [`Ctx::role_run`]) a condition
+//!   comparing with `$ctx user` never binds a value and always fails closed: in an allowing filter it
+//!   compiles to `False`, or to `True` under an odd number of `not`s so that the negation is `False`;
+//!   a denying filter flips that, so the condition refuses. Every operator alike, so `!=` and
+//!   `not_in` cannot widen access. `not` of a constant folds to the other constant.
 //! - Errors are collected, not stopped at the first, and carry `ZN-F2xx` codes and JSON pointers into
 //!   the filter (or the order list).
 
@@ -42,21 +48,25 @@ use crate::registry::{ModelRef, Registry, RoleSet};
 /// Alias of the statement's own table.
 pub const ROOT_ALIAS: &str = "t0";
 
-/// Values a filter's placeholders resolve to for one request.
+/// Values a filter's placeholders resolve to for one request. Sealed: built only by
+/// [`Ctx::for_user`] (a caller with a user) or [`Ctx::role_run`] (a run as a role), read through its
+/// accessors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ctx {
-    /// `{"$ctx": "user"}`: the calling user's id.
-    pub user: i64,
+    /// `{"$ctx": "user"}`: the calling user's id; `None` for a run as a role ([`Ctx::role_run`]). Then
+    /// every condition comparing with `$ctx user` fails closed, whatever its operator and however
+    /// many `not`s enclose it (see the module docs).
+    pub(crate) user: Option<i64>,
     /// `{"$ctx": "company"}`: the company the user works in now.
-    pub company: i64,
+    pub(crate) company: i64,
     /// `{"$ctx": "companies"}`: every company the user may work in.
-    pub companies: Vec<i64>,
+    pub(crate) companies: Vec<i64>,
     /// `{"$ctx": "tenant"}`.
-    pub tenant: i64,
+    pub(crate) tenant: i64,
     /// What `{"$date": "today"}` means, in the user's time zone.
-    pub today: Date,
+    pub(crate) today: Date,
     /// The user's offset from UTC on `today`, for `$date` compared with a datetime (local midnight).
-    pub utc_offset_minutes: i16,
+    pub(crate) utc_offset_minutes: i16,
 }
 
 /// Most groups and conditions one caller filter may hold.
@@ -232,5 +242,90 @@ pub(crate) fn or(parts: Vec<Cond>) -> Cond {
         0 => Cond::False,
         1 => parts.pop().unwrap_or(Cond::False),
         _ => Cond::Or(parts),
+    }
+}
+
+impl Ctx {
+    /// The `Ctx` for a run as a role (a schedule; `docs/decisions.md` sections 2.3 and 7.1): no user,
+    /// so `$ctx user` matches nothing; every company in `companies` (sorted, without duplicates), the
+    /// lowest as the current one; `today` and the offset in UTC. `None` when `companies` is empty: a
+    /// stand-in company id would let `!=` and `not_in` on `$ctx company` match rows, so a tenant
+    /// without companies has no role runs. With [`Ctx::for_user`] the only constructor.
+    #[must_use]
+    pub fn role_run(tenant: i64, mut companies: Vec<i64>, today: Date) -> Option<Ctx> {
+        companies.sort_unstable();
+        companies.dedup();
+        let company = *companies.first()?;
+        Some(Ctx {
+            user: None,
+            company,
+            companies,
+            tenant,
+            today,
+            utc_offset_minutes: 0,
+        })
+    }
+
+    /// The `Ctx` for a caller with a user (zn-server builds it from the principal, decisions 7.1):
+    /// `today` and `utc_offset_minutes` in the user's time zone. `None` when `companies` is empty or
+    /// does not hold `company`: a current company the user does not work in, or a stand-in for none,
+    /// would let `$ctx company` reach rows of another company (`!=` and `not_in` most of all), so such
+    /// a caller fails closed. With [`Ctx::role_run`] the only constructor.
+    #[must_use]
+    pub fn for_user(
+        tenant: i64,
+        user: i64,
+        company: i64,
+        companies: Vec<i64>,
+        today: Date,
+        utc_offset_minutes: i16,
+    ) -> Option<Ctx> {
+        if !companies.contains(&company) {
+            return None;
+        }
+        Some(Ctx {
+            user: Some(user),
+            company,
+            companies,
+            tenant,
+            today,
+            utc_offset_minutes,
+        })
+    }
+
+    /// `{"$ctx": "user"}`; `None` for a run as a role.
+    #[must_use]
+    pub fn user(&self) -> Option<i64> {
+        self.user
+    }
+
+    /// `{"$ctx": "company"}`: the company worked in now, always one of [`Ctx::companies`].
+    #[must_use]
+    pub fn company(&self) -> i64 {
+        self.company
+    }
+
+    /// `{"$ctx": "companies"}`: never empty.
+    #[must_use]
+    pub fn companies(&self) -> &[i64] {
+        &self.companies
+    }
+
+    /// `{"$ctx": "tenant"}`.
+    #[must_use]
+    pub fn tenant(&self) -> i64 {
+        self.tenant
+    }
+
+    /// What `{"$date": "today"}` means.
+    #[must_use]
+    pub fn today(&self) -> Date {
+        self.today
+    }
+
+    /// The offset from UTC on `today`, in minutes.
+    #[must_use]
+    pub fn utc_offset_minutes(&self) -> i16 {
+        self.utc_offset_minutes
     }
 }

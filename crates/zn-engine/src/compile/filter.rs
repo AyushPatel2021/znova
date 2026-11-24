@@ -7,7 +7,7 @@ use super::value::Class;
 use super::{CompileError, Compiler, Reader, and};
 use crate::check::code;
 use crate::check::names::list;
-use crate::filter::{Condition, Filter, FilterValue, Op};
+use crate::filter::{Condition, CtxKey, Filter, FilterValue, Op};
 use crate::manifest::FieldKind;
 use crate::physical::{LINK_SOURCE, LINK_TARGET, SYSTEM_COLUMNS};
 use crate::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
@@ -110,9 +110,11 @@ pub(crate) fn col(alias: &Ident, column: Ident) -> Col {
 }
 
 impl<'a> Compiler<'a> {
-    /// Compile a filter declared by module `declared_by` (a record rule, check constraint or
-    /// `immutable_when`) on `model` at [`super::ROOT_ALIAS`]. Declared filters are trusted: no read
+    /// Compile a filter declared by module `declared_by` whose match lets rows in (a record rule or a
+    /// check constraint) on `model` at [`super::ROOT_ALIAS`]. Declared filters are trusted: no read
     /// checks, but they may name only fields of `declared_by` and the modules it lists in `depends`.
+    /// Allow polarity only: with no user a `$ctx user` condition keeps rows out. A filter whose match
+    /// refuses something (`immutable_when`) goes through [`Compiler::denying_filter`].
     ///
     /// # Errors
     /// Every problem found, each with a code and a pointer into the filter.
@@ -122,15 +124,18 @@ impl<'a> Compiler<'a> {
         filter: &Filter,
         declared_by: &str,
     ) -> Result<Cond, Vec<CompileError>> {
-        let cond = self.root_filter(model, filter, Reader::Declared(declared_by));
+        let cond = self.root_filter(model, filter, Reader::Declared(declared_by), false);
         self.finish(cond)
     }
 
+    /// `negated`: compile with flipped polarity, for a filter whose match refuses (see
+    /// [`Compiler::denying_filter`]).
     pub(crate) fn root_filter(
         &mut self,
         model: ModelRef,
         filter: &Filter,
         reader: Reader<'_>,
+        negated: bool,
     ) -> Cond {
         match (self.model(model), self.ident(super::ROOT_ALIAS)) {
             (Some(m), Some(root)) => {
@@ -145,12 +150,13 @@ impl<'a> Compiler<'a> {
                         None,
                     );
                 }
-                self.node(m, &root, filter, "", reader)
+                self.node(m, &root, filter, "", reader, negated)
             }
             _ => Cond::False,
         }
     }
 
+    /// `negated`: whether an odd number of `not`s of this filter enclose `f`.
     pub(crate) fn node(
         &mut self,
         model: &'a Model,
@@ -158,6 +164,7 @@ impl<'a> Compiler<'a> {
         f: &Filter,
         at: &str,
         reader: Reader<'_>,
+        negated: bool,
     ) -> Cond {
         match f {
             Filter::And(items) | Filter::Or(items) => {
@@ -170,7 +177,8 @@ impl<'a> Compiler<'a> {
                     .iter()
                     .enumerate()
                     .map(|(i, item)| {
-                        self.node(model, alias, item, &format!("{at}/{key}/{i}"), reader)
+                        let at = format!("{at}/{key}/{i}");
+                        self.node(model, alias, item, &at, reader, negated)
                     })
                     .collect();
                 match (key, parts.len()) {
@@ -183,13 +191,14 @@ impl<'a> Compiler<'a> {
             }
             // Two-valued: the renderer emits `(inner) IS NOT TRUE`, so rows where `inner` is unknown
             // (a null compared) match the negation.
-            Filter::Not(inner) => Cond::Not(Box::new(self.node(
-                model,
-                alias,
-                inner,
-                &format!("{at}/not"),
-                reader,
-            ))),
+            Filter::Not(inner) => {
+                let at = format!("{at}/not");
+                match self.node(model, alias, inner, &at, reader, !negated) {
+                    Cond::True => Cond::False,
+                    Cond::False => Cond::True,
+                    other => Cond::Not(Box::new(other)),
+                }
+            }
             Filter::Cond(c) => {
                 let segments: Vec<&str> = c.path.split('.').collect();
                 let w = Walk { c, at, reader };
@@ -203,7 +212,11 @@ impl<'a> Compiler<'a> {
                     );
                     return Cond::False;
                 }
-                self.path(model, alias, &segments, w)
+                let cond = self.path(model, alias, &segments, w);
+                if self.ctx.user.is_none() && names_user(&c.value) {
+                    return no_user(negated);
+                }
+                cond
             }
         }
     }
@@ -428,6 +441,24 @@ impl<'a> Compiler<'a> {
             found
         }
     }
+
+    /// Compile a filter declared by module `declared_by` whose match refuses something
+    /// (`immutable_when`: matching rows cannot change), like [`Compiler::filter`] but with flipped
+    /// polarity: with no user a `$ctx user` condition compiles so that it matches (`TRUE` outside
+    /// any `not`), so a run as a role is refused wherever some user might be. Every deny-meaning
+    /// filter goes through here.
+    ///
+    /// # Errors
+    /// Every problem found, each with a code and a pointer into the filter.
+    pub fn denying_filter(
+        &mut self,
+        model: ModelRef,
+        filter: &Filter,
+        declared_by: &str,
+    ) -> Result<Cond, Vec<CompileError>> {
+        let cond = self.root_filter(model, filter, Reader::Declared(declared_by), true);
+        self.finish(cond)
+    }
 }
 
 pub(crate) fn exists(table: &Ident, alias: &Ident, join: Vec<(Col, Col)>, filter: Cond) -> Cond {
@@ -451,4 +482,20 @@ fn and_into_exists(cond: Cond, extra: Cond) -> Cond {
         Cond::Not(inner) => Cond::Not(Box::new(and_into_exists(*inner, extra))),
         other => other,
     }
+}
+
+/// Whether a condition's value is, or lists, `$ctx user`.
+fn names_user(v: &FilterValue) -> bool {
+    match v {
+        FilterValue::Ctx(CtxKey::User) => true,
+        FilterValue::List(items) => items.iter().any(names_user),
+        _ => false,
+    }
+}
+
+/// A condition on `$ctx user` when there is no user (a run as a role): it never lets a row in, so
+/// `False`, or `True` where an odd number of `not`s enclose it and turn it into `False`. Bound as a
+/// value instead, `!=`, `not_in` and `not` would match rows (`not` renders `IS NOT TRUE`).
+fn no_user(negated: bool) -> Cond {
+    if negated { Cond::True } else { Cond::False }
 }

@@ -261,7 +261,8 @@ pub struct Capabilities {
     /// Projected to the analytics store when one is configured.
     #[serde(default, skip_serializing_if = "is_false")]
     pub analytics: bool,
-    /// Rows cannot change once `immutable_when` holds (e.g. posted entries).
+    /// Rows cannot change once `immutable_when` holds (e.g. posted entries). Its match refuses, so it
+    /// compiles through `Compiler::denying_filter`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub immutable_when: Option<Filter>,
 }

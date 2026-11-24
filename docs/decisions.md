@@ -438,6 +438,21 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   `= null` "has none"; `contains`/`starts_with` escape `%`, `_` and `\` and render with `ESCAPE '\'`;
   `$date` is `today[+|-]<n><d|w|m|y>` and months clamp to the month end; a date (or `$date`) compared
   with a datetime means that whole day in the user's time zone (`=` is `[midnight, next midnight)`).
+  With no user (`Ctx.user` is `None`: a job or schedule run as a role, section 7.1) a condition
+  comparing with `$ctx user`, or a list holding it, binds no value and fails closed whatever its
+  operator. In a filter whose match lets rows in (record rules, check constraints, caller filters;
+  `Compiler::filter` and `scope`) it compiles to `FALSE`, and to `TRUE` under an odd number of
+  `not`s so that the negation is `FALSE`. A filter whose match refuses (`immutable_when`: matching
+  rows cannot change) compiles with flipped polarity through `Compiler::denying_filter`, so there the
+  condition matches and the row stays refused; every deny-meaning filter goes through that entry.
+  Inside `and`/`or` the condition is that constant, and `not` of a constant folds to the other one.
+  The path is still checked, so the errors are those a user would get. Record rules compile from
+  their own root, so a caller's `not` around a path never flips the rules that cut its related rows.
+  Reason: binding a stand-in id (0) or SQL null would let `!=`, `not_in` and `not` (`IS NOT TRUE`)
+  match rows, widening access (rules 9 and 10). A record rule or allowing declared filter without a
+  user never matches a row that some user would not match, and a denying one refuses every row some
+  user is refused; a caller's own filter is not a boundary and stays inside the role's rows (a
+  related row the role cannot read compares as empty, as for any caller).
   Sorts put nulls last and always end in `id`. Caller filters are capped (200 nodes, 1000 values per
   list, 5000 in total) so a statement stays far below Postgres' 65535 parameters.
 - **Visibility:** a module references models, roles and fields of its own and of the modules it lists
@@ -809,7 +824,17 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   section 2.1). Every channel
   (HTTP, MCP, chat, jobs) builds one before touching data, and every read or write goes through
   `zn_engine::compile::Compiler::scope` with the principal's role set and the `Ctx` built from it.
-  Nothing else may construct a `Ctx` for a caller.
+  Nothing else may construct a `Ctx` for a caller. A principal always has a user; `Ctx.user` is
+  `Option<i64>` because a run as a role (a schedule) has none, and then `$ctx user` matches nothing
+  (filter semantics in section 4). `Ctx` is sealed: its fields are private to zn-engine, read through
+  accessors, and it has exactly two constructors, both failing closed with `None`:
+  `Ctx::for_user(tenant, user, company, companies, today, utc_offset_minutes)` (the server's caller,
+  from the principal; `None` when `company` is not in `companies`, which also refuses an empty list)
+  and `Ctx::role_run(tenant, companies, today)` (zn-jobs; no user, the companies sorted and
+  deduplicated with the lowest as the current one, `today` and the offset in UTC; `None` for an empty
+  list). A server caller whose `Ctx` cannot be built is not signed in (`ZN-H401`, logged). Reason: a
+  stand-in or stray company would let `!=` and `not_in` on `$ctx company` reach other companies' rows,
+  as a stand-in user would on `$ctx user`; a struct literal could skip either check.
 - **Users and roles are business data in module `base`** (`base:user`, `base:role`, user-role links).
   `zn_auth::PrincipalSource` is the seam: given (tenant, user id) it returns the role ids, companies,
   current company and time zone. The server implements it from the principal declaration below, never from
