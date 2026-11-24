@@ -665,6 +665,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   role model are refused: users come from tenant bootstrap, role records from the install step. Reason:
   reference data (currencies, countries, units) must reach every tenant and follow corrections in later
   releases without overwriting what a tenant changed; per-field tracking is what tells the two apart.
+  Base's shipped countries, currencies and languages come from Unicode CLDR (`Unicode-3.0`), so display
+  names follow CLDR (for example "St. Lucia", "Côte d’Ivoire"), except the readable overrides listed in
+  DEPENDENCIES.md "Data sources".
   Data is not part of the manifest: `modules/data_check.ts` checks the files against the compiled
   manifest and the module's logic constraints today; moving that check into `zn-build` or `zn check` is
   a follow-up. The loader is a follow-up of `crates/zn-install`.
