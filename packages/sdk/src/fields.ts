@@ -55,6 +55,26 @@ type DateTraits = Shape<string, EqOp | OrderOp | ListOp, DateValue>;
 type RefTraits = Shape<number, EqOp | ListOp, CtxValue, CtxList, true>;
 /** Only `= null` / `!= null` (has a value or not). */
 type PresenceTraits<R extends boolean = false> = Shape<never, EqOp, never, never, R>;
+/** A record id held in a system column: compared like a reference, but a path never continues past it. */
+type IdTraits = Shape<number, EqOp | ListOp, CtxValue, CtxList>;
+
+/**
+ * The system columns a filter may name besides the model's fields, typed as the engine classes them
+ * (`SYSTEM` in `crates/zn-engine/src/compile/filter.rs`); `tenant_id` is structural and never named.
+ * Every table has them, so they are valid on every model, including a `modelRef`.
+ */
+export interface SystemColumns {
+  /** The record's own id: `cond("id", "in", ctx("companies"))` on a company model. */
+  readonly id: FieldDef<IdTraits>;
+  /** Counts the record's writes. */
+  readonly version: FieldDef<NumberTraits<number>>;
+  readonly created_at: FieldDef<DateTraits>;
+  readonly updated_at: FieldDef<DateTraits>;
+  /** The id of the user who created the record. */
+  readonly created_by: FieldDef<IdTraits>;
+  /** The id of the user who last wrote the record. */
+  readonly updated_by: FieldDef<IdTraits>;
+}
 
 /** Batch compute: an exported function of the module's logic and the field paths that trigger it. */
 export interface ComputeOptions {

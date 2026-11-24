@@ -6,11 +6,12 @@
 //
 // `cond` infers the model from the type the filter is expected to have: a model's `constraints`, a
 // record `rule(Model, ...)`, or an annotation such as `const open: Filter<typeof Lead.fields>`. Paths and
-// values are then checked against that model's fields; dotted paths through references (`customer.name`)
-// are accepted and checked by `zn check`.
+// values are then checked against that model's fields and the system columns every table has (`id`,
+// `created_at`, ...: `SystemColumns`); dotted paths through references (`customer.name`) are accepted and
+// checked by `zn check`.
 
 import { DefinitionError } from "./errors.ts";
-import type { AnyFields, Traits, TraitsOf } from "./fields.ts";
+import type { AnyFields, SystemColumns, Traits, TraitsOf } from "./fields.ts";
 
 export type EqOp = "=" | "!=";
 export type OrderOp = "<" | "<=" | ">" | ">=";
@@ -60,9 +61,16 @@ declare const looseKey: unique symbol;
 
 type FieldNames<F> = keyof F & string;
 type Traversable<F> = { [K in FieldNames<F>]: TraitsOf<F[K]>["traverse"] extends true ? K : never }[FieldNames<F>];
+type SystemName = keyof SystemColumns & string;
+/** A field of the model or a system column (fields never take a system column's name). */
+type Named<F> = FieldNames<F> | SystemName;
+type DefAt<F, P> = P extends FieldNames<F> ? F[P] : P extends SystemName ? SystemColumns[P] : never;
 
 /** A field of the model, or a dotted path through one of its references. */
 export type Path<F> = F extends LooseFields ? string : FieldNames<F> | `${Traversable<F>}.${string}`;
+
+/** What a filter may name: a `Path`, or a system column of the model (`id`, `created_at`, ...). */
+export type FilterPath<F> = F extends LooseFields ? string : Path<F> | SystemName;
 
 type LooseValue<O extends Op> = O extends ListOp
   ? readonly (Scalar | CtxValue | DateValue)[] | CtxList
@@ -81,16 +89,16 @@ type ValueByOp<T extends Traits, O extends Op> = O extends EqOp
       : string;
 
 /** Operators valid at `P`. */
-export type OpAt<F, P> = P extends FieldNames<F> ? TraitsOf<F[P]>["ops"] : Op;
+export type OpAt<F, P> = P extends Named<F> ? TraitsOf<DefAt<F, P>>["ops"] : Op;
 
 /** The value `cond(P, O, value)` accepts. */
-export type ValueAt<F, P, O extends Op> = P extends FieldNames<F> ? ValueByOp<TraitsOf<F[P]>, O> : LooseValue<O>;
+export type ValueAt<F, P, O extends Op> = P extends Named<F> ? ValueByOp<TraitsOf<DefAt<F, P>>, O> : LooseValue<O>;
 
 const PATH = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$/;
 const DATE = /^today(?:[+-][1-9][0-9]*[dwmy])?$/;
 
-/** `[path, op, value]`: compare a field (or a path through references) with a value. */
-export function cond<F extends AnyFields, const P extends Path<F>, const O extends OpAt<F, P>>(
+/** `[path, op, value]`: compare a field, a system column or a path through references with a value. */
+export function cond<F extends AnyFields, const P extends FilterPath<F>, const O extends OpAt<F, P>>(
   path: P,
   op: O,
   value: ValueAt<F, P, O>,

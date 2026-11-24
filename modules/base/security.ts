@@ -1,4 +1,4 @@
-import { allow, cond, ctx, defineRole, defineSecurity, modelRef, rule } from "@znova/sdk";
+import { allow, cond, ctx, defineRole, defineSecurity, rule } from "@znova/sdk";
 
 import { Company } from "./models/company.ts";
 import { Country } from "./models/country.ts";
@@ -16,10 +16,6 @@ export const Admin = defineRole("base:admin", {
   help: "Manages users, their roles and companies, and the shared reference data",
   implies: [BaseUser],
 });
-
-// The filter names the system column `id`, which typed paths do not offer, so the rule names the model by
-// id (`zn check` checks the path).
-const CompanyById = modelRef("base:company");
 
 const REFERENCE_DATA = [Currency, Country, Language, Unit, UnitCategory] as const;
 
@@ -40,7 +36,10 @@ export default defineSecurity({
     allow(UserPreference, BaseUser, { read: true, create: true, update: true, delete: true }),
   ],
   rules: [
-    rule(CompanyById, { name: "member_companies", roles: [BaseUser], ops: { read: true }, filter: cond("id", "in", ctx("companies")) }),
+    // The membership rules (member_companies and colleagues) name only BaseUser. Admin holds the same rights with no grant rule of its own,
+    // and a role with the right and no grant rule sees every row, so administrators reach every company
+    // and user of the tenant (decisions 7.1, account-wide; never add Admin to these rules).
+    rule(Company, { name: "member_companies", roles: [BaseUser], ops: { read: true }, filter: cond("id", "in", ctx("companies")) }),
     rule(User, { name: "colleagues", roles: [BaseUser], ops: { read: true }, filter: cond("companies", "in", ctx("companies")) }),
     rule(UserPreference, {
       name: "own_preferences",

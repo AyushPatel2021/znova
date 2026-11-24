@@ -46,6 +46,16 @@ export const typed: readonly Filter<LeadFields>[] = [
   cond("active", "=", true),
   and(cond("name", "!=", null), not(cond("state", "=", "lost"))),
   and(),
+  cond("id", "in", ctx("companies")),
+  cond("id", "=", ctx("user")),
+  cond("id", "not_in", [1, 2]),
+  cond("version", ">", 3),
+  cond("created_at", ">=", date("today-7d")),
+  cond("updated_at", "<", "2026-01-31T00:00:00Z"),
+  cond("created_by", "=", ctx("user")),
+  cond("updated_by", "!=", null),
+  cond("owner.id", "=", ctx("user")),
+  cond("owner.created_at", ">", date("today")),
 ];
 
 export const wrong: readonly Filter<LeadFields>[] = [
@@ -71,6 +81,20 @@ export const wrong: readonly Filter<LeadFields>[] = [
   cond("closed_on", "<", date("yesterday")),
   // @ts-expect-error nested mistakes are caught too
   and(cond("state", "=", "won"), not(cond("fee", "=", true))),
+  // @ts-expect-error an id is compared, not ordered
+  cond("id", ">", 3),
+  // @ts-expect-error an id is a number
+  cond("id", "=", "3"),
+  // @ts-expect-error a date placeholder on an id
+  cond("created_by", "=", date("today")),
+  // @ts-expect-error no path continues past a system column
+  cond("created_by.name", "=", "x"),
+  // @ts-expect-error tenant_id is structural, never named
+  cond("tenant_id", "=", 1),
+  // @ts-expect-error the SDK types ints without $ctx, like f.int
+  cond("version", "=", ctx("user")),
+  // @ts-expect-error text operators do not apply to datetimes
+  cond("created_at", "contains", "2026"),
 ];
 
 defineModel(
@@ -112,3 +136,8 @@ rule(Lead, { name: "own", ops: { read: true }, filter: cond("owner", "=", ctx("u
 // @ts-expect-error a rule filter names fields of its model
 rule(Lead, { name: "own", ops: { read: true }, filter: cond("customer", "=", ctx("user")) });
 rule(modelRef("contacts:contact"), { name: "any", ops: { read: true }, filter: cond("company.name", "=", "x") });
+rule(Lead, { name: "members", ops: { read: true }, filter: cond("id", "in", ctx("companies")) });
+// System columns are typed on a model of another module too.
+rule(modelRef("contacts:contact"), { name: "mine", ops: { read: true }, filter: cond("created_by", "=", ctx("user")) });
+// @ts-expect-error even through modelRef, an id is compared, not searched
+rule(modelRef("contacts:contact"), { name: "bad", ops: { read: true }, filter: cond("id", "contains", "1") });

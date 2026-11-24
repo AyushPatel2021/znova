@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { and, cond, ctx, date, type Filter, type FilterJson, type LooseFields, not, or } from "../src/index.ts";
+import { and, cond, ctx, date, defineModel, f, type Filter, type FilterJson, type LooseFields, not, or, type SystemColumns } from "../src/index.ts";
+import { SYSTEM_COLUMNS } from "../src/model.ts";
 import { readJson, SPEC } from "./helpers.ts";
 
 type Any = Filter<LooseFields>;
@@ -57,4 +58,33 @@ test("runtime checks match the engine's parser", () => {
   for (const [fn, message] of cases) {
     assert.throws(fn, message);
   }
+});
+
+test("typed paths offer exactly the system columns a filter may name", () => {
+  // Exhaustive by type: a column added to or missing from `SystemColumns` fails the typecheck here.
+  const offered: { readonly [K in keyof SystemColumns]: true } = {
+    id: true,
+    version: true,
+    created_at: true,
+    updated_at: true,
+    created_by: true,
+    updated_by: true,
+  };
+  assert.deepEqual(
+    Object.keys(offered),
+    SYSTEM_COLUMNS.filter((column) => column !== "tenant_id"),
+  );
+});
+
+test("a typed filter on a system column writes the plain condition", () => {
+  const Team = defineModel("crm:team", { label: "Team", help: "A group of people", fields: { name: f.string({ help: "Name", pii: false }) } });
+  const members: Filter<typeof Team.fields> = cond("id", "in", ctx("companies"));
+  const recent: Filter<typeof Team.fields> = and(cond("created_at", ">=", date("today-7d")), cond("created_by", "=", ctx("user")));
+  assert.deepEqual(members.ast, ["id", "in", { $ctx: "companies" }]);
+  assert.deepEqual(recent.ast, {
+    and: [
+      ["created_at", ">=", { $date: "today-7d" }],
+      ["created_by", "=", { $ctx: "user" }],
+    ],
+  });
 });

@@ -82,7 +82,7 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    Module base follow-ups (#20; the shipped data comes from Unicode CLDR 49.0.0 since #24, 66a0154,
    notice in `modules/base/NOTICE`; the shipped-data loader and `zn_module_data` are done, row above):
    a zn-install trial-load test over modules/* that also calls base's logic in QuickJS (`companyAllowed`
-   with nested companies, `currentUser` with a user id above 2^53); the SDK typed `id` path; self-service company and time
+   with nested companies, `currentUser` with a user id above 2^53); self-service company and time
    zone switch limited to the caller's own row; a tenant default language and readable recipient language
    for documents and mail; field-level read for a colleague's login.
 2. Server follow-ups from the PR #6 review: the uncapped count pulls up to 10,000 ids to the server
@@ -144,9 +144,7 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    `companies`, and its credential with `Auth::set_password`; that user sets the others through `POST .../records/{id}/password`).
    Module `base` is done (row above). Its follow-ups: move the data-file checks of `modules/data_check.ts`
    into `zn-build` or `zn check`; when the `zn` CLI gets `zn check` and `zn test`, its builder may switch
-   CI from `crates/zn-engine/tests/modules.rs` and the node:test logic tests to them; the SDK's typed
-   filter paths do not offer the system column `id`, so `modules/base/security.ts` names the company model
-   with `modelRef` for its `id in $ctx companies` rule (an SDK contract change for the lead); guard
+   CI from `crates/zn-engine/tests/modules.rs` and the node:test logic tests to them; guard
    `created_by`/`updated_by` like refs now that `base:user` has read rules (Next item 2): every
    reference model shows admin user ids to `base:user` callers who cannot read those users (rule 9),
    so keep it high. Also: `zn_install::bundle::check` trial-loads every bundle at install (a local
@@ -161,9 +159,17 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    caller's own row and to `$ctx companies`, or the current company kept per session); field-level
    read for a colleague's `login` (pii, shown to every `base:user` by the colleagues rule). Decided in
    the review: admins hold no rights on other users' `user_preference` (a user's workspace is theirs;
-   deleting the user cascades). Administrators are account-wide (decisions 7.1, owner 2026-11-22):
-   prove with a test that `base:admin` reads and writes every company and user of the tenant whatever
-   its own `companies` (the membership rules in `modules/base/security.ts` name only `base:user`).
+   deleting the user cascades). Done (#29): typed filter paths offer the system
+   columns the engine filters on (`id`, `version`, `created_at`, `updated_at`, `created_by`,
+   `updated_by`; SDK `SystemColumns`, `FilterPath`), so base's `member_companies` rule is typed on
+   `Company` without `modelRef` (compiled manifest unchanged); administrators are account-wide
+   (decisions 7.1) without a rule of their own: `base:admin` holds the read right on companies and
+   users with no grant rule, so `rules_at` in `crates/zn-engine/src/compile/access.rs` gives it every
+   row, proven by `base_access_matches_decisions` in `crates/zn-engine/tests/modules.rs` (TRUE for
+   every operation). Follow-ups of #29: typed `order` terms on system columns (the engine accepts
+   `created_at` and the others; the SDK's `OrderTerm` and its `known("order")` check do not yet); a
+   test tying the SDK's system-column classes to the engine's `SYSTEM` classes; system columns in
+   `Path` for logic `reads` and compute `depends` (zn check accepts them there, embed rejects them).
 4. Batch D: platform (jobs, files, mail, PDF, sequences, money/i18n, audit/history, webhooks, search
    providers for the launcher, AI + MCP).
 5. Design prototype (alongside backend work, branch `design/desktop-prototype`): the home is built per docs/design.md (owner photo, liquid glass, minimal clock, desktop-style dock, light/dark sheets); the logo is parked. Views are now "structure plus templates" and reports/mail are recorded in decisions (owner, 2026-11-22).
