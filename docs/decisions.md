@@ -632,8 +632,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     dev build applied. `load_registry` refuses a dev build on a database not flagged `dev` (`ZN-H436`)
     and serves it on a dev database with a `ZN-E186` warning; every registry warning is logged.
   - **Per tenant, as the application role** (row-level security on, section 5 above): role records
-    (section 7.1), then for each module whose manifest changed for the tenant its stored computes
-    (section 2.2), then its `zn_module` record. A stored compute of any module that reads a field a due
+    (section 7.1), then shipped data (below, "Shipped data": one transaction per module), then for
+    each module whose manifest changed for the tenant its stored computes (section 2.2), then its
+    `zn_module` record. A stored compute of any module that reads a field a due
     compute writes (directly or through a path) is due too, and computes run in dependency order (a
     compute after every due compute whose fields it reads); every module is recorded only after all of
     them ran, so a stopped run recomputes the same set again. A module the tenant had and the target lacks
@@ -644,8 +645,12 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     values that differ are written; decimals compare by value). The step key includes the SHA-256 of
     the whole target (every module with its manifest's SHA-256), so progress toward another target is
     never reused. Computes receive empty
-    params; framework writes leave `version`, `updated_at` and `updated_by` alone (no user changed the
-    record). A logic constraint added by an upgrade checks no existing row.
+    params; recompute writes leave `version`, `updated_at` and `updated_by` alone (no user changed the
+    record). Shipped-data updates are the exception (re-decided 2026-11-24, PR #27): they bump
+    `version`, set `updated_at` and clear `updated_by`. Reason: a shipped update changes a value a
+    user can see and may be editing, so an edit begun before the upgrade must fail on `version`
+    instead of silently overwriting the new shipment; a recompute only rewrites what follows from the
+    record's own values. A logic constraint added by an upgrade checks no existing row.
   - Codes `ZN-M070`-`ZN-M087`.
 - **Shipped data** (2026-11-22, agreed between module `base` and the install executor). A module ships
   records in `data/*.json` (and `demo/*.json`, installed only with `--demo`) in the format of
@@ -669,8 +674,19 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   names follow CLDR (for example "St. Lucia", "Côte d’Ivoire"), except the readable overrides listed in
   DEPENDENCIES.md "Data sources".
   Data is not part of the manifest: `modules/data_check.ts` checks the files against the compiled
-  manifest and the module's logic constraints today; moving that check into `zn-build` or `zn check` is
-  a follow-up. The loader is a follow-up of `crates/zn-install`.
+  manifest and the module's logic constraints at build time, and `zn-install` (`zn_install::shipped`)
+  runs the same checks again at install before anything is applied (`ZN-M088`), then loads per tenant
+  (`ZN-M089` a broken logic constraint rolls the module's records back for that tenant, `ZN-M090` the
+  database refuses a record); moving the build-time check into `zn-build` or `zn check` is a
+  follow-up. Shipped keys are permanent: a record is never re-keyed (structure.md section 3), since a
+  new key is a new record and the old one is retired, not renamed.
+  - **A tenant's failed shipped data stops only that tenant** (lead, 2026-11-24; owner may override;
+    implemented in a follow-up PR). A `ZN-M089`/`ZN-M090` for one tenant is recorded for that tenant
+    with its code and the run carries on with the others; the server starts and holds only that
+    tenant, whose requests are refused with a clear code until an operator fixes the data and runs the
+    install again; every other tenant serves. Reason: shipped data meets each tenant's own records, so
+    one tenant's conflicting data (a currency created by hand before the release shipped it) must not
+    stop an upgrade, or the server start, for every tenant after it in the walk.
 
 ## 6. AI
 
@@ -864,12 +880,17 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   mark a record retired, so the record itself does not show it; it simply grants nothing. The writes
   leave `version` and the `created_*`/`updated_*` columns to their defaults.
 - **Install tables** (`crates/zn-install`, framework migrations `install-0001-release`,
-  `install-0002-module`, applied after the server's and zn-auth's lists): the control tables
+  `install-0002-module`, `install-0003-data`, applied after the server's and zn-auth's lists): the control tables
   `zn_schema_release` and `zn_flag` (section 5), and the tenant tables `zn_module (tenant_id, module)`
   (`version`, `manifest_sha256` of the manifest as installed, `installed`: the tenant's record of the
   manifest, `logic_sha256`, `installed_at`) and `zn_module_step (tenant_id, module, step)` (`cursor`:
-  the last id a running data step finished). Both tenant tables have an `id` identity column for the
-  query model, force row-level security and grant DML to the application role.
+  the last id a running data step finished), and `zn_module_data (tenant_id, module, model, key)`
+  (section 5 "Shipped data": `model` the model's stable id, so a renamed model keeps its records;
+  `kind` `data` or `demo`; `record` the record's id; `shipped` the values last shipped by field stable
+  id, in the file's encoding, keeping a field's last value while a release leaves it out;
+  `retired_at` set once the key left the files, the record stays; `loaded_at`). The tenant tables
+  have an `id` identity column for the query model, force row-level security and grant DML to the
+  application role.
 - **The migration lock waits by polling** (2026-11-22): `pg_try_advisory_lock` every 50 ms, doubling up to
   1 s, instead of a blocking `pg_advisory_lock`. Reason: a blocking wait is a running statement with a
   snapshot, and the holder's `CREATE INDEX CONCURRENTLY` waits for every older snapshot, so two runners

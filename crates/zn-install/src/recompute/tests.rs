@@ -33,52 +33,101 @@ fn manifest(total_depends: &[&str], with_new: bool) -> Manifest {
     serde_json::from_value(value).unwrap_or_else(|e| panic!("{e}"))
 }
 
-fn names(groups: &[Group]) -> Vec<(String, String, Vec<String>)> {
-    groups
-        .iter()
-        .map(|g| (g.model.clone(), g.function.clone(), g.fields.clone()))
-        .collect()
+fn pairs(due: &BTreeSet<(String, String)>) -> Vec<(&str, &str)> {
+    due.iter().map(|(m, f)| (m.as_str(), f.as_str())).collect()
 }
 
 #[test]
 fn a_new_module_or_new_logic_recomputes_every_stored_compute() {
     let target = manifest(&["amount"], false);
-    let all = groups(&target, None, false);
+    let all = due_fields(&target, None, false);
     assert_eq!(
-        names(&all),
-        [
-            ("demo:item".into(), "sum".into(), vec!["total".into()]),
-            ("other:thing".into(), "score".into(), vec!["score".into()]),
-        ],
+        pairs(&all),
+        [("demo:item", "total"), ("other:thing", "score")],
         "live computes are never stored"
     );
-    assert_eq!(groups(&target, Some(&target), true).len(), 2);
+    assert_eq!(due_fields(&target, Some(&target), true).len(), 2);
     assert!(
-        groups(&target, Some(&target), false).is_empty(),
+        due_fields(&target, Some(&target), false).is_empty(),
         "nothing changed"
     );
 }
 
 #[test]
-fn a_changed_or_added_compute_recomputes_its_whole_group() {
+fn only_a_changed_or_added_compute_is_due() {
     let before = manifest(&["amount"], false);
     let changed = manifest(&["amount", "id"], false);
-    let due = groups(&changed, Some(&before), false);
     assert_eq!(
-        names(&due),
-        [("demo:item".into(), "sum".into(), vec!["total".into()])]
+        pairs(&due_fields(&changed, Some(&before), false)),
+        [("demo:item", "total")]
     );
-    assert_eq!(due[0].depends, ["amount", "id"]);
     let added = manifest(&["amount"], true);
-    let due = groups(&added, Some(&before), false);
     assert_eq!(
-        names(&due),
-        [(
-            "demo:item".into(),
-            "sum".into(),
-            vec!["total".into(), "double".into()]
-        )],
-        "the result holds every field naming the function"
+        pairs(&due_fields(&added, Some(&before), false)),
+        [("demo:item", "double")]
     );
-    assert_eq!(due[0].depends, ["amount"]);
+}
+
+/// The spec examples: `sales:order_line.amount` (`lineAmount`) and `sales:order.total`
+/// (`orderTotal`, through `lines.amount`).
+fn examples() -> Registry {
+    let texts = [
+        include_str!("../../../../spec/examples/base/dist/manifest.json"),
+        include_str!("../../../../spec/examples/contacts/dist/manifest.json"),
+        include_str!("../../../../spec/examples/sales/dist/manifest.json"),
+    ];
+    let manifests: Vec<Manifest> = texts
+        .iter()
+        .map(|t| serde_json::from_str(t).unwrap_or_else(|e| panic!("{e}")))
+        .collect();
+    Registry::load(&manifests, &zn_engine::physical::Catalog::default())
+        .unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn functions(registry: &Registry, plan: &Plan, order: &[Due]) -> Vec<String> {
+    order
+        .iter()
+        .map(|d| {
+            let model = registry.get(d.model).map_or("?", |m| m.id.as_str());
+            let function = d.group(plan).map_or("?", |g| g.function.as_str());
+            format!("{model} {function}")
+        })
+        .collect()
+}
+
+fn due(pairs: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+    pairs
+        .iter()
+        .map(|(m, f)| ((*m).to_owned(), (*f).to_owned()))
+        .collect()
+}
+
+#[test]
+fn a_due_compute_makes_what_reads_it_through_a_path_due_and_runs_first() {
+    let registry = examples();
+    let plan = Plan::new(&registry);
+    let order = schedule(&registry, &plan, &due(&[("sales:order_line", "amount")]));
+    assert_eq!(
+        functions(&registry, &plan, &order),
+        ["sales:order_line lineAmount", "sales:order orderTotal"]
+    );
+    // Due in the other order, the line still runs before the order total that reads it.
+    let both = due(&[("sales:order", "total"), ("sales:order_line", "amount")]);
+    let order = schedule(&registry, &plan, &both);
+    assert_eq!(
+        functions(&registry, &plan, &order),
+        ["sales:order_line lineAmount", "sales:order orderTotal"]
+    );
+    let alone = schedule(&registry, &plan, &due(&[("sales:order", "total")]));
+    assert_eq!(
+        functions(&registry, &plan, &alone),
+        ["sales:order orderTotal"],
+        "nothing reads the order total"
+    );
+    assert_eq!(schedule(&registry, &plan, &BTreeSet::new()), []);
+    assert_eq!(
+        schedule(&registry, &plan, &due(&[("sales:order", "number")])),
+        [],
+        "a field no compute writes"
+    );
 }

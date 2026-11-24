@@ -5,6 +5,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{Result, Shop, database, run};
 use zn_install::InstallError;
 use zn_sql::admin::Admin;
@@ -115,5 +117,64 @@ async fn concurrent_runs_apply_the_plan_once() -> Result {
     assert_eq!(recorded, 1, "the second runner found the release in place");
     let m = Migrator::connect(t.owner_url(), 2000).await?;
     assert_eq!(m.latest_releases(5).await?.len(), 1);
+    Ok(())
+}
+
+/// Runs the executor for both tenants with `retry`, cut off after a minute.
+async fn run_with(
+    executor: &zn_install::Executor,
+    modules: &[zn_install::Module],
+    retry: zn_install::Retry,
+) -> Result<std::result::Result<zn_install::Outcome, InstallError>> {
+    let options = zn_install::Options {
+        retry,
+        ..zn_install::Options::default()
+    };
+    let ran = executor.run(modules, &[common::T1, common::T2], &options);
+    Ok(tokio::time::timeout(Duration::from_secs(60), ran)
+        .await
+        .map_err(|_| "the run waited on the lock instead of timing out")?)
+}
+
+#[tokio::test]
+async fn a_step_whose_table_is_busy_is_tried_again_until_the_lock_is_free() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    run(&executor, &path.shop(Shop::V1)?).await?;
+    let v2 = path.shop(Shop::V2)?;
+    // Another session holds the item table, so the step that adds `item.note` cannot get its lock.
+    let holder = Admin::connect(t.owner_url()).await?;
+    holder
+        .script("BEGIN; LOCK TABLE shop_item IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    let once = zn_install::Retry {
+        attempts: 1,
+        ..zn_install::Retry::DEFAULT
+    };
+    match run_with(&executor, &v2, once).await? {
+        Err(InstallError::Db { step, error }) => {
+            assert_eq!(error.sqlstate(), Some("55P03"), "{step}: {error}");
+        }
+        other => return Err(format!("expected a busy lock, got {other:?}").into()),
+    }
+    // With tries left, the step waits out the holder, which lets go after a few lock timeouts.
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(
+            u64::from(zn_install::LOCK_TIMEOUT_MS) * 2,
+        ))
+        .await;
+        holder.script("COMMIT").await
+    };
+    let patient = zn_install::Retry {
+        attempts: 30,
+        first_delay: Duration::from_millis(50),
+        max_delay: Duration::from_millis(200),
+    };
+    let (ran, released) = tokio::join!(run_with(&executor, &v2, patient), release);
+    released?;
+    let outcome = ran??;
+    assert!(outcome.release.is_some(), "the upgrade finished");
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner.script("SELECT note FROM shop_item LIMIT 0").await?;
     Ok(())
 }

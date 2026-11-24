@@ -7,15 +7,11 @@
 //! owner (`server-0001-tenants`, `auth-0001-credential`).
 
 use std::fmt;
-use std::time::Duration;
 
 use zn_sql::DbError;
 use zn_sql::IdentError;
 use zn_sql::control::{self, Migrator};
 use zn_sql::ddl::{AppRole, FrameworkMigration};
-
-/// SQLSTATE `lock_not_available`: a table lock was not granted within `lock_timeout`.
-const LOCK_BUSY: &str = "55P03";
 
 /// `lock_timeout` of every DDL statement: the schema planner's (`zn_schema::LOCK_TIMEOUT_MS`), so both
 /// wait and fail the same way.
@@ -88,33 +84,10 @@ pub fn pending<'a>(
     Ok(out)
 }
 
-/// How often an entry that could not get its table locks in time (`55P03`) is tried again: busy
-/// tables are waited out in short tries instead of one long lock queue that blocks every request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Retry {
-    /// Tries in all, at least one.
-    pub attempts: u32,
-    /// The wait after the first failed try; doubled after each, up to `max_delay`.
-    pub first_delay: Duration,
-    pub max_delay: Duration,
-}
-
-impl Retry {
-    /// Ten tries over about half a minute.
-    pub const DEFAULT: Self = Self {
-        attempts: 10,
-        first_delay: Duration::from_millis(250),
-        max_delay: Duration::from_secs(5),
-    };
-
-    /// The wait after failed try number `n` (from 0).
-    #[must_use]
-    pub fn delay(&self, n: u32) -> Duration {
-        self.first_delay
-            .saturating_mul(2u32.saturating_pow(n))
-            .min(self.max_delay)
-    }
-}
+/// How often an entry that could not get its table locks in time (`55P03`) or lost a deadlock
+/// (`40P01`) is tried again: busy tables are waited out in short tries instead of one long lock queue
+/// that blocks every request. The install executor's policy, so both runners retry alike.
+pub use zn_install::Retry;
 
 /// Applies the pending entries of `lists` on the owner connection at `url`; returns their ids.
 ///
@@ -163,9 +136,9 @@ async fn apply_locked(
             // A failed entry left nothing behind, or resumes where it stopped, so it can run again.
             match m.apply(entry).await {
                 Ok(()) => break,
-                Err(error) if tried + 1 < retry.attempts && error.sqlstate() == Some(LOCK_BUSY) => {
+                Err(error) if retry.again(tried, &error) => {
                     let wait = retry.delay(tried);
-                    tracing::warn!(id = entry.id, ?wait, "tables busy; trying again");
+                    tracing::warn!(id = entry.id, ?wait, %error, "tables busy or deadlocked; trying again");
                     tokio::time::sleep(wait).await;
                     tried += 1;
                 }
@@ -189,18 +162,6 @@ mod tests {
 
     fn entry(id: &'static str) -> FrameworkMigration {
         FrameworkMigration { id, ops: vec![] }
-    }
-
-    #[test]
-    fn retries_back_off_up_to_a_cap() {
-        let r = Retry {
-            attempts: 5,
-            first_delay: Duration::from_millis(100),
-            max_delay: Duration::from_millis(350),
-        };
-        let waits: Vec<u128> = (0..4).map(|n| r.delay(n).as_millis()).collect();
-        assert_eq!(waits, [100, 200, 350, 350]);
-        assert_eq!(Retry::DEFAULT.delay(40), Retry::DEFAULT.max_delay);
     }
 
     #[test]

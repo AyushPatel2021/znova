@@ -11,7 +11,9 @@
 //!   each batch, so a stopped run resumes after the last batch that committed; removed when the module's
 //!   steps are done.
 //!
-//! Both tenant tables lead every key with `tenant_id`, force row-level security and grant DML to the
+//! - `zn_module_data` (tenant-scoped): the shipped records each tenant has, see [`DATA_TABLE`].
+//!
+//! The tenant tables lead every key with `tenant_id`, force row-level security and grant DML to the
 //! application role, like module tables; they have an `id` identity column because the query model
 //! keys updates and deletes on `id`.
 
@@ -151,7 +153,93 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
             id: "install-0002-module",
             ops: module_tables(&n, app_role)?,
         },
+        FrameworkMigration {
+            id: "install-0003-data",
+            ops: vec![data_table(app_role)?],
+        },
     ])
+}
+
+/// `zn_module_data`.
+pub const DATA_TABLE: &str = "zn_module_data";
+
+/// The names of `zn_module_data`, validated once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DataNames {
+    pub table: Ident,
+    pub id: Ident,
+    pub tenant: Ident,
+    pub module: Ident,
+    pub model: Ident,
+    pub key: Ident,
+    pub kind: Ident,
+    pub record: Ident,
+    pub shipped: Ident,
+    pub retired_at: Ident,
+    pub loaded_at: Ident,
+    /// The alias of every statement on the table.
+    pub d: Ident,
+}
+
+impl DataNames {
+    pub(crate) fn new() -> Result<Self, IdentError> {
+        Ok(Self {
+            table: Ident::new(DATA_TABLE)?,
+            id: Ident::new("id")?,
+            tenant: Ident::new(TENANT_COLUMN)?,
+            module: Ident::new("module")?,
+            model: Ident::new("model")?,
+            key: Ident::new("key")?,
+            kind: Ident::new("kind")?,
+            record: Ident::new("record")?,
+            shipped: Ident::new("shipped")?,
+            retired_at: Ident::new("retired_at")?,
+            loaded_at: Ident::new("loaded_at")?,
+            d: Ident::new("d")?,
+        })
+    }
+}
+
+/// `zn_module_data` (tenant-scoped, `docs/decisions.md` 5 "Shipped data"): one row per shipped record
+/// a tenant has, keyed `(tenant_id, module, model, key)`: `model` is the model's stable id (a renamed
+/// model keeps its records), `kind` `data` or `demo`, `record` the record's id, `shipped` the values
+/// last shipped by field stable id (in the file's encoding), `retired_at` set once the key left the
+/// files (the record stays).
+fn data_table(app_role: &AppRole) -> Result<DdlOp, IdentError> {
+    let n = DataNames::new()?;
+    let t = &n.table;
+    let ids = Names::new()?;
+    Ok(DdlOp::CreateTable(CreateTable {
+        table: t.clone(),
+        columns: vec![
+            identity(t, &ids)?,
+            plain(&n.tenant, ColumnType::Bigint, true),
+            plain(&n.module, ColumnType::Text, true),
+            plain(&n.model, ColumnType::Bigint, true),
+            plain(&n.key, ColumnType::Text, true),
+            plain(&n.kind, ColumnType::Text, true),
+            plain(&n.record, ColumnType::Bigint, true),
+            plain(&n.shipped, ColumnType::Jsonb, true),
+            plain(&n.retired_at, ColumnType::Timestamptz, false),
+            TableColumn::Plain(Column {
+                name: n.loaded_at.clone(),
+                ty: ColumnType::Timestamptz,
+                not_null: true,
+                default: Some(DefaultExpr::Now),
+            }),
+        ],
+        primary_key: PrimaryKey {
+            name: object(t, "key", "pk")?,
+            columns: vec![
+                n.tenant.clone(),
+                n.module.clone(),
+                n.model.clone(),
+                n.key.clone(),
+            ],
+        },
+        checks: vec![],
+        app_role: app_role.clone(),
+    }))
 }
 
 #[cfg(test)]
@@ -169,7 +257,24 @@ mod tests {
             panic!("{lists:?}");
         };
         let ids: Vec<&str> = lists.iter().map(|m| m.id).collect();
-        assert_eq!(ids, ["install-0001-release", "install-0002-module"]);
+        assert_eq!(
+            ids,
+            [
+                "install-0001-release",
+                "install-0002-module",
+                "install-0003-data"
+            ]
+        );
+        let data: Vec<String> = lists[2].ops.iter().flat_map(DdlOp::statements).collect();
+        let data = data.join("\n");
+        assert!(
+            data.contains(
+                "CONSTRAINT \"zn_module_data__key__pk\" PRIMARY KEY (\"tenant_id\", \"module\", \"model\", \"key\")"
+            ),
+            "{data}"
+        );
+        assert!(data.contains("FORCE ROW LEVEL SECURITY"), "{data}");
+        assert!(data.contains("TO \"zn_app\""), "{data}");
         let sql: Vec<String> = lists[1].ops.iter().flat_map(DdlOp::statements).collect();
         let all = sql.join("\n");
         assert!(

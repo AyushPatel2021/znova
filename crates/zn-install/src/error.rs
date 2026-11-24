@@ -71,6 +71,17 @@ pub enum InstallError {
     /// `ZN-M087`: the data connection is not filtered by row-level security (a superuser, a
     /// `BYPASSRLS` role, or a login that switched roles).
     DataRole(String),
+    /// `ZN-M088`: shipped data files (`data/`, `demo/`) do not pass their checks; one line per finding.
+    Data(Vec<String>),
+    /// `ZN-M089`: shipped records break logic constraints of their model once loaded.
+    DataBroken { module: String, broken: Vec<String> },
+    /// `ZN-M090`: the database refuses shipped records of `model` (a unique value the tenant already
+    /// holds, a reference, a required or check constraint).
+    DataRefused {
+        model: String,
+        keys: Vec<String>,
+        error: DbError,
+    },
 }
 
 impl InstallError {
@@ -96,6 +107,9 @@ impl InstallError {
             Self::Downgrade { .. } => "ZN-M085",
             Self::Unfinished { .. } => "ZN-M086",
             Self::DataRole(_) => "ZN-M087",
+            Self::Data(_) => "ZN-M088",
+            Self::DataBroken { .. } => "ZN-M089",
+            Self::DataRefused { .. } => "ZN-M090",
         }
     }
 
@@ -215,6 +229,40 @@ impl fmt::Display for InstallError {
                 f,
                 "the data steps must run as a role row-level security filters: {m}"
             ),
+            Self::Data(_) | Self::DataBroken { .. } | Self::DataRefused { .. } => self.fmt_data(f),
+        }
+    }
+}
+
+impl InstallError {
+    /// The text of the shipped-data errors (`ZN-M088`-`ZN-M090`).
+    fn fmt_data(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Data(findings) => {
+                write!(
+                    f,
+                    "the shipped data does not load: {} finding(s)",
+                    findings.len()
+                )?;
+                for line in findings {
+                    write!(f, "\n{line}")?;
+                }
+                Ok(())
+            }
+            Self::DataBroken { module, broken } => {
+                write!(f, "the shipped records of {module} break logic constraints")?;
+                for line in broken {
+                    write!(f, "\n{line}")?;
+                }
+                Ok(())
+            }
+            Self::DataRefused { model, keys, error } => write!(
+                f,
+                "the database refuses the shipped {model} record(s) {}: {error}; a tenant record \
+                 may already hold a unique value: change or delete it, then run again",
+                keys.join(", ")
+            ),
+            _ => Ok(()),
         }
     }
 }
@@ -285,6 +333,16 @@ mod tests {
             },
             InstallError::Unfinished { release: 3 },
             InstallError::DataRole("x".into()),
+            InstallError::Data(vec!["base/data/x.json: y".into()]),
+            InstallError::DataBroken {
+                module: "m".into(),
+                broken: vec!["x".into()],
+            },
+            InstallError::DataRefused {
+                model: "m:x".into(),
+                keys: vec!["k".into()],
+                error: DbError::Connect("x".into()),
+            },
         ];
         let mut codes: Vec<&str> = all.iter().map(InstallError::code).collect();
         for e in &all {

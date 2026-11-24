@@ -16,14 +16,16 @@
 //!    the newest release's target, so no DDL is stored, and must hash to the plan that release
 //!    recorded (`ZN-M079`).
 //! 4. The expand steps run op by op, each skipped when already in place, each retried while its table
-//!    locks are busy (`55P03`). The release is recorded `expanding` before the first step and becomes
-//!    `expanded` once every step is in place; a run that stopped part way resumes on the next run.
-//!    When asked, the contract steps run and it becomes `contracted`.
+//!    locks are busy (`55P03`) or it lost a deadlock (`40P01`). The release is recorded `expanding`
+//!    before the first step and becomes `expanded` once every step is in place; a run that stopped
+//!    part way resumes on the next run. When asked, the contract steps run and it becomes
+//!    `contracted`.
 
 use std::time::Duration;
 
 use zn_engine::manifest::Manifest;
 use zn_schema::{Phase, Plan, PlanInput, Retired, Risk, Step};
+use zn_sql::DbError;
 use zn_sql::control::{DEV, Migrator, Release, ReleasePhase};
 use zn_sql::ddl::AppRole;
 
@@ -31,10 +33,14 @@ use crate::bundle::sha256_hex;
 use crate::error::InstallError;
 use crate::release::State;
 
-/// SQLSTATE `lock_not_available`: a table lock was not granted within `lock_timeout`.
-const LOCK_BUSY: &str = "55P03";
+/// SQLSTATEs after which a DDL step is tried again: `lock_not_available` (`55P03`, a table lock was
+/// not granted within `lock_timeout`) and `deadlock_detected` (`40P01`, the server cancelled the step
+/// to break a lock cycle with another session). Either way the step is safe to try again: a
+/// transactional step rolled back, and an index built concurrently that stopped part way is left
+/// `INVALID`, which the migrator's next try finds, drops and builds again.
+pub const RETRIED: [&str; 2] = ["55P03", "40P01"];
 
-/// How often a step whose table locks were busy is tried again.
+/// How often a step whose table locks were busy, or that lost a deadlock, is tried again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retry {
     /// Tries in all, at least one.
@@ -58,6 +64,14 @@ impl Retry {
         self.first_delay
             .saturating_mul(2u32.saturating_pow(n))
             .min(self.max_delay)
+    }
+
+    /// Whether failed try number `tried` (from 0) is tried again: tries are left and `error` is a
+    /// busy lock or a lost deadlock ([`RETRIED`]).
+    #[must_use]
+    pub fn again(&self, tried: u32, error: &DbError) -> bool {
+        tried.saturating_add(1) < self.attempts
+            && error.sqlstate().is_some_and(|s| RETRIED.contains(&s))
     }
 }
 
@@ -324,9 +338,9 @@ async fn apply(m: &Migrator, step: &Step, retry: Retry) -> Result<bool, InstallE
     loop {
         match m.apply_op(&step.op).await {
             Ok(ran) => return Ok(ran),
-            Err(error) if tried + 1 < retry.attempts && error.sqlstate() == Some(LOCK_BUSY) => {
+            Err(error) if retry.again(tried, &error) => {
                 let wait = retry.delay(tried);
-                tracing::warn!(step = %step.note(), ?wait, "tables busy; trying again");
+                tracing::warn!(step = %step.note(), ?wait, %error, "tables busy or deadlocked; trying again");
                 tokio::time::sleep(wait).await;
                 tried += 1;
             }
@@ -397,5 +411,34 @@ mod tests {
         let waits: Vec<u128> = (0..4).map(|n| r.delay(n).as_millis()).collect();
         assert_eq!(waits, [100, 200, 350, 350]);
         assert_eq!(Retry::DEFAULT.delay(40), Retry::DEFAULT.max_delay);
+    }
+
+    fn failed(sqlstate: Option<&str>) -> DbError {
+        DbError::Query {
+            sqlstate: sqlstate.map(str::to_owned),
+            constraint: None,
+            message: "x".into(),
+        }
+    }
+
+    #[test]
+    fn busy_locks_and_lost_deadlocks_are_tried_again_while_tries_are_left() {
+        let r = Retry {
+            attempts: 3,
+            ..Retry::DEFAULT
+        };
+        for state in RETRIED {
+            assert!(r.again(0, &failed(Some(state))), "{state}");
+            assert!(r.again(1, &failed(Some(state))), "{state}");
+            assert!(!r.again(2, &failed(Some(state))), "{state}: no tries left");
+        }
+        assert!(!r.again(0, &failed(Some("23505"))));
+        assert!(!r.again(0, &failed(None)));
+        assert!(!r.again(0, &DbError::Connect("x".into())));
+        let once = Retry {
+            attempts: 1,
+            ..Retry::DEFAULT
+        };
+        assert!(!once.again(0, &failed(Some("40P01"))));
     }
 }

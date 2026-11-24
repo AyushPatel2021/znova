@@ -1,7 +1,8 @@
 //! Recomputing stored computes after an install or upgrade (`docs/decisions.md` sections 2.2 and 5):
 //! when a module's `logic.sha256` changed, every stored compute it declares; otherwise those that are
-//! new or whose `function` or `depends` changed. One call per (model, declaring module, function) per
-//! page; the result holds every stored field naming that function.
+//! new or whose `function` or `depends` changed. The calls are the groups of [`zn_logic::Plan`], the
+//! same the write path runs: one per (model, declaring module, function), whose result holds every
+//! stored field naming that function; they run in the tenant's runtime of [`zn_logic::Runtime`].
 //!
 //! A data migration: keyset pages in id order, one transaction per page that writes the changed values
 //! and the step's cursor (`zn_module_step`) together, so a run that stopped resumes after the last page
@@ -13,33 +14,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use serde_json::json;
 use zn_engine::manifest::{Field, Manifest};
-use zn_engine::registry::{Field as RegistryField, Model, Registry};
-use zn_runtime::{
-    Batch, Bytecode, Call, ColumnSpec, Expect, Limits, LogicEngine, LogicInstance, Output, QuickJs,
-};
+use zn_engine::registry::{Field as RegistryField, Model, ModelRef, Registry};
+use zn_logic::plan::{Group, Plan, Target};
+use zn_logic::{Runtime, load, values};
+use zn_runtime::{Batch, Call, ColumnSpec, Expect, Output};
 use zn_sql::query::{CmpOp, Col, Cond, Dir, OrderBy, Select, TableRef, Update, Value};
 use zn_sql::{Db, Ident};
-
-use zn_logic::{load, values};
 
 use crate::error::InstallError;
 use crate::record;
 
-/// Stored computes of one (model, function) a module declares, recomputed together.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Group {
-    pub model: String,
-    pub function: String,
-    /// Field names, in declaration order.
-    pub fields: Vec<String>,
-    /// The union of their `depends`, sorted.
-    pub depends: Vec<String>,
-}
-
-/// The stored computes `target` declares, keyed by (model id, field stable id), with their field.
+/// The stored computes `manifest` declares (on its own models and the models it extends), with the
+/// id of the model each is on.
 fn stored(manifest: &Manifest) -> Vec<(String, &Field)> {
     let own = manifest
         .models
@@ -54,52 +44,117 @@ fn stored(manifest: &Manifest) -> Vec<(String, &Field)> {
         .collect()
 }
 
-/// The groups of `target` to recompute against the tenant's `before` record: all of them when the
-/// logic changed or the module is new to the tenant, else those with a new or changed compute.
+/// The stored computes of `target` to recompute against the tenant's `before` record, as (model id,
+/// field name): all of them when the logic changed or the module is new to the tenant, else those
+/// that are new or whose compute changed.
 #[must_use]
-pub fn groups(target: &Manifest, before: Option<&Manifest>, logic_changed: bool) -> Vec<Group> {
+pub fn due_fields(
+    target: &Manifest,
+    before: Option<&Manifest>,
+    logic_changed: bool,
+) -> BTreeSet<(String, String)> {
     let previous: BTreeMap<(String, u32), &Field> = before.map_or_else(BTreeMap::new, |b| {
         stored(b)
             .into_iter()
             .map(|(m, f)| ((m, f.stable_id), f))
             .collect()
     });
-    let mut groups: BTreeMap<(String, String), (Group, bool)> = BTreeMap::new();
-    for (model, field) in stored(target) {
-        let Some(compute) = &field.compute else {
-            continue;
-        };
-        let changed = logic_changed
-            || before.is_none()
-            || previous
-                .get(&(model.clone(), field.stable_id))
-                .is_none_or(|old| old.compute != field.compute);
-        let entry = groups
-            .entry((model.clone(), compute.function.clone()))
-            .or_insert_with(|| {
-                (
-                    Group {
-                        model: model.clone(),
-                        function: compute.function.clone(),
-                        fields: vec![],
-                        depends: vec![],
-                    },
-                    false,
-                )
-            });
-        entry.0.fields.push(field.name.clone());
-        entry.0.depends.extend(compute.depends.iter().cloned());
-        entry.1 |= changed;
+    stored(target)
+        .into_iter()
+        .filter(|(model, field)| {
+            logic_changed
+                || before.is_none()
+                || previous
+                    .get(&(model.clone(), field.stable_id))
+                    .is_none_or(|old| old.compute != field.compute)
+        })
+        .map(|(model, field)| (model, field.name.clone()))
+        .collect()
+}
+
+/// One call to recompute: the group at `index` of the plan's computes of `model`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Due {
+    pub model: ModelRef,
+    pub index: usize,
+}
+
+impl Due {
+    /// The plan's group this names.
+    #[must_use]
+    pub fn group<'a>(&self, plan: &'a Plan) -> Option<&'a Group> {
+        plan.computes(self.model).get(self.index)
     }
-    groups
-        .into_values()
-        .filter(|(_, due)| *due)
-        .map(|(mut g, _)| {
-            g.depends.sort();
-            g.depends.dedup();
-            g
+}
+
+/// The groups a due group's result makes due: those watching one of the fields it writes.
+fn feeds(plan: &Plan, due: Due) -> Vec<Due> {
+    let Some(group) = due.group(plan) else {
+        return vec![];
+    };
+    plan.watches(due.model)
+        .iter()
+        .filter(|w| group.fields.iter().any(|f| w.triggers.contains(f)))
+        .filter_map(|w| match w.target {
+            Target::Compute(index) => Some(Due {
+                model: w.owner,
+                index,
+            }),
+            Target::Constraint(_) => None,
         })
         .collect()
+}
+
+/// The groups to recompute, in dependency order: every group holding a `due` field, plus every group
+/// that watches a field a due group writes (on any model, through any path), transitively. A group
+/// runs after every due group feeding it; a cycle (which `zn check` refuses) keeps discovery order.
+#[must_use]
+pub fn schedule(registry: &Registry, plan: &Plan, due: &BTreeSet<(String, String)>) -> Vec<Due> {
+    let mut found: Vec<Due> = Vec::new();
+    for model in registry.models() {
+        for (index, group) in plan.computes(model.handle()).iter().enumerate() {
+            if group
+                .fields
+                .iter()
+                .any(|f| due.contains(&(model.id.clone(), f.clone())))
+            {
+                found.push(Due {
+                    model: model.handle(),
+                    index,
+                });
+            }
+        }
+    }
+    let mut next = 0;
+    while let Some(&at) = found.get(next) {
+        for fed in feeds(plan, at) {
+            if !found.contains(&fed) {
+                found.push(fed);
+            }
+        }
+        next += 1;
+    }
+    let mut before: BTreeMap<Due, BTreeSet<Due>> = BTreeMap::new();
+    for &at in &found {
+        for fed in feeds(plan, at) {
+            if fed != at {
+                before.entry(fed).or_default().insert(at);
+            }
+        }
+    }
+    let mut placed: BTreeSet<Due> = BTreeSet::new();
+    let mut order = Vec::with_capacity(found.len());
+    while let Some(&ready) = found.iter().find(|d| {
+        !placed.contains(*d)
+            && before
+                .get(*d)
+                .is_none_or(|b| b.iter().all(|p| placed.contains(p)))
+    }) {
+        placed.insert(ready);
+        order.push(ready);
+    }
+    order.extend(found.into_iter().filter(|d| !placed.contains(d)));
+    order
 }
 
 /// A row to write: its id and the new value of every output column.
@@ -173,26 +228,31 @@ pub(crate) struct Job<'a> {
     pub db: &'a Db,
     pub tenant: zn_sql::query::TenantId,
     pub registry: &'a Registry,
-    pub module: &'a str,
-    pub code: &'a Bytecode,
+    pub plan: &'a Plan,
+    pub runtime: &'a Arc<Runtime>,
     /// The step key prefix: the SHA-256 of the whole target (every module and its manifest's SHA-256),
     /// so progress toward another target is never reused.
     pub target_sha256: &'a str,
     pub rows: NonZeroU32,
 }
 
-/// Recomputes `group` for the job's tenant; returns how many rows changed.
+/// Recomputes `due` for the job's tenant; returns how many rows changed.
 ///
 /// # Errors
 /// `ZN-M080` database, `ZN-M081` logic, `ZN-M083` a value that does not fit, `ZN-M079` a group the
-/// registry does not know.
-pub(crate) async fn run(job: &Job<'_>, group: &Group) -> Result<u64, InstallError> {
-    let Some(model) = job.registry.model(&group.model) else {
-        return Err(InstallError::Record(format!(
-            "{} is not installed",
-            group.model
-        )));
+/// plan does not hold or whose module has no logic.
+pub(crate) async fn run(job: &Job<'_>, due: Due) -> Result<u64, InstallError> {
+    let (Some(model), Some(group)) = (job.registry.get(due.model), due.group(job.plan)) else {
+        return Err(InstallError::Record(
+            "a recompute the installed plan does not hold".into(),
+        ));
     };
+    if !job.runtime.has(&group.module) {
+        return Err(InstallError::Record(format!(
+            "{} has stored computes but no logic bundle",
+            group.module
+        )));
+    }
     let mut fields = Vec::new();
     let mut specs = Vec::new();
     let mut columns = Vec::new();
@@ -213,12 +273,12 @@ pub(crate) async fn run(job: &Job<'_>, group: &Group) -> Result<u64, InstallErro
     }
     let tree = load::Tree::of(group.depends.iter().map(String::as_str));
     let step = format!(
-        "recompute:{}:{}:{}",
-        job.target_sha256, group.model, group.function
+        "recompute:{}:{}:{}:{}",
+        job.target_sha256, model.id, group.module, group.function
     );
     let begin = InstallError::db("opening a transaction");
     let tx = job.db.begin(job.tenant).await.map_err(begin)?;
-    let mut cursor = record::cursor(&tx, job.module, &step).await?;
+    let mut cursor = record::cursor(&tx, &group.module, &step).await?;
     tx.rollback()
         .await
         .map_err(InstallError::db("ending a read"))?;
@@ -246,7 +306,7 @@ pub(crate) async fn run(job: &Job<'_>, group: &Group) -> Result<u64, InstallErro
             &load::Trusted,
         )
         .await?;
-        let result = compute(job, group, &specs, batch)?;
+        let result = compute(job, group, &specs, batch).await?;
         let rows = changed(model, &fields, &specs, &result, &page)?;
         if !rows.is_empty() {
             written += rows.len() as u64;
@@ -263,7 +323,7 @@ pub(crate) async fn run(job: &Job<'_>, group: &Group) -> Result<u64, InstallErro
             .await
             .map_err(InstallError::db(format!("writing {}", model.id)))?;
         }
-        record::advance(&tx, job.module, &step, last).await?;
+        record::advance(&tx, &group.module, &step, last).await?;
         tx.commit().await.map_err(InstallError::db(format!(
             "committing a page of {}",
             model.id
@@ -273,23 +333,15 @@ pub(crate) async fn run(job: &Job<'_>, group: &Group) -> Result<u64, InstallErro
     Ok(written)
 }
 
-/// Calls the group's function on one page, in a runtime built from the bundle for this call only.
-fn compute(
+/// Calls the group's function on one page in the tenant's runtime of its module.
+async fn compute(
     job: &Job<'_>,
     group: &Group,
     specs: &[ColumnSpec],
     batch: Batch,
 ) -> Result<Batch, InstallError> {
     let call = Call::new(&group.function, batch, Expect::Columns(specs.to_vec())).params(json!({}));
-    let logic = |error| InstallError::Logic {
-        module: job.module.to_owned(),
-        function: group.function.clone(),
-        error,
-    };
-    let mut instance = QuickJs
-        .instantiate(job.code, &Limits::default())
-        .map_err(logic)?;
-    match instance.call(&call).map_err(logic)? {
+    match job.runtime.call(job.tenant.0, &group.module, call).await? {
         Output::Columns(result) => Ok(result),
         _ => Err(InstallError::Record("a compute returned no columns".into())),
     }
@@ -327,86 +379,6 @@ fn changed(
         }
     }
     Ok(rows)
-}
-
-/// The fields a group reads: every (model, field) its `depends` paths pass through.
-fn reads(registry: &Registry, group: &Group) -> BTreeSet<(String, String)> {
-    let mut out = BTreeSet::new();
-    for path in &group.depends {
-        let mut model = registry.model(&group.model);
-        for part in path.split('.') {
-            let Some(m) = model else { break };
-            out.insert((m.id.clone(), part.to_owned()));
-            model = m
-                .field(part)
-                .and_then(|f| f.target)
-                .and_then(|t| registry.get(t));
-        }
-    }
-    out
-}
-
-fn writes(group: &Group) -> BTreeSet<(String, String)> {
-    group
-        .fields
-        .iter()
-        .map(|f| (group.model.clone(), f.clone()))
-        .collect()
-}
-
-/// The groups to recompute, in dependency order: the `due` ones, plus every stored compute of
-/// `target` (any module) that reads a field a due group writes, transitively. A group runs after
-/// every due group whose fields it reads; a cycle (which `zn check` should refuse) keeps manifest order.
-#[must_use]
-pub fn schedule(
-    registry: &Registry,
-    target: &[&Manifest],
-    due: Vec<(String, Group)>,
-) -> Vec<(String, Group)> {
-    let initial = due.len();
-    let mut all: Vec<(String, Group)> = due;
-    for manifest in target {
-        for group in groups(manifest, None, false) {
-            let module = &manifest.module.name;
-            if !all
-                .iter()
-                .any(|(m, g)| m == module && g.model == group.model && g.function == group.function)
-            {
-                all.push((module.clone(), group));
-            }
-        }
-    }
-    let reads: Vec<BTreeSet<(String, String)>> =
-        all.iter().map(|(_, g)| reads(registry, g)).collect();
-    let writes: Vec<BTreeSet<(String, String)>> = all.iter().map(|(_, g)| writes(g)).collect();
-    // Does group `i` read what group `j` writes?
-    let feeds = |j: usize, i: usize| j != i && !reads[i].is_disjoint(&writes[j]);
-    let mut is_due: Vec<bool> = (0..all.len()).map(|i| i < initial).collect();
-    loop {
-        let grown: Vec<usize> = (0..all.len())
-            .filter(|&i| !is_due[i] && (0..all.len()).any(|j| is_due[j] && feeds(j, i)))
-            .collect();
-        if grown.is_empty() {
-            break;
-        }
-        for i in grown {
-            is_due[i] = true;
-        }
-    }
-    let mut placed = vec![false; all.len()];
-    let mut order = Vec::new();
-    while let Some(i) = (0..all.len()).find(|&i| {
-        is_due[i] && !placed[i] && (0..all.len()).all(|j| placed[j] || !is_due[j] || !feeds(j, i))
-    }) {
-        placed[i] = true;
-        order.push(i);
-    }
-    order.extend((0..all.len()).filter(|&i| is_due[i] && !placed[i]));
-    let mut slots: Vec<Option<(String, Group)>> = all.into_iter().map(Some).collect();
-    order
-        .into_iter()
-        .filter_map(|i| slots.get_mut(i).and_then(Option::take))
-        .collect()
 }
 
 #[cfg(test)]

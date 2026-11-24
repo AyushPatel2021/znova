@@ -63,7 +63,8 @@ znova/
     zn-install/                 ● module install/upgrade executor: modules from `ZN_MODULE_PATH`, bundle
                                   checks (SHA-256, trial load, exports), the schema plan applied once per
                                   database (`zn_schema_release`, `zn_flag`), per tenant role records,
-                                  recomputes and `zn_module` records
+                                  shipped data (`src/shipped/`: read, check, load, store, value; the
+                                  `zn_module_data` table), recomputes and `zn_module` records
     zn-logic/                   ● module logic against stored records, shared by the server's write path
                                   and `zn-install`: batch loading (trusted, or cut to the caller's
                                   reads), values between the database, columns and logic JSON, the
@@ -173,7 +174,8 @@ decisions 5 "Shipped data"). `data/<entity>.json` holds records of the module's 
 ```
 
 - `key` is `snake_case`, unique per (module, model): (module, model, key) is the record's stable
-  external key. One record per line, exactly as `renderDataFile` in `modules/data_check.ts` writes
+  external key. Shipped keys are permanent: never re-key a record (a new key is a new record, and
+  the old key is retired, its record kept). One record per line, exactly as `renderDataFile` in `modules/data_check.ts` writes
   it, so a change is a one-line diff.
 - `values` use the record API's create encoding (decimals as strings, ISO dates, enum keys); unknown,
   system, computed, secret, `file` and `children` fields are refused, and every required field

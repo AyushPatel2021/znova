@@ -308,7 +308,7 @@ pub async fn clear_steps(tx: &Tx, module: &str) -> Result<(), InstallError> {
 }
 
 /// Now as the RFC 3339 instant `zn-sql` binds.
-fn now() -> Result<String, InstallError> {
+pub(crate) fn now() -> Result<String, InstallError> {
     let micros = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()

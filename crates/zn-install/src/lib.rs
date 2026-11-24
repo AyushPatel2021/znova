@@ -11,8 +11,10 @@
 //!    build on a database not flagged `dev` and a plan above the allowed risk without its approval,
 //!    applies the expand steps op by op (resumable, retried while tables are busy) and records the
 //!    release ([`apply`], [`release`]);
-//! 4. per tenant, as the application role: role records, recomputes of stored computes whose logic or
-//!    definition changed, and the tenant's `zn_module` records ([`tenant`]).
+//! 4. per tenant, as the application role: role records, shipped data (`data/`, and `demo/` with
+//!    [`Options::demo`]; [`shipped`]), recomputes of stored computes whose logic or definition changed
+//!    (through [`zn_logic::Plan`] and the [`zn_logic::Runtime`] holder), and the tenant's `zn_module`
+//!    records ([`tenant`]).
 //!
 //! Every step is safe to run again: a run that stopped part way resumes where it stopped.
 #![forbid(unsafe_code)]
@@ -25,14 +27,18 @@ pub mod record;
 pub mod release;
 pub mod roles;
 pub mod schema;
+pub mod shipped;
 pub mod source;
 pub mod tenant;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use zn_engine::manifest::Manifest;
 use zn_engine::registry::Registry;
+use zn_logic::{Plan, Runtime};
+use zn_runtime::PoolConfig;
 use zn_schema::Risk;
 use zn_sql::Db;
 use zn_sql::control::{DEV, Migrator};
@@ -69,6 +75,9 @@ pub struct Options {
     /// Rows per recompute page.
     pub page_rows: NonZeroU32,
     pub retry: Retry,
+    /// Load each module's `demo/` records as well as its `data/` ones (`--demo`). Demo records once
+    /// loaded stay; a run without the flag neither updates nor retires them.
+    pub demo: bool,
 }
 
 impl Default for Options {
@@ -80,6 +89,7 @@ impl Default for Options {
             downgrade: false,
             page_rows: NonZeroU32::MIN.saturating_add(499),
             retry: Retry::DEFAULT,
+            demo: false,
         }
     }
 }
@@ -147,9 +157,15 @@ impl Executor {
     ) -> Result<Outcome, InstallError> {
         let mut bundles = HashMap::new();
         for module in modules {
-            if let Some(checked) = bundle::check(module)? {
-                bundles.insert(checked.module.clone(), checked);
+            if bundle::check(module)?.is_some()
+                && let Some(text) = &module.bundle
+            {
+                bundles.insert(module.name().to_owned(), text.clone());
             }
+        }
+        let mut raw = Vec::new();
+        for module in modules {
+            raw.extend(shipped::read(module)?);
         }
         let target: Vec<Manifest> = modules.iter().map(|m| m.manifest.clone()).collect();
         let retired = source::retired(modules);
@@ -158,9 +174,13 @@ impl Executor {
         m.lock()
             .await
             .map_err(InstallError::db("taking the migration lock"))?;
-        let result = self
-            .locked(&m, &target, &retired, &bundles, tenants, options)
-            .await;
+        let input = Input {
+            target: &target,
+            retired: &retired,
+            bundles: &bundles,
+            shipped: &raw,
+        };
+        let result = self.locked(&m, &input, tenants, options).await;
         // Ending the connection releases the lock as well; unlocking first lets a waiter go sooner.
         let unlocked = m.unlock().await;
         let outcome = result?;
@@ -171,14 +191,19 @@ impl Executor {
     async fn locked(
         &self,
         m: &Migrator,
-        target: &[Manifest],
-        retired: &zn_schema::Retired,
-        bundles: &HashMap<String, bundle::Checked>,
+        input: &Input<'_>,
         tenants: &[TenantId],
         options: &Options,
     ) -> Result<Outcome, InstallError> {
+        let (target, retired) = (input.target, input.retired);
         let installed = apply::releases(m).await?.state;
-        Registry::load(target, &installed.catalog()?).map_err(InstallError::Manifests)?;
+        let before =
+            Registry::load(target, &installed.catalog()?).map_err(InstallError::Manifests)?;
+        // Shipped data is checked before anything is applied; demo files are checked even unloaded.
+        let files: Vec<shipped::File> = shipped::check::check(input.shipped, &before)?
+            .into_iter()
+            .filter(|f| options.demo || f.kind == shipped::Kind::Data)
+            .collect();
         let gate = apply::Gate {
             allowed: options.allowed,
             approved: options.approved.clone(),
@@ -191,18 +216,23 @@ impl Executor {
             Registry::load(target, &schema.state.catalog()?).map_err(InstallError::Manifests)?;
         let mut reports = Vec::with_capacity(tenants.len());
         let tenants = if schema.older { &[][..] } else { tenants };
-        for &tenant in tenants {
-            reports.push(
-                tenant::sync(
-                    &self.db,
-                    tenant,
-                    &registry,
-                    target,
-                    bundles,
-                    options.page_rows,
-                )
-                .await?,
-            );
+        if !tenants.is_empty() {
+            let plan = Plan::new(&registry);
+            let runtime = Arc::new(runtime(&registry, input.bundles).await?);
+            let context = tenant::Context {
+                db: &self.db,
+                registry: &registry,
+                plan: &plan,
+                runtime: &runtime,
+                target,
+                files: &files,
+                demo: options.demo,
+                rows: options.page_rows,
+            };
+            for &tenant in tenants {
+                // Boxed: the data steps' future is large, and the executor's future stays small.
+                reports.push(Box::pin(tenant::sync(&context, tenant)).await?);
+            }
         }
         Ok(Outcome {
             state: schema.state,
@@ -274,4 +304,31 @@ impl Executor {
         };
         problem.map_or(Ok(()), |p| Err(InstallError::DataRole(p)))
     }
+}
+
+/// What a run installs, read and checked before the migration lock.
+struct Input<'a> {
+    target: &'a [Manifest],
+    retired: &'a zn_schema::Retired,
+    /// Each module's checked logic bundle text, by module name.
+    bundles: &'a HashMap<String, String>,
+    shipped: &'a [shipped::RawFile],
+}
+
+/// The logic runtime of the data steps: each bundle compiled once (off the async reactor) and loaded
+/// per tenant on first use, the holder the server's write path uses too.
+async fn runtime(
+    registry: &Registry,
+    bundles: &HashMap<String, String>,
+) -> Result<Runtime, InstallError> {
+    if bundles.is_empty() {
+        return Ok(Runtime::empty());
+    }
+    let (registry, bundles) = (registry.clone(), bundles.clone());
+    let built = tokio::task::spawn_blocking(move || {
+        Runtime::new(PoolConfig::default(), &registry, &bundles)
+    })
+    .await
+    .map_err(|e| InstallError::Record(format!("compiling the logic bundles: {e}")))?;
+    Ok(built?)
 }

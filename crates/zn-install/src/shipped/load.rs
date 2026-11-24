@@ -1,0 +1,825 @@
+//! Loads checked shipped files for one tenant (`docs/decisions.md` 5 "Shipped data"), one transaction
+//! per module, as the application role: a trusted framework write (no caller scope or record rules)
+//! through the write path of `zn-logic`: static defaults, function defaults and stored computes before
+//! the insert, recomputes of what watches the rows and their logic constraints before the commit. A
+//! broken constraint rolls the module's records back (`ZN-M089`).
+//!
+//! Per key: a new one is created; one loaded before gets the fields whose shipped value changed since
+//! the last load, but only where the record still holds what was last shipped (the tenant has not
+//! changed it); a key whose record the tenant deleted is left alone; a key no longer in the files is
+//! retired in `zn_module_data`, its record kept. Framework writes record no user: `created_by` and
+//! `updated_by` are null, and an update bumps `version` and `updated_at` like any write, so an edit
+//! begun before it fails on the version instead of overwriting it. Logic receives `user`, `company`
+//! as null and `tz` as `UTC`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::SystemTime;
+
+use serde_json::{Map, Value as Json, json};
+use zn_engine::manifest::Constraint;
+use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
+use zn_engine::registry::{Field, Model, ModelRef, Storage};
+use zn_logic::{Broken, Change, Create, Effects, NewRow, prepare, values};
+use zn_sql::query::{
+    CmpOp, Col, Cond, DeleteLinks, Insert, Select, TableRef, TenantId, Update, Value,
+};
+use zn_sql::{DbError, Ident, Tx};
+
+use super::store::{self, New, Row};
+use super::value::{self, KeyRef, Shipped};
+use super::{File, Kind, Loaded, Record};
+use crate::error::InstallError;
+use crate::record::now;
+use crate::tenant::Context;
+
+/// (module, model stable id, key): a shipped record's stable external key.
+type Key = (String, u32, String);
+
+/// What the tenant has of one key.
+#[derive(Debug, Clone)]
+struct Entry {
+    row: i64,
+    kind: Kind,
+    record: i64,
+    shipped: Map<String, Json>,
+    retired: bool,
+}
+
+/// Loads `c.files` for `tenant`, module by module in install order.
+///
+/// # Errors
+/// `ZN-M089` broken logic constraints, `ZN-M090` records the database refuses, `ZN-M080`, `ZN-M081`.
+pub(crate) async fn run(c: &Context<'_>, tenant: TenantId) -> Result<Loaded, InstallError> {
+    let kinds: &[Kind] = if c.demo {
+        &[Kind::Data, Kind::Demo]
+    } else {
+        &[Kind::Data]
+    };
+    let mut total = Loaded::default();
+    for module in c.registry.modules() {
+        let files: Vec<&File> = c.files.iter().filter(|f| f.module == module.name).collect();
+        let step = format!("loading the shipped data of {}", module.name);
+        let tx = c.db.begin(tenant).await.map_err(InstallError::db(&step))?;
+        let rows = store::read(&tx).await?;
+        let live = rows
+            .iter()
+            .any(|r| r.module == module.name && !r.retired && kinds.contains(&r.kind));
+        if files.is_empty() && !live {
+            tx.rollback().await.map_err(InstallError::db(&step))?;
+            continue;
+        }
+        let mut load = Load::new(c, &tx, &module.name, rows);
+        for file in files {
+            load.file(file).await?;
+        }
+        load.retire(kinds).await?;
+        let broken = load.effects.settle().await?;
+        if !broken.is_empty() {
+            let lines = load.describe(&broken);
+            drop(load);
+            tx.rollback().await.map_err(InstallError::db(&step))?;
+            return Err(InstallError::DataBroken {
+                module: module.name.clone(),
+                broken: lines,
+            });
+        }
+        let report = load.report;
+        drop(load);
+        tx.commit().await.map_err(InstallError::db(&step))?;
+        total.add(report);
+    }
+    Ok(total)
+}
+
+/// The params logic receives for a framework write: no user, no company, UTC.
+fn params() -> Json {
+    let millis = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let millis = u64::try_from(millis).unwrap_or(u64::MAX);
+    json!({
+        "now": millis,
+        "today": millis / 86_400_000,
+        "tz": "UTC",
+        "user": null,
+        "company": null,
+        "companies": [],
+    })
+}
+
+fn ident(s: &str) -> Result<Ident, InstallError> {
+    Ident::new(s).map_err(|e| InstallError::Record(e.to_string()))
+}
+
+fn root(model: &Model) -> Result<TableRef, InstallError> {
+    Ok(TableRef {
+        table: model.table.clone(),
+        alias: ident("r")?,
+    })
+}
+
+fn col(name: &str) -> Result<Col, InstallError> {
+    Ok(Col {
+        alias: ident("r")?,
+        column: ident(name)?,
+    })
+}
+
+fn link_table(field: &Field) -> Result<Ident, InstallError> {
+    match &field.storage {
+        Storage::Link(t) => Ok(t.clone()),
+        _ => Err(InstallError::Record(format!(
+            "{} has no link table",
+            field.name
+        ))),
+    }
+}
+
+fn first_ints(rows: &[Vec<Option<Value>>]) -> Vec<i64> {
+    rows.iter()
+        .filter_map(|r| match r.first() {
+            Some(Some(Value::Int(i))) => Some(*i),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A database refusal of shipped records: `ZN-M090` for an integrity error (class `23`), else
+/// `ZN-M080`.
+fn refused(model: &Model, keys: Vec<String>, step: &str) -> impl FnOnce(DbError) -> InstallError {
+    let (model, step) = (model.id.clone(), step.to_owned());
+    move |error| {
+        if error.sqlstate().is_some_and(|s| s.starts_with("23")) {
+            InstallError::DataRefused { model, keys, error }
+        } else {
+            InstallError::Db { step, error }
+        }
+    }
+}
+
+/// The JSON a record was shipped with, by field stable id.
+fn by_stable(model: &Model, raw: &BTreeMap<String, Json>) -> Map<String, Json> {
+    raw.iter()
+        .filter_map(|(name, v)| {
+            model
+                .field(name)
+                .map(|f| (f.key.stable_id.to_string(), v.clone()))
+        })
+        .collect()
+}
+
+/// Column fields to write with their values, and `ref_many` fields with their current and wanted
+/// targets.
+type Writes<'f> = (
+    Vec<(&'f Field, Option<Value>)>,
+    Vec<(&'f Field, Vec<i64>, Vec<i64>)>,
+);
+
+/// A field's new value, references resolved.
+enum Next {
+    Column(Option<Value>),
+    Links(Vec<i64>),
+}
+
+/// The loading of one module's files in one transaction.
+struct Load<'a> {
+    c: &'a Context<'a>,
+    tx: &'a Tx,
+    module: &'a str,
+    /// Modules a reference may name: this one and its `depends`.
+    visible: Vec<&'a str>,
+    index: HashMap<Key, Entry>,
+    /// Ids of records that exist, per model, read on first need.
+    alive: HashMap<ModelRef, HashSet<i64>>,
+    seen: HashSet<Key>,
+    effects: Effects<'a>,
+    params: Json,
+    report: Loaded,
+}
+
+impl<'a> Load<'a> {
+    fn new(c: &'a Context<'a>, tx: &'a Tx, module: &'a str, rows: Vec<Row>) -> Self {
+        let params = params();
+        let mut visible = vec![module];
+        if let Some(m) = c.registry.module(module) {
+            visible.extend(m.depends.iter().map(String::as_str));
+        }
+        let index = rows
+            .into_iter()
+            .map(|r| {
+                (
+                    (r.module, r.model, r.key),
+                    Entry {
+                        row: r.id,
+                        kind: r.kind,
+                        record: r.record,
+                        shipped: r.shipped,
+                        retired: r.retired,
+                    },
+                )
+            })
+            .collect();
+        Self {
+            c,
+            tx,
+            module,
+            visible,
+            index,
+            alive: HashMap::new(),
+            seen: HashSet::new(),
+            effects: Effects::new(tx, c.registry, c.plan, c.runtime, params.clone()),
+            params,
+            report: Loaded::default(),
+        }
+    }
+
+    /// Whether record `id` of `model` exists (the tenant may have deleted it).
+    async fn exists(&mut self, model: &Model, id: i64) -> Result<bool, InstallError> {
+        Ok(self.alive(model).await?.contains(&id))
+    }
+
+    /// The ids of `model`'s shipped records that exist, read once per model and kept current.
+    async fn alive(&mut self, model: &Model) -> Result<&mut HashSet<i64>, InstallError> {
+        if !self.alive.contains_key(&model.handle()) {
+            let known: Vec<Value> = self
+                .index
+                .iter()
+                .filter(|((m, s, _), _)| *m == model.key.module && *s == model.key.stable_id)
+                .map(|(_, e)| Value::Int(e.record))
+                .collect();
+            let found = self
+                .tx
+                .select(&Select {
+                    tenant: self.tx.tenant(),
+                    from: root(model)?,
+                    columns: vec![col("id")?],
+                    filter: Cond::In {
+                        col: col("id")?,
+                        values: known,
+                        negated: false,
+                    },
+                    order: vec![],
+                    limit: None,
+                    offset: None,
+                })
+                .await
+                .map_err(InstallError::db(format!("reading {}", model.id)))?;
+            self.alive
+                .insert(model.handle(), first_ints(&found).into_iter().collect());
+        }
+        Ok(self.alive.entry(model.handle()).or_default())
+    }
+
+    /// The record `r` names on `target`, if the tenant still has it.
+    async fn resolve(&mut self, target: &Model, r: &KeyRef) -> Result<Option<i64>, InstallError> {
+        let key = (r.module.clone(), target.key.stable_id, r.key.clone());
+        let Some(record) = self.index.get(&key).map(|e| e.record) else {
+            return Ok(None);
+        };
+        Ok(self.exists(target, record).await?.then_some(record))
+    }
+
+    fn target(&self, field: &Field) -> Result<&'a Model, InstallError> {
+        let registry = self.c.registry;
+        field
+            .target
+            .and_then(|t| registry.get(t))
+            .ok_or_else(|| InstallError::Record(format!("{} has no target", field.name)))
+    }
+
+    /// `value` of `field` with its references resolved; `None` when a reference names a record the
+    /// tenant deleted and the field cannot be left empty.
+    async fn next(&mut self, field: &Field, value: &Shipped) -> Result<Option<Next>, InstallError> {
+        Ok(Some(match value {
+            Shipped::Column(v) => Next::Column(v.clone()),
+            Shipped::Ref(None) => Next::Column(None),
+            Shipped::Ref(Some(r)) => {
+                let target = self.target(field)?;
+                match self.resolve(target, r).await? {
+                    Some(id) => Next::Column(Some(Value::Int(id))),
+                    None if field.required => return Ok(None),
+                    None => Next::Column(None),
+                }
+            }
+            Shipped::Links(rs) => {
+                let target = self.target(field)?;
+                let mut ids = Vec::with_capacity(rs.len());
+                for r in rs {
+                    ids.extend(self.resolve(target, r).await?);
+                }
+                Next::Links(ids)
+            }
+        }))
+    }
+
+    async fn file(&mut self, file: &File) -> Result<(), InstallError> {
+        let registry = self.c.registry;
+        let Some(model) = registry.model(&file.model) else {
+            return Err(InstallError::Record(format!("no model {}", file.model)));
+        };
+        let mut pending: Vec<&Record> = Vec::new();
+        for record in &file.records {
+            let key = (
+                self.module.to_owned(),
+                model.key.stable_id,
+                record.key.clone(),
+            );
+            self.seen.insert(key.clone());
+            if self.index.contains_key(&key) {
+                self.create(model, file, &pending).await?;
+                pending.clear();
+                self.reship(model, file, record, &key).await?;
+                continue;
+            }
+            // A record referring to one still pending in this file waits for it to be inserted.
+            let waits = record.values.iter().any(|(name, v)| {
+                let points_here = model.field(name).and_then(|f| f.target) == Some(model.handle());
+                let refs: Vec<&KeyRef> = match v {
+                    Shipped::Ref(Some(r)) => vec![r],
+                    Shipped::Links(rs) => rs.iter().collect(),
+                    _ => vec![],
+                };
+                points_here
+                    && refs
+                        .iter()
+                        .any(|r| r.module == self.module && pending.iter().any(|p| p.key == r.key))
+            });
+            if waits {
+                self.create(model, file, &pending).await?;
+                pending.clear();
+            }
+            pending.push(record);
+        }
+        self.create(model, file, &pending).await
+    }
+
+    /// The rows to insert for `records`, with their static defaults, and the records they are for;
+    /// a record whose required reference names a deleted record is skipped.
+    async fn drafts<'r>(
+        &mut self,
+        model: &Model,
+        records: &[&'r Record],
+    ) -> Result<(Vec<NewRow>, Vec<&'r Record>), InstallError> {
+        let mut rows: Vec<NewRow> = Vec::with_capacity(records.len());
+        let mut created: Vec<&Record> = Vec::with_capacity(records.len());
+        'record: for &record in records {
+            let mut row = NewRow {
+                values: BTreeMap::new(),
+                links: BTreeMap::new(),
+            };
+            for (name, shipped) in &record.values {
+                let Some(field) = model.field(name) else {
+                    continue;
+                };
+                match self.next(field, shipped).await? {
+                    Some(Next::Column(v)) => {
+                        row.values.insert(name.clone(), v);
+                    }
+                    Some(Next::Links(ids)) => {
+                        row.links.insert(name.clone(), ids);
+                    }
+                    None => {
+                        tracing::warn!(model = %model.id, key = %record.key, field = %name,
+                            "a required reference names a record the tenant deleted; not created");
+                        self.report.skipped += 1;
+                        continue 'record;
+                    }
+                }
+            }
+            for f in model.fields() {
+                if let (Some(default), None, Some(_)) = (&f.default, &f.compute, f.column())
+                    && !row.values.contains_key(&f.name)
+                {
+                    let v = value::column(&f.kind, default).map_err(|e| {
+                        InstallError::Record(format!("default of {}.{}: {e}", model.id, f.name))
+                    })?;
+                    row.values.insert(f.name.clone(), v);
+                }
+            }
+            rows.push(row);
+            created.push(record);
+        }
+        Ok((rows, created))
+    }
+
+    /// Creates `records` (new keys) of `model` together.
+    async fn create(
+        &mut self,
+        model: &Model,
+        file: &File,
+        records: &[&Record],
+    ) -> Result<(), InstallError> {
+        let (mut rows, created) = self.drafts(model, records).await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let create = Create {
+            tx: self.tx,
+            registry: self.c.registry,
+            plan: self.c.plan,
+            runtime: self.c.runtime,
+            params: &self.params,
+        };
+        prepare(&create, model, &mut rows).await?;
+        let names: BTreeSet<&String> = rows.iter().flat_map(|r| r.values.keys()).collect();
+        let mut columns = Vec::with_capacity(names.len());
+        for name in &names {
+            match model.field(name).and_then(Field::column) {
+                Some(c) => columns.push(c.clone()),
+                None => return Err(InstallError::Record(format!("{name} has no column"))),
+            }
+        }
+        let values: Vec<Vec<Option<Value>>> = rows
+            .iter()
+            .map(|r| {
+                names
+                    .iter()
+                    .map(|n| r.values.get(*n).cloned().flatten())
+                    .collect()
+            })
+            .collect();
+        let keys: Vec<String> = created.iter().map(|r| r.key.clone()).collect();
+        let step = format!("creating the shipped {} records", model.id);
+        let inserted = self
+            .tx
+            .insert(&Insert {
+                tenant: self.tx.tenant(),
+                table: model.table.clone(),
+                columns,
+                rows: values,
+                returning: vec![ident("id")?],
+            })
+            .await
+            .map_err(refused(model, keys.clone(), &step))?;
+        let ids = first_ints(&inserted);
+        if ids.len() != rows.len() {
+            return Err(InstallError::Record(
+                "the insert returned another number of ids".into(),
+            ));
+        }
+        for (row, &id) in rows.iter().zip(&ids) {
+            for (name, targets) in &row.links {
+                let Some(field) = model.field(name) else {
+                    continue;
+                };
+                self.link(model, field, id, &[], targets, &keys).await?;
+            }
+        }
+        self.alive(model).await?.extend(ids.iter().copied());
+        let mut new = Vec::with_capacity(ids.len());
+        for (record, &id) in created.iter().zip(&ids) {
+            let shipped = by_stable(model, &record.raw);
+            new.push(New {
+                module: self.module.to_owned(),
+                model: model.key.stable_id,
+                key: record.key.clone(),
+                kind: file.kind,
+                record: id,
+                shipped: shipped.clone(),
+            });
+        }
+        let entries = new.clone();
+        store::insert(self.tx, new).await?;
+        for n in entries {
+            self.index.insert(
+                (n.module, n.model, n.key),
+                Entry {
+                    // Never read: a key is shipped once per run (keys are unique per model) and a
+                    // key seen in this run is not retired.
+                    row: 0,
+                    kind: n.kind,
+                    record: n.record,
+                    shipped: n.shipped,
+                    retired: false,
+                },
+            );
+        }
+        self.effects
+            .note(model.handle(), &ids, &Change::Created)
+            .await?;
+        self.report.created += ids.len() as u64;
+        Ok(())
+    }
+
+    /// Sets the links of `field` from `source` to `wanted`, given the `current` ones.
+    async fn link(
+        &self,
+        model: &Model,
+        field: &Field,
+        source: i64,
+        current: &[i64],
+        wanted: &[i64],
+        keys: &[String],
+    ) -> Result<(), InstallError> {
+        let table = link_table(field)?;
+        let (s, t) = (ident(LINK_SOURCE)?, ident(LINK_TARGET)?);
+        let step = format!("linking the shipped {} records", model.id);
+        let gone: Vec<i64> = current
+            .iter()
+            .filter(|id| !wanted.contains(id))
+            .copied()
+            .collect();
+        if !gone.is_empty() {
+            self.tx
+                .delete_links(&DeleteLinks {
+                    tenant: self.tx.tenant(),
+                    table: table.clone(),
+                    source: s.clone(),
+                    target: t.clone(),
+                    source_id: source,
+                    target_ids: gone,
+                })
+                .await
+                .map_err(InstallError::db(&step))?;
+        }
+        let added: BTreeSet<i64> = wanted
+            .iter()
+            .filter(|id| !current.contains(id))
+            .copied()
+            .collect();
+        if !added.is_empty() {
+            self.tx
+                .insert(&Insert {
+                    tenant: self.tx.tenant(),
+                    table,
+                    columns: vec![s, t],
+                    rows: added
+                        .into_iter()
+                        .map(|id| vec![Some(Value::Int(source)), Some(Value::Int(id))])
+                        .collect(),
+                    returning: vec![],
+                })
+                .await
+                .map_err(refused(model, keys.to_vec(), &step))?;
+        }
+        Ok(())
+    }
+
+    /// The current targets of `field` from `source`.
+    async fn links_of(&self, field: &Field, source: i64) -> Result<Vec<i64>, InstallError> {
+        let table = link_table(field)?;
+        let rows = self
+            .tx
+            .select(&Select {
+                tenant: self.tx.tenant(),
+                from: TableRef {
+                    table,
+                    alias: ident("r")?,
+                },
+                columns: vec![col(LINK_TARGET)?],
+                filter: Cond::Cmp {
+                    col: col(LINK_SOURCE)?,
+                    op: CmpOp::Eq,
+                    value: Value::Int(source),
+                },
+                order: vec![],
+                limit: None,
+                offset: None,
+            })
+            .await
+            .map_err(InstallError::db(format!(
+                "reading the links of {}",
+                field.name
+            )))?;
+        Ok(first_ints(&rows))
+    }
+
+    /// A key loaded before, shipped again: writes the fields whose shipment changed and that the
+    /// tenant left as last shipped, and records the new shipment. A field the new shipment leaves
+    /// out keeps its last shipped value as its baseline, so it can come back later.
+    async fn reship(
+        &mut self,
+        model: &Model,
+        file: &File,
+        record: &Record,
+        key: &Key,
+    ) -> Result<(), InstallError> {
+        let Some(entry) = self.index.get(key).cloned() else {
+            return Ok(());
+        };
+        let mut shipped = entry.shipped.clone();
+        shipped.extend(by_stable(model, &record.raw));
+        if entry.shipped == shipped && !entry.retired && entry.kind == file.kind {
+            return Ok(());
+        }
+        let changed: Vec<&Field> = record
+            .values
+            .keys()
+            .filter_map(|name| model.field(name))
+            .filter(|f| {
+                let id = f.key.stable_id.to_string();
+                entry.shipped.get(&id) != shipped.get(&id)
+            })
+            .collect();
+        if !self.exists(model, entry.record).await? {
+            if !changed.is_empty() {
+                self.report.skipped += 1;
+            }
+        } else if !changed.is_empty() {
+            self.update(model, record, &entry, &changed).await?;
+        }
+        store::shipped_again(self.tx, entry.row, file.kind, shipped.clone()).await?;
+        if let Some(e) = self.index.get_mut(key) {
+            e.shipped = shipped;
+            e.retired = false;
+            e.kind = file.kind;
+        }
+        Ok(())
+    }
+
+    async fn update(
+        &mut self,
+        model: &Model,
+        record: &Record,
+        entry: &Entry,
+        changed: &[&Field],
+    ) -> Result<(), InstallError> {
+        let id = entry.record;
+        let columns: Vec<&Field> = changed
+            .iter()
+            .copied()
+            .filter(|f| f.column().is_some())
+            .collect();
+        let mut select = vec![col("version")?];
+        for f in &columns {
+            if let Some(c) = f.column() {
+                select.push(Col {
+                    alias: ident("r")?,
+                    column: c.clone(),
+                });
+            }
+        }
+        let found = self
+            .tx
+            .select(&Select {
+                tenant: self.tx.tenant(),
+                from: root(model)?,
+                columns: select,
+                filter: Cond::Cmp {
+                    col: col("id")?,
+                    op: CmpOp::Eq,
+                    value: Value::Int(id),
+                },
+                order: vec![],
+                limit: Some(1),
+                offset: None,
+            })
+            .await
+            .map_err(InstallError::db(format!("reading {}", model.id)))?;
+        let Some(current) = found.into_iter().next() else {
+            return Ok(());
+        };
+        let version = match current.first() {
+            Some(Some(Value::Int(v))) => *v,
+            _ => return Err(InstallError::Record(format!("{} has no version", model.id))),
+        };
+        let (writes, links) = self
+            .decide(record, entry, changed, &columns, &current)
+            .await?;
+        if writes.is_empty() && links.is_empty() {
+            return Ok(());
+        }
+        let mut names: BTreeSet<String> = writes.iter().map(|(f, _)| f.name.clone()).collect();
+        names.extend(links.iter().map(|(f, _, _)| f.name.clone()));
+        names.extend(["version", "updated_at", "updated_by"].map(String::from));
+        let change = Change::Fields(names);
+        self.effects.note(model.handle(), &[id], &change).await?;
+        let mut cols = Vec::with_capacity(writes.len() + 3);
+        let mut vals = Vec::with_capacity(writes.len() + 3);
+        for (field, v) in &writes {
+            if let Some(c) = field.column() {
+                cols.push(c.clone());
+                vals.push(v.clone());
+            }
+        }
+        cols.extend([
+            ident("version")?,
+            ident("updated_at")?,
+            ident("updated_by")?,
+        ]);
+        vals.extend([
+            Some(Value::Int(version + 1)),
+            Some(Value::Timestamp(now()?)),
+            None,
+        ]);
+        let keys = vec![record.key.clone()];
+        let step = format!("updating the shipped {} records", model.id);
+        self.tx
+            .update(&Update {
+                tenant: self.tx.tenant(),
+                from: root(model)?,
+                columns: cols,
+                rows: vec![(id, vals)],
+                filter: Cond::True,
+            })
+            .await
+            .map_err(refused(model, keys.clone(), &step))?;
+        for (field, now, next) in &links {
+            self.link(model, field, id, now, next, &keys).await?;
+        }
+        self.effects.note(model.handle(), &[id], &change).await?;
+        self.report.updated += 1;
+        Ok(())
+    }
+
+    /// Which `changed` fields to write: those whose record still holds the value last shipped
+    /// (`current` holds `version` and then the `columns`). The others count as kept.
+    async fn decide<'f>(
+        &mut self,
+        record: &Record,
+        entry: &Entry,
+        changed: &[&'f Field],
+        columns: &[&Field],
+        current: &[Option<Value>],
+    ) -> Result<Writes<'f>, InstallError> {
+        let id = entry.record;
+        let mut writes: Vec<(&Field, Option<Value>)> = Vec::new();
+        let mut links: Vec<(&Field, Vec<i64>, Vec<i64>)> = Vec::new();
+        for &field in changed {
+            let id_text = field.key.stable_id.to_string();
+            let baseline = entry
+                .shipped
+                .get(&id_text)
+                .cloned()
+                .or_else(|| field.default.clone())
+                .unwrap_or(Json::Null);
+            let Ok(baseline) = value::shipped(&field.kind, &baseline, &self.visible) else {
+                self.report.kept += 1;
+                continue;
+            };
+            let Some(new) = record.values.get(&field.name) else {
+                continue;
+            };
+            match (
+                self.next(field, &baseline).await?,
+                self.next(field, new).await?,
+            ) {
+                (Some(Next::Column(was)), Some(Next::Column(next))) => {
+                    let at = columns.iter().position(|f| f.name == field.name);
+                    let now = at.and_then(|i| current.get(i + 1)).cloned().flatten();
+                    if values::same(now.as_ref(), was.as_ref()) {
+                        writes.push((field, next));
+                    } else {
+                        self.report.kept += 1;
+                    }
+                }
+                (Some(Next::Links(was)), Some(Next::Links(next))) => {
+                    let now = self.links_of(field, id).await?;
+                    let set = |v: &[i64]| v.iter().copied().collect::<BTreeSet<i64>>();
+                    if set(&now) == set(&was) {
+                        links.push((field, now, next));
+                    } else {
+                        self.report.kept += 1;
+                    }
+                }
+                // The shipped value was a deleted record, or now names one: the tenant's value stays.
+                _ => self.report.kept += 1,
+            }
+        }
+        Ok((writes, links))
+    }
+
+    /// Retires the keys of `kinds` this module loaded before that left its files.
+    async fn retire(&mut self, kinds: &[Kind]) -> Result<(), InstallError> {
+        let gone: Vec<i64> = self
+            .index
+            .iter()
+            .filter(|(k, e)| {
+                k.0 == self.module
+                    && !e.retired
+                    && kinds.contains(&e.kind)
+                    && !self.seen.contains(*k)
+            })
+            .map(|(_, e)| e.row)
+            .collect();
+        store::retire(self.tx, &gone).await?;
+        self.report.retired += gone.len() as u64;
+        Ok(())
+    }
+
+    /// One line per broken constraint: model, key, constraint and message.
+    fn describe(&self, broken: &[Broken]) -> Vec<String> {
+        broken
+            .iter()
+            .map(|b| {
+                let model = self.c.registry.get(b.model);
+                let id = model.map_or("?", |m| m.id.as_str());
+                let name = model
+                    .and_then(|m| m.constraints.get(b.constraint))
+                    .map_or("?", |c| match c {
+                        Constraint::Unique { name, .. }
+                        | Constraint::Check { name, .. }
+                        | Constraint::Logic { name, .. } => name.as_str(),
+                    });
+                let key = model
+                    .and_then(|m| {
+                        self.index.iter().find(|((module, s, _), e)| {
+                            *module == m.key.module && *s == m.key.stable_id && e.record == b.id
+                        })
+                    })
+                    .map_or_else(|| format!("record {}", b.id), |((_, _, k), _)| k.clone());
+                format!("{id} {key}: breaks {name}: {}", b.message)
+            })
+            .collect()
+    }
+}
