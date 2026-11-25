@@ -13,6 +13,7 @@ import type { ModuleParts } from "./emit.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 import type { Extension, Model } from "./model.ts";
 import type { Module } from "./module.ts";
+import type { Schedule } from "./schedule.ts";
 import type { Security } from "./security.ts";
 
 const SDK_URL = new URL("./index.ts", import.meta.url).href;
@@ -61,7 +62,8 @@ export function freezeExit(): void {
 }
 
 /**
- * Evaluate `module.ts`, every `models/*.ts` it does not list in `disabled`, and `security.ts` of `dir`.
+ * Evaluate `module.ts`, every `models/*.ts` it does not list in `disabled`, `security.ts` and
+ * `schedules.ts` of `dir`.
  * `afterModule` runs once `module.ts` is evaluated, before any model file (the sandbox bundles the logic
  * there, leaving out disabled logic files). One evaluation at a time.
  */
@@ -107,7 +109,9 @@ export async function loadModule(dir: string, afterModule?: (module: Module) => 
     const security = existsSync(securityPath)
       ? expectKind<Security>(await importDefault(securityPath), "security", "security.ts", "export default defineSecurity({ ... })")
       : undefined;
-    return { module, models, extensions, security };
+    const schedulesPath = join(root, "schedules.ts");
+    const schedules = existsSync(schedulesPath) ? await importSchedules(schedulesPath) : [];
+    return { module, models, extensions, security, schedules };
   } finally {
     loading = false;
   }
@@ -234,4 +238,16 @@ export function requireModelFiles(
       CODES.evaluation,
     );
   }
+}
+
+/** Every `defineSchedule` result `schedules.ts` exports, sorted by name; the same one twice counts once. */
+async function importSchedules(path: string): Promise<Schedule[]> {
+  const found = [...new Set(Object.values(await importModule(path)).filter((value): value is Schedule => isKind(value, "schedule")))];
+  if (found.length === 0) {
+    throw new DefinitionError("schedules.ts exports no schedule", "export each schedule: export const nightly = defineSchedule({ ... })");
+  }
+  const names = found.map((s) => s.json.name);
+  const twice = names.find((name, i) => names.indexOf(name) !== i);
+  if (twice !== undefined) throw new DefinitionError(`schedule ${twice} is defined twice in schedules.ts`, "give each schedule its own name");
+  return found.sort((a, b) => (a.json.name < b.json.name ? -1 : 1));
 }

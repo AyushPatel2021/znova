@@ -10,6 +10,7 @@ import type { CapabilitiesJson, FieldJson, ManifestJson, ModelExtensionJson, Mod
 import { MANIFEST_FORMAT } from "./manifest.ts";
 import type { Capabilities, Extension, Fields, Model } from "./model.ts";
 import type { Module } from "./module.ts";
+import type { Schedule } from "./schedule.ts";
 import type { Security } from "./security.ts";
 
 export interface ModuleParts {
@@ -17,6 +18,8 @@ export interface ModuleParts {
   readonly models: readonly Model[];
   readonly extensions: readonly Extension[];
   readonly security: Security | undefined;
+  /** From `schedules.ts`, sorted by name. */
+  readonly schedules: readonly Schedule[];
 }
 
 /** Checks that span files: ids belong to this module, references stay within `depends`. */
@@ -58,6 +61,10 @@ export function validateParts(parts: ModuleParts): void {
       }
     }
   }
+  for (const { json } of parts.schedules) {
+    if (!reachable(json.run_as)) unreachable(`role of schedule ${json.name}`, json.run_as);
+    if (json.model !== undefined && !reachable(json.model)) unreachable(`model of schedule ${json.name}`, json.model);
+  }
   const principals = parts.models.filter((m) => m.options.principal !== undefined).map((m) => m.id);
   if (principals.length > 1) errors.push(`principal is declared on ${principals.join(" and ")}: users live in one model`);
   if (errors.length > 0) {
@@ -95,6 +102,7 @@ export function emitTemplate(parts: ModuleParts): ManifestJson {
   const rules = (parts.security?.rules ?? []).map((r) => r.json);
   const holder = parts.models.find((m) => m.options.principal !== undefined);
   const principal = holder?.options.principal === undefined ? undefined : principalJson(holder.id, holder.fields, holder.options.principal);
+  const schedules = parts.schedules.map((s) => s.json);
   return {
     format: MANIFEST_FORMAT,
     module: info,
@@ -104,6 +112,7 @@ export function emitTemplate(parts: ModuleParts): ManifestJson {
     ...(access.length > 0 ? { access } : {}),
     ...(rules.length > 0 ? { rules } : {}),
     ...(principal !== undefined ? { principal } : {}),
+    ...(schedules.length > 0 ? { schedules } : {}),
   };
 }
 

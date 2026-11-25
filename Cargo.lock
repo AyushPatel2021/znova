@@ -1224,6 +1224,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-jobs"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "tracing",
+ "zn-engine",
+ "zn-sql",
+ "zn-testkit",
+]
+
+[[package]]
 name = "zn-logic"
 version = "0.1.0"
 dependencies = [

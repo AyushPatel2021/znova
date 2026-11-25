@@ -136,6 +136,35 @@ pub struct Principal {
     pub tz: Option<String>,
 }
 
+/// Logic the framework runs on a timetable (`schedules.ts`): one job per firing, run as `run_as`
+/// (docs/decisions.md "Jobs and schedules"). With a `model`, the job reads the records `run_as` may
+/// read that match `filter`, in pages by id, and calls `function` once per page with `id` plus the
+/// `reads` paths; without one, it calls `function` once with an empty batch. The function returns a
+/// write set, applied as `run_as`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Schedule {
+    /// `snake_case`, unique in the module; the schedule's id is `<module>:<name>`.
+    pub name: String,
+    pub label: String,
+    pub help: String,
+    /// Five-field cron expression, read in UTC (`crate::cron`).
+    pub cron: String,
+    /// Exported logic function: `(batch, params) => ({ ops, messages? })`.
+    pub function: String,
+    /// The role the job runs as: one the module declares or sees through `depends`.
+    pub run_as: String,
+    /// The model whose records the job reads; `None` for one call with an empty batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Which records of `model` to read, within what `run_as` may read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<crate::filter::Filter>,
+    /// Field paths loaded into the batch besides `id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

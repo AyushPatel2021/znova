@@ -23,6 +23,7 @@ mod logic;
 mod models;
 pub(crate) mod names;
 mod params;
+mod schedules;
 
 use serde::Serialize;
 
@@ -118,6 +119,11 @@ pub mod code {
     pub const DEV_BUILD: &str = "ZN-E186";
     // Action arguments.
     pub const ACTION_PARAM: &str = "ZN-E187";
+    // Module schedules.
+    pub const SCHEDULE_NAME: &str = "ZN-E188";
+    pub const SCHEDULE_CRON: &str = "ZN-E189";
+    pub const SCHEDULE_ROLE: &str = "ZN-E190";
+    pub const SCHEDULE_MODEL: &str = "ZN-E191";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";
@@ -221,6 +227,7 @@ pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<F
     models::check(&registry, &mut findings);
     filters::check(&registry, &mut findings);
     logic::check(&registry, &mut findings);
+    schedules::check(&registry, &mut findings);
     findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
     findings.dedup();
     (registry, findings)

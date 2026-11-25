@@ -3,6 +3,7 @@
 
 pub mod check;
 pub mod compile;
+pub mod cron;
 pub mod encoding;
 pub mod filter;
 pub mod manifest;

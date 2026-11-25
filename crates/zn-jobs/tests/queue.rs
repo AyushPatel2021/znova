@@ -1,0 +1,400 @@
+//! The queue against Postgres as `zn_app` (docs/decisions.md 2.3): two workers never run one job, a
+//! lease that runs out lets another worker run the job and the late one rolls back, failures retry
+//! with backoff and end `dead` at the attempt limit, a panic is left to its lease, keys enqueue once,
+//! and tenants stay apart.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{Act, Recorder, T1, T2, database, nothing, quick, row, runs};
+use zn_jobs::{Handlers, NewJob, Outcome, RunAs, Worker, enqueue};
+use zn_sql::admin::Admin;
+use zn_sql::queue;
+use zn_sql::{Db, DbConfig};
+
+async fn add(db: &Db, tenant: zn_sql::query::TenantId, job: &NewJob) -> common::Result<i64> {
+    let tx = db.begin(tenant).await?;
+    let id = enqueue(&tx, job).await?;
+    tx.commit().await?;
+    id.ok_or_else(|| "the key was taken".into())
+}
+
+fn job(kind: &str) -> NewJob {
+    NewJob::new(kind, nothing(), RunAs::Role("test:worker".into()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_workers_never_run_one_job() -> common::Result {
+    let t = database().await?;
+    let mut ids = Vec::new();
+    for _ in 0..40 {
+        ids.push(add(t.db(), T1, &job("work")).await?);
+    }
+    let recorder = Recorder::new(Act::Slow(Duration::from_millis(20)));
+    let mut config = quick();
+    config.batch = 5;
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        // Each worker on its own connections, like two processes.
+        let mut c = DbConfig::new(t.app_url().to_owned());
+        c.writers = 8;
+        let db = Db::connect(&c).await?;
+        let handlers = Handlers::new().with("work", recorder.clone());
+        workers.push(Worker::new(db, handlers, vec![], config));
+    }
+    let mut passes = 0;
+    while runs(t.db(), T1).await?.len() < ids.len() && passes < 40 {
+        let (a, b) = tokio::join!(workers[0].pass(T1), workers[1].pass(T1));
+        let (a, b) = (a?, b?);
+        // A job one worker leased is never in the other's lease of the same moment.
+        for (id, _) in &a.outcomes {
+            assert!(
+                !b.outcomes.iter().any(|(other, _)| other == id),
+                "job {id} leased twice"
+            );
+        }
+        passes += 1;
+    }
+    assert_eq!(recorder.started(), ids, "every job started exactly once");
+    assert_eq!(
+        runs(t.db(), T1).await?,
+        ids,
+        "every job committed exactly once"
+    );
+    for id in ids {
+        assert_eq!(row(t.db(), T1, id).await?.0, "done");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_that_runs_out_lets_the_job_run_again_and_the_late_worker_rolls_back()
+-> common::Result {
+    let t = database().await?;
+    let id = add(t.db(), T1, &job("work")).await?;
+    // A worker that leases and then disappears (a crash): one-second lease, never completed.
+    let tx = t.db().begin(T1).await?;
+    let lost = queue::lease(&tx, 1, Duration::from_secs(1), &["work".to_owned()]).await?;
+    tx.commit().await?;
+    let old = lost
+        .first()
+        .map(|l| l.token.clone())
+        .ok_or("nothing leased")?;
+    let recorder = Recorder::new(Act::Succeed);
+    let worker = Worker::new(
+        t.db().clone(),
+        Handlers::new().with("work", recorder.clone()),
+        vec![],
+        quick(),
+    );
+    let early = worker.pass(T1).await?;
+    assert!(early.outcomes.is_empty(), "a live lease is never taken");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let pass = worker.pass(T1).await?;
+    assert_eq!(pass.outcomes, [(id, Outcome::Done)]);
+    assert_eq!(
+        row(t.db(), T1, id).await?,
+        ("done".into(), 2, None),
+        "the second attempt"
+    );
+    // The first worker comes back: its lease is gone, so its completion matches nothing.
+    let tx = t.db().begin(T1).await?;
+    assert!(!queue::complete(&tx, id, &old).await?);
+    assert!(!queue::retry(&tx, id, &old, 0, "late").await?);
+    assert!(!queue::bury(&tx, id, &old, "late").await?);
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// A handler whose lease is taken from it while it runs: its work rolls back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_lease_was_lost_while_running_commits_nothing() -> common::Result {
+    let t = database().await?;
+    let id = add(t.db(), T1, &job("work")).await?;
+    let recorder = Recorder::new(Act::Slow(Duration::from_millis(400)));
+    let worker = Worker::new(
+        t.db().clone(),
+        Handlers::new().with("work", recorder),
+        vec![],
+        quick(),
+    );
+    let owner = Admin::connect(t.owner_url()).await?;
+    let steal = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        owner
+            .script("UPDATE zn_job SET lease_token = 'someone-else'")
+            .await
+    };
+    let (pass, stolen) = tokio::join!(worker.pass(T1), steal);
+    stolen?;
+    assert_eq!(pass?.outcomes, [(id, Outcome::LeaseLost)]);
+    assert!(runs(t.db(), T1).await?.is_empty(), "the run rolled back");
+    assert_eq!(
+        row(t.db(), T1, id).await?.0,
+        "running",
+        "left to the lease holder"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failures_retry_then_end_dead_at_the_attempt_limit() -> common::Result {
+    let t = database().await?;
+    let mut flaky = job("flaky");
+    flaky.max_attempts = 3;
+    let id = add(t.db(), T1, &flaky).await?;
+    let never = add(t.db(), T1, &job("broken")).await?;
+    let orphan = add(t.db(), T1, &job("nobody")).await?;
+    let handlers = Handlers::new()
+        .with("flaky", Recorder::new(Act::Retry))
+        .with("broken", Recorder::new(Act::Never));
+    let worker = Worker::new(t.db().clone(), handlers, vec![], quick());
+    let first = worker.pass(T1).await?;
+    assert_eq!(
+        first.outcomes,
+        [(id, Outcome::Retried), (never, Outcome::Buried)],
+        "a kind without a handler here is left to the worker that has one"
+    );
+    let second = worker.pass(T1).await?;
+    assert_eq!(second.outcomes, [(id, Outcome::Retried)]);
+    let third = worker.pass(T1).await?;
+    assert_eq!(third.outcomes, [(id, Outcome::Buried)]);
+    assert!(
+        worker.pass(T1).await?.outcomes.is_empty(),
+        "a dead job is never leased"
+    );
+    let (state, attempts, error) = row(t.db(), T1, id).await?;
+    assert_eq!((state.as_str(), attempts), ("dead", 3));
+    assert_eq!(error.as_deref(), Some("ZN-J703: attempt 3 failed"));
+    assert!(runs(t.db(), T1).await?.is_empty(), "failed runs roll back");
+    let (state, attempts, error) = row(t.db(), T1, never).await?;
+    assert_eq!((state.as_str(), attempts), ("dead", 1), "never retried");
+    assert_eq!(error.as_deref(), Some("ZN-J703: job 2 cannot run"));
+    assert_eq!(row(t.db(), T1, orphan).await?, ("ready".into(), 0, None));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_waits_for_its_backoff_and_a_slow_job_times_out() -> common::Result {
+    let t = database().await?;
+    let id = add(t.db(), T1, &job("flaky")).await?;
+    let mut config = quick();
+    config.first_retry = Duration::from_secs(60);
+    config.max_retry = Duration::from_secs(60);
+    let worker = Worker::new(
+        t.db().clone(),
+        Handlers::new().with("flaky", Recorder::new(Act::Retry)),
+        vec![],
+        config,
+    );
+    assert_eq!(worker.pass(T1).await?.outcomes, [(id, Outcome::Retried)]);
+    assert!(
+        worker.pass(T1).await?.outcomes.is_empty(),
+        "not due for a minute"
+    );
+    let slow = add(t.db(), T2, &job("slow")).await?;
+    let mut config = quick();
+    config.lease = Duration::from_millis(1200);
+    let worker = Worker::new(
+        t.db().clone(),
+        Handlers::new().with("slow", Recorder::new(Act::Slow(Duration::from_secs(5)))),
+        vec![],
+        config,
+    );
+    assert_eq!(worker.pass(T2).await?.outcomes, [(slow, Outcome::Retried)]);
+    let error = row(t.db(), T2, slow).await?.2.unwrap_or_default();
+    assert!(error.starts_with("ZN-J705: "), "{error}");
+    assert_eq!(runs(t.db(), T2).await?.len(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_that_runs_out_on_the_last_attempt_buries_the_job() -> common::Result {
+    let t = database().await?;
+    let mut once = job("work");
+    once.max_attempts = 1;
+    let id = add(t.db(), T1, &once).await?;
+    let tx = t.db().begin(T1).await?;
+    assert_eq!(
+        queue::lease(&tx, 1, Duration::from_secs(1), &["work".to_owned()])
+            .await?
+            .len(),
+        1
+    );
+    tx.commit().await?;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let worker = Worker::new(
+        t.db().clone(),
+        Handlers::new().with("work", Recorder::new(Act::Succeed)),
+        vec![],
+        quick(),
+    );
+    let pass = worker.pass(T1).await?;
+    assert_eq!((pass.expired, pass.outcomes.len()), (1, 0));
+    let (state, attempts, error) = row(t.db(), T1, id).await?;
+    assert_eq!((state.as_str(), attempts), ("dead", 1));
+    assert_eq!(
+        error.as_deref(),
+        Some("ZN-J704: the lease ran out on the last attempt")
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_enqueue_once_and_tenants_stay_apart() -> common::Result {
+    let t = database().await?;
+    let keyed = job("work").key("monthly-close");
+    let first = add(t.db(), T1, &keyed).await?;
+    let tx = t.db().begin(T1).await?;
+    assert_eq!(enqueue(&tx, &keyed).await?, None, "the key is taken");
+    tx.commit().await?;
+    // The same key in another tenant is another job.
+    let other = add(t.db(), T2, &keyed).await?;
+    assert_ne!(first, other);
+    let recorder = Recorder::new(Act::Succeed);
+    let worker = Worker::new(
+        t.db().clone(),
+        Handlers::new().with("work", recorder.clone()),
+        vec![],
+        quick(),
+    );
+    assert_eq!(worker.pass(T1).await?.outcomes, [(first, Outcome::Done)]);
+    assert_eq!(
+        recorder.started(),
+        [first],
+        "tenant 2's job waits for its own pass"
+    );
+    assert!(
+        row(t.db(), T1, other).await.is_err(),
+        "row-level security hides tenant 2's row"
+    );
+    assert_eq!(row(t.db(), T2, other).await?.0, "ready");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_jobs_are_purged_after_their_retention() -> common::Result {
+    let t = database().await?;
+    let worker = Worker::new(
+        t.db().clone(),
+        Handlers::new().with("work", Recorder::new(Act::Succeed)),
+        vec![],
+        quick(),
+    );
+    let old = add(t.db(), T1, &job("work")).await?;
+    let new = add(t.db(), T1, &job("work")).await?;
+    worker.pass(T1).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script(&format!(
+            "UPDATE zn_job SET finished_at = now() - interval '8 days' WHERE id = {old}"
+        ))
+        .await?;
+    let tx = t.db().begin(T1).await?;
+    assert_eq!(zn_jobs::purge(&tx).await?, 1);
+    tx.commit().await?;
+    assert!(row(t.db(), T1, old).await.is_err());
+    assert_eq!(row(t.db(), T1, new).await?.0, "done");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panicking_job_commits_nothing_and_runs_again_once_its_lease_runs_out() -> common::Result
+{
+    let t = database().await?;
+    let id = add(t.db(), T1, &job("work")).await?;
+    let config = zn_jobs::Config {
+        lease: Duration::from_secs(1),
+        ..quick()
+    };
+    let panicking = Worker::new(
+        t.db().clone(),
+        Handlers::new().with("work", Recorder::new(Act::Panic)),
+        vec![],
+        config,
+    );
+    assert_eq!(
+        panicking.pass(T1).await?.outcomes,
+        [(id, Outcome::Abandoned)]
+    );
+    assert_eq!(
+        runs(t.db(), T1).await?,
+        Vec::<i64>::new(),
+        "the run rolled back"
+    );
+    let (state, attempts, _) = row(t.db(), T1, id).await?;
+    assert_eq!(
+        (state.as_str(), attempts),
+        ("running", 1),
+        "left to its lease"
+    );
+    let recorder = Recorder::new(Act::Succeed);
+    let worker = Worker::new(
+        t.db().clone(),
+        Handlers::new().with("work", recorder.clone()),
+        vec![],
+        config,
+    );
+    assert!(
+        worker.pass(T1).await?.outcomes.is_empty(),
+        "the lease holds"
+    );
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(worker.pass(T1).await?.outcomes, [(id, Outcome::Done)]);
+    assert_eq!(runs(t.db(), T1).await?, [id]);
+    assert_eq!(row(t.db(), T1, id).await?.1, 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn framework_kinds_run_as_the_framework_and_a_mismatch_is_buried() -> common::Result {
+    let t = database().await?;
+    let tx = t.db().begin(T1).await?;
+    for bad in [
+        NewJob::new("zn.work", nothing(), RunAs::Role("test:worker".into())),
+        NewJob::new("zn.work", nothing(), RunAs::User(3)),
+        NewJob::new("work", nothing(), RunAs::Framework),
+    ] {
+        let refused = enqueue(&tx, &bad).await.map_err(|e| e.to_string());
+        assert!(
+            refused.as_ref().is_err_and(|e| e.starts_with("ZN-J707: ")),
+            "{bad:?}: {refused:?}"
+        );
+    }
+    // A row written past the check (by an older release, or by hand) is buried, never run.
+    let smuggled = queue::enqueue(
+        &tx,
+        &queue::Enqueue {
+            kind: "zn.work".into(),
+            payload: nothing(),
+            run_as_user: None,
+            run_as_role: Some("test:worker".into()),
+            max_attempts: 5,
+            delay_secs: 0,
+            idempotency_key: None,
+        },
+    )
+    .await?
+    .ok_or("not enqueued")?;
+    let framework = enqueue(&tx, &NewJob::new("zn.work", nothing(), RunAs::Framework))
+        .await?
+        .ok_or("not enqueued")?;
+    tx.commit().await?;
+    let recorder = Recorder::new(Act::Succeed);
+    let worker = Worker::new(
+        t.db().clone(),
+        Handlers::new().with("zn.work", recorder.clone()),
+        vec![],
+        quick(),
+    );
+    let pass = worker.pass(T1).await?;
+    assert_eq!(
+        pass.outcomes,
+        [(smuggled, Outcome::Buried), (framework, Outcome::Done)]
+    );
+    assert_eq!(recorder.started(), [framework]);
+    let error = row(t.db(), T1, smuggled).await?.2.unwrap_or_default();
+    assert!(error.starts_with("ZN-J707: kind \"zn.work\""), "{error}");
+    Ok(())
+}

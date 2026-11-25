@@ -106,6 +106,11 @@ export function readTemplate(value: unknown): Template {
       });
     });
   });
+  list(root["schedules"], "schedules").forEach((s, i) => {
+    const schedule = obj(s, `schedules/${i}`);
+    reachable(schedule["run_as"], `schedules/${i}.run_as`);
+    if (schedule["model"] !== undefined) reachable(schedule["model"], `schedules/${i}.model`);
+  });
   if (Object.hasOwn(root, "logic")) bad("logic is written by the build from logic/*.ts, never by definitions");
   if (root["principal"] !== undefined) {
     const model = text(obj(root["principal"], "principal")["model"], MODEL_ID, "principal.model");
@@ -231,5 +236,6 @@ export function functionReferences(manifest: ManifestJson): { readonly name: str
     }
     for (const action of model.actions ?? []) found.push({ name: action.function, where: `action ${action.name} of ${model.id}` });
   }
+  for (const schedule of manifest.schedules ?? []) found.push({ name: schedule.function, where: `schedule ${schedule.name}` });
   return found;
 }

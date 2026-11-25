@@ -14,6 +14,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-A5xx` | authentication and sessions (`zn-auth`) |
 | `ZN-L6xx` | module logic (`zn-runtime`); each code also has an engine-neutral `logic.*` name |
 | `ZN-C7xx` | the `zn` command line (`zn-cli`) |
+| `ZN-J7xx` | background jobs and schedules (`zn-jobs`) |
 
 | Code | Meaning | Fix |
 |---|---|---|
@@ -146,6 +147,10 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-E185` | A `module.disabled` entry is not `models/<snake>.ts` or `logic/<snake>.ts`, is out of order or repeated, or the manifest still holds what the disabled file defines (a model, an extension, a logic bundle file) | Rebuild the module: the build writes the list from `module.ts`, sorted |
 | `ZN-E186` | Warning: the module is a dev build (`module.disabled` is not empty); it is never installed on a non-dev database | Remove `disabled` from `module.ts` and rebuild before shipping the module |
 | `ZN-E187` | An action argument (`params`) is a `file`, `ref_many` or `children` kind, sets `on_delete` (it is never stored), or its name repeats another argument of the same action (arguments are otherwise checked like fields: name, label, help, `pii`, kind options and default; a `money` argument's `currency` must name a `ref` argument of the same action, `ZN-E128`) | Take a `ref` argument per record, attach files to the record before the action, or rename the argument |
+| `ZN-E188` | A schedule name is not `snake_case`, is longer than 64 bytes (so `<module>:<name>` fits the job kind, 128, and the keys built from it), or the module declares it twice | Give each schedule of the module its own short `snake_case` name |
+| `ZN-E189` | A schedule's `cron` is not five fields (minute, hour, day of month, month, day of week; `*`, `n`, `a-b`, lists and `/step`), or it never fires | Write five fields in UTC, e.g. `0 2 * * *` |
+| `ZN-E190` | A schedule's `run_as` is unknown, belongs to a module not in `depends`, or cannot read the schedule's model or a model its `reads` pass through | Run it as a role that reads them, or grant that role read in `security.ts` |
+| `ZN-E191` | A schedule's `model` is unknown or not visible, or it has `filter` or `reads` without a `model` | Name a model of the module or of a module in `depends`, or remove `filter` and `reads` |
 | `ZN-F214` | Caller filter has too many groups and conditions | Simplify the filter |
 | `ZN-F215` | Caller filter list, or all its lists, hold too many values | Split the request |
 | `ZN-F216` | Declared filter names a field of a module not in `depends` | Add that module to `depends` |
@@ -255,3 +260,10 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-C708` | `zn tenant create`, `zn tenant token`: nothing is installed or the installed release is not the one on `ZN_MODULE_PATH` (an older one is named as such), no module declares the principal, the role is not declared or may not create companies and users, the company or user needs a value the command cannot fill, a `{"$key": ...}` in `--company-values` names no shipped record, `zn tenant token` without `--reset-password` (it replaces the password and ends the user's sessions), the users on `ZN_MODULE_PATH` are not the installed ones, the login is no user of the tenant or the user lacks the role (token), or the record API refused a record (its answer is quoted). Checked before anything is written where possible. | Run `zn migrate` first; pass `--reset-password` when replacing the password is meant; add the module that declares the principal; pass `--role`, `--company-values`; act on the quoted answer. |
 | `ZN-C709` | `zn test`: the SDK could not build the test module (an import the engine cannot offer, a value import from `@znova/sdk`, an unexported function), or it does not load in the engine. | Import `test`/`describe`/`it` from `node:test`, `assert` from `node:assert/strict`, exported functions from `./<file>.ts`; rebuild with `zn build`. |
 | `ZN-C710` | `zn`: writing the output or a file failed (the message names the path), or the working folder cannot be read. | Check the folder's permissions and the free space. |
+| `ZN-J701` | The job queue could not be read or written, or a queue table name is invalid (a framework bug). | Check the database connection; report a name error as a bug. |
+| `ZN-J702` | A leased job's kind has no handler, or its row names both a user and a role: the job is buried. | Install the module that declares the kind; a buried job stays in the dead letter list for 30 days (there is no requeue yet: enqueue the work again). |
+| `ZN-J703` | The job's handler failed; it is retried while attempts remain, else buried. | Read `last_error` and fix the cause; a buried job is not run again (there is no requeue yet: enqueue the work again). |
+| `ZN-J704` | The job's lease ran out (or the job was buried) before it finished; its work rolled back. | Give the kind a longer lease or make the handler faster. |
+| `ZN-J705` | The job reached the end of its lease (less a margin) and was stopped; its transaction was dropped and its statements ended. | Split the work into smaller jobs or raise the lease. |
+| `ZN-J706` | The handler panicked; the job is retried once its lease runs out. | A bug in the handler: fix the panic. |
+| `ZN-J707` | A job's kind and principal do not match: `zn.*` kinds run as the framework only, and the framework runs no other kind. Refused at enqueue; a row holding one anyway is buried. | A bug in the code that enqueued it: give framework work a `zn.*` kind and run module work as a user or role. |

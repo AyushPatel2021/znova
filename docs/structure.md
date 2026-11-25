@@ -61,7 +61,9 @@ znova/
                                   logic contract checks and `encoding` (how values cross into logic)
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions), `control`
-                                  (tenants, hosts; `control::migrator`: ledger, lock), `admin`
+                                  (tenants, hosts; `control::migrator`: ledger, lock), `admin`, `queue`
+                                  (the job queue's fixed statements and tables: leases with `SKIP
+                                  LOCKED`, idempotent enqueue, the tick lock, purge)
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
     zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`
     zn-testkit/                 ● template databases, `TestDb` clone per test (dev-dependency only)
@@ -77,7 +79,11 @@ znova/
                                   grouping and watches (`plan`), function defaults and computes before
                                   an insert (`prepare`), recomputes and logic constraints after a write
                                   (`effects`)
-    zn-jobs/                    ○ queue, leases, schedules
+    zn-jobs/                    ● background jobs and schedules: `enqueue` (idempotency keys), the
+                                  `Worker` (lease with SKIP LOCKED, one transaction per job with its
+                                  completion, retry with backoff, dead letter, timeout, panic left to
+                                  its lease), schedule `tick`, the queue migration, the framework sweep
+                                  and `purge`; all SQL in `zn_sql::queue`
     zn-egress/                  ○ the only outbound HTTP client (SSRF guard, secret handles)
     zn-auth/                    ● Principal, passwords (Argon2id), sessions, lockout per client network
                                   plus backstop, sign-in limiter, `zn_credential`/`zn_session`/

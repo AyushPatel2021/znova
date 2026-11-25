@@ -65,3 +65,4 @@ pub use error::{AuthError, LoginRule, PasswordRule};
 pub use limiter::{Limiter, Rate};
 pub use schema::{LOGIN_MAX_CHARS, framework_migrations};
 pub use service::{Auth, SignedIn, normalize_login};
+pub use store::{SWEEP_PAGE, Swept, sweep};

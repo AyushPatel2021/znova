@@ -7,7 +7,7 @@ mod logic;
 
 use serde::{Deserialize, Serialize};
 
-pub use logic::{Action, Ai, LOGIC_FILE, Logic, LogicFile, Param, Principal, Records};
+pub use logic::{Action, Ai, LOGIC_FILE, Logic, LogicFile, Param, Principal, Records, Schedule};
 
 use crate::filter::Filter;
 
@@ -43,6 +43,10 @@ pub struct Manifest {
     /// Where the framework finds users; at most one installed module declares it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<Principal>,
+    /// Logic the framework runs on a timetable (`schedules.ts`), each firing a job run as a declared
+    /// role. Serialized before `logic`, which the build appends last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedules: Vec<Schedule>,
     /// The module's logic bundle, written by the build when the module has `logic/*.ts` files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logic: Option<Logic>,

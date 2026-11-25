@@ -82,7 +82,7 @@ impl Tx {
         self.client.as_ref().ok_or_else(aborted)
     }
 
-    async fn rows(
+    pub(crate) async fn rows(
         &self,
         tenant: TenantId,
         st: Result<Statement, RenderError>,
@@ -95,7 +95,7 @@ impl Tx {
         r
     }
 
-    async fn count(
+    pub(crate) async fn count(
         &self,
         tenant: TenantId,
         st: Result<Statement, RenderError>,

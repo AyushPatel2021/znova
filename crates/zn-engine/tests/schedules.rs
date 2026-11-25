@@ -1,0 +1,203 @@
+//! Module schedules (docs/decisions.md "Jobs and schedules"): one mistake in a valid schedule of the
+//! fixture `sales` gives exactly its finding at exactly its pointer, and the clean schedule resolves
+//! into the registry with its cron, role and model.
+
+mod common;
+
+use common::{all_json, manifest};
+use serde_json::{Value as Json, json};
+use zn_engine::check::{check, code};
+use zn_engine::physical::Catalog;
+use zn_engine::registry::Registry;
+
+const SALES: usize = 1;
+const AT: &str = "/schedules/0";
+
+/// A nightly schedule that reads draft orders as the sales manager.
+fn nightly() -> Json {
+    json!({"name": "nightly", "label": "Nightly", "help": "Looks at draft orders every night",
+           "cron": "0 2 * * *", "function": "confirmOrders", "run_as": "sales:manager",
+           "model": "sales:order", "filter": ["state", "=", "draft"], "reads": ["state", "customer.name"]})
+}
+
+fn with(schedules: &[Json]) -> Vec<Json> {
+    let mut m = all_json();
+    m[SALES]["schedules"] = Json::Array(schedules.to_vec());
+    m
+}
+
+/// `nightly()` with `key` set to `value` (`null` removes the key).
+fn changed(key: &str, value: Json) -> Vec<Json> {
+    let mut s = nightly();
+    if value.is_null() {
+        s.as_object_mut().map(|o| o.remove(key));
+    } else {
+        s[key] = value;
+    }
+    with(&[s])
+}
+
+fn findings(m: Vec<Json>) -> Vec<(&'static str, String, String)> {
+    let manifests: Vec<_> = m.into_iter().map(manifest).collect();
+    check(&manifests)
+        .into_iter()
+        .filter(|f| f.code != code::NO_ACCESS)
+        .map(|f| (f.code, f.module, f.pointer))
+        .collect()
+}
+
+/// Each case: the code, its pointer, and the installation holding that one mistake.
+fn cases() -> Vec<(&'static str, String, Vec<Json>)> {
+    vec![
+        (
+            code::SCHEDULE_NAME,
+            format!("{AT}/name"),
+            changed("name", json!("Nightly")),
+        ),
+        (
+            code::SCHEDULE_NAME,
+            "/schedules/1/name".into(),
+            with(&[nightly(), nightly()]),
+        ),
+        (
+            code::SCHEDULE_NAME,
+            format!("{AT}/name"),
+            changed("name", json!(format!("n{}", "_x".repeat(32)))),
+        ),
+        (
+            code::BLANK_TEXT,
+            format!("{AT}/help"),
+            changed("help", json!(" ")),
+        ),
+        (
+            code::SCHEDULE_CRON,
+            format!("{AT}/cron"),
+            changed("cron", json!("0 2 * *")),
+        ),
+        (
+            code::SCHEDULE_CRON,
+            format!("{AT}/cron"),
+            changed("cron", json!("0 0 31 2 *")),
+        ),
+        (
+            code::NOT_EXPORTED,
+            format!("{AT}/function"),
+            changed("function", json!("expire")),
+        ),
+        (
+            code::COMPUTE_FUNCTION,
+            format!("{AT}/function"),
+            changed("function", json!("x-y")),
+        ),
+        (
+            code::SCHEDULE_ROLE,
+            format!("{AT}/run_as"),
+            changed("run_as", json!("sales:nobody")),
+        ),
+        (
+            code::SCHEDULE_ROLE,
+            format!("{AT}/run_as"),
+            changed("run_as", json!("invoicing:user")),
+        ),
+        // contacts:user cannot read orders.
+        (
+            code::SCHEDULE_ROLE,
+            format!("{AT}/run_as"),
+            changed("run_as", json!("contacts:user")),
+        ),
+        (
+            code::SCHEDULE_MODEL,
+            format!("{AT}/model"),
+            changed("model", json!("sales:nope")),
+        ),
+        (
+            code::SCHEDULE_MODEL,
+            format!("{AT}/model"),
+            changed("model", json!("invoicing:invoice")),
+        ),
+        (code::SCHEDULE_MODEL, format!("{AT}/filter"), {
+            let mut s = nightly();
+            s.as_object_mut()
+                .map(|o| (o.remove("model"), o.remove("reads")));
+            with(&[s])
+        }),
+        (code::SCHEDULE_MODEL, format!("{AT}/reads"), {
+            let mut s = nightly();
+            s.as_object_mut()
+                .map(|o| (o.remove("model"), o.remove("filter")));
+            with(&[s])
+        }),
+        (
+            code::UNKNOWN_FIELD,
+            format!("{AT}/filter/0"),
+            changed("filter", json!(["nope", "=", 1])),
+        ),
+        (
+            code::COMPUTE_DEPENDS,
+            format!("{AT}/reads/1"),
+            changed("reads", json!(["state", "nope"])),
+        ),
+        (
+            code::SECRET_MISUSE,
+            format!("{AT}/reads/0"),
+            changed("reads", json!(["customer.api_token"])),
+        ),
+        // A salesperson who no longer implies contacts:user reads orders but not their customers.
+        (code::SCHEDULE_ROLE, format!("{AT}/reads/1"), {
+            let mut m = changed("run_as", json!("sales:user"));
+            m[SALES]["roles"][0]["implies"] = json!([]);
+            m
+        }),
+    ]
+}
+
+#[test]
+fn each_mistake_gives_exactly_its_finding() {
+    let mut wrong = Vec::new();
+    for (i, (code, pointer, m)) in cases().into_iter().enumerate() {
+        let found = findings(m);
+        if found != [(code, "sales".to_owned(), pointer.clone())] {
+            wrong.push(format!("case {i} {code} {pointer}: got {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_clean_schedule_resolves() {
+    let mut plain = nightly();
+    plain["name"] = json!("ping");
+    plain
+        .as_object_mut()
+        .map(|o| (o.remove("model"), o.remove("filter"), o.remove("reads")));
+    let manifests: Vec<_> = with(&[nightly(), plain])
+        .into_iter()
+        .map(manifest)
+        .collect();
+    let reg = Registry::load(&manifests, &Catalog::default()).unwrap_or_else(|e| panic!("{e:#?}"));
+    let s = reg
+        .schedule("sales:nightly")
+        .unwrap_or_else(|| panic!("no schedule"));
+    assert_eq!(
+        (s.name.as_str(), s.function.as_str()),
+        ("nightly", "confirmOrders")
+    );
+    assert_eq!(Some(s.run_as), reg.role("sales:manager"));
+    assert_eq!(
+        s.model,
+        reg.model("sales:order")
+            .map(zn_engine::registry::Model::handle)
+    );
+    assert_eq!(s.reads, ["state", "customer.name"]);
+    assert!(s.filter.is_some());
+    // 2026-11-22 10:30 UTC: next 02:00 is the following day.
+    let now = 1_795_343_400;
+    assert_eq!(s.cron.next_after(now), Some(1_795_399_200));
+    assert_eq!(s.origin.pointer, AT);
+    let ping = reg
+        .schedule("sales:ping")
+        .unwrap_or_else(|| panic!("no ping"));
+    assert_eq!((ping.model, ping.reads.len()), (None, 0));
+    assert_eq!(reg.schedules().len(), 2);
+    assert!(reg.schedule("sales:none").is_none());
+}

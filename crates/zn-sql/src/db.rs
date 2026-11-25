@@ -280,6 +280,12 @@ impl Db {
         self.read(&render::scoped_aggregate(q)?).await
     }
 
+    /// How many write transactions may be open at once (the writer connections, at least one).
+    #[must_use]
+    pub fn writers(&self) -> usize {
+        self.inner.writers
+    }
+
     /// Opens a write transaction for `tenant` on a leased connection; waits while every writer is
     /// in use.
     ///

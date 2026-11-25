@@ -69,7 +69,7 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
 }
 
 /// Check each path as module `viewer` sees it; `resolve`: also report paths that do not resolve.
-fn paths(
+pub(super) fn paths(
     reg: &Registry,
     model: &Model,
     viewer: &str,

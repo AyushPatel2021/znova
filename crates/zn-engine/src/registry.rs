@@ -9,6 +9,7 @@ mod actions;
 mod build;
 mod graph;
 mod principal;
+mod schedules;
 mod security;
 
 use std::collections::{HashMap, HashSet};
@@ -211,6 +212,27 @@ pub struct Principal {
     pub tz: Option<String>,
 }
 
+/// A module schedule (manifest `schedules`), its cron, role and model resolved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Schedule {
+    /// `<module>:<name>`: the key of its state and of its jobs.
+    pub id: String,
+    pub name: String,
+    pub label: String,
+    pub help: String,
+    pub cron: crate::cron::Cron,
+    /// Exported function of the declaring module's logic bundle.
+    pub function: String,
+    /// The role the job runs as.
+    pub run_as: RoleRef,
+    /// The model whose records the job reads, when it reads any.
+    pub model: Option<ModelRef>,
+    pub filter: Option<Filter>,
+    /// Field paths loaded into the batch besides `id`.
+    pub reads: Vec<String>,
+    pub origin: Origin,
+}
+
 /// The roles a caller holds, with everything they imply. Membership is a bit test.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RoleSet(Vec<bool>);
@@ -238,6 +260,7 @@ pub struct Registry {
     broken_models: HashSet<String>,
     warnings: Vec<Finding>,
     principal: Option<Principal>,
+    schedules: Vec<Schedule>,
 }
 
 impl Registry {
@@ -365,6 +388,18 @@ impl Registry {
     #[must_use]
     pub fn has_disabled(&self) -> bool {
         self.modules.iter().any(|m| !m.disabled.is_empty())
+    }
+
+    /// Every module schedule, in install order of the declaring modules.
+    #[must_use]
+    pub fn schedules(&self) -> &[Schedule] {
+        &self.schedules
+    }
+
+    /// The schedule `<module>:<name>`.
+    #[must_use]
+    pub fn schedule(&self, id: &str) -> Option<&Schedule> {
+        self.schedules.iter().find(|s| s.id == id)
     }
 }
 

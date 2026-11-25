@@ -1,0 +1,216 @@
+//! The cron tick against Postgres as `zn_app` (docs/decisions.md 2.3): a new schedule waits for its
+//! next firing, a due one enqueues its job once per firing, one tick runs per tenant at a time, a
+//! changed cron is recomputed, a failing tick never holds back due jobs, and the worker's serve loop
+//! runs what the tick enqueued.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{Act, Recorder, T1, T2, database, nothing, quick, row};
+use zn_engine::cron::Cron;
+use zn_jobs::{Handlers, NewJob, RunAs, Schedule, Tenants, Worker, firing_key, tick};
+use zn_sql::admin::Admin;
+use zn_sql::query::TenantId;
+use zn_sql::{DbError, queue};
+
+fn every(cron: &str) -> Schedule {
+    Schedule {
+        name: "sales:nightly".into(),
+        cron_text: cron.into(),
+        cron: Cron::parse(cron).unwrap_or_else(|e| panic!("{e}")),
+        job: NewJob::new(
+            "sales:nightly",
+            serde_json::json!({"schedule": "sales:nightly"}),
+            RunAs::Role("sales:manager".into()),
+        ),
+    }
+}
+
+/// Sets the tenant's schedule state to a fixed past firing (`minutes` before 2026), as the owner.
+async fn overdue(owner: &Admin, tenant: TenantId, minutes: u32) -> common::Result {
+    owner
+        .script(&format!(
+            "UPDATE zn_job_schedule SET next_at = timestamptz '2026-01-01 00:00:00+00' - interval '{minutes} minutes' \
+             WHERE tenant_id = {}",
+            tenant.0
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn state(db: &zn_sql::Db, tenant: TenantId) -> common::Result<Vec<queue::ScheduleState>> {
+    let tx = db.begin(tenant).await?;
+    let states = queue::schedules(&tx).await?;
+    tx.rollback().await?;
+    Ok(states)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tick_fires_each_due_schedule_once() -> common::Result {
+    let t = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let schedules = [every("* * * * *")];
+    let first = tick(t.db(), T1, &schedules).await?;
+    assert!(
+        first.ran && first.enqueued.is_empty(),
+        "a new schedule never fires for the past"
+    );
+    let states = state(t.db(), T1).await?;
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].cron, "* * * * *");
+    // Five minutes late (no worker ran): it fires once, not five times.
+    overdue(&owner, T1, 5).await?;
+    let due = tick(t.db(), T1, &schedules).await?;
+    assert_eq!(due.enqueued.len(), 1);
+    let id = due.enqueued[0];
+    let (st, attempts, _) = row(t.db(), T1, id).await?;
+    assert_eq!((st.as_str(), attempts), ("ready", 0));
+    assert!(
+        tick(t.db(), T1, &schedules).await?.enqueued.is_empty(),
+        "next firing is ahead"
+    );
+    // The same firing again (a tick whose commit raced another): the key keeps it to one job.
+    overdue(&owner, T1, 5).await?;
+    assert_eq!(tick(t.db(), T1, &schedules).await?.enqueued.len(), 0);
+    // Another tenant has its own state and jobs.
+    assert_eq!(state(t.db(), T2).await?.len(), 0);
+    assert_eq!(firing_key("sales:nightly", 120), "schedule:sales:nightly:2");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_tick_runs_per_tenant_and_a_changed_cron_is_recomputed() -> common::Result {
+    let t = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let schedules = [every("* * * * *")];
+    let holder = t.db().begin(T1).await?;
+    assert!(queue::try_tick(&holder).await?.is_some());
+    let busy = tick(t.db(), T1, &schedules).await?;
+    assert!(!busy.ran, "another tick holds the tenant's lock");
+    assert!(
+        tick(t.db(), T2, &schedules).await?.ran,
+        "other tenants tick meanwhile"
+    );
+    holder.rollback().await?;
+    assert!(tick(t.db(), T1, &schedules).await?.ran);
+    // An upgrade changes the cron while a firing is overdue: recomputed, not fired.
+    overdue(&owner, T1, 5).await?;
+    let changed = [every("0 3 * * *")];
+    assert_eq!(tick(t.db(), T1, &changed).await?.enqueued.len(), 0);
+    let states = state(t.db(), T1).await?;
+    assert_eq!(states[0].cron, "0 3 * * *");
+    assert_eq!(states[0].next_at % 86_400, 3 * 3600, "the next 03:00 UTC");
+    Ok(())
+}
+
+struct Only(Vec<TenantId>);
+
+impl Tenants for Only {
+    fn tenant_ids(&self) -> impl Future<Output = Result<Vec<TenantId>, DbError>> + Send {
+        std::future::ready(Ok(self.0.clone()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_serve_loop_runs_fired_jobs_until_shut_down() -> common::Result {
+    let t = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let schedules = vec![every("* * * * *")];
+    tick(t.db(), T1, &schedules).await?;
+    overdue(&owner, T1, 1).await?;
+    let recorder = Recorder::new(Act::Succeed);
+    let handlers = Handlers::new().with("sales:nightly", recorder.clone());
+    let mut config = quick();
+    config.poll = Duration::from_secs(60);
+    let worker = Worker::new(t.db().clone(), handlers, schedules, config);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = {
+        let worker = worker.clone();
+        tokio::spawn(async move {
+            worker
+                .serve(&Only(vec![T1]), async {
+                    drop(stopped.await);
+                })
+                .await;
+        })
+    };
+    // The first pass ticks and runs the fired job; then the loop sleeps a minute.
+    let mut waited = 0;
+    while recorder.started().is_empty() && waited < 100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        waited += 1;
+    }
+    assert_eq!(recorder.started().len(), 1);
+    // A job enqueued now waits for the poll unless the worker is woken.
+    let tx = t.db().begin(T1).await?;
+    let id = zn_jobs::enqueue(
+        &tx,
+        &NewJob::new(
+            "sales:nightly",
+            nothing(),
+            RunAs::Role("sales:manager".into()),
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    worker.wake();
+    let mut waited = 0;
+    while recorder.started().len() < 2 && waited < 100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        waited += 1;
+    }
+    assert_eq!(
+        recorder.started().len(),
+        2,
+        "woken before the minute's poll"
+    );
+    // The handler has started; wait for its pass to commit before stopping, or the stop would drop
+    // the pass mid-run and leave the job `running`.
+    let id = id.ok_or("no id")?;
+    let mut waited = 0;
+    while row(t.db(), T1, id).await?.0 != "done" && waited < 100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        waited += 1;
+    }
+    stop.send(()).map_err(|()| "the serve loop ended early")?;
+    tokio::time::timeout(Duration::from_secs(5), serving).await??;
+    assert_eq!(row(t.db(), T1, id).await?.0, "done");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_tick_is_reported_and_due_jobs_still_run() -> common::Result {
+    let t = database().await?;
+    // A name longer than the state column allows: the tick's write fails and nothing of it is kept.
+    let mut broken = every("* * * * *");
+    broken.name = format!("sales:{}", "x".repeat(200));
+    let recorder = Recorder::new(Act::Succeed);
+    let handlers = Handlers::new().with("sales:nightly", recorder.clone());
+    let worker = Worker::new(t.db().clone(), handlers, vec![broken], quick());
+    let tx = t.db().begin(T1).await?;
+    let id = zn_jobs::enqueue(
+        &tx,
+        &NewJob::new(
+            "sales:nightly",
+            nothing(),
+            RunAs::Role("sales:manager".into()),
+        ),
+    )
+    .await?
+    .ok_or("no id")?;
+    tx.commit().await?;
+    let pass = worker.pass(T1).await?;
+    let error = pass.tick_error.as_ref().map(ToString::to_string);
+    assert!(
+        error.as_deref().is_some_and(|e| e.starts_with("ZN-J701: ")),
+        "{error:?}"
+    );
+    assert!(!pass.ticked.ran);
+    assert_eq!(pass.outcomes, [(id, zn_jobs::Outcome::Done)]);
+    assert!(
+        state(t.db(), T1).await?.is_empty(),
+        "the failed tick kept nothing"
+    );
+    Ok(())
+}

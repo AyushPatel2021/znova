@@ -362,6 +362,100 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   (`Batch`, `Params` with `args`, `ColumnsResult`, `Violation`, `WriteSet`, `TmpRef`) exported as types
   from `@znova/sdk`, and `@znova/sdk/decimal` for exact decimal arithmetic.
 
+### 2.3 Jobs and schedules (2026-11-22)
+
+Background work is the first platform service (`crates/zn-jobs`). Postgres holds every fact; NATS may
+only wake a worker sooner.
+
+- **The queue is a tenant table**, `zn_job` (framework migration `jobs-0001-queue`, owned by zn-jobs,
+  applied after zn-install's list): `tenant_id`-led keys (`(tenant_id, id)` primary key, a unique
+  `(tenant_id, idempotency_key)`, an index on `(tenant_id, state, run_at)`), FORCE RLS, DML granted to
+  the application role. Columns: `kind` (which handler runs it), `payload` (JSON), `run_as_user` or
+  `run_as_role` (one of them, or neither for a framework job), `state` (`ready`, `running`, `done`,
+  `dead`), `attempts`, `max_attempts`, `run_at`, `lease_until`, `lease_token`, `idempotency_key`,
+  `last_error`, `created_at`, `finished_at`. Its schedule state is `zn_job_schedule (tenant_id, name)`
+  with the cron it was computed from and `next_at`. The statements are fixed and parameterised in
+  `zn_sql::queue` (rule 7): the query model has no `FOR UPDATE SKIP LOCKED`, `ON CONFLICT` or advisory
+  locks, and only the queue needs them, so they stay out of the shared query model.
+- **Leases.** A worker leases due jobs of one tenant in one statement (`UPDATE ... WHERE id IN (SELECT
+  ... FOR UPDATE SKIP LOCKED LIMIT n)`): ready jobs whose `run_at` has passed and running jobs whose
+  lease expired; each lease counts an attempt, sets `lease_until` from the database clock (no clock
+  skew between workers) and a fresh random `lease_token`. A job runs in one transaction that also marks
+  it `done`, guarded by its token: a worker whose lease expired and whose job was leased again can
+  never complete it, so its effects roll back (database work happens exactly once per success). A
+  failure releases the job in a new transaction: `ready` again after a backoff (30 s doubling to at
+  most 1 h, no jitter: the next lease order is by `run_at`, then `id`), or `dead` once `attempts`
+  reaches `max_attempts` (5 by default) or the handler says it can never succeed. A running job whose
+  lease expired on its last attempt is made `dead` before the next lease (`ZN-J704`). Two workers never
+  run one job at once: `SKIP LOCKED` hands each row to one lease, the token decides which run may
+  finish, and a run never outlives its lease. The lease length crosses in fractional seconds; the
+  worker's deadline is that length after an instant taken before the leasing transaction starts (the
+  lease end counts from that start), less a margin (a tenth of the lease, at most 5 s). The deadline
+  covers the whole run, waiting for a connection included; a job that gets one only at its deadline
+  does not run. At the deadline the handler is stopped and its transaction dropped (closing the
+  connection: a rollback could wait behind a running statement), and the job's transaction carries
+  `statement_timeout` up to half a margin past the deadline (still before the lease ends), so the
+  database ends any statement the worker could not. The batch is capped at the pool's writer
+  connections, so a leased job does not queue for one behind its own batch. A worker leases only the kinds it has
+  handlers for, so another worker's kinds are never buried as unknown. Framework kinds (`zn.*`) run as
+  the framework only and the framework runs no other kind: `enqueue` refuses a mismatch and a row
+  holding one is buried (`ZN-J707`). A failing tick is logged and the tenant's due jobs still run.
+- **Idempotency keys.** Enqueueing with a key the tenant already has does nothing (`ON CONFLICT DO
+  NOTHING`); the key stays taken while the row exists. Schedule firings use `schedule:<id>:<minute>`.
+- **Retention.** `done` rows are deleted after 7 days and `dead` rows after 30 by the framework sweep
+  (below), so the table holds recent history and a dead letter list an administrator can read.
+- **Every job runs as a principal** (rules 9 and 10): the user who enqueued it, loaded again through
+  the principal reader when it runs (a user who can no longer sign in makes the job `dead`), or a
+  schedule's declared role. A role run has no user (`$ctx user` matches nothing, `created_by` and
+  `updated_by` stay null, `params.user` is null), works in every company of the tenant (`companies` is
+  every record of the principal's company model, read as a trusted framework read; `company` the lowest
+  id), and has exactly the role's rights through `Compiler::scope`. Reason: a schedule is the module's
+  own tenant-wide work, like an administrator acting for the account (7.1), but never beyond its role:
+  a role's record rules still apply. Framework jobs (`kind` `zn.*`) run no module logic and touch only
+  framework tables through the crate that owns them; a module can never enqueue one.
+- **Module schedules** (manifest `schedules`, from `schedules.ts`; contract): `{ name, label, help,
+  cron, function, run_as, model?, filter?, reads? }`, written in the SDK as `export const x =
+  defineSchedule({ ..., runAs })`, sorted by name, serialised after `principal` and before `logic`.
+  `zn check`: `ZN-E188` name, `ZN-E189` cron (also one that never fires), `ZN-E190` run_as unknown, not
+  visible, or unable to read the model or a model its reads pass through, `ZN-E191` model unknown or not
+  visible, or `filter`/`reads` without a model; `ZN-E176` for a function the bundle does not export; the
+  filter compiles under the role's read scope (filtering needs read permission, rule 9) and `reads`
+  follow the rules of every logic path (no secrets, no files). Cron is our own five-field grammar in
+  UTC (`zn_engine::cron`: `*`, `n`, `a-b`, lists and `/step`; no names or macros; both day fields
+  restricted means either matches), so no dependency; a tenant time zone for schedules is a follow-up.
+- **"Batch reads in schedules" (2.1) are declarative:** the host, not the logic, reads. With a `model`
+  the job selects the ids the role may read that match `filter`, a page of up to 1,000 by ascending
+  id, loads `id` plus `reads` through the role's read scope (`zn_logic::load`), calls the function in
+  the declaring module's bundle with the action params (`now`, `today` and `tz` in UTC, `user` null,
+  `company`, `companies`), and applies the returned write set through the normal write path as the
+  role, with the same op rules as an action of that module (`logic.contract` otherwise); its logic and
+  scope checks run before commit. A full page enqueues the next page as a new job (`after` the last id
+  in its payload, idempotency key per page) in the same transaction, so every page is its own
+  exactly-once unit and a long schedule never holds one long transaction. Without a model the function
+  runs once with an empty batch. Reason: logic stays pure and synchronous (no host call blocking an
+  engine thread on the database), and what a schedule reads is checked by `zn check` up front.
+  `host.read` stays a stub.
+- **The tick.** Each worker pass, per tenant, takes `pg_try_advisory_xact_lock(<jobs namespace>,
+  <tenant id as int4>)` in a transaction; a worker that does not get it skips the tenant this pass, so
+  one tick runs per tenant at a time (two tenants whose ids differ by a multiple of 2^32 share a lock
+  and only take turns). For every installed and framework schedule, a missing state row gets the next
+  firing after now (a new schedule never fires for the past); a due one enqueues its job (idempotency
+  key per firing) and moves to the next firing after now, so missed firings while no worker ran fire
+  once, not once per missed minute; a cron changed by an upgrade recomputes `next_at`.
+- **The worker** lives in the serving process (`ZN_JOBS=off` turns it off; tests drive it directly). Each
+  pass walks the control connection's tenant list: tick, release expired leases on the last attempt,
+  lease up to the batch size and run the leased jobs concurrently, then sleeps the poll interval (1 s)
+  or until woken. `Worker::wake` (in process today, a NATS subject later) only shortens the sleep: a
+  lost wake-up delays a job by one poll at most. Trade-off: one cheap indexed probe per tenant per pass;
+  past a few thousand tenants per worker a due-tenant hint (written with the job, kept by the outbox)
+  replaces the walk.
+- **The session sweep** (zn-auth follow-up) is the framework schedule `zn:sweep` (jobs of kind
+  `zn.sweep`), hourly at minute 17: per tenant it deletes `zn_session` rows past their absolute expiry
+  or idle limit or whose auth epoch no longer matches their credential's (a password change or
+  `revoke_sessions` ended them), and `zn_login_failure` rows whose window and lock both ended, in pages
+  of 1,000, and the queue's own finished rows past their retention.
+- **Codes:** `ZN-J7xx` (docs/error-codes.md).
+
 ## 3. Data
 
 - PostgreSQL is the only store of facts. Cache, search and vector indexes, analytics and client copies are
@@ -776,7 +870,7 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   Default privileges for the application role would undo this, so deployments never set any.
 - **Framework migrations** are ordered lists of `zn_sql::ddl::FrameworkMigration { id, ops }`, one per
   crate that owns framework tables (the server's control tables, then `zn_auth::framework_migrations`,
-  then `zn_install::framework_migrations`).
+  then `zn_install::framework_migrations`, then `zn_jobs::framework_migrations`).
   Ids read `<owner>-<NNNN>-<name>` (`server-0001-tenants`, `auth-0001-credential`) and are never
   reused or renamed once released.
   The server is the one runner: at startup, on the owner connection, it takes an advisory lock

@@ -458,12 +458,44 @@
       }
     }
   ],
+  "schedules": [
+    {
+      "name": "expire_quotations",
+      "label": "Expire quotations",
+      "help": "Every night, cancels quotations quoted more than 30 days ago",
+      "cron": "0 2 * * *",
+      "function": "expireQuotations",
+      "run_as": "sales:manager",
+      "model": "sales:order",
+      "filter": {
+        "and": [
+          [
+            "state",
+            "=",
+            "draft"
+          ],
+          [
+            "quoted_on",
+            "<",
+            {
+              "$date": "today-30d"
+            }
+          ]
+        ]
+      },
+      "reads": [
+        "state",
+        "number"
+      ]
+    }
+  ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "3f1012d033dcc481b9b455b8bd6850f94cb0a37121db0fc933e891b0aa0c633a",
+    "sha256": "513b51a405c2226f1219d9ed26ecbd9445fb0e5150665f4c9ba15955470d2a14",
     "exports": [
       "cancelOrders",
       "confirmOrders",
+      "expireQuotations",
       "lineAmount",
       "orderTotal",
       "quoteDate",
@@ -480,7 +512,7 @@
       },
       {
         "path": "logic/order_line.ts",
-        "line": 225
+        "line": 238
       }
     ]
   }

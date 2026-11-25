@@ -53,6 +53,13 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
             b.field(field, &format!("/extensions/{e}/fields/{j}"));
         }
     }
+    for (i, schedule) in m.schedules.iter().enumerate() {
+        b.function(
+            &schedule.function,
+            &format!("/schedules/{i}/function"),
+            true,
+        );
+    }
 }
 
 /// `logic/<snake_case>.ts`, or `@znova/sdk/<snake_case>`: an SDK library the build inlined.

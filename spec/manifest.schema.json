@@ -15,6 +15,7 @@
     "access": { "type": "array", "items": { "$ref": "#/$defs/access" } },
     "rules": { "type": "array", "items": { "$ref": "#/$defs/rule" } },
     "principal": { "$ref": "#/$defs/principal" },
+    "schedules": { "description": "From schedules.ts, sorted by name.", "type": "array", "items": { "$ref": "#/$defs/schedule" } },
     "logic": { "$ref": "#/$defs/logic" }
   },
   "$defs": {
@@ -387,6 +388,23 @@
             "delete": { "type": "boolean" }
           }
         }
+      }
+    },
+    "schedule": {
+      "description": "Logic run on a timetable, each firing a background job run as run_as. With a model, the job reads the records run_as may read that match filter, a page at a time; without one the batch is empty. The function returns { ops, messages? }, applied as run_as.",
+      "type": "object",
+      "required": ["name", "label", "help", "cron", "function", "run_as"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/snake" },
+        "label": { "$ref": "#/$defs/text" },
+        "help": { "$ref": "#/$defs/text" },
+        "cron": { "description": "Five fields read in UTC: minute hour day-of-month month day-of-week; zn check refuses one that never fires.", "type": "string", "minLength": 9 },
+        "function": { "$ref": "#/$defs/function" },
+        "run_as": { "description": "A role the module declares or sees through depends; it must read model.", "$ref": "#/$defs/qualified" },
+        "model": { "$ref": "#/$defs/qualified" },
+        "filter": { "$ref": "filter-ast.schema.json" },
+        "reads": { "description": "Field paths loaded into the batch besides id.", "$ref": "#/$defs/names" }
       }
     }
   }

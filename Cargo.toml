@@ -9,6 +9,7 @@ members = [
   "crates/zn-runtime",
   "crates/zn-install",
   "crates/zn-logic",
+  "crates/zn-jobs",
 ]
 
 [workspace.package]

@@ -91,6 +91,9 @@ pub(crate) fn build(
     for m in &ordered {
         b.principal(m);
     }
+    for m in &ordered {
+        b.schedules(m);
+    }
     b.reg
 }
 

@@ -16,6 +16,7 @@ mod error;
 pub mod ident;
 mod param;
 pub mod query;
+pub mod queue;
 pub mod render;
 
 pub use db::{Db, DbConfig, PoolRole, Row, Tx, block_on};

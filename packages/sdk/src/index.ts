@@ -15,5 +15,7 @@ export { allow, defineRole, defineSecurity, modelRef, rule } from "./security.ts
 export type { Access, ModelRef, Ops, Role, Rule, RuleDef, Security } from "./security.ts";
 export type { AiMode, ManifestJson, RecordsMode } from "./manifest.ts";
 export { action, logic } from "./logic.ts";
+export { defineSchedule } from "./schedule.ts";
+export type { Schedule, ScheduleDef } from "./schedule.ts";
 export type { Action, ActionDef, PrincipalOptions } from "./logic.ts";
 export type { Batch, Column, ColumnsResult, Id, Nested, Params, TextColumn, TmpRef, TypedColumn, Values, Violation, WriteOp, WriteSet } from "./logic-types.ts";

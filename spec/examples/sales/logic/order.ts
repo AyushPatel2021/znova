@@ -74,3 +74,16 @@ export function cancelOrders(batch: Batch, params: Params): WriteSet {
   }
   return skipped.length === 0 ? { ops } : { ops, messages: [`Already cancelled: ${skipped.join(", ")}`] };
 }
+
+/** The nightly schedule `expire_quotations`: cancels the old quotations it was given, saying why. */
+export function expireQuotations(batch: Batch): WriteSet {
+  const ids = batch.cols["id"] as BigInt64Array;
+  const state = batch.cols["state"] as TextColumn;
+  const ops: WriteOp[] = [];
+  for (let i = 0; i < batch.length; i += 1) {
+    if (state[i] === "draft") {
+      ops.push({ op: "update", model: "sales:order", id: String(ids[i]), values: { state: "cancelled", cancel_reason: "Expired: quoted more than 30 days ago" } });
+    }
+  }
+  return ops.length === 0 ? { ops } : { ops, messages: [`Expired ${ops.length} quotation(s)`] };
+}

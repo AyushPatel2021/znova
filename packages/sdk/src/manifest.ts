@@ -17,6 +17,8 @@ export interface ManifestJson {
   readonly access?: readonly ModelAccessJson[];
   readonly rules?: readonly RecordRuleJson[];
   readonly principal?: PrincipalJson;
+  /** From `schedules.ts`, sorted by name. */
+  readonly schedules?: readonly ScheduleJson[];
   /** Written by the build from `logic/*.ts`, never by definitions. */
   readonly logic?: LogicJson;
 }
@@ -222,4 +224,18 @@ export interface PrincipalJson {
   readonly company: string;
   readonly companies: string;
   readonly tz?: string;
+}
+
+/** Logic run on a timetable (`schedules.ts`), each firing a job run as `run_as`. */
+export interface ScheduleJson {
+  readonly name: string;
+  readonly label: string;
+  readonly help: string;
+  /** Five fields, read in UTC: minute hour day-of-month month day-of-week. */
+  readonly cron: string;
+  readonly function: string;
+  readonly run_as: string;
+  readonly model?: string;
+  readonly filter?: FilterJson;
+  readonly reads?: readonly string[];
 }
