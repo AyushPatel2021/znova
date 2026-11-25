@@ -47,6 +47,10 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   --check`, `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo test -p <crate>`,
   `tools/guard.sh`, `python3 tools/check_repo.py` (plus `pnpm typecheck && pnpm test` for TypeScript).
   The full workspace tests, cargo-deny and the long database proofs run in CI on the pull request.
+  Do not spend time running the whole suite locally (owner, 2026-11-25): test what you changed and what
+  directly depends on it (a crate's own tests, its callers' tests when a public signature changes, the
+  one integration test file that covers the path), and let GitHub CI run everything else. Reviewers
+  follow the same rule.
 - **Every branch lands through a pull request:** push the branch, open a PR, the `reviewer` agent finds
   no must-fix, CI is green, then it is squash-merged into `main`, one at a time. Nothing merges on a red
   or pending check; a broken `main` is fixed before anything else. Use the `merge-branch` and
@@ -62,9 +66,11 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
    comments, docs, file names, identifiers or commit messages. `tools/guard.sh` enforces a banned list
    stored encoded in `config/banned-terms.b64`; never decode it into a tracked file.
 2. **No version labels for znova itself in prose.** It is znova; releases are semver in manifests only.
-3. **Strict separation.** Templates, logic and styles are separate files (`name.html` + `name.ts` +
-   `name.css`). No `.vue/.tsx/.jsx/.svelte`, no inline `style`, no `on*` attributes, no `v-html`, no logic
-   in templates beyond bindings. Views are structure plus templates (decisions); widgets are named and typed.
+3. **Clean views.** Views and components are Vue single files (`.vue`: template, optional
+   `<script setup lang="ts">`, optional `<style scoped>`); a large script or style moves to its own
+   `name.ts` / `name.css` beside it (owner, 2026-11-25). No `.tsx/.jsx/.svelte`, no `style=""`
+   attributes (styles use tokens), no `on*` attributes, no `v-html`. Views use our components (decisions 4
+   "Views"); widgets are named and typed.
 4. **Split by feature.** Keep each file focused on one feature and readable; split when a file mixes
    features, never by arbitrary chunk. There is no fixed line limit (owner, 2026-11-22); for this
    repository this overrides the 500-line rule in the machine-wide /home/erp/CLAUDE.md.

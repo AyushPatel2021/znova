@@ -102,8 +102,9 @@ Wallpaper prompt for the owner's AI image generator:
 
 ## Implications for the framework (backend work already planned for)
 
-- Views are structure plus templates (decisions); every structure node and every `z-name` element is a
-  stable name, so a user layout can reference sections and panes by name and survive module upgrades.
+- Views are `.vue` files on our components (decisions 4 "Views"); every element has a stable id
+  (explicit or automatic), so a user layout can reference sections and panes by id and survive module
+  upgrades.
 - Per-user layout and tab state needs storage (a user-preferences model in `base`).
 - The record timeline, AI assistant and related lists are independent panes fed by their own APIs, not
   parts of one form response.

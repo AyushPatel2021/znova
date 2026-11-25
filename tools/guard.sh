@@ -9,15 +9,15 @@
 # Rules:
 #   1. No legacy vocabulary in file contents, file paths or commit messages.
 #      The pattern lives encoded in config/banned-terms.b64 so the repo never contains the words.
-#   2. No single-file components (.vue .tsx .jsx .svelte): templates, logic and
-#      styles live in separate sibling files.
+#   2. No .tsx, .jsx or .svelte files. Views and components are Vue single files (.vue,
+#      owner 2026-11-25); large scripts and styles move to sibling .ts/.css files.
 #   3. No embedded repositories or submodules (an accidental `git add` of a nested checkout).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BANNED_B64="$(cat "$ROOT/config/banned-terms.b64")"
 BANNED="$(printf '%s' "$BANNED_B64" | base64 -d)"
-SFC_EXT='\.(vue|tsx|jsx|svelte)$'
+SFC_EXT='\.(tsx|jsx|svelte)$'
 
 fail=0
 report() { printf 'guard: %s\n' "$1" >&2; fail=1; }
@@ -35,7 +35,14 @@ check_index() {
   [ -z "$hits" ] || report "banned legacy vocabulary in paths:"$'\n'"$hits"
 
   hits="$(git ls-files | grep -E -- "$SFC_EXT" || true)"
-  [ -z "$hits" ] || report "single-file components are not allowed (use name.html + name.ts + name.css):"$'\n'"$hits"
+  [ -z "$hits" ] || report ".tsx, .jsx and .svelte files are not allowed (views and components are .vue files):"$'\n'"$hits"
+
+  # Attribute forms only (a quote after `=`), so script code such as `const style = 1` passes.
+  local rc=0
+  hits="$(git grep --cached -P -n -I -e '\bv-html\b' -e '(?i)(:|v-bind:)inner-?html\b' \
+    -e '(?i)\sstyle\s*=\s*["'"'"']' -e '(?i)\son[a-z]+\s*=\s*["'"'"']' -- '*.vue')" || rc=$?
+  [ "$rc" -le 1 ] || report "the .vue attribute check could not run (git grep exit $rc)"
+  [ -z "$hits" ] || report ".vue files may not use v-html, innerHTML bindings, style=\"\" or on* attributes (CLAUDE.md rule 3):"$'\n'"$hits"
 
   hits="$(git ls-files -s | awk '$1 == "160000" {print $4}')"
   [ -z "$hits" ] || report "embedded repositories are not allowed (git rm --cached them):"$'\n'"$hits"
@@ -61,7 +68,15 @@ self_test() {
   ident_word="$(printf 'Y29udGFjdHNfcGFydG5lcg==' | base64 -d)"
   echo "x = $ident_word" > "$tmp/b.rs";            git -C "$tmp" add .; expect 1 "banned word inside an identifier"
   mkdir "$tmp/$bad_word"; touch "$tmp/$bad_word/x"; git -C "$tmp" add .; expect 1 "banned word in path"
-  touch "$tmp/Card.vue";                            git -C "$tmp" add .; expect 1 "single-file component"
+  touch "$tmp/Card.vue";                            git -C "$tmp" add .; expect 0 "a .vue single file (owner, 2026-11-25)"
+  printf '<template><p v-html="x"/></template>\n' > "$tmp/A.vue"; git -C "$tmp" add .; expect 1 "v-html in a .vue file"
+  printf '<template><p style="color: red"/></template>\n' > "$tmp/B.vue"; git -C "$tmp" add .; expect 1 "a style attribute in a .vue file"
+  printf '<template><b onclick="x()"/></template>\n' > "$tmp/C.vue"; git -C "$tmp" add .; expect 1 "an on* attribute in a .vue file"
+  printf '<template><b onClick="x()"/></template>\n' > "$tmp/E.vue"; git -C "$tmp" add .; expect 1 "an on* attribute in another case"
+  printf '<template><b oncontextmenu="x()"/></template>\n' > "$tmp/F.vue"; git -C "$tmp" add .; expect 1 "any on* event attribute"
+  printf '<template><b :innerHTML="x"/></template>\n' > "$tmp/G.vue"; git -C "$tmp" add .; expect 1 "an innerHTML binding"
+  printf '<template><b @click="go" :style="s"/></template>\n<script setup lang="ts">\nconst style = 1; const onSave = () => style;\n</script>\n<style scoped>b{}</style>\n' > "$tmp/D.vue"; git -C "$tmp" add .; expect 0 "Vue events, style bindings, script code and scoped styles"
+  touch "$tmp/Card.tsx";                            git -C "$tmp" add .; expect 1 "a .tsx file"
   seq 5000 > "$tmp/long.ts";                        git -C "$tmp" add .; expect 0 "no line limit (owner, 2026-11-22)"
   git -C "$tmp" update-index --add --cacheinfo 160000,"$(printf "%040d" 1)",nested
   expect 1 "embedded repository"

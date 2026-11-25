@@ -97,7 +97,7 @@ znova/
                                   and their arguments, logic bundle (`zn-build`), types for logic files;
                                   `@znova/sdk/decimal` (exact decimal arithmetic, inlined into bundles)
     client/                     ● @znova/client: shell, renderers, record store, registries, tokens
-    vite-plugin/                ● triplet assembler (+ type-checkable shadow files in .gen/)
+    vite-plugin/                ● compiles the merged .vue templates (patches applied by zn-build) with Vue
     ui-driver/                  ○ `zn ui`: our own Chrome DevTools driver for screenshots and UI checks
 
   modules/                      ● first-party modules (anatomy in section 3, catalogue in section 5): base;
@@ -116,6 +116,9 @@ znova/
 ## 3. Anatomy of a module
 
 Every module, first-party or external, has exactly this shape. Only the folders it needs exist.
+Changing (owner, 2026-11-25, decisions 4 "Module authoring"): the authoring contract PR folds `logic/`
+into one file per model (`models/<entity>.ts` with fields, computes, checks, suggest and actions, tests in
+`models/<entity>.test.ts`); this tree is updated in that PR.
 
 ```
 modules/<name>/
@@ -133,9 +136,11 @@ modules/<name>/
                             share one scope in the bundle (decisions 2.2)
     <entity>.test.ts        runs inside the real engine via `zn test`; never bundled
   views/
-    <entity>.ts             defineView(...) structure and extendView(target, patches on any named node)
-    <name>/<name>.html|.css free-layout templates (kanban cards, form regions) with z- tags; patchable
-                            through z-name like any node (decisions: "Views are structure plus templates")
+    <name>.vue              a view: root <form-view|list-view|kanban-view|search-view model name>, our
+                            components + free HTML + Vue syntax; small <script setup>/<style scoped>
+                            inline, large ones in <name>.ts / <name>.css beside it
+    <name>_patch.vue        <patch view="<module>:<view>"> before/after/inside/replace/set/move/wrap/
+                            hide on element ids (decisions 4 "Views")
   security.ts               roles, model access, record rules (filter AST); may import from security/*.ts
                             when it grows, staying the single entry point
   menus.ts                  navigation entries; also feed the command registry
@@ -155,11 +160,11 @@ modules/<name>/
   migrations/
     <version>_<what>.ts     defineMigration + its required test
   import-maps/              saved column mappings for data imports (spreadsheet column -> field)
-  web/                      only for UI that structure and templates cannot express (most modules have none)
+  web/                      custom UI that views cannot express (most modules have none)
     index.ts                registry calls only
-    components/<name>/<name>.html|.ts|.css
-    fields/<name>/<name>.html|.ts|.css        widgets
-    views/<name>/<name>.html|.ts|.css         new view types
+    components/<name>.vue                     (large script/style in <name>.ts / <name>.css beside it)
+    fields/<name>.vue                         widgets
+    views/<name>.vue                          new view types
     services/<name>.ts                        plain TypeScript
     tests/<name>.test.ts
   schema.lock.json          generated + committed: stable ids for models and fields
@@ -266,12 +271,13 @@ capability, which then lands in the framework first, for every module.
 2. Every field has `help`; every string-like, json, file, date and datetime field declares `pii`; every action declares `ai`.
 3. No SQL, no network, no filesystem in module code: data goes through the reader the engine passes in;
    outbound calls through declared capabilities.
-4. Computes take the whole batch; a per-record query inside a loop is a check error.
-5. Extend other modules only through `extendModel`, `extendView` on named nodes, registries and declared
+4. Logic reads only its declared `uses` (today `depends` / `reads`), prefetched per batch; a query inside a
+   compute is a check error.
+5. Extend other modules only through `extend()`, `<patch>` on element ids, registries and declared
    hooks. Never by copying or patching their files.
 6. Every migration has a test; every logic file has a test file.
 7. Translations: user-facing text only through message keys; `en.json` is generated.
-8. UI only when structure and templates cannot express it, always as triplets, styled with tokens only.
+8. Custom UI as `.vue` components in `web/`, styled with tokens only.
 9. `version` is semver; `framework` is a compatible range; a breaking change bumps major and ships a
    migration.
 10. `zn check` is clean before a commit, and CI runs it on every module: the TypeScript job rebuilds

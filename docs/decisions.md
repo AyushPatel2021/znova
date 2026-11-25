@@ -22,9 +22,9 @@ First applications that prove the framework: Contacts + CRM, Sales + Invoicing, 
 | Layer | Choice |
 |---|---|
 | Core | Rust 1.100 (pinned in `rust-toolchain.toml`), axum, tokio-postgres with pipelining |
-| Module authoring | TypeScript `defineModule / defineModel / defineView / ...`, compiled to `manifest.json` |
+| Module authoring | TypeScript `defineModule`, one file per model (`model()` / `extend()` sections; today `defineModel` + `logic/` until the authoring contract PR), views as `.vue` files, compiled to `manifest.json` |
 | Module logic | TypeScript run by QuickJS-ng (rquickjs) behind a bridge trait we own; see section 2.1 |
-| Client | Vue 3.6 Vapor + TypeScript + Vite 8; every component is a `name.html` + `name.ts` + `name.css` triplet assembled by our own Vite plugin |
+| Client | Vue 3.6 Vapor + TypeScript + Vite 8; views and components are `.vue` single files (large scripts and styles in sibling `.ts`/`.css`), zn-build applies module patches to each view's template tree (per module set), and our Vite plugin compiles the merged tree with Vue |
 | System of record | PostgreSQL 18 (19 from 19.2) with pgvector, pg_textsearch, pg_trgm |
 | Pooling | PgBouncer; PgDog or Citus when sharding |
 | Cache | Valkey (in-process cache for metadata and access rules, Valkey for hot records) |
@@ -521,9 +521,13 @@ only wake a worker sooner.
   API, UI conditions and AI queries. There is no string expression language anywhere.
   In TypeScript, `cond(path, op, value)` takes its model from the type the filter is expected to have,
   so paths, operators and values are checked against that model's fields (dotted paths through
-  references are left to `zn check`). That inference does not reach into the object literal that
-  declares the fields, so `defineModel(id, { label, help, fields }, { display, order, capabilities,
-  constraints })` takes what uses the fields as a third argument, and rules are `rule(Model, { ... })`.
+  references are left to `zn check`). In today's SDK that inference does not reach into the object
+  literal that declares the fields, so `defineModel(id, { label, help, fields }, { display, order,
+  capabilities, constraints })` takes what uses the fields as a third argument, and rules are
+  `rule(Model, { ... })`. The authoring contract (4 "Module authoring") replaces this: fields are declared
+  first in the one `model()` literal and TypeScript infers them into the later sections (verified with
+  TypeScript 7.0.2: wrong fields and wrong return types are errors); conditions are typed lambdas recorded
+  into this same AST.
   Compiled semantics (`zn-engine::compile`): `!=`, `not_in` and `not` are two-valued, so a row
   without a value matches them (`not` renders `(...) IS NOT TRUE`; `not_in` always adds `OR IS NULL`,
   also on required columns, which may hold nulls while a release makes them required); `in []` is false
@@ -557,28 +561,36 @@ only wake a worker sooner.
   every identifier is quoted. Refused: `__` (the separator of physical names), the system columns, the
   hidden Postgres columns (`xmin`, `xmax`, `cmin`, `cmax`, `ctid`, `tableoid`), an `_id`/`_ids` suffix,
   and names over 63 bytes.
-- **Views are structure plus templates** (owner, 2026-11-22; replaces "views are pure renderer-agnostic
-  data", which could not express real kanban cards and forms). Reason: modules extend other modules in
-  places nobody planned, so a fixed block vocabulary becomes a wall.
-  - **Structure** (TypeScript `defineView()`, compiled to JSON) where the shape is fixed: list, search,
-    pivot, graph, calendar, kanban columns, grouping and progress bars, and the form skeleton (header and
-    status bar, sheet, groups, tabs, chatter). A model without views gets generated list, form and search
-    views. Structure renders on every renderer (web, mobile, portal, kiosk).
-  - **Templates** wherever layout is free: kanban cards, any form region (beside a field, under a lines
-    table, a custom header block), special list cells. A template is its own `name.html` + `name.css`
-    (rule 3 kept) in plain HTML with our tags: `z-field` (always a real widget, so access, read-only and
-    validation still apply), `z-if` (its `when` attribute holds a condition in the filter language,
-    never code), `z-each`, `z-role` (shows its content only to the named roles), `z-button`, and
-    `z-name` on any element. No script, no `on*`, no inline style, no raw-HTML injection; text is escaped; `zn check` refuses unknown fields, widgets, actions and forbidden tags; an
-    unreadable field renders nothing. Templates are web HTML: a future native renderer shows a default
-    layout where a template sits.
-  - **One patch rule for both:** anything with a name can be patched by another module (`before / after /
-    inside / replace / hide`), applied in dependency order. Every field is named by its field name
-    automatically, elements get names with `z-name`, and a template may go wherever a block may go. A patch
-    aimed at a missing name fails the build.
-  - When even a template is not enough (real interactivity), a named component from `web/` is placed like
-    any block.
-- **Widgets** are named, typed triplet components that declare supported field types, a typed options
+- **Views are Vue single files on our components** (owner, 2026-11-25; replaces "structure plus
+  templates" of 2026-11-22, which kept the form skeleton in TypeScript and allowed only bindings in
+  templates). Reason: one format for standard and custom layouts is easier to read, design and generate,
+  and the client is Vue already.
+  - A view is a `.vue` file whose root says what it is: `<form-view model="sales:order"
+    name="order_form">`, `<list-view>`, `<kanban-view>`, `<search-view>`. Inside: our components
+    (`body`, `group`, `field`, `tabs`, `tab`, `action-button`, `role-only`) and free HTML; full Vue
+    template syntax (`v-if`, `v-for`, bindings, slots). A small `<script setup lang="ts">` and
+    `<style scoped>` may sit inline; large ones move to `name.ts` / `name.css` beside it. No `style=""`
+    attributes (tokens, dark mode, brand, CSP), no `on*` attributes (so component props never start with
+    `on`; Vue treats `onX` props as listeners anyway), no `v-html`.
+  - A model without views gets generated list, form and search views.
+  - Patching: another module's `.vue` file with `<patch view="sales:order_form">` and operations
+    `before / after / inside (at first | last | index) / replace / set / move / wrap / hide` (`set`
+    changes attributes only). Every
+    element has an id: explicit `id="..."`, or automatic (a field's name; a repeated field is `name@1`,
+    `name@2`, with a zn check warning to give it an explicit id). Targets: `id`, `name@n`, `kind:id`
+    (`tab:lines`) and paths (`tab:lines > group:main > field:discount`); a positional step (`group@2`) is
+    allowed like `name@n`, with the same zn check warning to name it. Patches compile to a JSON patch
+    list (also accepted directly, for generators and AI) and apply to the template tree before Vue
+    compiles it, in dependency order; a missing or ambiguous target fails the build with file:line.
+  - zn-build parses each `.vue` file (Vue's SFC compiler, recorded in DEPENDENCIES.md when added) and
+    writes the template tree into the manifest; zn check (Rust) checks it there: fields exist and are visible to the module,
+    widgets fit the field kind, actions and patch targets exist. The fields a view needs come from the
+    tree (one read per screen); dynamic access loads lazily with a dev warning. Template type-checking
+    against generated model types follows when the Vue language tools support TypeScript 7.
+  - Server-side `when` conditions use the condition language; `v-if` is UI only (never trusted).
+  - Safety: module view code runs in the browser as the signed-in user (the API's access rules bound it;
+    a CSP limits network calls to our origin); anything run on the server runs in the sandbox.
+- **Widgets** are named, typed `.vue` components that declare supported field types, a typed options
   schema and a version. Modules register them; views reference them by name only; every field type has a
   default widget.
 - **Reports and mail** (owner, 2026-11-22). Reports are Typst (embedded, no headless browser, run in the isolated PDF worker; reliable pagination,
@@ -587,7 +599,7 @@ only wake a worker sooner.
   fonts, logo), are built mostly from ready-made blocks (header, address, lines table, totals, notes,
   signature); ready-made blocks and `name.typ` sections are named, and other modules patch those names with
   the same rule as views. Mail bodies are HTML + CSS + TS (email clients only read HTML; CSS inlined at
-  send), read the same brand theme, and are patchable by `z-name` like view templates; designed
+  send), read the same brand theme, and are patchable by element id like views; designed
   attachments are reports, other attachments (uploads, exports, calendar invites, e-invoice XML) pass
   through unchanged.
 - **Registries** (views, view types, widgets, actions, menus, commands) each have a typed, versioned
@@ -597,8 +609,44 @@ only wake a worker sooner.
 - **Own design and motion:** components, layout, tokens and animation are our own code, as light and fast
   as possible; icons and similar assets may come from outside sources. Visual design is done flow by flow,
   each starting from inspiration the owner provides.
-- **Strict separation:** templates, logic and styles are separate files. No inline `style`, no `on*`
-  attributes, no `v-html`, no logic in templates beyond bindings, no single-file components.
+- **Clean views:** `.vue` single files; a large script or style moves to a sibling file. No `style=""`
+  attributes, no `on*` attributes, no `v-html`; no `.tsx/.jsx/.svelte` (CLAUDE.md rule 3, guard).
+- **Module authoring** (owner, 2026-11-25; built by the authoring contract PR, which also moves
+  modules/base and spec/examples; until then the SDK keeps `defineModel` + `logic/`):
+  - One file per model: `model("<module>:<entity>", { label, help, fields, computes, checks, suggest,
+    actions })`, fields on top, behaviour below in named sections; `extend("<module>:<entity>", {...})`
+    from other modules (an override receives the original as `base`; a named logic check can be switched off; a database
+    check goes through the planner with its risk level, section 5).
+    No decorators (the build strips types with Node's own stripper and QuickJS runs the bundle; neither
+    supports decorators): the sections give the same structure in erasable TypeScript.
+  - Fields: one chain per field, label first (`f.ref("contacts:contact", "Customer").required()`);
+    refs by typed model id (a generated registry), never by importing another model file, so file order
+    and mutual references never matter.
+  - Written per record, run per batch: functions take one record; the runtime calls them over the batch in
+    one sandbox call with every declared `uses` path prefetched in bulk; a `batch` form stays for
+    set-level logic.
+  - Computes: `formula` (a recorded expression compiled to SQL and to browser JavaScript, no sandbox call)
+    or `get` (any TypeScript, in the sandbox). Pure; computes run live in the form and again on save.
+    Live in the form: `formula` runs in the browser on the form's own values; a `get` compute runs on the
+    server through the same call as `suggest`, as the calling user (unreadable related rows read as
+    empty), and its value is a preview until the save recomputes it with the write path's trusted read.
+  - Actions may assign (`order.state = "confirmed"`, `order.set({...})`, `order.lines.add({...})`,
+    `ctx.create(...)`): recorded into the write set, applied by the host through the normal write path in
+    one transaction (still a proposal; AI-safe; all-or-nothing). Effects: jobs are enqueued inside that
+    transaction and run after commit; mail and outbound calls go out through a job or the outbox (section
+    3), never inside the transaction (`ctx.after` declares them).
+  - Frontend and backend: the browser may propose, the server decides. Computes run on both sides; view
+    scripts are UI only; `suggest` asks the server (one debounced call, as the user); checks, defaults,
+    stored computes and actions always run on the server at save.
+  - Conditions: one typed condition language (`(o, me) => o.salesperson.is(me.user)`, methods not JS
+    operators) recorded at build time into the existing filter AST, for record rules, action `when`,
+    `immutable_when`, search filters and menus. `zn explain <model>` prints every rule in plain text.
+  - Access: rules are named; `follow: "order"` gives a child model its parent's rules. A patch from
+    another module may add restrictions, and add or change grants for its own roles; hiding, replacing or
+    loosening another module's restriction is refused by zn check (access stays monotonic, section 7;
+    rule 9), and `zn explain` shows which module contributed each rule.
+    Whether model access lives in each model file or in `security.ts` grouped per model is open
+    (status.md).
 
 - **Vocabulary for core business entities is our own.** People and organisations are `contacts:contact`
   (never the reference platform's word for them); sales vocabulary uses generic terms (lead, stage, quote, order, invoice) without
@@ -1174,6 +1222,7 @@ Settled by this review:
 | Item | Settled by |
 |---|---|
 | Typst PDF/A-3 with attached XML passing veraPDF | spike before invoicing |
+| Compiled client per module set: views are patched by zn-build and compiled by the Vite plugin, but modules can be chosen per tenant and installed at run time; where the compiled client lives per module set (built at install, cached by the set's hash) | the views pipeline PR |
 | Tier-2 sandbox: our own reusable QuickJS-ng WASM build (the measured 110 us call was a one-shot tool limit) | spike before third-party modules |
 | Vendor-published performance numbers | our own benchmarks before anything depends on them |
 | Choosing modules per tenant (today every tenant gets every module on `ZN_MODULE_PATH`; decisions 5, install executor) | before the first tenant that needs a different module set |

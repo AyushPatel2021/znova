@@ -180,9 +180,20 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    test tying the SDK's system-column classes to the engine's `SYSTEM` classes; system columns in
    `Path` for logic `reads` and compute `depends` (zn check accepts them there, embed rejects them).
 4. Batch D: platform (jobs, files, mail, PDF, sequences, money/i18n, audit/history, webhooks, search
-   providers for the launcher, AI + MCP).
-5. Design prototype (alongside backend work, branch `design/desktop-prototype`): the home is built per docs/design.md (owner photo, liquid glass, minimal clock, desktop-style dock, light/dark sheets); the logo is parked. Views are now "structure plus templates" and reports/mail are recorded in decisions (owner, 2026-11-22).
-6. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
+   providers for the launcher, AI + MCP). In flight: step 0a contract (`feat/contract-0a`, about half
+   done) and egress (`feat/zn-egress`, crate and unit tests done). Owner questions open: O1 inbound mail transport, O2 master key custody, O3 API tokens before OAuth
+   2.1, O4 mail relay with our DKIM, O5 operator AI key, O6 report look, O7 breached-password check default.
+5. Authoring contract (owner, 2026-11-25; decisions 4 "Module authoring" and "Views"): made first and
+   alone before more module work. One file per model with sections; `formula`/`get` computes;
+   assignments in actions recorded as write sets; the typed condition language; `follow`; `.vue` views
+   and `<patch>` with element ids. Then move modules/base and spec/examples, then the shipped-data
+   cycle fix (two passes inside one transaction for files that reference each other; required-both-ways
+   cycles refused). Benchmarks gate it (10,000-row batch through compute + check + action; a 1M-row
+   fan-out). Open for the owner: model access in each model file (lead's pick) or in `security.ts`.
+6. Speed: fewest database round trips per action (research in progress: compile each screen's read
+   and each write set into one statement where possible), latency budgets as CI benchmarks.
+7. Design prototype (alongside backend work, branch `design/desktop-prototype`): the home is built per docs/design.md (owner photo, liquid glass, minimal clock, desktop-style dock, light/dark sheets); the launcher overview, tab redesign and motion pass are done; next the owner's launcher list (screen shrink/grow overview, focus model, result-card alignment) and the audit. Reports/mail are recorded in decisions (owner, 2026-11-22).
+8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
    client, then `zn ui`; then the held UI-realtime functions.
 
 ## Engine contract changes during batch B
