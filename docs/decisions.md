@@ -593,6 +593,22 @@ only wake a worker sooner.
 - **Widgets** are named, typed `.vue` components that declare supported field types, a typed options
   schema and a version. Modules register them; views reference them by name only; every field type has a
   default widget.
+- **Platform choices** (owner, 2026-11-25, batch D):
+  - Inbound mail: both ways from the start: a relay or mail server forwards raw messages to an inbound
+    endpoint, and configured mailboxes are fetched (IMAP) by a scheduled job per account; messages are
+    routed by alias to records and threads. The owner runs a mail server for testing.
+  - Outbound mail: both a tenant's own mail accounts (several per tenant, chosen by company, alias or
+    sender rules) and an operator relay that signs mail for tenant domains (DKIM); every send goes
+    through the job queue with per-tenant rate limits, retries, bounce and complaint handling, a
+    suppression list, threading headers, and campaign mail kept apart from transactional mail; built to
+    scale to many senders and very large volumes.
+  - Master key on self-host: a key file (`ZN_KEY_FILE`, backed up apart from the database).
+  - AI and MCP: personal API tokens now, the OAuth 2.1 server after the frontend; AI uses each tenant's
+    own provider key (API-key based now; a credit system later); answers stream instantly and use
+    retrieval over pgvector embeddings of records the user can read.
+  - Reports and mail look: simple ready-made blocks and one font until the design pass.
+  - Breached-password check: on for the hosted service, off by default on self-host (it sends only the
+    first 5 characters of the password's hash, never the password).
 - **Reports and mail** (owner, 2026-11-22). Reports are Typst (embedded, no headless browser, run in the isolated PDF worker; reliable pagination,
   PDF/A-3 for e-invoices): `name.typ` layout + `name.ts` data (`defineReport({ model, reads, data })`, run
   in the logic sandbox with the requesting user's access). They read the company brand theme (colours,
@@ -645,8 +661,14 @@ only wake a worker sooner.
     another module may add restrictions, and add or change grants for its own roles; hiding, replacing or
     loosening another module's restriction is refused by zn check (access stays monotonic, section 7;
     rule 9), and `zn explain` shows which module contributed each rule.
-    Whether model access lives in each model file or in `security.ts` grouped per model is open
-    (status.md).
+    Model access lives in each model file's `access` section; roles are declared once per module in
+    `roles.ts` (owner, 2026-11-25).
+  - Round trips (owner, 2026-11-25, lead's recommendations): actions may declare `writes` (the fields
+    they change), which keeps an action of any size to 2 round trips (`zn check` suggests it); record ids
+    come from per-process id blocks, so ids are known before the insert and are not in creation order
+    across processes ("newest" sorts by `created_at`); a recompute fan-out above 10,000 rows runs as a job
+    and marks the records stale until done; `formula` has one exact specification (decimal and rounding
+    included) with shared test vectors that SQL, Rust and the browser must all pass.
 
 - **Vocabulary for core business entities is our own.** People and organisations are `contacts:contact`
   (never the reference platform's word for them); sales vocabulary uses generic terms (lead, stage, quote, order, invoice) without

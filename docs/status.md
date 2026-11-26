@@ -184,17 +184,25 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    `Path` for logic `reads` and compute `depends` (zn check accepts them there, embed rejects them).
 4. Batch D: platform (jobs, files, mail, PDF, sequences, money/i18n, audit/history, webhooks, search
    providers for the launcher, AI + MCP). In flight: step 0a contract (`feat/contract-0a`, about half
-   done) and egress (`feat/zn-egress`, crate and unit tests done). Owner questions open: O1 inbound mail transport, O2 master key custody, O3 API tokens before OAuth
-   2.1, O4 mail relay with our DKIM, O5 operator AI key, O6 report look, O7 breached-password check default.
+   done, paused until the authoring contract lands) and egress (PR #36, review fixes in). Owner answered
+   O1-O7 on 2026-11-25 (decisions 4 "Platform choices"); secrets can start with the key file.
 5. Authoring contract (owner, 2026-11-25; decisions 4 "Module authoring" and "Views"): made first and
    alone before more module work. One file per model with sections; `formula`/`get` computes;
    assignments in actions recorded as write sets; the typed condition language; `follow`; `.vue` views
    and `<patch>` with element ids. Then move modules/base and spec/examples, then the shipped-data
    cycle fix (two passes inside one transaction for files that reference each other; required-both-ways
    cycles refused). Benchmarks gate it (10,000-row batch through compute + check + action; a 1M-row
-   fan-out). Open for the owner: model access in each model file (lead's pick) or in `security.ts`.
-6. Speed: fewest database round trips per action (research in progress: compile each screen's read
-   and each write set into one statement where possible), latency budgets as CI benchmarks.
+   fan-out). Model access in each model file (owner, 2026-11-25); round-trip choices recorded in
+   decisions 4; batch D platform choices recorded in decisions 4 "Platform choices".
+6. Round trips (CLAUDE.md rule 17; a bug to fix first, research in notes/handoff/roundtrips-research.md).
+   Today on main: open a form 28-32 statements over 6 HTTP calls, a list page with count 16-17, create an
+   order with 5 lines 37, update one field 10 (23 with computes), an action on 100 records about 311,
+   plus 2 for sign-in on every request; every statement is planned fresh. Targets: form 1, list with
+   count 1, create/update 1 (2 with sandbox computes or logic constraints), any action 2, sign-in 0 on
+   a cache hit. Work: the statement counter gate first (zn-testkit), then composed reads, pipelined
+   write sets with SQL verdicts (version, scope, refs), prefetch plans, prepared point lookups, the
+   principal cache; fix the undocumented INSERT ... RETURNING row order (apply.rs). Latency budgets as
+   CI benchmarks.
 7. Design prototype (alongside backend work, branch `design/desktop-prototype`): the home is built per docs/design.md (owner photo, liquid glass, minimal clock, desktop-style dock, light/dark sheets); the launcher overview, tab redesign and motion pass are done; next the owner's launcher list (screen shrink/grow overview, focus model, result-card alignment) and the audit. Reports/mail are recorded in decisions (owner, 2026-11-22).
 8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
    client, then `zn ui`; then the held UI-realtime functions.

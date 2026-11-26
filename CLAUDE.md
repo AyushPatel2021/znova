@@ -95,6 +95,37 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
     `Security-Bypass:` advisory line. Never run `npx` or `pnpm dlx`. pgvector is pre-approved.
 16. **No compromise on quality.** Strict types, clippy pedantic, lint and format clean, tests for every
     logic file and migration. Never skip, silence or weaken a check to get green; fix the cause.
+17. **Round trips are a budget, designed first** (owner, 2026-11-25). Every read and write path is
+    designed for the fewest database round trips before it is built, never grown query by query: a
+    screen's read is one statement (refs, display names, children and the capped count composed in), a
+    write set is one pipelined transaction, an action of any size is two, sign-in checks hit a cache.
+    No query inside a per-record or per-field loop. Every endpoint states its budget, a test counts the
+    statements it sends and fails above it, and a PR that raises a count says why in decisions. The same
+    applies to every other expensive boundary: sandbox calls, network calls, AI calls.
+18. **Every boundary has a limit, a timeout and a fair share** (owner, 2026-11-25). Nothing grows with
+    input, data or tenants unchecked:
+    - Input limits everywhere (body size, list lengths, filter depth and nodes, string lengths, batch and
+      file sizes): refused with a code, never truncated silently.
+    - A timeout on every await that leaves the process (database, sandbox, network, AI) and on every lock
+      wait; retries bounded with backoff and jitter; concurrency bounded by pools and semaphores, never an
+      unbounded spawn.
+    - No unbounded reads: every query has a limit or a proven bound; paging is keyset; counts are capped.
+    - An index for every declared filter, sort, foreign key and rule path (the planner creates them; an
+      unindexed path is a zn check finding).
+    - A fair share per tenant for requests, jobs and sandbox time, so one tenant cannot starve others.
+    - Scale: nothing O(tenants) per request, registry work linear in models and fields, DDL on large
+      tables never rewrites or blocks them (concurrent indexes, no volatile defaults on ADD COLUMN).
+    Each limit is a named setting with a documented default and a test at the limit.
+19. **Security is proven on every path, never assumed** (owner, 2026-11-25). Every new endpoint, job,
+    CLI command, tool or AI path goes through the one access path and the tenant admission check and has
+    tests for: an unreadable record answers exactly like a missing one (same code, no timing gap); a
+    held or suspended tenant is refused; secrets and tokens never reach logs, Debug output, errors or
+    panics (a canary test); tokens and passwords are compared in constant time; sign-in and expensive
+    operations are rate limited. Owner or admin database connections are used only by the planner and
+    the install executor. Admin actions leave an audit record.
+20. **Measure what matters.** Statements per request, sandbox time, pool waits, lock waits and slow
+    queries are recorded as metrics per endpoint and tenant; latency budgets and benchmarks run in CI and
+    fail on regression. A design without numbers is not done.
 
 ## Gates
 
@@ -117,6 +148,11 @@ Enforced now:
   `npx`/`pnpm dlx`, cooldown bypass and destructive git commands.
 - The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside
   the repo, where `rust-toolchain.toml` applies.
+
+Pending gates (bugs to fix first): rule 17's statement counter (a zn-testkit hook that counts the
+statements and syncs of one request, with a budget per endpoint test) lands with the round-trip PR,
+status.md item 6; the gates for rules 18-20 are listed per finding by the audit
+(notes/handoff/audit.md, status.md item 6) and land in the PRs that fix them.
 
 Every other rule gets its gate in the same change that introduces the code it governs; a rule that applies
 to existing code but has no gate yet is a bug to fix first.
