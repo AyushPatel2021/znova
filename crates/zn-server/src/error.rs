@@ -54,6 +54,7 @@ pub mod code {
     pub const NO_ACTION: &str = "ZN-H424";
     pub const NOT_A_USER: &str = "ZN-H425";
     pub const INTERNAL: &str = "ZN-H499";
+    pub const TENANT_HELD: &str = "ZN-H426";
 }
 
 impl ApiError {

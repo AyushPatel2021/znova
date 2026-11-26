@@ -25,8 +25,10 @@ use zn_runtime::{Batch, Call, ColumnSpec, Expect, Output};
 use zn_sql::query::{CmpOp, Col, Cond, Dir, OrderBy, Select, TableRef, Update, Value};
 use zn_sql::{Db, Ident};
 
+use crate::apply::Retry;
 use crate::error::InstallError;
 use crate::record;
+use crate::retrying::retrying;
 
 /// The stored computes `manifest` declares (on its own models and the models it extends), with the
 /// id of the model each is on.
@@ -234,6 +236,8 @@ pub(crate) struct Job<'a> {
     /// so progress toward another target is never reused.
     pub target_sha256: &'a str,
     pub rows: NonZeroU32,
+    /// How often a page that lost a deadlock or found its locks busy is tried again.
+    pub retry: Retry,
 }
 
 /// Recomputes `due` for the job's tenant; returns how many rows changed.
@@ -282,52 +286,23 @@ pub(crate) async fn run(job: &Job<'_>, due: Due) -> Result<u64, InstallError> {
     tx.rollback()
         .await
         .map_err(InstallError::db("ending a read"))?;
+    let pass = Pass {
+        model,
+        group,
+        fields: &fields,
+        specs: &specs,
+        columns: &columns,
+        tree: &tree,
+        step: &step,
+    };
     let mut written = 0;
-    loop {
-        let tx = job
-            .db
-            .begin(job.tenant)
-            .await
-            .map_err(InstallError::db("opening a transaction"))?;
-        let page = page(&tx, model, &columns, cursor, job.rows).await?;
-        let Some(&last) = page.ids.last() else {
-            tx.rollback()
-                .await
-                .map_err(InstallError::db("ending a read"))?;
-            break;
-        };
-        let batch = load::load(
-            &tx,
-            job.registry,
-            model,
-            &page.ids,
-            &tree,
-            false,
-            &load::Trusted,
-        )
-        .await?;
-        let result = compute(job, group, &specs, batch).await?;
-        let rows = changed(model, &fields, &specs, &result, &page)?;
-        if !rows.is_empty() {
-            written += rows.len() as u64;
-            tx.update(&Update {
-                tenant: job.tenant,
-                from: TableRef {
-                    table: model.table.clone(),
-                    alias: ident("r")?,
-                },
-                columns: columns.clone(),
-                rows,
-                filter: Cond::True,
-            })
-            .await
-            .map_err(InstallError::db(format!("writing {}", model.id)))?;
-        }
-        record::advance(&tx, &group.module, &step, last).await?;
-        tx.commit().await.map_err(InstallError::db(format!(
-            "committing a page of {}",
-            model.id
-        )))?;
+    // Each page is one transaction, tried again from its cursor after a lost deadlock.
+    while let Some((last, rows)) = retrying(job.retry, &step, async || {
+        one_page(job, &pass, cursor).await
+    })
+    .await?
+    {
+        written += rows;
         cursor = last;
     }
     Ok(written)
@@ -379,6 +354,73 @@ fn changed(
         }
     }
     Ok(rows)
+}
+
+/// One recompute of a group over every row of its model: what each page needs.
+struct Pass<'a> {
+    model: &'a Model,
+    group: &'a Group,
+    fields: &'a [&'a RegistryField],
+    specs: &'a [ColumnSpec],
+    columns: &'a [Ident],
+    tree: &'a load::Tree,
+    /// The step key of the cursor.
+    step: &'a str,
+}
+
+/// Recomputes the page after `cursor` in one transaction, advancing the step's cursor with it;
+/// returns the page's last id and the rows that changed, or `None` past the last row.
+async fn one_page(
+    job: &Job<'_>,
+    p: &Pass<'_>,
+    cursor: i64,
+) -> Result<Option<(i64, u64)>, InstallError> {
+    let model = p.model;
+    let tx = job
+        .db
+        .begin(job.tenant)
+        .await
+        .map_err(InstallError::db("opening a transaction"))?;
+    let page = page(&tx, model, p.columns, cursor, job.rows).await?;
+    let Some(&last) = page.ids.last() else {
+        tx.rollback()
+            .await
+            .map_err(InstallError::db("ending a read"))?;
+        return Ok(None);
+    };
+    let batch = load::load(
+        &tx,
+        job.registry,
+        model,
+        &page.ids,
+        p.tree,
+        false,
+        &load::Trusted,
+    )
+    .await?;
+    let result = compute(job, p.group, p.specs, batch).await?;
+    let rows = changed(model, p.fields, p.specs, &result, &page)?;
+    let written = rows.len() as u64;
+    if !rows.is_empty() {
+        tx.update(&Update {
+            tenant: job.tenant,
+            from: TableRef {
+                table: model.table.clone(),
+                alias: ident("r")?,
+            },
+            columns: p.columns.to_vec(),
+            rows,
+            filter: Cond::True,
+        })
+        .await
+        .map_err(InstallError::db(format!("writing {}", model.id)))?;
+    }
+    record::advance(&tx, &p.group.module, p.step, last).await?;
+    tx.commit().await.map_err(InstallError::db(format!(
+        "committing a page of {}",
+        model.id
+    )))?;
+    Ok(Some((last, written)))
 }
 
 #[cfg(test)]

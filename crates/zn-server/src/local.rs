@@ -1,7 +1,8 @@
 //! The in-process caller for tools: the server's own router ([`crate::app`]) driven without a socket,
 //! so a tool reaches records through the same path as an HTTP request (one access path for every
-//! channel, CLAUDE.md rule 9). The tenant layer resolves the host, the caller's roles decide access,
-//! and defaults, computes and logic constraints run. No axum type crosses this surface: a request is a
+//! channel, CLAUDE.md rule 9). The tenant layer resolves the host, the admission layer refuses a held
+//! tenant ([`crate::admission::tenant_admission`], `ZN-H426`), the caller's roles decide access, and
+//! defaults, computes and logic constraints run. No axum type crosses this surface: a request is a
 //! path and a JSON body, an answer a status code and a JSON body.
 //!
 //! - [`Local::as_principal`]: every API request is made as a fixed principal, with no auth layer (the

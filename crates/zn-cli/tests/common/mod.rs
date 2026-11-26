@@ -97,13 +97,20 @@ pub async fn server(env: &Env) -> Result<(AppState, Auth<Principals>)> {
     let control = Control::connect(&config.control_database_url).await?;
     let db = zn_sql::Db::connect(&zn_sql::DbConfig::new(config.database_url.clone())).await?;
     let installed = zn_server::startup::install(&config, &control, &db).await?;
-    let (registry, bundles) = (installed.registry, installed.bundles);
+    let (registry, bundles, holds) = (installed.registry, installed.bundles, installed.holds);
     let (registry, runtime) = tokio::task::spawn_blocking(move || {
         zn_logic::Runtime::new(zn_runtime::PoolConfig::default(), &registry, &bundles)
             .map(|r| (registry, Arc::new(r)))
     })
     .await??;
-    let state = AppState::with_logic(db.clone(), control, registry, Duration::ZERO, runtime);
+    let state = AppState::with_logic(
+        db.clone(),
+        control,
+        registry,
+        Duration::ZERO,
+        runtime,
+        holds,
+    );
     let source = Principals::new(state.clone()).ok_or("no module declares the principal")?;
     let auth = Auth::new(db, source, AuthConfig::default())?;
     state.set_passwords(Arc::new(auth.clone()));

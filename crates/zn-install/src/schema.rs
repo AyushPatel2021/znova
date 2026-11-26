@@ -12,6 +12,8 @@
 //!   steps are done.
 //!
 //! - `zn_module_data` (tenant-scoped): the shipped records each tenant has, see [`DATA_TABLE`].
+//! - `zn_tenant_hold` (tenant-scoped): a tenant held after its shipped data failed, see
+//!   [`HOLD_TABLE`].
 //!
 //! The tenant tables lead every key with `tenant_id`, force row-level security and grant DML to the
 //! application role, like module tables; they have an `id` identity column because the query model
@@ -157,6 +159,10 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
             id: "install-0003-data",
             ops: vec![data_table(app_role)?],
         },
+        FrameworkMigration {
+            id: "install-0004-hold",
+            ops: vec![hold_table(app_role)?],
+        },
     ])
 }
 
@@ -242,6 +248,67 @@ fn data_table(app_role: &AppRole) -> Result<DdlOp, IdentError> {
     }))
 }
 
+/// `zn_tenant_hold`.
+pub const HOLD_TABLE: &str = "zn_tenant_hold";
+
+/// The names of `zn_tenant_hold`, validated once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HoldNames {
+    pub table: Ident,
+    pub id: Ident,
+    pub tenant: Ident,
+    pub code: Ident,
+    pub message: Ident,
+    pub held_at: Ident,
+    /// The alias of every statement on the table.
+    pub h: Ident,
+}
+
+impl HoldNames {
+    pub(crate) fn new() -> Result<Self, IdentError> {
+        Ok(Self {
+            table: Ident::new(HOLD_TABLE)?,
+            id: Ident::new("id")?,
+            tenant: Ident::new(TENANT_COLUMN)?,
+            code: Ident::new("code")?,
+            message: Ident::new("message")?,
+            held_at: Ident::new("held_at")?,
+            h: Ident::new("h")?,
+        })
+    }
+}
+
+/// `zn_tenant_hold` (tenant-scoped, `docs/decisions.md` 5 "Shipped data"): at most one row per
+/// tenant, keyed `(tenant_id)`, present while the tenant is held because its shipped data failed:
+/// `code` the install error's code (`ZN-M089`, `ZN-M090`), `message` its text, `held_at` when the
+/// last failing run recorded it. A run that moves the tenant to the target deletes the row.
+fn hold_table(app_role: &AppRole) -> Result<DdlOp, IdentError> {
+    let n = HoldNames::new()?;
+    let t = &n.table;
+    let ids = Names::new()?;
+    Ok(DdlOp::CreateTable(CreateTable {
+        table: t.clone(),
+        columns: vec![
+            identity(t, &ids)?,
+            plain(&n.tenant, ColumnType::Bigint, true),
+            plain(&n.code, ColumnType::Text, true),
+            plain(&n.message, ColumnType::Text, true),
+            TableColumn::Plain(Column {
+                name: n.held_at.clone(),
+                ty: ColumnType::Timestamptz,
+                not_null: true,
+                default: Some(DefaultExpr::Now),
+            }),
+        ],
+        primary_key: PrimaryKey {
+            name: object(t, "tenant", "pk")?,
+            columns: vec![n.tenant.clone()],
+        },
+        checks: vec![],
+        app_role: app_role.clone(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,9 +329,17 @@ mod tests {
             [
                 "install-0001-release",
                 "install-0002-module",
-                "install-0003-data"
+                "install-0003-data",
+                "install-0004-hold"
             ]
         );
+        let hold: Vec<String> = lists[3].ops.iter().flat_map(DdlOp::statements).collect();
+        let hold = hold.join("\n");
+        assert!(
+            hold.contains("CONSTRAINT \"zn_tenant_hold__tenant__pk\" PRIMARY KEY (\"tenant_id\")"),
+            "{hold}"
+        );
+        assert!(hold.contains("FORCE ROW LEVEL SECURITY"), "{hold}");
         let data: Vec<String> = lists[2].ops.iter().flat_map(DdlOp::statements).collect();
         let data = data.join("\n");
         assert!(

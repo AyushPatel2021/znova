@@ -213,6 +213,7 @@ impl Server {
             registry,
             Duration::from_secs(30),
             demo_logic(&manifests)?,
+            zn_server::admission::Holds::none(),
         );
         let auth = if signed {
             Some(Auth::new(

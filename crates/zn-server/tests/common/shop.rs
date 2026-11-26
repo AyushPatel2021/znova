@@ -196,6 +196,7 @@ pub async fn shop(signed: bool) -> Result<(Server, Option<Auth<Principals>>)> {
         registry,
         Duration::from_secs(30),
         runtime,
+        zn_server::admission::Holds::none(),
     );
     let deadline = Duration::from_secs(20);
     let (app, auth) = if signed {

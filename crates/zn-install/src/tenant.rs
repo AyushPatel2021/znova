@@ -14,10 +14,12 @@ use zn_logic::{Plan, Runtime};
 use zn_sql::Db;
 use zn_sql::query::TenantId;
 
+use crate::apply::Retry;
 use crate::bundle::sha256_hex;
 use crate::error::InstallError;
 use crate::recompute::{self, Job};
 use crate::record;
+use crate::retrying::retrying;
 use crate::roles::{self, Roles};
 use crate::shipped::{self, Loaded};
 
@@ -59,6 +61,8 @@ pub(crate) struct Context<'a> {
     /// Whether `demo/` files load (and so may retire demo keys).
     pub demo: bool,
     pub rows: NonZeroU32,
+    /// How often a transaction that lost a deadlock or found its locks busy is tried again.
+    pub retry: Retry,
 }
 
 /// Moves `tenant`'s data to the target. Every stored compute that is due (its module changed, or it
@@ -66,12 +70,16 @@ pub(crate) struct Context<'a> {
 /// recorded, so a run that stopped part way recomputes the same set again, resuming each step.
 pub(crate) async fn sync(c: &Context<'_>, tenant: TenantId) -> Result<TenantReport, InstallError> {
     let begin = || InstallError::db(format!("opening a transaction for tenant {}", tenant.0));
-    let tx = c.db.begin(tenant).await.map_err(begin())?;
-    let before = record::installed(&tx).await?;
-    let roles = roles::sync(&tx, c.registry).await?;
-    tx.commit()
-        .await
-        .map_err(InstallError::db("committing the role records"))?;
+    let (before, roles) = retrying(c.retry, "the role records", async || {
+        let tx = c.db.begin(tenant).await.map_err(begin())?;
+        let before = record::installed(&tx).await?;
+        let roles = roles::sync(&tx, c.registry).await?;
+        tx.commit()
+            .await
+            .map_err(InstallError::db("committing the role records"))?;
+        Ok((before, roles))
+    })
+    .await?;
     let data = Box::pin(shipped::load::run(c, tenant)).await?;
     let mut report = TenantReport {
         tenant,
@@ -121,6 +129,7 @@ pub(crate) async fn sync(c: &Context<'_>, tenant: TenantId) -> Result<TenantRepo
         runtime: c.runtime,
         target_sha256: &run_key,
         rows: c.rows,
+        retry: c.retry,
     };
     for &call in &scheduled {
         report.recomputed += recompute::run(&job, call).await?;

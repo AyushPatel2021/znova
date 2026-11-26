@@ -7,6 +7,7 @@ use std::fmt;
 use zn_auth::AuthError;
 use zn_install::InstallError;
 use zn_server::StartError;
+use zn_server::admission::Refused;
 use zn_server::config::ConfigError;
 use zn_server::migrate::MigrateError;
 use zn_sql::DbError;
@@ -48,6 +49,8 @@ pub enum CliError {
     Start(StartError),
     /// Sign-in machinery, with its own `ZN-A` code.
     Auth(AuthError),
+    /// The tenant is not admitted on any channel, with the server's own code (`ZN-H426`, held).
+    Refused(Refused),
 }
 
 impl CliError {
@@ -71,6 +74,7 @@ impl CliError {
             Self::Db(e) => e.code(),
             Self::Start(e) => start_code(e),
             Self::Auth(e) => e.code(),
+            Self::Refused(e) => e.code(),
         }
     }
 
@@ -101,6 +105,7 @@ fn start_code(e: &StartError) -> &'static str {
         StartError::Auth(e) => e.code(),
         StartError::Install(e) => e.code(),
         StartError::Db(e) => e.code(),
+        StartError::AllHeld { .. } => "ZN-H439",
     }
 }
 
@@ -124,6 +129,7 @@ impl fmt::Display for CliError {
             Self::Db(e) => e.fmt(f),
             Self::Start(e) => e.fmt(f),
             Self::Auth(e) => e.fmt(f),
+            Self::Refused(e) => e.fmt(f),
         }
     }
 }
@@ -172,6 +178,12 @@ impl From<AuthError> for CliError {
     }
 }
 
+impl From<Refused> for CliError {
+    fn from(e: Refused) -> Self {
+        Self::Refused(e)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +227,16 @@ mod tests {
             reason: "is required".into(),
         });
         assert_eq!(e.code(), "ZN-H430");
+        let e = CliError::from(Refused::Held(zn_install::Hold {
+            tenant: zn_sql::query::TenantId(4),
+            code: "ZN-M090".into(),
+            message: "m".into(),
+        }));
+        assert_eq!(e.code(), "ZN-H426");
+        assert!(
+            e.to_string().starts_with("ZN-H426: tenant 4 is held"),
+            "{e}"
+        );
         for (start, code) in [
             (StartError::Serve("x".into()), "ZN-H433"),
             (StartError::Manifests("x".into()), "ZN-H432"),
@@ -222,6 +244,13 @@ mod tests {
             (StartError::PoolRole("x".into()), "ZN-H435"),
             (StartError::DevBuild(vec!["m".into()]), "ZN-H436"),
             (StartError::Logic("x".into()), "ZN-H437"),
+            (
+                StartError::AllHeld {
+                    tenants: 2,
+                    codes: vec!["ZN-M090".into()],
+                },
+                "ZN-H439",
+            ),
             (StartError::Db(DbError::Connect("x".into())), "ZN-S320"),
             (StartError::Auth(AuthError::NotSignedIn), "ZN-A502"),
             (

@@ -2,7 +2,8 @@
 //! tenant; an upgrade writes a changed shipment only where the tenant left the field as shipped,
 //! creates new keys, retires vanished ones and never recreates what a tenant deleted; `demo/` loads
 //! only when asked; the principal model is refused before anything is applied; a logic constraint
-//! (run in `QuickJS`) or a unique value the tenant already holds stops the load.
+//! (run in `QuickJS`) or a unique value the tenant already holds holds that tenant only, and the next
+//! run after the fix releases it.
 
 mod common;
 
@@ -13,7 +14,7 @@ use serde_json::{Value as Json, json};
 use zn_engine::registry::Storage;
 use zn_install::shipped::{Loaded, record_id};
 use zn_install::{Module, Options};
-use zn_sql::query::{Insert, TableRef, TenantId, Update, Value};
+use zn_sql::query::{TableRef, TenantId, Update, Value};
 use zn_sql::{Db, Ident};
 
 fn modules_dir() -> PathBuf {
@@ -239,36 +240,73 @@ async fn an_upgrade_writes_only_what_the_tenant_left_as_shipped() -> Result {
 }
 
 #[tokio::test]
-async fn a_unique_value_the_tenant_already_holds_stops_the_load() -> Result {
+async fn a_unique_value_one_tenant_already_holds_holds_only_that_tenant() -> Result {
     let (t, executor) = database().await?;
     let path = common::ModulePath::new()?;
     let modules = atlas_path(&path, &currencies("Euro", "Dollar", None))?;
-    let outcome = executor.run(&modules, &[T1], &Options::default()).await?;
+    let outcome = executor
+        .run(&modules, &[T1, T2], &Options::default())
+        .await?;
     let money = table(&outcome, "atlas:currency")?;
+    let franc = common::insert(
+        t.db(),
+        T1,
+        &money,
+        &["code", "name", "decimals"],
+        vec![vec![Some(txt("CHF")), Some(txt("Franc")), Some(int(2))]],
+    )
+    .await?;
+    // The next release ships the franc: T1 already has one by hand, T2 does not.
+    let modules = atlas_path(&path, &currencies("Euro", "Dollar", Some(("chf", "CHF"))))?;
+    let outcome = executor
+        .run(&modules, &[T1, T2], &Options::default())
+        .await?;
+    let [held] = outcome.held.as_slice() else {
+        return Err(format!("expected one hold, got {:?}", outcome.held).into());
+    };
+    assert_eq!((held.tenant, held.code.as_str()), (T1, "ZN-M090"));
+    assert!(
+        held.message.contains("atlas:currency record(s) chf"),
+        "{}",
+        held.message
+    );
+    let moved: Vec<TenantId> = outcome.tenants.iter().map(|r| r.tenant).collect();
+    assert_eq!(moved, [T2], "T2 upgraded past the held tenant");
+    assert!(
+        record_id(t.db(), &outcome.registry, T2, "atlas:currency", "chf")
+            .await?
+            .is_some()
+    );
+    assert_eq!(zn_install::held(t.db(), &[T1, T2]).await?, outcome.held);
+    // Holding again replaces the hold; T2 has nothing left to do.
+    let again = executor
+        .run(&modules, &[T1, T2], &Options::default())
+        .await?;
+    assert_eq!(again.held.len(), 1);
+    assert_eq!(zn_install::held(t.db(), &[T1, T2]).await?.len(), 1);
+    // The operator removes T1's own franc: the next run moves T1 and releases it.
     let tx = t.db().begin(T1).await?;
-    tx.insert(&Insert {
+    tx.delete(&zn_sql::query::Delete {
         tenant: T1,
-        table: Ident::new(&money)?,
-        columns: vec![
-            Ident::new("code")?,
-            Ident::new("name")?,
-            Ident::new("decimals")?,
-        ],
-        rows: vec![vec![Some(txt("CHF")), Some(txt("Franc")), Some(int(2))]],
-        returning: vec![],
+        from: TableRef {
+            table: Ident::new(&money)?,
+            alias: Ident::new("t")?,
+        },
+        ids: franc,
+        filter: zn_sql::query::Cond::True,
     })
     .await?;
     tx.commit().await?;
-    let modules = atlas_path(&path, &currencies("Euro", "Dollar", Some(("chf", "CHF"))))?;
-    let err = executor
-        .run(&modules, &[T1], &Options::default())
-        .await
-        .err()
-        .ok_or("the load went through")?;
-    assert_eq!(err.code(), "ZN-M090", "{err}");
+    let fixed = executor
+        .run(&modules, &[T1, T2], &Options::default())
+        .await?;
+    assert!(fixed.held.is_empty(), "{:?}", fixed.held);
+    assert_eq!(fixed.tenants[0].data.created, 1);
+    assert_eq!(zn_install::held(t.db(), &[T1, T2]).await?, []);
     assert!(
-        err.to_string().contains("atlas:currency record(s) chf"),
-        "{err}"
+        record_id(t.db(), &outcome.registry, T1, "atlas:currency", "chf")
+            .await?
+            .is_some()
     );
     Ok(())
 }
@@ -328,18 +366,26 @@ async fn a_broken_logic_constraint_rolls_the_module_back() -> Result {
         }
     }
     base_copy(path.path(), &Json::Array(records))?;
-    let err = run(&executor, &path.load()?)
-        .await
-        .err()
-        .ok_or("the load went through")?;
-    assert_eq!(err.code(), "ZN-M089", "{err}");
-    assert!(
-        err.to_string()
-            .contains("base:currency eur: breaks code_format"),
-        "{err}"
+    let outcome = run(&executor, &path.load()?).await?;
+    let held: Vec<(TenantId, &str)> = outcome
+        .held
+        .iter()
+        .map(|h| (h.tenant, h.code.as_str()))
+        .collect();
+    assert_eq!(
+        held,
+        [(T1, "ZN-M089"), (T2, "ZN-M089")],
+        "every tenant is held"
     );
-    let outcome = executor.installed().await?.0;
-    assert!(!outcome.target.is_empty(), "the schema is in place");
+    for h in &outcome.held {
+        assert!(
+            h.message.contains("base:currency eur: breaks code_format"),
+            "{}",
+            h.message
+        );
+    }
+    assert_eq!(outcome.tenants, []);
+    assert!(!outcome.state.target.is_empty(), "the schema is in place");
     let tx = t.db().begin(T1).await?;
     let loaded = zn_install::shipped::store::read(&tx).await?;
     tx.rollback().await?;
@@ -611,5 +657,153 @@ async fn shipped_links_follow_a_release_unless_the_tenant_changed_them() -> Resu
         }
     );
     assert_eq!(north_links(t.db(), &outcome).await?, [be]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_data_load_whose_row_is_locked_is_tried_again_until_the_lock_is_free() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let outcome = executor
+        .run(
+            &atlas_path(&path, &currencies("Euro", "Dollar", None))?,
+            &[T1],
+            &Options::default(),
+        )
+        .await?;
+    let money = table(&outcome, "atlas:currency")?;
+    let eur = currency(t.db(), &outcome, "eur").await?;
+    // The application role waits at most 300 ms for a lock in this database, from its next session.
+    let role = common::app_role()?;
+    zn_sql::admin::Admin::connect(t.owner_url())
+        .await?
+        .script(&format!(
+            "ALTER ROLE \"{}\" IN DATABASE \"{}\" SET lock_timeout = '300ms'",
+            role.ident().as_str(),
+            t.name()
+        ))
+        .await?;
+    let quick = Db::connect(&zn_sql::DbConfig::new(t.app_url())).await?;
+    let impatient = zn_install::Executor::new(t.owner_url(), role, quick);
+    // A tenant transaction holds the euro's row (rewriting its name unchanged).
+    let holder = t.db().begin(T1).await?;
+    holder
+        .update(&Update {
+            tenant: T1,
+            from: TableRef {
+                table: Ident::new(&money)?,
+                alias: Ident::new("t")?,
+            },
+            columns: vec![Ident::new("name")?],
+            rows: vec![(eur, vec![Some(txt("Euro"))])],
+            filter: zn_sql::query::Cond::True,
+        })
+        .await?;
+    let modules = atlas_path(&path, &currencies("Euro (EU)", "Dollar", None))?;
+    let once = Options {
+        retry: zn_install::Retry {
+            attempts: 1,
+            ..zn_install::Retry::DEFAULT
+        },
+        ..Options::default()
+    };
+    match impatient.run(&modules, &[T1], &once).await {
+        Err(zn_install::InstallError::Db { step, error }) => {
+            assert_eq!(error.sqlstate(), Some("55P03"), "{step}: {error}");
+            assert!(step.contains("shipped atlas:currency"), "{step}");
+        }
+        other => return Err(format!("expected a lock timeout, got {other:?}").into()),
+    }
+    let patient = Options {
+        retry: zn_install::Retry {
+            attempts: 30,
+            first_delay: std::time::Duration::from_millis(50),
+            max_delay: std::time::Duration::from_millis(200),
+        },
+        ..Options::default()
+    };
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        holder.commit().await
+    };
+    let (ran, released) = tokio::join!(impatient.run(&modules, &[T1], &patient), release);
+    released?;
+    assert_eq!(
+        ran?.tenants[0].data,
+        Loaded {
+            updated: 1,
+            ..Loaded::default()
+        }
+    );
+    let names = rows(t.db(), T1, &money, &["id", "name"]).await?;
+    assert!(
+        names.contains(&vec![Some(int(eur)), Some(txt("Euro (EU)"))]),
+        "{names:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_tenant_holds_back_the_contract_of_its_release() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let both = [T1, T2];
+    let v1 = atlas_path(&path, &currencies("Euro", "Dollar", None))?;
+    let outcome = executor.run(&v1, &both, &Options::default()).await?;
+    let money = table(&outcome, "atlas:currency")?;
+    // The data-only release v2 records no schema release: v1's stays expanded, its contract pending.
+    let pending = outcome.release.ok_or("v1 recorded no release")?;
+    let franc = common::insert(
+        t.db(),
+        T1,
+        &money,
+        &["code", "name", "decimals"],
+        vec![vec![Some(txt("CHF")), Some(txt("Franc")), Some(int(2))]],
+    )
+    .await?;
+    let v2 = atlas_path(&path, &currencies("Euro", "Dollar", Some(("chf", "CHF"))))?;
+    let held = executor.run(&v2, &both, &Options::default()).await?;
+    assert_eq!(held.held.len(), 1);
+    // Asked for, the contract waits while T1 is held.
+    let contract = Options {
+        contract: true,
+        ..Options::default()
+    };
+    assert_eq!(executor.run(&v2, &both, &contract).await?.contracted, None);
+    // A new release would contract v1 first: refused while T1 is held.
+    let mut bumped = atlas();
+    bumped["module"]["version"] = json!("1.1.0");
+    path.write(&bumped, None, Some(&empty_lock()))?;
+    let v3 = path.load()?;
+    let err = executor
+        .run(&v3, &both, &Options::default())
+        .await
+        .err()
+        .ok_or("the new release went through")?;
+    assert_eq!(err.code(), "ZN-M091", "{err}");
+    assert!(
+        err.to_string().contains(&format!(
+            "release {pending} cannot be contracted while tenant(s) 1"
+        )),
+        "{err}"
+    );
+    // Fixed and run again, T1 is released; then the new release contracts v1.
+    let tx = t.db().begin(T1).await?;
+    tx.delete(&zn_sql::query::Delete {
+        tenant: T1,
+        from: TableRef {
+            table: Ident::new(&money)?,
+            alias: Ident::new("t")?,
+        },
+        ids: franc,
+        filter: zn_sql::query::Cond::True,
+    })
+    .await?;
+    tx.commit().await?;
+    let fixed = executor.run(&v2, &both, &Options::default()).await?;
+    assert_eq!(fixed.held, []);
+    let next = executor.run(&v3, &both, &Options::default()).await?;
+    assert_eq!(next.contracted, Some(pending));
+    assert!(next.release.is_some());
     Ok(())
 }

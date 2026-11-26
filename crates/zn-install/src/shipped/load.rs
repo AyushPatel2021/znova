@@ -30,6 +30,7 @@ use super::value::{self, KeyRef, Shipped};
 use super::{File, Kind, Loaded, Record};
 use crate::error::InstallError;
 use crate::record::now;
+use crate::retrying::retrying;
 use crate::tenant::Context;
 
 /// (module, model stable id, key): a shipped record's stable external key.
@@ -59,34 +60,9 @@ pub(crate) async fn run(c: &Context<'_>, tenant: TenantId) -> Result<Loaded, Ins
     for module in c.registry.modules() {
         let files: Vec<&File> = c.files.iter().filter(|f| f.module == module.name).collect();
         let step = format!("loading the shipped data of {}", module.name);
-        let tx = c.db.begin(tenant).await.map_err(InstallError::db(&step))?;
-        let rows = store::read(&tx).await?;
-        let live = rows
-            .iter()
-            .any(|r| r.module == module.name && !r.retired && kinds.contains(&r.kind));
-        if files.is_empty() && !live {
-            tx.rollback().await.map_err(InstallError::db(&step))?;
-            continue;
-        }
-        let mut load = Load::new(c, &tx, &module.name, rows);
-        for file in files {
-            load.file(file).await?;
-        }
-        load.retire(kinds).await?;
-        let broken = load.effects.settle().await?;
-        if !broken.is_empty() {
-            let lines = load.describe(&broken);
-            drop(load);
-            tx.rollback().await.map_err(InstallError::db(&step))?;
-            return Err(InstallError::DataBroken {
-                module: module.name.clone(),
-                broken: lines,
-            });
-        }
-        let report = load.report;
-        drop(load);
-        tx.commit().await.map_err(InstallError::db(&step))?;
-        total.add(report);
+        // One transaction per module, tried again from scratch (a new `Load`) after a lost deadlock.
+        let attempt = async || load_module(c, tenant, &module.name, &files, kinds, &step).await;
+        total.add(retrying(c.retry, &step, attempt).await?);
     }
     Ok(total)
 }
@@ -822,4 +798,43 @@ impl<'a> Load<'a> {
             })
             .collect()
     }
+}
+
+/// Loads `module`'s `files` for `tenant` in one transaction; returns what it did.
+async fn load_module(
+    c: &Context<'_>,
+    tenant: TenantId,
+    module: &str,
+    files: &[&File],
+    kinds: &[Kind],
+    step: &str,
+) -> Result<Loaded, InstallError> {
+    let tx = c.db.begin(tenant).await.map_err(InstallError::db(step))?;
+    let rows = store::read(&tx).await?;
+    let live = rows
+        .iter()
+        .any(|r| r.module == module && !r.retired && kinds.contains(&r.kind));
+    if files.is_empty() && !live {
+        tx.rollback().await.map_err(InstallError::db(step))?;
+        return Ok(Loaded::default());
+    }
+    let mut load = Load::new(c, &tx, module, rows);
+    for &file in files {
+        load.file(file).await?;
+    }
+    load.retire(kinds).await?;
+    let broken = load.effects.settle().await?;
+    if !broken.is_empty() {
+        let lines = load.describe(&broken);
+        drop(load);
+        tx.rollback().await.map_err(InstallError::db(step))?;
+        return Err(InstallError::DataBroken {
+            module: module.to_owned(),
+            broken: lines,
+        });
+    }
+    let report = load.report;
+    drop(load);
+    tx.commit().await.map_err(InstallError::db(step))?;
+    Ok(report)
 }

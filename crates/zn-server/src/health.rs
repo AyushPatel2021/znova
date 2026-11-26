@@ -1,9 +1,10 @@
 //! Health checks for load balancers and orchestrators; they need no tenant and no sign-in.
 //!
 //! - `GET /health/live`: the process answers (`200 {"status": "live"}`).
-//! - `GET /health/ready`: one pooled reader and the control connection answer, and the background
-//!   session probe has not marked the pool unsafe (`200 {"status": "ready"}`); otherwise
-//!   `503 ZN-H420`. Two round trips, cheap enough for frequent probes.
+//! - `GET /health/ready`: one pooled reader and the control connection answer, the background
+//!   session probe has not marked the pool unsafe, and not every tenant is held
+//!   ([`crate::admission`]) (`200 {"status": "ready"}`); otherwise `503 ZN-H420`. Two round trips,
+//!   cheap enough for frequent probes.
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -18,6 +19,17 @@ pub async fn live() -> Response {
 }
 
 pub async fn ready(State(state): State<AppState>) -> Response {
+    let holds = state.holds();
+    if holds.every_tenant() {
+        tracing::error!(held = holds.len(), "not ready: every tenant is held");
+        let body = ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            code::UNAVAILABLE,
+            format!("not ready: every tenant ({}) is held", holds.len()),
+        )
+        .body();
+        return respond(StatusCode::SERVICE_UNAVAILABLE, &body);
+    }
     let checked = if state.is_unsafe() {
         Err("the pool was found unsafe".to_owned())
     } else {

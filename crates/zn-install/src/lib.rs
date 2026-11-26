@@ -14,7 +14,9 @@
 //! 4. per tenant, as the application role: role records, shipped data (`data/`, and `demo/` with
 //!    [`Options::demo`]; [`shipped`]), recomputes of stored computes whose logic or definition changed
 //!    (through [`zn_logic::Plan`] and the [`zn_logic::Runtime`] holder), and the tenant's `zn_module`
-//!    records ([`tenant`]).
+//!    records ([`tenant`]). Each of these transactions is tried again after a lost deadlock or a busy
+//!    lock. A tenant whose shipped data fails (`ZN-M089`, `ZN-M090`) is held ([`hold`]) and the run
+//!    carries on with the others; a later run that moves it to the target releases it.
 //!
 //! Every step is safe to run again: a run that stopped part way resumes where it stopped.
 #![forbid(unsafe_code)]
@@ -22,9 +24,11 @@
 pub mod apply;
 pub mod bundle;
 pub mod error;
+pub mod hold;
 pub mod recompute;
 pub mod record;
 pub mod release;
+mod retrying;
 pub mod roles;
 pub mod schema;
 pub mod shipped;
@@ -47,6 +51,7 @@ use zn_sql::query::TenantId;
 
 pub use apply::{Retry, plan_sha256};
 pub use error::InstallError;
+pub use hold::{Hold, held};
 pub use release::State;
 pub use schema::framework_migrations;
 pub use source::{Module, load_module, load_path};
@@ -114,6 +119,8 @@ pub struct Outcome {
     /// against the installed schema.
     pub older: bool,
     pub tenants: Vec<TenantReport>,
+    /// The tenants this run held: their shipped data failed, so they stay where they were.
+    pub held: Vec<Hold>,
     /// The registry of the target, resolved through the installed catalog.
     pub registry: Registry,
 }
@@ -210,11 +217,17 @@ impl Executor {
             contract: options.contract,
             downgrade: options.downgrade,
             retry: options.retry,
+            held: hold::held(&self.db, tenants)
+                .await?
+                .iter()
+                .map(|h| h.tenant.0)
+                .collect(),
         };
         let schema = apply::schema(m, target, retired, &self.app_role, &gate).await?;
         let registry =
             Registry::load(target, &schema.state.catalog()?).map_err(InstallError::Manifests)?;
         let mut reports = Vec::with_capacity(tenants.len());
+        let mut held = Vec::new();
         let tenants = if schema.older { &[][..] } else { tenants };
         if !tenants.is_empty() {
             let plan = Plan::new(&registry);
@@ -228,10 +241,23 @@ impl Executor {
                 files: &files,
                 demo: options.demo,
                 rows: options.page_rows,
+                retry: options.retry,
             };
             for &tenant in tenants {
                 // Boxed: the data steps' future is large, and the executor's future stays small.
-                reports.push(Box::pin(tenant::sync(&context, tenant)).await?);
+                match Box::pin(tenant::sync(&context, tenant)).await {
+                    Ok(report) => {
+                        if hold::release(&self.db, tenant).await? {
+                            tracing::info!(tenant = tenant.0, "tenant released");
+                        }
+                        reports.push(report);
+                    }
+                    Err(e) if hold::holds(&e) => {
+                        tracing::error!(tenant = tenant.0, error = %e, "tenant held");
+                        held.push(hold::hold(&self.db, tenant, &e).await?);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok(Outcome {
@@ -244,6 +270,7 @@ impl Executor {
             ran: schema.ran,
             older: schema.older,
             tenants: reports,
+            held,
             registry,
         })
     }

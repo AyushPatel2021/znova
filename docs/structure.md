@@ -50,8 +50,9 @@ znova/
                                   tenant layer, zn-auth wiring (`/api/v1/auth`), record API with
                                   module logic on its write path (`zn-logic`), nested `children`
                                   creates, the action endpoint and the password route, the principal
-                                  reader and users' time zones, hardening, health; `local`: the
-                                  router driven in-process for tools (`zn tenant create`, tests),
+                                  reader and users' time zones, hardening, health, the admission
+                                  layer (`admission.rs`: the one tenant admission check of every channel, `503 ZN-H426` for a held tenant);
+                                  `local`: the router driven in-process for tools (`zn tenant create`, tests),
                                   as a fixed principal or behind the auth layer, no axum types in
                                   its surface; `logging`: the binaries' stderr logs (`zn-server`,
                                   `zn`), the only `tracing-subscriber` setup
@@ -71,7 +72,9 @@ znova/
                                   checks (SHA-256, trial load, exports), the schema plan applied once per
                                   database (`zn_schema_release`, `zn_flag`), per tenant role records,
                                   shipped data (`src/shipped/`: read, check, load, store, value; the
-                                  `zn_module_data` table), recomputes and `zn_module` records
+                                  `zn_module_data` table), recomputes and `zn_module` records; each of
+                                  these transactions retried after a lost deadlock (`retrying.rs`); a
+                                  tenant whose shipped data fails held in `zn_tenant_hold` (`hold.rs`)
     zn-logic/                   ● module logic against stored records, shared by the server's write path
                                   and `zn-install`: batch loading (trusted, or cut to the caller's
                                   reads), values between the database, columns and logic JSON, the
@@ -328,7 +331,8 @@ nobody sees: it ends when the password is set; 60 minutes if unused, but once us
 session (8 h idle, 7 days at most), so the output says to set the password first. `zn tenant token`
 replaces a lost token the same way: it replaces the user's password and ends every session of
 theirs, so it needs `--reset-password` and logs a warning (user, tenant, `$USER`, machine; never the
-token); it checks only that the installed users are the ones on `ZN_MODULE_PATH`.
+token); it checks only that the installed users are the ones on `ZN_MODULE_PATH`. Both refuse a
+held tenant (`ZN-H426`, its hold read from the database) through `zn_server::admission`.
 
 `zn-build` is the SDK's compiler (`packages/sdk/src/cli/build.ts`, help text there); `zn build` calls
 it. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:lead=crm:deal` a model's,

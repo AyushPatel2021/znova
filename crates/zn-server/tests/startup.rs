@@ -99,6 +99,7 @@ fn a_session_tenant_on_new_connections_takes_the_process_out_of_service() -> Res
             control,
             s.state.registry().clone(),
             Duration::from_secs(30),
+            zn_server::admission::Holds::none(),
         );
         let app = zn_server::app(state.clone(), Duration::from_secs(10), 64 * 1024, |r| r);
         let ready = |app: axum::Router| async move {

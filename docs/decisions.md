@@ -808,6 +808,11 @@ only wake a worker sooner.
     user can see and may be editing, so an edit begun before the upgrade must fail on `version`
     instead of silently overwriting the new shipment; a recompute only rewrites what follows from the
     record's own values. A logic constraint added by an upgrade checks no existing row.
+  - **Every per-tenant transaction is retried** (2026-11-24): the role records, each module's
+    shipped-data load and each recompute page are tried again from scratch after `40P01` or `55P03`,
+    with `Options::retry` like the DDL steps (`zn_install::retrying`). A failed try rolled back, so the
+    next one rebuilds its state (a new shipped-data `Load`) from what is committed. Reason: these
+    transactions meet the tenants' own traffic, which can deadlock with them or hold a row they write.
   - Codes `ZN-M070`-`ZN-M087`.
 - **Shipped data** (2026-11-22, agreed between module `base` and the install executor). A module ships
   records in `data/*.json` (and `demo/*.json`, installed only with `--demo`) in the format of
@@ -837,13 +842,36 @@ only wake a worker sooner.
   database refuses a record); moving the build-time check into `zn-build` or `zn check` is a
   follow-up. Shipped keys are permanent: a record is never re-keyed (structure.md section 3), since a
   new key is a new record and the old one is retired, not renamed.
-  - **A tenant's failed shipped data stops only that tenant** (lead, 2026-11-24; owner may override;
-    implemented in a follow-up PR). A `ZN-M089`/`ZN-M090` for one tenant is recorded for that tenant
-    with its code and the run carries on with the others; the server starts and holds only that
-    tenant, whose requests are refused with a clear code until an operator fixes the data and runs the
-    install again; every other tenant serves. Reason: shipped data meets each tenant's own records, so
+  - **A tenant's failed shipped data stops only that tenant** (lead, 2026-11-24; owner may override).
+    A `ZN-M089`/`ZN-M090` for one tenant is recorded for that tenant in `zn_tenant_hold` with its code
+    and text, and the run carries on with the others (`Outcome::held`); every other error still stops
+    the run. A held tenant stays where it was: the module whose data failed rolled back, and its
+    later steps (recomputes, `zn_module` records) wait for the next run, which retries it and, once it
+    gets through, deletes the hold. The server reads the holds at startup and refuses every API
+    request of a held tenant with `503 ZN-H426` (inside the tenant layer, before auth) until an
+    operator fixes the data and an install run moves it (the next start, or `zn migrate` and then a
+    restart); every other tenant serves. Reason: shipped data meets each tenant's own records, so
     one tenant's conflicting data (a currency created by hand before the release shipped it) must not
     stop an upgrade, or the server start, for every tenant after it in the walk.
+    - **One admission check for every channel** (lead, 2026-11-24): `zn_server::admission::
+      tenant_admission(state, tenant)` is the one entry point that decides whether a tenant may be
+      served; the HTTP layer calls it now, the job worker, the CLI and every later channel call it
+      too (rule 9). The holds are a required argument of `AppState` (no state exists without them,
+      so a channel cannot forget them) and sit in a swappable cell (`AppState::replace_holds`) for a
+      refresh while serving. `Outcome::held` lists the held tenants; `Outcome::tenants` reports only
+      the tenants the run moved.
+    - **Every tenant held refuses the start** (lead, 2026-11-24): with at least one tenant and every
+      one held, startup stops with `ZN-H439` and readiness reports not ready with the held count.
+      Reason: nothing could be served, and in a rolling deploy a release whose shipped data fails for
+      every tenant must stop at the first instance instead of replacing the working ones. With some
+      tenants left, each held tenant is held on its own.
+    - **A hold holds back the contract** (lead, 2026-11-24): while any tenant is held when a run
+      starts, no contract step runs (`Options::contract` waits), and a new target, which would first
+      contract the pending release, is refused (`ZN-M091`). Reason: a held tenant has not finished
+      the data steps of the release that contract would close (its recomputes and records still read
+      what the contract retires). When only a new release can fix the held tenants' data, the owner
+      deletes their `zn_tenant_hold` rows by hand and deploys it; the run then retries them against
+      it (follow-up: an explicit command).
 
 ## 6. AI
 
@@ -1047,7 +1075,7 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   mark a record retired, so the record itself does not show it; it simply grants nothing. The writes
   leave `version` and the `created_*`/`updated_*` columns to their defaults.
 - **Install tables** (`crates/zn-install`, framework migrations `install-0001-release`,
-  `install-0002-module`, `install-0003-data`, applied after the server's and zn-auth's lists): the control tables
+  `install-0002-module`, `install-0003-data`, `install-0004-hold`, applied after the server's and zn-auth's lists): the control tables
   `zn_schema_release` and `zn_flag` (section 5), and the tenant tables `zn_module (tenant_id, module)`
   (`version`, `manifest_sha256` of the manifest as installed, `installed`: the tenant's record of the
   manifest, `logic_sha256`, `installed_at`) and `zn_module_step (tenant_id, module, step)` (`cursor`:
@@ -1055,7 +1083,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   (section 5 "Shipped data": `model` the model's stable id, so a renamed model keeps its records;
   `kind` `data` or `demo`; `record` the record's id; `shipped` the values last shipped by field stable
   id, in the file's encoding, keeping a field's last value while a release leaves it out;
-  `retired_at` set once the key left the files, the record stays; `loaded_at`). The tenant tables
+  `retired_at` set once the key left the files, the record stays; `loaded_at`), and
+  `zn_tenant_hold (tenant_id)` (section 5 "Shipped data": present while the tenant is held; `code`
+  `ZN-M089` or `ZN-M090`, `message` the error's text, `held_at`). The tenant tables
   have an `id` identity column for the query model, force row-level security and grant DML to the
   application role.
 - **The migration lock waits by polling** (2026-11-22): `pg_try_advisory_lock` every 50 ms, doubling up to

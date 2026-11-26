@@ -2,7 +2,8 @@
 //!
 //! Layers, outermost first: hardening (security headers, the request deadline, the body limit), then
 //! for `/api/v1` the client address ([`zn_auth::http::ClientIp`]), the tenant layer (host to tenant,
-//! `404` for an unknown host), then the auth layer (inserts the `zn_auth::Principal`; plugged in
+//! `404` for an unknown host), the admission layer (`503` for a tenant held after its shipped data
+//! failed; [`admission`] is the one check every channel makes), then the auth layer (inserts the `zn_auth::Principal`; plugged in
 //! through `protect`, [`with_auth`] in production, with the sign-in routes under `/api/v1/auth`), then
 //! the handlers, which turn the principal into a [`caller::Caller`] and go through `Compiler::scope`
 //! for every read and write. Health checks sit outside the tenant layer.
@@ -13,6 +14,7 @@
 //! install executor (`zn_install`, the only way modules reach the database), the installed modules
 //! into a registry, then serving until SIGTERM or Ctrl-C, letting requests in flight finish.
 
+pub mod admission;
 pub mod caller;
 pub mod clock;
 pub mod config;
@@ -61,6 +63,7 @@ pub fn app(
     protect: impl FnOnce(Router) -> Router,
 ) -> Router {
     let api = protect(records::routes().with_state(state.clone()))
+        .layer(from_fn_with_state(state.clone(), admission::layer))
         .layer(from_fn_with_state(state.clone(), tenant::layer))
         .layer(from_fn(client_ip));
     Router::new()
@@ -100,6 +103,8 @@ pub enum StartError {
     Logic(String),
     /// A database error with its own `ZN-S` code (the pool or control connection).
     Db(DbError),
+    /// `ZN-H439`: every tenant (at least one) is held after its shipped data failed.
+    AllHeld { tenants: usize, codes: Vec<String> },
 }
 
 impl fmt::Display for StartError {
@@ -131,6 +136,12 @@ impl fmt::Display for StartError {
                 modules.join(", ")
             ),
             Self::Logic(m) => write!(f, "ZN-H437: the module logic cannot start: {m}"),
+            Self::AllHeld { tenants, codes } => write!(
+                f,
+                "ZN-H439: every tenant ({tenants}) is held: the shipped data of this release does \
+                 not load for any of them ({}); fix the release's data or roll back",
+                codes.join(", ")
+            ),
         }
     }
 }
@@ -231,7 +242,14 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     startup::check_pool(&db, &config.app_role).await?;
     let installed = startup::install(&config, &control, &db).await?;
     let (registry, runtime) = compile_logic(installed.registry, installed.bundles).await?;
-    let state = AppState::with_logic(db.clone(), control, registry, config.tenant_cache, runtime);
+    let state = AppState::with_logic(
+        db.clone(),
+        control,
+        registry,
+        config.tenant_cache,
+        runtime,
+        installed.holds,
+    );
     // The principal reader holds the state and the state holds the password setter (the auth
     // service holding the reader): a cycle that lives exactly as long as the process.
     if let Some(source) = principal::Principals::new(state.clone()) {

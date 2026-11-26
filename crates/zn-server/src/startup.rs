@@ -22,6 +22,7 @@ use zn_sql::ddl::AppRole;
 use zn_sql::{Db, DbError};
 
 use crate::StartError;
+use crate::admission::Holds;
 use crate::config::Config;
 use crate::state::AppState;
 
@@ -125,6 +126,8 @@ pub struct Installed {
     pub registry: Registry,
     pub bundles: HashMap<String, String>,
     pub release: Option<i64>,
+    /// The tenants held after their shipped data failed ([`crate::admission`]).
+    pub holds: Holds,
 }
 
 /// Installs or upgrades the modules on the module path for every tenant through the install executor
@@ -132,8 +135,13 @@ pub struct Installed {
 /// may still be serving), then loads the registry of what is installed. An older release starting
 /// while a newer one is installed (a rolling deploy) plans nothing and serves against the newer schema.
 ///
+/// A tenant whose shipped data failed is held (its requests refused, [`crate::admission`]) and the
+/// others serve; when there is at least one tenant and every one is held the start is refused
+/// (`ZN-H439`), since nothing could be served: a bad release in a rolling deploy stops there.
+///
 /// # Errors
-/// The executor's `ZN-M` error, `ZN-H432`, `ZN-H436`, or the database error listing tenants.
+/// The executor's `ZN-M` error, `ZN-H432`, `ZN-H436`, `ZN-H439`, or the database error listing
+/// tenants or reading the holds.
 pub async fn install(config: &Config, control: &Control, db: &Db) -> Result<Installed, StartError> {
     let modules = zn_install::load_path(&config.module_path).map_err(StartError::Install)?;
     let tenants = control.tenant_ids().await.map_err(StartError::Db)?;
@@ -149,13 +157,37 @@ pub async fn install(config: &Config, control: &Control, db: &Db) -> Result<Inst
     if outcome.older {
         tracing::warn!("a newer release of the modules is installed; serving without installing");
     }
+    let held = zn_install::held(db, &tenants)
+        .await
+        .map_err(StartError::Install)?;
     tracing::info!(
         modules = modules.len(),
         tenants = tenants.len(),
+        held = held.len(),
         release = ?outcome.release,
         ran = outcome.ran,
         "modules installed"
     );
+    for h in &held {
+        tracing::error!(
+            tenant = h.tenant.0,
+            code = %h.code,
+            message = %h.message,
+            "tenant held: refused on every channel until an install run moves it"
+        );
+    }
+    let holds = Holds::new(held, tenants.len());
+    if holds.every_tenant() {
+        let mut codes: Vec<String> = tenants
+            .iter()
+            .filter_map(|&t| holds.get(t).map(|h| h.code.clone()))
+            .collect();
+        codes.dedup();
+        return Err(StartError::AllHeld {
+            tenants: tenants.len(),
+            codes,
+        });
+    }
     let catalog = outcome.state.catalog().map_err(StartError::Install)?;
     let mut manifests = Vec::with_capacity(modules.len());
     let mut bundles = HashMap::new();
@@ -170,5 +202,6 @@ pub async fn install(config: &Config, control: &Control, db: &Db) -> Result<Inst
         registry,
         bundles,
         release: outcome.release,
+        holds,
     })
 }

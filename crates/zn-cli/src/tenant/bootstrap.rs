@@ -13,6 +13,7 @@ use zn_engine::manifest::Manifest;
 use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
 use zn_install::{Executor, Module, Options, State};
+use zn_server::admission::{Holds, tenant_admission};
 use zn_server::config::Config;
 use zn_server::local::Local;
 use zn_server::principal::Principals;
@@ -63,7 +64,10 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
         .run(&open.modules, &[tenant], &Options::default())
         .await?;
     let shape = shape(&outcome.registry, request)?;
-    let state = open.serving(outcome.registry).await?;
+    let state = open
+        .serving(outcome.registry, holds(&open.db, tenant).await?)
+        .await?;
+    tenant_admission(&state, tenant)?;
     let host = request.host.as_str();
     let api = Local::as_principal(state.clone(), host, caller(tenant, &shape.role, 0));
     if resumed
@@ -152,7 +156,10 @@ pub async fn token(env: &Env, request: &TokenRequest) -> Result<Created, CliErro
         open.control.clone(),
         registry,
         Duration::ZERO,
+        holds(&open.db, tenant).await?,
     );
+    // Sign-in below reaches the database directly, past the router's admission layer.
+    tenant_admission(&state, tenant)?;
     let api = Local::as_principal(state.clone(), host, caller(tenant, &shape.role, 0));
     let found = search(
         &api,
@@ -234,8 +241,9 @@ impl Open {
         })
     }
 
-    /// The server state over `registry` with the modules' logic compiled, as the server serves it.
-    async fn serving(&self, registry: Registry) -> Result<AppState, CliError> {
+    /// The server state over `registry` with the modules' logic compiled and `holds`, as the server
+    /// serves it.
+    async fn serving(&self, registry: Registry, holds: Holds) -> Result<AppState, CliError> {
         let bundles: HashMap<String, String> = self
             .modules
             .iter()
@@ -258,6 +266,7 @@ impl Open {
             registry,
             Duration::ZERO,
             runtime,
+            holds,
         ))
     }
 }
@@ -571,6 +580,15 @@ fn hostname() -> String {
         .ok()
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// The hold of `tenant`, read from the database as server startup reads every tenant's
+/// ([`zn_server::startup::install`]), so the command refuses a held tenant as every channel does.
+///
+/// # Errors
+/// The `ZN-M` error reading the hold.
+async fn holds(db: &Db, tenant: TenantId) -> Result<Holds, CliError> {
+    Ok(Holds::new(zn_install::held(db, &[tenant]).await?, 1))
 }
 
 #[cfg(test)]

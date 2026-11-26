@@ -107,6 +107,9 @@ pub struct Gate {
     /// Accept a target that drops an installed module or lowers its version.
     pub downgrade: bool,
     pub retry: Retry,
+    /// Tenants held when the run started ([`crate::hold`]): no contract step runs while any is, since
+    /// a held tenant has not finished the data steps of the release the contract would close.
+    pub held: Vec<i64>,
 }
 
 /// The SHA-256 a human approves: of the expand script, a newline and the contract script.
@@ -252,7 +255,18 @@ pub(crate) async fn schema(
         .as_ref()
         .filter(|s| s.phase == ReleasePhase::Expanded);
     if let Some(release) = pending
+        && changed
+        && !gate.held.is_empty()
+    {
+        // A new release contracts the one before first; that waits for the held tenants.
+        return Err(InstallError::ContractHeld {
+            release: release.id,
+            tenants: gate.held.clone(),
+        });
+    }
+    if let Some(release) = pending
         && (changed || gate.contract)
+        && gate.held.is_empty()
     {
         let previous = plan_for(&r.before, &state.target, &state.retired(), app_role)?;
         if plan_sha256(&previous) != release.plan_sha256 {
@@ -280,7 +294,7 @@ pub(crate) async fn schema(
     out.ran += run(m, &plan, Phase::Expand, gate.retry).await?;
     set_phase(m, id, ReleasePhase::Expanded).await?;
     out.release = Some(id);
-    if gate.contract {
+    if gate.contract && gate.held.is_empty() {
         out.ran += run(m, &plan, Phase::Contract, gate.retry).await?;
         set_phase(m, id, ReleasePhase::Contracted).await?;
         out.contracted = Some(id);

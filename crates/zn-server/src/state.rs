@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use zn_auth::{AuthError, PrincipalSource};
@@ -14,6 +14,7 @@ use zn_sql::Db;
 use zn_sql::control::Control;
 use zn_sql::query::TenantId;
 
+use crate::admission::Holds;
 use crate::tenant::TenantCache;
 use crate::zones::Zones;
 
@@ -35,19 +36,29 @@ struct Inner {
     passwords: OnceLock<Arc<dyn Passwords>>,
     /// Set once the pool was found unsafe ([`crate::startup::watch_sessions`]); never cleared.
     unsafe_pool: AtomicBool,
+    /// The tenants held after their shipped data failed ([`crate::admission`]); swapped whole.
+    holds: RwLock<Arc<Holds>>,
 }
 
 impl AppState {
-    /// `tenant_cache` is how long a resolved host is trusted (zero turns the cache off). No module
-    /// logic runs: see [`AppState::with_logic`].
+    /// `tenant_cache` is how long a resolved host is trusted (zero turns the cache off); `holds` are
+    /// the held tenants startup found ([`crate::admission`]). No module logic runs: see
+    /// [`AppState::with_logic`].
     #[must_use]
-    pub fn new(db: Db, control: Control, registry: Registry, tenant_cache: Duration) -> Self {
+    pub fn new(
+        db: Db,
+        control: Control,
+        registry: Registry,
+        tenant_cache: Duration,
+        holds: Holds,
+    ) -> Self {
         Self::with_logic(
             db,
             control,
             registry,
             tenant_cache,
             Arc::new(Runtime::empty()),
+            holds,
         )
     }
 
@@ -59,6 +70,7 @@ impl AppState {
         registry: Registry,
         tenant_cache: Duration,
         runtime: Arc<Runtime>,
+        holds: Holds,
     ) -> Self {
         let plan = Plan::new(&registry);
         Self {
@@ -72,6 +84,7 @@ impl AppState {
                 runtime,
                 passwords: OnceLock::new(),
                 unsafe_pool: AtomicBool::new(false),
+                holds: RwLock::new(Arc::new(holds)),
             }),
         }
     }
@@ -135,6 +148,27 @@ impl AppState {
     #[must_use]
     pub fn passwords(&self) -> Option<&Arc<dyn Passwords>> {
         self.inner.passwords.get()
+    }
+
+    /// The held tenants now; channels ask [`crate::admission::tenant_admission`] instead.
+    #[must_use]
+    pub fn holds(&self) -> Arc<Holds> {
+        Arc::clone(
+            &self
+                .inner
+                .holds
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Swaps in `holds` (a refresh while serving); requests already admitted finish.
+    pub fn replace_holds(&self, holds: Holds) {
+        *self
+            .inner
+            .holds
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(holds);
     }
 }
 

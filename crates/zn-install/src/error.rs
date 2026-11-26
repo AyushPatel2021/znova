@@ -82,6 +82,8 @@ pub enum InstallError {
         keys: Vec<String>,
         error: DbError,
     },
+    /// `ZN-M091`: a new target would first run the contract of `release` while `tenants` are held.
+    ContractHeld { release: i64, tenants: Vec<i64> },
 }
 
 impl InstallError {
@@ -110,6 +112,7 @@ impl InstallError {
             Self::Data(_) => "ZN-M088",
             Self::DataBroken { .. } => "ZN-M089",
             Self::DataRefused { .. } => "ZN-M090",
+            Self::ContractHeld { .. } => "ZN-M091",
         }
     }
 
@@ -230,6 +233,16 @@ impl fmt::Display for InstallError {
                 "the data steps must run as a role row-level security filters: {m}"
             ),
             Self::Data(_) | Self::DataBroken { .. } | Self::DataRefused { .. } => self.fmt_data(f),
+            Self::ContractHeld { release, tenants } => write!(
+                f,
+                "release {release} cannot be contracted while tenant(s) {} are held; fix their \
+                 data and run the installed release again, then deploy the new one",
+                tenants
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         }
     }
 }
@@ -342,6 +355,10 @@ mod tests {
                 model: "m:x".into(),
                 keys: vec!["k".into()],
                 error: DbError::Connect("x".into()),
+            },
+            InstallError::ContractHeld {
+                release: 4,
+                tenants: vec![1, 2],
             },
         ];
         let mut codes: Vec<&str> = all.iter().map(InstallError::code).collect();

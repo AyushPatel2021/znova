@@ -7,15 +7,18 @@
 //! - the printed token is an administrator session: it reads the administrator, sets their password
 //!   once through the record API and ends there, after which the password signs in;
 //! - a host whose tenant has users is refused, and `zn tenant token` signs its administrator in
-//!   again, ending their other sessions.
+//!   again, ending their other sessions;
+//! - a held tenant (its shipped data failed) is refused in-process and by `zn tenant token`.
 
 mod common;
 
 use common::{Result, control, database, env, modules, server, zn};
 use serde_json::json;
 use zn_cli::Env;
+use zn_server::admission::Holds;
 use zn_server::local::Local;
-use zn_sql::query::TenantId;
+use zn_sql::Ident;
+use zn_sql::query::{Insert, TenantId, Value};
 
 const HOST: &str = "example.test";
 const ADMIN: &str = "admin@example.test";
@@ -115,7 +118,8 @@ fn create_resume_sign_in_and_reissue() -> Result {
             "{err}"
         );
 
-        reissues(&env, tenant, user, &secret).await
+        reissues(&env, tenant, user, &secret).await?;
+        refuses_a_held_tenant(&env, tenant).await
     })?
 }
 
@@ -323,6 +327,57 @@ async fn refuses_wrong_targets(env: &Env) -> Result {
     assert_eq!(status, 1);
     assert!(
         err.starts_with("ZN-C708: the role base:user may not create"),
+        "{err}"
+    );
+    Ok(())
+}
+
+/// A held tenant is refused on the in-process router and by `zn tenant token`, which reads the hold
+/// from the database; the password stays.
+async fn refuses_a_held_tenant(env: &Env, tenant: TenantId) -> Result {
+    let (state, auth) = server(env).await?;
+    let tx = state.db().begin(tenant).await?;
+    tx.insert(&Insert {
+        tenant,
+        table: Ident::new("zn_tenant_hold")?,
+        columns: vec![Ident::new("code")?, Ident::new("message")?],
+        rows: vec![vec![
+            Some(Value::Text("ZN-M090".into())),
+            Some(Value::Text("refused".into())),
+        ]],
+        returning: vec![],
+    })
+    .await?;
+    tx.commit().await?;
+    state.replace_holds(Holds::new(
+        zn_install::held(state.db(), &[tenant]).await?,
+        1,
+    ));
+    let login = Local::with_auth(state, HOST, &auth)
+        .post("/api/v1/auth/login", &json!({}), None)
+        .await?;
+    assert_eq!(login.status, 503, "{}", login.text);
+    assert_eq!(login.json["code"], "ZN-H426", "{}", login.text);
+
+    let (status, out, err) = zn(
+        &[
+            "tenant",
+            "token",
+            HOST,
+            "--admin",
+            ADMIN,
+            "--reset-password",
+        ],
+        env,
+    )
+    .await;
+    assert_eq!((status, out.as_str()), (1, ""));
+    assert!(
+        err.starts_with(&format!(
+            "ZN-H426: tenant {} is held: the last install run could not load its shipped data \
+             (ZN-M090: refused)",
+            tenant.0
+        )),
         "{err}"
     );
     Ok(())
