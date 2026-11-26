@@ -454,6 +454,42 @@ only wake a worker sooner.
   or idle limit or whose auth epoch no longer matches their credential's (a password change or
   `revoke_sessions` ended them), and `zn_login_failure` rows whose window and lock both ended, in pages
   of 1,000, and the queue's own finished rows past their retention.
+- **Role runs in the server** (2026-11-24): a schedule job is refused (`dead`) unless it runs as its
+  schedule's declared role; the server builds its caller with `Caller::role` on `Ctx::role_run` (no
+  user, so every condition on `$ctx user` keeps rows out under any operator, `created_by`/`updated_by`
+  stay null and `params.user` is null; the SDK types it `string | null`). A tenant without companies
+  has no role runs (the job is buried). The next page's job key is
+  `schedule:<id>:page:<job id>:<last id>`, so a retried page enqueues its successor once. The registry
+  keeps each schedule's cron text (`Schedule::cron_text`) for the tick's change check.
+- **A page writes only what still matches** (2026-11-24; narrowed 2026-11-25): the first update or
+  delete of each record the page read lands only on a row that still matches the page's condition
+  (the role's read scope and the schedule's filter), re-checked in the write itself; a record changed
+  since the page read it (a quotation confirmed meanwhile) is left alone, the page fails `ZN-H406`
+  (an update that waited for the row lock while the change committed answers `ZN-H415`; a delete
+  answers `ZN-H406` either way) and is retried,
+  and the next attempt no longer selects it. That first write holds the row lock until commit, so
+  later writes of the same record are not re-checked (an update that moves it out of the filter does
+  not refuse the next one), and records the page did not read go through the role's scope only. A failure is judged by its code: a version conflict, a record gone or changed, the
+  database or the logic engine busy or out of time, and database faults retry; the logic throwing or
+  breaking the write-set rules, refused values, constraints and scope do not.
+- **No pile-up, suspended tenants, shutdown** (2026-11-24): a due firing is skipped (and the schedule
+  moves on to its next firing) while a job of its kind is still `ready` or `running`, so a run slower
+  than its interval never queues up behind itself. A suspended tenant (control status other than
+  `active`) gets framework work only: its sweep keeps running, its module schedules neither tick nor
+  lease until it is active again. At shutdown the worker leases nothing more and gives running jobs
+  `ZN_JOBS_GRACE` (10 s) to finish; those still running are dropped and run again when their lease
+  runs out. The worker has its own pool of the application role (`ZN_JOBS_WRITERS`, 2), so jobs never
+  take the connections of requests and sign-ins, and is built before the listener binds (`ZN-H440`
+  refuses to serve).
+- **Held tenants** (2026-11-26): the worker admits every tenant through
+  `zn_server::admission::tenant_admission`, the check every channel calls (CLAUDE.md rule 9). A tenant
+  it refuses (held: its shipped data did not load, decisions 5 "Shipped data") gets framework work
+  only, like a suspended one: no module schedule ticks and no module kind is leased, so no module logic
+  runs against data the release could not bring to its target; module jobs already queued wait and
+  run once a refresh admits it. The framework sweep still runs for it, because it touches framework
+  tables only (sessions, failed sign-ins, finished jobs), none of which the hold is about, and because
+  stopping it would keep spent sessions and sign-in failures of a tenant past their retention exactly
+  while an operator is repairing it. Tested in `crates/zn-server/tests/role_runs.rs`.
 - **Codes:** `ZN-J7xx` (docs/error-codes.md).
 
 ## 3. Data

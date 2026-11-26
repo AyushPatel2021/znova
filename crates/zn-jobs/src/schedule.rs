@@ -2,8 +2,8 @@
 //!
 //! One tick runs per tenant at a time, under the tenant's advisory lock: a missing state gets the next
 //! firing after now (a new schedule never fires for the past), a due one enqueues its job with a key
-//! per firing and moves on to the next firing after now (missed firings fire once), and a changed cron
-//! is recomputed.
+//! per firing and moves on to the next firing after now (missed firings fire once), a due one whose
+//! kind still has a job waiting or running skips the firing, and a changed cron is recomputed.
 
 use zn_engine::cron::Cron;
 use zn_sql::Db;
@@ -33,6 +33,9 @@ pub struct Ticked {
     pub ran: bool,
     /// Ids of the jobs it enqueued.
     pub enqueued: Vec<i64>,
+    /// Schedules whose firing was due but skipped: a job of their kind was still waiting or
+    /// running (a firing never piles up behind a slow run).
+    pub skipped: Vec<String>,
 }
 
 /// The idempotency key of `schedule`'s firing at `at` (epoch seconds).
@@ -52,7 +55,9 @@ pub async fn tick(db: &Db, tenant: TenantId, schedules: &[Schedule]) -> Result<T
         return Ok(Ticked::default());
     };
     let states = queue::schedules(&tx).await?;
+    let busy = queue::busy_kinds(&tx).await?;
     let mut enqueued = Vec::new();
+    let mut skipped = Vec::new();
     for s in schedules {
         let state = states.iter().find(|st| st.name == s.name);
         let due = match state {
@@ -62,8 +67,13 @@ pub async fn tick(db: &Db, tenant: TenantId, schedules: &[Schedule]) -> Result<T
             _ => None,
         };
         if let Some(at) = due {
-            let job = s.job.clone().key(firing_key(&s.name, at));
-            enqueued.extend(enqueue(&tx, &job).await?);
+            if busy.contains(&s.job.kind) {
+                tracing::info!(schedule = %s.name, "a job of this schedule is still pending; skipping the firing");
+                skipped.push(s.name.clone());
+            } else {
+                let job = s.job.clone().key(firing_key(&s.name, at));
+                enqueued.extend(enqueue(&tx, &job).await?);
+            }
         }
         if let Some(next) = s.cron.next_after(now) {
             queue::set_schedule(&tx, &s.name, &s.cron_text, next).await?;
@@ -73,6 +83,7 @@ pub async fn tick(db: &Db, tenant: TenantId, schedules: &[Schedule]) -> Result<T
     Ok(Ticked {
         ran: true,
         enqueued,
+        skipped,
     })
 }
 

@@ -45,6 +45,7 @@ pub fn quick() -> Config {
         lease: Duration::from_secs(2),
         first_retry: Duration::ZERO,
         max_retry: Duration::ZERO,
+        grace: Duration::from_secs(5),
     }
 }
 

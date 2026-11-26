@@ -26,6 +26,7 @@ mod links;
 mod ops;
 mod password;
 mod read;
+pub mod schedule;
 mod values;
 mod write;
 
@@ -174,6 +175,21 @@ pub(crate) fn demo() -> zn_engine::registry::Registry {
     match crate::load_registry(&manifests, &catalog, false) {
         Ok(r) => r,
         Err(e) => panic!("the demo fixture must load: {e}"),
+    }
+}
+
+/// What a caller may read, for the batch of an action or a schedule page (`zn_logic::load`).
+pub(crate) struct Sees<'a> {
+    pub state: &'a AppState,
+    pub caller: &'a Caller,
+}
+
+impl zn_logic::load::Visible for Sees<'_> {
+    fn rows(&self, model: &Model) -> Option<Cond> {
+        related_scope(self.state, self.caller, model.handle(), Operation::Read)
+            .ok()
+            .flatten()
+            .map(|s| s.rows)
     }
 }
 

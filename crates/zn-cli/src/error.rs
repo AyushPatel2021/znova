@@ -102,6 +102,7 @@ fn start_code(e: &StartError) -> &'static str {
         StartError::PoolRole(_) => "ZN-H435",
         StartError::DevBuild(_) => "ZN-H436",
         StartError::Logic(_) => "ZN-H437",
+        StartError::Jobs(_) => "ZN-H440",
         StartError::Auth(e) => e.code(),
         StartError::Install(e) => e.code(),
         StartError::Db(e) => e.code(),

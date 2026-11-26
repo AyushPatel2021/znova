@@ -8,7 +8,12 @@
 //!   declares no access);
 //! - two test functions are appended to the bundle with their actions: `quick_order` creates an order
 //!   with two lines through `tmp` labels, `rename_role` writes a read-only field of another module,
-//!   `bad_op` returns the write set its `case` argument names (or throws).
+//!   `bad_op` returns the write set its `case` argument names (or throws);
+//! - test schedules (never due unless a test makes them due): `note_order` (no model) creates an
+//!   order through `noteOrder`; `expire_and_more` cancels its page and order 1 too (`expireAndMore`);
+//!   `own_expire` runs `expireQuotations` as `sales:user` (rule `salesperson = $ctx user`) and
+//!   `audit_expire` as the test role `sales:auditor` (read and update orders, rule
+//!   `salesperson != $ctx user`); `purge_drafts` deletes its page (`purgePage`).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -59,6 +64,14 @@ export function quickOrder(batch, params) {
 export function renameRole() {
   return { ops: [{ op: "update", model: "base:role", id: 1, values: { key: "sales:root" } }] };
 }
+export function noteOrder() {
+  return { ops: [{ op: "create", model: "sales:order", values: { number: "N1", customer: "1", currency: "1", salesperson: "1" } }] };
+}
+export function expireAndMore(batch) {
+  const ids = Array.from(batch.cols["id"], String);
+  const ops = ids.concat(["1"]).map((id) => ({ op: "update", model: "sales:order", id, values: { state: "cancelled", cancel_reason: "Expired" } }));
+  return { ops };
+}
 export function badOp(batch, params) {
   const order = { op: "create", model: "sales:order", tmp: "o", values: { number: "B1", customer: 1, currency: 1, salesperson: params.user } };
   const update = (values) => ({ op: "update", model: "sales:order", id: { tmp: "o" }, values });
@@ -72,6 +85,9 @@ export function badOp(batch, params) {
     case "throw": throw new Error("no stock for B1");
     default: return { ops: [] };
   }
+}
+export function purgePage(batch) {
+  return { ops: Array.from(batch.cols["id"], (id) => ({ op: "delete", model: "sales:order", id: String(id) })) };
 }
 "#;
 
@@ -131,7 +147,14 @@ pub fn manifests() -> Result<(Vec<Manifest>, String)> {
     let exports = sales["logic"]["exports"]
         .as_array_mut()
         .ok_or("no exports")?;
-    exports.extend([json!("quickOrder"), json!("renameRole"), json!("badOp")]);
+    exports.extend([
+        json!("quickOrder"),
+        json!("renameRole"),
+        json!("badOp"),
+        json!("noteOrder"),
+        json!("expireAndMore"),
+        json!("purgePage"),
+    ]);
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     sales["access"]
         .as_array_mut()
@@ -140,7 +163,9 @@ pub fn manifests() -> Result<(Vec<Manifest>, String)> {
             json!({ "model": "base:currency", "role": "sales:user", "read": true }),
             json!({ "model": "base:user", "role": "sales:user", "read": true }),
             json!({ "model": "base:user", "role": "sales:manager", "read": true, "update": true, "delete": true }),
+            json!({ "model": "sales:order", "role": "sales:auditor", "read": true, "update": true }),
         ]);
+    test_schedules(&mut sales)?;
     let mut manifests = Vec::new();
     for mut m in [base, contacts, sales] {
         for model in m["models"].as_array_mut().ok_or("no models")? {
@@ -256,4 +281,38 @@ pub fn order(number: &str, customer: i64, lines: &[(&str, &str, &str)]) -> Json 
     json!({
         "number": number, "customer": customer, "currency": CURRENCY, "salesperson": 1, "lines": lines,
     })
+}
+
+/// The test schedules of the module comment, the `sales:auditor` role and its rule.
+fn test_schedules(sales: &mut Json) -> Result {
+    sales["roles"].as_array_mut().ok_or("no roles")?.push(json!({
+        "id": "sales:auditor", "label": "Auditor", "help": "Reads orders others sell", "implies": [],
+    }));
+    sales["rules"].as_array_mut().ok_or("no rules")?.push(json!({
+        "name": "others_orders", "model": "sales:order", "roles": ["sales:auditor"],
+        "filter": ["salesperson", "!=", { "$ctx": "user" }], "ops": { "read": true, "update": true },
+    }));
+    let draft = json!(["state", "=", "draft"]);
+    let schedule = |name: &str, function: &str, role: &str, model: bool| {
+        let mut s = json!({
+            "name": name, "label": name, "help": "A test schedule", "cron": "0 3 * * *",
+            "function": function, "run_as": role,
+        });
+        if model {
+            s["model"] = json!("sales:order");
+            s["filter"] = draft.clone();
+            s["reads"] = json!(["state"]);
+        }
+        s
+    };
+    let schedules = sales["schedules"].as_array_mut().ok_or("no schedules")?;
+    schedules.extend([
+        schedule("audit_expire", "expireQuotations", "sales:auditor", true),
+        schedule("expire_and_more", "expireAndMore", "sales:manager", true),
+        schedule("note_order", "noteOrder", "sales:manager", false),
+        schedule("own_expire", "expireQuotations", "sales:user", true),
+        schedule("purge_drafts", "purgePage", "sales:manager", true),
+    ]);
+    schedules.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(())
 }

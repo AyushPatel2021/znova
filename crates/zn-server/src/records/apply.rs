@@ -64,14 +64,13 @@ pub(crate) fn params(caller: &Caller, now: SystemTime) -> Json {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     let today = zn_logic::calendar::parse_date(&caller.ctx.today().to_string()).unwrap_or(0);
-    let p = &caller.principal;
     json!({
         "now": u64::try_from(millis).unwrap_or(u64::MAX),
         "today": today,
-        "tz": p.tz,
-        "user": p.user.to_string(),
-        "company": p.company.to_string(),
-        "companies": p.companies.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "tz": caller.tz(),
+        "user": caller.user.map(|u| u.to_string()),
+        "company": caller.ctx.company().to_string(),
+        "companies": caller.ctx.companies().iter().map(ToString::to_string).collect::<Vec<_>>(),
     })
 }
 
@@ -150,6 +149,8 @@ pub(crate) struct Writer<'a> {
     pub caller: &'a Caller,
     params: Json,
     effects: Effects<'a>,
+    /// The page records whose first update or delete must still match the page ([`Writer::guard`]).
+    guard: Option<Guard>,
 }
 
 impl<'a> Writer<'a> {
@@ -168,6 +169,7 @@ impl<'a> Writer<'a> {
             caller,
             params,
             effects,
+            guard: None,
         }
     }
 
@@ -181,19 +183,7 @@ impl<'a> Writer<'a> {
     /// # Errors
     /// Database errors.
     pub async fn in_scope(&self, model: &Model, scope: &Scope, id: i64) -> Result<bool, ApiError> {
-        let rows = self
-            .tx
-            .select(&Select {
-                tenant: self.caller.tenant(),
-                from: root(model)?,
-                columns: vec![sys("id")?],
-                filter: Cond::And(vec![scope.rows.clone(), id_is(id)?]),
-                order: vec![],
-                limit: Some(1),
-                offset: None,
-            })
-            .await?;
-        Ok(!rows.is_empty())
+        self.matches(model, scope.rows.clone(), id).await
     }
 
     /// Creates `drafts` of `model` together and returns their ids, in order.
@@ -247,7 +237,7 @@ impl<'a> Writer<'a> {
             }
         }
         columns.extend([ident("created_by")?, ident("updated_by")?]);
-        let user = Some(Value::Int(self.caller.principal.user));
+        let user = self.caller.user.map(Value::Int);
         let values: Vec<Vec<Option<Value>>> = rows
             .iter()
             .map(|r| {
@@ -306,7 +296,7 @@ impl<'a> Writer<'a> {
                 tenant: self.caller.tenant(),
                 from: root(model)?,
                 columns: vec![sys("version")?],
-                filter: Cond::And(vec![scope.rows.clone(), id_is(id)?]),
+                filter: Cond::And(vec![self.guarded(model, scope, id), id_is(id)?]),
                 order: vec![],
                 limit: Some(1),
                 offset: None,
@@ -341,7 +331,7 @@ impl<'a> Writer<'a> {
         values.extend([
             Some(Value::Int(current + 1)),
             Some(Value::Timestamp(clock::instant(SystemTime::now()))),
-            Some(Value::Int(self.caller.principal.user)),
+            self.caller.user.map(Value::Int),
         ]);
         let same_version = Cond::Cmp {
             col: sys("version")?,
@@ -355,13 +345,14 @@ impl<'a> Writer<'a> {
                 from: root(model)?,
                 columns,
                 rows: vec![(id, values)],
-                filter: Cond::And(vec![scope.rows.clone(), same_version]),
+                filter: Cond::And(vec![self.guarded(model, scope, id), same_version]),
             })
             .await
             .map_err(|e| changes::db_error(&e, model, false))?;
         if affected == 0 {
             return Err(conflict(id));
         }
+        self.unguard(model, id);
         for (field, targets) in &link_sets {
             self.set_links(model, field, id, targets).await?;
         }
@@ -387,7 +378,8 @@ impl<'a> Writer<'a> {
         scope: &Scope,
         id: i64,
     ) -> Result<bool, ApiError> {
-        if !self.in_scope(model, scope, id).await? {
+        let rows = self.guarded(model, scope, id);
+        if !self.matches(model, rows.clone(), id).await? {
             return Ok(false);
         }
         self.effects
@@ -405,10 +397,11 @@ impl<'a> Writer<'a> {
                 tenant: self.caller.tenant(),
                 from: root(model)?,
                 ids: vec![id],
-                filter: scope.rows.clone(),
+                filter: rows,
             })
             .await
             .map_err(|e| changes::db_error(&e, model, true))?;
+        self.unguard(model, id);
         Ok(deleted > 0)
     }
 
@@ -613,5 +606,67 @@ pub(crate) fn auth_error(e: &zn_auth::AuthError) -> ApiError {
     match e.fix() {
         Some(fix) => err.fix(fix),
         None => err,
+    }
+}
+
+// ── Schedule pages: the first write of a page record must still match the page ──
+
+/// The records a schedule page read and the condition they matched (its read scope and filter).
+struct Guard {
+    model: ModelRef,
+    rows: Cond,
+    /// Page records not yet updated or deleted: only their first write re-checks `rows`; it then
+    /// holds the row lock until commit, so the record cannot change under the later ones.
+    pending: HashSet<i64>,
+}
+
+impl Writer<'_> {
+    /// From now on, the first update or delete of each of `ids` of `model` lands only on a row that
+    /// still matches `rows` (with the write's own scope): a schedule page's filter, re-checked when it
+    /// writes, so a record changed since the page read it (a quotation confirmed meanwhile) is left
+    /// alone (`ZN-H406` or `ZN-H415`, retried). Other records of `model` go through their scope only.
+    pub fn guard(&mut self, model: ModelRef, ids: &[i64], rows: Cond) {
+        self.guard = Some(Guard {
+            model,
+            rows,
+            pending: ids.iter().copied().collect(),
+        });
+    }
+
+    /// `scope`'s rows, narrowed by the guard when record `id` of `model` is a page record not yet
+    /// written.
+    fn guarded(&self, model: &Model, scope: &Scope, id: i64) -> Cond {
+        match &self.guard {
+            Some(g) if g.model == model.handle() && g.pending.contains(&id) => {
+                Cond::And(vec![scope.rows.clone(), g.rows.clone()])
+            }
+            _ => scope.rows.clone(),
+        }
+    }
+
+    /// Record `id` of `model` was written: its row is locked until commit, the guard is done with it.
+    fn unguard(&mut self, model: &Model, id: i64) {
+        if let Some(g) = &mut self.guard
+            && g.model == model.handle()
+        {
+            g.pending.remove(&id);
+        }
+    }
+
+    /// Whether record `id` of `model` matches `rows`, seen from inside the transaction.
+    async fn matches(&self, model: &Model, rows: Cond, id: i64) -> Result<bool, ApiError> {
+        let found = self
+            .tx
+            .select(&Select {
+                tenant: self.caller.tenant(),
+                from: root(model)?,
+                columns: vec![sys("id")?],
+                filter: Cond::And(vec![rows, id_is(id)?]),
+                order: vec![],
+                limit: Some(1),
+                offset: None,
+            })
+            .await?;
+        Ok(!found.is_empty())
     }
 }

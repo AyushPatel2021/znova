@@ -12,7 +12,8 @@
 //! control role, a refusal to start when the application role can reach a control table, the request
 //! pool as the application role, the modules on `ZN_MODULE_PATH` installed or upgraded through the
 //! install executor (`zn_install`, the only way modules reach the database), the installed modules
-//! into a registry, then serving until SIGTERM or Ctrl-C, letting requests in flight finish.
+//! into a registry, then serving until SIGTERM or Ctrl-C, letting requests in flight finish. The job
+//! worker ([`jobs`]) runs beside the listener over every tenant until the same signal.
 
 pub mod admission;
 pub mod caller;
@@ -21,6 +22,7 @@ pub mod config;
 pub mod error;
 pub mod harden;
 pub mod health;
+pub mod jobs;
 pub mod local;
 pub mod logging;
 pub mod migrate;
@@ -105,6 +107,8 @@ pub enum StartError {
     Db(DbError),
     /// `ZN-H439`: every tenant (at least one) is held after its shipped data failed.
     AllHeld { tenants: usize, codes: Vec<String> },
+    /// `ZN-H440`: the job worker cannot be built from the installed schedules.
+    Jobs(String),
 }
 
 impl fmt::Display for StartError {
@@ -142,6 +146,7 @@ impl fmt::Display for StartError {
                  not load for any of them ({}); fix the release's data or roll back",
                 codes.join(", ")
             ),
+            Self::Jobs(m) => write!(f, "ZN-H440: the job worker cannot start: {m}"),
         }
     }
 }
@@ -226,6 +231,8 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
             .map_err(|e| StartError::Migrate(e.into()))?,
         zn_install::framework_migrations(&config.app_role)
             .map_err(|e| StartError::Migrate(e.into()))?,
+        zn_jobs::framework_migrations(&config.app_role)
+            .map_err(|e| StartError::Migrate(migrate::MigrateError::Build(e.to_string())))?,
     ];
     let applied = migrate::run(&config.admin_database_url, &lists)
         .await
@@ -250,14 +257,44 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
         runtime,
         installed.holds,
     );
+    let auth_config = AuthConfig::default();
+    // Built before the listener binds, so a worker that cannot start (`ZN-H440`) refuses to serve.
+    let worker = if config.jobs {
+        Some(job_worker(&config, &state, auth_config.clone()).await?)
+    } else {
+        tracing::info!("ZN_JOBS=off: this process runs no jobs");
+        None
+    };
     // The principal reader holds the state and the state holds the password setter (the auth
     // service holding the reader): a cycle that lives exactly as long as the process.
     if let Some(source) = principal::Principals::new(state.clone()) {
-        listen(config, state, Auth::new(db, source, AuthConfig::default())).await
+        let auth = Auth::new(db, source, auth_config);
+        listen(config, state, auth, worker).await
     } else {
         tracing::warn!("no installed module declares a principal: nobody can sign in");
-        listen(config, state, Auth::new(db, NoUsers, AuthConfig::default())).await
+        listen(config, state, Auth::new(db, NoUsers, auth_config), worker).await
     }
+}
+
+/// The job worker on its own pool of the application role (`ZN_JOBS_WRITERS`), checked like the
+/// request pool, so jobs never take the connections of requests and sign-ins.
+async fn job_worker(
+    config: &Config,
+    state: &AppState,
+    auth: AuthConfig,
+) -> Result<zn_jobs::Worker, StartError> {
+    let mut pool = DbConfig::new(config.database_url.clone());
+    pool.readers = 1;
+    pool.writers = config.jobs_writers;
+    let db = Db::connect(&pool).await.map_err(StartError::Db)?;
+    startup::check_pool(&db, &config.app_role).await?;
+    // One job per writer connection: a leased job never waits for one.
+    let pacing = zn_jobs::Config {
+        batch: u32::try_from(config.jobs_writers).unwrap_or(u32::MAX),
+        grace: config.jobs_grace,
+        ..zn_jobs::Config::default()
+    };
+    jobs::worker(state, db, auth, pacing)
 }
 
 /// Compiles every installed module's logic once, off the async reactor.
@@ -274,17 +311,17 @@ async fn compile_logic(
     .map_err(|e| StartError::Logic(e.to_string()))?
 }
 
-/// Serves `state` behind `auth` until a shutdown signal.
+/// Serves `state` behind `auth`, with `worker` beside it, until a shutdown signal.
 async fn listen<S: PrincipalSource>(
     config: Config,
     state: AppState,
     auth: Result<Auth<S>, AuthError>,
+    worker: Option<zn_jobs::Worker>,
 ) -> Result<(), StartError> {
     let auth = auth.map_err(StartError::Auth)?;
     state.set_passwords(std::sync::Arc::new(auth.clone()));
-    let watch = startup::watch_sessions(state.clone(), startup::SESSION_PROBE_EVERY);
     let router = app(
-        state,
+        state.clone(),
         config.request_timeout,
         config.body_limit,
         with_auth(&auth),
@@ -293,14 +330,28 @@ async fn listen<S: PrincipalSource>(
         .await
         .map_err(|e| StartError::Serve(format!("{}: {e}", config.listen)))?;
     tracing::info!(listen = %config.listen, "serving");
+    // Started only once nothing can fail before serving, so every exit below aborts it.
+    let watch = startup::watch_sessions(state.clone(), startup::SESSION_PROBE_EVERY);
+    // One shutdown for both: the signal ends serving and the worker; serving failing ends the worker
+    // too, since the sender is dropped with the shutdown future.
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let worker = worker.map(|w| jobs::spawn(w, state, stopping));
     let served = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        stop.send_replace(true);
+    })
     .await
     .map_err(|e| StartError::Serve(e.to_string()));
     watch.abort();
+    if let Some(worker) = worker
+        && let Err(e) = worker.await
+    {
+        tracing::error!(error = %e, "the job worker ended abnormally");
+    }
     served
 }
 

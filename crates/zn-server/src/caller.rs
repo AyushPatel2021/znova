@@ -18,9 +18,15 @@ use crate::state::AppState;
 /// Who is calling, ready for the compiler.
 #[derive(Debug, Clone)]
 pub struct Caller {
-    pub principal: Principal,
+    tenant: TenantId,
+    tz: String,
     pub roles: RoleSet,
+    /// Company and companies are read from here (`Ctx::company`, `Ctx::companies`).
     pub ctx: Ctx,
+    /// The signed-in user, the only source of it; `None` for a schedule run as its role
+    /// (docs/decisions.md 2.3), which writes no `created_by`/`updated_by` and passes `params.user` as
+    /// null.
+    pub user: Option<i64>,
 }
 
 impl Caller {
@@ -50,7 +56,9 @@ impl Caller {
             i16::try_from(offset / 60).unwrap_or(0),
         )?;
         Some(Self {
-            principal,
+            tenant: principal.tenant,
+            tz: principal.tz,
+            user: Some(principal.user),
             roles,
             ctx,
         })
@@ -58,7 +66,13 @@ impl Caller {
 
     #[must_use]
     pub fn tenant(&self) -> TenantId {
-        self.principal.tenant
+        self.tenant
+    }
+
+    /// The caller's IANA time zone (`UTC` for a role run).
+    #[must_use]
+    pub fn tz(&self) -> &str {
+        &self.tz
     }
 }
 
@@ -117,6 +131,28 @@ impl Caller {
             return Err(not_signed_in());
         }
         Ok(principal)
+    }
+
+    /// The caller of a job run as `role` in `tenant` (docs/decisions.md 2.3): no user (every
+    /// condition on `$ctx user` keeps rows out), exactly the role's rights (plus what it implies),
+    /// every company in `companies` (the lowest current), and `today` in UTC. `None` when there is no
+    /// company: a tenant without companies has no role runs (`Ctx::role_run` fails closed).
+    #[must_use]
+    pub(crate) fn role(
+        registry: &Registry,
+        tenant: TenantId,
+        role: &str,
+        companies: Vec<i64>,
+        now: SystemTime,
+    ) -> Option<Self> {
+        let ctx = Ctx::role_run(tenant.0, companies, clock::date(now))?;
+        Some(Self {
+            tenant,
+            tz: zn_auth::UTC.to_owned(),
+            user: None,
+            roles: registry.role_set([role]),
+            ctx,
+        })
     }
 }
 
@@ -197,6 +233,7 @@ mod tests {
         assert_eq!(c.ctx.utc_offset_minutes(), 0);
         assert_eq!(c.tenant(), TenantId(9));
         assert_eq!(c.roles, RoleSet::default());
+        assert_eq!(c.user, Some(4));
         // Five seconds into day 3 UTC is still day 2 an hour west, and the offset is in minutes.
         let west = caller(principal.clone(), now, -3600);
         assert_eq!(
@@ -223,5 +260,33 @@ mod tests {
             ..principal()
         };
         assert!(Caller::new(&Registry::default(), none, now, 0).is_none());
+    }
+
+    #[test]
+    fn a_role_run_has_no_user_and_every_company() {
+        let now = UNIX_EPOCH + Duration::from_secs(86_400 * 3 + 5);
+        let role = |companies| {
+            Caller::role(
+                &Registry::default(),
+                TenantId(9),
+                "demo:none",
+                companies,
+                now,
+            )
+        };
+        let Some(c) = role(vec![5, 3, 5]) else {
+            panic!("a role run with companies");
+        };
+        assert_eq!((c.user, c.ctx.user()), (None, None));
+        assert_eq!(
+            (c.ctx.company(), c.ctx.companies().to_vec()),
+            (3, vec![3, 5])
+        );
+        assert_eq!(
+            (c.ctx.today().to_string(), c.tz()),
+            ("1970-01-04".to_owned(), "UTC")
+        );
+        assert_eq!(c.tenant(), TenantId(9));
+        assert!(role(vec![]).is_none(), "no companies, no role run");
     }
 }

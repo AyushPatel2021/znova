@@ -22,7 +22,7 @@ use serde_json::{Value as Json, json};
 use zn_engine::compile::Scope;
 use zn_engine::manifest::{Ai, Records};
 use zn_engine::registry::{Action, Model, Operation};
-use zn_logic::load::{Tree, Visible, load};
+use zn_logic::load::{Tree, load};
 use zn_runtime::{Call, Expect, Output};
 use zn_sql::query::{Cond, Select};
 
@@ -31,7 +31,7 @@ use super::args::args;
 use super::ops::{self, Origin};
 use super::values::ids;
 use super::write::rollback;
-use super::{MAX_IDS, body, id_in, related_scope, root, sys};
+use super::{MAX_IDS, Sees, body, id_in, related_scope, root, sys};
 use crate::caller::Caller;
 use crate::error::{ApiError, code, json as respond};
 use crate::harden::json_body;
@@ -43,21 +43,6 @@ fn no_action(model: &str, name: &str) -> ApiError {
         code::NO_ACTION,
         format!("model {model:?} has no action {name:?}"),
     )
-}
-
-/// What the caller may read, for the action's batch.
-struct Sees<'a> {
-    state: &'a AppState,
-    caller: &'a Caller,
-}
-
-impl Visible for Sees<'_> {
-    fn rows(&self, model: &Model) -> Option<Cond> {
-        related_scope(self.state, self.caller, model.handle(), Operation::Read)
-            .ok()
-            .flatten()
-            .map(|s| s.rows)
-    }
 }
 
 /// The action when the caller may run it.

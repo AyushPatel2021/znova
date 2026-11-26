@@ -70,6 +70,11 @@ async fn hosts_resolve_to_active_tenants_only() -> Result {
         ))
         .await?;
     assert_eq!(c.tenant_for_host("beta.example").await?, None);
+    assert_eq!(
+        c.tenant_activity().await?,
+        [(acme, true), (beta, false)],
+        "a suspended tenant is listed, not active"
+    );
     // The application role cannot read control tables at all.
     let app = Control::connect(t.app_url()).await?;
     let denied = app.tenant_for_host("acme.example").await.err();

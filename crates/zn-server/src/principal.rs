@@ -279,3 +279,46 @@ async fn roles(
         })
         .collect())
 }
+
+/// Every record id of the company model the installed principal declares, lowest first: the
+/// companies of a job run as a role (docs/decisions.md 2.3). A trusted framework read, like the rest
+/// of this file. Empty when no module declares a principal.
+///
+/// # Errors
+/// Database errors, or a declaration that no longer resolves.
+pub async fn every_company(
+    registry: &registry::Registry,
+    tx: &zn_sql::Tx,
+    tenant: TenantId,
+) -> Result<Vec<i64>, DbError> {
+    let Some(p) = registry.principal() else {
+        return Ok(Vec::new());
+    };
+    let company = registry
+        .get(p.model)
+        .and_then(|m| field(m, &p.companies).ok())
+        .and_then(|f| f.target)
+        .and_then(|t| registry.get(t))
+        .ok_or_else(|| broken("the company model"))?;
+    let c = ident(ROOT_ALIAS)?;
+    let id = ident("id")?;
+    let rows = tx
+        .select(&Select {
+            tenant,
+            from: TableRef {
+                table: company.table.clone(),
+                alias: c.clone(),
+            },
+            columns: vec![col(&c, &id)],
+            filter: Cond::True,
+            order: vec![OrderBy {
+                col: col(&c, &id),
+                dir: Dir::Asc,
+                nulls_first: false,
+            }],
+            limit: None,
+            offset: None,
+        })
+        .await?;
+    Ok(rows.iter().filter_map(|r| int(r.first())).collect())
+}

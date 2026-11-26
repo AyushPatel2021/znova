@@ -44,7 +44,7 @@ znova/
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
     zn-server/                  ● HTTP wiring only, no business logic: config from env, the framework-
-                                  migration runner (control + auth + install lists), module install at startup through
+                                  migration runner (control + auth + install + jobs lists), module install at startup through
                                   `zn-install` (`ZN_MODULE_PATH`), startup checks (control
                                   isolation, pool role) and the background session probe,
                                   tenant layer, zn-auth wiring (`/api/v1/auth`), record API with
@@ -55,7 +55,9 @@ znova/
                                   `local`: the router driven in-process for tools (`zn tenant create`, tests),
                                   as a fixed principal or behind the auth layer, no axum types in
                                   its surface; `logging`: the binaries' stderr logs (`zn-server`,
-                                  `zn`), the only `tracing-subscriber` setup
+                                  `zn`), the only `tracing-subscriber` setup;
+                                  the job worker (`jobs`: the framework sweep and module schedules, a
+                                  page at a time as their role through `records::schedule`, `ZN_JOBS`)
     zn-cli/                     ● `zn`: new, build, check, test, plan, migrate, tenant, serve (planned:
                                   docs, import, mcp; migration tests in `zn test`)
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities,
@@ -85,7 +87,9 @@ znova/
     zn-jobs/                    ● background jobs and schedules: `enqueue` (idempotency keys), the
                                   `Worker` (lease with SKIP LOCKED, one transaction per job with its
                                   completion, retry with backoff, dead letter, timeout, panic left to
-                                  its lease), schedule `tick`, the queue migration, the framework sweep
+                                  its lease), schedule `tick` (a firing skipped while its kind is pending),
+                                  admission per tenant (`Admit`: a suspended one gets framework work
+                                  only), a shutdown grace, the queue migration, the framework sweep
                                   and `purge`; all SQL in `zn_sql::queue`
     zn-egress/                  ● the only outbound network path: `Egress::send` to a `Destination`
                                   (`Public`: https only, DNS once, every answer checked against the

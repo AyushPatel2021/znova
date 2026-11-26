@@ -221,6 +221,8 @@ pub struct Schedule {
     pub label: String,
     pub help: String,
     pub cron: crate::cron::Cron,
+    /// The cron as written: the job tick recomputes the next firing when it changes.
+    pub cron_text: String,
     /// Exported function of the declaring module's logic bundle.
     pub function: String,
     /// The role the job runs as.

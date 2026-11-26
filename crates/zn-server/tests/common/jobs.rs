@@ -1,0 +1,143 @@
+//! The job worker over the shop examples: the queue tables, a quick worker on its own pool, and
+//! readers of jobs and orders as the application role.
+#![allow(dead_code, reason = "each test file uses a different subset")]
+
+use std::time::Duration;
+
+use serde_json::Value as Json;
+use zn_auth::AuthConfig;
+use zn_jobs::{NewJob, Worker, enqueue};
+use zn_sql::query::{CmpOp, Col, Cond, Select, TableRef, TenantId, Value};
+use zn_sql::{Db, DbConfig, Ident};
+
+use super::shop::{ALICE, MIA, RICH, order, shop};
+use super::{ACME, Result, Server, app_role};
+
+pub const EXPIRE: &str = "sales:expire_quotations";
+
+/// No retry wait, a 20 s lease, a short poll.
+pub fn quick() -> zn_jobs::Config {
+    zn_jobs::Config {
+        poll: Duration::from_millis(50),
+        lease: Duration::from_secs(20),
+        first_retry: Duration::ZERO,
+        max_retry: Duration::ZERO,
+        grace: Duration::from_secs(5),
+        batch: 2,
+    }
+}
+
+/// The examples with the queue tables, and a quick worker on its own two-connection pool.
+pub async fn setup() -> Result<(Server, Worker)> {
+    let (s, _) = shop(false).await?;
+    zn_server::migrate::run(
+        s.db.owner_url(),
+        &[zn_jobs::framework_migrations(&app_role()?)?],
+    )
+    .await?;
+    let mut pool = DbConfig::new(s.db.app_url().to_owned());
+    pool.readers = 1;
+    pool.writers = 2;
+    let db = Db::connect(&pool).await?;
+    let worker = zn_server::jobs::worker(&s.state, db, AuthConfig::default(), quick())?;
+    Ok((s, worker))
+}
+
+/// Enqueues `job` in `tenant`.
+pub async fn add_in(s: &Server, tenant: TenantId, job: &NewJob) -> Result<i64> {
+    let tx = s.db.db().begin(tenant).await?;
+    let id = enqueue(&tx, job).await?;
+    tx.commit().await?;
+    id.ok_or_else(|| "the key was taken".into())
+}
+
+/// Enqueues `job` in ACME.
+pub async fn add(s: &Server, job: &NewJob) -> Result<i64> {
+    add_in(s, s.acme, job).await
+}
+
+/// An order for Alice in ACME quoted `days_ago`.
+pub async fn quotation(s: &Server, number: &str, days_ago: u32) -> Result<i64> {
+    let id = s
+        .create(
+            ACME,
+            ALICE,
+            "sales:order",
+            &order(number, RICH, &[("Pen", "1", "2")]),
+        )
+        .await?;
+    s.owner(&format!(
+        "UPDATE sales_order SET quoted_on = current_date - {days_ago} WHERE id = {id}"
+    ))
+    .await?;
+    Ok(id)
+}
+
+/// Order `id` of ACME as Mia (the manager) reads it.
+pub async fn record(s: &Server, id: i64) -> Result<Json> {
+    let (_, read) = s.get(ACME, MIA, "sales:order", id).await?;
+    Ok(read["record"].clone())
+}
+
+pub fn ident(name: &str) -> Ident {
+    Ident::new(name).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+fn col(alias: &str, c: &str) -> Col {
+    Col {
+        alias: ident(alias),
+        column: ident(c),
+    }
+}
+
+/// Two text columns of the row `id` of `table` in `tenant`, read as the application role; `None`
+/// when the row is not there.
+async fn texts(
+    s: &Server,
+    tenant: TenantId,
+    table: &str,
+    columns: [&str; 2],
+    id: i64,
+) -> Result<Option<(Option<String>, Option<String>)>> {
+    let rows =
+        s.db.db()
+            .select(&Select {
+                tenant,
+                from: TableRef {
+                    table: ident(table),
+                    alias: ident("t"),
+                },
+                columns: columns.iter().map(|c| col("t", c)).collect(),
+                filter: Cond::Cmp {
+                    col: col("t", "id"),
+                    op: CmpOp::Eq,
+                    value: Value::Int(id),
+                },
+                order: vec![],
+                limit: Some(1),
+                offset: None,
+            })
+            .await?;
+    let text = |v: Option<&Option<Value>>| match v {
+        Some(Some(Value::Text(t))) => Some(t.clone()),
+        _ => None,
+    };
+    Ok(rows.first().map(|r| (text(r.first()), text(r.get(1)))))
+}
+
+/// `state` and `last_error` of job `id` in ACME; `gone` when it was purged.
+pub async fn job(s: &Server, id: i64) -> Result<(String, Option<String>)> {
+    match texts(s, s.acme, "zn_job", ["state", "last_error"], id).await? {
+        Some((Some(state), error)) => Ok((state, error)),
+        Some((None, _)) => Err(format!("job {id} has no state").into()),
+        None => Ok(("gone".to_owned(), None)),
+    }
+}
+
+/// `state` of order `id` in `tenant`.
+pub async fn order_state(s: &Server, tenant: TenantId, id: i64) -> Result<String> {
+    texts(s, tenant, "sales_order", ["state", "number"], id)
+        .await?
+        .and_then(|(state, _)| state)
+        .ok_or_else(|| format!("no order {id}").into())
+}

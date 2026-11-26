@@ -64,6 +64,9 @@ const SET_SCHEDULE: &str = "INSERT INTO \"zn_job_schedule\" (\"tenant_id\", \"na
      \"next_at\") VALUES ($1::int8, $2::text, $3::text, to_timestamp($4::float8)) \
      ON CONFLICT (\"tenant_id\", \"name\") DO UPDATE SET \"cron\" = EXCLUDED.\"cron\", \
      \"next_at\" = EXCLUDED.\"next_at\"";
+/// The kinds with a job waiting or running: a schedule of such a kind skips its firing.
+const BUSY_KINDS: &str = "SELECT DISTINCT \"kind\" FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 \
+     AND \"state\" IN ('ready', 'running')";
 /// Ends any statement of the transaction still running after `$1` milliseconds.
 const STATEMENT_TIMEOUT: &str = "SELECT set_config('statement_timeout', $1::text, true)";
 const PURGE: &str = "DELETE FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND \"id\" IN \
@@ -364,4 +367,21 @@ pub async fn limit_statements(tx: &Tx, limit: std::time::Duration) -> Result<(),
     tx.rows(tenant, Ok(statement(STATEMENT_TIMEOUT.to_owned(), params)))
         .await?;
     Ok(())
+}
+
+/// Every kind of the tenant with a job `ready` or `running`.
+///
+/// # Errors
+/// As [`enqueue`].
+pub async fn busy_kinds(tx: &Tx) -> Result<Vec<String>, DbError> {
+    let tenant = tx.tenant();
+    let rows = tx
+        .rows(
+            tenant,
+            Ok(statement(BUSY_KINDS.to_owned(), bound(vec![int(tenant.0)]))),
+        )
+        .await?;
+    rows.iter()
+        .map(|r| decode("kind", cell_text(r, 0)))
+        .collect()
 }

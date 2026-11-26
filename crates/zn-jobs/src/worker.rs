@@ -13,6 +13,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
@@ -23,7 +24,7 @@ use zn_sql::{Db, DbError, Tx};
 
 use crate::error::{JobsError, code};
 use crate::handler::{Failure, Handlers};
-use crate::job::{Job, mismatch};
+use crate::job::{FRAMEWORK_KINDS, Job, mismatch};
 use crate::schedule::{Schedule, Ticked, tick};
 
 /// Most characters of a job's `last_error` (the column allows 2,000).
@@ -42,6 +43,8 @@ pub struct Config {
     /// The wait before the first retry, doubled after each failed attempt up to `max_retry`.
     pub first_retry: Duration,
     pub max_retry: Duration,
+    /// At shutdown, how long jobs already running may take to finish before they are dropped.
+    pub grace: Duration,
 }
 
 impl Default for Config {
@@ -52,6 +55,7 @@ impl Default for Config {
             lease: Duration::from_secs(300),
             first_retry: Duration::from_secs(30),
             max_retry: Duration::from_secs(3600),
+            grace: Duration::from_secs(10),
         }
     }
 }
@@ -100,14 +104,44 @@ pub struct Pass {
     pub outcomes: Vec<(i64, Outcome)>,
 }
 
-/// Lists the tenants a worker serves: the control connection in production.
+/// What a worker runs for a tenant (docs/decisions.md 2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admit {
+    /// Every schedule and kind: an active tenant.
+    All,
+    /// Framework schedules and kinds (`zn.*`) only: a suspended tenant keeps its sweep, and no
+    /// module work runs for it.
+    FrameworkOnly,
+}
+
+impl Admit {
+    fn kind(self, kind: &str) -> bool {
+        self == Self::All || kind.starts_with(FRAMEWORK_KINDS)
+    }
+}
+
+/// Lists the tenants a worker serves and what it runs for each: the control connection in
+/// production. A tenant left out gets nothing.
 pub trait Tenants: Send + Sync {
-    fn tenant_ids(&self) -> impl Future<Output = Result<Vec<TenantId>, DbError>> + Send;
+    fn tenants(&self) -> impl Future<Output = Result<Vec<(TenantId, Admit)>, DbError>> + Send;
 }
 
 impl Tenants for zn_sql::control::Control {
-    fn tenant_ids(&self) -> impl Future<Output = Result<Vec<TenantId>, DbError>> + Send {
-        zn_sql::control::Control::tenant_ids(self)
+    /// Every tenant: active ones in full, suspended ones framework work only.
+    async fn tenants(&self) -> Result<Vec<(TenantId, Admit)>, DbError> {
+        let admit = |active| {
+            if active {
+                Admit::All
+            } else {
+                Admit::FrameworkOnly
+            }
+        };
+        Ok(self
+            .tenant_activity()
+            .await?
+            .into_iter()
+            .map(|(t, active)| (t, admit(active)))
+            .collect())
     }
 }
 
@@ -117,6 +151,8 @@ struct Inner {
     schedules: Vec<Schedule>,
     config: Config,
     wake: Notify,
+    /// Set at shutdown: no new lease is taken.
+    stopping: AtomicBool,
 }
 
 /// Runs jobs of every tenant it is given. Cheap to clone; clones share one wake signal.
@@ -131,6 +167,7 @@ impl std::fmt::Debug for Worker {
             .field("handlers", &self.inner.handlers)
             .field("schedules", &self.inner.schedules.len())
             .field("config", &self.inner.config)
+            .field("stopping", &self.inner.stopping)
             .finish_non_exhaustive()
     }
 }
@@ -159,6 +196,7 @@ impl Worker {
                 schedules,
                 config,
                 wake: Notify::new(),
+                stopping: AtomicBool::new(false),
             }),
         }
     }
@@ -174,7 +212,24 @@ impl Worker {
     /// # Errors
     /// `ZN-J701` when the queue cannot be read; jobs already leased are left to their leases.
     pub async fn pass(&self, tenant: TenantId) -> Result<Pass, JobsError> {
-        let (ticked, tick_error) = match tick(&self.inner.db, tenant, &self.inner.schedules).await {
+        self.pass_admitted(tenant, Admit::All).await
+    }
+
+    /// [`Worker::pass`] limited to what `admit` lets run: with [`Admit::FrameworkOnly`] only the
+    /// framework's schedules tick and only its kinds are leased. Once the worker is stopping it
+    /// leases nothing.
+    ///
+    /// # Errors
+    /// As [`Worker::pass`].
+    pub async fn pass_admitted(&self, tenant: TenantId, admit: Admit) -> Result<Pass, JobsError> {
+        let schedules: Vec<Schedule> = self
+            .inner
+            .schedules
+            .iter()
+            .filter(|s| admit.kind(&s.job.kind))
+            .cloned()
+            .collect();
+        let (ticked, tick_error) = match tick(&self.inner.db, tenant, &schedules).await {
             Ok(ticked) => (ticked, None),
             Err(e) => {
                 tracing::warn!(code = code::DATABASE, tenant = tenant.0, error = %e, "the schedule tick failed; running due jobs anyway");
@@ -186,8 +241,18 @@ impl Worker {
         let started = Instant::now();
         let tx = self.inner.db.begin(tenant).await?;
         let expired = queue::bury_expired(&tx).await?;
-        let kinds = self.inner.handlers.kinds();
-        let leased = queue::lease(&tx, config.batch, config.lease, &kinds).await?;
+        let kinds: Vec<String> = self
+            .inner
+            .handlers
+            .kinds()
+            .into_iter()
+            .filter(|k| admit.kind(k))
+            .collect();
+        let leased = if self.inner.stopping.load(Ordering::Acquire) {
+            Vec::new()
+        } else {
+            queue::lease(&tx, config.batch, config.lease, &kinds).await?
+        };
         tx.commit().await?;
         let deadline = started + config.lease.saturating_sub(config.margin());
         let mut running = JoinSet::new();
@@ -344,14 +409,24 @@ impl Worker {
         })
     }
 
-    /// Passes over every tenant `tenants` lists, again and again, until `shutdown` completes. Jobs
-    /// running then are dropped with their transactions; their leases run out and they run again.
+    /// Passes over every tenant `tenants` lists, again and again, until `shutdown` completes. Then it
+    /// leases nothing more and gives the jobs already running [`Config::grace`] to finish; those
+    /// still running after it are dropped with their transactions, their leases run out and they
+    /// run again.
     pub async fn serve<T: Tenants>(&self, tenants: &T, shutdown: impl Future<Output = ()>) {
         let mut shutdown = std::pin::pin!(shutdown);
         loop {
+            let pass = self.pass_all(tenants);
+            let mut pass = std::pin::pin!(pass);
             tokio::select! {
-                () = &mut shutdown => return,
-                () = self.pass_all(tenants) => {}
+                () = &mut shutdown => {
+                    self.inner.stopping.store(true, Ordering::Release);
+                    if tokio::time::timeout(self.inner.config.grace, &mut pass).await.is_err() {
+                        tracing::warn!("jobs still running after the shutdown grace are dropped");
+                    }
+                    return;
+                }
+                () = &mut pass => {}
             }
             tokio::select! {
                 () = &mut shutdown => return,
@@ -362,15 +437,18 @@ impl Worker {
     }
 
     async fn pass_all<T: Tenants>(&self, tenants: &T) {
-        let ids = match tenants.tenant_ids().await {
-            Ok(ids) => ids,
+        let listed = match tenants.tenants().await {
+            Ok(listed) => listed,
             Err(e) => {
                 tracing::warn!(code = code::DATABASE, error = %e, "cannot list tenants");
                 return;
             }
         };
-        for tenant in ids {
-            if let Err(e) = self.pass(tenant).await {
+        for (tenant, admit) in listed {
+            if self.inner.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            if let Err(e) = self.pass_admitted(tenant, admit).await {
                 tracing::warn!(tenant = tenant.0, error = %e, "job pass failed");
             }
         }

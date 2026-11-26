@@ -1,0 +1,205 @@
+//! The job worker with the spec examples (docs/decisions.md 2.3): `sales:expire_quotations` fires
+//! from the tick and cancels old quotations as `sales:manager` with no user, a long schedule runs a
+//! page per job, a schedule job not run as its own role is buried, and the framework sweep purges
+//! old jobs; the spawned worker stops on the shutdown signal.
+mod common;
+
+use std::time::Duration;
+
+use common::jobs::{EXPIRE, add, job, quotation, record, setup};
+use common::shop::MIA;
+use common::{ACME, Result};
+use serde_json::{Value as Json, json};
+use zn_jobs::{NewJob, Outcome, RunAs, SWEEP_KIND};
+
+#[test]
+fn the_tick_fires_the_schedule_and_it_cancels_old_quotations_as_its_role() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let old = quotation(&s, "Q1", 40).await?;
+        let recent = quotation(&s, "Q2", 3).await?;
+        let confirmed = quotation(&s, "Q3", 40).await?;
+        s.owner(&format!(
+            "UPDATE sales_order SET state = 'confirmed' WHERE id = {confirmed}"
+        ))
+        .await?;
+        // The first pass computes the next firings and fires nothing.
+        let first = worker.pass(s.acme).await?;
+        assert!(first.ticked.ran && first.ticked.enqueued.is_empty());
+        assert_eq!(record(&s, old).await?["state"], json!("draft"));
+        // Make the nightly firing due, as if 02:00 had passed.
+        s.owner(&format!(
+            "UPDATE zn_job_schedule SET next_at = now() - interval '1 minute' WHERE name = '{EXPIRE}'"
+        ))
+        .await?;
+        let pass = worker.pass(s.acme).await?;
+        let [fired] = pass.ticked.enqueued.as_slice() else {
+            return Err(format!("one firing expected: {pass:?}").into());
+        };
+        assert_eq!(pass.outcomes, [(*fired, Outcome::Done)]);
+        let cancelled = record(&s, old).await?;
+        assert_eq!(
+            (&cancelled["state"], &cancelled["cancel_reason"]),
+            (
+                &json!("cancelled"),
+                &json!("Expired: quoted more than 30 days ago")
+            )
+        );
+        assert_eq!(
+            cancelled["updated_by"],
+            Json::Null,
+            "a role run has no user"
+        );
+        assert_eq!(cancelled["created_by"], json!(1));
+        assert_eq!(record(&s, recent).await?["state"], json!("draft"));
+        assert_eq!(record(&s, confirmed).await?["state"], json!("confirmed"));
+        // The firing's key is taken: the same slot never fires twice.
+        let again = worker.pass(s.acme).await?;
+        assert!(again.ticked.enqueued.is_empty() && again.outcomes.is_empty());
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_full_page_enqueues_the_next_page() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO sales_order (tenant_id, number, customer, currency, salesperson, state, quoted_on)
+             SELECT {t}, 'P' || g, 1, 1, 1, 'draft', current_date - 40 FROM generate_series(1, 1001) g"
+        ))
+        .await?;
+        let first = add(
+            &s,
+            &NewJob::new(EXPIRE, json!({}), RunAs::Role("sales:manager".into())),
+        )
+        .await?;
+        let pass = worker.pass(s.acme).await?;
+        assert_eq!(pass.outcomes, [(first, Outcome::Done)]);
+        let pass = worker.pass(s.acme).await?;
+        let [(second, Outcome::Done)] = pass.outcomes.as_slice() else {
+            return Err(format!("the next page should run: {pass:?}").into());
+        };
+        assert_ne!(*second, first);
+        let (_, count) = s
+            .post(
+                ACME,
+                MIA,
+                "sales:order",
+                "count",
+                &json!({ "filter": ["state", "=", "draft"], "exact": true }),
+            )
+            .await?;
+        assert_eq!(count["count"], json!(0), "{count}");
+        assert!(
+            worker.pass(s.acme).await?.outcomes.is_empty(),
+            "a short page ends the run"
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_schedule_job_runs_only_as_its_own_role() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let old = quotation(&s, "Q1", 40).await?;
+        let as_user = add(
+            &s,
+            &NewJob::new(EXPIRE, json!({}), RunAs::Role("sales:user".into())),
+        )
+        .await?;
+        let as_alice = add(&s, &NewJob::new(EXPIRE, json!({}), RunAs::User(1))).await?;
+        let bad_page = add(
+            &s,
+            &NewJob::new(
+                EXPIRE,
+                json!({ "after": "x" }),
+                RunAs::Role("sales:manager".into()),
+            ),
+        )
+        .await?;
+        let pass = worker.pass(s.acme).await?;
+        assert_eq!(
+            pass.outcomes,
+            [
+                (as_user, Outcome::Buried),
+                (as_alice, Outcome::Buried),
+                (bad_page, Outcome::Buried)
+            ]
+        );
+        let (state, error) = job(&s, as_user).await?;
+        assert_eq!(state, "dead");
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("ZN-J703: ") && e.contains("sales:manager")),
+            "{error:?}"
+        );
+        assert_eq!(
+            record(&s, old).await?["state"],
+            json!("draft"),
+            "nothing ran"
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn the_sweep_purges_old_jobs_and_runs_as_the_framework_only() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let done = add(&s, &NewJob::new(SWEEP_KIND, json!({}), RunAs::Framework)).await?;
+        assert_eq!(worker.pass(s.acme).await?.outcomes, [(done, Outcome::Done)]);
+        s.owner(&format!(
+            "UPDATE zn_job SET finished_at = now() - interval '8 days' WHERE id = {done}"
+        ))
+        .await?;
+        let sweep = add(&s, &NewJob::new(SWEEP_KIND, json!({}), RunAs::Framework)).await?;
+        // Framework work never runs as a role: refused before it reaches the queue.
+        let as_role = add(
+            &s,
+            &NewJob::new(SWEEP_KIND, json!({}), RunAs::Role("sales:manager".into())),
+        )
+        .await
+        .map_err(|e| e.to_string());
+        assert!(
+            as_role.as_ref().is_err_and(|e| e.starts_with("ZN-J707: ")),
+            "{as_role:?}"
+        );
+        let pass = worker.pass(s.acme).await?;
+        assert_eq!(pass.outcomes, [(sweep, Outcome::Done)]);
+        assert_eq!(job(&s, done).await?.0, "gone", "purged after its retention");
+        assert_eq!(job(&s, sweep).await?.0, "done");
+        Ok(())
+    })?
+}
+
+#[test]
+fn the_spawned_worker_runs_jobs_until_the_stop_signal() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let id = add(&s, &NewJob::new(SWEEP_KIND, json!({}), RunAs::Framework)).await?;
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let running = zn_server::jobs::spawn(worker, s.state.clone(), stopping);
+        let mut state = String::new();
+        for _ in 0..100 {
+            state = job(&s, id).await?.0;
+            if state == "done" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(state, "done");
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(5), running).await??;
+        // A dropped sender stops a worker too.
+        let (s2, worker) = setup().await?;
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let running = zn_server::jobs::spawn(worker, s2.state.clone(), stopping);
+        drop(stop);
+        tokio::time::timeout(Duration::from_secs(5), running).await??;
+        Ok(())
+    })?
+}

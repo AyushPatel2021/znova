@@ -29,7 +29,7 @@ pub use error::{JobsError, code};
 pub use handler::{Failure, Handler, Handlers, Running};
 pub use job::{FRAMEWORK_KINDS, Job, MAX_ATTEMPTS, NewJob, RunAs, enqueue, mismatch};
 pub use schedule::{Schedule, Ticked, firing_key, tick};
-pub use worker::{Config, Outcome, Pass, Tenants, Worker};
+pub use worker::{Admit, Config, Outcome, Pass, Tenants, Worker};
 
 /// The kind of the framework sweep job.
 pub const SWEEP_KIND: &str = "zn.sweep";

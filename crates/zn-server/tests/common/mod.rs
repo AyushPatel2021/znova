@@ -381,4 +381,5 @@ pub fn err(answer: &(StatusCode, Json)) -> (StatusCode, &str, Option<&str>) {
     )
 }
 
+pub mod jobs;
 pub mod shop;

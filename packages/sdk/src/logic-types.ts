@@ -55,11 +55,15 @@ export interface Batch {
 export interface Params {
   /** Milliseconds since the Unix epoch (UTC) when the request started. */
   readonly now: number;
-  /** Days since 1970-01-01 of `now` in the user's time zone. */
+  /** Days since 1970-01-01 of `now` in the user's time zone (UTC in a role run). */
   readonly today: number;
-  /** The user's IANA time zone, e.g. "Europe/Brussels". */
+  /** The user's IANA time zone, e.g. "Europe/Brussels"; "UTC" in a role run. */
   readonly tz: string;
-  readonly user: string;
+  /**
+   * The calling user's id, or `null` in a role run: a schedule runs as its declared role with no user
+   * (docs/decisions.md "Jobs and schedules"). Logic that needs a user must refuse a null one.
+   */
+  readonly user: string | null;
   readonly company: string;
   readonly companies: readonly string[];
   /**

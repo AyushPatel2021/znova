@@ -1,7 +1,8 @@
 //! The cron tick against Postgres as `zn_app` (docs/decisions.md 2.3): a new schedule waits for its
 //! next firing, a due one enqueues its job once per firing, one tick runs per tenant at a time, a
-//! changed cron is recomputed, a failing tick never holds back due jobs, and the worker's serve loop
-//! runs what the tick enqueued.
+//! changed cron is recomputed, a firing is skipped while its kind still has a job pending, a failing
+//! tick never holds back due jobs, a suspended tenant gets framework work only, and the worker's serve
+//! loop runs what the tick enqueued and lets running jobs finish within the grace at shutdown.
 
 mod common;
 
@@ -9,7 +10,9 @@ use std::time::Duration;
 
 use common::{Act, Recorder, T1, T2, database, nothing, quick, row};
 use zn_engine::cron::Cron;
-use zn_jobs::{Handlers, NewJob, RunAs, Schedule, Tenants, Worker, firing_key, tick};
+use zn_jobs::{
+    Admit, Handlers, NewJob, Outcome, RunAs, Schedule, Tenants, Worker, firing_key, tick,
+};
 use zn_sql::admin::Admin;
 use zn_sql::query::TenantId;
 use zn_sql::{DbError, queue};
@@ -104,10 +107,10 @@ async fn one_tick_runs_per_tenant_and_a_changed_cron_is_recomputed() -> common::
     Ok(())
 }
 
-struct Only(Vec<TenantId>);
+struct Only(Vec<(TenantId, Admit)>);
 
 impl Tenants for Only {
-    fn tenant_ids(&self) -> impl Future<Output = Result<Vec<TenantId>, DbError>> + Send {
+    fn tenants(&self) -> impl Future<Output = Result<Vec<(TenantId, Admit)>, DbError>> + Send {
         std::future::ready(Ok(self.0.clone()))
     }
 }
@@ -129,7 +132,7 @@ async fn the_serve_loop_runs_fired_jobs_until_shut_down() -> common::Result {
         let worker = worker.clone();
         tokio::spawn(async move {
             worker
-                .serve(&Only(vec![T1]), async {
+                .serve(&Only(vec![(T1, Admit::All)]), async {
                     drop(stopped.await);
                 })
                 .await;
@@ -207,10 +210,162 @@ async fn a_failing_tick_is_reported_and_due_jobs_still_run() -> common::Result {
         "{error:?}"
     );
     assert!(!pass.ticked.ran);
-    assert_eq!(pass.outcomes, [(id, zn_jobs::Outcome::Done)]);
+    assert_eq!(pass.outcomes, [(id, Outcome::Done)]);
     assert!(
         state(t.db(), T1).await?.is_empty(),
         "the failed tick kept nothing"
     );
+    Ok(())
+}
+
+fn sweep_like() -> Schedule {
+    Schedule {
+        name: "zn:tidy".into(),
+        cron_text: "* * * * *".into(),
+        cron: Cron::parse("* * * * *").unwrap_or_else(|e| panic!("{e}")),
+        job: NewJob::new("zn.tidy", nothing(), RunAs::Framework),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_firing_is_skipped_while_a_job_of_its_kind_is_pending() -> common::Result {
+    let t = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let schedules = [every("* * * * *")];
+    tick(t.db(), T1, &schedules).await?;
+    let tx = t.db().begin(T1).await?;
+    zn_jobs::enqueue(
+        &tx,
+        &NewJob::new(
+            "sales:nightly",
+            nothing(),
+            RunAs::Role("sales:manager".into()),
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    overdue(&owner, T1, 1).await?;
+    let ticked = tick(t.db(), T1, &schedules).await?;
+    assert!(ticked.enqueued.is_empty(), "{ticked:?}");
+    assert_eq!(ticked.skipped, ["sales:nightly"]);
+    let next = state(t.db(), T1).await?[0].next_at;
+    assert!(
+        next > 1_767_225_600,
+        "moved on to the next firing after now"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspended_tenant_gets_framework_work_only() -> common::Result {
+    let t = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let module = Recorder::new(Act::Succeed);
+    let framework = Recorder::new(Act::Succeed);
+    let handlers = Handlers::new()
+        .with("sales:nightly", module.clone())
+        .with("zn.tidy", framework.clone());
+    let worker = Worker::new(
+        t.db().clone(),
+        handlers,
+        vec![every("* * * * *"), sweep_like()],
+        quick(),
+    );
+    worker.pass_admitted(T1, Admit::FrameworkOnly).await?;
+    assert_eq!(
+        state(t.db(), T1).await?.len(),
+        1,
+        "only the framework schedule ticks"
+    );
+    overdue(&owner, T1, 1).await?;
+    let tx = t.db().begin(T1).await?;
+    let waiting = zn_jobs::enqueue(
+        &tx,
+        &NewJob::new(
+            "sales:nightly",
+            nothing(),
+            RunAs::Role("sales:manager".into()),
+        ),
+    )
+    .await?
+    .ok_or("no id")?;
+    tx.commit().await?;
+    let pass = worker.pass_admitted(T1, Admit::FrameworkOnly).await?;
+    let [fired] = pass.ticked.enqueued.as_slice() else {
+        return Err(format!("the framework schedule fires: {pass:?}").into());
+    };
+    assert_eq!(pass.outcomes, [(*fired, Outcome::Done)]);
+    assert!(
+        module.started().is_empty(),
+        "no module work for a suspended tenant"
+    );
+    assert_eq!(
+        row(t.db(), T1, waiting).await?.0,
+        "ready",
+        "kept for when it is active again"
+    );
+    let active = worker.pass_admitted(T1, Admit::All).await?;
+    assert!(
+        active.outcomes.contains(&(waiting, Outcome::Done)),
+        "{active:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_shutdown_running_jobs_finish_within_the_grace_then_are_dropped() -> common::Result {
+    let t = database().await?;
+    for (hold, grace, finished) in [
+        (Duration::from_millis(600), Duration::from_secs(5), true),
+        (Duration::from_secs(5), Duration::from_millis(200), false),
+    ] {
+        let tx = t.db().begin(T1).await?;
+        let id = zn_jobs::enqueue(
+            &tx,
+            &NewJob::new(
+                "sales:nightly",
+                nothing(),
+                RunAs::Role("sales:manager".into()),
+            ),
+        )
+        .await?
+        .ok_or("no id")?;
+        tx.commit().await?;
+        let recorder = Recorder::new(Act::Slow(hold));
+        let config = zn_jobs::Config {
+            grace,
+            lease: Duration::from_secs(20),
+            ..quick()
+        };
+        let worker = Worker::new(
+            t.db().clone(),
+            Handlers::new().with("sales:nightly", recorder.clone()),
+            vec![],
+            config,
+        );
+        let started = recorder.clone();
+        let stop = async move {
+            while started.started().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let began = std::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            worker.serve(&Only(vec![(T1, Admit::All)]), stop),
+        )
+        .await?;
+        let state = row(t.db(), T1, id).await?.0;
+        if finished {
+            assert_eq!(state, "done", "finished within the grace");
+        } else {
+            assert_eq!(state, "running", "dropped to its lease");
+            assert!(
+                began.elapsed() < Duration::from_secs(3),
+                "{:?}",
+                began.elapsed()
+            );
+        }
+    }
     Ok(())
 }

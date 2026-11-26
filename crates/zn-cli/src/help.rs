@@ -125,8 +125,9 @@ zn serve
 Runs the HTTP server (zn-server) with its configuration from the environment: ZN_DATABASE_URL,
 ZN_ADMIN_DATABASE_URL, ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH, and optionally ZN_LISTEN,
 ZN_APP_ROLE, ZN_CONTROL_ROLE, ZN_DB_READERS, ZN_DB_WRITERS, ZN_REQUEST_TIMEOUT_MS,
-ZN_BODY_LIMIT_BYTES, ZN_TENANT_CACHE_SECONDS, ZN_LOG. Stops on SIGTERM or Ctrl-C after the requests
-in flight finish.
+ZN_BODY_LIMIT_BYTES, ZN_TENANT_CACHE_SECONDS, ZN_LOG, ZN_JOBS (on or off: the job worker and
+schedules), ZN_JOBS_WRITERS, ZN_JOBS_GRACE. Stops on SIGTERM or Ctrl-C after the requests in flight
+finish, giving running jobs ZN_JOBS_GRACE seconds.
 ";
 
 pub const TENANT: &str = "\

@@ -53,6 +53,8 @@ const ADD_HOST: &str =
     "INSERT INTO \"zn_tenant_host\" (\"host\", \"tenant_id\") VALUES ($1::text, $2::int8)";
 const PING: &str = "SELECT true";
 const TENANT_IDS: &str = "SELECT \"id\" FROM \"zn_tenant\" ORDER BY \"id\"";
+const TENANT_ACTIVITY: &str =
+    "SELECT \"id\", \"status\" = 'active' FROM \"zn_tenant\" ORDER BY \"id\"";
 /// Reads no row, but needs the privilege to read the host table.
 const HOSTS_READABLE: &str = "SELECT 1 FROM \"zn_tenant_host\" LIMIT 0";
 /// Whether role `$1`, or any role it may `SET ROLE` to (also through `NOINHERIT` membership), holds
@@ -288,6 +290,22 @@ impl Control {
                 "creating a tenant returned no id".to_owned(),
             )),
         }
+    }
+
+    /// Every tenant by id, with whether it is active (any other status is suspended): the job worker
+    /// runs framework work for every tenant and module work for active ones only.
+    ///
+    /// # Errors
+    /// As [`Control::tenant_ids`].
+    pub async fn tenant_activity(&self) -> Result<Vec<(TenantId, bool)>, DbError> {
+        let rows = self.read(&stmt(TENANT_ACTIVITY, vec![])).await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| match r.as_slice() {
+                [Some(Value::Int(id)), Some(Value::Bool(active))] => Some((TenantId(*id), *active)),
+                _ => None,
+            })
+            .collect())
     }
 }
 

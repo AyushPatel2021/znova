@@ -78,6 +78,7 @@ impl Builder<'_> {
                     label: s.label.clone(),
                     help: s.help.clone(),
                     cron,
+                    cron_text: s.cron.clone(),
                     function: s.function.clone(),
                     run_as,
                     model,

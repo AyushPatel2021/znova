@@ -1,0 +1,308 @@
+//! The job worker of the serving process (docs/decisions.md 2.3): the framework sweep and every
+//! installed module schedule, run by one [`Worker`] over the control connection's tenants until
+//! shutdown. `ZN_JOBS=off` leaves it out.
+//!
+//! - [`schedules`]: `zn:sweep` hourly, plus each module schedule under its id (`sales:expire_quotations`),
+//!   whose firings enqueue jobs of that kind run as the schedule's declared role.
+//! - [`handlers`]: `zn.sweep` deletes spent sessions and failed sign-ins (`zn_auth::sweep`) and the
+//!   queue's finished rows past their retention (`zn_jobs::purge`); a module schedule kind runs one
+//!   page as the role ([`crate::records::schedule`]) and enqueues the next page, in the same
+//!   transaction, when the page was full.
+//! - Every job runs as its recorded principal and nothing more: a framework job (`zn.*`, as the
+//!   framework only, which zn-jobs enforces) touches framework tables only; a schedule job is refused
+//!   unless it runs as the schedule's own role.
+//! - Every tenant goes through [`crate::admission::tenant_admission`], the check every channel calls:
+//!   a refused (held) tenant gets framework work only, like a suspended one: no module schedule ticks
+//!   and no module kind is leased for it until it is admitted again.
+
+use std::time::SystemTime;
+
+use serde_json::json;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use zn_auth::AuthConfig;
+use zn_engine::registry::Registry;
+use zn_jobs::{
+    Admit, Failure, Handler, Handlers, Job, NewJob, RunAs, Running, SWEEP_KIND, Schedule, Tenants,
+    Worker, enqueue,
+};
+use zn_sql::query::TenantId;
+use zn_sql::{DbError, Tx};
+
+use crate::StartError;
+use crate::caller::Caller;
+use crate::error::ApiError;
+use crate::principal::every_company;
+use crate::records::schedule;
+use crate::state::AppState;
+
+/// The framework sweep and every installed module schedule.
+///
+/// # Errors
+/// `ZN-H440` when a schedule's role does not resolve (a registry invariant broke).
+pub fn schedules(registry: &Registry) -> Result<Vec<Schedule>, StartError> {
+    let sweep = zn_jobs::sweep_schedule().map_err(|e| StartError::Jobs(e.to_string()))?;
+    let mut all = vec![sweep];
+    for s in registry.schedules() {
+        let role = registry
+            .role_at(s.run_as)
+            .ok_or_else(|| StartError::Jobs(format!("schedule {:?} has no role", s.id)))?;
+        all.push(Schedule {
+            name: s.id.clone(),
+            cron_text: s.cron_text.clone(),
+            cron: s.cron,
+            job: NewJob::new(s.id.clone(), json!({}), RunAs::Role(role.id.clone())),
+        });
+    }
+    Ok(all)
+}
+
+/// The handler of every kind [`schedules`] enqueues.
+#[must_use]
+pub fn handlers(state: &AppState, auth: AuthConfig) -> Handlers {
+    let mut handlers = Handlers::new().with(SWEEP_KIND, Sweep { auth });
+    for s in state.registry().schedules() {
+        handlers = handlers.with(
+            s.id.clone(),
+            ModuleSchedule {
+                state: state.clone(),
+            },
+        );
+    }
+    handlers
+}
+
+/// The worker of `state` on `db`, its own pool of the application role (so jobs never take the
+/// connections of requests and sign-ins), paced by `config`; the sweep uses `auth`, the sign-in
+/// machinery's own settings.
+///
+/// # Errors
+/// As [`schedules`].
+pub fn worker(
+    state: &AppState,
+    db: zn_sql::Db,
+    auth: AuthConfig,
+    config: zn_jobs::Config,
+) -> Result<Worker, StartError> {
+    let schedules = schedules(state.registry())?;
+    Ok(Worker::new(db, handlers(state, auth), schedules, config))
+}
+
+/// Runs `worker` over the tenants of `state`'s control connection, each admitted through
+/// [`crate::admission::tenant_admission`], until `stop` turns `true` or its sender is dropped. Then the worker leases nothing more and gives the jobs already running its shutdown grace
+/// (`zn_jobs::Config::grace`, `ZN_JOBS_GRACE`, 10 s by default) to finish; those still running after
+/// it are dropped with their transactions, their leases run out and they run again. The handle
+/// completes once the worker has stopped.
+#[must_use]
+pub fn spawn(worker: Worker, state: AppState, stop: watch::Receiver<bool>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        worker.serve(&Admitted { state }, stopped(stop)).await;
+        tracing::info!("job worker stopped");
+    })
+}
+
+/// Completes once `stop` is `true` or its sender is gone.
+async fn stopped(mut stop: watch::Receiver<bool>) {
+    // An error means the sender is gone: stop as well.
+    let _ = stop.wait_for(|s| *s).await;
+}
+
+/// `zn.sweep`: spent sessions and failed sign-ins, then finished jobs past their retention.
+struct Sweep {
+    auth: AuthConfig,
+}
+
+impl Handler for Sweep {
+    fn run<'a>(&'a self, job: &'a Job, tx: &'a Tx) -> Running<'a> {
+        // The worker runs `zn.*` kinds as the framework only (`zn_jobs::mismatch`).
+        Box::pin(async move {
+            let swept = zn_auth::sweep(tx, &self.auth, SystemTime::now())
+                .await
+                .map_err(|e| Failure::Retry(e.to_string()))?;
+            let purged = zn_jobs::purge(tx)
+                .await
+                .map_err(|e| Failure::Retry(e.to_string()))?;
+            tracing::info!(
+                tenant = job.tenant.0,
+                sessions = swept.sessions,
+                failures = swept.failures,
+                jobs = purged,
+                "swept"
+            );
+            Ok(())
+        })
+    }
+}
+
+/// A module schedule's kind: one page as the schedule's role.
+struct ModuleSchedule {
+    state: AppState,
+}
+
+impl Handler for ModuleSchedule {
+    fn run<'a>(&'a self, job: &'a Job, tx: &'a Tx) -> Running<'a> {
+        Box::pin(self.page(job, tx))
+    }
+}
+
+/// An answer of the write path as a job failure, by its code: what another transaction or a busy
+/// server caused is worth a retry (a version conflict, a record changed or gone since the page read
+/// it, the database or the logic engine out of reach or out of time, a database fault); anything the
+/// schedule itself got wrong is not (its logic threw or broke the write-set rules, a value, a
+/// constraint or the role's scope refused it).
+fn failure(e: &ApiError) -> Failure {
+    use crate::error::code as c;
+    let message = format!("{}: {}", e.code, e.message);
+    let retry = match e.code {
+        c::VERSION | c::NO_RECORD | c::UNAVAILABLE | c::TIMEOUT | c::INTERNAL => true,
+        // `503` is the engine out of time, memory or threads; `422` threw, `500` broke the contract.
+        c::LOGIC => e.status == axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        _ => false,
+    };
+    if retry {
+        Failure::Retry(message)
+    } else {
+        Failure::Never(message)
+    }
+}
+
+impl ModuleSchedule {
+    async fn page(&self, job: &Job, tx: &Tx) -> Result<(), Failure> {
+        let registry = self.state.registry();
+        let Some(s) = registry.schedules().iter().find(|s| s.id == job.kind) else {
+            return Err(Failure::Never(format!(
+                "no installed schedule {:?}",
+                job.kind
+            )));
+        };
+        let declared = registry.role_at(s.run_as).map(|r| r.id.as_str());
+        let role = match &job.run_as {
+            RunAs::Role(role) if Some(role.as_str()) == declared => role,
+            other => {
+                return Err(Failure::Never(format!(
+                    "schedule {:?} runs as role {declared:?}, the job as {other:?}",
+                    s.id
+                )));
+            }
+        };
+        let after = schedule::after(&job.payload).map_err(Failure::Never)?;
+        let companies = every_company(registry, tx, job.tenant)
+            .await
+            .map_err(|e| match e {
+                // The installed principal declaration does not resolve: no retry mends that.
+                zn_sql::DbError::Decode(_) => Failure::Never(e.to_string()),
+                other => Failure::from(other),
+            })?;
+        let Some(caller) = Caller::role(registry, job.tenant, role, companies, SystemTime::now())
+        else {
+            return Err(Failure::Never(
+                "a tenant without companies has no role runs: schedule jobs need a company"
+                    .to_owned(),
+            ));
+        };
+        let ran = schedule::run(&self.state, tx, &caller, s, after)
+            .await
+            .map_err(|e| failure(&e))?;
+        if let Some(last) = ran.next_after {
+            let next = NewJob::new(
+                job.kind.clone(),
+                json!({ "after": last }),
+                job.run_as.clone(),
+            )
+            .key(format!("schedule:{}:page:{}:{last}", s.id, job.id));
+            enqueue(tx, &next)
+                .await
+                .map_err(|e| Failure::Retry(e.to_string()))?;
+        }
+        tracing::info!(
+            tenant = job.tenant.0,
+            schedule = %s.id,
+            read = ran.read,
+            more = ran.next_after.is_some(),
+            messages = ?ran.messages,
+            "schedule ran"
+        );
+        Ok(())
+    }
+}
+
+/// The tenants of the control connection as the worker serves them: suspended ones framework work
+/// only (`Control`'s own listing), and so is every tenant the admission check refuses (a held one).
+struct Admitted {
+    state: AppState,
+}
+
+impl Tenants for Admitted {
+    async fn tenants(&self) -> Result<Vec<(TenantId, Admit)>, DbError> {
+        let listed = self.state.control().tenants().await?;
+        Ok(listed
+            .into_iter()
+            .map(|(tenant, admit)| (tenant, admitted(&self.state, tenant, admit)))
+            .collect())
+    }
+}
+
+/// What the worker runs for `tenant`, listed with `admit`: framework work only while the admission
+/// check refuses it.
+fn admitted(state: &AppState, tenant: TenantId, admit: Admit) -> Admit {
+    match crate::admission::tenant_admission(state, tenant) {
+        Ok(()) => admit,
+        Err(refused) => {
+            tracing::debug!(
+                tenant = tenant.0,
+                code = refused.code(),
+                "framework jobs only"
+            );
+            Admit::FrameworkOnly
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+
+    use super::*;
+
+    #[test]
+    fn failures_are_judged_by_their_code() {
+        use crate::error::code as c;
+        let judge = |status, code| match failure(&ApiError::new(status, code, "x")) {
+            Failure::Retry(m) => {
+                assert_eq!(m, format!("{code}: x"));
+                "retry"
+            }
+            Failure::Never(_) => "never",
+        };
+        let retried = [
+            (StatusCode::CONFLICT, c::VERSION),
+            (StatusCode::NOT_FOUND, c::NO_RECORD),
+            (StatusCode::SERVICE_UNAVAILABLE, c::UNAVAILABLE),
+            (StatusCode::SERVICE_UNAVAILABLE, c::TIMEOUT),
+            (StatusCode::INTERNAL_SERVER_ERROR, c::INTERNAL),
+            (StatusCode::SERVICE_UNAVAILABLE, c::LOGIC),
+        ];
+        for (status, code) in retried {
+            assert_eq!(judge(status, code), "retry", "{code} {status}");
+        }
+        let never = [
+            (StatusCode::UNPROCESSABLE_ENTITY, c::LOGIC),
+            (StatusCode::INTERNAL_SERVER_ERROR, c::LOGIC),
+            (StatusCode::FORBIDDEN, c::OUT_OF_SCOPE),
+            (StatusCode::NOT_FOUND, c::NO_MODEL),
+            (StatusCode::UNPROCESSABLE_ENTITY, c::BAD_VALUE),
+            (StatusCode::UNPROCESSABLE_ENTITY, c::CONSTRAINT),
+            (StatusCode::CONFLICT, c::UNIQUE),
+        ];
+        for (status, code) in never {
+            assert_eq!(judge(status, code), "never", "{code} {status}");
+        }
+    }
+
+    #[test]
+    fn without_modules_only_the_sweep_is_scheduled() {
+        let all = schedules(&Registry::default()).map_err(|e| e.to_string());
+        let names = all.map(|a| a.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
+        assert_eq!(names, Ok(vec![zn_jobs::SWEEP_SCHEDULE.to_owned()]));
+    }
+}

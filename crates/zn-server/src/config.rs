@@ -53,6 +53,16 @@ pub struct Config {
     pub tenant_cache: Duration,
     /// `ZN_LOG`: `error`, `warn`, `info` (default), `debug` or `trace`.
     pub log: String,
+    /// `ZN_JOBS`: `on` (default) runs the job worker and schedules in this process, `off` leaves
+    /// them to another process.
+    pub jobs: bool,
+    /// `ZN_JOBS_WRITERS`: connections of the job worker's own pool, 2 by default; it is also the
+    /// worker's batch (jobs run concurrently up to this many), and jobs never take the request
+    /// pool's connections.
+    pub jobs_writers: usize,
+    /// `ZN_JOBS_GRACE`: seconds jobs still running at shutdown may take to finish, 10 by default;
+    /// those still running then are dropped and run again once their lease runs out.
+    pub jobs_grace: Duration,
 }
 
 impl fmt::Debug for Config {
@@ -71,6 +81,9 @@ impl fmt::Debug for Config {
             .field("body_limit", &self.body_limit)
             .field("tenant_cache", &self.tenant_cache)
             .field("log", &self.log)
+            .field("jobs", &self.jobs)
+            .field("jobs_writers", &self.jobs_writers)
+            .field("jobs_grace", &self.jobs_grace)
             .finish()
     }
 }
@@ -152,7 +165,18 @@ impl Config {
         if !matches!(log.as_str(), "error" | "warn" | "info" | "debug" | "trace") {
             return Err(err("ZN_LOG", "expected error, warn, info, debug or trace"));
         }
+        let jobs = match get("ZN_JOBS").as_deref().map(str::trim) {
+            None | Some("on") => true,
+            Some("off") => false,
+            Some(_) => return Err(err("ZN_JOBS", "expected on or off")),
+        };
         Ok(Self {
+            jobs,
+            jobs_writers: usize_of(
+                number(&get, "ZN_JOBS_WRITERS", 2, 1, 64)?,
+                "ZN_JOBS_WRITERS",
+            )?,
+            jobs_grace: Duration::from_secs(number(&get, "ZN_JOBS_GRACE", 10, 0, 600)?),
             listen,
             database_url: required("ZN_DATABASE_URL")?,
             admin_database_url: required("ZN_ADMIN_DATABASE_URL")?,
@@ -234,6 +258,8 @@ mod tests {
         assert_eq!(c.app_role.ident().as_str(), "zn_app");
         assert_eq!(c.control_role.ident().as_str(), "zn_control");
         assert_eq!(c.log, "info");
+        assert!(c.jobs, "the worker runs unless switched off");
+        assert_eq!((c.jobs_writers, c.jobs_grace), (2, Duration::from_secs(10)));
         assert_eq!(
             c.module_path,
             [PathBuf::from("/srv/modules"), PathBuf::from("/srv/extra")]
@@ -256,6 +282,11 @@ mod tests {
             c.map(|c| (c.listen.port(), c.writers, c.log, c.tenant_cache)),
             Ok((9000, 8, "debug".to_owned(), Duration::ZERO))
         );
+        let off = with(&[("ZN_JOBS", "off")]).map(|c| c.jobs);
+        assert_eq!(off, Ok(false));
+        let jobs = with(&[("ZN_JOBS_WRITERS", "3"), ("ZN_JOBS_GRACE", "0")])
+            .map(|c| (c.jobs_writers, c.jobs_grace));
+        assert_eq!(jobs, Ok((3, Duration::ZERO)));
         let cases = [
             (
                 "ZN_DATABASE_URL",
@@ -293,6 +324,9 @@ mod tests {
             ("ZN_APP_ROLE", "public", "ZN-H430: ZN_APP_ROLE: ZN-S340"),
             ("ZN_APP_ROLE", "Bad-Role", "ZN-H430: ZN_APP_ROLE"),
             ("ZN_LOG", "loud", "ZN-H430: ZN_LOG"),
+            ("ZN_JOBS", "maybe", "ZN-H430: ZN_JOBS: expected on or off"),
+            ("ZN_JOBS_WRITERS", "0", "ZN-H430: ZN_JOBS_WRITERS"),
+            ("ZN_JOBS_GRACE", "601", "ZN-H430: ZN_JOBS_GRACE"),
         ];
         for (var, value, expected) in cases {
             let got = with(&[(var, value)]).map(|_| ()).map_err(|e| e.to_string());

@@ -10,3 +10,8 @@ test("new preferences belong to the calling user", () => {
   assert.deepEqual(Array.from(result.cols["user"] as BigInt64Array), [9007199254740993n, 9007199254740993n, 9007199254740993n]);
   assert.equal(result.valid, undefined, "no nulls");
 });
+
+test("a run with no user gets no preferences", () => {
+  const params = { now: 0, today: 0, tz: "UTC", user: null, company: "1", companies: ["1"] };
+  assert.throws(() => currentUser({ length: 1, cols: {}, valid: {} }, params), /a run as a role has no user/);
+});
