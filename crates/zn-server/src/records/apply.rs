@@ -270,6 +270,7 @@ impl<'a> Writer<'a> {
             })
             .await
             .map_err(|e| changes::db_error(&e, model, false))?;
+        // In insert order: `Tx::insert` matches each returned row to its row by number.
         let ids: Vec<i64> = inserted.iter().filter_map(|r| int(r.first())).collect();
         if ids.len() != drafts.len() {
             return Err(ApiError::internal("insert returned another number of ids"));

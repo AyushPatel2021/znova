@@ -48,6 +48,10 @@ pub const TENANT_POLICY_EXPR: &str =
 /// collides with a model alias.
 const ROWS: &str = "\"zn$rows\"";
 
+/// The number (from 1) of each row of an insert with `returning`, its first returned column; `$`
+/// cannot occur in an [`Ident`], so it never collides with a column.
+pub const INSERT_ORDER: &str = "\"zn$n\"";
+
 /// A plain `SELECT` for use inside a transaction that set the tenant.
 ///
 /// # Errors
@@ -305,8 +309,17 @@ fn value_or_null(w: &mut Writer, v: Option<&Value>) {
     }
 }
 
-/// `INSERT INTO t ("tenant_id", ...) VALUES ($1::int8, ...), ... [RETURNING ...]`. The tenant is
-/// written by the renderer on every row; NULL values are written as `NULL`.
+/// `INSERT INTO t ("tenant_id", ...) VALUES ($1::int8, ...), ...` without `returning`; NULL values
+/// are written as `NULL`. The tenant is written by the renderer on every row.
+///
+/// With `returning` and one row, the plain `INSERT` returns `1::int8 AS "zn$n"` first: one row has
+/// only one order, and a `MERGE` costs more planning on every single-row create. With more rows, one
+/// row comes back per inserted row and Postgres does not document their order, so the statement is a
+/// `MERGE` that inserts every row of a numbered `VALUES` list and returns each
+/// row's number first: `MERGE INTO t USING (VALUES (1::int8, ...), ...) AS "zn$rows" ("zn$n", ...)
+/// ON FALSE WHEN NOT MATCHED THEN INSERT ("tenant_id", ...) VALUES ($1::int8, "zn$rows".c, ...)
+/// RETURNING "zn$rows"."zn$n", t.r, ...` ([`INSERT_ORDER`]). A column that is NULL in every row is
+/// inserted as `NULL` directly, since a `VALUES` column of only NULLs would have type `text`.
 ///
 /// # Errors
 /// `ZN-S302` no rows, `ZN-S303` row width, `ZN-S304` duplicate column, `ZN-S305` system column,
@@ -317,7 +330,10 @@ pub fn insert(q: &Insert) -> Result<Statement, RenderError> {
     }
     check_columns(&q.columns)?;
     let rows: Vec<&[Option<Value>]> = q.rows.iter().map(Vec::as_slice).collect();
-    column_kinds(&rows, &q.columns)?;
+    let kinds = column_kinds(&rows, &q.columns)?;
+    if !q.returning.is_empty() && q.rows.len() > 1 {
+        return numbered_insert(q, &kinds);
+    }
     let mut w = Writer::new(q.tenant.0);
     w.push("INSERT INTO ");
     w.ident(&q.table);
@@ -337,7 +353,11 @@ pub fn insert(q: &Insert) -> Result<Statement, RenderError> {
         w.push(")");
     }
     for (n, c) in q.returning.iter().enumerate() {
-        w.push(if n == 0 { " RETURNING " } else { ", " });
+        if n == 0 {
+            w.push(" RETURNING 1::int8 AS ");
+            w.push(INSERT_ORDER);
+        }
+        w.push(", ");
         w.ident(c);
     }
     w.finish()
@@ -462,6 +482,66 @@ pub fn delete_links(q: &DeleteLinks) -> Result<Statement, RenderError> {
     w.ident(&q.target);
     w.push(" = ANY(");
     w.bound(Value::Text(id_array_text(&q.target_ids)), "int8", "[])");
+    w.finish()
+}
+
+/// The `MERGE` form of [`insert`] with `returning` and more than one row, each row numbered from 1 in
+/// the first returned column. `MERGE ... RETURNING` (naming the source's columns) needs Postgres 17 or
+/// later.
+fn numbered_insert(q: &Insert, kinds: &[Option<Kind>]) -> Result<Statement, RenderError> {
+    let mut w = Writer::new(q.tenant.0);
+    w.push("MERGE INTO ");
+    w.ident(&q.table);
+    w.push(" USING (VALUES ");
+    for (n, row) in q.rows.iter().enumerate() {
+        w.push(if n == 0 { "(" } else { ", (" });
+        w.push(&(n + 1).to_string());
+        w.push("::int8");
+        for (i, v) in row.iter().enumerate() {
+            if kinds[i].is_some() {
+                w.push(", ");
+                value_or_null(&mut w, v.as_ref());
+            }
+        }
+        w.push(")");
+    }
+    w.push(") AS ");
+    w.push(ROWS);
+    w.push(" (");
+    w.push(INSERT_ORDER);
+    for (i, c) in q.columns.iter().enumerate() {
+        if kinds[i].is_some() {
+            w.push(", ");
+            w.ident(c);
+        }
+    }
+    w.push(") ON FALSE WHEN NOT MATCHED THEN INSERT (\"tenant_id\"");
+    for c in &q.columns {
+        w.push(", ");
+        w.ident(c);
+    }
+    w.push(") VALUES (");
+    w.push(TENANT);
+    for (i, c) in q.columns.iter().enumerate() {
+        w.push(", ");
+        if kinds[i].is_some() {
+            w.push(ROWS);
+            w.push(".");
+            w.ident(c);
+        } else {
+            w.push("NULL");
+        }
+    }
+    w.push(") RETURNING ");
+    w.push(ROWS);
+    w.push(".");
+    w.push(INSERT_ORDER);
+    for c in &q.returning {
+        w.push(", ");
+        w.ident(&q.table);
+        w.push(".");
+        w.ident(c);
+    }
     w.finish()
 }
 

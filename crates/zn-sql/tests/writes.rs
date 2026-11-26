@@ -315,3 +315,89 @@ async fn open_connections(t: &TestDb, application: &str) -> Result<i64> {
     }
     Ok(count)
 }
+
+/// An insert with `returning` matches each returned row to its inserted row by number, never by the
+/// order Postgres returns them in: a large batch with defaults, generated columns, a reference and a
+/// column NULL in some rows comes back in insert order, and its errors keep their SQLSTATE and
+/// constraint.
+#[tokio::test]
+async fn returned_rows_are_matched_to_their_inserted_rows() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    let emails: Vec<String> = (0..600).rev().map(|n| format!("{n:03}@r")).collect();
+    let rows: Vec<Vec<Option<Value>>> = emails
+        .iter()
+        .enumerate()
+        .map(|(n, e)| {
+            let amount = (n % 3 == 0).then(|| Value::Decimal(format!("{n}.25")));
+            vec![text(e), amount, Some(Value::Int(1 + i64::from(n % 2 == 0)))]
+        })
+        .collect();
+    let returned = tx
+        .insert(&Insert {
+            tenant: TenantId(1),
+            table: id("demo_item"),
+            columns: vec![id("email"), id("amount"), id("group")],
+            rows,
+            returning: vec![id("email"), id("amount_text"), id("group"), id("id")],
+        })
+        .await?;
+    assert_eq!(returned.len(), emails.len());
+    for (n, (row, email)) in returned.iter().zip(&emails).enumerate() {
+        let amount = (n % 3 == 0).then(|| Value::Text(format!("{n}.2500")));
+        let group = Some(Value::Int(1 + i64::from(n % 2 == 0)));
+        assert_eq!(row[..3], [text(email), amount, group], "row {n}");
+    }
+    let dup = tx.insert(&insert(1, &["fresh@r", "ada@a"])).await.err();
+    assert_eq!(dup.as_ref().and_then(DbError::sqlstate), Some("23505"));
+    assert!(
+        matches!(&dup, Some(DbError::Query { constraint: Some(c), .. })
+            if c == "demo_item_tenant_id_email_key"),
+        "{dup:?}"
+    );
+    // A reference to no row and a failed check, in batches and alone, keep theirs too.
+    Admin::connect(t.owner_url())
+        .await?
+        .script("ALTER TABLE demo_item ADD CONSTRAINT demo_item_small_check CHECK (small >= 0)")
+        .await?;
+    let refused = [
+        (
+            "group",
+            Value::Int(999_999),
+            "23503",
+            "demo_item_tenant_id_group_fkey",
+        ),
+        ("small", Value::Int(-1), "23514", "demo_item_small_check"),
+    ];
+    for (column, bad, sqlstate, constraint) in refused {
+        for count in [1, 3] {
+            let mut rows: Vec<Vec<Option<Value>>> = (0..count)
+                .map(|n| vec![text(&format!("{column}{count}-{n}@r")), None])
+                .collect();
+            if let Some(last) = rows.last_mut() {
+                last[1] = Some(bad.clone());
+            }
+            let tx = t.db().begin(TenantId(1)).await?;
+            let e = tx
+                .insert(&Insert {
+                    tenant: TenantId(1),
+                    table: id("demo_item"),
+                    columns: vec![id("email"), id(column)],
+                    rows,
+                    returning: vec![id("id")],
+                })
+                .await
+                .err();
+            assert_eq!(
+                e.as_ref().and_then(DbError::sqlstate),
+                Some(sqlstate),
+                "{e:?}"
+            );
+            assert!(
+                matches!(&e, Some(DbError::Query { constraint: Some(c), .. }) if c == constraint),
+                "{count} rows: {e:?}"
+            );
+        }
+    }
+    Ok(())
+}

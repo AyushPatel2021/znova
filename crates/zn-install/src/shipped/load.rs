@@ -427,6 +427,7 @@ impl<'a> Load<'a> {
             })
             .await
             .map_err(refused(model, keys.clone(), &step))?;
+        // In insert order: `Tx::insert` matches each returned row to its row by number.
         let ids = first_ints(&inserted);
         if ids.len() != rows.len() {
             return Err(InstallError::Record(

@@ -8,7 +8,9 @@ use tokio_postgres::Client;
 
 use super::{Inner, Row, execute, lock, open, run};
 use crate::error::{DbError, RenderError};
-use crate::query::{Aggregate, Delete, DeleteLinks, Insert, Select, Statement, TenantId, Update};
+use crate::query::{
+    Aggregate, Delete, DeleteLinks, Insert, Select, Statement, TenantId, Update, Value,
+};
 use crate::render;
 
 /// An open transaction for one tenant, on a connection no one else uses until it ends.
@@ -122,12 +124,18 @@ impl Tx {
         self.rows(q.tenant, render::aggregate(q)).await
     }
 
-    /// Inserts rows; returns the `returning` columns of each, in insert order.
+    /// Inserts rows; returns the `returning` columns of each, in insert order: the statement numbers
+    /// its rows ([`render::insert`]) and the answer is put back in that order by number, never by the
+    /// order Postgres returns rows in, which it does not document.
     ///
     /// # Errors
-    /// As [`Tx::select`].
+    /// As [`Tx::select`]; `ZN-S322` when the numbers returned are not each inserted row's once.
     pub async fn insert(&self, q: &Insert) -> Result<Vec<Row>, DbError> {
-        self.rows(q.tenant, render::insert(q)).await
+        let rows = self.rows(q.tenant, render::insert(q)).await?;
+        if q.returning.is_empty() {
+            return Ok(rows);
+        }
+        in_insert_order(rows, q.rows.len())
     }
 
     /// Updates rows; returns how many matched both their id and the filter.
@@ -231,9 +239,81 @@ impl Drop for Pending<'_> {
     }
 }
 
+/// The rows of a numbered insert ([`render::INSERT_ORDER`] first) in the order of their numbers,
+/// without the number: exactly one row per number from 1 to `count`.
+fn in_insert_order(rows: Vec<Row>, count: usize) -> Result<Vec<Row>, DbError> {
+    let unmatched = |what: &str| {
+        DbError::Decode(format!(
+            "an insert of {count} rows returned {what}, so its rows cannot be matched to the \
+             inserted ones"
+        ))
+    };
+    if rows.len() != count {
+        return Err(unmatched(&format!("{} rows", rows.len())));
+    }
+    let mut ordered: Vec<Option<Row>> = vec![None; count];
+    for mut row in rows {
+        let n = match row.first() {
+            Some(Some(Value::Int(n))) => usize::try_from(*n)
+                .ok()
+                .filter(|&n| (1..=count).contains(&n)),
+            _ => None,
+        };
+        let Some(slot) = n.and_then(|n| ordered.get_mut(n - 1)) else {
+            return Err(unmatched("a row without its number"));
+        };
+        if slot.is_some() {
+            return Err(unmatched("a row number twice"));
+        }
+        row.remove(0);
+        *slot = Some(row);
+    }
+    // Every slot is filled: `count` rows, each in its own slot.
+    Ok(ordered.into_iter().flatten().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn numbered(n: i64, id: i64) -> Row {
+        vec![Some(Value::Int(n)), Some(Value::Int(id)), None]
+    }
+
+    #[test]
+    fn inserted_rows_come_back_in_insert_order_whatever_order_postgres_returns() {
+        let returned = vec![numbered(3, 30), numbered(1, 10), numbered(2, 20)];
+        let rows = in_insert_order(returned, 3).ok();
+        assert_eq!(
+            rows,
+            Some(vec![
+                vec![Some(Value::Int(10)), None],
+                vec![Some(Value::Int(20)), None],
+                vec![Some(Value::Int(30)), None],
+            ])
+        );
+    }
+
+    #[test]
+    fn rows_that_cannot_be_matched_are_refused() {
+        let refused = |rows: Vec<Row>, count: usize| match in_insert_order(rows, count) {
+            Ok(r) => panic!("matched {r:?}"),
+            Err(e) => {
+                assert_eq!(e.code(), "ZN-S322");
+                e.to_string()
+            }
+        };
+        assert!(refused(vec![numbered(1, 10)], 2).contains("returned 1 rows"));
+        assert!(refused(vec![numbered(1, 10), numbered(1, 11)], 2).contains("number twice"));
+        for bad in [0, 3, -1] {
+            let text = refused(vec![numbered(1, 10), numbered(bad, 11)], 2);
+            assert!(text.contains("without its number"), "{text}");
+        }
+        let text = refused(vec![vec![Some(Value::Text("1".into()))]], 1);
+        assert!(text.contains("without its number"), "{text}");
+        assert!(refused(vec![vec![]], 1).contains("without its number"));
+        assert_eq!(in_insert_order(vec![], 0).ok(), Some(vec![]));
+    }
 
     #[test]
     fn pending_sets_the_flag_unless_settled_ok() {

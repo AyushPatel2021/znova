@@ -20,12 +20,14 @@ fn ins() -> Insert {
 
 #[test]
 fn inserts() {
-    let s = insert(&ins()).unwrap();
+    let mut q = ins();
+    q.returning.clear();
+    let s = insert(&q).unwrap();
     assert_eq!(
         s.sql,
         concat!(
             r#"INSERT INTO "demo_item" ("tenant_id", "name", "amount") VALUES ($1::int8, $2::text, $3::numeric),"#,
-            r#" ($1::int8, $4::text, NULL) RETURNING "id", "version""#
+            r#" ($1::int8, $4::text, NULL)"#
         )
     );
     assert_eq!(s.params.len(), 4);
@@ -36,6 +38,69 @@ fn inserts() {
     assert_eq!(
         insert(&q).unwrap().sql,
         r#"INSERT INTO "demo_item" ("tenant_id") VALUES ($1::int8), ($1::int8)"#
+    );
+}
+
+#[test]
+fn inserts_with_returning_number_their_rows() {
+    // Postgres does not document the order of RETURNING rows: each row comes back with its number.
+    let s = insert(&ins()).unwrap();
+    assert_eq!(
+        s.sql,
+        concat!(
+            r#"MERGE INTO "demo_item" USING (VALUES (1::int8, $2::text, $3::numeric), (2::int8, $4::text, NULL))"#,
+            r#" AS "zn$rows" ("zn$n", "name", "amount") ON FALSE WHEN NOT MATCHED THEN INSERT"#,
+            r#" ("tenant_id", "name", "amount") VALUES ($1::int8, "zn$rows"."name", "zn$rows"."amount")"#,
+            r#" RETURNING "zn$rows"."zn$n", "demo_item"."id", "demo_item"."version""#
+        )
+    );
+    assert_eq!(s.params.len(), 4);
+    // A column NULL in every row is inserted as NULL, never as a text-typed VALUES column.
+    let mut q = ins();
+    q.rows[0][1] = None;
+    assert_eq!(
+        insert(&q).unwrap().sql,
+        concat!(
+            r#"MERGE INTO "demo_item" USING (VALUES (1::int8, $2::text), (2::int8, $3::text))"#,
+            r#" AS "zn$rows" ("zn$n", "name") ON FALSE WHEN NOT MATCHED THEN INSERT"#,
+            r#" ("tenant_id", "name", "amount") VALUES ($1::int8, "zn$rows"."name", NULL)"#,
+            r#" RETURNING "zn$rows"."zn$n", "demo_item"."id", "demo_item"."version""#
+        )
+    );
+    // No columns at all: only the numbers.
+    let mut q = ins();
+    q.columns.clear();
+    q.rows = vec![vec![], vec![]];
+    assert_eq!(
+        insert(&q).unwrap().sql,
+        concat!(
+            r#"MERGE INTO "demo_item" USING (VALUES (1::int8), (2::int8)) AS "zn$rows" ("zn$n") ON FALSE"#,
+            r#" WHEN NOT MATCHED THEN INSERT ("tenant_id") VALUES ($1::int8)"#,
+            r#" RETURNING "zn$rows"."zn$n", "demo_item"."id", "demo_item"."version""#
+        )
+    );
+}
+
+#[test]
+fn a_single_row_insert_with_returning_stays_a_plain_insert() {
+    // One row has only one order: no MERGE, the number is the constant 1.
+    let mut q = ins();
+    q.rows.truncate(1);
+    let s = insert(&q).unwrap();
+    assert_eq!(
+        s.sql,
+        concat!(
+            r#"INSERT INTO "demo_item" ("tenant_id", "name", "amount") VALUES ($1::int8, $2::text, $3::numeric)"#,
+            r#" RETURNING 1::int8 AS "zn$n", "id", "version""#
+        )
+    );
+    assert_eq!(s.params.len(), 3);
+    let mut q = ins();
+    q.columns.clear();
+    q.rows = vec![vec![]];
+    assert_eq!(
+        insert(&q).unwrap().sql,
+        r#"INSERT INTO "demo_item" ("tenant_id") VALUES ($1::int8) RETURNING 1::int8 AS "zn$n", "id", "version""#
     );
 }
 
