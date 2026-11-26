@@ -1,0 +1,228 @@
+//! Redirects are never followed by the HTTP layer: each one is turned into a new request here and goes
+//! through every check again (destination, DNS, blocked ranges) as if the caller had sent it.
+
+use std::fmt;
+
+use crate::destination::Destination;
+use crate::error::{EgressError, RedirectProblem};
+use crate::request::{Body, HeaderValue, Method, header_names};
+use crate::target::Target;
+
+/// Header names dropped on a redirect to another origin even when the caller sent them as plain
+/// values: they carry credentials by definition.
+const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "cookie", "proxy-authorization"];
+
+/// The statuses that redirect.
+pub(crate) fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// What the next request of a redirect chain sends.
+pub(crate) struct Hop {
+    pub(crate) target: Target,
+    pub(crate) destination: Destination,
+    pub(crate) method: Method,
+    pub(crate) headers: Vec<(String, HeaderValue)>,
+    pub(crate) body: Option<Body>,
+}
+
+impl Hop {
+    /// The request that answers a redirect `status` with `location` (`None`: no `Location` header,
+    /// `Some(Err(()))`: one that is not text).
+    ///
+    /// 303, and 301 or 302 after a `POST`, continue as a body-less `GET` (a `HEAD` stays a `HEAD`);
+    /// 307 and 308 repeat the method and body. Leaving the origin drops every sensitive header and
+    /// the credential headers.
+    pub(crate) fn redirected(
+        self,
+        status: u16,
+        location: Option<Result<&str, ()>>,
+    ) -> Result<Self, EgressError> {
+        let origin = self.target.origin.to_string();
+        let bad = |problem| EgressError::BadRedirect {
+            origin: origin.clone(),
+            problem,
+        };
+        let location = location
+            .ok_or_else(|| bad(RedirectProblem::NoLocation))?
+            .map_err(|()| bad(RedirectProblem::BadLocation))?;
+        let next = self.target.join(location).map_err(|e| match e {
+            EgressError::InvalidUrl(_) => bad(RedirectProblem::BadLocation),
+            other => other,
+        })?;
+        let to_get = match status {
+            303 => self.method != Method::Head,
+            301 | 302 => self.method == Method::Post,
+            _ => false,
+        };
+        let (method, body) = if to_get {
+            (Method::Get, None)
+        } else {
+            (self.method, self.body)
+        };
+        let mut headers = self.headers;
+        if next.origin != self.target.origin {
+            headers.retain(|(name, value)| {
+                !value.is_sensitive() && !CREDENTIAL_HEADERS.contains(&name.as_str())
+            });
+        }
+        let destination = self.destination.after_redirect(&next);
+        Ok(Self {
+            target: next,
+            destination,
+            method,
+            headers,
+            body,
+        })
+    }
+}
+
+impl fmt::Debug for Hop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Like `Request`: the origin, header names and body size only.
+        f.debug_struct("Hop")
+            .field("target", &self.target)
+            .field("destination", &self.destination)
+            .field("method", &self.method)
+            .field("headers", &header_names(&self.headers))
+            .field("body", &self.body)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::destination::Operator;
+
+    fn hop(url: &str, method: Method, destination: Destination) -> Hop {
+        Hop {
+            target: Target::parse(url).unwrap(),
+            destination,
+            method,
+            headers: vec![
+                ("authorization".to_owned(), HeaderValue::plain("Basic x")),
+                ("x-api-key".to_owned(), HeaderValue::sensitive("k")),
+                ("cookie".to_owned(), HeaderValue::plain("c=1")),
+                ("accept".to_owned(), HeaderValue::plain("application/json")),
+            ],
+            body: Some(Body {
+                content_type: "application/json".to_owned(),
+                bytes: b"{}".to_vec(),
+            }),
+        }
+    }
+
+    fn names(h: &Hop) -> Vec<&str> {
+        h.headers.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    #[test]
+    fn redirect_statuses() {
+        for s in [301, 302, 303, 307, 308] {
+            assert!(is_redirect(s));
+        }
+        for s in [200, 300, 304, 305, 306, 309, 400] {
+            assert!(!is_redirect(s));
+        }
+    }
+
+    #[test]
+    fn same_origin_keeps_every_header() {
+        let h = hop("https://a.test/x", Method::Get, Destination::Public);
+        let next = h.redirected(302, Some(Ok("/y"))).unwrap();
+        assert_eq!(
+            names(&next),
+            ["authorization", "x-api-key", "cookie", "accept"]
+        );
+        assert_eq!(next.target.path, "/y");
+    }
+
+    #[test]
+    fn another_origin_drops_secrets_and_credentials() {
+        let h = hop("https://a.test/x", Method::Get, Destination::Public);
+        let next = h.redirected(307, Some(Ok("https://b.test/y"))).unwrap();
+        assert_eq!(names(&next), ["accept"]);
+        // Another port is another origin too.
+        let h = hop("https://a.test/x", Method::Get, Destination::Public);
+        let next = h
+            .redirected(308, Some(Ok("https://a.test:8443/y")))
+            .unwrap();
+        assert_eq!(names(&next), ["accept"]);
+    }
+
+    #[test]
+    fn methods_follow_the_status() {
+        let cases = [
+            (301, Method::Post, Method::Get, false),
+            (302, Method::Post, Method::Get, false),
+            (301, Method::Put, Method::Put, true),
+            (303, Method::Put, Method::Get, false),
+            (303, Method::Head, Method::Head, true),
+            (307, Method::Post, Method::Post, true),
+            (308, Method::Delete, Method::Delete, true),
+        ];
+        for (status, from, to, keeps_body) in cases {
+            let next = hop("https://a.test/x", from, Destination::Public)
+                .redirected(status, Some(Ok("/y")))
+                .unwrap();
+            assert_eq!(next.method, to, "{status} {from:?}");
+            assert_eq!(next.body.is_some(), keeps_body, "{status} {from:?}");
+        }
+    }
+
+    #[test]
+    fn bad_locations_are_refused() {
+        let code = |loc: Option<Result<&str, ()>>| {
+            hop("https://a.test/x", Method::Get, Destination::Public)
+                .redirected(302, loc)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert!(code(None).starts_with("ZN-G817"));
+        assert!(code(Some(Err(()))).starts_with("ZN-G817"));
+        assert!(code(Some(Ok("https://u:p@b.test/"))).starts_with("ZN-G817"));
+        assert!(code(Some(Ok("gopher://b.test/"))).starts_with("ZN-G802"));
+    }
+
+    #[test]
+    fn leaving_an_operator_makes_the_next_hop_public() {
+        let op = Destination::Operator(Operator::new("http://s3.internal:9000").unwrap());
+        let next = hop("http://s3.internal:9000/a", Method::Get, op.clone())
+            .redirected(302, Some(Ok("/b")))
+            .unwrap();
+        assert_eq!(next.destination.label(), "operator");
+        let next = hop("http://s3.internal:9000/a", Method::Get, op)
+            .redirected(302, Some(Ok("http://127.0.0.1/")))
+            .unwrap();
+        assert_eq!(next.destination.label(), "public");
+        // The public destination then refuses plain HTTP before anything is resolved.
+        assert_eq!(
+            next.destination.admit(&next.target).err().unwrap().code(),
+            "ZN-G802"
+        );
+    }
+
+    #[test]
+    fn debug_shows_the_origin_and_header_names_only() {
+        let h = hop(
+            "https://a.test/hook?token=canary-q",
+            Method::Post,
+            Destination::Public,
+        );
+        let debug = format!("{h:?}");
+        for hidden in ["canary-q", "token", "/hook", "Basic", "c=1"] {
+            assert!(!debug.contains(hidden), "{hidden} in {debug}");
+        }
+        assert!(
+            debug.contains(r#"Target { origin: "https://a.test", .. }"#),
+            "{debug}"
+        );
+        assert!(
+            debug.contains(r#"headers: ["authorization", "x-api-key", "cookie", "accept"]"#),
+            "{debug}"
+        );
+        assert!(debug.contains("len: 2"), "{debug}");
+    }
+}

@@ -29,6 +29,14 @@ UNSAFE_CODE = re.compile(r"\bunsafe\s*(\{|\(|fn\b|impl\b|trait\b|extern\b)|\b(al
 RUST_NOISE = re.compile(r"//[^\n]*|/\*.*?\*/|\b[bc]?r(#*)\".*?\"\1|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])'", re.S)
 # zn-runtime's own lint table: the workspace lints with these overrides, nothing else.
 UNSAFE_CRATE_LINTS = {"rust": {"unsafe_code": "deny"}, "clippy": {"undocumented_unsafe_blocks": "deny"}}
+# CLAUDE.md rule 12: only zn-egress opens outbound connections or resolves names. Besides the four named
+# in the rule (TcpStream::connect, lookup_host, hyper_util::client, reqwest) this refuses their direct
+# equivalents: std's to_socket_addrs (a DNS lookup), tokio's TcpSocket and UdpSocket, and hyper's client
+# module. Listening (TcpListener) is not egress. The database connection is opened inside tokio-postgres,
+# behind zn-sql, not in our source: deny.toml keeps that crate to zn-sql, so no exemption is needed here.
+EGRESS_DIR = "crates/zn-egress/"
+EGRESS_CODE = re.compile(r"\bTcpStream\s*::\s*connect\w*|\blookup_host\b|\bto_socket_addrs\b|\bTcpSocket\b"
+                         r"|\bUdpSocket\b|\bhyper_util\s*::\s*client\b|\bhyper\s*::\s*client\b|\breqwest\b")
 
 
 def git(*args: str, cwd: Path) -> str:
@@ -172,7 +180,8 @@ def check_unsafe(files: list[str], cwd: Path) -> list[str]:
 
 def run(cwd: Path, staged: bool) -> list[str]:
     files = git("ls-files", cwd=cwd).splitlines()
-    return check_config(files, cwd) + check_docs(files, cwd, staged) + check_unsafe(files, cwd)
+    return (check_config(files, cwd) + check_docs(files, cwd, staged) + check_unsafe(files, cwd)
+            + check_egress(files, cwd))
 
 
 def self_test() -> None:
@@ -181,7 +190,7 @@ def self_test() -> None:
         "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.0"\n',
         ".nvmrc": "26.13.1\n",
         "docs/error-codes.md": "| ZN-E101 | x |\n",
-        "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n",
+        "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n",
         "DEPENDENCIES.md": "| serde | crates.io |\n",
         "Cargo.toml": '[workspace]\nmembers = ["crates/*", "tools/zn-t/"]\n\n'
                       '[workspace.dependencies]\nserde = "1"\n\n[workspace.lints.rust]\nunsafe_code = "forbid"\n'
@@ -198,6 +207,10 @@ def self_test() -> None:
                                         'undocumented_unsafe_blocks = "deny"\n',
         UNSAFE_FILE: "#![allow(unsafe_code)]\nfn f() { unsafe { g() } }\n",
         ".github/workflows/ci.yml": "steps:\n  - uses: actions/checkout@" + "a" * 40 + "\n",
+        "crates/zn-egress/Cargo.toml": '[package]\nname = "zn-egress"\n\n[lints]\nworkspace = true\n',
+        "crates/zn-egress/src/lib.rs": "use tokio::net::lookup_host;\nfn c() { TcpStream::connect(a); }\n",
+        "crates/zn-a/src/serve.rs": "// TcpStream::connect in a comment\nfn s() { let l = TcpListener::bind(a); "
+                                    "let t = \"lookup_host reqwest\"; let my_lookup_hosts = 1; }\n",
     }
     bad = {
         ".cargo/config.toml": "",
@@ -218,6 +231,11 @@ def self_test() -> None:
                                      "fn t() { let c = cr\"\\\"; unsafe { g() } }\n",
         "crates/zn-runtime/src/lib.rs": "unsafe impl Send for X {}\n",
         "crates/zn-runtime/Cargo.toml": '[package]\nname = "zn-runtime"\n\n[lints.rust]\nunsafe_code = "allow"\n',
+        "crates/zn-a/src/net.rs": "use tokio::net::lookup_host;\nfn f() { TcpStream::connect(a) }\n"
+                                  "use hyper_util::client::legacy;\nuse reqwest::Client;\n"
+                                  "fn g() { (h, 1).to_socket_addrs() }\nfn h() { TcpStream\n    ::connect_timeout(a, t) }\n"
+                                  "use tokio::net::{TcpSocket, UdpSocket};\nuse hyper::client::conn;\n",
+        "crates/zn-a/tests/helper.rs": "fn t() { std::net::TcpStream::connect(a) }\n",
     }
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -242,9 +260,29 @@ def self_test() -> None:
                          "zn-t/src/main.rs:1: unsafe",
                          "zn-t/Cargo.toml: needs [lints]", "member 'tools/gone'",
                          "zn-runtime/src/lib.rs:1: unsafe", "zn-b/Cargo.toml: needs [lints]",
-                         "zn-runtime/Cargo.toml: [lints] must equal"):
+                         "zn-runtime/Cargo.toml: [lints] must equal",
+                         "net.rs:1: outbound network (lookup_host)", "net.rs:2: outbound network (TcpStream::connect)",
+                         "net.rs:3: outbound network (hyper_util::client)", "net.rs:4: outbound network (reqwest)",
+                         "net.rs:5: outbound network (to_socket_addrs)",
+                         "net.rs:6: outbound network (TcpStream ::connect_timeout)",
+                         "net.rs:8: outbound network (TcpSocket)", "net.rs:8: outbound network (UdpSocket)",
+                         "net.rs:9: outbound network (hyper::client)",
+                         "zn-a/tests/helper.rs:1: outbound network"):
             assert expected in found, f"self-test: no error mentioning {expected!r} in:\n{found}"
     print("check_repo self-test passed")
+
+
+def check_egress(files: list[str], cwd: Path) -> list[str]:
+    crates, _ = rust_crates(files, cwd)
+    errors = []
+    for f in files:
+        if f.endswith(".rs") and not f.startswith(EGRESS_DIR) and any(f.startswith(f"{d}/") for d in crates):
+            code = RUST_NOISE.sub(lambda m: " " + "\n" * m.group(0).count("\n"), read(f, cwd) or "")
+            for m in EGRESS_CODE.finditer(code):
+                n = code.count("\n", 0, m.start()) + 1
+                errors.append(f"{f}:{n}: outbound network ({' '.join(m.group(0).split())}) is allowed only in "
+                              f"{EGRESS_DIR} (CLAUDE.md rule 12)")
+    return errors
 
 
 def main() -> int:

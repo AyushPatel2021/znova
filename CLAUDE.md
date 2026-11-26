@@ -136,7 +136,9 @@ Enforced now:
   packages in `docs/structure.md`, `docs/status.md` touched when files are added or removed), and rule 13
   (`unsafe` only in `crates/zn-runtime/src/quickjs/raw.rs`, scanned across lines in every workspace member
   read from `Cargo.toml`; every other crate uses the workspace lints;
-  zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`).
+  zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`), and rule
+  12 (`TcpStream::connect`, `lookup_host`, `to_socket_addrs`, `TcpSocket`, `UdpSocket`, `hyper::client`,
+  `hyper_util::client` and `reqwest` only in `crates/zn-egress`, scanned the same way).
 - Modules (CI): every module in `modules/` builds with `zn-build --frozen` and matches its committed
   `dist/`; `zn check` passes over all of them (`crates/zn-engine/tests/modules.rs`, and through the
   `zn` CLI in `crates/zn-cli/tests/modules.rs`), and so does `zn test` (every module's logic tests in

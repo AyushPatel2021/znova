@@ -87,7 +87,13 @@ znova/
                                   completion, retry with backoff, dead letter, timeout, panic left to
                                   its lease), schedule `tick`, the queue migration, the framework sweep
                                   and `purge`; all SQL in `zn_sql::queue`
-    zn-egress/                  ○ the only outbound HTTP client (SSRF guard, secret handles)
+    zn-egress/                  ● the only outbound network path: `Egress::send` to a `Destination`
+                                  (`Public`: https only, DNS once, every answer checked against the
+                                  blocked ranges in `ranges.rs`, pinned connect, certificate for the
+                                  name; `Operator`: a deployment endpoint, may be private), redirects
+                                  re-checked by hand, `Limits` (timeouts, body cap, content types),
+                                  `connect_checked` for SMTP, logs by origin only; the only crate with
+                                  hyper's client, rustls and the DNS lookup (deny.toml, check_repo)
     zn-auth/                    ● Principal, passwords (Argon2id), sessions, lockout per client network
                                   plus backstop, sign-in limiter, `zn_credential`/`zn_session`/
                                   `zn_login_failure` migrations, `http` (the only module with

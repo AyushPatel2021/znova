@@ -15,6 +15,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-L6xx` | module logic (`zn-runtime`); each code also has an engine-neutral `logic.*` name |
 | `ZN-C7xx` | the `zn` command line (`zn-cli`) |
 | `ZN-J7xx` | background jobs and schedules (`zn-jobs`) |
+| `ZN-G8xx` | outbound network (`zn-egress`, `G801`-`G839`); `G840`-`G869` are kept for tenant secrets |
 
 | Code | Meaning | Fix |
 |---|---|---|
@@ -270,3 +271,23 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-J705` | The job reached the end of its lease (less a margin) and was stopped; its transaction was dropped and its statements ended. | Split the work into smaller jobs or raise the lease. |
 | `ZN-J706` | The handler panicked; the job is retried once its lease runs out. | A bug in the handler: fix the panic. |
 | `ZN-J707` | A job's kind and principal do not match: `zn.*` kinds run as the framework only, and the framework runs no other kind. Refused at enqueue; a row holding one anyway is buried. | A bug in the code that enqueued it: give framework work a `zn.*` kind and run module work as a user or role. |
+| `ZN-G801` | Egress: the URL cannot be used: not absolute, a user name or password in it, an invalid host, port 0, or an operator endpoint that is more than an origin. Messages never show the path or query. | Send an absolute `https://host/path` URL without credentials in it; configure operator endpoints as `scheme://host:port`. |
+| `ZN-G802` | Egress: the scheme is not allowed: a public destination (and every redirect it follows) is `https` only; only `http` and `https` exist. | Use `https`; a plain-HTTP endpoint must be an operator endpoint from the deployment configuration. |
+| `ZN-G803` | Egress: the host is, or resolves to, an address in a blocked range (private, loopback, link-local and cloud metadata, documentation, multicast, reserved, and the IPv4 inside mapped, SIIT, NAT64 and 6to4 forms; docs/decisions.md "Egress"). One blocked answer refuses the whole name. Nothing was sent. | Use a public host. An internal service the deployment owns is an operator endpoint. |
+| `ZN-G804` | Egress: the name did not resolve, or resolved to no address. | Check the host name and the DNS of the server. |
+| `ZN-G805` | Egress: no checked address accepted the TCP connection (the message carries the error kind, such as refused). | Check that the service is up and reachable from the server. |
+| `ZN-G806` | Egress: resolving, connecting and the TLS handshake took longer than the connect timeout. | Retry later, or raise `Limits::connect` for a slow endpoint. |
+| `ZN-G807` | Egress: the TLS handshake failed, for example a certificate that is expired, self-signed or not valid for the host name. | Fix the endpoint's certificate; an internal CA belongs on an operator endpoint (`Operator::trust_only`). |
+| `ZN-G808` | Egress: the host is not a name TLS can verify a certificate for. | Use a valid DNS name or an address literal. |
+| `ZN-G809` | Egress: a request header name or value is invalid (control characters, line breaks); the value is never shown. | Send header values of visible text. |
+| `ZN-G810` | Egress: a request header only the egress layer sets (`host`, `content-length`, `content-type`, `transfer-encoding`, the connection and proxy headers). | Leave it out; the body's content type is given with `Request::body`. |
+| `ZN-G811` | Egress: the HTTP exchange failed: the connection closed early, the response is malformed, or its head is over 64 KiB or 100 headers. | Retry later; a persisting error is the endpoint's fault. |
+| `ZN-G812` | Egress: the server sent nothing for longer than the read timeout, waiting for the response head or the next part of the body. | Retry later, or raise `Limits::read` for a slow endpoint. |
+| `ZN-G813` | Egress: the whole request, redirects included, took longer than the total timeout. | Retry later, or raise `Limits::total`. |
+| `ZN-G814` | Egress: the response body is larger than the cap (declared by `Content-Length`, or counted as it arrives). | Ask for less (paging, ranges), or raise `Limits::max_body` (at most 256 MiB). |
+| `ZN-G815` | Egress: the response's content type is missing or not in the request's allowed list (`Limits::any_content_type` accepts any, or none); the message carries the status. | Allow the type with `Limits::content_types` when it is expected. |
+| `ZN-G816` | Egress: the endpoint redirected more times than the limit (at most 3). | Call the final URL directly. |
+| `ZN-G817` | Egress: a redirect without a `Location`, or with one that is not a valid URL reference. | The endpoint's fault; call the final URL directly. |
+| `ZN-G818` | Egress: an operator request (or `connect_checked`) whose origin, host or port is not the operator endpoint's. | Send operator requests only to the configured endpoint; anything else is a public destination. |
+| `ZN-G819` | Egress: a request limit is out of range (named in the message): zero timeouts, connect or read above total, a body cap of 0 or above 256 MiB, more than 3 redirects, an empty or malformed content-type list. | Fix the named limit. |
+| `ZN-G820` | Egress: TLS cannot be set up: the system's root certificates cannot be loaded, or an operator CA certificate is missing or invalid. | Install the system CA bundle (`ca-certificates`) in the image; give `Operator::trust_only` PEM `CERTIFICATE` blocks. |

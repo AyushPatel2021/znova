@@ -1208,6 +1208,76 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   one access path (CLAUDE.md rule 9). The token can do more than set the password until zn-auth has
   a setup-only scope (follow-up in `docs/status.md`).
 
+### 7.2 Egress (batch D)
+
+`zn-egress` is the only outbound network path (CLAUDE.md rule 12): webhooks, AI providers, object
+storage, mail relays and every later caller go through it. Codes `ZN-G801`-`ZN-G839`.
+
+- **Two destinations.** `Destination::Public` is any URL a tenant, a module or a user supplied:
+  `https` only (redirects included), never an address in a blocked range. `Destination::Operator` is an
+  endpoint from the deployment's own configuration (object storage, an SMTP relay), given as an origin
+  only: it may be private or plain HTTP, but a request must stay on that origin (`ZN-G818`), and it may
+  trust only its own CA (`Operator::trust_only`, an internal CA) instead of the system roots. Nothing
+  built from tenant input may become an operator destination. Reason: the deployment owns its
+  internal services; nothing else may reach them.
+- **Resolve once, check every answer, pin.** A name is resolved once per connection
+  (`tokio::net::lookup_host`, or a `Resolve` implementation whose answers get the same checks); every
+  answer is checked on its parsed address and one blocked answer refuses the whole name (`ZN-G803`),
+  so a name answering one public and one private address cannot be raced to the private one. The
+  connection goes to a checked address and TLS verifies the certificate for the name (SNI), so a
+  second lookup (DNS rebinding) never happens. Address literals are checked without DNS; odd numeric
+  forms (`2130706433`, `0x7f.1`) do not parse as addresses, go to DNS, and their answers are checked.
+- **Blocked ranges** (`crates/zn-egress/src/ranges.rs`): IPv4 0/8, 10/8, 100.64/10, 127/8,
+  169.254/16 (link-local, cloud metadata), 172.16/12, 192.0.0/24, 192.0.2/24, 192.88.99/24 (deprecated
+  6to4 relay), 192.168/16, 198.18/15, 198.51.100/24, 203.0.113/24, 224/4, 240/4 (with broadcast); IPv6
+  ::/96 (unspecified, loopback and the deprecated IPv4-compatible form), 64:ff9b:1::/48 (local-use
+  NAT64), 100::/64, 2001::/23 (IETF protocol assignments: Teredo 2001::/32, which tunnels to an
+  address we cannot check, benchmarking 2001:2::/48, ORCHID 2001:10::/28 and 2001:20::/28),
+  2001:db8::/32 and 3fff::/20 (documentation), 5f00::/16 (SRv6 SIDs), fc00::/7, fe80::/10, fec0::/10
+  (deprecated site-local), ff00::/8; and the IPv4 inside ::ffff:0:0/96 (mapped), ::ffff:0:0:0/96 (SIIT
+  translated), 64:ff9b::/96 (NAT64) and 2002::/16 (6to4) is judged by the IPv4 table. The additions to
+  the batch D plan's list (192.88.99/24, all of ::/96, 64:ff9b:1::/48, 2001::/23, 3fff::/20,
+  5f00::/16, fec0::/10, the SIIT form) are ranges no public service is reached through.
+- **Redirects by hand.** The HTTP layer never follows a redirect: each one is a new request through
+  every check above, at most 3 (`Limits::redirects`, 0 returns the redirect as is, more is
+  `ZN-G816`). 303, and 301/302 after a `POST`, continue as a body-less `GET`; 307/308 repeat method
+  and body. A redirect to another origin (scheme, host or port) drops every sensitive header and the
+  `authorization`, `cookie` and `proxy-authorization` headers; leaving an operator's origin makes the
+  next hop public.
+- **Limits per request** (`Limits`, defaults): connect 10 s (DNS, TCP and TLS), read 30 s (the wait
+  for the head and for each part of the body), total 60 s (all hops), body cap 10 MiB (at most
+  256 MiB; a declared `Content-Length` over the cap is refused before reading), `application/json`
+  only (`content_types`, or `any_content_type` for byte downloads, which also takes a response
+  without one); a missing or other type is `ZN-G815` with the status. Response heads are capped at 64 KiB and 100 headers. `Accept-Encoding:
+  identity` unless the caller asks otherwise: nothing decompresses, the cap counts what arrives.
+- **Headers.** `host`, `content-length`, `content-type` (given with the body), `transfer-encoding`,
+  the connection headers and `proxy-authorization` are set only by egress (`ZN-G810`), so a caller
+  cannot smuggle a request or pick another virtual host. `HeaderValue::sensitive` marks a token: never
+  logged, hidden from `Debug`, dropped across origins. Stored secrets (the zn-secret slice, waiting on
+  owner question O2) join as another `HeaderValue` constructor (a secret reference with a template
+  such as `Bearer {{secret}}`, opened only at send time), so callers do not change.
+- **No proxy, no pool, HTTP/1.1.** No setting is read from the environment (no `HTTPS_PROXY`). Every
+  request opens its own connection to its pinned address: a pool would reuse a connection made for an
+  earlier resolution. HTTP/1.1 only (ALPN `http/1.1`); HTTP/2 and a pool keyed by checked address come
+  when a measured caller needs them.
+- **Other protocols.** `Egress::connect_checked(destination, host, port, timeout)` returns a TCP
+  connection to a checked address with the host for the TLS name check (SMTP; an operator destination
+  accepts only its own host and port).
+- **Logs** carry the origin, destination kind, status, body bytes and milliseconds of each hop, or the
+  error code; never a path, query string, header or body. Error messages and `Debug` output
+  (`Request`, its redirect hops and parsed URLs show the origin, header names and body size) follow the
+  same rule. A sensitive header sent to a plain-http operator origin logs a warning (origin only).
+- **Gates.** deny.toml lets only zn-egress depend on hyper's client side, hyper-util, rustls,
+  tokio-rustls and rustls-platform-verifier (their upstream crates excepted), lets only tokio and
+  tokio-postgres use socket2, and bans reqwest, ureq, isahc, curl, attohttpc, surf and
+  hickory-resolver;
+  `tools/check_repo.py` refuses `TcpStream::connect`, `lookup_host`, `hyper_util::client` and
+  `reqwest` in Rust code outside `crates/zn-egress`.
+- **Why hyper's connection API, not a client crate.** reqwest and hyper-util's legacy client each bring
+  their own DNS, connector, pool and proxy handling, all of which egress must replace or switch off;
+  what remains is `hyper::client::conn::http1` over a socket we opened, which is what egress uses
+  (hyper-util only for its tokio IO adapter).
+
 ## 8. Operations
 
 - Packaging: one glibc binary (x86_64, aarch64) with the client embedded; hardened minimal container base.
@@ -1268,6 +1338,7 @@ Settled by this review:
 | Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register |
 | axum in zn-auth | axum types may appear in `zn-server` and in `zn_auth::http` only (the framework's HTTP layer), so sign-in and session middleware live next to the code they guard. `deny.toml` allows axum only in `zn-auth` and `zn-server`, and argon2, sha2, base64 and getrandom only in `zn-auth` plus the upstream crate that already depends on each (`postgres-protocol` for sha2 and base64, `rand` for getrandom) |
 | `tracing`, `tracing-subscriber` | Logs to stderr now; the OpenTelemetry export (section 8) plugs into the same subscriber later |
+| Outbound HTTP and TLS (batch D) | `hyper` 1.12 client connections (no pool, connector or proxy) plus `hyper-util` for the tokio adapter; `rustls` 0.23 with the `aws-lc-rs` provider (also rustls', object stores' and mail clients' default, post-quantum key exchange, and the AEAD and HMAC later crates need) through `tokio-rustls`; `rustls-platform-verifier` for the system roots. All only in `zn-egress` (section 7.2). Rejected: `reqwest` (banned: its DNS, pool, proxy and redirect handling would all be switched off), `webpki-roots` (licence not on the allowlist; the system roots are used), `hickory-resolver` (`lookup_host` plus our own checks suffice), `ring` (no release for 20 months). `rcgen` makes test certificates at test time, so no key is committed |
 
 ## 11. Open items
 

@@ -34,10 +34,16 @@ deny = [
   { crate = "native-tls", reason = "rustls is the only TLS stack" },
   { crate = "sqlx", reason = "one database driver: tokio-postgres behind zn-sql" },
   { crate = "deno_core", reason = "decided against: docs/decisions.md section 2.1" },
+  { crate = "reqwest", reason = "zn-egress uses hyper's client connection directly: docs/decisions.md \"Egress\"" },
+  { crate = "ureq", reason = "all outbound HTTP goes through zn-egress: docs/decisions.md \"Egress\"" },
+  { crate = "isahc", reason = "all outbound HTTP goes through zn-egress: docs/decisions.md \"Egress\"" },
+  { crate = "curl", reason = "all outbound HTTP goes through zn-egress: docs/decisions.md \"Egress\"" },
+  { crate = "attohttpc", reason = "all outbound HTTP goes through zn-egress: docs/decisions.md \"Egress\"" },
+  { crate = "surf", reason = "all outbound HTTP goes through zn-egress: docs/decisions.md \"Egress\"" },
+  { crate = "hickory-resolver", reason = "zn-egress resolves once with the system resolver and checks every answer: docs/decisions.md \"Egress\"" },
   # Third-party crates are reachable only through their zn-* wrapper. Rules for wrappers that do not
   # exist yet warn as unused; they still ban the crate everywhere else, so keep them.
   { crate = "tokio-postgres", wrappers = ["zn-sql"] },
-  { crate = "reqwest", wrappers = ["zn-egress"] },
   { crate = "object_store", wrappers = ["zn-files"] },
   { crate = "rmcp", wrappers = ["zn-ai"] },
   { crate = "rquickjs", wrappers = ["zn-runtime"] },
@@ -49,6 +55,19 @@ deny = [
   { crate = "base64", wrappers = ["zn-auth", "postgres-protocol"] },
   { crate = "getrandom", wrappers = ["zn-auth", "rand"] },
   { crate = "tracing-subscriber", wrappers = ["zn-server"] },
+  # Outbound network (CLAUDE.md rule 12, docs/decisions.md "Egress"): only zn-egress opens connections.
+  # axum and hyper-util are the upstream crates that already depend on hyper (the server side); rustls'
+  # own helpers depend on rustls; rcgen (test certificates) is a zn-egress dev-dependency.
+  { crate = "hyper", wrappers = ["zn-egress", "axum", "hyper-util"] },
+  { crate = "hyper-util", wrappers = ["zn-egress", "axum"] },
+  { crate = "rustls", wrappers = ["zn-egress", "tokio-rustls", "rustls-platform-verifier"] },
+  { crate = "tokio-rustls", wrappers = ["zn-egress"] },
+  { crate = "rustls-platform-verifier", wrappers = ["zn-egress"] },
+  { crate = "aws-lc-rs", wrappers = ["rustls", "rustls-webpki", "rcgen"] },
+  { crate = "rcgen", wrappers = ["zn-egress"] },
+  # Raw sockets: only the async runtime and the Postgres driver (behind zn-sql) use them. hyper-util is
+  # left out on purpose: only its unused legacy client would pull socket2 in.
+  { crate = "socket2", wrappers = ["tokio", "tokio-postgres"] },
 ]
 # rquickjs `allocator` and `rust-alloc` swap QuickJS-ng's allocator and silently disable the runtime memory
 # limit (docs/decisions.md section 2.1); the runtime crate re-exports both, so ban them in both crates.
