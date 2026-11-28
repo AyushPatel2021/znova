@@ -2,7 +2,7 @@
 //! one (a single host usually holds a whole /64, so per-address IPv6 limits would be free to dodge).
 //! IPv4-mapped IPv6 addresses count as their IPv4 address.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// A client network, already masked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,10 +30,79 @@ impl std::fmt::Display for Prefix {
     }
 }
 
+/// A network the sign-in limiter counts attempts against: the address masked to `len` bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Net {
+    addr: IpAddr,
+    len: u8,
+}
+
+/// The levels of an IPv4 client, finest first: the address, then its /24; each with how many times
+/// the per-network rate it allows.
+const V4_LEVELS: [(u8, u32); 2] = [(32, 1), (24, 16)];
+
+/// The levels of an IPv6 client, finest first: its /64 (one host), /56 (a usual customer
+/// allocation) and /48 (the largest usual end-site allocation, so the most one party plausibly
+/// holds). Coarser levels (an ISP's /32) are not capped: one customer could lock out every other.
+const V6_LEVELS: [(u8, u32); 3] = [(64, 1), (56, 4), (48, 16)];
+
+impl Net {
+    /// The networks `ip` is counted in, finest first, each with its share factor. IPv4-mapped IPv6
+    /// addresses count as their IPv4 address.
+    pub(crate) fn levels(ip: IpAddr) -> Vec<(Self, u32)> {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => V4_LEVELS
+                .iter()
+                .map(|&(len, factor)| {
+                    let masked = u32::from(v4) & mask32(len);
+                    (
+                        Self {
+                            addr: IpAddr::V4(Ipv4Addr::from(masked)),
+                            len,
+                        },
+                        factor,
+                    )
+                })
+                .collect(),
+            IpAddr::V6(v6) => V6_LEVELS
+                .iter()
+                .map(|&(len, factor)| {
+                    let masked = u128::from(v6) & mask128(len);
+                    (
+                        Self {
+                            addr: IpAddr::V6(Ipv6Addr::from(masked)),
+                            len,
+                        },
+                        factor,
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+impl std::fmt::Display for Net {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.len)
+    }
+}
+
+/// The leading `len` bits of an IPv4 address (`len` at most 32).
+fn mask32(len: u8) -> u32 {
+    u32::MAX
+        .checked_shl(32 - u32::from(len.min(32)))
+        .unwrap_or(0)
+}
+
+/// The leading `len` bits of an IPv6 address (`len` at most 128).
+fn mask128(len: u8) -> u128 {
+    u128::MAX
+        .checked_shl(128 - u32::from(len.min(128)))
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
-
     use super::*;
 
     #[test]
@@ -54,5 +123,38 @@ mod tests {
                 .len()
                 <= 64
         );
+    }
+
+    #[test]
+    fn networks_are_counted_at_every_level_finest_first() {
+        let shown = |ip: &str| -> Vec<String> {
+            Net::levels(ip.parse().expect("valid"))
+                .iter()
+                .map(|(n, f)| format!("{n} x{f}"))
+                .collect()
+        };
+        assert_eq!(shown("192.0.2.7"), ["192.0.2.7/32 x1", "192.0.2.0/24 x16"]);
+        assert_eq!(
+            shown("::ffff:192.0.2.7"),
+            ["192.0.2.7/32 x1", "192.0.2.0/24 x16"]
+        );
+        assert_eq!(
+            shown("2001:db8:1:2ff:aaaa::1"),
+            [
+                "2001:db8:1:2ff::/64 x1",
+                "2001:db8:1:200::/56 x4",
+                "2001:db8:1::/48 x16"
+            ]
+        );
+    }
+
+    #[test]
+    fn masks_cover_their_bounds() {
+        assert_eq!(mask32(0), 0);
+        assert_eq!(mask32(32), u32::MAX);
+        assert_eq!(mask32(24), 0xffff_ff00);
+        assert_eq!(mask128(0), 0);
+        assert_eq!(mask128(128), u128::MAX);
+        assert_eq!(mask128(64), !u128::from(u64::MAX));
     }
 }

@@ -2048,9 +2048,14 @@ dependencies = [
 name = "zn-sql"
 version = "0.1.0"
 dependencies = [
+ "rcgen",
+ "rustls",
+ "rustls-platform-verifier",
  "serde_json",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
+ "zn-egress",
  "zn-testkit",
 ]
 

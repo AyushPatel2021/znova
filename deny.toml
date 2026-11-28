@@ -57,14 +57,15 @@ deny = [
   { crate = "tracing-subscriber", wrappers = ["zn-server"] },
   # Outbound network (CLAUDE.md rule 12, docs/decisions.md "Egress"): only zn-egress opens connections.
   # axum and hyper-util are the upstream crates that already depend on hyper (the server side); rustls'
-  # own helpers depend on rustls; rcgen (test certificates) is a zn-egress dev-dependency.
+  # own helpers depend on rustls; rcgen (test certificates) is a dev-dependency of zn-egress and zn-sql.
   { crate = "hyper", wrappers = ["zn-egress", "axum", "hyper-util"] },
   { crate = "hyper-util", wrappers = ["zn-egress", "axum"] },
-  { crate = "rustls", wrappers = ["zn-egress", "tokio-rustls", "rustls-platform-verifier"] },
-  { crate = "tokio-rustls", wrappers = ["zn-egress"] },
-  { crate = "rustls-platform-verifier", wrappers = ["zn-egress"] },
+  # zn-sql: TLS to Postgres (docs/decisions.md "Database TLS"), the driver's connector; no HTTP.
+  { crate = "rustls", wrappers = ["zn-egress", "zn-sql", "tokio-rustls", "rustls-platform-verifier"] },
+  { crate = "tokio-rustls", wrappers = ["zn-egress", "zn-sql"] },
+  { crate = "rustls-platform-verifier", wrappers = ["zn-egress", "zn-sql"] },
   { crate = "aws-lc-rs", wrappers = ["rustls", "rustls-webpki", "rcgen"] },
-  { crate = "rcgen", wrappers = ["zn-egress"] },
+  { crate = "rcgen", wrappers = ["zn-egress", "zn-sql"] },
   # Raw sockets: only the async runtime and the Postgres driver (behind zn-sql) use them. hyper-util is
   # left out on purpose: only its unused legacy client would pull socket2 in.
   { crate = "socket2", wrappers = ["tokio", "tokio-postgres"] },

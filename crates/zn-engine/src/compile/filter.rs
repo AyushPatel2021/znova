@@ -10,7 +10,7 @@ use crate::check::names::list;
 use crate::filter::{Condition, CtxKey, Filter, FilterValue, Op};
 use crate::manifest::FieldKind;
 use crate::physical::{LINK_SOURCE, LINK_TARGET, SYSTEM_COLUMNS};
-use crate::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
+use crate::registry::{Field, Model, ModelRef, Operation, Registry, RoleSet, Storage};
 
 /// Most relations one path may cross (`a.b.c.d.e` crosses four).
 pub const MAX_HOPS: usize = 4;
@@ -228,13 +228,7 @@ impl<'a> Compiler<'a> {
         let field = match segment(self.reg, model, name, w.viewer()) {
             Segment::Broken => return Cond::False,
             Segment::Unknown => {
-                let valid = field_names(model);
-                self.error(
-                    code::UNKNOWN_FIELD,
-                    w.pat(),
-                    format!("{:?} has no field {name:?}", model.id),
-                    Some(format!("use one of: {valid}")),
-                );
+                self.unknown_field(model, name, w);
                 return Cond::False;
             }
             Segment::Hidden(f) => {
@@ -254,13 +248,10 @@ impl<'a> Compiler<'a> {
             }
             Segment::Field(f) => f,
         };
-        if field.secret && matches!(w.reader, Reader::Roles(_)) {
-            self.error(
-                code::NOT_READABLE,
-                w.pat(),
-                format!("{name:?} is secret and cannot be filtered on"),
-                None,
-            );
+        if let Reader::Roles(roles) = w.reader
+            && !caller_names(self.reg, field, roles, matches!(rest, [] | ["id"]))
+        {
+            self.unknown_field(model, name, w);
             return Cond::False;
         }
         if field.compute.as_ref().is_some_and(|k| !k.store) {
@@ -328,11 +319,11 @@ impl<'a> Compiler<'a> {
             return inner;
         };
         if !target.allows(roles, Operation::Read) {
-            let id = target.id.clone();
+            // Unreachable for callers (`caller_names` refused the path first); never names the model.
             self.error(
                 code::NOT_READABLE,
                 w.pat(),
-                format!("the path reaches {id:?}, which is not readable"),
+                "the path is not readable",
                 None,
             );
             return Cond::False;
@@ -498,4 +489,49 @@ fn names_user(v: &FilterValue) -> bool {
 /// value instead, `!=`, `not_in` and `not` would match rows (`not` renders `IS NOT TRUE`).
 fn no_user(negated: bool) -> Cond {
     if negated { Cond::True } else { Cond::False }
+}
+
+// ── What a caller may name (unreadable looks missing, CLAUDE.md rule 9) ──
+
+/// Whether a caller holding `roles` may name field `f` in a filter or sort, `leaf` when the path
+/// ends at it (or at its `id`). A secret field, and a relation into a model the caller cannot read
+/// (except a `ref` compared as a value, which compiles as if its target were empty), are answered
+/// exactly like a field that does not exist, so no error tells them apart.
+pub(crate) fn caller_names(reg: &Registry, f: &Field, roles: &RoleSet, leaf: bool) -> bool {
+    if f.secret {
+        return false;
+    }
+    let readable = f
+        .target
+        .and_then(|t| reg.get(t))
+        .is_none_or(|t| t.allows(roles, Operation::Read));
+    readable || (leaf && matches!(f.kind, FieldKind::Ref { .. }))
+}
+
+/// Names a caller holding `roles` may filter on and through on `model`, for fix texts: the system
+/// columns and every field [`caller_names`] lets it name anywhere in a path, stored. A field that
+/// looks missing never shows up here.
+pub(crate) fn caller_field_names(reg: &Registry, model: &Model, roles: &RoleSet) -> String {
+    let system = SYSTEM_COLUMNS.iter().copied().filter(|c| *c != "tenant_id");
+    let usable = model.fields().iter().filter(|f| {
+        caller_names(reg, f, roles, false) && f.compute.as_ref().is_none_or(|k| k.store)
+    });
+    list(usable.map(|f| f.name.as_str()).chain(system))
+}
+
+impl Compiler<'_> {
+    /// `ZN-F201` for `name` on `model`: the fix lists what the reader may use, so a caller's list
+    /// leaves out every field it may not name.
+    pub(crate) fn unknown_field(&mut self, model: &Model, name: &str, w: Walk<'_>) {
+        let valid = match w.reader {
+            Reader::Roles(roles) => caller_field_names(self.reg, model, roles),
+            Reader::Declared(_) => field_names(model),
+        };
+        self.error(
+            code::UNKNOWN_FIELD,
+            w.pat(),
+            format!("{:?} has no field {name:?}", model.id),
+            Some(format!("use one of: {valid}")),
+        );
+    }
 }

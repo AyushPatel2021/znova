@@ -12,9 +12,16 @@ workspace = true
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 tokio-postgres = { workspace = true }
+# TLS to Postgres (docs/decisions.md "Database TLS"); the same stack and provider as zn-egress.
+rustls = { workspace = true }
+rustls-platform-verifier = { workspace = true }
+tokio-rustls = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+rcgen = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
+# The TLS proxy of tests/tls.rs reaches the database through it (CLAUDE.md rule 12).
+zn-egress = { path = "../zn-egress" }
 zn-testkit = { path = "../zn-testkit" }
 
 [features]

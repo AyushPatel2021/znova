@@ -99,7 +99,8 @@ impl<S: PrincipalSource> Auth<S> {
     /// Validates `config` and computes the dummy hash (one hash's time).
     ///
     /// # Errors
-    /// `ZN-A518` invalid configuration, `ZN-A513`, `ZN-A516`.
+    /// `ZN-A518` invalid configuration, `ZN-A513`, `ZN-A516` (also when the limiter's digest key
+    /// cannot be drawn).
     pub fn new(db: Db, source: S, config: AuthConfig) -> Result<Self, AuthError> {
         config.validate()?;
         let hasher = Hasher::new(config.hash, config.hash_concurrency, config.hash_wait)?;
@@ -107,7 +108,7 @@ impl<S: PrincipalSource> Auth<S> {
             config.per_login,
             config.per_network,
             config.limiter_capacity,
-        );
+        )?;
         let names = Names::new().map_err(|_| AuthError::Config("table names"))?;
         let cache = Cache::new(
             time::span(config.principal_cache_ttl),

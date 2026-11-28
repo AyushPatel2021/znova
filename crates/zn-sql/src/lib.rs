@@ -19,8 +19,9 @@ mod param;
 pub mod query;
 pub mod queue;
 pub mod render;
+mod tls;
 
 pub use db::{Db, DbConfig, PoolRole, Row, Tx, block_on};
-pub use error::{DbError, RenderError};
+pub use error::{DbError, RenderError, TlsError};
 pub use ident::{Ident, IdentError};
 pub use render::{TENANT_POLICY_EXPR, TENANT_SETTING};

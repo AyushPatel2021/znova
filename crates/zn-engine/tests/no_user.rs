@@ -198,7 +198,8 @@ fn errors_are_still_reported() {
             Some(&json!(["api_token", "=", user()])),
         )
         .map_err(pairs);
-    assert_eq!(err, Err(vec![(code::NOT_READABLE, "/0".to_owned())]));
+    // A secret field looks missing to a caller.
+    assert_eq!(err, Err(vec![(code::UNKNOWN_FIELD, "/0".to_owned())]));
 }
 
 /// One row as the property check sees it.

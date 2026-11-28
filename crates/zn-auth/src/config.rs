@@ -39,9 +39,11 @@ pub struct AuthConfig {
     pub backoff_max: Duration,
     /// Sign-in attempts per `(tenant, login, client network)`.
     pub per_login: Rate,
-    /// Sign-in attempts per client network.
+    /// Sign-in attempts per client network (an IPv4 address, an IPv6 /64); its /24, or its /56 and
+    /// /48, allow a multiple of it (`crate::limiter`).
     pub per_network: Rate,
-    /// Most keys each rate-limit map holds.
+    /// Most keys each rate-limit map holds, at least `crate::limiter::MIN_CAPACITY` (4); a full map
+    /// evicts the least recently used.
     pub limiter_capacity: usize,
     /// How long a session's principal is served from memory after it was read (zero: never). Also the
     /// longest another process's revocation, password change or user change can go unseen here
@@ -116,7 +118,10 @@ impl AuthConfig {
             (self.backoff_max < Duration::from_secs(1), "backoff_max"),
             (self.per_login.burst == 0, "per_login"),
             (self.per_network.burst == 0, "per_network"),
-            (self.limiter_capacity == 0, "limiter_capacity"),
+            (
+                self.limiter_capacity < crate::limiter::MIN_CAPACITY,
+                "limiter_capacity",
+            ),
             (
                 self.principal_cache_ttl > PRINCIPAL_CACHE_TTL_MAX,
                 "principal_cache_ttl",
@@ -151,7 +156,7 @@ mod tests {
     #[test]
     fn each_setting_is_checked() {
         type Edit = fn(&mut AuthConfig);
-        let cases: [(Edit, &str); 16] = [
+        let cases: [(Edit, &str); 17] = [
             (|c| c.hash.iterations = 1, "hash iterations"),
             (|c| c.hash_concurrency = 0, "hash_concurrency"),
             (
@@ -175,6 +180,7 @@ mod tests {
             (|c| c.per_login.burst = 0, "per_login"),
             (|c| c.per_network.burst = 0, "per_network"),
             (|c| c.limiter_capacity = 0, "limiter_capacity"),
+            (|c| c.limiter_capacity = 3, "limiter_capacity"),
             (
                 |c| c.principal_cache_ttl = Duration::from_secs(61),
                 "principal_cache_ttl",
@@ -189,5 +195,11 @@ mod tests {
             edit(&mut c);
             assert_eq!(c.validate(), Err(AuthError::Config(what)), "{what}");
         }
+        // The smallest map that holds one attempt's buckets: three network levels and a login.
+        let c = AuthConfig {
+            limiter_capacity: 4,
+            ..AuthConfig::default()
+        };
+        assert_eq!(c.validate(), Ok(()));
     }
 }

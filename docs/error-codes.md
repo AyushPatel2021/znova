@@ -29,13 +29,19 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-S308` | Values of different kinds in one `In` list or one insert/update column (for example `Int` and `Text`). | Convert every value of a field to the field's one value kind before building the query. |
 | `ZN-S309` | A column refers to an alias that is not in scope (not the statement's table or an enclosing `Exists`). | Reference only the statement's alias and the aliases of enclosing `Exists` subqueries. |
 | `ZN-S310` | The same record id appears twice in one batched update. | Merge the changes for one record into a single row. |
-| `ZN-S320` | The connection string is invalid or Postgres cannot be reached. | Check the connection string, that the server runs (`docker compose -f dev/compose.yaml up -d --wait`) and the role exists. |
+| `ZN-S320` | The connection string is invalid, Postgres cannot be reached, or it did not finish the TLS handshake and sign-in within `connect_timeout` (10 s when left out) for each host. | Check the connection string, that the server runs (`docker compose -f dev/compose.yaml up -d --wait`) and the role exists. |
 | `ZN-S321` | Postgres rejected a statement; the error carries its SQLSTATE and constraint, never bound values (data exceptions, class `22`, get a generic message). SQLSTATE `25P02` means a transaction is used after a statement in it failed. | Act on the SQLSTATE (`23505` unique, `23503` foreign key, `42501` privilege); roll back and retry a failed transaction from the start. |
 | `ZN-S322` | A result value has no `Value` form: an unsupported column type, NaN or infinite numeric, infinite date, a year before 1 or after 9999, or an invalid schema name; also an insert whose returned rows do not each carry one inserted row's number, so they cannot be matched to the inserted rows. | Select only supported types (bool, integers, floats, text, numeric, date, timestamptz, json, jsonb) and keep values finite. |
 | `ZN-S323` | A statement for one tenant ran in a transaction opened for another. | Open one transaction per tenant; never reuse a `Tx` across tenants. |
 | `ZN-S324` | The async runtime for a synchronous caller could not be started. | Check the process limits (threads, file descriptors); do not call `block_on` inside another runtime. |
 | `ZN-S325` | An idle pooled connection carries a session-level tenant setting, so a later request could inherit it. | A bug: find the code that set the tenant without `is_local = true` and fix it; restart the process. |
 | `ZN-S340` | The application role a plan grants to is `public`, `none`, `current_role`, `current_user`, `session_user` or a `pg_` role, which Postgres reads as PUBLIC or a special role. | Use the role the application connects as (`zn_app`). |
+| `ZN-S370` | A connection string asks for `sslmode=disable` to a host that is not on this machine (a loopback address, `localhost` or a Unix socket): passwords and rows would cross the network in clear text. | Use `sslmode=verify-full` (left out, it is the default for such a host) with `sslrootcert=` the server's CA if it has its own. |
+| `ZN-S371` | A connection string's `sslmode` is `allow`, `prefer`, `require`, `verify-ca` or unknown: each can fall back to clear text or accept another host's certificate. | Use `sslmode=verify-full`, or `disable` for a database on this machine. |
+| `ZN-S372` | The `sslrootcert` file cannot be read or holds no valid CA certificate (the message names the file). | Point `sslrootcert` at a readable PEM file of the server's CA certificates, or use `system`. |
+| `ZN-S373` | A connection string's TLS settings cannot be read: `sslmode` or `sslrootcert` given twice, a quote not closed, a backslash at the end or a broken `%` escape (the string is never quoted: it may hold a password). | Fix the connection string. |
+| `ZN-S374` | The TLS client for Postgres cannot be set up (the system root certificates cannot be loaded, or a provider fault). | Install the system CA bundle, or give `sslrootcert` a CA file. |
+| `ZN-S375` | A connection string asks for TLS (`sslmode=verify-full`) but names a server by a Unix socket (Postgres has no TLS there) or only by `hostaddr` (no host name to verify the certificate for). | Name every server with `host=` its TCP host name (`hostaddr=` may still give the address), or use `sslmode=disable` for a socket on this machine. |
 | `ZN-T901` | A `TestDb` prefix is not `[a-z][a-z0-9_]*` of at most 24 bytes. | Use the crate's short name (`sql`, `schema`, `engine`). |
 | `ZN-T902` | The setup script of a `TestDb` failed while its template was built; the template is dropped. | Fix the script; it runs as the owner in a new database. |
 | `ZN-A501` | Sign-in refused: unknown login, wrong password, locked account (for this client network, or the per-login backstop), a user whose principal no longer loads, or a password changed while signing in (HTTP 401). One answer, held to the same minimum time, by design. | Check the login and password; a network lock ends after 15 minutes, a backstop backoff after at most 15 minutes. |
@@ -118,7 +124,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-E171` | Rule applies to no operation | Set `ops` |
 | `ZN-E172` | Warning: no role has access to the model | Add an access entry |
 | `ZN-F200` | Filter JSON does not match the grammar | Follow `spec/filter-ast.schema.json` |
-| `ZN-F201` | Path names an unknown field | Use one of the listed fields |
+| `ZN-F201` | Path names an unknown field; to a caller also a secret field or a relation into a model it cannot read, with the same message and fix (unreadable looks missing) | Use one of the listed fields (only those the caller may filter on) |
 | `ZN-F202` | Path continues past a field that is not a relation | End the path at that field |
 | `ZN-F203` | Operator does not apply to the field kind | Use one of the listed operators |
 | `ZN-F204` | Value does not match the field kind | Use a value of the stated type |
@@ -126,7 +132,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-F206` | `$date` expression is invalid or out of range | Write `today`, `today-30d`, `today+1m`, ... (units d w m y) |
 | `ZN-F207` | `$ctx` value does not fit the field or operator | Use `$ctx` ids with int and reference fields; `companies` with `in` |
 | `ZN-F208` | Field is computed on read and not stored | Store the compute to filter or sort on it |
-| `ZN-F209` | Field or model is not readable by the caller (or secret), or the caller sorts on a reference whose targets it cannot all read | Filter and sort only on readable fields; filter on such a reference instead of sorting on it |
+| `ZN-F209` | The filtered or sorted model is not readable by the caller, or the caller sorts on a reference whose targets it cannot all read (a secret field or an unreadable related model is `ZN-F201`) | Filter and sort only on readable fields; filter on such a reference instead of sorting on it |
 | `ZN-F210` | Path crosses more than four relations | Filter on a closer model |
 | `ZN-F211` | `in` list holds null | Drop null; add `= null` in an `or` |
 | `ZN-F212` | Sort on a related path | Sort on a field of the model |

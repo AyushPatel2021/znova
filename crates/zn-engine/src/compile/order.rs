@@ -4,7 +4,7 @@ use zn_sql::Ident;
 use zn_sql::query::{Col, Dir, OrderBy};
 
 use super::filter::hidden;
-use super::filter::{Segment, field_names, segment};
+use super::filter::{Segment, caller_field_names, caller_names, field_names, segment};
 use super::{CompileError, Compiler, Reader, Scope};
 use crate::check::code;
 use crate::manifest::{FieldKind, OrderTerm};
@@ -107,22 +107,18 @@ impl Compiler<'_> {
             }
             Segment::Broken => return None,
             Segment::Unknown => {
-                let valid = field_names(m);
-                let message = format!("{:?} has no field {name:?}", m.id);
-                self.error(
-                    code::UNKNOWN_FIELD,
-                    at,
-                    message,
-                    Some(format!("use one of: {valid}")),
-                );
+                self.unknown_sort_field(m, name, at, reader);
                 return None;
             }
             Segment::System(column, ..) => return self.ident(column),
             Segment::Field(f) => f,
         };
-        if f.secret && matches!(reader, Reader::Roles(_)) {
-            let message = format!("{name:?} is secret and cannot be sorted on");
-            self.error(code::NOT_READABLE, at, message, None);
+        // A secret field, or a ref_many/children field into a model the caller cannot read, looks
+        // missing, exactly as in a filter (a reference into an unreadable model is refused below).
+        if let Reader::Roles(roles) = reader
+            && !caller_names(self.reg, f, roles, true)
+        {
+            self.unknown_sort_field(m, name, at, reader);
             return None;
         }
         if matches!(
@@ -166,6 +162,22 @@ impl Compiler<'_> {
             );
         }
         column
+    }
+}
+
+impl Compiler<'_> {
+    /// `ZN-F201` for sorting on `name` of `m`, worded like the filter's, with the reader's list.
+    fn unknown_sort_field(&mut self, m: &Model, name: &str, at: &str, reader: Reader<'_>) {
+        let valid = match reader {
+            Reader::Roles(roles) => caller_field_names(self.reg, m, roles),
+            Reader::Declared(_) => field_names(m),
+        };
+        self.error(
+            code::UNKNOWN_FIELD,
+            at,
+            format!("{:?} has no field {name:?}", m.id),
+            Some(format!("use one of: {valid}")),
+        );
     }
 }
 

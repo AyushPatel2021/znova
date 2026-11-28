@@ -3,7 +3,7 @@
   ["search", [], 400, "ZN-H402", ""],
   ["search", {"limit": -1}, 400, "ZN-H402", "/limit"],
   ["search", {"filter": ["nope", "=", 1]}, 400, "ZN-F201", "/filter/0"],
-  ["search", {"filter": {"and": [["weight", "=", 1], ["token", "=", "x"]]}}, 400, "ZN-F209", "/filter/and/1/0"],
+  ["search", {"filter": {"and": [["weight", "=", 1], ["token", "=", "x"]]}}, 400, "ZN-F201", "/filter/and/1/0"],
   ["search", {"filter": {"xor": []}}, 400, "ZN-F200", "/filter"],
   ["search", {"order": [{"field": "data"}]}, 400, "ZN-F213", "/order/0/field"],
   ["search", {"fields": ["title", "token"]}, 400, "ZN-H407", "/fields/1"],

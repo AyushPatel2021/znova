@@ -106,6 +106,8 @@ pub enum DbError {
     SessionTenant(String),
     /// A statement could not be rendered; carries the renderer's own code.
     Render(RenderError),
+    /// The connection string's TLS settings are refused or cannot be set up; carries its own code.
+    Tls(TlsError),
 }
 
 impl DbError {
@@ -119,6 +121,7 @@ impl DbError {
             Self::Runtime(_) => "ZN-S324",
             Self::SessionTenant(_) => "ZN-S325",
             Self::Render(e) => e.code(),
+            Self::Tls(e) => e.code(),
         }
     }
 
@@ -136,6 +139,7 @@ impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Render(e) => return e.fmt(f),
+            Self::Tls(e) => return e.fmt(f),
             _ => write!(f, "{}: ", self.code())?,
         }
         match self {
@@ -161,7 +165,7 @@ impl fmt::Display for DbError {
                     "a pooled connection carries session tenant setting {v:?}"
                 )
             }
-            Self::Render(_) => Ok(()),
+            Self::Render(_) | Self::Tls(_) => Ok(()),
         }
     }
 }
@@ -202,6 +206,71 @@ fn safe_message(sqlstate: &str, message: &str) -> String {
         "a value is invalid for its type or out of range (data exception)".to_owned()
     } else {
         message.to_owned()
+    }
+}
+
+/// Why a connection string's TLS settings are refused (docs/decisions.md "Database TLS"). Messages
+/// never quote the connection string, which may hold a password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TlsError {
+    /// `ZN-S370`: `sslmode=disable` for a host that is not a loopback address or a Unix socket.
+    Plaintext,
+    /// `ZN-S371`: an `sslmode` other than `verify-full` and `disable` (the value, clipped).
+    Unsupported(String),
+    /// `ZN-S372`: the `sslrootcert` file cannot be read or holds no valid CA certificate.
+    RootCert(String),
+    /// `ZN-S373`: the connection string's TLS settings cannot be read (given twice, a quote not
+    /// closed, a broken URL escape).
+    Malformed(&'static str),
+    /// `ZN-S374`: the TLS client cannot be set up (no system root certificates, a provider fault).
+    Setup(String),
+    /// `ZN-S375`: TLS is on but a server is not named by a TCP host name: a Unix socket (Postgres
+    /// has no TLS there) or only a `hostaddr` (no name to verify the certificate for).
+    NoHostName,
+}
+
+impl TlsError {
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Plaintext => "ZN-S370",
+            Self::Unsupported(_) => "ZN-S371",
+            Self::RootCert(_) => "ZN-S372",
+            Self::Malformed(_) => "ZN-S373",
+            Self::Setup(_) => "ZN-S374",
+            Self::NoHostName => "ZN-S375",
+        }
+    }
+}
+
+impl fmt::Display for TlsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: ", self.code())?;
+        match self {
+            Self::Plaintext => f.write_str(
+                "sslmode=disable sends passwords and rows in clear text and is allowed only for a \
+                 loopback host or a Unix socket; use sslmode=verify-full",
+            ),
+            Self::Unsupported(mode) => write!(
+                f,
+                "sslmode={mode:?} is not supported: use verify-full (or disable on a loopback host)"
+            ),
+            Self::RootCert(m) => write!(f, "the sslrootcert CA certificates cannot be used: {m}"),
+            Self::Malformed(m) => write!(f, "the connection string's TLS settings: {m}"),
+            Self::Setup(m) => write!(f, "the TLS client cannot be set up: {m}"),
+            Self::NoHostName => f.write_str(
+                "sslmode=verify-full needs every server named by a TCP host name (host=), not a Unix \
+                 socket or only a hostaddr: the certificate is verified for that name",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TlsError {}
+
+impl From<TlsError> for DbError {
+    fn from(e: TlsError) -> Self {
+        Self::Tls(e)
     }
 }
 

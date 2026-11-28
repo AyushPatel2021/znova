@@ -976,12 +976,20 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   guard (its foreign key keeps every id readable). The `ref` value belongs to the caller's readable
   model, so comparing it (also as `customer.id`) is allowed even when the target model is unreadable
   (it then compares as empty); a dotted path to any other field of the target reads the target and
-  needs that model readable (`ZN-F209`). Sorting on a `ref` needs every
-  target readable (`ZN-F209` otherwise), since the order of hidden ids would show, so a default
-  order may not name a `ref` (`ZN-E175`); a channel grouping on a `ref` asks
-  `Compiler::sees_every_target_of` first. Today a group key or counted field that is a `ref` with
-  hidden targets is refused (`ZN-H421` in the HTTP API); once `zn-sql` `Aggregate` can group by an
-  expression, hidden targets will fall into one null group instead. Reason: no channel may disclose an id the caller cannot
+  needs that model readable. Unreadable looks missing in errors (2026-11-26, audit 4.3, rule 9): a
+  caller naming, in a filter or a sort, a secret field, a `ref` path into a model it cannot read, or a
+  `ref_many` or `children` field whose target it cannot read gets byte for byte the `ZN-F201` of a
+  field that does not exist (code, pointer, message, fix), and every `ZN-F201` fix lists only what
+  that caller may filter on and through (no secret, no compute on read, no relation into an
+  unreadable model), so no error names a secret field or an unreadable model
+  (`crates/zn-engine/tests/access.rs`). Declared filters (module authors) keep the full list. This
+  covers errors only: read and search still return such a `ref_many` or `children` field as `[]`
+  (a follow-up in `docs/status.md` makes reads consistent). Sorting on a `ref` needs every target
+  readable (`ZN-F209` otherwise), since the order of hidden ids would show, so a default order may
+  not name a `ref` (`ZN-E175`); a channel grouping on a `ref` asks `Compiler::sees_every_target_of`
+  first. Today a group key or counted field that is a `ref` with hidden targets is refused
+  (`ZN-H421` in the HTTP API); once `zn-sql` `Aggregate` can group by an expression, hidden targets
+  will fall into one null group instead. Reason: no channel may disclose an id the caller cannot
   read, by value, by comparison or by position. Declared filters (rules, constraints) are trusted and
   skip these read checks.
 - Tenant isolation proven five ways: composite FKs, FORCE RLS, a compiler tenant check on every
@@ -1250,9 +1258,22 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     no lock is permanent. Attempts while locked are refused without verifying or counting. Both
     counters are compare-and-swap updates, so concurrent failures are all counted.
   - Rate limits: a token bucket per `(tenant, login, client network)` (10 per 15 minutes) and per client
-    network (30 per minute) refuses with `ZN-A504` and `Retry-After` before any hash. The maps are
-    bounded, pruned at most once a second and fail closed when full; they are per process for now
-    (moves to Valkey when the server scales out). The client address comes from the server's
+    network (30 per minute) refuses with `ZN-A504` and `Retry-After` before any hash. Networks are
+    counted at every level of a hierarchy (2026-11-26, audit 4.1: one /48 held 65 536 /64 keys and
+    filled the map, which then refused every new network): IPv4 at its address (1x) and its /24
+    (16x the per-network rate), IPv6 at its /64 (1x), /56 (4x, a usual customer allocation) and /48
+    (16x, the largest usual end-site allocation). An ISP's /32 is not capped, since one customer
+    would then lock out every other. An attempt is admitted only when every bucket it counts in has
+    a token and only an admitted one takes them, so a network refused at a coarse level never mints
+    finer buckets, and a refused network hammering away does not drain its neighbours' share. Each map
+    holds at most `limiter_capacity` buckets (at least 4: one attempt's three network levels and its
+    login), each of a fixed size (the login only as the first 16 bytes of a SHA-256 keyed with a
+    random secret per process); a new key in a full map evicts the least recently used one (refused
+    attempts keep theirs fresh), so a full map never refuses an unrelated network: the limit fails
+    per network, never globally, and the database lockout per login stays the hard limit. A bucket
+    nobody took from for a whole period is full again, the same as none, so each attempt drops up to
+    four of those, oldest first, and a map empties once the traffic ends. The maps are per process
+    for now (moves to Valkey when the server scales out). The client address comes from the server's
     `ClientIp` or the socket; neither is `ZN-A511`, never a shared bucket.
   - Sessions: 32 random bytes, base64url, only the SHA-256 stored. Idle limit 8 hours (enforced by the
     server), absolute limit 7 days (also the cookie's `Max-Age`, so the browser never ends an active
@@ -1354,6 +1375,47 @@ storage, mail relays and every later caller go through it. Codes `ZN-G801`-`ZN-G
   what remains is `hyper::client::conn::http1` over a socket we opened, which is what egress uses
   (hyper-util only for its tokio IO adapter).
 
+### 7.3 Database TLS (2026-11-26)
+
+Every connection to Postgres (the request pool, the job pool, the control connection, the migration
+runner, the owner connection of the planner and the install executor) goes through `zn-sql`, which
+reads two settings of the libpq-style connection string (`key=value` pairs or a `postgresql://` URL's
+query) before the driver parses the rest. Reason: audit 4.4; a non-local deployment sent the app,
+owner and control passwords' SCRAM exchange and every row in clear text.
+
+- **`sslmode`:** `verify-full` (TLS required, the chain verified and the certificate valid for the
+  host name or address the string names; a server that answers without TLS is refused, never used in
+  clear text) or `disable`. Left out, a database on this machine (`localhost`, `127.0.0.0/8`, `::1`,
+  a Unix socket; with `hostaddr`, those addresses decide) gets `disable` and every other host
+  `verify-full`, so production is verified by default and the dev and CI databases need nothing.
+  `disable` for any other host is refused (`ZN-S370`): a deployment cannot go out in clear text by
+  accident. `allow` and `prefer` (fall back to clear text), `require` (encrypts but trusts any
+  certificate) and `verify-ca` (any host's certificate from the CA) are refused (`ZN-S371`). With
+  TLS on, every server must be named by a TCP host name (`ZN-S375`, when the string is read): Postgres
+  has no TLS on a Unix socket, and a `hostaddr` alone gives no name to verify the certificate for.
+- **`sslrootcert`:** the CA certificates (PEM file) the server's certificate must chain to, for a
+  database with its own CA; `system` or left out uses the system's root certificates (the image must
+  carry the CA bundle, as for egress). A file that cannot be read or holds no certificate is
+  `ZN-S372`; settings given twice or a string that cannot be read is `ZN-S373` (never quoting the
+  string, which may hold a password); a TLS client that cannot be built is `ZN-S374`.
+- **Stack:** rustls with the aws-lc-rs provider and safe default protocol versions (TLS 1.2 and 1.3),
+  the same as `zn-egress`, wired into tokio-postgres's `MakeTlsConnect` in `zn-sql` itself (about 100
+  lines of our own instead of a connector crate; deny.toml lets `zn-sql` use rustls, tokio-rustls
+  and rustls-platform-verifier). Client certificates are not supported yet.
+- **Bounded connect:** tokio-postgres applies `connect_timeout` only to the socket, so a server that
+  accepts it and then stalls the TLS handshake or the sign-in would hang `Db::connect` forever.
+  Opening a connection is bounded as a whole by `connect_timeout` (10 s when left out) times the hosts
+  the driver may try, and fails with `ZN-S320` "timed out" (CLAUDE.md rule 18).
+- **Tests:** the parsing, defaults and refusals are unit tests (`crates/zn-sql/src/tls/tests.rs`);
+  `crates/zn-sql/tests/tls.rs` connects to the dev Postgres (which runs without TLS) through a TLS
+  proxy with a CA made at test time: verify-full succeeds with that CA, and fails with another CA,
+  with the system roots, for a name the certificate does not hold, and against the dev Postgres itself
+  (it answers without TLS); a server that accepts the socket and never answers, with TLS or without,
+  times out within the bound.
+- **Follow-ups:** channel binding (`SCRAM-SHA-256-PLUS`, needs the certificate's signature hash);
+  client certificates (`sslcert`, `sslkey`) when a deployment needs them; a CI job against a Postgres
+  with TLS turned on once the image config allows it.
+
 ## 8. Operations
 
 - Packaging: one glibc binary (x86_64, aarch64) with the client embedded; hardened minimal container base.
@@ -1446,6 +1508,7 @@ Settled by this review:
 | Headless UI library | Reka UI, used only inside core components |
 | Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register |
 | axum in zn-auth | axum types may appear in `zn-server` and in `zn_auth::http` only (the framework's HTTP layer), so sign-in and session middleware live next to the code they guard. `deny.toml` allows axum only in `zn-auth` and `zn-server`, and argon2, sha2, base64 and getrandom only in `zn-auth` plus the upstream crate that already depends on each (`postgres-protocol` for sha2 and base64, `rand` for getrandom) |
+| rustls in zn-sql (2026-11-26) | TLS to Postgres (7.3): `zn-sql` uses the egress TLS stack (rustls, tokio-rustls, rustls-platform-verifier; rcgen in its tests) directly as the driver's connector, so the database client stays in one crate; no new crate |
 | `tracing`, `tracing-subscriber` | Logs to stderr now; the OpenTelemetry export (section 8) plugs into the same subscriber later |
 | Outbound HTTP and TLS (batch D) | `hyper` 1.12 client connections (no pool, connector or proxy) plus `hyper-util` for the tokio adapter; `rustls` 0.23 with the `aws-lc-rs` provider (also rustls', object stores' and mail clients' default, post-quantum key exchange, and the AEAD and HMAC later crates need) through `tokio-rustls`; `rustls-platform-verifier` for the system roots. All only in `zn-egress` (section 7.2). Rejected: `reqwest` (banned: its DNS, pool, proxy and redirect handling would all be switched off), `webpki-roots` (licence not on the allowlist; the system roots are used), `hickory-resolver` (`lookup_host` plus our own checks suffice), `ring` (no release for 20 months). `rcgen` makes test certificates at test time, so no key is committed |
 

@@ -71,7 +71,8 @@ znova/
                                   (tenants, hosts; `control::migrator`: ledger, lock), `admin`, `queue`
                                   (the job queue's fixed statements and tables: leases with `SKIP
                                   LOCKED`, idempotent enqueue, the tick lock, purge), `meter`
-                                  (statements, syncs and round trips per task; feature `meter`, tests only)
+                                  (statements, syncs and round trips per task; feature `meter`, tests only),
+                                  `tls` (rustls connector; `sslmode`, `sslrootcert`, decisions 7.3)
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
     zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the

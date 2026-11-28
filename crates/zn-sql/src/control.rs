@@ -15,9 +15,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use tokio_postgres::{Client, Config};
+use tokio_postgres::Client;
 
-use crate::db::{execute, lock, open, parse_config, run};
+use crate::db::{Endpoint, execute, lock, open, parse_config, run};
 use crate::ddl::{
     self, ColumnType, CreateControlTable, DdlOp, DefaultExpr, PrimaryKey, TableColumn,
 };
@@ -103,7 +103,7 @@ pub struct Control {
 }
 
 struct Inner {
-    config: Config,
+    config: Endpoint,
     client: Mutex<Arc<Client>>,
 }
 

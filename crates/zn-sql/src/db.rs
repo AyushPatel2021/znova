@@ -10,7 +10,8 @@
 //!   without either closes its connection (the server rolls back) instead of returning it.
 //!
 //! Nothing here ever sets the tenant at session level; [`Db::check_no_session_tenant`] proves it on
-//! the live connections. Every connection runs with `TimeZone=UTC`.
+//! the live connections. Every connection runs with `TimeZone=UTC`, over TLS verified for the host
+//! unless the database is on this machine (`crate::tls`: `sslmode`, `sslrootcert`).
 
 mod prepared;
 mod read;
@@ -25,7 +26,7 @@ use std::time::Duration;
 
 use tokio::sync::Semaphore;
 use tokio_postgres::types::{ToSql, Type};
-use tokio_postgres::{Client, Config, NoTls};
+use tokio_postgres::{Client, Config, Connection, NoTls};
 
 pub use prepared::CAPACITY as PREPARED_PER_READER;
 pub use read::{Counted, Joined, NestedRow, NestedRows, ReadRow, ReadRows};
@@ -37,6 +38,7 @@ use crate::meter;
 use crate::param::texts;
 use crate::query::{Aggregate, Read, Select, Statement, TenantId, Value};
 use crate::render;
+use crate::tls::{self, Tls};
 use prepared::{Reader, is_point};
 
 /// One result row, values in select-list order; `None` is SQL NULL.
@@ -45,7 +47,9 @@ pub type Row = Vec<Option<Value>>;
 /// How to reach the database and how many connections to keep. `Debug` hides the password.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DbConfig {
-    /// A libpq-style connection string: `host=... port=... user=... dbname=...` or a `postgresql://` URL.
+    /// A libpq-style connection string: `host=... port=... user=... dbname=...` or a `postgresql://` URL,
+    /// with `sslmode` (`verify-full`, or `disable` on a loopback host) and `sslrootcert` (a CA
+    /// file, or `system`); see `docs/decisions.md` "Database TLS".
     pub url: String,
     /// Shared connections for reads (at least one is kept).
     pub readers: usize,
@@ -83,7 +87,7 @@ pub struct Db {
 }
 
 struct Inner {
-    config: Config,
+    config: Endpoint,
     readers: Vec<Mutex<Arc<Reader>>>,
     next: AtomicUsize,
     /// Idle writer connections. A lease takes a permit first, so it never waits on an empty list.
@@ -111,8 +115,21 @@ pub fn block_on<F: Future>(f: F) -> Result<F::Output, DbError> {
     Ok(rt.block_on(f))
 }
 
-pub(crate) fn parse_config(url: &str) -> Result<Config, DbError> {
-    let mut config = Config::from_str(url).map_err(|e| DbError::Connect(e.to_string()))?;
+/// The `connect_timeout` of a connection string that leaves it out.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A parsed connection string and how its connections are secured.
+#[derive(Debug, Clone)]
+pub(crate) struct Endpoint {
+    pub(crate) config: Config,
+    tls: Tls,
+}
+
+/// # Errors
+/// `ZN-S320` for a string the driver cannot read, `ZN-S370`-`ZN-S374` for its TLS settings.
+pub(crate) fn parse_config(url: &str) -> Result<Endpoint, DbError> {
+    let (rest, asked) = tls::split(url)?;
+    let mut config = Config::from_str(&rest).map_err(|e| DbError::Connect(e.to_string()))?;
     let options = match config.get_options() {
         Some(o) if !o.is_empty() => format!("{o} -c TimeZone=UTC"),
         _ => "-c TimeZone=UTC".to_owned(),
@@ -122,25 +139,77 @@ pub(crate) fn parse_config(url: &str) -> Result<Config, DbError> {
         config.application_name("znova");
     }
     if config.get_connect_timeout().is_none() {
-        config.connect_timeout(Duration::from_secs(10));
+        config.connect_timeout(DEFAULT_CONNECT_TIMEOUT);
     }
-    Ok(config)
+    let tls = tls::settle(&asked, &mut config)?;
+    Ok(Endpoint { config, tls })
 }
 
-/// Opens one connection and drives it on the current runtime until the client is dropped.
-pub(crate) async fn open(config: &Config) -> Result<Client, DbError> {
-    // TLS arrives with the deployment work (rustls only, docs/decisions.md section 10); until then
-    // connections are for local and CI databases.
-    let (client, connection) = config
-        .connect(NoTls)
+/// Opens one connection and drives it on the current runtime until the client is dropped, within
+/// [`connect_bound`]: the driver bounds only the socket connect by `connect_timeout`, so a server
+/// that accepts the socket and then stalls the TLS handshake or the sign-in would hang it forever.
+///
+/// # Errors
+/// `ZN-S320` when the server cannot be reached, refuses, or does not finish within the bound.
+pub(crate) async fn open(endpoint: &Endpoint) -> Result<Client, DbError> {
+    let bound = connect_bound(&endpoint.config);
+    tokio::time::timeout(bound, Box::pin(start(endpoint)))
         .await
-        .map_err(|e| DbError::Connect(e.to_string()))?;
+        .unwrap_or_else(|_| {
+            Err(DbError::Connect(format!(
+                "timed out after {} s (connect_timeout for each host) before the server finished \
+                 the TLS handshake and sign-in",
+                bound.as_secs()
+            )))
+        })
+}
+
+/// How long opening one connection may take: `connect_timeout` (10 s when left out) for each host
+/// the driver may try in turn. A host whose name resolves to several addresses shares its bound.
+pub(crate) fn connect_bound(config: &Config) -> Duration {
+    let each = config
+        .get_connect_timeout()
+        .copied()
+        .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
+    let hosts = config
+        .get_hosts()
+        .len()
+        .max(config.get_hostaddrs().len())
+        .max(1);
+    each.saturating_mul(u32::try_from(hosts).unwrap_or(u32::MAX))
+}
+
+/// The socket connect and the startup exchange, without a bound. The driver's connect futures are
+/// boxed: inline, they make every caller's future large.
+async fn start(endpoint: &Endpoint) -> Result<Client, DbError> {
+    let failed = |e: tokio_postgres::Error| DbError::Connect(chain(&e));
+    match &endpoint.tls {
+        Tls::Off => {
+            let (client, connection) = Box::pin(endpoint.config.connect(NoTls))
+                .await
+                .map_err(failed)?;
+            drive(connection);
+            Ok(client)
+        }
+        Tls::On(connector) => {
+            let (client, connection) = Box::pin(endpoint.config.connect(connector.clone()))
+                .await
+                .map_err(failed)?;
+            drive(connection);
+            Ok(client)
+        }
+    }
+}
+
+/// Drives `connection` on the current runtime. It ends when the client is dropped or the server
+/// closes it; the next use of the client reports that and the slot reconnects.
+fn drive<S, T>(connection: Connection<S, T>)
+where
+    Connection<S, T>: Future<Output = Result<(), tokio_postgres::Error>> + Send + 'static,
+{
     tokio::spawn(async move {
-        // The connection ends when the client is dropped or the server closes it; the next use of the
-        // client reports that and the slot reconnects.
         let _ = connection.await;
     });
-    Ok(client)
 }
 
 /// Every parameter is declared `text`; the cast in the SQL gives it its type.
@@ -480,12 +549,14 @@ mod tests {
     fn config_defaults_and_session_options() {
         let c = DbConfig::new("host=localhost");
         assert_eq!((c.readers, c.writers), (2, 4));
-        let pg = parse_config("host=localhost user=a").ok();
+        let pg = parse_config("host=localhost user=a").ok().map(|e| e.config);
         let pg = pg.as_ref();
         assert_eq!(pg.and_then(Config::get_options), Some("-c TimeZone=UTC"));
         assert_eq!(pg.and_then(Config::get_application_name), Some("znova"));
         assert!(pg.and_then(Config::get_connect_timeout).is_some());
-        let pg = parse_config("host=localhost options='-c work_mem=4MB' application_name=x").ok();
+        let pg = parse_config("host=localhost options='-c work_mem=4MB' application_name=x")
+            .ok()
+            .map(|e| e.config);
         let pg = pg.as_ref();
         assert_eq!(
             pg.and_then(Config::get_options),
@@ -496,6 +567,26 @@ mod tests {
             parse_config("host=localhost port=notaport"),
             Err(DbError::Connect(_))
         ));
+    }
+
+    #[test]
+    fn connecting_is_bounded_by_connect_timeout_for_each_host() {
+        let bound = |url: &str| parse_config(url).ok().map(|e| connect_bound(&e.config));
+        let secs = Duration::from_secs;
+        assert_eq!(bound("host=localhost"), Some(secs(10)));
+        assert_eq!(bound("host=localhost connect_timeout=1"), Some(secs(1)));
+        assert_eq!(
+            bound("host=localhost,127.0.0.1 connect_timeout=3"),
+            Some(secs(6))
+        );
+        assert_eq!(
+            bound("hostaddr=127.0.0.1,::1 connect_timeout=2"),
+            Some(secs(4))
+        );
+        assert_eq!(bound("user=a connect_timeout=2"), Some(secs(2)));
+        let mut none = Config::new();
+        none.host("localhost");
+        assert_eq!(connect_bound(&none), secs(10), "left out");
     }
 
     #[test]

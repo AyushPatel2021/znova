@@ -162,9 +162,11 @@ fn caller_filters_need_read_access() {
         )
     };
     let err = |code: &'static str, at: &str| Err(vec![(code, at.to_owned())]);
+    // A secret field and a path into an unreadable model look missing (see
+    // `unreadable_looks_missing_in_every_caller_error`).
     assert_eq!(
         user(json!(["api_token", "=", "x"])),
-        err(code::NOT_READABLE, "/0")
+        err(code::UNKNOWN_FIELD, "/0")
     );
     assert_eq!(
         compile(
@@ -177,7 +179,7 @@ fn caller_filters_need_read_access() {
     );
     assert_eq!(
         user(json!(["orders.number", "=", "S1"])),
-        err(code::NOT_READABLE, "/0")
+        err(code::UNKNOWN_FIELD, "/0")
     );
     assert_eq!(
         scoped(
@@ -311,7 +313,7 @@ fn orders_need_a_scope_and_end_in_id() {
             (code::NOT_SORTABLE, "/1/field".to_owned()),
             (code::NOT_STORED, "/2/field".to_owned()),
             (code::UNKNOWN_FIELD, "/3/field".to_owned()),
-            (code::NOT_READABLE, "/4/field".to_owned()),
+            (code::UNKNOWN_FIELD, "/4/field".to_owned()),
         ])
     );
 }
@@ -477,4 +479,164 @@ fn zn_check_refuses_a_reference_in_a_default_order() {
         .unwrap_or_default();
     let codes: Vec<(&str, &str)> = found.iter().map(|f| (f.code, f.pointer.as_str())).collect();
     assert_eq!(codes, [(code::REF_ORDER, "/models/1/order/0/field")]);
+}
+
+/// Every error a caller holding `roles` gets for `filter` on `model`, or for sorting it by `sort`.
+fn caller_errors(
+    reg: &Registry,
+    roles: &[&str],
+    model: &str,
+    filter: Option<&Json>,
+    sort: &[&str],
+) -> Vec<zn_engine::compile::CompileError> {
+    let ctx = ctx();
+    let set = reg.role_set(roles.iter().copied());
+    let mut c = Compiler::new(reg, &ctx);
+    match c.scope_json(handle(reg, model), &set, Operation::Read, filter) {
+        Err(e) => e,
+        Ok(Access::Deny) => panic!("{roles:?} reads {model}"),
+        Ok(Access::Allow(scope)) => {
+            let terms: Vec<OrderTerm> = sort
+                .iter()
+                .map(|f| OrderTerm {
+                    field: (*f).to_owned(),
+                    desc: false,
+                })
+                .collect();
+            c.order(&scope, &terms).err().unwrap_or_default()
+        }
+    }
+}
+
+/// Unreadable means not found (CLAUDE.md rule 9; audit 4.3): a caller's filter or sort naming a
+/// secret field, or a path into a model it cannot read, gets byte for byte the error of a field
+/// that does not exist (code, pointer, message, fix), but for the name it typed.
+#[test]
+fn unreadable_looks_missing_in_every_caller_error() {
+    let reg = registry();
+    // `path` names `hidden`; the same path naming `nope` instead must fail the same way.
+    let same = |roles: &[&str], model: &str, path: &str, hidden: &str| {
+        let filter = |p: &str| json!([p, "!=", null]);
+        let missing = path.replace(hidden, "nope");
+        let got = caller_errors(&reg, roles, model, Some(&filter(path)), &[]);
+        let want = caller_errors(&reg, roles, model, Some(&filter(&missing)), &[]);
+        assert_eq!(got.len(), 1, "{path}: {got:?}");
+        let shown = |e: &zn_engine::compile::CompileError| {
+            (e.code, e.pointer.clone(), e.message.clone(), e.fix.clone())
+        };
+        let got = shown(&got[0]);
+        let mut want = shown(&want[0]);
+        want.2 = want.2.replace("nope", hidden);
+        assert_eq!(got, want, "{path} looks like {missing}");
+    };
+    let contacts = &["contacts:user"];
+    let invoicing = &["invoicing:user"];
+    // The models out of reach of each caller.
+    assert_eq!(rows(&reg, contacts, "sales:order", Operation::Read), "DENY");
+    assert_eq!(
+        rows(&reg, invoicing, "sales:order", Operation::Read),
+        "DENY"
+    );
+    assert_eq!(
+        rows(&reg, &["sales:user"], "invoicing:invoice", Operation::Read),
+        "DENY"
+    );
+    // A secret field.
+    same(contacts, "contacts:contact", "api_token", "api_token");
+    // `children` into an unreadable model, as a value and as a path.
+    same(contacts, "contacts:contact", "orders", "orders");
+    same(contacts, "contacts:contact", "orders.number", "orders");
+    // A `ref` path into an unreadable model, directly and after a readable hop.
+    same(
+        invoicing,
+        "invoicing:invoice",
+        "source_order.number",
+        "source_order",
+    );
+    same(
+        invoicing,
+        "invoicing:invoice",
+        "customer.orders.number",
+        "orders",
+    );
+    same(
+        invoicing,
+        "invoicing:invoice",
+        "customer.api_token",
+        "api_token",
+    );
+    // `ref_many` into an unreadable model.
+    same(&["sales:user"], "sales:order", "invoices", "invoices");
+    same(
+        &["sales:user"],
+        "sales:order",
+        "invoices.number",
+        "invoices",
+    );
+    // Sorting on a secret field, or on `children`/`ref_many` into an unreadable model: the same
+    // (code, pointer, message, fix) as sorting on a field that does not exist.
+    let sorted = |roles: &[&str], model: &str, field: &str| {
+        let got = caller_errors(&reg, roles, model, None, &[field]);
+        let want = caller_errors(&reg, roles, model, None, &["nope"]);
+        assert_eq!(got.len(), 1, "sort {field}: {got:?}");
+        assert_eq!(want.len(), 1, "sort nope: {want:?}");
+        let (g, w) = (&got[0], &want[0]);
+        assert_eq!(
+            (g.code, g.pointer.clone(), g.message.clone(), g.fix.clone()),
+            (
+                w.code,
+                w.pointer.clone(),
+                w.message.replace("nope", field),
+                w.fix.clone()
+            ),
+            "sort {field} looks like sort nope"
+        );
+    };
+    sorted(contacts, "contacts:contact", "api_token");
+    sorted(contacts, "contacts:contact", "orders");
+    sorted(&["sales:user"], "sales:order", "invoices");
+}
+
+/// No error a caller gets names a secret field or a model it cannot read, whichever field it gets
+/// wrong and however (unknown field, operator, value, path, sort).
+#[test]
+fn no_caller_error_names_a_secret_field_or_an_unreadable_model() {
+    let reg = registry();
+    let cases: [(&[&str], &str, &[&str]); 3] = [
+        (
+            &["contacts:user"],
+            "contacts:contact",
+            &["api_token", "sales:order"],
+        ),
+        (
+            &["invoicing:user"],
+            "invoicing:invoice",
+            &["sales:order", "api_token"],
+        ),
+        (&["sales:user"], "sales:order", &["invoicing:invoice"]),
+    ];
+    for (roles, model, hidden) in cases {
+        let mut errors = Vec::new();
+        for (filter, sort) in [
+            (json!(["nope", "=", 1]), "nope"),
+            (json!(["name", "~", 1]), "nope"),
+            (json!(["employer.nope", "=", 1]), "tags"),
+            (json!(["customer.nope", "=", 1]), "customer"),
+            (json!(["number", "between", 1]), "data"),
+            (
+                json!({"and": [["nope.x", "=", 1], ["orders", "=", "x"]]}),
+                "orders",
+            ),
+        ] {
+            errors.extend(caller_errors(&reg, roles, model, Some(&filter), &[]));
+            errors.extend(caller_errors(&reg, roles, model, None, &[sort]));
+        }
+        assert_ne!(errors.len(), 0);
+        for e in &errors {
+            let text = format!("{} {}", e.message, e.fix.as_deref().unwrap_or_default());
+            for name in hidden {
+                assert!(!text.contains(name), "{roles:?} on {model}: {text}");
+            }
+        }
+    }
 }
