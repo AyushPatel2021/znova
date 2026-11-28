@@ -235,6 +235,7 @@ pub async fn update(
         return Err(rollback(tx, e).await);
     }
     tx.commit().await?;
+    state.principals_changed(caller.tenant(), std::iter::once(model.id.as_str()));
     answer(&state, &caller, model, id, StatusCode::OK).await
 }
 
@@ -262,5 +263,6 @@ pub async fn delete(
     }
     // ponytail: the outbox row for this delete is written here once the outbox table lands.
     tx.commit().await?;
+    state.principals_changed(caller.tenant(), std::iter::once(model.id.as_str()));
     Ok(StatusCode::NO_CONTENT.into_response())
 }

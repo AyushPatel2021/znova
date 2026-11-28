@@ -268,3 +268,75 @@ fn the_password_route_checks_the_model_and_the_password() -> Result {
         Ok(())
     })?
 }
+
+/// A principal served from memory is read again at the very next request after this process
+/// changes it: an action writing the user, new roles, deactivation (docs/decisions.md 7.1
+/// "Principal cache").
+#[test]
+fn a_cached_principal_follows_writes_at_once() -> Result {
+    zn_sql::block_on(async {
+        let (s, auth) = shop(true).await?;
+        let auth = auth.ok_or("no auth")?;
+        for (id, login, who) in [(3, "mia@example.org", "mia"), (2, "bob@example.org", "bob")] {
+            auth.set_password(s.acme, id, login, &secret(who), false)
+                .await?;
+        }
+        let mia = sign_in(&s, "mia@example.org", "mia")
+            .await?
+            .map_err(|e| e.to_string())?;
+        let bob = sign_in(&s, "bob@example.org", "bob")
+            .await?
+            .map_err(|e| e.to_string())?;
+        let me = |cookie: String| {
+            let s = &s;
+            async move { call(s, Method::GET, ME, Some(&cookie), None).await }
+        };
+        // Cached by these two requests.
+        for _ in 0..2 {
+            let (status, _, body) = me(bob.clone()).await?;
+            assert_eq!((status, &body["tz"]), (StatusCode::OK, &json!("UTC")));
+        }
+        // An action writes Bob's record: his next request sees the new zone.
+        let (status, _, answer) = call(
+            &s,
+            Method::POST,
+            "/api/v1/models/sales:order/actions/set_zone",
+            Some(&mia),
+            Some(&json!({ "args": { "user": 2, "tz": "Asia/Tokyo" } })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let (_, _, body) = me(bob.clone()).await?;
+        assert_eq!(body["tz"], json!("Asia/Tokyo"));
+        // New roles show at once.
+        let (_, _, record) = call(&s, Method::GET, &format!("{USER}/2"), Some(&mia), None).await?;
+        let version = record["record"]["version"].clone();
+        let patch = json!({ "version": version, "values": { "roles": [2] } });
+        let (status, _, answer) = call(
+            &s,
+            Method::PATCH,
+            &format!("{USER}/2"),
+            Some(&mia),
+            Some(&patch),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let (_, _, body) = me(bob.clone()).await?;
+        assert_eq!(body["roles"], json!(["sales:manager"]));
+        // Deactivated: the next request is refused.
+        let patch =
+            json!({ "version": answer["record"]["version"], "values": { "active": false } });
+        let (status, _, answer) = call(
+            &s,
+            Method::PATCH,
+            &format!("{USER}/2"),
+            Some(&mia),
+            Some(&patch),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let (status, _, _) = me(bob).await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        Ok(())
+    })?
+}

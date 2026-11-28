@@ -21,3 +21,6 @@ zn-testkit = { path = "../zn-testkit" }
 # The owner-side `admin` module (databases, scripts, grants). Only zn-testkit enables it, and later the
 # migration runner; nothing on a request path does.
 admin = []
+# Counting statements, syncs and round trips per unit of work (`meter`). Only zn-testkit enables it,
+# for the round-trip budget tests; a release build never carries it.
+meter = []

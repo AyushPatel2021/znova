@@ -1,17 +1,14 @@
-//! Related records: `ref_many` links and `children`, read per record and cut to the related rows the
-//! caller may read; `ref` columns cleared where they name a record the caller cannot read; and the
-//! check that every record a write points to is readable.
+//! The check that every record a write points to is readable. Reads join referenced and related
+//! records in their own statement (`graph`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use axum::http::StatusCode;
 use zn_engine::manifest::FieldKind;
-use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
-use zn_engine::registry::{Field, ModelRef, Operation, Storage};
-use zn_sql::query::{Cond, Dir, OrderBy, Select, TableRef, Value};
-use zn_sql::{Ident, Row};
+use zn_engine::registry::{Field, ModelRef, Operation};
+use zn_sql::query::{Cond, Select, Value};
 
-use super::{col, id_in, ident, related_scope, root, sys};
+use super::{id_in, related_scope, root, sys};
 use crate::caller::Caller;
 use crate::error::{ApiError, code};
 use crate::state::AppState;
@@ -63,117 +60,6 @@ pub async fn readable(
     Ok(rows.iter().filter_map(|r| int(r.first())).collect())
 }
 
-/// Ascending order on `column` of the root table.
-fn asc(column: &Ident) -> Result<OrderBy, ApiError> {
-    Ok(OrderBy {
-        col: col(column)?,
-        dir: Dir::Asc,
-        nulls_first: false,
-    })
-}
-
-/// `(source, target)` pairs of a `ref_many` field for `ids`, in target order.
-async fn links(
-    state: &AppState,
-    caller: &Caller,
-    table: &Ident,
-    ids: &[i64],
-) -> Result<Vec<(i64, i64)>, ApiError> {
-    let (source, target) = (ident(LINK_SOURCE)?, ident(LINK_TARGET)?);
-    let rows = state
-        .db()
-        .select(&Select {
-            tenant: caller.tenant(),
-            from: TableRef {
-                table: table.clone(),
-                alias: ident(zn_engine::compile::ROOT_ALIAS)?,
-            },
-            columns: vec![col(&source)?, col(&target)?],
-            filter: id_in(col(&source)?, ids),
-            order: vec![asc(&source)?, asc(&target)?],
-            limit: None,
-            offset: None,
-        })
-        .await?;
-    Ok(rows
-        .iter()
-        .filter_map(|r| Some((int(r.first())?, int(r.get(1))?)))
-        .collect())
-}
-
-/// The related ids of each record in `ids` for a `ref_many` or `children` field, only those the
-/// caller may read.
-///
-/// # Errors
-/// Database errors.
-pub async fn load(
-    state: &AppState,
-    caller: &Caller,
-    field: &Field,
-    ids: &[i64],
-) -> Result<HashMap<i64, Vec<i64>>, ApiError> {
-    let mut out: HashMap<i64, Vec<i64>> = HashMap::new();
-    if ids.is_empty() {
-        return Ok(out);
-    }
-    let target = target_of(field)?;
-    match (&field.storage, &field.kind) {
-        (Storage::Link(table), _) => {
-            let pairs = links(state, caller, table, ids).await?;
-            let targets: Vec<i64> = pairs
-                .iter()
-                .map(|p| p.1)
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            let visible = readable(state, caller, target, &targets).await?;
-            for (source, t) in pairs {
-                if visible.contains(&t) {
-                    out.entry(source).or_default().push(t);
-                }
-            }
-        }
-        (_, FieldKind::Children { inverse, .. }) => {
-            let Some(scope) = related_scope(state, caller, target, Operation::Read)? else {
-                return Ok(out);
-            };
-            let Some(m) = state.registry().get(target) else {
-                return Err(ApiError::internal("model handle from another registry"));
-            };
-            let Some(column) = m.field(inverse).and_then(|f| f.column()) else {
-                return Err(ApiError::internal(&format!(
-                    "{} has no inverse column",
-                    field.name
-                )));
-            };
-            let rows: Vec<Row> = state
-                .db()
-                .select(&Select {
-                    tenant: caller.tenant(),
-                    from: root(m)?,
-                    columns: vec![sys("id")?, col(column)?],
-                    filter: Cond::And(vec![scope.rows, id_in(col(column)?, ids)]),
-                    order: vec![asc(&ident("id")?)?],
-                    limit: None,
-                    offset: None,
-                })
-                .await?;
-            for r in &rows {
-                if let (Some(child), Some(parent)) = (int(r.first()), int(r.get(1))) {
-                    out.entry(parent).or_default().push(child);
-                }
-            }
-        }
-        _ => {
-            return Err(ApiError::internal(&format!(
-                "{} is not related",
-                field.name
-            )));
-        }
-    }
-    Ok(out)
-}
-
 /// Every id a write points to, with the pointer of the value that names it.
 pub struct Refs<'a> {
     pub field: &'a Field,
@@ -208,35 +94,6 @@ pub async fn check(state: &AppState, caller: &Caller, refs: &[Refs<'_>]) -> Resu
                 ),
             )
             .at(pointer));
-        }
-    }
-    Ok(())
-}
-
-/// Clears, in column `index` of every row, the ids of `target` records the caller cannot read: a
-/// `ref` names a record only to callers who may read it, so ids out of reach are never disclosed.
-///
-/// # Errors
-/// Database errors.
-pub async fn hide(
-    state: &AppState,
-    caller: &Caller,
-    target: ModelRef,
-    index: usize,
-    rows: &mut [Row],
-) -> Result<(), ApiError> {
-    let ids: Vec<i64> = rows
-        .iter()
-        .filter_map(|r| int(r.get(index)))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    let visible = readable(state, caller, target, &ids).await?;
-    for row in rows {
-        if let Some(cell) = row.get_mut(index)
-            && int(Some(cell)).is_some_and(|id| !visible.contains(&id))
-        {
-            *cell = None;
         }
     }
     Ok(())

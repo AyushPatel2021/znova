@@ -170,12 +170,35 @@ impl AppState {
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(holds);
     }
+
+    /// After a committed write that touched `models` in `tenant`: when one of them is the principal
+    /// or the role model, the sign-in machinery drops the tenant's cached principals, so a user
+    /// deactivated or given other roles or companies is read again at their next request
+    /// (docs/decisions.md 7.1 "Principal cache").
+    pub fn principals_changed<'a>(
+        &self,
+        tenant: TenantId,
+        mut models: impl Iterator<Item = &'a str>,
+    ) {
+        let registry = self.registry();
+        let Some(p) = registry.principal() else {
+            return;
+        };
+        let watched = [p.model, p.role_model].map(|m| registry.get(m).map(|m| m.id.as_str()));
+        if models.any(|m| watched.contains(&Some(m)))
+            && let Some(passwords) = self.passwords()
+        {
+            passwords.forget_principals(tenant);
+        }
+    }
 }
 
 /// A future [`Passwords::set`] returns.
 pub type Setting<'a> = Pin<Box<dyn Future<Output = Result<(), AuthError>> + Send + 'a>>;
 
-/// Sets a user's password, creating the credential under `login` (docs/decisions.md 7.1).
+/// What the record API asks of the sign-in machinery: set a user's password, creating the credential
+/// under `login`, and drop the principals it holds in memory after users or roles changed
+/// (docs/decisions.md 7.1).
 pub trait Passwords: Send + Sync {
     fn set<'a>(
         &'a self,
@@ -184,6 +207,9 @@ pub trait Passwords: Send + Sync {
         login: &'a str,
         password: &'a str,
     ) -> Setting<'a>;
+
+    /// Drops every cached principal of `tenant`.
+    fn forget_principals(&self, tenant: TenantId);
 }
 
 impl<S: PrincipalSource> Passwords for zn_auth::Auth<S> {
@@ -195,5 +221,9 @@ impl<S: PrincipalSource> Passwords for zn_auth::Auth<S> {
         password: &'a str,
     ) -> Setting<'a> {
         Box::pin(self.set_password(tenant, user, login, password, false))
+    }
+
+    fn forget_principals(&self, tenant: TenantId) {
+        zn_auth::Auth::forget_principals(self, tenant);
     }
 }

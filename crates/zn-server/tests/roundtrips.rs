@@ -1,0 +1,562 @@
+//! Round-trip budgets per endpoint (CLAUDE.md rule 17): each call below is measured with
+//! `zn_testkit::measure` and must send exactly its budget of statements and round trips to Postgres.
+//! A change that raises a count records why in `docs/decisions.md` and raises the budget here; a
+//! change that lowers one lowers the budget, so the tables always state what the code sends.
+//!
+//! Every route the server declares (the `.route(...)` calls of `src/records/mod.rs`, of zn-auth's
+//! `src/http.rs` and of `src/lib.rs`) has at least one budget among the cases these tests run
+//! ([`every_route_has_a_budget`]), and a read of many records sends what a read of one sends
+//! ([`a_read_sends_the_same_for_one_record_or_a_hundred`]): no statement per record.
+//!
+//! The fixture is the spec examples (`common::shop`): `sales:order` has three `ref` fields
+//! (`customer`, `currency`, `salesperson`) and `children` `lines`. Every call runs after a warm-up
+//! request on the same host, so the host and time-zone caches are filled, as in a running server.
+mod common;
+
+use std::net::SocketAddr;
+
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Request};
+use axum::http::{Method, StatusCode, header};
+use common::shop::{ALICE, MIA, RICH, order, shop};
+use common::{ACME, Result, Server};
+use serde_json::{Value as Json, json};
+use zn_testkit::{Budget, Counts, measure};
+
+const SEARCH: &str = "POST /models/{model}/search";
+const READ: &str = "POST /models/{model}/read";
+const COUNT: &str = "POST /models/{model}/count";
+const GROUP: &str = "POST /models/{model}/group";
+const CREATE: &str = "POST /models/{model}/records";
+const GET: &str = "GET /models/{model}/records/{id}";
+const PATCH: &str = "PATCH /models/{model}/records/{id}";
+const DELETE: &str = "DELETE /models/{model}/records/{id}";
+const PASSWORD: &str = "POST /models/{model}/records/{id}/password";
+const ACTION: &str = "POST /models/{model}/actions/{name}";
+const ME: &str = "GET /auth/me";
+const LOGOUT: &str = "POST /auth/logout";
+const LOGIN: &str = "POST /auth/login";
+const LIVE: &str = "GET /health/live";
+const READY: &str = "GET /health/ready";
+
+/// One measured call.
+struct Case {
+    what: &'static str,
+    /// The route it exercises, `METHOD /path` as the server declares it (under `/api/v1` unless it
+    /// is a health check).
+    route: &'static str,
+    budget: Budget,
+    method: Method,
+    path: String,
+    /// `x-test-user` for header calls, the session cookie for signed ones; empty for none.
+    user: String,
+    body: Option<Json>,
+    want: StatusCode,
+}
+
+const fn budget(statements: u32, round_trips: u32) -> Budget {
+    Budget {
+        statements,
+        round_trips,
+    }
+}
+
+fn api(path: &str) -> String {
+    format!("/api/v1{path}")
+}
+
+/// Sends `case` (signed: with its cookie from a client socket) and returns what it sent.
+async fn send(s: &Server, case: &Case, signed: bool) -> Result<(StatusCode, Json, Counts)> {
+    let mut req = Request::builder()
+        .method(case.method.clone())
+        .uri(&case.path)
+        .header(header::HOST, ACME)
+        .header("sec-fetch-site", "same-origin");
+    if !case.user.is_empty() {
+        req = if signed {
+            req.header(header::COOKIE, &case.user)
+        } else {
+            req.header("x-test-user", &case.user)
+        };
+    }
+    let mut req = match &case.body {
+        Some(b) => req
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(b.to_string()))?,
+        None => req.body(Body::empty())?,
+    };
+    let addr: SocketAddr = "192.0.2.10:50000".parse()?;
+    req.extensions_mut().insert(ConnectInfo(addr));
+    let (answer, sent) = measure(s.send(req)).await;
+    let (status, _, body) = answer?;
+    Ok((status, body, sent))
+}
+
+/// Runs every case in order and reports every budget that is off, and any unexpected answer.
+async fn run(s: &Server, cases: &[Case], signed: bool) -> Result<Vec<Json>> {
+    let mut off = Vec::new();
+    let mut bodies = Vec::new();
+    for case in cases {
+        let what = format!("{} ({})", case.what, case.route);
+        if !exercises(case) {
+            return Err(format!("{what}: sends {} {}", case.method, case.path).into());
+        }
+        let (status, body, sent) = send(s, case, signed).await?;
+        if status != case.want {
+            return Err(format!("{what}: {status} {body}").into());
+        }
+        if let Err(e) = case.budget.check(&what, sent) {
+            off.push(e);
+        }
+        bodies.push(body);
+    }
+    if off.is_empty() {
+        Ok(bodies)
+    } else {
+        Err(off.join("\n").into())
+    }
+}
+
+/// Header-authenticated calls: what each endpoint sends for the record work alone.
+#[test]
+fn every_record_endpoint_stays_within_its_budget() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let lines = [("Pen", "2", "1.50"), ("Ink", "1", "4")];
+        // Also the warm-up: fills the host and time-zone caches.
+        let first = s
+            .create(ACME, ALICE, "sales:order", &order("S1", RICH, &lines))
+            .await?;
+        let id = s
+            .create(ACME, ALICE, "sales:order", &order("S2", RICH, &lines))
+            .await?;
+        let (_, read) = s.get(ACME, ALICE, "sales:order", id).await?;
+        let version = read["record"]["version"].clone();
+        let cases = record_cases(id, first, &version, &lines);
+        let bodies = run(&s, &cases, false).await?;
+        let new = bodies
+            .get(8)
+            .and_then(|b| b["record"]["id"].as_i64())
+            .ok_or("no id")?;
+        run(&s, &[delete_case(new)], false).await?;
+        run(&s, &health_cases(), false).await.map(drop)
+    })?
+}
+
+/// Deleting the order created by the cases before it.
+fn delete_case(id: i64) -> Case {
+    Case {
+        what: "delete an order",
+        route: DELETE,
+        budget: budget(8, 7),
+        method: Method::DELETE,
+        path: api(&format!("/models/sales:order/records/{id}")),
+        user: MIA.to_owned(),
+        body: None,
+        want: StatusCode::NO_CONTENT,
+    }
+}
+
+/// The health checks, outside `/api/v1` and the tenant and auth layers.
+fn health_cases() -> Vec<Case> {
+    let get = |what, route, budget, path: &str| Case {
+        what,
+        route,
+        budget,
+        method: Method::GET,
+        path: path.to_owned(),
+        user: String::new(),
+        body: None,
+        want: StatusCode::OK,
+    };
+    vec![
+        get("the process is alive", LIVE, budget(0, 0), "/health/live"),
+        // One ping of the request pool and one of the control connection.
+        get("the database answers", READY, budget(2, 2), "/health/ready"),
+    ]
+}
+
+const ORDERS: &str = "/models/sales:order";
+
+/// A `POST {ORDERS}/{verb}` case as Alice, answered 200.
+fn post(what: &'static str, route: &'static str, budget: Budget, verb: &str, body: Json) -> Case {
+    Case {
+        what,
+        route,
+        budget,
+        method: Method::POST,
+        path: api(&format!("{ORDERS}/{verb}")),
+        user: ALICE.to_owned(),
+        body: Some(body),
+        want: StatusCode::OK,
+    }
+}
+
+/// The reads: each is one statement, whatever it joins, nests or counts.
+fn read_cases(id: i64) -> Vec<Case> {
+    vec![
+        Case {
+            what: "read one order",
+            route: GET,
+            budget: budget(1, 1),
+            method: Method::GET,
+            path: api(&format!("{ORDERS}/records/{id}")),
+            user: ALICE.to_owned(),
+            body: None,
+            want: StatusCode::OK,
+        },
+        post(
+            "read an order with its lines",
+            READ,
+            budget(1, 1),
+            "read",
+            json!({ "ids": [id], "fields": ["number", "customer", "lines"] }),
+        ),
+        post(
+            "open an order form: its lines' rows and every display name",
+            READ,
+            budget(1, 1),
+            "read",
+            json!({ "ids": [id], "fields": [
+                "number", "customer", "currency", "salesperson",
+                "lines.description", "lines.quantity", "lines.price",
+            ] }),
+        ),
+        post(
+            "search a page of orders",
+            SEARCH,
+            budget(1, 1),
+            "search",
+            json!({ "limit": 50 }),
+        ),
+        post(
+            "search a page of orders with its count",
+            SEARCH,
+            budget(1, 1),
+            "search",
+            json!({ "limit": 50, "count": true }),
+        ),
+        post(
+            "count orders (capped)",
+            COUNT,
+            budget(1, 1),
+            "count",
+            json!({}),
+        ),
+        post(
+            "count orders (exact)",
+            COUNT,
+            budget(1, 1),
+            "count",
+            json!({ "exact": true }),
+        ),
+        post(
+            "group orders by state",
+            GROUP,
+            budget(1, 1),
+            "group",
+            json!({ "group_by": ["state"] }),
+        ),
+    ]
+}
+
+/// The header-authenticated cases, in the order they run: the reads, then the writes.
+fn record_cases(id: i64, first: i64, version: &Json, lines: &[(&str, &str, &str)]) -> Vec<Case> {
+    let mut cases = read_cases(id);
+    cases.extend([
+        Case {
+            what: "create an order with two lines",
+            route: CREATE,
+            budget: budget(22, 21),
+            method: Method::POST,
+            path: api(&format!("{ORDERS}/records")),
+            user: ALICE.to_owned(),
+            body: Some(json!({ "values": order("S3", RICH, lines) })),
+            want: StatusCode::CREATED,
+        },
+        Case {
+            what: "update one field nothing depends on",
+            route: PATCH,
+            budget: budget(7, 6),
+            method: Method::PATCH,
+            path: api(&format!("{ORDERS}/records/{id}")),
+            user: ALICE.to_owned(),
+            body: Some(json!({ "version": version, "values": { "terms": "Net 30" } })),
+            want: StatusCode::OK,
+        },
+        post(
+            "confirm one order",
+            ACTION,
+            budget(8, 7),
+            "actions/confirm",
+            json!({ "ids": [first] }),
+        ),
+    ]);
+    cases
+}
+
+/// Alice's password in the signed fixture.
+fn alice_secret() -> String {
+    ["fixture", "alice", "opaque", "value"].join("-")
+}
+
+/// Signs Alice in through the real auth layer; the session cookie.
+async fn sign_in(
+    s: &Server,
+    auth: &zn_auth::Auth<zn_server::principal::Principals>,
+) -> Result<String> {
+    let password = alice_secret();
+    auth.set_password(s.acme, 1, "alice@example.org", &password, false)
+        .await?;
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri(api("/auth/login"))
+        .header(header::HOST, ACME)
+        .header("sec-fetch-site", "same-origin")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "login": "alice@example.org", "password": password }).to_string(),
+        ))?;
+    let addr: SocketAddr = "192.0.2.10:50000".parse()?;
+    req.extensions_mut().insert(ConnectInfo(addr));
+    let (status, headers, body) = s.send(req).await?;
+    if status != StatusCode::OK {
+        return Err(format!("sign-in: {status} {body}").into());
+    }
+    headers
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(|c| c.trim().to_owned())
+        .ok_or_else(|| "no session cookie".into())
+}
+
+/// Session-authenticated calls: what signing in costs on top of the record work.
+#[test]
+fn a_signed_in_request_stays_within_its_budget() -> Result {
+    zn_sql::block_on(async {
+        let (s, auth) = shop(true).await?;
+        let auth = auth.ok_or("no auth")?;
+        let cookie = sign_in(&s, &auth).await?;
+        let cases = signed_cases(&cookie);
+        run(&s, &cases, true).await.map(drop)
+    })?
+}
+
+/// The session-authenticated cases, in the order they run, for the session `cookie`.
+fn signed_cases(cookie: &str) -> Vec<Case> {
+    let get = |what, route, budget, path: &str| Case {
+        what,
+        route,
+        budget,
+        method: Method::GET,
+        path: api(path),
+        user: cookie.to_owned(),
+        body: None,
+        want: StatusCode::OK,
+    };
+    vec![
+        get("me, first request", ME, budget(4, 2), "/auth/me"),
+        get(
+            "me, again (the principal cached)",
+            ME,
+            budget(0, 0),
+            "/auth/me",
+        ),
+        get(
+            "read one contact",
+            GET,
+            budget(1, 1),
+            "/models/contacts:contact/records/1",
+        ),
+        Case {
+            what: "set a password",
+            route: PASSWORD,
+            // Alice may not update users: refused before any database work.
+            budget: budget(0, 0),
+            method: Method::POST,
+            path: api("/models/base:user/records/2/password"),
+            user: cookie.to_owned(),
+            body: Some(json!({ "password": "another-fixture-value-long" })),
+            want: StatusCode::NOT_FOUND,
+        },
+        Case {
+            what: "sign in again",
+            route: LOGIN,
+            // Rate limits, credential, session: part 2 of the round-trip work.
+            budget: budget(9, 6),
+            method: Method::POST,
+            path: api("/auth/login"),
+            user: String::new(),
+            body: Some(json!({ "login": "alice@example.org", "password": alice_secret() })),
+            want: StatusCode::OK,
+        },
+        Case {
+            what: "sign out",
+            route: LOGOUT,
+            budget: budget(5, 4),
+            method: Method::POST,
+            path: api("/auth/logout"),
+            user: cookie.to_owned(),
+            body: None,
+            want: StatusCode::NO_CONTENT,
+        },
+    ]
+}
+
+/// A search, and a read by ids, of 100 orders with their lines send what the same calls send for
+/// one order: related records are read per field, never per record.
+#[test]
+fn a_read_sends_the_same_for_one_record_or_a_hundred() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO sales_order (tenant_id, number, customer, currency, salesperson, state)
+               SELECT {t}, 'N' || g, 1, 1, 1, 'draft' FROM generate_series(1, 100) AS g;
+             INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price)
+               SELECT {t}, o.id, 'Line', 1, 1 FROM sales_order AS o, generate_series(1, 2)
+               WHERE o.tenant_id = {t}"
+        ))
+        .await?;
+        let fields = json!(["number", "customer", "currency", "salesperson", "lines"]);
+        let form = json!(["number", "customer", "lines.quantity", "lines.price"]);
+        let mut sent = Vec::new();
+        for n in [1, 100] {
+            let ids: Vec<i64> = (1..=n).collect();
+            for (verb, body) in [
+                ("search", json!({ "limit": n, "fields": fields })),
+                ("read", json!({ "ids": ids, "fields": fields })),
+                (
+                    "search",
+                    json!({ "limit": n, "fields": form, "count": true }),
+                ),
+                ("read", json!({ "ids": ids, "fields": form })),
+            ] {
+                // The first call also warms the caches; measure the second.
+                s.post(ACME, ALICE, "sales:order", verb, &body).await?;
+                let (answer, counts) =
+                    measure(s.post(ACME, ALICE, "sales:order", verb, &body)).await;
+                let (status, found) = answer?;
+                let rows = found["records"].as_array().map_or(0, Vec::len);
+                if status != StatusCode::OK || rows != usize::try_from(n)? {
+                    return Err(format!("{verb} of {n}: {status}, {rows} records").into());
+                }
+                if found["records"][0]["lines"].as_array().map_or(0, Vec::len) != 2 {
+                    return Err(format!("{verb} of {n}: no lines in {found}").into());
+                }
+                sent.push((
+                    format!("{verb} {body}").replace(&format!("{n}"), "N"),
+                    n,
+                    counts,
+                ));
+            }
+        }
+        for (what, n, one) in sent.iter().filter(|(_, n, _)| *n == 1) {
+            let hundred = sent.iter().find(|(w, k, _)| w == what && *k != *n);
+            if let Some((_, _, hundred)) = hundred
+                && one != hundred
+            {
+                return Err(
+                    format!("{what}: one record sent {one}, a hundred sent {hundred}").into(),
+                );
+            }
+        }
+        Ok(())
+    })?
+}
+
+/// `METHOD /path` for every `.route("/path", get(..).post(..)...)` call in `source`, paths under
+/// `prefix`.
+fn declared(source: &str, prefix: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (at, _) in source.match_indices(".route(") {
+        let rest = &source[at + ".route(".len()..];
+        // The call's own parentheses, so later code is not read as its methods.
+        let mut depth = 0usize;
+        let mut end = rest.len();
+        for (i, c) in rest.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 0 => {
+                    end = i;
+                    break;
+                }
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        let call = &rest[..end];
+        let Some(path) = call.trim_start().strip_prefix('"') else {
+            continue;
+        };
+        let path = path.split('"').next().unwrap_or_default();
+        for method in ["get", "post", "patch", "put", "delete"] {
+            let named = call.match_indices(&format!("{method}(")).any(|(i, _)| {
+                i == 0
+                    || !call[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == ':')
+            });
+            if named {
+                out.push(format!("{} {prefix}{path}", method.to_uppercase()));
+            }
+        }
+    }
+    out
+}
+
+/// Every route the server declares has a budget among the cases the tests above run.
+#[test]
+fn every_route_has_a_budget() -> Result {
+    let version = json!(1);
+    let cases = record_cases(1, 1, &version, &[])
+        .into_iter()
+        .chain([delete_case(1)])
+        .chain(health_cases())
+        .chain(signed_cases("cookie"));
+    let cases: Vec<Case> = cases.collect();
+    if let Some(c) = cases.iter().find(|c| !exercises(c)) {
+        let (what, route) = (c.what, c.route);
+        return Err(format!("{what}: {route} labels {} {}", c.method, c.path).into());
+    }
+    let covered: Vec<&str> = cases.iter().map(|c| c.route).collect();
+    let mut listed = declared(include_str!("../src/records/mod.rs"), "");
+    let records = listed.len();
+    listed.extend(declared(include_str!("../../zn-auth/src/http.rs"), "/auth"));
+    let auth = listed.len() - records;
+    listed.extend(declared(include_str!("../src/lib.rs"), ""));
+    if records < 10 || auth < 3 || listed.len() < records + auth + 2 {
+        return Err(format!("the route declarations were not found: {listed:?}").into());
+    }
+    let missing: Vec<&String> = listed
+        .iter()
+        .filter(|r| !covered.contains(&r.as_str()))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("routes without a round-trip budget: {missing:?}").into())
+    }
+}
+
+/// Whether `case` sends what its `route` names: the same method, and a path (under `/api/v1` unless
+/// a health check, query string aside) whose segments equal the route's, `{name}` matching any one
+/// segment. A mislabelled case would leave its real route without a budget unnoticed.
+fn exercises(case: &Case) -> bool {
+    let Some((method, pattern)) = case.route.split_once(' ') else {
+        return false;
+    };
+    let full = if pattern.starts_with("/health/") {
+        pattern.to_owned()
+    } else {
+        api(pattern)
+    };
+    let path = case.path.split('?').next().unwrap_or_default();
+    let (want, got): (Vec<&str>, Vec<&str>) =
+        (full.split('/').collect(), path.split('/').collect());
+    method == case.method.as_str()
+        && want.len() == got.len()
+        && want
+            .iter()
+            .zip(&got)
+            .all(|(w, g)| w == g || (w.starts_with('{') && w.ends_with('}') && !g.is_empty()))
+}

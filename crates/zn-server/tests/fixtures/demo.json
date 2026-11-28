@@ -18,7 +18,7 @@
          {"name": "name", "stable_id": 1, "label": "Name", "help": "Group name",
           "type": {"kind": "string", "max": 60}, "required": true, "pii": false}
        ]},
-      {"id": "demo:tag", "stable_id": 3, "label": "Tag", "help": "A label",
+      {"id": "demo:tag", "stable_id": 3, "label": "Tag", "help": "A label", "display": "name",
        "fields": [
          {"name": "name", "stable_id": 1, "label": "Name", "help": "Tag name",
           "type": {"kind": "string"}, "required": true, "pii": false}

@@ -16,7 +16,9 @@ use zn_sql::{Db, DbError, Ident, Row, Tx};
 pub(crate) use failure::{
     Failure, NetworkFailures, Throttle, locked, network_failures, record_failure,
 };
-pub(crate) use session::{NewSession, end_session, session_by_token, start_session, touch_session};
+pub(crate) use session::{
+    NewSession, Session, end_session, session_by_token, start_session, touch_session,
+};
 pub use sweep::{SWEEP_PAGE, Swept, sweep};
 
 use crate::error::AuthError;

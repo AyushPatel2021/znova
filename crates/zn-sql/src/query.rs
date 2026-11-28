@@ -211,3 +211,125 @@ pub struct DeleteLinks {
     /// Bound as one array parameter whatever their number; must not be empty.
     pub target_ids: Vec<i64>,
 }
+
+/// One screen's read as one statement: the root rows, the record each `ref` column names (joined
+/// under the target's read scope, so an unreadable one comes back as no id), the related rows of each
+/// record nested as one array per record (capped), and a capped count of every root row the filter
+/// matches. Rendered by [`crate::render::read`] / [`crate::render::scoped_read`]; run with
+/// [`crate::Db::read`] or [`crate::Tx::read`], which decode the answer into a
+/// [`crate::db::ReadRows`].
+///
+/// Aliases must be unique along every nesting chain (the renderer refuses a shadowing one,
+/// `ZN-S304`). Join aliases use names the engine's compiler never gives an `Exists` table (it uses
+/// `t0`, `t1`, ...), so a condition rebased onto a join alias ([`Cond::rebase`]) cannot capture
+/// another table's columns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Read {
+    /// The root rows: table, columns, filter (the caller's scope), order, page.
+    pub root: Select,
+    /// The records the root rows' `ref` columns name.
+    pub refs: Vec<RefJoin>,
+    /// Related rows per root row (`children`, `ref_many` links).
+    pub nested: Vec<Nested>,
+    /// `Some(cap)`: also count the root rows `root.filter` matches, ignoring the page, stopping
+    /// after `cap + 1`; the answer says whether the cap was passed. At most
+    /// [`crate::render::MAX_LIMIT`].
+    pub count: Option<u32>,
+}
+
+/// `LEFT JOIN <from> ON <from>.tenant_id = $1 AND <from>.tenant_id = <parent>.tenant_id AND
+/// <from>.id = <column> AND <filter>`: the record a `ref` column names, only when `filter` (the
+/// target's read scope, rebased onto `from.alias`) lets the caller read it. Its `id` comes back
+/// `NULL` otherwise, which is how an unreadable reference is hidden; `display` is the target's
+/// display column, returned beside it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefJoin {
+    /// The parent column holding the target id (`t0.customer`, or a nested row's column).
+    pub column: Col,
+    pub from: TableRef,
+    pub filter: Cond,
+    pub display: Option<Ident>,
+    /// `true` renders an inner `JOIN`: the parent row is dropped when the target is unreadable
+    /// (the target of a `ref_many` link row).
+    pub inner: bool,
+}
+
+/// Related rows of each root row, as one array per root row, in `order`, at most `cap` of them:
+/// `LEFT JOIN LATERAL (SELECT array_agg(ROW(...) ORDER BY ...) FROM (SELECT <columns>, <refs> FROM
+/// <from> [joins] WHERE <from>.tenant_id = $1 AND <from>.tenant_id = <parent>.tenant_id AND
+/// <join.0> = <join.1> AND <filter> ORDER BY <order> LIMIT cap + 1) ...) ON true`. The answer
+/// carries at most `cap` rows and says whether there were more.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Nested {
+    pub from: TableRef,
+    /// Columns of `from` (or of its refs' aliases) per related row.
+    pub columns: Vec<Col>,
+    /// `(inner, outer)`: the related row's column and the root column it must equal, e.g.
+    /// `(n1.order, t0.id)` for `children`, `(n2.source, t0.id)` for a link table.
+    pub join: (Col, Col),
+    /// The related model's read scope rebased onto `from.alias` (`Cond::True` for a link table,
+    /// whose rows are reached through the source record).
+    pub filter: Cond,
+    /// The records the related rows' `ref` columns name.
+    pub refs: Vec<RefJoin>,
+    /// Should end in a unique column so the cut at `cap` is stable.
+    pub order: Vec<OrderBy>,
+    /// At most [`crate::render::MAX_LIMIT`].
+    pub cap: u32,
+}
+
+impl Cond {
+    /// The same condition with every column on alias `from` moved to `to`: a scope compiled at the
+    /// root alias, placed on a joined table. Tables of `Exists` subqueries keep their own aliases.
+    #[must_use]
+    pub fn rebase(&self, from: &Ident, to: &Ident) -> Self {
+        let col = |c: &Col| Col {
+            alias: if c.alias == *from {
+                to.clone()
+            } else {
+                c.alias.clone()
+            },
+            column: c.column.clone(),
+        };
+        match self {
+            Self::True | Self::False => self.clone(),
+            Self::Cmp { col: c, op, value } => Self::Cmp {
+                col: col(c),
+                op: *op,
+                value: value.clone(),
+            },
+            Self::In {
+                col: c,
+                values,
+                negated,
+            } => Self::In {
+                col: col(c),
+                values: values.clone(),
+                negated: *negated,
+            },
+            Self::IsNull { col: c, negated } => Self::IsNull {
+                col: col(c),
+                negated: *negated,
+            },
+            Self::Like {
+                col: c,
+                pattern,
+                case_insensitive,
+                negated,
+            } => Self::Like {
+                col: col(c),
+                pattern: pattern.clone(),
+                case_insensitive: *case_insensitive,
+                negated: *negated,
+            },
+            Self::And(cs) => Self::And(cs.iter().map(|c| c.rebase(from, to)).collect()),
+            Self::Or(cs) => Self::Or(cs.iter().map(|c| c.rebase(from, to)).collect()),
+            Self::Not(c) => Self::Not(Box::new(c.rebase(from, to))),
+            Self::Exists(e) => Self::Exists(Box::new(Exists {
+                from: e.from.clone(),
+                join: e.join.iter().map(|(a, b)| (col(a), col(b))).collect(),
+                filter: e.filter.rebase(from, to),
+            })),
+        }
+    }
+}

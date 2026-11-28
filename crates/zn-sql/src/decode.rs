@@ -6,12 +6,16 @@
 //! such form (NaN or infinite numeric, infinite dates, years before 1 or after 9999) is a decode error
 //! rather than a string that would not read back.
 
+mod records;
+
 use std::error::Error;
 use std::fmt::Write as _;
 
 use tokio_postgres::types::{FromSql, Type};
 
 use crate::query::Value;
+
+pub(crate) use records::Records;
 
 type BoxError = Box<dyn Error + Sync + Send>;
 

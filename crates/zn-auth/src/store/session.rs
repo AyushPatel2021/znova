@@ -17,6 +17,7 @@ pub(crate) struct Session {
     pub user: i64,
     pub created_at: Micros,
     pub last_seen: Micros,
+    pub expires_at: Micros,
 }
 
 fn sessions(n: &Names) -> TableRef {
@@ -159,7 +160,7 @@ pub(crate) async fn session_by_token(
         .select(&Select {
             tenant,
             from: sessions(n),
-            columns: [&n.id, &n.user, &n.created_at, &n.last_seen]
+            columns: [&n.id, &n.user, &n.created_at, &n.last_seen, &n.expires_at]
                 .into_iter()
                 .map(|column| col(s, column))
                 .collect(),
@@ -182,6 +183,7 @@ pub(crate) async fn session_by_token(
         user: int(row, 1, "zn_session.user")?,
         created_at: required(2, "zn_session.created_at")?,
         last_seen: required(3, "zn_session.last_seen")?,
+        expires_at: required(4, "zn_session.expires_at")?,
     }))
 }
 

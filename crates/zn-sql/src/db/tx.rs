@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_postgres::Client;
 
-use super::{Inner, Row, execute, lock, open, run};
+use super::{Inner, ReadRows, Row, execute, lock, open, run, run_raw};
 use crate::error::{DbError, RenderError};
+use crate::meter;
 use crate::query::{
-    Aggregate, Delete, DeleteLinks, Insert, Select, Statement, TenantId, Update, Value,
+    Aggregate, Delete, DeleteLinks, Insert, Read, Select, Statement, TenantId, Update, Value,
 };
 use crate::render;
 
@@ -42,7 +43,7 @@ pub(super) async fn begin(inner: Arc<Inner>, tenant: TenantId) -> Result<Tx, DbE
     let client = match pooled {
         // Nothing has happened on this connection yet, so a connection lost since its last use is
         // replaced and `BEGIN` retried once.
-        Some(c) => match c.batch_execute(&begin).await {
+        Some(c) => match batch(&c, &begin, 2).await {
             Ok(()) => c,
             Err(_) if c.is_closed() => fresh(&inner, &begin).await?,
             Err(e) => return Err(e.into()),
@@ -58,9 +59,15 @@ pub(super) async fn begin(inner: Arc<Inner>, tenant: TenantId) -> Result<Tx, DbE
     })
 }
 
+/// A simple-protocol request of `statements` statements, counted by the meter.
+async fn batch(client: &Client, sql: &str, statements: u32) -> Result<(), tokio_postgres::Error> {
+    let _sent = meter::send(statements);
+    client.batch_execute(sql).await
+}
+
 async fn fresh(inner: &Inner, begin: &str) -> Result<Client, DbError> {
     let c = open(&inner.config).await?;
-    c.batch_execute(begin).await?;
+    batch(&c, begin, 2).await?;
     Ok(c)
 }
 
@@ -180,7 +187,7 @@ impl Tx {
         let Some(client) = self.client.take() else {
             return Ok(());
         };
-        client.batch_execute(verb).await?;
+        batch(&client, verb, 1).await?;
         self.inner.give_back([client]);
         Ok(())
     }
@@ -191,6 +198,19 @@ impl Tx {
     /// As [`Tx::select`].
     pub async fn delete_links(&self, q: &DeleteLinks) -> Result<u64, DbError> {
         self.count(q.tenant, render::delete_links(q)).await
+    }
+
+    /// A [`Read`] inside the transaction (sees its own uncommitted writes).
+    ///
+    /// # Errors
+    /// As [`Tx::select`].
+    pub async fn read(&self, q: &Read) -> Result<ReadRows, DbError> {
+        let client = self.client(q.root.tenant)?;
+        let st = render::read(q)?;
+        let guard = Pending::arm(&self.failed);
+        let r = run_raw(client, &st).await;
+        guard.settle(r.is_ok());
+        super::read::decode(q, &r?)
     }
 }
 

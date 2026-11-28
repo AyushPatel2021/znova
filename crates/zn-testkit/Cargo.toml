@@ -9,4 +9,4 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-zn-sql = { path = "../zn-sql", features = ["admin"] }
+zn-sql = { path = "../zn-sql", features = ["admin", "meter"] }

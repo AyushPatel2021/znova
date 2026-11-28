@@ -14,6 +14,7 @@ pub mod ddl;
 mod decode;
 mod error;
 pub mod ident;
+pub mod meter;
 mod param;
 pub mod query;
 pub mod queue;

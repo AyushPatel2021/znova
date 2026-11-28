@@ -138,7 +138,9 @@ Enforced now:
   read from `Cargo.toml`; every other crate uses the workspace lints;
   zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`), and rule
   12 (`TcpStream::connect`, `lookup_host`, `to_socket_addrs`, `TcpSocket`, `UdpSocket`, `hyper::client`,
-  `hyper_util::client` and `reqwest` only in `crates/zn-egress`, scanned the same way).
+  `hyper_util::client` and `reqwest` only in `crates/zn-egress`, scanned the same way), and test-only
+  switches (zn-sql's `admin` and `meter` features only in dev-dependencies or through zn-testkit, never
+  in the root `[workspace.dependencies]`, and zn-testkit only ever a dev-dependency).
 - Modules (CI): every module in `modules/` builds with `zn-build --frozen` and matches its committed
   `dist/`; `zn check` passes over all of them (`crates/zn-engine/tests/modules.rs`, and through the
   `zn` CLI in `crates/zn-cli/tests/modules.rs`), and so does `zn test` (every module's logic tests in
@@ -150,10 +152,12 @@ Enforced now:
   `npx`/`pnpm dlx`, cooldown bypass and destructive git commands.
 - The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside
   the repo, where `rust-toolchain.toml` applies.
+- Rule 17 (CI): `zn_sql::meter` counts what each request sends and `zn_testkit::Budget` compares it
+  exactly; `crates/zn-server/tests/roundtrips.rs` holds a budget per route and fails on a route
+  without one, on a count above or below its budget, or on a read of 100 records sending more than a
+  read of one.
 
-Pending gates (bugs to fix first): rule 17's statement counter (a zn-testkit hook that counts the
-statements and syncs of one request, with a budget per endpoint test) lands with the round-trip PR,
-status.md item 6; the gates for rules 18-20 are listed per finding by the audit
+Pending gates (bugs to fix first): the gates for rules 18-20 are listed per finding by the audit
 (notes/handoff/audit.md, status.md item 6) and land in the PRs that fix them.
 
 Every other rule gets its gate in the same change that introduces the code it governs; a rule that applies

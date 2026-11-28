@@ -1,8 +1,5 @@
 //! Field selection and record building on the demo fixture.
 
-use std::collections::HashMap;
-
-use serde_json::json;
 use zn_sql::query::Value;
 
 use super::*;
@@ -11,7 +8,7 @@ use crate::records::demo;
 fn names(sel: &Selection<'_>) -> (Vec<String>, Vec<String>) {
     (
         sel.names.iter().map(|n| (*n).to_owned()).collect(),
-        sel.related.iter().map(|f| f.name.clone()).collect(),
+        sel.related.iter().map(|r| r.field.name.clone()).collect(),
     )
 }
 
@@ -21,7 +18,7 @@ fn the_default_selection_is_every_readable_stored_field() {
     let Some(item) = reg.model("demo:item") else {
         panic!("no item");
     };
-    let sel = select(item, None).map_err(|e| e.message);
+    let sel = select(&reg, item, None).map_err(|e| e.message);
     let (columns, related) = sel.as_ref().map_or_else(|_| Default::default(), names);
     assert_eq!(&columns[..6], SYSTEM.as_slice());
     for hidden in ["token", "score", "notes", "tags"] {
@@ -44,6 +41,7 @@ fn requested_fields_are_checked_with_pointers() {
         panic!("no item");
     };
     let sel = select(
+        &reg,
         item,
         Some(&["title", "id", "notes", "title", "tags", "notes"]),
     );
@@ -56,37 +54,13 @@ fn requested_fields_are_checked_with_pointers() {
         (vec!["nope"], "/fields/0"),
         (vec!["score"], "/fields/0"),
     ] {
-        let e = select(item, Some(&fields)).err();
+        let e = select(&reg, item, Some(&fields)).err();
         assert_eq!(
             e.map(|e| (e.code, e.pointer)),
             Some(("ZN-H407", Some(pointer.to_owned()))),
             "{fields:?}"
         );
     }
-}
-
-#[test]
-fn rows_become_records_with_their_related_ids() {
-    let reg = demo();
-    let Some(item) = reg.model("demo:item") else {
-        panic!("no item");
-    };
-    let Ok(sel) = select(item, Some(&["title", "tags"])) else {
-        panic!("selection");
-    };
-    let mut row: Row = vec![Some(Value::Int(5)), Some(Value::Int(1))];
-    row.extend([None, None, None, None, Some(Value::Text("A".into()))]);
-    let tags: HashMap<i64, Vec<i64>> = [(5, vec![2, 3])].into_iter().collect();
-    let out = records(&sel, vec![row, vec![None; 7]], &[tags]);
-    assert_eq!(out[0]["title"], json!("A"));
-    assert_eq!(out[0]["tags"], json!([2, 3]));
-    assert_eq!(out[0]["version"], json!(1));
-    assert_eq!(
-        out[1]["tags"],
-        json!([]),
-        "a row without an id has no related ids"
-    );
-    assert_eq!(row_id(&vec![Some(Value::Text("x".into()))]), None);
 }
 
 #[test]
@@ -99,13 +73,57 @@ fn ref_columns_are_marked_with_their_targets() {
     ) else {
         panic!("fixture models");
     };
-    let Ok(sel) = select(item, Some(&["title", "group", "tags"])) else {
+    let Ok(sel) = select(&reg, item, Some(&["title", "group", "tags"])) else {
         panic!("selection");
     };
     assert_eq!(sel.refs, [(7, group)]);
-    let Ok(all) = select(item, None) else {
+    let Ok(all) = select(&reg, item, None) else {
         panic!("selection");
     };
     let named: Vec<(&str, ModelRef)> = all.refs.iter().map(|&(i, t)| (all.names[i], t)).collect();
     assert_eq!(named, [("unit", unit), ("group", group)]);
+}
+
+#[test]
+fn children_sub_fields_select_the_child_rows() {
+    let reg = demo();
+    let Some(item) = reg.model("demo:item") else {
+        panic!("no item");
+    };
+    let Ok(sel) = select(
+        &reg,
+        item,
+        Some(&["title", "notes.text", "notes.item", "notes.id"]),
+    ) else {
+        panic!("selection");
+    };
+    let (_, related) = names(&sel);
+    assert_eq!(related, ["notes"]);
+    let rows = sel.related[0].rows.as_ref().map(|r| r.names.clone());
+    let mut want: Vec<&str> = SYSTEM.to_vec();
+    want.extend(["text", "item"]);
+    assert_eq!(rows, Some(want));
+    // The child's `ref` column is marked like a root one.
+    let refs = sel.related[0].rows.as_ref().map(|r| r.refs.len());
+    assert_eq!(refs, Some(1));
+    // Without sub-fields the field reads as ids.
+    let Ok(ids) = select(&reg, item, Some(&["notes"])) else {
+        panic!("selection");
+    };
+    assert!(ids.related[0].rows.is_none());
+    for (fields, pointer) in [
+        (vec!["title.x"], "/fields/0"),
+        (vec!["tags.name"], "/fields/0"),
+        (vec!["notes", "notes.nope"], "/fields/1"),
+        (vec!["nope.text"], "/fields/0"),
+    ] {
+        let e = select(&reg, item, Some(&fields)).err();
+        assert_eq!(
+            e.map(|e| (e.code, e.pointer)),
+            Some(("ZN-H407", Some(pointer.to_owned()))),
+            "{fields:?}"
+        );
+    }
+    assert_eq!(row_id(&vec![Some(Value::Text("x".into()))]), None);
+    assert_eq!(row_id(&vec![Some(Value::Int(4))]), Some(4));
 }

@@ -12,6 +12,8 @@
 //! Nothing here ever sets the tenant at session level; [`Db::check_no_session_tenant`] proves it on
 //! the live connections. Every connection runs with `TimeZone=UTC`.
 
+mod prepared;
+mod read;
 mod redact;
 mod tx;
 
@@ -25,13 +27,17 @@ use tokio::sync::Semaphore;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Config, NoTls};
 
+pub use prepared::CAPACITY as PREPARED_PER_READER;
+pub use read::{Counted, Joined, NestedRow, NestedRows, ReadRow, ReadRows};
 pub use tx::Tx;
 
 use crate::decode::Cell;
 use crate::error::DbError;
+use crate::meter;
 use crate::param::texts;
-use crate::query::{Aggregate, Select, Statement, TenantId, Value};
+use crate::query::{Aggregate, Read, Select, Statement, TenantId, Value};
 use crate::render;
+use prepared::{Reader, is_point};
 
 /// One result row, values in select-list order; `None` is SQL NULL.
 pub type Row = Vec<Option<Value>>;
@@ -78,7 +84,7 @@ pub struct Db {
 
 struct Inner {
     config: Config,
-    readers: Vec<Mutex<Arc<Client>>>,
+    readers: Vec<Mutex<Arc<Reader>>>,
     next: AtomicUsize,
     /// Idle writer connections. A lease takes a permit first, so it never waits on an empty list.
     idle: Mutex<Vec<Client>>,
@@ -147,16 +153,26 @@ fn text_params(texts: &[Option<String>]) -> Vec<(&(dyn ToSql + Sync), Type)> {
 
 /// Runs a rendered statement and decodes every row.
 pub(crate) async fn run(client: &Client, st: &Statement) -> Result<Vec<Row>, DbError> {
+    let rows = run_raw(client, st).await?;
+    rows.iter().map(decode_row).collect()
+}
+
+/// Runs a rendered statement and returns its rows undecoded.
+pub(crate) async fn run_raw(
+    client: &Client,
+    st: &Statement,
+) -> Result<Vec<tokio_postgres::Row>, DbError> {
     let texts = texts(&st.params);
     let refs = text_params(&texts);
-    let rows = client.query_typed(&st.sql, &refs).await?;
-    rows.iter().map(decode_row).collect()
+    let _sent = meter::send(1);
+    Ok(client.query_typed(&st.sql, &refs).await?)
 }
 
 /// Runs a rendered statement that returns no rows; returns the affected row count.
 pub(crate) async fn execute(client: &Client, st: &Statement) -> Result<u64, DbError> {
     let texts = texts(&st.params);
     let refs = text_params(&texts);
+    let _sent = meter::send(1);
     Ok(client.execute_typed(&st.sql, &refs).await?)
 }
 
@@ -244,7 +260,7 @@ impl Db {
         let pg = parse_config(&config.url)?;
         let mut readers = Vec::with_capacity(config.readers.max(1));
         for _ in 0..config.readers.max(1) {
-            readers.push(Mutex::new(Arc::new(open(&pg).await?)));
+            readers.push(Mutex::new(Arc::new(Reader::new(open(&pg).await?))));
         }
         // Zero writers would make every `begin` wait forever.
         let writers = config.writers.max(1);
@@ -269,7 +285,9 @@ impl Db {
     /// # Errors
     /// Render errors (`ZN-S301`...), `ZN-S320` connection lost twice, `ZN-S321`, `ZN-S322`.
     pub async fn select(&self, q: &Select) -> Result<Vec<Row>, DbError> {
-        self.read(&render::scoped_select(q)?).await
+        let st = render::scoped_select(q)?;
+        let rows = self.raw_read(&st, is_point(q)).await?;
+        rows.iter().map(decode_row).collect()
     }
 
     /// Groups and measures for the aggregate's tenant in one statement.
@@ -277,7 +295,7 @@ impl Db {
     /// # Errors
     /// As [`Db::select`].
     pub async fn aggregate(&self, q: &Aggregate) -> Result<Vec<Row>, DbError> {
-        self.read(&render::scoped_aggregate(q)?).await
+        self.run_read(&render::scoped_aggregate(q)?).await
     }
 
     /// How many write transactions may be open at once (the writer connections, at least one).
@@ -312,8 +330,8 @@ impl Db {
         self.inner.give_back(idle);
         result?;
         for slot in &self.inner.readers {
-            let client = lock(slot).clone();
-            probe(&client).await?;
+            let reader = lock(slot).clone();
+            probe(&reader.client).await?;
         }
         Ok(())
     }
@@ -327,7 +345,7 @@ impl Db {
             sql: "SELECT true".to_owned(),
             params: vec![],
         };
-        self.read(&st).await.map(drop)
+        self.run_read(&st).await.map(drop)
     }
 
     /// The role the pool connects as, and whether row-level security can apply to it.
@@ -339,7 +357,7 @@ impl Db {
             sql: ROLE.to_owned(),
             params: vec![],
         };
-        let rows = self.read(&st).await?;
+        let rows = self.run_read(&st).await?;
         match rows.first().map(Vec::as_slice) {
             Some(
                 [
@@ -374,7 +392,7 @@ impl Db {
             sql: ZONE.to_owned(),
             params: vec![Some(Value::Text(name.to_owned()))],
         };
-        let rows = self.read(&st).await?;
+        let rows = self.run_read(&st).await?;
         match rows.first().map(Vec::as_slice) {
             None => Ok(None),
             Some([Some(Value::Int(seconds))]) => i32::try_from(*seconds)
@@ -386,21 +404,57 @@ impl Db {
         }
     }
 
-    /// Runs a scoped read on the next reader; a read is idempotent, so a closed connection is
-    /// reopened and the read retried once.
-    async fn read(&self, st: &Statement) -> Result<Vec<Row>, DbError> {
+    /// Runs a scoped read on the next reader and decodes every row.
+    async fn run_read(&self, st: &Statement) -> Result<Vec<Row>, DbError> {
+        self.raw_read(st, false)
+            .await?
+            .iter()
+            .map(decode_row)
+            .collect()
+    }
+
+    /// Runs a scoped read on the next reader, prepared when it is a `point` lookup; a read is
+    /// idempotent, so a closed connection is reopened (with an empty statement cache) and the read
+    /// retried once.
+    async fn raw_read(
+        &self,
+        st: &Statement,
+        point: bool,
+    ) -> Result<Vec<tokio_postgres::Row>, DbError> {
         let i = self.inner.next.fetch_add(1, Ordering::Relaxed) % self.inner.readers.len();
         let slot = &self.inner.readers[i];
-        let client = lock(slot).clone();
-        if !client.is_closed() {
-            match run(&client, st).await {
-                Err(_) if client.is_closed() => {}
+        let reader = lock(slot).clone();
+        if !reader.client.is_closed() {
+            match reader.run(st, point).await {
+                Err(_) if reader.client.is_closed() => {}
                 done => return done,
             }
         }
-        let fresh = Arc::new(open(&self.inner.config).await?);
+        let fresh = Arc::new(Reader::new(open(&self.inner.config).await?));
         *lock(slot) = fresh.clone();
-        run(&fresh, st).await
+        fresh.run(st, point).await
+    }
+
+    /// A screen's read in one statement and one snapshot: the page, its references under their read
+    /// scopes, the nested rows and the capped count ([`Read`]).
+    ///
+    /// # Errors
+    /// As [`Db::select`]; `ZN-S322` when the answer does not have the read's shape.
+    pub async fn read(&self, q: &Read) -> Result<ReadRows, DbError> {
+        let rows = self
+            .raw_read(&render::scoped_read(q)?, is_point(&q.root))
+            .await?;
+        read::decode(q, &rows)
+    }
+
+    /// How many statements the reader connections keep prepared, summed (for tests and metrics).
+    #[must_use]
+    pub fn prepared(&self) -> usize {
+        self.inner
+            .readers
+            .iter()
+            .map(|slot| lock(slot).prepared())
+            .sum()
     }
 }
 

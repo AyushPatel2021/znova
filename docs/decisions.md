@@ -1104,6 +1104,29 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   creates the credential, answering `ZN-A517` when the normalised login is taken: the module's unique
   constraint is on the raw value, so two records differing only in case can exist, but only one can
   sign in.
+- **Principal cache** (2026-11-25, CLAUDE.md rule 17): `zn_auth::Auth` keeps, per (tenant, session
+  token hash), the session row and the principal it read, and answers a request from memory (no round
+  trip) until the earlier of `AuthConfig::principal_cache_ttl` (10 s by default, at most 60 s, zero
+  turns it off) after that read and the session's own expiry, and only while no touch of `last_seen`
+  is due. The bound: a revoked or ended session, a changed password, a deactivated user or changed
+  roles or companies are never served from the cache longer than `principal_cache_ttl` after the
+  change. In the process that makes the change they are dropped at once: logout drops the session,
+  `set_password` and `revoke_sessions` drop the user, and a committed record-API update, delete or
+  action write on the principal or role model drops the tenant (`AppState::principals_changed`); a
+  read racing such a drop is not stored (a generation counter). A token the database refuses (unknown,
+  expired, an inactive user) drops only its own entry, with no generation move. Logout (a route with
+  no session and no rate limit) drops its entry before looking the session up, and moves the
+  generation afterwards only when it ended a session or its database call failed; a logout that
+  ended nothing (unknown, expired, already ended) is again one map removal. So a flood of made-up
+  tokens, signed in with or signed out, costs one map removal each and never stops the cache for
+  anyone else (test: `zn-auth/tests/sessions.rs`). Bounded only by the TTL, also in this process:
+  changes that do not pass through those calls, namely a company deleted (its user links cascade in
+  the database), writes to the principal or role model made by logic (computes, recomputes) and by
+  jobs or schedules, and another process (a second server, the CLI's `zn tenant token
+  --reset-password`), until revocation over NATS (section 7) pushes them. At most
+  `principal_cache_capacity` (100,000) entries; a full cache prunes expired entries at most once a
+  second and otherwise stores nothing new. Reason: two round trips before every handler
+  were the largest fixed cost of a request.
 - **The principal reader as built** (2026-11-22, `zn-server` `principal.rs`): the user row, the
   company links and the role keys are three concurrent scoped reads; the role keys come in one
   statement (role records with an `Exists` on the user's links). The time zone is checked against the
@@ -1171,6 +1194,23 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   (args in the record API's JSON form, like a write) and answers `{action, ai, created, updated,
   deleted, messages}`; `POST /api/v1/models/{model}/records/{id}/password` takes `{password}` for a
   record of the principal model the caller may update (`ZN-H425` otherwise).
+  Reads as built (2026-11-26, CLAUDE.md rule 17): every read (`search`, `read`, `GET records/{id}`,
+  the capped `count`) is one statement (`zn_sql::query::Read`, `crates/zn-server/src/records/graph.rs`)
+  and one snapshot. Each `ref` is joined under its target's read scope: an unreadable record reads
+  as `null`, as before. The answers carry two side tables beside `records` / `record`: `refs`,
+  `{"<model id>": {"<id>": <display>}}`, the display value of every record a returned reference
+  names, `null` for a model without a stored, non-secret `display` field (owner, 2026-11-28: every
+  referenced record is listed; a client labels a `null` by id), and `more`, `{"<field>": [<record
+  id>, ...]}`, the records whose `children` or `ref_many` list was cut at 1,000 (`RELATED_CAP`,
+  equal to the most ids one write may list, so a `ref_many` list read back whole can be written back
+  whole); both always present, possibly empty. In `fields`,
+  `<children>.<field>` (`lines.quantity`) asks for the child rows themselves: each an object with its
+  system fields and the stored fields named, its references joined like the root's, in the child
+  model's order; without a sub-field a `children` field still reads as ids (`400 ZN-H407` for a
+  sub-field that is not a stored field of the child, or one on a field that is not `children`).
+  `search` takes `count: true` and then also answers `count` and `capped` (stopping at 10,000, as
+  `count` does) from the same statement, whatever the page. Reason: a form or a list page with its
+  count and every label is one round trip instead of 6 HTTP calls and 28-32 statements.
   Reason: one access path for every channel, no existence leaks, and errors an agent can act on.
   Accepted trade-off: constraints hold tenant-wide, so a write refused by a unique constraint
   (`409 ZN-H416`) or a delete refused because other records still point at it (`409 ZN-H417`) tells
@@ -1324,6 +1364,39 @@ storage, mail relays and every later caller go through it. Codes `ZN-G801`-`ZN-G
   request counts SQL statements, round trips and engine time. `tenant_id` is never a metric label.
 - Performance gates use deterministic numbers in CI (instruction counts, committed SQL query budgets);
   open-loop load tests only, never closed-loop p99.
+- Round-trip budgets as built (2026-11-25, CLAUDE.md rule 17): `zn_sql::meter` counts, per tokio
+  task, every request `zn-sql` sends (statements, syncs, prepares) and the round trips (a request sent
+  while another of the same task is in flight rides the same wave, so pipelined or `try_join!`ed
+  statements are one round trip). It exists only behind zn-sql's `meter` feature, which only
+  `zn-testkit` (a dev-dependency) enables, so no release build carries it; the production request
+  metrics above come with the observability work. `zn_testkit::measure` scopes a future and
+  `zn_testkit::Budget::check` compares exactly: above the budget a change must say why here and raise
+  it, below it the budget comes down, so the committed numbers always state what the code sends.
+  `crates/zn-server/tests/roundtrips.rs` holds one budget per route the server declares (it reads the
+  `.route(...)` calls) and fails on a route without one. One statement may hold the scopes of several
+  models (a read's joins). The root's scope is compiled by the request handler, the joined models'
+  scopes and the orders by one `Compiler` per read (each model's scope compiled once); their `Exists`
+  aliases (`t1`, `t2`, ...) may repeat between the two, which is sound because an `Exists` alias is
+  only visible inside its own subquery and the renderer refuses one that shadows an alias in scope.
+  Each joined scope is rebased from the root alias onto its join alias (`Cond::rebase`); join aliases
+  (`r1`, `n1`, ...) are names the compiler never gives, so no rebased column can name another
+  table. Nested rows come back as `array_agg(ROW(...))`, decoded from the
+  binary `record[]` format into the same values a flat column gives (no JSON text, so decimals and
+  instants stay exact).
+  Point lookups are prepared (2026-11-26): a read whose root rows are picked by id at the top of its
+  filter (`t0.id = $n`, `t0.id = ANY($n)`) is a primary-key probe for every tenant, so each reader
+  connection keeps it as a named statement keyed by SQL text (at most 256, the least recently used
+  dropped first, gone with the connection) and later runs skip parse and planning. A form read is a
+  point shape, so its nested `children` and `ref_many` laterals ride along in the same generic plan
+  (each an index probe on the related table's `(tenant_id, inverse)` key, capped). A miss runs unnamed
+  and prepares in the same wave, so a prepare never costs a round trip; a hit refused with `0A000` (a
+  migration changed a result type) or `26000` (the statement is gone: `DEALLOCATE`, or a pooler that
+  does not keep it) is dropped and run again as a miss, once. Range shapes (searches, lists, counts)
+  stay unnamed and planned per call, so a skewed tenant never runs on a generic plan costed for
+  another. The meter counts prepares apart (`Counts::prepares`). Requirement on deployment: the
+  readers connect to Postgres directly, or through PgBouncer 1.21 or later in transaction mode with
+  `max_prepared_statements` above zero (it then keeps protocol-level prepared statements per client);
+  any other pooler turns every hit into a `26000` and a re-prepare, which is correct but slower.
 
 ## 9. Repository
 

@@ -395,3 +395,100 @@ fn a_delete_the_database_carries_on_recomputes_what_read_it() -> Result {
         Ok(())
     })?
 }
+
+/// One read answers the display names of what its references name, child rows with their fields,
+/// the records whose related list was cut at the cap, and the count of a search.
+#[test]
+fn a_read_answers_display_names_child_rows_and_the_cut() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let (unit, group, [red, _, hidden]) = basics(&s).await?;
+        let values = json!({"title": "Shown", "unit": unit, "group": group, "tags": [red]});
+        let id = s.create(ACME, USER, "demo:item", &values).await?;
+        let tenant = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO demo_item__tags (tenant_id, source, target) VALUES ({tenant}, {id}, {hidden});
+             INSERT INTO demo_note (tenant_id, item, text)
+               SELECT {tenant}, {id}, 'n' || g FROM generate_series(1, 1001) AS g"
+        ))
+        .await?;
+        // A unit displays its code and a tag its name; a group has no display, so it is listed with
+        // a null name. The tag nobody may read is neither listed nor named.
+        let (status, body) = s.get(ACME, USER, "demo:item", id).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["refs"],
+            json!({
+                "demo:unit": {unit.to_string(): "kg"},
+                "demo:group": {group.to_string(): null},
+                "demo:tag": {red.to_string(): "red"},
+            })
+        );
+        assert!(!body.to_string().contains("hidden"), "{body}");
+        assert_eq!(body["more"], json!({}));
+        assert_eq!(body["record"]["tags"], json!([red]));
+        // Child rows with the fields asked for, in the child's order, cut at the cap.
+        let (status, body) = s
+            .post(
+                ACME,
+                USER,
+                "demo:item",
+                "read",
+                &json!({"ids": [id], "fields": ["title", "notes.text", "notes.item"]}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let notes = body["records"][0]["notes"].as_array().map_or(0, Vec::len);
+        assert_eq!(notes, 1000);
+        let first = &body["records"][0]["notes"][0];
+        assert_eq!((&first["text"], &first["item"]), (&json!("n1"), &json!(id)));
+        assert!(first["id"].is_i64() && first["version"] == 1, "{first}");
+        assert_eq!(body["more"], json!({"notes": [id]}));
+        // The ids alone are cut the same way.
+        let (_, body) = s
+            .post(
+                ACME,
+                USER,
+                "demo:item",
+                "read",
+                &json!({"ids": [id], "fields": ["notes"]}),
+            )
+            .await?;
+        assert_eq!(
+            body["records"][0]["notes"].as_array().map_or(0, Vec::len),
+            1000
+        );
+        assert_eq!(body["more"], json!({"notes": [id]}));
+        // A sub-field must be a stored field of the child.
+        let answer = s
+            .post(
+                ACME,
+                USER,
+                "demo:item",
+                "read",
+                &json!({"ids": [id], "fields": ["notes.nope"]}),
+            )
+            .await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::BAD_REQUEST, "ZN-H407", Some("/fields/0"))
+        );
+        // A search counts in the same statement, beyond its page.
+        let (status, body) = s
+            .post(
+                ACME,
+                USER,
+                "demo:item",
+                "search",
+                &json!({"limit": 0, "count": true}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            (&body["count"], &body["capped"]),
+            (&json!(1), &json!(false))
+        );
+        assert_eq!(body["records"], json!([]));
+        Ok(())
+    })?
+}

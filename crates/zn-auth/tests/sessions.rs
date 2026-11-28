@@ -2,14 +2,21 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use common::{
-    ADDRESS, INACTIVE, MISROUTED, PASSWORD, Result, T1, T2, auth, config, database, failed_count,
+    ADDRESS, Fixture, INACTIVE, MISROUTED, PASSWORD, Result, T1, T2, auth, config, database,
+    failed_count,
 };
-use zn_auth::{AuthConfig, AuthError, LoginRule, PasswordRule, Rate};
+use tokio::sync::Notify;
+use zn_auth::{
+    Auth, AuthConfig, AuthError, LoginRule, PasswordRule, Principal, PrincipalSource, Rate,
+};
 use zn_sql::admin::Admin;
-use zn_sql::query::Value;
+use zn_sql::query::{TenantId, Value};
+use zn_sql::{Db, DbError};
 
 const LOGIN: &str = "ada@example.org";
 
@@ -340,5 +347,123 @@ async fn the_epoch_check_never_crosses_tenants() -> Result {
         a.authenticate(T2, &s2.token).await.map(|p| p.tenant),
         Ok(T2)
     );
+    Ok(())
+}
+
+/// A session served from memory ends at once in this process when its user's password is set or
+/// their sessions are revoked, and a flood of unknown tokens leaves the cache serving everyone else.
+#[tokio::test]
+async fn a_cached_session_ends_with_its_credential_and_survives_unknown_tokens() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let first = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    // Cached by the first request; the second costs nothing.
+    a.authenticate(T1, &first.token).await?;
+    let (hit, sent) = zn_testkit::measure(a.authenticate(T1, &first.token)).await;
+    assert_eq!((hit.map(|p| p.user), sent.statements), (Ok(7), 0));
+    // Many well-formed tokens nobody holds: each is refused, the cached session still costs nothing.
+    for n in 0..50 {
+        let unknown = format!("{n:0>width$}", width = first.token.len());
+        assert_eq!(
+            a.authenticate(T1, &unknown).await,
+            Err(AuthError::NotSignedIn)
+        );
+    }
+    let (hit, sent) = zn_testkit::measure(a.authenticate(T1, &first.token)).await;
+    assert_eq!((hit.map(|p| p.user), sent.statements), (Ok(7), 0));
+    // A new password ends the cached session at once.
+    a.set_password(T1, 7, LOGIN, "another-fixture-passphrase", false)
+        .await?;
+    assert_eq!(
+        a.authenticate(T1, &first.token).await,
+        Err(AuthError::NotSignedIn)
+    );
+    // So does revoking the user's sessions.
+    let second = a
+        .login(T1, LOGIN, "another-fixture-passphrase", ADDRESS)
+        .await?;
+    a.authenticate(T1, &second.token).await?;
+    assert!(a.revoke_sessions(T1, 7).await?);
+    assert_eq!(
+        a.authenticate(T1, &second.token).await,
+        Err(AuthError::NotSignedIn)
+    );
+    Ok(())
+}
+
+/// The fixture's principals, except that the first load after [`Gated::arm`] says it has started and
+/// then waits to be released.
+#[derive(Clone, Default)]
+struct Gated {
+    armed: Arc<AtomicBool>,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl Gated {
+    fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+}
+
+impl PrincipalSource for Gated {
+    fn load(
+        &self,
+        db: &Db,
+        tenant: TenantId,
+        user: i64,
+    ) -> impl Future<Output = std::result::Result<Option<Principal>, DbError>> + Send {
+        let gate = self
+            .armed
+            .swap(false, Ordering::SeqCst)
+            .then(|| self.clone());
+        let loaded = Fixture.load(db, tenant, user);
+        async move {
+            if let Some(gate) = gate {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
+            loaded.await
+        }
+    }
+}
+
+/// Made-up tokens presented or signed out while a read of a real session is in flight cannot stop
+/// that read from being cached: neither a refused token nor a logout that ended nothing moves the
+/// generation (docs/decisions.md 7.1 "Principal cache").
+#[tokio::test]
+async fn unknown_tokens_and_their_logouts_never_stop_a_read_in_flight_from_being_cached() -> Result
+{
+    let t = database().await?;
+    let gate = Gated::default();
+    let a = Auth::new(t.db().clone(), gate.clone(), config())?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let held = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    // One authenticate of the real session, held inside its principal read.
+    gate.arm();
+    let reader = tokio::spawn({
+        let a = a.clone();
+        let token = held.token.clone();
+        async move { a.authenticate(T1, &token).await.map(|p| p.user) }
+    });
+    gate.entered.notified().await;
+    // Meanwhile, well-formed tokens nobody holds: presented, then signed out.
+    for n in 0..50 {
+        let unknown = format!("{n:0>width$}", width = held.token.len());
+        assert_eq!(
+            a.authenticate(T1, &unknown).await,
+            Err(AuthError::NotSignedIn)
+        );
+    }
+    for n in 50..100 {
+        let unknown = format!("{n:0>width$}", width = held.token.len());
+        assert!(!a.logout(T1, &unknown).await?);
+    }
+    gate.release.notify_one();
+    assert_eq!(reader.await?, Ok(7));
+    // The held read was stored: the next request of that session sends nothing.
+    let (hit, sent) = zn_testkit::measure(a.authenticate(T1, &held.token)).await;
+    assert_eq!((hit.map(|p| p.user), sent.statements), (Ok(7), 0));
     Ok(())
 }

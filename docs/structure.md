@@ -63,13 +63,19 @@ znova/
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities,
                                   logic contract checks and `encoding` (how values cross into logic)
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
-                                  renderer, DDL, `Db` (tenant-scoped reads, write transactions), `control`
+                                  renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
+                                  `Tx::read`: a screen's read as one statement, `query::Read` rendered in
+                                  `render/read.rs`, nested `record[]` decoded in `decode/records.rs`,
+                                  the answer typed in `db/read.rs`; point lookups prepared per reader
+                                  in `db/prepared.rs`), `control`
                                   (tenants, hosts; `control::migrator`: ledger, lock), `admin`, `queue`
                                   (the job queue's fixed statements and tables: leases with `SKIP
-                                  LOCKED`, idempotent enqueue, the tick lock, purge)
+                                  LOCKED`, idempotent enqueue, the tick lock, purge), `meter`
+                                  (statements, syncs and round trips per task; feature `meter`, tests only)
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
     zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`
-    zn-testkit/                 ● template databases, `TestDb` clone per test (dev-dependency only)
+    zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the
+                                  round-trip budget tests (dev-dependency only)
     zn-install/                 ● module install/upgrade executor: modules from `ZN_MODULE_PATH`, bundle
                                   checks (SHA-256, trial load, exports), the schema plan applied once per
                                   database (`zn_schema_release`, `zn_flag`), per tenant role records,

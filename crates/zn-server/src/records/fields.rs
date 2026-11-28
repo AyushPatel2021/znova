@@ -3,18 +3,17 @@
 //! Every record carries its system fields (`id`, `version`, `created_at`, `updated_at`, `created_by`,
 //! `updated_by`). Without a `fields` list a read returns every readable stored field, `ref_many` ids
 //! included; `children` only when asked for. Secret fields are never returned, and asking for one is
-//! the same error as asking for an unknown field.
+//! the same error as asking for an unknown field. `children.field` (`lines.quantity`) asks for the
+//! child rows themselves, with their system fields and the stored fields named, instead of their ids.
 
 use std::collections::HashMap;
 
 use axum::http::StatusCode;
-use serde_json::{Map, Value as Json};
 use zn_engine::manifest::FieldKind;
-use zn_engine::registry::{Field, Model, ModelRef, Storage};
+use zn_engine::registry::{Field, Model, ModelRef, Registry, Storage};
 use zn_sql::Row;
 use zn_sql::query::Col;
 
-use super::values::to_json;
 use super::{col, sys};
 use crate::error::{ApiError, code};
 
@@ -34,8 +33,8 @@ pub struct Selection<'a> {
     /// Output names, in select-list order: the system columns, then column fields.
     pub names: Vec<&'a str>,
     pub columns: Vec<Col>,
-    /// `ref_many` and `children` fields, loaded per record after the main read.
-    pub related: Vec<&'a Field>,
+    /// `ref_many` and `children` fields, read with the records.
+    pub related: Vec<Related<'a>>,
     /// `ref` columns, by index into `columns`, with their target: cleared where unreadable.
     pub refs: Vec<(usize, ModelRef)>,
 }
@@ -52,6 +51,15 @@ impl<'a> Selection<'a> {
     }
 }
 
+/// A `ref_many` or `children` field a read returns.
+#[derive(Debug)]
+pub struct Related<'a> {
+    pub field: &'a Field,
+    /// `children` only: the selection of the child rows when sub-fields were asked for; without one
+    /// the field reads as the related ids.
+    pub rows: Option<Selection<'a>>,
+}
+
 fn unknown(pointer: String, model: &Model, name: &str) -> ApiError {
     ApiError::new(
         StatusCode::BAD_REQUEST,
@@ -64,8 +72,10 @@ fn unknown(pointer: String, model: &Model, name: &str) -> ApiError {
 /// The selection for `requested` (pointers `/fields/<i>`), or the default.
 ///
 /// # Errors
-/// `400 ZN-H407` for an unknown, secret or computed-on-read field.
+/// `400 ZN-H407` for an unknown, secret or computed-on-read field, and for a sub-field that is not a
+/// stored field of a `children` field's model.
 pub fn select<'a>(
+    reg: &'a Registry,
     model: &'a Model,
     requested: Option<&[&'a str]>,
 ) -> Result<Selection<'a>, ApiError> {
@@ -84,32 +94,56 @@ pub fn select<'a>(
             match &f.storage {
                 _ if f.secret => {}
                 Storage::Column(c) => out.push(f, c)?,
-                Storage::Link(_) => out.related.push(f),
+                Storage::Link(_) => out.related.push(Related {
+                    field: f,
+                    rows: None,
+                }),
                 // ponytail: computes on read run once the logic runtime lands.
                 Storage::Virtual => {}
             }
         }
         return Ok(out);
     };
+    // Sub-fields asked for per `children` field: (pointer, name) in request order.
+    let mut subs: HashMap<&str, Vec<(String, &'a str)>> = HashMap::new();
     for (i, &name) in requested.iter().enumerate() {
         let at = format!("/fields/{i}");
         if SYSTEM.contains(&name) {
             continue;
         }
+        let (name, sub) = match name.split_once('.') {
+            Some((head, tail)) => (head, Some(tail)),
+            None => (name, None),
+        };
         let Some(f) = model.field(name).filter(|f| !f.secret) else {
             return Err(unknown(at, model, name));
         };
-        if out.names.contains(&name) || out.related.iter().any(|r| r.name == name) {
+        if let Some(tail) = sub {
+            if !matches!(f.kind, FieldKind::Children { .. }) {
+                return Err(unknown(at, model, requested[i])
+                    .fix("only a children field has sub-fields; ask for the field itself"));
+            }
+            subs.entry(&f.name).or_default().push((at.clone(), tail));
+        }
+        if out.names.contains(&name) || out.related.iter().any(|r| r.field.name == name) {
             continue;
         }
         match (&f.storage, &f.kind) {
             (Storage::Column(c), _) => out.push(f, c)?,
             (Storage::Link(_), _) | (Storage::Virtual, FieldKind::Children { .. }) => {
-                out.related.push(f);
+                out.related.push(Related {
+                    field: f,
+                    rows: None,
+                });
             }
             (Storage::Virtual, _) => {
                 return Err(unknown(at, model, name).fix("this field is computed on read, which is not available yet; store the compute to read it"));
             }
+        }
+    }
+    for r in &mut out.related {
+        if let Some(asked) = subs.remove(r.field.name.as_str()) {
+            r.rows = Some(child_rows(reg, r.field, &asked)?);
         }
     }
     Ok(out)
@@ -124,27 +158,28 @@ pub fn row_id(row: &Row) -> Option<i64> {
     }
 }
 
-/// Rows as JSON records, with the related ids of each record (`related[i]` for `sel.related[i]`).
-#[must_use]
-pub fn records(
-    sel: &Selection<'_>,
-    rows: Vec<Row>,
-    related: &[HashMap<i64, Vec<i64>>],
-) -> Vec<Json> {
-    rows.into_iter()
-        .map(|row| {
-            let id = row_id(&row);
-            let mut record = Map::new();
-            for (name, value) in sel.names.iter().zip(row) {
-                record.insert((*name).to_owned(), to_json(value));
-            }
-            for (field, ids) in sel.related.iter().zip(related) {
-                let list = id.and_then(|id| ids.get(&id)).cloned().unwrap_or_default();
-                record.insert(field.name.clone(), Json::from(list));
-            }
-            Json::Object(record)
-        })
-        .collect()
+/// The selection of a `children` field's rows: its system fields and the `asked` stored fields of
+/// the child model (pointers as given).
+fn child_rows<'a>(
+    reg: &'a Registry,
+    field: &Field,
+    asked: &[(String, &'a str)],
+) -> Result<Selection<'a>, ApiError> {
+    let Some(child) = field.target.and_then(|t| reg.get(t)) else {
+        return Err(ApiError::internal(&format!("{} has no target", field.name)));
+    };
+    for (at, name) in asked {
+        let stored = child
+            .field(name)
+            .is_some_and(|f| !f.secret && f.column().is_some());
+        if !stored && !SYSTEM.contains(name) {
+            return Err(unknown(at.clone(), child, name).fix(
+                "a child row returns its stored fields; read related fields of it by its id",
+            ));
+        }
+    }
+    let names: Vec<&'a str> = asked.iter().map(|(_, n)| *n).collect();
+    select(reg, child, Some(&names))
 }
 
 #[cfg(test)]

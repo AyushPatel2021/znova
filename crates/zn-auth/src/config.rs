@@ -43,7 +43,16 @@ pub struct AuthConfig {
     pub per_network: Rate,
     /// Most keys each rate-limit map holds.
     pub limiter_capacity: usize,
+    /// How long a session's principal is served from memory after it was read (zero: never). Also the
+    /// longest another process's revocation, password change or user change can go unseen here
+    /// (docs/decisions.md 7.1 "Principal cache"); at most [`PRINCIPAL_CACHE_TTL_MAX`].
+    pub principal_cache_ttl: Duration,
+    /// Most sessions whose principal is held in memory.
+    pub principal_cache_capacity: usize,
 }
+
+/// The longest [`AuthConfig::principal_cache_ttl`] accepted.
+pub const PRINCIPAL_CACHE_TTL_MAX: Duration = Duration::from_mins(1);
 
 impl Default for AuthConfig {
     fn default() -> Self {
@@ -72,6 +81,8 @@ impl Default for AuthConfig {
                 per: Duration::from_mins(1),
             },
             limiter_capacity: 100_000,
+            principal_cache_ttl: Duration::from_secs(10),
+            principal_cache_capacity: 100_000,
         }
     }
 }
@@ -106,6 +117,14 @@ impl AuthConfig {
             (self.per_login.burst == 0, "per_login"),
             (self.per_network.burst == 0, "per_network"),
             (self.limiter_capacity == 0, "limiter_capacity"),
+            (
+                self.principal_cache_ttl > PRINCIPAL_CACHE_TTL_MAX,
+                "principal_cache_ttl",
+            ),
+            (
+                self.principal_cache_capacity == 0,
+                "principal_cache_capacity",
+            ),
         ];
         match checks.iter().find(|(bad, _)| *bad) {
             Some((_, what)) => Err(AuthError::Config(what)),
@@ -120,15 +139,19 @@ mod tests {
 
     #[test]
     fn defaults_are_valid() {
-        let c = AuthConfig::default();
+        let mut c = AuthConfig::default();
         assert_eq!(c.validate(), Ok(()));
+        c.principal_cache_ttl = PRINCIPAL_CACHE_TTL_MAX;
+        assert_eq!(c.validate(), Ok(()));
+        c.principal_cache_ttl = Duration::ZERO;
+        assert_eq!(c.validate(), Ok(()), "zero turns the cache off");
         assert!((1..=8).contains(&c.hash_concurrency));
     }
 
     #[test]
     fn each_setting_is_checked() {
         type Edit = fn(&mut AuthConfig);
-        let cases: [(Edit, &str); 14] = [
+        let cases: [(Edit, &str); 16] = [
             (|c| c.hash.iterations = 1, "hash iterations"),
             (|c| c.hash_concurrency = 0, "hash_concurrency"),
             (
@@ -152,6 +175,14 @@ mod tests {
             (|c| c.per_login.burst = 0, "per_login"),
             (|c| c.per_network.burst = 0, "per_network"),
             (|c| c.limiter_capacity = 0, "limiter_capacity"),
+            (
+                |c| c.principal_cache_ttl = Duration::from_secs(61),
+                "principal_cache_ttl",
+            ),
+            (
+                |c| c.principal_cache_capacity = 0,
+                "principal_cache_capacity",
+            ),
         ];
         for (edit, what) in cases {
             let mut c = AuthConfig::default();

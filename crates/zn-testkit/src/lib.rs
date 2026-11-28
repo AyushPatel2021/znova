@@ -31,6 +31,9 @@
 //!   superuser, so it bypasses row-level security even with `FORCE`. Use it only to arrange data or
 //!   schema through [`zn_sql::admin::Admin`] (zn-testkit enables zn-sql's `admin` feature).
 //! - [`TestDb::name`]: the clone's database name.
+//! - [`measure`]`(future)` and [`Budget::check`]: the statements, syncs and round trips a future sends
+//!   to Postgres, for the round-trip budget tests (CLAUDE.md rule 17; zn-sql's `meter` feature, which
+//!   only this crate enables).
 //!
 //! # How it works
 //!
@@ -53,6 +56,7 @@
 //! `ZN_TEST_PG_HOST` (default `127.0.0.1`), `ZN_TEST_PG_PORT` (`54318`), `ZN_TEST_PG_OWNER`
 //! (`znova`), `ZN_TEST_PG_APP` (`zn_app`), matching `dev/compose.yaml` and CI.
 
+mod budget;
 mod sweep;
 
 use std::collections::HashSet;
@@ -63,6 +67,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use zn_sql::admin::{Admin, CopyStrategy};
 use zn_sql::{Db, DbConfig, DbError, Ident};
+
+pub use budget::{Budget, Counts, measure};
 
 /// Advisory lock key that serialises template builds and sweeps across processes.
 const LOCK_KEY: i64 = 0x7a6e_5f74_6573_746b;

@@ -18,9 +18,11 @@
 //! setting is transaction-local and the statement is its own implicit transaction: nothing survives it.
 
 mod cond;
+mod read;
 mod writer;
 
 use cond::and_filter;
+pub use read::{read, scoped_read};
 pub use writer::MAX_PARAMS;
 use writer::{TENANT, Writer, one_kind, unique};
 

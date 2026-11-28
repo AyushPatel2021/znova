@@ -205,6 +205,18 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    write sets with SQL verdicts (version, scope, refs), prefetch plans, prepared point lookups, the
    principal cache; fix the undocumented INSERT ... RETURNING row order (apply.rs). Latency budgets as
    CI benchmarks.
+   Part 1, reads (branch `feat/roundtrips-read`, PR open): the gate (`zn_sql::meter`,
+   `zn_testkit::Budget`, one exact budget per endpoint in `crates/zn-server/tests/roundtrips.rs`);
+   the principal cache per session (decisions 7.1 "Principal cache": 0 round trips on a hit, bound
+   10 s); every read one statement (`zn_sql::query::Read`, `records/graph.rs`: a form with its lines
+   and every display name 1, a list page with its count 1; `refs` lists every referenced record,
+   `null` for a model without a display field (owner, 2026-11-28); decisions 7.1 "Reads as built"); point
+   lookups prepared per reader with no extra round trip (decisions 8). Left from the audit: request
+   pool timeouts (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`) and a
+   cancel on deadline, and a response byte budget: one read may return 10,000 rows, each with up to
+   1,000 related rows per related field (`RELATED_CAP`), so the answer needs a size limit and paging
+   of related lists (both contract changes; handoff `notes/handoff/roundtrips.md`). Part 2, writes and actions
+   (pipelined transactions, checks as SQL), follows the authoring contract.
 7. Design prototype (alongside backend work, branch `design/desktop-prototype`): the home is built per docs/design.md (owner photo, liquid glass, minimal clock, desktop-style dock, light/dark sheets); the launcher overview, tab redesign and motion pass are done; next the owner's launcher list (screen shrink/grow overview, focus model, result-card alignment) and the audit. Reports/mail are recorded in decisions (owner, 2026-11-22).
 8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
    client, then `zn ui`; then the held UI-realtime functions.

@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use zn_sql::Db;
 use zn_sql::query::TenantId;
 
+use crate::cache::Cache;
 use crate::config::AuthConfig;
 use crate::error::{AuthError, LoginRule};
 use crate::limiter::Limiter;
@@ -90,6 +91,8 @@ struct Inner<S> {
     limiter: Limiter,
     names: Names,
     config: AuthConfig,
+    /// Principals per session ([`crate::cache`]).
+    cache: Cache,
 }
 
 impl<S: PrincipalSource> Auth<S> {
@@ -106,6 +109,10 @@ impl<S: PrincipalSource> Auth<S> {
             config.limiter_capacity,
         );
         let names = Names::new().map_err(|_| AuthError::Config("table names"))?;
+        let cache = Cache::new(
+            time::span(config.principal_cache_ttl),
+            config.principal_cache_capacity,
+        );
         Ok(Self {
             inner: Arc::new(Inner {
                 db,
@@ -114,6 +121,7 @@ impl<S: PrincipalSource> Auth<S> {
                 limiter,
                 names,
                 config,
+                cache,
             }),
         })
     }
@@ -154,7 +162,8 @@ impl<S: PrincipalSource> Auth<S> {
     }
 
     /// The caller behind a session token, moving the session's expiry when it was last seen more
-    /// than `touch_every` ago.
+    /// than `touch_every` ago. A session read less than `principal_cache_ttl` ago is answered from
+    /// memory without a database round trip, unless it is due a touch ([`crate::cache`]).
     ///
     /// # Errors
     /// `ZN-A502` when the token is malformed, unknown, expired or revoked, or its user no longer
@@ -180,17 +189,30 @@ impl<S: PrincipalSource> Auth<S> {
         let i = &*self.inner;
         let now = time::micros(at);
         let sha = token::presented(token).ok_or(AuthError::NotSignedIn)?;
-        let session = store::session_by_token(&i.db, &i.names, tenant, &sha, now)
-            .await?
-            .ok_or(AuthError::NotSignedIn)?;
-        let principal = self
-            .principal(tenant, session.user)
-            .await?
-            .ok_or(AuthError::NotSignedIn)?;
-        if now.saturating_sub(session.last_seen) >= time::span(i.config.touch_every) {
+        let touch_every = time::span(i.config.touch_every);
+        if let Some((session, principal)) = i.cache.get(tenant, &sha, now)
+            && now.saturating_sub(session.last_seen) < touch_every
+        {
+            return Ok(principal);
+        }
+        let generation = i.cache.generation();
+        let Some(mut session) = store::session_by_token(&i.db, &i.names, tenant, &sha, now).await?
+        else {
+            i.cache.drop_token(tenant, &sha);
+            return Err(AuthError::NotSignedIn);
+        };
+        let Some(principal) = self.principal(tenant, session.user).await? else {
+            i.cache.drop_token(tenant, &sha);
+            return Err(AuthError::NotSignedIn);
+        };
+        if now.saturating_sub(session.last_seen) >= touch_every {
             let expires = self.expiry(session.created_at, now);
             store::touch_session(&i.db, &i.names, tenant, &session, &sha, now, expires).await?;
+            session.last_seen = now;
+            session.expires_at = expires;
         }
+        i.cache
+            .put(tenant, &sha, (session, principal.clone()), generation, now);
         Ok(principal)
     }
 
@@ -204,10 +226,24 @@ impl<S: PrincipalSource> Auth<S> {
             return Ok(false);
         };
         let now = time::micros(SystemTime::now());
-        match store::session_by_token(&i.db, &i.names, tenant, &sha, now).await? {
-            Some(session) => store::end_session(&i.db, &i.names, tenant, session.id, &sha).await,
-            None => Ok(false),
+        // First, so a database error below cannot leave the session served from memory. Only its
+        // own key: the route needs no session, so a token nobody holds must not move the generation
+        // (docs/decisions.md 7.1 "Principal cache").
+        i.cache.drop_token(tenant, &sha);
+        let ended = match store::session_by_token(&i.db, &i.names, tenant, &sha, now).await {
+            Ok(Some(session)) => {
+                store::end_session(&i.db, &i.names, tenant, session.id, &sha).await
+            }
+            Ok(None) => Ok(false),
+            Err(e) => Err(e),
+        };
+        match ended {
+            // A session ended, or may have: a request that read it meanwhile cannot store it back.
+            Ok(true) | Err(_) => i.cache.forget_token(tenant, &sha),
+            // Nothing ended here: unknown, expired, or ended by someone else, who forgot it.
+            Ok(false) => i.cache.drop_token(tenant, &sha),
         }
+        ended
     }
 
     /// Sets `user`'s login and password, creating the credential if needed. Changing it ends every
@@ -229,7 +265,9 @@ impl<S: PrincipalSource> Auth<S> {
         password::check_new(password, second_factor)?;
         let hash = i.hasher.hash(password).await?;
         let now = time::micros(SystemTime::now());
-        store::set_password(&i.db, &i.names, tenant, user, &login, hash, now).await
+        let set = store::set_password(&i.db, &i.names, tenant, user, &login, hash, now).await;
+        i.cache.forget_user(tenant, user);
+        set
     }
 
     /// Ends every session of `user` by bumping the auth epoch; `false` when the user has no
@@ -240,7 +278,17 @@ impl<S: PrincipalSource> Auth<S> {
     pub async fn revoke_sessions(&self, tenant: TenantId, user: i64) -> Result<bool, AuthError> {
         let i = &*self.inner;
         let now = time::micros(SystemTime::now());
-        store::revoke_sessions(&i.db, &i.names, tenant, user, now).await
+        let revoked = store::revoke_sessions(&i.db, &i.names, tenant, user, now).await;
+        i.cache.forget_user(tenant, user);
+        revoked
+    }
+
+    /// Drops every principal of `tenant` held in memory, so the next request of each session reads
+    /// it again. The record API calls it after a write to the principal or the role model (a user
+    /// deactivated, roles or companies changed); other processes see such a change within
+    /// `principal_cache_ttl`.
+    pub fn forget_principals(&self, tenant: TenantId) {
+        self.inner.cache.forget_tenant(tenant);
     }
 }
 

@@ -4,11 +4,12 @@
 //! - `check` constraints are left out: the schema planner cannot render them yet (`ZN-M060`);
 //! - `sales:order.number` is writable (the example gives it from a sequence that does not exist yet),
 //!   so the record API can create orders;
-//! - `sales:user` may read currencies and users, `sales:manager` may update users (the example `base`
-//!   declares no access);
+//! - `sales:user` may read currencies and users, `sales:manager` may update users and read roles (the
+//!   example `base` declares no access);
 //! - two test functions are appended to the bundle with their actions: `quick_order` creates an order
 //!   with two lines through `tmp` labels, `rename_role` writes a read-only field of another module,
-//!   `bad_op` returns the write set its `case` argument names (or throws);
+//!   `bad_op` returns the write set its `case` argument names (or throws), `set_zone` sets a user's
+//!   time zone (a manager's action writing the principal model);
 //! - test schedules (never due unless a test makes them due): `note_order` (no model) creates an
 //!   order through `noteOrder`; `expire_and_more` cancels its page and order 1 too (`expireAndMore`);
 //!   `own_expire` runs `expireQuotations` as `sales:user` (rule `salesperson = $ctx user`) and
@@ -89,6 +90,9 @@ export function badOp(batch, params) {
 export function purgePage(batch) {
   return { ops: Array.from(batch.cols["id"], (id) => ({ op: "delete", model: "sales:order", id: String(id) })) };
 }
+export function setZone(batch, params) {
+  return { ops: [{ op: "update", model: "base:user", id: params.args.user, values: { tz: params.args.tz } }] };
+}
 "#;
 
 fn example(module: &str) -> Result<Json> {
@@ -143,6 +147,16 @@ pub fn manifests() -> Result<(Vec<Manifest>, String)> {
                       "type": { "kind": "int" } },
                 ],
             }),
+            json!({
+                "name": "set_zone", "label": "Set zone", "help": "Sets a user's time zone",
+                "function": "setZone", "ai": "never", "records": "none", "roles": ["sales:manager"],
+                "params": [
+                    { "name": "user", "label": "User", "help": "Whose zone",
+                      "type": { "kind": "int" }, "required": true },
+                    { "name": "tz", "label": "Zone", "help": "An IANA zone name",
+                      "type": { "kind": "string", "max": 64 }, "required": true, "pii": false },
+                ],
+            }),
         ]);
     let exports = sales["logic"]["exports"]
         .as_array_mut()
@@ -154,6 +168,7 @@ pub fn manifests() -> Result<(Vec<Manifest>, String)> {
         json!("noteOrder"),
         json!("expireAndMore"),
         json!("purgePage"),
+        json!("setZone"),
     ]);
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     sales["access"]
@@ -164,6 +179,7 @@ pub fn manifests() -> Result<(Vec<Manifest>, String)> {
             json!({ "model": "base:user", "role": "sales:user", "read": true }),
             json!({ "model": "base:user", "role": "sales:manager", "read": true, "update": true, "delete": true }),
             json!({ "model": "sales:order", "role": "sales:auditor", "read": true, "update": true }),
+            json!({ "model": "base:role", "role": "sales:manager", "read": true }),
         ]);
     test_schedules(&mut sales)?;
     let mut manifests = Vec::new();

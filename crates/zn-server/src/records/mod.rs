@@ -3,7 +3,7 @@
 //! the caller may not touch looks exactly like one that does not exist.
 //!
 //! ```text
-//! POST   /api/v1/models/{model}/search        {filter?, order?, fields?, limit?, offset?}
+//! POST   /api/v1/models/{model}/search        {filter?, order?, fields?, limit?, offset?, count?}
 //! POST   /api/v1/models/{model}/read          {ids, fields?}
 //! POST   /api/v1/models/{model}/count         {filter?, exact?}
 //! POST   /api/v1/models/{model}/group         {filter?, group_by, measures?, limit?}
@@ -21,6 +21,7 @@ mod args;
 mod body;
 mod changes;
 mod fields;
+mod graph;
 mod group;
 mod links;
 mod ops;
@@ -47,6 +48,10 @@ pub const DEFAULT_LIMIT: u32 = 80;
 pub const MAX_IDS: usize = 1000;
 /// Counts stop here unless the caller asks for an exact count (`docs/decisions.md` section 3).
 pub const COUNT_CAP: u32 = 10_000;
+/// Most related records (`children`, `ref_many`) a read returns per record and field; the answer's
+/// `more` names the records cut there. Equal to [`MAX_IDS`], so a `ref_many` list read back whole
+/// can be written back whole.
+pub const RELATED_CAP: u32 = 1000;
 
 /// The record routes, to nest under `/api/v1`.
 pub fn routes() -> Router<AppState> {

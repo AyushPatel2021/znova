@@ -35,6 +35,11 @@ UNSAFE_CRATE_LINTS = {"rust": {"unsafe_code": "deny"}, "clippy": {"undocumented_
 # module. Listening (TcpListener) is not egress. The database connection is opened inside tokio-postgres,
 # behind zn-sql, not in our source: deny.toml keeps that crate to zn-sql, so no exemption is needed here.
 EGRESS_DIR = "crates/zn-egress/"
+# Test-only switches of zn-sql: the owner-side `admin` module and the round-trip `meter`. Only zn-testkit
+# turns them on in a normal dependency, and zn-testkit itself is only ever a dev-dependency, so no build of a
+# server, CLI or job runner carries either.
+TEST_ONLY_FEATURES = {"zn-sql": {"admin", "meter"}}
+TESTKIT = "zn-testkit"
 EGRESS_CODE = re.compile(r"\bTcpStream\s*::\s*connect\w*|\blookup_host\b|\bto_socket_addrs\b|\bTcpSocket\b"
                          r"|\bUdpSocket\b|\bhyper_util\s*::\s*client\b|\bhyper\s*::\s*client\b|\breqwest\b")
 
@@ -181,7 +186,7 @@ def check_unsafe(files: list[str], cwd: Path) -> list[str]:
 def run(cwd: Path, staged: bool) -> list[str]:
     files = git("ls-files", cwd=cwd).splitlines()
     return (check_config(files, cwd) + check_docs(files, cwd, staged) + check_unsafe(files, cwd)
-            + check_egress(files, cwd))
+            + check_egress(files, cwd) + check_test_only(files, cwd))
 
 
 def self_test() -> None:
@@ -190,12 +195,17 @@ def self_test() -> None:
         "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.0"\n',
         ".nvmrc": "26.13.1\n",
         "docs/error-codes.md": "| ZN-E101 | x |\n",
-        "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n",
+        "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n  zn-testkit/\n",
         "DEPENDENCIES.md": "| serde | crates.io |\n",
         "Cargo.toml": '[workspace]\nmembers = ["crates/*", "tools/zn-t/"]\n\n'
                       '[workspace.dependencies]\nserde = "1"\n\n[workspace.lints.rust]\nunsafe_code = "forbid"\n'
                       '\n[workspace.lints.clippy]\npedantic = { level = "warn", priority = -1 }\n',
-        "crates/zn-a/Cargo.toml": '[package]\nname = "zn-a"\n\n[lints]\nworkspace = true\n',
+        "crates/zn-a/Cargo.toml": '[package]\nname = "zn-a"\n\n[lints]\nworkspace = true\n\n[dependencies]\n'
+                                  'zn-sql = { path = "../zn-sql" }\n\n[dev-dependencies]\n'
+                                  'zn-testkit = { path = "../zn-testkit" }\n'
+                                  'zn-sql = { path = "../zn-sql", features = ["admin", "meter"] }\n',
+        "crates/zn-testkit/Cargo.toml": '[package]\nname = "zn-testkit"\n\n[lints]\nworkspace = true\n\n'
+                                        '[dependencies]\nzn-sql = { path = "../zn-sql", features = ["admin", "meter"] }\n',
         "crates/zn-a/src/lib.rs": "// ZN-E101\n// an `unsafe { }` block in a comment is fine\n#![deny(unsafe_code)]\n"
                                   "#[allow(\n    dead_code,\n)]\nfn x() {}\n/* unsafe { } and\n no_mangle */\n"
                                   "fn y<'a>(a: &'a str) { let q = '\"'; let s = \"unsafe { } \\\" no_mangle\"; "
@@ -217,7 +227,8 @@ def self_test() -> None:
         "rust-toolchain.toml": '[toolchain]\nchannel = "stable"\n',
         "crates/zn-a/src/lib.rs": "// ZN-E999\n",
         "Cargo.toml": '[workspace]\nmembers = ["crates/*", "tools/zn-t", "tools/gone"]\n\n'
-                      '[workspace.dependencies]\nrand = "1"\n',
+                      '[workspace.dependencies]\nrand = "1"\n'
+                      'sql = { path = "crates/zn-sql", package = "zn-sql", features = ["meter"] }\n',
         "tools/zn-t/Cargo.toml": '[package]\nname = "zn-t"\n',
         "tools/zn-t/src/main.rs": "#![allow(\n    clippy::all,\n    unsafe_code,\n)]\nfn main() {}\n",
         ".github/workflows/ci.yml": "steps:\n  - uses: actions/checkout@v5\n",
@@ -236,6 +247,11 @@ def self_test() -> None:
                                   "fn g() { (h, 1).to_socket_addrs() }\nfn h() { TcpStream\n    ::connect_timeout(a, t) }\n"
                                   "use tokio::net::{TcpSocket, UdpSocket};\nuse hyper::client::conn;\n",
         "crates/zn-a/tests/helper.rs": "fn t() { std::net::TcpStream::connect(a) }\n",
+        "crates/zn-c/Cargo.toml": '[package]\nname = "zn-c"\n\n[lints]\nworkspace = true\n\n[dependencies]\n'
+                                  'zn-testkit = { path = "../zn-testkit" }\n'
+                                  'db = { path = "../zn-sql", package = "zn-sql", features = ["meter"] }\n\n'
+                                  "[target.'cfg(unix)'.build-dependencies]\n"
+                                  'zn-sql = { path = "../zn-sql", features = ["admin"] }\n',
     }
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -267,7 +283,11 @@ def self_test() -> None:
                          "net.rs:6: outbound network (TcpStream ::connect_timeout)",
                          "net.rs:8: outbound network (TcpSocket)", "net.rs:8: outbound network (UdpSocket)",
                          "net.rs:9: outbound network (hyper::client)",
-                         "zn-a/tests/helper.rs:1: outbound network"):
+                         "zn-a/tests/helper.rs:1: outbound network",
+                         "zn-c/Cargo.toml: zn-testkit only as a dev-dependency",
+                         "zn-c/Cargo.toml: zn-sql feature 'meter' only in dev-dependencies",
+                         "zn-c/Cargo.toml: zn-sql feature 'admin' only in dev-dependencies",
+                         "Cargo.toml: [workspace.dependencies] zn-sql feature 'meter' reaches normal builds"):
             assert expected in found, f"self-test: no error mentioning {expected!r} in:\n{found}"
     print("check_repo self-test passed")
 
@@ -282,6 +302,39 @@ def check_egress(files: list[str], cwd: Path) -> list[str]:
                 n = code.count("\n", 0, m.start()) + 1
                 errors.append(f"{f}:{n}: outbound network ({' '.join(m.group(0).split())}) is allowed only in "
                               f"{EGRESS_DIR} (CLAUDE.md rule 12)")
+    return errors
+
+
+def check_test_only(files: list[str], cwd: Path) -> list[str]:
+    """zn-testkit only as a dev-dependency, and zn-sql's test-only features only in dev-dependencies (or in
+    zn-testkit's own dependencies)."""
+    crates, _ = rust_crates(files, cwd)
+    errors = []
+    for d in sorted(crates):
+        data = tomllib.loads(read(f"{d}/Cargo.toml", cwd) or "")
+        own = data.get("package", {}).get("name", "")
+        tables = [data.get("dependencies", {}), data.get("build-dependencies", {})]
+        for target in data.get("target", {}).values():
+            tables += [target.get("dependencies", {}), target.get("build-dependencies", {})]
+        for table in tables:
+            for key, spec in table.items():
+                name = spec.get("package", key) if isinstance(spec, dict) else key
+                if name == TESTKIT:
+                    errors.append(f"{d}/Cargo.toml: {TESTKIT} only as a dev-dependency")
+                features = set(spec.get("features", [])) if isinstance(spec, dict) else set()
+                for feature in sorted(features & TEST_ONLY_FEATURES.get(name, set())):
+                    if own != TESTKIT:
+                        errors.append(f"{d}/Cargo.toml: {name} feature {feature!r} only in dev-dependencies "
+                                      f"(or through {TESTKIT})")
+    # A feature set in [workspace.dependencies] reaches every member that inherits the entry, normal
+    # dependencies included, so the test-only ones are never set there.
+    shared = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("dependencies", {})
+    for key, spec in shared.items():
+        name = spec.get("package", key) if isinstance(spec, dict) else key
+        features = set(spec.get("features", [])) if isinstance(spec, dict) else set()
+        for feature in sorted(features & TEST_ONLY_FEATURES.get(name, set())):
+            errors.append(f"Cargo.toml: [workspace.dependencies] {name} feature {feature!r} reaches normal "
+                          "builds; set it only in a crate's dev-dependencies")
     return errors
 
 

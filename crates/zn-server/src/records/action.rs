@@ -151,6 +151,12 @@ pub async fn run(
     match done {
         Ok(answer) => {
             tx.commit().await?;
+            let written = ["updated", "deleted"]
+                .iter()
+                .filter_map(|k| answer[*k].as_array())
+                .flatten()
+                .filter_map(|op| op["model"].as_str());
+            state.principals_changed(caller.tenant(), written);
             Ok(respond(StatusCode::OK, &answer))
         }
         Err(e) => Err(rollback(tx, e).await),

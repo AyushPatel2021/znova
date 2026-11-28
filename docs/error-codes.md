@@ -55,7 +55,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-A515` | A compare-and-swap update of a failure counter lost to concurrent writers eight times in a row, or a credential vanished between reading and updating it (HTTP 503). | Retry; sustained contention means a client is hammering one account. |
 | `ZN-A516` | The operating system's random source failed (HTTP 500). | Check the host; nothing is issued without secure randomness. |
 | `ZN-A517` | The login name already belongs to another user of the tenant (HTTP 409). | Choose another login. |
-| `ZN-A518` | An `AuthConfig` setting is out of range (named in the message): Argon2id below `m=19456 KiB, t=2, p=1` or absurdly high, memory times concurrency over the budget, zero concurrency, limits or durations, absolute session shorter than idle, backstop below the network threshold. | Fix the named setting. |
+| `ZN-A518` | An `AuthConfig` setting is out of range (named in the message): Argon2id below `m=19456 KiB, t=2, p=1` or absurdly high, memory times concurrency over the budget, zero concurrency, limits or durations, absolute session shorter than idle, backstop below the network threshold, a principal cache TTL above 60 s or a zero cache capacity. | Fix the named setting. |
 | `ZN-E100` | Manifest format is not the one this framework reads | Rebuild the module with this framework |
 | `ZN-E101` | Module name is not `snake_case` or is over 63 bytes | Rename the module (`sales_invoicing`) |
 | `ZN-E102` | Two manifests declare the same module name | Keep one manifest per module name |
