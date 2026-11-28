@@ -1458,3 +1458,38 @@ Settled by this review:
 | Tier-2 sandbox: our own reusable QuickJS-ng WASM build (the measured 110 us call was a one-shot tool limit) | spike before third-party modules |
 | Vendor-published performance numbers | our own benchmarks before anything depends on them |
 | Choosing modules per tenant (today every tenant gets every module on `ZN_MODULE_PATH`; decisions 5, install executor) | before the first tenant that needs a different module set |
+
+## 12. System design toolkit (owner, 2026-11-28)
+
+Every design (a feature, an endpoint, a crate, a module capability) is checked against this list before it
+is built: say which concepts apply and how, and which do not and why. The reviewer checks it. Postgres stays
+the only store of facts (rule 6); everything else here is a projection, a transport or a guard. Status:
+**built** (with where), **partly**, or **planned** (the design to follow when it is built; not a fact yet).
+
+| Concept | Use it when | In znova | Status |
+|---|---|---|---|
+| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38 |
+| Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL) | partly |
+| CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links | planned (client, files) |
+| Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs); to come: an index for every declared filter, sort and rule path, and an unindexed path as a `zn check` finding (rule 18) | partly |
+| Sharding | data too big for one database | `tenant_id` leads every key, so tenants can move to separate databases or a sharding layer (PgDog or Citus, stack table); control would route a tenant to its database (today it maps hosts to tenants only) | planned |
+| Read replicas | too many database reads | reader connections can point at replicas; a request that just wrote reads from the primary | planned |
+| Consistent hashing | spreading keys across servers | placement of sandbox runtimes, workers and cache shards by tenant or (tenant, module) | planned |
+| Message queue | slow work blocking requests | `zn-jobs`: Postgres queue with leases, retries, dead letter; enqueue inside the request's transaction (job.rs) | built |
+| Pub/Sub | one event, many listeners | transactional outbox and change log to NATS JetStream (stack table) feeding caches, realtime, search and webhooks | planned (the change-log work first, NATS later) |
+| Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers | planned |
+| WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9) | planned |
+| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); per-user and per-tenant limits on expensive calls and fair shares (rule 18, audit 4.2) | partly |
+| API gateway | one entry point for all services | `zn-server`: host routing, tenant admission, auth, records and actions; files, AI and MCP join behind it | partly |
+| Circuit breaker | one failing service breaks the rest | per outbound destination in `zn-egress` (mail, webhooks, AI, object storage): open after repeated failures, back off | planned |
+| Replication | a server dies and data must survive | Postgres streaming replication and point-in-time recovery; files replicated by the object store; restore tested | planned (operations) |
+| Leader election | pick one leader among servers | Postgres advisory locks: migrations (control/migrator.rs), schedule ticks per tenant (zn-jobs schedule.rs), install apply | built |
+| CAP theorem | the network splits: consistent or available | business data chooses consistency (a partitioned primary refuses writes); availability from replicas and the client cache, never conflicting writes | design rule |
+| SQL transactions | money and strict consistency | every write set is one transaction with version checks (ZN-H415, records/apply.rs); exact decimals (zn-sql) | built |
+| NoSQL | huge scale, flexible schema | not a store of facts (rule 6); flexible parts are typed `json` fields; projections (search, vectors, caches) may use other engines | design rule |
+| Saga pattern | one transaction across many services | a chain of jobs with the outbox and compensating steps, each idempotent, state in Postgres | planned (needs the outbox) |
+| Object storage | images, video, large files | S3-compatible storage through `zn-egress` (Operator destination); Postgres keeps metadata and access | planned (the files work) |
+| Search index | full-text search over large data | Postgres pg_textsearch and pg_trgm, pgvector for meaning (stack table); an external engine only as a rebuildable projection | planned |
+| Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check | planned |
+| Idempotency key | a retried request must not act twice | job keys (built); `Idempotency-Key` on API writes and actions, and on every webhook and mail send (planned) | partly |
+| Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built) | partly |

@@ -126,6 +126,9 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 20. **Measure what matters.** Statements per request, sandbox time, pool waits, lock waits and slow
     queries are recorded as metrics per endpoint and tenant; latency budgets and benchmarks run in CI and
     fail on regression. A design without numbers is not done.
+21. **System design toolkit** (owner, 2026-11-28). Every design is checked against the concepts of
+    docs/decisions.md section 12: the PR says which apply and how, and which do not and why. The
+    reviewer agent checks it.
 
 ## Gates
 
@@ -192,3 +195,7 @@ cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, 
 - Parallel agents get disjoint files; say in each brief who they report to.
 - Commits: conventional commit messages, no `Co-Authored-By` trailers.
 - Close any headless browser you start, and drop scratch databases when done.
+- Design skills (owner, 2026-11-28): use `unslop` (de-AI the look of UI) and `logo-design` (logo
+  process, critique and SVG construction) for design work. Use their guidance only: never their
+  scripts that install or run Playwright or `npx` (rule 15, `zn ui` is ours); logo-design's local
+  SVG tools (`rsvg-convert`) are fine.

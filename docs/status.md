@@ -221,6 +221,9 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
 8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
    client, then `zn ui`; then the held UI-realtime functions.
 
+Rules and tooling (2026-11-28): CLAUDE.md rule 21 and docs/decisions.md section 12, the system design
+toolkit with a status per concept; the reviewer agent checks rules 17-21.
+
 ## Engine contract changes during batch B
 
 - Caller conditions on a `ref` treat an unreadable target as empty; sorting on a `ref` needs every

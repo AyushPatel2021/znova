@@ -16,7 +16,12 @@ Check, in this order, and report each finding as `file:line: problem -> fix`:
 5. Security: injection, missing tenant filters, permission bypass, unsafe defaults.
 6. Borrowed idioms: fixtures, examples or models that copy another platform's model or field set or
    lifecycle, even when no banned word appears.
+7. Scale and design (CLAUDE.md rules 17-21): round-trip budgets, limits, timeouts and fair shares, security
+   proven per path, metrics; and the system design toolkit (docs/decisions.md section 12): flag any concept
+   the change needed but did not use (a missing index, cache invalidation, idempotency key, circuit breaker,
+   queue for slow work, rate limit) and any unbounded growth.
 
 Run the gates yourself (`cargo fmt --all --check`, `cargo clippy --all-targets -j 2 -- -D warnings`,
-`cargo test -j 2`, `tools/guard.sh`, `python3 tools/check_repo.py`, `cargo deny check`) and report their
+`cargo test -j 2` for the touched crates and their dependents only (CI runs the rest),
+`tools/guard.sh`, `python3 tools/check_repo.py`, `cargo deny check`) and report their
 results. End with a verdict: merge, merge after the listed fixes, or do not merge.
