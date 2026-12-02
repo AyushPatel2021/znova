@@ -158,7 +158,7 @@ pub(crate) async fn open(endpoint: &Endpoint) -> Result<Client, DbError> {
         .unwrap_or_else(|_| {
             Err(DbError::Connect(format!(
                 "timed out after {} s (connect_timeout for each host) before the server finished \
-                 the TLS handshake and sign-in",
+                 the TLS handshake (if any) and sign-in",
                 bound.as_secs()
             )))
         })
