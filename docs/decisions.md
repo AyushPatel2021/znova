@@ -529,6 +529,37 @@ only wake a worker sooner.
   Changing a record's links needs only its update scope, which the caller checks first.
 - Values travel as text parameters with explicit casts (`$2::numeric`); results come back binary and
   decode to the same strings for `numeric`, `date` (`YYYY-MM-DD`) and `timestamptz` (RFC 3339, UTC).
+- Answer budget, static part (2026-12-04, audit2 A1, CLAUDE.md rule 18): one read answer holds at
+  most `zn_sql::query::MAX_ANSWER_CELLS` = 250,000 values, about 4-8 MB of JSON. `Read::cells` counts
+  them from the plan as the statement sends them: per root row its columns, two per `ref` (id and
+  display, an upper bound), one per nested array and per nested field `cap + 1` rows (one past the
+  cap is read to learn the list was cut) of their columns and refs, and two more with a count (the
+  count and the page marker); times the page (`limit`, or the ids a point read lists at the top of
+  its filter; at least one row with a count, since an empty page still sends one); saturating, so it
+  only errs large, and a read without a limit or ids is refused as unbounded. A live test
+  (`zn-sql/tests/reads.rs`) decodes a page whose every list is cut and finds exactly that count.
+  `Db::read` and `Tx::read` check it first (`ZN-S332`, before the tenant check), so every `Read`
+  holds it whichever channel sends it, and a refusal sends nothing (`roundtrips.rs`: budget
+  `0 / 0`). `Select` and `Aggregate` are not budgeted there; their callers bound them (status lists
+  the ones still unbounded). The record API answers it
+  `422 ZN-H450` with `limits {cells, asked, limit?, related_limit?}`: the largest `limit` with these
+  fields (on `read`, the most ids to send) and the largest uniform `related_limit` with this page, each found by halving over the same
+  `Read::cells`, so following either one fits; one that cannot fit is left out. Default selection
+  (owner question 2, the recommended default, accepted by the lead for now): `search` and `read`
+  without `fields` return the stored columns only, `ref_many` (like `children`) only when named;
+  `GET .../records/{id}` and a write's answer keep `ref_many`. `related_limit` (body key on `search`
+  and `read`, query parameter on `GET .../records/{id}`, the only one it takes) caps related rows per
+  record and nested field, 1 to 1,000 (`400 ZN-H402` outside): 50 by default on `search`/`read`
+  (`RELATED_LIMIT_MANY`), 1,000 on one record (`RELATED_LIMIT_ONE` = `RELATED_CAP` = `MAX_IDS`, so a
+  list read back whole can be written back whole); a list cut there is named in `more` and the rest
+  is read with a keyset search on the related model. A `limit` above 10,000 on `search` or `group`
+  is refused (`400 ZN-H402` at `/limit`), never cut to it. `group` answers at most `limit` x
+  (`group_by` + measures) = 10,000 x 16 = 160,000 values, within the budget by a constant assertion. Every
+  route states its worst-case cells in `crates/zn-server/tests/roundtrips.rs` (`CELLS`), and
+  `every_route_has_a_budget` fails a route without one. Reason: one signed-in user could make one
+  search build gigabytes (10,000 rows x every `ref_many` x 1,000 related rows). The byte budget,
+  streaming and memory in flight are the dynamic part (C5b). H450-H459 are the answers-and-limits
+  block (owner question 6, the recommended default, accepted by the lead for now).
 
 ## 4. Modules, views and UI
 
@@ -1237,9 +1268,10 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   `{"<model id>": {"<id>": <display>}}`, the display value of every record a returned reference
   names, `null` for a model without a stored, non-secret `display` field (owner, 2026-11-28: every
   referenced record is listed; a client labels a `null` by id), and `more`, `{"<field>": [<record
-  id>, ...]}`, the records whose `children` or `ref_many` list was cut at 1,000 (`RELATED_CAP`,
-  equal to the most ids one write may list, so a `ref_many` list read back whole can be written back
-  whole); both always present, possibly empty. In `fields`,
+  id>, ...]}`, the records whose `children` or `ref_many` list was cut at the read's `related_limit`
+  (at most 1,000, `RELATED_CAP`, equal to the most ids one write may list, so a `ref_many` list read
+  back whole can be written back whole; section 3 "Answer budget"); both always present, possibly
+  empty. In `fields`,
   `<children>.<field>` (`lines.quantity`) asks for the child rows themselves: each an object with its
   system fields and the stored fields named, its references joined like the root's, in the child
   model's order; without a sub-field a `children` field still reads as ids (`400 ZN-H407` for a

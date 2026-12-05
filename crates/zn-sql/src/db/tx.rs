@@ -205,6 +205,7 @@ impl Tx {
     /// # Errors
     /// As [`Tx::select`].
     pub async fn read(&self, q: &Read) -> Result<ReadRows, DbError> {
+        crate::budget::check(q)?;
         let client = self.client(q.root.tenant)?;
         let st = render::read(q)?;
         let guard = Pending::arm(&self.failed);

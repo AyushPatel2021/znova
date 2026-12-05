@@ -311,13 +311,34 @@ fn counts_stop_at_the_cap_unless_exact_and_slow_requests_time_out() -> Result {
                 USER,
                 "demo:tag",
                 "search",
-                &json!({"limit": 50000, "fields": []}),
+                &json!({"limit": 10000, "fields": []}),
+            )
+            .await?;
+        assert_eq!(body["records"].as_array().map(Vec::len), Some(10000));
+        // A limit above the most rows one page holds is refused, never cut to it.
+        for (verb, body) in [
+            ("search", json!({"limit": 10001, "fields": []})),
+            ("group", json!({"limit": 10001, "group_by": ["name"]})),
+        ] {
+            let answer = fast.post(ACME, USER, "demo:tag", verb, &body).await?;
+            assert_eq!(
+                err(&answer),
+                (StatusCode::BAD_REQUEST, "ZN-H402", Some("/limit")),
+                "{verb}"
+            );
+        }
+        let (status, body) = fast
+            .post(
+                ACME,
+                USER,
+                "demo:tag",
+                "group",
+                &json!({"limit": 10000, "group_by": ["name"]}),
             )
             .await?;
         assert_eq!(
-            body["records"].as_array().map(Vec::len),
-            Some(10000),
-            "limits are clamped"
+            (status, body["groups"].as_array().map(Vec::len)),
+            (StatusCode::OK, Some(10000))
         );
         let answer = s
             .post(ACME, USER, "demo:tag", "search", &json!({"limit": 10000}))
@@ -434,7 +455,7 @@ fn a_read_answers_display_names_child_rows_and_the_cut() -> Result {
                 USER,
                 "demo:item",
                 "read",
-                &json!({"ids": [id], "fields": ["title", "notes.text", "notes.item"]}),
+                &json!({"ids": [id], "fields": ["title", "notes.text", "notes.item"], "related_limit": 1000}),
             )
             .await?;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -451,7 +472,7 @@ fn a_read_answers_display_names_child_rows_and_the_cut() -> Result {
                 USER,
                 "demo:item",
                 "read",
-                &json!({"ids": [id], "fields": ["notes"]}),
+                &json!({"ids": [id], "fields": ["notes"], "related_limit": 1000}),
             )
             .await?;
         assert_eq!(

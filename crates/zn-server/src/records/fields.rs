@@ -1,8 +1,10 @@
 //! Which fields a read returns, and turning rows into JSON records.
 //!
 //! Every record carries its system fields (`id`, `version`, `created_at`, `updated_at`, `created_by`,
-//! `updated_by`). Without a `fields` list a read returns every readable stored field, `ref_many` ids
-//! included; `children` only when asked for. Secret fields are never returned, and asking for one is
+//! `updated_by`). Without a `fields` list a read returns every readable stored column field; a read
+//! of one record ([`Defaults::WithLinks`]) also its `ref_many` ids, a read of many
+//! ([`Defaults::Columns`]) only when asked for (the answer budget, `docs/decisions.md` section 3);
+//! `children` only when asked for. Secret fields are never returned, and asking for one is
 //! the same error as asking for an unknown field. `children.field` (`lines.quantity`) asks for the
 //! child rows themselves, with their system fields and the stored fields named, instead of their ids.
 
@@ -51,6 +53,16 @@ impl<'a> Selection<'a> {
     }
 }
 
+/// What a read without a `fields` list returns besides the system and stored column fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Defaults {
+    /// Nothing else: `search` and `read`, where every `ref_many` would multiply the answer by its
+    /// related rows per record.
+    Columns,
+    /// Every readable `ref_many` too: one record (`GET .../records/{id}`, a write's answer).
+    WithLinks,
+}
+
 /// A `ref_many` or `children` field a read returns.
 #[derive(Debug)]
 pub struct Related<'a> {
@@ -69,7 +81,7 @@ fn unknown(pointer: String, model: &Model, name: &str) -> ApiError {
     .at(pointer)
 }
 
-/// The selection for `requested` (pointers `/fields/<i>`), or the default.
+/// The selection for `requested` (pointers `/fields/<i>`), or the default `defaults` names.
 ///
 /// # Errors
 /// `400 ZN-H407` for an unknown, secret or computed-on-read field, and for a sub-field that is not a
@@ -78,6 +90,7 @@ pub fn select<'a>(
     reg: &'a Registry,
     model: &'a Model,
     requested: Option<&[&'a str]>,
+    defaults: Defaults,
 ) -> Result<Selection<'a>, ApiError> {
     let mut out = Selection {
         names: Vec::new(),
@@ -94,12 +107,13 @@ pub fn select<'a>(
             match &f.storage {
                 _ if f.secret => {}
                 Storage::Column(c) => out.push(f, c)?,
-                Storage::Link(_) => out.related.push(Related {
+                Storage::Link(_) if defaults == Defaults::WithLinks => out.related.push(Related {
                     field: f,
                     rows: None,
                 }),
+                // A read of many leaves its links out unless named (the answer budget).
                 // ponytail: computes on read run once the logic runtime lands.
-                Storage::Virtual => {}
+                Storage::Link(_) | Storage::Virtual => {}
             }
         }
         return Ok(out);
@@ -179,7 +193,7 @@ fn child_rows<'a>(
         }
     }
     let names: Vec<&'a str> = asked.iter().map(|(_, n)| *n).collect();
-    select(reg, child, Some(&names))
+    select(reg, child, Some(&names), Defaults::Columns)
 }
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
 //! A read as one statement (CLAUDE.md rule 17): the selection becomes one `query::Read`, with every
 //! `ref` joined under its target's read scope (an unreadable record comes back as `null`, its display
-//! beside it otherwise), `ref_many` and `children` nested and capped at [`RELATED_CAP`], and the
-//! capped count beside the page. The answer becomes JSON records plus two side tables
-//! (`docs/decisions.md` 7.1 "The HTTP record API"):
+//! beside it otherwise), `ref_many` and `children` nested and capped at the read's `related_limit`
+//! (at most [`super::RELATED_CAP`]), and the capped count beside the page. The answer becomes JSON
+//! records plus two side tables (`docs/decisions.md` 7.1 "The HTTP record API"):
 //!
 //! - `refs`: `{"<model id>": {"<id>": <display>}}`, the display of every record a returned reference
 //!   names; `null` for a model without a display field, so every referenced record is listed;
@@ -25,7 +25,7 @@ use zn_sql::query::{Col, Cond, Dir, Nested, OrderBy, Read, RefJoin, Select, Tabl
 
 use super::fields::{Selection, row_id};
 use super::values::to_json;
-use super::{RELATED_CAP, ident, sys};
+use super::{ident, sys};
 use crate::caller::Caller;
 use crate::error::ApiError;
 
@@ -71,6 +71,8 @@ struct Builder<'a, 'c> {
     /// Read scopes per related model; `None` when the caller may not read it.
     scopes: HashMap<ModelRef, Option<Scope>>,
     next: usize,
+    /// Related rows per record and nested field (`related_limit`).
+    cap: u32,
 }
 
 fn root_alias() -> Result<Ident, ApiError> {
@@ -196,7 +198,7 @@ impl<'a> Builder<'a, '_> {
                         dir: Dir::Asc,
                         nulls_first: false,
                     }],
-                    cap: RELATED_CAP,
+                    cap: self.cap,
                 },
                 Shape::Links(t),
             ));
@@ -254,14 +256,15 @@ impl<'a> Builder<'a, '_> {
                 filter,
                 refs,
                 order,
-                cap: RELATED_CAP,
+                cap: self.cap,
             },
             shape,
         ))
     }
 }
 
-/// The one statement for `sel` over the rows of `root`, with the count when `count` is set.
+/// The one statement for `sel` over the rows of `root`, with the count when `count` is set and at
+/// most `cap` related rows per record and nested field (the caller's `related_limit`).
 ///
 /// # Errors
 /// Compile errors of a related model's scope or order; internal errors for a broken registry.
@@ -272,6 +275,7 @@ pub fn plan<'a>(
     sel: Selection<'a>,
     root: Select,
     count: Option<u32>,
+    cap: u32,
 ) -> Result<Plan<'a>, ApiError> {
     let mut b = Builder {
         reg,
@@ -279,6 +283,7 @@ pub fn plan<'a>(
         compiler,
         scopes: HashMap::new(),
         next: 0,
+        cap,
     };
     let mut joins = Vec::with_capacity(sel.refs.len());
     let mut refs = Vec::with_capacity(sel.refs.len());

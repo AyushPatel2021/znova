@@ -57,7 +57,9 @@ znova/
                                   its surface; `logging`: the binaries' stderr logs (`zn-server`,
                                   `zn`), the only `tracing-subscriber` setup;
                                   the job worker (`jobs`: the framework sweep and module schedules, a
-                                  page at a time as their role through `records::schedule`, `ZN_JOBS`)
+                                  page at a time as their role through `records::schedule`, `ZN_JOBS`);
+                                  the answer budget on reads (`records/read.rs`: `related_limit`,
+                                  `422 ZN-H450` with its two fixes; `tests/answers.rs`, decisions 3)
     zn-cli/                     ● `zn`: new, build, check, test, plan, migrate, tenant, serve (planned:
                                   docs, import, mcp; migration tests in `zn test`)
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities,
@@ -76,7 +78,9 @@ znova/
                                   formula computes (`query::Expr`, `Recompute`, `computed` on
                                   `Insert`/`Update`) rendered in `render/expr.rs`, unit tests in
                                   `render/tests/expr.rs`, live digits and tenant isolation in
-                                  `tests/formula.rs` (fixture `tests/common/formula.rs`)
+                                  `tests/formula.rs` (fixture `tests/common/formula.rs`);
+                                  `budget` (the answer budget: `Read::cells` over `MAX_ANSWER_CELLS`
+                                  refused first in `Db::read` / `Tx::read`, `ZN-S332`, decisions 3)
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
     zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the

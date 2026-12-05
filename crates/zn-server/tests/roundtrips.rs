@@ -6,7 +6,9 @@
 //! Every route the server declares (the `.route(...)` calls of `src/records/mod.rs`, of zn-auth's
 //! `src/http.rs` and of `src/lib.rs`) has at least one budget among the cases these tests run
 //! ([`every_route_has_a_budget`]), and a read of many records sends what a read of one sends
-//! ([`a_read_sends_the_same_for_one_record_or_a_hundred`]): no statement per record.
+//! ([`a_read_sends_the_same_for_one_record_or_a_hundred`]): no statement per record. Every route
+//! also states the most values its answer can hold ([`CELLS`], rule 18 and audit2 A1), and a read
+//! refused over the answer budget sends nothing.
 //!
 //! The fixture is the spec examples (`common::shop`): `sales:order` has three `ref` fields
 //! (`customer`, `currency`, `salesperson`) and `children` `lines`. Every call runs after a warm-up
@@ -21,6 +23,8 @@ use axum::http::{Method, StatusCode, header};
 use common::shop::{ALICE, MIA, RICH, order, shop};
 use common::{ACME, Result, Server};
 use serde_json::{Value as Json, json};
+use zn_server::records::GROUP_CELLS;
+use zn_sql::query::MAX_ANSWER_CELLS;
 use zn_testkit::{Budget, Counts, measure};
 
 const SEARCH: &str = "POST /models/{model}/search";
@@ -134,8 +138,10 @@ fn every_record_endpoint_stays_within_its_budget() -> Result {
         let version = read["record"]["version"].clone();
         let cases = record_cases(id, first, &version, &lines);
         let bodies = run(&s, &cases, false).await?;
-        let new = bodies
-            .get(8)
+        let new = cases
+            .iter()
+            .position(|c| c.route == CREATE)
+            .and_then(|i| bodies.get(i))
             .and_then(|b| b["record"]["id"].as_i64())
             .ok_or("no id")?;
         run(&s, &[delete_case(new)], false).await?;
@@ -257,6 +263,17 @@ fn read_cases(id: i64) -> Vec<Case> {
             "group",
             json!({ "group_by": ["state"] }),
         ),
+        Case {
+            want: StatusCode::UNPROCESSABLE_ENTITY,
+            // 10,000 orders of up to 1,000 lines: refused before anything is sent.
+            ..post(
+                "a refused read: over the answer budget",
+                SEARCH,
+                budget(0, 0),
+                "search",
+                json!({ "limit": 10_000, "fields": ["lines"], "related_limit": 1000 }),
+            )
+        },
     ]
 }
 
@@ -531,12 +548,102 @@ fn every_route_has_a_budget() -> Result {
         .iter()
         .filter(|r| !covered.contains(&r.as_str()))
         .collect();
-    if missing.is_empty() {
+    if !missing.is_empty() {
+        return Err(format!("routes without a round-trip budget: {missing:?}").into());
+    }
+    let unstated: Vec<&String> = listed
+        .iter()
+        .filter(|r| CELLS.iter().filter(|(c, ..)| c == r).count() != 1)
+        .collect();
+    let stale: Vec<&str> = CELLS
+        .iter()
+        .map(|(r, ..)| *r)
+        .filter(|r| !listed.iter().any(|l| l == r))
+        .collect();
+    let over: Vec<&str> = CELLS
+        .iter()
+        .filter(|(_, c, _)| matches!(c, Cells::At(n) if *n > MAX_ANSWER_CELLS))
+        .map(|(r, ..)| *r)
+        .collect();
+    if unstated.is_empty() && stale.is_empty() && over.is_empty() {
         Ok(())
     } else {
-        Err(format!("routes without a round-trip budget: {missing:?}").into())
+        Err(format!(
+            "routes without one worst-case cells entry: {unstated:?}; entries for no route: \
+             {stale:?}; over the answer budget: {over:?}"
+        )
+        .into())
     }
 }
+
+/// The most values a route's answer can hold.
+enum Cells {
+    /// No records: a status, a principal, nothing.
+    Nothing,
+    /// A `zn_sql::query::Read`, refused above [`MAX_ANSWER_CELLS`] before anything is sent.
+    Budget,
+    /// A fixed bound from the route's caps.
+    At(u64),
+    /// A write set's summary (the ids it touched and its messages), not a read answer.
+    Summary,
+    /// Not bounded yet: an open audit finding, named in the formula.
+    Open,
+}
+
+/// The worst-case answer cells of every route, as a function of its caps (`fields.rs`, `read.rs`,
+/// `group.rs`; `docs/decisions.md` section 3): `(route, cells, formula)`.
+const CELLS: &[(&str, Cells, &str)] = &[
+    (
+        SEARCH,
+        Cells::Budget,
+        "max(limit (<= 10,000), 1 with a count) x (columns + 2 per ref + per nested field 1 + \
+         (related_limit (<= 1,000, default 50) + 1) x its row width + 2 with a count)",
+    ),
+    (
+        READ,
+        Cells::Budget,
+        "ids (<= 1,000) x (columns + 2 per ref + per nested field 1 + (related_limit (<= 1,000, \
+         default 50) + 1) x its row width)",
+    ),
+    (
+        GET,
+        Cells::Budget,
+        "1 x (columns + 2 per ref + per nested field 1 + (related_limit (<= 1,000, default \
+         1,000) + 1) x its row width)",
+    ),
+    (
+        COUNT,
+        Cells::At(3),
+        "one row: the count, the page marker and a null id",
+    ),
+    (
+        GROUP,
+        Cells::At(GROUP_CELLS),
+        "limit (<= 10,000) x (group_by + measures, <= 16)",
+    ),
+    (
+        CREATE,
+        Cells::Budget,
+        "the record read back as GET reads it",
+    ),
+    (PATCH, Cells::Budget, "the record read back as GET reads it"),
+    (DELETE, Cells::Nothing, "no body"),
+    (PASSWORD, Cells::Nothing, "no body"),
+    (
+        ACTION,
+        Cells::Summary,
+        "the ids its write set touched, and its messages",
+    ),
+    (
+        ME,
+        Cells::Open,
+        "the principal with every role and company it holds: unbounded (audit2 C)",
+    ),
+    (LOGOUT, Cells::Nothing, "no body"),
+    (LOGIN, Cells::Nothing, "the user id"),
+    (LIVE, Cells::Nothing, "a status"),
+    (READY, Cells::Nothing, "a status"),
+];
 
 /// Whether `case` sends what its `route` names: the same method, and a path (under `/api/v1` unless
 /// a health check, query string aside) whose segments equal the route's, `{name}` matching any one

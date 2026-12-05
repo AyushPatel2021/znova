@@ -124,6 +124,10 @@ pub enum DbError {
     Render(RenderError),
     /// The connection string's TLS settings are refused or cannot be set up; carries its own code.
     Tls(TlsError),
+    /// `ZN-S332`: a read whose answer could hold more values than one answer may
+    /// ([`crate::query::Read::cells`] above `max`, [`crate::query::MAX_ANSWER_CELLS`]); refused
+    /// before anything is sent.
+    AnswerCells { asked: u64, max: u64 },
 }
 
 impl DbError {
@@ -138,6 +142,7 @@ impl DbError {
             Self::SessionTenant(_) => "ZN-S325",
             Self::Render(e) => e.code(),
             Self::Tls(e) => e.code(),
+            Self::AnswerCells { .. } => "ZN-S332",
         }
     }
 
@@ -181,6 +186,10 @@ impl fmt::Display for DbError {
                     "a pooled connection carries session tenant setting {v:?}"
                 )
             }
+            Self::AnswerCells { asked, max } => write!(
+                f,
+                "the answer could hold {asked} values; one answer holds at most {max}"
+            ),
             Self::Render(_) | Self::Tls(_) => Ok(()),
         }
     }
@@ -359,6 +368,10 @@ mod tests {
             DbError::Runtime("io".into()),
             DbError::SessionTenant("7".into()),
             DbError::Render(RenderError::Empty("rows")),
+            DbError::AnswerCells {
+                asked: 250_001,
+                max: 250_000,
+            },
         ];
         for e in &all {
             assert!(e.to_string().starts_with(e.code()), "{e}");

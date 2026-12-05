@@ -18,7 +18,7 @@ fn the_default_selection_is_every_readable_stored_field() {
     let Some(item) = reg.model("demo:item") else {
         panic!("no item");
     };
-    let sel = select(&reg, item, None).map_err(|e| e.message);
+    let sel = select(&reg, item, None, Defaults::WithLinks).map_err(|e| e.message);
     let (columns, related) = sel.as_ref().map_or_else(|_| Default::default(), names);
     assert_eq!(&columns[..6], SYSTEM.as_slice());
     for hidden in ["token", "score", "notes", "tags"] {
@@ -44,6 +44,7 @@ fn requested_fields_are_checked_with_pointers() {
         &reg,
         item,
         Some(&["title", "id", "notes", "title", "tags", "notes"]),
+        Defaults::Columns,
     );
     let (columns, related) = sel.as_ref().map_or_else(|_| Default::default(), names);
     assert_eq!(columns.len(), 7, "{columns:?}");
@@ -54,7 +55,7 @@ fn requested_fields_are_checked_with_pointers() {
         (vec!["nope"], "/fields/0"),
         (vec!["score"], "/fields/0"),
     ] {
-        let e = select(&reg, item, Some(&fields)).err();
+        let e = select(&reg, item, Some(&fields), Defaults::Columns).err();
         assert_eq!(
             e.map(|e| (e.code, e.pointer)),
             Some(("ZN-H407", Some(pointer.to_owned()))),
@@ -73,11 +74,16 @@ fn ref_columns_are_marked_with_their_targets() {
     ) else {
         panic!("fixture models");
     };
-    let Ok(sel) = select(&reg, item, Some(&["title", "group", "tags"])) else {
+    let Ok(sel) = select(
+        &reg,
+        item,
+        Some(&["title", "group", "tags"]),
+        Defaults::Columns,
+    ) else {
         panic!("selection");
     };
     assert_eq!(sel.refs, [(7, group)]);
-    let Ok(all) = select(&reg, item, None) else {
+    let Ok(all) = select(&reg, item, None, Defaults::WithLinks) else {
         panic!("selection");
     };
     let named: Vec<(&str, ModelRef)> = all.refs.iter().map(|&(i, t)| (all.names[i], t)).collect();
@@ -94,6 +100,7 @@ fn children_sub_fields_select_the_child_rows() {
         &reg,
         item,
         Some(&["title", "notes.text", "notes.item", "notes.id"]),
+        Defaults::Columns,
     ) else {
         panic!("selection");
     };
@@ -107,7 +114,7 @@ fn children_sub_fields_select_the_child_rows() {
     let refs = sel.related[0].rows.as_ref().map(|r| r.refs.len());
     assert_eq!(refs, Some(1));
     // Without sub-fields the field reads as ids.
-    let Ok(ids) = select(&reg, item, Some(&["notes"])) else {
+    let Ok(ids) = select(&reg, item, Some(&["notes"]), Defaults::Columns) else {
         panic!("selection");
     };
     assert!(ids.related[0].rows.is_none());
@@ -117,7 +124,7 @@ fn children_sub_fields_select_the_child_rows() {
         (vec!["notes", "notes.nope"], "/fields/1"),
         (vec!["nope.text"], "/fields/0"),
     ] {
-        let e = select(&reg, item, Some(&fields)).err();
+        let e = select(&reg, item, Some(&fields), Defaults::Columns).err();
         assert_eq!(
             e.map(|e| (e.code, e.pointer)),
             Some(("ZN-H407", Some(pointer.to_owned()))),
@@ -126,4 +133,28 @@ fn children_sub_fields_select_the_child_rows() {
     }
     assert_eq!(row_id(&vec![Some(Value::Text("x".into()))]), None);
     assert_eq!(row_id(&vec![Some(Value::Int(4))]), Some(4));
+}
+
+#[test]
+fn a_read_of_many_leaves_ref_many_out_of_its_default() {
+    let reg = demo();
+    let Some(item) = reg.model("demo:item") else {
+        panic!("no item");
+    };
+    let (Ok(many), Ok(one)) = (
+        select(&reg, item, None, Defaults::Columns),
+        select(&reg, item, None, Defaults::WithLinks),
+    ) else {
+        panic!("selection");
+    };
+    let ((many_columns, many_related), (one_columns, one_related)) = (names(&many), names(&one));
+    assert!(many_related.is_empty(), "{many_related:?}");
+    assert_eq!(one_related, ["tags"]);
+    // The stored columns are the same either way; only the links differ.
+    assert_eq!(many_columns, one_columns);
+    // Asked for by name, a read of many returns it.
+    let Ok(named) = select(&reg, item, Some(&["tags"]), Defaults::Columns) else {
+        panic!("selection");
+    };
+    assert_eq!(names(&named).1, ["tags"]);
 }

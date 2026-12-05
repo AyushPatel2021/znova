@@ -471,3 +471,85 @@ impl Expr {
         }
     }
 }
+
+/// Most values one read answer may hold ([`Read::cells`]). A read above it is refused before it is
+/// sent (`ZN-S332`, [`crate::Db::read`], [`crate::Tx::read`]): about 4-8 MB of JSON at typical widths.
+/// A form (one record, 3 nested fields of 1,000 rows of 10 values) is about 30,000; the default list
+/// page (80 rows of 40 columns) 3,200 plus its refs. An export or report that needs more reads in keyset
+/// pages, each within it.
+pub const MAX_ANSWER_CELLS: u64 = 250_000;
+
+impl Read {
+    /// Most values the answer can hold, as the statement sends them and the decoder reads them
+    /// (`render/read.rs`, `db/read.rs`). Per root row: its columns, two per ref (id and display, an
+    /// upper bound: a ref without a display sends one), one for each nested field's array, and per
+    /// nested field `cap + 1` related rows (one more than the cap is read to learn whether the list
+    /// was cut) of their columns and two per ref; with a count, two more per row (the count and the
+    /// page marker). Times the page: the smaller of `root.limit` and the number of ids a point read
+    /// lists at the top of its filter (`<root>.id = v` is one, `<root>.id IN (...)` the list's
+    /// length); with a count an empty page still sends one row, so the page is at least one. A range
+    /// read without a limit has no bound and counts as `u64::MAX`. Saturates instead of overflowing,
+    /// so the result only ever errs on the large side.
+    #[must_use]
+    pub fn cells(&self) -> u64 {
+        let nested = self.nested.iter().fold(0u64, |sum, n| {
+            let rows = u64::from(n.cap).saturating_add(1);
+            sum.saturating_add(1)
+                .saturating_add(rows.saturating_mul(width(n.columns.len(), n.refs.len())))
+        });
+        let lead = if self.count.is_some() { 2 } else { 0 };
+        let row = width(self.root.columns.len(), self.refs.len())
+            .saturating_add(nested)
+            .saturating_add(lead);
+        let page = match (self.root.limit, picked_ids(&self.root)) {
+            (Some(limit), Some(ids)) => u64::from(limit).min(ids),
+            (Some(limit), None) => u64::from(limit),
+            (None, Some(ids)) => ids,
+            (None, None) => u64::MAX,
+        };
+        let page = if self.count.is_some() {
+            page.max(1)
+        } else {
+            page
+        };
+        page.saturating_mul(row)
+    }
+}
+
+/// Values per row: one per column, two per ref.
+fn width(columns: usize, refs: usize) -> u64 {
+    let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    wide(columns).saturating_add(wide(refs).saturating_mul(2))
+}
+
+/// The most rows `q`'s filter can pick by id: the smallest id list among `<root>.id = v` (one) and
+/// `<root>.id IN (...)` conditions at its top, alone or in a top-level `And` (one level of nested
+/// `And` too, where the point-read classifier also looks). `None` when it picks no rows by id.
+fn picked_ids(q: &Select) -> Option<u64> {
+    let by_id = |c: &Cond| match c {
+        Cond::Cmp {
+            col, op: CmpOp::Eq, ..
+        } if is_id(q, col) => Some(1),
+        Cond::In {
+            col,
+            values,
+            negated: false,
+        } if is_id(q, col) => Some(u64::try_from(values.len()).unwrap_or(u64::MAX)),
+        _ => None,
+    };
+    match &q.filter {
+        Cond::And(parts) => parts
+            .iter()
+            .flat_map(|p| match p {
+                Cond::And(inner) => inner.iter().filter_map(by_id).collect::<Vec<_>>(),
+                c => by_id(c).into_iter().collect(),
+            })
+            .min(),
+        c => by_id(c),
+    }
+}
+
+/// Whether `col` is the root table's `id`.
+fn is_id(q: &Select, col: &Col) -> bool {
+    col.alias == q.from.alias && col.column.as_str() == "id"
+}

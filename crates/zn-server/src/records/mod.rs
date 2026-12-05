@@ -3,12 +3,13 @@
 //! the caller may not touch looks exactly like one that does not exist.
 //!
 //! ```text
-//! POST   /api/v1/models/{model}/search        {filter?, order?, fields?, limit?, offset?, count?}
-//! POST   /api/v1/models/{model}/read          {ids, fields?}
+//! POST   /api/v1/models/{model}/search        {filter?, order?, fields?, limit?, offset?, count?,
+//!                                              related_limit?}
+//! POST   /api/v1/models/{model}/read          {ids, fields?, related_limit?}
 //! POST   /api/v1/models/{model}/count         {filter?, exact?}
 //! POST   /api/v1/models/{model}/group         {filter?, group_by, measures?, limit?}
 //! POST   /api/v1/models/{model}/records       {values}
-//! GET    /api/v1/models/{model}/records/{id}
+//! GET    /api/v1/models/{model}/records/{id}[?related_limit=n]
 //! PATCH  /api/v1/models/{model}/records/{id}  {version, values}
 //! DELETE /api/v1/models/{model}/records/{id}
 //! POST   /api/v1/models/{model}/records/{id}/password  {password}
@@ -52,6 +53,15 @@ pub const COUNT_CAP: u32 = 10_000;
 /// `more` names the records cut there. Equal to [`MAX_IDS`], so a `ref_many` list read back whole
 /// can be written back whole.
 pub const RELATED_CAP: u32 = 1000;
+/// `related_limit` of a read of many records (`search`, `read`) that sets none: related rows per
+/// record and nested field, so a page of rows with links stays within the answer budget
+/// (`zn_sql::query::MAX_ANSWER_CELLS`); the rest of a cut list is named in `more`.
+pub const RELATED_LIMIT_MANY: u32 = 50;
+/// `related_limit` of a read of one record (`GET .../records/{id}`, a write's answer) that sets
+/// none: the whole [`RELATED_CAP`], so a list read back whole can be written back whole.
+pub const RELATED_LIMIT_ONE: u32 = RELATED_CAP;
+/// Most values one `group` answer can hold (`group.rs`): always within the answer budget.
+pub const GROUP_CELLS: u64 = group::MAX_CELLS;
 
 /// The record routes, to nest under `/api/v1`.
 pub fn routes() -> Router<AppState> {

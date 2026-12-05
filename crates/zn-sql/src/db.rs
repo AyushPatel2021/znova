@@ -510,6 +510,7 @@ impl Db {
     /// # Errors
     /// As [`Db::select`]; `ZN-S322` when the answer does not have the read's shape.
     pub async fn read(&self, q: &Read) -> Result<ReadRows, DbError> {
+        crate::budget::check(q)?;
         let rows = self
             .raw_read(&render::scoped_read(q)?, is_point(&q.root))
             .await?;

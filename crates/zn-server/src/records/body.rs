@@ -138,6 +138,28 @@ pub fn order(map: &Object) -> Result<Vec<OrderTerm>, ApiError> {
         .collect()
 }
 
+/// An optional whole number in `lo..=hi`: a bounded setting such as `limit` or `related_limit`,
+/// refused outside its range, never cut to it (CLAUDE.md rule 18).
+///
+/// # Errors
+/// `400 ZN-H402` at `/<key>` for anything else, the message naming the range.
+pub fn opt_in(map: &Object, key: &str, lo: u32, hi: u32) -> Result<Option<u32>, ApiError> {
+    match map.get(key) {
+        None | Some(Json::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (lo..=hi).contains(n))
+            .map(Some)
+            .ok_or_else(|| {
+                ApiError::shape(
+                    format!("/{key}"),
+                    format!("expected a whole number from {lo} to {hi}"),
+                )
+            }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -173,6 +195,28 @@ mod tests {
         assert_eq!(opt_u32(&m, "none").ok(), Some(None));
         assert_eq!(pointer(opt_u32(&m, "neg")), Some("/neg".into()));
         assert_eq!(pointer(opt_u32(&m, "big")), Some("/big".into()));
+        assert_eq!(opt_in(&m, "n", 1, 5).ok(), Some(Some(5)));
+        assert_eq!(opt_in(&m, "n", 5, 9).ok(), Some(Some(5)));
+        assert_eq!(opt_in(&m, "none", 1, 5).ok(), Some(None));
+        assert_eq!(opt_in(&m, "nul", 1, 5).ok(), Some(None));
+        for (key, lo, hi) in [
+            ("n", 1, 4),
+            ("n", 6, 9),
+            ("neg", 0, 9),
+            ("big", 0, u32::MAX),
+            ("s", 0, 9),
+        ] {
+            let e = opt_in(&m, key, lo, hi).err();
+            assert_eq!(
+                e.map(|e| (e.code, e.pointer, e.message)),
+                Some((
+                    "ZN-H402",
+                    Some(format!("/{key}")),
+                    format!("expected a whole number from {lo} to {hi}")
+                )),
+                "{key}"
+            );
+        }
         assert_eq!(opt_bool(&m, "b").ok(), Some(true));
         assert_eq!(opt_bool(&m, "none").ok(), Some(false));
         assert_eq!(pointer(opt_bool(&m, "s")), Some("/s".into()));

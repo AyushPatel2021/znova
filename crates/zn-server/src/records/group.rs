@@ -9,6 +9,12 @@
 //! ordered by their keys, nulls last. Grouping on, or counting, a `ref` needs read access to every
 //! record it can point at (`ZN-H421`, `Compiler::sees_every_target_of`), so no group or count reveals
 //! ids out of reach.
+//!
+//! The answer budget: a group answer holds at most `limit` groups of `group_by` keys and measure
+//! values ([`cells`]), so at most [`MAX_CELLS`] (10,000 x 16 = 160,000), within
+//! [`MAX_ANSWER_CELLS`] (a constant assertion fails the build if `MAX_LIMIT` or `MAX_TERMS` grows
+//! past it); it has no nested fields. A `limit` above 10,000 is refused (`400 ZN-H402` at `/limit`),
+//! never cut.
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -19,7 +25,7 @@ use serde_json::{Value as Json, json};
 use zn_engine::compile::Compiler;
 use zn_engine::manifest::FieldKind;
 use zn_engine::registry::{Field, Model, Operation};
-use zn_sql::query::{Agg, Aggregate, Col};
+use zn_sql::query::{Agg, Aggregate, Col, MAX_ANSWER_CELLS};
 use zn_sql::render::MAX_LIMIT;
 
 use super::values::to_json;
@@ -31,6 +37,13 @@ use crate::state::AppState;
 
 /// Most group-by fields and most measures one request may ask for.
 const MAX_TERMS: usize = 8;
+/// Most values one group answer can hold: [`MAX_LIMIT`] groups of [`MAX_TERMS`] keys and
+/// [`MAX_TERMS`] values.
+pub const MAX_CELLS: u64 = cells(MAX_LIMIT, MAX_TERMS, MAX_TERMS);
+const _: () = assert!(
+    MAX_CELLS <= MAX_ANSWER_CELLS,
+    "a group answer must fit the budget"
+);
 
 fn unusable(pointer: String, message: String) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, code::UNKNOWN_FIELD, message).at(pointer)
@@ -191,11 +204,7 @@ pub async fn group(
             group_by,
             measures,
             filter: scope.rows,
-            limit: Some(
-                body::opt_u32(b, "limit")?
-                    .unwrap_or(DEFAULT_LIMIT)
-                    .min(MAX_LIMIT),
-            ),
+            limit: Some(body::opt_in(b, "limit", 0, MAX_LIMIT)?.unwrap_or(DEFAULT_LIMIT)),
         })
         .await?;
     let groups: Vec<Json> = rows
@@ -209,9 +218,21 @@ pub async fn group(
     Ok(respond(StatusCode::OK, &json!({ "groups": groups })))
 }
 
+/// Values a group answer can hold: `limit` groups, each its `group_by` keys and `measures` values.
+const fn cells(limit: u32, group_by: usize, measures: usize) -> u64 {
+    limit as u64 * (group_by + measures) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_answer_is_groups_times_terms_within_the_budget() {
+        assert_eq!(cells(80, 1, 1), 160);
+        assert_eq!(cells(0, 8, 8), 0);
+        assert_eq!(MAX_CELLS, 160_000);
+    }
 
     #[test]
     fn measures_apply_by_kind() {

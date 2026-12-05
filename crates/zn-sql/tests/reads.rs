@@ -44,7 +44,8 @@ fn items_with_groups(tenant: i64, scope: &Cond) -> Read {
             columns: vec![col("t0", "id"), col("t0", "name")],
             filter: Cond::True,
             order: vec![asc("t0", "id")],
-            limit: None,
+            // Every read is bounded (the answer budget, `ZN-S332`).
+            limit: Some(10),
             offset: None,
         },
         refs: vec![RefJoin {
@@ -68,7 +69,8 @@ fn groups_with_items(tenant: i64, cap: u32) -> Read {
             columns: vec![col("t0", "id"), col("t0", "name")],
             filter: Cond::True,
             order: vec![asc("t0", "id")],
-            limit: None,
+            // Every read is bounded (the answer budget, `ZN-S332`).
+            limit: Some(10),
             offset: None,
         },
         refs: vec![],
@@ -217,7 +219,7 @@ async fn the_count_stops_at_its_cap_and_survives_an_empty_page() -> Result {
     assert_eq!(empty.rows, vec![]);
     // The count follows the root filter, not the page.
     q.root.filter = eq("t0", "name", Value::Text("nobody".into()));
-    q.root.limit = None;
+    q.root.limit = Some(10);
     let none = t.db().read(&q).await?;
     assert_eq!(
         none.count,
@@ -227,6 +229,11 @@ async fn the_count_stops_at_its_cap_and_survives_an_empty_page() -> Result {
         })
     );
     assert_eq!(none.rows, vec![]);
+    // A range read without a limit has no bound: refused before anything is sent.
+    q.root.limit = None;
+    let (unbounded, sent) = zn_testkit::measure(t.db().read(&q)).await;
+    assert_eq!(unbounded.err().map(|e| e.code()), Some("ZN-S332"));
+    assert_eq!((sent.statements, sent.round_trips), (0, 0));
     Ok(())
 }
 
@@ -261,6 +268,12 @@ async fn a_transaction_reads_its_own_writes_in_one_statement() -> Result {
     let tx = t.db().begin(TenantId(1)).await?;
     let refused = tx.read(&groups_with_items(2, 5)).await;
     assert_eq!(refused.err().map(|e| e.code()), Some("ZN-S323"));
+    // The answer budget is checked first, before the tenant, and sends nothing.
+    let mut unbounded = groups_with_items(2, 5);
+    unbounded.root.limit = None;
+    let (refused, sent) = zn_testkit::measure(tx.read(&unbounded)).await;
+    assert_eq!(refused.err().map(|e| e.code()), Some("ZN-S332"));
+    assert_eq!((sent.statements, sent.round_trips), (0, 0));
     tx.rollback().await?;
     Ok(())
 }
@@ -323,5 +336,60 @@ async fn point_lookups_are_prepared_without_an_extra_round_trip() -> Result {
     assert_eq!(joins(&after?), vec![(Some(2), text("blue"))]);
     assert_eq!(sent.prepares, 1);
     assert_eq!(db.prepared(), 2);
+    Ok(())
+}
+
+fn wide(n: usize) -> u64 {
+    u64::try_from(n).unwrap()
+}
+
+/// The values the statement of `q` sent for `found`, as the decoder read them: per row sent, the
+/// count and page marker (with a count), the root columns, each join's id and display, each nested
+/// array, and its rows: `cap + 1` when the list was cut (`more`), else the rows kept. With a count
+/// an empty page is still one row sent.
+fn decoded(q: &Read, found: &ReadRows) -> u64 {
+    let join = |refs: &[RefJoin]| -> u64 {
+        refs.iter()
+            .map(|r| 1 + u64::from(r.display.is_some()))
+            .sum()
+    };
+    let lead = if q.count.is_some() { 2 } else { 0 };
+    let root = lead + wide(q.root.columns.len()) + join(&q.refs) + wide(q.nested.len());
+    let mut cells = 0;
+    for row in &found.rows {
+        cells += root;
+        for (n, rows) in q.nested.iter().zip(&row.nested) {
+            let read = wide(rows.rows.len()) + u64::from(rows.more);
+            cells += read * (wide(n.columns.len()) + join(&n.refs));
+        }
+    }
+    if found.rows.is_empty() && q.count.is_some() {
+        cells += root;
+    }
+    cells
+}
+
+/// `Read::cells` against what Postgres sends: a page whose every nested list is cut decodes exactly
+/// the bound (each ref here has a display, so two per ref is exact), and an empty counted page
+/// stays under it.
+#[tokio::test]
+async fn the_answer_budget_counts_what_the_statement_sends() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    owner
+        .script(r#"INSERT INTO demo_item (tenant_id, name, "group") VALUES (1, 'eve', 1), (1, 'fay', 1)"#)
+        .await?;
+    // Both groups of tenant 1 have more than one item: each list sends cap + 1 = 2 rows.
+    let mut q = groups_with_items(1, 1);
+    q.root.limit = Some(2);
+    let found = t.db().read(&q).await?;
+    assert!(found.rows.iter().all(|r| r.nested[0].more), "{found:?}");
+    assert_eq!(q.cells(), 2 * (2 + 2 + (1 + 2 * 4)));
+    assert_eq!(decoded(&q, &found), q.cells());
+    // An empty page with its count: one row sent, within the bound.
+    q.root.limit = Some(0);
+    let empty = t.db().read(&q).await?;
+    assert_eq!(decoded(&q, &empty), 5);
+    assert!(decoded(&q, &empty) <= q.cells());
     Ok(())
 }

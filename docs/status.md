@@ -219,6 +219,38 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    1,000 related rows per related field (`RELATED_CAP`), so the answer needs a size limit and paging
    of related lists (both contract changes; handoff `notes/handoff/roundtrips.md`). Part 2, writes and actions
    (pipelined transactions, checks as SQL), follows the authoring contract.
+   C5a answer budget, static part (branch `feat/answer-budget`, PR open; decisions 3 "Answer budget"):
+   zn-sql `Read::cells`, `MAX_ANSWER_CELLS` (250,000) and `ZN-S332` checked first in
+   `Db::read`/`Tx::read`; zn-server default selection without `ref_many` on `search`/`read`,
+   `related_limit` (1-1,000, default 50 on many, 1,000 on one), `422 ZN-H450` with a `limit` and a
+   `related_limit` that both fit, group cells within the budget, the A1 gate (`tests/answers.rs`), a
+   refused read sending 0 statements and the worst-case cells per route (`tests/roundtrips.rs`).
+   Owner questions 2 and 6 use the recommended defaults, accepted by the lead for now.
+   Release note (client contract change): `search` and `read` without `fields` no longer return
+   `ref_many` fields (name them in `fields`); related lists on `search`/`read` are cut at 50 rows by
+   default (`related_limit`, up to 1,000; `GET .../records/{id}?related_limit=n`), the cut named in
+   `more`; a read whose answer could exceed 250,000 values answers `422 ZN-H450` with the fixes.
+   The SDK client types (`packages/`) should mark `ref_many` present only when selected (TypeScript
+   builder). Also in the release note: a `limit` above 10,000 on `search` or `group` is now refused
+   (`400 ZN-H402` at `/limit`) instead of cut to 10,000. Follow-ups: a write's answer (`write.rs`
+   through `read::one`) still reads with `related_limit` 1,000, since `one()` drops `more` (CN 5.5
+   wants 50 with `more`); a `ZN-H450` there answers after the commit (`write.rs:152`), so a client
+   may retry a create that was committed; a generic `ZN-S332` mapping in `error.rs` for reads outside
+   the record routes (today a 500); count `ZN-H450` per route (rule 20, with C5b); C5b (byte budget,
+   streaming, memory in flight).
+   The budget covers every `Read` only: `Select` and `Aggregate` are not budgeted. Callers with
+   `limit: None` (review of #45, 2026-12-04), unbounded unless noted:
+   zn-logic `load.rs:163` `pairs` (child and link rows of a batch's parents: fan-out), `effects.rs:287`
+   and `:359` (rows referencing the ids, by a non-unique column: fan-out); zn-server `principal.rs:226`
+   (a user's companies), `:270` (a user's roles), `:319` (every company of the tenant),
+   `records/apply.rs:550` and zn-install `shipped/load.rs:553` (the link targets of one source: one
+   record's `ref_many`, at most `MAX_IDS` per write through the API, unbounded in the table);
+   zn-install `shipped/store.rs:106` (every shipped record of the tenant), `roles.rs:136` (every role
+   record), `record.rs:73` and `:283` (installed modules, one module's steps: bounded by what the
+   manifests declare). Bounded by an id list on the primary key: zn-logic `load.rs:115`, `:392`,
+   `effects.rs:388`, `:544`; zn-server `records/action.rs:138`, `links.rs:56`, `apply.rs:518`;
+   zn-install `shipped/load.rs:238`. `group` is an `Aggregate` bounded by its `limit` (at most
+   10,000 x 16 values); the exact `count` is one row.
 7. Design prototype (alongside backend work, branch `design/desktop-prototype`): the home is built per docs/design.md (owner photo, liquid glass, minimal clock, desktop-style dock, light/dark sheets); the launcher overview, tab redesign and motion pass are done; next the owner's launcher list (screen shrink/grow overview, focus model, result-card alignment) and the audit. Reports/mail are recorded in decisions (owner, 2026-11-22).
 8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
    client, then `zn ui`; then the held UI-realtime functions.

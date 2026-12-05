@@ -10,7 +10,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-S3xx` | SQL rendering (`S301`-`S319`) and execution (`S320`-`S349`) |
 | `ZN-M0xx` | schema planning and migrations |
 | `ZN-T9xx` | test databases (`zn-testkit`, tests only) |
-| `ZN-H4xx` | HTTP server (`zn-server`): requests (`H400`-`H429`, `H499`) and startup (`H430`-`H449`) |
+| `ZN-H4xx` | HTTP server (`zn-server`): requests (`H400`-`H429`, `H499`), startup (`H430`-`H449`) and answers and limits (`H450`-`H459`) |
 | `ZN-A5xx` | authentication and sessions (`zn-auth`) |
 | `ZN-L6xx` | module logic (`zn-runtime`); each code also has an engine-neutral `logic.*` name |
 | `ZN-C7xx` | the `zn` command line (`zn-cli`) |
@@ -19,7 +19,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 
 | Code | Meaning | Fix |
 |---|---|---|
-| `ZN-S301` | A read asks for more rows than `render::MAX_LIMIT` (10,000). | Page with keyset or offset; the engine caps `limit` before rendering. |
+| `ZN-S301` | A read asks for more rows than `render::MAX_LIMIT` (10,000). | Page with keyset or offset; the record API refuses a `limit` above it (`ZN-H402` at `/limit`) before rendering. |
 | `ZN-S302` | A list that must not be empty is empty: select columns, insert or update rows, update columns, delete ids, delete-link targets, or both groups and measures of an aggregate. | Skip the statement when there is nothing to do, or supply the missing list. |
 | `ZN-S303` | An insert or update row has a different number of values than the column list. | Build every row from the same column list; use `None` for NULL. |
 | `ZN-S304` | A name appears twice where it must be unique: a table alias inside one statement (an `Exists` alias shadowing an outer one), or a column in an insert or update list. | Give every table reference its own alias; list each column once. |
@@ -38,6 +38,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-S323` | A statement for one tenant ran in a transaction opened for another. | Open one transaction per tenant; never reuse a `Tx` across tenants. |
 | `ZN-S324` | The async runtime for a synchronous caller could not be started. | Check the process limits (threads, file descriptors); do not call `block_on` inside another runtime. |
 | `ZN-S325` | An idle pooled connection carries a session-level tenant setting, so a later request could inherit it. | A bug: find the code that set the tenant without `is_local = true` and fix it; restart the process. |
+| `ZN-S332` | A read's answer could hold more values than one answer may: `Read::cells` (per root row its columns, two per ref, one per nested array and per nested field `cap + 1` rows of their columns and refs, two more with a count; times the page, at least one row with a count) is above `MAX_ANSWER_CELLS` (250,000). A range read without a limit has no bound and is always refused. Refused by `Db::read` and `Tx::read` before anything is sent (and before the tenant check); the error carries the count asked for and the bound. | Read fewer rows per page (keyset pages, each within the budget), fewer fields, or a smaller nested `cap`. The record API answers it as `ZN-H450` with both fixes. |
 | `ZN-S340` | The application role a plan grants to is `public`, `none`, `current_role`, `current_user`, `session_user` or a `pg_` role, which Postgres reads as PUBLIC or a special role. | Use the role the application connects as (`zn_app`). |
 | `ZN-S370` | A connection string asks for `sslmode=disable` to a host that is not on this machine (a loopback address, `localhost` or a Unix socket): passwords and rows would cross the network in clear text. | Use `sslmode=verify-full` (left out, it is the default for such a host) with `sslrootcert=` the server's CA if it has its own. |
 | `ZN-S371` | A connection string's `sslmode` is `allow`, `prefer`, `require`, `verify-ca` or unknown: each can fall back to clear text or accept another host's certificate. | Use `sslmode=verify-full`, or `disable` for a database on this machine. |
@@ -219,7 +220,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-M091` | Install: a new target would first run the contract of the pending release while tenants (named) are held (`ZN-H426`); a held tenant has not finished that release's data steps. | Fix the held tenants' data and run the installed release again, then deploy the new one. When only the new release fixes their data, delete their `zn_tenant_hold` rows as the owner first. |
 | `ZN-H400` | 400: the request body is not valid JSON or cannot be read. | Send one JSON document; the message gives line and column. |
 | `ZN-H401` | 401: the request is not signed in, its session belongs to another tenant than the host, or its principal's current company is not among its companies. | Sign in on this host (`/api/v1/auth/login`) and send the session cookie. |
-| `ZN-H402` | 400: the body does not have the expected shape: an unknown key, a missing key or a wrong JSON type (the pointer says where). | Follow the endpoint's shape in `zn_server::records`; remove unknown keys. |
+| `ZN-H402` | 400: the body does not have the expected shape: an unknown key, a missing key, a wrong JSON type, or a number outside its range such as `limit` above 10,000 or `related_limit` outside 1 to 1,000 (the pointer says where). | Follow the endpoint's shape in `zn_server::records`; remove unknown keys. |
 | `ZN-H403` | 403: the write would leave the record outside the caller's own create or update scope; it is rolled back. | Keep the values the access rules require (for example the owner or the state). |
 | `ZN-H404` | 404: no tenant is served at the request's host (unknown, malformed or inactive). There is no default tenant. | Use a host registered in `zn_tenant_host`, or register it. |
 | `ZN-H405` | 404: the model does not exist, or the caller has no right on it for this operation; the two look the same. | Check the model id (`<module>:<entity>`) and the caller's roles. |
@@ -255,6 +256,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-H438` | In-process call (`zn_server::local`): the request cannot be built (a host or cookie that is not a header value) or the answer is larger than the body limit. | Pass a plain host name and the token as printed; the message names the path. |
 | `ZN-H439` | Startup: every tenant (at least one) is held: the release's shipped data does not load for any of them (`ZN-M089`/`ZN-M090`, logged per tenant), so nothing could be served. | Fix the release's data, or roll back to the release before; with some tenants left the others would serve. |
 | `ZN-H440` | Startup: the job worker cannot be built from the installed schedules (a schedule's role does not resolve; a framework bug). | Report it as a bug with the schedule it names; `ZN_JOBS=off` serves without the worker meanwhile. |
+| `ZN-H450` | 422: the answer of a `search`, `read` or `GET .../records/{id}` could hold more values than one answer may (250,000, `ZN-S332`); refused before the database is asked. `limits` carries `cells` (the bound), `asked`, and each fix that fits: `limit` (the most records with these fields; on `read`, the most ids to send) and `related_limit` (the most related rows per record and field with this page); either one alone fits. | Follow either fix: ask for at most `limit` records, or set `related_limit` to at most the value given; with neither, ask for fewer fields. |
 | `ZN-H499` | 500: an internal error; details are logged, never returned. | Report it with the time of the request. |
 | `ZN-L601` | `logic.timeout`: a logic call (or evaluating a module as it loads) ran past its CPU deadline and was interrupted; the runtime is discarded. | Make the logic batch-friendly (no per-row work that grows with the batch squared), or ask for a longer deadline on the call. |
 | `ZN-L602` | `logic.memory`: a logic runtime hit its memory limit; the runtime is discarded. | Process fewer rows per call, or build smaller intermediate arrays. |
