@@ -27,8 +27,8 @@ First applications that prove the framework: Contacts + CRM, Sales + Invoicing, 
 | Client | Vue 3.6 Vapor + TypeScript + Vite 8; views and components are `.vue` single files (large scripts and styles in sibling `.ts`/`.css`), zn-build applies module patches to each view's template tree (per module set), and our Vite plugin compiles the merged tree with Vue |
 | System of record | PostgreSQL 18 (19 from 19.2) with pgvector, pg_textsearch, pg_trgm |
 | Pooling | PgBouncer; PgDog or Citus when sharding |
-| Cache | Valkey (in-process cache for metadata and access rules, Valkey for hot records) |
-| Events | Transactional outbox to NATS JetStream; no LISTEN/NOTIFY |
+| Cache | In-process cache for metadata and access rules, and for hot records. Decided (owner, 2026-12-05, Q4): Valkey **not used**; tenant-affine routing at the edge keeps per-tenant caches and limits hot on one or two instances instead (section 12 "Load balancer") |
+| Events | The durable source of events is the Postgres change log (the outbox, read with the `zn_consumer_cursor` frontier); no LISTEN/NOTIFY. Decided (owner, 2026-12-05, Q5, NS 5): core NATS, with no JetStream, is used only for realtime fan-out, through our own small core-NATS client over `zn-egress` and axum `ws` (tokio-tungstenite, recorded in DEPENDENCIES.md when it lands), with Postgres as the log and one relay per cell; until realtime is built nothing depends on NATS |
 | Files | S3-compatible object storage (local disk for self-host); never MinIO |
 | Analytics at scale | ClickHouse fed by CDC, added only when its trigger fires |
 | PDF | Typst embedded (no headless browser), run in the isolated PDF worker; templates `.typ` (layout) + `.ts` (data) |
@@ -446,9 +446,10 @@ only wake a worker sooner.
   pass walks the control connection's tenant list: tick, release expired leases on the last attempt,
   lease up to the batch size and run the leased jobs concurrently, then sleeps the poll interval (1 s)
   or until woken. `Worker::wake` (in process today, a NATS subject later) only shortens the sleep: a
-  lost wake-up delays a job by one poll at most. Trade-off: one cheap indexed probe per tenant per pass;
-  past a few thousand tenants per worker a due-tenant hint (written with the job, kept by the outbox)
-  replaces the walk.
+  lost wake-up delays a job by one poll at most. Trade-off: one cheap indexed probe per tenant per pass.
+  The due-tenant hint once planned here (written with the job) cannot work: the enqueue runs as the
+  application role, which can write no control table, and a tenant table is unreadable across tenants.
+  It is replaced by the cross-tenant listing below ("Scale").
 - **The session sweep** (zn-auth follow-up) is the framework schedule `zn:sweep` (jobs of kind
   `zn.sweep`), hourly at minute 17: per tenant it deletes `zn_session` rows past their absolute expiry
   or idle limit or whose auth epoch no longer matches their credential's (a password change or
@@ -490,6 +491,33 @@ only wake a worker sooner.
   tables only (sessions, failed sign-ins, finished jobs), none of which the hold is about, and because
   stopping it would keep spent sessions and sign-in failures of a tenant past their retention exactly
   while an operator is repairing it. Tested in `crates/zn-server/tests/role_runs.rs`.
+- **Scale (audit 3, 2026-12-05; planned, not built).** What changes when one database holds many tenants
+  and some tenants hold millions of jobs (notes: `audit3-scale.md` X1, X2, T2, T6, H6; briefs in
+  `briefs-scale.md` and the amended W1 F1):
+  - *Due discovery* goes through `zn_due_tenants`, one of the fixed cross-tenant functions of 7.1 (owner,
+    2026-12-05): one statement per poll returning tenant ids and counts, whatever the tenant count. Ready
+    jobs are found by a loose index scan over the tenant-led partial index `zn_job (tenant_id, run_at)
+    WHERE state = 'ready'`, resumed round robin, so one tenant's backlog of a million due jobs never hides
+    another tenant's; due schedules by `zn_job_schedule (next_at)`, one of the two indexes not led by
+    `tenant_id` (7.1). Reason: a walk of every tenant each poll is O(tenants) and a `run_at`-ordered listing
+    would read one tenant's whole backlog first.
+  - *Leases* read two index-ordered branches (ready by `(tenant_id, kind, run_at, id)`, expired running by
+    `(tenant_id, lease_until)`, both partial indexes) instead of one `OR` that sorts the whole due set; the
+    busy check is one `EXISTS` per kind. Reason: with a backlog of a million ready rows every lease, every
+    lane and every tick read and sorted all of them.
+  - *Finished jobs* move, in their completing statement, to `zn_job_log`, range-partitioned by
+    `finished_at` with partitions created ahead automatically (owner, 2026-12-05, Q2), and retention drops
+    partitions instead of deleting rows; idempotency keys that must outlive the hot row live in
+    `zn_job_key (tenant_id, key, expires_at)`. Reason: the hot table then holds only work in flight, and
+    retention costs no WAL, bloat or vacuum.
+  - *Firings are spread*: a per-tenant firing runs at `firing + hash(tenant, schedule) mod spread`
+    (deterministic; 10 minutes for hourly, an hour for daily by default), so `zn:sweep` and a module's
+    `0 * * * *` do not make every tenant due in the same second; a declared `spread` on module schedules is
+    a later manifest contract. The tick lock keys the tenant on 64 bits. A cross-tenant sweep (deleting
+    across tenants) is not covered by the owner's answer and stays open.
+  - *Payload versions* (audit 3 H6): a kind whose payload shape changes gets a new version a worker checks
+    before leasing, so release N-1 never buries release N's jobs during a rolling deploy (owner: F1 and the
+    effect-job brief).
 - **Codes:** `ZN-J7xx` (docs/error-codes.md).
 
 ## 3. Data
@@ -497,12 +525,45 @@ only wake a worker sooner.
 - PostgreSQL is the only store of facts. Cache, search and vector indexes, analytics and client copies are
   disposable projections rebuilt from one change log, and every result carries an `as_of` watermark.
 - Module authors declare capabilities (`search`, `embed`, `analytics`, `history`, `files`), never stores.
-- Keys are `(tenant_id, int8 id)` with an id range per future shard. `tenant_id` leads every primary key,
-  unique key and index. Foreign keys are composite, so a cross-tenant link cannot be stored.
+- Keys are `(tenant_id, int8 id)`. `tenant_id` leads every primary key, unique key and index (the one
+  exception is section 7.1 "Cross-tenant functions"). Foreign keys are composite, so a cross-tenant link
+  cannot be stored.
+- **Cells and id ranges (owner, 2026-12-05, Q1; planned: the `cells` brief).** A cell is one Postgres
+  cluster (primary plus replicas) and the app instances that serve only it. Each cell's database records
+  its cell number k (0 to 8191) once, and every identity sequence it holds (module tables, framework
+  tables, the tenant id sequence) lies in `[k*2^40 + 1, (k+1)*2^40]`, with no cycling. An existing
+  database is cell 0, whose ids already lie in that range, so its sequences convert by `ALTER SEQUENCE ...
+  MINVALUE ... MAXVALUE` (metadata only). Reason: the primary key `(tenant_id, id)` keeps tenants on one
+  cluster apart, but a tenant moved to another cluster would collide with ids that cluster's sequences
+  draw later, and ids cannot be renumbered (they are in URLs, API clients, webhooks, files and the change
+  log); 2^40 ids per table per cell is 1.1e12, and 8,192 cells stay under 2^53, the safe-integer bound
+  the sandbox and JSON rely on. Tenant ids come from the cell's own ranged sequence until a global
+  placement store assigns them. This replaces "an id range per future shard".
 - Tenancy: shared tables (pool) by default, a dedicated database (silo) for large tenants. Every pool
   database carries the schema of every module, so installing a module for a tenant is data only.
-- Custom fields: `jsonb` in pool databases, real columns in silo databases.
-- Every write also writes its outbox row in the same transaction, with a per-record version.
+  Proposed (audit 3, not yet decided by the owner): a per-database size ceiling (P3, T1) (for example 500 GB per table) above which tenants
+  move to another cell or a silo instead of the table growing, with a tenant move tool (copy by keyset,
+  catch up from the change log, hold, flip placement, release) that also serves per-tenant export and
+  per-tenant restore.
+- Custom fields: `jsonb` in pool databases, real columns in silo databases. In pool databases a custom
+  field is, as proposed (audit 3, not yet decided by the owner), filterable by equality only (a tenant-led GIN index, `jsonb_path_ops` with `btree_gin`) and is
+  not sortable; range filters and sorts on custom fields need a silo, and `zn check` and the API refuse the
+  rest (audit 3 T12, 2026-12-05; applies when custom fields are built). Reason: rule 18 needs an index for
+  every declared filter and sort, and a per-tenant custom field could only get one by per-tenant DDL.
+- Every write also writes its change row (the outbox) in the same transaction, with a per-record version:
+  **planned** (batch D R2), not built yet (`records/write.rs` still notes it as a follow-up), so no design
+  may rely on it today.
+- **Change log and history (audit 3 C1, C3, T2; owner, 2026-12-05, Q2; planned: the `change-log` brief,
+  then batch D R2).** `zn_change` is range-partitioned by time on `at` (the transaction's start), with `at`
+  in its key `(tenant_id, at, id)`, partitions created ahead automatically and retention by dropping
+  partitions, never by `DELETE`. Consumers read with a cursor that tracks transactions still in progress
+  (the snapshot's `xmax` as the frontier and its `xip` list kept as a small pending set) instead of waiting
+  for `pg_snapshot_xmin`: lag is the poll interval, whatever runs long. Reason: the `xmin` rule held every
+  consumer of every tenant (realtime, webhooks, search, AI refresh) behind the longest write transaction in
+  the cluster, minutes at a time. Every consumer cursor lives in Postgres (the `zn_consumer_cursor` table and `restore_epoch`, decided by the
+  owner, 2026-12-05, NS 4), and a restore epoch bumped by
+  the restore runbook makes every external projection and client cache rebuild after a point-in-time
+  restore (which rewinds transaction ids).
 - Counts are capped ("10,000+") unless the caller asks for an exact count.
 - Money is a decimal type end to end (PG `numeric`, `rust_decimal`, our own TS decimal), sent as strings.
 - SQL identifiers are `[a-z_][a-z0-9_]*`, at most 63 bytes, and always rendered double-quoted, so
@@ -762,8 +823,10 @@ only wake a worker sooner.
     after inlining and `MAX_EXPR_FENCES` 32 fenced subqueries per expression, `MAX_STATEMENT_NODES`
     2,048 nodes over all formulas of one statement, charged node by node before the operands are
     visited so a deep tree is refused without being walked (`ZN-S311`); misuse of computed columns
-    `ZN-S312`, a non-canonical literal or one over `MAX_LITERAL_DIGITS` (40 digits) `ZN-S313`. Money formulas use a fixed scale until the currency declaration (R3) exists (owner
-    question 1, recommended default accepted by the lead 2026-12-02).
+    `ZN-S312`, a non-canonical literal or one over `MAX_LITERAL_DIGITS` (40 digits) `ZN-S313`. Money formulas use a fixed scale for now (owner question 1, 2026-12-02). **Required
+    follow-up, not optional** (owner, 2026-12-05: it must be dynamic at any cost): per-currency rounding,
+    with the decimal places taken from the record's currency, replaces the fixed scale once the currency
+    declaration (R3) exists.
 
 - **Vocabulary for core business entities is our own.** People and organisations are `contacts:contact`
   (never the reference platform's word for them); sales vocabulary uses generic terms (lead, stage, quote, order, invoice) without
@@ -798,6 +861,21 @@ only wake a worker sooner.
   are always safe.
 - Risk levels R0 to R3. R2 (data-changing) needs a human to approve the plan hash; R3 (destructive) also a
   typed confirmation. Agents never hold production credentials; apply runs only in the control plane.
+- **Migrations run outside server startup (owner, 2026-12-05, Q6; planned: the `migrate-out` brief).** In
+  production a separate step, `zn migrate` (a Kubernetes Job before the rollout; `znova upgrade` in
+  self-host), runs the framework migrations, the schema expand and the per-tenant data steps, takes the
+  migration lock with a bound (never "waiting without a timeout"), and records each long concurrent index
+  build as its own step so a stopped run continues with the next one. A server start only reads the
+  installed schema version (one statement) and serves when it is the one it needs or a newer one it can run
+  against (release N works against schema N-1 and N, above), else stays not ready with a code that says to
+  run `zn migrate`; it never waits on DDL or on the lock, and needs no owner credentials. A single-machine
+  self-host may still migrate at startup (`ZN_MIGRATE_ON_START=on`, refused when another instance is
+  connected; design, from the brief). Reason: an index build on a very large table inside the first new instance's startup takes
+  hours; the orchestrator's probe kills it, the build is left `INVALID`, the next start drops it and begins
+  again, and the rollout never completes, while every other new instance waits on the lock. This settles
+  the contradiction between "apply runs only in the control plane" (here) and "the server is the one
+  runner" (7.1): the control-plane step is the runner. Until `migrate-out` lands, the server still applies
+  them at startup as 7.1 and "The install executor" describe.
 - Import: parse, profile, map, validate, dry-run, commit; every import can be undone and re-importing the
   same file is a no-op.
 - Planner shapes (`zn-schema`): every table starts with the system columns and the key `(tenant_id, id)`.
@@ -815,6 +893,31 @@ only wake a worker sooner.
   on `(tenant_id, columns)` with the default `NULLS DISTINCT`, so many rows may leave a nullable unique
   field empty. File fields hold their object handle as `jsonb`. Names containing `__` are refused, and
   every planned table, index, key and sequence name is checked against the installed ones.
+- **Planner shapes at scale (audit 3, 2026-12-05; planned).**
+  - *Sequence ranges* (owner, Q1; `cells` brief): every identity sequence is created in its cell's range
+    (section 3 "Cells and id ranges").
+  - *`scale: "large"`* (owner, Q2; `partitions` brief): partitioning is opt-in. A model marked `scale:
+    "large"` (stock moves, journal lines, order lines, messages) is created `PARTITION BY HASH
+    (tenant_id)` with 16 partitions from its first migration; every other model stays one plain table.
+    Adding or removing `scale` on an installed model is refused with `ZN-M100` (no ALTER partitions a table;
+    it needs a new model and a data migration), and `zn maintain` uses the owner connection (decided by the
+    owner, 2026-12-05, NS 3). The primary key `(tenant_id, id)` and every tenant-led unique key and
+    foreign key already contain the partition key, so rule 8 needs no change. Reason: one shared table of
+    a pool database past a terabyte cannot be vacuumed or indexed in reasonable time, and converting it
+    later is a full rewrite (rule 18); partitioning every table instead would multiply planning work for
+    reads that join up to about 19 tables.
+  - *Time-partitioned framework tables* (owner, Q2): the change log, finished jobs and audit are
+    range-partitioned by time from their first migration; partitions are created ahead automatically (3
+    periods at every install run and by `zn maintain`, section 8) and retention detaches and drops them.
+  - *Indexes on partitioned tables* are built without blocking: `CREATE INDEX ... ON ONLY` the parent, then
+    `CREATE INDEX CONCURRENTLY` per partition and `ALTER INDEX ... ATTACH PARTITION`.
+  - *Storage parameters* (audit 3 T5): typed `fillfactor` and per-table autovacuum settings on
+    `CreateTable` and a metadata-only `AlterTableSet`, set on update-heavy framework tables (queue,
+    schedules, sessions, cursors, quotas) and on `scale: "large"` partitions. Reason: the default
+    autovacuum scale factor 0.2 lets a 7 M-row queue collect 1.4 M dead rows before it is vacuumed.
+  - *Extended statistics* (audit 3 T8; `order-index`): with each derived `(tenant_id, x)` index, `CREATE
+    STATISTICS (dependencies, mcv) ON tenant_id, x`, and higher per-column statistics targets on `scale:
+    "large"` models, so one big tenant's value distribution does not decide every small tenant's plan.
 - Planner risk: R0 is metadata only, and any step on a table the same plan creates; R1 scans or builds over
   existing rows (validate, index build or drop). The planner never emits R2 or R3: data changes are
   migrations and drops are retirements.
@@ -1070,12 +1173,24 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   only to an optional control role (none means the owner alone). Reason: tenant rows describe
   tenants, so a tenant policy cannot apply, and the request role must never list other tenants.
   Default privileges for the application role would undo this, so deployments never set any.
+  **Cell control and global placement (audit 3 P2, 2026-12-05; planned: the `cells` brief).** Each cell's
+  database keeps these control tables for its own tenants, unchanged, plus `zn_cell` (its cell number, set
+  once; decided by the owner, 2026-12-05, NS 2: the table now, the placement database in a later PR). A separate small placement database, written only by the operator CLI (`zn cell`, `zn tenant
+  place`), maps host to cell and tenant to cell; the edge routes by an exported map (or by DNS, one hostname
+  per cell), and no request path reads it. An instance serves only its own cell (`ZN_CELL`, checked against
+  the database at start); a host of another cell answers `404`, exactly like an unknown host, and is never
+  proxied. Reason: every current statement and row-level security rule stays as it is, and sharding
+  becomes a deployment fact. The admission snapshot (W3 `admission`) refreshes incrementally from a
+  `revision` stamp on the control rows instead of rereading every host every 10 s on every instance
+  (audit 3 H4; planned).
 - **Framework migrations** are ordered lists of `zn_sql::ddl::FrameworkMigration { id, ops }`, one per
   crate that owns framework tables (the server's control tables, then `zn_auth::framework_migrations`,
   then `zn_install::framework_migrations`, then `zn_jobs::framework_migrations`).
   Ids read `<owner>-<NNNN>-<name>` (`server-0001-tenants`, `auth-0001-credential`) and are never
   reused or renamed once released.
-  The server is the one runner: at startup, on the owner connection, it takes an advisory lock
+  As built, the server is the one runner (decided 2026-12-05, owner Q6: in production `zn migrate` becomes
+  the one runner and the server only checks the schema version, section 5 "Migrations run outside server
+  startup"; the lock wait gets a bound): at startup, on the owner connection, it takes an advisory lock
   (waiting without a timeout; the DDL `lock_timeout` is set only once it holds the lock), creates the
   `zn_migration (id, applied_at)` control table if missing, and applies every entry whose id is not
   recorded. An entry whose ops all run in a transaction is applied with its record in one
@@ -1085,6 +1200,30 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   that cannot get its table locks within the `lock_timeout` (`55P03`) is tried again with jittered
   backoff (the first try and five retries, about half a minute), so busy tables never queue every
   request behind one DDL.
+- **Cross-tenant functions: the one exception to rule 8 (owner, 2026-12-05, Q3; the migration and the
+  `zn_across` role decided by the owner, 2026-12-05, NS 1; planned: the
+  `cross-tenant` brief).** A small fixed set of reviewed `SECURITY DEFINER` functions may return only
+  tenant ids and counts across tenants. This is a documented exception to rule 8, and each function is
+  tested. The set: `zn_due_tenants` (tenants with a ready job or a schedule due), `zn_queue_depth`
+  (capped counts only) and `zn_change_tenants` (tenants with new change rows); adding one is a decision
+  recorded here. Each is created by a framework migration through a typed `DdlOp::Function` with its body
+  a constant in zn-sql (rule 7), `SET search_path` fixed, `EXECUTE` revoked from `PUBLIC` and granted to
+  the application role only, and is owned by a dedicated `NOLOGIN` role (`zn_across` by default; never
+  `BYPASSRLS`, never a role the application role can switch to) that holds column-level `SELECT` on
+  exactly the columns it reads and one `SELECT` policy for itself on each table it reads (FORCE row-level
+  security applies to a table owner too, so a function owned by the table owner would see nothing). The
+  caller then works per tenant through the normal row-level security path. The two indexes these
+  functions need are the only indexes not led by `tenant_id`: `zn_job_schedule (next_at)` and the change
+  log's `(txid)` (ready jobs use the tenant-led partial index `zn_job (tenant_id, run_at) WHERE state =
+  'ready'` with a loose index scan, so one tenant's backlog never hides another's). Tests per function:
+  its result columns are only tenant ids and counts, it runs as its owner with the fixed search path, a
+  catalog test fails on any definer function outside the set, and the application role still reads
+  nothing of another tenant. Reason: framework work (the job worker, change-log consumers, the queue depth
+  metric) must find the tenants with work without walking every tenant, which is O(tenants) per poll,
+  while no code path may read another tenant's rows; without these functions every tenant must be probed
+  through its own row-level security, which stays O(tenants) per poll. There is no cross-tenant
+  sweep function (owner, 2026-12-05, NS 1): cleanup runs per tenant, and a sweep that deletes across
+  tenants is a write and is not covered by this exception.
 - **Three connections, three roles:** the owner (`ZN_ADMIN_DATABASE_URL`) only runs framework
   migrations; the control role (`ZN_CONTROL_DATABASE_URL`, `ZN_CONTROL_ROLE`, `zn_control` by
   default) holds the control tables and serves host lookups, tenant management and readiness; the
@@ -1339,7 +1478,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     `ClientIp` or the socket; neither is `ZN-A511`, never a shared bucket.
   - Sessions: 32 random bytes, base64url, only the SHA-256 stored. Idle limit 8 hours (enforced by the
     server), absolute limit 7 days (also the cookie's `Max-Age`, so the browser never ends an active
-    session early); `last_seen` is written at most once a minute per session.
+    session early); `last_seen` is touched once 10% of the idle window has passed (owner, 2026-12-05, question 20;
+    48 minutes at the 8-hour default), so a session read stays a read for most requests.
   - CSRF: every auth route and every `protect`ed route requires `Sec-Fetch-Site` of `same-origin` or
     `none`; `same-site` is refused because tenant subdomains are same-site. Without the header, an
     unsafe method with an `Origin` must match `Host`. Sign-in also requires `application/json`.
@@ -1482,8 +1622,13 @@ owner and control passwords' SCRAM exchange and every row in clear text.
 
 - Packaging: one glibc binary (x86_64, aarch64) with the client embedded; hardened minimal container base.
 - Self-host: `znova init` then `docker compose up -d`; the binary runs its own migrations; `znova upgrade`
-  plans, backs up, swaps, health-checks and reverts automatically. No auto-update by default.
-- SaaS: Kubernetes with CloudNativePG; regions built from cells.
+  plans, backs up, swaps, health-checks and reverts automatically. No auto-update by default. A
+  single-machine self-host keeps migrating at startup (owner, 2026-12-05, Q6: section 5); more than one
+  instance uses the separate step as in SaaS.
+- SaaS: Kubernetes with CloudNativePG; regions built from cells. A cell is one Postgres cluster (primary
+  plus replicas) with the app instances that serve only it (owner, 2026-12-05, Q1: sections 3 and 7.1). A
+  release runs `zn migrate` as a Kubernetes Job before the rollout; the servers only check the schema
+  version (owner, Q6: section 5).
 - Observability: OpenTelemetry from Rust into a VictoriaMetrics/Logs/Traces + Grafana stack. Every
   request counts SQL statements, round trips and engine time. `tenant_id` is never a metric label.
 - Performance gates use deterministic numbers in CI (instruction counts, committed SQL query budgets);
@@ -1634,6 +1779,31 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   the superuser reserve; a PgBouncer in front changes the count it sees, not the per-process lanes.
   Tests: each zn-testkit database holds 7 (1 reader, 3 scanners, 3 writers, so the suites run the real
   range routing), and the development and CI servers run with `max_connections = 300`.
+- **Operating at scale (audit 3, 2026-12-05; planned unless marked).**
+  - *Partition maintenance* (owner, Q2): `zn maintain`, a one-shot command on the owner connection that the
+    operator schedules (a Kubernetes CronJob in SaaS, a systemd timer or a compose service in self-host),
+    creates time partitions ahead and detaches and drops expired ones; every install run also creates them
+    3 periods ahead (design, from the brief). When any table's headroom is under one period, readiness reports degraded (design, from the brief) and the
+    partition headroom metric (no tenant label) alerts. A DEFAULT partition is not used: rows would land in
+    it and attaching the real partition later scans and locks it. Reason: an install left alone longer than
+    its headroom would otherwise reach a period with no partition, and every insert there fails.
+  - *Connection topologies* (audit 3 H3): two supported shapes. **Direct**: instances x connections per
+    process (#44) plus a reserve stay under `max_connections`, enforced with `ALTER ROLE <app> CONNECTION
+    LIMIT` so extra instances fail to connect instead of eating the superuser reserve, and each start logs
+    the arithmetic from `SHOW max_connections`. **Pooled**: one pooler database alias per lane, each with its
+    own `connect_query` (one alias cannot satisfy every lane's bounds), the owner and control connections
+    always direct, and the idle-connection session-tenant probe run on a direct path. A CI job runs the lane
+    limit tests through PgBouncer 1.21 or later in transaction mode.
+  - *Trusted proxies* (audit 3 H1): behind a load balancer the socket peer is the proxy, so the client
+    address comes from `X-Forwarded-For` (the rightmost entry that is not a trusted proxy) or PROXY protocol
+    v2, and only when the peer is in `ZN_TRUSTED_PROXIES`; a header from any other peer is ignored, and
+    trusting every address is refused at start. Reason: otherwise the sign-in limiter keys every sign-in of
+    every tenant on the balancer's address and locks everyone or no one.
+  - *Restore* (audit 3 C3, R2): point-in-time restore of a cluster bumps the restore epoch (section 3
+    "Change log and history"), so every external projection and client cache rebuilds; per-tenant restore
+    uses the tenant move tool fed from a restored copy; a restore drill runs in CI on a small fixture
+    (restore, start, read, write, consumers resume); file bytes are restored before metadata and the key
+    file is backed up apart.
 
 ## 9. Repository
 
@@ -1695,7 +1865,7 @@ Settled by this review:
 | Compiled client per module set: views are patched by zn-build and compiled by the Vite plugin, but modules can be chosen per tenant and installed at run time; where the compiled client lives per module set (built at install, cached by the set's hash) | the views pipeline PR |
 | Tier-2 sandbox: our own reusable QuickJS-ng WASM build (the measured 110 us call was a one-shot tool limit) | spike before third-party modules |
 | Vendor-published performance numbers | our own benchmarks before anything depends on them |
-| Choosing modules per tenant (today every tenant gets every module on `ZN_MODULE_PATH`; decisions 5, install executor) | before the first tenant that needs a different module set |
+| Choosing modules per tenant (today every tenant gets every module on `ZN_MODULE_PATH`; decisions 5, install executor). Recorded for it (audit 3 H7, 2026-12-05): an install that changes one tenant's module set bumps a registry generation in control, and every instance compares it on the admission refresh and reloads, so no instance serves a stale registry until its restart | before the first tenant that needs a different module set |
 
 ## 12. System design toolkit (owner, 2026-11-28)
 
@@ -1707,20 +1877,20 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Concept | Use it when | In znova | Status |
 |---|---|---|---|
 | Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38 |
-| Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL) | partly |
+| Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
 | CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links | planned (client, files) |
 | Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs); to come: an index for every declared filter, sort and rule path, and an unindexed path as a `zn check` finding (rule 18) | partly |
-| Sharding | data too big for one database | `tenant_id` leads every key, so tenants can move to separate databases or a sharding layer (PgDog or Citus, stack table); control would route a tenant to its database (today it maps hosts to tenants only) | planned |
-| Read replicas | too many database reads | reader connections can point at replicas; a request that just wrote reads from the primary | planned |
-| Consistent hashing | spreading keys across servers | placement of sandbox runtimes, workers and cache shards by tenant or (tenant, module) | planned |
+| Sharding | data too big for one database | `tenant_id` leads every key, so tenants can move to separate databases or a sharding layer (PgDog or Citus, stack table); control would route a tenant to its database (today it maps hosts to tenants only). Decided 2026-12-05 (owner, Q1, Q2): cells, each with its own 2^40 id range per sequence, and a global placement map from host and tenant to cell (sections 3, 7.1); a tenant move tool; `scale: "large"` models hash-partitioned by tenant into 16 parts inside a database (section 5) | planned (the `cells` and `partitions` briefs) |
+| Read replicas | too many database reads | reader connections can point at replicas; a request that just wrote reads from the primary. Recorded (audit 3 R1) so no code assumes one primary for reads: (a) read-your-writes across requests through a commit LSN token returned after a write, a replica read only once `pg_last_wal_replay_lsn()` has reached it, else the primary; (b) security reads (principal, admission, access rules) stay on the primary or are bounded by lag; (c) standby conflicts: `max_standby_streaming_delay` above the longest range read, and `40001` from a replica is retried, never a 500; (d) range readers go to replicas first, point readers only with the token | planned |
+| Consistent hashing | spreading keys across servers | placement of sandbox runtimes, workers and cache shards by tenant or (tenant, module). Job firings spread by `hash(tenant, schedule)` (section 2.3, planned). Decided (Q4): the edge's host-to-instance routing by rendezvous or ring hashing with bounded load (row "Load balancer") | planned |
 | Message queue | slow work blocking requests | `zn-jobs`: Postgres queue with leases, retries, dead letter; enqueue inside the request's transaction (job.rs) | built |
-| Pub/Sub | one event, many listeners | transactional outbox and change log to NATS JetStream (stack table) feeding caches, realtime, search and webhooks | planned (the change-log work first, NATS later) |
-| Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers | planned |
-| WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9) | planned |
-| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2) | partly |
+| Pub/Sub | one event, many listeners | the Postgres change log (the transactional outbox) feeds caches, realtime, search and webhooks through consumer cursors; core NATS carries only the realtime fan-out (stack table, no JetStream). Decided (owner, 2026-12-05, Q5): one relay per cell (a leader by advisory lock) reads the change log across tenants through `zn_change_tenants` and per tenant through row-level security, and publishes `(model, ids, txid)` per tenant on core NATS (no JetStream, no field values); Postgres stays the log, so a lost message is caught up from the cursor | planned (the change-log work first, NATS later) |
+| Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers. The cursor tracks transactions in progress (`xmax` frontier and an `xip` pending set) so no long transaction stalls a consumer, and every cursor lives in Postgres (section 3, "Change log and history") | planned |
+| WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy | planned |
+| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres | partly |
 | API gateway | one entry point for all services | `zn-server`: host routing, tenant admission, auth, records and actions; files, AI and MCP join behind it | partly |
 | Circuit breaker | one failing service breaks the rest | the database link: a failed reopen backs the lane off with jitter and callers fail fast (built, section 8 "Limits per lane"); per outbound destination in `zn-egress` (mail, webhooks, AI, object storage): open after repeated failures, back off | partly |
-| Replication | a server dies and data must survive | Postgres streaming replication and point-in-time recovery; files replicated by the object store; restore tested | planned (operations) |
+| Replication | a server dies and data must survive | Postgres streaming replication and point-in-time recovery; files replicated by the object store; restore tested. Added (audit 3 R2, C3): per-tenant restore through the tenant move tool fed from a restored copy, a restore epoch that makes projections rebuild, and a restore drill in CI (section 8) | planned (operations) |
 | Leader election | pick one leader among servers | Postgres advisory locks: migrations (control/migrator.rs), schedule ticks per tenant (zn-jobs schedule.rs), install apply | built |
 | CAP theorem | the network splits: consistent or available | business data chooses consistency (a partitioned primary refuses writes); availability from replicas and the client cache, never conflicting writes | design rule |
 | SQL transactions | money and strict consistency | every write set is one transaction with version checks (ZN-H415, records/apply.rs); exact decimals (zn-sql) | built |

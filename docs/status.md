@@ -255,6 +255,31 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
 7. Design prototype (alongside backend work, branch `design/desktop-prototype`): the home is built per docs/design.md (owner photo, liquid glass, minimal clock, desktop-style dock, light/dark sheets); the launcher overview, tab redesign and motion pass are done; next the owner's launcher list (screen shrink/grow overview, focus model, result-card alignment) and the audit. Reports/mail are recorded in decisions (owner, 2026-11-22).
 8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
    client, then `zn ui`; then the held UI-realtime functions.
+9. Scale (audit 3, 2026-12-05; `notes/handoff/audit3-scale.md`): production at scale with many tenants,
+   very large tenants, many instances and many clusters. The owner decided Q1 (each cluster, a cell, gets
+   its own 2^40 id range now), Q2 (opt-in `scale: "large"` hash partitioning by tenant into 16 parts; the
+   change log, finished jobs and audit partitioned by time, partitions created ahead automatically), Q3
+   (a small fixed set of reviewed `SECURITY DEFINER` functions returning only tenant ids and counts, the
+   documented exception to rule 8) and Q6 (a separate `zn migrate` step in production, servers only check
+   the schema version, single-machine self-host may migrate at startup); all recorded in decisions 2.3, 3,
+   5, 7.1, 8, 11 and 12 as planned. Briefs in `notes/handoff/briefs-scale.md`: `cross-tenant` (X1, right
+   after C3 merges, next to F1, and before F1 merges), `cells` (P1 cell ranges early, before production
+   data; then placement and the tenant move tool), `partitions` (after `order-index`, before
+   `text-search`; then finished jobs by time), `migrate-out` (after `admission`, before `boot-sync`),
+   `change-log` (the cursor that tracks in-progress transactions, before batch D R2's writer part),
+   `scale-out` (trusted proxies before any multi-instance deployment; tenant-affine routing, Q4 decided
+   2026-12-05) and `realtime` (NATS fan-out, Q5 decided 2026-12-05). Amended: W1 F1 (due listing through
+   `zn_due_tenants`, lease indexes, spread of firings), W2 `waves` (`DdlOp::Function` comes from
+   `cross-tenant`), W2 `formula-engine` (delta recompute for stored sums), batch D R2 and R6.
+10. **Required, not optional** (owner, 2026-12-05: "dynamic at any cost"): per-currency rounding. Money
+    formulas use a fixed decimal scale for now; the decimal places must come from the record's currency
+    (decisions 4, the currency declaration R3) and replace the fixed scale.
+11. Data is never capped (owner, 2026-12-05; CLAUDE.md rule 18): bring the code in line. #45's refusal
+    `ZN-H450` becomes a page cut to the budget with a continuation and a per-relation "show more"; a
+    `limit` above the page maximum returns a page and a cursor, not a refusal; principal companies load
+    through a membership join in SQL with no array cap (drop `MAX_PRINCIPAL_COMPANIES`); audit every brief
+    and the code for other data caps. Sessions: touch `last_seen` once 10% of the idle window has passed
+    (decisions 8, owner question 20).
 
 Rules and tooling (2026-11-28): CLAUDE.md rule 21 and docs/decisions.md section 12, the system design
 toolkit with a status per concept; the reviewer agent checks rules 17-21.
@@ -327,6 +352,8 @@ toolkit with a status per concept; the reviewer agent checks rules 17-21.
 
 - Nothing blocking. Later: the machine-wide default Node stays 26.8.2 for now (owner, 2026-11-20); the
   owner deletes the old GitLab project themselves.
+- Scale (audit 3, Next item 9): answered 2026-12-05: Q4, Q5 and NS 1-5. Still proposals until the owner
+  decides them: the per-database size ceiling and the custom-field filter limits.
 
 ## Private research
 

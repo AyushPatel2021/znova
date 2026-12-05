@@ -79,7 +79,10 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 6. **Postgres is the only store of facts.** Everything else is a rebuildable projection.
 7. **All SQL comes from `zn-sql`.** No other crate holds a Postgres client or builds SQL strings.
 8. **Tenant isolation:** `tenant_id` leads every key and index, FKs are composite, FORCE RLS is on, every
-   compiled statement is tenant-filtered.
+   compiled statement is tenant-filtered. One exception (owner, 2026-12-05; decisions 7.1): a small fixed set of
+   reviewed cross-tenant functions, owned by the `zn_across` role, may return tenant ids and counts only, never
+   row data; each is tested, and their indexes (`zn_job_schedule (next_at)`, the change log's `txid`) are the
+   only ones not led by `tenant_id`.
 9. **One access path for every channel** (UI, API, MCP, chat, realtime, export, search, jobs). Unreadable
    means not found. Filtering or sorting on a field needs read permission on it.
 10. **AI acts as the calling user.** No elevated access on any AI path; writes are proposals; every action
@@ -109,7 +112,9 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
     - A timeout on every await that leaves the process (database, sandbox, network, AI) and on every lock
       wait; retries bounded with backoff and jitter; concurrency bounded by pools and semaphores, never an
       unbounded spawn.
-    - No unbounded reads: every query has a limit or a proven bound; paging is keyset; counts are capped.
+    - No unbounded reads: every query has a limit or a proven bound per page; paging is keyset; counts are
+      capped, with an exact count always reachable.
+    - **Data is never capped** (owner, 2026-12-05): every list, search, relation and company set works at any size; an answer is a page with a continuation (a keyset cursor, `more`, "show more"), never a refusal for being big and never a silent cut. Protection limits (request size, timeouts, rate limits, upload size, concurrency) are operator settings with documented defaults, never fixed in code.
     - An index for every declared filter, sort, foreign key and rule path (the planner creates them; an
       unindexed path is a zn check finding).
     - A fair share per tenant for requests, jobs and sandbox time, so one tenant cannot starve others.
@@ -121,8 +126,8 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
     tests for: an unreadable record answers exactly like a missing one (same code, no timing gap); a
     held or suspended tenant is refused; secrets and tokens never reach logs, Debug output, errors or
     panics (a canary test); tokens and passwords are compared in constant time; sign-in and expensive
-    operations are rate limited. Owner or admin database connections are used only by the planner and
-    the install executor. Admin actions leave an audit record.
+    operations are rate limited. Owner or admin database connections are used only by the planner, the
+    install executor and `zn maintain` (partitions ahead, retention). Admin actions leave an audit record.
 20. **Measure what matters.** Statements per request, sandbox time, pool waits, lock waits and slow
     queries are recorded as metrics per endpoint and tenant; latency budgets and benchmarks run in CI and
     fail on regression. A design without numbers is not done.
