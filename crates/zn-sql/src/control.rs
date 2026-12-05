@@ -15,9 +15,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use tokio_postgres::Client;
+use crate::db::Owned;
 
-use crate::db::{Endpoint, execute, lock, open, parse_config, run};
+use crate::db::{Bounded, Limits, execute, lock, parse_config, run};
 use crate::ddl::{
     self, ColumnType, CreateControlTable, DdlOp, DefaultExpr, PrimaryKey, TableColumn,
 };
@@ -103,31 +103,26 @@ pub struct Control {
 }
 
 struct Inner {
-    config: Endpoint,
-    client: Mutex<Arc<Client>>,
+    config: Bounded,
+    client: Mutex<Arc<Owned>>,
 }
 
 impl Control {
+    /// [`Control::connect_with`] the control connection's own bounds ([`Limits::CONTROL`]).
+    ///
     /// # Errors
-    /// `ZN-S320` when the string is invalid or the server cannot be reached.
+    /// As [`Control::connect_with`].
     pub async fn connect(url: &str) -> Result<Self, DbError> {
-        let config = parse_config(url)?;
-        let client = open(&config).await?;
-        Ok(Self {
-            inner: Arc::new(Inner {
-                config,
-                client: Mutex::new(Arc::new(client)),
-            }),
-        })
+        Self::connect_with(url, Limits::CONTROL).await
     }
 
     /// The live client, reopened when the server closed it.
-    async fn client(&self) -> Result<Arc<Client>, DbError> {
+    async fn client(&self) -> Result<Arc<Owned>, DbError> {
         let current = lock(&self.inner.client).clone();
         if !current.is_closed() {
             return Ok(current);
         }
-        let fresh = Arc::new(open(&self.inner.config).await?);
+        let fresh = Arc::new(self.inner.config.open().await?);
         *lock(&self.inner.client) = fresh.clone();
         Ok(fresh)
     }
@@ -306,6 +301,24 @@ impl Control {
                 _ => None,
             })
             .collect())
+    }
+
+    /// Opens the control connection with `limits` as its server-side bounds (startup options, read
+    /// back once per connection, also after a reopen).
+    ///
+    /// # Errors
+    /// `ZN-S326` when the limits are invalid or the server does not apply them, `ZN-S320` when the
+    /// string is invalid or the server cannot be reached.
+    pub async fn connect_with(url: &str, limits: Limits) -> Result<Self, DbError> {
+        limits.check("control")?;
+        let config = Bounded::new(&parse_config(url)?, limits, "control");
+        let client = config.open().await?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                config,
+                client: Mutex::new(Arc::new(client)),
+            }),
+        })
     }
 }
 

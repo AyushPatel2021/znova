@@ -16,7 +16,7 @@ use zn_server::config::Config;
 use zn_server::migrate;
 use zn_sql::control::{Control, Migrator};
 use zn_sql::ddl::FrameworkMigration;
-use zn_sql::{Db, DbConfig};
+use zn_sql::{Db, Limits};
 
 use crate::args::{self, Opt};
 use crate::error::CliError;
@@ -53,15 +53,21 @@ pub fn lists(config: &Config) -> Result<Vec<Vec<FrameworkMigration>>, CliError> 
     ])
 }
 
-/// The request pool as the application role.
+/// The install executor's pool as the application role: one reader, two writers, on the install
+/// bounds (`DbConfig::install`: a recompute or backfill page may take minutes).
 ///
 /// # Errors
-/// `ZN-S320`.
+/// `ZN-S320`, `ZN-S326`.
 pub async fn pool(config: &Config) -> Result<Db, CliError> {
-    let mut db = DbConfig::new(config.database_url.clone());
-    db.readers = 1;
-    db.writers = 2;
-    Ok(Db::connect(&db).await?)
+    Ok(Db::connect(&config.install_pool()).await?)
+}
+
+/// The control connection on its own bounds.
+///
+/// # Errors
+/// `ZN-S320`, `ZN-S326`.
+pub async fn control(config: &Config) -> Result<Control, CliError> {
+    Ok(Control::connect_with(&config.control_database_url, Limits::CONTROL).await?)
 }
 
 /// The modules on `ZN_MODULE_PATH`, their bundles checked as the executor checks them.
@@ -248,7 +254,7 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
             applied.join(", ")
         )?;
     }
-    let control = Control::connect(&config.control_database_url).await?;
+    let control = control(&config).await?;
     zn_server::check_isolation(&control, &config.app_role).await?;
     let db = pool(&config).await?;
     zn_server::startup::check_pool(&db, &config.app_role).await?;

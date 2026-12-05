@@ -11,7 +11,7 @@ use zn_sql::Ident;
 use zn_sql::ddl::{self, AppRole, DdlOp};
 
 /// `lock_timeout` every plan runs with (`docs/decisions.md` section 5); the executor retries on timeout.
-pub const LOCK_TIMEOUT_MS: u32 = 2000;
+pub const LOCK_TIMEOUT_MS: u32 = 3000;
 
 /// What the planner compares: the installed state and the manifests to install.
 #[derive(Debug, Clone, Copy)]

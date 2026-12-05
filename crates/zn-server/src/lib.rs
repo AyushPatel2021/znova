@@ -9,11 +9,15 @@
 //! for every read and write. Health checks sit outside the tenant layer.
 //!
 //! Startup ([`serve`]): framework migrations on the owner connection, the control connection as the
-//! control role, a refusal to start when the application role can reach a control table, the request
-//! pool as the application role, the modules on `ZN_MODULE_PATH` installed or upgraded through the
-//! install executor (`zn_install`, the only way modules reach the database), the installed modules
-//! into a registry, then serving until SIGTERM or Ctrl-C, letting requests in flight finish. The job
-//! worker ([`jobs`]) runs beside the listener over every tenant until the same signal.
+//! control role, a refusal to start when the application role can reach a control table, the pools'
+//! limits checked against each other and the request deadline (`ZN-S326`), the request pool as the
+//! application role, the modules on `ZN_MODULE_PATH` installed or upgraded through the install
+//! executor (`zn_install`, the only way modules reach the database) on its own short-lived pool, the
+//! installed modules into a registry, then serving until SIGTERM or Ctrl-C, letting requests in
+//! flight finish. The job worker ([`jobs`]) runs beside the listener over every tenant until the
+//! same signal, on its own pool. Every connection carries its lane's server-side bounds
+//! (`docs/decisions.md` section 8, "Limits per lane"); each API request runs in a span naming its
+//! route, so a database bound that bites is logged with the route, the lane and the SQLSTATE.
 
 pub mod admission;
 pub mod caller;
@@ -38,10 +42,11 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Request};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, MatchedPath, Request};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::Response;
 use axum::routing::get;
+use tracing::Instrument as _;
 use zn_auth::http::ClientIp;
 use zn_auth::{Auth, AuthConfig, AuthError, Principal, PrincipalSource};
 use zn_engine::manifest::Manifest;
@@ -49,7 +54,7 @@ use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
 use zn_sql::control::Control;
 use zn_sql::query::TenantId;
-use zn_sql::{Db, DbConfig, DbError};
+use zn_sql::{Db, DbError, Limits};
 
 use crate::config::Config;
 pub use crate::startup::check_isolation;
@@ -64,10 +69,14 @@ pub fn app(
     body_limit: usize,
     protect: impl FnOnce(Router) -> Router,
 ) -> Router {
-    let api = protect(records::routes().with_state(state.clone()))
-        .layer(from_fn_with_state(state.clone(), admission::layer))
-        .layer(from_fn_with_state(state.clone(), tenant::layer))
-        .layer(from_fn(client_ip));
+    let api = protect(
+        records::routes()
+            .route_layer(from_fn(route_span))
+            .with_state(state.clone()),
+    )
+    .layer(from_fn_with_state(state.clone(), admission::layer))
+    .layer(from_fn_with_state(state.clone(), tenant::layer))
+    .layer(from_fn(client_ip));
     Router::new()
         .route("/health/live", get(health::live))
         .route("/health/ready", get(health::ready))
@@ -238,16 +247,27 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
         .await
         .map_err(StartError::Migrate)?;
     tracing::info!(count = applied.len(), "framework migrations up to date");
-    let control = Control::connect(&config.control_database_url)
+    let control = Control::connect_with(&config.control_database_url, Limits::CONTROL)
         .await
         .map_err(StartError::Db)?;
     check_isolation(&control, &config.app_role).await?;
-    let mut db = DbConfig::new(config.database_url.clone());
-    db.readers = config.readers;
-    db.writers = config.writers;
-    let db = Db::connect(&db).await.map_err(StartError::Db)?;
+    let requests = config.request_pool();
+    requests
+        .check_requests(config.request_timeout)
+        .map_err(StartError::Db)?;
+    config
+        .job_pool()
+        .check_jobs(zn_jobs::Config::default().lease)
+        .map_err(StartError::Db)?;
+    let db = Db::connect(&requests).await.map_err(StartError::Db)?;
     startup::check_pool(&db, &config.app_role).await?;
-    let installed = startup::install(&config, &control, &db).await?;
+    // The executor's pages may take minutes: its own pool on the install bounds, closed once done.
+    let install_db = Db::connect(&config.install_pool())
+        .await
+        .map_err(StartError::Db)?;
+    startup::check_pool(&install_db, &config.app_role).await?;
+    let installed = startup::install(&config, &control, &install_db).await?;
+    drop(install_db);
     let (registry, runtime) = compile_logic(installed.registry, installed.bundles).await?;
     let state = AppState::with_logic(
         db.clone(),
@@ -276,21 +296,20 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     }
 }
 
-/// The job worker on its own pool of the application role (`ZN_JOBS_WRITERS`), checked like the
-/// request pool, so jobs never take the connections of requests and sign-ins.
+/// The job worker on its own pool of the application role (`ZN_JOBS_WRITERS`, the job bounds),
+/// checked like the request pool, so jobs never take the connections of requests and sign-ins.
 async fn job_worker(
     config: &Config,
     state: &AppState,
     auth: AuthConfig,
 ) -> Result<zn_jobs::Worker, StartError> {
-    let mut pool = DbConfig::new(config.database_url.clone());
-    pool.readers = 1;
-    pool.writers = config.jobs_writers;
+    let pool = config.job_pool();
     let db = Db::connect(&pool).await.map_err(StartError::Db)?;
     startup::check_pool(&db, &config.app_role).await?;
-    // One job per writer connection: a leased job never waits for one.
+    // A pass leases jobs of one tenant, which holds at most its share of the writers: one job per
+    // connection it may hold, so a leased job never waits for one.
     let pacing = zn_jobs::Config {
-        batch: u32::try_from(config.jobs_writers).unwrap_or(u32::MAX),
+        batch: u32::try_from(pool.waits.per_tenant).unwrap_or(u32::MAX),
         grace: config.jobs_grace,
         ..zn_jobs::Config::default()
     };
@@ -369,6 +388,17 @@ async fn client_ip(mut req: Request, next: Next) -> Response {
         req.extensions_mut().insert(ClientIp(addr.ip()));
     }
     next.run(req).await
+}
+
+/// Runs a request in a span naming its route (the path as declared, `/models/{model}/search`, never
+/// the record ids or the tenant), so what is logged while it runs carries it.
+async fn route_span(req: Request, next: Next) -> Response {
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or_else(String::new, |p| p.as_str().to_owned());
+    let span = tracing::info_span!("request", route = %route);
+    next.run(req).instrument(span).await
 }
 
 /// The [`PrincipalSource`] of the plain binary until module `base` (users and roles) provides the

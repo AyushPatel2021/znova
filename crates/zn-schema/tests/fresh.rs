@@ -89,7 +89,7 @@ fn a_model_gets_a_table_with_system_columns_named_keys_rls_and_comment() {
     );
     assert_eq!(plan.warnings, [] as [zn_engine::check::Finding; 0]);
     let script = plan.script(Phase::Expand);
-    assert!(script.starts_with("SET lock_timeout = '2000ms';\n"));
+    assert!(script.starts_with("SET lock_timeout = '3000ms';\n"));
     assert!(
         script.contains("BEGIN;\nCREATE TABLE \"demo_tag\""),
         "{script}"

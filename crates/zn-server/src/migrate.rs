@@ -15,7 +15,7 @@ use zn_sql::ddl::{AppRole, FrameworkMigration};
 
 /// `lock_timeout` of every DDL statement: the schema planner's (`zn_schema::LOCK_TIMEOUT_MS`), so both
 /// wait and fail the same way.
-pub const LOCK_TIMEOUT_MS: u32 = 2000;
+pub const LOCK_TIMEOUT_MS: u32 = 3000;
 
 /// `ZN-H431`: framework migrations could not be applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,7 +137,7 @@ async fn apply_locked(
             match m.apply(entry).await {
                 Ok(()) => break,
                 Err(error) if retry.again(tried, &error) => {
-                    let wait = retry.delay(tried);
+                    let wait = retry.wait(tried);
                     tracing::warn!(id = entry.id, ?wait, %error, "tables busy or deadlocked; trying again");
                     tokio::time::sleep(wait).await;
                     tried += 1;

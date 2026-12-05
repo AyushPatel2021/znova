@@ -14,6 +14,7 @@ use axum::http::header::{
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::Value as Json;
+use zn_sql::{CommitWatch, DbError};
 
 use crate::error::{ApiError, code};
 
@@ -42,10 +43,17 @@ const HEADERS: [(HeaderName, &str); 8] = [
 ];
 
 /// Middleware: answers `503 ZN-H419` when the request runs past `deadline`, and sets the security
-/// headers on every answer. A request cut off drops its open transaction, which rolls it back.
+/// headers on every answer. A request cut off drops its open transaction, which rolls it back. One
+/// cut off after its `COMMIT` was sent (the commit runs on to its answer, `Tx::commit`) may have
+/// saved its change, so it answers `503 ZN-H455` (read before you repeat) instead.
 pub async fn layer(State(deadline): State<Duration>, req: Request, next: Next) -> Response {
-    let mut response = match tokio::time::timeout(deadline, next.run(req)).await {
+    let commits = CommitWatch::default();
+    let mut response = match tokio::time::timeout(deadline, commits.watch(next.run(req))).await {
         Ok(response) => response,
+        Err(_) if commits.sent() => ApiError::db(&DbError::CommitUnknown(
+            "the request deadline passed while its commit was in flight".to_owned(),
+        ))
+        .into_response(),
         Err(_) => ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             code::TIMEOUT,

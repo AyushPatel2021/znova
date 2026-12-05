@@ -61,6 +61,17 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
       - name: application role (no superuser, so row-level security applies)
         run: psql -h 127.0.0.1 -p 54318 -U znova -d znova -v ON_ERROR_STOP=1 -f dev/initdb/01-roles.sql
+      # Every test database holds 7 connections (zn-testkit: 1 reader, 3 scanners, 3 writers) and the
+      # server tests open request pools of their own beside it, with tests running in parallel: the
+      # default 100 is too tight (docs/decisions.md section 8, "Connections per process").
+      - name: room for the test pools (max_connections 300, as dev/compose.yaml)
+        run: |
+          psql -h 127.0.0.1 -p 54318 -U znova -d znova -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_connections = 300"
+          docker restart ${{ job.services.postgres.id }}
+          timeout 60 sh -c 'until pg_isready -h 127.0.0.1 -p 54318 -U znova; do sleep 1; done' \
+            || { echo "Postgres did not come back within 60 s after the restart"; exit 1; }
+          max=$(psql -h 127.0.0.1 -p 54318 -U znova -d znova -At -c "SHOW max_connections")
+          [ "$max" = 300 ] || { echo "max_connections is $max after the restart, not 300"; exit 1; }
       # zn build, zn check and zn test (crates/zn-cli) run the pinned Node.js and the SDK.
       # actions/setup-node v7.1.0, pinned by commit SHA
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1

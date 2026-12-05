@@ -3,10 +3,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::sync::OwnedSemaphorePermit;
 use tokio_postgres::Client;
+use tokio_postgres::error::{Severity, SqlState};
 
-use super::{Inner, ReadRows, Row, execute, lock, open, run, run_raw};
+use super::lane::{Pooled, Share};
+use super::{Leased, Opening, ReadRows, Row, execute, run, run_raw};
 use crate::error::{DbError, RenderError};
 use crate::meter;
 use crate::query::{
@@ -23,39 +24,44 @@ use crate::render;
 ///
 /// A statement future dropped before it completes (a cancelled request) may still run, and fail, on
 /// the server, so it marks the transaction failed as well: [`Tx::commit`] then rolls back and errs.
+/// The connection's `client_connection_check_interval` makes the server stop that statement and roll
+/// back within about a second of the connection closing.
 pub struct Tx {
-    inner: Arc<Inner>,
-    client: Option<Client>,
+    lane: Arc<Leased>,
+    client: Option<Pooled>,
     tenant: TenantId,
     failed: AtomicBool,
-    _permit: OwnedSemaphorePermit,
+    _share: Share,
 }
 
-pub(super) async fn begin(inner: Arc<Inner>, tenant: TenantId) -> Result<Tx, DbError> {
-    let permit = inner
-        .permits
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| DbError::Connect("the connection set is closed".to_owned()))?;
-    let begin = render::begin(tenant);
-    let pooled = lock(&inner.idle).pop().filter(|c| !c.is_closed());
+pub(super) async fn begin(
+    lane: Arc<Leased>,
+    tenant: TenantId,
+    opening: Opening,
+) -> Result<Tx, DbError> {
+    let begin = opening.begin(tenant)?;
+    let share = lane.gate.acquire(tenant).await?;
+    let pooled = lane.take_idle();
     let client = match pooled {
         // Nothing has happened on this connection yet, so a connection lost since its last use is
         // replaced and `BEGIN` retried once.
         Some(c) => match batch(&c, &begin, 2).await {
             Ok(()) => c,
-            Err(_) if c.is_closed() => fresh(&inner, &begin).await?,
-            Err(e) => return Err(e.into()),
+            // The dead connection gives its place back first, so a full lane can open the new one.
+            Err(e) if gone(&e, &c) => {
+                drop(c);
+                fresh(&lane, &begin).await?
+            }
+            Err(e) => return lane.seen(Err(e.into())),
         },
-        None => fresh(&inner, &begin).await?,
+        None => fresh(&lane, &begin).await?,
     };
     Ok(Tx {
-        inner,
+        lane,
         client: Some(client),
         tenant,
         failed: AtomicBool::new(false),
-        _permit: permit,
+        _share: share,
     })
 }
 
@@ -65,10 +71,102 @@ async fn batch(client: &Client, sql: &str, statements: u32) -> Result<(), tokio_
     client.batch_execute(sql).await
 }
 
-async fn fresh(inner: &Inner, begin: &str) -> Result<Client, DbError> {
-    let c = open(&inner.config).await?;
+async fn fresh(lane: &Leased, begin: &str) -> Result<Pooled, DbError> {
+    let c = lane.connection().await?;
     batch(&c, begin, 2).await?;
     Ok(c)
+}
+
+/// A connection lost inside an open transaction ended it: nothing of it was committed.
+/// So is a session the server terminated (`57P01` `admin_shutdown`, `57P02`, `57P03`), whose
+/// last answer may arrive before the connection reads as closed.
+fn ended<T>(r: Result<T, DbError>) -> Result<T, DbError> {
+    r.map_err(ended_error)
+}
+
+fn ended_error(e: DbError) -> DbError {
+    match e {
+        DbError::Connect(m) => DbError::Ended(m),
+        DbError::Query {
+            sqlstate: Some(s),
+            message,
+            ..
+        } if terminated(&s) => DbError::Ended(format!("{message} ({s})")),
+        other => other,
+    }
+}
+
+/// The server terminated the session (`57P01` `admin_shutdown`, `57P02` `crash_shutdown`, `57P03`
+/// `cannot_connect_now`).
+fn terminated(sqlstate: &str) -> bool {
+    matches!(sqlstate, "57P01" | "57P02" | "57P03")
+}
+
+/// `idle_in_transaction_session_timeout`: the server ended a session that sat idle in its
+/// transaction, so before any `COMMIT` sent after it was read.
+const IDLE_ENDED: &str = "25P03";
+
+/// Which end a transaction is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    Commit,
+    Rollback,
+}
+
+impl Verb {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Commit => "COMMIT",
+            Self::Rollback => "ROLLBACK",
+        }
+    }
+}
+
+/// Whether a failed statement left its session gone (or going): the connection closed, a fatal
+/// answer (the server ends the session after one), a terminated session, or no answer from the
+/// server at all (`sqlstate` `None`). Any other failure is the server refusing the statement on a
+/// healthy session.
+fn session_gone(closed: bool, fatal: bool, sqlstate: Option<&str>) -> bool {
+    closed || fatal || sqlstate.is_none_or(terminated)
+}
+
+/// [`session_gone`] for a failure of a statement sent on `client`.
+fn gone(e: &tokio_postgres::Error, client: &Client) -> bool {
+    let fatal = e
+        .as_db_error()
+        .is_some_and(|d| matches!(d.parsed_severity(), Some(Severity::Fatal | Severity::Panic)));
+    session_gone(
+        client.is_closed() || e.is_closed(),
+        fatal,
+        e.code().map(SqlState::code),
+    )
+}
+
+/// What a failed `COMMIT` or `ROLLBACK` reports. A server refusal on a healthy session (a deferred
+/// constraint `23505`, a serialization failure `40001`) is passed on: the transaction was rolled
+/// back. A lost `ROLLBACK` rolled back either way (`ZN-S320`). A lost `COMMIT` may have committed
+/// (a session terminated while it waited for a synchronous standby has committed locally), so its
+/// outcome is unknown (`ZN-S329`) unless the server ended the session while it sat idle in the
+/// transaction (`25P03`), before the `COMMIT` was read.
+fn finish_failed(verb: Verb, sqlstate: Option<&str>, e: DbError, gone: bool) -> DbError {
+    if !gone {
+        return e;
+    }
+    let detail = match e {
+        DbError::Connect(m) | DbError::Ended(m) => m,
+        DbError::Query {
+            sqlstate: Some(s),
+            message,
+            ..
+        } => format!("{message} ({s})"),
+        DbError::Query { message, .. } => message,
+        other => other.to_string(),
+    };
+    if verb == Verb::Rollback || sqlstate == Some(IDLE_ENDED) {
+        DbError::Ended(detail)
+    } else {
+        DbError::CommitUnknown(detail)
+    }
 }
 
 impl Tx {
@@ -88,7 +186,7 @@ impl Tx {
             return Err(aborted());
         }
         // `client` is `None` only inside `finish` and `drop`, which consume the transaction.
-        self.client.as_ref().ok_or_else(aborted)
+        self.client.as_deref().ok_or_else(aborted)
     }
 
     pub(crate) async fn rows(
@@ -99,7 +197,7 @@ impl Tx {
         let client = self.client(tenant)?;
         let st = st?;
         let guard = Pending::arm(&self.failed);
-        let r = run(client, &st).await;
+        let r = self.lane.seen(ended(run(client, &st).await));
         guard.settle(r.is_ok());
         r
     }
@@ -112,7 +210,7 @@ impl Tx {
         let client = self.client(tenant)?;
         let st = st?;
         let guard = Pending::arm(&self.failed);
-        let r = execute(client, &st).await;
+        let r = self.lane.seen(ended(execute(client, &st).await));
         guard.settle(r.is_ok());
         r
     }
@@ -165,13 +263,43 @@ impl Tx {
     ///
     /// # Errors
     /// `ZN-S321` with SQLSTATE `25P02` after an earlier failure, or the server's commit error
-    /// (for example a deferred constraint).
+    /// (for example a deferred constraint); `ZN-S329` when the connection was lost before the
+    /// answer came, so the transaction may or may not have committed: read before repeating it.
+    ///
+    /// The `COMMIT` runs in a task of its own, so a caller cancelled while it is in flight (a
+    /// request past its deadline) cannot cut it short: it runs to its answer, the connection goes
+    /// back to the lane, and the outcome is logged. A [`CommitWatch`] the caller runs under learns
+    /// that a `COMMIT` was sent, so its deadline answers "outcome unknown" instead of "stopped".
     pub async fn commit(mut self) -> Result<(), DbError> {
         if self.failed.load(Ordering::Acquire) {
-            self.finish("ROLLBACK").await?;
+            self.finish(Verb::Rollback).await?;
             return Err(aborted());
         }
-        self.finish("COMMIT").await
+        let _ = WATCH.try_with(|w| w.sent.store(true, Ordering::Release));
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return self.finish(Verb::Commit).await;
+        };
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        // The meter counts per task: the COMMIT is counted here, on the caller's task, until its
+        // answer is in (the spawned task's own count goes nowhere).
+        let _sent = meter::send(1);
+        runtime.spawn(async move {
+            let outcome = self.finish(Verb::Commit).await;
+            // The caller was cancelled before the answer: only the log sees the outcome.
+            match answer.send(outcome) {
+                Ok(()) => {}
+                Err(Ok(())) => tracing::info!("a commit succeeded after its caller was cancelled"),
+                Err(Err(e)) => tracing::warn!(
+                    code = e.code(),
+                    "a commit failed after its caller was cancelled"
+                ),
+            }
+        });
+        answered.await.unwrap_or_else(|_| {
+            Err(DbError::CommitUnknown(
+                "the commit task stopped before it answered".to_owned(),
+            ))
+        })
     }
 
     /// Rolls back.
@@ -179,17 +307,32 @@ impl Tx {
     /// # Errors
     /// `ZN-S321` when the server cannot be told; the connection is then closed, which also rolls back.
     pub async fn rollback(mut self) -> Result<(), DbError> {
-        self.finish("ROLLBACK").await
+        self.finish(Verb::Rollback).await
     }
 
-    /// Ends the transaction and returns the connection to the idle list, or closes it on failure.
-    async fn finish(&mut self, verb: &str) -> Result<(), DbError> {
+    /// Ends the transaction and returns the connection to the idle list, or closes it when the
+    /// session is gone ([`finish_failed`] says what that reports). A lost `COMMIT` is `ZN-S329`,
+    /// never "nothing committed": a client repeating it could create a record twice. Requests
+    /// carry no idempotency key yet (notes/handoff/owner-questions.md, question 4), so the caller
+    /// reads before it repeats.
+    async fn finish(&mut self, verb: Verb) -> Result<(), DbError> {
         let Some(client) = self.client.take() else {
             return Ok(());
         };
-        batch(&client, verb, 1).await?;
-        self.inner.give_back([client]);
-        Ok(())
+        let Err(e) = batch(&client, verb.sql(), 1).await else {
+            self.lane.give_back([client]);
+            return Ok(());
+        };
+        let sqlstate = e.code().map(|c| c.code().to_owned());
+        let gone = gone(&e, &client);
+        let e = DbError::from(e);
+        if gone {
+            drop(client);
+            self.lane.refill();
+        } else {
+            self.lane.give_back([client]);
+        }
+        Err(finish_failed(verb, sqlstate.as_deref(), e, gone))
     }
 
     /// Removes links of a `ref_many` field; returns how many existed.
@@ -209,7 +352,7 @@ impl Tx {
         let client = self.client(q.root.tenant)?;
         let st = render::read(q)?;
         let guard = Pending::arm(&self.failed);
-        let r = run_raw(client, &st).await;
+        let r = self.lane.seen(ended(run_raw(client, &st).await));
         guard.settle(r.is_ok());
         super::read::decode(q, &r?)
     }
@@ -217,9 +360,13 @@ impl Tx {
 
 impl Drop for Tx {
     fn drop(&mut self) {
-        // Closing the connection is the only rollback that needs no await. The permit is released
-        // with this value, and the next lease opens a new connection.
-        drop(self.client.take());
+        // Closing the connection is the only rollback that needs no await; the server stops a
+        // statement still running within its client check. The share is released with this value,
+        // and the lane opens a replacement connection in the background.
+        if let Some(client) = self.client.take() {
+            drop(client);
+            self.lane.refill();
+        }
     }
 }
 
@@ -293,6 +440,31 @@ fn in_insert_order(rows: Vec<Row>, count: usize) -> Result<Vec<Row>, DbError> {
     Ok(ordered.into_iter().flatten().collect())
 }
 
+/// Shared between a caller (a request and its deadline) and the transactions committed under it:
+/// whether one of them sent `COMMIT`. A caller cut off after that cannot say the change was not
+/// made: its answer is "outcome unknown" (`ZN-S329`).
+#[derive(Debug, Clone, Default)]
+pub struct CommitWatch {
+    sent: Arc<AtomicBool>,
+}
+
+tokio::task_local! {
+    static WATCH: CommitWatch;
+}
+
+impl CommitWatch {
+    /// Runs `f` with this watch seeing every [`Tx::commit`] inside it.
+    pub async fn watch<F: Future>(&self, f: F) -> F::Output {
+        WATCH.scope(self.clone(), f).await
+    }
+
+    /// Whether a transaction committed under [`CommitWatch::watch`] sent `COMMIT`.
+    #[must_use]
+    pub fn sent(&self) -> bool {
+        self.sent.load(Ordering::Acquire)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +506,80 @@ mod tests {
         assert!(text.contains("without its number"), "{text}");
         assert!(refused(vec![vec![]], 1).contains("without its number"));
         assert_eq!(in_insert_order(vec![], 0).ok(), Some(vec![]));
+    }
+
+    #[test]
+    fn a_connection_lost_inside_a_transaction_ended_it() {
+        let lost: Result<(), DbError> = Err(DbError::Connect("connection closed".into()));
+        assert!(matches!(ended(lost), Err(DbError::Ended(_))));
+        for s in ["57P01", "57P02", "57P03"] {
+            let killed: Result<(), DbError> = Err(DbError::Query {
+                sqlstate: Some(s.to_owned()),
+                constraint: None,
+                message: "terminating connection due to administrator command".into(),
+            });
+            let e = ended(killed).err();
+            assert_eq!(e.as_ref().map(DbError::code), Some("ZN-S320"), "{s}");
+            assert!(e.is_some_and(|e| e.to_string().contains(s)));
+        }
+        let other: Result<(), DbError> = Err(DbError::Query {
+            sqlstate: Some("23505".into()),
+            constraint: None,
+            message: "duplicate".into(),
+        });
+        assert_eq!(ended(other).err().map(|e| e.code()), Some("ZN-S321"));
+    }
+
+    #[test]
+    fn a_lost_commit_has_an_unknown_outcome_and_a_refused_one_is_passed_on() {
+        let query = |s: Option<&str>| DbError::Query {
+            sqlstate: s.map(str::to_owned),
+            constraint: None,
+            message: "m".into(),
+        };
+        let lost = || DbError::Connect("connection closed".into());
+        // Lost: the outcome of a COMMIT is unknown, a ROLLBACK rolled back.
+        assert!(
+            session_gone(false, false, None),
+            "no answer from the server"
+        );
+        assert!(session_gone(false, false, Some("57P01")));
+        assert!(session_gone(false, true, Some("25P04")), "a fatal answer");
+        for (e, state) in [
+            (lost(), None),
+            (query(Some("57P01")), Some("57P01")),
+            (
+                DbError::Ended("transaction timeout (25P04)".into()),
+                Some("25P04"),
+            ),
+            (query(None), None),
+        ] {
+            let commit = finish_failed(Verb::Commit, state, e.clone(), true);
+            assert!(matches!(&commit, DbError::CommitUnknown(_)), "{commit:?}");
+            assert_eq!(commit.code(), "ZN-S329");
+            let rollback = finish_failed(Verb::Rollback, state, e.clone(), true);
+            assert_eq!(rollback.code(), "ZN-S320", "{rollback:?}");
+        }
+        // Ended while idle in the transaction: before the COMMIT was read, so nothing committed.
+        let idle = DbError::Ended("idle-in-transaction timeout (25P03)".into());
+        let e = finish_failed(Verb::Commit, Some(IDLE_ENDED), idle, true);
+        assert!(matches!(e, DbError::Ended(_)), "{e:?}");
+        // A fatal answer or a closed connection is gone whatever the error says.
+        assert!(session_gone(true, false, Some("XX000")));
+        assert!(session_gone(false, true, Some("XX000")));
+        let fatal = finish_failed(Verb::Rollback, Some("XX000"), query(Some("XX000")), true);
+        assert!(
+            matches!(&fatal, DbError::Ended(m) if m.contains("XX000")),
+            "{fatal:?}"
+        );
+        // Refused on a healthy session: passed on as it is, the connection kept.
+        for s in ["23505", "40001"] {
+            assert!(!session_gone(false, false, Some(s)));
+            let e = finish_failed(Verb::Commit, Some(s), query(Some(s)), false);
+            assert_eq!(e.sqlstate(), Some(s));
+        }
+        assert_eq!(Verb::Commit.sql(), "COMMIT");
+        assert_eq!(Verb::Rollback.sql(), "ROLLBACK");
     }
 
     #[test]

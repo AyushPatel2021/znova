@@ -222,7 +222,7 @@ struct Open {
 impl Open {
     /// Connects, checks isolation and the pool, and reads the installed release.
     async fn new(config: &Config, modules: Vec<Module>) -> Result<Self, CliError> {
-        let control = Control::connect(&config.control_database_url).await?;
+        let control = crate::database::control(config).await?;
         zn_server::check_isolation(&control, &config.app_role).await?;
         let db = pool(config).await?;
         zn_server::startup::check_pool(&db, &config.app_role).await?;

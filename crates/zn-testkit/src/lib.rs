@@ -276,9 +276,15 @@ impl TestDb {
             .await?;
         let owner_url = server.url(&server.owner, name.as_str());
         let app_url = server.url(&server.app, name.as_str());
+        // The request lanes on few connections, routed as in production: point reads on the one
+        // reader, range reads on three scanners, three writers; a tenant may hold two of each (two
+        // transactions of one tenant at once, as tests holding a lock while they write need).
+        // Seven connections per test database (CI raises `max_connections` for it).
         let mut config = DbConfig::new(app_url.clone());
         config.readers = 1;
-        config.writers = 2;
+        config.writers = 3;
+        config.scanners = 3;
+        config.waits.per_tenant = 2;
         let db = match Db::connect(&config).await {
             Ok(db) => db,
             Err(e) => {

@@ -25,8 +25,10 @@ UNSAFE_FILE = "crates/zn-runtime/src/quickjs/raw.rs"
 UNSAFE_CRATE = "crates/zn-runtime/Cargo.toml"
 UNSAFE_CODE = re.compile(r"\bunsafe\s*(\{|\(|fn\b|impl\b|trait\b|extern\b)|\b(allow|expect)\s*\([^)]*\bunsafe_code\b"
                          r"|\b(no_mangle|export_name|link_section)\b")
-# Comments and string, raw-string and char literals: blanked (newlines kept) before the unsafe scan.
-RUST_NOISE = re.compile(r"//[^\n]*|/\*.*?\*/|\b[bc]?r(#*)\".*?\"\1|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])'", re.S)
+# Comments (block comments nest, as in Rust) and string, raw-string and char literals: blanked (newlines
+# kept) by `blank_rust` before every source scan. This finds where each one starts.
+RUST_NOISE = re.compile(r"//|/\*|(?<!\w)[bc]?r(#*)\"|(?:(?<!\w)[bc])?\""
+                        r"|'(?:\\(?:u\{[0-9a-fA-F]{1,6}\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'")
 # zn-runtime's own lint table: the workspace lints with these overrides, nothing else.
 UNSAFE_CRATE_LINTS = {"rust": {"unsafe_code": "deny"}, "clippy": {"undocumented_unsafe_blocks": "deny"}}
 # CLAUDE.md rule 12: only zn-egress opens outbound connections or resolves names. Besides the four named
@@ -42,6 +44,28 @@ TEST_ONLY_FEATURES = {"zn-sql": {"admin", "meter"}}
 TESTKIT = "zn-testkit"
 EGRESS_CODE = re.compile(r"\bTcpStream\s*::\s*connect\w*|\blookup_host\b|\bto_socket_addrs\b|\bTcpSocket\b"
                          r"|\bUdpSocket\b|\bhyper_util\s*::\s*client\b|\bhyper\s*::\s*client\b|\breqwest\b")
+# docs/decisions.md section 8 "Limits per lane": outside tests every database pool and connection states its
+# server-side bounds: `DbConfig::requests|jobs|install` (or a literal), `Control::connect_with`,
+# `Admin::connect_with`. `DbConfig::new`, `Control::connect` and `Admin::connect` are for tests: code in
+# tests/, examples/ and benches/, zn-testkit, an inline `#[cfg(test)] mod`, or a file of one.
+# The path is matched, not the call, so `.map(DbConfig::new)`, `DbConfig::r#new(u)` and
+# `DbConfig::new::<>(u)` are caught; so is any qualified path on the type (`<DbConfig>::new`). Aliases
+# (`X as A`, `type A = X`, `type A<T = u8> = X`) are collected from every scanned file first. Qualified paths
+# may carry a path prefix and a trait (`<zn_sql::DbConfig as Default>::`). Out of scope: paths built by a macro,
+# and `Self::new` inside an `impl ... for DbConfig` (an extension trait on the foreign type).
+UNBOUNDED_TYPES = {"Control": "connect", "Admin": "connect", "DbConfig": "new"}
+CFG_TEST_MOD = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*([;{])")
+ALIAS_AS = re.compile(r"\b(?:r#)?(\w+)\s+as\s+(?:r#)?(\w+)")
+ALIAS_TYPE = re.compile(r"\btype\s+(?:r#)?(\w+)\s*(?:<[^;{}]*?>)?\s*(?:where\b[^=;{}]*)?=\s*([^;{}]*);")
+LAST_SEGMENT = re.compile(r"(?:^|::)\s*(?:r#)?(\w+)\s*$")
+# A connection opened without a lane's limits: `open_owned` only where the bounded paths and the test-only
+# owner connection are built; tokio-postgres's own connect only in db.rs (tls.rs's TLS handshake
+# `.connect(self.name, socket)` is not a database connect and stays allowed).
+RAW_OPEN = re.compile(r"\bopen_owned\b")
+RAW_OPEN_FILES = {"crates/zn-sql/src/db.rs", "crates/zn-sql/src/db/limits.rs", "crates/zn-sql/src/admin.rs"}
+RAW_CONNECT = re.compile(r"\btokio_postgres\s*::\s*(?:connect(?:_raw)?\b|\{[^}]*\bconnect(?:_raw)?\b)"
+                         r"|(?:\.|::)\s*connect(?:_raw)?\s*\(\s*(?:&?\s*[\w.]+\s*,\s*)?(?:NoTls|connector)\b")
+RAW_CONNECT_FILES = {"crates/zn-sql/src/db.rs"}
 
 
 def git(*args: str, cwd: Path) -> str:
@@ -164,7 +188,7 @@ def check_unsafe(files: list[str], cwd: Path) -> list[str]:
         if f.endswith(".rs") and f != UNSAFE_FILE and any(f.startswith(f"{d}/") for d in crates):
             # The whole file with comments and literals blanked, so attributes and blocks split over lines
             # match and nothing quoted does.
-            code = RUST_NOISE.sub(lambda m: " " + "\n" * m.group(0).count("\n"), read(f, cwd) or "")
+            code = blank_rust(read(f, cwd) or "")
             for m in UNSAFE_CODE.finditer(code):
                 n = code.count("\n", 0, m.start()) + 1
                 errors.append(f"{f}:{n}: unsafe code is allowed only in {UNSAFE_FILE}")
@@ -186,7 +210,7 @@ def check_unsafe(files: list[str], cwd: Path) -> list[str]:
 def run(cwd: Path, staged: bool) -> list[str]:
     files = git("ls-files", cwd=cwd).splitlines()
     return (check_config(files, cwd) + check_docs(files, cwd, staged) + check_unsafe(files, cwd)
-            + check_egress(files, cwd) + check_test_only(files, cwd))
+            + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd))
 
 
 def self_test() -> None:
@@ -195,7 +219,7 @@ def self_test() -> None:
         "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.0"\n',
         ".nvmrc": "26.13.1\n",
         "docs/error-codes.md": "| ZN-E101 | x |\n",
-        "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n  zn-testkit/\n",
+        "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n  zn-testkit/\n  zn-sql/\n",
         "DEPENDENCIES.md": "| serde | crates.io |\n",
         "Cargo.toml": '[workspace]\nmembers = ["crates/*", "tools/zn-t/"]\n\n'
                       '[workspace.dependencies]\nserde = "1"\n\n[workspace.lints.rust]\nunsafe_code = "forbid"\n'
@@ -221,6 +245,18 @@ def self_test() -> None:
         "crates/zn-egress/src/lib.rs": "use tokio::net::lookup_host;\nfn c() { TcpStream::connect(a); }\n",
         "crates/zn-a/src/serve.rs": "// TcpStream::connect in a comment\nfn s() { let l = TcpListener::bind(a); "
                                     "let t = \"lookup_host reqwest\"; let my_lookup_hosts = 1; }\n",
+        "crates/zn-a/src/pool.rs": "// DbConfig::new(u) in a comment\nfn p() { Db::connect(&DbConfig::requests(u)); "
+                                   "Control::connect_with(u, Limits::CONTROL); let s = \"Admin::connect(\"; }\n"
+                                   "#[cfg(test)]\nmod probe;\n#[cfg(test)]\nmod tests {\n    fn t() { DbConfig::new(u); "
+                                   "Admin::connect(u); }\n}\n",
+        "crates/zn-a/src/pool/probe.rs": "fn p() { Control::connect(u); }\n",
+        "crates/zn-a/src/quiet.rs": "/* outer /* inner */ DbConfig::new(u) */\ntype Buf = Vec<u8>;\n"
+                                    "fn q() { Buf::new(); let c = '{'; DbConfig::new_like(u); }\n"
+                                    "#[cfg(test)]\nmod tests {\n    /* } */ fn t() { DbConfig::new(u); }\n}\n",
+        "crates/zn-sql/Cargo.toml": '[package]\nname = "zn-sql"\n\n[lints]\nworkspace = true\n',
+        "crates/zn-sql/src/db.rs": "fn o() { cfg.connect(NoTls); tokio_postgres::connect(u, NoTls); }\n"
+                                   "pub(crate) fn open_owned() {}\n",
+        "crates/zn-sql/src/tls.rs": "fn h() { connector.connect(self.name, socket) }\n",
     }
     bad = {
         ".cargo/config.toml": "",
@@ -252,6 +288,27 @@ def self_test() -> None:
                                   'db = { path = "../zn-sql", package = "zn-sql", features = ["meter"] }\n\n'
                                   "[target.'cfg(unix)'.build-dependencies]\n"
                                   'zn-sql = { path = "../zn-sql", features = ["admin"] }\n',
+        "crates/zn-a/src/pools.rs": "fn a() { Db::connect(&DbConfig::new(u)) }\nfn b() { Control::connect(u) }\n"
+                                    "fn c() { zn_sql::admin::Admin\n    ::connect(u) }\n#[cfg(test)]\nfn d() { DbConfig::new(u) }\n",
+        "crates/zn-a/src/early.rs": "#[cfg(test)]\nmod early {\n    fn t() { DbConfig::new(u); }\n}\n"
+                                    "fn after() { DbConfig::new(u) }\n",
+        "crates/zn-a/src/alias.rs": "use zn_sql::control::Control as C;\nuse zn_sql::{DbConfig as Pool};\n"
+                                    "fn a() { C::connect(u) }\nfn b() { Pool::new(u) }\nfn c() { open_owned(&e) }\n",
+        "crates/zn-a/src/reexport.rs": "pub use zn_sql::DbConfig as Shared;\n",
+        "crates/zn-a/src/dodge.rs": "fn a() { let p = urls.map(DbConfig::new); }\n"
+                                    "fn b() { DbConfig::r#new(u); Control::r#connect(u); }\n"
+                                    "fn c() { <DbConfig>::new(u) }\ntype P = zn_sql::DbConfig;\nfn d() { P::new(u) }\n"
+                                    "fn e() { DbConfig::new::<>(u) }\nfn f() { Shared::new(u) }\n"
+                                    "type Q = Shared; fn g() { Q::new(u) }\n"
+                                    "fn h() { <zn_sql::DbConfig>::new(u) }\n"
+                                    "fn i() { <::zn_sql::DbConfig as From<String>>::from(u) }\n"
+                                    "type R<T = Vec<u8>> = DbConfig; fn j() { R::new(u) }\n",
+        "crates/zn-a/src/nested.rs": "#[cfg(test)]\nmod early {\n    /* /* */ { */\n    fn t() { DbConfig::new(u); }\n}\n"
+                                     "fn after() { DbConfig::new(u) }\n",
+        "crates/zn-a/src/unclosed.rs": "#[cfg(test)]\nmod t {\n    fn t() { DbConfig::new(u); }\n",
+        "crates/zn-sql/src/control.rs": "fn c() { tokio_postgres::connect(u, NoTls) }\nfn d() { cfg.connect(NoTls) }\n"
+                                        "fn e() { cfg.connect_raw(s, connector.clone()) }\n"
+                                        "use tokio_postgres::{Config, connect};\nfn f() { let o = open_owned; }\n",
     }
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -287,9 +344,34 @@ def self_test() -> None:
                          "zn-c/Cargo.toml: zn-testkit only as a dev-dependency",
                          "zn-c/Cargo.toml: zn-sql feature 'meter' only in dev-dependencies",
                          "zn-c/Cargo.toml: zn-sql feature 'admin' only in dev-dependencies",
-                         "Cargo.toml: [workspace.dependencies] zn-sql feature 'meter' reaches normal builds"):
+                         "Cargo.toml: [workspace.dependencies] zn-sql feature 'meter' reaches normal builds",
+                         "pools.rs:1: a database pool without explicit limits (DbConfig::new)",
+                         "pools.rs:2: a database pool without explicit limits (Control::connect)",
+                         "pools.rs:3: a database pool without explicit limits (Admin ::connect)",
+                         "pools.rs:6: a database pool without explicit limits (DbConfig::new)",
+                         "early.rs:5: a database pool without explicit limits (DbConfig::new)",
+                         "alias.rs:3: a database pool without explicit limits (C::connect)",
+                         "alias.rs:4: a database pool without explicit limits (Pool::new)",
+                         "alias.rs:5: a database pool without explicit limits (open_owned)",
+                         f"dodge.rs:1: {LIMIT} (DbConfig::new)", f"dodge.rs:2: {LIMIT} (DbConfig::r#new)",
+                         f"dodge.rs:2: {LIMIT} (Control::r#connect)", f"dodge.rs:3: {LIMIT} (<DbConfig>::)",
+                         f"dodge.rs:5: {LIMIT} (P::new)", f"dodge.rs:6: {LIMIT} (DbConfig::new)",
+                         f"dodge.rs:7: {LIMIT} (Shared::new)", f"dodge.rs:8: {LIMIT} (Q::new)",
+                         f"dodge.rs:9: {LIMIT} (<zn_sql::DbConfig>::)",
+                         f"dodge.rs:10: {LIMIT} (<::zn_sql::DbConfig as From<String>>::)",
+                         f"dodge.rs:11: {LIMIT} (R::new)",
+                         f"nested.rs:6: {LIMIT} (DbConfig::new)",
+                         "unclosed.rs:1: a #[cfg(test)] mod whose braces never close",
+                         f"unclosed.rs:3: {LIMIT} (DbConfig::new)",
+                         f"control.rs:1: {LIMIT} (tokio_postgres::connect)", f"control.rs:2: {LIMIT}",
+                         f"control.rs:3: {LIMIT}", f"control.rs:4: {LIMIT}", f"control.rs:5: {LIMIT} (open_owned)"):
             assert expected in found, f"self-test: no error mentioning {expected!r} in:\n{found}"
+        for unexpected in ("nested.rs:4:", "quiet.rs", "zn-sql/src/db.rs", "zn-sql/src/tls.rs"):
+            assert unexpected not in found, f"self-test: an error mentioning {unexpected!r} in:\n{found}"
     print("check_repo self-test passed")
+
+
+LIMIT = "a database pool without explicit limits"
 
 
 def check_egress(files: list[str], cwd: Path) -> list[str]:
@@ -297,7 +379,7 @@ def check_egress(files: list[str], cwd: Path) -> list[str]:
     errors = []
     for f in files:
         if f.endswith(".rs") and not f.startswith(EGRESS_DIR) and any(f.startswith(f"{d}/") for d in crates):
-            code = RUST_NOISE.sub(lambda m: " " + "\n" * m.group(0).count("\n"), read(f, cwd) or "")
+            code = blank_rust(read(f, cwd) or "")
             for m in EGRESS_CODE.finditer(code):
                 n = code.count("\n", 0, m.start()) + 1
                 errors.append(f"{f}:{n}: outbound network ({' '.join(m.group(0).split())}) is allowed only in "
@@ -338,6 +420,93 @@ def check_test_only(files: list[str], cwd: Path) -> list[str]:
     return errors
 
 
+def without_test_mods(code: str) -> tuple[str, int | None]:
+    """`code` with every inline `#[cfg(test)] mod name { ... }` blanked to its matching brace (newlines kept), so
+    nothing before or after one is skipped. Comments and literals are blanked already, so braces count true.
+    Fails closed: the second value is the line of a test module whose braces never close (nothing is blanked
+    for it), else None."""
+    out = list(code)
+    for m in CFG_TEST_MOD.finditer(code):
+        if m.group(2) != "{":
+            continue
+        depth, end = 0, None
+        for i in range(m.end() - 1, len(code)):
+            if code[i] == "{":
+                depth += 1
+            elif code[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        if end is None:
+            return code, code.count("\n", 0, m.start()) + 1
+        for i in range(m.start(), end):
+            if out[i] != "\n":
+                out[i] = " "
+    return "".join(out), None
+
+
+def unbounded_names(blank: dict[str, str]) -> dict[str, str]:
+    """Every name that stands for `Control`, `Admin` or `DbConfig` in any scanned file (`X as A`,
+    `type A = path::X;`, chains of them), mapped to the call that opens without limits."""
+    names = dict(UNBOUNDED_TYPES)
+    grew = True
+    while grew:
+        grew = False
+        for code in blank.values():
+            pairs = ALIAS_AS.findall(code)
+            for alias, target in ALIAS_TYPE.findall(code):
+                last = LAST_SEGMENT.search(target)
+                if last:
+                    pairs.append((last.group(1), alias))
+            for name, alias in pairs:
+                if name in names and alias not in names:
+                    names[alias] = names[name]
+                    grew = True
+    return names
+
+
+def check_limits(files: list[str], cwd: Path) -> list[str]:
+    """Outside tests, every database pool and connection is built with explicit limits (UNBOUNDED_TYPES and
+    their aliases, RAW_OPEN, RAW_CONNECT)."""
+    crates, _ = rust_crates(files, cwd)
+    sources = [f for f in files if f.endswith(".rs") and not f.startswith(f"crates/{TESTKIT}/")
+               and any(f.startswith(f"{d}/src/") for d in crates)]
+    blank = {f: blank_rust(read(f, cwd) or "") for f in sources}
+    patterns = []
+    for name, call in unbounded_names(blank).items():
+        n = re.escape(name)
+        patterns.append(re.compile(rf"\b(?:r#)?{n}\s*::\s*(?:r#)?{call}\b"
+                                   rf"|<\s*(?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*(?:r#)?{n}\b"
+                                   rf"(?:\s+as\s+[\w:\s<>,]*?)?\s*>\s*::"))
+    # Files of `#[cfg(test)] mod name;`: name.rs and everything under name/ beside the declaring file.
+    test_only = []
+    for f, code in blank.items():
+        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
+        test_only += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
+    errors = []
+    for f, code in blank.items():
+        if any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_only):
+            continue
+        code, open_at = without_test_mods(code)
+        if open_at is not None:
+            errors.append(f"{f}:{open_at}: a #[cfg(test)] mod whose braces never close, so the limits gate "
+                          "cannot tell where it ends; the whole file is checked")
+        own = list(patterns)
+        if f not in RAW_OPEN_FILES:
+            own.append(RAW_OPEN)
+        if f not in RAW_CONNECT_FILES:
+            own.append(RAW_CONNECT)
+        for pattern in own:
+            for m in pattern.finditer(code):
+                n = code.count("\n", 0, m.start()) + 1
+                name = " ".join(m.group(0).rstrip("(").split())
+                errors.append(f"{f}:{n}: a database pool without explicit limits ({name}); use DbConfig::requests, "
+                              "jobs or install, Control::connect_with or Admin::connect_with (docs/decisions.md "
+                              "section 8)")
+    return errors
+
+
 def main() -> int:
     if "--self-test" in sys.argv:
         self_test()
@@ -347,6 +516,39 @@ def main() -> int:
     for e in errors:
         print(f"check_repo: {e}", file=sys.stderr)
     return 1 if errors else 0
+
+
+def blank_rust(code: str) -> str:
+    """`code` with comments (nested block comments too) and string, raw-string, byte-string and char literals
+    each replaced by one space plus the newlines they held, so line numbers stay true. An unterminated one
+    runs to the end of the file (the compiler refuses that file anyway)."""
+    out, i = [], 0
+    while (m := RUST_NOISE.search(code, i)) is not None:
+        out.append(code[i:m.start()])
+        token, j = m.group(0), m.end()
+        if token == "//":
+            j = code.find("\n", j)
+            j = len(code) if j < 0 else j
+        elif token == "/*":
+            depth = 1
+            while j < len(code) and depth:
+                if code.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif code.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+        elif m.group(1) is not None:
+            close = code.find('"' + m.group(1), j)
+            j = len(code) if close < 0 else close + 1 + len(m.group(1))
+        elif token.endswith('"'):
+            while j < len(code) and code[j] != '"':
+                j += 2 if code[j] == "\\" else 1
+            j = min(j + 1, len(code))
+        out.append(" " + "\n" * code.count("\n", m.start(), j))
+        i = j
+    out.append(code[i:])
+    return "".join(out)
 
 
 if __name__ == "__main__":

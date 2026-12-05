@@ -12,6 +12,8 @@ workspace = true
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 tokio-postgres = { workspace = true }
+# A warning per lane when the server cannot check for gone clients, and statement timeouts per lane.
+tracing = { workspace = true }
 # TLS to Postgres (docs/decisions.md "Database TLS"); the same stack and provider as zn-egress.
 rustls = { workspace = true }
 rustls-platform-verifier = { workspace = true }

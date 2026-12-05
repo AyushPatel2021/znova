@@ -24,7 +24,10 @@ mod tls;
 // Appended at the end of the list; the blank line keeps rustfmt from sorting it in.
 mod budget;
 
-pub use db::{Db, DbConfig, PoolRole, Row, Tx, block_on};
+pub use db::{
+    CommitWatch, Db, DbConfig, Lane, LaneStat, LaneStats, Limits, Opening, PoolRole, Row, Tx,
+    Waits, block_on,
+};
 pub use error::{DbError, RenderError, TlsError};
 pub use ident::{Ident, IdentError};
 pub use render::{TENANT_POLICY_EXPR, TENANT_SETTING};

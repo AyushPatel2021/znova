@@ -1,18 +1,32 @@
 //! The database handle: a small set of connections, tenant-scoped reads and write transactions.
 //!
-//! Two kinds of connection, both opened at [`Db::connect`] and reopened when the server closes them:
+//! Three lanes of connection, all opened at [`Db::connect`] and reopened when the server closes them
+//! (`docs/decisions.md` section 8, "Lanes"), each with its own server-side [`Limits`]:
 //!
-//! - **Readers** are shared. Concurrent reads pipeline on them, which is safe because every read is
-//!   one statement that sets the tenant transaction-locally ([`crate::render::scoped_select`]): the
-//!   setting ends with the statement's own implicit transaction and cannot reach the next one.
+//! - **Point readers** are shared. Concurrent point reads (a record by id, a form with its lines)
+//!   pipeline on them, which is safe because every read is one statement that sets the tenant
+//!   transaction-locally ([`crate::render::scoped_select`]): the setting ends with the statement's
+//!   own implicit transaction and cannot reach the next one. They are never cancelled (a cancel hits
+//!   whatever the backend runs at that moment, maybe another request's read); `statement_timeout`
+//!   bounds them, and their statements are primary-key probes.
+//! - **Range scanners** are leased to one read at a time: searches, lists, counts, groups. A range
+//!   read dropped before it ends (a request past its deadline) closes its connection, the backend
+//!   notices within `client_connection_check_interval` and stops, and the slot reopens in the
+//!   background. With no scanners, range reads share the readers.
 //! - **Writers** are leased to one transaction at a time ([`Db::begin`]). The transaction sets the
 //!   tenant with `set_config(.., true)`, so it ends at `COMMIT` or `ROLLBACK`. A transaction dropped
 //!   without either closes its connection (the server rolls back) instead of returning it.
+//!
+//! A lease (writer or scanner) waits at most [`Waits::connection`] (`ZN-S327`), and one tenant holds
+//! at most [`Waits::per_tenant`] connections of a lane. A reader found closed is reopened by one
+//! caller at a time; after a failed reopen the lane backs off ([`lane`]).
 //!
 //! Nothing here ever sets the tenant at session level; [`Db::check_no_session_tenant`] proves it on
 //! the live connections. Every connection runs with `TimeZone=UTC`, over TLS verified for the host
 //! unless the database is on this machine (`crate::tls`: `sslmode`, `sslrootcert`).
 
+mod lane;
+mod limits;
 mod prepared;
 mod read;
 mod redact;
@@ -22,15 +36,23 @@ use std::future::Future;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tokio::sync::Semaphore;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Config, Connection, NoTls};
 
+pub use lane::{BACKOFF_FIRST, BACKOFF_MAX, Lane, LaneStat, LaneStats, jitter};
+pub use limits::{
+    ADMIN_LOCK, ADMIN_STATEMENT, CLIENT_CHECK, CONNECTION_WAIT, CONTROL_IDLE, CONTROL_LOCK,
+    CONTROL_STATEMENT, CONTROL_TRANSACTION, INSTALL_CONNECTION_WAIT, INSTALL_LOCK,
+    INSTALL_STATEMENT, JOB_CONNECTION_WAIT, JOB_IDLE, JOB_LOCK, JOB_STATEMENT, JOB_TRANSACTION,
+    LONG_IDLE, Limits, MAX_BOUND, MAX_LANE, MIN_SERVER_VERSION, Opening, POINT_STATEMENT,
+    RANGE_STATEMENT, READ_LOCK, SLOW_CLIENT_CHECK, WRITE_IDLE, WRITE_LOCK, WRITE_STATEMENT,
+    WRITE_TRANSACTION, Waits,
+};
 pub use prepared::CAPACITY as PREPARED_PER_READER;
 pub use read::{Counted, Joined, NestedRow, NestedRows, ReadRow, ReadRows};
-pub use tx::Tx;
+pub use tx::{CommitWatch, Tx};
 
 use crate::decode::Cell;
 use crate::error::DbError;
@@ -39,34 +61,44 @@ use crate::param::texts;
 use crate::query::{Aggregate, Read, Select, Statement, TenantId, Value};
 use crate::render;
 use crate::tls::{self, Tls};
-use prepared::{Reader, is_point};
+use lane::{Backoff, Census, Counters, Gate, Pooled, Reopen, Reserved};
+pub(crate) use limits::Bounded;
+use prepared::{Reader, Shape, is_point};
 
 /// One result row, values in select-list order; `None` is SQL NULL.
 pub type Row = Vec<Option<Value>>;
 
-/// How to reach the database and how many connections to keep. `Debug` hides the password.
+/// How to reach the database, how many connections each lane keeps and their limits ([`DbConfig::check`]
+/// says which combinations are refused). `Debug` hides the password.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DbConfig {
     /// A libpq-style connection string: `host=... port=... user=... dbname=...` or a `postgresql://` URL,
     /// with `sslmode` (`verify-full`, or `disable` on a loopback host) and `sslrootcert` (a CA
     /// file, or `system`); see `docs/decisions.md` "Database TLS".
     pub url: String,
-    /// Shared connections for reads (at least one is kept).
+    /// Shared connections for point reads (at least one).
     pub readers: usize,
-    /// Connections leased to write transactions (at least one is kept); also the most transactions
-    /// open at once.
+    /// Connections leased to write transactions (at least one); also the most transactions open at
+    /// once.
     pub writers: usize,
+    /// Leased connections for range reads (searches, lists, counts, groups); 0 = they share the
+    /// readers.
+    pub scanners: usize,
+    /// The shared readers' bounds.
+    pub point: Limits,
+    /// The scanners' bounds.
+    pub range: Limits,
+    /// The writers' bounds.
+    pub write: Limits,
+    /// How long and how fairly a lease of a writer or scanner waits.
+    pub waits: Waits,
 }
 
 impl DbConfig {
-    /// Two readers and four writers.
+    /// The request pool ([`DbConfig::requests`]).
     #[must_use]
     pub fn new(url: impl Into<String>) -> Self {
-        Self {
-            url: url.into(),
-            readers: 2,
-            writers: 4,
-        }
+        Self::requests(url)
     }
 }
 
@@ -76,6 +108,11 @@ impl std::fmt::Debug for DbConfig {
             .field("url", &redact::redact_password(&self.url))
             .field("readers", &self.readers)
             .field("writers", &self.writers)
+            .field("scanners", &self.scanners)
+            .field("point", &self.point)
+            .field("range", &self.range)
+            .field("write", &self.write)
+            .field("waits", &self.waits)
             .finish()
     }
 }
@@ -87,14 +124,201 @@ pub struct Db {
 }
 
 struct Inner {
-    config: Endpoint,
-    readers: Vec<Mutex<Arc<Reader>>>,
+    readers: Vec<Slot>,
     next: AtomicUsize,
-    /// Idle writer connections. A lease takes a permit first, so it never waits on an empty list.
-    idle: Mutex<Vec<Client>>,
-    permits: Arc<Semaphore>,
-    /// Most idle writers kept; extra connections are closed when returned.
-    writers: usize,
+    /// How readers are opened, and what the point lane counted.
+    point: Opener,
+    point_counters: Counters,
+    /// The scanners; `None` when range reads share the readers.
+    range: Option<Arc<Leased>>,
+    write: Arc<Leased>,
+}
+
+/// One shared reader and the single reopen in flight for it.
+struct Slot {
+    reader: Mutex<Arc<Reader>>,
+    reopen: Reopen,
+}
+
+/// How a lane opens connections: its limits as startup options, checked once per connection, and
+/// the backoff after a failed open.
+pub(crate) struct Opener {
+    bounded: Bounded,
+    backoff: Mutex<Backoff>,
+}
+
+impl Opener {
+    fn new(base: &Endpoint, limits: Limits, lane: Lane) -> Self {
+        Self {
+            bounded: Bounded::new(base, limits, lane.name()),
+            backoff: Mutex::new(Backoff::default()),
+        }
+    }
+
+    /// Opens one connection, unless the last open failed and the lane still waits (`ZN-S320` at
+    /// once); a failure starts or lengthens the wait (once for opens that fail together).
+    async fn open(&self) -> Result<Owned, DbError> {
+        let started = Instant::now();
+        lock(&self.backoff).ready(started)?;
+        match self.bounded.open().await {
+            Ok(c) => {
+                lock(&self.backoff).succeeded();
+                Ok(c)
+            }
+            Err(e) => {
+                lock(&self.backoff).failed(started, Instant::now());
+                Err(e)
+            }
+        }
+    }
+}
+
+/// A leased lane (writers, scanners): its gate, its connections and how it opens more.
+pub(crate) struct Leased {
+    lane: Lane,
+    gate: Arc<Gate>,
+    /// Connections that exist or are being opened, at most the lane size.
+    census: Arc<Census>,
+    /// Idle connections. A lease takes a permit first, so it finds one here, opens one, or waits
+    /// for one being opened.
+    idle: Mutex<Vec<Pooled>>,
+    opener: Opener,
+}
+
+impl Leased {
+    fn new(base: &Endpoint, lane: Lane, size: usize, limits: Limits, waits: Waits) -> Self {
+        Self {
+            lane,
+            gate: Arc::new(Gate::new(lane, size, waits.per_tenant, waits.connection)),
+            census: Arc::new(Census::new(size)),
+            idle: Mutex::new(Vec::with_capacity(size)),
+            opener: Opener::new(base, limits, lane),
+        }
+    }
+
+    /// An idle connection the server has not closed, if there is one.
+    pub(crate) fn take_idle(&self) -> Option<Pooled> {
+        let mut idle = lock(&self.idle);
+        while let Some(c) = idle.pop() {
+            if !c.is_closed() {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    /// Opens a connection into a reserved place; `reopen` counts it as opened after the start.
+    async fn open_into(&self, place: Reserved, reopen: bool) -> Result<Pooled, DbError> {
+        let c = self.opener.open().await?;
+        if reopen {
+            self.gate.counters.reopened();
+        }
+        Ok(place.fill(c))
+    }
+
+    /// A connection for a lease that holds a permit: an idle one, a new one while the lane has
+    /// room, or else the next one that comes back or finishes opening (a refill in flight), within
+    /// the connect bound. The lane never holds more connections than its size.
+    ///
+    /// # Errors
+    /// `ZN-S320` when none can be opened or none comes back in time.
+    pub(crate) async fn connection(&self) -> Result<Pooled, DbError> {
+        let deadline = tokio::time::Instant::now() + self.opener.bounded.connect_bound();
+        loop {
+            let freed = self.census.freed.notified();
+            let mut freed = std::pin::pin!(freed);
+            freed.as_mut().enable();
+            if let Some(c) = self.take_idle() {
+                return Ok(c);
+            }
+            if let Some(place) = self.census.reserve() {
+                // The open shares the deadline, so waiting and opening together stay within the
+                // connect bound; a place whose open is cut short is given back.
+                return tokio::time::timeout_at(deadline, self.open_into(place, true))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(DbError::Connect(
+                            "a connection of the lane did not open within the connect bound"
+                                .to_owned(),
+                        ))
+                    });
+            }
+            if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                return Err(DbError::Connect(
+                    "no connection of the lane came back or finished opening in time".to_owned(),
+                ));
+            }
+        }
+    }
+
+    /// Returns connections to the idle list, closing any beyond the lane size and any the server
+    /// already closed, and wakes a lease waiting for one.
+    pub(crate) fn give_back(&self, clients: impl IntoIterator<Item = Pooled>) {
+        {
+            let mut idle = lock(&self.idle);
+            for c in clients {
+                if idle.len() < self.gate.size() && !c.is_closed() {
+                    idle.push(c);
+                }
+            }
+        }
+        self.census.freed.notify_waiters();
+    }
+
+    /// Opens a connection in the background to replace one closed under a dropped lease, so the
+    /// next lease finds it ready; only while the lane has room (connections open, opening and idle
+    /// together never pass its size), so a storm of dropped leases opens at most the lane size at
+    /// once. Nothing happens outside a runtime (the pool is going away).
+    pub(crate) fn refill(self: &Arc<Self>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Some(place) = self.census.reserve() else {
+            return;
+        };
+        let lane = self.clone();
+        runtime.spawn(async move {
+            if let Ok(c) = lane.open_into(place, true).await {
+                lane.give_back([c]);
+            }
+        });
+    }
+
+    /// Counts the statement and lock timeouts in `r` for the lane, and passes it on.
+    pub(crate) fn seen<T>(&self, r: Result<T, DbError>) -> Result<T, DbError> {
+        self.gate.counters.seen(self.lane, r)
+    }
+
+    fn stat(&self) -> LaneStat {
+        self.gate
+            .counters
+            .snapshot(self.gate.size(), self.gate.in_use(), self.census.live())
+    }
+}
+
+/// A scanner leased for one range read. Dropped before [`Scan::done`] (the read was cancelled), it
+/// closes its connection, which stops the backend within `client_connection_check_interval`, and
+/// the lane reopens one in the background.
+struct Scan<'a> {
+    lane: &'a Arc<Leased>,
+    client: Option<Pooled>,
+}
+
+impl Scan<'_> {
+    fn done(mut self) {
+        if let Some(c) = self.client.take() {
+            self.lane.give_back([c]);
+        }
+    }
+}
+
+impl Drop for Scan<'_> {
+    fn drop(&mut self) {
+        if let Some(c) = self.client.take() {
+            drop(c);
+            self.lane.refill();
+        }
+    }
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -125,6 +349,20 @@ pub(crate) struct Endpoint {
     tls: Tls,
 }
 
+impl Endpoint {
+    /// The same target with `extra` startup options after its own (later options win, so a
+    /// connection string cannot loosen a lane's limits).
+    pub(crate) fn with_options(&self, extra: &str) -> Self {
+        let mut out = self.clone();
+        let options = match self.config.get_options() {
+            Some(o) if !o.is_empty() => format!("{o} {extra}"),
+            _ => extra.to_owned(),
+        };
+        out.config.options(&options);
+        out
+    }
+}
+
 /// # Errors
 /// `ZN-S320` for a string the driver cannot read, `ZN-S370`-`ZN-S374` for its TLS settings.
 pub(crate) fn parse_config(url: &str) -> Result<Endpoint, DbError> {
@@ -145,13 +383,21 @@ pub(crate) fn parse_config(url: &str) -> Result<Endpoint, DbError> {
     Ok(Endpoint { config, tls })
 }
 
-/// Opens one connection and drives it on the current runtime until the client is dropped, within
-/// [`connect_bound`]: the driver bounds only the socket connect by `connect_timeout`, so a server
-/// that accepts the socket and then stalls the TLS handshake or the sign-in would hang it forever.
+/// Opens one connection and drives it on the current runtime until the [`Owned`] is dropped (which
+/// closes the socket at once), within [`connect_bound`]: the driver bounds only the socket connect
+/// by `connect_timeout`, so a server that accepts the socket and then stalls the TLS handshake or
+/// the sign-in would hang it forever. Without limits: everything but the test-only
+/// `Admin::connect` opens through `limits::Bounded`, which sets and checks the lane's bounds.
 ///
 /// # Errors
 /// `ZN-S320` when the server cannot be reached, refuses, or does not finish within the bound.
-pub(crate) async fn open(endpoint: &Endpoint) -> Result<Client, DbError> {
+pub(crate) async fn open_owned(endpoint: &Endpoint) -> Result<Owned, DbError> {
+    started(endpoint)
+        .await
+        .map(|(client, driver)| Owned { client, driver })
+}
+
+async fn started(endpoint: &Endpoint) -> Result<(Client, tokio::task::AbortHandle), DbError> {
     let bound = connect_bound(&endpoint.config);
     tokio::time::timeout(bound, Box::pin(start(endpoint)))
         .await
@@ -162,6 +408,29 @@ pub(crate) async fn open(endpoint: &Endpoint) -> Result<Client, DbError> {
                 bound.as_secs()
             )))
         })
+}
+
+/// A connection and the task that drives it. Dropping it ends the task, which closes the socket
+/// even while a statement is in flight: the driver alone keeps the socket open until the server
+/// has answered every request sent, so an abandoned statement would run to its end. The backend
+/// notices the closed socket within `client_connection_check_interval` and stops.
+pub(crate) struct Owned {
+    client: Client,
+    driver: tokio::task::AbortHandle,
+}
+
+impl std::ops::Deref for Owned {
+    type Target = Client;
+
+    fn deref(&self) -> &Client {
+        &self.client
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
 }
 
 /// How long opening one connection may take: `connect_timeout` (10 s when left out) for each host
@@ -181,35 +450,39 @@ pub(crate) fn connect_bound(config: &Config) -> Duration {
 
 /// The socket connect and the startup exchange, without a bound. The driver's connect futures are
 /// boxed: inline, they make every caller's future large.
-async fn start(endpoint: &Endpoint) -> Result<Client, DbError> {
-    let failed = |e: tokio_postgres::Error| DbError::Connect(chain(&e));
+async fn start(endpoint: &Endpoint) -> Result<(Client, tokio::task::AbortHandle), DbError> {
+    let failed = |e: tokio_postgres::Error| {
+        e.as_db_error()
+            .and_then(|db| limits::startup_refusal(db.code().code(), db.message()))
+            .unwrap_or_else(|| DbError::Connect(chain(&e)))
+    };
     match &endpoint.tls {
         Tls::Off => {
             let (client, connection) = Box::pin(endpoint.config.connect(NoTls))
                 .await
                 .map_err(failed)?;
-            drive(connection);
-            Ok(client)
+            Ok((client, drive(connection)))
         }
         Tls::On(connector) => {
             let (client, connection) = Box::pin(endpoint.config.connect(connector.clone()))
                 .await
                 .map_err(failed)?;
-            drive(connection);
-            Ok(client)
+            Ok((client, drive(connection)))
         }
     }
 }
 
-/// Drives `connection` on the current runtime. It ends when the client is dropped or the server
-/// closes it; the next use of the client reports that and the slot reconnects.
-fn drive<S, T>(connection: Connection<S, T>)
+/// Drives `connection` on the current runtime. It ends when the client is dropped (once nothing is
+/// in flight), when the server closes it (the next use of the client reports that and the slot
+/// reconnects), or when the returned handle aborts it.
+fn drive<S, T>(connection: Connection<S, T>) -> tokio::task::AbortHandle
 where
     Connection<S, T>: Future<Output = Result<(), tokio_postgres::Error>> + Send + 'static,
 {
     tokio::spawn(async move {
         let _ = connection.await;
-    });
+    })
+    .abort_handle()
 }
 
 /// Every parameter is declared `text`; the cast in the SQL gives it its type.
@@ -321,30 +594,54 @@ async fn probe(client: &Client) -> Result<(), DbError> {
 }
 
 impl Db {
-    /// Opens every connection of the set.
+    /// Checks the limits ([`DbConfig::check`]) and opens every connection of every lane, each
+    /// reading its settings back once.
     ///
     /// # Errors
-    /// `ZN-S320` when the connection string is invalid or a connection fails.
+    /// `ZN-S326` when the limits contradict each other or a connection does not get them, `ZN-S320`
+    /// when the connection string is invalid or a connection fails.
     pub async fn connect(config: &DbConfig) -> Result<Self, DbError> {
+        config.check()?;
         let pg = parse_config(&config.url)?;
-        let mut readers = Vec::with_capacity(config.readers.max(1));
-        for _ in 0..config.readers.max(1) {
-            readers.push(Mutex::new(Arc::new(Reader::new(open(&pg).await?))));
+        let point = Opener::new(&pg, config.point, Lane::Point);
+        let mut readers = Vec::with_capacity(config.readers);
+        for _ in 0..config.readers {
+            readers.push(Slot {
+                reader: Mutex::new(Arc::new(Reader::new(point.open().await?))),
+                reopen: Reopen::new(),
+            });
         }
-        // Zero writers would make every `begin` wait forever.
-        let writers = config.writers.max(1);
-        let mut idle = Vec::with_capacity(writers);
-        for _ in 0..writers {
-            idle.push(open(&pg).await?);
+        let write = Arc::new(Leased::new(
+            &pg,
+            Lane::Write,
+            config.writers,
+            config.write,
+            config.waits,
+        ));
+        let range = (config.scanners > 0).then(|| {
+            Arc::new(Leased::new(
+                &pg,
+                Lane::Range,
+                config.scanners,
+                config.range,
+                config.waits,
+            ))
+        });
+        for lane in std::iter::once(&write).chain(range.as_ref()) {
+            let mut opened = Vec::with_capacity(lane.gate.size());
+            while let Some(place) = lane.census.reserve() {
+                opened.push(lane.open_into(place, false).await?);
+            }
+            lane.give_back(opened);
         }
         Ok(Self {
             inner: Arc::new(Inner {
-                config: pg,
                 readers,
                 next: AtomicUsize::new(0),
-                idle: Mutex::new(idle),
-                permits: Arc::new(Semaphore::new(writers)),
-                writers,
+                point,
+                point_counters: Counters::default(),
+                range,
+                write,
             }),
         })
     }
@@ -364,22 +661,28 @@ impl Db {
     /// # Errors
     /// As [`Db::select`].
     pub async fn aggregate(&self, q: &Aggregate) -> Result<Vec<Row>, DbError> {
-        self.run_read(&render::scoped_aggregate(q)?).await
+        let st = render::scoped_aggregate(q)?;
+        self.raw_read(&st, Shape::Range(q.tenant))
+            .await?
+            .iter()
+            .map(decode_row)
+            .collect()
     }
 
-    /// How many write transactions may be open at once (the writer connections, at least one).
+    /// How many write transactions may be open at once (the writer connections).
     #[must_use]
     pub fn writers(&self) -> usize {
-        self.inner.writers
+        self.inner.write.gate.size()
     }
 
-    /// Opens a write transaction for `tenant` on a leased connection; waits while every writer is
-    /// in use.
+    /// Opens a write transaction for `tenant` on a leased connection, on the writers' own bounds;
+    /// waits at most [`Waits::connection`] for a writer, and while the tenant holds its share.
     ///
     /// # Errors
-    /// `ZN-S320` when no connection can be opened, `ZN-S321` when `BEGIN` fails.
+    /// `ZN-S327` when no writer is free within the wait, `ZN-S320` when no connection can be
+    /// opened, `ZN-S321` when `BEGIN` fails.
     pub async fn begin(&self, tenant: TenantId) -> Result<Tx, DbError> {
-        tx::begin(self.inner.clone(), tenant).await
+        self.begin_with(tenant, Opening::default()).await
     }
 
     /// Fails with `ZN-S325` when any idle connection carries a tenant setting outside a transaction.
@@ -389,17 +692,19 @@ impl Db {
     /// `ZN-S325`, or the error of a failed probe.
     pub async fn check_no_session_tenant(&self) -> Result<(), DbError> {
         // Idle writers are taken out while probed, so no transaction starts on one mid-probe.
-        let idle: Vec<Client> = std::mem::take(&mut *lock(&self.inner.idle));
-        let mut result = Ok(());
-        for client in &idle {
-            if result.is_ok() {
-                result = probe(client).await;
+        for lane in std::iter::once(&self.inner.write).chain(self.inner.range.as_ref()) {
+            let idle: Vec<Pooled> = std::mem::take(&mut *lock(&lane.idle));
+            let mut result = Ok(());
+            for client in &idle {
+                if result.is_ok() {
+                    result = probe(client).await;
+                }
             }
+            lane.give_back(idle);
+            result?;
         }
-        self.inner.give_back(idle);
-        result?;
         for slot in &self.inner.readers {
-            let reader = lock(slot).clone();
+            let reader = lock(&slot.reader).clone();
             probe(&reader.client).await?;
         }
         Ok(())
@@ -473,35 +778,68 @@ impl Db {
         }
     }
 
-    /// Runs a scoped read on the next reader and decodes every row.
+    /// Runs a framework read (readiness, the pool role, a time zone) on the next reader and decodes
+    /// every row.
     async fn run_read(&self, st: &Statement) -> Result<Vec<Row>, DbError> {
-        self.raw_read(st, false)
+        self.on_reader(st, false)
             .await?
             .iter()
             .map(decode_row)
             .collect()
     }
 
-    /// Runs a scoped read on the next reader, prepared when it is a `point` lookup; a read is
-    /// idempotent, so a closed connection is reopened (with an empty statement cache) and the read
-    /// retried once.
+    /// Runs a scoped read on its lane: a point read on the next reader, prepared; a range read on a
+    /// leased scanner, or on the next reader, planned per call, when there are no scanners.
     async fn raw_read(
         &self,
         st: &Statement,
-        point: bool,
+        shape: Shape,
+    ) -> Result<Vec<tokio_postgres::Row>, DbError> {
+        match (shape, &self.inner.range) {
+            (Shape::Point, _) => self.on_reader(st, true).await,
+            (Shape::Range(tenant), Some(lane)) => lane.seen(Box::pin(scan(lane, st, tenant)).await),
+            (Shape::Range(_), None) => self.on_reader(st, false).await,
+        }
+    }
+
+    /// Runs a read on the next reader, prepared when `prepare`; a read is idempotent, so a closed
+    /// connection is reopened (with an empty statement cache) and the read retried once.
+    async fn on_reader(
+        &self,
+        st: &Statement,
+        prepare: bool,
     ) -> Result<Vec<tokio_postgres::Row>, DbError> {
         let i = self.inner.next.fetch_add(1, Ordering::Relaxed) % self.inner.readers.len();
         let slot = &self.inner.readers[i];
-        let reader = lock(slot).clone();
+        let counters = &self.inner.point_counters;
+        let _flying = counters.flying();
+        let reader = lock(&slot.reader).clone();
         if !reader.client.is_closed() {
-            match reader.run(st, point).await {
+            match reader.run(st, prepare).await {
                 Err(_) if reader.client.is_closed() => {}
-                done => return done,
+                done => return counters.seen(Lane::Point, done),
             }
         }
-        let fresh = Arc::new(Reader::new(open(&self.inner.config).await?));
-        *lock(slot) = fresh.clone();
-        fresh.run(st, point).await
+        let fresh = self.reopen(slot, &reader).await?;
+        counters.seen(Lane::Point, fresh.run(st, prepare).await)
+    }
+
+    /// The reader of `slot` reopened, once for every caller that found `seen` closed: the first
+    /// opens (or fails fast in the backoff window), the others wait for it, at most the connect
+    /// bound, and use its connection.
+    async fn reopen(&self, slot: &Slot, seen: &Arc<Reader>) -> Result<Arc<Reader>, DbError> {
+        let _one = slot
+            .reopen
+            .hold(self.inner.point.bounded.connect_bound())
+            .await?;
+        let current = lock(&slot.reader).clone();
+        if !Arc::ptr_eq(&current, seen) && !current.client.is_closed() {
+            return Ok(current);
+        }
+        let fresh = Arc::new(Reader::new(self.inner.point.open().await?));
+        self.inner.point_counters.reopened();
+        *lock(&slot.reader) = fresh.clone();
+        Ok(fresh)
     }
 
     /// A screen's read in one statement and one snapshot: the page, its references under their read
@@ -523,20 +861,70 @@ impl Db {
         self.inner
             .readers
             .iter()
-            .map(|slot| lock(slot).prepared())
+            .map(|slot| lock(&slot.reader).prepared())
             .sum()
+    }
+
+    /// Opens a write transaction for `tenant` like [`Db::begin`], with `opening`'s bounds for this
+    /// transaction only, sent in the `BEGIN` text (no statement more).
+    ///
+    /// # Errors
+    /// As [`Db::begin`]; `ZN-S326` for an opening bound above [`MAX_BOUND`].
+    pub async fn begin_with(&self, tenant: TenantId, opening: Opening) -> Result<Tx, DbError> {
+        tx::begin(self.inner.write.clone(), tenant, opening).await
+    }
+
+    /// Waits and in-flight counts per lane, for metrics (rule 20).
+    #[must_use]
+    pub fn lanes(&self) -> LaneStats {
+        let point = &self.inner.point_counters;
+        LaneStats {
+            point: point.snapshot(
+                self.inner.readers.len(),
+                point.in_flight(),
+                self.inner
+                    .readers
+                    .iter()
+                    .filter(|slot| !lock(&slot.reader).client.is_closed())
+                    .count(),
+            ),
+            range: self
+                .inner
+                .range
+                .as_ref()
+                .map_or_else(LaneStat::default, |lane| lane.stat()),
+            write: self.inner.write.stat(),
+        }
     }
 }
 
-impl Inner {
-    /// Returns writer connections to the idle list, closing any beyond `writers` (a lease that found
-    /// the list empty while [`Db::check_no_session_tenant`] held it opened an extra one) and any the
-    /// server already closed.
-    fn give_back(&self, clients: impl IntoIterator<Item = Client>) {
-        let mut idle = lock(&self.idle);
-        for c in clients {
-            if idle.len() < self.writers && !c.is_closed() {
-                idle.push(c);
+/// A range read on a leased scanner, one statement per lease, never pipelined; a scanner the server
+/// closed while idle is reopened and the read tried once more.
+async fn scan(
+    lane: &Arc<Leased>,
+    st: &Statement,
+    tenant: TenantId,
+) -> Result<Vec<tokio_postgres::Row>, DbError> {
+    let _share = lane.gate.acquire(tenant).await?;
+    let mut held = Scan {
+        lane,
+        client: lane.take_idle(),
+    };
+    let mut retried = false;
+    loop {
+        let client = match held.client.take() {
+            Some(c) => c,
+            None => lane.connection().await?,
+        };
+        let client = held.client.insert(client);
+        match run_raw(client, st).await {
+            Err(_) if client.is_closed() && !retried => {
+                held.client = None;
+                retried = true;
+            }
+            done => {
+                held.done();
+                return done;
             }
         }
     }
@@ -549,7 +937,8 @@ mod tests {
     #[test]
     fn config_defaults_and_session_options() {
         let c = DbConfig::new("host=localhost");
-        assert_eq!((c.readers, c.writers), (2, 4));
+        assert_eq!((c.readers, c.writers, c.scanners), (2, 4, 4));
+        assert_eq!(c, DbConfig::requests("host=localhost"));
         let pg = parse_config("host=localhost user=a").ok().map(|e| e.config);
         let pg = pg.as_ref();
         assert_eq!(pg.and_then(Config::get_options), Some("-c TimeZone=UTC"));

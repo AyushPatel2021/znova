@@ -2,7 +2,8 @@
 //! load, the role records and each recompute page is one transaction, tried again from scratch while
 //! it lost a deadlock (`40P01`) or a lock was not granted in time (`55P03`), like the DDL steps
 //! ([`crate::Retry`]). A failed try's transaction rolled back, so the next try starts from what is
-//! committed, with fresh state built inside the try.
+//! committed, with fresh state built inside the try. Every wait between tries is jittered
+//! ([`Retry::wait`]), so processes that failed together do not retry together.
 
 use zn_sql::DbError;
 
@@ -37,7 +38,7 @@ pub(crate) async fn retrying<T>(
     loop {
         match attempt().await {
             Err(e) if again(retry, tried, &e) => {
-                let wait = retry.delay(tried);
+                let wait = retry.wait(tried);
                 tracing::warn!(step, ?wait, error = %e, "deadlocked or locks busy; trying again");
                 tokio::time::sleep(wait).await;
                 tried += 1;

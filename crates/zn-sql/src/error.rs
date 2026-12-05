@@ -2,7 +2,9 @@
 //! `docs/error-codes.md`; messages never contain bound values, so they are safe to log.
 
 use std::fmt;
+use std::time::Duration;
 
+use crate::db::Lane;
 use crate::query::Agg;
 
 /// A query model value that cannot be rendered. Every one of these is a bug in the caller (the engine
@@ -124,6 +126,27 @@ pub enum DbError {
     Render(RenderError),
     /// The connection string's TLS settings are refused or cannot be set up; carries its own code.
     Tls(TlsError),
+    /// `ZN-S326`: the connection limits contradict each other, or the server does not apply what a
+    /// connection asked for at startup (a pooler that drops startup options).
+    Limits(String),
+    /// `ZN-S327`: no connection of the lane was free within the wait.
+    Busy { lane: Lane, waited_ms: u64 },
+    /// `ZN-S328`: the server is older than Postgres 18 (`server_version_num` below 180000, as
+    /// read; `unknown` when it did not answer one).
+    OldServer(String),
+    /// `ZN-S320`: the server ended the transaction or its connection while it was open
+    /// (`idle_in_transaction_session_timeout` `25P03`, `transaction_timeout` `25P04`, or the
+    /// connection was lost mid-transaction); nothing of it was committed. A connection lost at the
+    /// `COMMIT` itself is [`DbError::CommitUnknown`] instead.
+    Ended(String),
+    /// `ZN-S321` with SQLSTATE `55P03`: a read (point or range lane) waited past its `lock_timeout`.
+    /// Reads take only `AccessShareLock`, so this means a schema change holds the table, never that
+    /// another change holds a record.
+    ReadLocked { lane: Lane, message: String },
+    /// `ZN-S329`: the connection was lost, or the server ended the session, after `COMMIT` was sent
+    /// and before its answer came: the transaction may have committed (a session terminated while
+    /// it waited for a synchronous standby has committed locally) or not. Read before repeating it.
+    CommitUnknown(String),
     /// `ZN-S332`: a read whose answer could hold more values than one answer may
     /// ([`crate::query::Read::cells`] above `max`, [`crate::query::MAX_ANSWER_CELLS`]); refused
     /// before anything is sent.
@@ -134,14 +157,18 @@ impl DbError {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Connect(_) => "ZN-S320",
-            Self::Query { .. } => "ZN-S321",
+            Self::Connect(_) | Self::Ended(_) => "ZN-S320",
+            Self::Query { .. } | Self::ReadLocked { .. } => "ZN-S321",
             Self::Decode(_) => "ZN-S322",
             Self::TenantMismatch { .. } => "ZN-S323",
             Self::Runtime(_) => "ZN-S324",
             Self::SessionTenant(_) => "ZN-S325",
             Self::Render(e) => e.code(),
             Self::Tls(e) => e.code(),
+            Self::Limits(_) => "ZN-S326",
+            Self::Busy { .. } => "ZN-S327",
+            Self::OldServer(_) => "ZN-S328",
+            Self::CommitUnknown(_) => "ZN-S329",
             Self::AnswerCells { .. } => "ZN-S332",
         }
     }
@@ -151,10 +178,31 @@ impl DbError {
     pub fn sqlstate(&self) -> Option<&str> {
         match self {
             Self::Query { sqlstate, .. } => sqlstate.as_deref(),
+            Self::ReadLocked { .. } => Some(LOCK_NOT_AVAILABLE),
             _ => None,
         }
     }
+
+    /// How soon a retry may get past this error, for every channel's answer (`Retry-After`): every
+    /// connection busy and a lock wait 1 s, a statement past its bound 2 s; `None` for anything a
+    /// quick retry does not fix.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Busy { .. } | Self::ReadLocked { .. } => Some(Duration::from_secs(1)),
+            _ => match self.sqlstate() {
+                Some(LOCK_NOT_AVAILABLE) => Some(Duration::from_secs(1)),
+                Some(QUERY_CANCELED) => Some(Duration::from_secs(2)),
+                _ => None,
+            },
+        }
+    }
 }
+
+/// `lock_not_available`: a lock wait ran past `lock_timeout`.
+const LOCK_NOT_AVAILABLE: &str = "55P03";
+/// `query_canceled`: a statement ran past `statement_timeout`.
+const QUERY_CANCELED: &str = "57014";
 
 impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -191,6 +239,26 @@ impl fmt::Display for DbError {
                 "the answer could hold {asked} values; one answer holds at most {max}"
             ),
             Self::Render(_) | Self::Tls(_) => Ok(()),
+            Self::Limits(m) => write!(f, "connection limits: {m}"),
+            Self::Busy { lane, waited_ms } => write!(
+                f,
+                "every {lane} connection is busy (waited {waited_ms} ms); retry shortly"
+            ),
+            Self::OldServer(v) => write!(
+                f,
+                "the database server is version {v} (server_version_num); znova needs Postgres 18 \
+                 or later"
+            ),
+            Self::Ended(m) => write!(f, "the transaction was ended: {m}"),
+            Self::ReadLocked { lane, message } => write!(
+                f,
+                "statement failed (55P03) on a {lane}: {message} (a schema change holds the table)"
+            ),
+            Self::CommitUnknown(m) => write!(
+                f,
+                "the connection was lost before the commit was answered, so it may or may not have \
+                 committed: {m}; read before repeating it"
+            ),
         }
     }
 }
@@ -206,6 +274,9 @@ impl From<RenderError> for DbError {
 impl From<tokio_postgres::Error> for DbError {
     fn from(e: tokio_postgres::Error) -> Self {
         match e.as_db_error() {
+            Some(db) if ENDED.contains(&db.code().code()) => {
+                Self::Ended(format!("{} ({})", db.message(), db.code().code()))
+            }
             Some(db) => {
                 let sqlstate = db.code().code();
                 Self::Query {
@@ -223,6 +294,10 @@ impl From<tokio_postgres::Error> for DbError {
         }
     }
 }
+
+/// SQLSTATEs with which the server ends a session holding a transaction: idle in it too long
+/// (`25P03`) or in it too long at all (`25P04`).
+const ENDED: [&str; 2] = ["25P03", "25P04"];
 
 /// The server's message, unless it may echo a bound value: data exceptions (class `22`, e.g.
 /// `invalid input syntax for type numeric: "..."`) get a generic text instead.
@@ -372,9 +447,51 @@ mod tests {
                 asked: 250_001,
                 max: 250_000,
             },
+            DbError::Limits("x".into()),
+            DbError::Busy {
+                lane: Lane::Write,
+                waited_ms: 1000,
+            },
+            DbError::Ended("gone".into()),
+            DbError::OldServer("170004".into()),
+            DbError::CommitUnknown("gone".into()),
+            DbError::ReadLocked {
+                lane: Lane::Range,
+                message: "canceling statement due to lock timeout".into(),
+            },
         ];
         for e in &all {
             assert!(e.to_string().starts_with(e.code()), "{e}");
+        }
+        let read_locked = all.last().map(DbError::sqlstate);
+        assert_eq!(
+            read_locked,
+            Some(Some("55P03")),
+            "retries see it as a lock timeout"
+        );
+        let secs = |e: &DbError| e.retry_after().map(|d| d.as_secs());
+        let failed = |s: &str| DbError::Query {
+            sqlstate: Some(s.to_owned()),
+            constraint: None,
+            message: "x".into(),
+        };
+        assert_eq!(secs(&failed("57014")), Some(2));
+        assert_eq!(secs(&failed("55P03")), Some(1));
+        assert_eq!(all.last().and_then(secs), Some(1));
+        assert_eq!(
+            secs(&DbError::Busy {
+                lane: Lane::Write,
+                waited_ms: 1
+            }),
+            Some(1)
+        );
+        for none in [
+            DbError::CommitUnknown("gone".into()),
+            failed("23505"),
+            DbError::Connect("x".into()),
+            DbError::Ended("x".into()),
+        ] {
+            assert_eq!(secs(&none), None, "{none}");
         }
         assert_eq!(all[1].sqlstate(), Some("23505"));
         assert_eq!(all[2].sqlstate(), None);

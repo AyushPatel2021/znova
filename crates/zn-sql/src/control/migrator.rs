@@ -8,10 +8,8 @@
 
 use std::time::Duration;
 
-use tokio_postgres::Client;
-
 use super::{LEDGER_TABLE, stmt};
-use crate::db::{execute, open, parse_config, run};
+use crate::db::{Bounded, Limits, Owned, execute, parse_config, run};
 use crate::ddl::{
     self, ColumnType, CreateControlTable, DdlOp, DefaultExpr, FrameworkMigration, PrimaryKey,
     TableColumn,
@@ -96,18 +94,23 @@ enum Step {
 
 /// The owner connection that applies framework migrations; one per run, never shared.
 pub struct Migrator {
-    client: Client,
+    client: Owned,
     lock_timeout_ms: u32,
 }
 
 impl Migrator {
-    /// Connects without a statement timeout; every DDL statement run after [`Migrator::lock`] waits at
-    /// most `lock_timeout_ms` for its table locks.
+    /// Connects on the owner bounds ([`Limits::ADMIN`]: idle-in-transaction, client check, the
+    /// settings read back once, the socket closed when the migrator is dropped) but without a
+    /// statement timeout, since a DDL statement such as a concurrent index build may take as long
+    /// as the table needs; every DDL statement run after [`Migrator::lock`] waits at most
+    /// `lock_timeout_ms` for its table locks.
     ///
     /// # Errors
-    /// `ZN-S320`, `ZN-S321`.
+    /// `ZN-S320`, `ZN-S321`, `ZN-S326`, `ZN-S328`.
     pub async fn connect(url: &str, lock_timeout_ms: u32) -> Result<Self, DbError> {
-        let client = open(&parse_config(url)?).await?;
+        let client = Bounded::new(&parse_config(url)?, Limits::ADMIN, "owner")
+            .open()
+            .await?;
         client.batch_execute(NO_STATEMENT_TIMEOUT).await?;
         Ok(Self {
             client,

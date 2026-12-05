@@ -6,9 +6,10 @@
 //! own code and answered with a generic `ZN-H499`, so internals never reach the caller.
 
 use axum::http::StatusCode;
-use axum::http::header::{CONTENT_TYPE, HeaderValue};
+use axum::http::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value as Json};
+use std::time::Duration;
 use zn_engine::compile::CompileError;
 use zn_sql::DbError;
 
@@ -23,6 +24,9 @@ pub struct ApiError {
     pub fix: Option<String>,
     /// One extra member of the body, `(key, value)`: the `violations` of `ZN-H422`.
     pub extra: Option<Box<(&'static str, Json)>>,
+    /// The `Retry-After` of the answer: set from [`DbError::retry_after`], the one source every
+    /// channel uses.
+    pub retry_after: Option<Duration>,
 }
 
 /// The stable codes of this crate.
@@ -55,6 +59,10 @@ pub mod code {
     pub const NOT_A_USER: &str = "ZN-H425";
     pub const INTERNAL: &str = "ZN-H499";
     pub const TENANT_HELD: &str = "ZN-H426";
+    pub const BUSY: &str = "ZN-H452";
+    pub const SLOW: &str = "ZN-H453";
+    pub const LOCKED: &str = "ZN-H454";
+    pub const COMMIT_UNKNOWN: &str = "ZN-H455";
 }
 
 impl ApiError {
@@ -66,6 +74,7 @@ impl ApiError {
             pointer: None,
             fix: None,
             extra: None,
+            retry_after: None,
         }
     }
 
@@ -131,17 +140,108 @@ impl ApiError {
         )
     }
 
-    /// A database failure that no handler expected: `503` when Postgres is unreachable, else `500`.
+    /// A database failure that no handler expected, for every channel (`docs/decisions.md` section
+    /// 8, "Limits per lane"): every connection busy `503 ZN-H452`, a statement past its bound `503
+    /// ZN-H453`, a lock wait past its bound `409 ZN-H454`, the transaction ended by the server `503
+    /// ZN-H419` (as the request deadline), the connection lost before a commit was answered `503
+    /// ZN-H455` (no `Retry-After`: read before repeating), Postgres unreachable `503 ZN-H420`,
+    /// anything else `500`. `Retry-After` comes from [`DbError::retry_after`]. The log line carries
+    /// the lane or SQLSTATE (and the route, from the request's span); the answer never says which
+    /// tenant or which statement.
     #[must_use]
     pub fn db(e: &DbError) -> Self {
+        let mut answer = Self::db_answer(e);
+        answer.retry_after = e.retry_after();
+        answer
+    }
+
+    fn db_answer(e: &DbError) -> Self {
+        let unavailable = || {
+            Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                code::UNAVAILABLE,
+                "the database is unavailable; retry later",
+            )
+        };
         match e {
-            DbError::Connect(_) => {
-                tracing::warn!(error = %e, "database unavailable");
+            DbError::Busy { lane, waited_ms } => {
+                tracing::warn!(
+                    code = code::BUSY,
+                    lane = lane.name(),
+                    waited_ms,
+                    "no connection free"
+                );
                 Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    code::UNAVAILABLE,
-                    "the database is unavailable; retry later",
+                    code::BUSY,
+                    "the database is busy; retry shortly",
                 )
+            }
+            // A read waits only behind a schema change holding its table: busy, not a conflict
+            // over a record.
+            DbError::ReadLocked { lane, .. } => {
+                tracing::warn!(
+                    code = code::BUSY,
+                    lane = lane.name(),
+                    sqlstate = "55P03",
+                    "a read waited past its lock bound behind a schema change"
+                );
+                Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    code::BUSY,
+                    "the database is busy; retry shortly",
+                )
+            }
+            DbError::Query {
+                sqlstate: Some(s), ..
+            } if s == "57014" => {
+                tracing::warn!(code = code::SLOW, sqlstate = %s, "a statement ran past its bound");
+                Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    code::SLOW,
+                    "the database took too long for this request",
+                )
+                .fix("narrow the request (filter, limit), use the capped count, or retry later")
+            }
+            DbError::Query {
+                sqlstate: Some(s), ..
+            } if s == "55P03" => {
+                tracing::warn!(code = code::LOCKED, sqlstate = %s, "a lock wait ran past its bound");
+                Self::new(
+                    StatusCode::CONFLICT,
+                    code::LOCKED,
+                    "another change holds this record; retry shortly",
+                )
+            }
+            DbError::Ended(_) => {
+                tracing::warn!(code = code::TIMEOUT, error = %e, "the server ended the transaction");
+                Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    code::TIMEOUT,
+                    "the request took too long and was stopped",
+                )
+                .fix("narrow the request (filter, limit) or retry later")
+            }
+            DbError::CommitUnknown(_) => {
+                tracing::warn!(
+                    code = code::COMMIT_UNKNOWN,
+                    error = %e,
+                    "the connection was lost before a commit was answered"
+                );
+                Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    code::COMMIT_UNKNOWN,
+                    "the outcome is unknown: the change may or may not have been saved",
+                )
+                .fix("read the record before you repeat the change")
+            }
+            DbError::Connect(_) => {
+                tracing::warn!(error = %e, "database unavailable");
+                unavailable()
+            }
+            DbError::Limits(_) | DbError::OldServer(_) => {
+                tracing::error!(error = %e, "a database connection was refused for its settings");
+                unavailable()
             }
             _ => Self::internal(&e.to_string()),
         }
@@ -183,7 +283,13 @@ pub fn json(status: StatusCode, body: &Json) -> Response {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        json(self.status, &self.body())
+        let mut response = json(self.status, &self.body());
+        if let Some(wait) = self.retry_after {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(wait.as_secs().max(1)));
+        }
+        response
     }
 }
 
@@ -253,5 +359,143 @@ mod tests {
             response.headers().get(CONTENT_TYPE),
             Some(&HeaderValue::from_static("application/json"))
         );
+        assert_eq!(response.headers().get(RETRY_AFTER), None);
+    }
+
+    #[test]
+    fn each_limit_failure_has_its_answer_and_retry_after() {
+        let query = |s: &str| DbError::Query {
+            sqlstate: Some(s.to_owned()),
+            constraint: None,
+            message: "canceling statement due to statement timeout on tenant 41".into(),
+        };
+        let busy = |lane| DbError::Busy {
+            lane,
+            waited_ms: 1000,
+        };
+        let cases = [
+            (
+                busy(zn_sql::Lane::Write),
+                StatusCode::SERVICE_UNAVAILABLE,
+                code::BUSY,
+                Some("1"),
+            ),
+            (
+                busy(zn_sql::Lane::Range),
+                StatusCode::SERVICE_UNAVAILABLE,
+                code::BUSY,
+                Some("1"),
+            ),
+            (
+                query("57014"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                code::SLOW,
+                Some("2"),
+            ),
+            (
+                DbError::ReadLocked {
+                    lane: zn_sql::Lane::Range,
+                    message: "canceling statement due to lock timeout".into(),
+                },
+                StatusCode::SERVICE_UNAVAILABLE,
+                code::BUSY,
+                Some("1"),
+            ),
+            (
+                query("55P03"),
+                StatusCode::CONFLICT,
+                code::LOCKED,
+                Some("1"),
+            ),
+            (
+                DbError::Ended(
+                    "terminating connection due to idle-in-transaction timeout (25P03)".into(),
+                ),
+                StatusCode::SERVICE_UNAVAILABLE,
+                code::TIMEOUT,
+                None,
+            ),
+            (
+                DbError::Ended("connection closed".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                code::TIMEOUT,
+                None,
+            ),
+            (
+                DbError::CommitUnknown("connection closed".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                code::COMMIT_UNKNOWN,
+                None,
+            ),
+            (
+                DbError::Limits("the write lane asked for statement_timeout = 5000 ms".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                code::UNAVAILABLE,
+                None,
+            ),
+            (
+                DbError::OldServer("170004".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                code::UNAVAILABLE,
+                None,
+            ),
+            (
+                query("23505"),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                code::INTERNAL,
+                None,
+            ),
+        ];
+        for (e, status, code, retry) in cases {
+            let answer = ApiError::db(&e);
+            assert_eq!((answer.status, answer.code), (status, code), "{e}");
+            // The answer never names a tenant, a statement or a setting (rule 19).
+            for hidden in ["41", "tenant", "statement_timeout", "5000", "SELECT"] {
+                assert!(!answer.message.contains(hidden), "{}", answer.message);
+            }
+            let response = answer.into_response();
+            assert_eq!(
+                response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .map(HeaderValue::as_bytes),
+                retry.map(str::as_bytes),
+                "{e}"
+            );
+        }
+        assert_eq!(ApiError::no_record(1).retry_after, None);
+    }
+
+    #[test]
+    fn every_channel_sees_the_same_retry_after() {
+        let query = |s: &str| DbError::Query {
+            sqlstate: Some(s.to_owned()),
+            constraint: None,
+            message: "x".into(),
+        };
+        // Every channel sees the same wait: the answer's header agrees with `DbError::retry_after`,
+        // which zn-auth's answers use.
+        for e in [
+            query("57014"),
+            query("55P03"),
+            DbError::Busy {
+                lane: zn_sql::Lane::Write,
+                waited_ms: 1,
+            },
+            DbError::ReadLocked {
+                lane: zn_sql::Lane::Point,
+                message: "x".into(),
+            },
+            DbError::CommitUnknown("x".into()),
+        ] {
+            let response = ApiError::db(&e).into_response();
+            let header = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|h| h.to_str().ok())
+                .map(str::to_owned);
+            let shared = e.retry_after().map(|d| d.as_secs().to_string());
+            assert_eq!(header, shared, "{e}");
+        }
     }
 }

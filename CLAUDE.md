@@ -143,7 +143,16 @@ Enforced now:
   12 (`TcpStream::connect`, `lookup_host`, `to_socket_addrs`, `TcpSocket`, `UdpSocket`, `hyper::client`,
   `hyper_util::client` and `reqwest` only in `crates/zn-egress`, scanned the same way), and test-only
   switches (zn-sql's `admin` and `meter` features only in dev-dependencies or through zn-testkit, never
-  in the root `[workspace.dependencies]`, and zn-testkit only ever a dev-dependency).
+  in the root `[workspace.dependencies]`, and zn-testkit only ever a dev-dependency), and connection
+  limits (outside tests, `src/` of every crate but zn-testkit: no path to `DbConfig::new`,
+  `Control::connect` or `Admin::connect`, called or not, raw (`r#new`), qualified (`<DbConfig>::`,
+  with a path prefix or `as Trait`) or through an alias (`as`, `type`, generic `type`) declared in any
+  file; no raw `open_owned` outside zn-sql's bounded paths and no tokio-postgres `connect` outside
+  `db.rs`; nested comments are blanked and a test module whose braces never close is an error; out
+  of scope are paths built by a macro and `Self::new` inside an `impl ... for DbConfig` (an
+  extension trait on the foreign type). Pools come from
+  `DbConfig::requests|jobs|install` or a literal, connections from `connect_with`, so a lane without
+  server-side bounds cannot be added unnoticed; decisions 8).
 - Modules (CI): every module in `modules/` builds with `zn-build --frozen` and matches its committed
   `dist/`; `zn check` passes over all of them (`crates/zn-engine/tests/modules.rs`, and through the
   `zn` CLI in `crates/zn-cli/tests/modules.rs`), and so does `zn test` (every module's logic tests in
@@ -180,7 +189,16 @@ pnpm build:modules [--frozen]                    rebuild every module in modules
                                                  no diff allowed)
 cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL,
                                                  ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH
-                                                 (+ optional, zn_server::config::Config)
+                                                 (+ optional, zn_server::config::Config; database
+                                                 lanes, decisions 8 "Limits per lane":
+                                                 ZN_DB_READERS 2, ZN_DB_WRITERS 4, ZN_DB_SCANNERS 4,
+                                                 ZN_DB_WAIT_MS 1000, ZN_DB_PER_TENANT (lane - 1),
+                                                 ZN_DB_POINT_STATEMENT_TIMEOUT_MS 2000,
+                                                 ZN_DB_RANGE_STATEMENT_TIMEOUT_MS 8000,
+                                                 ZN_DB_STATEMENT_TIMEOUT_MS 5000,
+                                                 ZN_DB_LOCK_TIMEOUT_MS 2000,
+                                                 ZN_DB_IDLE_IN_TRANSACTION_MS 15000,
+                                                 ZN_DB_TRANSACTION_TIMEOUT_MS 12000)
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
                                                  tenant create|token, serve (zn help;

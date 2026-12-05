@@ -23,20 +23,20 @@ use std::task::Poll;
 
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::Type;
-use tokio_postgres::{Client, Row as PgRow, Statement as Prepared};
+use tokio_postgres::{Row as PgRow, Statement as Prepared};
 
-use super::{lock, text_params};
+use super::{Owned, lock, text_params};
 use crate::error::DbError;
 use crate::meter;
 use crate::param::texts;
-use crate::query::{CmpOp, Cond, Select, Statement};
+use crate::query::{CmpOp, Cond, Select, Statement, TenantId};
 
 /// Most statements one reader connection keeps prepared.
 pub const CAPACITY: usize = 256;
 
 /// One reader connection and the statements prepared on it.
 pub(crate) struct Reader {
-    pub(crate) client: Client,
+    pub(crate) client: Owned,
     cache: Mutex<Cache<Prepared>>,
 }
 
@@ -87,7 +87,7 @@ impl<T: Clone> Cache<T> {
 }
 
 impl Reader {
-    pub(crate) fn new(client: Client) -> Self {
+    pub(crate) fn new(client: Owned) -> Self {
         Self {
             client,
             cache: Mutex::new(Cache::default()),
@@ -173,9 +173,26 @@ async fn both<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
     .await
 }
 
-/// Whether `q` picks its rows by id at the top of its filter: `<root>.id = v`, or `<root>.id IN
-/// (...)`, alone or as one part of a top-level `And`.
-pub(crate) fn is_point(q: &Select) -> bool {
+/// Which lane a read runs on: a point lookup on the shared readers (prepared), or a range read on a
+/// leased scanner, for the read's tenant (its share of the scanners).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shape {
+    Point,
+    Range(TenantId),
+}
+
+/// The shape of `q`: [`Shape::Point`] when it picks its rows by id at the top of its filter
+/// (`<root>.id = v`, or `<root>.id IN (...)`, alone or as one part of a top-level `And`), else a
+/// range read.
+pub(crate) fn is_point(q: &Select) -> Shape {
+    if by_id(q) {
+        Shape::Point
+    } else {
+        Shape::Range(q.tenant)
+    }
+}
+
+fn by_id(q: &Select) -> bool {
     let by_id = |c: &Cond| match c {
         Cond::Cmp {
             col, op: CmpOp::Eq, ..
@@ -203,7 +220,7 @@ pub(crate) fn is_point(q: &Select) -> bool {
 mod tests {
     use super::*;
     use crate::ident::Ident;
-    use crate::query::{Col, TableRef, TenantId, Value};
+    use crate::query::{Col, TableRef, Value};
 
     fn id(s: &str) -> Ident {
         Ident::new(s).unwrap_or_else(|e| panic!("{e}"))
@@ -262,7 +279,7 @@ mod tests {
                 Cond::True,
             ]),
         ] {
-            assert!(is_point(&sel(point.clone())), "{point:?}");
+            assert_eq!(is_point(&sel(point.clone())), Shape::Point, "{point:?}");
         }
         for range in [
             Cond::True,
@@ -274,7 +291,11 @@ mod tests {
             Cond::Not(Box::new(on("t0", "id", CmpOp::Eq))),
             Cond::And(vec![scope]),
         ] {
-            assert!(!is_point(&sel(range.clone())), "{range:?}");
+            assert_eq!(
+                is_point(&sel(range.clone())),
+                Shape::Range(TenantId(1)),
+                "{range:?}"
+            );
         }
     }
 
@@ -315,7 +336,7 @@ mod tests {
     }
 
     /// A connection to the test server's maintenance database (the same settings `zn-testkit` uses).
-    async fn connect() -> Client {
+    async fn connect() -> Owned {
         let var = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_owned());
         let url = format!(
             "host={} port={} user={} dbname=postgres",
@@ -323,7 +344,7 @@ mod tests {
             var("ZN_TEST_PG_PORT", "54318"),
             var("ZN_TEST_PG_OWNER", "znova"),
         );
-        match super::super::open(
+        match super::super::open_owned(
             &super::super::parse_config(&url).unwrap_or_else(|e| panic!("{e}")),
         )
         .await

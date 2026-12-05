@@ -8,6 +8,8 @@ services:
       POSTGRES_USER: znova
       POSTGRES_DB: znova
       POSTGRES_HOST_AUTH_METHOD: trust
+    # Test databases hold 7 connections each and tests run in parallel (as in CI).
+    command: ["postgres", "-c", "max_connections=300"]
     ports: ["127.0.0.1:54318:5432"]
     volumes:
       - pgdata:/var/lib/postgresql

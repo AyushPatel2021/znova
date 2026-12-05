@@ -51,9 +51,11 @@ pub struct Retry {
 }
 
 impl Retry {
-    /// Ten tries over about half a minute, like the framework-migration runner.
+    /// The first try and five retries (`docs/decisions.md` section 8: DDL waits 3 s for its locks
+    /// and retries with jitter, since a long wait in the lock queue blocks every reader behind it),
+    /// like the framework-migration runner.
     pub const DEFAULT: Self = Self {
-        attempts: 10,
+        attempts: 6,
         first_delay: Duration::from_millis(250),
         max_delay: Duration::from_secs(5),
     };
@@ -72,6 +74,17 @@ impl Retry {
     pub fn again(&self, tried: u32, error: &DbError) -> bool {
         tried.saturating_add(1) < self.attempts
             && error.sqlstate().is_some_and(|s| RETRIED.contains(&s))
+    }
+
+    /// The wait to sleep after failed try number `n` (from 0): [`Retry::delay`] spread with equal
+    /// jitter, half of it plus a uniform share of the other half, so processes that failed together
+    /// do not retry together and the pause never collapses to nothing. Every runner of DDL, data
+    /// steps and framework migrations sleeps this.
+    #[must_use]
+    pub fn wait(&self, n: u32) -> Duration {
+        let delay = self.delay(n);
+        let half = delay / 2;
+        half + zn_sql::db::jitter(delay.saturating_sub(half))
     }
 }
 
@@ -353,7 +366,7 @@ async fn apply(m: &Migrator, step: &Step, retry: Retry) -> Result<bool, InstallE
         match m.apply_op(&step.op).await {
             Ok(ran) => return Ok(ran),
             Err(error) if retry.again(tried, &error) => {
-                let wait = retry.delay(tried);
+                let wait = retry.wait(tried);
                 tracing::warn!(step = %step.note(), ?wait, %error, "tables busy or deadlocked; trying again");
                 tokio::time::sleep(wait).await;
                 tried += 1;
@@ -433,6 +446,29 @@ mod tests {
             constraint: None,
             message: "x".into(),
         }
+    }
+
+    #[test]
+    fn waits_are_jittered_between_half_and_all_of_the_delay() {
+        let r = Retry::DEFAULT;
+        for n in [0, 1, 3, 40] {
+            let delay = r.delay(n);
+            let draws: Vec<Duration> = (0..200).map(|_| r.wait(n)).collect();
+            assert!(
+                draws.iter().all(|d| *d >= delay / 2 && *d <= delay),
+                "{n}: {draws:?}"
+            );
+            assert!(
+                draws.windows(2).any(|w| w[0] != w[1]),
+                "{n}: spread, not constant"
+            );
+        }
+        let none = Retry {
+            first_delay: Duration::ZERO,
+            ..Retry::DEFAULT
+        };
+        assert_eq!(none.wait(0), Duration::ZERO);
+        assert_eq!(Retry::DEFAULT.attempts, 6, "the first try and five retries");
     }
 
     #[test]

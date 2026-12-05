@@ -1,4 +1,4 @@
-SET lock_timeout = '2000ms';
+SET lock_timeout = '3000ms';
 
 -- contract R0 demo:entry.due: default removed
 ALTER TABLE "demo_item" ALTER COLUMN "due" DROP DEFAULT;

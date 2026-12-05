@@ -118,12 +118,7 @@ async fn a_job_stuck_in_a_statement_is_cut_off_at_its_lease_end() -> common::Res
 async fn waiting_for_a_connection_counts_against_the_lease() -> common::Result {
     let t = database().await?;
     // One writer shared by two workers; a batch of 2 is capped at it.
-    let one = Db::connect(&DbConfig {
-        url: t.app_url().to_owned(),
-        readers: 1,
-        writers: 1,
-    })
-    .await?;
+    let one = Db::connect(&DbConfig::jobs(t.app_url(), 1)).await?;
     let first = add(
         &one,
         &NewJob::new("hold", nothing(), RunAs::Role("test:worker".into())),

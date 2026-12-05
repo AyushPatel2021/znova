@@ -222,14 +222,25 @@ async fn rollback_and_drop_both_discard() -> Result {
 }
 
 #[tokio::test]
-async fn zero_writers_still_allow_one_transaction() -> Result {
+async fn a_lane_without_connections_is_refused_not_widened() -> Result {
     let t = TestDb::new("sql", &setup()).await?;
-    let mut config = DbConfig::new(t.app_url());
-    config.readers = 0;
-    config.writers = 0;
-    let db = Db::connect(&config).await?;
+    for (readers, writers) in [(0, 4), (2, 0)] {
+        let mut config = DbConfig::new(t.app_url());
+        config.readers = readers;
+        config.writers = writers;
+        let refused = Db::connect(&config).await.err().map(|e| e.code());
+        assert_eq!(
+            refused,
+            Some("ZN-S326"),
+            "{readers} readers, {writers} writers"
+        );
+    }
+    let mut one = DbConfig::new(t.app_url());
+    one.readers = 1;
+    one.writers = 1;
+    let db = Db::connect(&one).await?;
     let tx = db.begin(TenantId(1)).await?;
-    tx.insert(&insert(1, &["zero@a"])).await?;
+    tx.insert(&insert(1, &["one@a"])).await?;
     tx.commit().await?;
     assert_eq!(emails(&db, 1).await?.len(), 4);
     Ok(())
@@ -289,6 +300,7 @@ async fn idle_writers_never_exceed_the_configured_count() -> Result {
     let mut config = DbConfig::new(format!("{} application_name=capcheck", t.app_url()));
     config.readers = 1;
     config.writers = 1;
+    config.scanners = 0;
     let db = Db::connect(&config).await?;
     // The check holds the idle writer while the lease finds none and opens an extra connection.
     let (checked, tx) = tokio::join!(db.check_no_session_tenant(), db.begin(TenantId(1)));

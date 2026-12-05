@@ -786,7 +786,8 @@ only wake a worker sooner.
   `--retire <model id>` confirms. Every copy of the owner's lockfile on the module path must agree.
 - Drops are soft: retire first, archive values for 30 days, purge only in an explicit, human-approved step.
 - Every release is expand, then backfill, then contract. Release N works against schema N-1 and N.
-  `lock_timeout` 2 s with retry, `CONCURRENTLY`, `NOT VALID` then `VALIDATE`, no in-place type changes.
+  `lock_timeout` 3 s with five retries and jitter (section 8 "Limits per lane"), `CONCURRENTLY`, `NOT VALID`
+  then `VALIDATE`, no in-place type changes.
 - Data migrations are keyset-batched, resumable and idempotent; CI fails one whose second run changes a row.
 - Backfills and data migrations run per tenant with an explicit transaction-local tenant setting, as a
   role without `BYPASSRLS`. Owning a table does not bypass `FORCE ROW LEVEL SECURITY` (only a
@@ -1081,8 +1082,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   transaction; one holding a concurrent index runs op by op and records itself last, and a retry
   skips the ops already in place (from the catalog) and drops an index a failed concurrent build left
   `INVALID` before building it again. The migration connection has no statement timeout; an entry
-  that cannot get its table locks within the `lock_timeout` (`55P03`) is tried again with backoff
-  (ten tries over about half a minute), so busy tables never queue every request behind one DDL.
+  that cannot get its table locks within the `lock_timeout` (`55P03`) is tried again with jittered
+  backoff (the first try and five retries, about half a minute), so busy tables never queue every
+  request behind one DDL.
 - **Three connections, three roles:** the owner (`ZN_ADMIN_DATABASE_URL`) only runs framework
   migrations; the control role (`ZN_CONTROL_DATABASE_URL`, `ZN_CONTROL_ROLE`, `zn_control` by
   default) holds the control tables and serves host lookups, tenant management and readiness; the
@@ -1519,6 +1521,119 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   readers connect to Postgres directly, or through PgBouncer 1.21 or later in transaction mode with
   `max_prepared_statements` above zero (it then keeps protocol-level prepared statements per client);
   any other pooler turns every hit into a `26000` and a re-prepare, which is correct but slower.
+- **Limits per lane** (2026-12-02, contract C3; audit 1.4, 3.1-3.4, audit2 rank 3). Every connection
+  carries server-side bounds set at connect as startup options (`-c statement_timeout=... -c
+  lock_timeout=... -c idle_in_transaction_session_timeout=... -c transaction_timeout=... -c
+  client_connection_check_interval=...`, `zn_sql::Limits`), so they cost no round trip and come after
+  any options in the connection string (a URL cannot loosen them). A connection reads the five back
+  once when it opens, with `server_version_num` in the same statement, before its first use (never per
+  request, not counted by the meter, like the startup exchange): another value is `ZN-S326`, a server
+  older than Postgres 18 `ZN-S328` (one of 16 or older already refuses `transaction_timeout` at startup,
+  `42704`, answered as `ZN-S328` too). **PgBouncer**: a pooler in transaction mode does not forward
+  startup options per client, so the readback refuses it; with PgBouncer 1.21 or later set the five in
+  its `connect_query` (beside the prepared-statement requirement above). `transaction_timeout=0` is
+  sent explicitly where it is off, so a role or database default cannot switch it on.
+  **Lanes** of the request pool (`DbConfig::requests`): 2 shared point readers, 4 leased range
+  scanners, 4 leased writers. A read the root filter picks by id (`t0.id = $n`, `= ANY($n)`) is a point
+  read on the readers, pipelined and prepared; every other read (searches, lists, counts, groups,
+  exact counts) runs on a scanner, one statement per lease, never pipelined, so one heavy list read
+  never sits in front of form reads (head of line). With `scanners = 0` range reads share the readers
+  as before. **Shared readers are never cancelled**: a `CancelRequest` cancels whatever the backend runs
+  at that moment, which on a pipelined connection may be another request's read; their bound is
+  `statement_timeout` (2 s) and their statements are primary-key probes, so a wait behind one is
+  bounded too. **Cancellation of abandoned work** is by closing the socket: a dropped `Tx` or range
+  read aborts its connection's driver task, which closes the socket even with a statement in flight
+  (tokio-postgres alone keeps it open until the server answers), and `client_connection_check_interval`
+  makes the backend notice within about a second and stop (rolling back). No `CancelRequest`: it needs a
+  new TCP and TLS connection per cancel, the wrong cost under a burst of timeouts. The lane then reopens
+  the connection in the background, only while it has room: a census per leased lane counts the
+  connections that exist or are being opened (idle, leased, refilling) and never passes the lane size,
+  so a storm of dropped leases opens at most the lane size at once, and a lease that finds no idle
+  connection and no room waits for the refill in flight; waiting and opening share one deadline, the
+  connect bound, so a lease never takes longer than that to get a connection. On the server, a
+  dropped lease's backend lives on until its client check notices (about a second), so under a storm
+  of disconnects the database briefly sees more sessions than the lanes hold; that is the price of
+  cancelling by closing. The client check is Linux-only in Postgres; a server that refuses it gets the
+  connection without it and one warning per lane.
+  **Defaults** (each a named constant in `zn_sql::db`, operator-movable ones as `ZN_DB_*` settings):
+
+  | | point readers | range scanners | request writers | job writers | install | control | owner (DDL) |
+  |---|---|---|---|---|---|---|---|
+  | `statement_timeout` | 2 s | 8 s | 5 s | 30 s (a kind's own by `Opening`) | 10 min | 5 s | 10 min (off on the `Migrator`: a DDL statement such as a concurrent index build takes as long as its table needs) |
+  | `lock_timeout` | 1 s | 1 s | 2 s | 5 s | 5 s | 2 s | 3 s, five retries with jitter |
+  | `idle_in_transaction` | (15 s, unused) | (15 s, unused) | 15 s | 60 s | 60 s | 30 s | 60 s |
+  | `transaction_timeout` | off | off | 12 s | 295 s (the 300 s lease less 5 s) | off | 10 s | off |
+  | `client_check` | 1 s | 1 s | 1 s | 1 s | 5 s | 1 s | 5 s |
+  | connection wait | none (shared) | 1 s | 1 s | 30 s (the worker caps its batch) | 60 s | none | none |
+  | per tenant | none | scanners - 1 | writers - 1 | writers - 1 | writers - 1 | none | none |
+
+  Why: the request deadline is 10 s, so a range statement (8 s) and a write (5 s per statement, 12 s
+  for the whole transaction as the backstop of a leaked `Tx`) end at or just after it; a row held over
+  2 s by another writer is a `409` to retry, not a reason to hold a connection; reads take
+  `AccessShareLock` only, so their 1 s lock wait bites exactly when DDL holds the table and the read
+  fails fast instead of queueing behind the migration; an `ACCESS EXCLUSIVE` request waiting in the
+  lock queue blocks every reader that arrives after it, so DDL waits 3 s and retries rather than waits
+  long. `DbConfig::check` (at `Db::connect`) refuses contradictions with `ZN-S326`: a lane of no
+  connections or over 256, a bound under 1 ms or over Postgres's maximum, a `transaction_timeout` on
+  readers or scanners (it would end a shared connection under its pipelined reads), a range bound
+  under the point one, a per-tenant share of 0 or of a whole lane of two or more; the server also
+  checks the request pool against `ZN_REQUEST_TIMEOUT_MS` (each statement bound under it, the
+  writers' `transaction_timeout` at least it) and the job pool against the lease (its
+  `transaction_timeout` under it). `Opening` raises the statement or lock bound for one transaction
+  in the `BEGIN` text (`set_config(.., true)` in the `SELECT` that already sets the tenant: no
+  statement more; never under 1 ms, which would switch it off); the job worker moves to it in F1,
+  one statement fewer per job. `Admin::connect` stays unbounded because test setup waits on advisory
+  locks by design; everything else connects with explicit limits (`DbConfig::requests|jobs|install`,
+  `Control::connect_with`, `Admin::connect_with`, and `Migrator::connect`, which opens on the owner
+  bounds and then switches `statement_timeout` off; the `tools/check_repo.py` limits gate also
+  refuses aliases of the unbounded constructors and any raw `open_owned` outside the bounded paths).
+  **Waits and fair share** (load shedding, audit 3.2 and 3.4): a lease of a writer or scanner waits at
+  most `Waits::connection`, then `ZN-S327`; a tenant already holding its share (`Waits::per_tenant`,
+  one less than the lane) waits for one of its own to come back, holding nothing meanwhile, so it
+  never takes the last free connection; the others queue first come, first served. A returned
+  connection wakes only its own tenant's waiters (one wake per waiting tenant), never every waiter of
+  the lane. The share map holds only tenants holding a connection (at most the lane size), the wake
+  map only tenants with a caller waiting (each wait is bounded); an entry goes at zero.
+  **Reconnect** (audit 3.3): a reader found closed is reopened by one caller at a time (a mutex around
+  the reopen); the others wait for it, at most the connect bound, and use its connection; a failed open
+  backs the lane off 100 ms doubling to 5 s with full jitter, and callers in that window fail fast with
+  `ZN-S320` (the breaker on the database link). Opens that fail together count once: only an open
+  started after the last counted failure doubles the wait. Retries of DDL, data steps and framework
+  migrations all sleep `Retry::wait`: the backoff delay with equal jitter (half fixed, half random).
+  **Answers** (`zn_server::error::ApiError::db`, the one mapping for the record API, actions and every
+  channel built on them): `57014` `503 ZN-H453` `Retry-After: 2` with the fix to narrow the request or
+  use the capped count; `55P03` on a writer `409 ZN-H454` `Retry-After: 1` (another change holds the
+  record); `55P03` on a reader or scanner (`DbError::ReadLocked`: a read takes no row lock, so a schema
+  change holds its table) and `ZN-S327` `503 ZN-H452` `Retry-After: 1` (busy, not a conflict over a
+  record); the transaction ended by the server (`25P03`, `25P04`, `57P01`-`57P03`, the connection
+  lost inside it or at `ROLLBACK`: `DbError::Ended`, `ZN-S320`, nothing committed) `503 ZN-H419` like
+  the request deadline. **A lost `COMMIT`** (the connection closed, a fatal answer or a terminated
+  session after `COMMIT` was sent and before its answer) is `DbError::CommitUnknown`, `ZN-S329`,
+  answered `503 ZN-H455` with no `Retry-After` and the fix "read before you repeat": the outcome is
+  unknown (a session terminated while it waits for a synchronous standby has already committed
+  locally), so "nothing committed, retry" would let a client create a record twice. Only an
+  idle-in-transaction end (`25P03`, before the `COMMIT` was read) stays `Ended`. Until requests carry
+  an idempotency key (notes/handoff/owner-questions.md, question 4) the client reads first. `Tx::commit` runs the `COMMIT` in a task of its own, so a request cut off by its deadline (or any cancelled caller) never cuts it short: it runs to its answer, the connection goes back to the lane and the outcome is logged; the deadline middleware runs each request under a `CommitWatch`, and a request past its deadline after its `COMMIT` was sent answers `503 ZN-H455`, not `ZN-H419`. A `COMMIT`
+  the server refuses on a healthy session (a deferred constraint, `40001`) is passed on as `ZN-S321`
+  and the connection goes back to the lane. A `BEGIN` that meets a dead idle connection drops it
+  first, so its place is free for the new one even on a full lane. The wait comes from one place,
+  `DbError::retry_after`, which `ApiError::db` copies into its `Retry-After` and the sign-in routes of zn-auth
+  (their own `503 ZN-A512`) use for their `Retry-After` too. The answer never names a tenant or a statement; the log line carries the
+  lane and SQLSTATE (zn-sql logs each statement or lock timeout with its lane) and the route (each API
+  request runs in a span with its declared path). **Metrics** (rule 20): `Db::lanes` gives per lane
+  the size, connections in use, connections open (`open`: on a leased lane those open or opening,
+  the census; on the readers those the server has not closed), waits and their total
+  (`lane_wait_seconds`), refusals, statement and lock timeouts (`statement_timeouts_total`) and
+  reopens; the lane is their only label (never the
+  tenant, never the route: per-route numbers come from the error counters of the observability work,
+  which also brings the exporter).
+  **Connections per process** (owner question 3, accepted 2026-12-02 on the lead's recommendation): 2
+  readers + 4 scanners + 4 writers + the job pool's 1 reader and 2 writers = 13, plus one control
+  connection and, at startup only, the owner connection and the install pool (1 + 2, closed once the
+  modules are installed). Plan `max_connections` as 13 x processes + 3 x processes starting at once +
+  the superuser reserve; a PgBouncer in front changes the count it sees, not the per-process lanes.
+  Tests: each zn-testkit database holds 7 (1 reader, 3 scanners, 3 writers, so the suites run the real
+  range routing), and the development and CI servers run with `max_connections = 300`.
 
 ## 9. Repository
 
@@ -1602,9 +1717,9 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Pub/Sub | one event, many listeners | transactional outbox and change log to NATS JetStream (stack table) feeding caches, realtime, search and webhooks | planned (the change-log work first, NATS later) |
 | Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers | planned |
 | WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9) | planned |
-| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); per-user and per-tenant limits on expensive calls and fair shares (rule 18, audit 4.2) | partly |
+| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2) | partly |
 | API gateway | one entry point for all services | `zn-server`: host routing, tenant admission, auth, records and actions; files, AI and MCP join behind it | partly |
-| Circuit breaker | one failing service breaks the rest | per outbound destination in `zn-egress` (mail, webhooks, AI, object storage): open after repeated failures, back off | planned |
+| Circuit breaker | one failing service breaks the rest | the database link: a failed reopen backs the lane off with jitter and callers fail fast (built, section 8 "Limits per lane"); per outbound destination in `zn-egress` (mail, webhooks, AI, object storage): open after repeated failures, back off | partly |
 | Replication | a server dies and data must survive | Postgres streaming replication and point-in-time recovery; files replicated by the object store; restore tested | planned (operations) |
 | Leader election | pick one leader among servers | Postgres advisory locks: migrations (control/migrator.rs), schedule ticks per tenant (zn-jobs schedule.rs), install apply | built |
 | CAP theorem | the network splits: consistent or available | business data chooses consistency (a partitioned primary refuses writes); availability from replicas and the client cache, never conflicting writes | design rule |
@@ -1615,4 +1730,4 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Search index | full-text search over large data | Postgres pg_textsearch and pg_trgm, pgvector for meaning (stack table); an external engine only as a rebuildable projection | planned |
 | Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check | planned |
 | Idempotency key | a retried request must not act twice | job keys (built); `Idempotency-Key` on API writes and actions, and on every webhook and mail send (planned) | partly |
-| Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built) | partly |
+| Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported with the observability work | partly |

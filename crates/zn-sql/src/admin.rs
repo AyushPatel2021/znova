@@ -10,9 +10,9 @@
 
 use std::fmt::Write as _;
 
-use tokio_postgres::Client;
+use crate::db::Owned;
 
-use crate::db::{execute, open, parse_config, run};
+use crate::db::{Bounded, Limits, execute, open_owned, parse_config, run};
 use crate::error::DbError;
 use crate::ident::Ident;
 use crate::query::{Statement, Value};
@@ -31,7 +31,7 @@ const STAMP: &str = "zn-stamp:";
 
 /// An owner connection to one database.
 pub struct Admin {
-    client: Client,
+    client: Owned,
 }
 
 fn stmt(sql: impl Into<String>, params: Vec<Value>) -> Statement {
@@ -42,12 +42,17 @@ fn stmt(sql: impl Into<String>, params: Vec<Value>) -> Statement {
 }
 
 impl Admin {
+    /// An owner connection without server-side bounds, for test setup: it waits on advisory locks
+    /// (template databases are built one at a time) as long as they are held. Anything else uses
+    /// [`Admin::connect_with`] and [`Limits::ADMIN`] (`tools/check_repo.py` refuses `connect`
+    /// outside tests).
+    ///
     /// # Errors
     /// `ZN-S320` when the string is invalid or the server cannot be reached.
     pub async fn connect(url: &str) -> Result<Self, DbError> {
         let config = parse_config(url)?;
         Ok(Self {
-            client: open(&config).await?,
+            client: open_owned(&config).await?,
         })
     }
 
@@ -261,5 +266,19 @@ impl Admin {
         )
         .await
         .map(drop)
+    }
+
+    /// Opens an owner connection with `limits` as its server-side bounds (startup options, read back
+    /// once).
+    ///
+    /// # Errors
+    /// `ZN-S326` when the limits are invalid or the server does not apply them, `ZN-S320` when the
+    /// string is invalid or the server cannot be reached.
+    pub async fn connect_with(url: &str, limits: Limits) -> Result<Self, DbError> {
+        limits.check("owner")?;
+        let config = Bounded::new(&parse_config(url)?, limits, "owner");
+        Ok(Self {
+            client: config.open().await?,
+        })
     }
 }

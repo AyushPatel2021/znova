@@ -84,6 +84,15 @@ pub fn error_response(e: &AuthError) -> Response {
             .headers_mut()
             .insert(RETRY_AFTER, HeaderValue::from(secs));
     }
+    // A database limit that bit (every connection busy, a statement or lock wait past its bound)
+    // says when to retry like every other channel (`DbError::retry_after`, decisions 8).
+    if let AuthError::Database(db) = e
+        && let Some(wait) = db.retry_after()
+    {
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from(wait.as_secs().max(1)));
+    }
     if matches!(e, AuthError::NotSignedIn) {
         set_cookie(&mut response, &token::clear_cookie());
     }

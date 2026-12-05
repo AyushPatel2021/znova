@@ -6,8 +6,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use zn_sql::Ident;
 use zn_sql::ddl::AppRole;
+use zn_sql::{DbConfig, Ident, Waits};
 
 /// `ZN-H430`: a setting is missing or malformed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +45,28 @@ pub struct Config {
     /// `ZN_DB_READERS` (2) and `ZN_DB_WRITERS` (4): connections of the request pool.
     pub readers: usize,
     pub writers: usize,
+    /// `ZN_DB_SCANNERS` (4): leased connections of the request pool for range reads (searches,
+    /// lists, counts, groups); 0 runs them on the readers.
+    pub scanners: usize,
+    /// `ZN_DB_WAIT_MS` (1000): most time a request waits for a writer or scanner (then `503
+    /// ZN-H452`).
+    pub db_wait: Duration,
+    /// `ZN_DB_PER_TENANT`: most writers (and scanners) one tenant holds at once; by default one
+    /// less than the smaller of the two lanes, at least 1.
+    pub per_tenant: usize,
+    /// `ZN_DB_POINT_STATEMENT_TIMEOUT_MS` (2000): `statement_timeout` of the point readers.
+    pub point_statement: Duration,
+    /// `ZN_DB_RANGE_STATEMENT_TIMEOUT_MS` (8000): `statement_timeout` of the range scanners.
+    pub range_statement: Duration,
+    /// `ZN_DB_STATEMENT_TIMEOUT_MS` (5000): `statement_timeout` of the request writers.
+    pub write_statement: Duration,
+    /// `ZN_DB_LOCK_TIMEOUT_MS` (2000): `lock_timeout` of the request writers (then `409 ZN-H454`).
+    pub write_lock: Duration,
+    /// `ZN_DB_IDLE_IN_TRANSACTION_MS` (15000): `idle_in_transaction_session_timeout` of the writers.
+    pub write_idle: Duration,
+    /// `ZN_DB_TRANSACTION_TIMEOUT_MS` (12000): `transaction_timeout` of the writers, the backstop
+    /// for a leaked transaction (at least `ZN_REQUEST_TIMEOUT_MS`).
+    pub write_transaction: Duration,
     /// `ZN_REQUEST_TIMEOUT_MS`: 10 s by default; a request still running then gets `ZN-H419`.
     pub request_timeout: Duration,
     /// `ZN_BODY_LIMIT_BYTES`: 1 MiB by default; a larger body gets `ZN-H413`.
@@ -77,6 +99,15 @@ impl fmt::Debug for Config {
             .field("module_path", &self.module_path)
             .field("readers", &self.readers)
             .field("writers", &self.writers)
+            .field("scanners", &self.scanners)
+            .field("db_wait", &self.db_wait)
+            .field("per_tenant", &self.per_tenant)
+            .field("point_statement", &self.point_statement)
+            .field("range_statement", &self.range_statement)
+            .field("write_statement", &self.write_statement)
+            .field("write_lock", &self.write_lock)
+            .field("write_idle", &self.write_idle)
+            .field("write_transaction", &self.write_transaction)
             .field("request_timeout", &self.request_timeout)
             .field("body_limit", &self.body_limit)
             .field("tenant_cache", &self.tenant_cache)
@@ -170,7 +201,30 @@ impl Config {
             Some("off") => false,
             Some(_) => return Err(err("ZN_JOBS", "expected on or off")),
         };
+        let writers = usize_of(number(&get, "ZN_DB_WRITERS", 4, 1, 256)?, "ZN_DB_WRITERS")?;
+        let scanners = usize_of(number(&get, "ZN_DB_SCANNERS", 4, 0, 256)?, "ZN_DB_SCANNERS")?;
+        let leased = if scanners == 0 {
+            writers
+        } else {
+            writers.min(scanners)
+        };
+        let share = u64::try_from(Waits::share(leased)).unwrap_or(1);
+        let millis = |var: &'static str, default: u64| {
+            number(&get, var, default, 1, MAX_TIMEOUT_MS).map(Duration::from_millis)
+        };
         Ok(Self {
+            scanners,
+            db_wait: millis("ZN_DB_WAIT_MS", 1000)?,
+            per_tenant: usize_of(
+                number(&get, "ZN_DB_PER_TENANT", share, 1, 256)?,
+                "ZN_DB_PER_TENANT",
+            )?,
+            point_statement: millis("ZN_DB_POINT_STATEMENT_TIMEOUT_MS", 2000)?,
+            range_statement: millis("ZN_DB_RANGE_STATEMENT_TIMEOUT_MS", 8000)?,
+            write_statement: millis("ZN_DB_STATEMENT_TIMEOUT_MS", 5000)?,
+            write_lock: millis("ZN_DB_LOCK_TIMEOUT_MS", 2000)?,
+            write_idle: millis("ZN_DB_IDLE_IN_TRANSACTION_MS", 15_000)?,
+            write_transaction: millis("ZN_DB_TRANSACTION_TIMEOUT_MS", 12_000)?,
             jobs,
             jobs_writers: usize_of(
                 number(&get, "ZN_JOBS_WRITERS", 2, 1, 64)?,
@@ -189,7 +243,7 @@ impl Config {
                 .map(PathBuf::from)
                 .collect(),
             readers: usize_of(number(&get, "ZN_DB_READERS", 2, 1, 64)?, "ZN_DB_READERS")?,
-            writers: usize_of(number(&get, "ZN_DB_WRITERS", 4, 1, 256)?, "ZN_DB_WRITERS")?,
+            writers,
             request_timeout: Duration::from_millis(number(
                 &get,
                 "ZN_REQUEST_TIMEOUT_MS",
@@ -211,7 +265,42 @@ impl Config {
             log,
         })
     }
+
+    /// The request pool these settings describe (`DbConfig::requests` with the `ZN_DB_*` values).
+    #[must_use]
+    pub fn request_pool(&self) -> DbConfig {
+        let mut db = DbConfig::requests(self.database_url.clone());
+        db.readers = self.readers;
+        db.writers = self.writers;
+        db.scanners = self.scanners;
+        db.point.statement = self.point_statement;
+        db.range.statement = self.range_statement;
+        db.write.statement = self.write_statement;
+        db.write.lock = self.write_lock;
+        db.write.idle_in_transaction = self.write_idle;
+        db.write.transaction = Some(self.write_transaction);
+        db.waits = Waits {
+            connection: self.db_wait,
+            per_tenant: self.per_tenant,
+        };
+        db
+    }
+
+    /// The job worker's own pool: one reader and `ZN_JOBS_WRITERS` job writers.
+    #[must_use]
+    pub fn job_pool(&self) -> DbConfig {
+        DbConfig::jobs(self.database_url.clone(), self.jobs_writers)
+    }
+
+    /// The install executor's data pool at startup.
+    #[must_use]
+    pub fn install_pool(&self) -> DbConfig {
+        DbConfig::install(self.database_url.clone())
+    }
 }
+
+/// Largest value of a `ZN_DB_*_MS` setting: one hour.
+const MAX_TIMEOUT_MS: u64 = 3_600_000;
 
 #[cfg(test)]
 mod tests {
@@ -260,6 +349,33 @@ mod tests {
         assert_eq!(c.log, "info");
         assert!(c.jobs, "the worker runs unless switched off");
         assert_eq!((c.jobs_writers, c.jobs_grace), (2, Duration::from_secs(10)));
+        assert_eq!((c.scanners, c.per_tenant), (4, 3));
+        let ms = Duration::from_millis;
+        assert_eq!(
+            [
+                c.db_wait,
+                c.point_statement,
+                c.range_statement,
+                c.write_statement,
+                c.write_lock,
+                c.write_idle,
+                c.write_transaction
+            ],
+            [
+                ms(1000),
+                ms(2000),
+                ms(8000),
+                ms(5000),
+                ms(2000),
+                ms(15_000),
+                ms(12_000)
+            ]
+        );
+        // The pools: the request pool is the request defaults, and every pool passes its checks.
+        assert_eq!(c.request_pool(), DbConfig::requests(c.database_url.clone()));
+        assert_eq!(c.request_pool().check_requests(c.request_timeout), Ok(()));
+        assert_eq!(c.job_pool(), DbConfig::jobs(c.database_url.clone(), 2));
+        assert_eq!(c.install_pool().check(), Ok(()));
         assert_eq!(
             c.module_path,
             [PathBuf::from("/srv/modules"), PathBuf::from("/srv/extra")]
@@ -327,6 +443,39 @@ mod tests {
             ("ZN_JOBS", "maybe", "ZN-H430: ZN_JOBS: expected on or off"),
             ("ZN_JOBS_WRITERS", "0", "ZN-H430: ZN_JOBS_WRITERS"),
             ("ZN_JOBS_GRACE", "601", "ZN-H430: ZN_JOBS_GRACE"),
+            ("ZN_DB_SCANNERS", "257", "ZN-H430: ZN_DB_SCANNERS"),
+            ("ZN_DB_WAIT_MS", "0", "ZN-H430: ZN_DB_WAIT_MS"),
+            ("ZN_DB_PER_TENANT", "0", "ZN-H430: ZN_DB_PER_TENANT"),
+            (
+                "ZN_DB_POINT_STATEMENT_TIMEOUT_MS",
+                "0",
+                "ZN-H430: ZN_DB_POINT_STATEMENT_TIMEOUT_MS",
+            ),
+            (
+                "ZN_DB_RANGE_STATEMENT_TIMEOUT_MS",
+                "3600001",
+                "ZN-H430: ZN_DB_RANGE_STATEMENT_TIMEOUT_MS",
+            ),
+            (
+                "ZN_DB_STATEMENT_TIMEOUT_MS",
+                "x",
+                "ZN-H430: ZN_DB_STATEMENT_TIMEOUT_MS",
+            ),
+            (
+                "ZN_DB_LOCK_TIMEOUT_MS",
+                "0",
+                "ZN-H430: ZN_DB_LOCK_TIMEOUT_MS",
+            ),
+            (
+                "ZN_DB_IDLE_IN_TRANSACTION_MS",
+                "0",
+                "ZN-H430: ZN_DB_IDLE_IN_TRANSACTION_MS",
+            ),
+            (
+                "ZN_DB_TRANSACTION_TIMEOUT_MS",
+                "0",
+                "ZN-H430: ZN_DB_TRANSACTION_TIMEOUT_MS",
+            ),
         ];
         for (var, value, expected) in cases {
             let got = with(&[(var, value)]).map(|_| ()).map_err(|e| e.to_string());
@@ -335,5 +484,42 @@ mod tests {
                 "{var}={value}: {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn database_settings_shape_the_pools() {
+        let pool = with(&[
+            ("ZN_DB_SCANNERS", "0"),
+            ("ZN_DB_WRITERS", "2"),
+            ("ZN_DB_WAIT_MS", "250"),
+            ("ZN_DB_STATEMENT_TIMEOUT_MS", "4000"),
+            ("ZN_DB_LOCK_TIMEOUT_MS", "1"),
+            ("ZN_DB_TRANSACTION_TIMEOUT_MS", "3600000"),
+        ])
+        .map(|c| c.request_pool());
+        let pool = pool.map_err(|e| e.to_string());
+        assert_eq!(
+            pool.as_ref().map(|p| (
+                p.scanners,
+                p.writers,
+                p.waits.per_tenant,
+                p.waits.connection
+            )),
+            Ok((0, 2, 1, Duration::from_millis(250))),
+            "the share follows the writers when there are no scanners"
+        );
+        assert_eq!(
+            pool.map(|p| (p.write.statement, p.write.lock, p.write.transaction)),
+            Ok((
+                Duration::from_secs(4),
+                Duration::from_millis(1),
+                Some(Duration::from_secs(3600))
+            ))
+        );
+        let share = with(&[("ZN_DB_SCANNERS", "2"), ("ZN_DB_PER_TENANT", "1")]);
+        assert_eq!(share.map(|c| c.per_tenant), Ok(1));
+        // The share is checked with the pool, at startup: all of a lane is refused there.
+        let whole = with(&[("ZN_DB_PER_TENANT", "4")]).map(|c| c.request_pool().check());
+        assert!(matches!(whole, Ok(Err(e)) if e.code() == "ZN-S326"));
     }
 }

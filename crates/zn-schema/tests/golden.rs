@@ -57,7 +57,7 @@ fn every_kind_fresh_install() {
     let plan = common::fresh(&fixture("every_kind"));
     assert_eq!(
         plan.script(Phase::Contract),
-        "SET lock_timeout = '2000ms';\n",
+        "SET lock_timeout = '3000ms';\n",
         "a fresh install has nothing to contract"
     );
     compare_all("every_kind", &plan);

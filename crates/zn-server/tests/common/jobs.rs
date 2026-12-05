@@ -27,7 +27,7 @@ pub fn quick() -> zn_jobs::Config {
     }
 }
 
-/// The examples with the queue tables, and a quick worker on its own two-connection pool.
+/// The examples with the queue tables, and a quick worker on its own pool.
 pub async fn setup() -> Result<(Server, Worker)> {
     let (s, _) = shop(false).await?;
     zn_server::migrate::run(
@@ -35,9 +35,9 @@ pub async fn setup() -> Result<(Server, Worker)> {
         &[zn_jobs::framework_migrations(&app_role()?)?],
     )
     .await?;
-    let mut pool = DbConfig::new(s.db.app_url().to_owned());
-    pool.readers = 1;
-    pool.writers = 2;
+    // The job bounds, with a share of two writers so a batch of 2 of one tenant runs at once.
+    let mut pool = DbConfig::jobs(s.db.app_url(), 3);
+    pool.waits.per_tenant = 2;
     let db = Db::connect(&pool).await?;
     let worker = zn_server::jobs::worker(&s.state, db, AuthConfig::default(), quick())?;
     Ok((s, worker))

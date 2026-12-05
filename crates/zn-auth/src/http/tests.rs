@@ -43,6 +43,27 @@ fn error_bodies_are_flat_json() -> Result<(), zn_sql::DbError> {
         assert_eq!(body["code"], "ZN-A512");
         assert!(!body.to_string().contains("secret host"));
         assert!(body.get("pointer").is_none());
+        // A database limit says when to retry, as the record API does; an outage does not.
+        let busy = error_response(&AuthError::Database(zn_sql::DbError::Busy {
+            lane: zn_sql::Lane::Write,
+            waited_ms: 1000,
+        }));
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            busy.headers().get(RETRY_AFTER).map(HeaderValue::as_bytes),
+            Some(&b"1"[..])
+        );
+        let slow = error_response(&AuthError::Database(zn_sql::DbError::Query {
+            sqlstate: Some("57014".to_owned()),
+            constraint: None,
+            message: "canceling statement due to statement timeout".to_owned(),
+        }));
+        assert_eq!(
+            slow.headers().get(RETRY_AFTER).map(HeaderValue::as_bytes),
+            Some(&b"2"[..])
+        );
+        let down = error_response(&AuthError::Database(zn_sql::DbError::Connect("x".into())));
+        assert_eq!(down.headers().get(RETRY_AFTER), None);
         let r = error_response(&AuthError::Random);
         assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(body_json(r).await.get("fix").is_none());

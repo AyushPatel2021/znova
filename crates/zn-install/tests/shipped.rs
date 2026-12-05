@@ -674,17 +674,12 @@ async fn a_data_load_whose_row_is_locked_is_tried_again_until_the_lock_is_free()
         .await?;
     let money = table(&outcome, "atlas:currency")?;
     let eur = currency(t.db(), &outcome, "eur").await?;
-    // The application role waits at most 300 ms for a lock in this database, from its next session.
+    // This pool waits at most 300 ms for a lock (its writers' bound; a role setting would not
+    // apply, the lane's startup options come first).
     let role = common::app_role()?;
-    zn_sql::admin::Admin::connect(t.owner_url())
-        .await?
-        .script(&format!(
-            "ALTER ROLE \"{}\" IN DATABASE \"{}\" SET lock_timeout = '300ms'",
-            role.ident().as_str(),
-            t.name()
-        ))
-        .await?;
-    let quick = Db::connect(&zn_sql::DbConfig::new(t.app_url())).await?;
+    let mut impatient_pool = zn_sql::DbConfig::install(t.app_url());
+    impatient_pool.write.lock = std::time::Duration::from_millis(300);
+    let quick = Db::connect(&impatient_pool).await?;
     let impatient = zn_install::Executor::new(t.owner_url(), role, quick);
     // A tenant transaction holds the euro's row (rewriting its name unchanged).
     let holder = t.db().begin(T1).await?;

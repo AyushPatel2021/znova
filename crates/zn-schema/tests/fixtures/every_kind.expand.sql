@@ -1,4 +1,4 @@
-SET lock_timeout = '2000ms';
+SET lock_timeout = '3000ms';
 
 -- expand R0 demo:group: new model
 BEGIN;

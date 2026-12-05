@@ -69,7 +69,11 @@ znova/
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
                                   `render/read.rs`, nested `record[]` decoded in `decode/records.rs`,
                                   the answer typed in `db/read.rs`; point lookups prepared per reader
-                                  in `db/prepared.rs`), `control`
+                                  in `db/prepared.rs`; three lanes, point readers, leased range
+                                  scanners and writers, each with its server-side bounds as startup
+                                  options in `db/limits.rs` (`Limits`, `Waits`, `Opening`,
+                                  `DbConfig::requests|jobs|install|check`), the per-tenant share,
+                                  reconnect backoff and lane metrics in `db/lane.rs`), `control`
                                   (tenants, hosts; `control::migrator`: ledger, lock), `admin`, `queue`
                                   (the job queue's fixed statements and tables: leases with `SKIP
                                   LOCKED`, idempotent enqueue, the tick lock, purge), `meter`
