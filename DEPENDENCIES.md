@@ -54,3 +54,13 @@ Reference data shipped in module records, not code. Each source, what was taken,
   except XAF XCD XCG XOF XPF; withdrawn codes drop out through CLDR's tender dates, SVC and VED are kept
   so record keys stay stable), the country-to-currency mapping (BG and HR on EUR), nine readable country names (CLDR's formal-style names such as "St. Lucia" and "Congo - Brazzaville" are kept otherwise), the
   currency symbols, the language endonyms, and units with their exact SI and international factors.
+
+## Cooldown bypasses
+
+Each time a version younger than the 7-day cooldown was taken, with the owner's approval and a
+`Security-Bypass:` line in the commit.
+
+- **pin-project-lite 0.2.17 -> 0.2.19** (2026-12-05, transitive: axum, tokio, futures-util, tokio-postgres).
+  0.2.19 (published 2026-12-02) fixes an unsoundness (`project_replace` and `PinnedDrop` accepted together,
+  which can break the drop guarantee: taiki-e/pin-project-lite#100); every earlier version was yanked, so
+  cargo-deny refused the old lock entry. Only this crate changed in `Cargo.lock`.
