@@ -183,7 +183,9 @@ async fn a_session_setting_leaks_and_the_db_never_leaves_one() -> Result {
     let new_item = |tenant, email: &str| Insert {
         tenant: TenantId(tenant),
         table: common::id("demo_item"),
+        alias: common::id("demo_item"),
         columns: vec![common::id("email")],
+        computed: Vec::new(),
         rows: vec![vec![text(email)]],
         returning: vec![],
     };

@@ -82,7 +82,9 @@ pub async fn sync(tx: &Tx, registry: &Registry) -> Result<Roles, InstallError> {
         tx.insert(&Insert {
             tenant: tx.tenant(),
             table: model.table.clone(),
+            alias: model.table.clone(),
             columns,
+            computed: Vec::new(),
             rows: inserts,
             returning: vec![],
         })
@@ -97,6 +99,7 @@ pub async fn sync(tx: &Tx, registry: &Registry) -> Result<Roles, InstallError> {
                 alias,
             },
             columns: vec![d.clone()],
+            computed: Vec::new(),
             rows: updates,
             filter: Cond::True,
         })

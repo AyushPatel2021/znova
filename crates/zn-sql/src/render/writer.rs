@@ -16,6 +16,8 @@ pub(crate) struct Writer {
     params: Vec<Option<Value>>,
     /// Aliases visible to column references, outermost first.
     scope: Vec<Ident>,
+    /// Fenced formula subqueries opened so far (`"zn$e<k>"`, `"zn$f<k>"`, from 1).
+    fences: usize,
 }
 
 impl Writer {
@@ -24,6 +26,7 @@ impl Writer {
             sql: String::with_capacity(256),
             params: vec![Some(Value::Int(tenant))],
             scope: Vec::new(),
+            fences: 0,
         }
     }
 
@@ -97,6 +100,19 @@ impl Writer {
             sql: self.sql,
             params: self.params,
         })
+    }
+
+    /// Whether `alias` is open.
+    pub(crate) fn in_scope(&self, alias: &Ident) -> bool {
+        self.scope.contains(alias)
+    }
+
+    /// The number of the next fenced formula subquery: its aliases are `"zn$e<k>"` and `"zn$f<k>"`.
+    /// `$` never occurs in an [`Ident`], so they never collide with a table alias, and each number
+    /// is used once per statement.
+    pub(crate) fn fence(&mut self) -> usize {
+        self.fences += 1;
+        self.fences
     }
 }
 

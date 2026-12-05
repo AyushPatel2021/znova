@@ -72,7 +72,11 @@ znova/
                                   (the job queue's fixed statements and tables: leases with `SKIP
                                   LOCKED`, idempotent enqueue, the tick lock, purge), `meter`
                                   (statements, syncs and round trips per task; feature `meter`, tests only),
-                                  `tls` (rustls connector; `sslmode`, `sslrootcert`, decisions 7.3)
+                                  `tls` (rustls connector; `sslmode`, `sslrootcert`, decisions 7.3);
+                                  formula computes (`query::Expr`, `Recompute`, `computed` on
+                                  `Insert`/`Update`) rendered in `render/expr.rs`, unit tests in
+                                  `render/tests/expr.rs`, live digits and tenant isolation in
+                                  `tests/formula.rs` (fixture `tests/common/formula.rs`)
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
     zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the

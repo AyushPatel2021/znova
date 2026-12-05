@@ -18,20 +18,24 @@
 //! setting is transaction-local and the statement is its own implicit transaction: nothing survives it.
 
 mod cond;
+mod expr;
 mod read;
 mod writer;
 
 use cond::and_filter;
+pub use expr::{MAX_EXPR_FENCES, MAX_EXPR_NODES, MAX_LITERAL_DIGITS, MAX_STATEMENT_NODES};
+use expr::{Subst, expr};
 pub use read::{read, scoped_read};
 pub use writer::MAX_PARAMS;
 use writer::{TENANT, Writer, one_kind, unique};
 
-use crate::error::RenderError;
+use crate::db::{Row, Tx};
+use crate::error::{DbError, RenderError};
 use crate::ident::Ident;
 use crate::param::{Kind, id_array_text};
 use crate::query::{
-    Agg, Aggregate, Delete, DeleteLinks, Dir, Insert, OrderBy, Select, Statement, TenantId, Update,
-    Value,
+    Agg, Aggregate, Delete, DeleteLinks, Dir, Expr, Insert, OrderBy, Recompute, Select, Statement,
+    TenantId, Update, Value,
 };
 
 /// Highest `limit` a read may ask for.
@@ -323,9 +327,15 @@ fn value_or_null(w: &mut Writer, v: Option<&Value>) {
 /// RETURNING "zn$rows"."zn$n", t.r, ...` ([`INSERT_ORDER`]). A column that is NULL in every row is
 /// inserted as `NULL` directly, since a `VALUES` column of only NULLs would have type `text`.
 ///
+/// With `computed` (same-row formulas), each formula is computed in the statement from the row's
+/// values: `INSERT INTO t ("tenant_id", <columns>, <computed>) SELECT $1::int8, "zn$rows"."c", ...,
+/// <formulas> FROM (VALUES (1::int8, ...), ...) AS "zn$rows" ("zn$n", ...)`, or the `MERGE` form
+/// above with the formulas in its `VALUES` list. A formula names the new row by `alias`.
+///
 /// # Errors
-/// `ZN-S302` no rows, `ZN-S303` row width, `ZN-S304` duplicate column, `ZN-S305` system column,
-/// `ZN-S306`, `ZN-S308` mixed kinds in a column.
+/// `ZN-S302` no rows, `ZN-S303` row width, `ZN-S304` duplicate column (also a computed column in
+/// `columns` or twice), `ZN-S305` system column, `ZN-S306`, `ZN-S308` mixed kinds in a column,
+/// `ZN-S309`, `ZN-S311`, `ZN-S312`, `ZN-S313` (see `render/expr.rs`).
 pub fn insert(q: &Insert) -> Result<Statement, RenderError> {
     if q.rows.is_empty() {
         return Err(RenderError::Empty("insert rows"));
@@ -333,8 +343,12 @@ pub fn insert(q: &Insert) -> Result<Statement, RenderError> {
     check_columns(&q.columns)?;
     let rows: Vec<&[Option<Value>]> = q.rows.iter().map(Vec::as_slice).collect();
     let kinds = column_kinds(&rows, &q.columns)?;
+    let formulas = formulas(&q.alias, &q.columns, &kinds, &q.computed, false)?;
     if !q.returning.is_empty() && q.rows.len() > 1 {
-        return numbered_insert(q, &kinds);
+        return numbered_insert(q, &kinds, formulas.as_ref());
+    }
+    if let Some(s) = formulas {
+        return computed_insert(q, &kinds, &s);
     }
     let mut w = Writer::new(q.tenant.0);
     w.push("INSERT INTO ");
@@ -369,9 +383,13 @@ pub fn insert(q: &Insert) -> Result<Statement, RenderError> {
 /// WHERE a.tenant_id = $1 AND a.id = "zn$rows".id [AND filter]`. A column that is NULL in every row
 /// is set to `NULL` directly, since a `VALUES` column of only NULLs would have type `text`.
 ///
+/// `computed` (same-row formulas) follow `columns` in the `SET` list: `"f" = <formula>`, where a
+/// column of `from.alias` reads its new value (`"zn$rows"."c"`) when it is in `columns`, an earlier
+/// computed column's formula, inlined, or else its stored value.
+///
 /// # Errors
 /// `ZN-S302` no rows or no columns, `ZN-S303`, `ZN-S304`, `ZN-S305`, `ZN-S306`, `ZN-S308`,
-/// `ZN-S309`, `ZN-S310` duplicate id.
+/// `ZN-S309`, `ZN-S310` duplicate id, `ZN-S311`, `ZN-S312`, `ZN-S313`.
 pub fn update(q: &Update) -> Result<Statement, RenderError> {
     if q.rows.is_empty() {
         return Err(RenderError::Empty("update rows"));
@@ -382,6 +400,7 @@ pub fn update(q: &Update) -> Result<Statement, RenderError> {
     check_columns(&q.columns)?;
     let rows: Vec<&[Option<Value>]> = q.rows.iter().map(|(_, r)| r.as_slice()).collect();
     let kinds = column_kinds(&rows, &q.columns)?;
+    let formulas = formulas(&q.from.alias, &q.columns, &kinds, &q.computed, true)?;
     let mut ids: Vec<i64> = q.rows.iter().map(|(id, _)| *id).collect();
     ids.sort_unstable();
     if let Some(w) = ids.windows(2).find(|w| w[0] == w[1]) {
@@ -403,6 +422,14 @@ pub fn update(q: &Update) -> Result<Statement, RenderError> {
             w.ident(c);
         } else {
             w.push(" = NULL");
+        }
+    }
+    if let Some(s) = &formulas {
+        for (c, e) in &q.computed {
+            w.push(", ");
+            w.ident(c);
+            w.push(" = ");
+            expr(&mut w, e, s)?;
         }
     }
     w.push(" FROM (VALUES ");
@@ -490,11 +517,61 @@ pub fn delete_links(q: &DeleteLinks) -> Result<Statement, RenderError> {
 /// The `MERGE` form of [`insert`] with `returning` and more than one row, each row numbered from 1 in
 /// the first returned column. `MERGE ... RETURNING` (naming the source's columns) needs Postgres 17 or
 /// later.
-fn numbered_insert(q: &Insert, kinds: &[Option<Kind>]) -> Result<Statement, RenderError> {
+fn numbered_insert(
+    q: &Insert,
+    kinds: &[Option<Kind>],
+    formulas: Option<&Subst>,
+) -> Result<Statement, RenderError> {
     let mut w = Writer::new(q.tenant.0);
+    if formulas.is_some() {
+        w.enter(&q.alias)?;
+    }
     w.push("MERGE INTO ");
     w.ident(&q.table);
-    w.push(" USING (VALUES ");
+    w.push(" USING ");
+    numbered_rows(&mut w, q, kinds);
+    w.push(" ON FALSE WHEN NOT MATCHED THEN INSERT (");
+    insert_columns(&mut w, q);
+    w.push(") VALUES (");
+    source_values(&mut w, q, kinds, formulas)?;
+    w.push(") RETURNING ");
+    w.push(ROWS);
+    w.push(".");
+    w.push(INSERT_ORDER);
+    for c in &q.returning {
+        w.push(", ");
+        w.ident(&q.table);
+        w.push(".");
+        w.ident(c);
+    }
+    w.finish()
+}
+
+/// The formulas of an insert or update, checked (`render/expr.rs`), with what each column of the
+/// target row reads; `None` without formulas.
+fn formulas<'a>(
+    target: &'a Ident,
+    columns: &'a [Ident],
+    kinds: &[Option<Kind>],
+    computed: &'a [(Ident, Expr)],
+    stored: bool,
+) -> Result<Option<Subst<'a>>, RenderError> {
+    if computed.is_empty() {
+        return Ok(None);
+    }
+    let mut names = columns.to_vec();
+    names.extend(computed.iter().map(|(c, _)| c.clone()));
+    check_columns(&names)?;
+    let present: Vec<bool> = kinds.iter().map(Option::is_some).collect();
+    let s = Subst::new(target, columns, &present, computed, stored);
+    expr::check(computed, &s, false)?;
+    Ok(Some(s))
+}
+
+/// `(VALUES (1::int8, ...), (2::int8, ...)) AS "zn$rows" ("zn$n", ...)`: the insert's rows, each
+/// numbered from 1, without the columns that are NULL in every row.
+fn numbered_rows(w: &mut Writer, q: &Insert, kinds: &[Option<Kind>]) {
+    w.push("(VALUES ");
     for (n, row) in q.rows.iter().enumerate() {
         w.push(if n == 0 { "(" } else { ", (" });
         w.push(&(n + 1).to_string());
@@ -502,7 +579,7 @@ fn numbered_insert(q: &Insert, kinds: &[Option<Kind>]) -> Result<Statement, Rend
         for (i, v) in row.iter().enumerate() {
             if kinds[i].is_some() {
                 w.push(", ");
-                value_or_null(&mut w, v.as_ref());
+                value_or_null(w, v.as_ref());
             }
         }
         w.push(")");
@@ -517,12 +594,26 @@ fn numbered_insert(q: &Insert, kinds: &[Option<Kind>]) -> Result<Statement, Rend
             w.ident(c);
         }
     }
-    w.push(") ON FALSE WHEN NOT MATCHED THEN INSERT (\"tenant_id\"");
-    for c in &q.columns {
+    w.push(")");
+}
+
+/// `"tenant_id", <columns>, <computed>`.
+fn insert_columns(w: &mut Writer, q: &Insert) {
+    w.push("\"tenant_id\"");
+    for c in q.columns.iter().chain(q.computed.iter().map(|(c, _)| c)) {
         w.push(", ");
         w.ident(c);
     }
-    w.push(") VALUES (");
+}
+
+/// `$1::int8, "zn$rows"."c", ..., <formulas>`: the values of one inserted row read from
+/// [`numbered_rows`], `NULL` for a column that is NULL in every row.
+fn source_values(
+    w: &mut Writer,
+    q: &Insert,
+    kinds: &[Option<Kind>],
+    formulas: Option<&Subst>,
+) -> Result<(), RenderError> {
     w.push(TENANT);
     for (i, c) in q.columns.iter().enumerate() {
         w.push(", ");
@@ -534,17 +625,155 @@ fn numbered_insert(q: &Insert, kinds: &[Option<Kind>]) -> Result<Statement, Rend
             w.push("NULL");
         }
     }
-    w.push(") RETURNING ");
-    w.push(ROWS);
-    w.push(".");
-    w.push(INSERT_ORDER);
-    for c in &q.returning {
+    if let Some(s) = formulas {
+        for (_, e) in &q.computed {
+            w.push(", ");
+            expr(w, e, s)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`insert`] with formulas and without numbered `RETURNING` rows: `INSERT ... SELECT` over the
+/// numbered rows, so each formula reads its row's values.
+fn computed_insert(
+    q: &Insert,
+    kinds: &[Option<Kind>],
+    s: &Subst,
+) -> Result<Statement, RenderError> {
+    let mut w = Writer::new(q.tenant.0);
+    w.enter(&q.alias)?;
+    w.push("INSERT INTO ");
+    w.ident(&q.table);
+    w.push(" (");
+    insert_columns(&mut w, q);
+    w.push(") SELECT ");
+    source_values(&mut w, q, kinds, Some(s))?;
+    w.push(" FROM ");
+    numbered_rows(&mut w, q, kinds);
+    for (n, c) in q.returning.iter().enumerate() {
+        if n == 0 {
+            w.push(" RETURNING 1::int8 AS ");
+            w.push(INSERT_ORDER);
+        }
         w.push(", ");
-        w.ident(&q.table);
-        w.push(".");
         w.ident(c);
     }
     w.finish()
+}
+
+/// The target alias of a [`Recompute`]. The new values are computed under the engine's alias inside
+/// the statement, so `rows` and every formula render exactly as compiled, and written through this
+/// one, which `$` keeps apart from any engine alias.
+const RECOMPUTED: &str = "\"zn$a\"";
+
+/// `UPDATE "t" AS "zn$a" SET "f1" = "zn$c"."v0", ... FROM (SELECT "a"."id", <f1> AS "v0", ...
+/// FROM "t" AS "a" WHERE "a"."tenant_id" = $1::int8 AND <rows>) AS "zn$c" WHERE "zn$a"."tenant_id"
+/// = $1::int8 AND "zn$a"."id" = "zn$c"."id" AND ("zn$a"."f1", ...) IS DISTINCT FROM ("zn$c"."v0",
+/// ...) RETURNING "zn$a"."id"`, where `"a"` is `from.alias`.
+///
+/// The self-join on the primary key reads each row once. A later column that reads an earlier one
+/// inlines the earlier expression, which is then evaluated again for it (its cost is for the C4
+/// benchmarks to measure). Rows whose values do not change are not written: no dead tuple, no row
+/// lock. `version`, `updated_at` and `updated_by` are left alone.
+///
+/// The caller locks the owner rows first (in the same transaction, before the child writes):
+/// under READ COMMITTED two transactions recomputing one owner after each wrote a child would each
+/// miss the other's child and one sum would be lost.
+///
+/// # Errors
+/// `ZN-S302` no column to set, `ZN-S304` a column twice or an alias shadowed, `ZN-S305` a system
+/// column, `ZN-S306`, `ZN-S308`, `ZN-S309`, `ZN-S311`, `ZN-S312`, `ZN-S313`.
+pub fn recompute(q: &Recompute) -> Result<Statement, RenderError> {
+    if q.set.is_empty() {
+        return Err(RenderError::Empty("recompute columns"));
+    }
+    let names: Vec<Ident> = q.set.iter().map(|(c, _)| c.clone()).collect();
+    check_columns(&names)?;
+    let s = Subst::new(&q.from.alias, &[], &[], &q.set, true);
+    expr::check(&q.set, &s, true)?;
+    let mut w = Writer::new(q.tenant.0);
+    w.push("UPDATE ");
+    w.ident(&q.from.table);
+    w.push(" AS ");
+    w.push(RECOMPUTED);
+    for (i, (c, _)) in q.set.iter().enumerate() {
+        w.push(if i == 0 { " SET " } else { ", " });
+        w.ident(c);
+        w.push(" = ");
+        computed_value(&mut w, i);
+    }
+    w.enter(&q.from.alias)?;
+    w.push(" FROM (SELECT ");
+    w.ident(&q.from.alias);
+    w.push(".\"id\"");
+    for (i, (_, e)) in q.set.iter().enumerate() {
+        w.push(", ");
+        expr(&mut w, e, &s)?;
+        w.push(" AS \"v");
+        w.push(&i.to_string());
+        w.push("\"");
+    }
+    from_where(&mut w, &q.from.table, &q.from.alias, false);
+    and_filter(&mut w, &q.rows)?;
+    w.leave();
+    w.push(") AS \"zn$c\" WHERE ");
+    w.push(RECOMPUTED);
+    w.push(".\"tenant_id\" = ");
+    w.push(TENANT);
+    w.push(" AND ");
+    w.push(RECOMPUTED);
+    w.push(".\"id\" = \"zn$c\".\"id\" AND (");
+    for (i, (c, _)) in q.set.iter().enumerate() {
+        if i > 0 {
+            w.push(", ");
+        }
+        w.push(RECOMPUTED);
+        w.push(".");
+        w.ident(c);
+    }
+    w.push(") IS DISTINCT FROM (");
+    for i in 0..q.set.len() {
+        if i > 0 {
+            w.push(", ");
+        }
+        computed_value(&mut w, i);
+    }
+    w.push(") RETURNING ");
+    w.push(RECOMPUTED);
+    w.push(".\"id\"");
+    w.finish()
+}
+
+/// `"zn$c"."v<i>"`: the new value of a recompute's column `i`.
+fn computed_value(w: &mut Writer, i: usize) {
+    w.push("\"zn$c\".\"v");
+    w.push(&i.to_string());
+    w.push("\"");
+}
+
+// Here while the connection-lane work owns `db/tx.rs`; it moves to the end of the `Tx` impl there
+// once that has merged.
+impl Tx {
+    /// Runs a [`Recompute`] ([`recompute`]); returns the ids of the rows whose values changed.
+    ///
+    /// # Errors
+    /// As [`Tx::select`]; `ZN-S322` when a returned id is not an integer.
+    pub async fn recompute(&self, q: &Recompute) -> Result<Vec<i64>, DbError> {
+        returned_ids(&self.rows(q.tenant, recompute(q)).await?)
+    }
+}
+
+/// The ids a [`Recompute`] returns, one per row.
+fn returned_ids(rows: &[Row]) -> Result<Vec<i64>, DbError> {
+    rows.iter()
+        .map(|r| match r.as_slice() {
+            [Some(Value::Int(id))] => Ok(*id),
+            _ => Err(DbError::Decode(
+                "a recompute returned a row that is not one integer id".to_owned(),
+            )),
+        })
+        .collect()
 }
 
 #[cfg(test)]

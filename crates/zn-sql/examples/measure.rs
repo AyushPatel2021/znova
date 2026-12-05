@@ -76,7 +76,9 @@ fn insert(tenant: i64, n: u32) -> Result<Insert> {
     Ok(Insert {
         tenant: TenantId(tenant),
         table: ident("bench_item")?,
+        alias: ident("bench_item")?,
         columns: vec![ident("name")?, ident("amount")?],
+        computed: Vec::new(),
         rows: vec![vec![
             Some(Value::Text(format!("new {n}"))),
             Some(Value::Decimal("1.25".into())),

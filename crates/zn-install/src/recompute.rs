@@ -409,6 +409,7 @@ async fn one_page(
                 alias: ident("r")?,
             },
             columns: p.columns.to_vec(),
+            computed: Vec::new(),
             rows,
             filter: Cond::True,
         })

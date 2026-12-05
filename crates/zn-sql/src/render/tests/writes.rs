@@ -6,7 +6,9 @@ fn ins() -> Insert {
     Insert {
         tenant: TenantId(7),
         table: id("demo_item"),
+        alias: id("demo_item"),
         columns: vec![id("name"), id("amount")],
+        computed: Vec::new(),
         rows: vec![
             vec![
                 Some(Value::Text("a".into())),
@@ -146,6 +148,7 @@ fn upd() -> Update {
         tenant: TenantId(7),
         from: table("demo_item", "l"),
         columns: vec![id("name"), id("note"), id("amount")],
+        computed: Vec::new(),
         rows: vec![
             (10, vec![Some(Value::Text("a".into())), None, None]),
             (11, vec![None, None, Some(Value::Decimal("2".into()))]),

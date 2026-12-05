@@ -153,6 +153,7 @@ pub async fn record(
             tenant: tx.tenant(),
             from: table(&n, &n.module_table),
             columns,
+            computed: Vec::new(),
             rows: vec![(p.id, values)],
             filter: Cond::True,
         })
@@ -166,7 +167,9 @@ pub async fn record(
         tx.insert(&Insert {
             tenant: tx.tenant(),
             table: n.module_table.clone(),
+            alias: n.module_table.clone(),
             columns,
+            computed: Vec::new(),
             rows: vec![values],
             returning: vec![],
         })
@@ -244,6 +247,7 @@ pub async fn advance(tx: &Tx, module: &str, step: &str, cursor: i64) -> Result<(
                 tenant: tx.tenant(),
                 from: table(&n, &n.step_table),
                 columns: vec![n.cursor.clone()],
+                computed: Vec::new(),
                 rows: vec![(id, vec![Some(Value::Int(cursor))])],
                 filter: Cond::True,
             })
@@ -254,7 +258,9 @@ pub async fn advance(tx: &Tx, module: &str, step: &str, cursor: i64) -> Result<(
             .insert(&Insert {
                 tenant: tx.tenant(),
                 table: n.step_table.clone(),
+                alias: n.step_table.clone(),
                 columns: vec![n.module.clone(), n.step.clone(), n.cursor.clone()],
+                computed: Vec::new(),
                 rows: vec![vec![
                     Some(Value::Text(module.to_owned())),
                     Some(Value::Text(step.to_owned())),

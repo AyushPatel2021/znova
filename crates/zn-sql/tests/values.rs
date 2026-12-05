@@ -35,7 +35,9 @@ async fn every_kind_round_trips() -> Result {
         .insert(&Insert {
             tenant: TenantId(9),
             table: id("demo_item"),
+            alias: id("demo_item"),
             columns: cols.iter().map(|c| id(c)).collect(),
+            computed: Vec::new(),
             rows: vec![row.clone(), vec![None; cols.len()]],
             returning: vec![id("id")],
         })
@@ -64,7 +66,9 @@ async fn floats_keep_special_values() -> Result {
     tx.insert(&Insert {
         tenant: TenantId(9),
         table: id("demo_item"),
+        alias: id("demo_item"),
         columns: vec![id("score")],
+        computed: Vec::new(),
         rows: values
             .iter()
             .map(|v| vec![Some(Value::Float(*v))])
@@ -239,7 +243,9 @@ async fn rejected_values_are_not_echoed_in_errors() -> Result {
         .insert(&Insert {
             tenant: TenantId(9),
             table: id("demo_item"),
+            alias: id("demo_item"),
             columns: vec![id("amount")],
+            computed: Vec::new(),
             rows: vec![vec![Some(Value::Decimal("4111-1111-secret".into()))]],
             returning: vec![],
         })

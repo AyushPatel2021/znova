@@ -104,6 +104,7 @@ pub(crate) async fn hold(
             tenant,
             from: from(&n),
             columns: vec![n.code.clone(), n.message.clone(), n.held_at.clone()],
+            computed: Vec::new(),
             rows: vec![(id, values)],
             filter: Cond::True,
         })
@@ -113,7 +114,9 @@ pub(crate) async fn hold(
         tx.insert(&Insert {
             tenant,
             table: n.table.clone(),
+            alias: n.table.clone(),
             columns: vec![n.code.clone(), n.message.clone()],
+            computed: Vec::new(),
             rows: vec![values],
             returning: vec![],
         })

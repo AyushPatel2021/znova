@@ -248,6 +248,7 @@ async fn race(
                 alias: ident("o"),
             },
             columns: vec![ident("state")],
+            computed: Vec::new(),
             rows: vec![(id, vec![Some(Value::Text(state.to_owned()))])],
             filter: Cond::True,
         })

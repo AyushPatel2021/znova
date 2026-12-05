@@ -174,6 +174,7 @@ pub async fn insert(tx: &Tx, rows: Vec<New>) -> Result<(), InstallError> {
     tx.insert(&Insert {
         tenant: tx.tenant(),
         table: n.table.clone(),
+        alias: n.table.clone(),
         columns: vec![
             n.module.clone(),
             n.model.clone(),
@@ -182,6 +183,7 @@ pub async fn insert(tx: &Tx, rows: Vec<New>) -> Result<(), InstallError> {
             n.record.clone(),
             n.shipped.clone(),
         ],
+        computed: Vec::new(),
         rows: rows
             .into_iter()
             .map(|r| {
@@ -222,6 +224,7 @@ pub async fn shipped_again(
             n.retired_at.clone(),
             n.loaded_at.clone(),
         ],
+        computed: Vec::new(),
         rows: vec![(
             id,
             vec![
@@ -252,6 +255,7 @@ pub async fn retire(tx: &Tx, ids: &[i64]) -> Result<(), InstallError> {
         tenant: tx.tenant(),
         from: from(&n),
         columns: vec![n.retired_at.clone()],
+        computed: Vec::new(),
         rows: ids.iter().map(|&id| (id, vec![at.clone()])).collect(),
         filter: Cond::True,
     })

@@ -200,8 +200,10 @@ async fn unit_by_hand(
     let rows = tx
         .insert(&zn_sql::query::Insert {
             tenant,
+            alias: table.clone(),
             table,
             columns: vec![zn_sql::Ident::new("code")?],
+            computed: Vec::new(),
             rows: vec![vec![Some(zn_sql::query::Value::Text(code.into()))]],
             returning: vec![zn_sql::Ident::new("id")?],
         })

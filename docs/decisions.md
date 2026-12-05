@@ -705,6 +705,34 @@ only wake a worker sooner.
     across processes ("newest" sorts by `created_at`); a recompute fan-out above 10,000 rows runs as a job
     and marks the records stale until done; `formula` has one exact specification (decimal and rounding
     included) with shared test vectors that SQL, Rust and the browser must all pass.
+  - Formulas in SQL (2026-12-02, C1a, built in zn-sql; notes/handoff/contracts-next.md 1): a formula
+    compiles to `zn_sql::query::Expr` and renders in `render/expr.rs`. Values are exact decimals; a
+    NULL operand gives NULL; a cut to a scale is applied once, to the exact value, by one of six modes
+    (`half_up` default, `half_even`, `down`, `up`, `floor`, `ceiling`, the names of
+    `@znova/sdk/decimal`). Division is never Postgres `/` (it rounds at about 20 significant digits):
+    it is `div` and `mod` on `num * 10^s` and `NULLIF(den, 0)`, so a zero divisor gives NULL. `half_up`
+    renders as `round`, `down` as `trunc`; the other modes and every division read their operand
+    several times, so it is computed once in an `OFFSET 0`-fenced subquery (inlining it would grow the
+    text with nesting). Scale constants are structural literals, literals are parameters, so one
+    formula's text is the same for every call. Nothing is rounded on store: `zn check` proves the result
+    scale fits the field (C1b), because assigning to `numeric(p,s)` would round silently. A same-row
+    formula is computed inside the `INSERT`/`UPDATE` that writes its inputs (zero extra statements):
+    it reads the row's new values, an earlier formula inlined, or (update) the stored value. A new
+    value is read as its column stores it (`Expr::Col` carries the declared type, `Stored::Fixed`
+    casts to `numeric(p,s)`), so a same-row formula and a later `Recompute` over the stored row give
+    the same digits. A `sum` over children or links is never same-row (children are written after
+    their parent): it is a `Recompute`, one statement per (owner model, formula group) after the child writes, which writes
+    only rows whose values change (`IS DISTINCT FROM`), never bumps `version` and returns the changed
+    ids; it computes under the engine's alias and writes through `"zn$a"`, so its row condition needs
+    no rebasing. Its caller locks the owner rows first: under READ COMMITTED two transactions that
+    each wrote a child of one owner would otherwise each miss the other's child. Related values and
+    sums are trusted reads (decisions 2.2) that still carry `tenant_id = $1` and the composite tenant
+    equality (proven as a role without row-level security too). Limits: `MAX_EXPR_NODES` 256 nodes
+    after inlining and `MAX_EXPR_FENCES` 32 fenced subqueries per expression, `MAX_STATEMENT_NODES`
+    2,048 nodes over all formulas of one statement, charged node by node before the operands are
+    visited so a deep tree is refused without being walked (`ZN-S311`); misuse of computed columns
+    `ZN-S312`, a non-canonical literal or one over `MAX_LITERAL_DIGITS` (40 digits) `ZN-S313`. Money formulas use a fixed scale until the currency declaration (R3) exists (owner
+    question 1, recommended default accepted by the lead 2026-12-02).
 
 - **Vocabulary for core business entities is our own.** People and organisations are `contacts:contact`
   (never the reference platform's word for them); sales vocabulary uses generic terms (lead, stage, quote, order, invoice) without

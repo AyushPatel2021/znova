@@ -237,7 +237,9 @@ async fn a_transaction_reads_its_own_writes_in_one_statement() -> Result {
     tx.insert(&Insert {
         tenant: TenantId(1),
         table: id("demo_item"),
+        alias: id("demo_item"),
         columns: vec![id("name"), id("group")],
+        computed: Vec::new(),
         rows: vec![vec![text("eve"), Some(Value::Int(1))]],
         returning: vec![],
     })

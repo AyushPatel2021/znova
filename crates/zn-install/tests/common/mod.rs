@@ -329,7 +329,9 @@ pub async fn insert(
         .insert(&Insert {
             tenant,
             table: ident(table)?,
+            alias: ident(table)?,
             columns: columns.iter().map(|c| ident(c)).collect::<Result<_>>()?,
+            computed: Vec::new(),
             rows,
             returning: vec![ident("id")?],
         })

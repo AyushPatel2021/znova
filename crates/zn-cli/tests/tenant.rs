@@ -340,7 +340,9 @@ async fn refuses_a_held_tenant(env: &Env, tenant: TenantId) -> Result {
     tx.insert(&Insert {
         tenant,
         table: Ident::new("zn_tenant_hold")?,
+        alias: Ident::new("zn_tenant_hold")?,
         columns: vec![Ident::new("code")?, Ident::new("message")?],
+        computed: Vec::new(),
         rows: vec![vec![
             Some(Value::Text("ZN-M090".into())),
             Some(Value::Text("refused".into())),

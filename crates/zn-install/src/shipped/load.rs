@@ -421,7 +421,9 @@ impl<'a> Load<'a> {
             .insert(&Insert {
                 tenant: self.tx.tenant(),
                 table: model.table.clone(),
+                alias: model.table.clone(),
                 columns,
+                computed: Vec::new(),
                 rows: values,
                 returning: vec![ident("id")?],
             })
@@ -518,8 +520,10 @@ impl<'a> Load<'a> {
             self.tx
                 .insert(&Insert {
                     tenant: self.tx.tenant(),
+                    alias: table.clone(),
                     table,
                     columns: vec![s, t],
+                    computed: Vec::new(),
                     rows: added
                         .into_iter()
                         .map(|id| vec![Some(Value::Int(source)), Some(Value::Int(id))])
@@ -686,6 +690,7 @@ impl<'a> Load<'a> {
                 tenant: self.tx.tenant(),
                 from: root(model)?,
                 columns: cols,
+                computed: Vec::new(),
                 rows: vec![(id, vals)],
                 filter: Cond::True,
             })

@@ -157,6 +157,7 @@ async fn set_text(
             alias: Ident::new("t")?,
         },
         columns: vec![Ident::new(column)?],
+        computed: Vec::new(),
         rows: vec![(id, vec![Some(txt(value))])],
         filter: zn_sql::query::Cond::True,
     })
@@ -695,6 +696,7 @@ async fn a_data_load_whose_row_is_locked_is_tried_again_until_the_lock_is_free()
                 alias: Ident::new("t")?,
             },
             columns: vec![Ident::new("name")?],
+            computed: Vec::new(),
             rows: vec![(eur, vec![Some(txt("Euro"))])],
             filter: zn_sql::query::Cond::True,
         })

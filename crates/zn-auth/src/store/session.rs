@@ -72,6 +72,7 @@ pub(crate) async fn start_session(
                 tenant,
                 from: credentials(n),
                 columns: names,
+                computed: Vec::new(),
                 rows: vec![(cred.id, values)],
                 filter: Cond::And(vec![
                     eq(&n.c, &n.login, Value::Text(cred.login.clone())),
@@ -116,6 +117,7 @@ pub(crate) async fn start_session(
         .insert(&Insert {
             tenant,
             table: n.session.clone(),
+            alias: n.session.clone(),
             columns: vec![
                 n.token_sha256.clone(),
                 n.user.clone(),
@@ -124,6 +126,7 @@ pub(crate) async fn start_session(
                 n.expires_at.clone(),
                 n.auth_epoch.clone(),
             ],
+            computed: Vec::new(),
             rows: vec![vec![
                 Some(Value::Text(new.token_sha256.to_owned())),
                 Some(Value::Int(cred.user)),
@@ -203,6 +206,7 @@ pub(crate) async fn touch_session(
             tenant,
             from: sessions(n),
             columns: vec![n.last_seen.clone(), n.expires_at.clone()],
+            computed: Vec::new(),
             rows: vec![(session.id, vec![Some(ts(now)), Some(ts(expires_at))])],
             filter: eq(&n.s, &n.token_sha256, Value::Text(token_sha256.to_owned())),
         })

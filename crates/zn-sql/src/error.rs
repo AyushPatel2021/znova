@@ -33,6 +33,14 @@ pub enum RenderError {
     UnknownAlias(String),
     /// `ZN-S310`: the same record id twice in one batched update.
     DuplicateId(i64),
+    /// `ZN-S311`: formulas over a size limit after inlining (`what` names it: nodes or fenced
+    /// subqueries in one expression, nodes in one statement), refused when the limit is passed.
+    ExprTooLarge { what: &'static str, max: usize },
+    /// `ZN-S312`: a computed column is misused (`column` names it, `why` says how).
+    ComputedMisuse { column: String, why: &'static str },
+    /// `ZN-S313`: a formula decimal literal is not in canonical form. The literal is a bound value,
+    /// so it is never quoted.
+    MalformedDecimal,
 }
 
 impl RenderError {
@@ -49,6 +57,9 @@ impl RenderError {
             Self::MixedKinds(_) => "ZN-S308",
             Self::UnknownAlias(_) => "ZN-S309",
             Self::DuplicateId(_) => "ZN-S310",
+            Self::ExprTooLarge { .. } => "ZN-S311",
+            Self::ComputedMisuse { .. } => "ZN-S312",
+            Self::MalformedDecimal => "ZN-S313",
         }
     }
 }
@@ -75,6 +86,11 @@ impl fmt::Display for RenderError {
             Self::MixedKinds(at) => write!(f, "values of different kinds in {at}"),
             Self::UnknownAlias(a) => write!(f, "alias {a:?} is not in scope"),
             Self::DuplicateId(id) => write!(f, "record id {id} appears twice in one update"),
+            Self::ExprTooLarge { what, max } => write!(f, "a formula has more than {max} {what}"),
+            Self::ComputedMisuse { column, why } => write!(f, "computed column {column:?} {why}"),
+            Self::MalformedDecimal => f.write_str(
+                "a formula literal is not a canonical decimal (-?(0|[1-9][0-9]*)(.[0-9]+)?)",
+            ),
         }
     }
 }
@@ -295,6 +311,15 @@ mod tests {
             RenderError::MixedKinds("in list".into()),
             RenderError::UnknownAlias("x".into()),
             RenderError::DuplicateId(7),
+            RenderError::ExprTooLarge {
+                what: "nodes in one expression",
+                max: 256,
+            },
+            RenderError::ComputedMisuse {
+                column: "total".into(),
+                why: "reads itself",
+            },
+            RenderError::MalformedDecimal,
         ];
         let mut codes: Vec<_> = all.iter().map(RenderError::code).collect();
         for e in &all {

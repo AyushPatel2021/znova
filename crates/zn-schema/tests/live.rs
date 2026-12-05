@@ -141,7 +141,9 @@ async fn old_release_still_works(t: &TestDb, owner: &Admin) -> Result {
         .insert(&Insert {
             tenant: TenantId(1),
             table: ident("demo_item")?,
+            alias: ident("demo_item")?,
             columns: vec![ident("title")?],
+            computed: Vec::new(),
             rows: vec![vec![Some(Value::Text("written by the old release".into()))]],
             returning: vec![ident("id")?],
         })
@@ -334,7 +336,9 @@ async fn check_isolation(t: &TestDb, owner: &Admin) -> Result {
         Ok(Insert {
             tenant: TenantId(1),
             table: ident(table)?,
+            alias: ident(table)?,
             columns: columns.iter().map(|c| ident(c)).collect::<Result<_>>()?,
+            computed: Vec::new(),
             rows: vec![row.into_iter().map(Some).collect()],
             returning: vec![ident("id")?],
         })

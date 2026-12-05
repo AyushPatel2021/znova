@@ -16,7 +16,9 @@ fn insert(tenant: i64, emails: &[&str]) -> Insert {
     Insert {
         tenant: TenantId(tenant),
         table: id("demo_item"),
+        alias: id("demo_item"),
         columns: vec![id("email"), id("group")],
+        computed: Vec::new(),
         rows: emails.iter().map(|e| vec![text(e), None]).collect(),
         returning: vec![id("id"), id("email")],
     }
@@ -59,6 +61,7 @@ async fn insert_update_delete_in_one_transaction() -> Result {
             tenant: TenantId(3),
             from: table("demo_item", "l"),
             columns: vec![id("name"), id("amount")],
+            computed: Vec::new(),
             rows: vec![
                 (
                     ids[0],
@@ -76,6 +79,7 @@ async fn insert_update_delete_in_one_transaction() -> Result {
             tenant: TenantId(3),
             from: table("demo_item", "l"),
             columns: vec![id("name")],
+            computed: Vec::new(),
             rows: vec![(ids[0], vec![text("x")]), (ids[2], vec![text("y")])],
             filter: Cond::Cmp {
                 col: col("l", "name"),
@@ -115,6 +119,7 @@ async fn other_tenants_rows_are_out_of_reach() -> Result {
         tenant: TenantId(1),
         from: table("demo_item", "l"),
         columns: vec![id("name")],
+        computed: Vec::new(),
         rows: vec![(4, vec![text("stolen")])],
         filter: Cond::True,
     };
@@ -337,7 +342,9 @@ async fn returned_rows_are_matched_to_their_inserted_rows() -> Result {
         .insert(&Insert {
             tenant: TenantId(1),
             table: id("demo_item"),
+            alias: id("demo_item"),
             columns: vec![id("email"), id("amount"), id("group")],
+            computed: Vec::new(),
             rows,
             returning: vec![id("email"), id("amount_text"), id("group"), id("id")],
         })
@@ -382,7 +389,9 @@ async fn returned_rows_are_matched_to_their_inserted_rows() -> Result {
                 .insert(&Insert {
                     tenant: TenantId(1),
                     table: id("demo_item"),
+                    alias: id("demo_item"),
                     columns: vec![id("email"), id(column)],
+                    computed: Vec::new(),
                     rows,
                     returning: vec![id("id")],
                 })

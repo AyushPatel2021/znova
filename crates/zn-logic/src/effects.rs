@@ -507,6 +507,7 @@ impl<'a> Effects<'a> {
                     alias: ident(ROOT_ALIAS)?,
                 },
                 columns,
+                computed: Vec::new(),
                 rows,
                 filter: Cond::True,
             })

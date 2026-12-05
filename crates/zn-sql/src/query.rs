@@ -160,7 +160,15 @@ pub struct Aggregate {
 pub struct Insert {
     pub tenant: TenantId,
     pub table: Ident,
+    /// The alias the `computed` expressions name the new row by (the engine passes `t0`). Never
+    /// written into the statement: the renderer maps it to the row being inserted. Unused without
+    /// `computed`.
+    pub alias: Ident,
     pub columns: Vec<Ident>,
+    /// Same-row formula columns, computed inside the statement from the row's values, in order (one
+    /// may read an earlier one). An `Expr::Col` on `alias` must name a column in `columns` or one
+    /// earlier here (`ZN-S312`).
+    pub computed: Vec<(Ident, Expr)>,
     /// Every row has exactly `columns.len()` values; `None` is SQL NULL.
     pub rows: Vec<Vec<Option<Value>>>,
     pub returning: Vec<Ident>,
@@ -172,6 +180,10 @@ pub struct Update {
     pub tenant: TenantId,
     pub from: TableRef,
     pub columns: Vec<Ident>,
+    /// Same-row formula columns, set in the same statement after `columns`, in order (one may read
+    /// an earlier one). An `Expr::Col` on `from.alias` reads the new value of a column in `columns`,
+    /// an earlier computed column's expression, or else the stored value.
+    pub computed: Vec<(Ident, Expr)>,
     /// `(id, values)`; each `values` has exactly `columns.len()` entries.
     pub rows: Vec<(i64, Vec<Option<Value>>)>,
     /// Access-rule condition the target rows must also satisfy. Callers compare the affected row
@@ -330,6 +342,132 @@ impl Cond {
                 join: e.join.iter().map(|(a, b)| (col(a), col(b))).collect(),
                 filter: e.filter.rebase(from, to),
             })),
+        }
+    }
+}
+
+/// How a decimal with more digits than its scale is cut (`@znova/sdk/decimal` `Rounding`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Rounding {
+    /// Half away from zero.
+    #[default]
+    HalfUp,
+    /// Half to the even neighbour.
+    HalfEven,
+    /// Toward zero.
+    Down,
+    /// Away from zero.
+    Up,
+    /// Toward negative infinity.
+    Floor,
+    /// Toward positive infinity.
+    Ceiling,
+}
+
+/// An exact decimal expression on the row of the statement's table (docs/decisions.md 4, formula
+/// computes). Every value is `numeric`; a NULL operand makes the result NULL; nothing is rounded
+/// except where a node says so. Rendered by `render/expr.rs`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    /// A `numeric` or `int8` column of a table in scope, read as `numeric`. `stored` is the
+    /// column's declared type: a new value of the statement's own row (a same-row formula's input)
+    /// is read as that type stores it, so the formula gives the digits a later `Recompute` over the
+    /// stored row gives.
+    Col { col: Col, stored: Stored },
+    /// A decimal literal in canonical form (`-?(0|[1-9][0-9]*)(\.[0-9]+)?`), bound as one `numeric`
+    /// parameter; any other text is refused (`ZN-S313`).
+    Lit(String),
+    /// Exact sum (scale: the larger of the two).
+    Add(Box<Expr>, Box<Expr>),
+    /// Exact difference (scale: the larger of the two).
+    Sub(Box<Expr>, Box<Expr>),
+    /// Exact product (scale: the sum of the two).
+    Mul(Box<Expr>, Box<Expr>),
+    /// The exact quotient cut to `scale` by `mode`; NULL when `den` is zero.
+    Div {
+        num: Box<Expr>,
+        den: Box<Expr>,
+        scale: u8,
+        mode: Rounding,
+    },
+    /// `arg` with exactly `scale` decimals, cut by `mode` (zero-padded when it has fewer).
+    Round {
+        arg: Box<Expr>,
+        scale: u8,
+        mode: Rounding,
+    },
+    /// A value of the record a `ref` column names, read as the framework (no read scope: computes
+    /// read trusted, decisions 2.2); NULL when the column is NULL.
+    Related(Box<Related>),
+    /// The sum of `of` over related rows, NULL terms skipped, 0 over none.
+    Sum(Box<Sum>),
+}
+
+/// `(SELECT <value> FROM <from> WHERE <from>.tenant_id = $1 AND <from>.tenant_id =
+/// <column's table>.tenant_id AND <from>.id = <column>)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Related {
+    /// The `ref` column on the outer row.
+    pub column: Col,
+    pub from: TableRef,
+    /// On `from.alias`; may itself be `Related` (a path of several hops).
+    pub value: Expr,
+}
+
+/// Which rows a [`Sum`] adds up.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Rows {
+    /// `children`: rows of `from` whose `inverse` column holds the outer row's `id`.
+    Children { from: TableRef, inverse: Ident },
+    /// `ref_many`: rows of `from` linked from the outer row through `link` (`source`, `target`).
+    Links {
+        link: TableRef,
+        source: Ident,
+        target: Ident,
+        from: TableRef,
+    },
+}
+
+/// `coalesce(sum(<of>), 0)` over the rows `rows` picks for the outer row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sum {
+    pub rows: Rows,
+    /// On the related table's alias.
+    pub of: Expr,
+}
+
+/// Recomputes formula columns of the rows `rows` picks, writing only rows whose value changes:
+/// a child aggregate after its children were written, or a formula whose inputs another statement
+/// of the same transaction changed. Leaves `version`, `updated_at` and `updated_by` alone (a
+/// recompute is no user's edit, decisions 2.2). Returns the ids of the rows it changed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recompute {
+    pub tenant: TenantId,
+    pub from: TableRef,
+    /// In dependency order: a later expression may read an earlier column (it reads the new value).
+    pub set: Vec<(Ident, Expr)>,
+    /// The rows to recompute, on `from.alias` (`id = ANY(...)`, or a walk back as `Exists`).
+    pub rows: Cond,
+}
+
+/// The declared type of a formula input column: how Postgres stores a value written to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Stored {
+    /// `int8`, or `numeric` without a type modifier (`money`): stored as written.
+    #[default]
+    Exact,
+    /// `numeric(precision, scale)`: stored rounded half up to `scale` decimals, refused (`22003`)
+    /// above `precision` digits. `precision` is at least 1 (`ZN-S312` otherwise).
+    Fixed { precision: u8, scale: u8 },
+}
+
+impl Expr {
+    /// A column whose declared type stores values as written ([`Stored::Exact`]).
+    #[must_use]
+    pub fn col(col: Col) -> Self {
+        Self::Col {
+            col,
+            stored: Stored::Exact,
         }
     }
 }

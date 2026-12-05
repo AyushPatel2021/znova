@@ -77,7 +77,9 @@ async fn links_are_removed_for_one_source_and_tenant_only() -> Result {
         .insert(&Insert {
             tenant: TenantId(1),
             table: id("demo_item__tags"),
+            alias: id("demo_item__tags"),
             columns: vec![id("source"), id("target")],
+            computed: Vec::new(),
             rows: vec![
                 vec![Some(Value::Int(1)), Some(Value::Int(7))],
                 vec![Some(Value::Int(1)), Some(Value::Int(8))],

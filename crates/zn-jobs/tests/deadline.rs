@@ -86,7 +86,9 @@ async fn a_job_stuck_in_a_statement_is_cut_off_at_its_lease_end() -> common::Res
     tx.insert(&Insert {
         tenant: T1,
         table: zn_sql::Ident::new("job_run")?,
+        alias: zn_sql::Ident::new("job_run")?,
         columns: vec![zn_sql::Ident::new("job")?],
+        computed: Vec::new(),
         rows: vec![vec![Some(Value::Int(0))]],
         returning: vec![],
     })

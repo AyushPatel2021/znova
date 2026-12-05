@@ -16,7 +16,9 @@ async fn escaped_patterns_match_literally() -> Result {
     tx.insert(&Insert {
         tenant: TenantId(4),
         table: id("demo_item"),
+        alias: id("demo_item"),
         columns: vec![id("name")],
+        computed: Vec::new(),
         rows: ["50%_off", "50xyoff", r"back\slash", "back_slash"]
             .iter()
             .map(|n| vec![text(n)])
@@ -54,7 +56,9 @@ async fn reserved_words_are_valid_column_names() -> Result {
         .insert(&Insert {
             tenant: TenantId(4),
             table: id("demo_item"),
+            alias: id("demo_item"),
             columns: vec![id("order"), id("name")],
+            computed: Vec::new(),
             rows: vec![
                 vec![Some(Value::Int(2)), text("second")],
                 vec![Some(Value::Int(1)), text("first")],
@@ -72,6 +76,7 @@ async fn reserved_words_are_valid_column_names() -> Result {
             tenant: TenantId(4),
             from: table("demo_item", "l"),
             columns: vec![id("order")],
+            computed: Vec::new(),
             rows: vec![(second, vec![Some(Value::Int(3))])],
             filter: Cond::Cmp {
                 col: order(),

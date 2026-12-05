@@ -254,7 +254,9 @@ impl<'a> Writer<'a> {
             .insert(&Insert {
                 tenant: self.caller.tenant(),
                 table: model.table.clone(),
+                alias: model.table.clone(),
                 columns,
+                computed: Vec::new(),
                 rows: values,
                 returning: vec![ident("id")?],
             })
@@ -344,6 +346,7 @@ impl<'a> Writer<'a> {
                 tenant: self.caller.tenant(),
                 from: root(model)?,
                 columns,
+                computed: Vec::new(),
                 rows: vec![(id, values)],
                 filter: Cond::And(vec![self.guarded(model, scope, id), same_version]),
             })
@@ -581,8 +584,10 @@ impl<'a> Writer<'a> {
             self.tx
                 .insert(&Insert {
                     tenant: self.caller.tenant(),
+                    alias: table.alias,
                     table: table.table,
                     columns: vec![s, t],
+                    computed: Vec::new(),
                     rows: new,
                     returning: vec![],
                 })

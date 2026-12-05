@@ -202,6 +202,7 @@ async fn update_credential(
             tenant,
             from: credentials(n),
             columns: names,
+            computed: Vec::new(),
             rows: vec![(id, values)],
             filter,
         })
@@ -291,6 +292,7 @@ async fn insert_credential(
         .insert(&Insert {
             tenant,
             table: n.credential.clone(),
+            alias: n.credential.clone(),
             columns: vec![
                 n.user.clone(),
                 n.login.clone(),
@@ -298,6 +300,7 @@ async fn insert_credential(
                 n.auth_epoch.clone(),
                 n.updated_at.clone(),
             ],
+            computed: Vec::new(),
             rows: vec![vec![
                 Some(Value::Int(user)),
                 Some(Value::Text(login.to_owned())),

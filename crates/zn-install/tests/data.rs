@@ -201,6 +201,7 @@ async fn a_recompute_that_failed_resumes_after_its_last_page() -> Result {
             alias: zn_sql::Ident::new("i")?,
         },
         columns: vec![zn_sql::Ident::new("price")?, zn_sql::Ident::new("total")?],
+        computed: Vec::new(),
         rows: vec![
             (ids[2], vec![Some(dec("3.00")), None]),
             (ids[0], vec![Some(dec("1.00")), Some(dec("9.99"))]),

@@ -167,7 +167,9 @@ async fn write_run(tx: &Tx, job: &Job) -> std::result::Result<(), Failure> {
     tx.insert(&Insert {
         tenant: job.tenant,
         table: ident("job_run"),
+        alias: ident("job_run"),
         columns: vec![ident("job")],
+        computed: Vec::new(),
         rows: vec![vec![Some(Value::Int(job.id))]],
         returning: vec![],
     })
@@ -224,6 +226,7 @@ pub async fn touch_first_run(
             alias: ident("j"),
         },
         columns: vec![ident("job")],
+        computed: Vec::new(),
         rows: vec![(1, vec![Some(Value::Int(job))])],
         filter: Cond::True,
     })

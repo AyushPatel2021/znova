@@ -75,6 +75,7 @@ pub async fn rename(tx: &Tx, user: i64, raw: &str) -> Result<bool, AuthError> {
                 alias: n.c.clone(),
             },
             columns: vec![n.login.clone(), n.updated_at.clone()],
+            computed: Vec::new(),
             rows: vec![(id, vec![Some(Value::Text(login)), Some(ts(now))])],
             filter: eq(&n.c, &n.user, Value::Int(user)),
         })

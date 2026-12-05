@@ -187,6 +187,7 @@ pub(crate) async fn record_network(
                 .insert(&Insert {
                     tenant,
                     table: n.login_failure.clone(),
+                    alias: n.login_failure.clone(),
                     columns: vec![
                         n.user.clone(),
                         n.prefix.clone(),
@@ -194,6 +195,7 @@ pub(crate) async fn record_network(
                         n.window_start.clone(),
                         n.locked_until.clone(),
                     ],
+                    computed: Vec::new(),
                     rows: vec![vec![
                         Some(Value::Int(user)),
                         Some(Value::Text(prefix.to_owned())),
@@ -225,6 +227,7 @@ pub(crate) async fn record_network(
                     n.window_start.clone(),
                     n.locked_until.clone(),
                 ],
+                computed: Vec::new(),
                 rows: vec![(
                     f.id,
                     vec![Some(Value::Int(count)), Some(ts(start)), lock.map(ts)],
