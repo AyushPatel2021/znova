@@ -1,7 +1,7 @@
-import { extendModel, f } from "@znova/sdk";
+import { extend, f } from "@znova/sdk";
 
-export const InvoiceOrder = extendModel("invoicing:invoice", {
+export const InvoiceOrder = extend("invoicing:invoice", {
   fields: {
-    sale_order: f.ref({ label: "Sales order", help: "Order this invoice bills", target: "sales:order", onDelete: "set_null" }),
+    sale_order: f.ref("sales:order", "Sales order").help("Order this invoice bills").onDelete("set_null"),
   },
 });

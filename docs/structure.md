@@ -130,9 +130,12 @@ znova/
     zn-mail/  zn-files/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/  zn-ai/   ○
 
   packages/                     TypeScript
-    sdk/                        ● @znova/sdk: defineModule/Model/View/..., field builders, filter AST, actions
-                                  and their arguments, logic bundle (`zn-build`), types for logic files;
-                                  `@znova/sdk/decimal` (exact decimal arithmetic, inlined into bundles)
+    sdk/                        ● @znova/sdk: defineModule, model()/extend() sections (define.ts), field
+                                  chains (chain.ts), conditions, formulas, roles, the filter AST, logic
+                                  bundle and generated glue (`zn-build`, bundle.ts, glue.ts), the records
+                                  runtime (records.ts), the typed registry (`zn-types`, registry.ts);
+                                  `@znova/sdk/decimal` (exact decimal arithmetic, inlined into bundles),
+                                  `@znova/sdk/testing` (model test helpers, inlined into test modules)
     client/                     ● @znova/client: shell, renderers, record store, registries, tokens
     vite-plugin/                ● compiles the merged .vue templates (patches applied by zn-build) with Vue
     ui-driver/                  ○ `zn ui`: our own Chrome DevTools driver for screenshots and UI checks
@@ -153,35 +156,44 @@ znova/
 ## 3. Anatomy of a module
 
 Every module, first-party or external, has exactly this shape. Only the folders it needs exist.
-Changing (owner, 2026-11-25, decisions 4 "Module authoring"): the authoring contract PR folds `logic/`
-into one file per model (`models/<entity>.ts` with fields, computes, checks, suggest and actions, tests in
-`models/<entity>.test.ts`); this tree is updated in that PR.
+One file per model holds its fields and its behaviour in named sections (decisions 4 "Module authoring");
+tests sit beside what they test. `logic/` and `security.ts` still build, for modules not moved yet, and
+retire once none uses them.
 
 ```
 modules/<name>/
   module.ts                 defineModule({ name, version, framework, depends, capabilities, public,
                             disabled }); disabled: files switched off while debugging, e.g.
-                            ["models/order_line.ts", "logic/order.ts"]: not loaded, tables and data
-                            kept, a dev build (decisions 5)
+                            ["models/order_line.ts"]: not loaded, tables and data kept, a dev build
+                            (decisions 5)
+  roles.ts                  defineRoles({ user: { label, help }, manager: { ..., implies: ["user"] } }):
+                            the module's roles, ids <name>:<role>
   models/
-    <entity>.ts             defineModel("<name>:<entity>", ...)       one model per file
-    <module>_<entity>.ts    extendModel("<module>:<entity>", ...)     adds fields to another module's model
-  logic/
-    <entity>.ts             computes, function defaults, logic constraints, actions (batch-first);
-                            flat, snake_case names; imports only named functions of other logic files
-                            and of SDK libraries (`@znova/sdk/decimal`, inlined), and types; all files
-                            share one scope in the bundle (decisions 2.2)
-    <entity>.test.ts        runs inside the real engine via `zn test`; never bundled
+    <entity>.ts             export const Order = model("<name>:<entity>", { label, help, display, order,
+                            fields (one chain per field), capabilities, computes, defaults, checks,
+                            suggest, actions, principal, access: { can, rules, follow } })
+    <module>_<entity>.ts    extend("<module>:<entity>", { fields, computes, defaults, checks: { x: false },
+                            access }): another module's model
+    <entity>.test.ts        calls the model's sections (`@znova/sdk/testing`: checkOf, computeOf,
+                            defaultOf, ctxOf); runs in the engine via `zn test` and in Node via
+                            `pnpm test`; never bundled
+  lib/
+    <file>.ts               helpers model files import (`../lib/<file>.ts`); plain functions, types only
+                            from @znova/sdk
+    <file>.server.ts        helpers that run only on the server: checks and actions may use them,
+                            computes may not (they also run in the browser, ZN-M051)
+    <file>.test.ts          tests of the helpers, beside them
+  .gen/                     never committed; only in the folder that holds modules: models.d.ts, the
+                            typed registry `zn-types` writes from the built manifests (`pnpm typecheck`)
   views/
     <name>.vue              a view: root <form-view|list-view|kanban-view|search-view model name>, our
                             components + free HTML + Vue syntax; small <script setup>/<style scoped>
                             inline, large ones in <name>.ts / <name>.css beside it
     <name>_patch.vue        <patch view="<module>:<view>"> before/after/inside/replace/set/move/wrap/
                             hide on element ids (decisions 4 "Views")
-  security.ts               roles, model access, record rules (filter AST); may import from security/*.ts
-                            when it grows, staying the single entry point
   menus.ts                  navigation entries; also feed the command registry
-  sequences.ts  schedules.ts  hooks.ts                    only when used
+  sequences.ts  schedules.ts  hooks.ts                    only when used; a schedule names an
+                                                          exported function of a model or lib file
   reports/<report>/
     <report>.typ            layout only
     <report>.ts             defineReport: data shaping only
@@ -206,8 +218,11 @@ modules/<name>/
     tests/<name>.test.ts
   schema.lock.json          generated + committed: stable ids for models and fields
   NOTICE                    third-party licence notices for shipped data (only when needed)
-  dist/                     generated by zn-build: manifest.json, and logic.js (the logic bundle, whose
-                            SHA-256, exports and source lines the manifest records); committed for the
+  dist/                     generated by zn-build: manifest.json, and logic.js (the logic bundle: the
+                            SDK libraries it uses, the records runtime, lib/ and the model files as
+                            written, then the generated glue, one batch function per section entry
+                            named <module>$<entity>$<section>$<name>; the manifest records its
+                            SHA-256, exports and source lines); committed for the
                             spec examples and for modules/ (CI rebuilds them `--frozen` and refuses a
                             diff)
 ```
@@ -305,14 +320,19 @@ capability, which then lands in the framework first, for every module.
 ## 6. Rules every module follows
 
 1. One model per file; files split by feature (no fixed line limit).
-2. Every field has `help`; every string-like, json, file, date and datetime field declares `pii`; every action declares `ai`.
+2. Every field has `help`; every string-like, json, file, date and datetime field declares `pii` (other
+   kinds are not personal unless `.pii()` says so); every action declares `ai`. `writes` is optional: an
+   action on records without it gets the `zn check` warning `ZN-E235` (its writes are then found only by
+   running it); when given it lists at least one field (an empty list is refused, `ZN-M047`).
 3. No SQL, no network, no filesystem in module code: data goes through the reader the engine passes in;
    outbound calls through declared capabilities.
-4. Logic reads only its declared `uses` (today `depends` / `reads`), prefetched per batch; a query inside a
-   compute is a check error.
+4. Logic reads only its declared `uses` (in the manifest `depends` / `reads`), prefetched per batch; a
+   read of another field of the model fails (ZN-M052), in tests and at run time; a query inside a compute is a check error, and so is a
+   compute reaching `lib/*.server.ts` (ZN-M051).
 5. Extend other modules only through `extend()`, `<patch>` on element ids, registries and declared
    hooks. Never by copying or patching their files.
-6. Every migration has a test; every logic file has a test file.
+6. Every migration has a test; every model file with behaviour and every lib file has a test file beside
+   it.
 7. Translations: user-facing text only through message keys; `en.json` is generated.
 8. Custom UI as `.vue` components in `web/`, styled with tokens only.
 9. `version` is semver; `framework` is a compatible range; a breaking change bumps major and ships a
@@ -320,18 +340,19 @@ capability, which then lands in the framework first, for every module.
 10. `zn check` is clean before a commit, and CI runs it on every module: the TypeScript job rebuilds
     every module with `pnpm build:modules --frozen` and refuses a diff, and the Rust job's
     `crates/zn-engine/tests/modules.rs` runs `zn check` over all of them in dependency order
-    (until the `zn` CLI has `zn check`). Logic tests (`logic/*.test.ts`) run under `node:test` in
-    `pnpm test` until `zn test` runs them inside the engine.
+    and `crates/zn-cli/tests/modules.rs` runs `zn check` and `zn test` (the tests of `models/`, `lib/`
+    and `logic/` inside the engine) on every module; `pnpm test` runs the same tests under `node:test`.
 
 ## 7. Adding a module
 
 ```
 zn new module <name> [--depends a,b] [--dir P]  scaffold module.ts and models/
-zn new model <module>:<entity> [--dir M]        models/<entity>.ts and logic/<entity>.test.ts
+zn new model <module>:<entity> [--dir M]        models/<entity>.ts (model()) and models/<entity>.test.ts
 zn build [dir] [zn-build options]               the SDK's zn-build: manifest, logic bundle, lockfile
 zn check [dir...] [--json]                      engine checks plus the bundle loaded in QuickJS:
                                                 every finding with code, file, line, fix
-zn test [dir] [--json]                          logic tests in QuickJS against the built bundle
+zn test [dir] [--json]                          model, lib and logic tests in QuickJS against the
+                                                built bundle
 zn plan [--json]                                schema plan of ZN_MODULE_PATH, risk levels, SHA-256
 zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev]
                                                 framework migrations, then install or upgrade
@@ -350,12 +371,13 @@ zn-build <dir> [--rename A=B] [--retire K] [--frozen] [--module-path D]   @znova
 next to `zn` (above its binary, or in the repository it was built in; never one in the module folder)
 on the Node.js pinned in the `.nvmrc` above it (`ZN_NODE`, else `node` on PATH at that version, else
 `$NVM_DIR`'s, `~/.nvm` by default), passing it only `PATH`, `HOME`, `NVM_DIR`, `ZN_NODE`, `ZN_LOG`,
-`ZN_MODULE_PATH` and `TMPDIR`; `zn check` runs no Node.js. `zn check` points each finding at the source file and line
+`ZN_MODULE_PATH`, `TMPDIR`, `ZN_BUILD_DEFINITION_DEPTH` and `ZN_BUILD_DEFINITION_NODES`; `zn check` runs no Node.js. `zn check` points each finding at the source file and line
 (`check/locate.rs`: the model, security or principal file, else the line in `dist/manifest.json`).
 `zn test` checks the bundle as an install does, has the SDK build a test module (`tests.ts`: the bundle,
 a `node:test`/`node:assert/strict` stand-in from `test-engine.ts`, each test file), and runs each case
 in QuickJS under the engine's limits, a fresh runtime after a case that hit one; frames map back to the
-test or logic file. `zn tenant create` (decisions 7.1 "First user of a tenant") checks the principal
+test, model, lib or logic file. `zn check` points a finding at its source: roles at `roles.ts`, access
+and rules at the `access` section of the model's file, a generated function name at its section entry. `zn tenant create` (decisions 7.1 "First user of a tenant") checks the principal
 declaration and that the installed release is the one on `ZN_MODULE_PATH` (`zn migrate` first),
 creates the tenant and host in one statement, syncs the modules for that tenant, and creates the
 company (`{"$key": "<module>.<key>"}` values resolved to shipped records) and the administrator
@@ -371,13 +393,24 @@ held tenant (`ZN-H426`, its hold read from the database) through `zn_server::adm
 `zn-build` is the SDK's compiler (`packages/sdk/src/cli/build.ts`, help text there); `zn build` calls
 it. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:lead=crm:deal` a model's,
 `--retire` drops softly, `--frozen` fails instead of changing the lockfile (CI). Definitions run from a
-private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux); an extension reads
+private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux): before it starts,
+every `.ts` file of the copy but tests is stripped by Node and read with TypeScript's own parser, in a
+bounded child process (`shadow-parse.ts`), for a `today`, `always` or `never` that is not the SDK's
+(`packages/sdk/src/shadow.ts`, ZN-M092), the Node pin is enforced (version at least `.nvmrc`'s, and a startup probe,
+`probe.ts`, under the sandbox's flags must see every route to the result channel refused), and the sandbox's result is
+authenticated with an HMAC, every definition is fixed when it is made (`snapshot.ts`: the build reads a JSON
+snapshot taken then), and inside it the loader's hooks
+(`hooks.ts`) refuse every import but the module's own `.ts` files, the SDK and `typescript`; an extension reads
 its owner's `schema.lock.json` from the module's parent folder, `--module-path` (relative to the module
 folder) or `ZN_MODULE_PATH`, and every copy found must agree. Inside the same sandbox, before any
-definition loads, `logic/*.ts` is bundled into `dist/logic.js` (`packages/sdk/src/bundle.ts`): types
-stripped in place, the imports at the top blanked (`import()` and `import.meta` refused, found with the
-TypeScript scanner, `scan.ts`), the SDK libraries the files import inlined at the top
-(`libraries.ts`), files joined in import order, the bundle evaluated once to read its exports. The build prints every file it wrote (`wrote dist/manifest.json,
+definition loads, `lib/*.ts`, the `model()`/`extend()` files of `models/` and `logic/*.ts` are bundled
+into `dist/logic.js` (`packages/sdk/src/bundle.ts`): types stripped in place, the imports at the top
+blanked (`import()` and `import.meta` refused, found with the TypeScript scanner, `scan.ts`, which also
+finds a compute reaching `lib/*.server.ts`), the SDK libraries the files import inlined at the top
+(`libraries.ts`), then the records runtime, files joined in import order, then the glue the parent
+generates from what the definitions declared (`glue.ts`, typed by the dependencies' built manifests;
+the sandbox evaluates a stand-in with the same names), the bundle evaluated once to read its exports.
+The build prints every file it wrote (`wrote dist/manifest.json,
 dist/logic.js, schema.lock.json`) and fails when a named logic function is not exported (`ZN-M039`).
 
 External modules use the same commands from their own folder and are found through `ZN_MODULE_PATH`.

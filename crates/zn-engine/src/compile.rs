@@ -78,6 +78,9 @@ pub const INLINE_COMPANIES: usize = 1000;
 
 /// Most groups and conditions one caller filter may hold.
 pub const MAX_FILTER_NODES: usize = 200;
+/// How many `follow` hops access goes through (a line follows its order, the order its project, ...);
+/// `zn check` refuses longer chains (`ZN-E231`), and the compiler denies past it.
+pub const MAX_FOLLOW: usize = 4;
 /// Most values one `in` / `not_in` list of a caller filter may hold.
 pub const MAX_LIST_VALUES: usize = 1000;
 /// Most list values one caller filter may hold in total, so a statement stays far below Postgres'
@@ -153,6 +156,8 @@ pub struct Compiler<'a> {
     ctx: &'a Ctx,
     next_alias: usize,
     errors: Vec<CompileError>,
+    /// `follow` hops entered while compiling access (bounded by [`MAX_FOLLOW`]).
+    follow_depth: usize,
 }
 
 impl<'a> Compiler<'a> {
@@ -163,6 +168,7 @@ impl<'a> Compiler<'a> {
             ctx,
             next_alias: 1,
             errors: Vec::new(),
+            follow_depth: 0,
         }
     }
 

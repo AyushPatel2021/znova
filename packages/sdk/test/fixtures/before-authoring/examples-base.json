@@ -1,0 +1,242 @@
+{
+  "format": 1,
+  "module": {
+    "name": "base",
+    "version": "0.1.0",
+    "framework": "^0.1",
+    "label": "Base",
+    "summary": "Users, companies and currencies for the spec examples"
+  },
+  "models": [
+    {
+      "id": "base:company",
+      "stable_id": 1,
+      "label": "Company",
+      "help": "A legal entity that owns records",
+      "fields": [
+        {
+          "name": "name",
+          "stable_id": 1,
+          "label": "Name",
+          "help": "Registered name",
+          "type": {
+            "kind": "string"
+          },
+          "required": true,
+          "pii": false
+        }
+      ],
+      "display": "name"
+    },
+    {
+      "id": "base:currency",
+      "stable_id": 2,
+      "label": "Currency",
+      "help": "A currency amounts are kept in",
+      "fields": [
+        {
+          "name": "code",
+          "stable_id": 1,
+          "label": "ISO code",
+          "help": "Three-letter ISO 4217 code",
+          "type": {
+            "kind": "string",
+            "max": 3
+          },
+          "required": true,
+          "pii": false
+        },
+        {
+          "name": "rounding",
+          "stable_id": 2,
+          "label": "Rounding",
+          "help": "Smallest unit amounts are rounded to",
+          "type": {
+            "kind": "decimal",
+            "precision": 12,
+            "scale": 6
+          },
+          "default": "0.01"
+        }
+      ],
+      "order": [
+        {
+          "field": "code"
+        }
+      ],
+      "display": "code",
+      "constraints": [
+        {
+          "kind": "unique",
+          "name": "code_unique",
+          "fields": [
+            "code"
+          ],
+          "message": "This currency already exists"
+        },
+        {
+          "kind": "check",
+          "name": "rounding_positive",
+          "filter": [
+            "rounding",
+            ">",
+            0
+          ],
+          "message": "Rounding must be above zero"
+        }
+      ]
+    },
+    {
+      "id": "base:role",
+      "stable_id": 4,
+      "label": "Role",
+      "help": "A set of rights a module declares, given to users",
+      "fields": [
+        {
+          "name": "key",
+          "stable_id": 1,
+          "label": "Key",
+          "help": "Role id as the module declares it, such as sales:manager",
+          "type": {
+            "kind": "string",
+            "max": 127
+          },
+          "required": true,
+          "readonly": true,
+          "pii": false
+        },
+        {
+          "name": "label",
+          "stable_id": 2,
+          "label": "Label",
+          "help": "Name of the role as users see it",
+          "type": {
+            "kind": "string",
+            "max": 200
+          },
+          "required": true,
+          "pii": false
+        }
+      ],
+      "order": [
+        {
+          "field": "key"
+        }
+      ],
+      "display": "label",
+      "constraints": [
+        {
+          "kind": "unique",
+          "name": "key_unique",
+          "fields": [
+            "key"
+          ],
+          "message": "Each role exists once"
+        }
+      ]
+    },
+    {
+      "id": "base:user",
+      "stable_id": 3,
+      "label": "User",
+      "help": "A person who signs in",
+      "fields": [
+        {
+          "name": "name",
+          "stable_id": 1,
+          "label": "Name",
+          "help": "Full name",
+          "type": {
+            "kind": "string",
+            "max": 200
+          },
+          "required": true,
+          "pii": true
+        },
+        {
+          "name": "login",
+          "stable_id": 2,
+          "label": "Login",
+          "help": "Sign-in address",
+          "type": {
+            "kind": "email"
+          },
+          "required": true,
+          "index": true,
+          "pii": true
+        },
+        {
+          "name": "active",
+          "stable_id": 3,
+          "label": "Active",
+          "help": "Can sign in",
+          "type": {
+            "kind": "bool"
+          },
+          "default": true
+        },
+        {
+          "name": "roles",
+          "stable_id": 4,
+          "label": "Roles",
+          "help": "Roles that give the user rights",
+          "type": {
+            "kind": "ref_many",
+            "target": "base:role"
+          }
+        },
+        {
+          "name": "company",
+          "stable_id": 5,
+          "label": "Company",
+          "help": "Company the user works in now",
+          "type": {
+            "kind": "ref",
+            "target": "base:company"
+          }
+        },
+        {
+          "name": "companies",
+          "stable_id": 6,
+          "label": "Allowed companies",
+          "help": "Companies the user may work in",
+          "type": {
+            "kind": "ref_many",
+            "target": "base:company"
+          }
+        },
+        {
+          "name": "tz",
+          "stable_id": 7,
+          "label": "Time zone",
+          "help": "IANA time zone dates and times are shown in, such as Europe/Brussels",
+          "type": {
+            "kind": "string",
+            "max": 64
+          },
+          "pii": false
+        }
+      ],
+      "display": "name",
+      "constraints": [
+        {
+          "kind": "unique",
+          "name": "login_unique",
+          "fields": [
+            "login"
+          ],
+          "message": "Another user already signs in with this address"
+        }
+      ]
+    }
+  ],
+  "principal": {
+    "model": "base:user",
+    "login": "login",
+    "active": "active",
+    "roles": "roles.key",
+    "company": "company",
+    "companies": "companies",
+    "tz": "tz"
+  }
+}

@@ -1,12 +1,20 @@
 //! Field paths logic receives, checked against the registry: logic constraint `depends`, action
 //! `reads`, and what every logic path (compute `depends` too) may reach. Logic never receives a secret
 //! (CLAUDE.md rule 11) or a file field (files go through the files service), and an action on no
-//! records has no rows to read fields of.
+//! records has no rows to read fields of. What one entry prefetches is bounded (CLAUDE.md rule 18): at
+//! most [`MAX_LOGIC_PATHS`] paths, each at most [`MAX_PATH_STEPS`] fields long (`ZN-E236`).
 
 use super::models::{Walk, walk};
 use super::{Finding, code};
 use crate::manifest::{Constraint, FieldKind, Records};
 use crate::registry::{Model, Registry};
+
+/// Most paths one `depends` or `reads` list may name: each adds columns, or a nested read, to the
+/// prefetch of every batch.
+pub const MAX_LOGIC_PATHS: usize = 64;
+/// Most fields one path may chain (`customer.company.country.code` is 4): each relation is one more
+/// nested read of the batch.
+pub const MAX_PATH_STEPS: usize = 4;
 
 pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
     for model in reg.models() {
@@ -78,8 +86,35 @@ pub(super) fn paths(
     resolve: bool,
     findings: &mut Vec<Finding>,
 ) {
+    if paths.len() > MAX_LOGIC_PATHS {
+        findings.push(
+            Finding::error(
+                code::LOGIC_PATHS,
+                viewer,
+                at.to_owned(),
+                format!(
+                    "{} field paths, over the {MAX_LOGIC_PATHS} one entry may prefetch",
+                    paths.len()
+                ),
+            )
+            .fix("read fewer fields, or split the work into entries that each need fewer"),
+        );
+    }
     for (j, path) in paths.iter().enumerate() {
         let at = format!("{at}/{j}");
+        let steps = path.split('.').count();
+        if steps > MAX_PATH_STEPS {
+            findings.push(
+                Finding::error(
+                    code::LOGIC_PATHS,
+                    viewer,
+                    at,
+                    format!("{path:?} chains {steps} fields, over the {MAX_PATH_STEPS} a path may"),
+                )
+                .fix("store the far value on a nearer record with a compute, and read that"),
+            );
+            continue;
+        }
         let (code, message, fix) = match walk(reg, model, path, viewer) {
             Walk::Field(f) if f.secret => (
                 code::SECRET_MISUSE,

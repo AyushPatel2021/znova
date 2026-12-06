@@ -7,6 +7,7 @@
 
 mod actions;
 mod build;
+mod disable;
 mod graph;
 mod principal;
 mod schedules;
@@ -68,6 +69,8 @@ pub struct Model {
     pub origin: Origin,
     /// Actions declared by the model's owner, with their roles resolved.
     pub actions: Vec<Action>,
+    /// The `ref` field whose target's rules this model's rows follow (`access.follow`).
+    pub follow: Option<String>,
     handle: ModelRef,
     /// Owner fields first, then extension fields in install order.
     fields: Vec<Field>,
@@ -166,6 +169,11 @@ pub struct Action {
     /// Arguments in display order; the host checks a call's arguments against them with the field
     /// validators and passes them as `params.args`.
     pub params: Vec<Param>,
+    /// The records it applies to; the host refuses a call on any other.
+    pub when: Option<Filter>,
+    /// The model's fields it sets (`zn check` ZN-E234); `None` when it declares none, never an empty
+    /// list (refused by the check, so it cannot stand for "any field").
+    pub writes: Option<Vec<String>>,
     pub origin: Origin,
 }
 

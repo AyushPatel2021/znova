@@ -393,6 +393,19 @@ impl Server {
     }
 }
 
+/// Whether some session of this test's database waits for another transaction's row lock (seen in
+/// `pg_locks`; `transactionid` locks carry no database, so the waiting session's database is checked:
+/// the race tests run in parallel, each in its own database).
+pub async fn someone_waits_for_a_row(s: &Server) -> bool {
+    s.owner(
+        "DO $zn$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+         WHERE NOT l.granted AND l.locktype = 'transactionid' AND a.datname = current_database()) \
+         THEN RAISE EXCEPTION 'nobody waits'; END IF; END $zn$",
+    )
+    .await
+    .is_ok()
+}
+
 /// The `(status, code, pointer)` of an error answer.
 pub fn err(answer: &(StatusCode, Json)) -> (StatusCode, &str, Option<&str>) {
     (

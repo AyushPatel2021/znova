@@ -10,6 +10,12 @@
 //!   with two lines through `tmp` labels, `rename_role` writes a read-only field of another module,
 //!   `bad_op` returns the write set its `case` argument names (or throws), `set_zone` sets a user's
 //!   time zone (a manager's action writing the principal model);
+//! - authoring-contract actions: `confirm_draft` is `confirm` with `when: state = draft`, and
+//!   `set_terms` (`setTerms`) declares `writes: ["terms"]` and also sets the state when asked;
+//!   `note_draft` (`noteOrder`, `when: state = draft`) writes only another record (it creates order
+//!   `N1`), and `purge_draft` (`purgePage`, `when: state = draft`, `sales:manager`) deletes its records;
+//! - rule `shared_orders`: `sales:user` also reads (never changes) orders numbered `SH...`, so a test
+//!   has an order a salesperson may read but not update;
 //! - test schedules (never due unless a test makes them due): `note_order` (no model) creates an
 //!   order through `noteOrder`; `expire_and_more` cancels its page and order 1 too (`expireAndMore`);
 //!   `own_expire` runs `expireQuotations` as `sales:user` (rule `salesperson = $ctx user`) and
@@ -87,6 +93,10 @@ export function badOp(batch, params) {
     default: return { ops: [] };
   }
 }
+export function setTerms(batch, params) {
+  const values = params.args.state ? { terms: "x", state: "cancelled" } : { terms: "x" };
+  return { ops: Array.from(batch.cols.id, (id) => ({ op: "update", model: "sales:order", id: String(id), values })) };
+}
 export function purgePage(batch) {
   return { ops: Array.from(batch.cols["id"], (id) => ({ op: "delete", model: "sales:order", id: String(id) })) };
 }
@@ -158,6 +168,7 @@ pub fn manifests() -> Result<(Vec<Manifest>, String)> {
                 ],
             }),
         ]);
+    authoring_actions(order)?;
     let exports = sales["logic"]["exports"]
         .as_array_mut()
         .ok_or("no exports")?;
@@ -165,6 +176,7 @@ pub fn manifests() -> Result<(Vec<Manifest>, String)> {
         json!("quickOrder"),
         json!("renameRole"),
         json!("badOp"),
+        json!("setTerms"),
         json!("noteOrder"),
         json!("expireAndMore"),
         json!("purgePage"),
@@ -182,6 +194,7 @@ pub fn manifests() -> Result<(Vec<Manifest>, String)> {
             json!({ "model": "base:role", "role": "sales:manager", "read": true }),
         ]);
     test_schedules(&mut sales)?;
+    shared_orders(&mut sales)?;
     let mut manifests = Vec::new();
     for mut m in [base, contacts, sales] {
         for model in m["models"].as_array_mut().ok_or("no models")? {
@@ -330,5 +343,54 @@ fn test_schedules(sales: &mut Json) -> Result {
         schedule("purge_drafts", "purgePage", "sales:manager", true),
     ]);
     schedules.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    Ok(())
+}
+
+/// The authoring-contract test actions of the module comment: `confirm_draft` (`confirm` again,
+/// applying only to quotations: an action `when`, ZN-H427) and `set_terms` (declares `writes`, then
+/// sets a field it does not list when asked to, ops.rs).
+fn authoring_actions(order: &mut Json) -> Result {
+    let mut confirm_draft = order["actions"]
+        .as_array()
+        .and_then(|a| a.iter().find(|a| a["name"] == "confirm"))
+        .cloned()
+        .ok_or("no confirm action")?;
+    confirm_draft["name"] = json!("confirm_draft");
+    confirm_draft["label"] = json!("Confirm a quotation");
+    confirm_draft["when"] = json!(["state", "=", "draft"]);
+    order["actions"]
+        .as_array_mut()
+        .ok_or("no actions")?
+        .extend([
+            confirm_draft,
+            json!({
+                "name": "set_terms", "label": "Set terms", "help": "Sets the terms, and the state when asked",
+                "function": "setTerms", "ai": "never", "records": "many", "roles": ["sales:user"],
+                "params": [{ "name": "state", "label": "State", "help": "Also set the state", "type": { "kind": "bool" } }],
+                "writes": ["terms"],
+            }),
+            json!({
+                "name": "note_draft", "label": "Note a quotation", "help": "Creates another order, writing none of its records",
+                "function": "noteOrder", "ai": "never", "records": "many", "roles": ["sales:user"],
+                "reads": ["state"], "when": ["state", "=", "draft"],
+            }),
+            json!({
+                "name": "purge_draft", "label": "Purge quotations", "help": "Deletes the quotations it runs on",
+                "function": "purgePage", "ai": "never", "records": "many", "roles": ["sales:manager"],
+                "reads": ["state"], "when": ["state", "=", "draft"],
+            }),
+        ]);
+    Ok(())
+}
+
+/// The `shared_orders` rule of the module comment.
+fn shared_orders(sales: &mut Json) -> Result {
+    sales["rules"]
+        .as_array_mut()
+        .ok_or("no rules")?
+        .push(json!({
+            "name": "shared_orders", "model": "sales:order", "roles": ["sales:user"],
+            "filter": ["number", "starts_with", "SH"], "ops": { "read": true },
+        }));
     Ok(())
 }

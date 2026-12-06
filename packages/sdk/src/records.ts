@@ -1,0 +1,757 @@
+// Write per record, run per batch (decisions 4 "Module authoring"): the loops the generated glue of a
+// logic bundle calls. A section function takes one record; these functions call it over the whole batch
+// inside one sandbox call and turn the results into the column, violation and write-set contract of
+// decisions 2.1 and 2.2.
+//
+// Records are instances of a class built once per call site from its shape (the paths `uses` declares,
+// with their kinds): prototype getters over the batch columns, no Proxy, nothing copied until a field is
+// read. Inside actions the class also has setters, which record into the write set (read your writes:
+// a field reads back what was assigned). Values follow decisions 2.1 ("Values in logic").
+//
+// An SDK library (`libraries.ts`): inlined into the bundle in its own scope, so no imports but types,
+// and the same file runs under node:test. Decimal arithmetic for formulas is passed in (`Decimal`).
+
+import type { Batch, Column, ColumnsResult, Nested, Params, TextColumn, Violation, WriteOp, WriteSet } from "./logic-types.ts";
+import type { FormulaJson } from "./formula.ts";
+
+/** The kinds of decisions 2.1; `file` never reaches logic. */
+export type Kind =
+  | "string" | "text" | "rich_text" | "email" | "phone" | "url" | "enum" | "decimal" | "money"
+  | "bool" | "int" | "date" | "datetime" | "json" | "ref" | "ref_many" | "children";
+
+/** One field of a shape: its kind, the fields loaded through it, and how an action may write it. */
+export interface Col {
+  readonly k: Kind;
+  /** Fields loaded through a relation (a nested batch); absent: only ids. */
+  readonly s?: Shape;
+  /** Writable by actions: not computed. A read-only field is the server's to refuse (another module's). */
+  readonly w?: true;
+  /** The target model of a relation. */
+  readonly t?: string;
+  /** The `ref` field of the target that points back (`children`). */
+  readonly inv?: string;
+  /**
+   * A relation's target fields the module sees that `s` leaves out (all of them when `s` is absent):
+   * reading one through the relation throws ZN-M052, at any depth, never `undefined`.
+   */
+  readonly a?: readonly string[];
+}
+
+/** The fields a call loads or may write, by name. */
+export interface Shape {
+  readonly [field: string]: Col;
+}
+
+/** The decimal library, passed in by the glue (`@znova/sdk/decimal`). */
+export interface Decimal {
+  add(a: string, b: string): string;
+  sub(a: string, b: string): string;
+  mul(a: string, b: string, scale: number): string;
+  div(a: string, b: string, scale: number): string;
+  round(a: string, scale: number): string;
+  sum(values: readonly string[]): string;
+}
+
+const CODE_WRITE = "ZN-M055";
+const CODE_READ = "ZN-M052";
+
+/** One batch level as rows see it: columns and validity. */
+interface Frame {
+  readonly length: number;
+  readonly cols: Readonly<Record<string, Column>>;
+  readonly valid: Readonly<Record<string, Uint8Array>>;
+}
+
+function valid(bits: Uint8Array | undefined, i: number): boolean {
+  return bits === undefined || (((bits[i >> 3] ?? 0) >> (i & 7)) & 1) === 1;
+}
+
+function fail(code: string, message: string): Error {
+  return new Error(`${code}: ${message}`);
+}
+
+// ── Rows ──
+
+/** What every record instance holds. */
+interface Base {
+  readonly f: Frame;
+  readonly i: number;
+}
+
+type RowClass = new (frame: Frame, i: number) => Base;
+/** Row classes by shape, then by the model's fields the shape leaves out (`NONE` when not given). */
+const classes = new WeakMap<Shape, WeakMap<readonly string[], RowClass>>();
+const idOnly: Shape = Object.freeze({});
+const NONE: readonly string[] = Object.freeze([]);
+
+/** The getter of one field, specialised by kind. */
+function getter(name: string, col: Col): (this: Base) => unknown {
+  switch (col.k) {
+    case "bool":
+      return function (this: Base) {
+        const c = this.f.cols[name] as Uint8Array;
+        return valid(this.f.valid[name], this.i) ? c[this.i] === 1 : null;
+      };
+    case "int":
+    case "date":
+    case "datetime":
+      return function (this: Base) {
+        const c = this.f.cols[name] as BigInt64Array | Int32Array | Float64Array;
+        return valid(this.f.valid[name], this.i) ? (c[this.i] ?? null) : null;
+      };
+    case "json":
+      return function (this: Base) {
+        const text = (this.f.cols[name] as TextColumn)[this.i];
+        return text == null ? null : (JSON.parse(text) as unknown);
+      };
+    case "ref":
+      if (col.s === undefined) {
+        const Handle = handleClass(col.a ?? NONE);
+        return function (this: Base) {
+          const c = this.f.cols[name] as BigInt64Array;
+          return valid(this.f.valid[name], this.i) ? handle(c, c[this.i] ?? 0n, Handle) : null;
+        };
+      }
+      return relation(name, col.s, true, true, col.a ?? NONE);
+    case "ref_many":
+    case "children":
+      // A child belongs to one parent, so only ref_many can name a record twice.
+      return relation(name, col.s ?? idOnly, false, col.k === "ref_many", col.a ?? NONE);
+    default:
+      return function (this: Base) {
+        const v = (this.f.cols[name] as TextColumn)[this.i];
+        return v ?? null;
+      };
+  }
+}
+
+/** Identity maps of one call: per column (a batch level), the object of each id read through it. */
+const identities = new WeakMap<object, Map<bigint, object>>();
+
+/** The one object of `id` among the records read through `at` (a column or a nested batch). */
+function identity<T extends object>(at: object, id: bigint, make: () => T): T {
+  let known = identities.get(at);
+  if (known === undefined) {
+    known = new Map();
+    identities.set(at, known);
+  }
+  const found = known.get(id);
+  if (found !== undefined) return found as T;
+  const made = make();
+  known.set(id, made);
+  return made;
+}
+
+/** A related record known only by id: one object per id read through column `at`. */
+function handle(at: object, id: bigint, Handle: HandleClass): { readonly id: bigint } {
+  return identity(at, id, () => new Handle(id));
+}
+
+/** The rows of a nested batch owned by row `i`: one (or null) for a `ref`, a list otherwise. */
+function relation(name: string, shape: Shape, single: boolean, shared: boolean, absent: readonly string[]): (this: Base) => unknown {
+  const key = `\u0000${name}`;
+  const Row = rowClass(shape, absent);
+  return function (this: Base) {
+    if (Object.hasOwn(this, key)) return (this as unknown as Record<string, unknown>)[key];
+    const nested = this.f.cols[name] as Nested;
+    const from = nested.offsets[this.i] ?? 0;
+    const to = nested.offsets[this.i + 1] ?? 0;
+    const ids = shared ? (nested.cols["id"] as BigInt64Array | undefined) : undefined;
+    const rows: Base[] = [];
+    // A record reached through a ref or ref_many is the same object for every row of the batch.
+    for (let j = from; j < to; j += 1) rows.push(ids === undefined ? new Row(nested, j) : identity(nested, ids[j] ?? 0n, () => new Row(nested, j)));
+    const value = single ? (rows[0] ?? null) : Object.freeze(rows);
+    Object.defineProperty(this, key, { value, enumerable: false });
+    return value;
+  };
+}
+
+/**
+ * The read-only record class of `shape`, built once per call site. `absent` names the model's fields the
+ * shape leaves out: reading one throws ZN-M052 (as in action drafts), never `undefined`, which a check
+ * would pass on and a compute would turn into a wrong value. The runtime loads only what `uses` declares.
+ */
+export function rowClass(shape: Shape, absent: readonly string[] = NONE): RowClass {
+  let byAbsent = classes.get(shape);
+  if (byAbsent === undefined) {
+    byAbsent = new WeakMap();
+    classes.set(shape, byAbsent);
+  }
+  const found = byAbsent.get(absent);
+  if (found !== undefined) return found;
+  const Row = function (this: { f: Frame; i: number }, frame: Frame, i: number) {
+    this.f = frame;
+    this.i = i;
+  } as unknown as RowClass;
+  const proto = Row.prototype as object;
+  Object.defineProperty(proto, "id", { get: idGetter });
+  for (const [name, col] of Object.entries(shape)) Object.defineProperty(proto, name, { get: getter(name, col) });
+  for (const name of absent) {
+    if (Object.hasOwn(shape, name)) continue;
+    Object.defineProperty(proto, name, {
+      get() {
+        throw fail(CODE_READ, `${name} is read but not declared in uses`);
+      },
+    });
+  }
+  byAbsent.set(absent, Row);
+  return Row;
+}
+
+function idGetter(this: Base): bigint {
+  const ids = this.f.cols["id"] as BigInt64Array | undefined;
+  if (ids === undefined) throw fail(CODE_READ, "this record has no id yet (it is being created)");
+  return ids[this.i] ?? 0n;
+}
+
+/** The context of defaults, checks and actions; computes get none (decisions 2.1). */
+function callCtx(params: Params): Record<string, unknown> {
+  return { now: params.now, today: params.today, tz: params.tz, user: params.user, company: params.company, companies: params.companies };
+}
+
+// ── Values out ──
+
+/** Values a compute or default returns, as the column of `col`'s kind. */
+function columnOf(name: string, col: Col, values: readonly unknown[]): ColumnsResult {
+  const n = values.length;
+  const bits = new Uint8Array((n + 7) >> 3);
+  let nulls = false;
+  const mark = (i: number): void => {
+    bits[i >> 3] = (bits[i >> 3] ?? 0) | (1 << (i & 7));
+  };
+  const typed = <T extends BigInt64Array | Int32Array | Float64Array | Uint8Array>(out: T, put: (v: unknown, i: number) => void): ColumnsResult => {
+    values.forEach((v, i) => {
+      if (v === null || v === undefined) nulls = true;
+      else {
+        put(v, i);
+        mark(i);
+      }
+    });
+    return nulls ? { cols: { [name]: out }, valid: { [name]: bits } } : { cols: { [name]: out } };
+  };
+  switch (col.k) {
+    case "int":
+    case "ref": {
+      const out = new BigInt64Array(n);
+      return typed(out, (v, i) => {
+        out[i] = idOf(v, name);
+      });
+    }
+    case "bool": {
+      const out = new Uint8Array(n);
+      return typed(out, (v, i) => {
+        if (typeof v !== "boolean") throw new TypeError(`${name}: expected true or false, got ${typeof v}`);
+        out[i] = v ? 1 : 0;
+      });
+    }
+    case "date": {
+      const out = new Int32Array(n);
+      return typed(out, (v, i) => {
+        if (typeof v !== "number" || !Number.isInteger(v)) throw new TypeError(`${name}: expected days since 1970-01-01, got ${String(v)}`);
+        out[i] = v;
+      });
+    }
+    case "datetime": {
+      const out = new Float64Array(n);
+      return typed(out, (v, i) => {
+        if (typeof v !== "number") throw new TypeError(`${name}: expected epoch milliseconds, got ${typeof v}`);
+        out[i] = v;
+      });
+    }
+    case "json":
+      return { cols: { [name]: values.map((v) => (v === null || v === undefined ? null : JSON.stringify(v))) } };
+    case "ref_many":
+    case "children":
+      throw new TypeError(`${name}: a ${col.k} field cannot be computed`);
+    default:
+      return {
+        cols: {
+          [name]: values.map((v) => {
+            if (v === null || v === undefined) return null;
+            if (typeof v !== "string") throw new TypeError(`${name}: expected a string, got ${typeof v}`);
+            return v;
+          }),
+        },
+      };
+  }
+}
+
+/** An id from a record, a bigint, a safe integer or its decimal text. */
+function idOf(v: unknown, name: string): bigint {
+  if (typeof v === "bigint") return v;
+  if (typeof v === "number" && Number.isSafeInteger(v)) return BigInt(v);
+  if (typeof v === "string" && /^-?[0-9]+$/.test(v)) return BigInt(v);
+  if (typeof v === "object" && v !== null && "id" in v) return idOf((v as { id: unknown }).id, name);
+  throw new TypeError(`${name}: expected a record or an id, got ${typeof v}`);
+}
+
+// ── Computes, defaults, formulas ──
+
+/** `computes.<field>.get` over the batch. */
+export function compute(get: (row: unknown) => unknown, name: string, out: Col, shape: Shape, batch: Batch, absent?: readonly string[]): ColumnsResult {
+  const Row = rowClass(shape, absent);
+  const values: unknown[] = new Array<unknown>(batch.length);
+  for (let i = 0; i < batch.length; i += 1) values[i] = get(new Row(batch, i));
+  return columnOf(name, out, values);
+}
+
+/** `defaults.<field>.get`, once per new record. */
+export function defaults(get: (ctx: unknown) => unknown, name: string, out: Col, batch: Batch, params: Params): ColumnsResult {
+  const ctx = Object.freeze(callCtx(params));
+  const values: unknown[] = new Array<unknown>(batch.length);
+  for (let i = 0; i < batch.length; i += 1) values[i] = get(ctx);
+  return columnOf(name, out, values);
+}
+
+/** A formula over the batch, with no module code (`formula.ts`). */
+export function formula(ast: FormulaJson, name: string, out: Col, shape: Shape, batch: Batch, dec: Decimal): ColumnsResult {
+  const Row = rowClass(shape);
+  const values: (string | null)[] = new Array<string | null>(batch.length);
+  for (let i = 0; i < batch.length; i += 1) values[i] = evaluate(ast, new Row(batch, i) as unknown as Record<string, unknown>, dec);
+  return columnOf(name, out, values);
+}
+
+function scaleOf(text: string): number {
+  const dot = text.indexOf(".");
+  return dot < 0 ? 0 : text.length - dot - 1;
+}
+
+function decimalOf(v: unknown): string | null {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "string") return v;
+  if (typeof v === "bigint") return v.toString();
+  throw new TypeError(`a formula operand is ${typeof v}, not a number`);
+}
+
+/** Formula paths split once. */
+const steps = new Map<string, readonly string[]>();
+
+function read(row: Record<string, unknown>, path: string): unknown {
+  let parts = steps.get(path);
+  if (parts === undefined) {
+    parts = path.split(".");
+    steps.set(path, parts);
+  }
+  let at: unknown = row;
+  for (const step of parts) {
+    if (at === null || at === undefined) return null;
+    at = (at as Record<string, unknown>)[step];
+  }
+  return at;
+}
+
+/** The value of `ast` for one record; null when an operand has none or a division is by zero. */
+export function evaluate(ast: FormulaJson, row: Record<string, unknown>, dec: Decimal): string | null {
+  if ("field" in ast) return decimalOf(read(row, ast.field));
+  if ("value" in ast) return ast.value;
+  if (ast.op === "sum") {
+    const items = read(row, ast.path);
+    if (!Array.isArray(items)) throw new TypeError(`${ast.path} is not a list of records`);
+    const present: string[] = [];
+    for (const item of items as Record<string, unknown>[]) {
+      const v = evaluate(ast.of, item, dec);
+      if (v !== null) present.push(v);
+    }
+    return dec.sum(present);
+  }
+  if (ast.op === "round") {
+    const [x] = ast.args;
+    const v = evaluate(x, row, dec);
+    return v === null ? null : dec.round(v, ast.scale);
+  }
+  const [x, y] = ast.args;
+  const a = evaluate(x, row, dec);
+  const b = evaluate(y, row, dec);
+  if (a === null || b === null) return null;
+  switch (ast.op) {
+    case "add":
+      return dec.add(a, b);
+    case "sub":
+      return dec.sub(a, b);
+    case "mul":
+      return dec.mul(a, b, ast.scale ?? scaleOf(a) + scaleOf(b));
+    default:
+      return /^-?0(?:\.0*)?$/.test(b) ? null : dec.div(a, b, ast.scale);
+  }
+}
+
+// ── Checks ──
+
+/** `checks.<name>.test` over the batch: `false` fails with `message`, a string fails with that text. */
+export function check(test: (row: unknown, ctx: unknown) => unknown, message: string, field: string | undefined, shape: Shape, batch: Batch, params: Params, absent?: readonly string[]): Violation[] {
+  const Row = rowClass(shape, absent);
+  const ctx = Object.freeze(callCtx(params));
+  const out: Violation[] = [];
+  for (let i = 0; i < batch.length; i += 1) {
+    const result = test(new Row(batch, i), ctx);
+    if (result === true) continue;
+    const text = typeof result === "string" ? result : message;
+    if (result !== false && typeof result !== "string") throw new TypeError(`a check returned ${typeof result}: return true, false or a message`);
+    out.push(field === undefined ? { row: i, message: text } : { row: i, field, message: text });
+  }
+  return out;
+}
+
+/** `checks.<name>.batch`: the failing rows, by record or index. */
+export function checkBatch(run: (rows: readonly unknown[], ctx: unknown) => unknown, message: string, field: string | undefined, shape: Shape, batch: Batch, params: Params, absent?: readonly string[]): Violation[] {
+  const Row = rowClass(shape, absent);
+  const rows: Base[] = [];
+  for (let i = 0; i < batch.length; i += 1) rows.push(new Row(batch, i));
+  const failures = run(Object.freeze(rows), Object.freeze(callCtx(params)));
+  if (!Array.isArray(failures)) throw new TypeError("a batch check returns a list of failures");
+  return (failures as { row?: unknown; message?: unknown; field?: unknown }[]).map((f) => {
+    const row = typeof f.row === "number" ? f.row : rows.indexOf(f.row as Base);
+    if (!Number.isInteger(row) || row < 0 || row >= batch.length) throw new TypeError("a batch check failure names a row outside the batch");
+    const text = typeof f.message === "string" ? f.message : message;
+    const at = typeof f.field === "string" ? f.field : field;
+    return at === undefined ? { row, message: text } : { row, field: at, message: text };
+  });
+}
+
+// ── Actions ──
+
+/** A record this run creates: an earlier `create` op of the write set, by its label. */
+interface CreatedHandle {
+  readonly model: string;
+  readonly tmp: string;
+}
+
+/** What one action call records. */
+class Recorder {
+  readonly ops: WriteOp[] = [];
+  readonly messages: string[] = [];
+  private labels = 0;
+  /** Index of the update op of each batch record, by id. */
+  private readonly updates = new Map<string, number>();
+  private readonly creates = new Map<string, number>();
+
+  readonly model: string;
+  /** The action's `writes`, when it declares them: the only fields of its records it may set. */
+  private readonly writes: ReadonlySet<string> | undefined;
+
+  constructor(model: string, writes?: readonly string[]) {
+    this.model = model;
+    this.writes = writes === undefined ? undefined : new Set(writes);
+  }
+
+  /** Refuses a change to field `name` of the batch's records that the action's `writes` leaves out. */
+  allow(name: string): void {
+    if (this.writes !== undefined && !this.writes.has(name)) {
+      throw fail(CODE_WRITE, `${name} is changed but not declared in the action's writes (${[...this.writes].join(", ") || "none"})`);
+    }
+  }
+
+  update(id: bigint, name: string, value: unknown): void {
+    this.allow(name);
+    const key = id.toString();
+    let at = this.updates.get(key);
+    if (at === undefined) {
+      at = this.ops.length;
+      this.ops.push({ op: "update", model: this.model, id: key, values: {} });
+      this.updates.set(key, at);
+    }
+    (this.ops[at] as { values: Record<string, unknown> }).values[name] = value;
+  }
+
+  create(model: string, values: Record<string, unknown>): CreatedHandle {
+    this.labels += 1;
+    const tmp = `new${this.labels}`;
+    this.creates.set(tmp, this.ops.length);
+    this.ops.push({ op: "create", model, tmp, values });
+    return Object.freeze({ model, tmp });
+  }
+
+  remove(model: string, target: { readonly id: bigint } | CreatedHandle): void {
+    if (isCreated(target)) {
+      const at = this.creates.get(target.tmp);
+      if (at === undefined) throw fail(CODE_WRITE, `the created record ${target.tmp} is not part of this run`);
+      this.ops.push({ op: "delete", model: target.model, id: { tmp: target.tmp } });
+      return;
+    }
+    this.ops.push({ op: "delete", model, id: target.id.toString() });
+  }
+
+  result(): WriteSet {
+    return this.messages.length === 0 ? { ops: this.ops } : { ops: this.ops, messages: this.messages };
+  }
+}
+
+/** A value as a write set holds it (decisions 2.1, the "In JSON" column). */
+function encode(v: unknown, col: Col | undefined, name: string): unknown {
+  if (v === undefined) throw fail(CODE_WRITE, `${name} was given undefined; write null to clear it`);
+  if (v === null) return null;
+  if (typeof v === "bigint") return Number.isSafeInteger(Number(v)) ? Number(v) : v.toString();
+  if (col?.k === "json") return v;
+  if (col?.k === "ref_many") {
+    if (!Array.isArray(v)) throw fail(CODE_WRITE, `${name} is a list of records`);
+    return (v as unknown[]).map((item) => encode(item, { k: "ref" }, name));
+  }
+  if (typeof v === "object") {
+    // Own properties: a handle of a model with fields named tmp or model has getters for them.
+    if (Object.hasOwn(v, "tmp") && Object.hasOwn(v, "model")) return { tmp: (v as CreatedHandle).tmp };
+    if ("id" in v) return encode((v as { id: unknown }).id, undefined, name);
+    throw fail(CODE_WRITE, `${name} was given an object; give a value, a record or an id`);
+  }
+  return v;
+}
+
+function values(input: unknown, shape: Shape | undefined, what: string): Record<string, unknown> {
+  if (typeof input !== "object" || input === null) throw fail(CODE_WRITE, `${what} takes an object of field values`);
+  const out: Record<string, unknown> = {};
+  for (const [name, v] of Object.entries(input)) {
+    const col = shape?.[name];
+    if (shape !== undefined && (col === undefined || col.w !== true)) throw fail(CODE_WRITE, `${what}: ${name} is not a writable field`);
+    out[name] = encode(v, col, name);
+  }
+  return out;
+}
+
+type DraftClass = new (frame: Frame, i: number, rec: Recorder) => Base;
+const drafts = new WeakMap<Shape, WeakMap<Shape, DraftClass>>();
+
+/**
+ * The record class of an action: getters over `reads` (the loaded paths), setters for every writable
+ * field of `fields` (the model's own), recording into the run's write set.
+ */
+function draftClass(reads: Shape, fields: Shape): DraftClass {
+  let byFields = drafts.get(reads);
+  if (byFields === undefined) {
+    byFields = new WeakMap();
+    drafts.set(reads, byFields);
+  }
+  const found = byFields.get(fields);
+  if (found !== undefined) return found;
+  const Draft = function (this: { f: Frame; i: number; r: Recorder; o: Record<string, unknown> }, frame: Frame, i: number, rec: Recorder) {
+    this.f = frame;
+    this.i = i;
+    this.r = rec;
+    this.o = {};
+  } as unknown as DraftClass;
+  const proto = Draft.prototype as object;
+  Object.defineProperty(proto, "id", { get: idGetter });
+  for (const [name, col] of Object.entries(fields)) {
+    const loaded = reads[name];
+    const base = loaded === undefined ? undefined : getter(name, loaded);
+    if (col.k === "children" || col.k === "ref_many") {
+      Object.defineProperty(proto, name, {
+        get(this: Base & { r: Recorder; o: Record<string, unknown> }) {
+          const rows = base === undefined ? [] : (base.call(this) as readonly unknown[]);
+          const list = col.k === "children" ? childList(this, name, col, rows) : refList(this, name, col, rows, base !== undefined);
+          return base === undefined ? unloaded(list, name) : list;
+        },
+        set() {
+          throw fail(CODE_WRITE, `${name} is a ${col.k} field: change it with ${col.k === "children" ? ".add() and .remove()" : ".add(), .remove() and .set()"}`);
+        },
+      });
+      continue;
+    }
+    Object.defineProperty(proto, name, {
+      get(this: Base & { o: Record<string, unknown> }) {
+        if (Object.hasOwn(this.o, name)) return this.o[name];
+        if (base === undefined) throw fail(CODE_READ, `${name} is read but not declared in uses`);
+        return base.call(this);
+      },
+      set(this: Base & { r: Recorder; o: Record<string, unknown> } & { readonly id: bigint }, value: unknown) {
+        if (col.w !== true) throw fail(CODE_WRITE, `${name} is computed`);
+        const json = encode(value, col, name);
+        this.o[name] = value;
+        this.r.update(this.id, name, json);
+      },
+    });
+  }
+  for (const [name, col] of Object.entries(reads)) {
+    if (!Object.hasOwn(fields, name)) Object.defineProperty(proto, name, { get: getter(name, col) });
+  }
+  Object.defineProperty(proto, "set", {
+    value(this: Record<string, unknown>, input: unknown) {
+      if (typeof input !== "object" || input === null) throw fail(CODE_WRITE, "set() takes an object of field values");
+      for (const [name, v] of Object.entries(input)) {
+        if (!Object.hasOwn(fields, name)) throw fail(CODE_WRITE, `set(): ${name} is not a field of the model`);
+        this[name] = v;
+      }
+    },
+  });
+  byFields.set(fields, Draft);
+  return Draft;
+}
+
+/** What `add` and `remove` changed on one `children` field of a draft, so later reads see it. */
+interface ChildChanges {
+  readonly added: object[];
+  readonly removed: Set<bigint>;
+}
+
+/**
+ * A draft's `children` list: the loaded rows less those `remove` took, then those `add` gave (each the
+ * created handle with the values it was given). Each read is a fresh frozen list.
+ */
+function childList(parent: Base & { r: Recorder; o: Record<string, unknown>; readonly id?: bigint }, name: string, col: Col, rows: readonly unknown[]): readonly unknown[] {
+  const key = `\u0000${name}`;
+  const changes = (parent.o[key] as ChildChanges | undefined) ?? { added: [], removed: new Set<bigint>() };
+  parent.o[key] = changes;
+  const list = [...rows.filter((r) => !changes.removed.has((r as { readonly id: bigint }).id)), ...changes.added];
+  const target = col.t ?? "";
+  const inverse = col.inv ?? "";
+  Object.defineProperty(list, "add", {
+    value(input: unknown) {
+      const own = values(input, undefined, `${name}.add()`);
+      if (Object.hasOwn(own, inverse)) throw fail(CODE_WRITE, `${name}.add(): ${inverse} is set by the parent`);
+      parent.r.allow(name);
+      const created = parent.r.create(target, { ...own, [inverse]: encode((parent as { readonly id: bigint }).id, undefined, inverse) });
+      const row = Object.freeze({ ...(input as object), ...created });
+      changes.added.push(row);
+      return row;
+    },
+  });
+  Object.defineProperty(list, "remove", {
+    value(row: { readonly id: bigint } | CreatedHandle) {
+      parent.r.allow(name);
+      parent.r.remove(target, row);
+      if (isCreated(row)) {
+        const at = changes.added.findIndex((r) => (r as CreatedHandle).tmp === row.tmp);
+        if (at >= 0) changes.added.splice(at, 1);
+      } else {
+        changes.removed.add(row.id);
+      }
+    },
+  });
+  return Object.freeze(list);
+}
+
+function refList(parent: Base & { r: Recorder; readonly id?: bigint }, name: string, col: Col, rows: readonly unknown[], loaded: boolean): readonly unknown[] {
+  const list = [...rows];
+  const owner = parent as Base & { r: Recorder; o: Record<string, unknown>; readonly id: bigint };
+  const current = (): unknown[] => {
+    if (Object.hasOwn(owner.o, name)) return owner.o[name] as unknown[];
+    if (!loaded) throw fail(CODE_READ, `${name} is changed by add/remove but not declared in uses`);
+    return [...rows];
+  };
+  const write = (next: unknown[]): void => {
+    owner.o[name] = next;
+    owner.r.update(owner.id, name, encode(next, col, name));
+  };
+  const key = (v: unknown): string => idOf(v, name).toString();
+  Object.defineProperty(list, "add", {
+    value(row: unknown) {
+      const now = current();
+      if (!now.some((r) => key(r) === key(row))) write([...now, row]);
+    },
+  });
+  Object.defineProperty(list, "remove", {
+    value(row: unknown) {
+      write(current().filter((r) => key(r) !== key(row)));
+    },
+  });
+  Object.defineProperty(list, "set", {
+    value(rows2: readonly unknown[]) {
+      write([...rows2]);
+    },
+  });
+  return Object.freeze(list);
+}
+
+function actionCtx(params: Params, rec: Recorder): Record<string, unknown> {
+  return Object.freeze({
+    ...callCtx(params),
+    args: params.args ?? {},
+    create(model: unknown, input: unknown) {
+      if (typeof model !== "string") throw fail(CODE_WRITE, "ctx.create(model, values) takes a model id");
+      return rec.create(model, values(input, undefined, `ctx.create(${model})`));
+    },
+    delete(row: { readonly id: bigint } | CreatedHandle) {
+      rec.remove(rec.model, row);
+    },
+    message(text: unknown) {
+      if (typeof text !== "string") throw fail(CODE_WRITE, "ctx.message takes text");
+      rec.messages.push(text);
+    },
+    after() {
+      throw fail("ZN-M053", "ctx.after effects are declared but not run yet: they need the jobs outbox");
+    },
+  });
+}
+
+/** `actions.<name>.run` per record (or `.batch` over all of them); the write set of the run. */
+export function action(
+  run: (rows: unknown, ctx: unknown) => unknown,
+  batchForm: boolean,
+  model: string,
+  reads: Shape,
+  fields: Shape,
+  batch: Batch,
+  params: Params,
+  writes?: readonly string[],
+): WriteSet {
+  const rec = new Recorder(model, writes);
+  const Draft = draftClass(reads, fields);
+  const ctx = actionCtx(params, rec);
+  if (batchForm) {
+    const rows: Base[] = [];
+    for (let i = 0; i < batch.length; i += 1) rows.push(new Draft(batch, i, rec));
+    run(Object.freeze(rows), ctx);
+  } else {
+    for (let i = 0; i < batch.length; i += 1) run(new Draft(batch, i, rec), ctx);
+  }
+  return rec.result();
+}
+
+/** `suggest.<field>.get` per record: the proposed values of each (held for the frontend). */
+export function suggest(get: (row: unknown) => unknown, shape: Shape, batch: Batch, absent?: readonly string[]): unknown[] {
+  const Row = rowClass(shape, absent);
+  const out: unknown[] = [];
+  for (let i = 0; i < batch.length; i += 1) out.push(get(new Row(batch, i)));
+  return out;
+}
+
+// ── Handles (ZN-M052 one hop away) ──
+
+type HandleClass = new (id: bigint) => { readonly id: bigint };
+const handleClasses = new WeakMap<readonly string[], HandleClass>();
+
+/**
+ * The class of a related record loaded by id only (`uses: (o) => [o.customer]`): an own `id`, and a
+ * getter throwing ZN-M052 for each of the target's fields in `absent`, so `o.customer.blocked` throws
+ * instead of giving `undefined`.
+ */
+function handleClass(absent: readonly string[]): HandleClass {
+  const found = handleClasses.get(absent);
+  if (found !== undefined) return found;
+  const Handle = function (this: { id: bigint }, id: bigint) {
+    this.id = id;
+    Object.freeze(this);
+  } as unknown as HandleClass;
+  const proto = Handle.prototype as object;
+  for (const name of absent) {
+    if (name === "id") continue;
+    Object.defineProperty(proto, name, {
+      get() {
+        throw fail(CODE_READ, `${name} is read but not declared in uses (only the id of this related record is)`);
+      },
+    });
+  }
+  handleClasses.set(absent, Handle);
+  return Handle;
+}
+
+/**
+ * A draft's `children` or `ref_many` list its `uses` does not declare: anything but `add`, `remove` and
+ * `set` (its length, its rows, iterating) throws ZN-M052, never an empty list a check would pass on.
+ * `children` `add` and `remove` need no read; `ref_many` `add` and `remove` start from the current list,
+ * so they throw unless `set` ran first (`refList`).
+ */
+function unloaded(list: readonly unknown[], name: string): readonly unknown[] {
+  return new Proxy(list, {
+    get(target, key) {
+      if (key === "add" || key === "remove" || key === "set") return Reflect.get(target, key) as unknown;
+      throw fail(CODE_READ, `${name} is read but not declared in uses`);
+    },
+  });
+}
+
+/**
+ * Whether `v` is a record this run created: an own `tmp` (a handle of a model with a field named `tmp`
+ * has a getter for it on its prototype, which `in` would also see).
+ */
+function isCreated(v: { readonly id: bigint } | CreatedHandle): v is CreatedHandle {
+  return Object.hasOwn(v, "tmp");
+}

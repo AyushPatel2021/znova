@@ -242,7 +242,7 @@ fn a_reload_that_fails_to_load_keeps_the_old_version() {
         QuickJs,
         PoolConfig {
             limits: Limits {
-                cpu: Duration::from_millis(100),
+                load_cpu: Duration::from_millis(100),
                 ..Limits::default()
             },
             ..config(1)

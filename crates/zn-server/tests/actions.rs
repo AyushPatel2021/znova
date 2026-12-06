@@ -4,9 +4,11 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::shop::{ALICE, BOB, CURRENCY, RICH, STRANGER, TIGHT, order, shop};
-use common::{ACME, Result, Server, err};
+use common::shop::{ALICE, BOB, CURRENCY, MIA, RICH, STRANGER, TIGHT, order, shop};
+use common::{ACME, Result, Server, err, someone_waits_for_a_row};
 use serde_json::{Value as Json, json};
+use zn_sql::Ident;
+use zn_sql::query::{Cond, TableRef, Update, Value};
 
 async fn act(s: &Server, user: &str, name: &str, body: &Json) -> Result<(StatusCode, Json)> {
     s.post(ACME, user, "sales:order", &format!("actions/{name}"), body)
@@ -261,6 +263,318 @@ fn a_stored_id_equal_to_a_new_records_id_is_still_checked() -> Result {
             .post(ACME, ALICE, "sales:order", "count", &json!({}))
             .await?;
         assert_eq!(count["count"], json!(3));
+        Ok(())
+    })?
+}
+
+/// An action with `when` runs only on records that meet it; unreadable records stay "not found".
+#[test]
+fn an_action_runs_only_on_the_records_its_when_admits() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let a = alice_order(&s, "W1").await?;
+        let b = alice_order(&s, "W2").await?;
+        let (status, done) = act(&s, ALICE, "confirm_draft", &json!({ "ids": [a] })).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        // `a` is confirmed now: the whole call is refused, naming it, and `b` is left alone.
+        let answer = act(&s, ALICE, "confirm_draft", &json!({ "ids": [b, a] })).await?;
+        assert_eq!(err(&answer), (StatusCode::CONFLICT, "ZN-H427", None));
+        let message = answer.1["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(&format!("record {a}")) && !message.contains("confirmed"),
+            "{message}"
+        );
+        let (_, read) = s.get(ACME, ALICE, "sales:order", b).await?;
+        assert_eq!(read["record"]["state"], json!("draft"));
+        // A record the caller cannot read is not found, whether or not it meets the condition.
+        for id in [a, b] {
+            let answer = act(&s, BOB, "confirm_draft", &json!({ "ids": [id] })).await?;
+            assert_eq!(err(&answer), (StatusCode::NOT_FOUND, "ZN-H406", None));
+        }
+        let (status, done) = act(&s, ALICE, "confirm_draft", &json!({ "ids": [b] })).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        Ok(())
+    })?
+}
+
+/// An action that declares `writes` may set no other field of its model's records.
+#[test]
+fn an_action_sets_only_the_fields_its_writes_list() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let a = alice_order(&s, "T1").await?;
+        let (status, done) = act(&s, ALICE, "set_terms", &json!({ "ids": [a] })).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        let answer = act(
+            &s,
+            ALICE,
+            "set_terms",
+            &json!({ "ids": [a], "args": { "state": true } }),
+        )
+        .await?;
+        assert_eq!(
+            (err(&answer).0, err(&answer).1),
+            (StatusCode::INTERNAL_SERVER_ERROR, "ZN-H423")
+        );
+        let message = answer.1["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("ZN-L604")
+                && message.contains("\"state\", which the action's writes do not list"),
+            "{message}"
+        );
+        let (_, read) = s.get(ACME, ALICE, "sales:order", a).await?;
+        assert_eq!(read["record"]["state"], json!("draft"), "nothing written");
+        Ok(())
+    })?
+}
+
+/// Two runs never both apply: a record another transaction moves out of the action's `when` while the
+/// run waits for its row lock is refused with `ZN-H427` (the `when` is part of the update's filter, not
+/// only checked before the transaction), and the other transaction's change stands.
+#[test]
+fn a_record_changed_while_the_action_waits_is_refused() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let id = alice_order(&s, "R1").await?;
+        let other = s.db.db().begin(s.acme).await?;
+        let locked = other
+            .update(&Update {
+                tenant: s.acme,
+                from: TableRef {
+                    table: Ident::new("sales_order")?,
+                    alias: Ident::new("o")?,
+                },
+                columns: vec![Ident::new("state")?],
+                computed: Vec::new(),
+                rows: vec![(id, vec![Some(Value::Text("cancelled".to_owned()))])],
+                filter: Cond::True,
+            })
+            .await?;
+        assert_eq!(locked, 1, "the other transaction holds order {id}");
+        let body = json!({ "ids": [id] });
+        let run = act(&s, ALICE, "confirm_draft", &body);
+        let commit = async {
+            let waited = std::time::Instant::now();
+            while !someone_waits_for_a_row(&s).await {
+                assert!(
+                    waited.elapsed() < std::time::Duration::from_secs(20),
+                    "the action never waited for the row"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            other.commit().await
+        };
+        let (answer, committed) = tokio::join!(run, commit);
+        committed?;
+        let answer = answer?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::CONFLICT, "ZN-H427", None),
+            "{}",
+            answer.1
+        );
+        let (_, read) = s.get(ACME, ALICE, "sales:order", id).await?;
+        assert_eq!(
+            read["record"]["state"],
+            json!("cancelled"),
+            "left as the other run set it"
+        );
+        Ok(())
+    })?
+}
+
+/// The spec example's `reopen` (`when: state = cancelled`): a quotation is refused, a cancelled order
+/// goes back to a quotation without its reason, and a second run is refused.
+#[test]
+fn reopen_runs_only_on_cancelled_orders() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let id = alice_order(&s, "RO1").await?;
+        let ids = json!({ "ids": [id] });
+        assert_eq!(
+            err(&act(&s, ALICE, "reopen", &ids).await?),
+            (StatusCode::CONFLICT, "ZN-H427", None)
+        );
+        let cancel = json!({ "ids": [id], "args": { "reason": "Too late" } });
+        assert_eq!(act(&s, ALICE, "cancel", &cancel).await?.0, StatusCode::OK);
+        let (status, done) = act(&s, ALICE, "reopen", &ids).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        let (_, read) = s.get(ACME, ALICE, "sales:order", id).await?;
+        assert_eq!(
+            (&read["record"]["state"], &read["record"]["cancel_reason"]),
+            (&json!("draft"), &Json::Null)
+        );
+        assert_eq!(
+            err(&act(&s, ALICE, "reopen", &ids).await?),
+            (StatusCode::CONFLICT, "ZN-H427", None)
+        );
+        Ok(())
+    })?
+}
+
+/// Runs action `name` as `user` on order `id` while another transaction holds the order, moving it
+/// out of `when: state = draft`; that transaction commits once the action waits for the row.
+async fn raced(s: &Server, user: &str, name: &str, id: i64) -> Result<(StatusCode, Json)> {
+    let other = s.db.db().begin(s.acme).await?;
+    let locked = other
+        .update(&Update {
+            tenant: s.acme,
+            from: TableRef {
+                table: Ident::new("sales_order")?,
+                alias: Ident::new("o")?,
+            },
+            columns: vec![Ident::new("state")?],
+            computed: Vec::new(),
+            rows: vec![(id, vec![Some(Value::Text("cancelled".to_owned()))])],
+            filter: Cond::True,
+        })
+        .await?;
+    assert_eq!(locked, 1, "the other transaction holds order {id}");
+    let body = json!({ "ids": [id] });
+    let path = format!("actions/{name}");
+    let run = s.post(ACME, user, "sales:order", &path, &body);
+    let commit = async {
+        let waited = std::time::Instant::now();
+        while !someone_waits_for_a_row(s).await {
+            assert!(
+                waited.elapsed() < std::time::Duration::from_secs(20),
+                "the action never waited for the row"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        other.commit().await
+    };
+    let (answer, committed) = tokio::join!(run, commit);
+    committed?;
+    answer
+}
+
+/// How many orders of the tenant are numbered `number`, read straight from the database.
+async fn numbered(s: &Server, number: &str) -> Result<usize> {
+    let rows =
+        s.db.db()
+            .select(&zn_sql::query::Select {
+                tenant: s.acme,
+                from: TableRef {
+                    table: Ident::new("sales_order")?,
+                    alias: Ident::new("o")?,
+                },
+                columns: vec![zn_sql::query::Col {
+                    alias: Ident::new("o")?,
+                    column: Ident::new("id")?,
+                }],
+                filter: Cond::Cmp {
+                    col: zn_sql::query::Col {
+                        alias: Ident::new("o")?,
+                        column: Ident::new("number")?,
+                    },
+                    op: zn_sql::query::CmpOp::Eq,
+                    value: Value::Text(number.to_owned()),
+                },
+                order: vec![],
+                limit: None,
+                offset: None,
+            })
+            .await?;
+    Ok(rows.len())
+}
+
+/// An action that writes none of its records (it creates another order) is still refused when one
+/// of them leaves `when` while it waits: the batch load locks them with the condition.
+#[test]
+fn an_action_writing_only_other_records_is_refused_when_its_record_changed() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let id = alice_order(&s, "L1").await?;
+        let answer = raced(&s, ALICE, "note_draft", id).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::CONFLICT, "ZN-H427", None),
+            "{}",
+            answer.1
+        );
+        assert_eq!(numbered(&s, "N1").await?, 0, "the action did not run");
+        // On a quotation it runs, and creates the other order.
+        let quote = alice_order(&s, "L2").await?;
+        let (status, done) = act(&s, ALICE, "note_draft", &json!({ "ids": [quote] })).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(numbered(&s, "N1").await?, 1);
+        Ok(())
+    })?
+}
+
+/// A deleting action whose record left `when` while it waited answers `409 ZN-H427`, never
+/// `404 ZN-H406` for a record the caller reads.
+#[test]
+fn a_deleting_action_whose_record_changed_is_a_conflict_not_missing() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let id = alice_order(&s, "D1").await?;
+        let answer = raced(&s, MIA, "purge_draft", id).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::CONFLICT, "ZN-H427", None),
+            "{}",
+            answer.1
+        );
+        let (status, read) = s.get(ACME, MIA, "sales:order", id).await?;
+        assert_eq!(
+            (status, &read["record"]["state"]),
+            (StatusCode::OK, &json!("cancelled")),
+            "left in place"
+        );
+        let quote = alice_order(&s, "D2").await?;
+        let (status, done) = act(&s, MIA, "purge_draft", &json!({ "ids": [quote] })).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(
+            s.get(ACME, MIA, "sales:order", quote).await?.0,
+            StatusCode::NOT_FOUND
+        );
+        Ok(())
+    })?
+}
+
+/// The batch load's row lock waits at most the writer lane's `lock_timeout` (2 s by default,
+/// decisions 8 "Limits per lane"): an action on a record another transaction holds past it answers
+/// `409 ZN-H454` and changes nothing; once the holder lets go the same action runs.
+#[test]
+fn an_action_waits_for_a_held_record_only_up_to_the_lock_bound() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let id = alice_order(&s, "W1").await?;
+        let other = s.db.db().begin(s.acme).await?;
+        let locked = other
+            .update(&Update {
+                tenant: s.acme,
+                from: TableRef {
+                    table: Ident::new("sales_order")?,
+                    alias: Ident::new("o")?,
+                },
+                columns: vec![Ident::new("state")?],
+                computed: Vec::new(),
+                rows: vec![(id, vec![Some(Value::Text("draft".to_owned()))])],
+                filter: Cond::True,
+            })
+            .await?;
+        assert_eq!(locked, 1, "the other transaction holds order {id}");
+        let ids = json!({ "ids": [id] });
+        let started = std::time::Instant::now();
+        let answer = act(&s, ALICE, "confirm_draft", &ids).await?;
+        let took = started.elapsed();
+        other.rollback().await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::CONFLICT, "ZN-H454", None),
+            "{}",
+            answer.1
+        );
+        assert!(
+            took >= std::time::Duration::from_millis(1900)
+                && took < std::time::Duration::from_secs(10),
+            "{took:?}"
+        );
+        let (status, done) = act(&s, ALICE, "confirm_draft", &ids).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
         Ok(())
     })?
 }

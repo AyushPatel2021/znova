@@ -14,7 +14,7 @@
 import { CODES, DefinitionError } from "./errors.ts";
 import type { FilterJson } from "./filter.ts";
 import type { Current, Lockfile } from "./lock.ts";
-import type { ManifestJson } from "./manifest.ts";
+import type { FieldJson, ManifestJson } from "./manifest.ts";
 
 /** The folders a `disabled` entry may name: the folders the build loads. `views/` joins once views exist. */
 export const DISABLED_FOLDERS: readonly string[] = ["models", "logic"];
@@ -92,11 +92,13 @@ export function keptByDisabled(
 
 /**
  * Enabled definitions may not refer to what a disabled file defined: a model (reference targets, action
- * arguments, extensions, access entries, record rules) or a field a disabled extension adds (paths in
- * the record rules on its model). `kept` is what the lockfile says the disabled files hold. Throws ZN-M042 listing
- * every reference.
+ * arguments, extensions, access entries, record rules) or a field a disabled extension adds (any path
+ * that reaches it: record rules, check constraints, compute and logic `depends`, `immutable_when`, action
+ * `reads` and `when`, schedule `filter` and `reads`, followed through relations of this module and of
+ * `dependencies`, the built manifests of its `depends`). `kept` is what the lockfile says the disabled
+ * files hold. Throws ZN-M042 listing every reference.
  */
-export function requireNoDisabledReferences(manifest: ManifestJson, disabled: readonly string[], kept: Current): void {
+export function requireNoDisabledReferences(manifest: ManifestJson, disabled: readonly string[], kept: Current, dependencies: readonly ManifestJson[] = []): void {
   const module = manifest.module.name;
   const offModels = new Set([...disabledNames(disabled, "models")].map((name) => `${module}:${name}`));
   const offFields = new Map(kept.extensions.map((ext) => [ext.target, new Set(ext.fields)]));
@@ -122,11 +124,14 @@ export function requireNoDisabledReferences(manifest: ManifestJson, disabled: re
   }
   for (const rule of manifest.rules ?? []) {
     if (offModels.has(rule.model)) found.push(`record rule ${rule.name} on ${rule.model}`);
-    const fields = offFields.get(rule.model);
-    if (fields === undefined) continue;
-    for (const path of filterPaths(rule.filter)) {
-      const head = path.split(".")[0] ?? path;
-      if (fields.has(head)) found.push(`record rule ${rule.name} uses ${rule.model}.${head}`);
+  }
+  if (offFields.size > 0) {
+    const relations = relationsOf([manifest, ...dependencies]);
+    for (const use of pathUses(manifest)) {
+      for (const path of use.paths) {
+        const hit = offField(use.model, path, relations, offFields);
+        if (hit !== undefined) found.push(`${use.what} uses ${hit}`);
+      }
     }
   }
   if (found.length === 0) return;
@@ -148,4 +153,65 @@ function filterPaths(filter: FilterJson): string[] {
 /** The key of an extended model in `keptByDisabled`'s `ownerIds`: owner module and model stable id. */
 export function ownerKey(module: string, model: number): string {
   return `${module}#${String(model)}`;
+}
+
+// ── Paths that reach a disabled extension's field ──
+
+/** Relation target of every relation field, by model then field, over the given manifests. */
+function relationsOf(manifests: readonly ManifestJson[]): Map<string, Map<string, string>> {
+  const relations = new Map<string, Map<string, string>>();
+  const add = (model: string, fields: readonly FieldJson[]): void => {
+    const byName = relations.get(model) ?? new Map<string, string>();
+    for (const field of fields) {
+      const type = field.type;
+      if (type.kind === "ref" || type.kind === "ref_many" || type.kind === "children") byName.set(field.name, type.target);
+    }
+    relations.set(model, byName);
+  };
+  for (const manifest of manifests) {
+    for (const model of manifest.models ?? []) add(model.id, model.fields);
+    for (const ext of manifest.extensions ?? []) add(ext.target, ext.fields);
+  }
+  return relations;
+}
+
+/** `<model>.<field>` of the first disabled extension field `path` reaches from `model`, if any. */
+function offField(model: string, path: string, relations: ReadonlyMap<string, ReadonlyMap<string, string>>, offFields: ReadonlyMap<string, ReadonlySet<string>>): string | undefined {
+  let at: string | undefined = model;
+  for (const step of path.split(".")) {
+    if (at === undefined) return undefined;
+    if (offFields.get(at)?.has(step) === true) return `${at}.${step}`;
+    at = relations.get(at)?.get(step);
+  }
+  return undefined;
+}
+
+/** Every field path the manifest names, with the model it starts from and what names it. */
+function pathUses(manifest: ManifestJson): { readonly what: string; readonly model: string; readonly paths: readonly string[] }[] {
+  const uses: { what: string; model: string; paths: readonly string[] }[] = [];
+  for (const rule of manifest.rules ?? []) uses.push({ what: `record rule ${rule.name}`, model: rule.model, paths: filterPaths(rule.filter) });
+  const holders = [...(manifest.models ?? []).map((m) => ({ id: m.id, fields: m.fields })), ...(manifest.extensions ?? []).map((e) => ({ id: e.target, fields: e.fields }))];
+  for (const { id, fields } of holders) {
+    for (const field of fields) {
+      if (field.compute !== undefined) uses.push({ what: `compute ${id}.${field.name}`, model: id, paths: field.compute.depends });
+    }
+  }
+  for (const model of manifest.models ?? []) {
+    const when = model.capabilities?.immutable_when;
+    if (when !== undefined) uses.push({ what: `immutable_when of ${model.id}`, model: model.id, paths: filterPaths(when) });
+    for (const c of model.constraints ?? []) {
+      if (c.kind === "check") uses.push({ what: `check ${c.name} of ${model.id}`, model: model.id, paths: filterPaths(c.filter) });
+      if (c.kind === "logic") uses.push({ what: `check ${c.name} of ${model.id}`, model: model.id, paths: c.depends });
+    }
+    for (const action of model.actions ?? []) {
+      const paths = [...(action.reads ?? []), ...(action.when === undefined ? [] : filterPaths(action.when))];
+      uses.push({ what: `action ${action.name} of ${model.id}`, model: model.id, paths });
+    }
+  }
+  for (const schedule of manifest.schedules ?? []) {
+    if (schedule.model === undefined) continue;
+    const paths = [...(schedule.reads ?? []), ...(schedule.filter === undefined ? [] : filterPaths(schedule.filter))];
+    uses.push({ what: `schedule ${schedule.name}`, model: schedule.model, paths });
+  }
+  return uses;
 }

@@ -189,7 +189,7 @@ export interface LogicResult {
 }
 
 /** A logic file, or an SDK library the bundle inlines (`libraries.ts`). */
-const LOGIC_PATH = /^(?:logic\/[a-z][a-z0-9]*(?:_[a-z0-9]+)*\.ts|@znova\/sdk\/[a-z][a-z0-9]*(?:_[a-z0-9]+)*)$/;
+const LOGIC_PATH = /^(?:(?:logic|models|lib)\/[a-z][a-z0-9]*(?:_[a-z0-9]+)*\.ts|lib\/[a-z][a-z0-9]*(?:_[a-z0-9]+)*\.server\.ts|@znova\/sdk\/[a-z][a-z0-9]*(?:_[a-z0-9]+)*)$/;
 
 /** Check the logic bundle the sandbox reported (untrusted, like the template); `undefined`: no logic. */
 export function readLogic(value: unknown): LogicResult | undefined {

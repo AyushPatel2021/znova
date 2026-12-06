@@ -11,6 +11,7 @@
 // with `modelRef("contacts:contact")`; their paths are checked by `zn check`.
 
 import { DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
+import { plainCopy, sealed } from "./snapshot.ts";
 import type { AnyFields } from "./fields.ts";
 import type { Filter, LooseFields } from "./filter.ts";
 import type { ModelAccessJson, RecordRuleJson, RuleOpsJson } from "./manifest.ts";
@@ -96,13 +97,16 @@ export function rule<F extends AnyFields>(model: ModelRef<F>, def: NoInfer<RuleD
   return { kind: "rule", json };
 }
 
-export function defineSecurity(def: { readonly roles?: readonly Role[]; readonly access?: readonly Access[]; readonly rules?: readonly Rule[] }): Security {
+type SecurityDef = { readonly roles?: readonly Role[]; readonly access?: readonly Access[]; readonly rules?: readonly Rule[] };
+
+export function defineSecurity(input: SecurityDef): Security {
+  const def = plainCopy(input, "the security definition") as SecurityDef;
   const roles = def.roles ?? [];
   const rules = def.rules ?? [];
   duplicates("role", roles.map((r) => r.id));
   duplicates("rule", rules.map((r) => r.json.name));
   duplicates("access entry", (def.access ?? []).map((a) => `${a.json.model} for ${a.json.role}`));
-  return { kind: "security", roles, access: def.access ?? [], rules };
+  return sealed({ kind: "security", roles, access: def.access ?? [], rules }, "security.ts");
 }
 
 function roleId(role: Role | string): string {

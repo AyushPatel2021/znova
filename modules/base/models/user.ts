@@ -1,32 +1,50 @@
-import { defineModel, f, logic, unique } from "@znova/sdk";
+import { f, model } from "@znova/sdk";
 
 // The principal: the framework reads sign-in, roles, companies and time zone from these fields
 // (decisions 7.1). Only administrators write this model; what users change about themselves lives in
 // base:user_preference. `company` and `tz` must stay here (the principal reads them), so a user cannot
 // switch them alone yet: an open item in docs/status.md.
-export const User = defineModel(
-  "base:user",
-  {
-    label: "User",
-    help: "A person who signs in",
-    fields: {
-      name: f.string({ help: "Full name", pii: true, required: true, max: 200 }),
-      login: f.string({ help: "Name or address the user signs in with", pii: true, required: true, max: 254 }),
-      active: f.bool({ help: "Can sign in; inactive users keep their records and history", default: true }),
-      roles: f.refMany({ help: "Roles that give the user rights", target: "base:role" }),
-      company: f.ref({ help: "Company the user works in now; one of their companies", target: "base:company" }),
-      companies: f.refMany({ help: "Companies the user may work in and see records of", target: "base:company" }),
-      tz: f.string({ label: "Time zone", help: "IANA time zone dates and times are shown in, such as Europe/Brussels", pii: false, max: 64, default: "UTC" }),
+export const User = model("base:user", {
+  label: "User",
+  help: "A person who signs in",
+  display: "name",
+  order: "name",
+
+  fields: {
+    name: f.string("Name").help("Full name").pii().required().max(200),
+    login: f.string("Login").help("Name or address the user signs in with").pii().required().max(254),
+    active: f.bool("Active").help("Can sign in; inactive users keep their records and history").default(true),
+    roles: f.refMany("base:role", "Roles").help("Roles that give the user rights"),
+    company: f.ref("base:company", "Company").help("Company the user works in now; one of their companies"),
+    companies: f.refMany("base:company", "Companies").help("Companies the user may work in and see records of"),
+    tz: f.string("Time zone").help("IANA time zone dates and times are shown in, such as Europe/Brussels").pii(false).max(64).default("UTC"),
+  },
+
+  capabilities: { search: ["name", "login"] },
+
+  checks: {
+    login_unique: { unique: ["login"], message: "Another user already signs in with this login" },
+    /**
+     * The current company is one of the allowed companies. The framework never lets `company` widen what
+     * `me.companies` grants (decisions 7.1); this keeps the stored value honest too.
+     */
+    company_allowed: {
+      uses: (u) => [u.company, u.companies],
+      test: (u) => u.company === null || u.companies.some((c) => c.id === u.company?.id) || "The user's company is not one of their companies",
+      field: "company",
+      message: "The user's company is one of their companies",
     },
   },
-  {
-    display: "name",
-    order: [{ field: "name" }],
-    capabilities: { search: ["name", "login"] },
-    constraints: [
-      unique("login_unique", ["login"], "Another user already signs in with this login"),
-      logic("company_allowed", { function: "companyAllowed", depends: ["company", "companies"] }, "The user's company is one of their companies"),
-    ],
-    principal: { login: "login", active: "active", roles: "roles.key", company: "company", companies: "companies", tz: "tz" },
+
+  principal: { login: "login", active: "active", roles: "roles.key", company: "company", companies: "companies", tz: "tz" },
+
+  // Roles, companies and active, login fields grant access: only administrators write the principal
+  // model and the models it points at for rights (decisions 7.1).
+  access: {
+    can: { user: ["read"], admin: "all" },
+    rules: {
+      /** Users read the users of the companies they are members of. */
+      colleagues: { roles: ["user"], ops: ["read"], where: (u, me) => u.companies.in(me.companies) },
+    },
   },
-);
+});

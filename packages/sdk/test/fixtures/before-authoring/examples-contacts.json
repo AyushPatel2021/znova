@@ -1,0 +1,373 @@
+{
+  "format": 1,
+  "module": {
+    "name": "contacts",
+    "version": "0.1.0",
+    "framework": "^0.1",
+    "label": "Contacts",
+    "summary": "People and organisations you work with",
+    "depends": [
+      "base"
+    ]
+  },
+  "models": [
+    {
+      "id": "contacts:contact",
+      "stable_id": 1,
+      "label": "Contact",
+      "help": "A person or an organisation",
+      "fields": [
+        {
+          "name": "name",
+          "stable_id": 1,
+          "label": "Name",
+          "help": "Full name or company name",
+          "type": {
+            "kind": "string",
+            "max": 200
+          },
+          "required": true,
+          "pii": true
+        },
+        {
+          "name": "kind",
+          "stable_id": 2,
+          "label": "Kind",
+          "help": "Whether this is a person or an organisation",
+          "type": {
+            "kind": "enum",
+            "values": [
+              {
+                "key": "person",
+                "label": "Person"
+              },
+              {
+                "key": "organisation",
+                "label": "Organisation"
+              }
+            ]
+          },
+          "default": "person"
+        },
+        {
+          "name": "email",
+          "stable_id": 3,
+          "label": "Email",
+          "help": "Main email address",
+          "type": {
+            "kind": "email"
+          },
+          "index": true,
+          "pii": true
+        },
+        {
+          "name": "phone",
+          "stable_id": 4,
+          "label": "Phone",
+          "help": "Main phone number",
+          "type": {
+            "kind": "phone"
+          },
+          "pii": true
+        },
+        {
+          "name": "website",
+          "stable_id": 5,
+          "label": "Website",
+          "help": "Public website",
+          "type": {
+            "kind": "url"
+          },
+          "pii": false
+        },
+        {
+          "name": "notes",
+          "stable_id": 6,
+          "label": "Notes",
+          "help": "Internal notes",
+          "type": {
+            "kind": "rich_text"
+          },
+          "pii": true
+        },
+        {
+          "name": "birthday",
+          "stable_id": 7,
+          "label": "Birthday",
+          "help": "Date of birth, for people",
+          "type": {
+            "kind": "date"
+          },
+          "pii": true
+        },
+        {
+          "name": "photo",
+          "stable_id": 8,
+          "label": "Photo",
+          "help": "Portrait or logo",
+          "type": {
+            "kind": "file",
+            "max_bytes": 5000000,
+            "mime": [
+              "image/png",
+              "image/jpeg"
+            ]
+          },
+          "pii": true
+        },
+        {
+          "name": "company",
+          "stable_id": 9,
+          "label": "Company",
+          "help": "Company that owns the contact",
+          "type": {
+            "kind": "ref",
+            "target": "base:company"
+          }
+        },
+        {
+          "name": "owner",
+          "stable_id": 10,
+          "label": "Owner",
+          "help": "User responsible for the contact",
+          "type": {
+            "kind": "ref",
+            "target": "base:user",
+            "on_delete": "set_null"
+          }
+        },
+        {
+          "name": "parent",
+          "stable_id": 11,
+          "label": "Works for",
+          "help": "Organisation this person works for",
+          "type": {
+            "kind": "ref",
+            "target": "contacts:contact",
+            "on_delete": "set_null"
+          }
+        },
+        {
+          "name": "people",
+          "stable_id": 12,
+          "label": "People",
+          "help": "People who work for this organisation",
+          "type": {
+            "kind": "children",
+            "target": "contacts:contact",
+            "inverse": "parent"
+          }
+        },
+        {
+          "name": "tags",
+          "stable_id": 13,
+          "label": "Tags",
+          "help": "Labels for grouping contacts",
+          "type": {
+            "kind": "ref_many",
+            "target": "contacts:tag"
+          }
+        },
+        {
+          "name": "extra",
+          "stable_id": 14,
+          "label": "Extra",
+          "help": "Data imported from other systems, kept as is",
+          "type": {
+            "kind": "json"
+          },
+          "pii": true
+        }
+      ],
+      "order": [
+        {
+          "field": "name"
+        }
+      ],
+      "display": "name",
+      "capabilities": {
+        "history": true,
+        "timeline": true,
+        "search": [
+          "name",
+          "email"
+        ],
+        "embed": [
+          "name",
+          "notes",
+          "parent.name"
+        ],
+        "files": true
+      },
+      "constraints": [
+        {
+          "kind": "check",
+          "name": "person_birthday",
+          "filter": {
+            "or": [
+              [
+                "kind",
+                "=",
+                "person"
+              ],
+              [
+                "birthday",
+                "=",
+                null
+              ]
+            ]
+          },
+          "message": "Only people have a birthday"
+        }
+      ]
+    },
+    {
+      "id": "contacts:tag",
+      "stable_id": 2,
+      "label": "Tag",
+      "help": "A label for grouping contacts",
+      "fields": [
+        {
+          "name": "name",
+          "stable_id": 1,
+          "label": "Name",
+          "help": "Label shown on contacts",
+          "type": {
+            "kind": "string",
+            "max": 60
+          },
+          "required": true,
+          "pii": false
+        },
+        {
+          "name": "color",
+          "stable_id": 2,
+          "label": "Color",
+          "help": "Palette index used to draw the label",
+          "type": {
+            "kind": "int"
+          },
+          "default": 0
+        }
+      ],
+      "display": "name",
+      "constraints": [
+        {
+          "kind": "unique",
+          "name": "name_unique",
+          "fields": [
+            "name"
+          ],
+          "message": "A tag with this name already exists"
+        }
+      ]
+    }
+  ],
+  "roles": [
+    {
+      "id": "contacts:user",
+      "label": "Contacts user",
+      "help": "Reads all contacts of their companies, edits their own"
+    },
+    {
+      "id": "contacts:manager",
+      "label": "Contacts manager",
+      "help": "Manages every contact and tag",
+      "implies": [
+        "contacts:user"
+      ]
+    }
+  ],
+  "access": [
+    {
+      "model": "contacts:contact",
+      "role": "contacts:user",
+      "read": true,
+      "create": true,
+      "update": true
+    },
+    {
+      "model": "contacts:contact",
+      "role": "contacts:manager",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    },
+    {
+      "model": "contacts:tag",
+      "role": "contacts:user",
+      "read": true
+    },
+    {
+      "model": "contacts:tag",
+      "role": "contacts:manager",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    }
+  ],
+  "rules": [
+    {
+      "name": "company_contacts",
+      "model": "contacts:contact",
+      "filter": {
+        "or": [
+          [
+            "company",
+            "=",
+            null
+          ],
+          [
+            "company",
+            "in",
+            {
+              "$ctx": "companies"
+            }
+          ]
+        ]
+      },
+      "ops": {
+        "read": true,
+        "update": true,
+        "delete": true
+      }
+    },
+    {
+      "name": "own_contacts",
+      "model": "contacts:contact",
+      "roles": [
+        "contacts:user"
+      ],
+      "filter": {
+        "and": [
+          [
+            "owner",
+            "=",
+            {
+              "$ctx": "user"
+            }
+          ]
+        ]
+      },
+      "ops": {
+        "update": true
+      }
+    },
+    {
+      "name": "all_contacts",
+      "model": "contacts:contact",
+      "roles": [
+        "contacts:manager"
+      ],
+      "filter": {
+        "and": []
+      },
+      "ops": {
+        "update": true,
+        "delete": true
+      }
+    }
+  ]
+}

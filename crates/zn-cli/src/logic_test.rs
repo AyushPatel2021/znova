@@ -226,7 +226,12 @@ fn first_source(map: &SourceMap, frames: &[zn_runtime::Frame]) -> Option<String>
     frames
         .iter()
         .map(|f| map.frame(f))
-        .find(|f| f.file.starts_with("logic/") && f.file != TEST_FILE)
+        .find(|f| {
+            ["logic/", "models/", "lib/"]
+                .iter()
+                .any(|folder| f.file.starts_with(folder))
+                && f.file != TEST_FILE
+        })
         .map(|f| format!("{}:{}:{}", f.file, f.line, f.column))
 }
 

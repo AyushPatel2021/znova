@@ -1,21 +1,18 @@
-import { check, cond, defineModel, f, unique } from "@znova/sdk";
+import { f, model } from "@znova/sdk";
 
-export const Currency = defineModel(
-  "base:currency",
-  {
-    label: "Currency",
-    help: "A currency amounts are kept in",
-    fields: {
-      code: f.string({ label: "ISO code", help: "Three-letter ISO 4217 code", pii: false, required: true, max: 3 }),
-      rounding: f.decimal({ help: "Smallest unit amounts are rounded to", precision: 12, scale: 6, default: "0.01" }),
-    },
+export const Currency = model("base:currency", {
+  label: "Currency",
+  help: "A currency amounts are kept in",
+  display: "code",
+  order: "code",
+
+  fields: {
+    code: f.string("ISO code").help("Three-letter ISO 4217 code").pii(false).required().max(3),
+    rounding: f.decimal("Rounding", 12, 6).help("Smallest unit amounts are rounded to").default("0.01"),
   },
-  {
-    display: "code",
-    order: [{ field: "code" }],
-    constraints: [
-      unique("code_unique", ["code"], "This currency already exists"),
-      check("rounding_positive", cond("rounding", ">", 0), "Rounding must be above zero"),
-    ],
+
+  checks: {
+    code_unique: { unique: ["code"], message: "This currency already exists" },
+    rounding_positive: { where: (c) => c.rounding.gt(0), message: "Rounding must be above zero" },
   },
-);
+});

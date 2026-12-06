@@ -42,6 +42,8 @@ impl Builder<'_> {
                     roles,
                     reads: action.reads.clone(),
                     params: self.params(module, &action.params, &at),
+                    when: action.when.clone(),
+                    writes: action.writes.clone(),
                     origin: origin(module, &at),
                 });
             }

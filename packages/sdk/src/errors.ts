@@ -2,6 +2,8 @@
 // the concrete fix, so a person or a coding agent can act on it without guessing. Build failures that a
 // tool reacts to carry a stable code from docs/error-codes.md.
 
+import { P } from "./primordials.ts";
+
 /** Stable codes of the SDK build (registered in docs/error-codes.md). */
 export const CODES = {
   /** `--frozen` and schema.lock.json would change. */
@@ -30,6 +32,30 @@ export const CODES = {
   disabledEntry: "ZN-M041",
   /** Enabled definitions refer to a model or extension field whose file is disabled. */
   disabledReference: "ZN-M042",
+  /** A `model()` / `extend()` section or field chain is malformed (decisions 4 "Module authoring"). */
+  authoring: "ZN-M047",
+  /** A condition lambda did not record a condition, or used a form the filter AST cannot hold. */
+  condition: "ZN-M048",
+  /** A `uses` lambda did not record field paths, or a path does not exist. */
+  paths: "ZN-M049",
+  /** A user-facing field, check or action has no help. */
+  help: "ZN-M050",
+  /** A compute reaches code that runs only on the server, so it cannot run in the browser too. */
+  impureCompute: "ZN-M051",
+  /** A function read a path its `uses` does not declare (dev-mode tracking in tests). */
+  undeclaredRead: "ZN-M052",
+  /** The definition uses a part of the authoring contract the engine does not run yet. */
+  notYet: "ZN-M053",
+  /** `--frozen` and the generated model registry (`.gen/models.d.ts`) would change. */
+  registryStale: "ZN-M054",
+  /** An action wrote what it may not: a computed or unknown field, one its writes leaves out, a bad value (read-only fields: the server). */
+  writeRecord: "ZN-M055",
+  /** A recorded lambda (condition, formula, uses) holds something outside its grammar, or uses an object the SDK did not make. */
+  recordedCall: "ZN-M092",
+  /** A formula reads a field named like a member of a formula value (`ast`, `plus`, `round`, ...). */
+  formulaMember: "ZN-M093",
+  /** A file of the module folder the definitions load is not a `.ts` ES module (a `.cts`, `.mts`, `.js` or `.json` file, or a `.ts` file Node would run as CommonJS). */
+  moduleFormat: "ZN-M094",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];
@@ -50,6 +76,10 @@ export class DefinitionError extends Error {
     this.reason = message;
   }
 }
+// The recorders catch it and test `instanceof DefinitionError` while module code runs in the same
+// realm: frozen like the other SDK classes on the recording path (`condition.ts`, `formula.ts`).
+P.freeze(DefinitionError);
+P.freeze(DefinitionError.prototype);
 
 /** `snake_case`: a lowercase letter, then lowercase letters, digits and single underscores. */
 export const SNAKE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/;
@@ -60,6 +90,8 @@ export const MODEL_ID = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*:[a-z][a-z0-9]*(?:_[a-z0-
 const DOUBLE_UNDERSCORE_FIX = 'use single underscores: "__" separates the parts of physical names (sales_order__customer__fk)';
 
 export function requireSnake(what: string, name: string): void {
+  // A string first: a method of anything else (`includes`, `toString`) would be module code.
+  if (typeof name !== "string") throw new DefinitionError(`${what} is not a string`);
   if (name.includes("__")) {
     throw new DefinitionError(`${what} ${JSON.stringify(name)} contains "__"`, DOUBLE_UNDERSCORE_FIX);
   }
@@ -69,6 +101,7 @@ export function requireSnake(what: string, name: string): void {
 }
 
 export function requireModelId(what: string, id: string): void {
+  if (typeof id !== "string") throw new DefinitionError(`${what} is not a string`);
   if (id.includes("__")) {
     throw new DefinitionError(`${what} ${JSON.stringify(id)} contains "__"`, DOUBLE_UNDERSCORE_FIX);
   }

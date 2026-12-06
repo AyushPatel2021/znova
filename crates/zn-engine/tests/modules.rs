@@ -44,6 +44,10 @@ fn modules() -> BTreeMap<String, (Value, Manifest)> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
+        // Hidden folders are never modules: `.gen` holds the typed registry `zn-types` writes.
+        if name.starts_with('.') {
+            continue;
+        }
         assert!(
             path.join("module.ts").is_file(),
             "modules/{name} has no module.ts: every folder in modules/ is a module"

@@ -1,6 +1,8 @@
 // The test module `zn test` runs in the logic engine (docs/structure.md section 3: logic tests run inside
-// the real engine). Built from a module's committed bundle and its `logic/*.test.ts` files, never by
-// evaluating them here: Node.js only strips types.
+// the real engine). Built from a module's committed bundle and its test files, never by evaluating them
+// here: Node.js only strips types. Test files sit beside what they test: `models/<model>.test.ts` imports
+// the model's export from `./<model>.ts` and calls its sections (`Order.def.checks.x.test(row)`),
+// `lib/<file>.test.ts` the helpers of `./<file>.ts`, `logic/<file>.test.ts` the functions of a logic file.
 //
 //   <dist/logic.js, unchanged>                      the code under test, as installed
 //   const __znH = (() => {<test-engine.ts>return createHarness();
@@ -47,7 +49,10 @@ const ASSERTIONS = new Set([
   "ok", "equal", "notEqual", "strictEqual", "notStrictEqual", "deepEqual", "notDeepEqual", "deepStrictEqual",
   "notDeepStrictEqual", "throws", "doesNotThrow", "match", "doesNotMatch", "fail", "strict", "AssertionError",
 ]);
-const FIX = 'import test, it, describe from "node:test", assert from "node:assert/strict", exported functions from "./<file>.ts" and SDK libraries such as "@znova/sdk/decimal"; types with import type';
+const FIX = 'import test, it, describe from "node:test", assert from "node:assert/strict", what "./<file>.ts" (or "../lib/<file>.ts" beside a model) exports, and SDK libraries such as "@znova/sdk/decimal"; types with import type';
+/** The folders that hold tests, in run order. */
+const TEST_FOLDERS = ["lib", "models", "logic"] as const;
+type TestFolder = (typeof TEST_FOLDERS)[number];
 
 const fail = (reason: string, fix: string = FIX): DefinitionError => new DefinitionError(reason, fix);
 
@@ -87,8 +92,14 @@ function names(list: string, where: string): [string, string][] {
 const destructure = (pairs: readonly [string, string][], from: string): string =>
   pairs.length === 0 ? "" : `const { ${pairs.map(([i, l]) => (i === l ? i : `${i}: ${l}`)).join(", ")} } = ${from}; `;
 
+/**
+ * What a test file may import from a source file of its module: `specifier` resolved to the file and
+ * the names it exports in the bundle, or why not.
+ */
+type Resolve = (specifier: string) => { readonly file: string; readonly exports: ReadonlySet<string> } | string;
+
 /** Blanks the imports at the top of a stripped test file and says how to bind each name. */
-function parseTest(file: string, text: string, logicFiles: ReadonlySet<string>, exports: ReadonlySet<string>): Parsed {
+function parseTest(file: string, text: string, resolve: Resolve): Parsed {
   let out = text;
   let i = 0;
   const bindings: string[] = [];
@@ -117,13 +128,13 @@ function parseTest(file: string, text: string, logicFiles: ReadonlySet<string>, 
       bindings.push(destructure(named, `__znLib:${specifier}`));
       for (const [imported] of named) libraries.get(specifier)?.push(imported);
     } else {
-      const target = /^\.\/([a-z][a-z0-9_]*)\.ts$/.exec(specifier)?.[1];
-      if (target === undefined || !logicFiles.has(target) || defaultName !== undefined) {
-        throw fail(`${where} imports ${JSON.stringify(specifier)}, which is not a logic file of this module`);
+      const source = resolve(specifier);
+      if (typeof source === "string" || defaultName !== undefined) {
+        throw fail(`${where} imports ${JSON.stringify(specifier)}, which ${typeof source === "string" ? source : "has no default export"}`);
       }
       for (const [imported, local] of named) {
-        if (!exports.has(imported)) {
-          throw fail(`${where} imports ${imported} from ${specifier}, which the built bundle does not export`, "export it from the logic file and rebuild with zn build");
+        if (!source.exports.has(imported)) {
+          throw fail(`${where} imports ${imported} from ${specifier}, which the built bundle does not export`, `export it from ${source.file} and rebuild with zn build`);
         }
         if (imported !== local) bindings.push(`const ${local} = ${imported}; `);
       }
@@ -150,23 +161,23 @@ export function bundleTests(dir: string): TestBundle {
   const manifestPath = join(dir, "dist", "manifest.json");
   if (!existsSync(manifestPath)) throw fail(`${manifestPath} is missing`, "build the module first: zn build");
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Manifest;
-  const logicDir = join(dir, "logic");
   const disabled = new Set(manifest.module.disabled ?? []);
-  const present = existsSync(logicDir) ? readdirSync(logicDir).sort() : [];
-  const logicFiles = new Set(
-    present.filter((n) => n.endsWith(".ts") && !n.endsWith(".test.ts") && !disabled.has(`logic/${n}`)).map((n) => n.slice(0, -3)),
-  );
-  // A test of a disabled logic file is skipped with it.
-  const tests = present.filter((n) => n.endsWith(".test.ts") && !disabled.has(`logic/${n.slice(0, -".test.ts".length)}.ts`)).map((n) => `logic/${n}`);
+  const bundled = new Set((manifest.logic?.files ?? []).map((f) => f.path));
   const exports = new Set(manifest.logic?.exports ?? []);
-  const parsed = tests.map((file) => {
+  // A test of a disabled file is skipped with it.
+  const tests = TEST_FOLDERS.flatMap((folder) => {
+    const at = join(dir, folder);
+    const present = existsSync(at) ? readdirSync(at).sort() : [];
+    return present.filter((n) => n.endsWith(".test.ts") && !disabled.has(`${folder}/${n.slice(0, -".test.ts".length)}.ts`)).map((n) => ({ folder, file: `${folder}/${n}` }));
+  });
+  const parsed = tests.map(({ folder, file }) => {
     let stripped: string;
     try {
       stripped = stripQuietly(readFileSync(join(dir, file), "utf8"));
     } catch (error) {
       throw fail(`${file} cannot be stripped to JavaScript: ${error instanceof Error ? error.message : String(error)}`, "use erasable TypeScript only: no enum, namespace or parameter properties");
     }
-    return { file, ...parseTest(file, stripped, logicFiles, exports) };
+    return { file, ...parseTest(file, stripped, resolver(dir, folder, bundled, exports, disabled)) };
   });
   const bundle = manifest.logic === undefined ? "" : withBreak(readFileSync(join(dir, manifest.logic.file), "utf8"));
   const files: LogicFileJson[] = [...(manifest.logic?.files ?? [])];
@@ -198,5 +209,31 @@ export function bundleTests(dir: string): TestBundle {
   });
   const list = parsed.map((p, i) => `[${JSON.stringify(p.file)}, __znFile${i}]`).join(", ");
   add(undefined, `export function __znLoad() { return __znH.load([${list}]); }\nexport function __znCase(batch, params) { return __znH.run(params.index); }\n`);
-  return { text, files, tests };
+  return { text, files, tests: tests.map((t) => t.file) };
+}
+
+// ── What a test file may import | models/*.test.ts ──
+
+const SOURCE = /^\.\/([a-z][a-z0-9_]*(?:\.server)?)\.ts$/;
+const LIB_SOURCE = /^\.\.\/lib\/([a-z][a-z0-9_]*(?:\.server)?)\.ts$/;
+/** Top-level names a model or lib file exports: `export const|function|class <name>`. */
+const EXPORTED = /^export\s+(?:const|let|function|class)\s+([A-Za-z_$][\w$]*)/gm;
+
+/**
+ * The resolver of a test in `folder`: `./<file>.ts` beside it (a logic file: the bundle's function
+ * exports; a model or lib file: its top-level exports, which share the bundle's scope), and from a
+ * model test `../lib/<file>.ts`. The file must be enabled and in the built bundle.
+ */
+function resolver(dir: string, folder: TestFolder, bundled: ReadonlySet<string>, exports: ReadonlySet<string>, disabled: ReadonlySet<string>): Resolve {
+  return (specifier) => {
+    const local = SOURCE.exec(specifier)?.[1];
+    const lib = folder === "models" ? LIB_SOURCE.exec(specifier)?.[1] : undefined;
+    const file = local !== undefined ? `${folder}/${local}.ts` : lib !== undefined ? `lib/${lib}.ts` : undefined;
+    if (file === undefined) return `is not a file of this module beside the test${folder === "models" ? ' or in lib/ ("../lib/<file>.ts")' : ""}`;
+    if (disabled.has(file) || !existsSync(join(dir, file))) return `is not an enabled file of this module (${file})`;
+    if (!bundled.has(file)) return `is not in the built bundle: ${file} runs nothing (rebuild with zn build)`;
+    if (file.startsWith("logic/")) return { file, exports };
+    const names = new Set([...readFileSync(join(dir, file), "utf8").matchAll(EXPORTED)].map((m) => m[1] ?? ""));
+    return { file, exports: names };
+  };
 }

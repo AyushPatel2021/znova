@@ -1,0 +1,189 @@
+// today, always and never mean the SDK's own (ZN-M092): every .ts file is read with TypeScript's own
+// parser, so no regular expression, string, comment or line break can hide a binding from the check.
+
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import process from "node:process";
+import { test } from "node:test";
+
+import { checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, SHADOW_STDERR_BYTES } from "../src/shadow.ts";
+import { withScratch, writeModule } from "./helpers.ts";
+
+const SDK = 'import { always, f, model, never, today } from "@znova/sdk";\n';
+
+/** Each source's finding, read in one parser run. */
+async function check(sources: readonly string[]): Promise<(string | undefined)[]> {
+  const found = await findShadowedBuilders(new Map(sources.map((text, i) => [`f${i}.ts`, text])));
+  return sources.map((_, i) => found.get(`f${i}.ts`)?.what);
+}
+
+test("a module file may import today, always and never from the SDK, call them, read ctx.today and use the type never", async () => {
+  const clean = [
+    `${SDK}export const m = model({ access: { rules: { all: { where: () => always() } } } });`,
+    `${SDK}const rule = (o: any) => o.ordered_on.lt(today().minus(30, "days")).or(never());`,
+    `${SDK}const get = (ctx: any) => ctx.today; const later = (ctx: any) => ctx?.today; const maybe = () => today?.();`,
+    'import { f } from "@znova/sdk";\nconst x = "today always never"; // today()\n/* never() */\n',
+    `${SDK}const t = \`\${today()}\`;`,
+    `${SDK}export type Nothing = never;\nconst fail = (): never => { throw new Error("x"); };\ninterface I { today: string; always(): void }\ntype T = { never: typeof today };\nlet v = 1 as unknown as never;`,
+    // Read as JavaScript reads them; the old token scan had to refuse these as ambiguous.
+    `${SDK}const x = function () {} / 2;`,
+    `${SDK}class A {} /'/;`,
+    `${SDK}const of = 4; const h = of / 2;`,
+    `${SDK}const half = ({ a: 1 }).a / 2 + ({} as any) / 3; const r = (o: any) => o.d.lt(today());`,
+    `${SDK}let x = 1;\nconst y = x++ / 2 / 3;\nif (y) /re/.test("s");`,
+  ];
+  assert.deepEqual(await check(clean), clean.map(() => undefined));
+});
+
+test("any other meaning of today, always or never in a module file is refused", async () => {
+  const cases: readonly (readonly [string, string, RegExp])[] = [
+    ["a module const", 'import { f } from "@znova/sdk";\nconst always = () => never();', /binds or uses always/],
+    ["a module let", `${SDK.replace("today, ", "")}let today = () => "posted";`, /binds or uses today/],
+    ["a function declaration", 'import { f } from "@znova/sdk";\nfunction today() { return "posted"; }', /declares a function or method named today/],
+    ["an enclosing-scope const", `${SDK}export const m = (() => { const today = () => 1; return (o: any) => o.d.lt(today()); })();`, /binds or uses today/],
+    ["a parameter", `${SDK}const make = (today: any) => (o: any) => o.d.lt(today());`, /binds or uses today/],
+    ["a destructured parameter", `${SDK}const make = ({ always }: any) => () => always();`, /binds or uses always/],
+    ["a destructured const", `${SDK}const { never: always } = helpers;`, /binds or uses never/],
+    ["import { never as always }", 'import { never as always } from "@znova/sdk";\nconst r = () => always();', /binds or uses never/],
+    ["import { always as a }", 'import { always as a } from "@znova/sdk";\n', /binds or uses always/],
+    ["an import from another file", 'import { today } from "./lib/dates.ts";\nconst r = (o: any) => o.d.lt(today());', /binds or uses today/],
+    ["a default import", 'import today from "./lib/dates.ts";\n', /binds or uses today/],
+    ["a namespace import", 'import * as always from "./lib/x.ts";\n', /binds or uses always/],
+    // Node strips type-only imports, so they bind nothing, and a call of the name then reaches a global.
+    ["a type-only specifier", 'import { type today } from "@znova/sdk";\ntoday();\n', /calls today\(\) without importing it/],
+    ["a type-only import", 'import type { always } from "@znova/sdk";\nalways();\n', /calls always\(\) without importing it/],
+    ["a missing import", 'import { f } from "@znova/sdk";\nconst r = () => always();', /calls always\(\) without importing it/],
+    ["a missing import plus globalThis.always", 'import { f } from "@znova/sdk";\n(globalThis as any).always = () => 1;\nconst r = () => always();', /assigns the property \.always/],
+    ["a compound property assignment", `${SDK}ctx.today ??= 1;`, /assigns the property \.today/],
+    ["an increment", `${SDK}ctx.today++;`, /assigns the property \.today/],
+    ["a destructuring assignment", `${SDK}[ctx.today] = [1];`, /assigns the property \.today/],
+    ["a for-of target", `${SDK}for (ctx.never of [1]) {}`, /assigns the property \.never/],
+    ["an object method", `${SDK}const o = { today() { return 1; } };`, /declares a method named today/],
+    ["a class method", `${SDK}class A { x() {} today() { return 1; } }`, /declares a method named today/],
+    ["a getter", `${SDK}const o = { get today() { return 1; } };`, /declares a function or method named today/],
+    ["a generator", `${SDK}function* always() {}`, /declares a function or method named always/],
+    ["an escaped binding", `${SDK}const tod\\u0061y = 1;`, /binds or uses today/],
+    ["an export alias", `${SDK}export { never as always };`, /binds or uses never/],
+    ["passed as a value", `${SDK}const r = { where: always };`, /binds or uses always/],
+    ["an object key", `${SDK}const r = { today: 1 };`, /binds or uses today/],
+    ["a constructor call", `${SDK}new today();`, /binds or uses today/],
+    ["a parenthesised call", `${SDK}(today)();`, /binds or uses today/],
+  ];
+  const found = await check(cases.map(([, source]) => source));
+  cases.forEach(([name, , message], i) => assert.match(found[i] ?? "accepted", message, name));
+});
+
+test("a / is read as the language reads it: every token-scan blind spot of rev40g and rev40h finds the binding", async () => {
+  const cases: readonly (readonly [string, string])[] = [
+    // rev40g: a / after ) or }.
+    ["if head", `${SDK}{ if (1) /'/; const always = () => "LOCAL"; //'\n}`],
+    ["regex and division after )", `${SDK}if (b) /'/; x = (a) / 2 + '/'; const always = 1; //'`],
+    ["for-of head", `${SDK}for (const x of [1]) /'/; const never = 1; //'`],
+    ["while head", `${SDK}while (x) /'/; const today = 1; //'`],
+    ["keyword as property", `${SDK}x = a.return / 2 + '/'; const always = 1; //'`],
+    ["after a block", `${SDK}try {} finally {} /'/; const always = 1; //'`],
+    // rev40h: prefix ++ and --.
+    ["prefix ++", `${SDK}++/'/.lastIndex; const always = 1; //'`],
+    ["prefix --", `${SDK}--/'/.lastIndex; const never = 1; //'`],
+    // rev40h: a line break ends the statement before a / that starts a line.
+    ["let then a line", `${SDK}let x\n/'/.test(""); const always = 1; //'`],
+    ["break then a line", `${SDK}a: { break a\n/'/.test(""); const today = 1; //'\n}`],
+    ["continue then a line", `${SDK}for (;;) { continue\n/'/.test(""); const never = 1; //'\n}`],
+    ["debugger then a line", `${SDK}debugger\n/'/.test(""); const always = 1; //'`],
+    // rev40h: export default, a { in a for head, return then a line.
+    ["export default", `${SDK}export default /'/; const never = 1; //'`],
+    ["function in a for head", `${SDK}for (const g of [function () {}]) /'/.test(""); const always = 1; //'`],
+    ["object in a for head", `${SDK}for (let o: any = { a: 1 }; o; o = null) /'/.test(""); const today = 1; //'`],
+    ["return then a block", `${SDK}function g() { return\n{}\n/'/.test(""); const today = 1; //'\n}`],
+    ["yield then a block", `${SDK}function* g() { yield\n{}\n/'/.test(""); const always = 1; //'\n}`],
+  ];
+  const found = await check(cases.map(([, source]) => source));
+  cases.forEach(([name], i) => assert.match(found[i] ?? "accepted", /binds or uses (always|never|today)/, name));
+});
+
+test("a file Node cannot strip or the parser cannot read is refused, never skipped", async () => {
+  const found = await check([`${SDK}let = {`, `${SDK}const x = /'/;\n'unclosed`, `${SDK}enum E { A }`, `${SDK}const x = 1;\nconst y = <T,>(v: T) => v;\ndeclare const z: number;`]);
+  assert.match(found[0] ?? "accepted", /cannot be stripped|does not parse/);
+  assert.match(found[1] ?? "accepted", /cannot be stripped|does not parse/);
+  assert.match(found[2] ?? "accepted", /cannot be stripped of its types as Node loads it/);
+  assert.equal(found[3], undefined, "erasable TypeScript strips and parses");
+});
+
+test("the check reads the JavaScript Node runs: code inside extends (...) or an instantiation f<T> is read (rev40i)", async () => {
+  const cases: readonly (readonly [string, string])[] = [
+    ["class extends", `${SDK}class A extends (() => { const always = 1; void always; return Object; })() {}\nexport { A };`],
+    ["class extends with type arguments", `${SDK}class B<T> extends (function () { const never = 1; void never; return Array; })()<number> {}\nexport { B };`],
+    ["instantiation expression", `${SDK}const g = (function () { const today = 1; void today; return <T,>(v: T) => v; })<string>;\nexport { g };`],
+    ["implements stays a type", `${SDK}interface Today { today(): void }\nclass C implements Today { x() {} }\nexport { C };`],
+  ];
+  const found = await check(cases.map(([, source]) => source));
+  assert.match(found[0] ?? "accepted", /binds or uses always/, "class extends");
+  assert.match(found[1] ?? "accepted", /binds or uses never/, "class extends with type arguments");
+  assert.match(found[2] ?? "accepted", /binds or uses today/, "instantiation expression");
+  assert.equal(found[3], undefined, "an interface is erased");
+});
+
+test("a file with no import or export is read as the ES module Node loads it as: await /re/ is a regular expression (rev40i)", async () => {
+  const found = await check(["await /'/; const always = 1; //'\n", "const t = await Promise.resolve(1);\nconst never = t / 2; //'\n"]);
+  assert.match(found[0] ?? "accepted", /binds or uses always/);
+  assert.match(found[1] ?? "accepted", /binds or uses never/);
+});
+
+test("the syntax tree is read to MAX_SHADOW_DEPTH levels; one more is refused before the walk goes on", async () => {
+  // `((...(x)...));`: the statement is depth 1, each parenthesis one more, `x` at parens + 2.
+  const nested = (parens: number): string => `${"(".repeat(parens)}x${")".repeat(parens)};\nexport {};\n`;
+  const [atLimit, above] = await check([nested(MAX_SHADOW_DEPTH - 2), nested(MAX_SHADOW_DEPTH - 1)]);
+  assert.equal(atLimit, undefined);
+  assert.match(above ?? "accepted", new RegExp(`nests deeper than ${MAX_SHADOW_DEPTH} levels`));
+});
+
+test("every .ts file of the folder is read, nested or not, and the finding names its file and line", async () => {
+  await withScratch(async (dir) => {
+    // Tests are never loaded by the definitions (hooks.ts refuses them), so they are not read.
+    const clean = writeModule(join(dir, "clean"), {
+      "module.ts": `${SDK}export {};\n`,
+      "models/a.ts": `${SDK}export const r = () => today();\n`,
+      "models/a.test.ts": "this is not even code",
+      "notes.md": "const always = 1;\n",
+    });
+    // The SHA-256 of the exact bytes of every file read, for the sandbox's load hook.
+    const { hashes, unreadable } = await checkModuleFiles(clean);
+    assert.equal(unreadable.size, 0);
+    assert.deepEqual([...hashes.keys()], ["models/a.ts", "module.ts"]);
+    assert.equal(hashes.get("module.ts"), createHash("sha256").update(`${SDK}export {};\n`, "utf8").digest("hex"));
+    const latin = writeModule(join(dir, "latin"), { "module.ts": `${SDK}export {};\n` });
+    writeFileSync(join(latin, "models.ts"), new Uint8Array([0x63, 0x6f, 0x6e, 0x73, 0x74, 0x20, 0xe9, 0x3d, 0x31, 0x3b]));
+    // Files Node cannot load as they are get no hash and a reason, which the sandbox answers with.
+    writeFileSync(join(latin, "enum.ts"), `${SDK}export enum E { A }\n`);
+    const odd = await checkModuleFiles(latin);
+    assert.deepEqual([...odd.hashes.keys()], ["module.ts"]);
+    assert.match(odd.unreadable.get("models.ts")?.reason ?? "", /^models\.ts is not UTF-8 text/);
+    assert.match(odd.unreadable.get("enum.ts")?.reason ?? "", /^enum\.ts:1 cannot be stripped of its types/);
+    // A file nothing imports is still read: the sandbox may load any .ts file of the folder.
+    const nested = writeModule(join(dir, "nested"), { "module.ts": `${SDK}export {};\n`, "lib/deep/unused.ts": `${SDK}\nexport const always = 1;\n` });
+    await assert.rejects(() => checkModuleFiles(nested), /ZN-M092: lib\/deep\/unused\.ts:3 binds or uses always/);
+  });
+});
+
+test("the parser is bounded: stopped with what it started at the timeout, answered for as soon as it dies, stderr capped", async () => {
+  const fixture = (name: string): string => new URL(`./fixtures/shadow/${name}.ts`, import.meta.url).pathname;
+  const one = new Map([["a.ts", "export {};\n"]]);
+  let started = Date.now();
+  const hung = await findShadowedBuilders(one, { timeoutMs: 500, parser: fixture("hang") }).then(
+    () => "answered",
+    (e: unknown) => (e instanceof Error ? e.message : String(e)),
+  );
+  assert.match(hung, /ZN-M036: the check of today, always and never did not finish within 0\.5 s/);
+  assert.ok(Date.now() - started < 5000, "stopped at its bound");
+  assert.ok(hung.length < SHADOW_STDERR_BYTES + 500, `stderr kept to its cap: ${hung.length}`);
+  // The whole group is gone: the grandchild the parser started (its pid is the first stderr line).
+  const pid = Number(/within 0\.5 s:\n(\d+)/.exec(hung)?.[1]);
+  assert.ok(pid > 0);
+  await new Promise<void>((done) => setTimeout(() => done(), 200));
+  assert.throws(() => process.kill(pid, "SIGCONT"), /ESRCH/);
+  started = Date.now();
+  await assert.rejects(() => findShadowedBuilders(one, { timeoutMs: 20_000, parser: fixture("crash") }), /ZN-M036: the check of today, always and never failed \(exit code 3\):\nparser crashed/);
+  assert.ok(Date.now() - started < 5000, "answered when it died, not at the timeout");
+});

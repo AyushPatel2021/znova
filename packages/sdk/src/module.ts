@@ -1,7 +1,8 @@
 // `module.ts` of every module: `export default defineModule({ ... })`.
 
 import { requireDisabled } from "./disabled.ts";
-import { DefinitionError, requireSnake, requireText } from "./errors.ts";
+import { CODES, DefinitionError, requireSnake, requireText } from "./errors.ts";
+import { plainCopy, sealed } from "./snapshot.ts";
 
 const SEMVER = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
@@ -33,14 +34,30 @@ export interface Module extends ModuleDef {
   readonly disabled: readonly string[];
 }
 
-export function defineModule(def: ModuleDef): Module {
+/** The keys a module definition may have. */
+const MODULE_KEYS: readonly string[] = ["name", "version", "framework", "label", "summary", "depends", "bridge", "disabled"];
+
+export function defineModule(input: ModuleDef): Module {
+  // Checked and recorded from one plain copy, read without running module code (`snapshot.ts`). Functions
+  // are kept in the copy (never called), so a misspelt key holding one (`dependss: () => 1`) is refused
+  // below too, and a known key holding one fails its type check.
+  const def = plainCopy(input, "the module definition", { functions: "keep" }) as ModuleDef;
+  // A misspelt key (`dependss`) would otherwise be dropped without a word.
+  for (const key of Object.keys(def)) {
+    if (!MODULE_KEYS.includes(key)) {
+      throw new DefinitionError(`the module definition has an unknown key ${JSON.stringify(key)}`, `use ${MODULE_KEYS.join(", ")}`, CODES.authoring);
+    }
+  }
   requireSnake("module name", def.name);
-  if (!SEMVER.test(def.version)) {
+  if (typeof def.version !== "string" || !SEMVER.test(def.version)) {
     throw new DefinitionError(`version ${JSON.stringify(def.version)} of ${def.name} is not semver`, 'write it as "<major>.<minor>.<patch>", e.g. "0.1.0"');
   }
   requireText(`framework range of ${def.name}`, def.framework);
   requireText(`label of ${def.name}`, def.label);
   requireText(`summary of ${def.name}`, def.summary);
+  if (def.depends !== undefined && !Array.isArray(def.depends)) {
+    throw new DefinitionError(`depends of ${def.name} must be a list of module names`);
+  }
   const depends = def.depends ?? [];
   for (const dep of depends) {
     requireSnake(`dependency of ${def.name}`, dep);
@@ -48,10 +65,25 @@ export function defineModule(def: ModuleDef): Module {
   if (new Set(depends).size !== depends.length || depends.includes(def.name)) {
     throw new DefinitionError(`depends of ${def.name} lists a module twice or the module itself`);
   }
+  if (def.bridge !== undefined && typeof def.bridge !== "boolean") {
+    throw new DefinitionError(`bridge of ${def.name} must be true or false`);
+  }
   if (def.bridge === true && depends.length < 2) {
     throw new DefinitionError(`bridge ${def.name} must depend on at least two modules`, "a bridge joins modules that stay independent of each other");
   }
-  // Frozen: model files may import module.ts, and must not change what the loader already read.
-  const disabled = Object.freeze(requireDisabled(def.name, def.disabled ?? []));
-  return Object.freeze({ ...def, kind: "module", depends: Object.freeze([...depends]), disabled });
+  // Sealed (`snapshot.ts`): model files may import module.ts, and must not change what the loader reads.
+  const disabled = requireDisabled(def.name, def.disabled ?? []);
+  // The known keys only, never the rest of what was passed.
+  const module: Module = {
+    kind: "module",
+    name: def.name,
+    version: def.version,
+    framework: def.framework,
+    label: def.label,
+    summary: def.summary,
+    depends: [...depends],
+    ...(def.bridge === undefined ? {} : { bridge: def.bridge }),
+    disabled,
+  };
+  return sealed(module, `module ${def.name}`);
 }

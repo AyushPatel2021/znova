@@ -144,70 +144,948 @@ function rescale(units        , from        , to        , mode          )       
   const r = rescale(y.units, y.scale, scale, "down");
   return l < r ? -1 : l > r ? 1 : 0;
 }
+
+/** `values` added exactly, keeping the most decimals among them; "0" for none. One parse each, one format. */
+       function sum(values                   )         {
+  let scale = 0;
+  const parsed = values.map((v) => {
+    const p = parse(v);
+    if (p.scale > scale) scale = p.scale;
+    return p;
+  });
+  let total = 0n;
+  for (const p of parsed) total += rescale(p.units, p.scale, scale, "down");
+  return format(total, scale);
+}
 return { compare };
 })();
-                                                               
+const __znRuntime = (() => {// `@znova/sdk` inside a logic bundle (decisions 4 "Module authoring"). Model files are bundled as they
+// are, and their imports of `model`, `extend`, `f`, `me` and `today` bind to these stand-ins: `model`
+// and `extend` keep each file's sections by model id for the generated glue (`glue.ts`), and the field
+// chains and condition helpers only have to evaluate, since what they declare was recorded at build time.
+//
+// An SDK library (`libraries.ts`): inlined in its own scope, no imports but types.
 
-/** Most digits after the decimal point amounts and quantities are rounded to. */
-const MAX_DECIMALS = 6n;
+/** The value bound in the bundle for each name a model file may import from `@znova/sdk`. */
+       const BUNDLED = ["always", "extend", "f", "me", "model", "never", "today"]         ;
 
-/** Whether row `i` of a typed column holds a value (validity bitmaps are Arrow-ordered; none: no nulls). */
-export function isValid(valid                        , i        )          {
-  return valid === undefined || (((valid[i >> 3] ?? 0) >> (i & 7)) & 1) === 1;
+const sections = new Map                 ();
+
+function keep(id        , def         )       {
+  if (sections.has(id)) throw new Error(`${id} is defined twice in the bundle`);
+  sections.set(id, def);
 }
 
-/** One violation, on `field`, for every row whose text in `field` is present and fails `ok`. */
-export function textViolations(batch       , field        , ok                            , message                           )              {
-  const values = batch.cols[field]              ;
-  const violations              = [];
-  for (let i = 0; i < batch.length; i += 1) {
-    const value = values[i];
-    if (value != null && !ok(value)) violations.push({ row: i, field, message: message(value) });
+       function model(id        , def         )                                                                         {
+  keep(id, def);
+  return Object.freeze({ kind: "model", id, def });
+}
+
+       function extend(target        , def         )                                                                                 {
+  keep(target, def);
+  return Object.freeze({ kind: "extension", target, def });
+}
+
+/** The sections of the model file of `id` (a model or an extension of this module). */
+       function definition(id        )                                                                                        {
+  const def = sections.get(id);
+  if (def === undefined) throw new Error(`the bundle has no model file for ${id}`);
+  return def                                                                                         ;
+}
+
+/** Every field chain method returns the chain again. */
+const chain         = new Proxy(Object.freeze({}), { get: () => () => chain });
+
+       const f         = new Proxy(Object.freeze({}), { get: () => () => chain });
+
+       const me = Object.freeze({ user: { $ctx: "user" }, company: { $ctx: "company" }, companies: { $ctx: "companies" }, tenant: { $ctx: "tenant" } });
+
+const day = Object.freeze({ $date: "today", plus: () => day, minus: () => day });
+
+       function today()             {
+  return day;
+}
+
+       function always()                                     {
+  return Object.freeze({ and: [] });
+}
+
+       function never()                                    {
+  return Object.freeze({ or: [] });
+}
+return { BUNDLED, always, definition, extend, f, me, model, never, today };
+})();
+const { f, model } = __znRuntime;
+const __znRecords = (() => {// Write per record, run per batch (decisions 4 "Module authoring"): the loops the generated glue of a
+// logic bundle calls. A section function takes one record; these functions call it over the whole batch
+// inside one sandbox call and turn the results into the column, violation and write-set contract of
+// decisions 2.1 and 2.2.
+//
+// Records are instances of a class built once per call site from its shape (the paths `uses` declares,
+// with their kinds): prototype getters over the batch columns, no Proxy, nothing copied until a field is
+// read. Inside actions the class also has setters, which record into the write set (read your writes:
+// a field reads back what was assigned). Values follow decisions 2.1 ("Values in logic").
+//
+// An SDK library (`libraries.ts`): inlined into the bundle in its own scope, so no imports but types,
+// and the same file runs under node:test. Decimal arithmetic for formulas is passed in (`Decimal`).
+
+                                                                                                                               
+                                                
+
+/** The kinds of decisions 2.1; `file` never reaches logic. */
+                  
+                                                                                              
+                                                                                    
+
+/** One field of a shape: its kind, the fields loaded through it, and how an action may write it. */
+                      
+                   
+                                                                             
+                     
+                                                                                                           
+                    
+                                        
+                      
+                                                                     
+                        
+     
+                                                                                                     
+                                                                                      
+     
+                                 
+ 
+
+/** The fields a call loads or may write, by name. */
+                        
+                                
+ 
+
+/** The decimal library, passed in by the glue (`@znova/sdk/decimal`). */
+                          
+                                    
+                                    
+                                                   
+                                                   
+                                          
+                                         
+ 
+
+const CODE_WRITE = "ZN-M055";
+const CODE_READ = "ZN-M052";
+
+/** One batch level as rows see it: columns and validity. */
+                 
+                          
+                                                  
+                                                       
+ 
+
+function valid(bits                        , i        )          {
+  return bits === undefined || (((bits[i >> 3] ?? 0) >> (i & 7)) & 1) === 1;
+}
+
+function fail(code        , message        )        {
+  return new Error(`${code}: ${message}`);
+}
+
+// ── Rows ──
+
+/** What every record instance holds. */
+                
+                    
+                     
+ 
+
+                                                      
+/** Row classes by shape, then by the model's fields the shape leaves out (`NONE` when not given). */
+const classes = new WeakMap                                             ();
+const idOnly        = Object.freeze({});
+const NONE                    = Object.freeze([]);
+
+/** The getter of one field, specialised by kind. */
+function getter(name        , col     )                          {
+  switch (col.k) {
+    case "bool":
+      return function (          ) {
+        const c = this.f.cols[name]              ;
+        return valid(this.f.valid[name], this.i) ? c[this.i] === 1 : null;
+      };
+    case "int":
+    case "date":
+    case "datetime":
+      return function (          ) {
+        const c = this.f.cols[name]                                             ;
+        return valid(this.f.valid[name], this.i) ? (c[this.i] ?? null) : null;
+      };
+    case "json":
+      return function (          ) {
+        const text = (this.f.cols[name]              )[this.i];
+        return text == null ? null : (JSON.parse(text)           );
+      };
+    case "ref":
+      if (col.s === undefined) {
+        const Handle = handleClass(col.a ?? NONE);
+        return function (          ) {
+          const c = this.f.cols[name]                 ;
+          return valid(this.f.valid[name], this.i) ? handle(c, c[this.i] ?? 0n, Handle) : null;
+        };
+      }
+      return relation(name, col.s, true, true, col.a ?? NONE);
+    case "ref_many":
+    case "children":
+      // A child belongs to one parent, so only ref_many can name a record twice.
+      return relation(name, col.s ?? idOnly, false, col.k === "ref_many", col.a ?? NONE);
+    default:
+      return function (          ) {
+        const v = (this.f.cols[name]              )[this.i];
+        return v ?? null;
+      };
   }
-  return violations;
 }
 
-/** One violation, on `field`, for every row whose int in `field` is present and outside 0 to 6. */
-export function decimalsViolations(batch       , field        )              {
-  const decimals = batch.cols[field]                 ;
-  const valid = batch.valid[field];
-  const violations              = [];
+/** Identity maps of one call: per column (a batch level), the object of each id read through it. */
+const identities = new WeakMap                             ();
+
+/** The one object of `id` among the records read through `at` (a column or a nested batch). */
+function identity                  (at        , id        , make         )    {
+  let known = identities.get(at);
+  if (known === undefined) {
+    known = new Map();
+    identities.set(at, known);
+  }
+  const found = known.get(id);
+  if (found !== undefined) return found     ;
+  const made = make();
+  known.set(id, made);
+  return made;
+}
+
+/** A related record known only by id: one object per id read through column `at`. */
+function handle(at        , id        , Handle             )                          {
+  return identity(at, id, () => new Handle(id));
+}
+
+/** The rows of a nested batch owned by row `i`: one (or null) for a `ref`, a list otherwise. */
+function relation(name        , shape       , single         , shared         , absent                   )                          {
+  const key = `\u0000${name}`;
+  const Row = rowClass(shape, absent);
+  return function (          ) {
+    if (Object.hasOwn(this, key)) return (this                                      )[key];
+    const nested = this.f.cols[name]          ;
+    const from = nested.offsets[this.i] ?? 0;
+    const to = nested.offsets[this.i + 1] ?? 0;
+    const ids = shared ? (nested.cols["id"]                             ) : undefined;
+    const rows         = [];
+    // A record reached through a ref or ref_many is the same object for every row of the batch.
+    for (let j = from; j < to; j += 1) rows.push(ids === undefined ? new Row(nested, j) : identity(nested, ids[j] ?? 0n, () => new Row(nested, j)));
+    const value = single ? (rows[0] ?? null) : Object.freeze(rows);
+    Object.defineProperty(this, key, { value, enumerable: false });
+    return value;
+  };
+}
+
+/**
+ * The read-only record class of `shape`, built once per call site. `absent` names the model's fields the
+ * shape leaves out: reading one throws ZN-M052 (as in action drafts), never `undefined`, which a check
+ * would pass on and a compute would turn into a wrong value. The runtime loads only what `uses` declares.
+ */
+       function rowClass(shape       , absent                    = NONE)           {
+  let byAbsent = classes.get(shape);
+  if (byAbsent === undefined) {
+    byAbsent = new WeakMap();
+    classes.set(shape, byAbsent);
+  }
+  const found = byAbsent.get(absent);
+  if (found !== undefined) return found;
+  const Row = function (                               frame       , i        ) {
+    this.f = frame;
+    this.i = i;
+  }                       ;
+  const proto = Row.prototype          ;
+  Object.defineProperty(proto, "id", { get: idGetter });
+  for (const [name, col] of Object.entries(shape)) Object.defineProperty(proto, name, { get: getter(name, col) });
+  for (const name of absent) {
+    if (Object.hasOwn(shape, name)) continue;
+    Object.defineProperty(proto, name, {
+      get() {
+        throw fail(CODE_READ, `${name} is read but not declared in uses`);
+      },
+    });
+  }
+  byAbsent.set(absent, Row);
+  return Row;
+}
+
+function idGetter(          )         {
+  const ids = this.f.cols["id"]                             ;
+  if (ids === undefined) throw fail(CODE_READ, "this record has no id yet (it is being created)");
+  return ids[this.i] ?? 0n;
+}
+
+/** The context of defaults, checks and actions; computes get none (decisions 2.1). */
+function callCtx(params        )                          {
+  return { now: params.now, today: params.today, tz: params.tz, user: params.user, company: params.company, companies: params.companies };
+}
+
+// ── Values out ──
+
+/** Values a compute or default returns, as the column of `col`'s kind. */
+function columnOf(name        , col     , values                    )                {
+  const n = values.length;
+  const bits = new Uint8Array((n + 7) >> 3);
+  let nulls = false;
+  const mark = (i        )       => {
+    bits[i >> 3] = (bits[i >> 3] ?? 0) | (1 << (i & 7));
+  };
+  const typed =                                                                   (out   , put                                 )                => {
+    values.forEach((v, i) => {
+      if (v === null || v === undefined) nulls = true;
+      else {
+        put(v, i);
+        mark(i);
+      }
+    });
+    return nulls ? { cols: { [name]: out }, valid: { [name]: bits } } : { cols: { [name]: out } };
+  };
+  switch (col.k) {
+    case "int":
+    case "ref": {
+      const out = new BigInt64Array(n);
+      return typed(out, (v, i) => {
+        out[i] = idOf(v, name);
+      });
+    }
+    case "bool": {
+      const out = new Uint8Array(n);
+      return typed(out, (v, i) => {
+        if (typeof v !== "boolean") throw new TypeError(`${name}: expected true or false, got ${typeof v}`);
+        out[i] = v ? 1 : 0;
+      });
+    }
+    case "date": {
+      const out = new Int32Array(n);
+      return typed(out, (v, i) => {
+        if (typeof v !== "number" || !Number.isInteger(v)) throw new TypeError(`${name}: expected days since 1970-01-01, got ${String(v)}`);
+        out[i] = v;
+      });
+    }
+    case "datetime": {
+      const out = new Float64Array(n);
+      return typed(out, (v, i) => {
+        if (typeof v !== "number") throw new TypeError(`${name}: expected epoch milliseconds, got ${typeof v}`);
+        out[i] = v;
+      });
+    }
+    case "json":
+      return { cols: { [name]: values.map((v) => (v === null || v === undefined ? null : JSON.stringify(v))) } };
+    case "ref_many":
+    case "children":
+      throw new TypeError(`${name}: a ${col.k} field cannot be computed`);
+    default:
+      return {
+        cols: {
+          [name]: values.map((v) => {
+            if (v === null || v === undefined) return null;
+            if (typeof v !== "string") throw new TypeError(`${name}: expected a string, got ${typeof v}`);
+            return v;
+          }),
+        },
+      };
+  }
+}
+
+/** An id from a record, a bigint, a safe integer or its decimal text. */
+function idOf(v         , name        )         {
+  if (typeof v === "bigint") return v;
+  if (typeof v === "number" && Number.isSafeInteger(v)) return BigInt(v);
+  if (typeof v === "string" && /^-?[0-9]+$/.test(v)) return BigInt(v);
+  if (typeof v === "object" && v !== null && "id" in v) return idOf((v                   ).id, name);
+  throw new TypeError(`${name}: expected a record or an id, got ${typeof v}`);
+}
+
+// ── Computes, defaults, formulas ──
+
+/** `computes.<field>.get` over the batch. */
+       function compute(get                           , name        , out     , shape       , batch       , absent                    )                {
+  const Row = rowClass(shape, absent);
+  const values            = new Array         (batch.length);
+  for (let i = 0; i < batch.length; i += 1) values[i] = get(new Row(batch, i));
+  return columnOf(name, out, values);
+}
+
+/** `defaults.<field>.get`, once per new record. */
+       function defaults(get                           , name        , out     , batch       , params        )                {
+  const ctx = Object.freeze(callCtx(params));
+  const values            = new Array         (batch.length);
+  for (let i = 0; i < batch.length; i += 1) values[i] = get(ctx);
+  return columnOf(name, out, values);
+}
+
+/** A formula over the batch, with no module code (`formula.ts`). */
+       function formula(ast             , name        , out     , shape       , batch       , dec         )                {
+  const Row = rowClass(shape);
+  const values                    = new Array               (batch.length);
+  for (let i = 0; i < batch.length; i += 1) values[i] = evaluate(ast, new Row(batch, i)                                      , dec);
+  return columnOf(name, out, values);
+}
+
+function scaleOf(text        )         {
+  const dot = text.indexOf(".");
+  return dot < 0 ? 0 : text.length - dot - 1;
+}
+
+function decimalOf(v         )                {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "string") return v;
+  if (typeof v === "bigint") return v.toString();
+  throw new TypeError(`a formula operand is ${typeof v}, not a number`);
+}
+
+/** Formula paths split once. */
+const steps = new Map                           ();
+
+function read(row                         , path        )          {
+  let parts = steps.get(path);
+  if (parts === undefined) {
+    parts = path.split(".");
+    steps.set(path, parts);
+  }
+  let at          = row;
+  for (const step of parts) {
+    if (at === null || at === undefined) return null;
+    at = (at                           )[step];
+  }
+  return at;
+}
+
+/** The value of `ast` for one record; null when an operand has none or a division is by zero. */
+       function evaluate(ast             , row                         , dec         )                {
+  if ("field" in ast) return decimalOf(read(row, ast.field));
+  if ("value" in ast) return ast.value;
+  if (ast.op === "sum") {
+    const items = read(row, ast.path);
+    if (!Array.isArray(items)) throw new TypeError(`${ast.path} is not a list of records`);
+    const present           = [];
+    for (const item of items                             ) {
+      const v = evaluate(ast.of, item, dec);
+      if (v !== null) present.push(v);
+    }
+    return dec.sum(present);
+  }
+  if (ast.op === "round") {
+    const [x] = ast.args;
+    const v = evaluate(x, row, dec);
+    return v === null ? null : dec.round(v, ast.scale);
+  }
+  const [x, y] = ast.args;
+  const a = evaluate(x, row, dec);
+  const b = evaluate(y, row, dec);
+  if (a === null || b === null) return null;
+  switch (ast.op) {
+    case "add":
+      return dec.add(a, b);
+    case "sub":
+      return dec.sub(a, b);
+    case "mul":
+      return dec.mul(a, b, ast.scale ?? scaleOf(a) + scaleOf(b));
+    default:
+      return /^-?0(?:\.0*)?$/.test(b) ? null : dec.div(a, b, ast.scale);
+  }
+}
+
+// ── Checks ──
+
+/** `checks.<name>.test` over the batch: `false` fails with `message`, a string fails with that text. */
+       function check(test                                         , message        , field                    , shape       , batch       , params        , absent                    )              {
+  const Row = rowClass(shape, absent);
+  const ctx = Object.freeze(callCtx(params));
+  const out              = [];
   for (let i = 0; i < batch.length; i += 1) {
-    const value = decimals[i] ?? 0n;
-    if (isValid(valid, i) && (value < 0n || value > MAX_DECIMALS)) {
-      violations.push({ row: i, field, message: `${value} decimals is outside 0 to ${MAX_DECIMALS}` });
+    const result = test(new Row(batch, i), ctx);
+    if (result === true) continue;
+    const text = typeof result === "string" ? result : message;
+    if (result !== false && typeof result !== "string") throw new TypeError(`a check returned ${typeof result}: return true, false or a message`);
+    out.push(field === undefined ? { row: i, message: text } : { row: i, field, message: text });
+  }
+  return out;
+}
+
+/** `checks.<name>.batch`: the failing rows, by record or index. */
+       function checkBatch(run                                                     , message        , field                    , shape       , batch       , params        , absent                    )              {
+  const Row = rowClass(shape, absent);
+  const rows         = [];
+  for (let i = 0; i < batch.length; i += 1) rows.push(new Row(batch, i));
+  const failures = run(Object.freeze(rows), Object.freeze(callCtx(params)));
+  if (!Array.isArray(failures)) throw new TypeError("a batch check returns a list of failures");
+  return (failures                                                           ).map((f) => {
+    const row = typeof f.row === "number" ? f.row : rows.indexOf(f.row        );
+    if (!Number.isInteger(row) || row < 0 || row >= batch.length) throw new TypeError("a batch check failure names a row outside the batch");
+    const text = typeof f.message === "string" ? f.message : message;
+    const at = typeof f.field === "string" ? f.field : field;
+    return at === undefined ? { row, message: text } : { row, field: at, message: text };
+  });
+}
+
+// ── Actions ──
+
+/** A record this run creates: an earlier `create` op of the write set, by its label. */
+                         
+                         
+                       
+ 
+
+/** What one action call records. */
+class Recorder {
+           ops            = [];
+           messages           = [];
+          labels = 0;
+  /** Index of the update op of each batch record, by id. */
+                   updates = new Map                ();
+                   creates = new Map                ();
+
+           model        ;
+  /** The action's `writes`, when it declares them: the only fields of its records it may set. */
+                   writes                                 ;
+
+  constructor(model        , writes                    ) {
+    this.model = model;
+    this.writes = writes === undefined ? undefined : new Set(writes);
+  }
+
+  /** Refuses a change to field `name` of the batch's records that the action's `writes` leaves out. */
+  allow(name        )       {
+    if (this.writes !== undefined && !this.writes.has(name)) {
+      throw fail(CODE_WRITE, `${name} is changed but not declared in the action's writes (${[...this.writes].join(", ") || "none"})`);
     }
   }
-  return violations;
-}
-                                                   
 
-                                             
+  update(id        , name        , value         )       {
+    this.allow(name);
+    const key = id.toString();
+    let at = this.updates.get(key);
+    if (at === undefined) {
+      at = this.ops.length;
+      this.ops.push({ op: "update", model: this.model, id: key, values: {} });
+      this.updates.set(key, at);
+    }
+    (this.ops[at]                                       ).values[name] = value;
+  }
+
+  create(model        , values                         )                {
+    this.labels += 1;
+    const tmp = `new${this.labels}`;
+    this.creates.set(tmp, this.ops.length);
+    this.ops.push({ op: "create", model, tmp, values });
+    return Object.freeze({ model, tmp });
+  }
+
+  remove(model        , target                                         )       {
+    if (isCreated(target)) {
+      const at = this.creates.get(target.tmp);
+      if (at === undefined) throw fail(CODE_WRITE, `the created record ${target.tmp} is not part of this run`);
+      this.ops.push({ op: "delete", model: target.model, id: { tmp: target.tmp } });
+      return;
+    }
+    this.ops.push({ op: "delete", model, id: target.id.toString() });
+  }
+
+  result()           {
+    return this.messages.length === 0 ? { ops: this.ops } : { ops: this.ops, messages: this.messages };
+  }
+}
+
+/** A value as a write set holds it (decisions 2.1, the "In JSON" column). */
+function encode(v         , col                 , name        )          {
+  if (v === undefined) throw fail(CODE_WRITE, `${name} was given undefined; write null to clear it`);
+  if (v === null) return null;
+  if (typeof v === "bigint") return Number.isSafeInteger(Number(v)) ? Number(v) : v.toString();
+  if (col?.k === "json") return v;
+  if (col?.k === "ref_many") {
+    if (!Array.isArray(v)) throw fail(CODE_WRITE, `${name} is a list of records`);
+    return (v             ).map((item) => encode(item, { k: "ref" }, name));
+  }
+  if (typeof v === "object") {
+    // Own properties: a handle of a model with fields named tmp or model has getters for them.
+    if (Object.hasOwn(v, "tmp") && Object.hasOwn(v, "model")) return { tmp: (v                 ).tmp };
+    if ("id" in v) return encode((v                   ).id, undefined, name);
+    throw fail(CODE_WRITE, `${name} was given an object; give a value, a record or an id`);
+  }
+  return v;
+}
+
+function values(input         , shape                   , what        )                          {
+  if (typeof input !== "object" || input === null) throw fail(CODE_WRITE, `${what} takes an object of field values`);
+  const out                          = {};
+  for (const [name, v] of Object.entries(input)) {
+    const col = shape?.[name];
+    if (shape !== undefined && (col === undefined || col.w !== true)) throw fail(CODE_WRITE, `${what}: ${name} is not a writable field`);
+    out[name] = encode(v, col, name);
+  }
+  return out;
+}
+
+                                                                       
+const drafts = new WeakMap                                   ();
+
+/**
+ * The record class of an action: getters over `reads` (the loaded paths), setters for every writable
+ * field of `fields` (the model's own), recording into the run's write set.
+ */
+function draftClass(reads       , fields       )             {
+  let byFields = drafts.get(reads);
+  if (byFields === undefined) {
+    byFields = new WeakMap();
+    drafts.set(reads, byFields);
+  }
+  const found = byFields.get(fields);
+  if (found !== undefined) return found;
+  const Draft = function (                                                                        frame       , i        , rec          ) {
+    this.f = frame;
+    this.i = i;
+    this.r = rec;
+    this.o = {};
+  }                         ;
+  const proto = Draft.prototype          ;
+  Object.defineProperty(proto, "id", { get: idGetter });
+  for (const [name, col] of Object.entries(fields)) {
+    const loaded = reads[name];
+    const base = loaded === undefined ? undefined : getter(name, loaded);
+    if (col.k === "children" || col.k === "ref_many") {
+      Object.defineProperty(proto, name, {
+        get(                                                        ) {
+          const rows = base === undefined ? [] : (base.call(this)                      );
+          const list = col.k === "children" ? childList(this, name, col, rows) : refList(this, name, col, rows, base !== undefined);
+          return base === undefined ? unloaded(list, name) : list;
+        },
+        set() {
+          throw fail(CODE_WRITE, `${name} is a ${col.k} field: change it with ${col.k === "children" ? ".add() and .remove()" : ".add(), .remove() and .set()"}`);
+        },
+      });
+      continue;
+    }
+    Object.defineProperty(proto, name, {
+      get(                                           ) {
+        if (Object.hasOwn(this.o, name)) return this.o[name];
+        if (base === undefined) throw fail(CODE_READ, `${name} is read but not declared in uses`);
+        return base.call(this);
+      },
+      set(                                                                                    value         ) {
+        if (col.w !== true) throw fail(CODE_WRITE, `${name} is computed`);
+        const json = encode(value, col, name);
+        this.o[name] = value;
+        this.r.update(this.id, name, json);
+      },
+    });
+  }
+  for (const [name, col] of Object.entries(reads)) {
+    if (!Object.hasOwn(fields, name)) Object.defineProperty(proto, name, { get: getter(name, col) });
+  }
+  Object.defineProperty(proto, "set", {
+    value(                               input         ) {
+      if (typeof input !== "object" || input === null) throw fail(CODE_WRITE, "set() takes an object of field values");
+      for (const [name, v] of Object.entries(input)) {
+        if (!Object.hasOwn(fields, name)) throw fail(CODE_WRITE, `set(): ${name} is not a field of the model`);
+        this[name] = v;
+      }
+    },
+  });
+  byFields.set(fields, Draft);
+  return Draft;
+}
+
+/** What `add` and `remove` changed on one `children` field of a draft, so later reads see it. */
+                        
+                           
+                                
+ 
+
+/**
+ * A draft's `children` list: the loaded rows less those `remove` took, then those `add` gave (each the
+ * created handle with the values it was given). Each read is a fresh frozen list.
+ */
+function childList(parent                                                                          , name        , col     , rows                    )                     {
+  const key = `\u0000${name}`;
+  const changes = (parent.o[key]                            ) ?? { added: [], removed: new Set        () };
+  parent.o[key] = changes;
+  const list = [...rows.filter((r) => !changes.removed.has((r                           ).id)), ...changes.added];
+  const target = col.t ?? "";
+  const inverse = col.inv ?? "";
+  Object.defineProperty(list, "add", {
+    value(input         ) {
+      const own = values(input, undefined, `${name}.add()`);
+      if (Object.hasOwn(own, inverse)) throw fail(CODE_WRITE, `${name}.add(): ${inverse} is set by the parent`);
+      parent.r.allow(name);
+      const created = parent.r.create(target, { ...own, [inverse]: encode((parent                           ).id, undefined, inverse) });
+      const row = Object.freeze({ ...(input          ), ...created });
+      changes.added.push(row);
+      return row;
+    },
+  });
+  Object.defineProperty(list, "remove", {
+    value(row                                         ) {
+      parent.r.allow(name);
+      parent.r.remove(target, row);
+      if (isCreated(row)) {
+        const at = changes.added.findIndex((r) => (r                 ).tmp === row.tmp);
+        if (at >= 0) changes.added.splice(at, 1);
+      } else {
+        changes.removed.add(row.id);
+      }
+    },
+  });
+  return Object.freeze(list);
+}
+
+function refList(parent                                              , name        , col     , rows                    , loaded         )                     {
+  const list = [...rows];
+  const owner = parent                                                                           ;
+  const current = ()            => {
+    if (Object.hasOwn(owner.o, name)) return owner.o[name]             ;
+    if (!loaded) throw fail(CODE_READ, `${name} is changed by add/remove but not declared in uses`);
+    return [...rows];
+  };
+  const write = (next           )       => {
+    owner.o[name] = next;
+    owner.r.update(owner.id, name, encode(next, col, name));
+  };
+  const key = (v         )         => idOf(v, name).toString();
+  Object.defineProperty(list, "add", {
+    value(row         ) {
+      const now = current();
+      if (!now.some((r) => key(r) === key(row))) write([...now, row]);
+    },
+  });
+  Object.defineProperty(list, "remove", {
+    value(row         ) {
+      write(current().filter((r) => key(r) !== key(row)));
+    },
+  });
+  Object.defineProperty(list, "set", {
+    value(rows2                    ) {
+      write([...rows2]);
+    },
+  });
+  return Object.freeze(list);
+}
+
+function actionCtx(params        , rec          )                          {
+  return Object.freeze({
+    ...callCtx(params),
+    args: params.args ?? {},
+    create(model         , input         ) {
+      if (typeof model !== "string") throw fail(CODE_WRITE, "ctx.create(model, values) takes a model id");
+      return rec.create(model, values(input, undefined, `ctx.create(${model})`));
+    },
+    delete(row                                         ) {
+      rec.remove(rec.model, row);
+    },
+    message(text         ) {
+      if (typeof text !== "string") throw fail(CODE_WRITE, "ctx.message takes text");
+      rec.messages.push(text);
+    },
+    after() {
+      throw fail("ZN-M053", "ctx.after effects are declared but not run yet: they need the jobs outbox");
+    },
+  });
+}
+
+/** `actions.<name>.run` per record (or `.batch` over all of them); the write set of the run. */
+       function action(
+  run                                          ,
+  batchForm         ,
+  model        ,
+  reads       ,
+  fields       ,
+  batch       ,
+  params        ,
+  writes                    ,
+)           {
+  const rec = new Recorder(model, writes);
+  const Draft = draftClass(reads, fields);
+  const ctx = actionCtx(params, rec);
+  if (batchForm) {
+    const rows         = [];
+    for (let i = 0; i < batch.length; i += 1) rows.push(new Draft(batch, i, rec));
+    run(Object.freeze(rows), ctx);
+  } else {
+    for (let i = 0; i < batch.length; i += 1) run(new Draft(batch, i, rec), ctx);
+  }
+  return rec.result();
+}
+
+/** `suggest.<field>.get` per record: the proposed values of each (held for the frontend). */
+       function suggest(get                           , shape       , batch       , absent                    )            {
+  const Row = rowClass(shape, absent);
+  const out            = [];
+  for (let i = 0; i < batch.length; i += 1) out.push(get(new Row(batch, i)));
+  return out;
+}
+
+// ── Handles (ZN-M052 one hop away) ──
+
+                                                               
+const handleClasses = new WeakMap                                ();
+
+/**
+ * The class of a related record loaded by id only (`uses: (o) => [o.customer]`): an own `id`, and a
+ * getter throwing ZN-M052 for each of the target's fields in `absent`, so `o.customer.blocked` throws
+ * instead of giving `undefined`.
+ */
+function handleClass(absent                   )              {
+  const found = handleClasses.get(absent);
+  if (found !== undefined) return found;
+  const Handle = function (                      id        ) {
+    this.id = id;
+    Object.freeze(this);
+  }                          ;
+  const proto = Handle.prototype          ;
+  for (const name of absent) {
+    if (name === "id") continue;
+    Object.defineProperty(proto, name, {
+      get() {
+        throw fail(CODE_READ, `${name} is read but not declared in uses (only the id of this related record is)`);
+      },
+    });
+  }
+  handleClasses.set(absent, Handle);
+  return Handle;
+}
+
+/**
+ * A draft's `children` or `ref_many` list its `uses` does not declare: anything but `add`, `remove` and
+ * `set` (its length, its rows, iterating) throws ZN-M052, never an empty list a check would pass on.
+ * `children` `add` and `remove` need no read; `ref_many` `add` and `remove` start from the current list,
+ * so they throw unless `set` ran first (`refList`).
+ */
+function unloaded(list                    , name        )                     {
+  return new Proxy(list, {
+    get(target, key) {
+      if (key === "add" || key === "remove" || key === "set") return Reflect.get(target, key)           ;
+      throw fail(CODE_READ, `${name} is read but not declared in uses`);
+    },
+  });
+}
+
+/**
+ * Whether `v` is a record this run created: an own `tmp` (a handle of a model with a field named `tmp`
+ * has a getter for it on its prototype, which `in` would also see).
+ */
+function isCreated(v                                         )                     {
+  return Object.hasOwn(v, "tmp");
+}
+return { action, check, checkBatch, compute, defaults, evaluate, formula, rowClass, suggest };
+})();
+// Checks the reference data models share. Plain functions: model files import them, tests call them.
+
+/** Most digits after the decimal point amounts and quantities are rounded to. */
+export const MAX_DECIMALS = 6n;
+
+/** `true` when `decimals` is from 0 to 6, else the message saying it is not. */
+export function decimalsInRange(decimals               )                {
+  return decimals === null || (decimals >= 0n && decimals <= MAX_DECIMALS) ? true : `${decimals} decimals is outside 0 to ${MAX_DECIMALS}`;
+}
+                                      
+
+export const Company = model("base:company", {
+  label: "Company",
+  help: "A legal entity that owns records; users work in one or more",
+  display: "name",
+  order: "name",
+
+  fields: {
+    name: f.string("Name").help("Registered name").pii(false).required().max(200),
+    currency: f.ref("base:currency", "Currency").help("Currency the company keeps its books in").required(),
+    country: f.ref("base:country", "Country").help("Country the company is registered in"),
+    parent: f.ref("base:company", "Parent company").help("Company that holds this one, when it belongs to a group").onDelete("set_null"),
+  },
+
+  capabilities: { search: ["name"] },
+
+  access: {
+    can: { user: ["read"], admin: "all" },
+    rules: {
+      // The membership rules (member_companies and colleagues) name only user. Admin holds the same
+      // rights with no grant rule of its own, and a role with the right and no grant rule sees every
+      // row, so administrators reach every company and user of the tenant (decisions 7.1,
+      // account-wide; never add admin to these rules).
+      /** Users read the companies they are members of. */
+      member_companies: { roles: ["user"], ops: ["read"], where: (c, me) => c.id.in(me.companies) },
+    },
+  },
+});
+                                      
 
 const COUNTRY_CODE = /^[A-Z]{2}$/;
 
-/** The ISO 3166-1 alpha-2 code is two capital letters. */
-export function countryCodeFormat(batch       )              {
-  return textViolations(batch, "code", (code) => COUNTRY_CODE.test(code), (code) => `${code} is not a two-letter ISO 3166-1 code such as BE`);
-}
-                                                   
+export const Country = model("base:country", {
+  label: "Country",
+  help: "A country or territory with an ISO 3166-1 code",
+  display: "name",
+  order: "name",
 
-                                                                 
+  fields: {
+    code: f.string("ISO code").help("Two-letter ISO 3166-1 alpha-2 code, such as BE").pii(false).required().max(2),
+    name: f.string("Name").help("Name of the country, such as Belgium").pii(false).required().max(100),
+    currency: f.ref("base:currency", "Currency").help("Currency in general use there"),
+  },
+
+  capabilities: { search: ["code", "name"] },
+
+  checks: {
+    code_unique: { unique: ["code"], message: "This country already exists" },
+    /** The ISO 3166-1 alpha-2 code is two capital letters. */
+    code_format: {
+      uses: (c) => [c.code],
+      test: (c) => c.code === null || COUNTRY_CODE.test(c.code) || `${c.code} is not a two-letter ISO 3166-1 code such as BE`,
+      field: "code",
+      message: "The ISO code is two capital letters",
+    },
+  },
+
+  access: {
+    can: { user: ["read"], admin: "all" },
+  },
+});
+                                      
+
+                                                   
 
 const CURRENCY_CODE = /^[A-Z]{3}$/;
 
-/** The ISO 4217 code is three capital letters. */
-export function currencyCodeFormat(batch       )              {
-  return textViolations(batch, "code", (code) => CURRENCY_CODE.test(code), (code) => `${code} is not a three-letter ISO 4217 code such as EUR`);
-}
+export const Currency = model("base:currency", {
+  label: "Currency",
+  help: "A currency amounts are kept in",
+  display: "code",
+  order: "code",
 
-/** Amounts are rounded to 0 to 6 decimals: ISO 4217 minor units in use are 0 to 4, 6 leaves room for internal units. */
-export function currencyDecimalsRange(batch       )              {
-  return decimalsViolations(batch, "decimals");
-}
-                                                   
+  fields: {
+    code: f.string("ISO code").help("Three-letter ISO 4217 code, such as EUR").pii(false).required().max(3),
+    name: f.string("Name").help("Name of the currency, such as Euro").pii(false).required().max(100),
+    symbol: f.string("Symbol").help("Sign shown beside amounts, such as €; the code is shown when it is empty").pii(false).max(8),
+    decimals: f.int("Decimals").help("Digits after the decimal point amounts are rounded to (the ISO 4217 minor unit)").required().default(2),
+    active: f.bool("Active").help("Offered when amounts are entered; inactive currencies stay on existing records").default(true),
+  },
 
-                                             
+  capabilities: { search: ["code", "name"] },
+
+  checks: {
+    code_unique: { unique: ["code"], message: "This currency already exists" },
+    /** The ISO 4217 code is three capital letters. */
+    code_format: {
+      uses: (c) => [c.code],
+      test: (c) => c.code === null || CURRENCY_CODE.test(c.code) || `${c.code} is not a three-letter ISO 4217 code such as EUR`,
+      field: "code",
+      message: "The ISO code is three capital letters",
+    },
+    /** Amounts are rounded to 0 to 6 decimals: ISO 4217 minor units in use are 0 to 4, 6 leaves room for internal units. */
+    decimals_range: { uses: (c) => [c.decimals], test: (c) => decimalsInRange(c.decimals), field: "decimals", message: "Decimals are from 0 to 6" },
+  },
+
+  access: {
+    can: { user: ["read"], admin: "all" },
+  },
+});
+                                      
 
 /**
  * A BCP 47 tag in its canonical case: a language (2 to 3 letters, or 5 to 8 when registered), then an
@@ -216,58 +1094,241 @@ export function currencyDecimalsRange(batch       )              {
  */
 const LANGUAGE_TAG = /^(?:[a-z]{2,3}|[a-z]{5,8})(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|[0-9]{3}))?(?:-(?:[0-9a-z]{5,8}|[0-9][0-9a-z]{3}))*$/;
 
-/** The code is a BCP 47 language tag such as en, pt-BR or sr-Latn. */
-export function languageCodeFormat(batch       )              {
-  return textViolations(batch, "code", (code) => LANGUAGE_TAG.test(code), (code) => `${code} is not a BCP 47 language tag such as en, pt-BR or sr-Latn`);
-}
-                                                   
+export const Language = model("base:language", {
+  label: "Language",
+  help: "A language the interface, documents and mail can be shown in",
+  display: "name",
+  order: "name",
 
-                                             
+  fields: {
+    code: f.string("Code").help("BCP 47 language tag, such as en, fr or pt-BR").pii(false).required().max(35),
+    name: f.string("Name").help("Name of the language in itself, such as Français").pii(false).required().max(100),
+    active: f.bool("Active").help("Users may choose it").default(false),
+    direction: f.enum("Direction", { ltr: "Left to right", rtl: "Right to left" }).help("Direction text is written in").required().default("ltr"),
+  },
 
-                                                                 
+  capabilities: { search: ["code", "name"] },
 
-/** Converting through a factor of zero or below would lose or flip every quantity. */
-export function unitFactorPositive(batch       )              {
-  return textViolations(batch, "factor", (factor) => compare(factor, "0") > 0, (factor) => `The factor ${factor} is not above zero`);
-}
+  checks: {
+    code_unique: { unique: ["code"], message: "This language already exists" },
+    /** The code is a BCP 47 language tag such as en, pt-BR or sr-Latn. */
+    code_format: {
+      uses: (l) => [l.code],
+      test: (l) => l.code === null || LANGUAGE_TAG.test(l.code) || `${l.code} is not a BCP 47 language tag such as en, pt-BR or sr-Latn`,
+      field: "code",
+      message: "The code is a BCP 47 language tag",
+    },
+  },
 
-/** Quantities are rounded to 0 to 6 decimals. */
-export function unitDecimalsRange(batch       )              {
-  return decimalsViolations(batch, "decimals");
-}
-                                                           
-
+  access: {
+    can: { user: ["read"], admin: "all" },
+  },
+});
                                       
 
-/**
- * The current company is one of the allowed companies. The framework never lets `company` widen what
- * `$ctx companies` grants (decisions 7.1); this keeps the stored value honest too.
- */
-export function companyAllowed(batch       )              {
-  const company = batch.cols["company"]                 ;
-  const valid = batch.valid["company"];
-  const companies = batch.cols["companies"]          ;
-  const allowed = companies.cols["id"]                 ;
-  const violations              = [];
-  for (let i = 0; i < batch.length; i += 1) {
-    if (!isValid(valid, i)) continue;
-    let found = false;
-    for (let j = companies.offsets[i] ?? 0; j < (companies.offsets[i + 1] ?? 0); j += 1) {
-      if (allowed[j] === company[i]) {
-        found = true;
-        break;
-      }
-    }
-    if (!found) violations.push({ row: i, field: "company", message: "The user's company is not one of their companies" });
-  }
-  return violations;
-}
-                                                               
+export const Role = model("base:role", {
+  label: "Role",
+  help: "A set of rights a module declares, given to users",
+  display: "label",
+  order: "key",
 
-/** New preferences belong to the user who creates them; a run with no user (a schedule's role) has none to give. */
-export function currentUser(batch       , params        )                {
-  if (params.user === null) {
-    throw new Error("a user preference belongs to a signed-in user; a run as a role has no user to give it");
-  }
-  return { cols: { user: new BigInt64Array(batch.length).fill(BigInt(params.user)) } };
+  fields: {
+    key: f.string("Key").help("Role id as the module declares it, such as sales:manager").pii(false).required().readonly().max(127),
+    label: f.string("Label").help("Name of the role as users see it").pii(false).required().max(200),
+    help: f.text("Help").help("What the role lets its users do").pii(false),
+  },
+
+  checks: {
+    key_unique: { unique: ["key"], message: "Each role exists once" },
+  },
+
+  // Role records are created by the install step; administrators may only rename and describe them.
+  access: {
+    can: { user: ["read"], admin: ["read", "update"] },
+  },
+});
+                                             
+                                      
+
+                                                   
+
+export const Unit = model("base:unit", {
+  label: "Unit of measure",
+  help: "A unit quantities are counted or measured in, such as kg or hour",
+  display: "name",
+  order: "name",
+
+  fields: {
+    name: f.string("Name").help("Name of the unit, such as Kilogram").pii(false).required().max(100),
+    symbol: f.string("Symbol").help("Short sign shown beside quantities, such as kg").pii(false).required().max(16),
+    category: f.ref("base:unit_category", "Category").help("Kind of quantity the unit measures").required(),
+    factor: f
+      .decimal("Factor", 30, 12)
+      .help("How many of the category's base unit one of this unit is: the base unit has 1, a kilometre 1000 metres")
+      .required()
+      .default("1"),
+    decimals: f.int("Decimals").help("Digits after the decimal point quantities in this unit are rounded to").required().default(2),
+    active: f.bool("Active").help("Offered when quantities are entered; inactive units stay on existing records").default(true),
+  },
+
+  capabilities: { search: ["name", "symbol"] },
+
+  checks: {
+    name_unique: { unique: ["category", "name"], message: "The category already has a unit with this name" },
+    /** Converting through a factor of zero or below would lose or flip every quantity. */
+    factor_positive: {
+      uses: (u) => [u.factor],
+      test: (u) => u.factor === null || compare(u.factor, "0") > 0 || `The factor ${u.factor} is not above zero`,
+      field: "factor",
+      message: "The factor is above zero",
+    },
+    /** Quantities are rounded to 0 to 6 decimals. */
+    decimals_range: { uses: (u) => [u.decimals], test: (u) => decimalsInRange(u.decimals), field: "decimals", message: "Decimals are from 0 to 6" },
+  },
+
+  access: {
+    can: { user: ["read"], admin: "all" },
+  },
+});
+                                      
+
+export const UnitCategory = model("base:unit_category", {
+  label: "Unit category",
+  help: "A kind of quantity, such as length or weight; quantities convert only between units of one category",
+  display: "name",
+  order: "name",
+
+  fields: {
+    name: f.string("Name").help("Name of the category, such as Length").pii(false).required().max(100),
+  },
+
+  checks: {
+    name_unique: { unique: ["name"], message: "This category already exists" },
+  },
+
+  access: {
+    can: { user: ["read"], admin: "all" },
+  },
+});
+                                      
+
+// The principal: the framework reads sign-in, roles, companies and time zone from these fields
+// (decisions 7.1). Only administrators write this model; what users change about themselves lives in
+// base:user_preference. `company` and `tz` must stay here (the principal reads them), so a user cannot
+// switch them alone yet: an open item in docs/status.md.
+export const User = model("base:user", {
+  label: "User",
+  help: "A person who signs in",
+  display: "name",
+  order: "name",
+
+  fields: {
+    name: f.string("Name").help("Full name").pii().required().max(200),
+    login: f.string("Login").help("Name or address the user signs in with").pii().required().max(254),
+    active: f.bool("Active").help("Can sign in; inactive users keep their records and history").default(true),
+    roles: f.refMany("base:role", "Roles").help("Roles that give the user rights"),
+    company: f.ref("base:company", "Company").help("Company the user works in now; one of their companies"),
+    companies: f.refMany("base:company", "Companies").help("Companies the user may work in and see records of"),
+    tz: f.string("Time zone").help("IANA time zone dates and times are shown in, such as Europe/Brussels").pii(false).max(64).default("UTC"),
+  },
+
+  capabilities: { search: ["name", "login"] },
+
+  checks: {
+    login_unique: { unique: ["login"], message: "Another user already signs in with this login" },
+    /**
+     * The current company is one of the allowed companies. The framework never lets `company` widen what
+     * `me.companies` grants (decisions 7.1); this keeps the stored value honest too.
+     */
+    company_allowed: {
+      uses: (u) => [u.company, u.companies],
+      test: (u) => u.company === null || u.companies.some((c) => c.id === u.company?.id) || "The user's company is not one of their companies",
+      field: "company",
+      message: "The user's company is one of their companies",
+    },
+  },
+
+  principal: { login: "login", active: "active", roles: "roles.key", company: "company", companies: "companies", tz: "tz" },
+
+  // Roles, companies and active, login fields grant access: only administrators write the principal
+  // model and the models it points at for rights (decisions 7.1).
+  access: {
+    can: { user: ["read"], admin: "all" },
+    rules: {
+      /** Users read the users of the companies they are members of. */
+      colleagues: { roles: ["user"], ops: ["read"], where: (u, me) => u.companies.in(me.companies) },
+    },
+  },
+});
+                                      
+
+// What users change about themselves, kept apart from base:user: a self-service rule on the principal
+// model would let a user give themselves roles (decisions 7.1).
+export const UserPreference = model("base:user_preference", {
+  label: "User preference",
+  help: "How one user arranged their workspace",
+
+  fields: {
+    user: f.ref("base:user", "User").help("User the preferences belong to; the creating user when left empty").required().onDelete("cascade"),
+    language: f.ref("base:language", "Language").help("Language the interface is shown in for this user; English when empty"),
+    dock: f.json("Dock").help("Apps pinned to the dock, in order").pii(false),
+    widgets: f.json("Widgets").help("Widgets on the home screen and where they sit").pii(false),
+    windows: f.json("Windows").help("Open windows and tabs, with their size and position; tab titles may name records").pii(),
+    panes: f.json("Panes").help("Docked pane layouts per view, which may name the records shown").pii(),
+  },
+
+  defaults: {
+    /** New preferences belong to the user who creates them; a run as a role (a job) has no user to give. */
+    user: {
+      get(ctx) {
+        if (ctx.user === null) throw new Error("preferences belong to a user: give user when a job creates them");
+        return ctx.user;
+      },
+    },
+  },
+
+  checks: {
+    user_unique: { unique: ["user"], message: "This user already has preferences" },
+  },
+
+  access: {
+    can: { user: "all" },
+    rules: {
+      /** Users see and change only their own preferences. */
+      own_preferences: { roles: ["user"], ops: "all", where: (p, me) => p.user.is(me.user) },
+    },
+  },
+});
+const __znS = [{"code":{"k":"string"}},["currency","name"],{"code":{"k":"string"}},["active","decimals","name","symbol"],{"decimals":{"k":"int"}},["active","code","name","symbol"],{"code":{"k":"string"}},["active","direction","name"],{"factor":{"k":"decimal"}},["active","category","decimals","name","symbol"],{"decimals":{"k":"int"}},["active","category","factor","name","symbol"],{"company":{"k":"ref","a":["country","currency","name","parent"]},"companies":{"k":"ref_many","a":["country","currency","name","parent"]}},["active","login","name","roles","tz"],{"k":"ref"}];
+export function base$country$check$code_format(batch, params) {
+  const e = __znRuntime.definition("base:country")["checks"]["code_format"];
+  return __znRecords.check((r, c) => e.test(r, c), "The ISO code is two capital letters", "code", __znS[0], batch, params, __znS[1]);
+}
+export function base$currency$check$code_format(batch, params) {
+  const e = __znRuntime.definition("base:currency")["checks"]["code_format"];
+  return __znRecords.check((r, c) => e.test(r, c), "The ISO code is three capital letters", "code", __znS[2], batch, params, __znS[3]);
+}
+export function base$currency$check$decimals_range(batch, params) {
+  const e = __znRuntime.definition("base:currency")["checks"]["decimals_range"];
+  return __znRecords.check((r, c) => e.test(r, c), "Decimals are from 0 to 6", "decimals", __znS[4], batch, params, __znS[5]);
+}
+export function base$language$check$code_format(batch, params) {
+  const e = __znRuntime.definition("base:language")["checks"]["code_format"];
+  return __znRecords.check((r, c) => e.test(r, c), "The code is a BCP 47 language tag", "code", __znS[6], batch, params, __znS[7]);
+}
+export function base$unit$check$factor_positive(batch, params) {
+  const e = __znRuntime.definition("base:unit")["checks"]["factor_positive"];
+  return __znRecords.check((r, c) => e.test(r, c), "The factor is above zero", "factor", __znS[8], batch, params, __znS[9]);
+}
+export function base$unit$check$decimals_range(batch, params) {
+  const e = __znRuntime.definition("base:unit")["checks"]["decimals_range"];
+  return __znRecords.check((r, c) => e.test(r, c), "Decimals are from 0 to 6", "decimals", __znS[10], batch, params, __znS[11]);
+}
+export function base$user$check$company_allowed(batch, params) {
+  const e = __znRuntime.definition("base:user")["checks"]["company_allowed"];
+  return __znRecords.check((r, c) => e.test(r, c), "The user's company is one of their companies", "company", __znS[12], batch, params, __znS[13]);
+}
+export function base$user_preference$default$user(batch, params) {
+  const e = __znRuntime.definition("base:user_preference")["defaults"]["user"];
+  return __znRecords.defaults((c) => e.get(c), "user", __znS[14], batch, params);
 }

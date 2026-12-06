@@ -2,8 +2,10 @@
 // carries what filters and defaults may do with it. Every field needs `help`; string-like, json, file,
 // date and datetime fields must say whether they hold personal data (`pii`), as `zn check` requires.
 
+import { type Base, chains, type FieldChain } from "./chain.ts";
 import { DefinitionError, requireFunction, requireModelId, requireSnake, requireText, SNAKE } from "./errors.ts";
 import type { CtxList, CtxValue, DateValue, EqOp, ListOp, LooseFields, Op, OrderOp } from "./filter.ts";
+import type { FormulaJson } from "./formula.ts";
 import type { ComputeJson, FieldTypeJson, Json, OnDelete } from "./manifest.ts";
 
 declare const traitsKey: unique symbol;
@@ -82,6 +84,8 @@ export interface ComputeOptions {
   readonly depends: readonly string[];
   /** Write the result to a column, so it can be filtered and sorted on. */
   readonly store?: boolean;
+  /** The recorded expression of a `formula` compute (`formula.ts`), which `function` evaluates. */
+  readonly formula?: FormulaJson;
 }
 
 interface Common<D> {
@@ -127,7 +131,8 @@ const DECIMAL = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const ISO_DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
 
-function make<T extends Traits>(type: FieldTypeJson, options: Common<unknown> & MaybePii): FieldDef<T> {
+/** A manifest field of `type` from builder options; also behind every field chain (`chain.ts`). */
+export function makeField<T extends Traits>(type: FieldTypeJson, options: Common<unknown> & MaybePii): FieldDef<T> {
   requireText("field help", options.help);
   if (options.label !== undefined) {
     requireText("field label", options.label);
@@ -167,9 +172,12 @@ function computeJson(compute: ComputeOptions): ComputeJson {
   for (const path of compute.depends) {
     requireText("compute dependency", path);
   }
-  return compute.store === true
-    ? { function: compute.function, depends: [...compute.depends], store: true }
-    : { function: compute.function, depends: [...compute.depends] };
+  return {
+    function: compute.function,
+    depends: [...compute.depends],
+    ...(compute.store === true ? { store: true as const } : {}),
+    ...(compute.formula === undefined ? {} : { formula: compute.formula }),
+  };
 }
 
 function checkDefault(type: FieldTypeJson, value: unknown): Json {
@@ -220,32 +228,32 @@ function target(id: string): string {
   return id;
 }
 
-export const f = {
+const legacy = {
   string(options: TextOptions & { readonly max?: number }): FieldDef<TextTraits> {
     if (options.max !== undefined) positiveInt("string max", options.max, 0xffff_ffff);
-    return make(options.max === undefined ? { kind: "string" } : { kind: "string", max: options.max }, options);
+    return makeField(options.max === undefined ? { kind: "string" } : { kind: "string", max: options.max }, options);
   },
   text(options: TextOptions): FieldDef<TextTraits> {
-    return make({ kind: "text" }, options);
+    return makeField({ kind: "text" }, options);
   },
   /** Sanitized HTML. */
   richText(options: TextOptions): FieldDef<TextTraits> {
-    return make({ kind: "rich_text" }, options);
+    return makeField({ kind: "rich_text" }, options);
   },
   email(options: TextOptions): FieldDef<TextTraits> {
-    return make({ kind: "email" }, options);
+    return makeField({ kind: "email" }, options);
   },
   phone(options: TextOptions): FieldDef<TextTraits> {
-    return make({ kind: "phone" }, options);
+    return makeField({ kind: "phone" }, options);
   },
   url(options: TextOptions): FieldDef<TextTraits> {
-    return make({ kind: "url" }, options);
+    return makeField({ kind: "url" }, options);
   },
   bool(options: Common<boolean> & MaybePii): FieldDef<Shape<boolean, EqOp>> {
-    return make({ kind: "bool" }, options);
+    return makeField({ kind: "bool" }, options);
   },
   int(options: Common<number> & MaybePii): FieldDef<NumberTraits<number>> {
-    return make({ kind: "int" }, options);
+    return makeField({ kind: "int" }, options);
   },
   /** Exact decimal; values cross the API as strings such as "12.50". */
   decimal(options: Common<string> & MaybePii & { readonly precision: number; readonly scale: number }): FieldDef<NumberTraits<number | string>> {
@@ -253,18 +261,18 @@ export const f = {
     if (!Number.isSafeInteger(options.scale) || options.scale < 0 || options.scale > options.precision) {
       throw new DefinitionError(`decimal scale must be from 0 to the precision (${options.precision}), got ${options.scale}`);
     }
-    return make({ kind: "decimal", precision: options.precision, scale: options.scale }, options);
+    return makeField({ kind: "decimal", precision: options.precision, scale: options.scale }, options);
   },
   /** An amount in the currency held by `currency`, a reference field on the same model. */
   money(options: Common<string> & MaybePii & { readonly currency: string }): FieldDef<NumberTraits<number | string>> {
     requireSnake("money currency field", options.currency);
-    return make({ kind: "money", currency: options.currency }, options);
+    return makeField({ kind: "money", currency: options.currency }, options);
   },
   date(options: Common<string> & Pii): FieldDef<DateTraits> {
-    return make({ kind: "date" }, options);
+    return makeField({ kind: "date" }, options);
   },
   datetime(options: Common<string> & Pii): FieldDef<DateTraits> {
-    return make({ kind: "datetime" }, options);
+    return makeField({ kind: "datetime" }, options);
   },
   enum<const K extends string>(options: EnumOptions<K>): FieldDef<Shape<K, EqOp | ListOp>> {
     const values = Object.entries<string>(options.values).map(([key, label]) => {
@@ -277,7 +285,7 @@ export const f = {
     if (values.length === 0) {
       throw new DefinitionError("an enum needs at least one value");
     }
-    return make({ kind: "enum", values }, options);
+    return makeField({ kind: "enum", values }, options);
   },
   /** One record of `target`. `onDelete` says what happens when that record is deleted (default restrict). */
   ref(options: NoDefault & { readonly target: string; readonly onDelete?: OnDelete }): FieldDef<RefTraits> {
@@ -285,20 +293,20 @@ export const f = {
       options.onDelete === undefined || options.onDelete === "restrict"
         ? { kind: "ref", target: target(options.target) }
         : { kind: "ref", target: target(options.target), on_delete: options.onDelete };
-    return make(type, options);
+    return makeField(type, options);
   },
   /** Many records of `target`, kept in a link table. */
   refMany(options: NoValueSource & { readonly target: string }): FieldDef<RefTraits> {
-    return make({ kind: "ref_many", target: target(options.target) }, options);
+    return makeField({ kind: "ref_many", target: target(options.target) }, options);
   },
   /** The records of `target` whose reference `inverse` points here. Stores nothing itself. */
   children(options: NoValueSource & { readonly target: string; readonly inverse: string }): FieldDef<PresenceTraits<true>> {
     requireSnake("children inverse", options.inverse);
-    return make({ kind: "children", target: target(options.target), inverse: options.inverse }, options);
+    return makeField({ kind: "children", target: target(options.target), inverse: options.inverse }, options);
   },
   /** Free-form JSON; may hold personal data, so `pii` is mandatory. */
   json(options: Common<Json> & Pii): FieldDef<PresenceTraits> {
-    return make({ kind: "json" }, options);
+    return makeField({ kind: "json" }, options);
   },
   /** An uploaded file; may hold personal data, so `pii` is mandatory. */
   file(options: NoDefaultPii & { readonly maxBytes?: number; readonly mime?: readonly string[] }): FieldDef<PresenceTraits> {
@@ -307,6 +315,115 @@ export const f = {
     const type: { kind: "file"; max_bytes?: number; mime?: readonly string[] } = { kind: "file" };
     if (options.maxBytes !== undefined) type.max_bytes = options.maxBytes;
     if (options.mime !== undefined && options.mime.length > 0) type.mime = [...options.mime];
-    return make(type, options);
+    return makeField(type, options);
   },
 } as const;
+
+// ── Field chains or options: `f.string("Number")` starts a chain (chain.ts), `f.string({ help, pii })`
+// is the options form kept for `defineModel` files until they move to `model()`. ──
+
+type DecimalOptions = Common<string> & MaybePii & { readonly precision: number; readonly scale: number };
+type MoneyOptions = Common<string> & MaybePii & { readonly currency: string };
+type RefOptions = NoDefault & { readonly target: string; readonly onDelete?: OnDelete };
+type ChildrenOptions = NoValueSource & { readonly target: string; readonly inverse: string };
+type FileOptions = NoDefaultPii & { readonly maxBytes?: number; readonly mime?: readonly string[] };
+
+function string(label: string): FieldChain<Base<"string">>;
+function string(options: TextOptions & { readonly max?: number }): FieldDef<TextTraits>;
+function string(arg: string | (TextOptions & { readonly max?: number })): FieldChain<Base<"string">> | FieldDef<TextTraits> {
+  return typeof arg === "string" ? chains.string(arg) : legacy.string(arg);
+}
+function text(label: string): FieldChain<Base<"text">>;
+function text(options: TextOptions): FieldDef<TextTraits>;
+function text(arg: string | TextOptions): FieldChain<Base<"text">> | FieldDef<TextTraits> {
+  return typeof arg === "string" ? chains.text(arg) : legacy.text(arg);
+}
+function richText(label: string): FieldChain<Base<"rich_text">>;
+function richText(options: TextOptions): FieldDef<TextTraits>;
+function richText(arg: string | TextOptions): FieldChain<Base<"rich_text">> | FieldDef<TextTraits> {
+  return typeof arg === "string" ? chains.richText(arg) : legacy.richText(arg);
+}
+function email(label: string): FieldChain<Base<"email">>;
+function email(options: TextOptions): FieldDef<TextTraits>;
+function email(arg: string | TextOptions): FieldChain<Base<"email">> | FieldDef<TextTraits> {
+  return typeof arg === "string" ? chains.email(arg) : legacy.email(arg);
+}
+function phone(label: string): FieldChain<Base<"phone">>;
+function phone(options: TextOptions): FieldDef<TextTraits>;
+function phone(arg: string | TextOptions): FieldChain<Base<"phone">> | FieldDef<TextTraits> {
+  return typeof arg === "string" ? chains.phone(arg) : legacy.phone(arg);
+}
+function url(label: string): FieldChain<Base<"url">>;
+function url(options: TextOptions): FieldDef<TextTraits>;
+function url(arg: string | TextOptions): FieldChain<Base<"url">> | FieldDef<TextTraits> {
+  return typeof arg === "string" ? chains.url(arg) : legacy.url(arg);
+}
+function bool(label: string): FieldChain<Base<"bool">>;
+function bool(options: Common<boolean> & MaybePii): FieldDef<Shape<boolean, EqOp>>;
+function bool(arg: string | (Common<boolean> & MaybePii)): FieldChain<Base<"bool">> | FieldDef<Shape<boolean, EqOp>> {
+  return typeof arg === "string" ? chains.bool(arg) : legacy.bool(arg);
+}
+function int(label: string): FieldChain<Base<"int">>;
+function int(options: Common<number> & MaybePii): FieldDef<NumberTraits<number>>;
+function int(arg: string | (Common<number> & MaybePii)): FieldChain<Base<"int">> | FieldDef<NumberTraits<number>> {
+  return typeof arg === "string" ? chains.int(arg) : legacy.int(arg);
+}
+/** Exact decimal; values cross the API as strings such as "12.50". */
+function decimal(label: string, precision: number, scale: number): FieldChain<Base<"decimal">>;
+function decimal(options: DecimalOptions): FieldDef<NumberTraits<number | string>>;
+function decimal(arg: string | DecimalOptions, precision?: number, scale?: number): FieldChain<Base<"decimal">> | FieldDef<NumberTraits<number | string>> {
+  return typeof arg === "string" ? chains.decimal(arg, precision ?? 0, scale ?? -1) : legacy.decimal(arg);
+}
+/** An amount in the currency of a `ref` field of the same model (`currency` unless `.currency(name)`). */
+function money(label: string): FieldChain<Base<"money">>;
+function money(options: MoneyOptions): FieldDef<NumberTraits<number | string>>;
+function money(arg: string | MoneyOptions): FieldChain<Base<"money">> | FieldDef<NumberTraits<number | string>> {
+  return typeof arg === "string" ? chains.money(arg) : legacy.money(arg);
+}
+function date(label: string): FieldChain<Base<"date">>;
+function date(options: Common<string> & Pii): FieldDef<DateTraits>;
+function date(arg: string | (Common<string> & Pii)): FieldChain<Base<"date">> | FieldDef<DateTraits> {
+  return typeof arg === "string" ? chains.date(arg) : legacy.date(arg);
+}
+function datetime(label: string): FieldChain<Base<"datetime">>;
+function datetime(options: Common<string> & Pii): FieldDef<DateTraits>;
+function datetime(arg: string | (Common<string> & Pii)): FieldChain<Base<"datetime">> | FieldDef<DateTraits> {
+  return typeof arg === "string" ? chains.datetime(arg) : legacy.datetime(arg);
+}
+function enumField<const K extends string>(label: string, values: { readonly [key in K]: string }): FieldChain<Base<"enum", never, K>>;
+function enumField<const K extends string>(options: EnumOptions<K>): FieldDef<Shape<K, EqOp | ListOp>>;
+function enumField<const K extends string>(
+  arg: string | EnumOptions<K>,
+  values?: { readonly [key in K]: string },
+): FieldChain<Base<"enum", never, K>> | FieldDef<Shape<K, EqOp | ListOp>> {
+  return typeof arg === "string" ? chains.enum<K>(arg, values ?? ({} as { readonly [key in K]: string })) : legacy.enum(arg);
+}
+/** One record of the model `target`, named by its id (never by importing its file). */
+function ref<const T extends string>(target: T, label: string): FieldChain<Base<"ref", T>>;
+function ref(options: RefOptions): FieldDef<RefTraits>;
+function ref<const T extends string>(arg: T | RefOptions, label?: string): FieldChain<Base<"ref", T>> | FieldDef<RefTraits> {
+  return typeof arg === "string" ? chains.ref(arg, label ?? "") : legacy.ref(arg);
+}
+function refMany<const T extends string>(target: T, label: string): FieldChain<Base<"ref_many", T>>;
+function refMany(options: NoValueSource & { readonly target: string }): FieldDef<RefTraits>;
+function refMany<const T extends string>(arg: T | (NoValueSource & { readonly target: string }), label?: string): FieldChain<Base<"ref_many", T>> | FieldDef<RefTraits> {
+  return typeof arg === "string" ? chains.refMany(arg, label ?? "") : legacy.refMany(arg);
+}
+/** The records of `target` whose reference `.inverse(field)` points here. */
+function children<const T extends string>(target: T, label: string): FieldChain<Base<"children", T>>;
+function children(options: ChildrenOptions): FieldDef<PresenceTraits<true>>;
+function children<const T extends string>(arg: T | ChildrenOptions, label?: string): FieldChain<Base<"children", T>> | FieldDef<PresenceTraits<true>> {
+  return typeof arg === "string" ? chains.children(arg, label ?? "") : legacy.children(arg);
+}
+function json(label: string): FieldChain<Base<"json">>;
+function json(options: Common<Json> & Pii): FieldDef<PresenceTraits>;
+function json(arg: string | (Common<Json> & Pii)): FieldChain<Base<"json">> | FieldDef<PresenceTraits> {
+  return typeof arg === "string" ? chains.json(arg) : legacy.json(arg);
+}
+function file(label: string): FieldChain<Base<"file">>;
+function file(options: FileOptions): FieldDef<PresenceTraits>;
+function file(arg: string | FileOptions): FieldChain<Base<"file">> | FieldDef<PresenceTraits> {
+  return typeof arg === "string" ? chains.file(arg) : legacy.file(arg);
+}
+
+export const f = { string, text, richText, email, phone, url, bool, int, decimal, money, date, datetime, enum: enumField, ref, refMany, children, json, file } as const;

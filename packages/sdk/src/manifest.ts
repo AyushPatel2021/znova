@@ -3,6 +3,7 @@
 // the Rust serializer writes them, so a manifest round-trips through the engine unchanged.
 
 import type { FilterJson } from "./filter.ts";
+import type { FormulaJson } from "./formula.ts";
 
 export const MANIFEST_FORMAT = 1;
 
@@ -46,11 +47,15 @@ export interface ModelJson {
   readonly capabilities?: CapabilitiesJson;
   readonly constraints?: readonly ConstraintJson[];
   readonly actions?: readonly ActionJson[];
+  /** A `ref` field of the model: its rows are reachable exactly when the parent row is (`access.follow`). */
+  readonly follow?: string;
 }
 
 export interface ModelExtensionJson {
   readonly target: string;
   readonly fields: readonly FieldJson[];
+  /** Logic constraints of the target this module switches off, by name, sorted. */
+  readonly disable?: readonly string[];
 }
 
 export interface FieldJson {
@@ -116,6 +121,8 @@ export interface ComputeJson {
   readonly function: string;
   readonly depends: readonly string[];
   readonly store?: true;
+  /** A `formula` compute's recorded expression; `function` is the bundle's evaluation of it. */
+  readonly formula?: FormulaJson;
 }
 
 export interface OrderTermJson {
@@ -185,6 +192,10 @@ export interface ActionJson {
   readonly roles?: readonly string[];
   readonly reads?: readonly string[];
   readonly params?: readonly ParamJson[];
+  /** The records the action applies to; it is refused on any other. */
+  readonly when?: FilterJson;
+  /** The fields of its records the action sets, sorted; it may set no other. */
+  readonly writes?: readonly string[];
 }
 
 /** One argument of an action: a value of a field kind, never stored. */

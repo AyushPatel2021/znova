@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::FieldKind;
+use crate::filter::Filter;
 
 /// Where the build writes the bundle, relative to the module folder; the only value `logic.file` takes.
 pub const LOGIC_FILE: &str = "dist/logic.js";
@@ -60,6 +61,15 @@ pub struct Action {
     /// and passes them to the function as `params.args`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<Param>,
+    /// The records the action applies to; it is refused when a record of the batch does not match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<Filter>,
+    /// The fields of the model the action sets, sorted; it may set no other on the model's records.
+    /// Declared, its write set and the computes it sets off are known before it runs. `None` when
+    /// not declared (it may set any field it can write); present it is never empty (`zn check`
+    /// ZN-E234), so an empty list cannot be read as "not declared" and fail open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<Vec<String>>,
 }
 
 /// One argument of an action: a value of a field kind, never stored. Secrets, files and many-valued

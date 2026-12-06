@@ -1,7 +1,9 @@
 //! Logic engine benchmarks: `cargo run -p zn-runtime --release --example bench`.
 //!
 //! Cold start (compile, runtime from bytecode, first batch), warm no-op calls direct and through the
-//! pool, and the 10k-row batches of the conformance suite, every result checked against Rust.
+//! pool, the 10k-row batches of the conformance suite, and the authored sales example (model files and
+//! their generated glue, decisions 4 "Module authoring"): a formula compute, a sum over lines, a check
+//! per record and an action per record, each over 10k records. Every result is checked.
 #![allow(clippy::print_stdout, reason = "a benchmark reports on stdout")]
 
 use std::error::Error;
@@ -17,6 +19,8 @@ const LINES_PER_ORDER: u32 = 5;
 
 const SOURCE: &str = include_str!("../tests/conformance/batch.js");
 const ORDERS: &str = include_str!("../tests/conformance/children.js");
+/// The sales example as zn-build bundles it: model files, the records runtime and the generated glue.
+const SALES: &str = include_str!("../../../spec/examples/sales/dist/logic.js");
 
 fn median(mut samples: Vec<Duration>) -> Duration {
     samples.sort();
@@ -178,5 +182,155 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("  no-op call, through the pool   {pool_each:>10.2?}");
     println!("  10k rows qty * price           {flat_time:>10.2?}");
     println!("  10k orders x 5 lines (offsets) {order_time:>10.2?}");
+    authoring(engine, &limits)?;
     Ok(())
+}
+
+// ── The authored sales example (model files and generated glue) ──
+
+fn text(values: impl IntoIterator<Item = String>) -> Column {
+    Column::new(Values::Str(values.into_iter().collect()))
+}
+
+fn ids(n: u32) -> Column {
+    Column::new(Values::I64((1..=i64::from(n)).collect()))
+}
+
+/// `{ now, today, tz, user, company, companies, args }` of a call by user 7 in company 3.
+fn params() -> serde_json::Value {
+    serde_json::json!({ "now": 0, "today": 0, "tz": "UTC", "user": "7", "company": "3", "companies": ["3"], "args": {} })
+}
+
+/// The generated batch functions over 10k records: per-record code run per batch, row classes from
+/// the field shapes, exact decimals.
+fn authoring(engine: QuickJs, limits: &Limits) -> Result<(), Box<dyn Error>> {
+    let code = engine.compile(&Source::new("dist/logic.js", SALES))?;
+    let mut logic = engine.instantiate(&code, limits)?;
+    let n = usize::try_from(ROWS)?;
+    let str_spec = |name: &str| ColumnSpec {
+        name: name.to_owned(),
+        ty: ColumnType::Str,
+        nullable: true,
+    };
+
+    // A formula, `quantity * price` rounded to 2, on 10k lines.
+    let lines = Batch::new(n)
+        .with("quantity", text((0..ROWS).map(|i| format!("{}.5", i % 17))))?
+        .with("price", text((0..ROWS).map(|i| format!("{}.25", i % 101))))?;
+    let amount = Call::new(
+        "sales$order_line$compute$amount",
+        lines,
+        Expect::Columns(vec![str_spec("amount")]),
+    );
+    let formula = time(20, || {
+        let out = logic.call(&amount)?;
+        expect_rows(&out, "amount", n, Some((0, "0.13")))
+    })?;
+
+    // A sum over the lines, rounded to 2: 10k orders of 5 lines.
+    let total_lines = ROWS * LINES_PER_ORDER;
+    let line_batch = Batch::new(usize::try_from(total_lines)?)
+        .with("id", ids(total_lines))?
+        .with(
+            "amount",
+            text((0..total_lines).map(|i| format!("{}.10", i % 9))),
+        )?;
+    let offsets: Vec<u32> = (0..=ROWS).map(|i| i * LINES_PER_ORDER).collect();
+    let orders = Batch::new(n).with(
+        "lines",
+        Column::new(Values::Children(Children::new(offsets, line_batch)?)),
+    )?;
+    let total = Call::new(
+        "sales$order$compute$total",
+        orders,
+        Expect::Columns(vec![str_spec("total")]),
+    );
+    let sum = time(20, || {
+        let out = logic.call(&total)?;
+        expect_rows(&out, "total", n, Some((0, "10.50")))
+    })?;
+
+    // A check per record through a ref: total against the customer's credit limit; every other order
+    // is above it.
+    let customers = Batch::new(n)
+        .with("id", ids(ROWS))?
+        .with("credit_limit", text((0..ROWS).map(|_| "100.00".to_owned())))?;
+    let checked = Batch::new(n)
+        .with("id", ids(ROWS))?
+        .with(
+            "total",
+            text((0..ROWS).map(|i| if i % 2 == 0 { "50.00" } else { "150.00" }.to_owned())),
+        )?
+        .with(
+            "customer",
+            Column::new(Values::Children(Children::new(
+                (0..=ROWS).collect(),
+                customers,
+            )?)),
+        )?;
+    let within = Call::new(
+        "sales$order$check$within_credit_limit",
+        checked,
+        Expect::Violations,
+    )
+    .params(params());
+    let check_time = time(20, || {
+        let Output::Violations(found) = logic.call(&within)? else {
+            return Err("expected violations".into());
+        };
+        if found.len() == n / 2 {
+            Ok(())
+        } else {
+            Err(format!("{} violations, not {}", found.len(), n / 2).into())
+        }
+    })?;
+
+    // An action per record: confirm 10k quotations, one update each.
+    let drafts = Batch::new(n)
+        .with("id", ids(ROWS))?
+        .with("state", text((0..ROWS).map(|_| "draft".to_owned())))?
+        .with("number", text((0..ROWS).map(|i| format!("Q{i}"))))?;
+    let confirm =
+        Call::new("sales$order$action$confirm", drafts, Expect::WriteSet).params(params());
+    let action = time(20, || {
+        let Output::WriteSet(set) = logic.call(&confirm)? else {
+            return Err("expected a write set".into());
+        };
+        if set.ops.len() == n {
+            Ok(())
+        } else {
+            Err(format!("{} ops, not {n}", set.ops.len()).into())
+        }
+    })?;
+
+    println!("Authored sales example (model files + generated glue, 10k records each)");
+    println!("  compute: formula q * p          {formula:>10.2?}");
+    println!("  compute: sum over 5 lines       {sum:>10.2?}");
+    println!("  check per record, through a ref {check_time:>10.2?}");
+    println!("  action per record (10k updates) {action:>10.2?}");
+    Ok(())
+}
+
+/// The string column `name` has `n` rows, and row `at` holds `value`.
+fn expect_rows(
+    output: &Output,
+    name: &str,
+    n: usize,
+    at: Option<(usize, &str)>,
+) -> Result<(), Box<dyn Error>> {
+    let Output::Columns(batch) = output else {
+        return Err("expected columns".into());
+    };
+    let Some(Values::Str(values)) = batch.column(name).map(Column::values) else {
+        return Err(format!("no string column {name}").into());
+    };
+    if values.len() != n {
+        return Err(format!("{name}: {} rows, not {n}", values.len()).into());
+    }
+    match at {
+        Some((i, want)) if values.get(i).map(String::as_str) != Some(want) => {
+            Err(format!("{name}[{i}] is {:?}, not {want}", values.get(i)).into())
+        }
+        _ => Ok(()),
+    }
 }

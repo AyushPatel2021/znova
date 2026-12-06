@@ -293,3 +293,30 @@ fn unpaired_surrogates_never_reach_rust_strings() {
     assert_eq!(err.code, LogicCode::Contract);
     assert!(err.message.contains("not JSON"), "{}", err.message);
 }
+
+#[test]
+fn loading_has_its_own_deadline_and_calls_keep_theirs() {
+    // Loading spins far past `cpu` but well inside `load_cpu`; the same spin in a call times out.
+    let text = "function spin() { let n = 0; for (let i = 0; i < 2000000; i++) n += i; return n; }\nconst loaded = spin();\nexport function f() { return spin() + loaded; }\n";
+    let code = QuickJs
+        .compile(&Source::new("logic/t.ts", text))
+        .expect("compiles");
+    let limits = Limits {
+        cpu: std::time::Duration::from_micros(1),
+        ..Limits::default()
+    };
+    let mut logic = QuickJs.instantiate(&code, &limits).expect("loads");
+    assert_eq!(
+        logic.call(&json_call("f")).map_err(|e| e.code),
+        Err(LogicCode::Timeout)
+    );
+    let short_load = Limits {
+        load_cpu: std::time::Duration::from_micros(1),
+        ..Limits::default()
+    };
+    let err = QuickJs
+        .instantiate(&code, &short_load)
+        .err()
+        .map(|e| e.code);
+    assert_eq!(err, Some(LogicCode::Timeout));
+}

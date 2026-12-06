@@ -5,6 +5,7 @@ interface ImportMeta {
   readonly url: string;
   readonly dirname: string;
   readonly filename: string;
+  resolve(specifier: string): string;
 }
 
 declare function setTimeout(callback: () => void, ms: number): unknown;
@@ -12,6 +13,11 @@ declare function clearTimeout(timer: unknown): void;
 
 declare class TextEncoder {
   encode(text: string): Uint8Array;
+}
+
+declare class TextDecoder {
+  constructor(label?: "utf-8", options?: { readonly fatal?: boolean });
+  decode(bytes: ArrayBuffer | Uint8Array): string;
 }
 
 declare class URL {
@@ -45,6 +51,7 @@ declare module "node:fs" {
   export function openSync(path: string, flags: number): number;
   export function closeSync(fd: number): void;
   export function readFileSync(fd: number): Uint8Array;
+  export function readFileSync(path: string): Uint8Array;
   export function writeFileSync(path: string, data: Uint8Array): void;
   export function writeSync(fd: number, data: Uint8Array, offset: number, length: number): number;
   export const constants: { readonly O_RDONLY: number; readonly O_NOFOLLOW: number };
@@ -52,7 +59,23 @@ declare module "node:fs" {
 
 declare module "node:crypto" {
   export function randomUUID(): string;
-  export function createHash(algorithm: "sha256"): { update(data: string, encoding: "utf8"): { digest(encoding: "hex"): string } };
+  export interface Hash {
+    update(data: string, encoding: "utf8"): Hash;
+    update(data: Uint8Array): Hash;
+    digest(encoding: "hex"): string;
+  }
+  export function createHash(algorithm: "sha256"): Hash;
+  export interface Hmac {
+    update(data: string, encoding: "utf8"): Hmac;
+    digest(encoding: "hex"): string;
+  }
+  export interface KeyObject {
+    readonly type: "secret";
+  }
+  export function createSecretKey(key: Uint8Array): KeyObject;
+  export function createHmac(algorithm: "sha256", key: string | KeyObject): Hmac;
+  export function randomBytes(size: number): { toString(encoding: "hex"): string };
+  export function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean;
 }
 
 declare module "node:child_process" {
@@ -65,6 +88,7 @@ declare module "node:child_process" {
     end(data: string): void;
   }
   export interface ChildProcess {
+    readonly pid: number | undefined;
     readonly stdin: Writable;
     readonly stdout: Readable;
     readonly stderr: Readable;
@@ -76,8 +100,9 @@ declare module "node:child_process" {
   export function spawn(
     command: string,
     args: readonly string[],
-    options: { readonly cwd?: string; readonly env: Readonly<Record<string, string>>; readonly stdio: readonly ("pipe")[] },
+    options: { readonly cwd?: string; readonly env: Readonly<Record<string, string>>; readonly stdio: readonly ("pipe")[]; readonly detached?: boolean },
   ): ChildProcess;
+  export function execFileSync(command: string, args: readonly string[], options: { readonly encoding: "utf8" }): string;
 }
 
 declare module "node:path" {
@@ -108,12 +133,21 @@ declare module "node:module" {
     readonly format?: string | null;
     readonly shortCircuit?: boolean;
   }
+  export interface LoadContext {
+    readonly format?: string | null;
+  }
+  export interface LoadResult {
+    readonly format?: string | null;
+    readonly source?: string | ArrayBuffer | Uint8Array | null;
+    readonly shortCircuit?: boolean;
+  }
   export interface Hooks {
     resolve?: (
       specifier: string,
       context: ResolveContext,
       nextResolve: (specifier: string, context?: ResolveContext) => ResolveResult,
     ) => ResolveResult;
+    load?: (url: string, context: LoadContext, nextLoad: (url: string, context?: LoadContext) => LoadResult) => LoadResult;
   }
   export function registerHooks(hooks: Hooks): { deregister(): void };
   /** Experimental in Node; "strip" mode replaces types with spaces, so positions stay. */
@@ -122,22 +156,32 @@ declare module "node:module" {
 
 declare module "node:process" {
   interface Stream {
-    write(text: string): boolean;
+    write(text: string, done?: () => void): boolean;
   }
   const process: {
     readonly argv: readonly string[];
     readonly env: Readonly<Record<string, string | undefined>>;
     readonly execPath: string;
+    readonly versions: { readonly node: string };
+    readonly pid: number;
     exitCode: number | undefined;
     emitWarning: (warning: string | Error, ...rest: unknown[]) => void;
     cwd(): string;
     exit(code?: number): never;
+    kill(pid: number, signal: string): boolean;
     on(event: "uncaughtException" | "unhandledRejection", listener: (error: unknown) => void): void;
     readonly stdin: AsyncIterable<string> & { setEncoding(encoding: "utf8"): void };
     readonly stdout: Stream;
     readonly stderr: Stream;
   };
   export default process;
+}
+
+declare module "node:util" {
+  export const types: {
+    /** Whether `value` is a Proxy, answered without running any of its traps. */
+    isProxy(value: unknown): boolean;
+  };
 }
 
 declare module "node:test" {
@@ -161,4 +205,24 @@ declare module "node:assert/strict" {
   }
   const assert: Assert;
   export default assert;
+}
+
+declare module "node:stream" {
+  interface StreamClass {
+    readonly prototype: object;
+  }
+  export const Stream: StreamClass;
+  export const Readable: StreamClass;
+  export const Writable: StreamClass;
+  export const Duplex: StreamClass;
+  export const Transform: StreamClass;
+  export const PassThrough: StreamClass;
+}
+
+declare module "node:events" {
+  export const EventEmitter: { readonly prototype: object };
+}
+
+declare module "node:timers" {
+  export function setImmediate(callback: () => void): unknown;
 }

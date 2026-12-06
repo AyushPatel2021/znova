@@ -341,6 +341,7 @@ fn every_code_has_a_test() {
         include_str!("logic.rs"),
         include_str!("disabled.rs"),
         include_str!("schedules.rs"),
+        include_str!("authoring.rs"),
     ]
     .concat();
     let docs = include_str!("../../../docs/error-codes.md");

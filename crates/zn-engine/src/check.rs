@@ -15,6 +15,7 @@
 //! Every finding carries a stable code from [`code`], a JSON pointer into its module's manifest and a
 //! concrete fix that lists the valid names where there are any.
 
+mod authoring;
 mod bundle;
 mod fields;
 mod filters;
@@ -124,6 +125,14 @@ pub mod code {
     pub const SCHEDULE_CRON: &str = "ZN-E189";
     pub const SCHEDULE_ROLE: &str = "ZN-E190";
     pub const SCHEDULE_MODEL: &str = "ZN-E191";
+    // The authoring contract (decisions 4 "Module authoring").
+    pub const FORMULA: &str = "ZN-E230";
+    pub const FOLLOW: &str = "ZN-E231";
+    pub const DISABLE: &str = "ZN-E232";
+    pub const ACTION_WHEN: &str = "ZN-E233";
+    pub const ACTION_WRITES: &str = "ZN-E234";
+    pub const WRITES_SUGGESTED: &str = "ZN-E235";
+    pub const LOGIC_PATHS: &str = "ZN-E236";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";
@@ -228,6 +237,7 @@ pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<F
     filters::check(&registry, &mut findings);
     logic::check(&registry, &mut findings);
     schedules::check(&registry, &mut findings);
+    authoring::check(&registry, &mut findings);
     findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
     findings.dedup();
     (registry, findings)

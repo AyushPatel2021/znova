@@ -3,10 +3,12 @@
 //!
 //! Unknown keys are rejected everywhere, so a typo in a manifest is an error, never a silent default.
 
+mod formula;
 mod logic;
 
 use serde::{Deserialize, Serialize};
 
+pub use formula::{Arith, FieldNode, Formula, MAX_SCALE, OpNode, Scale, SumNode, SumOp, ValueNode};
 pub use logic::{Action, Ai, LOGIC_FILE, Logic, LogicFile, Param, Principal, Records, Schedule};
 
 use crate::filter::Filter;
@@ -98,6 +100,10 @@ pub struct Model {
     /// Operations users (and AI, as the user) run on the model's records.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
+    /// A `ref` field of the model: a row is readable when the row it points at is, and writable when
+    /// that row is updatable (`access.follow`, docs/decisions.md section 4 "Module authoring").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,6 +113,9 @@ pub struct ModelExtension {
     pub target: String,
     /// Fields this module adds; their stable ids come from this module's lockfile.
     pub fields: Vec<Field>,
+    /// Logic constraints of the target this module switches off, by name, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disable: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -230,6 +239,9 @@ pub struct Compute {
     /// Stored computes are written to a column and can be filtered and sorted on.
     #[serde(default, skip_serializing_if = "is_false")]
     pub store: bool,
+    /// A formula compute's recorded expression; `function` is the bundle's evaluation of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<Formula>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

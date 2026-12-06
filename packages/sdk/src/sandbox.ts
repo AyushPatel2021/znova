@@ -5,9 +5,14 @@
 // Confinement: Node's permission model (no grant beyond reading the copy, the SDK and the `typescript`
 // package whose scanner the logic bundle uses), an empty
 // environment, `prlimit --as` on the address space (V8's heap flag does not cover ArrayBuffers), a
-// wall-clock timeout, and caps on everything the child prints.
+// wall-clock timeout, and caps on everything the child prints. Its result is accepted only with a valid
+// HMAC under a key made for the run (`authenticated`), since definition code can open fd 3 itself.
+// Before the first run, the Node pin is enforced (`requireSandboxedNode`): a Node older than `MIN_NODE`
+// is refused, and a startup probe under the same flags (`probe.ts`) must see every known way of opening
+// fd 3 refused by the permission model, since older Nodes allowed it (rev40i).
 
 import { spawn } from "node:child_process";
+import { createHmac, createSecretKey, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import process from "node:process";
@@ -18,6 +23,8 @@ import { copyDefinitions, removeCopy } from "./copy.ts";
 import { disabledNames, disabledOf } from "./disabled.ts";
 import { type Code, CODES, DefinitionError } from "./errors.ts";
 import type { SandboxError } from "./evaluate.ts";
+import { type CheckedFiles, checkModuleFiles } from "./shadow.ts";
+import { DEFINITION_LIMITS, type DefinitionLimits, MAX_DEFINITION_LIMITS } from "./snapshot.ts";
 
 const SDK_SRC = fileURLToPath(new URL(".", import.meta.url));
 const EVALUATE = fileURLToPath(new URL("./evaluate.ts", import.meta.url));
@@ -30,6 +37,17 @@ export const RESULT_CAP_BYTES = 16 * 1024 * 1024;
 /** How much of the definitions' own output is shown in the build log. */
 const ECHO_BYTES = 16 * 1024;
 const PRLIMIT_PATHS = ["/usr/bin/prlimit", "/bin/prlimit"];
+const PROBE = fileURLToPath(new URL("./probe.ts", import.meta.url));
+/**
+ * The lowest Node the build runs on, the one in the repository's `.nvmrc` (a test checks they agree).
+ * Node 26.8.2's permission model let module code open the sandbox's result channel (fd 3); 26.13.1 refuses.
+ */
+export const MIN_NODE = "26.13.1";
+/** How long the startup probe may take (it answers in about 0.1 s), and how much it may print on stdout or stderr (its report is under 200 bytes). */
+export const PROBE_TIMEOUT_MS = 10_000;
+export const PROBE_OUTPUT_BYTES = 4096;
+/** The routes to fd 3 `probe.ts` tries; each must come back "refused". */
+export const PROBE_ROUTES = ["pipe", "socket", "reopen", "tcp"] as const;
 
 /**
  * Node flags of the sandbox: the permission model with read access to `dir`, the SDK sources and the
@@ -79,9 +97,10 @@ export function prlimitPath(): string {
   return found;
 }
 
-/** What the sandbox reported, unchecked: the manifest template and the evaluated logic bundle, if any. */
+/** What the sandbox reported, unchecked: the manifest template, the behaviour and the evaluated logic bundle, if any. */
 export interface SandboxResult {
   readonly template: unknown;
+  readonly behaviour: unknown;
   readonly logic: unknown;
 }
 
@@ -92,24 +111,53 @@ export interface Evaluated extends SandboxResult {
 }
 
 /**
- * Evaluate the module folder `dir`: the sandbox's manifest template and logic report (unchecked), and
+ * Evaluate the module folder `dir`: first every `.ts` file of its private copy is read for a shadowed
+ * `today`, `always` or `never` (`shadow.ts`, here because the parser is a native process the sandbox may
+ * not start); then the sandbox's manifest template and logic report (unchecked), and
  * the logic bundle rebuilt here from the same private copy, less the logic files the reported
  * `module.disabled` lists. Bundling is pure (file reads and Node's type
  * stripper), so the two must agree; the build writes this process's text and takes only the exports
- * from the sandbox, which evaluated it.
+ * from the sandbox, which evaluated it. `limits` bound each definition (`snapshot.ts`).
  */
-export async function evaluateInSandbox(dir: string): Promise<Evaluated> {
+export async function evaluateInSandbox(dir: string, glueOf: (reported: SandboxResult) => string = () => "", limits: DefinitionLimits = buildLimits()): Promise<Evaluated> {
   const prlimit = prlimitPath();
+  await requireSandboxedNode();
   const copy = copyDefinitions(dir);
   try {
-    const reported = await run(prlimit, copy, dir);
-    return { ...reported, bundle: bundleLogic(copy, disabledNames(disabledOf(reported.template), "logic")) };
+    // Every file the sandbox may load, read with TypeScript's parser before any module code runs
+    // (ZN-M092); the sandbox loads only these bytes (their hashes travel with the request).
+    const checked = await checkModuleFiles(copy);
+    const reported = await run(prlimit, copy, dir, checked, limits);
+    const disabled = disabledOf(reported.template);
+    const bundle = bundleLogic(copy, disabledNames(disabled, "logic"), { glue: glueOf(reported), disabledModels: disabledNames(disabled, "models") });
+    return { ...reported, bundle };
   } finally {
     removeCopy(copy);
   }
 }
 
-function run(prlimit: string, copy: string, original: string): Promise<SandboxResult> {
+/** A result: the hex HMAC-SHA256 of the JSON, a line break, the JSON (`evaluate.ts`). */
+const AUTHENTICATED = /^([0-9a-f]{64})\n/;
+
+/**
+ * The JSON text of `result` when it carries the HMAC of exactly that text under `key` (64 hex digits,
+ * the 32 bytes they spell are the HMAC key, as `evaluate.ts` `keyed` decodes them), compared in
+ * constant time; `undefined` for anything else (no HMAC, a wrong one, bytes before or after the JSON
+ * it covers, a malformed key).
+ */
+export function authenticated(result: string, key: string): string | undefined {
+  const head = AUTHENTICATED.exec(result);
+  if (head === null || !/^[0-9a-f]{64}$/.test(key)) return undefined;
+  const text = result.slice(head[0].length);
+  const bytes = Uint8Array.from({ length: key.length / 2 }, (_, i) => Number.parseInt(key.slice(2 * i, 2 * i + 2), 16));
+  const expected = createHmac("sha256", createSecretKey(bytes)).update(text, "utf8").digest("hex");
+  const encoder = new TextEncoder();
+  return timingSafeEqual(encoder.encode(head[1] ?? ""), encoder.encode(expected)) ? text : undefined;
+}
+
+function run(prlimit: string, copy: string, original: string, checked: CheckedFiles, limits: DefinitionLimits): Promise<SandboxResult> {
+  // A fresh key per run: only this process and the sandbox's result path know it.
+  const key = randomBytes(32).toString("hex");
   const args = [`--as=${ADDRESS_SPACE_BYTES}`, "--", process.execPath, ...sandboxFlags(copy), EVALUATE];
   const child = spawn(prlimit, args, { cwd: copy, env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
   const resultPipe = child.stdio[3];
@@ -152,22 +200,24 @@ function run(prlimit: string, copy: string, original: string): Promise<SandboxRe
       if (overflow !== undefined) return reject(failed(`was stopped: it ${overflow}`));
       // A result counts only from a child that exited by itself; a killed one may have written anything.
       if (signal !== null) return reject(failed(`was stopped by ${signal}`));
+      const text = authenticated(result, key);
+      if (text === undefined) return reject(failed(`exited with code ${String(code)} and no authenticated result (it was missing, forged or had other bytes beside it)`));
       let parsed: unknown;
       try {
-        parsed = JSON.parse(result);
+        parsed = JSON.parse(text);
       } catch {
         return reject(failed(`exited with code ${String(code)} and no readable result`));
       }
       if (code === 0 && typeof parsed === "object" && parsed !== null && Object.hasOwn(parsed, "template")) {
-        const { template, logic } = parsed as { template: unknown; logic?: unknown };
-        return resolve({ template, logic });
+        const { template, behaviour, logic } = parsed as { template: unknown; behaviour?: unknown; logic?: unknown };
+        return resolve({ template, behaviour, logic });
       }
       if (code === 1 && typeof parsed === "object" && parsed !== null && Object.hasOwn(parsed, "error")) {
         return reject(rebuild((parsed as { error: SandboxError }).error, shownPaths));
       }
       return reject(failed(`exited with code ${String(code)} and a malformed result`));
     });
-    child.stdin.end(JSON.stringify({ dir: copy }));
+    child.stdin.end(JSON.stringify({ dir: copy, hashes: Object.fromEntries(checked.hashes), unreadable: Object.fromEntries(checked.unreadable), key, limits }));
   });
 }
 
@@ -177,4 +227,141 @@ function rebuild(error: SandboxError, shownPaths: (text: string) => string): Def
   const code = error.code === undefined ? undefined : typeof error.code === "string" && known.includes(error.code) ? (error.code as Code) : CODES.evaluation;
   const fix = typeof error.fix === "string" ? error.fix : undefined;
   return new DefinitionError(shownPaths(String(error.reason)), fix, code);
+}
+
+// ── The Node pin, enforced before the first sandbox runs (rev40i) ──
+
+/** The version parts of `version` ("26.13.1", or "v26.13.1"); `undefined` unless it is three numbers. */
+function versionParts(version: string): readonly [number, number, number] | undefined {
+  const parts = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(version);
+  return parts === null ? undefined : [Number(parts[1]), Number(parts[2]), Number(parts[3])];
+}
+
+/** Refuse (ZN-M036) a Node older than `MIN_NODE`, or one whose version does not read as three numbers. */
+export function requireNode(found: string = process.versions.node): void {
+  const have = versionParts(found);
+  const need = versionParts(MIN_NODE);
+  if (have === undefined || need === undefined) {
+    throw new DefinitionError(`zn-build cannot read the Node version ${JSON.stringify(found)}; it needs Node ${MIN_NODE} or later`, "run nvm use in the repository (the version in .nvmrc)", CODES.evaluation);
+  }
+  const older = have[0] !== need[0] ? have[0] < need[0] : have[1] !== need[1] ? have[1] < need[1] : have[2] < need[2];
+  if (older) {
+    throw new DefinitionError(
+      `zn-build runs on Node ${found}, but needs Node ${MIN_NODE} or later: older permission models let module code forge the sandbox's result`,
+      "run nvm use in the repository (the version in .nvmrc)",
+      CODES.evaluation,
+    );
+  }
+}
+
+let pinned: Promise<void> | undefined;
+
+/** The version gate and the startup probe, once per process; every build refuses while either fails. */
+export function requireSandboxedNode(): Promise<void> {
+  pinned ??= (async () => {
+    requireNode();
+    await probeSandbox(sandboxFlags(SDK_SRC));
+  })().catch((error: unknown) => {
+    // A failed check is not kept: the next build checks again (after `nvm use`, say).
+    pinned = undefined;
+    throw error;
+  });
+  return pinned;
+}
+
+/** Test seams of `probeSandbox`. */
+export interface ProbeOptions {
+  /** The Node named in the error; this process's by default. */
+  readonly found?: string;
+  /** The probe script; `probe.ts` by default. */
+  readonly probe?: string;
+  readonly timeoutMs?: number;
+}
+
+/**
+ * Run `probe.ts` as the sandbox runs (`prlimit`, `flags`, an empty environment, a pipe on fd 3) and
+ * refuse (ZN-M036) unless it reports every route to fd 3 refused by the permission model, nothing
+ * reached fd 3, and it finished within `PROBE_TIMEOUT_MS`, printing at most `PROBE_OUTPUT_BYTES` on
+ * stdout and on stderr.
+ */
+export function probeSandbox(flags: readonly string[], options: ProbeOptions = {}): Promise<void> {
+  const found = options.found ?? process.versions.node;
+  const timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS;
+  const args = [`--as=${ADDRESS_SPACE_BYTES}`, "--", process.execPath, ...flags, options.probe ?? PROBE];
+  const child = spawn(prlimitPath(), args, { cwd: SDK_SRC, env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
+  child.stdin.end("");
+  let stdout = "";
+  let stderr = "";
+  let leaked = 0;
+  let stopped: string | undefined;
+  const stop = (why: string): void => {
+    stopped ??= why;
+    child.kill("SIGKILL");
+  };
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    if ((stdout += chunk).length > PROBE_OUTPUT_BYTES) stop(`printed more than ${PROBE_OUTPUT_BYTES} bytes`);
+  });
+  child.stderr.on("data", (chunk: string) => {
+    if ((stderr += chunk).length > PROBE_OUTPUT_BYTES) stop(`printed more than ${PROBE_OUTPUT_BYTES} bytes`);
+  });
+  child.stdio[3]?.setEncoding("utf8");
+  child.stdio[3]?.on("data", (chunk: string) => {
+    leaked += chunk.length;
+  });
+  const refuse = (why: string): DefinitionError =>
+    new DefinitionError(
+      `the build sandbox of Node ${found} ${why}; zn-build needs Node ${MIN_NODE} or later, whose permission model refuses module code every way to its result channel`,
+      "run nvm use in the repository (the version in .nvmrc)",
+      CODES.evaluation,
+    );
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => stop(`ran over ${timeoutMs / 1000} s`), timeoutMs);
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      reject(refuse(`could not start its startup probe: ${error.message}`));
+    });
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      if (stopped !== undefined) return reject(refuse(`failed its startup probe: it ${stopped}`));
+      if (signal !== null || code !== 0) return reject(refuse(`failed its startup probe (exit ${String(code ?? signal)}): ${stderr.trim().slice(-500)}`));
+      if (leaked > 0) return reject(refuse(`let its startup probe write ${leaked} characters to the result channel`));
+      let report: unknown;
+      try {
+        report = JSON.parse(stdout);
+      } catch {
+        return reject(refuse("gave no readable startup probe report"));
+      }
+      const outcomes = typeof report === "object" && report !== null ? new Map(Object.entries(report)) : new Map<string, unknown>();
+      const open = PROBE_ROUTES.filter((route) => outcomes.get(route) !== "refused").map((route) => `${route}: ${String(outcomes.get(route) ?? "not reported")}`);
+      if (open.length > 0) return reject(refuse(`does not refuse every route of its startup probe to fd 3 (${open.join(", ")})`));
+      resolve();
+    });
+  });
+}
+
+// ── Definition limits of a build (CLAUDE.md rule 18) ──
+
+/** The environment settings of `DefinitionLimits`. */
+export const LIMIT_SETTINGS: Readonly<Record<keyof DefinitionLimits, string>> = { depth: "ZN_BUILD_DEFINITION_DEPTH", nodes: "ZN_BUILD_DEFINITION_NODES" };
+
+/**
+ * The definition limits of a build: each from `given` (zn-build's options), else its environment
+ * setting, else the default (`snapshot.ts` `DEFINITION_LIMITS`); a whole number from 1 to its maximum
+ * (`MAX_DEFINITION_LIMITS`: depth 1,000, nodes 2^31 - 1), or ZN-M036 naming the setting.
+ */
+export function buildLimits(given: Partial<DefinitionLimits> = {}, env: Readonly<Record<string, string | undefined>> = process.env): DefinitionLimits {
+  const pick = (key: keyof DefinitionLimits): number => {
+    const setting = LIMIT_SETTINGS[key];
+    const raw: number | string | undefined = given[key] ?? env[setting];
+    if (raw === undefined || raw === "") return DEFINITION_LIMITS[key];
+    const value = typeof raw === "number" ? raw : /^[0-9]+$/.test(raw) ? Number(raw) : Number.NaN;
+    const max = MAX_DEFINITION_LIMITS[key];
+    if (!Number.isSafeInteger(value) || value < 1 || value > max) {
+      throw new DefinitionError(`${setting} is ${JSON.stringify(raw)}, not a whole number from 1 to ${String(max)}`, `set a positive whole number, or unset it for the default ${String(DEFINITION_LIMITS[key])}`, CODES.evaluation);
+    }
+    return value;
+  };
+  return { depth: pick("depth"), nodes: pick("nodes") };
 }

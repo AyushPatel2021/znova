@@ -1,26 +1,39 @@
-import { defineModel, f, logic, unique } from "@znova/sdk";
+import { f, model } from "@znova/sdk";
 
-export const Currency = defineModel(
-  "base:currency",
-  {
-    label: "Currency",
-    help: "A currency amounts are kept in",
-    fields: {
-      code: f.string({ label: "ISO code", help: "Three-letter ISO 4217 code, such as EUR", pii: false, required: true, max: 3 }),
-      name: f.string({ help: "Name of the currency, such as Euro", pii: false, required: true, max: 100 }),
-      symbol: f.string({ help: "Sign shown beside amounts, such as €; the code is shown when it is empty", pii: false, max: 8 }),
-      decimals: f.int({ help: "Digits after the decimal point amounts are rounded to (the ISO 4217 minor unit)", required: true, default: 2 }),
-      active: f.bool({ help: "Offered when amounts are entered; inactive currencies stay on existing records", default: true }),
+import { decimalsInRange } from "../lib/checks.ts";
+
+const CURRENCY_CODE = /^[A-Z]{3}$/;
+
+export const Currency = model("base:currency", {
+  label: "Currency",
+  help: "A currency amounts are kept in",
+  display: "code",
+  order: "code",
+
+  fields: {
+    code: f.string("ISO code").help("Three-letter ISO 4217 code, such as EUR").pii(false).required().max(3),
+    name: f.string("Name").help("Name of the currency, such as Euro").pii(false).required().max(100),
+    symbol: f.string("Symbol").help("Sign shown beside amounts, such as €; the code is shown when it is empty").pii(false).max(8),
+    decimals: f.int("Decimals").help("Digits after the decimal point amounts are rounded to (the ISO 4217 minor unit)").required().default(2),
+    active: f.bool("Active").help("Offered when amounts are entered; inactive currencies stay on existing records").default(true),
+  },
+
+  capabilities: { search: ["code", "name"] },
+
+  checks: {
+    code_unique: { unique: ["code"], message: "This currency already exists" },
+    /** The ISO 4217 code is three capital letters. */
+    code_format: {
+      uses: (c) => [c.code],
+      test: (c) => c.code === null || CURRENCY_CODE.test(c.code) || `${c.code} is not a three-letter ISO 4217 code such as EUR`,
+      field: "code",
+      message: "The ISO code is three capital letters",
     },
+    /** Amounts are rounded to 0 to 6 decimals: ISO 4217 minor units in use are 0 to 4, 6 leaves room for internal units. */
+    decimals_range: { uses: (c) => [c.decimals], test: (c) => decimalsInRange(c.decimals), field: "decimals", message: "Decimals are from 0 to 6" },
   },
-  {
-    display: "code",
-    order: [{ field: "code" }],
-    capabilities: { search: ["code", "name"] },
-    constraints: [
-      unique("code_unique", ["code"], "This currency already exists"),
-      logic("code_format", { function: "currencyCodeFormat", depends: ["code"] }, "The ISO code is three capital letters"),
-      logic("decimals_range", { function: "currencyDecimalsRange", depends: ["decimals"] }, "Decimals are from 0 to 6"),
-    ],
+
+  access: {
+    can: { user: ["read"], admin: "all" },
   },
-);
+});

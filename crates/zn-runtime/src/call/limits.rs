@@ -20,6 +20,14 @@ use crate::error::LogicError;
 /// of it 0.11 s, `repeat` 3 ms, a default `sort` 5 ms. Reading a result back (`JSON.stringify` again)
 /// has the same bound; copying it into Rust is bounded by [`Limits::output_bytes`]. The killable worker
 /// process (docs/decisions.md section 2.1) is the backstop that makes a hard wall-clock limit.
+///
+/// # Loading a module has its own deadline
+///
+/// Deadlines are measured on the monotonic clock, so time the thread waits for a CPU (a busy host, a
+/// page coming back from swap) counts against them. Evaluating a module runs once per runtime and does
+/// not grow with any batch, so it gets [`Limits::load_cpu`], long enough that a loaded host never fails
+/// a module that loads in milliseconds when idle, while a module that never finishes loading is still
+/// stopped. A call keeps [`Limits::cpu`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// Memory limit of the whole runtime, enforced by the engine's allocator.
@@ -33,11 +41,12 @@ pub struct Limits {
     /// copied strings and the parser's growing scratch buffer, plus the parsed values), counted before
     /// it is parsed. Over it is `logic.contract`, so a result can never exhaust host memory.
     pub output_bytes: usize,
-    /// Default CPU deadline of a call, and of evaluating the module when it loads. See the type docs for
-    /// how far past it a call can run.
+    /// Default CPU deadline of a call. See the type docs for how far past it a call can run.
     pub cpu: Duration,
     /// The longest deadline a call may ask for ([`Call::cpu`](crate::Call::cpu) is clamped to it).
     pub max_cpu: Duration,
+    /// Deadline of evaluating the module when it loads (see the type docs: not a call's deadline).
+    pub load_cpu: Duration,
 }
 
 impl Default for Limits {
@@ -49,6 +58,7 @@ impl Default for Limits {
             output_bytes: 32 << 20,
             cpu: Duration::from_secs(1),
             max_cpu: Duration::from_secs(30),
+            load_cpu: Duration::from_secs(10),
         }
     }
 }
@@ -73,6 +83,7 @@ impl Limits {
             ("output_bytes", self.output_bytes == 0),
             ("cpu", self.cpu.is_zero()),
             ("max_cpu", self.max_cpu.is_zero()),
+            ("load_cpu", self.load_cpu.is_zero()),
         ];
         match zero.iter().find(|(_, is_zero)| *is_zero) {
             Some((name, _)) => Err(LogicError::input(format!("limit {name} must be positive"))),
@@ -107,13 +118,14 @@ mod tests {
     #[test]
     fn zero_limits_are_refused() {
         type Zero = fn(&mut Limits);
-        let cases: [(&str, Zero); 6] = [
+        let cases: [(&str, Zero); 7] = [
             ("memory_bytes", |l| l.memory_bytes = 0),
             ("stack_bytes", |l| l.stack_bytes = 0),
             ("input_bytes", |l| l.input_bytes = 0),
             ("output_bytes", |l| l.output_bytes = 0),
             ("cpu", |l| l.cpu = Duration::ZERO),
             ("max_cpu", |l| l.max_cpu = Duration::ZERO),
+            ("load_cpu", |l| l.load_cpu = Duration::ZERO),
         ];
         for (name, zero) in cases {
             let mut limits = Limits::default();

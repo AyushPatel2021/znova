@@ -1,0 +1,48 @@
+{
+  "format": 1,
+  "module": {
+    "name": "sales_invoicing",
+    "version": "0.1.0",
+    "framework": "^0.1",
+    "label": "Sales invoicing",
+    "summary": "Invoice confirmed sales orders",
+    "depends": [
+      "sales",
+      "invoicing"
+    ],
+    "bridge": true
+  },
+  "extensions": [
+    {
+      "target": "invoicing:invoice",
+      "fields": [
+        {
+          "name": "sale_order",
+          "stable_id": 1,
+          "label": "Sales order",
+          "help": "Order this invoice bills",
+          "type": {
+            "kind": "ref",
+            "target": "sales:order",
+            "on_delete": "set_null"
+          }
+        }
+      ]
+    },
+    {
+      "target": "sales:order",
+      "fields": [
+        {
+          "name": "invoices",
+          "stable_id": 1,
+          "label": "Invoices",
+          "help": "Invoices raised for this order",
+          "type": {
+            "kind": "ref_many",
+            "target": "invoicing:invoice"
+          }
+        }
+      ]
+    }
+  ]
+}

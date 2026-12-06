@@ -62,10 +62,20 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
     }
 }
 
-/// `logic/<snake_case>.ts`, or `@znova/sdk/<snake_case>`: an SDK library the build inlined.
+/// `logic/<snake_case>.ts`, `models/<snake_case>.ts`, `lib/<snake_case>.ts` or `lib/<snake_case>.server.ts`
+/// (model files written with `model()` / `extend()` and their helpers, server-only ones too, decisions 4
+/// "Module authoring"), or `@znova/sdk/<snake_case>`: an SDK library the build inlined, or the generated
+/// glue (`@znova/sdk/glue`).
 fn is_logic_path(path: &str) -> bool {
+    let server = path
+        .strip_prefix("lib/")
+        .and_then(|p| p.strip_suffix(".server.ts"));
     path.strip_prefix("logic/")
+        .or_else(|| path.strip_prefix("models/"))
+        .or_else(|| path.strip_prefix("lib/"))
         .and_then(|p| p.strip_suffix(".ts"))
+        .filter(|p| !p.ends_with(".server"))
+        .or(server)
         .or_else(|| path.strip_prefix("@znova/sdk/"))
         .is_some_and(is_snake)
 }
@@ -127,7 +137,7 @@ impl Bundle<'_> {
             let at = format!("/logic/files/{i}");
             if !is_logic_path(&file.path) || !paths.insert(file.path.as_str()) {
                 let message = format!(
-                    "{:?} is not a logic/<name>.ts or @znova/sdk/<library> path listed once",
+                    "{:?} is not a logic/, models/ or lib/<name>.ts or @znova/sdk/<library> path listed once",
                     file.path
                 );
                 self.error(code::LOGIC_ENTRY, format!("{at}/path"), message, rebuild);
@@ -240,6 +250,36 @@ impl Bundle<'_> {
                 }
             }
             self.function(&action.function, &format!("{aat}/function"), true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_logic_path;
+
+    #[test]
+    fn logic_paths() {
+        for ok in [
+            "logic/order.ts",
+            "models/order_line.ts",
+            "lib/tax.ts",
+            "lib/rates.server.ts",
+            "@znova/sdk/decimal",
+            "@znova/sdk/glue",
+        ] {
+            assert!(is_logic_path(ok), "{ok}");
+        }
+        for bad in [
+            "logic/rates.server.ts",
+            "models/order.server.ts",
+            "lib/a.server.server.ts",
+            "lib/Tax.ts",
+            "lib/.server.ts",
+            "views/order.ts",
+            "@znova/sdk/Glue",
+        ] {
+            assert!(!is_logic_path(bad), "{bad}");
         }
     }
 }

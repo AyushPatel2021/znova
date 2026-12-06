@@ -1,19 +1,19 @@
-import { cond, defineModel, f } from "@znova/sdk";
+import { f, model } from "@znova/sdk";
 
-export const Invoice = defineModel(
-  "invoicing:invoice",
-  {
-    label: "Invoice",
-    help: "A request for payment sent to a customer",
-    fields: {
-      number: f.string({ help: "Number given when the invoice is posted", pii: false, readonly: true }),
-      customer: f.ref({ help: "Contact who pays", target: "contacts:contact", required: true }),
-      state: f.enum({ help: "Draft invoices can change; posted ones cannot", values: { draft: "Draft", posted: "Posted" }, default: "draft" }),
-      invoiced_on: f.date({ help: "Date printed on the invoice", pii: false }),
-      currency: f.ref({ help: "Currency of the amount", target: "base:currency", required: true }),
-      amount: f.money({ help: "Amount due", currency: "currency", required: true }),
-      secret_note: f.text({ help: "Internal remark never shown outside the team", pii: false, secret: true }),
-    },
+export const Invoice = model("invoicing:invoice", {
+  label: "Invoice",
+  help: "A request for payment sent to a customer",
+  display: "number",
+
+  fields: {
+    number: f.string("Number").help("Number given when the invoice is posted").pii(false).readonly(),
+    customer: f.ref("contacts:contact", "Customer").help("Contact who pays").required(),
+    state: f.enum("State", { draft: "Draft", posted: "Posted" }).help("Draft invoices can change; posted ones cannot").default("draft"),
+    invoiced_on: f.date("Invoiced on").help("Date printed on the invoice").pii(false),
+    currency: f.ref("base:currency", "Currency").help("Currency of the amount").required(),
+    amount: f.money("Amount").help("Amount due").required(),
+    secret_note: f.text("Secret note").help("Internal remark never shown outside the team").pii(false).secret(),
   },
-  { display: "number", capabilities: { immutableWhen: cond("state", "=", "posted") } },
-);
+
+  capabilities: { immutableWhen: (i) => i.state.is("posted") },
+});

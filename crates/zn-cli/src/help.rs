@@ -36,8 +36,8 @@ zn new model <module>:<entity> [--dir <module folder>]
 new module: creates <parent>/<name>/ (the current folder by default) with module.ts declaring the
   module (version 0.1.0, the dependencies given) and an empty models/ folder. Build it with zn build
   once it has a model; zn-build writes schema.lock.json and dist/.
-new model: creates models/<entity>.ts (defineModel(\"<module>:<entity>\") with a required name field)
-  and logic/<entity>.test.ts (a test stub zn test and node:test both run) in the module folder: --dir,
+new model: creates models/<entity>.ts (model(\"<module>:<entity>\") with a required name field)
+  and models/<entity>.test.ts (a test stub zn test and node:test both run) in the module folder: --dir,
   else ./<module> when it exists, else the current folder when its module.ts is <module>.
 
 Names are snake_case (a lowercase letter, then lowercase letters, digits and single underscores).
@@ -59,8 +59,9 @@ The SDK is the one next to zn (above the zn binary, or the repository zn was bui
 packages/sdk, or node_modules/@znova/sdk), never one in the module folder. Runs Node.js of the
 version pinned in the .nvmrc above the SDK: ZN_NODE when set, else `node` on PATH when it is that
 version, else $NVM_DIR/versions/node/v<version>/bin/node ($NVM_DIR defaults to ~/.nvm). Node.js
-sees only PATH, HOME, NVM_DIR, ZN_NODE, ZN_LOG, ZN_MODULE_PATH and TMPDIR. Exits with zn-build's
-status.
+sees only PATH, HOME, NVM_DIR, ZN_NODE, ZN_LOG, ZN_MODULE_PATH, TMPDIR and zn-build's limits on each
+definition, ZN_BUILD_DEFINITION_DEPTH (default 64 levels, at most 1000) and
+ZN_BUILD_DEFINITION_NODES (default 100000 values). Exits with zn-build's status.
 ";
 
 pub const CHECK: &str = "\
@@ -81,11 +82,13 @@ Exits 1 when any finding is an error, 0 otherwise (warnings only).
 pub const TEST: &str = "\
 zn test [dir] [--json]
 
-Runs the logic tests (logic/*.test.ts) of the built module in dir (the current folder by default)
-inside QuickJS, the engine production runs logic in, against the module's built bundle
-(dist/logic.js; rebuild with zn build first). The SDK turns the tests into one engine module (types
-stripped, line and column kept); they import node:test (test, describe, it) and
-node:assert/strict, and functions the bundle exports. Failures show the test file and line.
+Runs the tests of the built module in dir (the current folder by default): models/*.test.ts,
+lib/*.test.ts and logic/*.test.ts, inside QuickJS, the engine production runs logic in, against the
+module's built bundle (dist/logic.js; rebuild with zn build first). The SDK turns the tests into one
+engine module (types stripped, line and column kept); they import node:test (test, describe, it),
+node:assert/strict, SDK libraries (@znova/sdk/decimal, @znova/sdk/testing), and what the file beside
+them exports (a model test: the model from ./<entity>.ts, helpers from ../lib/<file>.ts). Failures
+show the test file and line.
 --json prints {module, passed, failed, skipped, tests: [{file, name, ok, skip, message, at}]}
 (message and at are null when there is none).
 Node.js and the SDK are found as for zn build.

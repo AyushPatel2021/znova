@@ -465,3 +465,33 @@ fn cmp_at(alias: &str, c: &str, v: Value) -> Cond {
 mod reads;
 
 mod expr;
+
+#[test]
+fn a_select_for_update_locks_its_own_table_after_the_order() {
+    let mut q = sel(cmp("name", CmpOp::Eq, Value::Text("a".into())));
+    q.order = vec![OrderBy {
+        col: col("l", "id"),
+        dir: Dir::Asc,
+        nulls_first: false,
+    }];
+    let s = select_for_update(&q).unwrap();
+    assert_eq!(
+        s.sql,
+        format!(
+            r#"{HEAD} AND "l"."name" = $2::text ORDER BY "l"."id" ASC NULLS LAST FOR NO KEY UPDATE OF "l""#
+        )
+    );
+    assert_eq!(
+        s.params,
+        vec![Some(Value::Int(7)), Some(Value::Text("a".into()))]
+    );
+    // The plain forms never lock.
+    assert!(!select(&q).unwrap().sql.contains("FOR "));
+    assert!(!scoped_select(&q).unwrap().sql.contains("FOR "));
+    // It refuses what select refuses.
+    q.columns.clear();
+    assert_eq!(
+        select_for_update(&q),
+        Err(RenderError::Empty("select columns"))
+    );
+}

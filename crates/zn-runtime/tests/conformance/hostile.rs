@@ -13,6 +13,7 @@ use crate::support::{column_of, columns, f64s, fails, limits, load, ok, qty_pric
 fn short() -> Limits {
     Limits {
         cpu: Duration::from_millis(50),
+        load_cpu: Duration::from_millis(50),
         ..limits()
     }
 }

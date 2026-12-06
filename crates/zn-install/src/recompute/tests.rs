@@ -68,8 +68,8 @@ fn only_a_changed_or_added_compute_is_due() {
     );
 }
 
-/// The spec examples: `sales:order_line.amount` (`lineAmount`) and `sales:order.total`
-/// (`orderTotal`, through `lines.amount`).
+/// The spec examples: `sales:order_line.amount` and `sales:order.total` (through `lines.amount`),
+/// both formulas evaluated by their generated functions.
 fn examples() -> Registry {
     let texts = [
         include_str!("../../../../spec/examples/base/dist/manifest.json"),
@@ -109,19 +109,25 @@ fn a_due_compute_makes_what_reads_it_through_a_path_due_and_runs_first() {
     let order = schedule(&registry, &plan, &due(&[("sales:order_line", "amount")]));
     assert_eq!(
         functions(&registry, &plan, &order),
-        ["sales:order_line lineAmount", "sales:order orderTotal"]
+        [
+            "sales:order_line sales$order_line$compute$amount",
+            "sales:order sales$order$compute$total"
+        ]
     );
     // Due in the other order, the line still runs before the order total that reads it.
     let both = due(&[("sales:order", "total"), ("sales:order_line", "amount")]);
     let order = schedule(&registry, &plan, &both);
     assert_eq!(
         functions(&registry, &plan, &order),
-        ["sales:order_line lineAmount", "sales:order orderTotal"]
+        [
+            "sales:order_line sales$order_line$compute$amount",
+            "sales:order sales$order$compute$total"
+        ]
     );
     let alone = schedule(&registry, &plan, &due(&[("sales:order", "total")]));
     assert_eq!(
         functions(&registry, &plan, &alone),
-        ["sales:order orderTotal"],
+        ["sales:order sales$order$compute$total"],
         "nothing reads the order total"
     );
     assert_eq!(schedule(&registry, &plan, &BTreeSet::new()), []);

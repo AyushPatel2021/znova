@@ -11,6 +11,8 @@ import type { FieldDef } from "./fields.ts";
 import type { Filter, FilterJson, Path } from "./filter.ts";
 import { type Action, type PrincipalOptions, principalJson } from "./logic.ts";
 import type { ConstraintJson } from "./manifest.ts";
+import { isCondition } from "./condition.ts";
+import { plainCopy, sealed } from "./snapshot.ts";
 
 export type Fields = { readonly [name: string]: FieldDef };
 
@@ -82,8 +84,12 @@ export interface Extension<F extends Fields = Fields> {
   readonly fields: F;
 }
 
-export function defineModel<F extends Fields>(id: string, def: ModelDef<F>, options: NoInfer<ModelOptions<F>> = {}): Model<F> {
+export function defineModel<F extends Fields>(id: string, input: ModelDef<F>, optionsInput: NoInfer<ModelOptions<F>> = {}): Model<F> {
   requireModelId("model id", id);
+  // Checked and recorded from one plain copy, read without running module code (`snapshot.ts`); a
+  // condition the SDK recorded is kept as it is.
+  const def = plainCopy(input, `the definition of ${id}`, { functions: "drop", keep: isCondition }) as ModelDef<F>;
+  const options = plainCopy(optionsInput, `the options of ${id}`, { functions: "drop", keep: isCondition }) as ModelOptions<F>;
   requireText(`label of ${id}`, def.label);
   requireText(`help of ${id}`, def.help);
   checkFields(id, def.fields, true);
@@ -126,14 +132,15 @@ export function defineModel<F extends Fields>(id: string, def: ModelDef<F>, opti
       throw new DefinitionError(`principal login ${login} of ${id} has no unique constraint on it alone`, `add unique("${login}_unique", ["${login}"], "...") to the constraints`);
     }
   }
-  return { kind: "model", id, label: def.label, help: def.help, fields: def.fields, options };
+  return sealed({ kind: "model", id, label: def.label, help: def.help, fields: def.fields, options }, `model ${id}`);
 }
 
 /** Add fields to a model owned by a module listed in `depends`. File: `models/<module>_<entity>.ts`. */
-export function extendModel<F extends Fields>(target: string, def: { readonly fields: F }): Extension<F> {
+export function extendModel<F extends Fields>(target: string, input: { readonly fields: F }): Extension<F> {
   requireModelId("extension target", target);
+  const def = plainCopy(input, `the extension of ${target}`) as { readonly fields: F };
   checkFields(target, def.fields, false);
-  return { kind: "extension", target, fields: def.fields };
+  return sealed({ kind: "extension", target, fields: def.fields }, `the extension of ${target}`);
 }
 
 /** No two records may share the values of `fields`. */

@@ -24,7 +24,7 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-/// Every example's compiled manifest, by module folder name, in name order.
+/// Every example's compiled manifest, by module folder name, in name order (hidden folders left out).
 fn examples() -> Vec<(String, Value)> {
     let dir = spec().join("examples");
     let mut names: Vec<String> = fs::read_dir(&dir)
@@ -36,6 +36,8 @@ fn examples() -> Vec<(String, Value)> {
                 .to_string_lossy()
                 .into_owned()
         })
+        // Hidden folders are never modules: `.gen` holds the typed registry `zn-types` writes.
+        .filter(|name| !name.starts_with('.'))
         .collect();
     names.sort();
     names

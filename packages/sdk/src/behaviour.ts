@@ -1,0 +1,141 @@
+// What a module's model files declare beyond the manifest: the per-record functions of each section and
+// the paths they use. The sandbox reports it as data next to the manifest template; the parent checks it
+// (`readBehaviour`, untrusted like the template) and generates the bundle glue from it (`glue.ts`).
+// Module code never shapes the glue's text, only these checked values.
+
+import { CODES, DefinitionError, MODEL_ID, SNAKE } from "./errors.ts";
+import type { FormulaJson } from "./formula.ts";
+
+/** One per-record function of a section, and how the glue calls it. */
+export type EntryJson =
+  /** `computes.<field>` with `get`: one value per record. */
+  | { readonly kind: "compute"; readonly model: string; readonly name: string; readonly uses: readonly string[] }
+  /** `computes.<field>` with `formula`: evaluated by the bundle's runtime, no module code. */
+  | { readonly kind: "formula"; readonly model: string; readonly name: string; readonly formula: FormulaJson }
+  /** `defaults.<field>`: a value for each new record. */
+  | { readonly kind: "default"; readonly model: string; readonly name: string }
+  /** `checks.<name>` with `test` (per record) or `batch` (the rows together). */
+  | { readonly kind: "check"; readonly model: string; readonly name: string; readonly uses: readonly string[]; readonly batch: boolean; readonly field?: string }
+  /** `actions.<name>` with `run` (per record) or `batch` (the records together). */
+  | { readonly kind: "action"; readonly model: string; readonly name: string; readonly uses: readonly string[]; readonly batch: boolean; readonly writes?: readonly string[] }
+  /** `suggest.<field>`: proposals while a form is edited (held for the frontend; exported only). */
+  | { readonly kind: "suggest"; readonly model: string; readonly name: string; readonly uses: readonly string[] };
+
+export interface BehaviourJson {
+  readonly entries: readonly EntryJson[];
+}
+
+export const EMPTY_BEHAVIOUR: BehaviourJson = { entries: [] };
+
+const KINDS = new Set(["compute", "formula", "default", "check", "action", "suggest"]);
+const PATH = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$/;
+const FORMULA_OPS = new Set(["add", "sub", "mul", "div", "round", "sum"]);
+const DECIMAL = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
+
+/** The section a kind belongs to, as the generated function names say it. */
+export function section(kind: EntryJson["kind"]): string {
+  return kind === "formula" ? "compute" : kind;
+}
+
+/**
+ * The exported batch function behind one entry: `<module>$<entity>$<section>$<name>` of the model the
+ * entry is on (`sales$order$compute$total`, `contacts$contact$compute$credit_used` for an extension).
+ */
+export function functionName(entry: { readonly kind: EntryJson["kind"]; readonly model: string; readonly name: string }): string {
+  return `${entry.model.replace(":", "$")}$${section(entry.kind)}$${entry.name}`;
+}
+
+/** Check what the sandbox reported (untrusted): only these shapes, names and paths. */
+export function readBehaviour(value: unknown): BehaviourJson {
+  const bad = (why: string): never => {
+    throw new DefinitionError(`the sandbox reported malformed behaviour: ${why}`, "a definition changed what the build reports; remove the code that does it", CODES.evaluation);
+  };
+  if (value === undefined) return EMPTY_BEHAVIOUR;
+  const root = typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : bad("not an object");
+  if (Object.keys(root).some((k) => k !== "entries")) bad("unknown keys");
+  const entries = Array.isArray(root["entries"]) ? (root["entries"] as unknown[]) : bad("entries is not a list");
+  const seen = new Set<string>();
+  const checked = entries.map((raw, i): EntryJson => {
+    const at = `entries/${i}`;
+    const e = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : bad(`${at} is not an object`);
+    const kind = typeof e["kind"] === "string" && KINDS.has(e["kind"]) ? (e["kind"] as EntryJson["kind"]) : bad(`${at}.kind`);
+    const model = typeof e["model"] === "string" && MODEL_ID.test(e["model"]) ? e["model"] : bad(`${at}.model`);
+    const name = typeof e["name"] === "string" && SNAKE.test(e["name"]) ? e["name"] : bad(`${at}.name`);
+    const key = `${model} ${section(kind)} ${name}`;
+    if (seen.has(key)) bad(`${at} repeats ${key}`);
+    seen.add(key);
+    const uses = (): string[] => {
+      const list = Array.isArray(e["uses"]) ? (e["uses"] as unknown[]) : bad(`${at}.uses`);
+      return list.map((p, j) => (typeof p === "string" && PATH.test(p) ? p : bad(`${at}.uses/${j}`)));
+    };
+    const flag = (): boolean => (typeof e["batch"] === "boolean" ? e["batch"] : bad(`${at}.batch`));
+    const allowed = (keys: readonly string[]): void => {
+      for (const k of Object.keys(e)) if (!["kind", "model", "name", ...keys].includes(k)) bad(`${at} has unknown key ${k}`);
+    };
+    switch (kind) {
+      case "compute":
+      case "suggest":
+        allowed(["uses"]);
+        return { kind, model, name, uses: uses() };
+      case "formula":
+        allowed(["formula"]);
+        return { kind, model, name, formula: readFormula(e["formula"], `${at}.formula`, bad) };
+      case "default":
+        allowed([]);
+        return { kind, model, name };
+      case "check": {
+        allowed(["uses", "batch", "field"]);
+        const field = e["field"];
+        if (field !== undefined && (typeof field !== "string" || !SNAKE.test(field))) bad(`${at}.field`);
+        return { kind, model, name, uses: uses(), batch: flag(), ...(typeof field === "string" ? { field } : {}) };
+      }
+      case "action": {
+        allowed(["uses", "batch", "writes"]);
+        const raw = e["writes"];
+        if (raw === undefined) return { kind, model, name, uses: uses(), batch: flag() };
+        const list = Array.isArray(raw) ? (raw as unknown[]) : bad(`${at}.writes`);
+        const writes = list.map((w, j) => (typeof w === "string" && SNAKE.test(w) ? w : bad(`${at}.writes/${j}`)));
+        return { kind, model, name, uses: uses(), batch: flag(), writes };
+      }
+    }
+  });
+  return { entries: checked };
+}
+
+/** A formula expression, checked node by node (depth capped). */
+export function readFormula(value: unknown, at: string, bad: (why: string) => never, depth = 0): FormulaJson {
+  if (depth > 64) bad(`${at} nests too deeply`);
+  const node = typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : bad(`${at} is not an object`);
+  const keys = Object.keys(node).sort().join(",");
+  if (keys === "field") return { field: typeof node["field"] === "string" && PATH.test(node["field"]) ? node["field"] : bad(`${at}.field`) };
+  if (keys === "value") return { value: typeof node["value"] === "string" && DECIMAL.test(node["value"]) ? node["value"] : bad(`${at}.value`) };
+  const op = typeof node["op"] === "string" && FORMULA_OPS.has(node["op"]) ? node["op"] : bad(`${at}.op`);
+  const scale = (): number => (Number.isSafeInteger(node["scale"]) && (node["scale"] as number) >= 0 && (node["scale"] as number) <= 16383 ? (node["scale"] as number) : bad(`${at}.scale`));
+  const args = (n: number): FormulaJson[] => {
+    const list = Array.isArray(node["args"]) && node["args"].length === n ? (node["args"] as unknown[]) : bad(`${at}.args`);
+    return list.map((a, i) => readFormula(a, `${at}.args/${i}`, bad, depth + 1));
+  };
+  const [a, b] = op === "round" || op === "sum" ? [] : args(2);
+  switch (op) {
+    case "add":
+    case "sub":
+      if (keys !== "args,op") bad(`${at} keys`);
+      return { op, args: [a as FormulaJson, b as FormulaJson] };
+    case "mul":
+      if (keys !== "args,op" && keys !== "args,op,scale") bad(`${at} keys`);
+      return node["scale"] === undefined ? { op, args: [a as FormulaJson, b as FormulaJson] } : { op, args: [a as FormulaJson, b as FormulaJson], scale: scale() };
+    case "div":
+      if (keys !== "args,op,scale") bad(`${at} keys`);
+      return { op, args: [a as FormulaJson, b as FormulaJson], scale: scale() };
+    case "round": {
+      if (keys !== "args,op,scale") bad(`${at} keys`);
+      const [x] = args(1);
+      return { op, args: [x as FormulaJson], scale: scale() };
+    }
+    default: {
+      if (keys !== "of,op,path") bad(`${at} keys`);
+      const path = typeof node["path"] === "string" && PATH.test(node["path"]) ? node["path"] : bad(`${at}.path`);
+      return { op: "sum", path, of: readFormula(node["of"], `${at}.of`, bad, depth + 1) };
+    }
+  }
+}

@@ -134,7 +134,7 @@ pub fn timeout_loop<E: LogicEngine>(engine: &E) {
 
     let looping = Source::new("logic/top.ts", "for (;;) {}\nexport function f() {}\n");
     let short = Limits {
-        cpu: Duration::from_millis(50),
+        load_cpu: Duration::from_millis(50),
         ..limits()
     };
     let err = engine
@@ -276,7 +276,7 @@ pub fn spec_frames_map_to_sources<E: LogicEngine>(engine: &E) {
         .and_then(|b| b.with("price", text("1")))
         .expect("batch");
     let call = Call::new(
-        "lineAmount",
+        "sales$order_line$compute$amount",
         input,
         columns(&[spec("amount", ColumnType::Str, true)]),
     );
@@ -289,15 +289,16 @@ pub fn spec_frames_map_to_sources<E: LogicEngine>(engine: &E) {
         .position(|l| l.contains("is not a decimal string"))
         .expect("the throw");
     assert_eq!(top.line as usize, thrown + 1, "{error:?}");
+    // The formula `quantity * price` (the model file) is evaluated by the bundled records runtime.
     let caller = error
         .stack
         .iter()
-        .find(|f| f.file == "logic/order_line.ts")
-        .expect("the logic frame");
-    let logic_file = include_str!("../../../../spec/examples/sales/logic/order_line.ts");
-    let call_line = logic_file
+        .find(|f| f.file == "@znova/sdk/records")
+        .expect("the runtime frame");
+    let runtime = include_str!("../../../../packages/sdk/src/records.ts");
+    let call_line = runtime
         .lines()
-        .position(|l| l.contains("mul(q, p, 2)"))
+        .position(|l| l.contains("return dec.mul(a, b,"))
         .expect("the call");
     assert_eq!(caller.line as usize, call_line + 1, "{error:?}");
 }

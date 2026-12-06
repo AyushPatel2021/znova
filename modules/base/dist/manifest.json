@@ -136,7 +136,7 @@
         {
           "kind": "logic",
           "name": "code_format",
-          "function": "countryCodeFormat",
+          "function": "base$country$check$code_format",
           "depends": [
             "code"
           ],
@@ -231,7 +231,7 @@
         {
           "kind": "logic",
           "name": "code_format",
-          "function": "currencyCodeFormat",
+          "function": "base$currency$check$code_format",
           "depends": [
             "code"
           ],
@@ -240,7 +240,7 @@
         {
           "kind": "logic",
           "name": "decimals_range",
-          "function": "currencyDecimalsRange",
+          "function": "base$currency$check$decimals_range",
           "depends": [
             "decimals"
           ],
@@ -334,7 +334,7 @@
         {
           "kind": "logic",
           "name": "code_format",
-          "function": "languageCodeFormat",
+          "function": "base$language$check$code_format",
           "depends": [
             "code"
           ],
@@ -502,7 +502,7 @@
         {
           "kind": "logic",
           "name": "factor_positive",
-          "function": "unitFactorPositive",
+          "function": "base$unit$check$factor_positive",
           "depends": [
             "factor"
           ],
@@ -511,7 +511,7 @@
         {
           "kind": "logic",
           "name": "decimals_range",
-          "function": "unitDecimalsRange",
+          "function": "base$unit$check$decimals_range",
           "depends": [
             "decimals"
           ],
@@ -662,7 +662,7 @@
         {
           "kind": "logic",
           "name": "company_allowed",
-          "function": "companyAllowed",
+          "function": "base$user$check$company_allowed",
           "depends": [
             "company",
             "companies"
@@ -688,7 +688,7 @@
             "on_delete": "cascade"
           },
           "required": true,
-          "default_function": "currentUser"
+          "default_function": "base$user_preference$default$user"
         },
         {
           "name": "language",
@@ -770,12 +770,51 @@
   ],
   "access": [
     {
-      "model": "base:user",
+      "model": "base:company",
       "role": "base:user",
       "read": true
     },
     {
-      "model": "base:user",
+      "model": "base:company",
+      "role": "base:admin",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    },
+    {
+      "model": "base:country",
+      "role": "base:user",
+      "read": true
+    },
+    {
+      "model": "base:country",
+      "role": "base:admin",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    },
+    {
+      "model": "base:currency",
+      "role": "base:user",
+      "read": true
+    },
+    {
+      "model": "base:currency",
+      "role": "base:admin",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    },
+    {
+      "model": "base:language",
+      "role": "base:user",
+      "read": true
+    },
+    {
+      "model": "base:language",
       "role": "base:admin",
       "read": true,
       "create": true,
@@ -794,66 +833,9 @@
       "update": true
     },
     {
-      "model": "base:company",
-      "role": "base:user",
-      "read": true
-    },
-    {
-      "model": "base:company",
-      "role": "base:admin",
-      "read": true,
-      "create": true,
-      "update": true,
-      "delete": true
-    },
-    {
-      "model": "base:currency",
-      "role": "base:user",
-      "read": true
-    },
-    {
-      "model": "base:country",
-      "role": "base:user",
-      "read": true
-    },
-    {
-      "model": "base:language",
-      "role": "base:user",
-      "read": true
-    },
-    {
       "model": "base:unit",
       "role": "base:user",
       "read": true
-    },
-    {
-      "model": "base:unit_category",
-      "role": "base:user",
-      "read": true
-    },
-    {
-      "model": "base:currency",
-      "role": "base:admin",
-      "read": true,
-      "create": true,
-      "update": true,
-      "delete": true
-    },
-    {
-      "model": "base:country",
-      "role": "base:admin",
-      "read": true,
-      "create": true,
-      "update": true,
-      "delete": true
-    },
-    {
-      "model": "base:language",
-      "role": "base:admin",
-      "read": true,
-      "create": true,
-      "update": true,
-      "delete": true
     },
     {
       "model": "base:unit",
@@ -865,6 +847,24 @@
     },
     {
       "model": "base:unit_category",
+      "role": "base:user",
+      "read": true
+    },
+    {
+      "model": "base:unit_category",
+      "role": "base:admin",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    },
+    {
+      "model": "base:user",
+      "role": "base:user",
+      "read": true
+    },
+    {
+      "model": "base:user",
       "role": "base:admin",
       "read": true,
       "create": true,
@@ -947,19 +947,17 @@
   },
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "5dc1da6e336ac811ab4d4a718857a70c815e4fcd75d72c6a7159b0333738f3d0",
+    "sha256": "c006f72861f95226d5e4027c9cf3bf193076387c8588d35471eb8b263ec05911",
     "exports": [
-      "companyAllowed",
-      "countryCodeFormat",
-      "currencyCodeFormat",
-      "currencyDecimalsRange",
-      "currentUser",
-      "decimalsViolations",
-      "isValid",
-      "languageCodeFormat",
-      "textViolations",
-      "unitDecimalsRange",
-      "unitFactorPositive"
+      "base$country$check$code_format",
+      "base$currency$check$code_format",
+      "base$currency$check$decimals_range",
+      "base$language$check$code_format",
+      "base$unit$check$decimals_range",
+      "base$unit$check$factor_positive",
+      "base$user$check$company_allowed",
+      "base$user_preference$default$user",
+      "decimalsInRange"
     ],
     "files": [
       {
@@ -967,32 +965,56 @@
         "line": 1
       },
       {
-        "path": "logic/checks.ts",
-        "line": 149
+        "path": "@znova/sdk/runtime",
+        "line": 162
       },
       {
-        "path": "logic/country.ts",
-        "line": 183
+        "path": "@znova/sdk/records",
+        "line": 219
       },
       {
-        "path": "logic/currency.ts",
-        "line": 193
+        "path": "lib/checks.ts",
+        "line": 978
       },
       {
-        "path": "logic/language.ts",
-        "line": 208
+        "path": "models/company.ts",
+        "line": 987
       },
       {
-        "path": "logic/unit.ts",
-        "line": 223
+        "path": "models/country.ts",
+        "line": 1016
       },
       {
-        "path": "logic/user.ts",
-        "line": 238
+        "path": "models/currency.ts",
+        "line": 1049
       },
       {
-        "path": "logic/user_preference.ts",
-        "line": 265
+        "path": "models/language.ts",
+        "line": 1088
+      },
+      {
+        "path": "models/role.ts",
+        "line": 1127
+      },
+      {
+        "path": "models/unit.ts",
+        "line": 1150
+      },
+      {
+        "path": "models/unit_category.ts",
+        "line": 1193
+      },
+      {
+        "path": "models/user.ts",
+        "line": 1213
+      },
+      {
+        "path": "models/user_preference.ts",
+        "line": 1263
+      },
+      {
+        "path": "@znova/sdk/glue",
+        "line": 1302
       }
     ]
   }

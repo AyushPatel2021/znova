@@ -356,6 +356,18 @@ impl Tx {
         guard.settle(r.is_ok());
         super::read::decode(q, &r?)
     }
+
+    /// A [`Select`] that locks the rows it returns until the transaction ends
+    /// ([`render::select_for_update`]): a row another transaction is changing is waited for, then
+    /// returned only if it still matches the filter.
+    ///
+    /// # Errors
+    /// As [`Tx::select`]. It waits for a locked row as an `UPDATE` of it would, at most the writer
+    /// lane's `lock_timeout` (or the transaction's [`super::Opening`] bound; `docs/decisions.md`
+    /// section 8, "Limits per lane"), then fails with SQLSTATE `55P03`.
+    pub async fn select_for_update(&self, q: &Select) -> Result<Vec<Row>, DbError> {
+        self.rows(q.tenant, render::select_for_update(q)).await
+    }
 }
 
 impl Drop for Tx {

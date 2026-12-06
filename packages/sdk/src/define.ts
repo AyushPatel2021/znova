@@ -1,0 +1,579 @@
+// One file per model (decisions 4 "Module authoring"): fields on top, behaviour below in named sections.
+//
+//   export const Order = model("sales:order", {
+//     label: "Sales order", help: "...", display: "number", order: "ordered_at desc, number",
+//     fields:   { number: f.string("Number").help("...").required(), lines: f.children("sales:order_line", "Lines").inverse("order"), ... },
+//     computes: { total: { formula: (o) => o.lines.sum((l) => l.amount).round(2) } },
+//     defaults: { quoted_on: { get: (ctx) => ctx.today } },
+//     checks:   { number_unique: { unique: ["number"], message: "..." }, within_credit_limit: { uses, test(order) { ... }, message } },
+//     actions:  { confirm: { label, help, ai: "confirm", uses: (o) => [o.state], run(order, ctx) { order.state = "confirmed"; } } },
+//     access:   { can: { user: ["read", "create", "update"], manager: "all" }, rules: { own: { roles: ["user"], ops: ["read"], where: (o, me) => o.salesperson.is(me.user) } } },
+//   });
+//
+//   export const ContactSales = extend("contacts:contact", { fields: { ... }, checks: { some_check: false } });
+//
+// Evaluated twice: at build time by `zn-build` in its sandbox (this file: sections recorded into the
+// manifest and the behaviour report), and inside the logic bundle, where `@znova/sdk` is the small
+// runtime of `runtime.ts` that keeps the functions for the generated batch glue.
+
+import { chainComputed, chainDef, chainType, type FieldChain, isChain } from "./chain.ts";
+import { type EntryJson, functionName } from "./behaviour.ts";
+import { type ConditionOf, isCondition, recordCondition } from "./condition.ts";
+import { CODES, DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
+import type { ComputeOptions, FieldDef } from "./fields.ts";
+import type { FilterJson } from "./filter.ts";
+import { type FormulaEntry, formulaPaths, recordFormula } from "./formula.ts";
+import { action, logic, type PrincipalOptions } from "./logic.ts";
+import type { AiMode, Json, ModelAccessJson, RecordRuleJson, RecordsMode, RuleOpsJson } from "./manifest.ts";
+import { check, type Constraint, defineModel, type Extension, extendModel, type Fields, type Model, type ModelOptions, unique } from "./model.ts";
+import { recordPaths } from "./paths.ts";
+import { type CopyRules, isSealed, plainCopy, sealed } from "./snapshot.ts";
+import type { Created, Draft, FieldsOf, FieldValue, InputOf, Paths, PathRef, Row, SpecOf, Values } from "./rows.ts";
+
+// ── Section types ──
+
+/** The fields of a model file: one chain each. */
+export type ChainFields = { readonly [name: string]: FieldChain };
+
+type Names<F> = keyof F & string;
+type Uses<F> = (record: Paths<F>) => readonly PathRef[];
+
+/** What computes receive besides the record: nothing that depends on who or when (decisions 2.1). */
+export type ComputeEntry<F, K extends Names<F>> =
+  | {
+      /** Every path the compute reads; prefetched for the whole batch. */
+      readonly uses: Uses<F>;
+      get(record: Row<F>): FieldValue<SpecOf<F[K]>>;
+    }
+  | FormulaEntry<F>;
+
+/** The call context of defaults, checks and actions (`Params` of decisions 2.1, ids as strings). */
+export interface CallCtx {
+  /** Epoch milliseconds (UTC) when the request started. */
+  readonly now: number;
+  /** Days since 1970-01-01 of `now` in the user's time zone. */
+  readonly today: number;
+  readonly tz: string;
+  /** The calling user's id; null in a run as a role (a job) and for the framework's own writes. */
+  readonly user: string | null;
+  /** The current company; null for the framework's own writes (shipped data). */
+  readonly company: string | null;
+  readonly companies: readonly string[];
+}
+
+export interface DefaultEntry<F, K extends Names<F>> {
+  /** The value of one new record, as a write gives it (a `ref` takes an id); called for every record created together. */
+  get(ctx: CallCtx): InputOf<SpecOf<F[K]>>;
+}
+
+/** One failing row of a `batch` check. */
+export interface Failure<F> {
+  readonly row: Row<F> | number;
+  readonly message?: string;
+  readonly field?: Names<F>;
+}
+
+export type CheckEntry<F> =
+  /** No two records share these values (a database index). */
+  | { readonly unique: readonly Names<F>[]; readonly message: string }
+  /** Every record satisfies the condition (same-record fields only; a database check). */
+  | { readonly where: ConditionOf<F>; readonly message: string }
+  /** Run in the sandbox for each record: `true` passes, `false` fails with `message`, a string fails with it. */
+  | {
+      readonly uses: Uses<F>;
+      test(record: Row<F>, ctx: CallCtx): boolean | string;
+      readonly message: string;
+      /** The field a failure points the user at. */
+      readonly field?: Names<F>;
+    }
+  /** Run once over the rows together (set-level rules); returns the failing rows. */
+  | {
+      readonly uses: Uses<F>;
+      batch(records: readonly Row<F>[], ctx: CallCtx): readonly Failure<F>[];
+      readonly message: string;
+      readonly field?: Names<F>;
+    };
+
+/** An effect an action declares; it runs after the transaction commits (decisions 4, "Effects"). */
+export interface Effect {
+  /** A job of this module or a dependency, enqueued in the action's transaction. */
+  readonly job: string;
+  readonly args?: Json;
+}
+
+export interface ActionCtx<P> extends CallCtx {
+  /** The caller's arguments, in the JSON encoding of write-set values. */
+  readonly args: { readonly [K in keyof P]: Json };
+  /** Create a record of any model the module may write; `values` like `set`. */
+  create<T extends string>(model: T, values: Values<FieldsOf<T>>): Created<T>;
+  /** Delete a record of the batch or one created in this run. */
+  delete(record: { readonly id: bigint } | Created): void;
+  /** Tell the caller something once the action has run. */
+  message(text: string): void;
+  /** Declare an effect to run after commit. */
+  after(effect: Effect): void;
+}
+
+interface ActionBase<F, P> {
+  readonly label: string;
+  /** What the action does, for users, docs and AI tools. */
+  readonly help: string;
+  /** What AI may do: `auto` apply, `confirm` dry-run then ask, `never` keep away. */
+  readonly ai: AiMode;
+  /** `one`, `many` (the default) or `none` (a model-level action with an empty batch). */
+  readonly records?: RecordsMode;
+  /** Any of these roles may run it (`user` names this module's role; `base:user` another's). */
+  readonly roles?: readonly string[];
+  /** Fields the action reads besides `id`; prefetched for the batch. */
+  readonly uses?: Uses<F>;
+  /**
+   * The fields of its records the action sets (assignments, `.set()`, relation `.add()`/`.remove()`);
+   * setting any other is refused (ZN-M055). Declared, the action's write set and the computes it sets
+   * off are known before it runs, so it is planned in 2 round trips (`zn check` suggests it, ZN-E235).
+   */
+  readonly writes?: readonly Names<F>[];
+  /** Arguments the caller gives, as field chains. */
+  readonly params?: P;
+  /** Records it applies to; the action is refused on any other. */
+  readonly when?: ConditionOf<F>;
+}
+
+export type ActionEntry<F, P extends ChainFields = ChainFields> =
+  | (ActionBase<F, P> & { run(record: Draft<F>, ctx: ActionCtx<P>): void })
+  | (ActionBase<F, P> & { batch(records: readonly Draft<F>[], ctx: ActionCtx<P>): void });
+
+export interface SuggestEntry<F> {
+  readonly uses: Uses<F>;
+  /** Values to propose while the record is edited (held for the frontend). */
+  get(record: Row<F>): Values<F>;
+}
+
+export type OpName = "read" | "create" | "update" | "delete";
+export type OpList = "all" | readonly OpName[];
+
+export interface RuleEntry<F> {
+  /** Roles the rule grants rows to; a rule without roles restricts every role (`restrict: true`). */
+  readonly roles?: readonly string[];
+  readonly restrict?: true;
+  /** Operations the rule covers; all four when left out. */
+  readonly ops?: OpList;
+  readonly where: ConditionOf<F>;
+}
+
+export interface AccessSection<F> {
+  /** What each role may do on the model at all: `{ user: ["read", "create"], manager: "all" }`. */
+  readonly can?: { readonly [role: string]: OpList };
+  /** Which rows: grant rules OR together per role, restrict rules AND for every role. */
+  readonly rules?: { readonly [name: string]: RuleEntry<F> };
+  /** A child gets its parent's rules through this `ref` field: readable when the parent is, writable when the parent is updatable. */
+  readonly follow?: Names<F>;
+  /** Field-level access (not in the manifest yet: ZN-M053). */
+  readonly fields?: { readonly [K in Names<F>]?: { readonly read?: readonly string[]; readonly write?: readonly string[] } };
+}
+
+export interface Capabilities<F> {
+  readonly history?: boolean;
+  readonly timeline?: boolean;
+  readonly search?: readonly Names<F>[];
+  readonly embed?: readonly string[];
+  readonly files?: boolean;
+  readonly analytics?: boolean;
+  /** Rows cannot change once this holds (posted entries). */
+  readonly immutableWhen?: ConditionOf<F>;
+}
+
+type Computed<F> = { [K in Names<F>]: SpecOf<F[K]>["computed"] extends true ? K : never }[Names<F>];
+
+export interface ModelSections<F extends ChainFields> {
+  readonly label: string;
+  readonly help: string;
+  /** The field that shows a record in references and search results. */
+  readonly display?: Names<F>;
+  /** Default sort: `"ordered_at desc, number"`. */
+  readonly order?: string;
+  readonly fields: F;
+  readonly capabilities?: Capabilities<F>;
+  /** This model holds the users (decisions 7.1). */
+  readonly principal?: PrincipalOptions<Fields & { readonly [K in Names<F>]: FieldDef }>;
+  readonly computes?: { readonly [K in Computed<F>]: ComputeEntry<F, K> };
+  readonly defaults?: { readonly [K in Names<F>]?: DefaultEntry<F, K> };
+  readonly checks?: { readonly [name: string]: CheckEntry<F> };
+  readonly suggest?: { readonly [K in Names<F>]?: SuggestEntry<F> };
+  readonly actions?: { readonly [name: string]: ActionEntry<F> };
+  readonly access?: AccessSection<F>;
+}
+
+export interface ExtendSections<F extends ChainFields, T extends string> {
+  /** Fields added to the model. */
+  readonly fields?: F;
+  readonly computes?: { readonly [K in Computed<F>]: ComputeEntry<FieldsOf<T> & F, K> };
+  readonly defaults?: { readonly [K in Names<F>]?: DefaultEntry<F, K> };
+  /** `name: false` switches off a named logic check of the model. */
+  readonly checks?: { readonly [name: string]: false };
+  readonly access?: Omit<AccessSection<FieldsOf<T> & F>, "follow">;
+}
+
+/** What the build keeps of a model file beyond the manifest model. */
+export interface Authored {
+  readonly entries: readonly EntryJson[];
+  readonly access: readonly ModelAccessJson[];
+  readonly rules: readonly RecordRuleJson[];
+}
+
+declare const fieldsKey: unique symbol;
+
+export interface AuthoredModel<F extends ChainFields = ChainFields> extends Model {
+  readonly authored: Authored;
+  readonly follow?: string;
+  /** The sections as written; tests call their functions directly. */
+  readonly def: ModelSections<F>;
+  readonly [fieldsKey]?: F;
+}
+
+export interface AuthoredExtension<F extends ChainFields = ChainFields, T extends string = string> extends Extension {
+  readonly authored: Authored;
+  /** Logic checks of the target switched off. */
+  readonly disable: readonly string[];
+  readonly def: ExtendSections<F, T>;
+  readonly [fieldsKey]?: F;
+}
+
+// ── model() and extend() ──
+
+const fail = (reason: string, fix?: string): DefinitionError => new DefinitionError(reason, fix, CODES.authoring);
+const MODEL_KEYS = ["label", "help", "display", "order", "fields", "capabilities", "principal", "computes", "defaults", "checks", "suggest", "actions", "access"];
+const EXTEND_KEYS = ["fields", "computes", "defaults", "checks", "access"];
+/** What the sections of `model()` and `extend()` may hold besides plain data. */
+const SECTIONS: CopyRules = { functions: "keep", keep: (value) => isChain(value) || isCondition(value) || isSealed(value) };
+
+/** A model owned by this module: `model("<module>:<entity>", { label, help, fields, ... })`. */
+export function model<const F extends ChainFields>(id: string, input: ModelSections<F>): AuthoredModel<F> {
+  requireModelId("model id", id);
+  // Checked and recorded from one plain copy (`snapshot.ts`): lambdas, field chains, conditions and
+  // other definitions are kept as they are, anything else must be plain data.
+  const def = plainCopy(input, `model ${id}`, SECTIONS) as ModelSections<F>;
+  sectionsOnly(id, def as object, MODEL_KEYS);
+  requireText(`label of ${id}`, def.label);
+  requireText(`help of ${id}`, def.help);
+  const names = Object.keys(def.fields);
+  const entries: EntryJson[] = [];
+  const fields = fieldDefs(id, def.fields, def.computes, def.defaults, entries, true);
+  const constraints = checksOf(id, names, def.checks ?? {}, entries);
+  const actions = actionsOf(id, names, def.actions ?? {}, entries);
+  suggestions(id, names, def.suggest ?? {}, entries);
+  const caps = def.capabilities;
+  const options: ModelOptions<Fields> = {
+    ...(def.display === undefined ? {} : { display: def.display }),
+    ...(def.order === undefined ? {} : { order: orderTerms(id, def.order) }),
+    ...(caps === undefined ? {} : { capabilities: capabilities(id, names, caps as LooseCaps) }),
+    ...(constraints.length > 0 ? { constraints } : {}),
+    ...(actions.length > 0 ? { actions } : {}),
+    ...(def.principal === undefined ? {} : { principal: def.principal }),
+  };
+  // The old entry point holds every check of a model on its own (display, order, principal, ...).
+  const built = defineModel(id, { label: def.label, help: def.help, fields }, options);
+  const module = id.slice(0, id.indexOf(":"));
+  const access = accessOf(module, id, names, def.access as LooseAccess | undefined, true);
+  const follow = def.access?.follow;
+  if (follow !== undefined && fields[follow]?.type.kind !== "ref") {
+    throw fail(`access.follow of ${id} is ${JSON.stringify(follow)}, which is not a ref field of ${id}`, "name the ref field that points at the parent, e.g. follow: \"order\"");
+  }
+  // What the build reads is fixed now, and the result frozen deeply (`snapshot.ts`); `def`, the sections
+  // as written, is for tests and is not read by the build.
+  const result = { ...built, authored: { entries, access: access.access, rules: access.rules }, def, ...(follow === undefined ? {} : { follow }) };
+  return sealed(result, `model ${id}`, { ...result, def: undefined });
+}
+
+/** Fields, computes, defaults, check switch-offs and access added to another module's model. */
+export function extend<const T extends string, const F extends ChainFields = {}>(target: T, input: ExtendSections<F, T>): AuthoredExtension<F, T> {
+  requireModelId("extension target", target);
+  const def = plainCopy(input, `the extension of ${target}`, SECTIONS) as ExtendSections<F, T>;
+  sectionsOnly(`the extension of ${target}`, def as object, EXTEND_KEYS);
+  const entries: EntryJson[] = [];
+  const own = def.fields ?? ({} as F);
+  const fields = fieldDefs(target, own, def.computes, def.defaults, entries, false);
+  const disable = Object.entries(def.checks ?? {}).map(([name, off]) => {
+    requireSnake(`check switched off on ${target}`, name);
+    if (off !== false) {
+      throw new DefinitionError(`the extension of ${target} declares check ${name}`, `an extension switches checks off (${name}: false); a new check on another module's model is not in the manifest yet`, CODES.notYet);
+    }
+    return name;
+  });
+  const access = accessOf("", target, undefined, def.access as LooseAccess | undefined, false);
+  const hasFields = Object.keys(fields).length > 0;
+  // extendModel refuses an extension without fields; switching checks off or adding access needs none.
+  const built: Extension = hasFields ? extendModel(target, { fields }) : { kind: "extension", target, fields: {} };
+  if (!hasFields && disable.length === 0 && access.access.length === 0 && access.rules.length === 0) {
+    throw fail(`the extension of ${target} adds nothing`, "add fields, switch a check off, or add access");
+  }
+  const result = { ...built, authored: { entries, access: access.access, rules: access.rules }, disable, def };
+  return sealed(result, `the extension of ${target}`, { ...result, def: undefined });
+}
+
+function sectionsOnly(what: string, def: object, keys: readonly string[]): void {
+  for (const key of Object.keys(def)) {
+    if (!keys.includes(key)) throw fail(`${what} has an unknown section ${JSON.stringify(key)}`, `use ${keys.join(", ")}`);
+  }
+}
+
+// ── fields, computes, defaults ──
+
+function fieldDefs(
+  owner: string,
+  chains: ChainFields,
+  computes: { readonly [name: string]: unknown } | undefined,
+  defaults: { readonly [name: string]: unknown } | undefined,
+  entries: EntryJson[],
+  owned: boolean,
+): { [name: string]: FieldDef } {
+  // An extension's computes may read its target's fields, which only the manifests know.
+  const names = owned ? Object.keys(chains) : undefined;
+  const fields: { [name: string]: FieldDef } = {};
+  for (const name of Object.keys(computes ?? {})) {
+    if (!isChain(chains[name])) throw fail(`computes.${name} of ${owner} names no field of this file`, `add the field ${name} with .computed(), or remove the entry`);
+  }
+  for (const name of Object.keys(defaults ?? {})) {
+    if (!isChain(chains[name])) throw fail(`defaults.${name} of ${owner} names no field of this file`, "add the field, or remove the entry");
+  }
+  for (const [name, chain] of Object.entries(chains)) {
+    if (!isChain(chain)) throw fail(`field ${owner}.${name} is not a field chain`, `declare it with f: ${name}: f.string("Label").help("...")`);
+    requireSnake(`field of ${owner}`, name);
+    const type = chainType(chain);
+    if (type.kind === "children" && type.inverse === "") throw fail(`children field ${owner}.${name} has no inverse`, `.inverse("<ref field of ${type.target}>")`);
+    const computed = chainComputed(chain);
+    const entry = computes?.[name];
+    if ((computed === undefined) !== (entry === undefined)) {
+      throw fail(
+        computed === undefined ? `computes.${name} of ${owner} computes a field that is not .computed()` : `field ${owner}.${name} is .computed() but computes has no ${name}`,
+        computed === undefined ? `add .computed() to the field ${name}` : `add computes: { ${name}: { uses, get } } or { formula }`,
+      );
+    }
+    let compute: ComputeOptions | undefined;
+    if (computed !== undefined && entry !== undefined) {
+      const fn = functionFor(owner, "compute", name);
+      // Each option read once: what is checked is what is recorded.
+      const { formula: lambda, uses: usesLambda, get } = (typeof entry === "object" && entry !== null ? entry : {}) as { readonly formula?: unknown; readonly uses?: unknown; readonly get?: unknown };
+      if (lambda !== undefined) {
+        const formula = recordFormula(`computes.${name} of ${owner}`, lambda, names);
+        entries.push({ kind: "formula", model: owner, name, formula });
+        compute = { function: fn, depends: formulaPaths(formula), ...(computed.store ? { store: true } : {}), formula };
+      } else {
+        if (typeof get !== "function") throw fail(`computes.${name} of ${owner} has neither get nor formula`, "write { uses, get(record) { ... } } or { formula: (o) => ... }");
+        const uses = recordPaths(`computes.${name} of ${owner}`, usesLambda, names);
+        if (uses.length === 0) throw fail(`computes.${name} of ${owner} uses no field`, "list the paths it reads; a change to one recomputes the record");
+        entries.push({ kind: "compute", model: owner, name, uses });
+        compute = { function: fn, depends: uses, ...(computed.store ? { store: true } : {}) };
+      }
+    }
+    const fallback = defaults?.[name];
+    let defaultFunction: string | undefined;
+    if (fallback !== undefined) {
+      if (typeof (fallback as { get?: unknown }).get !== "function") throw fail(`defaults.${name} of ${owner} has no get`, "write { get(ctx) { return ...; } }");
+      defaultFunction = functionFor(owner, "default", name);
+      entries.push({ kind: "default", model: owner, name });
+    }
+    fields[name] = chainDef(owner, name, chain, { ...(compute === undefined ? {} : { compute }), ...(defaultFunction === undefined ? {} : { defaultFunction }) });
+  }
+  return fields;
+}
+
+/** The exported batch function behind a section entry (`behaviour.ts`). */
+function functionFor(model: string, kind: "compute" | "default" | "check" | "action", name: string): string {
+  return functionName({ kind, model, name });
+}
+
+// ── checks ──
+
+function checksOf(id: string, names: readonly string[], checks: { readonly [name: string]: unknown }, entries: EntryJson[]): Constraint<Fields>[] {
+  const out: Constraint<Fields>[] = [];
+  for (const [name, raw] of Object.entries(checks)) {
+    requireSnake(`check of ${id}`, name);
+    // Each option read once: what is checked is what is recorded.
+    const { message, unique: keys, where, test, batch: batchFn, uses: usesLambda, field } = raw as Record<string, unknown>;
+    requireText(`message of check ${name} of ${id}`, message);
+    const given: Record<string, unknown> = { unique: keys, where, test, batch: batchFn };
+    const forms = Object.keys(given).filter((key) => given[key] !== undefined);
+    if (forms.length !== 1) throw fail(`check ${name} of ${id} has ${forms.length === 0 ? "no form" : `${forms.join(" and ")}`}`, "give exactly one of unique, where, test or batch");
+    if (keys !== undefined) {
+      out.push(unique<Fields>(name, keys as readonly string[], message));
+    } else if (where !== undefined) {
+      const filter = recordCondition(`check ${name} of ${id}`, where, names);
+      out.push(check<Fields>(name, { ast: filter }, message));
+    } else {
+      const batch = batchFn !== undefined;
+      if (typeof (batch ? batchFn : test) !== "function") throw fail(`check ${name} of ${id}: ${batch ? "batch" : "test"} is not a function`);
+      const uses = recordPaths(`check ${name} of ${id}`, usesLambda, names);
+      if (field !== undefined && (typeof field !== "string" || !names.includes(field))) throw fail(`check ${name} of ${id} points at ${String(field)}, which is not a field of ${id}`);
+      entries.push({ kind: "check", model: id, name, uses, batch, ...(typeof field === "string" ? { field } : {}) });
+      out.push(logic<Fields>(name, { function: functionFor(id, "check", name), depends: uses }, message));
+    }
+  }
+  return out;
+}
+
+// ── actions ──
+
+const DEFAULT_RECORDS: RecordsMode = "many";
+
+function actionsOf(id: string, names: readonly string[], actions: { readonly [name: string]: unknown }, entries: EntryJson[]): ReturnType<typeof action>[] {
+  const module = id.slice(0, id.indexOf(":"));
+  return Object.entries(actions).map(([name, raw]) => {
+    requireSnake(`action of ${id}`, name);
+    // Each option read once: what is checked is what is recorded.
+    const { run, batch: batchFn, uses: usesLambda, writes: writesList, params: args, label, help, ai, records, roles, when: whenLambda } = raw as ActionBase<unknown, ChainFields> & {
+      readonly run?: unknown;
+      readonly batch?: unknown;
+    };
+    const batch = batchFn !== undefined;
+    if ((run === undefined) === (batchFn === undefined)) throw fail(`action ${name} of ${id} needs exactly one of run and batch`);
+    if (typeof (batch ? batchFn : run) !== "function") throw fail(`action ${name} of ${id}: ${batch ? "batch" : "run"} is not a function`);
+    const uses = usesLambda === undefined ? [] : recordPaths(`action ${name} of ${id}`, usesLambda, names);
+    const writes = writesList === undefined ? undefined : writesOf(`action ${name} of ${id}`, writesList, names);
+    entries.push({ kind: "action", model: id, name, uses, batch, ...(writes === undefined ? {} : { writes }) });
+    const params: { [arg: string]: FieldDef } = {};
+    for (const [arg, chain] of Object.entries(args ?? {})) {
+      if (!isChain(chain)) throw fail(`argument ${arg} of action ${name} of ${id} is not a field chain`);
+      params[arg] = chainDef(`action ${name} of ${id}`, arg, chain);
+    }
+    const built = action<Fields>({
+      name,
+      label,
+      help,
+      function: functionFor(id, "action", name),
+      ai,
+      records: records ?? DEFAULT_RECORDS,
+      ...(roles === undefined ? {} : { roles: roles.map((r) => roleId(module, r)) }),
+      ...(uses.length > 0 ? { reads: uses } : {}),
+      ...(Object.keys(params).length > 0 ? { params } : {}),
+    });
+    const when = whenLambda === undefined ? undefined : recordCondition(`when of action ${name} of ${id}`, whenLambda, names);
+    if (when === undefined && writes === undefined) return built;
+    return { json: { ...built.json, ...(when === undefined ? {} : { when }), ...(writes === undefined ? {} : { writes }) } };
+  });
+}
+
+function suggestions(id: string, names: readonly string[], suggest: { readonly [name: string]: unknown }, entries: EntryJson[]): void {
+  for (const [name, raw] of Object.entries(suggest)) {
+    if (!names.includes(name)) throw fail(`suggest.${name} of ${id} names no field of ${id}`);
+    const { uses, get } = raw as { readonly uses?: unknown; readonly get?: unknown };
+    if (typeof get !== "function") throw fail(`suggest.${name} of ${id} has no get`);
+    entries.push({ kind: "suggest", model: id, name, uses: recordPaths(`suggest.${name} of ${id}`, uses, names) });
+  }
+}
+
+// ── display, order, capabilities ──
+
+const ORDER_TERM = /^([a-z][a-z0-9_]*)(?:\s+(asc|desc))?$/;
+
+function orderTerms(id: string, order: string): { field: string; desc?: boolean }[] {
+  return order.split(",").map((part) => {
+    const match = ORDER_TERM.exec(part.trim());
+    if (match === null || match[1] === undefined) throw fail(`order of ${id} has the term ${JSON.stringify(part.trim())}`, 'write "field", "field asc" or "field desc", joined by commas: "ordered_at desc, number"');
+    return match[2] === "desc" ? { field: match[1], desc: true } : { field: match[1] };
+  });
+}
+
+/** A section as the recorders read it, whatever model it was typed against. */
+interface LooseCaps {
+  readonly history?: boolean;
+  readonly timeline?: boolean;
+  readonly search?: readonly string[];
+  readonly embed?: readonly string[];
+  readonly files?: boolean;
+  readonly analytics?: boolean;
+  readonly immutableWhen?: unknown;
+}
+
+interface LooseAccess {
+  readonly can?: { readonly [role: string]: OpList };
+  readonly rules?: { readonly [name: string]: { readonly roles?: readonly string[]; readonly restrict?: true; readonly ops?: OpList; readonly where: unknown } };
+  readonly follow?: string;
+  readonly fields?: unknown;
+}
+
+function capabilities(id: string, names: readonly string[], caps: LooseCaps): NonNullable<ModelOptions<Fields>["capabilities"]> {
+  // Each option read once: what is checked is what is recorded.
+  const { history, timeline, search, embed, files, analytics, immutableWhen } = caps;
+  const immutable = immutableWhen === undefined ? undefined : recordCondition(`immutableWhen of ${id}`, immutableWhen, names);
+  return {
+    ...(history === undefined ? {} : { history }),
+    ...(timeline === undefined ? {} : { timeline }),
+    ...(search === undefined ? {} : { search }),
+    ...(embed === undefined ? {} : { embed: embed as readonly never[] }),
+    ...(files === undefined ? {} : { files }),
+    ...(analytics === undefined ? {} : { analytics }),
+    ...(immutable === undefined ? {} : { immutableWhen: { ast: immutable } }),
+  };
+}
+
+// ── access ──
+
+const OPS: readonly OpName[] = ["read", "create", "update", "delete"];
+
+/** `user` is this module's role `<module>:user`; an id with a colon is used as given. */
+function roleId(module: string, role: string): string {
+  const id = role.includes(":") ? role : `${module}:${role}`;
+  requireModelId("role", id);
+  return id;
+}
+
+function opsJson(what: string, ops: OpList | undefined): RuleOpsJson {
+  const list: readonly OpName[] = ops === undefined || ops === "all" ? OPS : ops;
+  if (typeof list !== "object" || list.length === 0) throw fail(`${what} allows no operation`, 'list operations: ["read", "update"], or "all"');
+  const json: { -readonly [K in OpName]?: true } = {};
+  for (const op of list) {
+    if (!OPS.includes(op)) throw fail(`${what} names the operation ${JSON.stringify(op)}`, `use ${OPS.join(", ")} or "all"`);
+    if (json[op] === true) throw fail(`${what} names ${op} twice`);
+    json[op] = true;
+  }
+  // Rust field order, as the engine writes it.
+  return Object.fromEntries(OPS.filter((op) => json[op] === true).map((op) => [op, true])) as RuleOpsJson;
+}
+
+/**
+ * The model access entries and record rules of an `access` section. `module` is the declaring module;
+ * an extension does not know its own, so its roles are full ids (`sales:user`).
+ */
+function accessOf(module: string, id: string, names: readonly string[] | undefined, access: LooseAccess | undefined, owned: boolean): { access: ModelAccessJson[]; rules: RecordRuleJson[] } {
+  if (access === undefined) return { access: [], rules: [] };
+  sectionsOnly(`access of ${id}`, access, owned ? ["can", "rules", "follow", "fields"] : ["can", "rules", "fields"]);
+  if (access.fields !== undefined) {
+    throw new DefinitionError(`access.fields of ${id}: field-level access is not in the manifest yet`, "remove access.fields; keep personal or restricted values in a model of their own with its own rules", CODES.notYet);
+  }
+  const role = (r: string): string => {
+    if (module === "" && !r.includes(":")) throw fail(`access of the extension of ${id} names the role ${JSON.stringify(r)}`, `name roles of an extension by id: "<module>:${r}"`);
+    return roleId(module, r);
+  };
+  const entries = Object.entries(access.can ?? {}).map(([r, ops]): ModelAccessJson => ({ model: id, role: role(r), ...opsJson(`access.can.${r} of ${id}`, ops) }));
+  const rules = Object.entries(access.rules ?? {}).map(([name, rule]): RecordRuleJson => {
+    requireSnake(`rule of ${id}`, name);
+    const what = `rule ${name} of ${id}`;
+    // Each option read once: what is checked is what is recorded.
+    const { roles: named, restrict, where, ops: opList } = rule;
+    const roles = (named ?? []).map(role);
+    if (restrict === true && roles.length > 0) throw fail(`${what} both restricts and names roles`, "a restrict rule applies to every role: drop roles, or drop restrict to grant rows to the roles");
+    if (restrict !== true && roles.length === 0) throw fail(`${what} names no roles`, "grant rows to roles (roles: [\"user\"]) or restrict every role (restrict: true)");
+    const filter: FilterJson = recordCondition(what, where, names);
+    const ops = opsJson(what, opList);
+    return roles.length > 0 ? { name, model: id, roles, filter, ops } : { name, model: id, filter, ops };
+  });
+  return { access: entries, rules };
+}
+
+// ── Action writes (owner, 2026-11-25) ──
+
+/** `writes` of an action, sorted: field names of its model, each once. */
+function writesOf(what: string, writes: unknown, names: readonly string[]): string[] {
+  if (!Array.isArray(writes)) throw fail(`writes of ${what} is not a list of field names`, 'list the fields it sets: writes: ["state", "cancel_reason"]');
+  // An empty list would read as "sets nothing" here and as "not declared" in the manifest: refused.
+  if (writes.length === 0) throw fail(`writes of ${what} is empty`, 'list the fields it sets, or leave writes out when it sets none of the records\' fields');
+  const out = new Set<string>();
+  for (const name of writes as unknown[]) {
+    if (typeof name !== "string" || !names.includes(name)) {
+      throw fail(`writes of ${what} names ${JSON.stringify(name)}, which is not a field of the model`, `use one of ${names.join(", ")}`);
+    }
+    if (out.has(name)) throw fail(`writes of ${what} names ${name} twice`, "list each field once");
+    out.add(name);
+  }
+  return [...out].sort();
+}

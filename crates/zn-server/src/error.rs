@@ -59,6 +59,7 @@ pub mod code {
     pub const NOT_A_USER: &str = "ZN-H425";
     pub const INTERNAL: &str = "ZN-H499";
     pub const TENANT_HELD: &str = "ZN-H426";
+    pub const NOT_APPLICABLE: &str = "ZN-H427";
     pub const BUSY: &str = "ZN-H452";
     pub const SLOW: &str = "ZN-H453";
     pub const LOCKED: &str = "ZN-H454";

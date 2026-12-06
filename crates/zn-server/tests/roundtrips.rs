@@ -399,6 +399,16 @@ fn record_cases(id: i64, first: i64, version: &Json, lines: &[(&str, &str, &str)
             "actions/confirm",
             json!({ "ids": [first] }),
         ),
+        // The same with a `when`: checked in the statement that checks access, then in the batch
+        // load that also locks the record (`FOR NO KEY UPDATE`) and in the update's filter, so it
+        // costs nothing on success.
+        post(
+            "confirm one quotation (an action with when)",
+            ACTION,
+            budget(8, 7),
+            "actions/confirm_draft",
+            json!({ "ids": [id] }),
+        ),
     ]);
     cases
 }

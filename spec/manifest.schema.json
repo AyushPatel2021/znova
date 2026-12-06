@@ -67,7 +67,8 @@
         "display": { "type": "string" },
         "capabilities": { "$ref": "#/$defs/capabilities" },
         "constraints": { "type": "array", "items": { "$ref": "#/$defs/constraint" } },
-        "actions": { "type": "array", "items": { "$ref": "#/$defs/action" } }
+        "actions": { "type": "array", "items": { "$ref": "#/$defs/action" } },
+        "follow": { "description": "A ref field of the model: a row is readable when the row it points at is, and writable when that row is updatable (access.follow).", "$ref": "#/$defs/snake" }
       }
     },
     "extension": {
@@ -77,7 +78,8 @@
       "additionalProperties": false,
       "properties": {
         "target": { "$ref": "#/$defs/qualified" },
-        "fields": { "type": "array", "items": { "$ref": "#/$defs/field" } }
+        "fields": { "type": "array", "items": { "$ref": "#/$defs/field" } },
+        "disable": { "description": "Logic constraints of the target this module switches off, by name, sorted.", "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/snake" } }
       }
     },
     "field": {
@@ -201,8 +203,31 @@
       "properties": {
         "function": { "description": "Exported function of the module's logic; takes the whole batch.", "type": "string", "minLength": 1 },
         "depends": { "description": "Field paths whose change triggers recomputation.", "$ref": "#/$defs/names" },
-        "store": { "type": "boolean" }
+        "store": { "type": "boolean" },
+        "formula": { "description": "A formula compute's recorded expression (decimal arithmetic on fields, sums over relations); function is the bundle's evaluation of it.", "$ref": "#/$defs/formula" }
       }
+    },
+    "formula": {
+      "oneOf": [
+        { "type": "object", "required": ["field"], "additionalProperties": false, "properties": { "field": { "type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$" } } },
+        { "type": "object", "required": ["value"], "additionalProperties": false, "properties": { "value": { "type": "string", "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$" } } },
+        {
+          "type": "object",
+          "required": ["op", "args"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["add", "sub", "mul", "div", "round"] },
+            "args": { "type": "array", "minItems": 1, "maxItems": 2, "items": { "$ref": "#/$defs/formula" } },
+            "scale": { "type": "integer", "minimum": 0, "maximum": 16383 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["op", "path", "of"],
+          "additionalProperties": false,
+          "properties": { "op": { "const": "sum" }, "path": { "type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$" }, "of": { "$ref": "#/$defs/formula" } }
+        }
+      ]
     },
     "order_term": {
       "type": "object",
@@ -281,7 +306,9 @@
         "records": { "description": "How many records it runs on; none is a model-level action with an empty batch.", "enum": ["one", "many", "none"] },
         "roles": { "description": "Any one of them may run it; empty means every role that reads the model.", "type": "array", "items": { "$ref": "#/$defs/qualified" } },
         "reads": { "description": "Field paths loaded into the batch besides id.", "$ref": "#/$defs/names" },
-        "params": { "description": "Arguments the caller gives, in display order; checked like field values and passed as params.args.", "type": "array", "items": { "$ref": "#/$defs/param" } }
+        "params": { "description": "Arguments the caller gives, in display order; checked like field values and passed as params.args.", "type": "array", "items": { "$ref": "#/$defs/param" } },
+        "when": { "description": "The records the action applies to; the action is refused when a record of the batch does not match.", "$ref": "filter-ast.schema.json" },
+        "writes": { "description": "The fields of the model the action sets, sorted; it may set no other on the model's records. Left out when not declared, never empty.", "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 }
       }
     },
     "param": {
@@ -300,7 +327,7 @@
       }
     },
     "logic": {
-      "description": "The module's logic bundle, written by the build from logic/*.ts.",
+      "description": "The module's logic bundle, written by the build from lib/*.ts, the model files written with model() and extend(), logic/*.ts and the generated glue.",
       "type": "object",
       "required": ["file", "sha256", "exports", "files"],
       "additionalProperties": false,
@@ -317,7 +344,7 @@
             "required": ["path", "line"],
             "additionalProperties": false,
             "properties": {
-              "path": { "description": "logic/<file>.ts, or @znova/sdk/<library> for an SDK library inlined into the bundle.", "type": "string", "pattern": "^(logic/[a-z][a-z0-9]*(_[a-z0-9]+)*\\.ts|@znova/sdk/[a-z][a-z0-9]*(_[a-z0-9]+)*)$" },
+              "path": { "description": "logic/<file>.ts, models/<file>.ts, lib/<file>.ts, lib/<file>.server.ts (server-only helpers), or @znova/sdk/<library> for an SDK library inlined into the bundle (@znova/sdk/glue: the generated glue).", "type": "string", "pattern": "^((logic|models|lib)/[a-z][a-z0-9]*(_[a-z0-9]+)*\\.ts|lib/[a-z][a-z0-9]*(_[a-z0-9]+)*\\.server\\.ts|@znova/sdk/[a-z][a-z0-9]*(_[a-z0-9]+)*)$" },
               "line": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
             }
           }

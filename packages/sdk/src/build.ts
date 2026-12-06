@@ -13,13 +13,16 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 
-import type { Bundle } from "./bundle.ts";
+import { readBehaviour } from "./behaviour.ts";
+import { type Bundle, GLUE_PATH } from "./bundle.ts";
 import { keptByDisabled, ownerKey, requireNoDisabledReferences } from "./disabled.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 import { type Decisions, EMPTY_LOCK, type Lockfile, own, parseLock, reconcile } from "./lock.ts";
 import { requireDisabledFiles, requireModelFiles } from "./load.ts";
 import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
-import { evaluateInSandbox } from "./sandbox.ts";
+import { glue, visibleFields } from "./glue.ts";
+import { buildLimits, evaluateInSandbox, type SandboxResult } from "./sandbox.ts";
+import type { DefinitionLimits } from "./snapshot.ts";
 import { checkManifest, currentOf, functionReferences, type LogicResult, numberTemplate, readLogic, readTemplate } from "./template.ts";
 
 export interface BuildOptions {
@@ -30,6 +33,8 @@ export interface BuildOptions {
   readonly frozen?: boolean;
   /** Folders holding other modules; default: the module's parent folder, then `ZN_MODULE_PATH`. */
   readonly modulePath?: readonly string[];
+  /** Limits on each definition; default: `ZN_BUILD_DEFINITION_DEPTH` / `ZN_BUILD_DEFINITION_NODES`, then 64 and 100,000. */
+  readonly definitionLimits?: Partial<DefinitionLimits>;
 }
 
 export interface BuildResult {
@@ -51,7 +56,8 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
   if (options.frozen === true && (decisions.renames.size > 0 || decisions.retires.size > 0)) {
     throw new DefinitionError("--rename and --retire change the lockfile and cannot be combined with --frozen", undefined, CODES.badDecision);
   }
-  const evaluated = await evaluateInSandbox(dir);
+  const modulePath = options.modulePath ?? defaultModulePath(dir);
+  const evaluated = await evaluateInSandbox(dir, (reported) => glueOf(dir, reported, modulePath), buildLimits(options.definitionLimits));
   const template = readTemplate(evaluated.template);
   const logic = sameBundle(readLogic(evaluated.logic), evaluated.bundle);
   // The parent is the trust boundary: the files must exist in the real folder, not only in the copy.
@@ -59,7 +65,6 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
   requireModelFiles(dir, template);
   const lockPath = join(dir, "schema.lock.json");
   const before = existsSync(lockPath) ? readFileSync(lockPath, "utf8") : undefined;
-  const modulePath = options.modulePath ?? defaultModulePath(dir);
   const owners = ownerKeys(
     dir,
     template.extensions.map((e) => e.target),
@@ -82,7 +87,9 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
     );
   }
   const numbered = numberTemplate(template, lock, owners);
-  requireNoDisabledReferences(numbered, template.disabled, kept);
+  // Paths through a dependency's relations reach a disabled extension's field too: read their manifests.
+  const dependencies = template.disabled.length === 0 ? [] : dependencyManifests(dir, template.depends, modulePath);
+  requireNoDisabledReferences(numbered, template.disabled, kept, dependencies);
   requireExports(numbered, logic);
   const manifest: ManifestJson =
     logic === undefined
@@ -155,15 +162,48 @@ export function toJson(value: unknown): string {
 }
 
 /**
+ * The generated glue of what the sandbox reported (checked here: template and behaviour are untrusted),
+ * its shapes resolved against the module's own template and its dependencies' built manifests.
+ */
+function glueOf(dir: string, reported: SandboxResult, modulePath: readonly string[]): string {
+  const behaviour = readBehaviour(reported.behaviour);
+  if (behaviour.entries.length === 0) return "";
+  const template = readTemplate(reported.template);
+  return glue(template.json, behaviour, visibleFields(template.json, dependencyManifests(dir, template.depends, modulePath)));
+}
+
+/** The built `dist/manifest.json` of each module in `depends`, from the module path (the first copy found). */
+function dependencyManifests(dir: string, depends: readonly string[], modulePath: readonly string[]): ManifestJson[] {
+  const folders = [...new Set(modulePath.map((p) => resolve(dir, p)))];
+  return depends.map((name) => {
+    const path = folders.map((f) => join(f, name, "dist", "manifest.json")).find((p) => existsSync(p));
+    if (path === undefined) {
+      throw new DefinitionError(`no dist/manifest.json for module ${name} in ${folders.join(", ")}`, `build ${name} first: its fields type the paths this module's model files use`, CODES.ownerUnknown);
+    }
+    return JSON.parse(readFileSync(path, "utf8")) as ManifestJson;
+  });
+}
+
+/** The bundle text before the generated glue (the sandbox evaluated a stand-in of it). */
+function beforeGlue(text: string, files: readonly { readonly path: string; readonly line: number }[]): string {
+  const at = files.find((f) => f.path === GLUE_PATH)?.line;
+  if (at === undefined) return text;
+  let offset = 0;
+  for (let line = 1; line < at; line += 1) offset = text.indexOf("\n", offset) + 1;
+  return text.slice(0, offset);
+}
+
+/**
  * The sandbox's logic report, accepted only when its text and files are exactly the bundle this process
- * built from the same copy: module code in the sandbox can shape what it reports, so the text written
- * to `dist/logic.js` always comes from the files, and only the exports come from the evaluation.
+ * built from the same copy (up to the glue, whose real text only this process writes): module code in
+ * the sandbox can shape what it reports, so the text written to `dist/logic.js` always comes from the
+ * files and the checked behaviour, and only the exports come from the evaluation.
  */
 function sameBundle(reported: LogicResult | undefined, own: Bundle | undefined): LogicResult | undefined {
   const same =
     reported === undefined
       ? own === undefined
-      : own !== undefined && reported.text === own.text && JSON.stringify(reported.files) === JSON.stringify(own.files);
+      : own !== undefined && beforeGlue(reported.text, reported.files) === beforeGlue(own.text, own.files) && JSON.stringify(reported.files) === JSON.stringify(own.files);
   if (!same) {
     throw new DefinitionError("the sandbox reported a logic bundle that differs from the files in logic/", "a definition changed what the build reports; remove the code that does it", CODES.evaluation);
   }

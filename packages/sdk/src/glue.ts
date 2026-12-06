@@ -1,0 +1,194 @@
+// The generated end of a logic bundle (decisions 4 "Module authoring"): one exported batch function per
+// section entry of the module's model files, named as the manifest names it (`behaviour.ts`
+// `functionName`), each a call into `@znova/sdk/records` with the entry's function and the shape of
+// what it reads, resolved against the compiled manifests the module can see.
+//
+//   const __znS = [{"lines":{"k":"children","s":{"amount":{"k":"decimal"}}}}, {"k":"money"}];
+//   export function sales$order$compute$total(batch, params) {
+//     const e = __znRuntime.definition("sales:order").computes.total;
+//     return __znRecords.compute((r) => e.get(r), "total", __znS[1], __znS[0], batch);
+//   }
+//
+// The text is built here from checked data only (names matched against the grammars, everything else
+// through JSON.stringify), so module code never shapes what the glue does.
+
+import { type BehaviourJson, type EntryJson, functionName } from "./behaviour.ts";
+import { CODES, DefinitionError } from "./errors.ts";
+import { formulaPaths } from "./formula.ts";
+import type { FieldJson, ManifestJson } from "./manifest.ts";
+import type { Col, Shape } from "./records.ts";
+
+/** The fields of every model one module can see, by model id: its own, and its direct dependencies'. */
+export type Visible = ReadonlyMap<string, ReadonlyMap<string, FieldJson>>;
+
+/** What `manifest` (the module's) and `depends` (its direct dependencies' manifests) let it see. */
+export function visibleFields(manifest: ManifestJson, depends: readonly ManifestJson[]): Visible {
+  const out = new Map<string, Map<string, FieldJson>>();
+  const add = (model: string, fields: readonly FieldJson[]): void => {
+    const known = out.get(model) ?? new Map<string, FieldJson>();
+    for (const field of fields) known.set(field.name, field);
+    out.set(model, known);
+  };
+  for (const m of [...depends, manifest]) {
+    for (const model of m.models ?? []) add(model.id, model.fields);
+    for (const ext of m.extensions ?? []) add(ext.target, ext.fields);
+  }
+  return out;
+}
+
+const fail = (reason: string, fix?: string): DefinitionError => new DefinitionError(reason, fix, CODES.paths);
+
+function field(visible: Visible, model: string, name: string, path: string): FieldJson {
+  const found = visible.get(model)?.get(name);
+  if (found === undefined) {
+    const known = [...(visible.get(model)?.keys() ?? [])];
+    throw fail(`${path}: ${model} has no field ${name} this module can see`, known.length > 0 ? `use one of ${known.join(", ")}` : `add ${model.slice(0, model.indexOf(":"))} to depends`);
+  }
+  if (found.type.kind === "file") throw fail(`${path}: ${model}.${name} is a file, which logic never receives`);
+  return found;
+}
+
+function colOf(f: FieldJson, sub?: Shape, writes = false, absent?: readonly string[]): Col {
+  const type = f.type;
+  const target = "target" in type ? type.target : undefined;
+  const col: { k: Col["k"]; s?: Shape; w?: true; t?: string; inv?: string; a?: readonly string[] } = { k: type.kind as Col["k"] };
+  if (sub !== undefined) col.s = sub;
+  if (absent !== undefined && absent.length > 0) col.a = absent;
+  if (writes) {
+    if (f.compute === undefined) col.w = true;
+    if (target !== undefined) col.t = target;
+    if (type.kind === "children") col.inv = type.inverse;
+  }
+  return col;
+}
+
+/**
+ * The shape of `paths` on `model`: each path's fields with their kinds, relations nesting, and on each
+ * relation the target's fields the module sees that the paths leave out (`Col.a`: reading one throws).
+ */
+export function shapeOf(visible: Visible, model: string, paths: readonly string[], what: string): Shape {
+  const tree = new Map<string, string[]>();
+  for (const path of paths) {
+    const [head = "", ...rest] = path.split(".");
+    if (head === "id" && rest.length === 0) continue;
+    const list = tree.get(head) ?? [];
+    if (rest.length > 0) list.push(rest.join("."));
+    tree.set(head, list);
+  }
+  const shape: Record<string, Col> = {};
+  for (const [name, rest] of tree) {
+    const f = field(visible, model, name, `${what} uses ${name}`);
+    const type = f.type;
+    const target = type.kind === "ref" || type.kind === "ref_many" || type.kind === "children" ? type.target : undefined;
+    if (rest.length === 0) {
+      shape[name] = target === undefined ? colOf(f) : colOf(f, undefined, false, absentFrom(visible, target, {}));
+    } else if (target !== undefined) {
+      const sub = shapeOf(visible, target, rest, `${what} (through ${name})`);
+      shape[name] = colOf(f, sub, false, absentFrom(visible, target, sub));
+    } else {
+      throw fail(`${what} uses ${name}.${rest[0] ?? ""}, but ${model}.${name} is a ${type.kind}, not a relation`);
+    }
+  }
+  return shape;
+}
+
+/** The fields an action may write on `model` (its own fields), with their kinds and flags. */
+function writable(visible: Visible, model: string): Shape {
+  const shape: Record<string, Col> = {};
+  for (const f of visible.get(model)?.values() ?? []) {
+    if (f.type.kind !== "file") shape[f.name] = colOf(f, undefined, true);
+  }
+  return shape;
+}
+
+/** The constraint message of a logic check, from the template. */
+function message(manifest: ManifestJson, model: string, name: string): string {
+  const found = manifest.models?.find((m) => m.id === model)?.constraints?.find((c) => c.name === name);
+  if (found === undefined) throw new DefinitionError(`the template has no check ${name} on ${model}`, undefined, CODES.evaluation);
+  return found.message;
+}
+
+const SECTION: Readonly<Record<EntryJson["kind"], string>> = { compute: "computes", formula: "computes", default: "defaults", check: "checks", action: "actions", suggest: "suggest" };
+
+/**
+ * The glue of `behaviour` for module `manifest` (its template), its fields resolved through `visible`;
+ * empty when the module has no entries.
+ */
+export function glue(manifest: ManifestJson, behaviour: BehaviourJson, visible: Visible): string {
+  if (behaviour.entries.length === 0) return "";
+  const data: unknown[] = [];
+  const at = (value: unknown): number => {
+    data.push(value);
+    return data.length - 1;
+  };
+  const fns: string[] = [];
+  for (const entry of behaviour.entries) {
+    const fn = functionName(entry);
+    const model = JSON.stringify(entry.model);
+    const name = JSON.stringify(entry.name);
+    const what = `${SECTION[entry.kind]}.${entry.name} of ${entry.model}`;
+    const def = `__znRuntime.definition(${model})[${JSON.stringify(SECTION[entry.kind])}][${name}]`;
+    switch (entry.kind) {
+      case "compute": {
+        const out = at(colOf(field(visible, entry.model, entry.name, what)));
+        const shape = shapeOf(visible, entry.model, entry.uses, what);
+        const [s, a] = [at(shape), at(absentFrom(visible, entry.model, shape))];
+        fns.push(`export function ${fn}(batch) {\n  const e = ${def};\n  return __znRecords.compute((r) => e.get(r), ${name}, __znS[${out}], __znS[${s}], batch, __znS[${a}]);\n}`);
+        break;
+      }
+      case "formula": {
+        const out = at(colOf(field(visible, entry.model, entry.name, what)));
+        const paths = formulaPaths(entry.formula);
+        const shape = at(shapeOf(visible, entry.model, paths, what));
+        const ast = at(entry.formula);
+        fns.push(`export function ${fn}(batch) {\n  return __znRecords.formula(__znS[${ast}], ${name}, __znS[${out}], __znS[${shape}], batch, __znDecimal);\n}`);
+        break;
+      }
+      case "default": {
+        const out = at(colOf(field(visible, entry.model, entry.name, what)));
+        fns.push(`export function ${fn}(batch, params) {\n  const e = ${def};\n  return __znRecords.defaults((c) => e.get(c), ${name}, __znS[${out}], batch, params);\n}`);
+        break;
+      }
+      case "check": {
+        const shape = shapeOf(visible, entry.model, entry.uses, what);
+        const [s, a] = [at(shape), at(absentFrom(visible, entry.model, shape))];
+        const text = JSON.stringify(message(manifest, entry.model, entry.name));
+        const pointer = entry.field === undefined ? "undefined" : JSON.stringify(entry.field);
+        const call = entry.batch ? `__znRecords.checkBatch((rs, c) => e.batch(rs, c)` : `__znRecords.check((r, c) => e.test(r, c)`;
+        fns.push(`export function ${fn}(batch, params) {\n  const e = ${def};\n  return ${call}, ${text}, ${pointer}, __znS[${s}], batch, params, __znS[${a}]);\n}`);
+        break;
+      }
+      case "action": {
+        const reads = at(shapeOf(visible, entry.model, entry.uses, what));
+        const fields = at(writable(visible, entry.model));
+        const run = entry.batch ? "(rs, c) => e.batch(rs, c)" : "(r, c) => e.run(r, c)";
+        const writes = entry.writes === undefined ? "" : `, __znS[${at(entry.writes)}]`;
+        fns.push(`export function ${fn}(batch, params) {\n  const e = ${def};\n  return __znRecords.action(${run}, ${String(entry.batch)}, ${model}, __znS[${reads}], __znS[${fields}], batch, params${writes});\n}`);
+        break;
+      }
+      case "suggest": {
+        const shape = shapeOf(visible, entry.model, entry.uses, what);
+        const [s, a] = [at(shape), at(absentFrom(visible, entry.model, shape))];
+        fns.push(`export function ${fn}(batch) {\n  const e = ${def};\n  return __znRecords.suggest((r) => e.get(r), __znS[${s}], batch, __znS[${a}]);\n}`);
+        break;
+      }
+    }
+  }
+  return `const __znS = ${JSON.stringify(data)};\n${fns.join("\n")}\n`;
+}
+
+
+/**
+ * The glue's exported names with empty bodies that name the same holders, so the evaluated bundle has
+ * the real glue's exports and preludes; `glue.ts` writes the bodies in the parent.
+ */
+export function glueStandIn(entries: readonly EntryJson[]): string {
+  if (entries.length === 0) return "";
+  const fns = entries.map((e) => `export function ${functionName(e)}() { return ${e.kind === "formula" ? "__znDecimal" : "__znRecords"}; }`);
+  return `const __znS = [];\n${fns.join("\n")}\n`;
+}
+
+/** The fields of `model` the module sees that `shape` leaves out: reading one in a record throws ZN-M052. */
+function absentFrom(visible: Visible, model: string, shape: Shape): string[] {
+  return [...(visible.get(model)?.keys() ?? [])].filter((name) => !Object.hasOwn(shape, name)).sort();
+}

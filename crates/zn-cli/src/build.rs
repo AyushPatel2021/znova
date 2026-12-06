@@ -79,5 +79,23 @@ mod tests {
         let (status, _, err) = zn(&["build"], &dir, &[]);
         assert_eq!(status, 1);
         assert!(err.starts_with("ZN-C704"), "{err}");
+        // zn-build's limits on each definition reach the sandbox through zn: base holds more than
+        // 5 values in a definition, and a depth above the stack-safe maximum is refused.
+        let mut limited = vars.clone();
+        limited.push(("ZN_BUILD_DEFINITION_NODES", "5"));
+        let (status, out, err) = zn(&["build", "modules/base", "--frozen"], s.path(), &limited);
+        assert_ne!(status, 0, "{out}");
+        assert!(
+            err.contains("ZN-M036") && err.contains("holds more than 5 values"),
+            "{err}"
+        );
+        let mut limited = vars.clone();
+        limited.push(("ZN_BUILD_DEFINITION_DEPTH", "1001"));
+        let (status, out, err) = zn(&["build", "modules/base", "--frozen"], s.path(), &limited);
+        assert_ne!(status, 0, "{out}");
+        assert!(
+            err.contains("ZN-M036: ZN_BUILD_DEFINITION_DEPTH is \"1001\""),
+            "{err}"
+        );
     }
 }

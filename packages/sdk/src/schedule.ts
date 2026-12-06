@@ -13,6 +13,8 @@
 // empty batch. The function returns a write set (`{ ops, messages? }`), applied as `runAs`.
 
 import { DefinitionError, requireFunction, requireModelId, requireSnake, requireText } from "./errors.ts";
+import { isCondition } from "./condition.ts";
+import { isSealed, plainCopy, sealed } from "./snapshot.ts";
 import type { AnyFields } from "./fields.ts";
 import type { Filter, Path } from "./filter.ts";
 import type { ScheduleJson } from "./manifest.ts";
@@ -88,7 +90,9 @@ export function requireCron(what: string, cron: string): void {
 }
 
 /** Logic the framework runs on a timetable, as a background job under `runAs`. */
-export function defineSchedule<F extends AnyFields>(def: ScheduleDef<F>): Schedule {
+export function defineSchedule<F extends AnyFields>(input: ScheduleDef<F>): Schedule {
+  // One plain copy (`snapshot.ts`); the model and a recorded condition are the SDK's own, kept as they are.
+  const def = plainCopy(input, "a schedule definition", { functions: "drop", keep: (v) => isSealed(v) || isCondition(v) }) as ScheduleDef<F>;
   requireSnake("schedule name", def.name);
   if (def.name.length > MAX_SCHEDULE_NAME) {
     throw new DefinitionError(`schedule name ${JSON.stringify(def.name)} is ${def.name.length} characters long, more than ${MAX_SCHEDULE_NAME}`, "choose a schedule name of a few words");
@@ -104,7 +108,7 @@ export function defineSchedule<F extends AnyFields>(def: ScheduleDef<F>): Schedu
   if (def.model === undefined && (def.filter !== undefined || reads.length > 0)) {
     throw new DefinitionError(`schedule ${def.name} has a filter or reads but no model`, "name the model whose records it reads, or remove filter and reads");
   }
-  return {
+  return sealed({
     kind: "schedule",
     json: {
       name: def.name,
@@ -117,5 +121,5 @@ export function defineSchedule<F extends AnyFields>(def: ScheduleDef<F>): Schedu
       ...(def.filter !== undefined ? { filter: def.filter.ast } : {}),
       ...(reads.length > 0 ? { reads } : {}),
     },
-  };
+  }, `schedule ${def.name}`);
 }

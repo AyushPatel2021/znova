@@ -110,11 +110,24 @@
           },
           "readonly": true,
           "compute": {
-            "function": "orderTotal",
+            "function": "sales$order$compute$total",
             "depends": [
               "lines.amount"
             ],
-            "store": true
+            "store": true,
+            "formula": {
+              "op": "round",
+              "args": [
+                {
+                  "op": "sum",
+                  "path": "lines",
+                  "of": {
+                    "field": "amount"
+                  }
+                }
+              ],
+              "scale": 2
+            }
           }
         },
         {
@@ -157,7 +170,7 @@
             "kind": "date"
           },
           "pii": false,
-          "default_function": "quoteDate"
+          "default_function": "sales$order$default$quoted_on"
         }
       ],
       "order": [
@@ -199,7 +212,7 @@
         {
           "kind": "logic",
           "name": "within_credit_limit",
-          "function": "withinCreditLimit",
+          "function": "sales$order$check$within_credit_limit",
           "depends": [
             "total",
             "customer.credit_limit"
@@ -212,7 +225,7 @@
           "name": "confirm",
           "label": "Confirm",
           "help": "Turns the selected quotations into confirmed orders",
-          "function": "confirmOrders",
+          "function": "sales$order$action$confirm",
           "ai": "confirm",
           "records": "many",
           "roles": [
@@ -221,13 +234,17 @@
           "reads": [
             "state",
             "number"
+          ],
+          "writes": [
+            "ordered_at",
+            "state"
           ]
         },
         {
           "name": "cancel",
           "label": "Cancel",
           "help": "Cancels the selected orders and records why",
-          "function": "cancelOrders",
+          "function": "sales$order$action$cancel",
           "ai": "confirm",
           "records": "many",
           "roles": [
@@ -248,6 +265,30 @@
               "required": true,
               "pii": false
             }
+          ],
+          "writes": [
+            "cancel_reason",
+            "state"
+          ]
+        },
+        {
+          "name": "reopen",
+          "label": "Back to quotation",
+          "help": "Puts the selected cancelled orders back to quotations and clears the reason",
+          "function": "sales$order$action$reopen",
+          "ai": "confirm",
+          "records": "many",
+          "roles": [
+            "sales:user"
+          ],
+          "when": [
+            "state",
+            "=",
+            "cancelled"
+          ],
+          "writes": [
+            "cancel_reason",
+            "state"
           ]
         }
       ]
@@ -316,12 +357,24 @@
           },
           "readonly": true,
           "compute": {
-            "function": "lineAmount",
+            "function": "sales$order_line$compute$amount",
             "depends": [
               "quantity",
               "price"
             ],
-            "store": true
+            "store": true,
+            "formula": {
+              "op": "mul",
+              "args": [
+                {
+                  "field": "quantity"
+                },
+                {
+                  "field": "price"
+                }
+              ],
+              "scale": 2
+            }
           }
         }
       ],
@@ -336,7 +389,8 @@
           ],
           "message": "The quantity must be above zero"
         }
-      ]
+      ],
+      "follow": "order"
     }
   ],
   "extensions": [
@@ -395,16 +449,16 @@
       "update": true
     },
     {
-      "model": "sales:order_line",
-      "role": "sales:user",
+      "model": "sales:order",
+      "role": "sales:manager",
       "read": true,
       "create": true,
       "update": true,
       "delete": true
     },
     {
-      "model": "sales:order",
-      "role": "sales:manager",
+      "model": "sales:order_line",
+      "role": "sales:user",
       "read": true,
       "create": true,
       "update": true,
@@ -491,15 +545,16 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "513b51a405c2226f1219d9ed26ecbd9445fb0e5150665f4c9ba15955470d2a14",
+    "sha256": "2368e5f738dfc613e017357242481879dc3128e292ace11187ea5120cefa4450",
     "exports": [
-      "cancelOrders",
-      "confirmOrders",
       "expireQuotations",
-      "lineAmount",
-      "orderTotal",
-      "quoteDate",
-      "withinCreditLimit"
+      "sales$order$action$cancel",
+      "sales$order$action$confirm",
+      "sales$order$action$reopen",
+      "sales$order$check$within_credit_limit",
+      "sales$order$compute$total",
+      "sales$order$default$quoted_on",
+      "sales$order_line$compute$amount"
     ],
     "files": [
       {
@@ -507,12 +562,28 @@
         "line": 1
       },
       {
-        "path": "logic/order.ts",
-        "line": 149
+        "path": "@znova/sdk/runtime",
+        "line": 163
       },
       {
-        "path": "logic/order_line.ts",
-        "line": 238
+        "path": "@znova/sdk/records",
+        "line": 220
+      },
+      {
+        "path": "models/contacts_contact.ts",
+        "line": 979
+      },
+      {
+        "path": "models/order.ts",
+        "line": 994
+      },
+      {
+        "path": "models/order_line.ts",
+        "line": 1129
+      },
+      {
+        "path": "@znova/sdk/glue",
+        "line": 1158
       }
     ]
   }

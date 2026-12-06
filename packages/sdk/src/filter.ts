@@ -142,7 +142,7 @@ function checkDate(expr: string): void {
 }
 
 /** The same rules the engine applies when it parses a filter, so a bad filter fails at definition time. */
-function checkCondition(path: string, op: string, value: ValueJson): ValueJson {
+export function checkCondition(path: string, op: string, value: ValueJson): ValueJson {
   if (!PATH.test(path)) {
     throw new DefinitionError(`malformed filter path ${JSON.stringify(path)}`, 'use field names joined by dots, e.g. "customer.name"');
   }

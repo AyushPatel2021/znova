@@ -191,14 +191,48 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    providers for the launcher, AI + MCP). In flight: step 0a contract (`feat/contract-0a`, about half
    done, paused until the authoring contract lands) and egress (PR #36, review fixes in). Owner answered
    O1-O7 on 2026-11-25 (decisions 4 "Platform choices"); secrets can start with the key file.
-5. Authoring contract (owner, 2026-11-25; decisions 4 "Module authoring" and "Views"): made first and
-   alone before more module work. One file per model with sections; `formula`/`get` computes;
-   assignments in actions recorded as write sets; the typed condition language; `follow`; `.vue` views
-   and `<patch>` with element ids. Then move modules/base and spec/examples, then the shipped-data
-   cycle fix (two passes inside one transaction for files that reference each other; required-both-ways
-   cycles refused). Benchmarks gate it (10,000-row batch through compute + check + action; a 1M-row
-   fan-out). Model access in each model file (owner, 2026-11-25); round-trip choices recorded in
-   decisions 4; batch D platform choices recorded in decisions 4 "Platform choices".
+5. Authoring contract (owner, 2026-11-25; decisions 4 "Module authoring" and "Views"): built on
+   `feat/authoring`, PR #40, under review (handoff in notes/handoff/authoring-contract.md). Codes
+   ZN-E230-E236, ZN-M047-M055, ZN-M092-M094 and ZN-H427. Built: one file per model with sections (SDK
+   `model()` / `extend()`, field chains, glue, the per-record runtime, the typed registry); modules/base
+   and every spec example moved to it; `formula`/`get` computes; the typed condition language, refusing
+   JavaScript operators (ZN-M048) and anything outside the recorded-lambda grammar
+   (`packages/sdk/src/grammar.ts`, ZN-M092: a helper's `===` or `?:` would record one branch); recording
+   interprets the parse (`interpret.ts`) and runs no module code, a module file may give `today`,
+   `always` and `never` no meaning but the SDK's (`shadow.ts`: every `.ts` file but tests read with
+   TypeScript's own parser, after Node's own type stripping, as an ES module, in a bounded child
+   process before the sandbox starts, which loads only the bytes whose SHA-256 the parent took;
+   rev40h, rev40i), the sandbox's result carries an HMAC under a per-run key and only `finish` can
+   exit, its Hmac is keyed before any module code runs and stream prototypes are frozen (rev40j),
+   definitions are fixed when made (checked and recorded from one plain-data copy that runs no module code, a snapshot the build reads, bounded in depth and size by settings (depth at most 1,000, stack safe; an array counted by its length before its keys are listed), and a best-effort freeze; rev40j, rev40k), and the Node pin is enforced at build
+   time (a version gate on `.nvmrc`'s Node plus a startup probe that every route to fd 3, the TCP
+   handle's too, is refused; rev40i, rev40j), every module file loads as a `.ts` ES
+   module (ZN-M094: no CommonJS, `.cts`, `.js`, test file), the loader's hooks (`hooks.ts`) fail closed
+   on the importer and compare only strings computed before module code runs (in-thread: off-thread
+   hooks need `--allow-worker`), the sandbox relies on `--frozen-intrinsics` plus `sealGlobals`
+   freezing every other global and constructor prototype (`URL`, `TextDecoder`, ...; rev40h), and the
+   SDK and the hooks use built-ins captured at load (`primordials.ts`); with the
+   SDK's conditions, formula values, dates and `me` values branded so nothing else is taken, the SDK
+   classes on the recording path frozen, conditions and formula values built only through private
+   factories (exported as types only) with deep-frozen ASTs, proxy values refused and list values
+   copied by index, and a formula field named like a formula value's member refused (ZN-M093);
+   `follow` (checked in the engine and on Postgres, the spec example's lines follow their order);
+   action `when` (ZN-H427), checked with the ids and then held by the batch load, which reads the
+   records with `when` and `FOR NO KEY UPDATE` (no statement more when `reads` names an own field,
+   one when it names none), so a record changed by another
+   request is waited for (at most the writers' `lock_timeout`, then `409 ZN-H454`) and refused, also for an action that writes only other records, and a
+   deleting action answers ZN-H427, never "not found"; action `writes` (ZN-E234/E235, enforced in the
+   runtime and the server; present it is never empty, so it cannot read as "any field"); reads outside
+   `uses` throw ZN-M052 at run time at any depth through relations; logic path lists bounded
+   (ZN-E236: at most 64 paths per `depends`/`reads` list, each at most 4 fields long); `zn test` on
+   model and lib files with `@znova/sdk/testing`; compute purity (ZN-M051); `zn new model` in the new
+   style; module loading on its own deadline (`Limits::load_cpu`). Benchmarks measured, not gated yet
+   (decisions 2.1, under load: per 10,000 records a formula 99 ms, a sum over 50,000 lines 265 ms, a
+   check through a ref 204 ms, an action 115 ms). Open, decisions 11: the 1M-row fan-out benchmark with
+   recompute above 10,000 rows as a job, and the authored benchmark as a CI gate (rule 20); computes
+   inside actions; `writes` for creates; formulas in SQL (`Expr`, the next contract). Then the
+   shipped-data cycle fix (two passes inside one transaction for files that reference each other;
+   required-both-ways cycles refused).
 6. Round trips (CLAUDE.md rule 17; a bug to fix first, research in notes/handoff/roundtrips-research.md).
    Today on main: open a form 28-32 statements over 6 HTTP calls, a list page with count 16-17, create an
    order with 5 lines 37, update one field 10 (23 with computes), an action on 100 records about 311,

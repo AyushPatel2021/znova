@@ -1,7 +1,7 @@
-import { extendModel, f } from "@znova/sdk";
+import { extend, f } from "@znova/sdk";
 
-export const OrderInvoices = extendModel("sales:order", {
+export const OrderInvoices = extend("sales:order", {
   fields: {
-    invoices: f.refMany({ help: "Invoices raised for this order", target: "invoicing:invoice" }),
+    invoices: f.refMany("invoicing:invoice", "Invoices").help("Invoices raised for this order"),
   },
 });

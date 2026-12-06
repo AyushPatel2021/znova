@@ -14,10 +14,24 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-/** Specifier to the file in this folder; each is erasable TypeScript with no imports. */
-const LIBRARIES: ReadonlyMap<string, string> = new Map([["@znova/sdk/decimal", "decimal.ts"]]);
+/**
+ * Specifier to the file in this folder; each is erasable TypeScript with no imports. The paths are
+ * computed when this file loads: the sandbox bundles logic after module code ran, and a module could
+ * have changed what `URL` answers by then had it not been frozen (`load.ts` `sealGlobals`).
+ */
+const LIBRARIES: ReadonlyMap<string, string> = new Map(
+  [
+    ["@znova/sdk/decimal", "decimal.ts"],
+    // The runtime of authored model files (decisions 4 "Module authoring"): bound by the bundle, never
+    // imported by name from module code.
+    ["@znova/sdk/records", "records.ts"],
+    ["@znova/sdk/runtime", "runtime.ts"],
+    // Helpers for model tests (`zn test` inlines them in the test module only).
+    ["@znova/sdk/testing", "testing.ts"],
+  ].map(([specifier, file]) => [specifier ?? "", fileURLToPath(new URL(`./${file ?? ""}`, import.meta.url))]),
+);
 
-const EXPORT_FUNCTION = /^export function ([A-Za-z_$][A-Za-z0-9_$]*)/gm;
+const EXPORT_FUNCTION = /^export (?:function|const) ([A-Za-z_$][A-Za-z0-9_$]*)/gm;
 
 export interface Library {
   readonly specifier: string;
@@ -34,9 +48,9 @@ export function isLibrary(specifier: string): boolean {
 
 /** The library `specifier`, types stripped by `strip` (the bundle's own stripper). */
 export function loadLibrary(specifier: string, strip: (source: string) => string): Library {
-  const file = LIBRARIES.get(specifier);
-  if (file === undefined) throw new Error(`${specifier} is not an SDK library`);
-  const source = readFileSync(fileURLToPath(new URL(`./${file}`, import.meta.url)), "utf8");
+  const path = LIBRARIES.get(specifier);
+  if (path === undefined) throw new Error(`${specifier} is not an SDK library`);
+  const source = readFileSync(path, "utf8");
   const exports = [...source.matchAll(EXPORT_FUNCTION)].map((m) => m[1] ?? "").sort();
   const text = strip(source).replace(/^export /gm, "       ");
   // Our own file: anything else exported (a const, a class, `export {}`) would not survive the blanking.
@@ -44,8 +58,13 @@ export function loadLibrary(specifier: string, strip: (source: string) => string
   return { specifier, text: text.endsWith("\n") ? text : `${text}\n`, exports };
 }
 
-/** The library as the bundle's opening lines, binding only `names` in the bundle's scope. */
-export function prelude(library: Library, names: readonly string[]): string {
+/**
+ * The library as the bundle's opening lines, binding only `names` in the bundle's scope; with a
+ * `holder`, every export is kept on that one name (for the generated glue) and `names` come from it.
+ */
+export function prelude(library: Library, names: readonly string[], holder?: string): string {
   const list = [...names].sort().join(", ");
-  return `const { ${list} } = (() => {${library.text}return { ${list} };\n})();\n`;
+  if (holder === undefined) return `const { ${list} } = (() => {${library.text}return { ${list} };\n})();\n`;
+  const all = library.exports.join(", ");
+  return `const ${holder} = (() => {${library.text}return { ${all} };\n})();\n${names.length > 0 ? `const { ${list} } = ${holder};\n` : ""}`;
 }

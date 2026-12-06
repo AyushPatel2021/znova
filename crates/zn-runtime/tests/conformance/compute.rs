@@ -312,7 +312,7 @@ pub fn spec_example_bundle<E: LogicEngine>(engine: &E) {
         .and_then(|b| b.with("price", text([Some("19.9900"), Some("0.1"), Some("1")])))
         .expect("batch");
     let call = Call::new(
-        "lineAmount",
+        "sales$order_line$compute$amount",
         input,
         columns(&[spec("amount", ColumnType::Str, true)]),
     );

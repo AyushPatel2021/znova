@@ -1,0 +1,505 @@
+// The authoring contract (decisions 4 "Module authoring"): field chains, `model()` / `extend()`
+// sections, conditions, formulas, the per-record runtime behind the generated glue, the typed registry,
+// and the manifests the examples built before the contract (the diff is only what was meant to change).
+
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { test } from "node:test";
+
+import { functionName, readBehaviour } from "../src/behaviour.ts";
+import * as decimal from "../src/decimal.ts";
+import { formulaPaths } from "../src/formula.ts";
+import { glue, visibleFields } from "../src/glue.ts";
+import { always, extend, f, me, model, never, today } from "../src/index.ts";
+import type { ManifestJson } from "../src/manifest.ts";
+import * as records from "../src/records.ts";
+import { registryText } from "../src/registry.ts";
+import type { Batch, Nested, Params } from "../src/logic-types.ts";
+import { build } from "../src/build.ts";
+import { bundleTests } from "../src/tests.ts";
+import { EXAMPLES, MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
+
+const HEAD = { label: "Order", help: "An order", display: "number" } as const;
+const NUMBER = f.string("Number").help("Reference").pii(false);
+
+/** The manifest JSON of every action of an authored model. */
+function actions(m: { readonly options: { readonly actions?: readonly { readonly json: unknown }[] } }): unknown[] {
+  return (m.options.actions ?? []).map((a) => a.json);
+}
+
+// ── Field chains ──
+
+test("a field chain says what it means, and whether it holds personal data where it can", () => {
+  assert.throws(() => model("t:order", { ...HEAD, fields: { number: f.string("Number").pii(false) } }), /ZN-M050: field t:order\.number has no help/);
+  for (const chain of [f.string("Number"), f.text("Notes"), f.date("Born"), f.json("Extra"), f.email("Mail")]) {
+    assert.throws(() => model("t:order", { ...HEAD, fields: { number: NUMBER, other: chain.help("Something") } }), /ZN-M050: field t:order\.other is a \w+ field, which can hold personal data/);
+  }
+  const m = model("t:order", {
+    ...HEAD,
+    fields: {
+      number: NUMBER,
+      quantity: f.int("Quantity").help("How many"),
+      pay: f.decimal("Pay", 12, 2).help("What the order pays its seller").pii(),
+      state: f.enum("State", { draft: "Draft", done: "Done" }).help("Where it is").default("draft"),
+      owner: f.ref("base:user", "Owner").help("Who sells"),
+      price: f.money("Price").help("What it costs"),
+      currency: f.ref("base:currency", "Currency").help("Currency of the price"),
+    },
+  });
+  assert.equal(m.fields["quantity"]?.pii, undefined, "a number is not personal unless it says so");
+  assert.equal(m.fields["pay"]?.pii, true);
+  assert.equal(m.fields["number"]?.pii, false);
+  assert.deepEqual(m.fields["price"]?.type, { kind: "money", currency: "currency" });
+  assert.deepEqual(m.fields["state"]?.default, "draft");
+});
+
+test("chain constructors refuse what the engine would", () => {
+  assert.throws(() => f.decimal("Amount", 10, 11), /decimal scale must be from 0 to the precision/);
+  assert.throws(() => f.enum("State", { Draft: "Draft" }), /enum key "Draft" is not snake_case/);
+  assert.throws(() => f.enum("State", {}), /an enum needs at least one value/);
+  assert.throws(() => f.ref("nope", "Owner"), /reference target/);
+  assert.throws(() => f.string(""), /field label/);
+});
+
+// ── model() and extend() sections ──
+
+test("model() refuses unknown sections and malformed entries", () => {
+  assert.throws(() => model("t:order", { ...HEAD, fields: { number: NUMBER }, extra: 1 } as never), /ZN-M047: t:order has an unknown section "extra"/);
+  assert.throws(() => model("t:order", { ...HEAD, fields: { number: NUMBER, lines: f.children("t:line", "Lines").help("Lines") } }), /ZN-M047/);
+  const action = { label: "Go", help: "Goes", ai: "never" } as const;
+  assert.throws(() => model("t:order", { ...HEAD, fields: { number: NUMBER }, actions: { go: action } as never }), /ZN-M047: action go of t:order needs exactly one of run and batch/);
+  const go = { ...action, run() {} };
+  assert.throws(() => model("t:order", { ...HEAD, fields: { number: NUMBER }, actions: { go: { ...go, writes: ["nope"] } } as never }), /ZN-M047: writes of action go of t:order names "nope", which is not a field of the model/);
+  assert.throws(() => model("t:order", { ...HEAD, fields: { number: NUMBER }, actions: { go: { ...go, writes: ["number", "number"] } } }), /names number twice/);
+  assert.throws(() => model("t:order", { ...HEAD, fields: { number: NUMBER }, actions: { go: { ...go, writes: [] } } }), /ZN-M047: writes of action go of t:order is empty/);
+});
+
+test("an action writes its when, its writes sorted, and its function name", () => {
+  const m = model("t:order", {
+    ...HEAD,
+    fields: { number: NUMBER, state: f.enum("State", { draft: "Draft", done: "Done" }).help("Where it is"), terms: f.text("Terms").help("Terms").pii(false) },
+    actions: {
+      finish: {
+        label: "Finish",
+        help: "Finishes drafts",
+        ai: "confirm",
+        uses: (o) => [o.state],
+        writes: ["terms", "state"],
+        when: (o) => o.state.is("draft"),
+        run(order) {
+          order.state = "done";
+        },
+      },
+      plain: { label: "Plain", help: "Does nothing", ai: "never", records: "none", run() {} },
+    },
+  });
+  assert.deepEqual(actions(m), [
+    { name: "finish", label: "Finish", help: "Finishes drafts", function: "t$order$action$finish", ai: "confirm", records: "many", reads: ["state"], when: ["state", "=", "draft"], writes: ["state", "terms"] },
+    { name: "plain", label: "Plain", help: "Does nothing", function: "t$order$action$plain", ai: "never", records: "none" },
+  ]);
+  assert.deepEqual(
+    m.authored.entries.filter((e) => e.kind === "action"),
+    [
+      { kind: "action", model: "t:order", name: "finish", uses: ["state"], batch: false, writes: ["state", "terms"] },
+      { kind: "action", model: "t:order", name: "plain", uses: [], batch: false },
+    ],
+  );
+  assert.equal(functionName({ kind: "formula", model: "contacts:contact", name: "credit_used" }), "contacts$contact$compute$credit_used");
+});
+
+test("extend() switches checks off sorted and refuses an extension that adds nothing", () => {
+  const e = extend("t:order", { checks: { within_credit: false, a_check: false } });
+  assert.deepEqual([...e.disable].sort(), ["a_check", "within_credit"], "the manifest lists them sorted (emit.ts)");
+  assert.throws(() => extend("t:order", {}), /the extension of t:order adds nothing/);
+  assert.throws(() => extend("t:order", { checks: { mine: true } } as never), /ZN-M053/);
+});
+
+// ── Conditions ──
+
+test("a rule records its condition lambda as the filter AST and refuses what is not a condition (every method: recording.test.ts)", () => {
+  const fields = {
+    number: NUMBER,
+    state: f.enum("State", { draft: "Draft", done: "Done" }).help("Where it is"),
+    owner: f.ref("base:user", "Owner").help("Who sells"),
+    quoted_on: f.date("Quoted on").help("Quotation date").pii(false),
+    lines: f.children("t:line", "Lines").help("What is sold").inverse("order"),
+  };
+  const rule = (where: unknown): unknown => {
+    const m = model("t:order", { ...HEAD, fields, access: { rules: { r: { roles: ["user"], ops: ["read"], where } } } } as never);
+    return (m as { readonly authored: { readonly rules: readonly { readonly filter: unknown }[] } }).authored.rules[0]?.filter;
+  };
+  assert.deepEqual(rule((o: never, m: typeof me) => (o as { owner: { is(v: unknown): unknown } }).owner.is(m.user)), ["owner", "=", { $ctx: "user" }]);
+  assert.deepEqual(
+    rule((o: { state: { isNot(v: string): { and(c: unknown): unknown } }; quoted_on: { gte(v: unknown): unknown } }) => o.state.isNot("done").and(o.quoted_on.gte(today().minus(30, "days")))),
+    { and: [["state", "!=", "done"], ["quoted_on", ">=", { $date: "today-30d" }]] },
+  );
+  assert.deepEqual(rule(() => always()), { and: [] });
+  assert.deepEqual(rule(() => never()), { or: [] });
+  assert.throws(() => rule(() => true), /ZN-M048/);
+  assert.throws(() => rule((o: { nope: unknown }) => o.nope), /ZN-M048/);
+});
+
+// ── Formulas ──
+
+/** A batch of `lines` rows with `quantity` and `price` text columns. */
+function lineBatch(rows: readonly (readonly [string | null, string | null])[]): Batch {
+  return { length: rows.length, cols: { id: BigInt64Array.from(rows.map((_, i) => BigInt(i + 1))), quantity: rows.map((r) => r[0]), price: rows.map((r) => r[1]) }, valid: {} } as unknown as Batch;
+}
+
+test("a formula is recorded, lists what it reads, and evaluates exactly", () => {
+  const m = model("t:line", {
+    label: "Line",
+    help: "A line",
+    fields: {
+      quantity: f.decimal("Quantity", 12, 3).help("How many"),
+      price: f.decimal("Price", 12, 2).help("Price of one"),
+      amount: f.decimal("Amount", 16, 2).help("Quantity times price").computed(),
+    },
+    computes: { amount: { formula: (l) => l.quantity.times(l.price).round(2) } },
+  });
+  const entry = m.authored.entries.find((e) => e.kind === "formula");
+  assert.ok(entry !== undefined && entry.kind === "formula");
+  assert.deepEqual(entry.formula, { op: "round", args: [{ op: "mul", args: [{ field: "quantity" }, { field: "price" }] }], scale: 2 });
+  assert.deepEqual(formulaPaths({ op: "sum", path: "lines", of: { op: "add", args: [{ field: "amount" }, { field: "amount" }] } }), ["lines.amount"]);
+  const shape = { quantity: { k: "decimal" }, price: { k: "decimal" } } as const;
+  const out = records.formula(entry.formula, "amount", { k: "decimal" }, shape, lineBatch([["2", "3.335"], ["1.5", null], ["0.333", "3"]]), decimal);
+  // The results the logic/ functions of the sales example gave before the contract (half away from zero).
+  assert.deepEqual(out, { cols: { amount: ["6.67", null, "1.00"] } });
+});
+
+test("formula evaluation: sums skip empty values, a zero divisor gives no value", () => {
+  const sum = { op: "round", args: [{ op: "sum", path: "lines", of: { field: "amount" } }], scale: 2 } as const;
+  assert.equal(records.evaluate(sum, { lines: [{ amount: "1.005" }, { amount: null }, { amount: "2" }] }, decimal), "3.01");
+  assert.equal(records.evaluate(sum, { lines: [] }, decimal), "0.00");
+  assert.equal(records.evaluate({ op: "div", args: [{ field: "a" }, { value: "0" }], scale: 2 }, { a: "1" }, decimal), null);
+  assert.equal(records.evaluate({ op: "sub", args: [{ field: "a" }, { value: "0.5" }] }, { a: null }, decimal), null);
+});
+
+// ── The per-record runtime ──
+
+const ORDER_READS = { state: { k: "enum" }, number: { k: "string" } } as const;
+const ORDER_FIELDS = { state: { k: "enum", w: true }, terms: { k: "text", w: true }, total: { k: "decimal" }, lines: { k: "children", t: "t:line", inv: "order", w: true } } as const;
+
+function orders(states: readonly string[]): Batch {
+  const lines: Nested = { length: 0, offsets: new Uint32Array(states.length + 1), cols: { id: new BigInt64Array(0) }, valid: {} };
+  return { length: states.length, cols: { id: BigInt64Array.from(states.map((_, i) => BigInt(i + 1))), state: states, number: states.map((_, i) => `N${i + 1}`), lines }, valid: {} } as unknown as Batch;
+}
+
+const PARAMS = { now: 0, today: "2024-01-31", user: "7", company: "3", companies: ["3"], tenant: "1", args: {} } as unknown as Params;
+
+test("an action's assignments become one update per record, and children adds become creates", () => {
+  const set = records.action(
+    (rows: unknown, ctx: unknown) => {
+      for (const o of rows as { state: string; number: string; lines: { add(v: object): unknown } }[]) {
+        if (o.state !== "draft") {
+          (ctx as { message(t: string): void }).message(`skipped ${o.number}`);
+          continue;
+        }
+        o.state = "done";
+        o.lines.add({ description: "Extra" });
+      }
+    },
+    true,
+    "t:order",
+    { ...ORDER_READS, lines: { k: "children" } },
+    ORDER_FIELDS,
+    orders(["draft", "done"]),
+    PARAMS,
+  );
+  assert.deepEqual(set, {
+    ops: [
+      { op: "update", model: "t:order", id: "1", values: { state: "done" } },
+      // Ids within 2^53 are JSON numbers, larger ones strings (decisions 2.1).
+      { op: "create", model: "t:line", tmp: "new1", values: { description: "Extra", order: 1 } },
+    ],
+    messages: ["skipped N2"],
+  });
+});
+
+test("an action may set only writable fields, only those its writes list, and read only its uses", () => {
+  const run = (body: (o: Record<string, unknown>) => void, writes?: readonly string[]): unknown =>
+    records.action((o: unknown) => body(o as Record<string, unknown>), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), PARAMS, writes);
+  assert.throws(() => run((o) => (o["total"] = "1")), /ZN-M055: total is computed/);
+  assert.throws(() => run((o) => (o["lines"] = [])), /ZN-M055: lines is a children field/);
+  assert.throws(() => run((o) => (o["terms"] = "x"), ["state"]), /ZN-M055: terms is changed but not declared in the action's writes \(state\)/);
+  assert.throws(() => run((o) => (o["lines"] as { add(v: object): unknown }).add({}), ["state"]), /ZN-M055: lines is changed but not declared/);
+  assert.deepEqual(run((o) => (o["state"] = "done"), ["state"]), { ops: [{ op: "update", model: "t:order", id: "1", values: { state: "done" } }] });
+  assert.throws(() => run((o) => o["terms"]), /ZN-M052: terms is read but not declared in uses/);
+});
+
+test("a check per record names the failing records with the message or its own text", () => {
+  const violations = records.check(
+    (o: unknown) => ((o as { state: string }).state === "draft" ? true : (o as { state: string }).state === "done" ? false : `state ${(o as { state: string }).state}`),
+    "Only drafts",
+    "state",
+    ORDER_READS,
+    orders(["draft", "done", "odd"]),
+    PARAMS,
+  );
+  assert.deepEqual(violations, [
+    { row: 1, field: "state", message: "Only drafts" },
+    { row: 2, field: "state", message: "state odd" },
+  ]);
+});
+
+test("computes, checks and suggestions throw ZN-M052 on a field of the model outside their uses, never undefined", () => {
+  const absent = ["terms", "total"];
+  const out = { k: "text" } as const;
+  const batch = orders(["draft"]);
+  assert.throws(() => records.compute((o) => (o as { terms: unknown }).terms ?? "none", "label", out, ORDER_READS, batch, absent), /ZN-M052: terms is read but not declared in uses/);
+  assert.throws(() => records.check((o) => (o as { total: unknown }).total === undefined, "m", undefined, ORDER_READS, batch, PARAMS, absent), /ZN-M052: total is read/);
+  assert.throws(() => records.checkBatch((rs) => rs.filter((o) => (o as { terms: unknown }).terms), "m", undefined, ORDER_READS, batch, PARAMS, absent), /ZN-M052: terms is read/);
+  assert.throws(() => records.suggest((o) => (o as { terms: unknown }).terms, ORDER_READS, batch, absent), /ZN-M052: terms is read/);
+  // What uses declares still reads, and a name that is not a field of the model stays a plain property.
+  assert.deepEqual(records.suggest((o) => [(o as { state: unknown }).state, (o as { nope?: unknown }).nope], ORDER_READS, batch, absent), [["draft", undefined]]);
+  // The glue passes each call site the model's fields its uses leaves out.
+  const sales = readFileSync(join(SPEC, "examples", "sales", "dist/logic.js"), "utf8");
+  assert.match(sales, /__znRecords\.check\(\(r, c\) => e\.test\(r, c\), "[^"]+", "total", __znS\[\d+\], batch, params, __znS\[\d+\]\)/);
+});
+
+// ── Generated glue and the typed registry ──
+
+test("the glue of the sales example is what the build wrote, and readBehaviour refuses what it does not know", () => {
+  const sales = readJson(join(SPEC, "examples", "sales", "dist/manifest.json")) as ManifestJson;
+  const bundle = readFileSync(join(SPEC, "examples", "sales", "dist/logic.js"), "utf8");
+  const deps = ["base", "contacts"].map((n) => readJson(join(SPEC, "examples", n, "dist/manifest.json")) as ManifestJson);
+  const entries = (sales.logic?.exports ?? [])
+    .filter((name) => name.includes("$"))
+    .map((name) => {
+      const [module, entity, section, entry] = name.split("$");
+      return { module, entity, section, entry };
+    });
+  assert.ok(entries.length > 0);
+  assert.throws(() => readBehaviour({ entries: [{ kind: "action", model: "t:order", name: "go", uses: [], batch: false, writes: ["Bad"] }] }), /writes\/0/);
+  assert.throws(() => readBehaviour({ entries: [{ kind: "nope", model: "t:order", name: "go" }] }), /entries\/0\.kind/);
+  const text = glue(sales, { entries: [{ kind: "action", model: "sales:order", name: "confirm", uses: ["state", "number"], batch: true, writes: ["ordered_at", "state"] }] }, visibleFields(sales, deps));
+  assert.match(text, /export function sales\$order\$action\$confirm\(batch, params\)/);
+  assert.ok(bundle.includes("export function sales$order$action$confirm(batch, params)"));
+  assert.match(text, /batch, params, __znS\[\d+\]\);/, "the writes reach the runtime");
+});
+
+test("the typed registry lists every model's fields with their kinds", () => {
+  const manifests = EXAMPLES.map((n) => readJson(join(SPEC, "examples", n, "dist/manifest.json")) as ManifestJson);
+  const text = registryText(manifests);
+  assert.match(text, /"sales:order": \{/);
+  assert.match(text, /readonly total: \{ readonly kind: "money"; [^}]*readonly computed: true;/);
+  assert.match(text, /readonly state: \{ readonly kind: "enum"; [^}]*readonly values: "draft" \| "confirmed" \| "cancelled" \}/);
+  // An extension's fields land on the model it extends.
+  assert.match(text, /"contacts:contact": \{[^]*readonly credit_limit: /);
+});
+
+// ── The manifests before the contract ──
+
+/** A manifest with what the contract changes on purpose taken out. */
+/** Actions the contract's examples added (`<model> <action>`): new behaviour, not a changed one. */
+const NEW_ACTIONS: ReadonlySet<string> = new Set(["sales:order reopen"]);
+
+function comparable(m: ManifestJson): unknown {
+  const json = JSON.parse(JSON.stringify(m)) as Record<string, unknown> & {
+    access?: { model: string; role: string }[];
+    rules?: { model: string; name: string }[];
+    models?: { id: string; actions?: { name: string }[] }[];
+  };
+  delete json["logic"];
+  json.access?.sort((a, b) => `${a.model} ${a.role}`.localeCompare(`${b.model} ${b.role}`));
+  json.rules?.sort((a, b) => `${a.model} ${a.name}`.localeCompare(`${b.model} ${b.name}`));
+  for (const model of json.models ?? []) {
+    if (model.actions !== undefined) model.actions = model.actions.filter((a) => !NEW_ACTIONS.has(`${model.id} ${a.name}`));
+  }
+  const strip = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(strip);
+    if (typeof value !== "object" || value === null) return value;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      // Function names change (generated glue, checked by misnamed); formulas, writes, follow and
+      // action when are new in the contract.
+      if (k === "function" || k === "default_function") out[k] = "<function>";
+      else if (k !== "formula" && k !== "writes" && k !== "follow" && k !== "when") out[k] = strip(v);
+    }
+    return out;
+  };
+  return strip(json);
+}
+
+/**
+ * Every generated function name of a built manifest that does not follow its own entry's
+ * `<module>$<entity>$<section>$<name>`: computes, function defaults, logic checks and actions.
+ * Schedules name an exported function of a model or lib file, so they are compared, not named.
+ */
+function misnamed(m: ManifestJson): string[] {
+  const out: string[] = [];
+  const want = (model: string, section: string, name: string, got: unknown): void => {
+    const expected = `${model.replace(":", "$")}$${section}$${name}`;
+    if (got !== expected) out.push(`${model} ${section} ${name}: ${String(got)}, not ${expected}`);
+  };
+  for (const model of m.models ?? []) {
+    for (const field of model.fields) {
+      if (field.compute !== undefined) want(model.id, "compute", field.name, field.compute.function);
+      if (field.default_function !== undefined) want(model.id, "default", field.name, field.default_function);
+    }
+    for (const c of model.constraints ?? []) if (c.kind === "logic") want(model.id, "check", c.name, c.function);
+    for (const a of model.actions ?? []) want(model.id, "action", a.name, a.function);
+  }
+  return out;
+}
+
+test("every example and modules/base build the manifest they built before the contract, less what it changes", () => {
+  const fixtures = join(REPO, "packages/sdk/test/fixtures/before-authoring");
+  const pairs: [string, string][] = [...EXAMPLES.map((n): [string, string] => [`examples-${n}.json`, join(SPEC, "examples", n, "dist/manifest.json")]), ["modules-base.json", join(REPO, "modules/base/dist/manifest.json")]];
+  for (const [fixture, built] of pairs) {
+    assert.deepEqual(comparable(readJson(built) as ManifestJson), comparable(readJson(join(fixtures, fixture)) as ManifestJson), fixture);
+    assert.deepEqual(misnamed(readJson(built) as ManifestJson), [], fixture);
+  }
+});
+
+// ── Compute purity (ZN-M051) and model tests ──
+
+/** `crm:item` with a computed `total` whose `get` is `body`, after `before` (top-level code). */
+const ITEM = (before: string, body: string, imports = ""): string =>
+  `import { f, model } from "@znova/sdk";\n${imports}\n${before}\nexport const Item = model("crm:item", {\n  label: "Item",\n  help: "A thing sold",\n  fields: {\n    price: f.decimal("Price", 12, 2).help("Price of one"),\n    total: f.decimal("Total", 12, 2).help("Price with tax").computed(),\n  },\n  computes: { total: { uses: (i) => [i.price], get: (i) => ${body} } },\n  checks: { priced: { uses: (i) => [i.price], test: (i) => lookup(i.price) !== null, message: "Has a price" } },\n});\n`;
+const SERVER = 'import { lookup } from "../lib/rates.server.ts";';
+
+test("computes reach no server-only code, directly or through the file's own helpers", async () => {
+  await withScratch(async (dir) => {
+    const files = (item: string, extra: Record<string, string> = {}): Record<string, string> => ({
+      "module.ts": MODULE_TS("crm"),
+      "lib/rates.server.ts": "export function lookup(v: string | null): string | null {\n  return v;\n}\n",
+      "lib/tax.ts": "export function withTax(v: string | null): string | null {\n  return v;\n}\n",
+      "models/item.ts": item,
+      ...extra,
+    });
+    const root = (name: string, item: string, extra?: Record<string, string>): string => writeModule(join(dir, name), files(item, extra));
+    const ok = await build({ dir: root("ok", ITEM("", "withTax(i.price)", `${SERVER}\nimport { withTax } from "../lib/tax.ts";`)) });
+    assert.ok(ok.manifest.logic?.files.some((f) => f.path === "lib/rates.server.ts"), "a check may use server-only code");
+    await assert.rejects(() => build({ dir: root("direct", ITEM("", "lookup(i.price)", SERVER)) }), /ZN-M051: models\/item\.ts:\d+: a compute uses lookup, which reaches server-only code/);
+    const helper = "function viaHelper(v: string | null): string | null {\n  return lookup(v);\n}\nconst twice = (v: string | null) => viaHelper(v);";
+    await assert.rejects(() => build({ dir: root("helper", ITEM(helper, "twice(i.price)", SERVER)) }), /ZN-M051: [^]*a compute uses twice/);
+    await assert.rejects(
+      () => build({ dir: root("lib", ITEM("", "withTax(i.price)", `${SERVER}\nimport { withTax } from "../lib/tax.ts";`), { "lib/tax.ts": 'import { lookup } from "./rates.server.ts";\nexport function withTax(v: string | null): string | null {\n  return lookup(v);\n}\n' }) }),
+      /ZN-M051: lib\/tax\.ts:1 imports from lib\/rates\.server\.ts, which runs only on the server[^]*name the file lib\/tax\.server\.ts/,
+    );
+  });
+});
+
+test("zn test runs model and lib tests against what the bundle holds", async () => {
+  await withScratch(async (dir) => {
+    const files = {
+      "module.ts": MODULE_TS("crm"),
+      "lib/tax.ts": "export function withTax(v: string | null): string | null {\n  return v;\n}\n",
+      "lib/tax.test.ts": 'import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { withTax } from "./tax.ts";\ntest("tax", () => assert.equal(withTax("1"), "1"));\n',
+      "models/item.ts": ITEM("const lookup = (v: string | null) => v;", "withTax(i.price)", 'import { withTax } from "../lib/tax.ts";'),
+      "models/item.test.ts": 'import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { checkOf } from "@znova/sdk/testing";\nimport { withTax } from "../lib/tax.ts";\nimport { Item } from "./item.ts";\ntest("priced", () => assert.equal(checkOf(Item, "priced")({ price: withTax("2") }), true));\n',
+    };
+    const root = writeModule(join(dir, "crm"), files);
+    await build({ dir: root });
+    const bundle = bundleTests(root);
+    assert.deepEqual(bundle.tests, ["lib/tax.test.ts", "models/item.test.ts"]);
+    assert.ok(bundle.files.some((f) => f.path === "@znova/sdk/testing"));
+    const bad = (name: string, line: string, message: RegExp): void => {
+      writeFileSync(join(root, "models/item.test.ts"), `import { test } from "node:test";\n${line}\ntest("x", () => {});\n`);
+      assert.throws(() => bundleTests(root), message, name);
+    };
+    bad("not exported", 'import { Nope } from "./item.ts";', /imports Nope from \.\/item\.ts, which the built bundle does not export/);
+    bad("not a file", 'import { Item } from "./order.ts";', /imports "\.\/order\.ts", which is not an enabled file of this module \(models\/order\.ts\)/);
+    bad("elsewhere", 'import { Item } from "../models/item.ts";', /is not a file of this module beside the test or in lib\//);
+  });
+});
+
+test("inside an action, one related record is one object, and children lists show adds and removes", () => {
+  // Two orders of the same customer (id 5) and one of another (6); order 1 has lines 10 and 11.
+  const customers: Nested = { length: 3, offsets: Uint32Array.from([0, 1, 2, 3]), cols: { id: BigInt64Array.from([5n, 5n, 6n]) }, valid: {} };
+  const lines: Nested = { length: 2, offsets: Uint32Array.from([0, 2, 2, 2]), cols: { id: BigInt64Array.from([10n, 11n]) }, valid: {} };
+  const batch = { length: 3, cols: { id: BigInt64Array.from([1n, 2n, 3n]), state: ["draft", "draft", "draft"], number: ["N1", "N2", "N3"], customer: customers, lines }, valid: {} } as unknown as Batch;
+  const reads = { ...ORDER_READS, customer: { k: "ref", s: {} }, lines: { k: "children" } } as const;
+  const seen: unknown[] = [];
+  records.action(
+    (rows: unknown) => {
+      const [a, b, c] = rows as { customer: unknown; lines: readonly { id?: bigint; tmp?: string }[] & { add(v: object): { tmp: string }; remove(r: object): void } }[];
+      seen.push(a?.customer === b?.customer, a?.customer === c?.customer);
+      const list = a?.lines;
+      const first = list?.[0];
+      const added = list?.add({ description: "Extra" });
+      if (first !== undefined) a?.lines.remove(first);
+      seen.push(a?.lines.map((l) => l.id ?? l.tmp));
+      if (added !== undefined) a?.lines.remove(added);
+      seen.push(a?.lines.map((l) => l.id ?? l.tmp));
+    },
+    true,
+    "t:order",
+    reads,
+    ORDER_FIELDS,
+    batch,
+    PARAMS,
+  );
+  assert.deepEqual(seen, [true, false, [11n, "new1"], [11n]]);
+});
+
+// ── Undeclared reads through relations (ZN-M052), through a built bundle ──
+
+const ACCOUNT_TS = `import { f, model } from "@znova/sdk";
+export const Account = model("crm:account", {
+  label: "Account",
+  help: "A customer account",
+  display: "name",
+  fields: {
+    name: f.string("Name").help("What the account is called").pii(false),
+    blocked: f.bool("Blocked").help("No new deals"),
+    parent: f.ref("crm:account", "Parent").help("Account this one belongs to"),
+  },
+});
+`;
+
+const DEAL_TS = `import { f, model } from "@znova/sdk";
+export const Deal = model("crm:deal", {
+  label: "Deal",
+  help: "A deal with an account",
+  display: "title",
+  fields: {
+    title: f.string("Title").help("What the deal is").pii(false),
+    customer: f.ref("crm:account", "Customer").help("Account the deal is with"),
+  },
+  checks: {
+    by_id: { uses: (o) => [o.customer], test: (o) => o.customer?.blocked !== true, message: "Not blocked" },
+    by_name: { uses: (o) => [o.customer.name], test: (o) => o.customer?.blocked !== true, message: "Not blocked" },
+    two_hops: { uses: (o) => [o.customer.parent], test: (o) => o.customer?.parent?.blocked !== true, message: "Parent not blocked" },
+    declared: { uses: (o) => [o.customer.parent.blocked], test: (o) => o.customer?.parent?.blocked !== true, message: "Parent not blocked" },
+  },
+});
+`;
+
+test("a read one or two relations away that uses does not declare throws ZN-M052 in the built bundle", async () => {
+  await withScratch(async (dir) => {
+    const root = writeModule(join(dir, "crm"), { "module.ts": MODULE_TS("crm"), "models/account.ts": ACCOUNT_TS, "models/deal.ts": DEAL_TS });
+    await build({ dir: root });
+    const bundle = (await import(pathToFileURL(join(root, "dist/logic.js")).href)) as Record<string, (batch: Batch, params: Params) => unknown>;
+    const call = (name: string, batch: unknown): unknown => {
+      const fn = bundle[`crm$deal$check$${name}`];
+      assert.ok(fn !== undefined, name);
+      return fn(batch as Batch, PARAMS);
+    };
+    const ids = BigInt64Array.from([1n]);
+    // uses: [o.customer]: the ref column holds ids only.
+    assert.throws(() => call("by_id", { length: 1, cols: { id: ids, customer: BigInt64Array.from([5n]) }, valid: {} }), /ZN-M052: blocked is read but not declared in uses/);
+    // uses: [o.customer.name]: a nested batch with the name only.
+    const named: Nested = { length: 1, offsets: Uint32Array.from([0, 1]), cols: { id: BigInt64Array.from([5n]), name: ["Acme"] }, valid: {} };
+    assert.throws(() => call("by_name", { length: 1, cols: { id: ids, customer: named }, valid: {} }), /ZN-M052: blocked is read but not declared in uses/);
+    // uses: [o.customer.parent]: two hops, the parent known by id.
+    const withParent: Nested = { length: 1, offsets: Uint32Array.from([0, 1]), cols: { id: BigInt64Array.from([5n]), parent: BigInt64Array.from([9n]) }, valid: {} };
+    assert.throws(() => call("two_hops", { length: 1, cols: { id: ids, customer: withParent }, valid: {} }), /ZN-M052: blocked is read but not declared in uses/);
+    // What uses declares still reads, two hops away.
+    const parents: Nested = { length: 1, offsets: Uint32Array.from([0, 1]), cols: { id: BigInt64Array.from([9n]), blocked: Uint8Array.from([1]) }, valid: {} };
+    const declared: Nested = { length: 1, offsets: Uint32Array.from([0, 1]), cols: { id: BigInt64Array.from([5n]), parent: parents }, valid: {} };
+    assert.deepEqual(call("declared", { length: 1, cols: { id: ids, customer: declared }, valid: {} }), [{ row: 0, message: "Parent not blocked" }]);
+  });
+});
+
+test("an action reading a children or ref_many list its uses does not declare throws ZN-M052; changing it needs no read", () => {
+  const run = (body: (o: Record<string, unknown>) => unknown): unknown =>
+    records.action((o: unknown) => body(o as Record<string, unknown>), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), PARAMS);
+  assert.throws(() => run((o) => (o["lines"] as unknown[]).length), /ZN-M052: lines is read but not declared in uses/);
+  assert.throws(() => run((o) => [...(o["lines"] as unknown[])]), /ZN-M052: lines is read/);
+  const set = run((o) => (o["lines"] as { add(v: object): unknown }).add({ description: "Extra" }));
+  assert.deepEqual(set, { ops: [{ op: "create", model: "t:line", tmp: "new1", values: { description: "Extra", order: 1 } }] });
+});

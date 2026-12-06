@@ -132,18 +132,21 @@ test("bundle positions map back to the TypeScript source", () => {
   assert.equal(sha256(bundle), manifest.logic.sha256);
   const lines = bundle.split("\n");
   assert.equal(manifest.logic.files[0]?.path, "@znova/sdk/decimal", "the library opens the bundle");
+  assert.equal(manifest.logic.files.at(-1)?.path, "@znova/sdk/glue", "the generated glue closes the bundle");
   for (const file of manifest.logic.files) {
+    // The glue is generated, not read from a file (glue.test.ts pins it).
+    if (file.path === "@znova/sdk/glue") continue;
     const library = file.path.startsWith("@znova/sdk/");
-    const text = readFileSync(library ? join(REPO, "packages/sdk/src/decimal.ts") : join(sales, file.path), "utf8");
+    const text = readFileSync(library ? join(REPO, "packages/sdk/src", `${file.path.slice("@znova/sdk/".length)}.ts`) : join(sales, file.path), "utf8");
     const source = (text.endsWith("\n") ? text.slice(0, -1) : text).split("\n");
     source.forEach((original, i) => {
       const at = lines[file.line - 1 + i] ?? "";
-      // The library's first line follows the binding of the names the files import; its exports are blanked.
-      if (library && i === 0) return assert.ok(at.startsWith("const { ") && at.endsWith(`=> {${original}`), at);
+      // A library opens its own scope on its first line; its exports are blanked.
+      if (library && i === 0) return assert.ok(at.startsWith("const __zn") && at.endsWith(`(() => {${original}`), at);
       const line = library ? original.replace(/^export /, "       ") : original;
       assert.equal(at.length, line.length, `${file.path}:${i + 1}`);
       const word = /\b(export function \w+|const \w+|return)\b/.exec(line);
-      if (word !== null && !line.trimStart().startsWith("import")) assert.equal(at.indexOf(word[0]), word.index, `${file.path}:${i + 1}`);
+      if (word !== null && !line.trimStart().startsWith("import")) assert.equal(at.slice(word.index, word.index + word[0].length), word[0], `${file.path}:${i + 1}`);
     });
   }
 });

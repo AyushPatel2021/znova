@@ -1,4 +1,4 @@
-const { add, compare, mul, round } = (() => {// @znova/sdk/decimal: exact arithmetic on the canonical decimal strings logic receives and returns for
+const __znDecimal = (() => {// @znova/sdk/decimal: exact arithmetic on the canonical decimal strings logic receives and returns for
 // decimal and money fields (docs/decisions.md section 2.1): `-?(0|[1-9][0-9]*)(\.[0-9]+)?`. Inside, a value
 // is a BigInt count of 10^-scale units, so nothing is ever a float.
 //
@@ -144,86 +144,977 @@ function rescale(units        , from        , to        , mode          )       
   const r = rescale(y.units, y.scale, scale, "down");
   return l < r ? -1 : l > r ? 1 : 0;
 }
-return { add, compare, mul, round };
+
+/** `values` added exactly, keeping the most decimals among them; "0" for none. One parse each, one format. */
+       function sum(values                   )         {
+  let scale = 0;
+  const parsed = values.map((v) => {
+    const p = parse(v);
+    if (p.scale > scale) scale = p.scale;
+    return p;
+  });
+  let total = 0n;
+  for (const p of parsed) total += rescale(p.units, p.scale, scale, "down");
+  return format(total, scale);
+}
+return { add, compare, div, isDecimal, mul, round, sub, sum };
 })();
-                                                                                                                 
+const { compare } = __znDecimal;
+const __znRuntime = (() => {// `@znova/sdk` inside a logic bundle (decisions 4 "Module authoring"). Model files are bundled as they
+// are, and their imports of `model`, `extend`, `f`, `me` and `today` bind to these stand-ins: `model`
+// and `extend` keep each file's sections by model id for the generated glue (`glue.ts`), and the field
+// chains and condition helpers only have to evaluate, since what they declare was recorded at build time.
+//
+// An SDK library (`libraries.ts`): inlined in its own scope, no imports but types.
 
-                                                         
+/** The value bound in the bundle for each name a model file may import from `@znova/sdk`. */
+       const BUNDLED = ["always", "extend", "f", "me", "model", "never", "today"]         ;
 
-/** total = the sum of the line amounts. */
-export function orderTotal(batch       )                {
-  const lines = batch.cols["lines"]          ;
-  const amounts = lines.cols["amount"]              ;
-  const total           = [];
-  for (let i = 0; i < batch.length; i += 1) {
-    let sum = "0";
-    for (let j = lines.offsets[i] ?? 0; j < (lines.offsets[i + 1] ?? 0); j += 1) {
-      const amount = amounts[j];
-      if (amount != null) sum = add(sum, amount);
-    }
-    total.push(round(sum, 2));
+const sections = new Map                 ();
+
+function keep(id        , def         )       {
+  if (sections.has(id)) throw new Error(`${id} is defined twice in the bundle`);
+  sections.set(id, def);
+}
+
+       function model(id        , def         )                                                                         {
+  keep(id, def);
+  return Object.freeze({ kind: "model", id, def });
+}
+
+       function extend(target        , def         )                                                                                 {
+  keep(target, def);
+  return Object.freeze({ kind: "extension", target, def });
+}
+
+/** The sections of the model file of `id` (a model or an extension of this module). */
+       function definition(id        )                                                                                        {
+  const def = sections.get(id);
+  if (def === undefined) throw new Error(`the bundle has no model file for ${id}`);
+  return def                                                                                         ;
+}
+
+/** Every field chain method returns the chain again. */
+const chain         = new Proxy(Object.freeze({}), { get: () => () => chain });
+
+       const f         = new Proxy(Object.freeze({}), { get: () => () => chain });
+
+       const me = Object.freeze({ user: { $ctx: "user" }, company: { $ctx: "company" }, companies: { $ctx: "companies" }, tenant: { $ctx: "tenant" } });
+
+const day = Object.freeze({ $date: "today", plus: () => day, minus: () => day });
+
+       function today()             {
+  return day;
+}
+
+       function always()                                     {
+  return Object.freeze({ and: [] });
+}
+
+       function never()                                    {
+  return Object.freeze({ or: [] });
+}
+return { BUNDLED, always, definition, extend, f, me, model, never, today };
+})();
+const { extend, f, model } = __znRuntime;
+const __znRecords = (() => {// Write per record, run per batch (decisions 4 "Module authoring"): the loops the generated glue of a
+// logic bundle calls. A section function takes one record; these functions call it over the whole batch
+// inside one sandbox call and turn the results into the column, violation and write-set contract of
+// decisions 2.1 and 2.2.
+//
+// Records are instances of a class built once per call site from its shape (the paths `uses` declares,
+// with their kinds): prototype getters over the batch columns, no Proxy, nothing copied until a field is
+// read. Inside actions the class also has setters, which record into the write set (read your writes:
+// a field reads back what was assigned). Values follow decisions 2.1 ("Values in logic").
+//
+// An SDK library (`libraries.ts`): inlined into the bundle in its own scope, so no imports but types,
+// and the same file runs under node:test. Decimal arithmetic for formulas is passed in (`Decimal`).
+
+                                                                                                                               
+                                                
+
+/** The kinds of decisions 2.1; `file` never reaches logic. */
+                  
+                                                                                              
+                                                                                    
+
+/** One field of a shape: its kind, the fields loaded through it, and how an action may write it. */
+                      
+                   
+                                                                             
+                     
+                                                                                                           
+                    
+                                        
+                      
+                                                                     
+                        
+     
+                                                                                                     
+                                                                                      
+     
+                                 
+ 
+
+/** The fields a call loads or may write, by name. */
+                        
+                                
+ 
+
+/** The decimal library, passed in by the glue (`@znova/sdk/decimal`). */
+                          
+                                    
+                                    
+                                                   
+                                                   
+                                          
+                                         
+ 
+
+const CODE_WRITE = "ZN-M055";
+const CODE_READ = "ZN-M052";
+
+/** One batch level as rows see it: columns and validity. */
+                 
+                          
+                                                  
+                                                       
+ 
+
+function valid(bits                        , i        )          {
+  return bits === undefined || (((bits[i >> 3] ?? 0) >> (i & 7)) & 1) === 1;
+}
+
+function fail(code        , message        )        {
+  return new Error(`${code}: ${message}`);
+}
+
+// ── Rows ──
+
+/** What every record instance holds. */
+                
+                    
+                     
+ 
+
+                                                      
+/** Row classes by shape, then by the model's fields the shape leaves out (`NONE` when not given). */
+const classes = new WeakMap                                             ();
+const idOnly        = Object.freeze({});
+const NONE                    = Object.freeze([]);
+
+/** The getter of one field, specialised by kind. */
+function getter(name        , col     )                          {
+  switch (col.k) {
+    case "bool":
+      return function (          ) {
+        const c = this.f.cols[name]              ;
+        return valid(this.f.valid[name], this.i) ? c[this.i] === 1 : null;
+      };
+    case "int":
+    case "date":
+    case "datetime":
+      return function (          ) {
+        const c = this.f.cols[name]                                             ;
+        return valid(this.f.valid[name], this.i) ? (c[this.i] ?? null) : null;
+      };
+    case "json":
+      return function (          ) {
+        const text = (this.f.cols[name]              )[this.i];
+        return text == null ? null : (JSON.parse(text)           );
+      };
+    case "ref":
+      if (col.s === undefined) {
+        const Handle = handleClass(col.a ?? NONE);
+        return function (          ) {
+          const c = this.f.cols[name]                 ;
+          return valid(this.f.valid[name], this.i) ? handle(c, c[this.i] ?? 0n, Handle) : null;
+        };
+      }
+      return relation(name, col.s, true, true, col.a ?? NONE);
+    case "ref_many":
+    case "children":
+      // A child belongs to one parent, so only ref_many can name a record twice.
+      return relation(name, col.s ?? idOnly, false, col.k === "ref_many", col.a ?? NONE);
+    default:
+      return function (          ) {
+        const v = (this.f.cols[name]              )[this.i];
+        return v ?? null;
+      };
   }
-  return { cols: { total } };
 }
 
-/** A new quotation is dated today, in the user's time zone. */
-export function quoteDate(batch       , params        )                {
-  return { cols: { quoted_on: new Int32Array(batch.length).fill(params.today) } };
+/** Identity maps of one call: per column (a batch level), the object of each id read through it. */
+const identities = new WeakMap                             ();
+
+/** The one object of `id` among the records read through `at` (a column or a nested batch). */
+function identity                  (at        , id        , make         )    {
+  let known = identities.get(at);
+  if (known === undefined) {
+    known = new Map();
+    identities.set(at, known);
+  }
+  const found = known.get(id);
+  if (found !== undefined) return found     ;
+  const made = make();
+  known.set(id, made);
+  return made;
 }
 
-/** The total may not exceed the customer's credit limit, when the customer has one. */
-export function withinCreditLimit(batch       )              {
-  const total = batch.cols["total"]              ;
-  const customer = batch.cols["customer"]          ;
-  const limit = customer.cols["credit_limit"]              ;
-  const violations              = [];
+/** A related record known only by id: one object per id read through column `at`. */
+function handle(at        , id        , Handle             )                          {
+  return identity(at, id, () => new Handle(id));
+}
+
+/** The rows of a nested batch owned by row `i`: one (or null) for a `ref`, a list otherwise. */
+function relation(name        , shape       , single         , shared         , absent                   )                          {
+  const key = `\u0000${name}`;
+  const Row = rowClass(shape, absent);
+  return function (          ) {
+    if (Object.hasOwn(this, key)) return (this                                      )[key];
+    const nested = this.f.cols[name]          ;
+    const from = nested.offsets[this.i] ?? 0;
+    const to = nested.offsets[this.i + 1] ?? 0;
+    const ids = shared ? (nested.cols["id"]                             ) : undefined;
+    const rows         = [];
+    // A record reached through a ref or ref_many is the same object for every row of the batch.
+    for (let j = from; j < to; j += 1) rows.push(ids === undefined ? new Row(nested, j) : identity(nested, ids[j] ?? 0n, () => new Row(nested, j)));
+    const value = single ? (rows[0] ?? null) : Object.freeze(rows);
+    Object.defineProperty(this, key, { value, enumerable: false });
+    return value;
+  };
+}
+
+/**
+ * The read-only record class of `shape`, built once per call site. `absent` names the model's fields the
+ * shape leaves out: reading one throws ZN-M052 (as in action drafts), never `undefined`, which a check
+ * would pass on and a compute would turn into a wrong value. The runtime loads only what `uses` declares.
+ */
+       function rowClass(shape       , absent                    = NONE)           {
+  let byAbsent = classes.get(shape);
+  if (byAbsent === undefined) {
+    byAbsent = new WeakMap();
+    classes.set(shape, byAbsent);
+  }
+  const found = byAbsent.get(absent);
+  if (found !== undefined) return found;
+  const Row = function (                               frame       , i        ) {
+    this.f = frame;
+    this.i = i;
+  }                       ;
+  const proto = Row.prototype          ;
+  Object.defineProperty(proto, "id", { get: idGetter });
+  for (const [name, col] of Object.entries(shape)) Object.defineProperty(proto, name, { get: getter(name, col) });
+  for (const name of absent) {
+    if (Object.hasOwn(shape, name)) continue;
+    Object.defineProperty(proto, name, {
+      get() {
+        throw fail(CODE_READ, `${name} is read but not declared in uses`);
+      },
+    });
+  }
+  byAbsent.set(absent, Row);
+  return Row;
+}
+
+function idGetter(          )         {
+  const ids = this.f.cols["id"]                             ;
+  if (ids === undefined) throw fail(CODE_READ, "this record has no id yet (it is being created)");
+  return ids[this.i] ?? 0n;
+}
+
+/** The context of defaults, checks and actions; computes get none (decisions 2.1). */
+function callCtx(params        )                          {
+  return { now: params.now, today: params.today, tz: params.tz, user: params.user, company: params.company, companies: params.companies };
+}
+
+// ── Values out ──
+
+/** Values a compute or default returns, as the column of `col`'s kind. */
+function columnOf(name        , col     , values                    )                {
+  const n = values.length;
+  const bits = new Uint8Array((n + 7) >> 3);
+  let nulls = false;
+  const mark = (i        )       => {
+    bits[i >> 3] = (bits[i >> 3] ?? 0) | (1 << (i & 7));
+  };
+  const typed =                                                                   (out   , put                                 )                => {
+    values.forEach((v, i) => {
+      if (v === null || v === undefined) nulls = true;
+      else {
+        put(v, i);
+        mark(i);
+      }
+    });
+    return nulls ? { cols: { [name]: out }, valid: { [name]: bits } } : { cols: { [name]: out } };
+  };
+  switch (col.k) {
+    case "int":
+    case "ref": {
+      const out = new BigInt64Array(n);
+      return typed(out, (v, i) => {
+        out[i] = idOf(v, name);
+      });
+    }
+    case "bool": {
+      const out = new Uint8Array(n);
+      return typed(out, (v, i) => {
+        if (typeof v !== "boolean") throw new TypeError(`${name}: expected true or false, got ${typeof v}`);
+        out[i] = v ? 1 : 0;
+      });
+    }
+    case "date": {
+      const out = new Int32Array(n);
+      return typed(out, (v, i) => {
+        if (typeof v !== "number" || !Number.isInteger(v)) throw new TypeError(`${name}: expected days since 1970-01-01, got ${String(v)}`);
+        out[i] = v;
+      });
+    }
+    case "datetime": {
+      const out = new Float64Array(n);
+      return typed(out, (v, i) => {
+        if (typeof v !== "number") throw new TypeError(`${name}: expected epoch milliseconds, got ${typeof v}`);
+        out[i] = v;
+      });
+    }
+    case "json":
+      return { cols: { [name]: values.map((v) => (v === null || v === undefined ? null : JSON.stringify(v))) } };
+    case "ref_many":
+    case "children":
+      throw new TypeError(`${name}: a ${col.k} field cannot be computed`);
+    default:
+      return {
+        cols: {
+          [name]: values.map((v) => {
+            if (v === null || v === undefined) return null;
+            if (typeof v !== "string") throw new TypeError(`${name}: expected a string, got ${typeof v}`);
+            return v;
+          }),
+        },
+      };
+  }
+}
+
+/** An id from a record, a bigint, a safe integer or its decimal text. */
+function idOf(v         , name        )         {
+  if (typeof v === "bigint") return v;
+  if (typeof v === "number" && Number.isSafeInteger(v)) return BigInt(v);
+  if (typeof v === "string" && /^-?[0-9]+$/.test(v)) return BigInt(v);
+  if (typeof v === "object" && v !== null && "id" in v) return idOf((v                   ).id, name);
+  throw new TypeError(`${name}: expected a record or an id, got ${typeof v}`);
+}
+
+// ── Computes, defaults, formulas ──
+
+/** `computes.<field>.get` over the batch. */
+       function compute(get                           , name        , out     , shape       , batch       , absent                    )                {
+  const Row = rowClass(shape, absent);
+  const values            = new Array         (batch.length);
+  for (let i = 0; i < batch.length; i += 1) values[i] = get(new Row(batch, i));
+  return columnOf(name, out, values);
+}
+
+/** `defaults.<field>.get`, once per new record. */
+       function defaults(get                           , name        , out     , batch       , params        )                {
+  const ctx = Object.freeze(callCtx(params));
+  const values            = new Array         (batch.length);
+  for (let i = 0; i < batch.length; i += 1) values[i] = get(ctx);
+  return columnOf(name, out, values);
+}
+
+/** A formula over the batch, with no module code (`formula.ts`). */
+       function formula(ast             , name        , out     , shape       , batch       , dec         )                {
+  const Row = rowClass(shape);
+  const values                    = new Array               (batch.length);
+  for (let i = 0; i < batch.length; i += 1) values[i] = evaluate(ast, new Row(batch, i)                                      , dec);
+  return columnOf(name, out, values);
+}
+
+function scaleOf(text        )         {
+  const dot = text.indexOf(".");
+  return dot < 0 ? 0 : text.length - dot - 1;
+}
+
+function decimalOf(v         )                {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "string") return v;
+  if (typeof v === "bigint") return v.toString();
+  throw new TypeError(`a formula operand is ${typeof v}, not a number`);
+}
+
+/** Formula paths split once. */
+const steps = new Map                           ();
+
+function read(row                         , path        )          {
+  let parts = steps.get(path);
+  if (parts === undefined) {
+    parts = path.split(".");
+    steps.set(path, parts);
+  }
+  let at          = row;
+  for (const step of parts) {
+    if (at === null || at === undefined) return null;
+    at = (at                           )[step];
+  }
+  return at;
+}
+
+/** The value of `ast` for one record; null when an operand has none or a division is by zero. */
+       function evaluate(ast             , row                         , dec         )                {
+  if ("field" in ast) return decimalOf(read(row, ast.field));
+  if ("value" in ast) return ast.value;
+  if (ast.op === "sum") {
+    const items = read(row, ast.path);
+    if (!Array.isArray(items)) throw new TypeError(`${ast.path} is not a list of records`);
+    const present           = [];
+    for (const item of items                             ) {
+      const v = evaluate(ast.of, item, dec);
+      if (v !== null) present.push(v);
+    }
+    return dec.sum(present);
+  }
+  if (ast.op === "round") {
+    const [x] = ast.args;
+    const v = evaluate(x, row, dec);
+    return v === null ? null : dec.round(v, ast.scale);
+  }
+  const [x, y] = ast.args;
+  const a = evaluate(x, row, dec);
+  const b = evaluate(y, row, dec);
+  if (a === null || b === null) return null;
+  switch (ast.op) {
+    case "add":
+      return dec.add(a, b);
+    case "sub":
+      return dec.sub(a, b);
+    case "mul":
+      return dec.mul(a, b, ast.scale ?? scaleOf(a) + scaleOf(b));
+    default:
+      return /^-?0(?:\.0*)?$/.test(b) ? null : dec.div(a, b, ast.scale);
+  }
+}
+
+// ── Checks ──
+
+/** `checks.<name>.test` over the batch: `false` fails with `message`, a string fails with that text. */
+       function check(test                                         , message        , field                    , shape       , batch       , params        , absent                    )              {
+  const Row = rowClass(shape, absent);
+  const ctx = Object.freeze(callCtx(params));
+  const out              = [];
   for (let i = 0; i < batch.length; i += 1) {
-    const first = customer.offsets[i] ?? 0;
-    const max = (customer.offsets[i + 1] ?? 0) > first ? limit[first] : null;
-    const value = total[i];
-    if (max != null && value != null && compare(value, max) > 0) {
-      violations.push({ row: i, field: "total", message: `The total ${value} is above the customer's credit limit of ${max}` });
+    const result = test(new Row(batch, i), ctx);
+    if (result === true) continue;
+    const text = typeof result === "string" ? result : message;
+    if (result !== false && typeof result !== "string") throw new TypeError(`a check returned ${typeof result}: return true, false or a message`);
+    out.push(field === undefined ? { row: i, message: text } : { row: i, field, message: text });
+  }
+  return out;
+}
+
+/** `checks.<name>.batch`: the failing rows, by record or index. */
+       function checkBatch(run                                                     , message        , field                    , shape       , batch       , params        , absent                    )              {
+  const Row = rowClass(shape, absent);
+  const rows         = [];
+  for (let i = 0; i < batch.length; i += 1) rows.push(new Row(batch, i));
+  const failures = run(Object.freeze(rows), Object.freeze(callCtx(params)));
+  if (!Array.isArray(failures)) throw new TypeError("a batch check returns a list of failures");
+  return (failures                                                           ).map((f) => {
+    const row = typeof f.row === "number" ? f.row : rows.indexOf(f.row        );
+    if (!Number.isInteger(row) || row < 0 || row >= batch.length) throw new TypeError("a batch check failure names a row outside the batch");
+    const text = typeof f.message === "string" ? f.message : message;
+    const at = typeof f.field === "string" ? f.field : field;
+    return at === undefined ? { row, message: text } : { row, field: at, message: text };
+  });
+}
+
+// ── Actions ──
+
+/** A record this run creates: an earlier `create` op of the write set, by its label. */
+                         
+                         
+                       
+ 
+
+/** What one action call records. */
+class Recorder {
+           ops            = [];
+           messages           = [];
+          labels = 0;
+  /** Index of the update op of each batch record, by id. */
+                   updates = new Map                ();
+                   creates = new Map                ();
+
+           model        ;
+  /** The action's `writes`, when it declares them: the only fields of its records it may set. */
+                   writes                                 ;
+
+  constructor(model        , writes                    ) {
+    this.model = model;
+    this.writes = writes === undefined ? undefined : new Set(writes);
+  }
+
+  /** Refuses a change to field `name` of the batch's records that the action's `writes` leaves out. */
+  allow(name        )       {
+    if (this.writes !== undefined && !this.writes.has(name)) {
+      throw fail(CODE_WRITE, `${name} is changed but not declared in the action's writes (${[...this.writes].join(", ") || "none"})`);
     }
   }
-  return violations;
-}
 
-/** Confirms the selected quotations and records when; orders past that stage are named, not changed. */
-export function confirmOrders(batch       , params        )           {
-  const ids = batch.cols["id"]                 ;
-  const state = batch.cols["state"]              ;
-  const number = batch.cols["number"]              ;
-  const ops            = [];
-  const skipped           = [];
-  for (let i = 0; i < batch.length; i += 1) {
-    if (state[i] === "draft") {
-      ops.push({ op: "update", model: "sales:order", id: String(ids[i]), values: { state: "confirmed", ordered_at: params.now } });
-    } else {
-      skipped.push(number[i] ?? String(ids[i]));
+  update(id        , name        , value         )       {
+    this.allow(name);
+    const key = id.toString();
+    let at = this.updates.get(key);
+    if (at === undefined) {
+      at = this.ops.length;
+      this.ops.push({ op: "update", model: this.model, id: key, values: {} });
+      this.updates.set(key, at);
     }
+    (this.ops[at]                                       ).values[name] = value;
   }
-  return skipped.length === 0 ? { ops } : { ops, messages: [`Already past the quotation stage: ${skipped.join(", ")}`] };
-}
 
-/** Cancels the selected orders not cancelled yet and keeps the caller's reason on each. */
-export function cancelOrders(batch       , params        )           {
-  const ids = batch.cols["id"]                 ;
-  const state = batch.cols["state"]              ;
-  const number = batch.cols["number"]              ;
-  const reason = params.args?.["reason"] ?? null;
-  const ops            = [];
-  const skipped           = [];
-  for (let i = 0; i < batch.length; i += 1) {
-    if (state[i] === "cancelled") {
-      skipped.push(number[i] ?? String(ids[i]));
-    } else {
-      ops.push({ op: "update", model: "sales:order", id: String(ids[i]), values: { state: "cancelled", cancel_reason: reason } });
+  create(model        , values                         )                {
+    this.labels += 1;
+    const tmp = `new${this.labels}`;
+    this.creates.set(tmp, this.ops.length);
+    this.ops.push({ op: "create", model, tmp, values });
+    return Object.freeze({ model, tmp });
+  }
+
+  remove(model        , target                                         )       {
+    if (isCreated(target)) {
+      const at = this.creates.get(target.tmp);
+      if (at === undefined) throw fail(CODE_WRITE, `the created record ${target.tmp} is not part of this run`);
+      this.ops.push({ op: "delete", model: target.model, id: { tmp: target.tmp } });
+      return;
     }
+    this.ops.push({ op: "delete", model, id: target.id.toString() });
   }
-  return skipped.length === 0 ? { ops } : { ops, messages: [`Already cancelled: ${skipped.join(", ")}`] };
+
+  result()           {
+    return this.messages.length === 0 ? { ops: this.ops } : { ops: this.ops, messages: this.messages };
+  }
 }
 
-/** The nightly schedule `expire_quotations`: cancels the old quotations it was given, saying why. */
+/** A value as a write set holds it (decisions 2.1, the "In JSON" column). */
+function encode(v         , col                 , name        )          {
+  if (v === undefined) throw fail(CODE_WRITE, `${name} was given undefined; write null to clear it`);
+  if (v === null) return null;
+  if (typeof v === "bigint") return Number.isSafeInteger(Number(v)) ? Number(v) : v.toString();
+  if (col?.k === "json") return v;
+  if (col?.k === "ref_many") {
+    if (!Array.isArray(v)) throw fail(CODE_WRITE, `${name} is a list of records`);
+    return (v             ).map((item) => encode(item, { k: "ref" }, name));
+  }
+  if (typeof v === "object") {
+    // Own properties: a handle of a model with fields named tmp or model has getters for them.
+    if (Object.hasOwn(v, "tmp") && Object.hasOwn(v, "model")) return { tmp: (v                 ).tmp };
+    if ("id" in v) return encode((v                   ).id, undefined, name);
+    throw fail(CODE_WRITE, `${name} was given an object; give a value, a record or an id`);
+  }
+  return v;
+}
+
+function values(input         , shape                   , what        )                          {
+  if (typeof input !== "object" || input === null) throw fail(CODE_WRITE, `${what} takes an object of field values`);
+  const out                          = {};
+  for (const [name, v] of Object.entries(input)) {
+    const col = shape?.[name];
+    if (shape !== undefined && (col === undefined || col.w !== true)) throw fail(CODE_WRITE, `${what}: ${name} is not a writable field`);
+    out[name] = encode(v, col, name);
+  }
+  return out;
+}
+
+                                                                       
+const drafts = new WeakMap                                   ();
+
+/**
+ * The record class of an action: getters over `reads` (the loaded paths), setters for every writable
+ * field of `fields` (the model's own), recording into the run's write set.
+ */
+function draftClass(reads       , fields       )             {
+  let byFields = drafts.get(reads);
+  if (byFields === undefined) {
+    byFields = new WeakMap();
+    drafts.set(reads, byFields);
+  }
+  const found = byFields.get(fields);
+  if (found !== undefined) return found;
+  const Draft = function (                                                                        frame       , i        , rec          ) {
+    this.f = frame;
+    this.i = i;
+    this.r = rec;
+    this.o = {};
+  }                         ;
+  const proto = Draft.prototype          ;
+  Object.defineProperty(proto, "id", { get: idGetter });
+  for (const [name, col] of Object.entries(fields)) {
+    const loaded = reads[name];
+    const base = loaded === undefined ? undefined : getter(name, loaded);
+    if (col.k === "children" || col.k === "ref_many") {
+      Object.defineProperty(proto, name, {
+        get(                                                        ) {
+          const rows = base === undefined ? [] : (base.call(this)                      );
+          const list = col.k === "children" ? childList(this, name, col, rows) : refList(this, name, col, rows, base !== undefined);
+          return base === undefined ? unloaded(list, name) : list;
+        },
+        set() {
+          throw fail(CODE_WRITE, `${name} is a ${col.k} field: change it with ${col.k === "children" ? ".add() and .remove()" : ".add(), .remove() and .set()"}`);
+        },
+      });
+      continue;
+    }
+    Object.defineProperty(proto, name, {
+      get(                                           ) {
+        if (Object.hasOwn(this.o, name)) return this.o[name];
+        if (base === undefined) throw fail(CODE_READ, `${name} is read but not declared in uses`);
+        return base.call(this);
+      },
+      set(                                                                                    value         ) {
+        if (col.w !== true) throw fail(CODE_WRITE, `${name} is computed`);
+        const json = encode(value, col, name);
+        this.o[name] = value;
+        this.r.update(this.id, name, json);
+      },
+    });
+  }
+  for (const [name, col] of Object.entries(reads)) {
+    if (!Object.hasOwn(fields, name)) Object.defineProperty(proto, name, { get: getter(name, col) });
+  }
+  Object.defineProperty(proto, "set", {
+    value(                               input         ) {
+      if (typeof input !== "object" || input === null) throw fail(CODE_WRITE, "set() takes an object of field values");
+      for (const [name, v] of Object.entries(input)) {
+        if (!Object.hasOwn(fields, name)) throw fail(CODE_WRITE, `set(): ${name} is not a field of the model`);
+        this[name] = v;
+      }
+    },
+  });
+  byFields.set(fields, Draft);
+  return Draft;
+}
+
+/** What `add` and `remove` changed on one `children` field of a draft, so later reads see it. */
+                        
+                           
+                                
+ 
+
+/**
+ * A draft's `children` list: the loaded rows less those `remove` took, then those `add` gave (each the
+ * created handle with the values it was given). Each read is a fresh frozen list.
+ */
+function childList(parent                                                                          , name        , col     , rows                    )                     {
+  const key = `\u0000${name}`;
+  const changes = (parent.o[key]                            ) ?? { added: [], removed: new Set        () };
+  parent.o[key] = changes;
+  const list = [...rows.filter((r) => !changes.removed.has((r                           ).id)), ...changes.added];
+  const target = col.t ?? "";
+  const inverse = col.inv ?? "";
+  Object.defineProperty(list, "add", {
+    value(input         ) {
+      const own = values(input, undefined, `${name}.add()`);
+      if (Object.hasOwn(own, inverse)) throw fail(CODE_WRITE, `${name}.add(): ${inverse} is set by the parent`);
+      parent.r.allow(name);
+      const created = parent.r.create(target, { ...own, [inverse]: encode((parent                           ).id, undefined, inverse) });
+      const row = Object.freeze({ ...(input          ), ...created });
+      changes.added.push(row);
+      return row;
+    },
+  });
+  Object.defineProperty(list, "remove", {
+    value(row                                         ) {
+      parent.r.allow(name);
+      parent.r.remove(target, row);
+      if (isCreated(row)) {
+        const at = changes.added.findIndex((r) => (r                 ).tmp === row.tmp);
+        if (at >= 0) changes.added.splice(at, 1);
+      } else {
+        changes.removed.add(row.id);
+      }
+    },
+  });
+  return Object.freeze(list);
+}
+
+function refList(parent                                              , name        , col     , rows                    , loaded         )                     {
+  const list = [...rows];
+  const owner = parent                                                                           ;
+  const current = ()            => {
+    if (Object.hasOwn(owner.o, name)) return owner.o[name]             ;
+    if (!loaded) throw fail(CODE_READ, `${name} is changed by add/remove but not declared in uses`);
+    return [...rows];
+  };
+  const write = (next           )       => {
+    owner.o[name] = next;
+    owner.r.update(owner.id, name, encode(next, col, name));
+  };
+  const key = (v         )         => idOf(v, name).toString();
+  Object.defineProperty(list, "add", {
+    value(row         ) {
+      const now = current();
+      if (!now.some((r) => key(r) === key(row))) write([...now, row]);
+    },
+  });
+  Object.defineProperty(list, "remove", {
+    value(row         ) {
+      write(current().filter((r) => key(r) !== key(row)));
+    },
+  });
+  Object.defineProperty(list, "set", {
+    value(rows2                    ) {
+      write([...rows2]);
+    },
+  });
+  return Object.freeze(list);
+}
+
+function actionCtx(params        , rec          )                          {
+  return Object.freeze({
+    ...callCtx(params),
+    args: params.args ?? {},
+    create(model         , input         ) {
+      if (typeof model !== "string") throw fail(CODE_WRITE, "ctx.create(model, values) takes a model id");
+      return rec.create(model, values(input, undefined, `ctx.create(${model})`));
+    },
+    delete(row                                         ) {
+      rec.remove(rec.model, row);
+    },
+    message(text         ) {
+      if (typeof text !== "string") throw fail(CODE_WRITE, "ctx.message takes text");
+      rec.messages.push(text);
+    },
+    after() {
+      throw fail("ZN-M053", "ctx.after effects are declared but not run yet: they need the jobs outbox");
+    },
+  });
+}
+
+/** `actions.<name>.run` per record (or `.batch` over all of them); the write set of the run. */
+       function action(
+  run                                          ,
+  batchForm         ,
+  model        ,
+  reads       ,
+  fields       ,
+  batch       ,
+  params        ,
+  writes                    ,
+)           {
+  const rec = new Recorder(model, writes);
+  const Draft = draftClass(reads, fields);
+  const ctx = actionCtx(params, rec);
+  if (batchForm) {
+    const rows         = [];
+    for (let i = 0; i < batch.length; i += 1) rows.push(new Draft(batch, i, rec));
+    run(Object.freeze(rows), ctx);
+  } else {
+    for (let i = 0; i < batch.length; i += 1) run(new Draft(batch, i, rec), ctx);
+  }
+  return rec.result();
+}
+
+/** `suggest.<field>.get` per record: the proposed values of each (held for the frontend). */
+       function suggest(get                           , shape       , batch       , absent                    )            {
+  const Row = rowClass(shape, absent);
+  const out            = [];
+  for (let i = 0; i < batch.length; i += 1) out.push(get(new Row(batch, i)));
+  return out;
+}
+
+// ── Handles (ZN-M052 one hop away) ──
+
+                                                               
+const handleClasses = new WeakMap                                ();
+
+/**
+ * The class of a related record loaded by id only (`uses: (o) => [o.customer]`): an own `id`, and a
+ * getter throwing ZN-M052 for each of the target's fields in `absent`, so `o.customer.blocked` throws
+ * instead of giving `undefined`.
+ */
+function handleClass(absent                   )              {
+  const found = handleClasses.get(absent);
+  if (found !== undefined) return found;
+  const Handle = function (                      id        ) {
+    this.id = id;
+    Object.freeze(this);
+  }                          ;
+  const proto = Handle.prototype          ;
+  for (const name of absent) {
+    if (name === "id") continue;
+    Object.defineProperty(proto, name, {
+      get() {
+        throw fail(CODE_READ, `${name} is read but not declared in uses (only the id of this related record is)`);
+      },
+    });
+  }
+  handleClasses.set(absent, Handle);
+  return Handle;
+}
+
+/**
+ * A draft's `children` or `ref_many` list its `uses` does not declare: anything but `add`, `remove` and
+ * `set` (its length, its rows, iterating) throws ZN-M052, never an empty list a check would pass on.
+ * `children` `add` and `remove` need no read; `ref_many` `add` and `remove` start from the current list,
+ * so they throw unless `set` ran first (`refList`).
+ */
+function unloaded(list                    , name        )                     {
+  return new Proxy(list, {
+    get(target, key) {
+      if (key === "add" || key === "remove" || key === "set") return Reflect.get(target, key)           ;
+      throw fail(CODE_READ, `${name} is read but not declared in uses`);
+    },
+  });
+}
+
+/**
+ * Whether `v` is a record this run created: an own `tmp` (a handle of a model with a field named `tmp`
+ * has a getter for it on its prototype, which `in` would also see).
+ */
+function isCreated(v                                         )                     {
+  return Object.hasOwn(v, "tmp");
+}
+return { action, check, checkBatch, compute, defaults, evaluate, formula, rowClass, suggest };
+})();
+                                       
+
+export const ContactSales = extend("contacts:contact", {
+  fields: {
+    credit_limit: f.decimal("Credit limit", 16, 2).help("Most the customer may owe before orders are held"),
+    orders: f.children("sales:order", "Sales orders").help("Orders placed by this contact").inverse("customer"),
+  },
+
+  access: {
+    rules: {
+      /** Salespeople read contacts whose company has a name. */
+      customers_of_company: { roles: ["sales:user"], ops: ["read"], where: (c) => c.company.name.isSet() },
+    },
+  },
+});
+                                             
+                                      
+                                                                       
+
+export const Order = model("sales:order", {
+  label: "Sales order",
+  help: "A quotation, and once confirmed, an order to deliver and invoice",
+  display: "number",
+  order: "ordered_at desc, number",
+
+  fields: {
+    number: f.string("Number").help("Reference given when the order is created").pii(false).required().readonly().index().max(32),
+    customer: f.ref("contacts:contact", "Customer").help("Contact the order is for").required(),
+    state: f.enum("State", { draft: "Quotation", confirmed: "Confirmed", cancelled: "Cancelled" }).help("Where the order is in its life").default("draft"),
+    ordered_at: f.datetime("Ordered at").help("When the customer confirmed").pii(false),
+    currency: f.ref("base:currency", "Currency").help("Currency of every amount on the order").required(),
+    lines: f.children("sales:order_line", "Lines").help("What is sold").inverse("order"),
+    total: f.money("Total").help("Sum of the line amounts").computed(),
+    salesperson: f.ref("base:user", "Salesperson").help("User who sells"),
+    terms: f.text("Terms").help("Terms printed on the quotation").pii(false),
+    cancel_reason: f.text("Cancel reason").help("Why the order was cancelled").pii(false).readonly(),
+    quoted_on: f.date("Quoted on").help("Date of the quotation").pii(false),
+  },
+
+  capabilities: { history: true, search: ["number"], analytics: true },
+
+  computes: {
+    /** The sum of the line amounts. */
+    total: { formula: (o) => o.lines.sum((l) => l.amount).round(2) },
+  },
+
+  defaults: {
+    /** A new quotation is dated today, in the user's time zone. */
+    quoted_on: { get: (ctx) => ctx.today },
+  },
+
+  checks: {
+    number_unique: { unique: ["number"], message: "Another order already has this number" },
+    total_positive: { where: (o) => o.total.gte(0), message: "The total cannot be negative" },
+    /** The total may not exceed the customer's credit limit, when the customer has one. */
+    within_credit_limit: {
+      uses: (o) => [o.total, o.customer.credit_limit],
+      test(order) {
+        const max = order.customer.credit_limit;
+        if (max === null || order.total === null || compare(order.total, max) <= 0) return true;
+        return `The total ${order.total} is above the customer's credit limit of ${max}`;
+      },
+      field: "total",
+      message: "The total stays within the customer's credit limit",
+    },
+  },
+
+  actions: {
+    /** Orders past the quotation stage are named, not changed. */
+    confirm: {
+      label: "Confirm",
+      help: "Turns the selected quotations into confirmed orders",
+      ai: "confirm",
+      roles: ["user"],
+      uses: (o) => [o.state, o.number],
+      writes: ["state", "ordered_at"],
+      batch(orders, ctx) {
+        const skipped           = [];
+        for (const order of orders) {
+          if (order.state !== "draft") {
+            skipped.push(order.number);
+            continue;
+          }
+          order.state = "confirmed";
+          order.ordered_at = ctx.now;
+        }
+        if (skipped.length > 0) ctx.message(`Already past the quotation stage: ${skipped.join(", ")}`);
+      },
+    },
+    /** Orders already cancelled are named, not changed; the caller's reason is kept on each. */
+    cancel: {
+      label: "Cancel",
+      help: "Cancels the selected orders and records why",
+      ai: "confirm",
+      roles: ["user"],
+      uses: (o) => [o.state, o.number],
+      writes: ["state", "cancel_reason"],
+      params: { reason: f.text("Reason").help("Why the orders are cancelled, kept on each order").pii(false).required() },
+      batch(orders, ctx) {
+        const skipped           = [];
+        const reason = ctx.args["reason"];
+        for (const order of orders) {
+          if (order.state === "cancelled") {
+            skipped.push(order.number);
+            continue;
+          }
+          order.state = "cancelled";
+          order.cancel_reason = typeof reason === "string" ? reason : null;
+        }
+        if (skipped.length > 0) ctx.message(`Already cancelled: ${skipped.join(", ")}`);
+      },
+    },
+    /** Runs only on cancelled orders (`when`): any other is refused, so nothing is reopened twice. */
+    reopen: {
+      label: "Back to quotation",
+      help: "Puts the selected cancelled orders back to quotations and clears the reason",
+      ai: "confirm",
+      roles: ["user"],
+      when: (o) => o.state.is("cancelled"),
+      writes: ["state", "cancel_reason"],
+      run(order) {
+        order.state = "draft";
+        order.cancel_reason = null;
+      },
+    },
+  },
+
+  access: {
+    can: { user: ["read", "create", "update"], manager: "all" },
+    rules: {
+      /** Salespeople see and edit their own orders. */
+      own_orders: { roles: ["user"], ops: ["read", "update"], where: (o, me) => o.salesperson.is(me.user) },
+      /** Confirmed orders are never deleted. */
+      confirmed_kept: { restrict: true, ops: ["delete"], where: (o) => o.state.isNot("confirmed") },
+    },
+  },
+});
+
+/** The nightly schedule `expire_quotations` (schedules.ts): cancels the old quotations it was given, saying why. */
 export function expireQuotations(batch       )           {
   const ids = batch.cols["id"]                 ;
   const state = batch.cols["state"]              ;
@@ -235,19 +1126,59 @@ export function expireQuotations(batch       )           {
   }
   return ops.length === 0 ? { ops } : { ops, messages: [`Expired ${ops.length} quotation(s)`] };
 }
-                                                                   
+                                      
 
-                                         
+export const OrderLine = model("sales:order_line", {
+  label: "Order line",
+  help: "One thing sold on an order",
 
-/** amount = quantity x unit price, rounded half away from zero to cents. */
-export function lineAmount(batch       )                {
-  const quantity = batch.cols["quantity"]              ;
-  const price = batch.cols["price"]              ;
-  const amount                    = [];
-  for (let i = 0; i < batch.length; i += 1) {
-    const q = quantity[i];
-    const p = price[i];
-    amount.push(q == null || p == null ? null : mul(q, p, 2));
-  }
-  return { cols: { amount } };
+  fields: {
+    order: f.ref("sales:order", "Order").help("Order the line belongs to").required().onDelete("cascade"),
+    description: f.text("Description").help("What is sold, as printed").pii(false).required(),
+    quantity: f.decimal("Quantity", 16, 4).help("How many units").default("1"),
+    price: f.decimal("Unit price", 16, 4).help("Price of one unit"),
+    amount: f.decimal("Amount", 16, 2).help("Quantity times unit price").computed(),
+  },
+
+  computes: {
+    /** Quantity times unit price, rounded half away from zero to cents. */
+    amount: { formula: (l) => l.quantity.times(l.price, 2) },
+  },
+
+  checks: {
+    quantity_positive: { where: (l) => l.quantity.gt(0), message: "The quantity must be above zero" },
+  },
+
+  access: {
+    can: { user: "all" },
+    /** A line is the order's: reading one needs reading its order, changing one needs changing it. */
+    follow: "order",
+  },
+});
+const __znS = [{"k":"money"},{"lines":{"k":"children","s":{"amount":{"k":"decimal"}},"a":["description","order","price","quantity"]}},{"op":"round","args":[{"op":"sum","path":"lines","of":{"field":"amount"}}],"scale":2},{"k":"date"},{"total":{"k":"money"},"customer":{"k":"ref","s":{"credit_limit":{"k":"decimal"}},"a":["birthday","company","email","extra","kind","name","notes","orders","owner","parent","people","phone","photo","tags","website"]}},["cancel_reason","currency","lines","number","ordered_at","quoted_on","salesperson","state","terms"],{"state":{"k":"enum"},"number":{"k":"string"}},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["ordered_at","state"],{"state":{"k":"enum"},"number":{"k":"string"}},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["cancel_reason","state"],{},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["cancel_reason","state"],{"k":"decimal"},{"quantity":{"k":"decimal"},"price":{"k":"decimal"}},{"op":"mul","args":[{"field":"quantity"},{"field":"price"}],"scale":2}];
+export function sales$order$compute$total(batch) {
+  return __znRecords.formula(__znS[2], "total", __znS[0], __znS[1], batch, __znDecimal);
+}
+export function sales$order$default$quoted_on(batch, params) {
+  const e = __znRuntime.definition("sales:order")["defaults"]["quoted_on"];
+  return __znRecords.defaults((c) => e.get(c), "quoted_on", __znS[3], batch, params);
+}
+export function sales$order$check$within_credit_limit(batch, params) {
+  const e = __znRuntime.definition("sales:order")["checks"]["within_credit_limit"];
+  return __znRecords.check((r, c) => e.test(r, c), "The total stays within the customer's credit limit", "total", __znS[4], batch, params, __znS[5]);
+}
+export function sales$order$action$confirm(batch, params) {
+  const e = __znRuntime.definition("sales:order")["actions"]["confirm"];
+  return __znRecords.action((rs, c) => e.batch(rs, c), true, "sales:order", __znS[6], __znS[7], batch, params, __znS[8]);
+}
+export function sales$order$action$cancel(batch, params) {
+  const e = __znRuntime.definition("sales:order")["actions"]["cancel"];
+  return __znRecords.action((rs, c) => e.batch(rs, c), true, "sales:order", __znS[9], __znS[10], batch, params, __znS[11]);
+}
+export function sales$order$action$reopen(batch, params) {
+  const e = __znRuntime.definition("sales:order")["actions"]["reopen"];
+  return __znRecords.action((r, c) => e.run(r, c), false, "sales:order", __znS[12], __znS[13], batch, params, __znS[14]);
+}
+export function sales$order_line$compute$amount(batch) {
+  return __znRecords.formula(__znS[17], "amount", __znS[15], __znS[16], batch, __znDecimal);
 }

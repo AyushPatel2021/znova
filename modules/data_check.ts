@@ -329,7 +329,10 @@ async function checkLogic(root: string, file: DataFile, files: readonly DataFile
   const logic = manifests.get(file.module)?.logic;
   // A file with a value finding is not run: its values may not fit their columns.
   if (constraints.length === 0 || logic === undefined || !file.clean) return;
-  const exports = (await import(pathToFileURL(join(root, file.module, logic.file)).href)) as Record<string, ((batch: Batch) => Violation[]) | undefined>;
+  const exports = (await import(pathToFileURL(join(root, file.module, logic.file)).href)) as Record<string, ((batch: Batch, params: object) => Violation[]) | undefined>;
+  // What the install gives logic for a framework write (crates/zn-install/src/shipped/load.rs `params`).
+  const now = Date.now();
+  const params = { now, today: Math.floor(now / 86_400_000), tz: "UTC", user: null, company: null, companies: [] };
   // Every shipped record gets a stand-in id: its position among the shipped records of its model, from 1.
   const idOf = (value: unknown, target: string): bigint => {
     const [, module = "", key = ""] = KEY_REF.exec((value as KeyRef).$key) ?? [];
@@ -356,7 +359,7 @@ async function checkLogic(root: string, file: DataFile, files: readonly DataFile
       errors.push(`modules/${file.module}: ${constraint.function} is not exported by ${logic.file}`);
       continue;
     }
-    for (const violation of fn({ length: file.records.length, cols, valid })) {
+    for (const violation of fn({ length: file.records.length, cols, valid }, params)) {
       errors.push(`${file.where} ${file.records[violation.row]?.key ?? `row ${violation.row}`}: breaks ${constraint.name}: ${violation.message}`);
     }
   }

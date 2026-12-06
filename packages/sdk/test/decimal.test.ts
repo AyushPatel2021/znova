@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { add, compare, div, isDecimal, mul, round, type Rounding, sub } from "../src/decimal.ts";
+import { add, compare, div, isDecimal, mul, round, type Rounding, sub, sum } from "../src/decimal.ts";
 import { readJson, SPEC } from "./helpers.ts";
 
 const vectors = readJson(join(SPEC, "vectors/encoding.json")) as { decimals: { valid: string[]; invalid: string[] } };
@@ -95,4 +95,12 @@ test("a scale must be a whole number the database can hold", () => {
     assert.throws(() => div("1", "1", scale), /scale must be/);
   }
   assert.equal(round("1", 16_383).length, 16_385);
+});
+
+test("sum adds exactly with one parse each and keeps the most decimals", () => {
+  assert.equal(sum([]), "0");
+  assert.equal(sum(["1.005", "2", "-0.5"]), "2.505");
+  assert.equal(sum(["0.1", "0.2"]), "0.3");
+  assert.equal(sum(["-1.50", "1.5"]), "0.00");
+  assert.throws(() => sum(["1", "x"]), /"x" is not a decimal string/);
 });

@@ -305,7 +305,8 @@ impl<'a> Writer<'a> {
             })
             .await?;
         let Some(current) = rows.first().and_then(|r| int(r.first())) else {
-            return Err(ApiError::no_record(id));
+            let refused = self.refusal(model, scope, id).await?;
+            return Err(refused.unwrap_or_else(|| ApiError::no_record(id)));
         };
         if version.is_some_and(|v| v != current) {
             return Err(conflict(id));
@@ -353,7 +354,9 @@ impl<'a> Writer<'a> {
             .await
             .map_err(|e| changes::db_error(&e, model, false))?;
         if affected == 0 {
-            return Err(conflict(id));
+            // Changed since the read above: refused by the guard when it no longer meets its rows.
+            let refused = self.refusal(model, scope, id).await?;
+            return Err(refused.unwrap_or_else(|| conflict(id)));
         }
         self.unguard(model, id);
         for (field, targets) in &link_sets {
@@ -371,10 +374,12 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// Deletes record `id` of `model` inside `scope`; `false` when it is not there.
+    /// Deletes record `id` of `model` inside `scope`; `false` when it is not there. A guarded record
+    /// still in `scope` that no longer matches the guard, before the delete or when the delete finds
+    /// it changed, gets the guard's answer instead (an action's `ZN-H427`).
     ///
     /// # Errors
-    /// `ZN-H417` still referenced, database errors.
+    /// `ZN-H417` still referenced, the guard's answer, database errors.
     pub async fn delete(
         &mut self,
         model: &Model,
@@ -383,7 +388,10 @@ impl<'a> Writer<'a> {
     ) -> Result<bool, ApiError> {
         let rows = self.guarded(model, scope, id);
         if !self.matches(model, rows.clone(), id).await? {
-            return Ok(false);
+            return match self.refusal(model, scope, id).await? {
+                Some(refused) => Err(refused),
+                None => Ok(false),
+            };
         }
         self.effects
             .deleting(model.handle(), &[id])
@@ -404,8 +412,19 @@ impl<'a> Writer<'a> {
             })
             .await
             .map_err(|e| changes::db_error(&e, model, true))?;
+        if deleted == 0 {
+            // Changed between the check above and the delete (it waited for the other request): the
+            // guard's answer when it is still in scope, like an update, never "not found". Defence in
+            // depth for actions: their batch load (`load_locked`) holds the records under `when`, so no
+            // other request can change one before this delete; their race is tested end to end in
+            // tests/actions.rs (`a_deleting_action_whose_record_changed_is_a_conflict_not_missing`).
+            return match self.refusal(model, scope, id).await? {
+                Some(refused) => Err(refused),
+                None => Ok(false),
+            };
+        }
         self.unguard(model, id);
-        Ok(deleted > 0)
+        Ok(true)
     }
 
     /// Runs the logic the writes made due; `422 ZN-H422` with every broken logic constraint. When the
@@ -623,18 +642,29 @@ struct Guard {
     /// Page records not yet updated or deleted: only their first write re-checks `rows`; it then
     /// holds the row lock until commit, so the record cannot change under the later ones.
     pending: HashSet<i64>,
+    /// The answer for a guarded record still in scope that no longer matches `rows`; `None` answers
+    /// like a missing record.
+    refused: Option<Refused>,
 }
+
+/// Builds the answer for record `id` that no longer matches a guard's rows (an action's `when`).
+pub(crate) type Refused = Box<dyn Fn(i64) -> ApiError + Send + Sync>;
 
 impl Writer<'_> {
     /// From now on, the first update or delete of each of `ids` of `model` lands only on a row that
     /// still matches `rows` (with the write's own scope): a schedule page's filter, re-checked when it
     /// writes, so a record changed since the page read it (a quotation confirmed meanwhile) is left
     /// alone (`ZN-H406` or `ZN-H415`, retried). Other records of `model` go through their scope only.
-    pub fn guard(&mut self, model: ModelRef, ids: &[i64], rows: Cond) {
+    ///
+    /// An action guards its records with its `when` the same way and passes `refused`: a record still
+    /// in the caller's scope that no longer meets `when` (another request changed it since the check)
+    /// gets that answer, so two concurrent runs never both apply.
+    pub fn guard(&mut self, model: ModelRef, ids: &[i64], rows: Cond, refused: Option<Refused>) {
         self.guard = Some(Guard {
             model,
             rows,
             pending: ids.iter().copied().collect(),
+            refused,
         });
     }
 
@@ -673,5 +703,32 @@ impl Writer<'_> {
             })
             .await?;
         Ok(!found.is_empty())
+    }
+}
+
+impl Writer<'_> {
+    /// The guard's own answer when record `id` of `model` is a guarded record not yet written that is
+    /// still in `scope` (so it no longer matches the guard's rows); `None` otherwise. One statement,
+    /// only on this refusal path.
+    async fn refusal(
+        &self,
+        model: &Model,
+        scope: &Scope,
+        id: i64,
+    ) -> Result<Option<ApiError>, ApiError> {
+        let Some(g) = &self.guard else {
+            return Ok(None);
+        };
+        let Some(refused) = &g.refused else {
+            return Ok(None);
+        };
+        if g.model != model.handle() || !g.pending.contains(&id) {
+            return Ok(None);
+        }
+        if self.matches(model, scope.rows.clone(), id).await? {
+            Ok(Some(refused(id)))
+        } else {
+            Ok(None)
+        }
     }
 }

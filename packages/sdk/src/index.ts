@@ -19,3 +19,15 @@ export { defineSchedule } from "./schedule.ts";
 export type { Schedule, ScheduleDef } from "./schedule.ts";
 export type { Action, ActionDef, PrincipalOptions } from "./logic.ts";
 export type { Batch, Column, ColumnsResult, Id, Nested, Params, TextColumn, TmpRef, TypedColumn, Values, Violation, WriteOp, WriteSet } from "./logic-types.ts";
+// The authoring contract (decisions 4 "Module authoring"): one file per model with sections.
+export { model, extend } from "./define.ts";
+export type { AccessSection, ActionCtx, ActionEntry, AuthoredExtension, AuthoredModel, CallCtx, ChainFields, CheckEntry, ComputeEntry, DefaultEntry, Effect, ExtendSections, Failure, ModelSections, OpList, OpName, RuleEntry, SuggestEntry } from "./define.ts";
+export { FieldChain } from "./chain.ts";
+export type { Spec } from "./chain.ts";
+// Condition and Num are types only: their values are built by the recording, never with `new`.
+export { always, me, never, today } from "./condition.ts";
+export type { Condition, ConditionOf, Me, RelativeDate, Where } from "./condition.ts";
+export type { Calc, FormulaEntry, FormulaJson, Num } from "./formula.ts";
+export type { ChildList, Created, Draft, FieldsOf, LooseModel, Models, PathRef, Paths, RefInput, RefList, Row, Values as RecordValues } from "./rows.ts";
+export { defineRoles } from "./roles.ts";
+export type { RoleDef, Roles } from "./roles.ts";

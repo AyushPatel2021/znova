@@ -103,7 +103,7 @@ test("enabled definitions may not refer to a disabled model", async () => {
   });
 });
 
-test("a disabled extension keeps its lockfile scope, and a rule may not use its fields", async () => {
+test("a disabled extension keeps its lockfile scope, and nothing enabled may use its fields", async () => {
   await withScratch(async (dir) => {
     for (const name of ["base", "contacts"]) copyExample(name, dir);
     const sales = copyExample("sales", dir);
@@ -111,15 +111,23 @@ test("a disabled extension keeps its lockfile scope, and a rule may not use its 
     const moduleTs = readFileSync(join(sales, "module.ts"), "utf8");
     writeFileSync(join(sales, "module.ts"), moduleTs.replace('depends: ["base", "contacts"],', 'depends: ["base", "contacts"],\n  disabled: ["models/contacts_contact.ts"],'));
     writeFileSync(join(sales, "models/contacts_contact.ts"), BROKEN);
+    // The order check reads customer.credit_limit, which only the switched-off file declares.
+    await assert.rejects(() => build({ dir: sales }), /ZN-M049: checks\.within_credit_limit of sales:order \(through customer\) uses credit_limit/);
+
+    const orderTs = readFileSync(join(sales, "models/order.ts"), "utf8");
+    const check = /    \/\*\* The total may not exceed[^]*?message: "The total stays within the customer's credit limit",\n    \},\n/;
+    assert.match(orderTs, check);
+    writeFileSync(join(sales, "models/order.ts"), orderTs.replace(check, ""));
     const off = await build({ dir: sales, frozen: true });
     assert.equal(off.manifest.extensions, undefined);
     assert.equal(readFileSync(join(sales, "schema.lock.json"), "utf8"), lockBefore);
 
-    const security = readFileSync(join(sales, "security.ts"), "utf8");
-    const changed = security.replace('cond("company.name", "!=", null)', 'cond("credit_limit", ">", 0)');
-    assert.notEqual(changed, security);
-    writeFileSync(join(sales, "security.ts"), changed);
-    await assert.rejects(() => build({ dir: sales }), /ZN-M042: [^]*record rule customers_of_company uses contacts:contact\.credit_limit/);
+    const withRule = readFileSync(join(sales, "models/order.ts"), "utf8").replace(
+      "    rules: {\n",
+      "    rules: {\n      big_customers: { roles: [\"user\"], ops: [\"read\"], where: (o) => o.customer.credit_limit.gt(0) },\n",
+    );
+    writeFileSync(join(sales, "models/order.ts"), withRule);
+    await assert.rejects(() => build({ dir: sales }), /ZN-M042: [^]*record rule big_customers uses contacts:contact\.credit_limit/);
   });
 });
 
@@ -155,15 +163,18 @@ test("an import of a disabled file is refused, so the file is never evaluated", 
     const moduleTs = readFileSync(join(contacts, "module.ts"), "utf8");
     writeFileSync(join(contacts, "module.ts"), moduleTs.replace('depends: ["base"],', 'depends: ["base"],\n  disabled: ["models/tag.ts"],'));
     writeFileSync(join(contacts, "models/tag.ts"), BROKEN);
+    const schedules = (spelling: string): string =>
+      `import { defineSchedule } from "@znova/sdk";\nimport { Tag } from ${JSON.stringify(spelling)};\n` +
+      'export const tidy = defineSchedule({ name: "tidy_tags", label: "Tidy tags", help: "Tidies the tags", cron: "0 3 * * *", function: "tidy", runAs: "contacts:manager", model: Tag });\n';
+    writeFileSync(join(contacts, "schedules.ts"), schedules("./models/tag.ts"));
     await assert.rejects(
       () => build({ dir: contacts }),
-      /ZN-M042: security\.ts imports models\/tag\.ts, which module\.ts disables[^]*take models\/tag\.ts off disabled in module\.ts, or remove the import while it is off/,
+      /ZN-M042: schedules\.ts imports models\/tag\.ts, which module\.ts disables[^]*take models\/tag\.ts off disabled in module\.ts, or remove the import while it is off/,
     );
     // However the import is spelled, the resolved file decides.
-    const security = readFileSync(join(contacts, "security.ts"), "utf8");
     for (const spelling of ["./models/tag.ts?x", "./models//tag.ts", "./models/./tag.ts#y"]) {
-      writeFileSync(join(contacts, "security.ts"), security.replace('"./models/tag.ts"', JSON.stringify(spelling)));
-      await assert.rejects(() => build({ dir: contacts }), /ZN-M042: security\.ts imports models\/tag\.ts, which module\.ts disables/, spelling);
+      writeFileSync(join(contacts, "schedules.ts"), schedules(spelling));
+      await assert.rejects(() => build({ dir: contacts }), /ZN-M042: schedules\.ts imports models\/tag\.ts, which module\.ts disables/, spelling);
     }
   });
 });

@@ -5,7 +5,23 @@
 //!   count); every model a `reads` path passes through must be readable too. Otherwise the action
 //!   answers like one that does not exist (`404 ZN-H424`).
 //! - `ids` follow `records`: exactly one, 1 to 1,000, or none. Every id must be readable by the
-//!   caller, else the whole call is `404 ZN-H406` and nothing runs.
+//!   caller, else the whole call is `404 ZN-H406` and nothing runs. An action with a `when` condition
+//!   runs only on records that meet it: one readable record that does not is `409 ZN-H427`, naming the
+//!   record and the action but no field value (the condition is the module's, so it may read fields
+//!   the caller cannot; unreadable records are still only "not found"). One statement checks both;
+//!   a second runs only on a refusal, to tell the two answers apart. Inside the transaction the batch
+//!   load reads the records with `when` and locks them (`FOR NO KEY UPDATE`, in the statement that
+//!   reads their own fields: no statement more when `reads` names an own field of the model, one when
+//!   it names none, as there is no such read to carry the lock): a record another request is changing
+//!   is waited
+//!   for and then checked again, and one that no longer meets `when` (or is gone) is refused with
+//!   `ZN-H427` before the function runs. The locked records cannot change until commit, whether the
+//!   action writes them, writes other records only, or writes nothing, so it never applies to a
+//!   record that left `when`, and two concurrent runs never both apply. A `when` through a relation
+//!   (`customer.blocked`) reads the related record as the statement sees it; only the action's own
+//!   records are locked. The first update or delete of each record also carries `when` in its own
+//!   filter (`Writer::guard`, no statement more), answering `ZN-H427` if it ever finds the record
+//!   changed.
 //! - `args` are checked against the declared params ([`super::args`]).
 //! - The batch (`id` plus the `reads` paths) is loaded through the caller's read scope, the function
 //!   runs in the bundle of the model's owner, and the returned write set is applied in one
@@ -19,14 +35,14 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde_json::{Value as Json, json};
-use zn_engine::compile::Scope;
+use zn_engine::compile::{Compiler, Scope};
 use zn_engine::manifest::{Ai, Records};
 use zn_engine::registry::{Action, Model, Operation};
-use zn_logic::load::{Tree, load};
+use zn_logic::load::{Locked, Tree, load, load_locked};
 use zn_runtime::{Call, Expect, Output};
 use zn_sql::query::{Cond, Select};
 
-use super::apply::{Writer, fault, int, out_of_scope};
+use super::apply::{Refused, Writer, fault, int, out_of_scope};
 use super::args::args;
 use super::ops::{self, Origin};
 use super::values::ids;
@@ -126,27 +142,37 @@ pub async fn run(
     let b = body::object(&json, &["ids", "args"])?;
     let ids = record_ids(action.records, b.get("ids"))?;
     let args = args(&state, &caller, action, b.get("args")).await?;
+    let when = if ids.is_empty() {
+        None
+    } else {
+        when(&state, &caller, model, action)?
+    };
     if !ids.is_empty() {
-        let rows = state
-            .db()
-            .select(&Select {
-                tenant: caller.tenant(),
-                from: root(model)?,
-                columns: vec![sys("id")?],
-                filter: Cond::And(vec![read.rows.clone(), id_in(sys("id")?, &ids)]),
-                order: vec![],
-                limit: None,
-                offset: None,
-            })
-            .await?;
-        let found: Vec<i64> = rows.iter().filter_map(|r| int(r.first())).collect();
-        if let Some(missing) = ids.iter().find(|id| !found.contains(id)) {
-            return Err(ApiError::no_record(*missing));
+        let found = readable(&state, &caller, model, &read, &ids, when.clone()).await?;
+        if ids.iter().any(|id| !found.contains(id)) {
+            // Only on a refusal: unreadable records are not found; readable ones the action does not
+            // apply to are named as such.
+            let seen = match when {
+                Some(_) => readable(&state, &caller, model, &read, &ids, None).await?,
+                None => found.clone(),
+            };
+            if let Some(missing) = ids.iter().find(|id| !seen.contains(id)) {
+                return Err(ApiError::no_record(*missing));
+            }
+            if let Some(refused) = ids.iter().find(|id| !found.contains(id)) {
+                return Err(not_applicable(&action.name, *refused));
+            }
         }
     }
     let tx = state.db().begin(caller.tenant()).await?;
     let mut w = Writer::new(&state, &tx, &caller);
-    let done = execute(&mut w, model, action, &ids, args).await;
+    if let Some(when) = &when {
+        // Carried by the first write of each record too, inside this transaction.
+        let name = action.name.clone();
+        let refused: Refused = Box::new(move |id| not_applicable(&name, id));
+        w.guard(model.handle(), &ids, when.clone(), Some(refused));
+    }
+    let done = execute(&mut w, model, action, &ids, args, when.as_ref()).await;
     drop(w);
     match done {
         Ok(answer) => {
@@ -169,6 +195,7 @@ async fn execute(
     action: &Action,
     ids: &[i64],
     args: Json,
+    when: Option<&Cond>,
 ) -> Result<Json, ApiError> {
     let state = w.state;
     let sees = Sees {
@@ -176,9 +203,25 @@ async fn execute(
         caller: w.caller,
     };
     let tree = Tree::of(action.reads.iter().map(String::as_str));
-    let batch = load(w.tx, state.registry(), model, ids, &tree, true, &sees)
-        .await
-        .map_err(fault)?;
+    let batch = match when {
+        // The records are read with `when` and locked until commit: one changed meanwhile by another
+        // request is waited for and checked again.
+        Some(when) => match load_locked(w.tx, state.registry(), model, ids, &tree, &sees, when)
+            .await
+            .map_err(fault)?
+        {
+            Locked::Loaded(batch) => batch,
+            Locked::Left(left) => {
+                return Err(left.first().map_or_else(
+                    || ApiError::internal("a locked load left out no record"),
+                    |&id| not_applicable(&action.name, id),
+                ));
+            }
+        },
+        None => load(w.tx, state.registry(), model, ids, &tree, true, &sees)
+            .await
+            .map_err(fault)?,
+    };
     let mut params = w.params().clone();
     params["args"] = args;
     let module = model.origin.module.as_str();
@@ -195,6 +238,7 @@ async fn execute(
     let origin = Origin {
         module,
         function: &action.function,
+        writes: (&model.id, action.writes.as_deref()),
     };
     let applied = ops::apply(w, &origin, &set, &mut checks).await?;
     w.settle(None).await?;
@@ -208,4 +252,66 @@ async fn execute(
     answer["ai"] = json!(ai_name(action.ai));
     answer["messages"] = json!(set.messages);
     Ok(answer)
+}
+
+// ── Action `when` (decisions 4 "Module authoring") ──
+
+/// The action's `when`, compiled as its declaring module wrote it; `None` when it has none. A
+/// condition that does not compile (which `zn check` refuses, `ZN-E233` and the filter codes) refuses
+/// the call: an action never runs on records it was not checked against.
+fn when(
+    state: &AppState,
+    caller: &Caller,
+    model: &Model,
+    action: &Action,
+) -> Result<Option<Cond>, ApiError> {
+    let Some(filter) = &action.when else {
+        return Ok(None);
+    };
+    Compiler::new(state.registry(), &caller.ctx)
+        .filter(model.handle(), filter, &action.origin.module)
+        .map(Some)
+        .map_err(|errors| {
+            ApiError::internal(&format!(
+                "the when condition of action {}.{} does not compile: {errors:?}",
+                model.id, action.name
+            ))
+        })
+}
+
+/// Which of `ids` the caller reads (and, with `when`, which of those meet it): one statement.
+async fn readable(
+    state: &AppState,
+    caller: &Caller,
+    model: &Model,
+    read: &Scope,
+    ids: &[i64],
+    when: Option<Cond>,
+) -> Result<Vec<i64>, ApiError> {
+    let mut filter = vec![read.rows.clone(), id_in(sys("id")?, ids)];
+    filter.extend(when);
+    let rows = state
+        .db()
+        .select(&Select {
+            tenant: caller.tenant(),
+            from: root(model)?,
+            columns: vec![sys("id")?],
+            filter: Cond::And(filter),
+            order: vec![],
+            limit: None,
+            offset: None,
+        })
+        .await?;
+    Ok(rows.iter().filter_map(|r| int(r.first())).collect())
+}
+
+/// `409 ZN-H427`: a readable record the action does not apply to. No field value: the condition may
+/// read fields the caller cannot.
+fn not_applicable(action: &str, id: i64) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        code::NOT_APPLICABLE,
+        format!("action {action:?} does not apply to record {id}"),
+    )
+    .fix("run the action only on the records it applies to; reload them, their state may have changed")
 }

@@ -3,11 +3,19 @@
 //! rows = AND(restrict rules) AND OR over each caller role R holding the model right for the operation,
 //! where R contributes the OR of its own grant rules, or TRUE when it has none. Adding a role can only
 //! add rows, never remove them. No role with the model right means [`Access::Deny`].
+//!
+//! A model that follows a parent (`follow`, docs/decisions.md section 4 "Module authoring") also needs
+//! its parent row to pass the parent's rules: `EXISTS (parent WHERE parent.id = row.<follow> AND
+//! rules(parent))`, for `read` the parent's read rules, for `create`, `update` and `delete` its update
+//! rules (changing a line changes its order). The parent's rules count only for roles holding the
+//! parent's model right for that operation, so a role without it gets no rows (fail closed). A row whose
+//! `follow` field is empty has no parent and is never reachable through it.
 
 use zn_sql::Ident;
 use zn_sql::query::Cond;
 
-use super::{Access, CompileError, Compiler, Reader, Scope, and, limits, or};
+use super::filter::{col, exists};
+use super::{Access, CompileError, Compiler, MAX_FOLLOW, Reader, Scope, and, limits, or};
 use crate::filter::Filter;
 use crate::registry::{Model, ModelRef, Operation, RoleRef, RoleSet};
 
@@ -87,6 +95,62 @@ impl<'a> Compiler<'a> {
         roles: &RoleSet,
         op: Operation,
     ) -> Cond {
+        let own = self.own_rules(model, alias, roles, op);
+        match self.follow(model, alias, roles, op) {
+            Some(parent) => and(vec![own, parent]),
+            None => own,
+        }
+    }
+
+    /// The parent's rules a `follow` model's rows need; `None` when the model follows nothing.
+    fn follow(
+        &mut self,
+        model: &'a Model,
+        alias: &Ident,
+        roles: &RoleSet,
+        op: Operation,
+    ) -> Option<Cond> {
+        let name = model.follow.as_ref()?;
+        let field = model.field(name);
+        let column = field.and_then(|f| f.column()).cloned();
+        let parent = field.and_then(|f| f.target).and_then(|t| self.model(t));
+        let (Some(column), Some(parent)) = (column, parent) else {
+            return Some(Cond::False); // reported by zn check (ZN-E231)
+        };
+        if self.follow_depth >= MAX_FOLLOW {
+            return Some(Cond::False);
+        }
+        let (Some(a), Some(id)) = (self.next_alias(), self.ident("id")) else {
+            return Some(Cond::False);
+        };
+        let parent_op = if matches!(op, Operation::Read) {
+            Operation::Read
+        } else {
+            Operation::Update
+        };
+        self.follow_depth += 1;
+        let inner = self.rules_at(parent, &a, roles, parent_op);
+        self.follow_depth -= 1;
+        if inner == Cond::False {
+            // No parent passes (no right on it, or past the hop cap): no row, without a subquery.
+            return Some(Cond::False);
+        }
+        Some(exists(
+            &parent.table,
+            &a,
+            vec![(col(&a, id), col(alias, column))],
+            inner,
+        ))
+    }
+
+    /// The model's own record rules for `roles` and `op` (see the module docs).
+    fn own_rules(
+        &mut self,
+        model: &'a Model,
+        alias: &Ident,
+        roles: &RoleSet,
+        op: Operation,
+    ) -> Cond {
         let mut parts = Vec::new();
         for (i, rule) in model.rules().iter().enumerate() {
             if rule.roles.is_empty() && op.in_rule(rule.ops) {
@@ -158,3 +222,6 @@ impl<'a> Compiler<'a> {
         cond
     }
 }
+
+#[cfg(test)]
+mod tests;

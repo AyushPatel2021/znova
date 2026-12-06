@@ -8,8 +8,8 @@
     "pnpm": "12.20.0"
   },
   "scripts": {
-    "typecheck": "tsc -p packages/sdk && tsc -p spec && tsc -p modules",
-    "test": "node --test \"packages/sdk/test/*.test.ts\" \"modules/*.test.ts\" \"modules/*/logic/*.test.ts\"",
+    "typecheck": "node packages/sdk/src/cli/zn-types.ts spec/examples modules && tsc -p packages/sdk && tsc -p spec && tsc -p modules",
+    "test": "node --test \"packages/sdk/test/*.test.ts\" \"modules/*.test.ts\" \"modules/*/lib/*.test.ts\" \"modules/*/models/*.test.ts\" \"modules/*/logic/*.test.ts\"",
     "build:examples": "node packages/sdk/src/cli/zn-build.ts spec/examples/base && node packages/sdk/src/cli/zn-build.ts spec/examples/contacts && node packages/sdk/src/cli/zn-build.ts spec/examples/sales && node packages/sdk/src/cli/zn-build.ts spec/examples/invoicing && node packages/sdk/src/cli/zn-build.ts spec/examples/sales_invoicing",
     "build:modules": "sh -c 'for d in modules/*/; do node packages/sdk/src/cli/zn-build.ts \"$d\" \"$@\" || exit 1; done' build:modules"
   },

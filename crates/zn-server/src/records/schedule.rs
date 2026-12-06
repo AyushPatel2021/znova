@@ -117,7 +117,7 @@ pub async fn run(
             if ids.is_empty() {
                 return Ok(Ran::default());
             }
-            w.guard(model.handle(), &ids, matched);
+            w.guard(model.handle(), &ids, matched, None);
             let sees = Sees { state, caller };
             let tree = Tree::of(schedule.reads.iter().map(String::as_str));
             let batch = load(tx, registry, model, &ids, &tree, true, &sees)
@@ -144,9 +144,11 @@ pub async fn run(
             error: LogicError::new(LogicCode::Contract, "a schedule returns a write set"),
         }));
     };
+    // A schedule declares no `writes`: its op rules are those of an action that lists none.
     let origin = Origin {
         module,
         function: &schedule.function,
+        writes: ("", None),
     };
     let mut checks = Vec::new();
     ops::apply(&mut w, &origin, &set, &mut checks).await?;

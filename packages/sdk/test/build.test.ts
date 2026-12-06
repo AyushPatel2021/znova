@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import process from "node:process";
@@ -12,10 +13,28 @@ test("every committed example manifest and lockfile is what the build produces, 
   await withScratch(async (dir) => {
     const copies = EXAMPLES.map((name) => copyExample(name, dir));
     for (const copy of copies) rmSync(join(copy, "dist"), { recursive: true, force: true });
-    // Builds share no state: all five at once must give the same result as one by one.
-    const results = await Promise.all(copies.map((copy) => build({ dir: copy, frozen: true })));
-    results.forEach((result, i) => {
-      const name = EXAMPLES[i] ?? "";
+    // A module's glue is typed by its dependencies' built manifests, so the examples build in waves: every
+    // module whose dependencies are built, at once. Builds share no state: a wave gives the same result as
+    // one by one.
+    const depends = new Map(EXAMPLES.map((name) => [name, (readJson(join(SPEC, "examples", name, "dist/manifest.json")) as { module: { depends?: string[] } }).module.depends ?? []]));
+    const built = new Set<string>();
+    const results = new Map<string, Awaited<ReturnType<typeof build>>>();
+    let widest = 0;
+    while (built.size < EXAMPLES.length) {
+      const wave = EXAMPLES.filter((name) => !built.has(name) && (depends.get(name) ?? []).every((d) => built.has(d)));
+      assert.ok(wave.length > 0, "the examples depend on each other in a cycle");
+      widest = Math.max(widest, wave.length);
+      const done = await Promise.all(wave.map((name) => build({ dir: join(dir, name), frozen: true })));
+      wave.forEach((name, i) => {
+        built.add(name);
+        const result = done[i];
+        if (result !== undefined) results.set(name, result);
+      });
+    }
+    assert.ok(widest > 1, "some wave builds more than one module at once");
+    for (const name of EXAMPLES) {
+      const result = results.get(name);
+      assert.ok(result !== undefined, name);
       assert.equal(result.lockChanged, false, `${name}: schema.lock.json is stale; run pnpm build:examples`);
       assert.equal(
         readFileSync(result.manifestPath, "utf8"),
@@ -27,16 +46,24 @@ test("every committed example manifest and lockfile is what the build produces, 
       if (result.logicPath !== undefined) {
         assert.equal(readFileSync(result.logicPath, "utf8"), readFileSync(committed, "utf8"), `${name}: dist/logic.js is stale; run pnpm build:examples`);
       }
-    });
+    }
   });
 });
 
-test("loadModule refuses a second evaluation while one runs", async () => {
-  const { loadModule } = await import("../src/load.ts");
-  const dir = join(SPEC, "examples", "base");
-  const first = loadModule(dir);
-  await assert.rejects(() => loadModule(dir), /ZN-M036: loadModule is already evaluating/);
-  await first;
+test("loadModule refuses a second evaluation while one runs", () => {
+  // In a process of its own: loadModule registers the sandbox's loader hooks, which refuse every import
+  // by code that is neither the module, the SDK nor typescript, so they would break this test process.
+  const dir = JSON.stringify(join(SPEC, "examples", "base"));
+  const script = [
+    `import { loadModule } from ${JSON.stringify(new URL("../src/load.ts", import.meta.url).href)};`,
+    `import { checkModuleFiles } from ${JSON.stringify(new URL("../src/shadow.ts", import.meta.url).href)};`,
+    `const first = loadModule(${dir}, await checkModuleFiles(${dir}));`,
+    "const second = await loadModule(\"x\", { hashes: new Map(), unreadable: new Map() }).then(() => \"ran\", (e) => e.message);",
+    "await first;",
+    "console.log(second);",
+  ].join("\n");
+  const out = execFileSync(process.execPath, ["--input-type=module", "--disable-warning=ExperimentalWarning", "-e", script], { encoding: "utf8" });
+  assert.match(out, /ZN-M036: loadModule is already evaluating/);
 });
 
 test("a first build writes the lockfile; --frozen refuses to", async () => {

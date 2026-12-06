@@ -22,7 +22,7 @@ First applications that prove the framework: Contacts + CRM, Sales + Invoicing, 
 | Layer | Choice |
 |---|---|
 | Core | Rust 1.100 (pinned in `rust-toolchain.toml`), axum, tokio-postgres with pipelining |
-| Module authoring | TypeScript `defineModule`, one file per model (`model()` / `extend()` sections; today `defineModel` + `logic/` until the authoring contract PR), views as `.vue` files, compiled to `manifest.json` |
+| Module authoring | TypeScript `defineModule`, one file per model (`model()` / `extend()` sections; `defineModel` + `logic/` still build, for modules not moved yet), views as `.vue` files, compiled to `manifest.json` |
 | Module logic | TypeScript run by QuickJS-ng (rquickjs) behind a bridge trait we own; see section 2.1 |
 | Client | Vue 3.6 Vapor + TypeScript + Vite 8; views and components are `.vue` single files (large scripts and styles in sibling `.ts`/`.css`), zn-build applies module patches to each view's template tree (per module set), and our Vite plugin compiles the merged tree with Vue |
 | System of record | PostgreSQL 18 (19 from 19.2) with pgvector, pg_textsearch, pg_trgm |
@@ -62,7 +62,10 @@ Boundary:
   gives AI dry runs.
 - Errors carry stable codes (`logic.timeout`, `logic.memory`, ...). A CPU deadline is set per call, a
   memory and a stack limit per runtime, and a killable worker process is the backstop, because engine
-  limits have known gaps.
+  limits have known gaps. Evaluating a module as it loads has its own, longer deadline
+  (`Limits::load_cpu`, 10 s): deadlines run on the monotonic clock, so a busy or swapping host counts
+  against them, and a load that takes milliseconds when idle must never fail on a loaded host (2026-11-28,
+  after `zn migrate` timed out loading base under load); calls keep the per-call deadline.
 - Types are stripped at build time preserving line and column, so stack traces need no source maps. Hot
   reload swaps a runtime built from bytecode.
 - CI bans the rquickjs `allocator` and `rust-alloc` features (cargo-deny `bans.features`, on `rquickjs`
@@ -143,6 +146,14 @@ As built in `zn-runtime` (2026-11-21):
   first 10k-row batch on a cold runtime 1.2-2.6 ms, a no-op call through the bridge 1.4-3.7 us (the bare
   engine call is 42 ns; the rest is the batch objects, result checking and JSON) and 14-17 us through
   the pool, 10k rows `qty * price` 0.9-2.0 ms, 10k orders x 5 lines 5.9-10.2 ms.
+- Authored logic measured the same way (2026-11-26, PR #40; 10,000 records each, median of 20, the
+  laptop at load average about 8 from other builds, so read as upper bounds): a formula compute
+  `quantity * price` rounded to 2 in 99 ms, a sum over 5 lines each (50,000 lines) 265 ms (725 ms
+  before summing in one pass and keeping the identity map to refs), a check per record through a ref
+  (`customer.credit_limit`) 204 ms, an action per record recording 10,000 updates 115 ms; hand-written
+  batch JavaScript over 10k rows of floats takes about 1 ms. The cost is exact decimal string arithmetic
+  (BigInt) in QuickJS and the per-record objects; formulas rendered to SQL (section 11) leave the
+  sandbox. Not a CI gate yet (section 11).
 
 Values in logic (contract, 2026-11-22). One table for every call that builds a batch or reads a result
 (computes, function defaults, logic constraints, actions); `zn_engine::encoding` and
@@ -687,7 +698,7 @@ only wake a worker sooner.
   run without prlimit, so it is Linux-only for now), a 60 s timeout, and 4 MB caps on stdout and stderr.
   Before any definition loads, the child captures `writeSync`, `JSON.stringify` and the low-level exit,
   locks the process exit functions, and replaces `fetch`, `WebSocket`, `EventSource`, timers and
-  `process.getBuiltinModule`/`binding`/`dlopen`/`loadEnvFile`/`report`/`kill` with non-configurable
+  `process.getBuiltinModule`/`binding`/`dlopen`/`loadEnvFile`/`report`/`kill`/`_debugProcess`/`_debugEnd` with non-configurable
   throwers (`ZN-M034`); an import hook that is never removed allows only `@znova/sdk` and the copy's own
   files. The single result goes out on file descriptor 3, which definitions cannot reach; a child killed
   by a signal or over a cap has its result discarded. The parent alone writes `dist/manifest.json` and
@@ -807,8 +818,8 @@ only wake a worker sooner.
   each starting from inspiration the owner provides.
 - **Clean views:** `.vue` single files; a large script or style moves to a sibling file. No `style=""`
   attributes, no `on*` attributes, no `v-html`; no `.tsx/.jsx/.svelte` (CLAUDE.md rule 3, guard).
-- **Module authoring** (owner, 2026-11-25; built by the authoring contract PR, which also moves
-  modules/base and spec/examples; until then the SDK keeps `defineModel` + `logic/`):
+- **Module authoring** (owner, 2026-11-25; built with modules/base and spec/examples moved; the SDK
+  still builds `defineModel` + `logic/` for modules not moved yet):
   - One file per model: `model("<module>:<entity>", { label, help, fields, computes, checks, suggest,
     actions })`, fields on top, behaviour below in named sections; `extend("<module>:<entity>", {...})`
     from other modules (an override receives the original as `base`; a named logic check can be switched off; a database
@@ -849,6 +860,274 @@ only wake a worker sooner.
     across processes ("newest" sorts by `created_at`); a recompute fan-out above 10,000 rows runs as a job
     and marks the records stale until done; `formula` has one exact specification (decimal and rounding
     included) with shared test vectors that SQL, Rust and the browser must all pass.
+  - As built (2026-11-26), the refinements:
+    - Files: `models/<entity>.ts` (or `models/<owner>_<entity>.ts` for an extension) exports the
+      `model()` / `extend()` result; `lib/<file>.ts` holds helpers model files import
+      (`../lib/<file>.ts`), `lib/<file>.server.ts` helpers that run only on the server; `roles.ts` declares
+      the roles (`defineRoles({ user: {...}, manager: { implies: ["user"] } })`, ids `<module>:<name>`);
+      tests sit beside what they test (`models/<entity>.test.ts`, `lib/<file>.test.ts`) and run in the
+      engine through `zn test` and in Node.js through `pnpm test`, with `@znova/sdk/testing`
+      (`checkOf`, `computeOf`, `defaultOf`, `ctxOf`) reaching a section by name and failing a read its
+      `uses` does not declare (ZN-M052). The `logic/` folder and `security.ts` go: they still build, and
+      retire once no module uses them. Schedules name an exported function of a model or lib file.
+    - The build bundles the model files as written and generates the glue: one exported batch function
+      per section entry, named `<module>$<entity>$<section>$<name>` (`sales$order$check$within_credit`),
+      that runs the per-record function over the batch (`records.ts`, row classes from the field shapes,
+      no Proxy). The glue is typed by the module's own template and its dependencies' built manifests,
+      so a module builds after the modules it depends on.
+    - Typed registry: `zn-types <folder>` writes `<folder>/.gen/models.d.ts` (ignored by git) from the
+      built manifests, so `f.ref("contacts:contact", ...)` and paths through it are typed without
+      importing another module's file. Hidden folders are never modules.
+    - Checks: `{ unique, message }` and `{ where, message }` are database objects; `{ uses, test }` (per
+      record: `true`, `false` for the message, or a string with the record's own text) and
+      `{ uses, batch }` run in the sandbox. Computes: `{ formula }` (recorded, `depends` derived) or
+      `{ uses, get }`. A compute may not reach a `lib/*.server.ts` export, directly or through the file's
+      own helpers, and a lib file that imports one is a `.server.ts` file itself (ZN-M051): computes also
+      run in the browser.
+    - Personal data: a field of a kind that can hold it (string, text, rich_text, email, phone, url,
+      json, file, date, datetime) must say `.pii()` or `.pii(false)`, refused at build (ZN-M050) as well
+      as by `zn check` (ZN-E125): a missing answer cannot be told from a forgotten one, and a date or a
+      short string is often personal (a birthday, a name). Every other kind (bool, int, decimal, money,
+      enum, ref, ref_many, children) is not personal unless `.pii()` says so (a salary): they hold
+      numbers, fixed keys or links, and the record linked to keeps its own answer.
+    - Action `when` is a condition on the records; the server checks it with the caller's read scope in
+      the one statement that checks the ids (rule 17: no extra round trip; a second statement runs only
+      on a refusal, to tell the answers apart): an unreadable id is "not found" (ZN-H406), a readable one
+      the condition refuses is ZN-H427, naming the record and never a field value. An action on no
+      records has no `when` (ZN-E233). Inside the transaction the batch load reads the records with
+      `when` and `FOR NO KEY UPDATE` in the statement that reads their fields (`zn_logic::load::
+      load_locked`, `zn_sql::Tx::select_for_update`, in id order so two runs lock the records they
+      share in the same order; no statement more when `reads` names an own field of the model, one
+      when it names none): a record another request is changing is waited for and checked again, one that
+      left `when` is ZN-H427 before the function runs, and the locked records cannot change before
+      commit, whatever the action writes. The wait is bounded by the writer lane's `lock_timeout`
+      (2 s for requests, section 8 "Limits per lane"); past it the action answers `409 ZN-H454`.
+      Reason: checking only the first write of each record missed
+      actions that write other records, and a delete that found its record changed answered "not
+      found". `NO KEY UPDATE` leaves foreign-key checks of inserts elsewhere unblocked; a `when` through
+      a relation reads the related record as the statement sees it (only the action's records are
+      locked). The first update or delete of each record also carries `when` in its filter.
+    - Action `writes` lists the fields of the model's records the action sets (assignments, `.set()`,
+      relation `.add()`/`.remove()`); the runtime refuses any other (ZN-M055) and so does the server for
+      the write set's updates of the model (logic.contract); `zn check` refuses a field that is
+      computed, a file or not visible (ZN-E234) and warns on an action on records without it (ZN-E235).
+      Present it is never empty (ZN-E234; the manifest keeps it as an optional list, so `[]` cannot
+      read as "not declared", which would let the action set any field).
+      Creates of other models (`ctx.create`) are not covered by `writes` yet. Its round-trip use (the
+      write set and the computes it sets off planned before the action runs) comes with the round-trip
+      work.
+    - `follow` is checked (ZN-E231: a `ref` the model's own module declares, no cycle, at most 4 hops)
+      and compiles to an `EXISTS` on the parent with the parent's rules (read for read, update for every
+      write); `extend(..., { checks: { name: false } })` switches off a logic check of the target only
+      (ZN-E232), never a database constraint.
+    - Not built yet, refused with ZN-M053 until they land: field-level `access.fields`, a new check on
+      another module's model, an override of another module's compute (`base`), `ctx.after` (needs the
+      jobs outbox). Formulas run through the generated JavaScript; rendering them to SQL needs an
+      expression node in the zn-sql query model, which is the next contract change (made alone, then
+      announced), not part of this one.
+    - Inside an action: related records of one path are one object per record (an identity map per
+      call, so `a.customer === b.customer` when they are the same contact); a `children` list shows the
+      lines `.add()` gave and hides the ones `.remove()` took. Computed values (an order total over its
+      lines) are not recomputed inside the action: they are recomputed when the write set is applied
+      (open item, section 11).
+    - Recorded lambdas (conditions, formulas, `uses`, and lambdas handed to `.any()` / `.sum()`) are
+      read, never run: recording interprets the parse and runs no module code. The source is checked
+      and parsed, fail closed, and the rule is built from the parse (`packages/sdk/src/interpret.ts`)
+      by the SDK's own builders on values the SDK made. JavaScript operators are refused with their
+      own codes (ZN-M048, ZN-M047, ZN-M049), then the source is parsed against a strict grammar (`packages/sdk/src/grammar.ts`, ZN-M092) and
+      anything it does not name is refused, including a source that does not parse. The grammar: one
+      arrow or function expression (or a method's own source) whose parameters are plain names (no
+      pattern, default or rest; at most two for a condition, `(o, me)`, one otherwise), whose body is
+      an expression or a block of `const <name> = <expression>;` declarations and one `return
+      <expression>;`. An expression is a string, number, bigint, `true`, `false` or `null` literal (a
+      `-` only right before a number), a list of expressions, a parenthesised expression, a
+      parameter or an earlier `const` of the same lambda followed by snake_case field reads (`?.` only
+      right after the name) and builder method calls with expressions as arguments (after a call only
+      methods follow), or `today()`, `always()` or `never()` with no arguments, `today()` taking one
+      `.plus`/`.minus(<number>, <string>)`. A number is finite and an integer one at most 2^53 - 1
+      (`Number.MAX_SAFE_INTEGER`; a bigint or a string otherwise: JavaScript would round it unseen). A lambda appears only as the
+      argument of `.any()` or `.sum()`, written inline, with one parameter of its own; it sees the outer
+      `const`s that hold values and the caller's context (`me`), never an outer path or condition. Nothing else is in it: no
+      other operator, object literal, spread, element access, template, `new`, `this`, `typeof`,
+      `in`, `instanceof`, `let`, `var`, assignment, statement, label, nested function or class, and
+      no name that is not a parameter, a `const` or an SDK function (`globalThis`, `Symbol`,
+      `undefined`, a helper); `today`, `always`, `never` and the globals cannot be bound. A source is
+      at most 65,536 characters (`MAX_LAMBDA_SOURCE`, checked before any scan), 4096 tokens
+      (`MAX_LAMBDA_TOKENS`) and 32 levels deep (`MAX_LAMBDA_DEPTH`). A bound,
+      native or Proxy-wrapped function shows no source and is refused. The source is scanned with its
+      trivia: every character is inside a token, a comment, a line terminator (U+2028 and U+2029
+      count, so `return` before one is refused) or whitespace JavaScript knows; a merge conflict
+      marker, a `#!` line, U+200B or U+0085 is refused. A function's own name is bound as a value, so
+      `function today(o) {...}` is refused like any other binding of `today`. In a formula a field step
+      named `ast`, `plus`, `minus`, `times`, `div`, `round` or `sum` is refused (ZN-M093): the formula
+      value answers it itself. `today()`, `always()` and `never()` in a recorded lambda are always the
+      SDK's own: the interpreter calls the SDK's functions without looking at the module's scope, and
+      each module file but tests must import them from `@znova/sdk` unaliased and give the names no
+      other meaning (`shadow.ts`, ZN-M092): a declaration, parameter, destructured binding, alias,
+      import from elsewhere, export, key, method, property assignment (`globalThis.always = ...`), use
+      as a value or a call without the import is refused, so what JavaScript would call is what the
+      rule records. What the check reads, exactly: every `.ts` file of the private copy but tests
+      (`*.test.ts`, which the definitions may not load), decoded as UTF-8, stripped of its types by
+      Node's own `stripTypeScriptTypes` in strip mode (what Node runs when it loads the file; offsets
+      and lines kept), and that JavaScript parsed by TypeScript's own parser (the native compiler
+      behind `typescript/unstable/async`) as an ES module (`.mjs`: JavaScript mode, so `a < b > (c)` is
+      two comparisons and a leftover type is a syntax error; module mode, so a file with no import or
+      export reads `await /re/` as Node does). So a class `extends (...)` or an instantiation `f<T>`
+      is read as the code V8 runs (rev40i), and no regular expression, string, comment or line break
+      can hide a binding (rev40h: a token scan misread `++/'/`, a `/` after a line break, `export
+      default /'/` and `return` before a line break). The walk reads to `MAX_SHADOW_DEPTH` = 1000
+      levels and refuses a deeper node (ZN-M092) before recursing further. The parse runs before the
+      sandbox starts (it may not start a process), in a child process of the build
+      (`shadow-parse.ts`) in its own process group with the compiler it starts: stopped at
+      `SHADOW_TIMEOUT_MS` = 30 s, answered for as soon as it exits, its stderr kept to
+      `SHADOW_STDERR_BYTES` = 16 KB and its answer capped at `SHADOW_OUTPUT_BYTES` = 4 MB; it waits
+      at most `SHADOW_CLOSE_MS` = 2 s for the compiler to close, and the build kills the group anyway.
+      About 0.3 s per module folder. A file Node could not load as it is (not UTF-8, types Node does
+      not strip such as an `enum`, a syntax error) is not refused by the check, since a logic file the
+      bundle reads, or a disabled one, may be such a file; it gets no hash, and the sandbox refuses to
+      load it with the reason (ZN-M092). The parent hashes the exact bytes of every file it read
+      clean (SHA-256) and hands the hashes to the sandbox with the request; the `load` hook loads a
+      file of the folder only when its bytes hash the same (through hash methods captured at load),
+      so a file changed between the check and the load, or one the check never read, is refused
+      (ZN-M036). Names are compared decoded, as Node opens them.
+      Every file the definitions load is a `.ts` ES module of the folder (ZN-M094): a `.cts`, `.mts`,
+      `.js`, `.json` or test file is refused at `resolve`, and a `.ts` file that would run as CommonJS
+      (no import or export) at `load`, since CommonJS reaches every built-in module through
+      `module.constructor._load`, past `resolve`. The loader's hooks (`hooks.ts`) run in the module's
+      thread, registered before any module code runs. Off-thread hooks (`module.register`, also
+      `--experimental-loader`) were rejected (2026-12-05): under the permission model they need
+      `--allow-worker`, which Node warns may invalidate the model (PERM0006) and which would let every
+      module's code start threads, and `module.register` is deprecated in Node 26 (DEP0205). So the hooks touch nothing module code could change: they
+      compare strings computed before module code runs (the folder's URL, every entry file `load.ts`
+      imports, the SDK's and `typescript`'s folders), work on frozen intrinsics and resolve with the
+      captured `URL`. They fail closed on the importer: a file of the module folder imports only
+      `@znova/sdk`, its libraries and the folder's `.ts` files; the SDK and `typescript` import
+      built-ins, each other and the named entries, and `bundle.ts` its one `data:` bundle; any other
+      importer (a `data:` module, another scheme or folder, none) is refused, and so is any other
+      target (rev40h: a model file redefined `URL.prototype.href`, which Node's own resolver reads, so
+      `load.ts`'s next import became a `data:` module that reached `node:module`). Recording relies on
+      `--frozen-intrinsics` (built-in objects and prototypes frozen: `Map.prototype.get =` or
+      `Array.prototype.map =` fails the load) plus `sealGlobals` (`load.ts`), which before any
+      definition loads freezes, for every global but `process` (its risky members are locked
+      instead), `globalThis` and `global`: the value with its whole prototype chain; for a
+      constructor, its `prototype` with that one's chain; and one level deeper, every value, getter
+      and setter on the value's and the `prototype`'s own properties, each with its chain (static
+      methods such as `URL.canParse`, methods such as `MessagePort.prototype.postMessage`). That
+      covers `URL`, `URLSearchParams`, `TextDecoder`, `TextEncoder`, `EventTarget`,
+      `AbortController`, `Blob`, `MessagePort`, `Atomics`, `DisposableStack`, ..., and the lazy
+      `performance`, `crypto`, `navigator` and `Buffer`, read once and kept as values. It denies web
+      storage, makes every global binding non-writable and non-configurable, reads the names again
+      until a pass finds none left, then freezes the global object's prototype chain and makes the
+      global object non-extensible. Objects two levels down (what a static method returns, a member's
+      own members) are not frozen. Then the stream classes and prototypes (rev40j): `Stream`, `Readable`,
+      `Writable`, `Duplex`, `Transform`, `PassThrough` and the prototype chains of a `Hash` and an `Hmac`
+      (through the internal `LazyTransform`), each frozen up to but not including
+      `EventEmitter.prototype`, which stays open because every emitter assigns `_events` on itself and
+      that assignment throws under a frozen prototype; stdout's own `net.Socket` prototype stays open
+      too. So nothing can hook `_options` or a method there; nothing in the sandbox makes a stream with
+      its own `_read`, `_write` or `_transform` after the freeze. A model file that assigns or adds a global (`globalThis.Function`,
+      `URL`, `globalThis.always`), or redefines `URL.prototype.href`, fails to load. No exception was
+      needed: every module and example builds with all of it frozen. The SDK captures what the recording path and the loader's hooks use
+      when it loads, before any module code (`primordials.ts`: `Function.prototype.toString`,
+      `Object.hasOwn`/`freeze`/`isFrozen`/`keys`/`getOwnPropertyDescriptor`, `Array.isArray`,
+      `types.isProxy`, `Number.isSafeInteger`, `Symbol.toPrimitive`, `Reflect.apply`, `URL` and its
+      `href`, the SHA-256 methods and a `TextEncoder`); the SDK's library paths are computed when it
+      loads too (`libraries.ts`). The sandbox protocol (rev40i, 2026-12-05): definition code can open
+      file descriptor 3, the result channel, so the result is authenticated. The parent sends `{"dir",
+      "hashes", "unreadable", "key"}` on stdin, `key` 32 fresh random bytes per run as 64 hex digits,
+      the bytes being the HMAC key. Before `sealGlobals` and before any definition loads, `evaluate.ts`
+      (`keyed`) decodes the hex by hand into a `Uint8Array` of its own (never `Buffer`, whose shared
+      pool module code can read), hands it to `createSecretKey` (which copies it), zeroes it and
+      builds the `Hmac` object, taking its `update` and `digest` then; `finish` only calls those two,
+      so no key material is made, and no stream constructor runs, after module code ran (rev40j: an
+      `Hmac` built in `finish` put the key in the pool through `Buffer.from` and assigned `_options`
+      through a `Duplex.prototype` module code had hooked, and the key was printed). `finish` writes
+      the hex HMAC-SHA256 of the result's JSON, a line break, then the JSON. Before a success it lets
+      the event loop turn once (`setImmediate`, imported before any definition loads), so every promise
+      callback definitions queued has run and a rejection none handled has failed the run. The parent accepts a result only when that HMAC
+      matches in constant time with no byte before or after it (`sandbox.ts` `authenticated`), so a
+      forged result, or bytes written beside the real one, are refused (ZN-M036).
+      `process.exit` and `process.reallyExit` are replaced by functions that refuse (ZN-M034) before
+      any definition loads, so `finish`, which captured the real low-level exit first, is the only
+      way out. The Node pin is enforced at build time, once per process before the first sandbox
+      (`sandbox.ts` `requireSandboxedNode`): Node 26.8.2's permission model let module code open fd 3
+      (a raw `Pipe` of stdout's class opened on 3, a `net.Socket` over fd 3, stdout's handle reopened on
+      3, and the `TCP` handle a fresh socket makes when asked to connect, opened on 3), 26.13.1 refuses
+      all four. So a `process.versions.node` below `MIN_NODE` (the `.nvmrc`
+      version; a test checks they and `package.json` `engines` agree) is refused (ZN-M036), and a
+      startup probe (`probe.ts`) runs under exactly the sandbox's flags, `prlimit` and an fd 3 pipe,
+      tries the four routes and must see each refused with `ERR_ACCESS_DENIED` and nothing reach fd 3,
+      within `PROBE_TIMEOUT_MS` = 10 s (it answers in about 0.1 s) and printing at most
+      `PROBE_OUTPUT_BYTES` = 4096 bytes on stdout and on stderr (its report is under 200); anything else
+      (a route allowed or failing otherwise, a byte on fd 3, a report that is not JSON, a probe over
+      either limit) refuses the build (ZN-M036) naming the Node found and the one required. Tests sit at
+      each limit. A failed check is not remembered: the next build in the same process checks again. The version
+      gate alone would trust that newer releases keep the refusal; the probe checks it on the Node that
+      actually runs, and the HMAC stays as the layer behind both. Definitions are fixed when they are
+      made (rev40j, `snapshot.ts`): module code holds its definitions, and another model file, a promise
+      callback or the rest of a file after a top-level `await` rewrote `M.authored.rules[0].filter` (the
+      source said deny-all, the manifest allow-all). So each constructor (`model`, `extend`,
+      `defineModel`, `extendModel`, `defineSecurity`, `defineRoles`, `defineSchedule`, `defineModule`)
+      first copies its input with `plainCopy` and checks and builds from that copy only, then ends with
+      `sealed`: what the build reads (the definition less `def`, the sections as written, which only
+      tests call) is copied the same way, written to JSON text and kept in a `WeakMap` private to
+      `snapshot.ts`, keyed by the returned object. `plainCopy` runs no module code (rev40k: `JSON.stringify`
+      called a `toJSON`, even a non-enumerable one, and getters, after the checks had run, so the
+      snapshot held a version and a field nobody checked): it reads own data properties of plain objects
+      (prototype `Object.prototype` or null) and arrays through property descriptors, keeps strings,
+      finite numbers, booleans and null, drops functions (`model()` and `extend()` keep their lambdas,
+      field chains, recorded conditions and other definitions by reference, all frozen SDK objects), and
+      refuses (ZN-M036) a getter or setter, a `toJSON` or `__proto__` key, a symbol key, a Proxy, any
+      other object (a Map, a class instance, `process`), a sparse array, a cycle, a bigint and a number
+      that is not finite. It is bounded (rule 18): at most `ZN_BUILD_DEFINITION_DEPTH` = 64 nested
+      objects and arrays and `ZN_BUILD_DEFINITION_NODES` = 100,000 values per copy, a shared object
+      counted each time it is reached (40 levels of `{ a: x, b: x }` are 2^40 paths; an array is
+      counted by its length before its keys are listed, so `new Array(5_000_000)` is refused, not an
+      out-of-memory crash), refused with ZN-M036 naming the path and the limit; every module and example measured at most 9 levels and
+      under 600 values (2026-12-05). Both are settings with these defaults: `zn-build`'s
+      `definitionLimits` option, else the environment (the `zn` CLI passes both variables through),
+      sent to the sandbox with the request. Depth may be set to at most 1,000 (`MAX_DEFINITION_LIMITS`):
+      the copy recurses once per level and overflowed the stack near 3,100 levels (Node 26.13.1, default
+      stack, 2026-12-06), and 1,000 leaves room for the module code's own frames; nodes to at most
+      2^31 - 1; a Proxy, also one around a function, is refused before
+      any trap runs, and `deepFreeze` stops at the same depth and never freezes a Proxy.
+      `defineModule` records its known keys only and refuses any other (ZN-M047), so a typo such as
+      `dependss` is not lost; its copy keeps functions (never called), so a typo holding one is refused
+      too and a known key holding one fails its type check. So what is checked is exactly what is recorded. The loader hands the build only a view parsed from that text (`viewOf`), never the
+      object module code holds, and refuses an exported object the SDK did not make (ZN-M036); that is
+      the guarantee. The returned object's plain objects and arrays are also frozen all the way down
+      (functions shallowly, nothing else is walked, no getter is called), so a later change usually
+      throws a `TypeError` (module files are strict) that fails the build through `unhandledRejection`
+      or the load itself (ZN-M036). That is best effort, not the guarantee: `process.emit` is writable,
+      so a module could swallow the error, and the change still cannot reach the manifest. Second layer: what the SDK makes is branded in
+      `WeakSet`s (conditions, formula values, `today()` dates, `me` values, the interpreter's lambda
+      arguments), and the builders, `valueJson` and the recorders take no other object, checked with a
+      lookup that runs none of its code. `Condition` and `Num` are built only through factories
+      private to their files (the constructor refuses a call without the file's own symbol;
+      `@znova/sdk` exports both as types only), every builder method refuses a `this` that is not
+      branded, and each recorded AST is deep-frozen when its value is made, so a kept reference cannot
+      change it. `Condition`, `Num`, `DefinitionError` and their prototypes are frozen at load, and the
+      interpreter calls the members taken once from the frozen prototypes, never a lookup up a
+      prototype chain. `valueJson` refuses a proxy (which runs no trap) and copies a list index by index
+      from its own data properties up to its own length into a fresh array (no iterator, species
+      constructor, getter or prototype of it; a hole or a getter is refused); since no module value
+      reaches it, every list comes from the source and is bounded by `MAX_LAMBDA_TOKENS`. A shadowing
+      `today` therefore never runs during recording, and its file does not load. Reason: a helper called
+      inside a lambda that runs on recording proxies acts on the recording, so its `===` is always
+      false and its `?:`, `&&` or `||` keeps one branch, recording a different rule unseen; patching a
+      token scan one escape at a time did not converge, and neither did guarding a lambda that runs in
+      a realm module code controls (globals and shadowing names, rev40f), so nothing of it runs. A rule
+      is shared as a whole lambda (`where: isDraft`), whose own source is checked.
+    - Reads outside `uses` throw ZN-M052 at run time at every depth: the glue gives each relation of a
+      shape the target's fields it leaves out (`Col.a`), a related record loaded by id only is a handle
+      whose other fields throw, and an action's `children` or `ref_many` list its `uses` leaves out
+      throws on any read. A `children` list still takes `add` and `remove` (they need no read); a
+      `ref_many` list takes `set`, and `add` and `remove` throw unless `set` ran first (they start from
+      the current list, which was not loaded). Reason: `undefined` from an undeclared
+      read passes a check and gives a compute a wrong value.
+    - What one entry prefetches is bounded (rule 18, ZN-E236): a `depends` or `reads` list of a compute,
+      logic check, action or schedule names at most 64 paths (`MAX_LOGIC_PATHS`), each at most 4 fields
+      long (`MAX_PATH_STEPS`).
   - Formulas in SQL (2026-12-02, C1a, built in zn-sql; notes/handoff/contracts-next.md 1): a formula
     compiles to `zn_sql::query::Expr` and renders in `render/expr.rs`. Values are exact decimals; a
     NULL operand gives NULL; a cut to a scale is applied once, to the exact value, by one of six modes
@@ -1936,6 +2215,10 @@ Settled by this review:
 | Tier-2 sandbox: our own reusable QuickJS-ng WASM build (the measured 110 us call was a one-shot tool limit) | spike before third-party modules |
 | Vendor-published performance numbers | our own benchmarks before anything depends on them |
 | Choosing modules per tenant (today every tenant gets every module on `ZN_MODULE_PATH`; decisions 5, install executor). Recorded for it (audit 3 H7, 2026-12-05): an install that changes one tenant's module set bumps a registry generation in control, and every instance compares it on the admission refresh and reloads, so no instance serves a stale registry until its restart | before the first tenant that needs a different module set |
+| Computed values inside an action: an action reading `order.total` after `order.lines.add(...)` sees the stored total; recomputing formulas (and `get` computes) on the action's drafts before the write set is applied | with `writes` planning (round trips) |
+| `writes` for creates of other models (`ctx.create`) and the 2-round-trip plan it enables | the round-trip write path |
+| Recompute fan-out at scale: a benchmark of one change reaching 1,000,000 dependent rows, and a fan-out above 10,000 rows run as a job that marks the records stale until done (4 "Module authoring", round trips) | the round-trip write path, with the jobs queue |
+| The authored logic benchmark (2.1: formula, sum, check through a ref, action per 10,000 records) as a CI gate (CLAUDE.md rule 20): run on every pull request on a quiet runner and failing on a regression past a set margin; today it runs by hand | the CI benchmark job of the rule 20 gates |
 
 ## 12. System design toolkit (owner, 2026-11-28)
 

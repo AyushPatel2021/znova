@@ -3,8 +3,11 @@
 mod common;
 
 use axum::http::{Method, StatusCode};
+use common::shop::{ALICE, BOB, MIA, RICH, order, shop};
 use common::{ACME, BETA, MANAGER, OTHER, Result, Server, USER, err};
-use serde_json::json;
+use serde_json::{Value as Json, json};
+use zn_sql::Ident;
+use zn_sql::query::{Cond, TableRef, Update};
 
 #[test]
 fn tenants_never_see_each_other() -> Result {
@@ -301,6 +304,187 @@ fn refs_to_records_out_of_reach_read_as_empty() -> Result {
         assert_eq!(body["count"], 1);
         let (_, body) = s.post(ACME, MANAGER, "demo:note", "count", &hidden).await?;
         assert_eq!(body["count"], 0);
+        Ok(())
+    })?
+}
+
+// ── follow (the spec example `sales:order_line` follows `order`) ──
+
+/// The ids of `model` records `user` finds with `filter`.
+async fn found(s: &Server, user: &str, model: &str, filter: Json) -> Result<Vec<i64>> {
+    let (status, body) = s
+        .post(
+            ACME,
+            user,
+            model,
+            "search",
+            &json!({"filter": filter, "fields": []}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let records = body["records"].as_array().cloned().unwrap_or_default();
+    Ok(records.iter().filter_map(|r| r["id"].as_i64()).collect())
+}
+
+/// A line is its order's: on every path a line of an order the caller cannot read answers like a line
+/// that does not exist, it cannot be moved to an order the caller cannot change, and a line with no
+/// order is reached by nobody.
+#[test]
+fn a_line_is_reached_only_through_its_order() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let alices = s
+            .create(
+                ACME,
+                ALICE,
+                "sales:order",
+                &order("F1", RICH, &[("Pen", "1", "2")]),
+            )
+            .await?;
+        let mut values = order("F2", RICH, &[("Ink", "1", "4"), ("Nib", "2", "1")]);
+        values["salesperson"] = json!(2);
+        let bobs = s.create(ACME, MIA, "sales:order", &values).await?;
+        let lines_of = |id: i64| json!(["order", "=", id]);
+        let line = *found(&s, MIA, "sales:order_line", lines_of(alices))
+            .await?
+            .first()
+            .ok_or("no line")?;
+        let bob_lines = found(&s, MIA, "sales:order_line", lines_of(bobs)).await?;
+
+        // Bob reads his own order's lines and not Alice's, by id, by search or through a filter.
+        let nothing = s.get(ACME, BOB, "sales:order_line", 999_999).await?;
+        let missing = err(&nothing);
+        assert_eq!(missing, (StatusCode::NOT_FOUND, "ZN-H406", None));
+        assert_eq!(
+            err(&s.get(ACME, BOB, "sales:order_line", line).await?),
+            missing
+        );
+        assert_eq!(
+            found(&s, BOB, "sales:order_line", json!({"and": []})).await?,
+            bob_lines
+        );
+        let pen = json!(["lines.description", "=", "Pen"]);
+        assert_eq!(
+            found(&s, ALICE, "sales:order", pen.clone()).await?,
+            vec![alices]
+        );
+        assert_eq!(found(&s, BOB, "sales:order", pen).await?, Vec::<i64>::new());
+        let (_, body) = s
+            .post(
+                ACME,
+                BOB,
+                "sales:order_line",
+                "read",
+                &json!({"ids": [line]}),
+            )
+            .await?;
+        assert_eq!(body["records"], json!([]));
+
+        // Alice cannot move her line to an order she may read (shop's `shared_orders`) but not change:
+        // the line would leave her update scope, which follows the order's update rules.
+        let mut values = order("SH1", RICH, &[]);
+        values["salesperson"] = json!(2);
+        let shared = s.create(ACME, MIA, "sales:order", &values).await?;
+        assert_eq!(
+            s.get(ACME, ALICE, "sales:order", shared).await?.0,
+            StatusCode::OK
+        );
+        let (_, read) = s.get(ACME, ALICE, "sales:order_line", line).await?;
+        let patch = json!({"version": read["record"]["version"], "values": {"order": shared}});
+        let answer = s
+            .patch(ACME, ALICE, "sales:order_line", line, &patch)
+            .await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::FORBIDDEN, "ZN-H403", None),
+            "{answer:?}"
+        );
+        assert_eq!(
+            found(&s, MIA, "sales:order_line", lines_of(alices)).await?,
+            vec![line]
+        );
+
+        // A line whose order is gone from it (the column made optional for the test) has no parent.
+        s.owner("ALTER TABLE sales_order_line ALTER COLUMN \"order\" DROP NOT NULL")
+            .await?;
+        let tx = s.db.db().begin(s.acme).await?;
+        let orphaned = tx
+            .update(&Update {
+                tenant: s.acme,
+                from: TableRef {
+                    table: Ident::new("sales_order_line")?,
+                    alias: Ident::new("l")?,
+                },
+                columns: vec![Ident::new("order")?],
+                computed: Vec::new(),
+                rows: vec![(line, vec![None])],
+                filter: Cond::True,
+            })
+            .await?;
+        tx.commit().await?;
+        assert_eq!(orphaned, 1);
+        for user in [ALICE, MIA] {
+            assert_eq!(
+                err(&s.get(ACME, user, "sales:order_line", line).await?),
+                missing,
+                "{user}"
+            );
+            let all = found(&s, user, "sales:order_line", json!({"and": []})).await?;
+            assert!(!all.contains(&line), "{user}: {all:?}");
+        }
+        Ok(())
+    })?
+}
+
+/// Under an order Alice reads (shop's `shared_orders`) but may not change, she reads its lines and
+/// may neither add a line nor delete one: a line is changed through its order's update rules.
+#[test]
+fn a_line_of_an_order_read_but_not_changed_is_neither_added_nor_deleted() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let mut values = order("SH2", RICH, &[("Pen", "1", "2")]);
+        values["salesperson"] = json!(2);
+        let shared = s.create(ACME, MIA, "sales:order", &values).await?;
+        let lines = found(&s, ALICE, "sales:order_line", json!(["order", "=", shared])).await?;
+        let line = *lines
+            .first()
+            .ok_or("Alice reads no line of the shared order")?;
+        let add = json!({ "values": { "order": shared, "description": "Ink", "quantity": "1", "price": "3" } });
+        let added = s
+            .post(ACME, ALICE, "sales:order_line", "records", &add)
+            .await?;
+        assert_eq!(
+            err(&added),
+            (StatusCode::FORBIDDEN, "ZN-H403", None),
+            "{added:?}"
+        );
+        // Out of her delete scope, as every write path answers a record outside it.
+        let deleted = s.delete(ACME, ALICE, "sales:order_line", line).await?;
+        assert_eq!(
+            err(&deleted),
+            (StatusCode::NOT_FOUND, "ZN-H406", None),
+            "{deleted:?}"
+        );
+        // Her own order's lines she adds and deletes.
+        let own = s
+            .create(ACME, ALICE, "sales:order", &order("OWN1", RICH, &[]))
+            .await?;
+        let mut mine = add.clone();
+        mine["values"]["order"] = json!(own);
+        let (status, body) = s
+            .post(ACME, ALICE, "sales:order_line", "records", &mine)
+            .await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let id = body["record"]["id"].as_i64().ok_or("no id")?;
+        assert_eq!(
+            s.delete(ACME, ALICE, "sales:order_line", id).await?.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            found(&s, MIA, "sales:order_line", json!(["order", "=", shared])).await?,
+            vec![line],
+            "the order still has its one line"
+        );
         Ok(())
     })?
 }

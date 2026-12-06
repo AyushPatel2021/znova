@@ -85,6 +85,8 @@ function logicCases(): unknown[] {
     withOrder({ actions: [{ ...confirm, ai: "maybe" }] }),
     withOrder({ actions: [{ ...confirm, records: "all" }] }),
     withOrder({ actions: [{ ...confirm, function: "confirm orders" }] }),
+    // An empty writes would mean "sets nothing" to one reader and "not declared" to another.
+    withOrder({ actions: [{ ...confirm, writes: [] }] }),
     withOrder({ constraints: [{ kind: "logic", name: "x", function: "f", message: "m" }] }),
     { ...sales, logic: { ...sales.logic, file: "logic.js" } },
     { ...sales, logic: { ...sales.logic, sha256: "ABC" } },

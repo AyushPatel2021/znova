@@ -2,21 +2,38 @@
 // Node's permission model already confines; the guards here are a second layer that turns any attempt at
 // I/O into a clear ZN-M034 error instead of a raw access-denied failure.
 
+import { createHash, createHmac, createSecretKey } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { registerHooks } from "node:module";
-import { basename, join, relative, resolve, sep } from "node:path";
+import { join, resolve } from "node:path";
 import process from "node:process";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { Duplex, PassThrough, Readable, Stream, Transform, Writable } from "node:stream";
+import { pathToFileURL } from "node:url";
 
 import { disabledNames } from "./disabled.ts";
 import type { ModuleParts } from "./emit.ts";
 import { CODES, DefinitionError } from "./errors.ts";
+import { importHooks } from "./hooks.ts";
+import { P } from "./primordials.ts";
 import type { Extension, Model } from "./model.ts";
 import type { Module } from "./module.ts";
+import type { Roles } from "./roles.ts";
 import type { Schedule } from "./schedule.ts";
+import type { CheckedFiles } from "./shadow.ts";
 import type { Security } from "./security.ts";
+import { viewOf } from "./snapshot.ts";
 
-const SDK_URL = new URL("./index.ts", import.meta.url).href;
+// Computed when the SDK loads, before any module code runs (`hooks.ts`).
+/** `@znova/sdk`, and the SDK libraries a model file may import by value (pure code, the same the bundle inlines). */
+const SDK_URLS: ReadonlyMap<string, string> = new Map([
+  ["@znova/sdk", new URL("./index.ts", import.meta.url).href],
+  ["@znova/sdk/decimal", new URL("./decimal.ts", import.meta.url).href],
+]);
+/** The SDK's sources and the `typescript` package (the scanner `scan.ts` uses): code the hooks trust. */
+const TRUSTED: readonly string[] = [new URL(".", import.meta.url).href, new URL(".", import.meta.resolve("typescript/package.json")).href];
+/** `bundle.ts`, the one importer of a `data:` module: the logic bundle. */
+const BUNDLE = { parent: new URL("./bundle.ts", import.meta.url).href, prefix: "data:text/javascript;charset=utf-8," };
 const PURE_FIX = "module definitions are pure data: declare fields, filters and rules, and do the work in logic files";
 
 let loading = false;
@@ -33,7 +50,21 @@ export function impure(what: string): DefinitionError {
 /**
  * Replace every global that reaches outside the process, or schedules work for later, with one that
  * throws ZN-M034. The replacements are non-writable and non-configurable, so definition code cannot put
- * the originals back, and they are never undone: the sandbox process exits after one evaluation.
+ * the originals back, and they are never undone: the sandbox process exits after one evaluation. Then
+ * freeze and lock every other global, `process` (whose own risky members are locked above) and the
+ * global object's own names (`globalThis`, `global`) excepted: `--frozen-intrinsics` freezes the
+ * language's built-ins but leaves their bindings on `globalThis` writable and leaves the platform's
+ * own globals open (`URL`, `URLSearchParams`, `TextDecoder`, `EventTarget`, `AbortController`, `Blob`,
+ * `MessagePort`, `Atomics`, `DisposableStack`, ..., and the lazy `performance`, `crypto`, `navigator`,
+ * `Buffer`), so a model file could rebind `globalThis.Object` or redefine `URL.prototype.href` under
+ * the SDK. Frozen, for every global but those three: the value and its whole prototype chain; for a
+ * constructor, its `prototype` and that one's chain; and one level deeper, every value, getter and
+ * setter on the value's and the `prototype`'s own properties (static methods such as `URL.canParse`,
+ * methods such as `MessagePort.prototype.postMessage`), each with its chain. Each binding is made
+ * non-writable and non-configurable (a lazy one read once and kept as a value), the names are read
+ * again until a pass finds none left, and then the global object's prototype chain is frozen and the
+ * global object made non-extensible: assigning or adding a global now throws, and the file fails to
+ * load. Objects two levels down (what a static method returns, a member's own members) are not frozen.
  */
 export function sealGlobals(): void {
   const deny = (what: string) =>
@@ -48,55 +79,117 @@ export function sealGlobals(): void {
   for (const name of ["fetch", "WebSocket", "EventSource", "setTimeout", "setInterval", "setImmediate"]) {
     lock(globalThis, name, name);
   }
-  for (const name of ["getBuiltinModule", "binding", "_linkedBinding", "dlopen", "loadEnvFile", "chdir", "kill", "abort"]) {
+  for (const name of ["getBuiltinModule", "binding", "_linkedBinding", "dlopen", "loadEnvFile", "chdir", "kill", "abort", "_debugProcess", "_debugEnd"]) {
     lock(process, name, `process.${name}`);
   }
   lock(process, "report", "process.report", true);
+  // Web storage would write files; the sandbox has no use for it.
+  for (const name of ["localStorage", "sessionStorage"]) lock(globalThis, name, name, true);
+  const isObject = (value: unknown): value is object => typeof value === "function" || (typeof value === "object" && value !== null);
+  /** `value` and every object on its prototype chain. */
+  const freezeChain = (value: unknown): void => {
+    for (let at: unknown = value; isObject(at); at = Object.getPrototypeOf(at)) P.freeze(at);
+  };
+  /** `value` with its chain and, for a constructor, its `prototype` with that one's chain. */
+  const freezeOne = (value: unknown): void => {
+    if (!isObject(value)) return;
+    freezeChain(value);
+    if (typeof value === "function") freezeChain(P.getOwnPropertyDescriptor(value, "prototype")?.value);
+  };
+  /** One level deeper: every value, getter and setter held by `holder`'s own properties. */
+  const freezeMembers = (holder: unknown): void => {
+    if (!isObject(holder)) return;
+    for (const key of Reflect.ownKeys(holder)) {
+      const found = P.getOwnPropertyDescriptor(holder, key);
+      if (found === undefined) continue;
+      if (P.hasOwn(found, "value")) freezeOne(found.value);
+      else {
+        freezeOne(found.get);
+        freezeOne(found.set);
+      }
+    }
+  };
+  // Reading a lazy global can define another one, so pass over the names until a pass changes nothing.
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const key of Reflect.ownKeys(globalThis)) {
+      if (key === "process" || key === "globalThis" || key === "global") continue;
+      const found = P.getOwnPropertyDescriptor(globalThis, key);
+      if (found === undefined || found.configurable !== true) continue;
+      const value: unknown = P.hasOwn(found, "value") ? found.value : found.get === undefined ? undefined : P.apply(found.get, globalThis, []);
+      freezeOne(value);
+      freezeMembers(value);
+      if (typeof value === "function") freezeMembers(P.getOwnPropertyDescriptor(value, "prototype")?.value);
+      Object.defineProperty(globalThis, key, { value, writable: false, configurable: false, enumerable: found.enumerable === true });
+      changed = true;
+    }
+  }
+  // The global object's own prototype chain, and no new global names.
+  freezeChain(Object.getPrototypeOf(globalThis));
+  Object.preventExtensions(globalThis);
+  freezeStreams();
 }
 
-/** Make `process.exit`, `process.reallyExit` and the listener API impossible for definitions to replace. */
+/**
+ * Replace `process.exit` and `process.reallyExit` with functions that throw ZN-M034, non-writable and
+ * non-configurable: the sandbox leaves only through its own `finish` (`evaluate.ts`, which captured the
+ * real low-level exit first), so definitions cannot end the process early, with or without a result of
+ * their own on fd 3.
+ */
 export function freezeExit(): void {
   for (const name of ["exit", "reallyExit"]) {
-    Object.defineProperty(process, name, { value: Reflect.get(process, name), writable: false, configurable: false });
+    Object.defineProperty(process, name, {
+      value: function refused(): never {
+        throw impure(`process.${name}`);
+      },
+      writable: false,
+      configurable: false,
+    });
   }
 }
 
 /**
- * Evaluate `module.ts`, every `models/*.ts` it does not list in `disabled`, `security.ts` and
- * `schedules.ts` of `dir`.
+ * Evaluate `module.ts`, every `models/*.ts` it does not list in `disabled`, `roles.ts`, `security.ts`
+ * and `schedules.ts` of `dir`. What it returns are views (`snapshot.ts` `viewOf`): copies of what each
+ * definition was when it was made, which no module code holds.
  * `afterModule` runs once `module.ts` is evaluated, before any model file (the sandbox bundles the logic
  * there, leaving out disabled logic files). One evaluation at a time.
  */
-export async function loadModule(dir: string, afterModule?: (module: Module) => Promise<void>): Promise<ModuleParts> {
+export async function loadModule(dir: string, checked: CheckedFiles, afterModule?: (module: Module) => Promise<void>): Promise<ModuleParts> {
   if (loading) {
     throw new DefinitionError("loadModule is already evaluating a module in this process", "evaluate one module per sandbox process", CODES.evaluation);
   }
   loading = true;
   const root = resolve(dir);
+  // Every file loadModule imports, as URL strings, before any module code runs: later code only looks
+  // them up, so a patched `URL` cannot point an import elsewhere.
+  const modelsDir = join(root, "models");
+  const modelFiles = existsSync(modelsDir) ? readdirSync(modelsDir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).sort() : [];
+  const named = ["module.ts", "security.ts", "roles.ts", "schedules.ts", ...modelFiles.map((f) => `models/${f}`)];
+  const urls: ReadonlyMap<string, string> = new Map(named.map((file) => [file, pathToFileURL(join(root, file)).href]));
+  const present = new Set(named.filter((file) => existsSync(join(root, file))));
   // Never removed: definition code may still run (promise callbacks) after loading returns, and the
   // process evaluates nothing else.
-  guardImports(root);
+  guardImports(root, new Set(urls.values()), checked);
+  const entry = (file: string): string => {
+    const url = urls.get(file);
+    if (url === undefined) throw new DefinitionError(`${file} was not listed before the definitions ran`, undefined, CODES.evaluation);
+    return url;
+  };
   try {
-    const modulePath = join(root, "module.ts");
-    if (!existsSync(modulePath)) {
+    if (!present.has("module.ts")) {
       throw new DefinitionError(`${root} has no module.ts`, "create module.ts with `export default defineModule({ ... })`");
     }
-    const module = expectKind<Module>(await importDefault(modulePath), "module", "module.ts", "export default defineModule({ ... })");
+    const module = viewOf(expectKind<Module>(await importDefault(entry("module.ts")), "module", "module.ts", "export default defineModule({ ... })"), "the default export of module.ts");
     requireDisabledFiles(root, module.name, module.disabled);
     // From here on, an import of a disabled file is refused: a listed file is never evaluated.
     refusedImports = new Set(module.disabled);
     await afterModule?.(module);
     const models: Model[] = [];
     const extensions: Extension[] = [];
-    const modelsDir = join(root, "models");
     const off = disabledNames(module.disabled, "models");
-    const files = existsSync(modelsDir)
-      ? readdirSync(modelsDir)
-          .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts") && !off.has(f.slice(0, -".ts".length)))
-          .sort()
-      : [];
-    for (const file of files) {
-      const definition = await importDefinition(join(modelsDir, file));
+    for (const file of modelFiles.filter((f) => !off.has(f.slice(0, -".ts".length)))) {
+      const definition = await importDefinition(entry(`models/${file}`), file);
       if (definition.kind === "model") {
         expectFile(file, definition.id.slice(definition.id.indexOf(":") + 1), definition.id);
         models.push(definition);
@@ -105,37 +198,39 @@ export async function loadModule(dir: string, afterModule?: (module: Module) => 
         extensions.push(definition);
       }
     }
-    const securityPath = join(root, "security.ts");
-    const security = existsSync(securityPath)
-      ? expectKind<Security>(await importDefault(securityPath), "security", "security.ts", "export default defineSecurity({ ... })")
+    const security = present.has("security.ts")
+      ? viewOf(expectKind<Security>(await importDefault(entry("security.ts")), "security", "security.ts", "export default defineSecurity({ ... })"), "the default export of security.ts")
       : undefined;
-    const schedulesPath = join(root, "schedules.ts");
-    const schedules = existsSync(schedulesPath) ? await importSchedules(schedulesPath) : [];
-    return { module, models, extensions, security, schedules };
+    const roles = present.has("roles.ts")
+      ? viewOf(expectKind<Roles>(await importDefault(entry("roles.ts")), "roles", "roles.ts", "export default defineRoles({ ... })"), "the default export of roles.ts")
+      : undefined;
+    const schedules = present.has("schedules.ts") ? await importSchedules(entry("schedules.ts")) : [];
+    return { module, models, extensions, security, roles, schedules };
   } finally {
     loading = false;
   }
 }
 
-async function importModule(path: string): Promise<Record<string, unknown>> {
-  return (await import(pathToFileURL(path).href)) as Record<string, unknown>;
+/** Import the module file at `url`, a string `loadModule` computed before any module code ran. */
+async function importModule(url: string): Promise<Record<string, unknown>> {
+  return (await import(url)) as Record<string, unknown>;
 }
 
-async function importDefault(path: string): Promise<unknown> {
-  return (await importModule(path))["default"];
+async function importDefault(url: string): Promise<unknown> {
+  return (await importModule(url))["default"];
 }
 
 /** A file in `models/` exports exactly one `defineModel` or `extendModel` result. */
-async function importDefinition(path: string): Promise<Model | Extension> {
-  const exported = Object.values(await importModule(path)).filter(
+async function importDefinition(url: string, file: string): Promise<Model | Extension> {
+  const exported = Object.values(await importModule(url)).filter(
     (value): value is Model | Extension => isKind(value, "model") || isKind(value, "extension"),
   );
   // The same definition exported under two names is still one definition.
   const found = [...new Set(exported)];
   if (found.length !== 1 || found[0] === undefined) {
-    throw new DefinitionError(`models/${basename(path)} exports ${found.length} model definitions`, "export exactly one defineModel or extendModel result per file");
+    throw new DefinitionError(`models/${file} exports ${found.length} model definitions`, "export exactly one defineModel or extendModel result per file");
   }
-  return found[0];
+  return viewOf(found[0], `the definition models/${file} exports`);
 }
 
 function expectFile(file: string, entity: string, what: string): void {
@@ -155,41 +250,31 @@ function isKind(value: unknown, kind: string): boolean {
   return typeof value === "object" && value !== null && (value as { kind?: unknown }).kind === kind;
 }
 
-/** Files inside `root` may import only `@znova/sdk` and other files inside `root`. */
-function guardImports(root: string): void {
-  const rootUrl = pathToFileURL(root).href + "/";
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      const parent = context.parentURL;
-      if (parent === undefined || !parent.startsWith(rootUrl)) {
-        return nextResolve(specifier, context);
-      }
-      if (specifier === "@znova/sdk") {
-        return { url: SDK_URL, shortCircuit: true };
-      }
-      // Decide on the target itself, before resolving: an import that leaves the folder is refused
-      // whether or not the file exists.
-      const target = specifier.startsWith(".") ? new URL(specifier, parent).href : undefined;
-      if (target === undefined || !target.startsWith(rootUrl)) {
-        throw impure(`${parent.slice(rootUrl.length)} importing ${JSON.stringify(specifier)}`);
-      }
-      const resolved = nextResolve(specifier, context);
-      if (!resolved.url.startsWith(rootUrl)) {
-        throw impure(`${parent.slice(rootUrl.length)} importing ${JSON.stringify(specifier)}`);
-      }
-      // Decided on the resolved file (query, fragment and path spelling removed), so no way of
-      // writing the import reaches a disabled file.
-      const file = relative(root, fileURLToPath(resolved.url.replace(/[?#].*$/, ""))).split(sep).join("/");
-      if (refusedImports.has(file)) {
-        throw new DefinitionError(
-          `${parent.slice(rootUrl.length)} imports ${file}, which module.ts disables`,
-          `take ${file} off disabled in module.ts, or remove the import while it is off`,
-          CODES.disabledReference,
-        );
-      }
-      return resolved;
-    },
-  });
+/**
+ * Files inside `root` may import only `@znova/sdk` and other `.ts` files inside `root`; every file of
+ * `root` loads as an ES module (ZN-M094: a `.ts` file with no import or export would run as CommonJS,
+ * whose `module.constructor._load` reaches every built-in module, and a `.cts` or `.js` file the same);
+ * only the SDK and the `typescript` package import anything else, and only built-ins, each other and
+ * `entries` (`hooks.ts`), and a file loads only when its bytes hash as `hashes` says (the SHA-256 the
+ * parent took when it checked the file, `shadow.ts`). Registered before any module code runs, from
+ * strings computed before it.
+ * Whether a file gives `today`, `always` or `never` another meaning was decided before the sandbox
+ * started (`shadow.ts`, ZN-M092).
+ */
+function guardImports(root: string, entries: ReadonlySet<string>, checked: CheckedFiles): void {
+  registerHooks(
+    importHooks({
+      rootUrl: pathToFileURL(root).href + "/",
+      trusted: TRUSTED,
+      entries,
+      hashes: checked.hashes,
+      unreadable: checked.unreadable,
+      sdk: SDK_URLS,
+      bundle: BUNDLE,
+      refused: () => refusedImports,
+      impure,
+    }),
+  );
 }
 
 /** Every `disabled` entry names an existing file of the module folder `dir`; a typo is ZN-M041 listing the files there. */
@@ -242,7 +327,7 @@ export function requireModelFiles(
 
 /** Every `defineSchedule` result `schedules.ts` exports, sorted by name; the same one twice counts once. */
 async function importSchedules(path: string): Promise<Schedule[]> {
-  const found = [...new Set(Object.values(await importModule(path)).filter((value): value is Schedule => isKind(value, "schedule")))];
+  const found = [...new Set(Object.values(await importModule(path)).filter((value): value is Schedule => isKind(value, "schedule")))].map((s) => viewOf(s, "a schedule schedules.ts exports"));
   if (found.length === 0) {
     throw new DefinitionError("schedules.ts exports no schedule", "export each schedule: export const nightly = defineSchedule({ ... })");
   }
@@ -250,4 +335,32 @@ async function importSchedules(path: string): Promise<Schedule[]> {
   const twice = names.find((name, i) => names.indexOf(name) !== i);
   if (twice !== undefined) throw new DefinitionError(`schedule ${twice} is defined twice in schedules.ts`, "give each schedule its own name");
   return found.sort((a, b) => (a.json.name < b.json.name ? -1 : 1));
+}
+
+// ── Stream prototypes (rev40j) ──
+
+/**
+ * Freeze the stream classes and prototypes module code can reach through `process.stdout` (its chain
+ * runs through `Duplex`, `Readable` and `Stream`) and that the crypto objects inherit from (`Hash` and
+ * `Hmac`, through the internal `LazyTransform`, `Transform` and `Duplex`), so no setter or method can be
+ * hooked on them: the Hmac constructor assigned `_options` through `Duplex.prototype` (rev40j). Defence
+ * in depth: the sandbox's Hmac is made before any module code runs (`evaluate.ts` `keyed`). Each chain
+ * stops below `EventEmitter.prototype`, which stays open: every emitter assigns `_events` and
+ * `_eventsCount` on itself, and on a frozen prototype those assignments throw. For the same reason the
+ * sandbox makes no new stream with its own `_read`, `_write` or `_transform` after this point; `net.Socket`'s
+ * own prototype (stdout's class) is not frozen either.
+ */
+function freezeStreams(): void {
+  const open = new Set<unknown>([EventEmitter.prototype, Object.prototype, Function.prototype]);
+  const freezeUpTo = (value: unknown): void => {
+    for (let at: unknown = value; (typeof at === "function" || (typeof at === "object" && at !== null)) && !open.has(at); at = Object.getPrototypeOf(at)) P.freeze(at);
+  };
+  for (const stream of [Stream, Readable, Writable, Duplex, Transform, PassThrough]) {
+    freezeUpTo(stream);
+    freezeUpTo(stream.prototype);
+  }
+  // Hash and Hmac (and LazyTransform above them) are not exported: their prototypes come from instances,
+  // the Hmac's keyed with bytes of their own so nothing lands in the shared Buffer pool.
+  freezeUpTo(Object.getPrototypeOf(createHash("sha256")));
+  freezeUpTo(Object.getPrototypeOf(createHmac("sha256", createSecretKey(new Uint8Array(1)))));
 }

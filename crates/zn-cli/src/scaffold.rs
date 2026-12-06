@@ -204,7 +204,7 @@ fn module_dir(env: &Env, module: &str, dir: Option<&str>) -> Result<PathBuf, Cli
     )))
 }
 
-/// `models/<entity>.ts` and `logic/<entity>.test.ts` in the module folder `dir`.
+/// `models/<entity>.ts` (a `model()` file) and `models/<entity>.test.ts` in the module folder `dir`.
 ///
 /// # Errors
 /// `ZN-C706` for a bad name, a folder without module.ts, or a file that exists; `ZN-C710`.
@@ -219,33 +219,33 @@ pub fn new_model(dir: &Path, module: &str, entity: &str) -> Result<Vec<PathBuf>,
     }
     let title = label(entity);
     let model = format!(
-        "import {{ defineModel, f }} from \"@znova/sdk\";\n\n\
-         export const {pascal} = defineModel(\n\
-         \x20 \"{module}:{entity}\",\n\
-         \x20 {{\n\
-         \x20   label: \"{title}\",\n\
-         \x20   help: \"{title}: say in one sentence what one record is\",\n\
-         \x20   fields: {{\n\
-         \x20     name: f.string({{ help: \"Name of the {lower}\", pii: false, required: true, max: 200 }}),\n\
-         \x20   }},\n\
+        "import {{ f, model }} from \"@znova/sdk\";\n\n\
+         export const {pascal} = model(\"{module}:{entity}\", {{\n\
+         \x20 label: \"{title}\",\n\
+         \x20 help: \"{title}: say in one sentence what one record is\",\n\
+         \x20 display: \"name\",\n\
+         \x20 order: \"name\",\n\n\
+         \x20 fields: {{\n\
+         \x20   name: f.string(\"Name\").help(\"Name of the {lower}\").pii(false).required().max(200),\n\
          \x20 }},\n\
-         \x20 {{ display: \"name\", order: [{{ field: \"name\" }}] }},\n\
-         );\n",
+         }});\n",
         pascal = pascal(entity),
         lower = title.to_lowercase(),
     );
     let test = format!(
         "import assert from \"node:assert/strict\";\n\
          import {{ test }} from \"node:test\";\n\n\
-         // Tests of logic/{entity}.ts (computes, defaults, constraints and actions of {module}:{entity}),\n\
-         // run inside the engine by `zn test` and under node:test by `pnpm test`. Import the functions\n\
-         // under test from \"./{entity}.ts\" once it exists, and replace this placeholder.\n\
-         test(\"{module}:{entity} has no logic yet\", () => {{\n\
+         // Tests of {module}:{entity}'s sections (computes, defaults, checks and actions), run inside the\n\
+         // engine by `zn test` and under node:test by `pnpm test`. Once the model has one, import\n\
+         // {{ {pascal} }} from \"./{entity}.ts\" and reach it with checkOf, computeOf or defaultOf from\n\
+         // \"@znova/sdk/testing\", and replace this placeholder.\n\
+         test(\"{module}:{entity} has no behaviour yet\", () => {{\n\
          \x20 assert.equal(typeof \"{entity}\", \"string\");\n\
-         }});\n"
+         }});\n",
+        pascal = pascal(entity),
     );
     let model_path = dir.join("models").join(format!("{entity}.ts"));
-    let test_path = dir.join("logic").join(format!("{entity}.test.ts"));
+    let test_path = dir.join("models").join(format!("{entity}.test.ts"));
     // Both are checked before either is written, so a refusal leaves nothing half done.
     if let Some(taken) = [&model_path, &test_path]
         .into_iter()

@@ -41,7 +41,7 @@ fn computes_and_defaults_are_grouped_per_declaring_module_and_function() {
         plan.computes(order),
         [Group {
             module: "sales".into(),
-            function: "orderTotal".into(),
+            function: "sales$order$compute$total".into(),
             fields: vec!["total".into()],
             depends: vec!["lines.amount".into()],
         }]
@@ -50,13 +50,16 @@ fn computes_and_defaults_are_grouped_per_declaring_module_and_function() {
         plan.defaults(order),
         [Group {
             module: "sales".into(),
-            function: "quoteDate".into(),
+            function: "sales$order$default$quoted_on".into(),
             fields: vec!["quoted_on".into()],
             depends: vec![],
         }]
     );
     let line = handle(&reg, "sales:order_line");
-    assert_eq!(plan.computes(line)[0].function, "lineAmount");
+    assert_eq!(
+        plan.computes(line)[0].function,
+        "sales$order_line$compute$amount"
+    );
     assert_eq!(plan.defaults(line), []);
     let company = handle(&reg, "base:company");
     assert!(plan.computes(company).is_empty() && plan.watches(company).is_empty());

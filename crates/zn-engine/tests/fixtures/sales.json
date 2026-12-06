@@ -23,7 +23,7 @@
      "actions": [
        {"name": "confirm", "label": "Confirm", "help": "Confirms draft orders",
         "function": "confirmOrders", "ai": "confirm", "records": "many", "roles": ["sales:user"],
-        "reads": ["state", "lines.subtotal"]}
+        "reads": ["state", "lines.subtotal"], "writes": ["state"]}
      ],
      "fields": [
        {"name": "number", "stable_id": 1, "label": "Number", "help": "Order reference",

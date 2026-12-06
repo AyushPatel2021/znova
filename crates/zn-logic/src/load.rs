@@ -83,15 +83,17 @@ fn offset(model: &Model, field: &str, n: usize) -> Result<u32, LogicFault> {
     u32::try_from(n).map_err(|_| shape(model, field, "too many related rows"))
 }
 
-/// Reads `columns` of the rows `ids` of `table`; rows by id.
+/// Reads `columns` of the rows `ids` of `table`; rows by id. With `lock`, only the rows that also
+/// meet it (a condition on [`ROOT_ALIAS`]), locked until the transaction ends, in id order.
 async fn rows_by_id(
     tx: &Tx,
     model: &Model,
     table: &Ident,
     columns: &[Ident],
     ids: &[i64],
+    lock: Option<&Cond>,
 ) -> Result<HashMap<i64, Vec<Option<Value>>>, LogicFault> {
-    let alias = ident(model, "r")?;
+    let alias = ident(model, if lock.is_some() { ROOT_ALIAS } else { "r" })?;
     let col = |c: &Ident| Col {
         alias: alias.clone(),
         column: c.clone(),
@@ -99,6 +101,11 @@ async fn rows_by_id(
     let id = ident(model, "id")?;
     let mut select_cols = vec![col(&id)];
     select_cols.extend(columns.iter().map(col));
+    let of_ids = Cond::In {
+        col: col(&id),
+        values: ints(ids),
+        negated: false,
+    };
     let q = Select {
         tenant: tx.tenant(),
         from: TableRef {
@@ -106,19 +113,27 @@ async fn rows_by_id(
             alias: alias.clone(),
         },
         columns: select_cols,
-        filter: Cond::In {
-            col: col(&id),
-            values: ints(ids),
-            negated: false,
+        filter: match lock {
+            Some(when) => Cond::And(vec![of_ids, when.clone()]),
+            None => of_ids,
         },
-        order: vec![],
+        // Locks are taken in id order, so two runs lock the records they share in the same order.
+        order: match lock {
+            Some(_) => vec![OrderBy {
+                col: col(&id),
+                dir: Dir::Asc,
+                nulls_first: false,
+            }],
+            None => vec![],
+        },
         limit: None,
         offset: None,
     };
-    let rows = tx
-        .select(&q)
-        .await
-        .map_err(LogicFault::db(format!("reading {}", model.id)))?;
+    let read = match lock {
+        Some(_) => tx.select_for_update(&q).await,
+        None => tx.select(&q).await,
+    };
+    let rows = read.map_err(LogicFault::db(format!("reading {}", model.id)))?;
     let mut out = HashMap::new();
     for mut row in rows {
         if let Some(Some(Value::Int(id))) = row.first().cloned() {
@@ -264,90 +279,108 @@ pub fn load<'a>(
     visible: &'a dyn Visible,
 ) -> Loading<'a> {
     Box::pin(async move {
-        let mut columns: Vec<(String, Ident)> = Vec::new();
-        for name in tree.0.keys() {
-            match model.field(name) {
-                Some(f) => {
-                    if let Storage::Column(c) = &f.storage {
-                        columns.push((name.clone(), c.clone()));
-                    }
-                }
-                None if system_encoding(name).is_some() => {
-                    columns.push((name.clone(), ident(model, name)?));
-                }
-                None => return Err(shape(model, name, "no such field")),
-            }
-        }
-        let mut unique = ids.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
+        let columns = columns_of(model, tree)?;
+        let unique = unique_ids(ids);
         let idents: Vec<Ident> = columns.iter().map(|(_, c)| c.clone()).collect();
         let rows = if idents.is_empty() {
             HashMap::new()
         } else {
-            rows_by_id(tx, model, &model.table, &idents, &unique).await?
+            rows_by_id(tx, model, &model.table, &idents, &unique, None).await?
         };
-        let value_of = |id: i64, name: &str| -> Option<Value> {
-            let at = columns.iter().position(|(n, _)| n == name)?;
-            rows.get(&id).and_then(|r| r.get(at).cloned().flatten())
+        let root = Root {
+            ids,
+            unique: &unique,
+            columns: &columns,
+            rows: &rows,
         };
-        let mut batch = Batch::new(ids.len());
-        let push = |batch: &mut Batch, name: &str, column: Column| {
-            batch
-                .push(name, column)
-                .map_err(|e| shape(model, name, e.message))
-        };
-        if with_id {
-            push(&mut batch, "id", Column::new(Values::I64(ids.to_vec())))?;
-        }
-        for (name, sub) in &tree.0 {
-            if with_id && name == "id" {
-                // A path naming `id` itself: the ids are in already.
-                continue;
-            }
-            let field = model.field(name);
-            let kind = field.map(|f| &f.kind);
-            let nested = !sub.0.is_empty()
-                || matches!(
-                    kind,
-                    Some(FieldKind::RefMany { .. } | FieldKind::Children { .. })
-                );
-            if !nested {
-                let vals: Vec<Option<Value>> = ids.iter().map(|&id| value_of(id, name)).collect();
-                let column = values::column(values::encoding_of(kind, name), &vals)
-                    .map_err(|m| shape(model, name, m))?;
-                push(&mut batch, name, column)?;
-                continue;
-            }
-            let Some(f) = field else {
-                return Err(shape(model, name, "a system column has no sub-paths"));
-            };
-            let Some(target) = f.target.and_then(|t| registry.get(t)) else {
-                return Err(shape(model, name, "the related model is not installed"));
-            };
-            let refs: Vec<Option<i64>> = ids
-                .iter()
-                .map(|&id| match value_of(id, name) {
-                    Some(Value::Int(t)) => Some(t),
-                    _ => None,
-                })
-                .collect();
-            let rel = Relation {
-                model,
-                target,
-                name,
-                ids,
-                unique: &unique,
-                refs: &refs,
-            };
-            let (offsets, child_ids) = related(tx, f, &rel, visible).await?;
-            let child = load(tx, registry, target, &child_ids, sub, true, visible).await?;
-            let children =
-                Children::new(offsets, child).map_err(|e| shape(model, name, e.message))?;
-            push(&mut batch, name, Column::new(Values::Children(children)))?;
-        }
-        Ok(batch)
+        assemble(tx, registry, model, &root, tree, with_id, visible).await
     })
+}
+
+/// The root rows of a load, read: the ids in batch order, once each in id order, the own columns
+/// read and their values by id.
+struct Root<'a> {
+    ids: &'a [i64],
+    unique: &'a [i64],
+    columns: &'a [(String, Ident)],
+    rows: &'a HashMap<i64, Vec<Option<Value>>>,
+}
+
+/// The batch of `tree` over the root rows read: own columns from them, relations loaded.
+async fn assemble(
+    tx: &Tx,
+    registry: &Registry,
+    model: &Model,
+    root: &Root<'_>,
+    tree: &Tree,
+    with_id: bool,
+    visible: &dyn Visible,
+) -> Result<Batch, LogicFault> {
+    let Root {
+        ids,
+        unique,
+        columns,
+        rows,
+    } = *root;
+    let value_of = |id: i64, name: &str| -> Option<Value> {
+        let at = columns.iter().position(|(n, _)| n == name)?;
+        rows.get(&id).and_then(|r| r.get(at).cloned().flatten())
+    };
+    let mut batch = Batch::new(ids.len());
+    let push = |batch: &mut Batch, name: &str, column: Column| {
+        batch
+            .push(name, column)
+            .map_err(|e| shape(model, name, e.message))
+    };
+    if with_id {
+        push(&mut batch, "id", Column::new(Values::I64(ids.to_vec())))?;
+    }
+    for (name, sub) in &tree.0 {
+        if with_id && name == "id" {
+            // A path naming `id` itself: the ids are in already.
+            continue;
+        }
+        let field = model.field(name);
+        let kind = field.map(|f| &f.kind);
+        let nested = !sub.0.is_empty()
+            || matches!(
+                kind,
+                Some(FieldKind::RefMany { .. } | FieldKind::Children { .. })
+            );
+        if !nested {
+            let vals: Vec<Option<Value>> = ids.iter().map(|&id| value_of(id, name)).collect();
+            let column = values::column(values::encoding_of(kind, name), &vals)
+                .map_err(|m| shape(model, name, m))?;
+            push(&mut batch, name, column)?;
+            continue;
+        }
+        let Some(f) = field else {
+            return Err(shape(model, name, "a system column has no sub-paths"));
+        };
+        let Some(target) = f.target.and_then(|t| registry.get(t)) else {
+            return Err(shape(model, name, "the related model is not installed"));
+        };
+        let refs: Vec<Option<i64>> = ids
+            .iter()
+            .map(|&id| match value_of(id, name) {
+                Some(Value::Int(t)) => Some(t),
+                _ => None,
+            })
+            .collect();
+        let rel = Relation {
+            model,
+            target,
+            name,
+            ids,
+            unique,
+            refs: &refs,
+        };
+        let (offsets, child_ids) = related(tx, f, &rel, visible).await?;
+        let child = load(tx, registry, target, &child_ids, sub, true, visible).await?;
+        let children = Children::new(offsets, child).map_err(|e| shape(model, name, e.message))?;
+        push(&mut batch, name, Column::new(Values::Children(children)))?;
+    }
+    Ok(batch)
 }
 
 /// The ids among `ids` of `model` rows `visible` lets the load see; `None` when it sees every row
@@ -508,4 +541,83 @@ mod tests {
         assert!(tree.0["quantity"].0.is_empty());
         assert_eq!(lines.0["product"].0.keys().collect::<Vec<_>>(), ["name"]);
     }
+}
+
+// ── Locked loads: an action's batch under its `when` ──
+
+/// What [`load_locked`] found.
+#[derive(Debug)]
+pub enum Locked {
+    /// Every id met the condition; its rows are locked until the transaction ends.
+    Loaded(Batch),
+    /// The ids (in id order) that no longer meet the condition (or are gone); nothing was loaded.
+    Left(Vec<i64>),
+}
+
+/// The batch of `tree` for the rows `ids` of `model` (with `id`), like [`load`], when every one of
+/// them still meets `when` (a condition on [`ROOT_ALIAS`]): the root rows are read with `when` and
+/// `FOR NO KEY UPDATE` in the same statement as their own columns, so a row another transaction is
+/// changing is waited for and then checked again, and none can change before this one commits. No
+/// statement more than [`load`] when the tree reads an own column of the model; one when it reads
+/// none.
+///
+/// # Errors
+/// As [`load`].
+pub async fn load_locked(
+    tx: &Tx,
+    registry: &Registry,
+    model: &Model,
+    ids: &[i64],
+    tree: &Tree,
+    visible: &dyn Visible,
+    when: &Cond,
+) -> Result<Locked, LogicFault> {
+    let columns = columns_of(model, tree)?;
+    let unique = unique_ids(ids);
+    let idents: Vec<Ident> = columns.iter().map(|(_, c)| c.clone()).collect();
+    let rows = rows_by_id(tx, model, &model.table, &idents, &unique, Some(when)).await?;
+    let left: Vec<i64> = unique
+        .iter()
+        .copied()
+        .filter(|id| !rows.contains_key(id))
+        .collect();
+    if !left.is_empty() {
+        return Ok(Locked::Left(left));
+    }
+    let root = Root {
+        ids,
+        unique: &unique,
+        columns: &columns,
+        rows: &rows,
+    };
+    Ok(Locked::Loaded(
+        assemble(tx, registry, model, &root, tree, true, visible).await?,
+    ))
+}
+
+/// The own columns `tree` reads of `model` (stored fields and system columns), by field name.
+fn columns_of(model: &Model, tree: &Tree) -> Result<Vec<(String, Ident)>, LogicFault> {
+    let mut columns: Vec<(String, Ident)> = Vec::new();
+    for name in tree.0.keys() {
+        match model.field(name) {
+            Some(f) => {
+                if let Storage::Column(c) = &f.storage {
+                    columns.push((name.clone(), c.clone()));
+                }
+            }
+            None if system_encoding(name).is_some() => {
+                columns.push((name.clone(), ident(model, name)?));
+            }
+            None => return Err(shape(model, name, "no such field")),
+        }
+    }
+    Ok(columns)
+}
+
+/// `ids` once each, in id order.
+fn unique_ids(ids: &[i64]) -> Vec<i64> {
+    let mut unique = ids.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    unique
 }

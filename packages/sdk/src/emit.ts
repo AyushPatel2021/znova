@@ -10,16 +10,40 @@ import type { CapabilitiesJson, FieldJson, ManifestJson, ModelExtensionJson, Mod
 import { MANIFEST_FORMAT } from "./manifest.ts";
 import type { Capabilities, Extension, Fields, Model } from "./model.ts";
 import type { Module } from "./module.ts";
+import { type Roles, rolesOf } from "./roles.ts";
 import type { Schedule } from "./schedule.ts";
-import type { Security } from "./security.ts";
+import type { Role, Security } from "./security.ts";
+import type { Authored } from "./define.ts";
+import type { ModelAccessJson, RecordRuleJson } from "./manifest.ts";
 
 export interface ModuleParts {
   readonly module: Module;
   readonly models: readonly Model[];
   readonly extensions: readonly Extension[];
   readonly security: Security | undefined;
+  /** `roles.ts`, when the module has one. */
+  readonly roles?: Roles | undefined;
   /** From `schedules.ts`, sorted by name. */
   readonly schedules: readonly Schedule[];
+}
+
+/** What a model file written with `model()` / `extend()` adds (`define.ts`). */
+function authored(def: Model | Extension): Authored | undefined {
+  return (def as { readonly authored?: Authored }).authored;
+}
+
+/** Every role of the module: `security.ts` and `roles.ts`. */
+function allRoles(parts: ModuleParts): Role[] {
+  return [...(parts.security?.roles ?? []), ...(parts.roles === undefined ? [] : rolesOf(parts.module.name, parts.roles))];
+}
+
+/** Model access entries and record rules: `security.ts` first, then each model file in load order. */
+function allAccess(parts: ModuleParts): { access: ModelAccessJson[]; rules: RecordRuleJson[] } {
+  const files = [...parts.models, ...parts.extensions].map(authored).filter((a): a is Authored => a !== undefined);
+  return {
+    access: [...(parts.security?.access ?? []).map((a) => a.json), ...files.flatMap((a) => a.access)],
+    rules: [...(parts.security?.rules ?? []).map((r) => r.json), ...files.flatMap((a) => a.rules)],
+  };
 }
 
 /** Checks that span files: ids belong to this module, references stay within `depends`. */
@@ -45,11 +69,26 @@ export function validateParts(parts: ModuleParts): void {
     seen.add(ext.target);
     references(ext.target, ext.fields);
   }
-  for (const role of parts.security?.roles ?? []) {
+  const roleIds = new Set<string>();
+  for (const role of allRoles(parts)) {
     if (owner(role.id) !== name) errors.push(`role ${role.id} must be named ${name}:<role> in module ${name}`);
+    if (roleIds.has(role.id)) errors.push(`role ${role.id} is declared twice (security.ts and roles.ts declare roles; keep one)`);
+    roleIds.add(role.id);
     for (const implied of role.implies) if (!reachable(implied)) unreachable(`role implied by ${role.id}`, implied);
   }
-  for (const { json } of [...(parts.security?.access ?? []), ...(parts.security?.rules ?? [])]) {
+  const { access, rules } = allAccess(parts);
+  const ruleNames = new Set<string>();
+  for (const rule of rules) {
+    if (ruleNames.has(rule.name)) errors.push(`rule ${rule.name} is declared twice; rule names are unique within the module`);
+    ruleNames.add(rule.name);
+  }
+  const grants = new Set<string>();
+  for (const entry of access) {
+    const key = `${entry.model} for ${entry.role}`;
+    if (grants.has(key)) errors.push(`access entry ${key} is declared twice`);
+    grants.add(key);
+  }
+  for (const json of [...access, ...rules]) {
     if (!reachable(json.model)) unreachable("model", json.model);
     for (const role of "role" in json ? [json.role] : (json.roles ?? [])) if (!reachable(role)) unreachable("role", role);
   }
@@ -94,12 +133,12 @@ export function emitTemplate(parts: ModuleParts): ManifestJson {
     ...(module.disabled.length > 0 ? { disabled: [...module.disabled] } : {}),
   };
   const models = parts.models.map(modelJson);
-  const extensions = parts.extensions.map((e): ModelExtensionJson => ({ target: e.target, fields: fieldsJson(e.fields) }));
-  const roles = (parts.security?.roles ?? []).map(
-    (r): RoleJson => ({ id: r.id, label: r.label, help: r.help, ...(r.implies.length > 0 ? { implies: [...r.implies] } : {}) }),
-  );
-  const access = (parts.security?.access ?? []).map((a) => a.json);
-  const rules = (parts.security?.rules ?? []).map((r) => r.json);
+  const extensions = parts.extensions.map((e): ModelExtensionJson => {
+    const disable = [...((e as { readonly disable?: readonly string[] }).disable ?? [])].sort();
+    return { target: e.target, fields: fieldsJson(e.fields), ...(disable.length > 0 ? { disable } : {}) };
+  });
+  const roles = allRoles(parts).map((r): RoleJson => ({ id: r.id, label: r.label, help: r.help, ...(r.implies.length > 0 ? { implies: [...r.implies] } : {}) }));
+  const { access, rules } = allAccess(parts);
   const holder = parts.models.find((m) => m.options.principal !== undefined);
   const principal = holder?.options.principal === undefined ? undefined : principalJson(holder.id, holder.fields, holder.options.principal);
   const schedules = parts.schedules.map((s) => s.json);
@@ -122,6 +161,7 @@ function modelJson(model: Model): ModelJson {
   const capabilities = capabilitiesJson(options.capabilities ?? {});
   const constraints = (options.constraints ?? []).map((c) => c.json);
   const actions = (options.actions ?? []).map((a) => a.json);
+  const follow = (model as { readonly follow?: string }).follow;
   return {
     id: model.id,
     stable_id: 0,
@@ -133,6 +173,7 @@ function modelJson(model: Model): ModelJson {
     ...(Object.keys(capabilities).length > 0 ? { capabilities } : {}),
     ...(constraints.length > 0 ? { constraints } : {}),
     ...(actions.length > 0 ? { actions } : {}),
+    ...(follow === undefined ? {} : { follow }),
   };
 }
 

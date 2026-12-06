@@ -30,6 +30,10 @@ bundle's SHA-256, its exports and the line each source file starts on.
                     module's parent folder, then ZN_MODULE_PATH
   --help            show this text
 
+Each definition may nest at most ZN_BUILD_DEFINITION_DEPTH objects and arrays deep (default 64, at
+most 1000) and hold at most ZN_BUILD_DEFINITION_NODES values (default 100000, a shared object counted
+each time it is used); more is refused (ZN-M036).
+
 A name that disappears alone is retired. A name that disappears while another appears in the same
 model fails the build until --rename or --retire says which.
 `;

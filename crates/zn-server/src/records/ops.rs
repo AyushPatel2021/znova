@@ -4,6 +4,8 @@
 //! may set a `readonly` field only when the action's module declared that field, never a computed
 //! field, a system column, a file or `children`. Values are in logic's JSON form (2.1) and checked
 //! like an API write; `{ "tmp": "<label>" }` names a record an earlier `create` of the same set made.
+//! An action that declares `writes` may set only those fields on records of its own model (creates and
+//! deletes, and records of other models, are not covered by `writes`).
 //! A breach of these rules is `logic.contract`.
 
 use std::collections::HashMap;
@@ -50,6 +52,9 @@ pub struct Origin<'a> {
     /// The module whose bundle ran the action (the model's owner).
     pub module: &'a str,
     pub function: &'a str,
+    /// The action's model and its declared `writes`; `None` declares nothing (an empty list is refused
+    /// by `zn check`, and here it would allow no field, never any).
+    pub writes: (&'a str, Option<&'a [String]>),
 }
 
 fn breach(o: &Origin<'_>, op: usize, message: impl Into<String>) -> ApiError {
@@ -120,6 +125,15 @@ pub async fn apply<'s>(
                 applied.created.push((model.id.clone(), id));
             }
             WriteOp::Update { id, values, .. } => {
+                let (own, writes) = o.writes;
+                if model.id == own
+                    && let Some(writes) = writes
+                    && let Some(name) = values.keys().find(|k| !writes.contains(k))
+                {
+                    return Err(ctx.breach(format!(
+                        "sets {name:?}, which the action's writes do not list"
+                    )));
+                }
                 let id = ctx.target(id)?;
                 let changes = ctx.changes(w, model, values, false).await?;
                 let s = scope(state, w.caller, model, Operation::Update, None)?;

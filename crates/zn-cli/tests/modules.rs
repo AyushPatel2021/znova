@@ -94,14 +94,14 @@ fn every_module_passes_its_logic_tests_in_the_engine() -> Result {
 
 #[test]
 fn a_failing_logic_test_fails_zn_test_at_its_line() -> Result {
-    // A copy of base whose user test asserts something false.
+    // A copy of base with a model test that asserts something false.
     let root = std::env::temp_dir().join(format!("zn-cli-modules-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let guard = Scratch(root.clone());
     let copy = root.join("modules/base");
     std::fs::create_dir_all(&copy)?;
     let base = repo().join("modules/base");
-    for sub in ["dist", "logic"] {
+    for sub in ["dist", "lib", "models"] {
         std::fs::create_dir_all(copy.join(sub))?;
         for entry in std::fs::read_dir(base.join(sub))? {
             let entry = entry?;
@@ -112,7 +112,7 @@ fn a_failing_logic_test_fails_zn_test_at_its_line() -> Result {
         std::fs::copy(base.join(file), copy.join(file))?;
     }
     std::fs::write(
-        copy.join("logic/zz_broken.test.ts"),
+        copy.join("models/zz_broken.test.ts"),
         "import assert from \"node:assert/strict\";\nimport { test } from \"node:test\";\n\ntest(\"is false\", () => {\n  assert.equal(1, 2);\n});\n",
     )?;
     // The SDK is found from the module folder upwards.
@@ -123,10 +123,10 @@ fn a_failing_logic_test_fails_zn_test_at_its_line() -> Result {
     let (status, out, err) = zn(&["test", &dir]);
     assert_eq!((status, err.as_str()), (1, ""), "{out}");
     assert!(
-        out.contains("logic/zz_broken.test.ts\n  FAIL is false\n"),
+        out.contains("models/zz_broken.test.ts\n  FAIL is false\n"),
         "{out}"
     );
-    assert!(out.contains("at logic/zz_broken.test.ts:5:"), "{out}");
+    assert!(out.contains("at models/zz_broken.test.ts:5:"), "{out}");
     assert!(
         out.contains(" 1 failed, 0 skipped (base in the engine)\n"),
         "{out}"

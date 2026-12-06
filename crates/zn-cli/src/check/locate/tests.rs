@@ -60,7 +60,7 @@ fn pointers_into_models_find_their_source_lines() {
         (
             format!("/models/{user}/constraints/{constraint}"),
             "models/user.ts",
-            line_with("models/user.ts", "\"company_allowed\""),
+            line_with("models/user.ts", "company_allowed: {"),
         ),
         (
             format!("/models/{company}/display"),
@@ -89,16 +89,56 @@ fn pointers_into_models_find_their_source_lines() {
 fn security_principal_module_and_logic_pointers() {
     let admin = index_of("roles", "id", "base:admin");
     let colleagues = index_of("rules", "name", "colleagues");
+    let (value, _) = manifest(&base());
+    let access = value["access"]
+        .as_array()
+        .and_then(|a| {
+            a.iter()
+                .position(|e| e["model"] == "base:role" && e["role"] == "base:admin")
+        })
+        .unwrap_or(usize::MAX);
+    let export = |name: &str| {
+        value["logic"]["exports"]
+            .as_array()
+            .and_then(|a| a.iter().position(|e| e == name))
+            .unwrap_or(usize::MAX)
+    };
     let cases = [
         (
             format!("/roles/{admin}"),
-            "security.ts",
-            line_with("security.ts", "\"base:admin\""),
+            "roles.ts",
+            line_with("roles.ts", "admin: {"),
         ),
         (
             format!("/rules/{colleagues}/filter"),
-            "security.ts",
-            line_with("security.ts", "\"colleagues\""),
+            "models/user.ts",
+            line_with("models/user.ts", "colleagues: {"),
+        ),
+        (
+            format!("/access/{access}/update"),
+            "models/role.ts",
+            line_with("models/role.ts", "can: {"),
+        ),
+        (
+            format!(
+                "/logic/exports/{}",
+                export("base$user$check$company_allowed")
+            ),
+            "models/user.ts",
+            line_with("models/user.ts", "company_allowed: {"),
+        ),
+        (
+            format!(
+                "/logic/exports/{}",
+                export("base$user_preference$default$user")
+            ),
+            "models/user_preference.ts",
+            line_with("models/user_preference.ts", "    user: {"),
+        ),
+        (
+            format!("/logic/exports/{}", export("decimalsInRange")),
+            "lib/checks.ts",
+            line_with("lib/checks.ts", "function decimalsInRange("),
         ),
         (
             "/principal/login".to_owned(),
@@ -114,11 +154,6 @@ fn security_principal_module_and_logic_pointers() {
             "/module".to_owned(),
             "module.ts",
             line_with("module.ts", "defineModule("),
-        ),
-        (
-            "/logic/exports/0".to_owned(),
-            "logic/user.ts",
-            line_with("logic/user.ts", "function companyAllowed("),
         ),
     ];
     for (pointer, file, line) in cases {

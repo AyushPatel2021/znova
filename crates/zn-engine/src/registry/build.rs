@@ -83,6 +83,9 @@ pub(crate) fn build(
         b.fields(m);
     }
     for m in &ordered {
+        b.disable(m);
+    }
+    for m in &ordered {
         b.security(m);
     }
     for m in &ordered {
@@ -245,6 +248,7 @@ impl Builder<'_> {
                 constraints: model.constraints.clone(),
                 origin: origin(module, &at),
                 actions: Vec::new(),
+                follow: model.follow.clone(),
                 handle,
                 fields: Vec::new(),
                 field_index: HashMap::new(),

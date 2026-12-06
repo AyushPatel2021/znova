@@ -1,14 +1,20 @@
-import { defineModel, f, unique } from "@znova/sdk";
+import { f, model } from "@znova/sdk";
 
-export const Tag = defineModel(
-  "contacts:tag",
-  {
-    label: "Tag",
-    help: "A label for grouping contacts",
-    fields: {
-      name: f.string({ help: "Label shown on contacts", pii: false, required: true, max: 60 }),
-      color: f.int({ help: "Palette index used to draw the label", default: 0 }),
-    },
+export const Tag = model("contacts:tag", {
+  label: "Tag",
+  help: "A label for grouping contacts",
+  display: "name",
+
+  fields: {
+    name: f.string("Name").help("Label shown on contacts").pii(false).required().max(60),
+    color: f.int("Color").help("Palette index used to draw the label").default(0),
   },
-  { display: "name", constraints: [unique("name_unique", ["name"], "A tag with this name already exists")] },
-);
+
+  checks: {
+    name_unique: { unique: ["name"], message: "A tag with this name already exists" },
+  },
+
+  access: {
+    can: { user: ["read"], manager: "all" },
+  },
+});

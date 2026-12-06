@@ -160,7 +160,7 @@ Enforced now:
   server-side bounds cannot be added unnoticed; decisions 8).
 - Modules (CI): every module in `modules/` builds with `zn-build --frozen` and matches its committed
   `dist/`; `zn check` passes over all of them (`crates/zn-engine/tests/modules.rs`, and through the
-  `zn` CLI in `crates/zn-cli/tests/modules.rs`), and so does `zn test` (every module's logic tests in
+  `zn` CLI in `crates/zn-cli/tests/modules.rs`), and so does `zn test` (every module's model, lib and logic tests in
   QuickJS against its bundle; the rust job has the pinned Node); shipped data is checked by
   `modules/data.test.ts`.
 - `cargo deny check` (CI): licences, bans, wrappers, feature bans (rquickjs `allocator`/`rust-alloc`), sources, advisories. CI also runs fmt, clippy with
@@ -191,7 +191,10 @@ nvm use && pnpm install --frozen-lockfile        TypeScript workspace (Node from
 pnpm typecheck && pnpm test                      SDK type checks and tests
 pnpm build:examples                              rebuild spec/examples manifests
 pnpm build:modules [--frozen]                    rebuild every module in modules/ (CI: --frozen,
-                                                 no diff allowed)
+                                                 no diff allowed); zn-build (and zn build) env:
+                                                 ZN_BUILD_DEFINITION_DEPTH 64 (max 1000),
+                                                 ZN_BUILD_DEFINITION_NODES 100000 (limits on each
+                                                 definition, ZN-M036)
 cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL,
                                                  ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH
                                                  (+ optional, zn_server::config::Config; database

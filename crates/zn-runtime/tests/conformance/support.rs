@@ -33,6 +33,7 @@ pub fn source(file: &str) -> Source {
 pub fn limits() -> Limits {
     Limits {
         cpu: Duration::from_secs(20),
+        load_cpu: Duration::from_secs(20),
         ..Limits::default()
     }
 }

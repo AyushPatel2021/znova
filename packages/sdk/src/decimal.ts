@@ -144,3 +144,16 @@ export function compare(a: string, b: string): -1 | 0 | 1 {
   const r = rescale(y.units, y.scale, scale, "down");
   return l < r ? -1 : l > r ? 1 : 0;
 }
+
+/** `values` added exactly, keeping the most decimals among them; "0" for none. One parse each, one format. */
+export function sum(values: readonly string[]): string {
+  let scale = 0;
+  const parsed = values.map((v) => {
+    const p = parse(v);
+    if (p.scale > scale) scale = p.scale;
+    return p;
+  });
+  let total = 0n;
+  for (const p of parsed) total += rescale(p.units, p.scale, scale, "down");
+  return format(total, scale);
+}

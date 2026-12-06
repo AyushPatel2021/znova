@@ -3,5 +3,5 @@
   "compilerOptions": {
     "noUnusedLocals": false
   },
-  "include": ["examples"]
+  "include": ["examples", "../packages/sdk/types", "examples/.gen/*.d.ts"]
 }

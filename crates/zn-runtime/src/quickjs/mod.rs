@@ -114,7 +114,7 @@ impl LogicEngine for QuickJs {
         let host = Rc::new(HostState::default());
 
         let exports = context.with(|ctx| {
-            guard.arm(limits.effective_cpu(None));
+            guard.arm(limits.load_cpu);
             let loaded = load(&ctx, code, &host);
             if guard.disarm() {
                 return Err(errors::timeout());

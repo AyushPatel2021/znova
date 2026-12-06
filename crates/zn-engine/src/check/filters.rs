@@ -45,6 +45,12 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
                 compile(reg, &ctx, model, filter, module, &at, findings);
             }
         }
+        for action in &model.actions {
+            if let Some(when) = &action.when {
+                let at = format!("{}/when", action.origin.pointer);
+                compile(reg, &ctx, model, when, module, &at, findings);
+            }
+        }
         if let Some(filter) = &model.capabilities.immutable_when {
             let at = format!("{base}/capabilities/immutable_when");
             let mut compiler = Compiler::new(reg, &ctx);

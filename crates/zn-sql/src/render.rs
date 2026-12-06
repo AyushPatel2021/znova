@@ -64,7 +64,7 @@ pub const INSERT_ORDER: &str = "\"zn$n\"";
 /// `ZN-S301` limit too high, `ZN-S302` no columns, `ZN-S304`/`ZN-S309` alias errors, `ZN-S306`,
 /// `ZN-S308`.
 pub fn select(q: &Select) -> Result<Statement, RenderError> {
-    select_in(q, false)
+    select_in(q, false, false)
 }
 
 /// A `SELECT` that sets the tenant itself: one statement, one implicit transaction.
@@ -72,7 +72,7 @@ pub fn select(q: &Select) -> Result<Statement, RenderError> {
 /// # Errors
 /// As [`select`].
 pub fn scoped_select(q: &Select) -> Result<Statement, RenderError> {
-    select_in(q, true)
+    select_in(q, true, false)
 }
 
 /// A plain grouped aggregate for use inside a transaction that set the tenant. Groups come back
@@ -183,7 +183,7 @@ fn close(w: &mut Writer, scoped: bool) {
     }
 }
 
-fn select_in(q: &Select, scoped: bool) -> Result<Statement, RenderError> {
+fn select_in(q: &Select, scoped: bool, lock: bool) -> Result<Statement, RenderError> {
     check_limit(q.limit)?;
     if q.columns.is_empty() {
         return Err(RenderError::Empty("select columns"));
@@ -209,6 +209,10 @@ fn select_in(q: &Select, scoped: bool) -> Result<Statement, RenderError> {
     // aliases and the sort keys need not be selected at all.
     order(&mut w, &q.order)?;
     limit_offset(&mut w, q.limit, q.offset, scoped);
+    if lock {
+        w.push(" FOR NO KEY UPDATE OF ");
+        w.ident(&q.from.alias);
+    }
     close(&mut w, scoped);
     w.finish()
 }
@@ -660,6 +664,19 @@ fn computed_insert(
         w.ident(c);
     }
     w.finish()
+}
+
+/// A plain `SELECT` that also locks the rows it returns of its `from` table (`FOR NO KEY UPDATE OF
+/// <alias>`) until the transaction ends, for use inside a write transaction: rows another transaction
+/// is changing are waited for and then checked against the filter again (read committed), so a row
+/// returned matches the filter and cannot change before commit. Tables of `Exists` subqueries are not
+/// locked. Key-share locks (a foreign key check of an insert) do not conflict with it. Order the
+/// select (by `id`) so two transactions lock shared rows in the same order.
+///
+/// # Errors
+/// As [`select`].
+pub fn select_for_update(q: &Select) -> Result<Statement, RenderError> {
+    select_in(q, false, true)
 }
 
 /// The target alias of a [`Recompute`]. The new values are computed under the engine's alias inside

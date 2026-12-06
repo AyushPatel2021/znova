@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use common::jobs::{EXPIRE, add, add_in, ident, job, order_state, quotation, setup};
 use common::shop::MIA;
-use common::{ACME, Result, Server};
+use common::{ACME, Result, Server, someone_waits_for_a_row};
 use serde_json::json;
 use zn_jobs::{NewJob, Outcome, RunAs, SWEEP_KIND};
 use zn_sql::query::{CmpOp, Col, Cond, Select, TableRef, TenantId, Update, Value};
@@ -214,19 +214,6 @@ fn a_record_the_page_did_not_read_goes_through_the_scope_only() -> Result {
         );
         Ok(())
     })?
-}
-
-/// Whether some session of this test's database waits for another transaction's row lock (seen in
-/// `pg_locks`; `transactionid` locks carry no database, so the waiting session's database is checked:
-/// the race tests run in parallel, each in its own database).
-async fn someone_waits_for_a_row(s: &Server) -> bool {
-    s.owner(
-        "DO $zn$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
-         WHERE NOT l.granted AND l.locktype = 'transactionid' AND a.datname = current_database()) \
-         THEN RAISE EXCEPTION 'nobody waits'; END IF; END $zn$",
-    )
-    .await
-    .is_ok()
 }
 
 /// Runs one pass of a `kind` job on order `id` while another transaction holds the order's row lock

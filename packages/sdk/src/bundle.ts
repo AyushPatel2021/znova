@@ -23,8 +23,9 @@ import process from "node:process";
 
 import { CODES, DefinitionError } from "./errors.ts";
 import { isLibrary, loadLibrary, prelude } from "./libraries.ts";
+import { BUNDLED } from "./runtime.ts";
 import type { LogicFileJson } from "./manifest.ts";
-import { findDynamicImport } from "./scan.ts";
+import { findDynamicImport, findServerUse } from "./scan.ts";
 
 export interface Bundle {
   readonly text: string;
@@ -41,6 +42,8 @@ export interface EvaluatedBundle {
 }
 
 const FILE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*\.ts$/;
+/** A `lib/` file; `<name>.server.ts` runs only on the server, so computes may not reach it (ZN-M051). */
+const LIB_FILE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:\.server)?\.ts$/;
 const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const IMPORT = /^import\s*\{([^}]*)\}\s*from\s*(["'])([^"'\r\n]*)\2[ \t]*;?/;
 /** An import statement starting a line below the top of the file. */
@@ -89,7 +92,7 @@ export function splitImports(
   text: string,
   logicFiles: ReadonlySet<string>,
   disabled: ReadonlySet<string> = new Set(),
-): { text: string; deps: string[]; names: string[]; libraries: Map<string, string[]> } {
+): { text: string; deps: string[]; names: string[]; libraries: Map<string, string[]>; sdk: string[] } {
   let out = text;
   let i = 0;
   const deps: string[] = [];
@@ -108,7 +111,7 @@ export function splitImports(
     }
     if (specifier === "@znova/sdk") {
       if (imported.length > 0) throw form(`${where} imports ${imported.join(", ")} from @znova/sdk: logic runs without the SDK`, "import only types from @znova/sdk (import type { ... }); functions from an SDK library such as @znova/sdk/decimal");
-    } else if (isLibrary(specifier)) {
+    } else if (isLibrary(specifier) && !INTERNAL.has(specifier)) {
       // `import { type Rounding }` leaves no name: nothing to inline.
       if (imported.length > 0) libraries.set(specifier, [...(libraries.get(specifier) ?? []), ...imported]);
     } else {
@@ -131,71 +134,207 @@ export function splitImports(
   if (dynamic >= 0) {
     throw form(`${file}:${lineOf(out, dynamic)} uses import() or import.meta`, "logic loads nothing at run time: import named functions of other logic files at the top");
   }
-  return { text: out, deps, names, libraries };
+  return { text: out, deps, names, libraries, sdk: [] };
+}
+
+/** What a bundle holds besides `logic/`: the authored model files and the generated glue. */
+export interface BundleParts {
+  /** The glue of the module's model files (`glue.ts`), the same text on both sides of the sandbox. */
+  readonly glue?: string;
+  /** Model files `module.ts` disables, by name: left out like disabled logic files. */
+  readonly disabledModels?: ReadonlySet<string>;
+}
+
+type Folder = "lib" | "models" | "logic";
+const FOLDERS: readonly Folder[] = ["lib", "models", "logic"];
+const RUNTIME = "@znova/sdk/runtime";
+const RECORDS = "@znova/sdk/records";
+/** Libraries module code never imports: the bundle binds the runtime itself; testing is for tests only. */
+const INTERNAL: ReadonlySet<string> = new Set([RUNTIME, RECORDS, "@znova/sdk/testing"]);
+const DECIMAL = "@znova/sdk/decimal";
+/** The path the generated glue maps to in `logic.files`. */
+export const GLUE_PATH = "@znova/sdk/glue";
+
+/** The stripped `.ts` files of one folder (tests and `off` names left out), by name. */
+function readFolder(dir: string, folder: Folder, off: ReadonlySet<string>): Map<string, string> {
+  const at = join(dir, folder);
+  const out = new Map<string, string>();
+  if (!existsSync(at)) return out;
+  for (const name of readdirSync(at).sort()) {
+    if (name.endsWith(".test.ts") || off.has(name.slice(0, -".ts".length))) continue;
+    if (lstatSync(join(at, name)).isDirectory()) throw form(`${folder}/${name} is a folder`, `keep files directly in ${folder}/`);
+    if (!(folder === "lib" ? LIB_FILE : FILE).test(name)) throw form(`${folder}/${name} is not a snake_case .ts file`, `name files after their entity, e.g. ${folder}/order_line.ts${folder === "lib" ? ", or <name>.server.ts for server-only helpers" : ""}`);
+    const source = readFileSync(join(at, name), "utf8");
+    try {
+      out.set(name.slice(0, -3), stripQuietly(source));
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw load(`${folder}/${name} cannot be stripped to JavaScript: ${reason}`, "use erasable TypeScript only: no enum, namespace or parameter properties");
+    }
+  }
+  return out;
+}
+
+/** A model file written with `model()` or `extend()` (bundled); `defineModel` files are definitions only. */
+export function isAuthored(text: string): boolean {
+  let i = 0;
+  for (;;) {
+    i = skipTrivia(text, i);
+    if (!text.startsWith("import", i) || IDENT.test(text.charAt(i + 6))) return false;
+    const match = IMPORT.exec(text.slice(i));
+    if (match === null) return false;
+    const [statement, list = "", , specifier = ""] = match;
+    if (specifier === "@znova/sdk" && list.split(",").some((n) => ["model", "extend"].includes(n.trim()))) return true;
+    i += statement.length;
+  }
 }
 
 /**
- * Bundle `<dir>/logic/*.ts` (test files and the `disabled` names excluded); `undefined` when the module
- * has no logic left.
+ * Bundle the module in `dir` (decisions 2.2 and 4 "Module authoring"): `lib/*.ts`, the model files
+ * written with `model()` / `extend()` (`models/*.ts`, less `parts.disabledModels`), `logic/*.ts` (less
+ * the `disabled` names), each after the files it imports, then `parts.glue`. Model files import from
+ * `@znova/sdk` the names of `runtime.ts`, which the bundle binds; `undefined` when nothing is left.
  */
-export function bundleLogic(dir: string, disabled: ReadonlySet<string> = new Set()): Bundle | undefined {
-  const logicDir = join(dir, "logic");
-  if (!existsSync(logicDir)) return undefined;
-  const stripped = new Map<string, string>();
-  for (const name of readdirSync(logicDir).sort()) {
-    if (name.endsWith(".test.ts") || disabled.has(name.slice(0, -".ts".length))) continue;
-    if (lstatSync(join(logicDir, name)).isDirectory()) throw form(`logic/${name} is a folder`, "keep logic files directly in logic/");
-    if (!FILE.test(name)) throw form(`logic/${name} is not a snake_case .ts file`, "name logic files after their entity, e.g. logic/order_line.ts");
-    const source = readFileSync(join(logicDir, name), "utf8");
-    try {
-      stripped.set(name.slice(0, -3), stripQuietly(source));
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      throw load(`logic/${name} cannot be stripped to JavaScript: ${reason}`, "use erasable TypeScript only: no enum, namespace or parameter properties");
+export function bundleLogic(dir: string, disabled: ReadonlySet<string> = new Set(), parts: BundleParts = {}): Bundle | undefined {
+  const sources = new Map<string, { readonly folder: Folder; readonly text: string }>();
+  const glueText = parts.glue ?? "";
+  // Model files with no section function run nothing: without glue the bundle is logic/ alone.
+  for (const folder of glueText === "" ? (["logic"] as const) : FOLDERS) {
+    const off = folder === "logic" ? disabled : folder === "models" ? (parts.disabledModels ?? new Set<string>()) : new Set<string>();
+    for (const [name, text] of readFolder(dir, folder, off)) {
+      if (folder === "models" && !isAuthored(text)) continue;
+      sources.set(`${folder}/${name}`, { folder, text });
     }
   }
-  if (stripped.size === 0) return undefined;
-  const logicFiles = new Set(stripped.keys());
+  if (sources.size === 0 && glueText === "") return undefined;
+  const names = (folder: Folder): Set<string> => new Set([...sources.keys()].filter((k) => k.startsWith(`${folder}/`)).map((k) => k.slice(folder.length + 1)));
+  const known = { logic: names("logic"), lib: names("lib") };
   const parsed = new Map<string, ReturnType<typeof splitImports>>();
-  for (const [name, text] of stripped) parsed.set(name, splitImports(`logic/${name}.ts`, text, logicFiles, disabled));
+  for (const [key, source] of sources) {
+    parsed.set(key, source.folder === "logic" ? prefixed(splitImports(`${key}.ts`, source.text, known.logic, disabled), "logic") : splitAuthored(`${key}.ts`, source.text, source.folder, known.lib));
+  }
   const order: string[] = [];
   const state = new Map<string, "visiting" | "done">();
-  const visit = (name: string, path: readonly string[]): void => {
-    if (state.get(name) === "done") return;
-    if (state.get(name) === "visiting") {
-      throw form(`logic files import each other in a cycle: ${[...path, name].map((n) => `${n}.ts`).join(" -> ")}`, "move the shared functions into a file both import");
+  const visit = (key: string, path: readonly string[]): void => {
+    if (state.get(key) === "done") return;
+    if (state.get(key) === "visiting") {
+      const cycle = [...path, key];
+      const logicOnly = cycle.every((n) => n.startsWith("logic/"));
+      const shown = cycle.map((n) => `${logicOnly ? n.slice("logic/".length) : n}.ts`).join(" -> ");
+      throw form(`${logicOnly ? "logic files" : "files"} import each other in a cycle: ${shown}`, "move the shared functions into a file both import");
     }
-    state.set(name, "visiting");
-    for (const dep of [...(parsed.get(name)?.deps ?? [])].sort()) visit(dep, [...path, name]);
-    state.set(name, "done");
-    order.push(name);
+    state.set(key, "visiting");
+    for (const dep of [...(parsed.get(key)?.deps ?? [])].sort()) visit(dep, [...path, key]);
+    state.set(key, "done");
+    order.push(key);
   };
-  for (const name of logicFiles) visit(name, []);
+  for (const folder of FOLDERS) for (const key of [...parsed.keys()].filter((k) => k.startsWith(`${folder}/`)).sort()) visit(key, []);
   let text = "";
   let line = 1;
   const files: LogicFileJson[] = [];
   const imports: { file: string; names: string[] }[] = [];
-  for (const [specifier, names] of libraryImports(parsed)) {
+  const add = (path: string, chunk: string): void => {
+    files.push({ path, line });
+    text += chunk;
+    line += lineOf(chunk, chunk.length) - 1;
+  };
+  const wanted = libraryImports(parsed);
+  const formulas = glueText.includes("__znDecimal");
+  if (formulas && !wanted.some(([specifier]) => specifier === DECIMAL)) wanted.push([DECIMAL, []]);
+  wanted.sort(([a], [b]) => (a < b ? -1 : 1));
+  for (const [specifier, used] of wanted) {
     const library = loadLibrary(specifier, stripQuietly);
-    for (const [file, name] of names) {
-      if (!library.exports.includes(name)) throw form(`logic/${file}.ts imports ${name} from ${specifier}, which exports ${library.exports.join(", ")}`);
+    for (const [file, name] of used) {
+      if (!library.exports.includes(name)) throw form(`${file}.ts imports ${name} from ${specifier}, which exports ${library.exports.join(", ")}`);
     }
-    const body = prelude(library, [...new Set(names.map(([, name]) => name))]);
-    files.push({ path: specifier, line });
-    text += body;
-    line += lineOf(body, body.length) - 1;
+    add(specifier, prelude(library, [...new Set(used.map(([, name]) => name))], specifier === DECIMAL && formulas ? "__znDecimal" : undefined));
   }
-  for (const name of order) {
-    const entry = parsed.get(name);
+  const sdk = [...new Set([...parsed.values()].flatMap((p) => p.sdk))].sort();
+  if (sdk.length > 0 || glueText !== "") add(RUNTIME, prelude(loadLibrary(RUNTIME, stripQuietly), sdk, "__znRuntime"));
+  if (glueText !== "") add(RECORDS, prelude(loadLibrary(RECORDS, stripQuietly), [], "__znRecords"));
+  for (const key of order) {
+    const entry = parsed.get(key);
     if (entry === undefined) continue;
-    const body = entry.text.endsWith("\n") ? entry.text : `${entry.text}\n`;
-    files.push({ path: `logic/${name}.ts`, line });
-    imports.push({ file: `logic/${name}.ts`, names: entry.names });
-    text += body;
-    line += lineOf(body, body.length) - 1;
+    add(`${key}.ts`, entry.text.endsWith("\n") ? entry.text : `${entry.text}\n`);
+    imports.push({ file: `${key}.ts`, names: entry.names });
   }
+  if (glueText !== "") add(GLUE_PATH, glueText.endsWith("\n") ? glueText : `${glueText}\n`);
   return { text, files, imports };
 }
+
+/** A logic file's parse with its dependencies keyed like the bundle's sources (`logic/<name>`). */
+function prefixed(parsed: ReturnType<typeof splitImports>, folder: Folder): ReturnType<typeof splitImports> {
+  return { ...parsed, deps: parsed.deps.map((d) => `${folder}/${d}`) };
+}
+
+/**
+ * Blank the imports at the top of a model file or `lib/` file. A model file imports `lib/` files
+ * (`../lib/<name>.ts`), SDK libraries, and from `@znova/sdk` the names the bundle binds (`runtime.ts`)
+ * plus types; never another model file (models name each other by id). A `lib/` file imports other
+ * `lib/` files (`./<name>.ts`), SDK libraries and types.
+ */
+export function splitAuthored(file: string, text: string, folder: "lib" | "models", libFiles: ReadonlySet<string>): ReturnType<typeof splitImports> {
+  let out = text;
+  let i = 0;
+  const deps: string[] = [];
+  const names: string[] = [];
+  const sdk: string[] = [];
+  /** Names imported from `lib/*.server.ts`. */
+  const server: string[] = [];
+  const libraries = new Map<string, string[]>();
+  for (;;) {
+    i = skipTrivia(out, i);
+    if (!out.startsWith("import", i) || IDENT.test(out.charAt(i + 6))) break;
+    const match = IMPORT.exec(out.slice(i));
+    const where = `${file}:${lineOf(out, i)}`;
+    if (match === null) throw form(`${where} imports in a form the logic bundle cannot keep`, AUTHORED_FIX);
+    const [statement, list = "", , specifier = ""] = match;
+    const imported = list.split(",").map((n) => n.trim()).filter((n) => n !== "");
+    for (const name of imported) {
+      if (!IDENT.test(name)) throw form(`${where} imports ${JSON.stringify(name)}: renaming imports (as) is not supported, the files share one scope`, AUTHORED_FIX);
+    }
+    if (specifier === "@znova/sdk") {
+      const refused = imported.filter((n) => !(BUNDLED as readonly string[]).includes(n));
+      if (refused.length > 0 && folder === "models") throw form(`${where} imports ${refused.join(", ")} from @znova/sdk, which the bundle does not have`, `model files import ${BUNDLED.join(", ")} and types from @znova/sdk`);
+      if (imported.length > 0 && folder === "lib") throw form(`${where} imports ${imported.join(", ")} from @znova/sdk: lib files run without the SDK`, "import only types from @znova/sdk (import type { ... })");
+      sdk.push(...imported);
+    } else if (isLibrary(specifier) && !INTERNAL.has(specifier)) {
+      if (imported.length > 0) libraries.set(specifier, [...(libraries.get(specifier) ?? []), ...imported]);
+    } else {
+      const pattern = folder === "models" ? /^\.\.\/lib\/([a-z][a-z0-9_]*(?:\.server)?)\.ts$/ : /^\.\/([a-z][a-z0-9_]*(?:\.server)?)\.ts$/;
+      const target = pattern.exec(specifier)?.[1];
+      if (target === undefined || !libFiles.has(target) || `lib/${target}.ts` === file) {
+        const hint = /^\.\/[a-z]/.test(specifier) && folder === "models" ? "; models never import each other, they name models by id (f.ref(\"sales:order\", ...))" : "";
+        throw form(`${where} imports ${JSON.stringify(specifier)}, which is not a file in lib/${hint}`, AUTHORED_FIX);
+      }
+      deps.push(`lib/${target}`);
+      names.push(...imported);
+      if (target.endsWith(".server")) {
+        if (folder === "lib" && !file.endsWith(".server.ts")) {
+          throw new DefinitionError(`${where} imports from lib/${target}.ts, which runs only on the server`, `name the file ${file.replace(/\.ts$/, ".server.ts")}: what uses server-only code is server-only too`, CODES.impureCompute);
+        }
+        server.push(...imported);
+      }
+    }
+    out = out.slice(0, i) + blank(statement) + out.slice(i + statement.length);
+    i += statement.length;
+  }
+  const late = LATE_IMPORT.exec(out.slice(i));
+  if (late !== null) throw form(`${file}:${lineOf(out, i + late.index)} imports after other statements`, AUTHORED_FIX);
+  const dynamic = findDynamicImport(out);
+  if (dynamic >= 0) throw form(`${file}:${lineOf(out, dynamic)} uses import() or import.meta`, "logic loads nothing at run time: import named functions at the top");
+  const impure = folder === "models" ? findServerUse(out, new Set(server)) : undefined;
+  if (impure !== undefined) {
+    throw new DefinitionError(
+      `${file}:${lineOf(out, impure.at)}: a compute uses ${impure.name}, which reaches server-only code (lib/*.server.ts)`,
+      "computes also run in the browser: move the server-only work into an action or a check",
+      CODES.impureCompute,
+    );
+  }
+  return { text: out, deps, names, libraries, sdk };
+}
+
+const AUTHORED_FIX = 'import at the top: { model, f } from "@znova/sdk", helpers from "../lib/<file>.ts", { add } from "@znova/sdk/decimal"; types with import type';
 
 /** Per SDK library the files use, sorted by specifier: each `[file, name]` imported from it. */
 function libraryImports(parsed: ReadonlyMap<string, ReturnType<typeof splitImports>>): [string, [string, string][]][] {

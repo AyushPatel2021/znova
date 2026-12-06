@@ -3,8 +3,10 @@
 //!
 //! The source file follows the module anatomy (`docs/structure.md` section 3): `/module` is
 //! `module.ts`; `/models/<i>` is `models/<entity>.ts`; `/extensions/<i>` is
-//! `models/<owner>_<entity>.ts`; `/roles`, `/access` and `/rules` are `security.ts`; `/principal` is the
-//! principal model's file; `/logic/exports/<i>` is the logic file declaring that function. In that
+//! `models/<owner>_<entity>.ts`; `/roles` is `roles.ts` (else `security.ts`); `/access/<i>` and
+//! `/rules/<i>` are the `access` section of their model's file (else `security.ts`); `/principal` is the
+//! principal model's file; `/logic/exports/<i>` is the section entry a generated name
+//! (`<module>$<entity>$<section>$<name>`) stands for, or the file declaring that function. In that
 //! file the line is the one declaring the deepest named node on the pointer (a field, constraint,
 //! action, role or rule: `name:` or its quoted name), then the key the pointer ends in when it follows
 //! within a few lines. When the source or the line cannot be found, the finding points at the line of
@@ -60,7 +62,20 @@ fn source(dir: &Path, manifest: &Value, segments: &[String]) -> Option<Place> {
             let (owner, _) = target.split_once(':')?;
             format!("models/{owner}_{}.ts", entity(target)?)
         }
-        "roles" | "access" | "rules" => "security.ts".to_owned(),
+        "roles" if dir.join("roles.ts").is_file() => {
+            return roles(dir, item("id")?.as_str()?);
+        }
+        "access" | "rules" => {
+            let model = item("model")?.as_str()?;
+            let module = manifest.get("module")?.get("name")?.as_str()?;
+            match model_file(dir, module, model) {
+                Some(file) => {
+                    return section(dir, &file, top, item("name").and_then(Value::as_str));
+                }
+                None => "security.ts".to_owned(),
+            }
+        }
+        "roles" => "security.ts".to_owned(),
         "principal" => {
             let model = manifest.get("principal")?.get("model")?.as_str()?;
             format!("models/{}.ts", entity(model)?)
@@ -127,6 +142,8 @@ fn line_in(text: &str, manifest: &Value, segments: &[String]) -> Option<u32> {
                 "extendModel(",
                 "defineModule(",
                 "defineSecurity(",
+                "model(",
+                "extend(",
             ]
             .iter()
             .find_map(|o| lines.iter().position(|l| l.contains(o)))
@@ -205,20 +222,27 @@ fn logic(dir: &Path, manifest: &Value, segments: &[String]) -> Option<Place> {
         .get(segments.get(1)?.as_str())?
         .get(index(segments.get(2)?)?)?
         .as_str()?;
+    if let Some(found) = generated(dir, manifest, name) {
+        return Some(found);
+    }
     let declaration = format!("function {name}(");
-    let mut files: Vec<_> = std::fs::read_dir(dir.join("logic"))
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| Path::new(n).extension().is_some_and(|e| e == "ts") && !n.contains(".test."))
-        .collect();
-    files.sort();
-    files.into_iter().find_map(|file| {
-        let text = std::fs::read_to_string(dir.join("logic").join(&file)).ok()?;
-        let line = text.lines().position(|l| l.contains(&declaration))?;
-        Some(Place {
-            file: format!("logic/{file}"),
-            line: u32::try_from(line + 1).ok(),
+    ["lib", "models", "logic"].into_iter().find_map(|folder| {
+        let mut files: Vec<_> = std::fs::read_dir(dir.join(folder))
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| {
+                Path::new(n).extension().is_some_and(|e| e == "ts") && !n.contains(".test.")
+            })
+            .collect();
+        files.sort();
+        files.into_iter().find_map(|file| {
+            let text = std::fs::read_to_string(dir.join(folder).join(&file)).ok()?;
+            let line = text.lines().position(|l| l.contains(&declaration))?;
+            Some(Place {
+                file: format!("{folder}/{file}"),
+                line: u32::try_from(line + 1).ok(),
+            })
         })
     })
 }
@@ -231,3 +255,72 @@ fn is_comment(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+// ── Model files with sections (decisions 4 "Module authoring") ──
+
+/// The file of model `model` in the module `module`: `models/<entity>.ts` for its own model, else the
+/// extension file `models/<owner>_<entity>.ts`; `None` when it is not there.
+fn model_file(dir: &Path, module: &str, model: &str) -> Option<String> {
+    let (owner, entity) = model.split_once(':')?;
+    let file = if owner == module {
+        format!("models/{entity}.ts")
+    } else {
+        format!("models/{owner}_{entity}.ts")
+    };
+    dir.join(&file).is_file().then_some(file)
+}
+
+/// A role of `roles.ts`, declared by its name without the module (`admin:` for `base:admin`).
+fn roles(dir: &Path, id: &str) -> Option<Place> {
+    let text = std::fs::read_to_string(dir.join("roles.ts")).ok()?;
+    let lines: Vec<&str> = text.lines().collect();
+    let short = id.split_once(':').map_or(id, |(_, n)| n);
+    let line = find_name(&lines, short)?;
+    Some(Place {
+        file: "roles.ts".to_owned(),
+        line: u32::try_from(line + 1).ok(),
+    })
+}
+
+/// A rule (`name`) or the access grants of the `access` section of model file `file`.
+fn section(dir: &Path, file: &str, top: &str, name: Option<&str>) -> Option<Place> {
+    let text = std::fs::read_to_string(dir.join(file)).ok()?;
+    let lines: Vec<&str> = text.lines().collect();
+    let access = find_key(&lines, "access", 0, lines.len())?;
+    let line = match (top, name) {
+        ("rules", Some(rule)) => find_key(&lines, rule, access, lines.len()).unwrap_or(access),
+        _ => find_key(&lines, "can", access, KEY_WINDOW).unwrap_or(access),
+    };
+    Some(Place {
+        file: file.to_owned(),
+        line: u32::try_from(line + 1).ok(),
+    })
+}
+
+/// The section entry a generated function name stands for: `sales$order$check$within_credit` is
+/// `within_credit:` under `checks:` in the file of `sales:order`.
+fn generated(dir: &Path, manifest: &Value, name: &str) -> Option<Place> {
+    let mut parts = name.split('$');
+    let (owner, entity, kind, entry) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let key = match kind {
+        "compute" => "computes",
+        "check" => "checks",
+        "action" => "actions",
+        "default" => "defaults",
+        "suggest" => "suggest",
+        _ => return None,
+    };
+    let module = manifest.get("module")?.get("name")?.as_str()?;
+    let file = model_file(dir, module, &format!("{owner}:{entity}"))?;
+    let text = std::fs::read_to_string(dir.join(&file)).ok()?;
+    let lines: Vec<&str> = text.lines().collect();
+    let start = find_key(&lines, key, 0, lines.len())?;
+    let line = find_key(&lines, entry, start, lines.len()).unwrap_or(start);
+    Some(Place {
+        file,
+        line: u32::try_from(line + 1).ok(),
+    })
+}
