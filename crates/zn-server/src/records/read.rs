@@ -2,61 +2,74 @@
 //! the records their references name, their related rows and the count, each cut by the caller's
 //! read scope (`graph`).
 //!
-//! Every read is bounded by the answer budget before it is sent (`zn_sql::query::Read::cells`,
-//! `ZN-S332`): a read whose answer could hold more than `MAX_ANSWER_CELLS` values is answered
-//! `422 ZN-H450` with the largest `limit` and the largest `related_limit` that fit, computed from the
-//! same formula, so following either one fits. `related_limit` (1 to [`RELATED_CAP`]) caps the
-//! related rows per record and nested field: [`RELATED_LIMIT_MANY`] by default on `search` and
-//! `read`, [`RELATED_LIMIT_ONE`] on one record.
+//! No read is refused or cut silently for the size of its data (`docs/decisions.md` section 3 "No
+//! data caps"): every answer is a page. A `limit` above `ZN_PAGE_MAX` is a full page of that many, a
+//! `related_limit` above `ZN_RELATED_PAGE_MAX` lists that many, and a page whose answer could hold
+//! more values than one answer may (`ZN_ANSWER_CELLS`) is cut before it is sent (`page::fit`): the
+//! page then carries `next` (search, and a read cut below its ids; send it back as `after`) and every
+//! related list cut carries its cursor in `more` (`POST .../records/{id}/related/{field}`).
+//! [`RELATED_LIMIT_MANY`] related rows per list by default on `search` and `read`, `ZN_RELATED_PAGE_MAX`
+//! on one record.
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use serde_json::{Value as Json, json};
+use serde_json::{Map, Value as Json, json};
 use zn_engine::compile::{Compiler, Scope};
 use zn_engine::manifest::OrderTerm;
 use zn_engine::registry::{Model, Operation};
 use zn_sql::DbError;
 use zn_sql::query::{Agg, Aggregate, Cond, Read, Select, Value};
-use zn_sql::render::MAX_LIMIT;
 
 use super::fields::{Defaults, select};
 use super::graph::{self, Found};
 use super::{
-    COUNT_CAP, DEFAULT_LIMIT, MAX_IDS, RELATED_CAP, RELATED_LIMIT_MANY, RELATED_LIMIT_ONE, body,
-    id_in, id_is, model, path_id, root, scope, sys,
+    COUNT_CAP, DEFAULT_LIMIT, MAX_IDS, RELATED_LIMIT_MANY, body, id_in, id_is, model, page,
+    path_id, root, scope, sys,
 };
 use crate::caller::Caller;
 use crate::error::{ApiError, json as respond};
 use crate::harden::json_body;
 use crate::state::AppState;
 
-/// `422`: the answer could hold more values than one answer may (`zn_sql::DbError::AnswerCells`).
-pub(crate) const ANSWER_CELLS: &str = "ZN-H450";
+/// Whether a next page may follow the one read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Paging {
+    /// A search: a full page may have a next one.
+    Search,
+    /// A read of this many ids: a page cut below them has a next one.
+    Ids(usize),
+    /// One record: no next page.
+    One,
+}
 
 /// What one read asks for.
 pub struct Query<'a> {
     pub fields: Option<Vec<&'a str>>,
     pub order: Vec<OrderTerm>,
     pub filter: Cond,
-    pub limit: Option<u32>,
+    /// Rows of the page, at most `ZN_PAGE_MAX` (cut further to the answer budget).
+    pub limit: u32,
     pub offset: Option<u32>,
     /// Also count every row the scope matches (capped at [`COUNT_CAP`]), in the same statement.
     pub count: bool,
     /// What the read returns without `fields`.
     pub defaults: Defaults,
-    /// Related rows per record and nested field, 1 to [`RELATED_CAP`].
+    /// Related rows per record and nested field, at most `ZN_RELATED_PAGE_MAX`.
     pub related_limit: u32,
+    /// The cursor the page starts after (`next` of the page before).
+    pub after: Option<&'a str>,
+    pub paging: Paging,
 }
 
 /// Runs a read of `model` under `scope` in one statement and returns the records with their side
-/// tables.
+/// tables and the next page's cursor.
 ///
 /// # Errors
-/// Field, order and database errors; `422 ZN-H450` when the answer could hold more than
-/// [`zn_sql::query::MAX_ANSWER_CELLS`] values (nothing is sent then).
+/// Field, order, cursor (`400 ZN-H457`) and database errors; `422 ZN-H450` when one record with
+/// these fields could hold more values than one answer may (nothing is sent then).
 pub async fn fetch(
     state: &AppState,
     caller: &Caller,
@@ -76,31 +89,44 @@ pub async fn fetch(
         columns: sel.columns.clone(),
         filter: Cond::And(vec![scope.rows.clone(), q.filter]),
         order,
-        limit: q.limit,
+        limit: Some(q.limit),
         offset: q.offset,
     };
-    let count = q.count.then_some(COUNT_CAP);
-    let plan = graph::plan(
+    let mut plan = graph::plan(
         reg,
         caller,
         &mut compiler,
+        model,
         sel,
         root,
-        count,
         q.related_limit,
     )?;
+    plan.read.count = q.count.then_some(COUNT_CAP);
+    if let Some(after) = q.after {
+        plan.after(after, state.reads().cursor_max_bytes)?;
+    }
+    page::fit(&mut plan.read, state.db().answer_cells(), 0)?;
+    let applied = plan.read.root.limit.unwrap_or(0);
+    let paged = match q.paging {
+        Paging::Search => Some(applied),
+        Paging::Ids(n) => usize::try_from(applied)
+            .is_ok_and(|a| a < n)
+            .then_some(applied),
+        Paging::One => None,
+    };
     let rows = match state.db().read(&plan.read).await {
         Ok(rows) => rows,
-        Err(DbError::AnswerCells { asked, max }) => return Err(too_big(&plan.read, asked, max)),
+        // `fit` keeps every read within the bound; should one slip past, it is the same answer.
+        Err(DbError::AnswerCells { asked, max }) => return Err(page::too_wide(asked, max)),
         Err(e) => return Err(e.into()),
     };
-    Ok(plan.answer(rows))
+    plan.answer(rows, paged)
 }
 
-/// The answer body: `{<key>: records, "refs": {...}, "more": {...}}`, plus `count` and `capped`
-/// when counted.
+/// The answer body: `{<key>: records, "refs": {...}, "more": {...}}`, plus `next` on a read of
+/// many and `count` and `capped` when counted.
 fn answer(key: &str, found: Found, many: bool) -> Json {
-    let mut body = serde_json::Map::new();
+    let mut body = Map::new();
     let records = if many {
         Json::Array(found.records)
     } else {
@@ -109,6 +135,12 @@ fn answer(key: &str, found: Found, many: bool) -> Json {
     body.insert(key.to_owned(), records);
     body.insert("refs".to_owned(), Json::Object(found.refs));
     body.insert("more".to_owned(), Json::Object(found.more));
+    if many {
+        body.insert(
+            "next".to_owned(),
+            found.next.map_or(Json::Null, Json::String),
+        );
+    }
     if let Some(c) = found.count {
         body.insert("count".to_owned(), json!(c.n));
         body.insert("capped".to_owned(), json!(c.capped));
@@ -116,7 +148,8 @@ fn answer(key: &str, found: Found, many: bool) -> Json {
     Json::Object(body)
 }
 
-/// One record by id under the caller's read scope, `None` when it cannot be read.
+/// One record by id under the caller's read scope with the `more` of its related lists, `None`
+/// when it cannot be read.
 ///
 /// # Errors
 /// As [`fetch`].
@@ -126,23 +159,41 @@ pub async fn one(
     model: &Model,
     id: i64,
     fields: Option<Vec<&str>>,
-) -> Result<Option<Json>, ApiError> {
+) -> Result<Option<(Json, Json)>, ApiError> {
     let scope = scope(state, caller, model, Operation::Read, None)?;
     let q = Query {
         fields,
         order: vec![],
         filter: id_is(id)?,
-        limit: Some(1),
+        limit: 1,
         offset: None,
         count: false,
         defaults: Defaults::WithLinks,
-        related_limit: RELATED_LIMIT_ONE,
+        related_limit: one_record_max(state),
+        after: None,
+        paging: Paging::One,
     };
-    Ok(fetch(state, caller, model, &scope, q)
-        .await?
+    let found = fetch(state, caller, model, &scope, q).await?;
+    Ok(found
         .records
         .into_iter()
-        .next())
+        .next()
+        .map(|r| (r, Json::Object(found.more))))
+}
+
+/// An optional cursor string at `/after`.
+///
+/// # Errors
+/// `400 ZN-H402` for anything but a string.
+pub(crate) fn opt_after(b: &body::Object) -> Result<Option<&str>, ApiError> {
+    match b.get("after") {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::String(s)) => Ok(Some(s)),
+        Some(_) => Err(ApiError::shape(
+            "/after",
+            "expected the cursor a page answered as next",
+        )),
+    }
 }
 
 /// `POST /models/{model}/search`.
@@ -165,19 +216,37 @@ pub async fn search(
             "offset",
             "count",
             "related_limit",
+            "after",
         ],
     )?;
+    let reads = state.reads();
+    let after = opt_after(b)?;
+    let offset = body::opt_u32(b, "offset")?;
+    if after.is_some() && offset.is_some() {
+        return Err(ApiError::shape(
+            "/offset",
+            "a page starts after a cursor or at an offset, not both",
+        )
+        .fix("drop offset: after continues where the last page ended"));
+    }
     let scope = scope(&state, &caller, model, Operation::Read, b.get("filter"))?;
     let q = Query {
         fields: body::opt_names(b, "fields")?,
         order: body::order(b)?,
         filter: Cond::True,
-        limit: Some(body::opt_in(b, "limit", 0, MAX_LIMIT)?.unwrap_or(DEFAULT_LIMIT)),
-        offset: body::opt_u32(b, "offset")?,
+        limit: body::opt_u32(b, "limit")?
+            .unwrap_or(DEFAULT_LIMIT)
+            .min(reads.page_max),
+        offset,
         count: body::opt_bool(b, "count")?,
         defaults: Defaults::Columns,
-        related_limit: body::opt_in(b, "related_limit", 1, RELATED_CAP)?
-            .unwrap_or(RELATED_LIMIT_MANY),
+        related_limit: related_limit(
+            body::opt_u32(b, "related_limit")?,
+            RELATED_LIMIT_MANY,
+            state.reads().related_max,
+        ),
+        after,
+        paging: Paging::Search,
     };
     let found = fetch(&state, &caller, model, &scope, q).await?;
     Ok(respond(StatusCode::OK, &answer("records", found, true)))
@@ -193,7 +262,7 @@ pub async fn read_many(
 ) -> Result<Response, ApiError> {
     let model = model(&state, &model_id)?;
     let json = json_body(&headers, bytes)?;
-    let b = body::object(&json, &["ids", "fields", "related_limit"])?;
+    let b = body::object(&json, &["ids", "fields", "related_limit", "after"])?;
     let Some(list) = b.get("ids") else {
         return Err(ApiError::shape("/ids", "ids is required"));
     };
@@ -203,12 +272,17 @@ pub async fn read_many(
         fields: body::opt_names(b, "fields")?,
         order: vec![],
         filter: id_in(sys("id")?, &ids),
-        limit: None,
+        limit: u32::try_from(ids.len()).unwrap_or(u32::MAX),
         offset: None,
         count: false,
         defaults: Defaults::Columns,
-        related_limit: body::opt_in(b, "related_limit", 1, RELATED_CAP)?
-            .unwrap_or(RELATED_LIMIT_MANY),
+        related_limit: related_limit(
+            body::opt_u32(b, "related_limit")?,
+            RELATED_LIMIT_MANY,
+            state.reads().related_max,
+        ),
+        after: opt_after(b)?,
+        paging: Paging::Ids(ids.len()),
     };
     let found = fetch(&state, &caller, model, &scope, q).await?;
     Ok(respond(StatusCode::OK, &answer("records", found, true)))
@@ -223,17 +297,20 @@ pub async fn read_one(
 ) -> Result<Response, ApiError> {
     let model = model(&state, &model_id)?;
     let id = path_id(&id)?;
-    let related_limit = related_limit(query_limit(query.as_deref())?, RELATED_LIMIT_ONE)?;
+    let max = one_record_max(&state);
+    let related_limit = related_limit(query_limit(query.as_deref())?, max, max);
     let scope = scope(&state, &caller, model, Operation::Read, None)?;
     let q = Query {
         fields: None,
         order: vec![],
         filter: id_is(id)?,
-        limit: Some(1),
+        limit: 1,
         offset: None,
         count: false,
         defaults: Defaults::WithLinks,
         related_limit,
+        after: None,
+        paging: Paging::One,
     };
     let found = fetch(&state, &caller, model, &scope, q).await?;
     if found.records.is_empty() {
@@ -243,7 +320,7 @@ pub async fn read_one(
 }
 
 /// `POST /models/{model}/count`: `{"count": n, "capped": bool}`; without `exact`, counting stops at
-/// [`COUNT_CAP`] and `capped` says so.
+/// [`COUNT_CAP`] and `capped` says so; with it, the count is exact, however large.
 pub async fn count(
     State(state): State<AppState>,
     caller: Caller,
@@ -299,21 +376,21 @@ pub async fn count(
     ))
 }
 
-// ── The answer budget: related_limit and the ZN-H450 answer ──
+// ── related_limit: a page of each list, never refused for being large ──
 
-/// The read's `related_limit`: `asked`, or `default` when not set.
-///
-/// # Errors
-/// `400 ZN-H402` at `/related_limit` outside 1 to [`RELATED_CAP`].
-fn related_limit(asked: Option<u32>, default: u32) -> Result<u32, ApiError> {
-    match asked {
-        None => Ok(default),
-        Some(n) if (1..=RELATED_CAP).contains(&n) => Ok(n),
-        Some(_) => Err(ApiError::shape(
-            "/related_limit",
-            format!("expected a whole number from 1 to {RELATED_CAP}"),
-        )),
-    }
+/// The read's `related_limit`: `asked`, or `default` when not set, at most `ZN_RELATED_PAGE_MAX`
+/// (a list longer than that is named in `more` with its cursor).
+fn related_limit(asked: Option<u32>, default: u32, max: u32) -> u32 {
+    asked.unwrap_or(default).min(max)
+}
+
+/// Related rows per list of one record (`GET .../records/{id}`, a write's answer), by default and
+/// at most: `ZN_RELATED_PAGE_MAX`, and never fewer than [`MAX_IDS`] while a `ref_many` write is the
+/// whole set (until the delta form lands), so a list read whole can be written back whole. A list
+/// named in `more` was cut and must never be written back whole: that would drop the rest.
+fn one_record_max(state: &AppState) -> u32 {
+    let ids = u32::try_from(MAX_IDS).unwrap_or(u32::MAX);
+    state.reads().related_max.max(ids)
 }
 
 /// `related_limit` from the query string of `GET .../records/{id}`, the only parameter it takes.
@@ -338,120 +415,12 @@ fn query_limit(query: Option<&str>) -> Result<Option<u32>, ApiError> {
         let Some(n) = value.parse::<u32>().ok().filter(|_| found.is_none()) else {
             return Err(ApiError::shape(
                 "/related_limit",
-                format!("expected one whole number from 1 to {RELATED_CAP}"),
+                "expected one whole number of at least 0",
             ));
         };
         found = Some(n);
     }
     Ok(found)
-}
-
-/// The largest `n` in `1..=hi` for which `fits(n)` holds, where `fits` holds for every number below
-/// one that fits (a cell count grows with `n`); `None` when 1 does not fit.
-fn largest(hi: u32, mut fits: impl FnMut(u32) -> bool) -> Option<u32> {
-    let mut lo = 1u32;
-    if hi < lo || !fits(lo) {
-        return None;
-    }
-    let mut hi = hi;
-    // `fits(lo)` holds throughout and the answer is in `lo..=hi`.
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if fits(mid) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    Some(lo)
-}
-
-/// The largest page (`limit`) of `read`, the rest unchanged, whose answer holds at most `max`
-/// values. A page at or above the one refused holds as much as it, so the answer is below it.
-fn fitting_limit(read: &Read, max: u64) -> Option<u32> {
-    let mut probe = read.clone();
-    largest(MAX_LIMIT, |n| {
-        probe.root.limit = Some(n);
-        probe.cells() <= max
-    })
-}
-
-/// The largest `related_limit` (the same on every nested field) of `read`, the rest unchanged, whose
-/// answer holds at most `max` values; `None` without nested fields.
-fn fitting_related(read: &Read, max: u64) -> Option<u32> {
-    if read.nested.is_empty() {
-        return None;
-    }
-    let mut probe = read.clone();
-    largest(RELATED_CAP, |cap| {
-        for n in &mut probe.nested {
-            n.cap = cap;
-        }
-        probe.cells() <= max
-    })
-}
-
-/// `n` with a comma between each group of three digits: `4,100,000`.
-fn grouped(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// `422 ZN-H450` for `read`, whose answer could hold `asked` values where one may hold `max`. The
-/// fix names the largest `limit` and the largest `related_limit` that fit, each with the rest of the
-/// read unchanged and computed with the same [`Read::cells`], so following either one fits; a
-/// suggestion that does not exist is left out. `limits` carries both with the bound and the count;
-/// on a read by ids `limit` is the most ids to send.
-fn too_big(read: &Read, asked: u64, max: u64) -> ApiError {
-    let limit = fitting_limit(read, max);
-    let related = fitting_related(read, max);
-    // A read by ids (`read`, no limit) pages by its ids: the fix names how many to send.
-    let what = if read.root.limit.is_none() {
-        "ids"
-    } else {
-        "records"
-    };
-    let fix = match (limit, related) {
-        (Some(l), Some(r)) => format!(
-            "ask for at most {} {what} with these fields, or set related_limit to {} or lower",
-            grouped(l.into()),
-            grouped(r.into())
-        ),
-        (Some(l), None) => format!(
-            "ask for at most {} {what} with these fields",
-            grouped(l.into())
-        ),
-        (None, Some(r)) => format!("set related_limit to {} or lower", grouped(r.into())),
-        (None, None) => "ask for fewer fields".to_owned(),
-    };
-    let mut limits = serde_json::Map::new();
-    limits.insert("cells".to_owned(), json!(max));
-    limits.insert("asked".to_owned(), json!(asked));
-    if let Some(l) = limit {
-        limits.insert("limit".to_owned(), json!(l));
-    }
-    if let Some(r) = related {
-        limits.insert("related_limit".to_owned(), json!(r));
-    }
-    let mut e = ApiError::new(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        ANSWER_CELLS,
-        format!(
-            "the answer could hold {} values; one answer holds at most {}",
-            grouped(asked),
-            grouped(max)
-        ),
-    )
-    .fix(fix);
-    e.extra = Some(Box::new(("limits", Json::Object(limits))));
-    e
 }
 
 #[cfg(test)]

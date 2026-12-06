@@ -170,17 +170,28 @@ impl Server {
     /// A fresh database with the control tables, the fixture and two tenants; the router with
     /// `deadline` as the request deadline and a 64 KiB body limit.
     pub async fn with_deadline(deadline: Duration) -> Result<Self> {
-        Self::build(deadline, false).await.map(|(s, _)| s)
+        Self::build(deadline, false, None).await.map(|(s, _)| s)
     }
 
     /// The server with the real auth layer and sign-in routes, and the [`zn_auth::Auth`] behind them
     /// (to set passwords).
     pub async fn signed() -> Result<(Self, Auth<DemoUsers>)> {
-        let (s, auth) = Self::build(Duration::from_secs(10), true).await?;
+        let (s, auth) = Self::build(Duration::from_secs(10), true, None).await?;
         Ok((s, auth.ok_or("no auth")?))
     }
 
-    async fn build(deadline: Duration, signed: bool) -> Result<(Self, Option<Auth<DemoUsers>>)> {
+    /// The server whose request pool holds at most `cells` values per answer (`ZN_ANSWER_CELLS`).
+    pub async fn with_answer_cells(cells: u64) -> Result<Self> {
+        Self::build(Duration::from_secs(10), false, Some(cells))
+            .await
+            .map(|(s, _)| s)
+    }
+
+    async fn build(
+        deadline: Duration,
+        signed: bool,
+        cells: Option<u64>,
+    ) -> Result<(Self, Option<Auth<DemoUsers>>)> {
         let db = TestDb::new("server", "SELECT 1").await?;
         let owner = Admin::connect(db.owner_url()).await?;
         // zn-testkit grants the owner's later tables to the application role by default privileges,
@@ -207,8 +218,18 @@ impl Server {
         control.add_host(BETA, beta).await?;
         let manifests: Vec<Manifest> = serde_json::from_str(FIXTURE)?;
         let registry = zn_server::load_registry(&manifests, &Catalog::default(), false)?;
+        let pool = match cells {
+            Some(answer_cells) => {
+                zn_sql::Db::connect(&zn_sql::DbConfig {
+                    answer_cells,
+                    ..zn_sql::DbConfig::requests(db.app_url())
+                })
+                .await?
+            }
+            None => db.db().clone(),
+        };
         let state = AppState::with_logic(
-            db.db().clone(),
+            pool,
             control,
             registry,
             Duration::from_secs(30),

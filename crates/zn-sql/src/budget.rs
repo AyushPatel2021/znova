@@ -1,23 +1,23 @@
 //! The answer budget, static part (CLAUDE.md rule 18): every [`Read`] is bounded by the most values
 //! its answer can hold ([`Read::cells`]), computed from the plan before the statement is rendered,
 //! so a refusal costs no database work. [`crate::Db::read`] and [`crate::Tx::read`] call [`check`]
-//! first, so the bound holds for every `Read`, whichever channel sends it. `Select` and `Aggregate`
-//! (`Db::select`, `Tx::select`, `aggregate`) are not budgeted here; their callers bound them.
+//! first with the pool's [`crate::DbConfig::answer_cells`], so the bound holds for every `Read`,
+//! whichever channel sends it. It is a protection limit on one answer, never a cap on data: callers
+//! cut their pages to it before sending (the record API does, `docs/decisions.md` section 3 "No
+//! data caps"), so reaching it means a caller forgot to. `Select` and `Aggregate` (`Db::select`,
+//! `Tx::select`, `aggregate`) are not budgeted here; their callers bound them.
 
 use crate::error::DbError;
-use crate::query::{MAX_ANSWER_CELLS, Read};
+use crate::query::Read;
 
-/// Refuses `q` when its answer could hold more than [`MAX_ANSWER_CELLS`] values.
+/// Refuses `q` when its answer could hold more than `max` values.
 ///
 /// # Errors
 /// `ZN-S332` ([`DbError::AnswerCells`]) with the count asked for and the bound.
-pub(crate) fn check(q: &Read) -> Result<(), DbError> {
+pub(crate) fn check(q: &Read, max: u64) -> Result<(), DbError> {
     let asked = q.cells();
-    if asked > MAX_ANSWER_CELLS {
-        Err(DbError::AnswerCells {
-            asked,
-            max: MAX_ANSWER_CELLS,
-        })
+    if asked > max {
+        Err(DbError::AnswerCells { asked, max })
     } else {
         Ok(())
     }

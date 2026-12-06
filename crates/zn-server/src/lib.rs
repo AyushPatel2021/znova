@@ -277,6 +277,8 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
         runtime,
         installed.holds,
     );
+    // Before anything reads it: the defaults would be fixed by the first request otherwise.
+    state.set_reads(config.reads);
     let auth_config = AuthConfig::default();
     // Built before the listener binds, so a worker that cannot start (`ZN-H440`) refuses to serve.
     let worker = if config.jobs {

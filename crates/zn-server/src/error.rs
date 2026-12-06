@@ -63,6 +63,8 @@ pub mod code {
     pub const SLOW: &str = "ZN-H453";
     pub const LOCKED: &str = "ZN-H454";
     pub const COMMIT_UNKNOWN: &str = "ZN-H455";
+    /// `400`: an `after` cursor that is not one this read gave (`records/cursor.rs`).
+    pub const BAD_CURSOR: &str = "ZN-H457";
 }
 
 impl ApiError {

@@ -42,7 +42,8 @@ async fn finish(w: &Writer<'_>, checks: &[(&Model, &Scope, i64)]) -> Result<(), 
     Ok(())
 }
 
-/// The record as the caller now reads it, or just its id when it may write but not read it.
+/// The record as the caller now reads it, or just its id when it may write but not read it, with
+/// the `more` of its related lists (a list longer than `ZN_RELATED_PAGE_MAX` continues there).
 async fn answer(
     state: &AppState,
     caller: &Caller,
@@ -50,10 +51,10 @@ async fn answer(
     id: i64,
     status: StatusCode,
 ) -> Result<Response, ApiError> {
-    let record = one(state, caller, model, id, None)
+    let (record, more) = one(state, caller, model, id, None)
         .await?
-        .unwrap_or_else(|| json!({ "id": id }));
-    Ok(respond(status, &json!({ "record": record })))
+        .unwrap_or_else(|| (json!({ "id": id }), json!({})));
+    Ok(respond(status, &json!({ "record": record, "more": more })))
 }
 
 /// Rolls back and returns `e`.
@@ -150,13 +151,16 @@ pub async fn create(
     drop(w);
     // ponytail: the outbox row for this change is written here once the outbox table lands.
     tx.commit().await?;
-    let mut record = one(&state, &caller, model, id, None)
+    let (mut record, more) = one(&state, &caller, model, id, None)
         .await?
-        .unwrap_or_else(|| json!({ "id": id }));
+        .unwrap_or_else(|| (json!({ "id": id }), json!({})));
     for (field, ids) in made {
         record[field] = json!(ids);
     }
-    Ok(respond(StatusCode::CREATED, &json!({ "record": record })))
+    Ok(respond(
+        StatusCode::CREATED,
+        &json!({ "record": record, "more": more }),
+    ))
 }
 
 async fn create_in(

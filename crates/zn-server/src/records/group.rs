@@ -1,8 +1,9 @@
 //! `POST /models/{model}/group`: grouped measures under the caller's read scope.
 //!
 //! ```text
-//! {"filter"?, "group_by": ["state"], "measures"?: [{"agg": "sum", "field": "weight"}], "limit"?}
-//! -> {"groups": [{"key": ["draft"], "values": ["12"]}, ...]}
+//! {"filter"?, "group_by": ["state"], "measures"?: [{"agg": "sum", "field": "weight"}], "limit"?,
+//!  "after"?}
+//! -> {"groups": [{"key": ["draft"], "values": ["12"]}, ...], "next": <cursor> | null}
 //! ```
 //!
 //! `key` follows `group_by` and `values` follows `measures` (default: one `count`). Groups come back
@@ -10,11 +11,11 @@
 //! record it can point at (`ZN-H421`, `Compiler::sees_every_target_of`), so no group or count reveals
 //! ids out of reach.
 //!
-//! The answer budget: a group answer holds at most `limit` groups of `group_by` keys and measure
-//! values ([`cells`]), so at most [`MAX_CELLS`] (10,000 x 16 = 160,000), within
-//! [`MAX_ANSWER_CELLS`] (a constant assertion fails the build if `MAX_LIMIT` or `MAX_TERMS` grows
-//! past it); it has no nested fields. A `limit` above 10,000 is refused (`400 ZN-H402` at `/limit`),
-//! never cut.
+//! Groups are pages like every read (`docs/decisions.md` section 3 "No data caps"): a page holds at
+//! most `limit` groups (a larger `limit` than `ZN_PAGE_MAX` gets that many) of `group_by` keys and
+//! measure values ([`cells`]), cut to the answer budget (`ZN_ANSWER_CELLS`); a full page carries
+//! `next`, the keyset cursor after its last group's keys, which `after` continues (one statement,
+//! the keys' order is the groups' own). Nothing is cut without `next`.
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -25,9 +26,11 @@ use serde_json::{Value as Json, json};
 use zn_engine::compile::Compiler;
 use zn_engine::manifest::FieldKind;
 use zn_engine::registry::{Field, Model, Operation};
-use zn_sql::query::{Agg, Aggregate, Col, MAX_ANSWER_CELLS};
-use zn_sql::render::MAX_LIMIT;
+use zn_sql::keyset;
+use zn_sql::query::{Agg, Aggregate, Col, Cond, Dir, OrderBy};
 
+use super::cursor::Keys;
+use super::read::opt_after;
 use super::values::to_json;
 use super::{DEFAULT_LIMIT, body, col, model, root, scope};
 use crate::caller::Caller;
@@ -37,13 +40,6 @@ use crate::state::AppState;
 
 /// Most group-by fields and most measures one request may ask for.
 const MAX_TERMS: usize = 8;
-/// Most values one group answer can hold: [`MAX_LIMIT`] groups of [`MAX_TERMS`] keys and
-/// [`MAX_TERMS`] values.
-pub const MAX_CELLS: u64 = cells(MAX_LIMIT, MAX_TERMS, MAX_TERMS);
-const _: () = assert!(
-    MAX_CELLS <= MAX_ANSWER_CELLS,
-    "a group answer must fit the budget"
-);
 
 fn unusable(pointer: String, message: String) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, code::UNKNOWN_FIELD, message).at(pointer)
@@ -152,7 +148,7 @@ pub async fn group(
 ) -> Result<Response, ApiError> {
     let model = model(&state, &model_id)?;
     let json = json_body(&headers, bytes)?;
-    let b = body::object(&json, &["filter", "group_by", "measures", "limit"])?;
+    let b = body::object(&json, &["filter", "group_by", "measures", "limit", "after"])?;
     let scope = scope(&state, &caller, model, Operation::Read, b.get("filter"))?;
     let mut compiler = Compiler::new(state.registry(), &caller.ctx);
     let mut sees_all = |f: &Field, at: &str, verb: &str| {
@@ -196,6 +192,26 @@ pub async fn group(
         measures.push((Agg::Count, None));
     }
     let width = group_by.len();
+    // Groups come back by their keys, ascending with nulls last: the keyset order of the pages.
+    let order: Vec<OrderBy> = group_by
+        .iter()
+        .map(|c| OrderBy {
+            col: c.clone(),
+            dir: Dir::Asc,
+            nulls_first: false,
+        })
+        .collect();
+    let keys = Keys::of(model, None, &mut group_by.clone(), &order)?;
+    let mut filter = scope.rows;
+    if let Some(after) = opt_after(b)?
+        && let Some(values) = keys.spec.decode(after, state.reads().cursor_max_bytes)?
+    {
+        filter = Cond::And(vec![filter, keyset(&order, &values, &keys.nullable)]);
+    }
+    let asked = body::opt_u32(b, "limit")?
+        .unwrap_or(DEFAULT_LIMIT)
+        .min(state.reads().page_max);
+    let limit = page_of(asked, width + measures.len(), state.db().answer_cells());
     let rows = state
         .db()
         .aggregate(&Aggregate {
@@ -203,10 +219,15 @@ pub async fn group(
             from: root(model)?,
             group_by,
             measures,
-            filter: scope.rows,
-            limit: Some(body::opt_in(b, "limit", 0, MAX_LIMIT)?.unwrap_or(DEFAULT_LIMIT)),
+            filter,
+            limit: Some(limit),
         })
         .await?;
+    let full = width > 0 && limit > 0 && usize::try_from(limit).ok() == Some(rows.len());
+    let next = match rows.last().filter(|_| full) {
+        Some(row) => Json::String(keys.after(row)?),
+        None => Json::Null,
+    };
     let groups: Vec<Json> = rows
         .into_iter()
         .map(|row| {
@@ -215,12 +236,26 @@ pub async fn group(
             json!({ "key": values, "values": rest })
         })
         .collect();
-    Ok(respond(StatusCode::OK, &json!({ "groups": groups })))
+    Ok(respond(
+        StatusCode::OK,
+        &json!({ "groups": groups, "next": next }),
+    ))
 }
 
 /// Values a group answer can hold: `limit` groups, each its `group_by` keys and `measures` values.
-const fn cells(limit: u32, group_by: usize, measures: usize) -> u64 {
-    limit as u64 * (group_by + measures) as u64
+fn cells(limit: u32, terms: usize) -> u64 {
+    u64::from(limit).saturating_mul(u64::try_from(terms).unwrap_or(u64::MAX))
+}
+
+/// The groups of one page: `asked`, cut so `terms` values a group fit `max` (at least one group).
+fn page_of(asked: u32, terms: usize, max: u64) -> u32 {
+    if cells(asked, terms) <= max {
+        return asked;
+    }
+    let per = u64::try_from(terms).unwrap_or(u64::MAX).max(1);
+    u32::try_from(max / per)
+        .unwrap_or(asked)
+        .clamp(1, asked.max(1))
 }
 
 #[cfg(test)]
@@ -228,10 +263,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_group_answer_is_groups_times_terms_within_the_budget() {
-        assert_eq!(cells(80, 1, 1), 160);
-        assert_eq!(cells(0, 8, 8), 0);
-        assert_eq!(MAX_CELLS, 160_000);
+    fn a_group_page_is_cut_to_the_budget_never_refused() {
+        assert_eq!(cells(80, 2), 160);
+        assert_eq!(cells(0, 16), 0);
+        // 10,000 groups of 16 terms fit the default budget; of a smaller budget, as many as fit.
+        assert_eq!(page_of(10_000, 16, 250_000), 10_000);
+        assert_eq!(page_of(10_000, 16, 1_000), 62);
+        assert_eq!(page_of(10_000, 16, 160_000), 10_000);
+        assert_eq!(page_of(10_000, 16, 159_999), 9_999);
+        // Always at least one group; an empty page stays empty.
+        assert_eq!(page_of(10, 16, 1), 1);
+        assert_eq!(page_of(0, 16, 1), 0);
     }
 
     #[test]

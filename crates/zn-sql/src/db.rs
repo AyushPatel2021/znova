@@ -58,7 +58,7 @@ use crate::decode::Cell;
 use crate::error::DbError;
 use crate::meter;
 use crate::param::texts;
-use crate::query::{Aggregate, Read, Select, Statement, TenantId, Value};
+use crate::query::{Aggregate, MAX_ANSWER_CELLS, Read, Select, Statement, TenantId, Value};
 use crate::render;
 use crate::tls::{self, Tls};
 use lane::{Backoff, Census, Counters, Gate, Pooled, Reopen, Reserved};
@@ -92,6 +92,11 @@ pub struct DbConfig {
     pub write: Limits,
     /// How long and how fairly a lease of a writer or scanner waits.
     pub waits: Waits,
+    /// Most values one [`Read`] answer may hold ([`Read::cells`]): `Db::read` and `Tx::read` refuse
+    /// a read above it before sending it (`ZN-S332`). A protection setting for one answer's size,
+    /// never a cap on data: callers cut their pages to it ([`Db::answer_cells`]) and continue them
+    /// with a cursor. [`MAX_ANSWER_CELLS`] by default (the server's `ZN_ANSWER_CELLS`).
+    pub answer_cells: u64,
 }
 
 impl DbConfig {
@@ -113,6 +118,7 @@ impl std::fmt::Debug for DbConfig {
             .field("range", &self.range)
             .field("write", &self.write)
             .field("waits", &self.waits)
+            .field("answer_cells", &self.answer_cells)
             .finish()
     }
 }
@@ -132,6 +138,8 @@ struct Inner {
     /// The scanners; `None` when range reads share the readers.
     range: Option<Arc<Leased>>,
     write: Arc<Leased>,
+    /// [`DbConfig::answer_cells`].
+    answer_cells: u64,
 }
 
 /// One shared reader and the single reopen in flight for it.
@@ -183,11 +191,14 @@ pub(crate) struct Leased {
     /// for one being opened.
     idle: Mutex<Vec<Pooled>>,
     opener: Opener,
+    /// [`DbConfig::answer_cells`], for [`Tx::read`].
+    answer_cells: u64,
 }
 
 impl Leased {
     fn new(base: &Endpoint, lane: Lane, size: usize, limits: Limits, waits: Waits) -> Self {
         Self {
+            answer_cells: MAX_ANSWER_CELLS,
             lane,
             gate: Arc::new(Gate::new(lane, size, waits.per_tenant, waits.connection)),
             census: Arc::new(Census::new(size)),
@@ -611,21 +622,21 @@ impl Db {
                 reopen: Reopen::new(),
             });
         }
-        let write = Arc::new(Leased::new(
-            &pg,
-            Lane::Write,
-            config.writers,
-            config.write,
-            config.waits,
-        ));
+        let write = Arc::new(Leased {
+            answer_cells: config.answer_cells,
+            ..Leased::new(&pg, Lane::Write, config.writers, config.write, config.waits)
+        });
         let range = (config.scanners > 0).then(|| {
-            Arc::new(Leased::new(
-                &pg,
-                Lane::Range,
-                config.scanners,
-                config.range,
-                config.waits,
-            ))
+            Arc::new(Leased {
+                answer_cells: config.answer_cells,
+                ..Leased::new(
+                    &pg,
+                    Lane::Range,
+                    config.scanners,
+                    config.range,
+                    config.waits,
+                )
+            })
         });
         for lane in std::iter::once(&write).chain(range.as_ref()) {
             let mut opened = Vec::with_capacity(lane.gate.size());
@@ -642,6 +653,7 @@ impl Db {
                 point_counters: Counters::default(),
                 range,
                 write,
+                answer_cells: config.answer_cells,
             }),
         })
     }
@@ -848,11 +860,18 @@ impl Db {
     /// # Errors
     /// As [`Db::select`]; `ZN-S322` when the answer does not have the read's shape.
     pub async fn read(&self, q: &Read) -> Result<ReadRows, DbError> {
-        crate::budget::check(q)?;
+        crate::budget::check(q, self.inner.answer_cells)?;
         let rows = self
             .raw_read(&render::scoped_read(q)?, is_point(&q.root))
             .await?;
         read::decode(q, &rows)
+    }
+
+    /// Most values one [`Read`] answer may hold on this pool ([`DbConfig::answer_cells`]): callers
+    /// cut their pages to it before sending.
+    #[must_use]
+    pub fn answer_cells(&self) -> u64 {
+        self.inner.answer_cells
     }
 
     /// How many statements the reader connections keep prepared, summed (for tests and metrics).

@@ -340,3 +340,86 @@ fn a_cached_principal_follows_writes_at_once() -> Result {
         Ok(())
     })?
 }
+
+/// A user may belong to any number of companies (docs/decisions.md 7.1, no cap): with 5,001, more
+/// than `ZN_COMPANIES_INLINE` (1,000), sign-in works, `$ctx companies` is read from the user's
+/// company links in SQL, and the record rule on contacts grants exactly the contacts of those
+/// companies (the compiled form is pinned in zn-engine's `many_companies_compile_to_a_membership_exists`).
+#[test]
+fn a_user_in_five_thousand_companies_signs_in_and_reads_what_they_grant() -> Result {
+    zn_sql::block_on(five_thousand_companies(None))?
+}
+
+/// The same 5,001 companies with `$ctx companies` read as the array, or (`inline` `None`, the
+/// default 1,000) through the membership `EXISTS`; both grant the same 203 and then 254 contacts.
+async fn five_thousand_companies(inline: Option<usize>) -> Result {
+    let (s, auth) = shop(true).await?;
+    let auth = auth.ok_or("no auth")?;
+    if let Some(companies_inline) = inline {
+        s.state.set_reads(zn_server::records::Reads {
+            companies_inline,
+            ..zn_server::records::Reads::default()
+        });
+    }
+    assert_eq!(
+        s.state.reads().companies_inline,
+        inline.unwrap_or(zn_engine::compile::INLINE_COMPANIES)
+    );
+    let t = s.acme.0;
+    // Companies 3 to 5,002 for Alice (and 1 already); 200 contacts in hers, 50 in company 2.
+    s.owner(&format!(
+        "INSERT INTO base_company (tenant_id, name)
+               SELECT {t}, 'Company ' || g FROM generate_series(1, 5000) AS g;
+             INSERT INTO base_user__companies (tenant_id, source, target)
+               SELECT {t}, 1, id FROM base_company WHERE tenant_id = {t} AND id > 2;
+             INSERT INTO contacts_contact (tenant_id, name, company)
+               SELECT {t}, 'Mine ' || g, 2 + g FROM generate_series(1, 200) AS g;
+             INSERT INTO contacts_contact (tenant_id, name, company)
+               SELECT {t}, 'Theirs ' || g, 2 FROM generate_series(1, 50) AS g"
+    ))
+    .await?;
+    auth.set_password(s.acme, 1, "alice@example.org", &secret("alice"), false)
+        .await?;
+    let alice = sign_in(&s, "alice@example.org", "alice")
+        .await?
+        .map_err(|e| e.to_string())?;
+    let (status, _, me) = call(&s, Method::GET, ME, Some(&alice), None).await?;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["companies"].as_array().map(Vec::len), Some(5001));
+    let count = |filter: Json| {
+        let (s, alice) = (&s, alice.clone());
+        async move {
+            let body = json!({ "filter": filter, "exact": true });
+            let path = "/api/v1/models/contacts:contact/count";
+            call(s, Method::POST, path, Some(&alice), Some(&body)).await
+        }
+    };
+    // Rich, Tight and Elsewhere have no company; the 200 are in hers; company 2 is not.
+    let (status, _, n) = count(Json::Null).await?;
+    assert_eq!((status, &n["count"]), (StatusCode::OK, &json!(203)), "{n}");
+    let (status, _, _) = call(
+        &s,
+        Method::GET,
+        "/api/v1/models/contacts:contact/records/4",
+        Some(&alice),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "Hidden is in company 2");
+    // Joining company 2 grants its 51 contacts once the principal is read again.
+    s.owner(&format!(
+        "INSERT INTO base_user__companies (tenant_id, source, target) VALUES ({t}, 1, 2)"
+    ))
+    .await?;
+    auth.forget_principals(s.acme);
+    let (_, _, n) = count(Json::Null).await?;
+    assert_eq!(n["count"], json!(254), "{n}");
+    Ok(())
+}
+
+/// With `ZN_COMPANIES_INLINE` above the user's 5,001 companies, `$ctx companies` is bound as one
+/// array and grants exactly what the membership `EXISTS` grants (the test above).
+#[test]
+fn five_thousand_companies_bound_as_one_array_grant_the_same() -> Result {
+    zn_sql::block_on(five_thousand_companies(Some(100_000)))?
+}

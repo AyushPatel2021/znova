@@ -472,8 +472,10 @@ impl Expr {
     }
 }
 
-/// Most values one read answer may hold ([`Read::cells`]). A read above it is refused before it is
-/// sent (`ZN-S332`, [`crate::Db::read`], [`crate::Tx::read`]): about 4-8 MB of JSON at typical widths.
+/// Most values one read answer may hold ([`Read::cells`]) unless the pool sets another bound
+/// ([`crate::DbConfig::answer_cells`], the server's `ZN_ANSWER_CELLS`). A read above the pool's
+/// bound is refused before it is sent (`ZN-S332`, [`crate::Db::read`], [`crate::Tx::read`]); callers
+/// cut their pages to it first, so no data is ever refused for being large: about 4-8 MB of JSON at typical widths.
 /// A form (one record, 3 nested fields of 1,000 rows of 10 values) is about 30,000; the default list
 /// page (80 rows of 40 columns) 3,200 plus its refs. An export or report that needs more reads in keyset
 /// pages, each within it.

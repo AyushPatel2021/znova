@@ -4,30 +4,38 @@
 //!
 //! ```text
 //! POST   /api/v1/models/{model}/search        {filter?, order?, fields?, limit?, offset?, count?,
-//!                                              related_limit?}
-//! POST   /api/v1/models/{model}/read          {ids, fields?, related_limit?}
+//!                                              related_limit?, after?}
+//! POST   /api/v1/models/{model}/read          {ids, fields?, related_limit?, after?}
 //! POST   /api/v1/models/{model}/count         {filter?, exact?}
-//! POST   /api/v1/models/{model}/group         {filter?, group_by, measures?, limit?}
+//! POST   /api/v1/models/{model}/group         {filter?, group_by, measures?, limit?, after?}
 //! POST   /api/v1/models/{model}/records       {values}
 //! GET    /api/v1/models/{model}/records/{id}[?related_limit=n]
 //! PATCH  /api/v1/models/{model}/records/{id}  {version, values}
 //! DELETE /api/v1/models/{model}/records/{id}
 //! POST   /api/v1/models/{model}/records/{id}/password  {password}
 //! POST   /api/v1/models/{model}/actions/{name}         {ids?, args?}
+//! POST   /api/v1/models/{model}/records/{id}/related/{field}  {fields?, limit?, after?}
 //! ```
+//!
+//! No route refuses or cuts data for its size (`docs/decisions.md` section 3 "No data caps"): reads
+//! answer pages with a `next` cursor, related lists name their continuation in `more`, and one list
+//! pages on its own through `.../related/{field}` (`page.rs`, `cursor.rs`, `related.rs`).
 
 mod action;
 mod apply;
 mod args;
 mod body;
 mod changes;
+mod cursor;
 mod fields;
 mod graph;
 mod group;
 mod links;
 mod ops;
+mod page;
 mod password;
 mod read;
+mod related;
 pub mod schedule;
 mod values;
 mod write;
@@ -49,19 +57,13 @@ pub const DEFAULT_LIMIT: u32 = 80;
 pub const MAX_IDS: usize = 1000;
 /// Counts stop here unless the caller asks for an exact count (`docs/decisions.md` section 3).
 pub const COUNT_CAP: u32 = 10_000;
-/// Most related records (`children`, `ref_many`) a read returns per record and field; the answer's
-/// `more` names the records cut there. Equal to [`MAX_IDS`], so a `ref_many` list read back whole
-/// can be written back whole.
-pub const RELATED_CAP: u32 = 1000;
 /// `related_limit` of a read of many records (`search`, `read`) that sets none: related rows per
-/// record and nested field, so a page of rows with links stays within the answer budget
-/// (`zn_sql::query::MAX_ANSWER_CELLS`); the rest of a cut list is named in `more`.
+/// record and nested field (at most `ZN_RELATED_PAGE_MAX`); the rest of a list is named in `more`
+/// with its cursor. A read of one record lists `ZN_RELATED_PAGE_MAX` by default.
 pub const RELATED_LIMIT_MANY: u32 = 50;
-/// `related_limit` of a read of one record (`GET .../records/{id}`, a write's answer) that sets
-/// none: the whole [`RELATED_CAP`], so a list read back whole can be written back whole.
-pub const RELATED_LIMIT_ONE: u32 = RELATED_CAP;
-/// Most values one `group` answer can hold (`group.rs`): always within the answer budget.
-pub const GROUP_CELLS: u64 = group::MAX_CELLS;
+
+pub use cursor::CURSOR_MAX_BYTES;
+pub use page::{PAGE_MAX, RELATED_PAGE_MAX, Reads};
 
 /// The record routes, to nest under `/api/v1`.
 pub fn routes() -> Router<AppState> {
@@ -79,6 +81,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/models/{model}/records/{id}/password", post(password::set))
         .route("/models/{model}/actions/{name}", post(action::run))
+        .route(
+            "/models/{model}/records/{id}/related/{field}",
+            post(related::page),
+        )
 }
 
 /// A name this crate builds; an error only if a framework invariant broke.

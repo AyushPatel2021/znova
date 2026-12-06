@@ -17,6 +17,7 @@ pub(super) fn check_ctx() -> Ctx {
         tenant: 0,
         today: Date::UNIX_EPOCH,
         utc_offset_minutes: 0,
+        inline_companies: crate::compile::INLINE_COMPANIES,
     }
 }
 

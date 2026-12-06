@@ -328,6 +328,18 @@ fn a_tenant_whose_shipped_data_fails_is_held_while_the_others_serve() -> Result 
             answer(&app, Method::GET, common::BETA, &record).await?.0,
             StatusCode::OK
         );
+        // Show more of one related list goes through the same admission (its body is no page
+        // request, so the tenant that serves answers 400 for it).
+        let more = "/api/v1/models/demo:item/records/1/related/notes";
+        assert_eq!(
+            answer(&app, Method::POST, common::ACME, more).await?,
+            held,
+            "no show more on a held tenant"
+        );
+        assert_eq!(
+            answer(&app, Method::POST, common::BETA, more).await?,
+            (StatusCode::BAD_REQUEST, Some("ZN-H402".to_owned()))
+        );
         let signed = router(&db, control.clone(), &installed, true)?;
         let login = "/api/v1/auth/login";
         assert_eq!(

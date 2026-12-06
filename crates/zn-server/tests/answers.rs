@@ -1,39 +1,89 @@
-//! The answer budget, static part (CLAUDE.md rule 18, audit2 A1): a read whose answer could hold
-//! more than `MAX_ANSWER_CELLS` values is refused `422 ZN-H450` before anything is sent, with a
-//! `limit` and a `related_limit` that both fit; `search` and `read` leave `ref_many` out of their
-//! default selection; `related_limit` caps related rows per record and field (1 to 1,000) on every
-//! read route, and a list cut there is named in `more`.
+//! No data caps (CLAUDE.md rule 18, `docs/decisions.md` section 3): a read whose answer could hold
+//! more values than one answer may (`ZN_ANSWER_CELLS`) is a page cut before it is sent, with a `next`
+//! cursor that walks every row once while the data does not change (under concurrent change a walk
+//! may miss a row inserted or moved before the cursor and return a row moved past it twice; a
+//! consistent full walk needs one snapshot, an export job); a `limit` above `ZN_PAGE_MAX` is a full
+//! page and a cursor; only one record too wide for one answer is refused (`ZN-H450`, nothing sent);
+//! related lists are cut at `related_limit` (never refused, at most `ZN_RELATED_PAGE_MAX`) with a
+//! cursor per list in `more`, and `.../records/{id}/related/{field}` pages one list at any size;
+//! groups page by their keys. `search` and `read` leave `ref_many` out of their default selection.
 //!
 //! The A1 gate runs on the spec examples (`common::shop`) with 2,000 more users each allowed in
-//! 1,000 companies (2,000,000 links): `base:user` asked for `companies` reads 6 system columns, the
-//! links array, and `related_limit + 1` links of 3 cells (its id, and the joined record's id and
-//! display).
+//! 1,000 companies (2,000,000 links).
 mod common;
+
+use std::collections::BTreeSet;
 
 use axum::http::{Method, StatusCode};
 use common::shop::{ALICE, shop};
-use common::{ACME, MANAGER, Result, Server, USER, err};
+use common::{ACME, OTHER, Result, Server, USER, err};
 use serde_json::{Value as Json, json};
 use zn_testkit::{Budget, measure};
 
-const NO_WORK: Budget = Budget {
-    statements: 0,
-    round_trips: 0,
+const ONE: Budget = Budget {
+    statements: 1,
+    round_trips: 1,
 };
-
-/// The `(code, limits)` of a `422` answer.
-fn refusal(answer: &(StatusCode, Json)) -> (StatusCode, &str, &Json) {
-    (answer.0, err(answer).1, &answer.1["limits"])
-}
 
 fn records(body: &Json) -> usize {
     body["records"].as_array().map_or(0, Vec::len)
 }
 
-/// The A1 search and read are refused before anything is sent, and following either suggestion
-/// answers `200`.
+/// The ids of `list` (records, or ids themselves).
+fn ids(list: &Json) -> Vec<i64> {
+    list.as_array().map_or_else(Vec::new, |l| {
+        l.iter()
+            .filter_map(|r| r.as_i64().or_else(|| r["id"].as_i64()))
+            .collect()
+    })
+}
+
+/// Follows `next` from `body` (sent as `verb` on `model` as `user`) to the last page: every id, in
+/// order, and the page sizes. Each page is one statement.
+async fn walk(
+    s: &Server,
+    user: &str,
+    model: &str,
+    verb: &str,
+    body: &Json,
+) -> Result<(Vec<i64>, Vec<usize>)> {
+    let mut all = Vec::new();
+    let mut pages = Vec::new();
+    let mut body = body.clone();
+    loop {
+        let (answer, sent) = measure(s.post(ACME, user, model, verb, &body)).await;
+        let (status, found) = answer?;
+        if status != StatusCode::OK {
+            return Err(format!("{verb} {body}: {status} {found}").into());
+        }
+        ONE.check(&format!("a page of {verb}"), sent)?;
+        all.extend(ids(&found["records"]));
+        pages.push(records(&found));
+        match &found["next"] {
+            Json::String(next) => body["after"] = json!(next),
+            Json::Null => return Ok((all, pages)),
+            other => return Err(format!("next is {other}").into()),
+        }
+    }
+}
+
+/// Every id once: no duplicate, nothing missing against `want`.
+fn once(found: &[i64], want: usize) -> Result {
+    let unique: BTreeSet<i64> = found.iter().copied().collect();
+    if unique.len() != found.len() || found.len() != want {
+        return Err(format!(
+            "{} ids, {} unique, {want} wanted",
+            found.len(),
+            unique.len()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// The A1 search and read are pages within the budget, and their cursors walk every row once.
 #[test]
-fn a_read_over_the_budget_is_refused_with_two_fixes_that_both_fit() -> Result {
+fn an_oversized_read_is_a_page_whose_cursor_walks_every_row_once() -> Result {
     zn_sql::block_on(async {
         let (s, _) = shop(false).await?;
         let t = s.acme.0;
@@ -52,88 +102,32 @@ fn a_read_over_the_budget_is_refused_with_two_fixes_that_both_fit() -> Result {
         // The warm-up fills the host and time-zone caches, as in a running server.
         s.post(ACME, ALICE, "base:user", "search", &json!({ "limit": 1 }))
             .await?;
-        // 10,000 records of 6 + 1 + 51 x 3 cells: 1,600,000.
+        // 10,000 records of 1,600,000 values: cut to the budget, never refused.
         let asked = json!({ "limit": 10_000, "fields": ["companies"] });
-        let (answer, sent) = measure(s.post(ACME, ALICE, "base:user", "search", &asked)).await;
-        let answer = answer?;
-        assert_eq!(
-            refusal(&answer),
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "ZN-H450",
-                &json!({ "cells": 250_000, "asked": 1_600_000, "limit": 1562, "related_limit": 5 })
-            ),
-            "{}",
-            answer.1
+        let (found, pages) = walk(&s, ALICE, "base:user", "search", &asked).await?;
+        once(&found, users)?;
+        let first = pages.first().copied().unwrap_or(0);
+        assert!(
+            (1000..users).contains(&first),
+            "the first page is cut to the budget: {pages:?}"
         );
-        assert_eq!(
-            answer.1["message"],
-            "the answer could hold 1,600,000 values; one answer holds at most 250,000"
-        );
-        assert_eq!(
-            answer.1["fix"],
-            "ask for at most 1,562 records with these fields, or set related_limit to 5 or lower"
-        );
-        NO_WORK.check("a refused search", sent)?;
-        // Each fix fits: the page, then the related rows.
-        for (body, want) in [
-            (json!({ "limit": 1562, "fields": ["companies"] }), 1562),
-            (
-                json!({ "limit": 10_000, "fields": ["companies"], "related_limit": 5 }),
-                users,
-            ),
-        ] {
-            let (status, found) = s.post(ACME, ALICE, "base:user", "search", &body).await?;
-            assert_eq!((status, records(&found)), (StatusCode::OK, want), "{body}");
-        }
-        // One more of either is refused.
-        for body in [
-            json!({ "limit": 1563, "fields": ["companies"] }),
-            json!({ "limit": 10_000, "fields": ["companies"], "related_limit": 6 }),
-        ] {
-            let answer = s.post(ACME, ALICE, "base:user", "search", &body).await?;
-            assert_eq!(err(&answer).1, "ZN-H450", "{body}");
-        }
-        // A read by ids is bounded by its id count: 1,000 records of 6 + 1 + 1,001 x 3 cells.
-        let ids: Vec<i64> = (4..1004).collect();
-        let asked = json!({ "ids": ids, "fields": ["companies"], "related_limit": 1000 });
-        let (answer, sent) = measure(s.post(ACME, ALICE, "base:user", "read", &asked)).await;
-        let answer = answer?;
-        assert_eq!(
-            refusal(&answer),
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "ZN-H450",
-                &json!({ "cells": 250_000, "asked": 3_010_000, "limit": 83, "related_limit": 80 })
-            ),
-            "{}",
-            answer.1
-        );
-        assert_eq!(
-            answer.1["fix"],
-            "ask for at most 83 ids with these fields, or set related_limit to 80 or lower"
-        );
-        NO_WORK.check("a refused read", sent)?;
-        let (status, found) = s
+        // A read by ids: 1,000 ids with up to 1,000 links each, cut, continued with the same ids.
+        let all: Vec<i64> = (4..1004).collect();
+        let asked = json!({ "ids": all, "fields": ["companies"], "related_limit": 1000 });
+        let (found, pages) = walk(&s, ALICE, "base:user", "read", &asked).await?;
+        once(&found, 1000)?;
+        assert!(pages.len() > 1, "{pages:?}");
+        // Ids the caller sends that fit come back on one page with no next.
+        let (_, small) = s
             .post(
                 ACME,
                 ALICE,
                 "base:user",
                 "read",
-                &json!({ "ids": &ids[..83], "fields": ["companies"], "related_limit": 1000 }),
+                &json!({ "ids": &all[..10], "fields": ["companies"] }),
             )
             .await?;
-        assert_eq!((status, records(&found)), (StatusCode::OK, 83), "{found}");
-        let (status, found) = s
-            .post(
-                ACME,
-                ALICE,
-                "base:user",
-                "read",
-                &json!({ "ids": ids, "fields": ["companies"], "related_limit": 80 }),
-            )
-            .await?;
-        assert_eq!((status, records(&found)), (StatusCode::OK, 1000), "{found}");
+        assert_eq!((records(&small), &small["next"]), (10, &Json::Null));
         Ok(())
     })?
 }
@@ -175,50 +169,267 @@ fn a_read_of_many_leaves_ref_many_out_unless_named() -> Result {
     })?
 }
 
-/// An item with `tags` tags and `notes` notes, as `USER`.
+/// An item of `USER` with `tags` tags and `notes` notes, written straight into the tables.
 async fn item(s: &Server, tags: usize, notes: usize) -> Result<i64> {
-    let mut ids = Vec::new();
-    for i in 0..tags {
-        ids.push(
-            s.create(
-                ACME,
-                MANAGER,
-                "demo:tag",
-                &json!({ "name": format!("t{i}") }),
-            )
-            .await?,
-        );
-    }
     let id = s
-        .create(
-            ACME,
-            USER,
-            "demo:item",
-            &json!({ "title": "Many", "tags": ids }),
-        )
+        .create(ACME, USER, "demo:item", &json!({ "title": "Many" }))
         .await?;
-    let tenant = s.acme.0;
+    let t = s.acme.0;
     s.owner(&format!(
-        "INSERT INTO demo_note (tenant_id, item, text)
-           SELECT {tenant}, {id}, 'n' || g FROM generate_series(1, {notes}) AS g"
+        "INSERT INTO demo_tag (tenant_id, name)
+           SELECT {t}, 'tag ' || g FROM generate_series(1, {tags}) AS g;
+         INSERT INTO demo_item__tags (tenant_id, source, target)
+           SELECT {t}, {id}, id FROM demo_tag WHERE tenant_id = {t};
+         INSERT INTO demo_note (tenant_id, item, text)
+           SELECT {t}, {id}, 'n' || g FROM generate_series(1, {notes}) AS g"
     ))
     .await?;
     Ok(id)
 }
 
-/// `related_limit` on `search`, `read` and one record: 1 to 1,000, refused outside with a pointer.
+/// `POST .../records/{id}/related/{field}`, every page to the end from `after`: the ids in order.
+async fn show_more(
+    s: &Server,
+    id: i64,
+    field: &str,
+    after: Option<&str>,
+    body: &Json,
+) -> Result<Vec<i64>> {
+    let path = format!("/api/v1/models/demo:item/records/{id}/related/{field}");
+    let mut body = body.clone();
+    if let Some(a) = after {
+        body["after"] = json!(a);
+    }
+    let mut all = Vec::new();
+    loop {
+        let (answer, sent) =
+            measure(s.call(Method::POST, ACME, &path, Some(USER), Some(&body))).await;
+        let (status, page) = answer?;
+        if status != StatusCode::OK {
+            return Err(format!("show more {body}: {status} {page}").into());
+        }
+        ONE.check("a page of one related list", sent)?;
+        all.extend(ids(&page["records"]));
+        match &page["next"] {
+            Json::String(next) => body["after"] = json!(next),
+            _ => return Ok(all),
+        }
+    }
+}
+
+/// A list longer than `related_limit` is cut and named in `more` with its cursor, and show more walks
+/// the rest of it to the end, each row once, in the list's order.
 #[test]
-fn related_limit_is_one_to_a_thousand_on_every_read_route() -> Result {
+fn show_more_walks_a_related_list_of_any_size() -> Result {
     zn_sql::block_on(async {
         let s = Server::new().await?;
-        let id = item(&s, 2, 0).await?;
+        let id = item(&s, 1200, 2500).await?;
+        let key = id.to_string();
+        // One record lists 1,000 (ZN_RELATED_PAGE_MAX) by default, and as many when asked for more.
+        for query in ["", "?related_limit=5000"] {
+            let path = format!("/api/v1/models/demo:item/records/{id}{query}");
+            let (status, one) = s.call(Method::GET, ACME, &path, Some(USER), None).await?;
+            assert_eq!(status, StatusCode::OK, "{one}");
+            assert_eq!(ids(&one["record"]["tags"]).len(), 1000, "{query}");
+            assert!(
+                one["more"]["tags"][&key].is_string(),
+                "{query}: {}",
+                one["more"]
+            );
+        }
+        let (_, one) = s.get(ACME, USER, "demo:item", id).await?;
+        let shown = ids(&one["record"]["tags"]);
+        let cursor = one["more"]["tags"][&key].as_str().ok_or("no cursor")?;
+        let rest = show_more(&s, id, "tags", Some(cursor), &json!({ "limit": 300 })).await?;
+        let all: Vec<i64> = shown.iter().chain(&rest).copied().collect();
+        once(&all, 1200)?;
+        assert!(all.windows(2).all(|w| w[0] < w[1]), "links come by id");
+        // From the start, in one page of the page maximum and more.
+        once(
+            &show_more(&s, id, "tags", None, &json!({ "limit": 10_001 })).await?,
+            1200,
+        )?;
+        // Children: 50 a record on a search, the rest as rows with the fields named.
+        let (_, found) = s
+            .post(
+                ACME,
+                USER,
+                "demo:item",
+                "search",
+                &json!({ "fields": ["notes"] }),
+            )
+            .await?;
+        let shown = ids(&found["records"][0]["notes"]);
+        let cursor = found["more"]["notes"][&key].as_str().ok_or("no cursor")?;
+        let body = json!({ "fields": ["text"], "limit": 1000 });
+        let rest = show_more(&s, id, "notes", Some(cursor), &body).await?;
+        let all: Vec<i64> = shown.iter().chain(&rest).copied().collect();
+        once(&all, 2500)?;
+        // A write's answer names its cut lists too.
+        let version = one["record"]["version"].clone();
+        let (status, written) = s
+            .call(
+                Method::PATCH,
+                ACME,
+                &format!("/api/v1/models/demo:item/records/{id}"),
+                Some(USER),
+                Some(&json!({ "version": version, "values": { "title": "Renamed" } })),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{written}");
+        assert!(written["more"]["tags"][&key].is_string(), "{written}");
+        Ok(())
+    })?
+}
+
+/// Show more answers like every read: a record the caller cannot read is not found, a field that is
+/// no related list is unknown, a cursor of another list is refused, all before anything is sent.
+#[test]
+fn show_more_refuses_what_it_cannot_page() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let id = item(&s, 3, 3).await?;
+        let path = |field: &str| format!("/api/v1/models/demo:item/records/{id}/related/{field}");
+        let (_, one) = s.get(ACME, USER, "demo:item", id).await?;
+        assert_eq!(one["more"], json!({}));
+        let post = |field: &str, user: &str, body: Json| {
+            let path = path(field);
+            let user = user.to_owned();
+            let s = &s;
+            async move {
+                s.call(Method::POST, ACME, &path, Some(&user), Some(&body))
+                    .await
+            }
+        };
+        // Another user's item answers exactly like a missing one.
+        let hidden = post("tags", OTHER, json!({})).await?;
+        let missing = s
+            .call(
+                Method::POST,
+                ACME,
+                "/api/v1/models/demo:item/records/999999/related/tags",
+                Some(USER),
+                Some(&json!({})),
+            )
+            .await?;
+        assert_eq!(err(&hidden), err(&missing));
+        assert_eq!(err(&hidden).0, StatusCode::NOT_FOUND);
+        for field in ["title", "token", "nothing"] {
+            let answer = post(field, USER, json!({})).await?;
+            assert_eq!(err(&answer).1, "ZN-H407", "{field}");
+        }
+        let (_, page) = post("tags", USER, json!({ "limit": 1 })).await?;
+        let next = page["next"].as_str().ok_or("no next")?.to_owned();
+        let answer = post("notes", USER, json!({ "after": next })).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::BAD_REQUEST, "ZN-H457", Some("/after"))
+        );
+        let answer = post("tags", USER, json!({ "limit": 0 })).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::BAD_REQUEST, "ZN-H402", Some("/limit"))
+        );
+        let answer = post("tags", USER, json!({ "fields": ["name"] })).await?;
+        assert_eq!(err(&answer).1, "ZN-H407", "ref_many lists ids");
+        // The page of a list, and its rows with sub-fields.
+        let (_, page) = post("notes", USER, json!({ "fields": ["text"], "limit": 2 })).await?;
+        assert_eq!(page["records"][0]["text"], "n1", "{page}");
+        assert!(page["next"].is_string());
+        Ok(())
+    })?
+}
+
+/// `limit` above `ZN_PAGE_MAX` (10,000) is a full page and a cursor, on searches and groups; the
+/// exact count has no cap.
+#[test]
+fn a_limit_above_the_page_maximum_is_a_full_page_and_a_cursor() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO demo_tag (tenant_id, name)
+               SELECT {t}, 'tag ' || g FROM generate_series(1, 10050) AS g"
+        ))
+        .await?;
+        // The warm-up fills the host and time-zone caches, as in a running server.
+        s.post(ACME, USER, "demo:tag", "search", &json!({ "limit": 1 }))
+            .await?;
+        let body = json!({ "limit": 10_001, "fields": ["name"] });
+        let (found, pages) = walk(&s, USER, "demo:tag", "search", &body).await?;
+        assert_eq!(pages, vec![10_000, 50]);
+        once(&found, 10_050)?;
+        let count = |exact: bool| {
+            let s = &s;
+            async move {
+                s.post(ACME, USER, "demo:tag", "count", &json!({ "exact": exact }))
+                    .await
+            }
+        };
+        assert_eq!(
+            count(false).await?.1,
+            json!({ "count": 10_000, "capped": true })
+        );
+        assert_eq!(
+            count(true).await?.1,
+            json!({ "count": 10_050, "capped": false })
+        );
+        // Groups: one per name, 10,000 then the rest, by key.
+        let mut body = json!({ "group_by": ["name"], "limit": 10_001 });
+        let mut keys = Vec::new();
+        let mut sizes = Vec::new();
+        loop {
+            let (status, page) = s.post(ACME, USER, "demo:tag", "group", &body).await?;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            let groups = page["groups"].as_array().ok_or("no groups")?;
+            sizes.push(groups.len());
+            keys.extend(
+                groups
+                    .iter()
+                    .filter_map(|g| g["key"][0].as_str().map(str::to_owned)),
+            );
+            match &page["next"] {
+                Json::String(next) => body["after"] = json!(next),
+                _ => break,
+            }
+        }
+        assert_eq!(sizes, vec![10_000, 50]);
+        let unique: BTreeSet<&String> = keys.iter().collect();
+        assert_eq!((keys.len(), unique.len()), (10_050, 10_050));
+        // A search cursor does not continue a group.
+        let (_, page) = s
+            .post(ACME, USER, "demo:tag", "search", &json!({ "limit": 1 }))
+            .await?;
+        let wrong = json!({ "group_by": ["name"], "after": page["next"] });
+        let answer = s.post(ACME, USER, "demo:tag", "group", &wrong).await?;
+        assert_eq!(err(&answer).1, "ZN-H457");
+        // `after` and `offset` together are refused.
+        let both = json!({ "offset": 1, "after": page["next"] });
+        let answer = s.post(ACME, USER, "demo:tag", "search", &both).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::BAD_REQUEST, "ZN-H402", Some("/offset"))
+        );
+        Ok(())
+    })?
+}
+
+/// `related_limit` is never refused for its size on any read route: above `ZN_RELATED_PAGE_MAX` the
+/// list holds that many; a list cut keeps its first rows and is named in `more`.
+#[test]
+fn related_limit_is_never_refused_and_a_cut_list_is_named_in_more() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let id = item(&s, 3, 60).await?;
+        let key = id.to_string();
         let one = |query: &str| format!("/api/v1/models/demo:item/records/{id}{query}");
-        for (n, want) in [
-            (0, StatusCode::BAD_REQUEST),
-            (1, StatusCode::OK),
-            (1000, StatusCode::OK),
-            (1001, StatusCode::BAD_REQUEST),
-        ] {
+        let len = |body: &Json, field: &str| {
+            body["records"][0][field]
+                .as_array()
+                .or_else(|| body["record"][field].as_array())
+                .map_or(0, Vec::len)
+        };
+        for (n, tags) in [(0, 0), (1, 1), (1000, 3), (1001, 3), (u32::MAX, 3)] {
             for (verb, body) in [
                 ("search", json!({ "fields": ["tags"], "related_limit": n })),
                 (
@@ -226,17 +437,21 @@ fn related_limit_is_one_to_a_thousand_on_every_read_route() -> Result {
                     json!({ "ids": [id], "fields": ["tags"], "related_limit": n }),
                 ),
             ] {
-                let answer = s.post(ACME, USER, "demo:item", verb, &body).await?;
-                assert_eq!(answer.0, want, "{verb} {n}: {}", answer.1);
-                if want == StatusCode::BAD_REQUEST {
-                    assert_eq!(err(&answer).2, Some("/related_limit"), "{verb} {n}");
-                }
+                let (status, found) = s.post(ACME, USER, "demo:item", verb, &body).await?;
+                assert_eq!(
+                    (status, len(&found, "tags")),
+                    (StatusCode::OK, tags),
+                    "{verb} {n}"
+                );
             }
             let path = one(&format!("?related_limit={n}"));
-            let answer = s.call(Method::GET, ACME, &path, Some(USER), None).await?;
-            assert_eq!(answer.0, want, "GET {n}: {}", answer.1);
+            let (status, found) = s.call(Method::GET, ACME, &path, Some(USER), None).await?;
+            assert_eq!(
+                (status, len(&found, "tags")),
+                (StatusCode::OK, tags),
+                "GET {n}"
+            );
         }
-        // One record takes no other parameter, and a number only.
         for (query, pointer) in [
             ("?limit=1", "/limit"),
             ("?related_limit=x", "/related_limit"),
@@ -250,23 +465,6 @@ fn related_limit_is_one_to_a_thousand_on_every_read_route() -> Result {
                 "{query}"
             );
         }
-        Ok(())
-    })?
-}
-
-/// A list cut at `related_limit` keeps its first rows and is named in `more`; the default is 50 on
-/// `search` and `read` and 1,000 on one record.
-#[test]
-fn a_list_cut_at_related_limit_is_named_in_more() -> Result {
-    zn_sql::block_on(async {
-        let s = Server::new().await?;
-        let id = item(&s, 3, 60).await?;
-        let len = |body: &Json, field: &str| {
-            body["records"][0][field]
-                .as_array()
-                .or_else(|| body["record"][field].as_array())
-                .map_or(0, Vec::len)
-        };
         let (_, cut) = s
             .post(
                 ACME,
@@ -277,18 +475,9 @@ fn a_list_cut_at_related_limit_is_named_in_more() -> Result {
             )
             .await?;
         assert_eq!((len(&cut, "tags"), len(&cut, "notes")), (2, 2), "{cut}");
-        assert_eq!(cut["more"], json!({ "tags": [id], "notes": [id] }));
-        let (_, whole) = s
-            .post(
-                ACME,
-                USER,
-                "demo:item",
-                "read",
-                &json!({ "ids": [id], "fields": ["tags", "notes"], "related_limit": 3 }),
-            )
-            .await?;
-        assert_eq!(len(&whole, "tags"), 3, "{whole}");
-        assert_eq!(whole["more"], json!({ "notes": [id] }));
+        for field in ["tags", "notes"] {
+            assert!(cut["more"][field][&key].is_string(), "{}", cut["more"]);
+        }
         // The defaults: 50 rows on a read of many, every row on one record.
         let (_, many) = s
             .post(
@@ -300,14 +489,105 @@ fn a_list_cut_at_related_limit_is_named_in_more() -> Result {
             )
             .await?;
         assert_eq!(len(&many, "notes"), 50, "{many}");
-        assert_eq!(many["more"], json!({ "notes": [id] }));
-        let (_, one) = s.get(ACME, USER, "demo:item", id).await?;
-        assert_eq!(len(&one, "tags"), 3, "{one}");
-        assert_eq!(one["more"], json!({}));
-        let path = format!("/api/v1/models/demo:item/records/{id}?related_limit=1");
-        let (status, one) = s.call(Method::GET, ACME, &path, Some(USER), None).await?;
-        assert_eq!((status, len(&one, "tags")), (StatusCode::OK, 1), "{one}");
-        assert_eq!(one["more"], json!({ "tags": [id] }));
+        assert!(many["more"]["notes"][&key].is_string());
+        let (_, whole) = s.get(ACME, USER, "demo:item", id).await?;
+        assert_eq!((len(&whole, "tags"), &whole["more"]), (3, &json!({})));
+        Ok(())
+    })?
+}
+
+/// Keyset pages on real sorts: a nullable decimal sorted descending with many duplicates and nulls,
+/// then `created_at` (the same instant for every row); a nullable datetime with microseconds first;
+/// a nullable whole number. Walked 7 rows at a time, every order gives exactly the ids of one big
+/// read in the same order, each once.
+#[test]
+fn keyset_pages_follow_real_sorts_with_duplicates_and_nulls() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO demo_item (tenant_id, title, ratio, seen_at, weight, created_by)
+               SELECT {t}, 'item ' || g,
+                 (ARRAY[NULL, 1.50, 2.25, 3.00, -0.75])[1 + g % 5]::numeric,
+                 CASE WHEN g % 4 = 0 THEN NULL
+                   ELSE timestamptz '2026-12-05 10:00:00+00' + (g % 9) * interval '1.000001 second'
+                 END,
+                 CASE WHEN g % 6 = 0 THEN NULL ELSE g % 3 END,
+                 7
+               FROM generate_series(1, 300) AS g"
+        ))
+        .await?;
+        s.post(ACME, USER, "demo:item", "search", &json!({ "limit": 1 }))
+            .await?;
+        let fields = json!(["title", "ratio", "seen_at", "weight"]);
+        for order in [
+            json!([{ "field": "ratio", "desc": true }, { "field": "created_at" }]),
+            json!([{ "field": "seen_at" }, { "field": "ratio", "desc": true }]),
+            json!([{ "field": "weight", "desc": true }]),
+            json!([{ "field": "seen_at", "desc": true }]),
+        ] {
+            let all = json!({ "order": order, "fields": fields, "limit": 1000 });
+            let (status, whole) = s.post(ACME, USER, "demo:item", "search", &all).await?;
+            assert_eq!(status, StatusCode::OK, "{whole}");
+            let want = ids(&whole["records"]);
+            assert_eq!(want.len(), 300, "{order}");
+            let by_seven = json!({ "order": order, "fields": fields, "limit": 7 });
+            let (found, sizes) = walk(&s, USER, "demo:item", "search", &by_seven).await?;
+            assert_eq!(found, want, "{order}: pages {sizes:?}");
+        }
+        // The keys carry microseconds and decimals exactly: past the first instant every `seen_at`
+        // has them, and a walk of those 7 at a time is the big read again.
+        let late = json!(["seen_at", ">", "2026-12-05T10:00:00Z"]);
+        let order = json!([{ "field": "seen_at" }, { "field": "ratio" }]);
+        let all = json!({ "filter": late, "order": order, "fields": ["seen_at", "ratio"], "limit": 1000 });
+        let (_, whole) = s.post(ACME, USER, "demo:item", "search", &all).await?;
+        let first = whole["records"][0]["seen_at"].as_str().unwrap_or_default();
+        assert_eq!(first, "2026-12-05T10:00:01.000001Z", "{whole}");
+        let by_seven =
+            json!({ "filter": late, "order": order, "fields": ["seen_at", "ratio"], "limit": 7 });
+        let (found, _) = walk(&s, USER, "demo:item", "search", &by_seven).await?;
+        assert_eq!(found, ids(&whole["records"]));
+        Ok(())
+    })?
+}
+
+/// One record too wide for one answer even with no related rows is the one refusal left: `422
+/// ZN-H450` before anything is sent, with the bound and what one record holds.
+#[test]
+fn one_record_too_wide_for_one_answer_is_refused_before_sending() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::with_answer_cells(10).await?;
+        // Written by the owner: a write's answer is one record of every field, too wide here.
+        s.owner(&format!(
+            "INSERT INTO demo_item (tenant_id, title, created_by) VALUES ({}, 'Wide', 7)",
+            s.acme.0
+        ))
+        .await?;
+        // Six system columns and the title fit; every field does not.
+        let narrow = json!({ "fields": ["title"], "limit": 1 });
+        let (status, found) = s.post(ACME, USER, "demo:item", "search", &narrow).await?;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        let id = found["records"][0]["id"]
+            .as_i64()
+            .ok_or_else(|| format!("no record: {found}"))?;
+        let (answer, sent) = measure(s.get(ACME, USER, "demo:item", id)).await;
+        let answer = answer?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::UNPROCESSABLE_ENTITY, "ZN-H450", None),
+            "{}",
+            answer.1
+        );
+        assert_eq!(answer.1["limits"]["cells"], json!(10), "{}", answer.1);
+        Budget {
+            statements: 0,
+            round_trips: 0,
+        }
+        .check("one record too wide", sent)?;
+        // A search of every field is cut to nothing that fits, and refused the same way.
+        let (answer, sent) = measure(s.post(ACME, USER, "demo:item", "search", &json!({}))).await;
+        assert_eq!(err(&answer?).1, "ZN-H450");
+        assert_eq!((sent.statements, sent.round_trips), (0, 0));
         Ok(())
     })?
 }

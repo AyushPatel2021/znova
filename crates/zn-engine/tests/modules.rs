@@ -229,3 +229,83 @@ fn base_access_matches_decisions() {
         );
     }
 }
+
+/// Above the inline bound (`Ctx::with_inline_companies`), `$ctx companies` reads the caller's own
+/// company links instead of a bound array: base's company and colleague rules, and a caller's
+/// `not_in`, compile to a membership `EXISTS` on `base_user__companies` with `source = $ctx user`,
+/// and a run as a role (no user) keeps the array. No cap on a user's companies (decisions 7.1).
+#[test]
+fn many_companies_compile_to_a_membership_exists() {
+    use zn_engine::compile::{Access, Compiler, Ctx};
+    let reg = base_registry();
+    let linked = common::ctx().with_inline_companies(1);
+    assert!(linked.companies_linked() && !common::ctx().companies_linked());
+    let rows = |ctx: &Ctx, roles: &[&str], model: &str, filter: Option<&Value>| {
+        let set = reg.role_set(roles.iter().copied());
+        match Compiler::new(&reg, ctx).scope_json(
+            common::handle(&reg, model),
+            &set,
+            Operation::Read,
+            filter,
+        ) {
+            Ok(Access::Allow(scope)) => common::show(&scope.rows),
+            other => panic!("{model}: {other:?}"),
+        }
+    };
+    assert_eq!(
+        rows(&linked, &["base:user"], "base:company", None),
+        "EXISTS(base_user__companies t1 ON t1.target = t0.id WHERE t1.source = 7)"
+    );
+    assert_eq!(
+        rows(&linked, &["base:user"], "base:user", None),
+        "EXISTS(base_user__companies t1 ON t1.source = t0.id WHERE \
+         EXISTS(base_user__companies t2 ON t2.target = t1.target WHERE t2.source = 7))"
+    );
+    let outside = serde_json::json!(["id", "not_in", {"$ctx": "companies"}]);
+    assert_eq!(
+        rows(&linked, &["base:admin"], "base:company", Some(&outside)),
+        "(NOT EXISTS(base_user__companies t1 ON t1.target = t0.id WHERE t1.source = 7) \
+         OR t0.id IS NULL)"
+    );
+    let role = common::role_ctx().with_inline_companies(0);
+    assert!(!role.companies_linked());
+    assert_eq!(
+        rows(&role, &["base:user"], "base:company", None),
+        "t0.id IN [3, 4]"
+    );
+}
+
+/// The inline bound is inclusive: a caller with exactly `with_inline_companies(n)` companies binds
+/// them as one array, one more company than the bound reads the links (`EXISTS`); a run as a role
+/// keeps the array on either side of the bound.
+#[test]
+fn the_inline_bound_holds_its_own_count_as_an_array() {
+    use zn_engine::compile::{Access, Compiler, Ctx};
+    let reg = base_registry();
+    let rows = |ctx: &Ctx| {
+        let set = reg.role_set(["base:user"]);
+        match Compiler::new(&reg, ctx).scope_json(
+            common::handle(&reg, "base:company"),
+            &set,
+            Operation::Read,
+            None,
+        ) {
+            Ok(Access::Allow(scope)) => common::show(&scope.rows),
+            other => panic!("base:company: {other:?}"),
+        }
+    };
+    // `common::ctx()` holds two companies (3 and 4).
+    let at = common::ctx().with_inline_companies(2);
+    let above = common::ctx().with_inline_companies(1);
+    assert!(!at.companies_linked() && above.companies_linked());
+    assert_eq!(rows(&at), "t0.id IN [3, 4]");
+    assert_eq!(
+        rows(&above),
+        "EXISTS(base_user__companies t1 ON t1.target = t0.id WHERE t1.source = 7)"
+    );
+    for n in [1, 2] {
+        let role = common::role_ctx().with_inline_companies(n);
+        assert!(!role.companies_linked());
+        assert_eq!(rows(&role), "t0.id IN [3, 4]");
+    }
+}

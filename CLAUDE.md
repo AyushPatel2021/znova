@@ -203,7 +203,12 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_DB_STATEMENT_TIMEOUT_MS 5000,
                                                  ZN_DB_LOCK_TIMEOUT_MS 2000,
                                                  ZN_DB_IDLE_IN_TRANSACTION_MS 15000,
-                                                 ZN_DB_TRANSACTION_TIMEOUT_MS 12000)
+                                                 ZN_DB_TRANSACTION_TIMEOUT_MS 12000;
+                                                 reads, decisions 3 "No data caps":
+                                                 ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
+                                                 ZN_RELATED_PAGE_MAX 1000,
+                                                 ZN_COMPANIES_INLINE 1000,
+                                                 ZN_CURSOR_MAX_BYTES 65536)
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
                                                  tenant create|token, serve (zn help;

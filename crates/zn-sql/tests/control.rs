@@ -265,11 +265,24 @@ async fn the_pool_tells_its_role_and_the_control_connection_its_reach() -> Resul
         Some(owner_role.name.as_str())
     );
     // Time zones come from the server's time-zone data; names only, never abbreviations.
-    assert_eq!(t.db().zone_offset("UTC").await?, Some(0));
-    let tokyo = t.db().zone_offset("Asia/Tokyo").await?;
+    // Each lookup reads `pg_timezone_names`, which loads every zone file on the server (1,198 on
+    // the dev image, about 40 ms idle, a hundred times a key probe): a scan, so this pool gives
+    // its point reads the range bound. Under the 2 s point bound the lookup timed out (57014)
+    // whenever the test host was starved (load 16, six other tests creating databases beside
+    // it). zn-server caches each answer per name until the next quarter hour (`zones.rs`).
+    let zones = zn_sql::Db::connect(&zn_sql::DbConfig {
+        point: zn_sql::Limits {
+            statement: zn_sql::db::RANGE_STATEMENT,
+            ..zn_sql::Limits::POINT
+        },
+        ..zn_sql::DbConfig::new(t.app_url())
+    })
+    .await?;
+    assert_eq!(zones.zone_offset("UTC").await?, Some(0));
+    let tokyo = zones.zone_offset("Asia/Tokyo").await?;
     assert_eq!(tokyo, Some(9 * 3600));
-    assert_eq!(t.db().zone_offset("Nowhere/Atlantis").await?, None);
-    assert_eq!(t.db().zone_offset("XYZ+3").await?, None);
+    assert_eq!(zones.zone_offset("Nowhere/Atlantis").await?, None);
+    assert_eq!(zones.zone_offset("XYZ+3").await?, None);
     Control::connect(t.owner_url())
         .await?
         .check_hosts_readable()

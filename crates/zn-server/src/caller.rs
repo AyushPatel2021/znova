@@ -69,6 +69,16 @@ impl Caller {
         self.tenant
     }
 
+    /// Binds `$ctx companies` as one array only up to `max` companies
+    /// ([`Ctx::with_inline_companies`]).
+    #[must_use]
+    pub fn with_inline_companies(self, max: usize) -> Self {
+        Self {
+            ctx: self.ctx.with_inline_companies(max),
+            ..self
+        }
+    }
+
     /// The caller's IANA time zone (`UTC` for a role run).
     #[must_use]
     pub fn tz(&self) -> &str {
@@ -103,14 +113,18 @@ impl FromRequestParts<AppState> for Caller {
                 .await?
                 .unwrap_or(0);
             let (tenant, user) = (principal.tenant.0, principal.user);
-            Self::new(state.registry(), principal, SystemTime::now(), offset).ok_or_else(|| {
-                tracing::warn!(
-                    tenant,
-                    user,
-                    "principal's company is not among its companies"
-                );
-                not_signed_in()
-            })
+            let caller = Self::new(state.registry(), principal, SystemTime::now(), offset)
+                .ok_or_else(|| {
+                    tracing::warn!(
+                        tenant,
+                        user,
+                        "principal's company is not among its companies"
+                    );
+                    not_signed_in()
+                })?;
+            // Above `ZN_COMPANIES_INLINE` companies, `$ctx companies` reads the caller's links
+            // (no cap on a user's companies, docs/decisions.md 7.1).
+            Ok(caller.with_inline_companies(state.reads().companies_inline))
         }
     }
 }

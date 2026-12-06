@@ -7,8 +7,10 @@
 //! `src/http.rs` and of `src/lib.rs`) has at least one budget among the cases these tests run
 //! ([`every_route_has_a_budget`]), and a read of many records sends what a read of one sends
 //! ([`a_read_sends_the_same_for_one_record_or_a_hundred`]): no statement per record. Every route
-//! also states the most values its answer can hold ([`CELLS`], rule 18 and audit2 A1), and a read
-//! refused over the answer budget sends nothing.
+//! also states the most values its answer can hold ([`CELLS`], rule 18 and audit2 A1): a read over
+//! the answer budget is a page cut before it is sent, still one statement, and the next page after
+//! a cursor is one statement too ([`a_page_after_a_cursor_is_one_statement`]); a bad cursor sends
+//! nothing.
 //!
 //! The fixture is the spec examples (`common::shop`): `sales:order` has three `ref` fields
 //! (`customer`, `currency`, `salesperson`) and `children` `lines`. Every call runs after a warm-up
@@ -23,7 +25,6 @@ use axum::http::{Method, StatusCode, header};
 use common::shop::{ALICE, MIA, RICH, order, shop};
 use common::{ACME, Result, Server};
 use serde_json::{Value as Json, json};
-use zn_server::records::GROUP_CELLS;
 use zn_sql::query::MAX_ANSWER_CELLS;
 use zn_testkit::{Budget, Counts, measure};
 
@@ -37,6 +38,7 @@ const PATCH: &str = "PATCH /models/{model}/records/{id}";
 const DELETE: &str = "DELETE /models/{model}/records/{id}";
 const PASSWORD: &str = "POST /models/{model}/records/{id}/password";
 const ACTION: &str = "POST /models/{model}/actions/{name}";
+const RELATED: &str = "POST /models/{model}/records/{id}/related/{field}";
 const ME: &str = "GET /auth/me";
 const LOGOUT: &str = "POST /auth/logout";
 const LOGIN: &str = "POST /auth/login";
@@ -263,18 +265,107 @@ fn read_cases(id: i64) -> Vec<Case> {
             "group",
             json!({ "group_by": ["state"] }),
         ),
+        // 10,000 orders of up to 1,000 lines: the page is cut to the budget before it is sent.
+        post(
+            "a search cut to the answer budget",
+            SEARCH,
+            budget(1, 1),
+            "search",
+            json!({ "limit": 10_000, "fields": ["lines"], "related_limit": 1000 }),
+        ),
+    ]
+}
+
+/// The next pages after cursors (`next`, `more`) the reads before them answered: each one statement;
+/// a cursor of another read is refused before anything is sent.
+fn paging_cases(id: i64, next: &Json, lines: &Json, groups: &Json) -> Vec<Case> {
+    vec![
+        post(
+            "search the page after a cursor",
+            SEARCH,
+            budget(1, 1),
+            "search",
+            json!({ "limit": 1, "after": next }),
+        ),
         Case {
-            want: StatusCode::UNPROCESSABLE_ENTITY,
-            // 10,000 orders of up to 1,000 lines: refused before anything is sent.
+            want: StatusCode::BAD_REQUEST,
             ..post(
-                "a refused read: over the answer budget",
+                "a cursor of another read: refused before anything is sent",
                 SEARCH,
                 budget(0, 0),
                 "search",
-                json!({ "limit": 10_000, "fields": ["lines"], "related_limit": 1000 }),
+                json!({ "limit": 1, "after": lines }),
             )
         },
+        post(
+            "group the page after a cursor",
+            GROUP,
+            budget(1, 1),
+            "group",
+            json!({ "group_by": ["state"], "limit": 1, "after": groups }),
+        ),
+        Case {
+            what: "show more of an order's lines",
+            route: RELATED,
+            budget: budget(1, 1),
+            method: Method::POST,
+            path: api(&format!("{ORDERS}/records/{id}/related/lines")),
+            user: ALICE.to_owned(),
+            body: Some(json!({ "limit": 1, "after": lines })),
+            want: StatusCode::OK,
+        },
+        Case {
+            what: "show more of an order's lines as rows",
+            route: RELATED,
+            budget: budget(1, 1),
+            method: Method::POST,
+            path: api(&format!("{ORDERS}/records/{id}/related/lines")),
+            user: ALICE.to_owned(),
+            body: Some(json!({ "fields": ["description", "quantity"], "limit": 1 })),
+            want: StatusCode::OK,
+        },
     ]
+}
+
+/// The cursors [`paging_cases`] continue, from the first pages of an order search, group and lines,
+/// then every paging case within its budget.
+#[test]
+fn a_page_after_a_cursor_is_one_statement() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let lines = [("Pen", "2", "1.50"), ("Ink", "1", "4")];
+        let id = s
+            .create(ACME, ALICE, "sales:order", &order("S1", RICH, &lines))
+            .await?;
+        s.create(ACME, ALICE, "sales:order", &order("S2", RICH, &lines))
+            .await?;
+        let (_, page) = s
+            .post(ACME, ALICE, "sales:order", "search", &json!({ "limit": 1 }))
+            .await?;
+        let group = json!({ "group_by": ["state"], "limit": 1 });
+        let (_, groups) = s.post(ACME, ALICE, "sales:order", "group", &group).await?;
+        let path = api(&format!("{ORDERS}/records/{id}/related/lines"));
+        let (_, first) = s
+            .call(
+                Method::POST,
+                ACME,
+                &path,
+                Some(ALICE),
+                Some(&json!({ "limit": 1 })),
+            )
+            .await?;
+        for (what, cursor) in [
+            ("search", &page["next"]),
+            ("group", &groups["next"]),
+            ("lines", &first["next"]),
+        ] {
+            if !cursor.is_string() {
+                return Err(format!("no {what} cursor: {page} {groups} {first}").into());
+            }
+        }
+        let cases = paging_cases(id, &page["next"], &first["next"], &groups["next"]);
+        run(&s, &cases, false).await.map(drop)
+    })?
 }
 
 /// The header-authenticated cases, in the order they run: the reads, then the writes.
@@ -528,6 +619,7 @@ fn every_route_has_a_budget() -> Result {
     let cases = record_cases(1, 1, &version, &[])
         .into_iter()
         .chain([delete_case(1)])
+        .chain(paging_cases(1, &json!("x"), &json!("x"), &json!("x")))
         .chain(health_cases())
         .chain(signed_cases("cookie"));
     let cases: Vec<Case> = cases.collect();
@@ -580,7 +672,9 @@ fn every_route_has_a_budget() -> Result {
 enum Cells {
     /// No records: a status, a principal, nothing.
     Nothing,
-    /// A `zn_sql::query::Read`, refused above [`MAX_ANSWER_CELLS`] before anything is sent.
+    /// A `zn_sql::query::Read` or a group page, cut to the answer budget (`ZN_ANSWER_CELLS`,
+    /// [`MAX_ANSWER_CELLS`] by default) before it is sent; only one record too wide for it is
+    /// refused (`ZN-H450`).
     Budget,
     /// A fixed bound from the route's caps.
     At(u64),
@@ -596,20 +690,22 @@ const CELLS: &[(&str, Cells, &str)] = &[
     (
         SEARCH,
         Cells::Budget,
-        "max(limit (<= 10,000), 1 with a count) x (columns + 2 per ref + per nested field 1 + \
-         (related_limit (<= 1,000, default 50) + 1) x its row width + 2 with a count)",
+        "max(limit (<= ZN_PAGE_MAX), 1 with a count) x (columns and sort keys + 2 per ref + per \
+         nested field 1 + (related_limit (<= ZN_RELATED_PAGE_MAX, default 50) + 1) x its row width \
+         + 2 with a count), the page cut to ZN_ANSWER_CELLS",
     ),
     (
         READ,
         Cells::Budget,
-        "ids (<= 1,000) x (columns + 2 per ref + per nested field 1 + (related_limit (<= 1,000, \
-         default 50) + 1) x its row width)",
+        "ids (<= 1,000) x (columns and sort keys + 2 per ref + per nested field 1 + \
+         (related_limit (<= ZN_RELATED_PAGE_MAX, default 50) + 1) x its row width), the page cut \
+         to ZN_ANSWER_CELLS",
     ),
     (
         GET,
         Cells::Budget,
-        "1 x (columns + 2 per ref + per nested field 1 + (related_limit (<= 1,000, default \
-         1,000) + 1) x its row width)",
+        "1 x (columns + 2 per ref + per nested field 1 + (related_limit (<= and by default \
+         ZN_RELATED_PAGE_MAX) + 1) x its row width), the lists cut to ZN_ANSWER_CELLS",
     ),
     (
         COUNT,
@@ -618,8 +714,8 @@ const CELLS: &[(&str, Cells, &str)] = &[
     ),
     (
         GROUP,
-        Cells::At(GROUP_CELLS),
-        "limit (<= 10,000) x (group_by + measures, <= 16)",
+        Cells::Budget,
+        "limit (<= ZN_PAGE_MAX) x (group_by + measures, <= 16), the page cut to ZN_ANSWER_CELLS",
     ),
     (
         CREATE,
@@ -629,6 +725,12 @@ const CELLS: &[(&str, Cells, &str)] = &[
     (PATCH, Cells::Budget, "the record read back as GET reads it"),
     (DELETE, Cells::Nothing, "no body"),
     (PASSWORD, Cells::Nothing, "no body"),
+    (
+        RELATED,
+        Cells::Budget,
+        "1 x (system columns + 1 + (limit (<= ZN_PAGE_MAX, default 80) + 1) x the list's row \
+         width and sort keys), the page cut to ZN_ANSWER_CELLS (at least one row)",
+    ),
     (
         ACTION,
         Cells::Summary,

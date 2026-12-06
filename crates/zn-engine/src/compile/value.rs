@@ -1,5 +1,6 @@
 //! Type checks per field kind and the conversion of filter values into bound query values.
 
+use zn_sql::Ident;
 use zn_sql::query::{CmpOp, Col, Cond, Value};
 
 use super::Compiler;
@@ -332,6 +333,9 @@ impl Compiler<'_> {
                 negated: c.op == Op::Ne,
             },
             (Op::In | Op::NotIn, v) => {
+                if let Some(linked) = self.companies_by_link(class, &col, v, c.op == Op::In) {
+                    return linked;
+                }
                 let Some(values) = self.values(class, v, &vat) else {
                     return Cond::False;
                 };
@@ -404,6 +408,72 @@ fn cmp(op: Op) -> CmpOp {
         Op::Gt => CmpOp::Gt,
         Op::Ge => CmpOp::Ge,
         _ => CmpOp::Eq,
+    }
+}
+
+// ── `$ctx companies` above the inline bound (no cap on a user's companies) ──
+
+impl Compiler<'_> {
+    /// `col in` (`member`) or `not_in` `$ctx companies` read from the caller's company links, when
+    /// the caller has more companies than [`super::Ctx::with_inline_companies`] binds as an array;
+    /// `None` for any other condition (the list form follows). `not_in` is two-valued like the list
+    /// form: a row without a value is not a member.
+    fn companies_by_link(
+        &mut self,
+        class: Class,
+        col: &Col,
+        v: &FilterValue,
+        member: bool,
+    ) -> Option<Cond> {
+        if !matches!(v, FilterValue::Ctx(CtxKey::Companies))
+            || !matches!(class, Class::Int | Class::Id)
+            || !self.ctx.companies_linked()
+        {
+            return None;
+        }
+        let exists = self.company_member(col)?;
+        Some(if member {
+            exists
+        } else {
+            Cond::Or(vec![
+                Cond::Not(Box::new(exists)),
+                Cond::IsNull {
+                    col: col.clone(),
+                    negated: false,
+                },
+            ])
+        })
+    }
+
+    /// `EXISTS (SELECT 1 FROM <the principal's company links> m WHERE m.source = $ctx user AND
+    /// m.target = col)`: `col` is one of the caller's companies, read from the links themselves
+    /// instead of a bound array (one primary-key probe per row). `None` without a user or a
+    /// principal declaration with a link table: the caller keeps the array form.
+    fn company_member(&mut self, col: &Col) -> Option<Cond> {
+        let user = self.ctx.user?;
+        let p = self.reg.principal()?;
+        let model = self.reg.get(p.model)?;
+        let crate::registry::Storage::Link(table) = &model.field(&p.companies)?.storage else {
+            return None;
+        };
+        let table = table.clone();
+        let alias = self.next_alias()?;
+        let source = self.ident(crate::physical::LINK_SOURCE)?;
+        let target = self.ident(crate::physical::LINK_TARGET)?;
+        let at = |column: Ident| Col {
+            alias: alias.clone(),
+            column,
+        };
+        Some(super::filter::exists(
+            &table,
+            &alias,
+            vec![(at(target), col.clone())],
+            Cond::Cmp {
+                col: at(source),
+                op: CmpOp::Eq,
+                value: Value::Int(user),
+            },
+        ))
     }
 }
 

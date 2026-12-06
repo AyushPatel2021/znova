@@ -58,12 +58,17 @@ znova/
                                   `zn`), the only `tracing-subscriber` setup;
                                   the job worker (`jobs`: the framework sweep and module schedules, a
                                   page at a time as their role through `records::schedule`, `ZN_JOBS`);
-                                  the answer budget on reads (`records/read.rs`: `related_limit`,
-                                  `422 ZN-H450` with its two fixes; `tests/answers.rs`, decisions 3)
+                                  no data caps on reads (decisions 3): pages cut to the answer
+                                  budget (`records/page.rs`, the `ZN_*` read settings `Reads`),
+                                  keyset cursors `next`/`after` and `more` (`records/cursor.rs`),
+                                  one related list paged on its own (`records/related.rs`,
+                                  `.../records/{id}/related/{field}`), paged groups
+                                  (`records/group.rs`); `tests/answers.rs`
     zn-cli/                     ● `zn`: new, build, check, test, plan, migrate, tenant, serve (planned:
                                   docs, import, mcp; migration tests in `zn test`)
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities,
-                                  logic contract checks and `encoding` (how values cross into logic)
+                                  logic contract checks and `encoding` (how values cross into logic);
+                                  `compile/keyset.rs`: the rows after a cursor under a sort order
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -83,7 +88,7 @@ znova/
                                   `Insert`/`Update`) rendered in `render/expr.rs`, unit tests in
                                   `render/tests/expr.rs`, live digits and tenant isolation in
                                   `tests/formula.rs` (fixture `tests/common/formula.rs`);
-                                  `budget` (the answer budget: `Read::cells` over `MAX_ANSWER_CELLS`
+                                  `budget` (the answer budget: `Read::cells` over `DbConfig::answer_cells`
                                   refused first in `Db::read` / `Tx::read`, `ZN-S332`, decisions 3)
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
     zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`

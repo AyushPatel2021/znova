@@ -154,3 +154,111 @@ fn assert_outer_set_config(plan: &[String], settings: &str) {
         "{settings}\n{shown}"
     );
 }
+
+// ── Keyset pages start at their cursor in the index (`zn_sql::keyset`) ──
+
+/// 50,000 rows in tenant 1 with a never-null sort key `n` (50 rows per value) and an index on the
+/// order `(n, id)`, as the planner builds for a declared order.
+const PAGE_ROWS: &str = r"
+CREATE TABLE page_row (
+  tenant_id bigint NOT NULL,
+  id bigint GENERATED ALWAYS AS IDENTITY,
+  n int4 NOT NULL,
+  PRIMARY KEY (tenant_id, id)
+);
+CREATE INDEX page_row_n ON page_row (tenant_id, n, id);
+ALTER TABLE page_row ENABLE ROW LEVEL SECURITY;
+ALTER TABLE page_row FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON page_row USING ({policy}) WITH CHECK ({policy});
+INSERT INTO page_row (tenant_id, n) SELECT 1, g % 1000 FROM generate_series(1, 50000) g;
+ANALYZE page_row;
+";
+
+/// A page of 7 rows of `page_row` by `(n, id)` after the row `(n, id)`.
+fn page_after(n: i64, id: i64) -> Select {
+    let order = vec![
+        OrderBy {
+            col: col("p", "n"),
+            dir: Dir::Asc,
+            nulls_first: false,
+        },
+        OrderBy {
+            col: col("p", "id"),
+            dir: Dir::Asc,
+            nulls_first: false,
+        },
+    ];
+    let after = [Some(Value::Int(n)), Some(Value::Int(id))];
+    Select {
+        tenant: TenantId(1),
+        from: table("page_row", "p"),
+        columns: vec![col("p", "n"), col("p", "id")],
+        filter: zn_sql::keyset(&order, &after, &[false, false]),
+        order,
+        limit: Some(7),
+        offset: None,
+    }
+}
+
+/// A deep keyset page reads its rows from the cursor on: the leading key's range is an index
+/// condition (`n >= ...`), not a filter applied to every row before the cursor, and the page is the
+/// seven rows right after it.
+#[tokio::test]
+async fn a_deep_keyset_page_starts_at_its_cursor_in_the_index() -> Result {
+    let schema = PAGE_ROWS.replace("{policy}", zn_sql::TENANT_POLICY_EXPR);
+    let t = TestDb::new("sql", &format!("{}{schema}", setup())).await?;
+    let (c, conn) = tokio_postgres::connect(t.app_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    // The cursor: the 49,000th row in (n, id) order, read as tenant 1 like every scoped read.
+    let st = scoped_select(&Select {
+        tenant: TenantId(1),
+        from: table("page_row", "p"),
+        columns: vec![col("p", "n"), col("p", "id")],
+        filter: Cond::True,
+        order: page_after(0, 0).order,
+        limit: Some(1),
+        offset: Some(48_999),
+    })?;
+    let rows = query(&c, &st.sql, &texts(&st)?).await?;
+    let anchor: Vec<i64> = match rows.first() {
+        Some(r) => vec![i64::from(r.try_get::<_, i32>(0)?), r.try_get(1)?],
+        None => return Err("no anchor row".into()),
+    };
+    let st = scoped_select(&page_after(anchor[0], anchor[1]))?;
+    let params = texts(&st)?;
+    let rows = query(&c, &st.sql, &params).await?;
+    let page: Vec<(i64, i64)> = rows
+        .iter()
+        .map(|r| Ok((i64::from(r.try_get::<_, i32>(0)?), r.try_get(1)?)))
+        .collect::<Result<_>>()?;
+    let st_next = scoped_select(&Select {
+        tenant: TenantId(1),
+        from: table("page_row", "p"),
+        columns: vec![col("p", "n"), col("p", "id")],
+        filter: Cond::True,
+        order: page_after(0, 0).order,
+        limit: Some(7),
+        offset: Some(49_000),
+    })?;
+    let want: Vec<(i64, i64)> = query(&c, &st_next.sql, &texts(&st_next)?)
+        .await?
+        .iter()
+        .map(|r| Ok((i64::from(r.try_get::<_, i32>(0)?), r.try_get(1)?)))
+        .collect::<Result<_>>()?;
+    assert_eq!(page, want, "the seven rows after the cursor");
+    let plan: Vec<String> = query(&c, &format!("EXPLAIN (COSTS OFF) {}", st.sql), &params)
+        .await?
+        .iter()
+        .map(|r| r.try_get(0))
+        .collect::<std::result::Result<_, _>>()?;
+    let shown = plan.join("\n");
+    assert!(
+        plan.iter()
+            .any(|l| l.contains("Index Cond:") && l.contains("n >=")),
+        "the leading key's range is an index condition:\n{shown}"
+    );
+    assert!(!shown.contains("Seq Scan"), "{shown}");
+    Ok(())
+}

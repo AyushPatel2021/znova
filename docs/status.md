@@ -252,6 +252,8 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    `effects.rs:388`, `:544`; zn-server `records/action.rs:138`, `links.rs:56`, `apply.rs:518`;
    zn-install `shipped/load.rs:238`. `group` is an `Aggregate` bounded by its `limit` (at most
    10,000 x 16 values); the exact `count` is one row.
+   The C5a release note above is superseded by "No data caps" (item 11): nothing is refused for
+   its size any more.
 7. Design prototype (alongside backend work, branch `design/desktop-prototype`): the home is built per docs/design.md (owner photo, liquid glass, minimal clock, desktop-style dock, light/dark sheets); the launcher overview, tab redesign and motion pass are done; next the owner's launcher list (screen shrink/grow overview, focus model, result-card alignment) and the audit. Reports/mail are recorded in decisions (owner, 2026-11-22).
 8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
    client, then `zn ui`; then the held UI-realtime functions.
@@ -274,12 +276,60 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
 10. **Required, not optional** (owner, 2026-12-05: "dynamic at any cost"): per-currency rounding. Money
     formulas use a fixed decimal scale for now; the decimal places must come from the record's currency
     (decisions 4, the currency declaration R3) and replace the fixed scale.
-11. Data is never capped (owner, 2026-12-05; CLAUDE.md rule 18): bring the code in line. #45's refusal
-    `ZN-H450` becomes a page cut to the budget with a continuation and a per-relation "show more"; a
-    `limit` above the page maximum returns a page and a cursor, not a refusal; principal companies load
-    through a membership join in SQL with no array cap (drop `MAX_PRINCIPAL_COMPANIES`); audit every brief
-    and the code for other data caps. Sessions: touch `last_seen` once 10% of the idle window has passed
-    (decisions 8, owner question 20).
+11. Data is never capped (owner, 2026-12-05; CLAUDE.md rule 18). Sessions: touch `last_seen` once 10%
+    of the idle window has passed (decisions 8, owner question 20; `shares`).
+    The record API part (branch `feat/no-data-caps`, PR open; decisions 3 "No data caps", 7.1 "No cap
+    on a user's companies"): pages cut to the answer budget before sending (`records/page.rs`, rows
+    first, then related rows, 0 statements); keyset cursors (`zn_sql::keyset`,
+    `records/cursor.rs`, `400 ZN-H457`) on `search`, `read` and `group`; one related list paged by
+    `POST .../records/{id}/related/{field}` (1 statement); operator settings `ZN_ANSWER_CELLS`
+    (`DbConfig::answer_cells`), `ZN_PAGE_MAX`, `ZN_RELATED_PAGE_MAX`, `ZN_COMPANIES_INLINE`,
+    `ZN_CURSOR_MAX_BYTES`; `$ctx companies` above the inline bound as a membership `EXISTS` on the user's links. `ZN-H450` stays
+    only for one record too wide with no related rows. Tests: `tests/answers.rs` (the A1 search and
+    read walk 2,003 users and 1,000 ids, each once while the data does not change (decisions 3 says
+    what a walk gives under concurrent change); real sorts walked 7 at a time match one big read;
+    show more walks 1,200 links and 2,500 child rows; `limit` 10,001 is 10,000 rows or groups and
+    `next`; one record too wide is `ZN-H450` with 0 statements), `tests/principal.rs` (5,001
+    companies, the same counts as the array and as the `EXISTS`), zn-sql `tests/plans.rs` (a deep
+    keyset page is an index range),
+    `tests/roundtrips.rs` (pages after cursors and show more 1 statement, a bad cursor 0; every
+    existing budget unchanged), engine `tests/modules.rs`, unit tests in `page`, `cursor`, `keyset`.
+    Release note (client contract change): `search` and `read` answer `next` and take `after`;
+    `group` answers `next` and takes `after` (groups were cut at `limit` with no sign before); `more`
+    is now `{"<field>": {"<record id>": "<cursor>"}}` (was a list of ids per field); a `limit` above
+    `ZN_PAGE_MAX` (10,000) is a full page and `next` (was `400 ZN-H402`); `related_limit` above
+    `ZN_RELATED_PAGE_MAX` (1,000) lists that many and names the rest in `more` (was `400`), 0 is
+    allowed; a read over the answer budget is a smaller page with `next` (was `422 ZN-H450`); a
+    write's answer carries `more`, and so does `GET .../records/{id}`: a list named there was cut and
+    must never be written back as the whole set; new route `.../records/{id}/related/{field}`
+    (`limit` at least 1); `after` with
+    `offset` is `400 ZN-H402` at `/offset`. The SDK client types (`packages/`) need `next`, `after`,
+    the new `more` shape and the route (TypeScript builder). route-limits keeps its offset cap
+    (H461), now with `after` as the way past it; its keyset part and H465 are done here.
+    **Required follow-ups** (data caps left, outside the record read API):
+    - `ref_many` writes are whole sets of at most `MAX_IDS` (1,000) ids (`records/changes.rs:192`,
+      `apply.rs` `set_links`), so a record with more than 1,000 links cannot be written without
+      losing links: an add/remove delta form on the write contract, owned by window 2 `waves`.
+    - `/auth/me` answers every company and role of the principal (zn-auth `http.rs` `principal_json`;
+      `roundtrips.rs` CELLS "Open"): page the companies (a count and a cursor, or point the client at
+      a search of the company model), owned by `shares`.
+    - logic `params.companies` carries every company to the sandbox on every call
+      (`records/apply.rs:73`, about 1 MB at 100,000 companies): a flag or a lookup instead of the
+      list above `ZN_COMPANIES_INLINE` (an SDK contract change), owned by `shares`.
+    - Actions take at most 1,000 ids (`records/action.rs:86`, `records: many`): an action over every
+      record a filter matches runs as a job (C4b-C4d fan-out).
+    - Input limits that are named constants, not yet operator settings: `MAX_IDS` (1,000 ids in one
+      request), `MAX_FILTER_NODES` (200), `MAX_LIST_VALUES` (1,000), `MAX_FILTER_VALUES` (5,000),
+      `MAX_HOPS` (4), `group` `MAX_TERMS` (8): move them to `ZN_*` settings with route-limits' body
+      caps. `MAX_LIMIT` (10,000, the renderer) is the ceiling of `ZN_PAGE_MAX`.
+    - The principal reader still loads a user's companies whole (`principal.rs`, an unbounded
+      `Select` of the user's own links, needed by `Ctx::for_user`): `bounded-selects` must not cap it.
+    - Metrics (rule 20, with `obs`): pages cut to the answer budget, `ZN-H450` and `ZN-H457`, per
+      endpoint and tenant.
+    - Raise the `ZN_ANSWER_CELLS` ceiling (2,500,000) once answers stream (C5b).
+    - A nullable leading sort key gets no keyset range (its nulls sort last, outside any `>=`), so a
+      deep page on it filters in index order: a split scan (the values, then the nulls) with
+      `order-index`.
 
 Rules and tooling (2026-11-28): CLAUDE.md rule 21 and docs/decisions.md section 12, the system design
 toolkit with a status per concept; the reviewer agent checks rules 17-21.

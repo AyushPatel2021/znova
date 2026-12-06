@@ -17,7 +17,7 @@ use tokio_postgres::Client;
 
 use super::{DbConfig, Endpoint, Owned, open_owned};
 use crate::error::DbError;
-use crate::query::TenantId;
+use crate::query::{MAX_ANSWER_CELLS, TenantId};
 use crate::render;
 
 /// Server-side bounds of one connection lane, sent as startup options
@@ -330,6 +330,7 @@ impl DbConfig {
                 connection: CONNECTION_WAIT,
                 per_tenant: Waits::share(4),
             },
+            answer_cells: MAX_ANSWER_CELLS,
         }
     }
 
@@ -349,6 +350,7 @@ impl DbConfig {
                 connection: JOB_CONNECTION_WAIT,
                 per_tenant: Waits::share(writers),
             },
+            answer_cells: MAX_ANSWER_CELLS,
         }
     }
 
@@ -368,6 +370,7 @@ impl DbConfig {
                 connection: INSTALL_CONNECTION_WAIT,
                 per_tenant: Waits::share(2),
             },
+            answer_cells: MAX_ANSWER_CELLS,
         }
     }
 
@@ -417,6 +420,11 @@ impl DbConfig {
                      size when it has two or more, so one tenant never holds the last connection"
                 )));
             }
+        }
+        if self.answer_cells == 0 {
+            return Err(DbError::Limits(
+                "answer_cells of 0: an answer must hold at least one value".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -841,6 +849,13 @@ mod tests {
         refused(&DbConfig::jobs("host=h", 0), "0 writers");
         assert_eq!(DbConfig::jobs("host=h", 1).waits.per_tenant, 1);
         assert_eq!(DbConfig::jobs("host=h", 1).check(), Ok(()));
+        // The answer budget: one value is the least, the default is the query model's.
+        refused(&with(&|c| c.answer_cells = 0), "answer_cells of 0");
+        assert_eq!(with(&|c| c.answer_cells = 1).check(), Ok(()));
+        assert_eq!(
+            DbConfig::install("host=h").answer_cells,
+            crate::query::MAX_ANSWER_CELLS
+        );
         assert_eq!(
             [
                 Waits::share(0),

@@ -348,7 +348,7 @@ impl Tx {
     /// # Errors
     /// As [`Tx::select`].
     pub async fn read(&self, q: &Read) -> Result<ReadRows, DbError> {
-        crate::budget::check(q)?;
+        crate::budget::check(q, self.lane.answer_cells)?;
         let client = self.client(q.root.tenant)?;
         let st = render::read(q)?;
         let guard = Pending::arm(&self.failed);

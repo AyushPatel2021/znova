@@ -181,10 +181,10 @@ fn at_the_bound(columns: usize) -> Read {
 fn the_budget_holds_at_the_bound_and_refuses_one_above() {
     let at = at_the_bound(9_999);
     assert_eq!(at.cells(), MAX_ANSWER_CELLS);
-    assert_eq!(check(&at), Ok(()));
+    assert_eq!(check(&at, MAX_ANSWER_CELLS), Ok(()));
     let above = at_the_bound(10_000);
     assert_eq!(above.cells(), MAX_ANSWER_CELLS + 1);
-    let e = check(&above).err();
+    let e = check(&above, MAX_ANSWER_CELLS).err();
     assert_eq!(
         e,
         Some(DbError::AnswerCells {

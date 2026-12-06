@@ -6,8 +6,13 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use zn_engine::compile::INLINE_COMPANIES;
 use zn_sql::ddl::AppRole;
+use zn_sql::query::MAX_ANSWER_CELLS;
+use zn_sql::render::MAX_LIMIT;
 use zn_sql::{DbConfig, Ident, Waits};
+
+use crate::records::{CURSOR_MAX_BYTES, PAGE_MAX, RELATED_PAGE_MAX, Reads};
 
 /// `ZN-H430`: a setting is missing or malformed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +90,18 @@ pub struct Config {
     /// `ZN_JOBS_GRACE`: seconds jobs still running at shutdown may take to finish, 10 by default;
     /// those still running then are dropped and run again once their lease runs out.
     pub jobs_grace: Duration,
+    /// `ZN_ANSWER_CELLS` (250,000, 1,000 to [`MAX_ANSWER_CELLS_SETTING`] 2,500,000: until answers
+    /// stream (C5b) a whole answer is built in memory, so ten times the default is the ceiling):
+    /// most values one read answer holds; pages are
+    /// cut to it and continue with a cursor (docs/decisions.md section 3 "No data caps").
+    pub answer_cells: u64,
+    /// `ZN_PAGE_MAX` (10,000, 1 to 10,000): most rows or groups of one page, a larger `limit` gets
+    /// a full page and `next`; `ZN_RELATED_PAGE_MAX` (1,000, 0 to 10,000): most related rows per list
+    /// in one answer, a longer list continues through `more`; `ZN_COMPANIES_INLINE` (1,000, 0 to
+    /// 100,000): above this many companies a user's `$ctx companies` is read from their company
+    /// links in SQL instead of bound as one array; `ZN_CURSOR_MAX_BYTES` (65,536, 1,024 to
+    /// 1,048,576): most bytes of one `after` cursor, refused before it is decoded.
+    pub reads: Reads,
 }
 
 impl fmt::Debug for Config {
@@ -115,6 +132,8 @@ impl fmt::Debug for Config {
             .field("jobs", &self.jobs)
             .field("jobs_writers", &self.jobs_writers)
             .field("jobs_grace", &self.jobs_grace)
+            .field("answer_cells", &self.answer_cells)
+            .field("reads", &self.reads)
             .finish()
     }
 }
@@ -196,11 +215,7 @@ impl Config {
         if !matches!(log.as_str(), "error" | "warn" | "info" | "debug" | "trace") {
             return Err(err("ZN_LOG", "expected error, warn, info, debug or trace"));
         }
-        let jobs = match get("ZN_JOBS").as_deref().map(str::trim) {
-            None | Some("on") => true,
-            Some("off") => false,
-            Some(_) => return Err(err("ZN_JOBS", "expected on or off")),
-        };
+        let jobs = jobs_switch(&get)?;
         let writers = usize_of(number(&get, "ZN_DB_WRITERS", 4, 1, 256)?, "ZN_DB_WRITERS")?;
         let scanners = usize_of(number(&get, "ZN_DB_SCANNERS", 4, 0, 256)?, "ZN_DB_SCANNERS")?;
         let leased = if scanners == 0 {
@@ -231,6 +246,8 @@ impl Config {
                 "ZN_JOBS_WRITERS",
             )?,
             jobs_grace: Duration::from_secs(number(&get, "ZN_JOBS_GRACE", 10, 0, 600)?),
+            answer_cells: answer_cells(&get)?,
+            reads: read_settings(&get)?,
             listen,
             database_url: required("ZN_DATABASE_URL")?,
             admin_database_url: required("ZN_ADMIN_DATABASE_URL")?,
@@ -283,6 +300,7 @@ impl Config {
             connection: self.db_wait,
             per_tenant: self.per_tenant,
         };
+        db.answer_cells = self.answer_cells;
         db
     }
 
@@ -301,6 +319,75 @@ impl Config {
 
 /// Largest value of a `ZN_DB_*_MS` setting: one hour.
 const MAX_TIMEOUT_MS: u64 = 3_600_000;
+
+/// Largest `ZN_ANSWER_CELLS`: ten times the default. Until answers stream (C5b), one answer is built
+/// whole in memory (a few hundred megabytes of JSON at this size), so the ceiling stays there.
+pub const MAX_ANSWER_CELLS_SETTING: u64 = 2_500_000;
+
+/// A page size already checked to lie within `u32` (at most `MAX_LIMIT`).
+fn page(n: u64) -> u32 {
+    u32::try_from(n).unwrap_or(MAX_LIMIT)
+}
+
+/// `ZN_JOBS`: `on` (the default) or `off`.
+fn jobs_switch(get: &impl Fn(&str) -> Option<String>) -> Result<bool, ConfigError> {
+    match get("ZN_JOBS").as_deref().map(str::trim) {
+        None | Some("on") => Ok(true),
+        Some("off") => Ok(false),
+        Some(_) => Err(err("ZN_JOBS", "expected on or off")),
+    }
+}
+
+/// `ZN_PAGE_MAX`, `ZN_RELATED_PAGE_MAX`, `ZN_COMPANIES_INLINE` and `ZN_CURSOR_MAX_BYTES`.
+fn read_settings(get: &impl Fn(&str) -> Option<String>) -> Result<Reads, ConfigError> {
+    Ok(Reads {
+        page_max: page(number(
+            get,
+            "ZN_PAGE_MAX",
+            u64::from(PAGE_MAX),
+            1,
+            u64::from(MAX_LIMIT),
+        )?),
+        related_max: page(number(
+            get,
+            "ZN_RELATED_PAGE_MAX",
+            u64::from(RELATED_PAGE_MAX),
+            0,
+            u64::from(MAX_LIMIT),
+        )?),
+        companies_inline: usize_of(
+            number(
+                get,
+                "ZN_COMPANIES_INLINE",
+                u64::try_from(INLINE_COMPANIES).unwrap_or(1000),
+                0,
+                100_000,
+            )?,
+            "ZN_COMPANIES_INLINE",
+        )?,
+        cursor_max_bytes: usize_of(
+            number(
+                get,
+                "ZN_CURSOR_MAX_BYTES",
+                u64::try_from(CURSOR_MAX_BYTES).unwrap_or(65_536),
+                1024,
+                1 << 20,
+            )?,
+            "ZN_CURSOR_MAX_BYTES",
+        )?,
+    })
+}
+
+/// `ZN_ANSWER_CELLS`.
+fn answer_cells(get: &impl Fn(&str) -> Option<String>) -> Result<u64, ConfigError> {
+    number(
+        get,
+        "ZN_ANSWER_CELLS",
+        MAX_ANSWER_CELLS,
+        1_000,
+        MAX_ANSWER_CELLS_SETTING,
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -521,5 +608,59 @@ mod tests {
         // The share is checked with the pool, at startup: all of a lane is refused there.
         let whole = with(&[("ZN_DB_PER_TENANT", "4")]).map(|c| c.request_pool().check());
         assert!(matches!(whole, Ok(Err(e)) if e.code() == "ZN-S326"));
+    }
+
+    #[test]
+    fn read_settings_bound_one_answer_never_the_data() {
+        let defaults = with(&[]).map(|c| (c.reads, c.request_pool().answer_cells));
+        assert_eq!(
+            defaults.map_err(|e| e.to_string()),
+            Ok((Reads::default(), MAX_ANSWER_CELLS))
+        );
+        let set = with(&[
+            ("ZN_ANSWER_CELLS", "1000"),
+            ("ZN_PAGE_MAX", "1"),
+            ("ZN_RELATED_PAGE_MAX", "0"),
+            ("ZN_COMPANIES_INLINE", "0"),
+            ("ZN_CURSOR_MAX_BYTES", "1024"),
+        ])
+        .map(|c| (c.reads, c.request_pool().answer_cells));
+        assert_eq!(
+            set.map_err(|e| e.to_string()),
+            Ok((
+                Reads {
+                    page_max: 1,
+                    related_max: 0,
+                    companies_inline: 0,
+                    cursor_max_bytes: 1024,
+                },
+                1000
+            ))
+        );
+        let top = with(&[
+            ("ZN_ANSWER_CELLS", "2500000"),
+            ("ZN_PAGE_MAX", "10000"),
+            ("ZN_RELATED_PAGE_MAX", "10000"),
+            ("ZN_COMPANIES_INLINE", "100000"),
+            ("ZN_CURSOR_MAX_BYTES", "1048576"),
+        ]);
+        assert!(top.is_ok(), "{top:?}");
+        for (var, value) in [
+            ("ZN_ANSWER_CELLS", "999"),
+            ("ZN_ANSWER_CELLS", "2500001"),
+            ("ZN_PAGE_MAX", "0"),
+            ("ZN_PAGE_MAX", "10001"),
+            ("ZN_RELATED_PAGE_MAX", "10001"),
+            ("ZN_COMPANIES_INLINE", "100001"),
+            ("ZN_CURSOR_MAX_BYTES", "1023"),
+            ("ZN_CURSOR_MAX_BYTES", "1048577"),
+        ] {
+            let got = with(&[(var, value)]).map(|_| ()).map_err(|e| e.to_string());
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={value}: {got:?}"
+            );
+        }
     }
 }

@@ -15,6 +15,7 @@ use zn_sql::control::Control;
 use zn_sql::query::TenantId;
 
 use crate::admission::Holds;
+use crate::records::Reads;
 use crate::tenant::TenantCache;
 use crate::zones::Zones;
 
@@ -38,6 +39,8 @@ struct Inner {
     unsafe_pool: AtomicBool,
     /// The tenants held after their shipped data failed ([`crate::admission`]); swapped whole.
     holds: RwLock<Arc<Holds>>,
+    /// The operator's read settings ([`AppState::set_reads`]); the defaults until set.
+    reads: OnceLock<Reads>,
 }
 
 impl AppState {
@@ -85,6 +88,7 @@ impl AppState {
                 passwords: OnceLock::new(),
                 unsafe_pool: AtomicBool::new(false),
                 holds: RwLock::new(Arc::new(holds)),
+                reads: OnceLock::new(),
             }),
         }
     }
@@ -190,6 +194,21 @@ impl AppState {
         {
             passwords.forget_principals(tenant);
         }
+    }
+
+    /// Sets the operator's read settings (page sizes, the inline company bound); only the first
+    /// call counts, and it must come before the first request, which otherwise fixes the defaults
+    /// (a later call is logged and ignored).
+    pub fn set_reads(&self, reads: Reads) {
+        if self.inner.reads.set(reads).is_err() {
+            tracing::warn!("read settings were already fixed; the later ones are ignored");
+        }
+    }
+
+    /// The operator's read settings ([`Reads::default`] unless [`AppState::set_reads`] came first).
+    #[must_use]
+    pub fn reads(&self) -> &Reads {
+        self.inner.reads.get_or_init(Reads::default)
     }
 }
 

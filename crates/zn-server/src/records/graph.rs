@@ -1,12 +1,17 @@
 //! A read as one statement (CLAUDE.md rule 17): the selection becomes one `query::Read`, with every
 //! `ref` joined under its target's read scope (an unreadable record comes back as `null`, its display
-//! beside it otherwise), `ref_many` and `children` nested and capped at the read's `related_limit`
-//! (at most [`super::RELATED_CAP`]), and the capped count beside the page. The answer becomes JSON
-//! records plus two side tables (`docs/decisions.md` 7.1 "The HTTP record API"):
+//! beside it otherwise), `ref_many` and `children` nested and cut at the read's `related_limit`, and
+//! the capped count beside the page. The answer becomes JSON records plus two side tables
+//! (`docs/decisions.md` 7.1 "The HTTP record API"), and the cursor of the next page:
 //!
 //! - `refs`: `{"<model id>": {"<id>": <display>}}`, the display of every record a returned reference
 //!   names; `null` for a model without a display field, so every referenced record is listed;
-//! - `more`: `{"<field>": [<record id>, ...]}`, the records whose related list was cut at the cap.
+//! - `more`: `{"<field>": {"<record id>": <cursor>}}`, the records whose related list was cut, each
+//!   with the cursor that continues it (`POST .../records/{id}/related/{field}`, `after`);
+//! - `next`: the cursor after the page's last row (`records/cursor.rs`).
+//!
+//! The sort keys of the page and of every related list are read with the rows (appended to the
+//! columns when not selected, never returned), so each cursor is built from the rows themselves.
 //!
 //! All the scopes in one statement come from one `Compiler`. The joins get their own aliases (`r1`,
 //! `n1`, ...), names the compiler never gives an `Exists` table, so a scope rebased onto one cannot
@@ -19,10 +24,11 @@ use zn_engine::compile::{Access, Compiler, ROOT_ALIAS, Scope};
 use zn_engine::manifest::FieldKind;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
-use zn_sql::Ident;
 use zn_sql::db::{Counted, Joined, NestedRows, ReadRows};
 use zn_sql::query::{Col, Cond, Dir, Nested, OrderBy, Read, RefJoin, Select, TableRef, Value};
+use zn_sql::{Ident, keyset};
 
+use super::cursor::Keys;
 use super::fields::{Selection, row_id};
 use super::values::to_json;
 use super::{ident, sys};
@@ -36,6 +42,8 @@ pub struct Found {
     pub refs: Map<String, Json>,
     pub more: Map<String, Json>,
     pub count: Option<Counted>,
+    /// The cursor of the next page, when the page may not be the last.
+    pub next: Option<String>,
 }
 
 /// The model a join reads.
@@ -60,7 +68,9 @@ pub struct Plan<'a> {
     pub read: Read,
     sel: Selection<'a>,
     refs: Vec<Target<'a>>,
-    nested: Vec<(&'a Field, Shape<'a>)>,
+    nested: Vec<(&'a Field, Shape<'a>, Keys)>,
+    /// The page's sort keys among the root columns.
+    keys: Keys,
 }
 
 /// Builds the joins and nested reads, with one compiler and unique aliases.
@@ -173,7 +183,7 @@ impl<'a> Builder<'a, '_> {
         &mut self,
         field: &'a Field,
         rows: Option<&Selection<'a>>,
-    ) -> Result<(Nested, Shape<'a>), ApiError> {
+    ) -> Result<(Nested, Shape<'a>, Keys), ApiError> {
         let Some(target) = field.target else {
             return Err(ApiError::internal(&format!("{} has no target", field.name)));
         };
@@ -183,13 +193,20 @@ impl<'a> Builder<'a, '_> {
         if let Storage::Link(table) = &field.storage {
             let target_col = at(&alias, &ident(LINK_TARGET)?);
             let (join, t) = self.join(target_col.clone(), target, true)?;
+            let mut columns = vec![target_col.clone()];
+            let keys = Keys::links(
+                model(self.reg, target)?,
+                &field.name,
+                &mut columns,
+                &target_col,
+            );
             return Ok((
                 Nested {
                     from: TableRef {
                         table: table.clone(),
                         alias: alias.clone(),
                     },
-                    columns: vec![target_col.clone()],
+                    columns,
                     join: (at(&alias, &ident(LINK_SOURCE)?), parent),
                     filter: Cond::True,
                     refs: vec![join],
@@ -201,6 +218,7 @@ impl<'a> Builder<'a, '_> {
                     cap: self.cap,
                 },
                 Shape::Links(t),
+                keys,
             ));
         }
         let FieldKind::Children { inverse, .. } = &field.kind else {
@@ -231,7 +249,7 @@ impl<'a> Builder<'a, '_> {
                 nulls_first: false,
             }],
         };
-        let (columns, refs, shape) = match rows {
+        let (mut columns, refs, shape) = match rows {
             Some(sel) => {
                 let columns: Vec<Col> = sel.columns.iter().map(|c| at(&alias, &c.column)).collect();
                 let mut refs = Vec::with_capacity(sel.refs.len());
@@ -245,6 +263,7 @@ impl<'a> Builder<'a, '_> {
             }
             None => (vec![at(&alias, &ident("id")?)], vec![], Shape::Ids),
         };
+        let keys = Keys::of(m, Some(&field.name), &mut columns, &order)?;
         Ok((
             Nested {
                 from: TableRef {
@@ -259,12 +278,14 @@ impl<'a> Builder<'a, '_> {
                 cap: self.cap,
             },
             shape,
+            keys,
         ))
     }
 }
 
-/// The one statement for `sel` over the rows of `root`, with the count when `count` is set and at
-/// most `cap` related rows per record and nested field (the caller's `related_limit`).
+/// The one statement for `sel` over the rows of `root` of `root_model`, with at most `cap` related
+/// rows per record and nested field (the caller's `related_limit`); no count (a caller that wants
+/// one sets `read.count`).
 ///
 /// # Errors
 /// Compile errors of a related model's scope or order; internal errors for a broken registry.
@@ -272,11 +293,12 @@ pub fn plan<'a>(
     reg: &'a Registry,
     caller: &Caller,
     compiler: &mut Compiler<'a>,
+    root_model: &Model,
     sel: Selection<'a>,
-    root: Select,
-    count: Option<u32>,
+    mut root: Select,
     cap: u32,
 ) -> Result<Plan<'a>, ApiError> {
+    let keys = Keys::of(root_model, None, &mut root.columns, &root.order)?;
     let mut b = Builder {
         reg,
         caller,
@@ -295,20 +317,21 @@ pub fn plan<'a>(
     let mut nested = Vec::with_capacity(sel.related.len());
     let mut shapes = Vec::with_capacity(sel.related.len());
     for r in &sel.related {
-        let (n, shape) = b.nested(r.field, r.rows.as_ref())?;
+        let (n, shape, keys) = b.nested(r.field, r.rows.as_ref())?;
         nested.push(n);
-        shapes.push((r.field, shape));
+        shapes.push((r.field, shape, keys));
     }
     Ok(Plan {
         read: Read {
             root,
             refs: joins,
             nested,
-            count,
+            count: None,
         },
         sel,
         refs,
         nested: shapes,
+        keys,
     })
 }
 
@@ -370,28 +393,37 @@ fn related(
 }
 
 impl Plan<'_> {
-    /// The answer as records and side tables.
-    #[must_use]
-    pub fn answer(&self, found: ReadRows) -> Found {
+    /// The answer as records and side tables. `page`: the rows the page may hold when a next page
+    /// may follow (a search, a read cut below its ids); a page that comes back full then carries
+    /// `next`, the cursor after its last row (the page after the last full one may be empty).
+    ///
+    /// # Errors
+    /// Internal, for a row without its sort keys (never sent: the read selects them).
+    pub fn answer(&self, found: ReadRows, page: Option<u32>) -> Result<Found, ApiError> {
         let mut out = Found {
             count: found.count,
             ..Found::default()
         };
+        let full = page.is_some_and(|n| n > 0 && usize::try_from(n).ok() == Some(found.rows.len()));
+        if full && let Some(row) = found.rows.last() {
+            out.next = Some(self.keys.after(&row.columns)?);
+        }
         for row in found.rows {
             let id = row_id(&row.columns);
             let mut record = object(&self.sel, row.columns, &row.refs, &self.refs, &mut out.refs);
-            for ((r, (field, shape)), n) in
+            for ((r, (field, shape, keys)), n) in
                 self.sel.related.iter().zip(&self.nested).zip(row.nested)
             {
                 if n.more
                     && let Some(id) = id
                 {
-                    let ids = out
+                    let cursor = continuing(keys, &n)?;
+                    let cut = out
                         .more
                         .entry(field.name.clone())
-                        .or_insert_with(|| Json::Array(Vec::new()));
-                    if let Json::Array(ids) = ids {
-                        ids.push(Json::from(id));
+                        .or_insert_with(|| Json::Object(Map::new()));
+                    if let Json::Object(cut) = cut {
+                        cut.insert(id.to_string(), Json::String(cursor));
                     }
                 }
                 record.insert(
@@ -401,6 +433,82 @@ impl Plan<'_> {
             }
             out.records.push(Json::Object(record));
         }
-        out
+        Ok(out)
     }
+
+    /// Starts the page after the row `cursor` names (`after` of a search or read): the rows past it
+    /// in the page's order, beside the scope and filter (`zn_sql::keyset`).
+    ///
+    /// # Errors
+    /// `400 ZN-H457` for a cursor of another model or order, longer than `max_bytes`
+    /// (`ZN_CURSOR_MAX_BYTES`), or with keys that do not parse.
+    pub fn after(&mut self, cursor: &str, max_bytes: usize) -> Result<(), ApiError> {
+        if let Some(values) = self.keys.spec.decode(cursor, max_bytes)? {
+            let past = keyset(&self.read.root.order, &values, &self.keys.nullable);
+            let filter = std::mem::replace(&mut self.read.root.filter, Cond::True);
+            self.read.root.filter = Cond::And(vec![filter, past]);
+        }
+        Ok(())
+    }
+
+    /// Starts related list `index` after the row `cursor` names (`after` of a page of one list).
+    ///
+    /// # Errors
+    /// As [`Plan::after`]; internal for an index past the lists.
+    pub fn after_related(
+        &mut self,
+        index: usize,
+        cursor: &str,
+        max_bytes: usize,
+    ) -> Result<(), ApiError> {
+        let (Some((_, _, keys)), Some(n)) =
+            (self.nested.get(index), self.read.nested.get_mut(index))
+        else {
+            return Err(ApiError::internal("related list index past the read"));
+        };
+        if let Some(values) = keys.spec.decode(cursor, max_bytes)? {
+            let past = keyset(&n.order, &values, &keys.nullable);
+            let filter = std::mem::replace(&mut n.filter, Cond::True);
+            n.filter = Cond::And(vec![filter, past]);
+        }
+        Ok(())
+    }
+
+    /// A page of the first related list of the first record: the list as the record would hold it,
+    /// the `refs` side table, and the cursor of the next page when the list goes on. `None` when the
+    /// record is not there (missing or unreadable, which look the same).
+    ///
+    /// # Errors
+    /// As [`Plan::answer`].
+    pub fn list(&self, found: ReadRows) -> Result<Option<Page>, ApiError> {
+        let Some(row) = found.rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let (Some(n), Some((r, (_, shape, keys)))) = (
+            row.nested.into_iter().next(),
+            self.sel.related.first().zip(self.nested.first()),
+        ) else {
+            return Ok(None);
+        };
+        let next = if n.more {
+            Some(continuing(keys, &n)?)
+        } else {
+            None
+        };
+        let mut refs = Map::new();
+        let list = related(shape, r.rows.as_ref(), n, &mut refs);
+        Ok(Some((list, refs, next)))
+    }
+}
+
+/// One page of a related list: the list, its `refs` side table, and the next page's cursor.
+pub type Page = (Json, Map<String, Json>, Option<String>);
+
+/// The cursor that continues a related list after its last row shown (from its start when none
+/// was).
+fn continuing(keys: &Keys, n: &NestedRows) -> Result<String, ApiError> {
+    n.rows.last().map_or_else(
+        || Ok(keys.spec.encode(None)),
+        |row| keys.after(&row.columns),
+    )
 }

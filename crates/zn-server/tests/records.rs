@@ -315,17 +315,22 @@ fn counts_stop_at_the_cap_unless_exact_and_slow_requests_time_out() -> Result {
             )
             .await?;
         assert_eq!(body["records"].as_array().map(Vec::len), Some(10000));
-        // A limit above the most rows one page holds is refused, never cut to it.
-        for (verb, body) in [
-            ("search", json!({"limit": 10001, "fields": []})),
-            ("group", json!({"limit": 10001, "group_by": ["name"]})),
+        // A limit above the most rows one page holds is a full page and a cursor, never refused.
+        for (verb, body, list) in [
+            ("search", json!({"limit": 10001, "fields": []}), "records"),
+            (
+                "group",
+                json!({"limit": 10001, "group_by": ["name"]}),
+                "groups",
+            ),
         ] {
-            let answer = fast.post(ACME, USER, "demo:tag", verb, &body).await?;
+            let (status, page) = fast.post(ACME, USER, "demo:tag", verb, &body).await?;
             assert_eq!(
-                err(&answer),
-                (StatusCode::BAD_REQUEST, "ZN-H402", Some("/limit")),
+                (status, page[list].as_array().map(Vec::len)),
+                (StatusCode::OK, Some(10000)),
                 "{verb}"
             );
+            assert!(page["next"].is_string(), "{verb}");
         }
         let (status, body) = fast
             .post(
@@ -464,7 +469,11 @@ fn a_read_answers_display_names_child_rows_and_the_cut() -> Result {
         let first = &body["records"][0]["notes"][0];
         assert_eq!((&first["text"], &first["item"]), (&json!("n1"), &json!(id)));
         assert!(first["id"].is_i64() && first["version"] == 1, "{first}");
-        assert_eq!(body["more"], json!({"notes": [id]}));
+        assert!(
+            body["more"]["notes"][id.to_string()].is_string(),
+            "{}",
+            body["more"]
+        );
         // The ids alone are cut the same way.
         let (_, body) = s
             .post(
@@ -479,7 +488,11 @@ fn a_read_answers_display_names_child_rows_and_the_cut() -> Result {
             body["records"][0]["notes"].as_array().map_or(0, Vec::len),
             1000
         );
-        assert_eq!(body["more"], json!({"notes": [id]}));
+        assert!(
+            body["more"]["notes"][id.to_string()].is_string(),
+            "{}",
+            body["more"]
+        );
         // A sub-field must be a stored field of the child.
         let answer = s
             .post(

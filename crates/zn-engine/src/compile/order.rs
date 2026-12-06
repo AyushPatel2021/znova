@@ -223,6 +223,7 @@ mod tests {
             tenant: 1,
             today: Date::UNIX_EPOCH,
             utc_offset_minutes: 0,
+            inline_companies: crate::compile::INLINE_COMPANIES,
         };
         let roles = reg.role_set(["sales:user"]);
         let mut c = Compiler::new(&reg, &ctx);
@@ -268,6 +269,7 @@ mod tests {
             tenant: 1,
             today: Date::UNIX_EPOCH,
             utc_offset_minutes: 0,
+            inline_companies: crate::compile::INLINE_COMPANIES,
         };
         let roles = reg.role_set(["sales:manager"]);
         let mut c = Compiler::new(&reg, &ctx);

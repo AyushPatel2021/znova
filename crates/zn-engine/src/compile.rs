@@ -67,7 +67,14 @@ pub struct Ctx {
     pub(crate) today: Date,
     /// The user's offset from UTC on `today`, for `$date` compared with a datetime (local midnight).
     pub(crate) utc_offset_minutes: i16,
+    /// Above this many `companies`, a caller with a user compiles `$ctx companies` to a membership
+    /// `EXISTS` on the principal's company links instead of one bound array
+    /// ([`Ctx::with_inline_companies`], [`INLINE_COMPANIES`] by default).
+    pub(crate) inline_companies: usize,
 }
+
+/// [`Ctx::with_inline_companies`] by default: up to this many companies are bound as one array.
+pub const INLINE_COMPANIES: usize = 1000;
 
 /// Most groups and conditions one caller filter may hold.
 pub const MAX_FILTER_NODES: usize = 200;
@@ -263,6 +270,7 @@ impl Ctx {
             tenant,
             today,
             utc_offset_minutes: 0,
+            inline_companies: INLINE_COMPANIES,
         })
     }
 
@@ -290,6 +298,7 @@ impl Ctx {
             tenant,
             today,
             utc_offset_minutes,
+            inline_companies: INLINE_COMPANIES,
         })
     }
 
@@ -327,5 +336,22 @@ impl Ctx {
     #[must_use]
     pub fn utc_offset_minutes(&self) -> i16 {
         self.utc_offset_minutes
+    }
+
+    /// The same caller with `$ctx companies` bound as one array only up to `max` companies; above it
+    /// a caller with a user compiles `in` / `not_in $ctx companies` to a membership `EXISTS` on the
+    /// principal's company links (`docs/decisions.md` 7.1, no cap on a user's companies). The rows
+    /// are the same: the principal's companies are exactly those links (the array as read up to the
+    /// principal cache's bound before, the links as they are now). A run as a role keeps the array.
+    #[must_use]
+    pub fn with_inline_companies(mut self, max: usize) -> Ctx {
+        self.inline_companies = max;
+        self
+    }
+
+    /// Whether `$ctx companies` compiles to the membership `EXISTS` for this caller.
+    #[must_use]
+    pub fn companies_linked(&self) -> bool {
+        self.user.is_some() && self.companies.len() > self.inline_companies
     }
 }

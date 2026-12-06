@@ -23,6 +23,7 @@ mod tls;
 
 // Appended at the end of the list; the blank line keeps rustfmt from sorting it in.
 mod budget;
+pub mod keyset;
 
 pub use db::{
     CommitWatch, Db, DbConfig, Lane, LaneStat, LaneStats, Limits, Opening, PoolRole, Row, Tx,
@@ -30,4 +31,5 @@ pub use db::{
 };
 pub use error::{DbError, RenderError, TlsError};
 pub use ident::{Ident, IdentError};
+pub use keyset::keyset;
 pub use render::{TENANT_POLICY_EXPR, TENANT_SETTING};

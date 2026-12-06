@@ -564,7 +564,8 @@ only wake a worker sooner.
   owner, 2026-12-05, NS 4), and a restore epoch bumped by
   the restore runbook makes every external projection and client cache rebuild after a point-in-time
   restore (which rewinds transaction ids).
-- Counts are capped ("10,000+") unless the caller asks for an exact count.
+- Counts are capped ("10,000+") unless the caller asks for an exact count, which is always
+  reachable and has no cap (section 3 "No data caps").
 - Money is a decimal type end to end (PG `numeric`, `rust_decimal`, our own TS decimal), sent as strings.
 - SQL identifiers are `[a-z_][a-z0-9_]*`, at most 63 bytes, and always rendered double-quoted, so
   reserved words (`order`, `user`, `group`, `check`, `default`) are valid table and column names. The
@@ -590,37 +591,88 @@ only wake a worker sooner.
   Changing a record's links needs only its update scope, which the caller checks first.
 - Values travel as text parameters with explicit casts (`$2::numeric`); results come back binary and
   decode to the same strings for `numeric`, `date` (`YYYY-MM-DD`) and `timestamptz` (RFC 3339, UTC).
-- Answer budget, static part (2026-12-04, audit2 A1, CLAUDE.md rule 18): one read answer holds at
-  most `zn_sql::query::MAX_ANSWER_CELLS` = 250,000 values, about 4-8 MB of JSON. `Read::cells` counts
-  them from the plan as the statement sends them: per root row its columns, two per `ref` (id and
-  display, an upper bound), one per nested array and per nested field `cap + 1` rows (one past the
-  cap is read to learn the list was cut) of their columns and refs, and two more with a count (the
-  count and the page marker); times the page (`limit`, or the ids a point read lists at the top of
-  its filter; at least one row with a count, since an empty page still sends one); saturating, so it
-  only errs large, and a read without a limit or ids is refused as unbounded. A live test
-  (`zn-sql/tests/reads.rs`) decodes a page whose every list is cut and finds exactly that count.
-  `Db::read` and `Tx::read` check it first (`ZN-S332`, before the tenant check), so every `Read`
-  holds it whichever channel sends it, and a refusal sends nothing (`roundtrips.rs`: budget
-  `0 / 0`). `Select` and `Aggregate` are not budgeted there; their callers bound them (status lists
-  the ones still unbounded). The record API answers it
-  `422 ZN-H450` with `limits {cells, asked, limit?, related_limit?}`: the largest `limit` with these
-  fields (on `read`, the most ids to send) and the largest uniform `related_limit` with this page, each found by halving over the same
-  `Read::cells`, so following either one fits; one that cannot fit is left out. Default selection
-  (owner question 2, the recommended default, accepted by the lead for now): `search` and `read`
-  without `fields` return the stored columns only, `ref_many` (like `children`) only when named;
-  `GET .../records/{id}` and a write's answer keep `ref_many`. `related_limit` (body key on `search`
-  and `read`, query parameter on `GET .../records/{id}`, the only one it takes) caps related rows per
-  record and nested field, 1 to 1,000 (`400 ZN-H402` outside): 50 by default on `search`/`read`
-  (`RELATED_LIMIT_MANY`), 1,000 on one record (`RELATED_LIMIT_ONE` = `RELATED_CAP` = `MAX_IDS`, so a
-  list read back whole can be written back whole); a list cut there is named in `more` and the rest
-  is read with a keyset search on the related model. A `limit` above 10,000 on `search` or `group`
-  is refused (`400 ZN-H402` at `/limit`), never cut to it. `group` answers at most `limit` x
-  (`group_by` + measures) = 10,000 x 16 = 160,000 values, within the budget by a constant assertion. Every
-  route states its worst-case cells in `crates/zn-server/tests/roundtrips.rs` (`CELLS`), and
-  `every_route_has_a_budget` fails a route without one. Reason: one signed-in user could make one
-  search build gigabytes (10,000 rows x every `ref_many` x 1,000 related rows). The byte budget,
-  streaming and memory in flight are the dynamic part (C5b). H450-H459 are the answers-and-limits
-  block (owner question 6, the recommended default, accepted by the lead for now).
+- No data caps: pages within the answer budget (2026-12-05, applies CLAUDE.md rule 18 "Data is never
+  capped" to the record API; replaces the refusals of 2026-12-04). Reason (owner, 2026-12-05): a list,
+  search, relation or company set must work at any size, so a read answers a page and says how it
+  goes on; only one answer's size is bounded, by the operator.
+  - Settings (operator, `zn_server::config::Config`): `ZN_ANSWER_CELLS` (250,000, 1,000 to 2,500,000 until answers stream, C5b: one answer is built
+    whole in memory;
+    `zn_sql::DbConfig::answer_cells`, `Db::answer_cells`), `ZN_PAGE_MAX` (10,000, at most the
+    renderer's `MAX_LIMIT`), `ZN_RELATED_PAGE_MAX` (1,000), `ZN_COMPANIES_INLINE` (1,000; section
+    7.1), `ZN_CURSOR_MAX_BYTES` (65,536, 1,024 to 1,048,576: one `after` cursor, refused before it
+    is decoded). The defaults are `MAX_ANSWER_CELLS`, `records::PAGE_MAX`, `RELATED_PAGE_MAX`,
+    `zn_engine::compile::INLINE_COMPANIES` and `records::CURSOR_MAX_BYTES`.
+  - The answer budget: `Read::cells` counts the values a read's answer can hold, from the plan as the
+    statement sends them: per root row its columns (sort keys included), two per `ref` (id and
+    display, an upper bound), one per nested array and per nested field `cap + 1` rows (one past the
+    cap is read to learn the list was cut) of their columns and refs, and two more with a count (the
+    count and the page marker); times the page (`limit`, or the ids a point read lists at the top of
+    its filter; at least one row with a count); saturating, so it only errs large, and a read without
+    a limit or ids counts as unbounded. A live test (`zn-sql/tests/reads.rs`) decodes a page whose
+    every list is cut and finds exactly that count. `Db::read` and `Tx::read` refuse a read above
+    the pool's bound first (`ZN-S332`, nothing sent): a net for a caller that forgot to cut, never
+    reached by the record API. `Select` and `Aggregate` are not budgeted there; their callers bound
+    them (status lists the ones still unbounded).
+  - The cut (`crates/zn-server/src/records/page.rs`, no statement sent to decide it): `limit` above
+    `ZN_PAGE_MAX` is that many; a page whose answer is over `ZN_ANSWER_CELLS` keeps its related caps
+    and gets the largest page that fits, and when one row is already over, every related list is cut
+    to the largest uniform cap (down to 0) that fits one row, then the page is fitted again. Only a
+    record too wide with every list at 0 is refused, `422 ZN-H450` (fewer fields, or the operator
+    raises `ZN_ANSWER_CELLS`); a page of one related list keeps at least one row. `group` pages the
+    same way: `limit` x (`group_by` + measures) cut to the budget, at least one group.
+  - Continuations, all keyset (no `offset` to walk): `search`, `read` (sent again with the same ids)
+    and `group` answer `next`, the cursor after the page's last row (groups: their keys), when the
+    page came back full (`null` otherwise; the page after the last full one may be empty), and take it
+    back as `after` (with `offset` refused at `/offset`; with `count` the count is of the rows from the
+    cursor on). Every related list cut, by `related_limit` or by the budget, is named in `more`:
+    `{"<field>": {"<record id>": <cursor>}}`, and `POST .../records/{id}/related/{field}` with
+    `{fields?, limit?, after?}` pages one list from that cursor at any depth (one statement: the
+    record under its read scope with the one list nested, the keyset inside the list's filter).
+    `related_limit` above `ZN_RELATED_PAGE_MAX` lists that many, 0 lists none; a write's answer
+    carries `more` beside `record`. The keyset condition is `zn_sql::keyset` over the
+    order the compiler gives (each term asc or desc with nulls last, ending in `id`; a link list by
+    target, a group by its keys): for some term, the earlier ones equal and this one after the value
+    (`>` or `<`, or null, which sorts last; nothing is after a null). Only a column that may hold
+    nulls gets the `IS NULL` arm (a field that is not required, `created_by`, `updated_by`); when the
+    leading column never holds nulls the whole condition is also bounded by `c1 >= v1` (`<=`
+    descending), so an index on the order starts a deep page at the cursor (`zn-sql/tests/plans.rs`
+    proves it with `EXPLAIN` on page 7,001 of 50,000 rows). A nullable leading key has no such range
+    (a row comparison cannot hold its nulls): its deep pages filter in index order until the ordered
+    index of `order-index` and a split scan land. The sort keys not selected are
+    read with the rows (appended columns, never returned) so each cursor comes from the rows.
+  - What keyset paging gives under concurrent change: each page is its own statement over the live
+    table, so a walk is not one snapshot. While no row the walk covers changes, following `next` to
+    the end returns every row exactly once, in order (the tests prove it on real sorts: descending,
+    mixed, ties, nulls, microsecond datetimes and decimals). Under concurrent change it guarantees
+    only this: no row is returned twice unless its sort key moved past the cursor between pages, and
+    no row that existed for the whole walk with an unchanged key is missed; a row inserted or moved
+    before the cursor is not seen, a row deleted before it is read is not returned, a row moved from
+    before the cursor to after it is returned twice. A consistent full walk (an export) reads one
+    snapshot in one job.
+  - Lists cut on one record (`GET .../records/{id}`, a write's answer) hold at least `MAX_IDS`
+    (1,000) related rows even when `ZN_RELATED_PAGE_MAX` is lower, until the `ref_many` write takes a
+    delta form (window 2 `waves`): a list read whole can then be written back whole. A list named in
+    `more` was cut: never write it back as the whole set, that would drop the rest.
+  - The cursor (`records/cursor.rs`): base64url of `{"m": model, "f": related field or null, "o":
+    sort fields with `-` for descending, "k": the last row's keys in the record API's JSON form, or
+    null to start}`. It is not signed, on purpose: the caller's scope and filter apply to every page
+    whatever the cursor says, and the keys are values of fields the caller may sort on (sorting needs
+    read permission), so a made-up cursor only moves where a page starts and reads nothing a filter
+    could not. A cursor of another model, list or order, or with keys that do not parse for their
+    fields, is `400 ZN-H457`; one reused with another filter is not refused (its pages still hold
+    only rows of that filter). No anchor-row lookup (an id-only cursor would reveal the order value
+    of a row the caller cannot read, and break when the row is gone). base64 is wrapped by zn-auth
+    only, so the 30-line codec is our own.
+  - Default selection (owner question 2, the recommended default, accepted by the lead for now):
+    `search` and `read` without `fields` return the stored columns only, `ref_many` (like `children`)
+    only when named; `GET .../records/{id}` and a write's answer keep `ref_many`. `related_limit` is
+    50 by default on `search`/`read` (`RELATED_LIMIT_MANY`) and `ZN_RELATED_PAGE_MAX` on one record.
+  - Every route states its worst-case cells in `crates/zn-server/tests/roundtrips.rs` (`CELLS`) and
+    its statements; a page cut to the budget and a page after a cursor are one statement, a bad cursor
+    sends none. Counts: the capped count stops at 10,000 ("10,000+") and `count {exact: true}` is one
+    `count(*)` with no cap, so an exact count is always reachable. The byte budget, streaming and
+    memory in flight are the dynamic part (C5b). H450-H459 are the answers-and-limits block (owner
+    question 6, the recommended default, accepted by the lead for now).
 
 ## 4. Modules, views and UI
 
@@ -1342,6 +1394,23 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   names only, never abbreviations or POSIX rules), cached per name until the next quarter hour of
   UTC (offsets change only at transitions); the caller's `Ctx` takes its `today` and UTC offset from
   it. Reason: no time-zone dependency, and Postgres already ships the data the server would need.
+- **No cap on a user's companies** (owner, 2026-12-05, question 19 answered "no cap"): a user may
+  belong to any number of companies; nothing refuses or cuts the set (the 1,000-company cap and
+  `ZN-A530`/`A531` once proposed for `shares` are dropped). The reader still loads the user's
+  links whole (the principal's `companies`, which `Ctx::for_user` checks the current company
+  against). Up to `ZN_COMPANIES_INLINE` (1,000 by default, `Ctx::with_inline_companies`) companies,
+  `in` / `not_in` `$ctx companies` binds them as one `int8[]` parameter, as before; above it, for a
+  caller with a user, it compiles to `EXISTS (SELECT 1 FROM <the principal's companies link table>
+  m WHERE m.source = $ctx user AND m.target = <column>)` (`not_in`: `NOT EXISTS ... OR column IS
+  NULL`, the same two-valued shape), one primary-key probe per row, so a statement whose scopes
+  name `$ctx companies` several times no longer binds the whole set each time. The rows are the
+  same: the principal's companies are exactly those links (the array as read, up to the principal
+  cache's bound; the links as they are now, so a removed company takes effect at once). A run as a
+  role keeps the array (no user; `f6-fold` turns it into `IS NOT NULL`). Proven by
+  `zn-engine/tests/modules.rs` (`many_companies_compile_to_a_membership_exists`) and
+  `zn-server/tests/principal.rs` (5,001 companies: sign-in, the contacts their rule grants, a
+  company joined later). Follow-ups (status): `/auth/me` and logic `params.companies` still carry
+  the whole set.
 - **Who may write the principal:** `roles`, `companies`, `active` and `login` grant access, so the
   module that declares the principal grants update on its model to administrator roles only, and keeps
   data users edit about themselves (preferences, dock, widgets) in a separate model they own. A
@@ -1408,11 +1477,12 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   as `null`, as before. The answers carry two side tables beside `records` / `record`: `refs`,
   `{"<model id>": {"<id>": <display>}}`, the display value of every record a returned reference
   names, `null` for a model without a stored, non-secret `display` field (owner, 2026-11-28: every
-  referenced record is listed; a client labels a `null` by id), and `more`, `{"<field>": [<record
-  id>, ...]}`, the records whose `children` or `ref_many` list was cut at the read's `related_limit`
-  (at most 1,000, `RELATED_CAP`, equal to the most ids one write may list, so a `ref_many` list read
-  back whole can be written back whole; section 3 "Answer budget"); both always present, possibly
-  empty. In `fields`,
+  referenced record is listed; a client labels a `null` by id), and `more`, `{"<field>": {"<record
+  id>": <cursor>}}`, the records whose `children` or `ref_many` list was cut (at the read's
+  `related_limit`, at most `ZN_RELATED_PAGE_MAX`, or by the answer budget), each with the cursor
+  that continues the list through `POST .../records/{id}/related/{field}` (section 3 "No data
+  caps"); both always present, possibly empty. Reads of many also answer `next` (changed
+  2026-12-05). In `fields`,
   `<children>.<field>` (`lines.quantity`) asks for the child rows themselves: each an object with its
   system fields and the stored fields named, its references joined like the root's, in the child
   model's order; without a sub-field a `children` field still reads as ids (`400 ZN-H407` for a
