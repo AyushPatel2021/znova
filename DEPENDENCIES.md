@@ -64,3 +64,7 @@ Each time a version younger than the 7-day cooldown was taken, with the owner's 
   0.2.19 (published 2026-12-02) fixes an unsoundness (`project_replace` and `PinnedDrop` accepted together,
   which can break the drop guarantee: taiki-e/pin-project-lite#100); every earlier version was yanked, so
   cargo-deny refused the old lock entry. Only this crate changed in `Cargo.lock`.
+- **serde_json 1.0.154 -> 1.0.157** (2026-12-08, direct). 1.0.157 (published 2026-12-07) fixes RUSTSEC-2026-0649
+  (deserializing a `RawValue` from a map skipped JSON validation) and RUSTSEC-2026-0650 (parsing a `Value` from
+  untrusted input could overflow the stack); the server parses request bodies with it. Only this crate changed in
+  `Cargo.lock`.
