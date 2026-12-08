@@ -298,7 +298,8 @@ pub fn spec_frames_map_to_sources<E: LogicEngine>(engine: &E) {
     let runtime = include_str!("../../../../packages/sdk/src/records.ts");
     let call_line = runtime
         .lines()
-        .position(|l| l.contains("return dec.mul(a, b,"))
+        // The one line of the evaluator that calls the library's mul, whatever its arguments.
+        .position(|l| l.contains("dec.mul("))
         .expect("the call");
     assert_eq!(caller.line as usize, call_line + 1, "{error:?}");
 }

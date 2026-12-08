@@ -157,7 +157,10 @@ Enforced now:
   of scope are paths built by a macro and `Self::new` inside an `impl ... for DbConfig` (an
   extension trait on the foreign type). Pools come from
   `DbConfig::requests|jobs|install` or a literal, connections from `connect_with`, so a lane without
-  server-side bounds cannot be added unnoticed; decisions 8).
+  server-side bounds cannot be added unnoticed; decisions 8), and the formula vectors
+  (`spec/vectors/formula.json` is byte for byte what `tools/formula_vectors.py` writes, both read from the
+  index; `packages/sdk/test/formula-vectors.test.ts` checks the same and runs every vector through
+  `@znova/sdk/decimal` and the bundle's formula evaluator).
 - Modules (CI): every module in `modules/` builds with `zn-build --frozen` and matches its committed
   `dist/`; `zn check` passes over all of them (`crates/zn-engine/tests/modules.rs`, and through the
   `zn` CLI in `crates/zn-cli/tests/modules.rs`), and so does `zn test` (every module's model, lib and logic tests in
@@ -213,6 +216,7 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_COMPANIES_INLINE 1000,
                                                  ZN_CURSOR_MAX_BYTES 65536)
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
+python3 tools/formula_vectors.py                 regenerate spec/vectors/formula.json (--stdout: print)
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
                                                  tenant create|token, serve (zn help;
                                                  docs/structure.md section 7)

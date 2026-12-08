@@ -231,6 +231,7 @@ const __znRecords = (() => {// Write per record, run per batch (decisions 4 "Mod
 
                                                                                                                                
                                                 
+                                             
 
 /** The kinds of decisions 2.1; `file` never reaches logic. */
                   
@@ -264,9 +265,9 @@ const __znRecords = (() => {// Write per record, run per batch (decisions 4 "Mod
                           
                                     
                                     
-                                                   
-                                                   
-                                          
+                                                                    
+                                                                    
+                                                           
                                          
  
 
@@ -575,7 +576,7 @@ function read(row                         , path        )          {
   if (ast.op === "round") {
     const [x] = ast.args;
     const v = evaluate(x, row, dec);
-    return v === null ? null : dec.round(v, ast.scale);
+    return v === null ? null : dec.round(v, ast.scale, ast.mode ?? "half_up");
   }
   const [x, y] = ast.args;
   const a = evaluate(x, row, dec);
@@ -587,9 +588,9 @@ function read(row                         , path        )          {
     case "sub":
       return dec.sub(a, b);
     case "mul":
-      return dec.mul(a, b, ast.scale ?? scaleOf(a) + scaleOf(b));
+      return "scale" in ast ? dec.mul(a, b, ast.scale, ast.mode ?? "half_up") : dec.mul(a, b, scaleOf(a) + scaleOf(b));
     default:
-      return /^-?0(?:\.0*)?$/.test(b) ? null : dec.div(a, b, ast.scale);
+      return /^-?0(?:\.0*)?$/.test(b) ? null : dec.div(a, b, ast.scale, ast.mode ?? "half_up");
   }
 }
 

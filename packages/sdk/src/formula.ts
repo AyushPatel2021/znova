@@ -6,11 +6,17 @@
 //   amount: { formula: (l) => l.quantity.times(l.price, 2) },
 //   total:  { formula: (o) => o.lines.sum((l) => l.amount).round(2) },
 //
-// Decimal arithmetic only, exact like `@znova/sdk/decimal`: `plus`, `minus`, `times` (exact, or rounded
+// Decimal arithmetic only, exact like `@znova/sdk/decimal`: `plus`, `minus`, `times` (exact, or cut
 // to a scale), `div` (to a scale), `round`; `sum` over a relation skips records without a value and is
-// 0 for none. Any operand without a value makes the result empty.
+// 0 for none. Any operand without a value makes the result empty, a zero divisor too. A cut to a scale
+// takes a rounding mode (`Rounding`, default `half_up`), recorded only when it is not the default:
+//
+//   net: { formula: (l) => l.amount.times(l.rate, 2, "half_even") },
+//
+// One exact specification for every evaluator: spec/vectors/formula.json (tools/formula_vectors.py).
 
 import type { Spec } from "./chain.ts";
+import type { Rounding } from "./decimal.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 import { type Closure, isClosure, type Recorder } from "./interpret.ts";
 import { frozen, interpreted, parseRecorded, refusePrimitive } from "./paths.ts";
@@ -25,9 +31,10 @@ export type FormulaJson =
   | { readonly field: string }
   | { readonly value: string }
   | { readonly op: "add" | "sub"; readonly args: readonly [FormulaJson, FormulaJson] }
-  | { readonly op: "mul"; readonly args: readonly [FormulaJson, FormulaJson]; readonly scale?: number }
-  | { readonly op: "div"; readonly args: readonly [FormulaJson, FormulaJson]; readonly scale: number }
-  | { readonly op: "round"; readonly args: readonly [FormulaJson]; readonly scale: number }
+  | { readonly op: "mul"; readonly args: readonly [FormulaJson, FormulaJson] }
+  | { readonly op: "mul"; readonly args: readonly [FormulaJson, FormulaJson]; readonly scale: number; readonly mode?: Rounding }
+  | { readonly op: "div"; readonly args: readonly [FormulaJson, FormulaJson]; readonly scale: number; readonly mode?: Rounding }
+  | { readonly op: "round"; readonly args: readonly [FormulaJson]; readonly scale: number; readonly mode?: Rounding }
   | { readonly op: "sum"; readonly path: string; readonly of: FormulaJson };
 
 /** A decimal literal (`"0.5"`) or a whole number. */
@@ -77,20 +84,24 @@ export class Num {
     return num({ op: "sub", args: [own(this, "minus").ast, operand(other)] });
   }
 
-  /** Exact, or rounded half away from zero to `scale` digits. */
-  times(other: Num | Literal, scale?: number): Num {
+  /** Exact, or the exact product cut to `scale` digits by `mode` (default `half_up`, half away from zero). */
+  times(other: Num | Literal, scale?: number, mode?: Rounding): Num {
     const args: [FormulaJson, FormulaJson] = [own(this, "times").ast, operand(other)];
-    return num(scale === undefined ? { op: "mul", args } : { op: "mul", args, scale: checkScale(scale) });
+    if (scale === undefined) {
+      if (mode !== undefined) throw new DefinitionError(`times() has the rounding mode ${printed(mode)} but no scale: an exact product is never cut`, 'give the scale first: o.quantity.times(o.price, 2, "half_even")', CODES.authoring);
+      return num({ op: "mul", args });
+    }
+    return num({ op: "mul", args, scale: checkScale(scale), ...checkMode(mode) });
   }
 
-  /** Rounded half away from zero to `scale` digits; division by zero empties the result. */
-  div(other: Num | Literal, scale: number): Num {
-    return num({ op: "div", args: [own(this, "div").ast, operand(other)], scale: checkScale(scale) });
+  /** The exact quotient cut to `scale` digits by `mode` (default `half_up`); a zero divisor empties the result. */
+  div(other: Num | Literal, scale: number, mode?: Rounding): Num {
+    return num({ op: "div", args: [own(this, "div").ast, operand(other)], scale: checkScale(scale), ...checkMode(mode) });
   }
 
-  /** Half away from zero to `scale` digits. */
-  round(scale: number): Num {
-    return num({ op: "round", args: [own(this, "round").ast], scale: checkScale(scale) });
+  /** `scale` digits: padded with zeros, or cut by `mode` (default `half_up`). */
+  round(scale: number, mode?: Rounding): Num {
+    return num({ op: "round", args: [own(this, "round").ast], scale: checkScale(scale), ...checkMode(mode) });
   }
 
   /** A formula value is a recording: `a > b`, `a + b` and `${a}` throw instead of using "[object Object]". */
@@ -135,16 +146,34 @@ function operand(value: unknown): FormulaJson {
   throw new DefinitionError(`a formula operand is ${printed(value)}`, 'use a field, a decimal string such as "0.21" or a whole number', CODES.authoring);
 }
 
+/**
+ * The most decimals a formula may cut to (rule 18): the engine's expression scales are one byte
+ * (`zn_sql::query::Expr`), and a scale is written into the SQL text as a power of ten.
+ */
+export const MAX_FORMULA_SCALE = 255;
+
 function checkScale(scale: unknown): number {
-  if (typeof scale !== "number" || !P.isSafeInteger(scale) || scale < 0 || scale > 16383) {
-    throw new DefinitionError(`a formula scale is ${printed(scale)}`, "use a whole number of digits from 0", CODES.authoring);
+  if (typeof scale !== "number" || !P.isSafeInteger(scale) || scale < 0 || scale > MAX_FORMULA_SCALE) {
+    throw new DefinitionError(`a formula scale is ${printed(scale)}`, `use a whole number of digits from 0 to ${MAX_FORMULA_SCALE}`, CODES.authoring);
   }
   return scale;
 }
 
+/** The rounding modes of `@znova/sdk/decimal`, in its order. */
+export const ROUNDINGS: readonly Rounding[] = P.freeze(["half_up", "half_even", "down", "up", "floor", "ceiling"]);
+
+/** `{ mode }` for a mode other than the default `half_up`; nothing for the default, so manifests keep their bytes. */
+function checkMode(mode: unknown): { readonly mode?: Rounding } {
+  if (mode === undefined || mode === "half_up") return {};
+  if (typeof mode !== "string" || !ROUNDINGS.includes(mode as Rounding)) {
+    throw new DefinitionError(`a formula rounding mode is ${printed(mode)}`, `use one of ${ROUNDINGS.join(", ")}`, CODES.authoring);
+  }
+  return { mode: mode as Rounding };
+}
+
 /** A primitive as JSON; anything else by its type only (an object's own toString or toJSON is its code). */
 function printed(value: unknown): string {
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return JSON.stringify(value);
+  if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") return JSON.stringify(value);
   return `${typeof value === "object" || typeof value === "undefined" ? "an" : "a"} ${typeof value}`;
 }
 
@@ -188,6 +217,17 @@ function allPaths(ast: FormulaJson, prefix: string): string[] {
 
 const SUM_STEP = /^[a-z][a-z0-9_]*$/;
 
+/** How many arguments each formula method takes: one more is refused, never ignored (a mode would be lost). */
+const ARITY: ReadonlyMap<string, readonly [number, number]> = new Map([
+  ["plus", [1, 1]],
+  ["minus", [1, 1]],
+  ["times", [1, 3]],
+  ["div", [2, 3]],
+  ["round", [1, 2]],
+  ["sum", [1, 1]],
+]);
+const ARITY_FIX = 'plus(x), minus(x), times(x), times(x, scale), times(x, scale, mode), div(x, scale[, mode]), round(scale[, mode]), sum((row) => ...)';
+
 /** The record a formula lambda receives: what its parameter stands for. */
 const ROOT: object = P.freeze({ record: true });
 /** The field path of each formula value that is a field read (`o.lines`, `l.amount`); `""` is a `.sum()` row. */
@@ -217,6 +257,11 @@ function formulaRecorder(what: string, fields: readonly string[] | undefined): R
     },
     call(of, method, args) {
       if (!isNum(of)) return refuse(`calls .${method}() on ${of === ROOT ? "the record itself" : "a value"}`);
+      const [least, most] = ARITY.get(method) ?? [0, Infinity];
+      if (args.length < least || args.length > most) {
+        const takes = least === most ? `${least}` : `${least} to ${most}`;
+        throw new DefinitionError(`the formula of ${what} calls .${method}() with ${args.length} argument${args.length === 1 ? "" : "s"}; it takes ${takes}`, ARITY_FIX, CODES.authoring);
+      }
       if (method === "sum") {
         const path = fieldPaths.get(of);
         if (path === undefined) return refuse("calls .sum() on a computed value: sum a relation, o.lines.sum((l) => l.amount)");

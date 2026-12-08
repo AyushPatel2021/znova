@@ -6,7 +6,7 @@
 
 use super::models::{Walk, walk};
 use super::{Finding, code};
-use crate::manifest::{Arith, FieldKind, Formula, MAX_SCALE, OpNode, Records, Scale};
+use crate::manifest::{Arith, FieldKind, Formula, MAX_SCALE, OpNode, Records, Rounding, Scale};
 use crate::registry::{Field, Model, Registry};
 
 pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
@@ -79,6 +79,7 @@ fn formula_field(
         reg,
         viewer: module,
         errors: Vec::new(),
+        modes: Vec::new(),
     };
     nodes.node(model, formula, &at, 0);
     for (pointer, message) in nodes.errors {
@@ -86,6 +87,13 @@ fn formula_field(
             pointer,
             message,
             "use arithmetic on decimal, money and int fields, and sum over children or ref_many relations",
+        );
+    }
+    for (pointer, message) in nodes.modes {
+        findings.push(
+            Finding::error(code::FORMULA_MODE, module, pointer, message).fix(
+                "remove mode: only mul with a scale, div and round take one, and never half_up",
+            ),
         );
     }
 }
@@ -99,6 +107,8 @@ struct Nodes<'a> {
     /// The module whose formula it is: what it may see.
     viewer: &'a str,
     errors: Vec<(String, String)>,
+    /// A rounding `mode` on a node that cuts nothing (`ZN-E272`).
+    modes: Vec<(String, String)>,
 }
 
 impl Nodes<'_> {
@@ -187,6 +197,19 @@ impl Nodes<'_> {
                 format!("scale {s} is above {MAX_SCALE}"),
             )),
             _ => {}
+        }
+        // A mode only says how a cut to a scale rounds: add, sub and an exact mul cut nothing. The
+        // default is never written, so each formula has one form (the SDK leaves it out too).
+        if o.mode.is_some() && (o.op.scale() == Scale::None || o.scale.is_none()) {
+            self.modes.push((
+                format!("{at}/mode"),
+                format!("{:?} has a rounding mode but cuts to no scale", o.op),
+            ));
+        } else if o.mode == Some(Rounding::HalfUp) {
+            self.modes.push((
+                format!("{at}/mode"),
+                "mode half_up is the default and is left out".to_owned(),
+            ));
         }
         if o.op == Arith::Div
             && o.args

@@ -13,6 +13,7 @@
 
 import type { Batch, Column, ColumnsResult, Nested, Params, TextColumn, Violation, WriteOp, WriteSet } from "./logic-types.ts";
 import type { FormulaJson } from "./formula.ts";
+import type { Rounding } from "./decimal.ts";
 
 /** The kinds of decisions 2.1; `file` never reaches logic. */
 export type Kind =
@@ -46,9 +47,9 @@ export interface Shape {
 export interface Decimal {
   add(a: string, b: string): string;
   sub(a: string, b: string): string;
-  mul(a: string, b: string, scale: number): string;
-  div(a: string, b: string, scale: number): string;
-  round(a: string, scale: number): string;
+  mul(a: string, b: string, scale: number, mode?: Rounding): string;
+  div(a: string, b: string, scale: number, mode?: Rounding): string;
+  round(a: string, scale: number, mode?: Rounding): string;
   sum(values: readonly string[]): string;
 }
 
@@ -357,7 +358,7 @@ export function evaluate(ast: FormulaJson, row: Record<string, unknown>, dec: De
   if (ast.op === "round") {
     const [x] = ast.args;
     const v = evaluate(x, row, dec);
-    return v === null ? null : dec.round(v, ast.scale);
+    return v === null ? null : dec.round(v, ast.scale, ast.mode ?? "half_up");
   }
   const [x, y] = ast.args;
   const a = evaluate(x, row, dec);
@@ -369,9 +370,9 @@ export function evaluate(ast: FormulaJson, row: Record<string, unknown>, dec: De
     case "sub":
       return dec.sub(a, b);
     case "mul":
-      return dec.mul(a, b, ast.scale ?? scaleOf(a) + scaleOf(b));
+      return "scale" in ast ? dec.mul(a, b, ast.scale, ast.mode ?? "half_up") : dec.mul(a, b, scaleOf(a) + scaleOf(b));
     default:
-      return /^-?0(?:\.0*)?$/.test(b) ? null : dec.div(a, b, ast.scale);
+      return /^-?0(?:\.0*)?$/.test(b) ? null : dec.div(a, b, ast.scale, ast.mode ?? "half_up");
   }
 }
 

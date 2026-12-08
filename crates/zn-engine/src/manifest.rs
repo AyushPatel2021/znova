@@ -8,7 +8,9 @@ mod logic;
 
 use serde::{Deserialize, Serialize};
 
-pub use formula::{Arith, FieldNode, Formula, MAX_SCALE, OpNode, Scale, SumNode, SumOp, ValueNode};
+pub use formula::{
+    Arith, FieldNode, Formula, MAX_SCALE, OpNode, Rounding, Scale, SumNode, SumOp, ValueNode,
+};
 pub use logic::{Action, Ai, LOGIC_FILE, Logic, LogicFile, Param, Principal, Records, Schedule};
 
 use crate::filter::Filter;

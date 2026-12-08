@@ -210,7 +210,8 @@ def check_unsafe(files: list[str], cwd: Path) -> list[str]:
 def run(cwd: Path, staged: bool) -> list[str]:
     files = git("ls-files", cwd=cwd).splitlines()
     return (check_config(files, cwd) + check_docs(files, cwd, staged) + check_unsafe(files, cwd)
-            + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd))
+            + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd)
+            + check_vectors(files, cwd))
 
 
 def self_test() -> None:
@@ -368,6 +369,32 @@ def self_test() -> None:
             assert expected in found, f"self-test: no error mentioning {expected!r} in:\n{found}"
         for unexpected in ("nested.rs:4:", "quiet.rs", "zn-sql/src/db.rs", "zn-sql/src/tls.rs"):
             assert unexpected not in found, f"self-test: an error mentioning {unexpected!r} in:\n{found}"
+    with tempfile.TemporaryDirectory() as tmp:
+        # The formula vectors: the generator's output passes, one hand-edited vector fails.
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        generator = (Path(__file__).resolve().parent / "formula_vectors.py").read_text()
+        vectors = subprocess.run([sys.executable, "-I", "-", "--stdout"], input=generator, capture_output=True,
+                                 text=True, check=True).stdout
+        (root / "tools").mkdir()
+        (root / "spec" / "vectors").mkdir(parents=True)
+        (root / VECTOR_GENERATOR).write_text(generator)
+        (root / VECTOR_FILE).write_text(vectors)
+        git("add", VECTOR_GENERATOR, VECTOR_FILE, cwd=root)
+        assert check_vectors(git("ls-files", cwd=root).splitlines(), root) == []
+        edited = vectors.replace('"expect": "', '"expect": "1', 1)
+        assert edited != vectors
+        (root / VECTOR_FILE).write_text(edited)
+        git("add", VECTOR_FILE, cwd=root)
+        found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
+        assert found and VECTOR_FILE in found[0], found
+        git("rm", "-q", "--cached", VECTOR_FILE, cwd=root)
+        assert check_vectors(git("ls-files", cwd=root).splitlines(), root), "a missing vector file must fail"
+        (root / VECTOR_FILE).write_text(vectors)
+        git("add", VECTOR_FILE, cwd=root)
+        git("mv", VECTOR_GENERATOR, "tools/renamed.py", cwd=root)
+        found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
+        assert found and VECTOR_GENERATOR in found[0], "vectors without their generator must fail"
     print("check_repo self-test passed")
 
 
@@ -549,6 +576,30 @@ def blank_rust(code: str) -> str:
         i = j
     out.append(code[i:])
     return "".join(out)
+
+
+# The formula vectors (docs/decisions.md 4 "Module authoring"): spec/vectors/formula.json is exactly what
+# tools/formula_vectors.py writes. Both are read from the index and the generator runs isolated on stdin, so what
+# is committed is what is checked.
+VECTOR_GENERATOR = "tools/formula_vectors.py"
+VECTOR_FILE = "spec/vectors/formula.json"
+
+
+def check_vectors(files: list[str], cwd: Path) -> list[str]:
+    if VECTOR_GENERATOR not in files:
+        # Renaming or removing the generator must not switch the gate off while the vectors stay.
+        return [f"{VECTOR_FILE} is tracked but {VECTOR_GENERATOR} is not: the vectors need their generator"] \
+            if VECTOR_FILE in files else []
+    generator = read(VECTOR_GENERATOR, cwd) or ""
+    run_it = subprocess.run([sys.executable, "-I", "-", "--stdout"], input=generator, capture_output=True, text=True,
+                            cwd=cwd, timeout=60)
+    if run_it.returncode != 0:
+        return [f"{VECTOR_GENERATOR} failed: {run_it.stderr.strip().splitlines()[-1:] or ['no output']}"]
+    committed = read(VECTOR_FILE, cwd) if VECTOR_FILE in files else None
+    if committed != run_it.stdout:
+        return [f"{VECTOR_FILE} is not what {VECTOR_GENERATOR} writes: run python3 {VECTOR_GENERATOR} and commit "
+                "the result (never edit the vectors by hand)"]
+    return []
 
 
 if __name__ == "__main__":

@@ -133,6 +133,7 @@ pub mod code {
     pub const ACTION_WRITES: &str = "ZN-E234";
     pub const WRITES_SUGGESTED: &str = "ZN-E235";
     pub const LOGIC_PATHS: &str = "ZN-E236";
+    pub const FORMULA_MODE: &str = "ZN-E272";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";

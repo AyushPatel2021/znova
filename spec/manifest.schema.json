@@ -212,13 +212,37 @@
         { "type": "object", "required": ["field"], "additionalProperties": false, "properties": { "field": { "type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$" } } },
         { "type": "object", "required": ["value"], "additionalProperties": false, "properties": { "value": { "type": "string", "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$" } } },
         {
+          "description": "add, sub and an exact mul: no scale, no mode.",
           "type": "object",
           "required": ["op", "args"],
           "additionalProperties": false,
           "properties": {
-            "op": { "enum": ["add", "sub", "mul", "div", "round"] },
-            "args": { "type": "array", "minItems": 1, "maxItems": 2, "items": { "$ref": "#/$defs/formula" } },
-            "scale": { "type": "integer", "minimum": 0, "maximum": 16383 }
+            "op": { "enum": ["add", "sub", "mul"] },
+            "args": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "$ref": "#/$defs/formula" } }
+          }
+        },
+        {
+          "description": "mul with a scale, and div: the exact result cut to scale decimals by mode.",
+          "type": "object",
+          "required": ["op", "args", "scale"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "enum": ["mul", "div"] },
+            "args": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "$ref": "#/$defs/formula" } },
+            "scale": { "$ref": "#/$defs/formula_scale" },
+            "mode": { "$ref": "#/$defs/rounding" }
+          }
+        },
+        {
+          "description": "round: the value with exactly scale decimals, padded or cut by mode.",
+          "type": "object",
+          "required": ["op", "args", "scale"],
+          "additionalProperties": false,
+          "properties": {
+            "op": { "const": "round" },
+            "args": { "type": "array", "minItems": 1, "maxItems": 1, "items": { "$ref": "#/$defs/formula" } },
+            "scale": { "$ref": "#/$defs/formula_scale" },
+            "mode": { "$ref": "#/$defs/rounding" }
           }
         },
         {
@@ -228,6 +252,11 @@
           "properties": { "op": { "const": "sum" }, "path": { "type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$" }, "of": { "$ref": "#/$defs/formula" } }
         }
       ]
+    },
+    "formula_scale": { "description": "Decimals of a cut (rule 18: at most 255, zn_sql::query::Expr scales are one byte).", "type": "integer", "minimum": 0, "maximum": 255 },
+    "rounding": {
+      "description": "How a cut rounds (@znova/sdk/decimal Rounding). Absent: half_up, half away from zero, the default, which is never written (one form per formula).",
+      "enum": ["half_even", "down", "up", "floor", "ceiling"]
     },
     "order_term": {
       "type": "object",

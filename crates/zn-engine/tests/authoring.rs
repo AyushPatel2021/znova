@@ -110,7 +110,7 @@ fn each_formula_mistake_has_its_pointer() {
         ),
         (
             format!("{f}/scale"),
-            json!({"op": "round", "args": [q()], "scale": 20000}),
+            json!({"op": "round", "args": [q()], "scale": 256}),
             vec!["quantity"],
         ),
         (
@@ -514,4 +514,47 @@ fn an_empty_writes_list_is_refused_never_read_as_undeclared() {
     assert_eq!(writes, Some(Some(Vec::new())));
     let manifests: Vec<_> = m.into_iter().map(manifest).collect();
     assert!(Registry::load(&manifests, &Catalog::default()).is_err());
+}
+
+// ── Formula rounding modes (ZN-E272) and the scale limit ──
+
+#[test]
+fn a_mode_only_on_a_cut_and_a_scale_up_to_255() {
+    let f = format!("{SUBTOTAL}/compute/formula");
+    for formula in [
+        json!({"op": "mul", "args": [q(), {"value": "2.5"}], "scale": 2, "mode": "half_even"}),
+        json!({"op": "div", "args": [q(), {"value": "3"}], "scale": 2, "mode": "floor"}),
+        json!({"op": "round", "args": [q()], "scale": 255, "mode": "ceiling"}),
+        json!({"op": "mul", "args": [q(), q()], "scale": 255}),
+    ] {
+        assert_eq!(
+            findings(subtotal(&formula, &["quantity"])),
+            vec![],
+            "{formula}"
+        );
+    }
+    for formula in [
+        json!({"op": "add", "args": [q(), q()], "mode": "down"}),
+        json!({"op": "sub", "args": [q(), q()], "mode": "up"}),
+        json!({"op": "mul", "args": [q(), q()], "mode": "half_even"}),
+        json!({"op": "round", "args": [q()], "scale": 2, "mode": "half_up"}),
+    ] {
+        assert_eq!(
+            findings(subtotal(&formula, &["quantity"])),
+            vec![(code::FORMULA_MODE, "sales".to_owned(), format!("{f}/mode"))],
+            "{formula}"
+        );
+    }
+    // Nested: the pointer names the node.
+    let nested = json!({"op": "round", "args": [{"op": "add", "args": [q(), q()], "mode": "down"}], "scale": 2});
+    assert_eq!(
+        at(subtotal(&nested, &["quantity"]), code::FORMULA_MODE),
+        vec![format!("{f}/args/0/mode")]
+    );
+    // One above the limit.
+    let over = json!({"op": "div", "args": [q(), {"value": "3"}], "scale": 256, "mode": "down"});
+    assert_eq!(
+        at(subtotal(&over, &["quantity"]), code::FORMULA),
+        vec![format!("{f}/scale")]
+    );
 }
