@@ -313,6 +313,22 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    2026-12-05) and `realtime` (NATS fan-out, Q5 decided 2026-12-05). Amended: W1 F1 (due listing through
    `zn_due_tenants`, lease indexes, spread of firings), W2 `waves` (`DdlOp::Function` comes from
    `cross-tenant`), W2 `formula-engine` (delta recompute for stored sums), batch D R2 and R6.
+   `cross-tenant` (branch `feat/cross-tenant`, PR #49): built `DdlOp::Function` (`Security::Definer`,
+   `Volatility`, the reviewed list `ddl::DEFINERS`, `ZN-S389`/`ZN-S391`), `DdlOp::CreatePartialIndex`, the
+   `sql-0001-across` migration, `zn_sql::across` (`Db::due_tenants(after: Resume, limit, scan)` ->
+   `Due { tenants, resume: Resume { ready, leases, schedules } }`, three halves each round robin with its
+   own marker, the poller passing all three back; `Db::queue_depth`; `ZN-S390`), `ZN_ACROSS_ROLE` with the
+   `ZN-H497` start check (also the functions' real owner and no other definer), and the jobs list in the
+   CLI's migrations (decisions 7.1 "How it is built"). Review fixes of #49 compiled and tested (each half
+   past a held tenant, buffers and the 0.3 point 4 numbers measured into decisions 7.1), then rev49b's
+   (the start check finds the reviewed functions by signature and refuses anything else the across role
+   owns, the function op drops old signatures, buffers after churn, the wrap path over 100,000
+   schedules); next: re-review, then merge. W1 F1 `jobs-fair` switches its due listing to `Db::due_tenants` and merges after it. Open
+   for W1 F1 (`jobs-fair` fixes them in code): the schedule half is fair only while every due schedule
+   row of a listed tenant is moved past `now()` by the visit that follows (decisions 7.1). Held and
+   suspended tenants keep it (next firing, `missed`); four paths still leave rows overdue: a tenant at
+   its share is never ticked; a failed tick; a cron with no next firing, or a schedule the worker does
+   not know; more than `scan` rows due at once.
 10. **Required, not optional** (owner, 2026-12-05: "dynamic at any cost"): per-currency rounding. Money
     formulas use a fixed decimal scale for now; the decimal places must come from the record's currency
     (decisions 4, the currency declaration R3) and replace the fixed scale.
@@ -372,7 +388,7 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
       `order-index`.
 
 12. Open work (2026-12-08): PR #49 (`feat/cross-tenant`, X1: the reviewed cross-tenant functions and the
-    `zn_across` role, decisions 7.1, rule 8), open and being reworked; `feat/jobs-fair` (F1, job fairness on
+    `zn_across` role, decisions 7.1, rule 8), review fixes compiled, waiting for re-review; `feat/jobs-fair` (F1, job fairness on
     `Opening` and `DbConfig::jobs`, then the due-tenant listing from #49), no PR yet; the design prototype
     (item 7, `design/desktop-prototype`). After them: the rest of item 9's briefs (`cells`, `shares`, `waves`,
     `formula-engine`, `route-limits`), the required follow-ups of item 11, and C5b.

@@ -1933,6 +1933,7 @@ dependencies = [
  "zn-auth",
  "zn-engine",
  "zn-install",
+ "zn-jobs",
  "zn-logic",
  "zn-runtime",
  "zn-schema",

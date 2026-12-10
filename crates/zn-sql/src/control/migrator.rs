@@ -11,8 +11,8 @@ use std::time::Duration;
 use super::{LEDGER_TABLE, stmt};
 use crate::db::{Bounded, Limits, Owned, execute, parse_config, run};
 use crate::ddl::{
-    self, ColumnType, CreateControlTable, DdlOp, DefaultExpr, FrameworkMigration, PrimaryKey,
-    TableColumn,
+    self, ColumnType, CreateControlTable, DdlOp, DefaultExpr, FrameworkMigration, PartialIndex,
+    PrimaryKey, TableColumn,
 };
 use crate::error::DbError;
 use crate::ident::Ident;
@@ -220,8 +220,8 @@ impl Migrator {
     }
 
     /// Whether `op` is already in place, from the catalog. Ops that are idempotent as rendered
-    /// (defaults, `DROP NOT NULL`, validation, comments, `DROP INDEX ... IF EXISTS`) always run, and
-    /// so does a constraint added with `replace`.
+    /// (defaults, `DROP NOT NULL`, validation, comments, `DROP INDEX ... IF EXISTS`, functions) always
+    /// run, and so does a constraint added with `replace`. A partial index is checked like an index.
     async fn step(&self, op: &DdlOp) -> Result<Step, DbError> {
         let text = |i: &Ident| Value::Text(i.as_str().to_owned());
         let present = match op {
@@ -260,7 +260,7 @@ impl Migrator {
                     Step::Skip
                 });
             }
-            DdlOp::CreateIndex(index) => {
+            DdlOp::CreateIndex(index) | DdlOp::CreatePartialIndex(PartialIndex { index, .. }) => {
                 let params = vec![text(&index.name), text(&index.table)];
                 return match self.flag(INDEX_VALID, params).await? {
                     Some(true) => Ok(Step::Skip),
@@ -304,7 +304,11 @@ impl Migrator {
         if step == Step::Skip {
             return Ok(false);
         }
-        if let (Step::Rebuild, DdlOp::CreateIndex(index)) = (step, op) {
+        if let (
+            Step::Rebuild,
+            DdlOp::CreateIndex(index) | DdlOp::CreatePartialIndex(PartialIndex { index, .. }),
+        ) = (step, op)
+        {
             let drop = DdlOp::DropIndex {
                 name: index.name.clone(),
             };

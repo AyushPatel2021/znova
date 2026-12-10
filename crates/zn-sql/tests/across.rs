@@ -1,0 +1,869 @@
+//! The cross-tenant listings against Postgres 18 (docs/decisions.md 7.1), run as `zn_app`:
+//!
+//! 1. the catalog holds exactly the reviewed `SECURITY DEFINER` functions, owned by the across role,
+//!    with the fixed search path, returning only tenant ids and counts, executable by the
+//!    application role only; the across role holds exactly the columns its reads list, and running
+//!    an op again takes back a column granted outside it and drops an old signature of its name;
+//! 2. the application role reads no job row itself (nor another tenant's with a tenant set) and
+//!    cannot become the across role, yet gets every tenant with work, and nothing else, through the
+//!    listing;
+//! 3. the walk goes round robin, advances over tenants whose jobs are all in the future and stops
+//!    at its bounds; the lease and schedule halves each go round robin with their own marker, beside
+//!    the ready half, and list a held tenant (its work stays due) once a round, never every page;
+//! 4. a table or function a caller creates cannot stand in for what the listing reads;
+//! 5. the bounds hold at their maximum;
+//! 6. a tenant holding a million ready jobs next to 1,000 tenants with one due job each: the first
+//!    page reaches the other tenants, reads buffers bounded by the steps it walks, by index only,
+//!    and each listing sends one statement at 1 tenant and at 1,000; at the maximum bounds the walk
+//!    answers within the reader's statement timeout.
+mod common;
+
+use std::error::Error;
+
+use common::id;
+use tokio_postgres::{Client, NoTls};
+use zn_sql::across::{
+    self, DEFAULT_ACROSS_ROLE, Due, DueTenant, MAX_DEPTH_CAP, MAX_DUE_LIMIT, MAX_DUE_SCAN,
+    READY_CAP, Resume,
+};
+use zn_sql::admin::Admin;
+use zn_sql::control::Migrator;
+use zn_sql::ddl::{AppRole, DEFINERS, DdlOp, FrameworkMigration, SqlType};
+use zn_sql::query::TenantId;
+use zn_sql::{Db, TENANT_SETTING};
+use zn_testkit::{Budget, TestDb, measure};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+
+fn app_role() -> Result<AppRole> {
+    let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
+    Ok(AppRole::new(id(&app))?)
+}
+
+/// A database with the queue tables and `sql-0001-across` applied by the migrator, as the server's
+/// start applies them, and the owner's connection.
+async fn migrated() -> Result<(TestDb, Admin)> {
+    let t = TestDb::new("sql", "SELECT 1").await?;
+    let app = app_role()?;
+    let across = AppRole::new(id(DEFAULT_ACROSS_ROLE))?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0001-queue",
+        ops: zn_sql::queue::tables(&app)?,
+    })
+    .await?;
+    for entry in across::framework_migrations(&app, &across)? {
+        m.apply(&entry).await?;
+    }
+    m.unlock().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    Ok((t, owner))
+}
+
+async fn raw(url: &str) -> Result<Client> {
+    let (client, conn) = tokio_postgres::connect(url, NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(client)
+}
+
+/// `n` jobs of `tenant` in `state`, due `secs` from now (negative: in the past); a running job's
+/// lease ended a minute ago.
+fn jobs(tenant: i64, n: u32, state: &str, secs: i64) -> String {
+    format!(
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, run_at, lease_until) \
+         SELECT {tenant}, 'probe', '{{}}', 3, '{state}', now() + make_interval(secs => {secs}), \
+         CASE WHEN '{state}' = 'running' THEN now() - interval '1 minute' END \
+         FROM generate_series(1, {n});"
+    )
+}
+
+/// `VACUUM (ANALYZE)` of the queue, alone (it cannot run inside a transaction), so the listings
+/// read the indexes only and the planner knows the skew.
+async fn vacuum(owner: &Admin) -> Result {
+    owner.script("VACUUM (ANALYZE) zn_job").await?;
+    Ok(())
+}
+
+/// One ready job in each tenant of `first..=last`, due `secs` from now.
+fn one_each(first: i64, last: i64, secs: i64) -> String {
+    format!(
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at) \
+         SELECT g, 'probe', '{{}}', 3, now() + make_interval(secs => {secs}) \
+         FROM generate_series({first}::int8, {last}::int8) AS g;"
+    )
+}
+
+fn schedule(tenant: i64, name: &str, secs: i64) -> String {
+    format!(
+        "INSERT INTO zn_job_schedule (tenant_id, name, cron, next_at) \
+         VALUES ({tenant}, '{name}', '0 * * * *', now() + make_interval(secs => {secs}));"
+    )
+}
+
+fn due(tenant: i64, ready: u32, schedules: u32) -> DueTenant {
+    DueTenant {
+        tenant: TenantId(tenant),
+        ready,
+        schedules,
+    }
+}
+
+fn sorted(mut d: Due) -> Due {
+    d.tenants.sort_by_key(|t| t.tenant.0);
+    d
+}
+
+/// A page with the ready half resumed after `after` and the other two from the start.
+async fn listing(db: &Db, after: Option<i64>, limit: u32, scan: u32) -> Result<Due> {
+    let after = Resume {
+        ready: after.map(TenantId),
+        ..Resume::default()
+    };
+    Ok(sorted(db.due_tenants(after, limit, scan).await?))
+}
+
+/// What Postgres prints for a result column of `ty` in `pg_get_function_result`.
+fn pg_name(ty: SqlType) -> &'static str {
+    match ty {
+        SqlType::Int4 => "integer",
+        SqlType::Int8 => "bigint",
+        SqlType::Int8Array => "bigint[]",
+        SqlType::Text => "text",
+    }
+}
+
+#[tokio::test]
+async fn the_catalog_holds_only_the_reviewed_definers() -> Result {
+    let (t, owner) = migrated().await?;
+    let c = raw(t.owner_url()).await?;
+    let rows = c
+        .query(
+            "SELECT p.proname::text, pg_get_userbyid(p.proowner)::text, \
+             coalesce(array_to_string(p.proconfig, ';'), ''), pg_get_function_result(p.oid), \
+             p.provolatile::text, l.lanname::text, p.prosqlbody IS NOT NULL, \
+             coalesce(array_to_string(ARRAY(SELECT DISTINCT pg_get_userbyid(a.grantee)::text \
+               FROM aclexplode(p.proacl) AS a), ','), 'PUBLIC'), \
+             oidvectortypes(p.proargtypes) \
+             FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace \
+             JOIN pg_language AS l ON l.oid = p.prolang \
+             WHERE p.prosecdef AND n.nspname NOT LIKE 'pg\\_%' \
+             AND n.nspname <> 'information_schema' ORDER BY 1",
+            &[],
+        )
+        .await?;
+    let names: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+    let mut reviewed: Vec<&str> = DEFINERS.iter().map(|d| d.name).collect();
+    reviewed.sort_unstable();
+    assert_eq!(names, reviewed, "every definer function is a reviewed one");
+    for row in &rows {
+        let name: String = row.get(0);
+        let definer = DEFINERS
+            .iter()
+            .find(|d| d.name == name)
+            .ok_or("listed above")?;
+        let wanted: Vec<String> = definer
+            .returns
+            .iter()
+            .map(|(column, ty)| format!("{column} {}", pg_name(*ty)))
+            .collect();
+        let result: String = row.get(3);
+        assert_eq!(result, format!("TABLE({})", wanted.join(", ")), "{name}");
+        let args: Vec<&str> = definer.args.iter().map(|ty| pg_name(*ty)).collect();
+        assert_eq!(
+            row.get::<_, String>(8),
+            args.join(", "),
+            "{name}: its identity"
+        );
+        assert_eq!(row.get::<_, String>(1), DEFAULT_ACROSS_ROLE, "{name} owner");
+        assert_eq!(
+            row.get::<_, String>(2),
+            "search_path=pg_catalog, pg_temp",
+            "{name}"
+        );
+        assert_eq!(row.get::<_, String>(4), "s", "{name} is STABLE");
+        assert_eq!(row.get::<_, String>(5), "sql", "{name}");
+        assert!(row.get::<_, bool>(6), "{name} has a standard body");
+        let mut wanted = vec![
+            app_role()?.ident().as_str().to_owned(),
+            DEFAULT_ACROSS_ROLE.to_owned(),
+        ];
+        wanted.sort();
+        let acl: String = row.get(7);
+        let mut grantees: Vec<String> = acl.split(',').map(str::to_owned).collect();
+        grantees.sort();
+        assert_eq!(
+            grantees, wanted,
+            "{name}: only its owner and the application role hold EXECUTE"
+        );
+    }
+    let wanted = granted_columns()?;
+    assert_eq!(column_privileges(&c).await?, wanted);
+    let tables: i64 = c
+        .query_one(
+            "SELECT count(*) FROM information_schema.table_privileges WHERE grantee = $1::text",
+            &[&DEFAULT_ACROSS_ROLE],
+        )
+        .await?
+        .get(0);
+    assert_eq!(tables, 0, "the across role holds no table-level privilege");
+    // A column granted outside the list is taken back when the op runs again.
+    owner
+        .script(&format!(
+            "GRANT SELECT (payload) ON zn_job TO {DEFAULT_ACROSS_ROLE}"
+        ))
+        .await?;
+    assert_ne!(column_privileges(&c).await?, wanted);
+    let depth = across::functions(&app_role()?, &across_role()?)?
+        .pop()
+        .ok_or("two functions")?;
+    owner.script(&depth.unit()).await?;
+    assert_eq!(column_privileges(&c).await?, wanted);
+    old_signature_is_dropped(&owner, &c, &depth).await?;
+    Ok(())
+}
+
+fn across_role() -> Result<AppRole> {
+    Ok(AppRole::new(id(DEFAULT_ACROSS_ROLE))?)
+}
+
+/// `table.column` for every column the listings' reads grant the across role, sorted.
+fn granted_columns() -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for op in across::functions(&app_role()?, &across_role()?)? {
+        let DdlOp::Function(f) = op else {
+            return Err("only functions".into());
+        };
+        for read in f.reads() {
+            for column in &read.columns {
+                out.push(format!("{}.{}", read.table.as_str(), column.as_str()));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// The across role's column `SELECT` privileges, as `table.column`, sorted.
+async fn column_privileges(c: &Client) -> Result<Vec<String>> {
+    let rows = c
+        .query(
+            "SELECT table_name::text || '.' || column_name::text \
+             FROM information_schema.column_privileges \
+             WHERE grantee = $1::text AND privilege_type = 'SELECT'",
+            &[&DEFAULT_ACROSS_ROLE],
+        )
+        .await?;
+    let mut out: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+    out.sort();
+    Ok(out)
+}
+
+#[tokio::test]
+async fn the_app_role_gets_tenant_ids_and_counts_and_no_rows() -> Result {
+    let (t, owner) = migrated().await?;
+    owner
+        .script(&format!(
+            "{}{}{}{}{}{}",
+            jobs(1, 3, "ready", -60),
+            jobs(2, 1, "ready", -60),
+            jobs(3, 1, "ready", 3600),
+            jobs(4, 1, "running", -600),
+            jobs(6, 2, "done", -600),
+            schedule(5, "nightly", -60) + &schedule(7, "later", 3600),
+        ))
+        .await?;
+    let listed = listing(t.db(), None, 100, 100).await?;
+    assert_eq!(
+        listed,
+        Due {
+            tenants: vec![due(1, 3, 0), due(2, 1, 0), due(4, 1, 0), due(5, 0, 1)],
+            resume: Resume {
+                ready: Some(TenantId(3)),
+                leases: Some(TenantId(4)),
+                schedules: Some(TenantId(5)),
+            },
+        },
+        "tenants with work now, and the last tenant each half walked (3's job and 7's schedule \
+         are not yet due)"
+    );
+    let depth = t.db().queue_depth(10).await?;
+    assert_eq!((depth.ready.n, depth.running.n, depth.tenants.n), (5, 1, 3));
+    assert!(!depth.ready.capped && !depth.running.capped && !depth.tenants.capped);
+    let c = raw(t.app_url()).await?;
+    let seen: i64 = c
+        .query_one("SELECT count(*) FROM zn_job", &[])
+        .await?
+        .get(0);
+    assert_eq!(
+        seen, 0,
+        "without a tenant the application role reads no job"
+    );
+    let set_role = c
+        .batch_execute(&format!("SET ROLE {DEFAULT_ACROSS_ROLE}"))
+        .await
+        .err()
+        .and_then(|e| e.code().map(|s| s.code().to_owned()));
+    assert_eq!(
+        set_role.as_deref(),
+        Some("42501"),
+        "cannot become the across role"
+    );
+    let column = c
+        .query(
+            "SELECT kind FROM zn_due_tenants(NULL, NULL, NULL, 1, 1)",
+            &[],
+        )
+        .await
+        .err()
+        .and_then(|e| e.code().map(|s| s.code().to_owned()));
+    assert_eq!(column.as_deref(), Some("42703"), "no row data comes out");
+    // With a tenant set, the application role reads that tenant's rows only, while the listing it
+    // calls in the same transaction still answers with tenant ids and counts.
+    c.batch_execute(&format!("BEGIN; SET LOCAL {TENANT_SETTING} = '1'"))
+        .await?;
+    let mine = c
+        .query_one(
+            "SELECT count(*), count(*) FILTER (WHERE tenant_id <> 1) FROM zn_job",
+            &[],
+        )
+        .await?;
+    assert_eq!((mine.get::<_, i64>(0), mine.get::<_, i64>(1)), (3, 0));
+    let schedules: i64 = c
+        .query_one("SELECT count(*) FROM zn_job_schedule", &[])
+        .await?
+        .get(0);
+    assert_eq!(
+        schedules, 0,
+        "tenant 1 has no schedule; 5's and 7's stay hidden"
+    );
+    let listed = c
+        .query(
+            "SELECT tenant_id FROM zn_due_tenants(NULL, NULL, NULL, 100, 100) WHERE ready IS NOT NULL",
+            &[],
+        )
+        .await?;
+    assert_eq!(listed.len(), 4, "the listing ignores the caller's tenant");
+    c.batch_execute("COMMIT").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_walk_goes_round_robin_and_stops_at_its_bounds() -> Result {
+    let (t, owner) = migrated().await?;
+    let mut setup = String::new();
+    for tenant in 1..=5 {
+        setup.push_str(&jobs(tenant, 1, "ready", -60));
+    }
+    for tenant in 11..=13 {
+        setup.push_str(&jobs(tenant, 1, "ready", 3600));
+    }
+    owner.script(&setup).await?;
+    let ids = |d: &Due| d.tenants.iter().map(|t| t.tenant.0).collect::<Vec<_>>();
+    let first = listing(t.db(), None, 2, 100).await?;
+    assert_eq!(
+        (ids(&first), first.resume.ready),
+        (vec![1, 2], Some(TenantId(2)))
+    );
+    let second = listing(t.db(), Some(2), 2, 100).await?;
+    assert_eq!(
+        (ids(&second), second.resume.ready),
+        (vec![3, 4], Some(TenantId(4)))
+    );
+    // Past tenant 5 the due ones are 11 to 13 (in the future, walked but not listed), then the walk
+    // wraps to the start and stops once two were due.
+    let third = listing(t.db(), Some(4), 2, 100).await?;
+    assert_eq!(
+        (ids(&third), third.resume.ready),
+        (vec![1, 5], Some(TenantId(1)))
+    );
+    // Only future jobs ahead: nothing listed, but the walk still advances by its scan.
+    let future = listing(t.db(), Some(5), 10, 2).await?;
+    assert_eq!(
+        (ids(&future), future.resume.ready),
+        (vec![], Some(TenantId(12)))
+    );
+    let scan = listing(t.db(), None, 100, 3).await?;
+    assert_eq!(
+        (ids(&scan), scan.resume.ready),
+        (vec![1, 2, 3], Some(TenantId(3)))
+    );
+    // A whole round never walks a tenant twice.
+    let round = listing(t.db(), Some(3), 100, 100).await?;
+    assert_eq!(
+        (ids(&round), round.resume.ready),
+        (vec![1, 2, 3, 4, 5], Some(TenantId(3)))
+    );
+    owner.script("DELETE FROM zn_job").await?;
+    assert_eq!(listing(t.db(), Some(3), 10, 10).await?, Due::default());
+    Ok(())
+}
+
+#[tokio::test]
+async fn nothing_a_caller_creates_changes_what_the_listing_reads() -> Result {
+    let (t, owner) = migrated().await?;
+    owner.script(&jobs(1, 1, "ready", -60)).await?;
+    let c = raw(t.app_url()).await?;
+    c.batch_execute(
+        "CREATE TEMP TABLE zn_job (tenant_id int8, state text, run_at timestamptz, \
+         lease_until timestamptz); \
+         INSERT INTO zn_job VALUES (99, 'ready', now() - interval '1 hour', NULL); \
+         CREATE FUNCTION pg_temp.now() RETURNS timestamptz LANGUAGE sql \
+         AS $$ SELECT timestamptz '2999-01-01' $$",
+    )
+    .await?;
+    let rows = c
+        .query(
+            "SELECT tenant_id FROM zn_due_tenants(NULL, NULL, NULL, 10, 10) WHERE ready IS NOT NULL",
+            &[],
+        )
+        .await?;
+    let tenants: Vec<i64> = rows.iter().map(|r| r.get(0)).collect();
+    assert_eq!(
+        tenants,
+        [1],
+        "the temporary table and function are not read"
+    );
+    let public = c
+        .batch_execute(
+            "CREATE FUNCTION public.now() RETURNS timestamptz LANGUAGE sql \
+             AS $$ SELECT timestamptz '2999-01-01' $$",
+        )
+        .await
+        .err()
+        .and_then(|e| e.code().map(|s| s.code().to_owned()));
+    assert_eq!(public.as_deref(), Some("42501"), "no CREATE in the schema");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_bounds_hold_at_their_maximum() -> Result {
+    let (t, owner) = migrated().await?;
+    owner.script(&jobs(1, 3, "ready", -60)).await?;
+    let at_max = listing(t.db(), None, MAX_DUE_LIMIT, MAX_DUE_SCAN).await?;
+    assert_eq!(at_max.tenants, [due(1, 3, 0)]);
+    let above = t
+        .db()
+        .due_tenants(Resume::default(), MAX_DUE_LIMIT + 1, MAX_DUE_SCAN)
+        .await
+        .err()
+        .map(|e| e.code());
+    assert_eq!(above, Some("ZN-S390"));
+    let scan = t
+        .db()
+        .due_tenants(Resume::default(), MAX_DUE_LIMIT, MAX_DUE_SCAN + 1)
+        .await
+        .err()
+        .map(|e| e.code());
+    assert_eq!(scan, Some("ZN-S390"));
+    let depth = t.db().queue_depth(MAX_DEPTH_CAP).await?;
+    assert_eq!((depth.ready.n, depth.ready.capped), (3, false));
+    let capped = t.db().queue_depth(2).await?;
+    assert_eq!((capped.ready.n, capped.ready.capped), (2, true));
+    let refused = t
+        .db()
+        .queue_depth(MAX_DEPTH_CAP + 1)
+        .await
+        .err()
+        .map(|e| e.code());
+    assert_eq!(refused, Some("ZN-S390"));
+    Ok(())
+}
+
+/// The buffers (shared hits and reads) the top plan node of `EXPLAIN (ANALYZE, BUFFERS) <sql>`
+/// reports: a function scan counts every page its function's statement touched.
+async fn buffers(c: &Client, sql: &str) -> Result<u64> {
+    let rows = c
+        .query(&format!("EXPLAIN (ANALYZE, BUFFERS) {sql}"), &[])
+        .await?;
+    let line = rows
+        .iter()
+        .map(|r| r.get::<_, String>(0))
+        .find(|l| l.trim_start().starts_with("Buffers:"))
+        .ok_or("no Buffers line")?;
+    let mut total = 0;
+    for part in line.split_whitespace() {
+        if let Some(n) = part
+            .strip_prefix("hit=")
+            .or_else(|| part.strip_prefix("read="))
+        {
+            total += n.trim_end_matches(',').parse::<u64>()?;
+        }
+    }
+    Ok(total)
+}
+
+/// Sequential scans of `zn_job` and `zn_job_schedule` by this session's open transaction.
+async fn seq_scans(c: &Client) -> Result<i64> {
+    Ok(c.query_one(
+        "SELECT coalesce(sum(seq_scan), 0)::int8 FROM pg_stat_xact_user_tables \
+             WHERE relname IN ('zn_job', 'zn_job_schedule')",
+        &[],
+    )
+    .await?
+    .get(0))
+}
+
+#[tokio::test]
+async fn a_million_jobs_next_to_a_thousand_tenants_hide_none_of_them() -> Result {
+    let (t, owner) = migrated().await?;
+    // Tenant 1's backlog is older than every other tenant's job, so a listing in `run_at` order
+    // would read it first.
+    owner.script(&jobs(1, 1_000_000, "ready", -3600)).await?;
+    vacuum(&owner).await?;
+    let one = budgets(t.db(), "1 tenant").await?;
+    owner.script(&one_each(2, 1001, -60)).await?;
+    vacuum(&owner).await?;
+    let thousand = budgets(t.db(), "1,001 tenants").await?;
+    assert_eq!(one.tenants.len(), 1);
+    assert_eq!(thousand.tenants.len(), 100, "the first page is full");
+    assert_eq!(
+        thousand.tenants[0],
+        due(1, READY_CAP, 0),
+        "the backlog is counted to the cap"
+    );
+    assert!(
+        thousand.tenants[1..]
+            .iter()
+            .all(|d| d.tenant.0 > 1 && d.ready == 1),
+        "the first page reaches the tenants beyond the backlog"
+    );
+    let c = raw(t.app_url()).await?;
+    let scan = 1_000;
+    let read = buffers(
+        &c,
+        &format!("SELECT * FROM zn_due_tenants(NULL, NULL, NULL, 100, {scan})"),
+    )
+    .await?;
+    // The limit stops the walk at step 100, every step due (measured: 1,264 on this fresh
+    // connection, 627 once the body is planned).
+    let most = buffer_bound(100, 100);
+    assert!(
+        read < most,
+        "{read} buffers for the first page, at most {most}"
+    );
+    c.batch_execute("BEGIN").await?;
+    c.query(
+        "SELECT * FROM zn_due_tenants(NULL, NULL, NULL, 100, 1000)",
+        &[],
+    )
+    .await?;
+    c.query("SELECT * FROM zn_queue_depth(1000)", &[]).await?;
+    assert_eq!(seq_scans(&c).await?, 0, "index only, around both listings");
+    c.batch_execute("COMMIT").await?;
+    schedules_wrap(&owner, &c).await?;
+    churned(&owner, &c).await?;
+    let depth = t.db().queue_depth(100).await?;
+    assert_eq!(
+        (
+            depth.ready.n,
+            depth.ready.capped,
+            depth.tenants.n,
+            depth.tenants.capped
+        ),
+        (100, true, 100, true)
+    );
+    // At the maximum bounds: 9,000 tenants with only future jobs after the last due one, so one
+    // call walks all of them, wraps and goes on until its 10,000 steps are spent, through the
+    // point reader and its statement timeout.
+    owner.script(&one_each(1002, 10_001, 3600)).await?;
+    vacuum(&owner).await?;
+    let full = listing(t.db(), Some(1001), MAX_DUE_LIMIT, MAX_DUE_SCAN).await?;
+    assert_eq!(
+        full.tenants.len(),
+        1_000,
+        "9,000 future tenants, the wrap, then 1,000 due ones: both bounds meet at step 10,000"
+    );
+    assert_eq!(full.resume.ready, Some(TenantId(1_000)));
+    let read = buffers(
+        &c,
+        &format!("SELECT * FROM zn_due_tenants(1001, NULL, NULL, {MAX_DUE_LIMIT}, {MAX_DUE_SCAN})"),
+    )
+    .await?;
+    // 10,000 steps, 1,000 of them due (measured: 33,137, about 3 a step and 3 more a due tenant).
+    let most = buffer_bound(MAX_DUE_SCAN, MAX_DUE_LIMIT);
+    assert!(
+        read < most,
+        "{read} buffers at the maximum bounds, at most {most}"
+    );
+    // The alternative of a listing in `run_at` order over a non-tenant-led index (the brief's 0.3
+    // point 4): its first 1,000 due rows are all tenant 1's, so it finds no other tenant.
+    owner
+        .script("CREATE INDEX zn_t_run_at ON zn_job (run_at) WHERE state = 'ready'; ANALYZE zn_job")
+        .await?;
+    let by_run_at = raw(t.owner_url()).await?;
+    let alternative = "SELECT count(DISTINCT x.tenant_id) FROM (SELECT j.tenant_id FROM zn_job AS j \
+         WHERE j.state = 'ready' AND j.run_at <= now() ORDER BY j.run_at LIMIT 1000) AS x";
+    let found: i64 = by_run_at.query_one(alternative, &[]).await?.get(0);
+    assert_eq!(found, 1, "the run_at order is starved by the backlog");
+    Ok(())
+}
+
+/// The first page (100 due tenants, 1,000 steps) and the queue depth, each sending one statement.
+async fn budgets(db: &Db, at: &str) -> Result<Due> {
+    let (page, sent) = measure(db.due_tenants(Resume::default(), 100, 1_000)).await;
+    Budget {
+        statements: 1,
+        round_trips: 1,
+    }
+    .check(&format!("due_tenants at {at}"), sent)?;
+    let (depth, sent) = measure(db.queue_depth(1_000)).await;
+    depth?;
+    Budget {
+        statements: 1,
+        round_trips: 1,
+    }
+    .check(&format!("queue_depth at {at}"), sent)?;
+    Ok(sorted(page?))
+}
+
+/// `n` running jobs of `tenant` whose lease ends `secs` from now (negative: expired).
+fn leases(tenant: i64, n: u32, secs: i64) -> String {
+    format!(
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, run_at, lease_until) \
+         SELECT {tenant}, 'probe', '{{}}', 3, 'running', now() - interval '1 hour', \
+         now() + make_interval(secs => {secs}) FROM generate_series(1, {n});"
+    )
+}
+
+/// One page after `after`, its tenants sorted, as a poller calls it: every marker of the previous
+/// answer passed back.
+async fn page(db: &Db, after: Resume, limit: u32, scan: u32) -> Result<(Vec<i64>, Resume)> {
+    let d = sorted(db.due_tenants(after, limit, scan).await?);
+    Ok((d.tenants.iter().map(|t| t.tenant.0).collect(), d.resume))
+}
+
+#[tokio::test]
+async fn the_lease_half_goes_round_robin_past_a_held_tenant() -> Result {
+    let (t, owner) = migrated().await?;
+    // Tenant 1 is held: nobody takes its 1,500 expired leases back, so it stays due every poll.
+    let mut setup = leases(1, 1_500, -60);
+    for tenant in 2..=4 {
+        setup.push_str(&leases(tenant, 1, -60));
+    }
+    // Tenant 11's lease runs on: walked, never listed.
+    setup.push_str(&leases(11, 1, 3600));
+    // The ready half walks tenants 21 and 22 at the same time, after its own marker.
+    setup.push_str(&jobs(21, 1, "ready", -60));
+    setup.push_str(&jobs(22, 1, "ready", -60));
+    owner.script(&setup).await?;
+    let first = t.db().due_tenants(Resume::default(), 2, 100).await?;
+    assert_eq!(
+        sorted(first.clone()).tenants,
+        [
+            due(1, READY_CAP, 0),
+            due(2, 1, 0),
+            due(21, 1, 0),
+            due(22, 1, 0)
+        ],
+        "the held tenant's expired leases are counted to the cap"
+    );
+    assert_eq!(
+        first.resume,
+        Resume {
+            ready: Some(TenantId(22)),
+            leases: Some(TenantId(2)),
+            schedules: None,
+        }
+    );
+    // The ready half wraps to 21 on its own while the lease half goes on after 2: 3, 4, then 11
+    // (walked, its lease runs on), the wrap, and the held tenant once per round.
+    let (second, at) = page(t.db(), first.resume, 2, 100).await?;
+    assert_eq!(
+        (second, at.ready, at.leases),
+        (vec![3, 4, 21, 22], Some(TenantId(22)), Some(TenantId(4)))
+    );
+    let (third, at) = page(t.db(), at, 2, 100).await?;
+    assert_eq!(
+        (third, at.ready, at.leases),
+        (vec![1, 2, 21, 22], Some(TenantId(22)), Some(TenantId(2)))
+    );
+    // Over six pages each tenant with an expired lease is listed exactly as often as the held one.
+    let mut seen = std::collections::BTreeMap::<i64, u32>::new();
+    let mut at = Resume::default();
+    for _ in 0..6 {
+        let (ids, next) = page(t.db(), at, 2, 100).await?;
+        for id in ids.into_iter().filter(|id| *id < 20) {
+            *seen.entry(id).or_default() += 1;
+        }
+        at = next;
+    }
+    assert_eq!(
+        seen.into_iter().collect::<Vec<_>>(),
+        [(1, 3), (2, 3), (3, 3), (4, 3)],
+        "a held tenant never fills a page"
+    );
+    // A scan of one step walks one tenant of the lease half and one of the ready half.
+    let (one, at) = page(t.db(), Resume::default(), 10, 1).await?;
+    assert_eq!(
+        (one, at.ready, at.leases),
+        (vec![1, 21], Some(TenantId(21)), Some(TenantId(1)))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_schedule_half_goes_round_robin_past_a_held_tenant() -> Result {
+    let (t, owner) = migrated().await?;
+    // Tenant 1 is held: none of its 50 schedules ticks, so they are the oldest due ones.
+    let mut setup = String::new();
+    for n in 0..50 {
+        setup.push_str(&schedule(1, &format!("held_{n}"), -7200));
+    }
+    for tenant in 2..=4 {
+        setup.push_str(&schedule(tenant, "nightly", -60));
+    }
+    setup.push_str(&schedule(11, "later", 3600));
+    setup.push_str(&jobs(21, 1, "ready", -60));
+    owner.script(&setup).await?;
+    let first = t.db().due_tenants(Resume::default(), 2, 100).await?;
+    assert_eq!(
+        sorted(first.clone()).tenants,
+        [due(1, 0, 50), due(2, 0, 1), due(21, 1, 0)]
+    );
+    assert_eq!(
+        first.resume,
+        Resume {
+            ready: Some(TenantId(21)),
+            leases: None,
+            schedules: Some(TenantId(2)),
+        }
+    );
+    let (second, at) = page(t.db(), first.resume, 2, 100).await?;
+    assert_eq!((second, at.schedules), (vec![3, 4, 21], Some(TenantId(4))));
+    // After 4 nothing later is due (11's schedule is not), so the half wraps to the held tenant
+    // and takes it once, then goes on from 2.
+    let (third, at) = page(t.db(), at, 2, 100).await?;
+    assert_eq!((third, at.schedules), (vec![1, 2, 21], Some(TenantId(2))));
+    let mut seen = std::collections::BTreeMap::<i64, u32>::new();
+    let mut at = Resume::default();
+    for _ in 0..6 {
+        let (ids, next) = page(t.db(), at, 2, 100).await?;
+        for id in ids.into_iter().filter(|id| *id < 20) {
+            *seen.entry(id).or_default() += 1;
+        }
+        at = next;
+    }
+    assert_eq!(
+        seen.into_iter().collect::<Vec<_>>(),
+        [(1, 3), (2, 3), (3, 3), (4, 3)],
+        "a held tenant never fills a page"
+    );
+    // The scan bounds the schedules read: the oldest 50 are all the held tenant's.
+    let (scan, at) = page(t.db(), Resume::default(), 10, 50).await?;
+    assert_eq!((scan, at.schedules), (vec![1, 21], Some(TenantId(1))));
+    Ok(())
+}
+
+/// The buffers one call of `zn_due_tenants` may read when its walk takes `steps` steps and finds
+/// `due` due tenants: one descent a step and one more a due tenant (its capped count), each at most
+/// 4 pages (an index of a million entries is 3 levels deep, plus a leaf boundary), and 1,000 for
+/// planning the body on a fresh connection (measured: about 640) and the capped counts' leaves.
+fn buffer_bound(steps: u32, due: u32) -> u64 {
+    u64::from(steps) * 4 + u64::from(due) * 4 + 1_000
+}
+
+/// The functions named `name` in the catalog, every overload counted.
+async fn overloads(c: &Client, name: &str) -> Result<i64> {
+    Ok(c.query_one(
+        "SELECT count(*) FROM pg_proc WHERE proname = $1::text",
+        &[&name],
+    )
+    .await?
+    .get(0))
+}
+
+/// 100,000 schedule rows (100 for each of tenants 2 to 1,001, one of them due), then the wrap path
+/// (every marker set) stays on the indexes; the rows are removed again.
+async fn schedules_wrap(owner: &Admin, c: &Client) -> Result {
+    owner
+        .script(
+            "INSERT INTO zn_job_schedule (tenant_id, name, cron, next_at) \
+             SELECT t, 's' || n, '0 * * * *', \
+             now() + make_interval(secs => CASE WHEN n = 1 THEN -60 ELSE 3600 END) \
+             FROM generate_series(2::int8, 1001::int8) AS t, generate_series(1, 100) AS n; \
+             ANALYZE zn_job_schedule",
+        )
+        .await?;
+    c.batch_execute("BEGIN").await?;
+    let rows = c
+        .query(
+            "SELECT * FROM zn_due_tenants(500, 500, 500, 100, 1000)",
+            &[],
+        )
+        .await?;
+    let scans = seq_scans(c).await?;
+    c.batch_execute("COMMIT").await?;
+    assert_eq!(scans, 0, "the wrap path reads by index only");
+    // 100 tenants after 500 from the ready half and the same 100 from the schedule half, then the
+    // markers of the two halves that walked (no job is running).
+    assert_eq!(rows.len(), 102);
+    owner.script("DELETE FROM zn_job_schedule").await?;
+    Ok(())
+}
+
+/// Tenant 1's 100,000 oldest jobs leased and finished with autovacuum off: dead entries at the front
+/// of its range in the ready index.
+async fn churned(owner: &Admin, c: &Client) -> Result {
+    owner
+        .script(
+            "ALTER TABLE zn_job SET (autovacuum_enabled = false); \
+             UPDATE zn_job SET state = 'running', lease_until = now() + interval '1 minute' \
+             WHERE tenant_id = 1 AND id IN (SELECT j.id FROM zn_job AS j WHERE j.tenant_id = 1 \
+             AND j.state = 'ready' ORDER BY j.run_at, j.id LIMIT 100000); \
+             UPDATE zn_job SET state = 'done', finished_at = now(), lease_until = NULL \
+             WHERE tenant_id = 1 AND state = 'running'",
+        )
+        .await?;
+    let page = "SELECT * FROM zn_due_tenants(NULL, NULL, NULL, 100, 1000)";
+    // The first scan after the churn visits the dead entries' heap pages and marks them dead in the
+    // index (measured: 3,674, about one page per 36 dead entries above the vacuumed 699); the next
+    // scan skips them (861). The bound of `buffer_bound` assumes vacuum or an earlier scan.
+    let first = buffers(c, page).await?;
+    let most = buffer_bound(100, 100) + 100_000 / 20;
+    assert!(
+        first < most,
+        "{first} buffers after the churn, at most {most}"
+    );
+    let next = buffers(c, page).await?;
+    let most = buffer_bound(100, 100);
+    assert!(next < most, "{next} buffers once marked, at most {most}");
+    vacuum(owner).await?;
+    owner
+        .script("ALTER TABLE zn_job RESET (autovacuum_enabled)")
+        .await?;
+    Ok(())
+}
+
+/// An old signature left by `CREATE OR REPLACE` with other argument types (an overload, owned by the
+/// across role and running with its rights) is dropped when `depth`'s op runs again.
+async fn old_signature_is_dropped(owner: &Admin, c: &Client, depth: &DdlOp) -> Result {
+    owner
+        .script(&format!(
+            "CREATE FUNCTION zn_queue_depth(cap int8) RETURNS TABLE (ready int8, running int8, \
+             tenants int8) LANGUAGE sql STABLE SECURITY DEFINER \
+             BEGIN ATOMIC SELECT 1::int8, 1::int8, 1::int8; END; \
+             ALTER FUNCTION zn_queue_depth(int8) OWNER TO {DEFAULT_ACROSS_ROLE}"
+        ))
+        .await?;
+    assert_eq!(overloads(c, "zn_queue_depth").await?, 2);
+    owner.script(&depth.unit()).await?;
+    assert_eq!(
+        overloads(c, "zn_queue_depth").await?,
+        1,
+        "the old signature is dropped"
+    );
+    let left: String = c
+        .query_one(
+            "SELECT oidvectortypes(proargtypes) FROM pg_proc WHERE proname = 'zn_queue_depth'",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(left, "integer", "the reviewed signature stays");
+    Ok(())
+}

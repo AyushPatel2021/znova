@@ -199,7 +199,10 @@ pnpm build:modules [--frozen]                    rebuild every module in modules
                                                  ZN_BUILD_DEFINITION_NODES 100000 (limits on each
                                                  definition, ZN-M036)
 cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL,
-                                                 ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH
+                                                 ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH,
+                                                 ZN_ACROSS_ROLE zn_across (the NOLOGIN owner of
+                                                 the cross-tenant functions; start refused,
+                                                 ZN-H497, unless it is fit)
                                                  (+ optional, zn_server::config::Config; database
                                                  lanes, decisions 8 "Limits per lane":
                                                  ZN_DB_READERS 2, ZN_DB_WRITERS 4, ZN_DB_SCANNERS 4,

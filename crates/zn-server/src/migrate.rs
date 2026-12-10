@@ -3,8 +3,9 @@
 //! At startup, on the owner connection, it takes the migration advisory lock, creates the
 //! `zn_migration` ledger if missing, and applies every entry of every list whose id is not recorded,
 //! list by list, in order. Lists come from each crate that owns framework tables: [`control`] here,
-//! then `zn_auth::framework_migrations`. Ids are global and never reused, so each starts with its
-//! owner (`server-0001-tenants`, `auth-0001-credential`).
+//! then the `framework_migrations` of zn-auth, zn-install, zn-jobs and `zn_sql::across` (the
+//! cross-tenant listings, which read the job tables). Ids are global and never reused, so each starts
+//! with its owner (`server-0001-tenants`, `auth-0001-credential`, `sql-0001-across`).
 
 use std::fmt;
 

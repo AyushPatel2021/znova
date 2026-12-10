@@ -790,9 +790,9 @@ impl Db {
         }
     }
 
-    /// Runs a framework read (readiness, the pool role, a time zone) on the next reader and decodes
-    /// every row.
-    async fn run_read(&self, st: &Statement) -> Result<Vec<Row>, DbError> {
+    /// Runs a framework read (readiness, the pool role, a time zone, the cross-tenant listings of
+    /// [`crate::across`]) on the next reader and decodes every row.
+    pub(crate) async fn run_read(&self, st: &Statement) -> Result<Vec<Row>, DbError> {
         self.on_reader(st, false)
             .await?
             .iter()

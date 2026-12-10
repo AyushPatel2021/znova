@@ -129,3 +129,240 @@ fn a_session_tenant_on_new_connections_takes_the_process_out_of_service() -> Res
         Ok(())
     })?
 }
+
+/// Why `check_across_role` refuses `role` on the application pool, or `None` when it passes.
+async fn across_refusal(s: &Server, role: &str) -> Result<Option<String>> {
+    let across = AppRole::new(Ident::new(role)?)?;
+    Ok(zn_server::startup::check_across_role(s.db.db(), &across)
+        .await
+        .err()
+        .map(|e| e.to_string()))
+}
+
+/// `refusal` is a `ZN-H497` naming `role` and saying `why`.
+fn refused_for(refusal: Option<&str>, role: &str, why: &str) -> bool {
+    refusal.is_some_and(|m| m.starts_with("ZN-H497") && m.contains(role) && m.contains(why))
+}
+
+/// The queue tables and the cross-tenant functions, owned by `zn_across`, as the start applies them.
+async fn with_listings(s: &Server) -> Result {
+    let app = common::app_role()?;
+    let across = AppRole::new(Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
+    zn_server::migrate::run(
+        s.db.owner_url(),
+        &[
+            zn_jobs::framework_migrations(&app)?,
+            zn_sql::across::framework_migrations(&app, &across)?,
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+#[test]
+fn an_across_role_that_could_read_across_tenants_never_serves() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        with_listings(&s).await?;
+        let fit = zn_sql::across::DEFAULT_ACROSS_ROLE;
+        assert_eq!(across_refusal(&s, fit).await?, None, "dev/initdb's role");
+        let app = common::app_role()?.ident().as_str().to_owned();
+        let is_app = across_refusal(&s, &app).await?;
+        assert!(
+            refused_for(is_app.as_deref(), &app, "it is the application role"),
+            "{is_app:?}"
+        );
+        // Roles are cluster-wide: name them after this test's database, and drop them at the end.
+        let role = format!("{}_across", s.db.name());
+        let other = format!("{}_other", s.db.name());
+        let missing = across_refusal(&s, &role).await?;
+        assert!(
+            refused_for(missing.as_deref(), &role, "does not exist"),
+            "{missing:?}"
+        );
+        s.owner(&format!(
+            "CREATE ROLE \"{role}\" NOLOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT; \
+             CREATE ROLE \"{other}\" NOLOGIN"
+        ))
+        .await?;
+        let checks = async {
+            // A role fit in itself still owns none of the functions: refused for that, last.
+            let owns_none = across_refusal(&s, &role).await?;
+            assert!(
+                refused_for(
+                    owns_none.as_deref(),
+                    &role,
+                    "function \"zn_due_tenants(int8, int8, int8, int4, int4)\""
+                ),
+                "{owns_none:?}"
+            );
+            let cases = role_cases(&role, &other, &app, s.db.name());
+            for (grant, why, revoke) in cases {
+                s.owner(&grant).await?;
+                let refusal = across_refusal(&s, &role).await?;
+                assert!(
+                    refused_for(refusal.as_deref(), &role, &why),
+                    "{grant}: {refusal:?}"
+                );
+                s.owner(&revoke).await?;
+            }
+            // The real owner, security and search path of each reviewed function, and no other
+            // definer function, are checked too (always restored, so the next case starts fit).
+            let functions = function_cases(fit, &other);
+            for (change, why, restore) in functions {
+                s.owner(&change).await?;
+                let refusal = across_refusal(&s, fit).await?;
+                assert!(
+                    refused_for(refusal.as_deref(), fit, &why),
+                    "{change}: {refusal:?}"
+                );
+                s.owner(&restore).await?;
+            }
+            assert_eq!(across_refusal(&s, fit).await?, None, "fit again");
+            Result::Ok(())
+        }
+        .await;
+        s.owner(&format!(
+            "REVOKE CREATE ON SCHEMA public FROM \"{role}\"; \
+             REVOKE CREATE ON DATABASE \"{}\" FROM \"{role}\"; \
+             DROP OWNED BY \"{other}\"; DROP ROLE \"{role}\"; DROP ROLE \"{other}\"",
+            s.db.name()
+        ))
+        .await?;
+        checks
+    })?
+}
+
+/// Each change that makes the across role `role` unfit, the refusal it gives and its undo.
+fn role_cases(role: &str, other: &str, app: &str, db: &str) -> [(String, String, String); 11] {
+    [
+        (
+            format!("GRANT \"{role}\" TO \"{app}\""),
+            "could SET ROLE".to_owned(),
+            format!("REVOKE \"{role}\" FROM \"{app}\""),
+        ),
+        (
+            format!("ALTER ROLE \"{role}\" LOGIN"),
+            "it can log in".to_owned(),
+            format!("ALTER ROLE \"{role}\" NOLOGIN"),
+        ),
+        (
+            format!("ALTER ROLE \"{role}\" SUPERUSER"),
+            "it is a superuser".to_owned(),
+            format!("ALTER ROLE \"{role}\" NOSUPERUSER"),
+        ),
+        (
+            format!("ALTER ROLE \"{role}\" BYPASSRLS"),
+            "it has BYPASSRLS".to_owned(),
+            format!("ALTER ROLE \"{role}\" NOBYPASSRLS"),
+        ),
+        (
+            format!("ALTER ROLE \"{role}\" CREATEROLE"),
+            "it has CREATEROLE".to_owned(),
+            format!("ALTER ROLE \"{role}\" NOCREATEROLE"),
+        ),
+        (
+            format!("ALTER ROLE \"{role}\" CREATEDB"),
+            "it has CREATEDB".to_owned(),
+            format!("ALTER ROLE \"{role}\" NOCREATEDB"),
+        ),
+        (
+            format!("ALTER ROLE \"{role}\" REPLICATION"),
+            "it has REPLICATION".to_owned(),
+            format!("ALTER ROLE \"{role}\" NOREPLICATION"),
+        ),
+        (
+            format!("GRANT \"{other}\" TO \"{role}\""),
+            format!("it is a member of {other:?}"),
+            format!("REVOKE \"{other}\" FROM \"{role}\""),
+        ),
+        (
+            format!("GRANT \"{role}\" TO \"{other}\""),
+            format!("{other:?} is its member"),
+            format!("REVOKE \"{role}\" FROM \"{other}\""),
+        ),
+        (
+            format!("GRANT CREATE ON DATABASE \"{db}\" TO \"{role}\""),
+            "it may create schemas in the database".to_owned(),
+            format!("REVOKE CREATE ON DATABASE \"{db}\" FROM \"{role}\""),
+        ),
+        (
+            format!("GRANT CREATE ON SCHEMA public TO \"{role}\""),
+            "it may create objects in schema \"public\"".to_owned(),
+            format!("REVOKE CREATE ON SCHEMA public FROM \"{role}\""),
+        ),
+    ]
+}
+
+/// Each change to the reviewed functions that the start check refuses, the refusal and its undo.
+fn function_cases(fit: &str, other: &str) -> [(String, String, String); 7] {
+    [
+        (
+            format!("ALTER FUNCTION zn_queue_depth(int4) OWNER TO \"{other}\""),
+            "function \"zn_queue_depth(int4)\"".to_owned(),
+            format!("ALTER FUNCTION zn_queue_depth(int4) OWNER TO \"{fit}\""),
+        ),
+        (
+            "ALTER FUNCTION zn_queue_depth(int4) SECURITY INVOKER".to_owned(),
+            "function \"zn_queue_depth(int4)\"".to_owned(),
+            "ALTER FUNCTION zn_queue_depth(int4) SECURITY DEFINER".to_owned(),
+        ),
+        (
+            "ALTER FUNCTION zn_due_tenants(int8, int8, int8, int4, int4) SET search_path = public"
+                .to_owned(),
+            "function \"zn_due_tenants(int8, int8, int8, int4, int4)\"".to_owned(),
+            "ALTER FUNCTION zn_due_tenants(int8, int8, int8, int4, int4) \
+             SET search_path = pg_catalog, pg_temp"
+                .to_owned(),
+        ),
+        (
+            "CREATE FUNCTION zn_t_peek() RETURNS int4 LANGUAGE sql SECURITY DEFINER \
+             AS 'SELECT 1'"
+                .to_owned(),
+            "\"public.zn_t_peek()\" is a SECURITY DEFINER function outside".to_owned(),
+            "DROP FUNCTION zn_t_peek()".to_owned(),
+        ),
+        // An old signature of a reviewed name, as `CREATE OR REPLACE` with other argument types
+        // leaves it: an overload is another function, whether it runs as its owner or not.
+        (
+            owned(
+                fit,
+                "CREATE FUNCTION zn_due_tenants(a int8, b int4, c int4) RETURNS int8 \
+                 LANGUAGE sql SECURITY DEFINER AS 'SELECT 1::int8'",
+                "FUNCTION zn_due_tenants(int8, int4, int4)",
+            ),
+            "\"public.zn_due_tenants(bigint, integer, integer)\" is a SECURITY DEFINER function \
+             outside"
+                .to_owned(),
+            "DROP FUNCTION zn_due_tenants(int8, int4, int4)".to_owned(),
+        ),
+        (
+            owned(
+                fit,
+                "CREATE FUNCTION zn_due_tenants(a int8, b int4, c int4) RETURNS int8 \
+                 LANGUAGE sql AS 'SELECT 1::int8'",
+                "FUNCTION zn_due_tenants(int8, int4, int4)",
+            ),
+            "it owns \"public.zn_due_tenants(bigint, integer, integer)\"".to_owned(),
+            "DROP FUNCTION zn_due_tenants(int8, int4, int4)".to_owned(),
+        ),
+        (
+            owned(
+                fit,
+                "CREATE VIEW zn_t_view AS SELECT 1 AS x",
+                "VIEW zn_t_view",
+            ),
+            "it owns \"public.zn_t_view\"".to_owned(),
+            "DROP VIEW zn_t_view".to_owned(),
+        ),
+    ]
+}
+
+/// `create`, then the object handed to `role` (`CREATE` on the schema held only around the change,
+/// as the function op does, so the role still may create nowhere when the check runs).
+fn owned(role: &str, create: &str, object: &str) -> String {
+    format!(
+        "{create}; GRANT CREATE ON SCHEMA public TO \"{role}\"; \
+         ALTER {object} OWNER TO \"{role}\"; REVOKE CREATE ON SCHEMA public FROM \"{role}\""
+    )
+}

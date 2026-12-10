@@ -3,8 +3,9 @@
 //! Input is the typed query model in [`query`]; [`render`] turns it into a [`query::Statement`] with
 //! bound parameters, and [`Db`] runs it with the tenant set for row-level security. `admin` (feature `admin`) is the
 //! owner-side connection for creating databases and running setup scripts (tests). [`control`] is the
-//! connection to the framework control tables (tenants, hosts, the migration ledger). No other
-//! crate may format SQL or hold a Postgres client.
+//! connection to the framework control tables (tenants, hosts, the migration ledger). [`across`] holds
+//! the cross-tenant listings that return only tenant ids and counts. No other crate may format SQL or
+//! hold a Postgres client.
 
 #[cfg(feature = "admin")]
 pub mod admin;
@@ -24,6 +25,8 @@ mod tls;
 // Appended at the end of the list; the blank line keeps rustfmt from sorting it in.
 mod budget;
 pub mod keyset;
+
+pub mod across;
 
 pub use db::{
     CommitWatch, Db, DbConfig, Lane, LaneStat, LaneStats, Limits, Opening, PoolRole, Row, Tx,

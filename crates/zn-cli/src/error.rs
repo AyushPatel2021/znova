@@ -107,6 +107,7 @@ fn start_code(e: &StartError) -> &'static str {
         StartError::Install(e) => e.code(),
         StartError::Db(e) => e.code(),
         StartError::AllHeld { .. } => "ZN-H439",
+        StartError::Across { .. } => "ZN-H497",
     }
 }
 
@@ -268,6 +269,13 @@ mod tests {
                     reason: "x".into(),
                 }),
                 "ZN-H430",
+            ),
+            (
+                StartError::Across {
+                    role: "zn_across".into(),
+                    why: "it can log in".into(),
+                },
+                "ZN-H497",
             ),
         ] {
             let e = CliError::from(start);

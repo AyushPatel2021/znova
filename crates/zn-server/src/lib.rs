@@ -118,6 +118,9 @@ pub enum StartError {
     AllHeld { tenants: usize, codes: Vec<String> },
     /// `ZN-H440`: the job worker cannot be built from the installed schedules.
     Jobs(String),
+    /// `ZN-H497`: the across role (`ZN_ACROSS_ROLE`) is missing or could be used to read across
+    /// tenants (why).
+    Across { role: String, why: String },
 }
 
 impl fmt::Display for StartError {
@@ -156,6 +159,10 @@ impl fmt::Display for StartError {
                 codes.join(", ")
             ),
             Self::Jobs(m) => write!(f, "ZN-H440: the job worker cannot start: {m}"),
+            Self::Across { role, why } => write!(
+                f,
+                "ZN-H497: ZN_ACROSS_ROLE {role:?} cannot own the cross-tenant functions: {why}"
+            ),
         }
     }
 }
@@ -242,6 +249,8 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
             .map_err(|e| StartError::Migrate(e.into()))?,
         zn_jobs::framework_migrations(&config.app_role)
             .map_err(|e| StartError::Migrate(migrate::MigrateError::Build(e.to_string())))?,
+        zn_sql::across::framework_migrations(&config.app_role, &config.across_role)
+            .map_err(|e| StartError::Migrate(migrate::MigrateError::Build(e.to_string())))?,
     ];
     let applied = migrate::run(&config.admin_database_url, &lists)
         .await
@@ -260,7 +269,11 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
         .check_jobs(zn_jobs::Config::default().lease)
         .map_err(StartError::Db)?;
     let db = Db::connect(&requests).await.map_err(StartError::Db)?;
-    startup::check_pool(&db, &config.app_role).await?;
+    // Both statements go out together: the across role check costs no round trip of its own.
+    tokio::try_join!(
+        startup::check_pool(&db, &config.app_role),
+        startup::check_across_role(&db, &config.across_role),
+    )?;
     // The executor's pages may take minutes: its own pool on the install bounds, closed once done.
     let install_db = Db::connect(&config.install_pool())
         .await

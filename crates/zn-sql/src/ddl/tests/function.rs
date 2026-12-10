@@ -1,0 +1,342 @@
+//! Functions and partial indexes: the exact text, and every refusal of `Function::new`.
+
+use super::*;
+use crate::IdentError;
+
+fn role(name: &str) -> AppRole {
+    AppRole::new(id(name)).expect("a valid role")
+}
+
+/// An invoker function in the shape of a guard: plpgsql, a scalar result.
+fn guard_spec() -> FunctionSpec {
+    FunctionSpec {
+        name: id("zn_probe_guard"),
+        args: vec![
+            (id("bad"), SqlType::Int8Array),
+            (id("verdict"), SqlType::Text),
+            (id("op"), SqlType::Int4),
+        ],
+        returns: Returns::Scalar(SqlType::Int4),
+        body: "BEGIN\n  RETURN 0;\nEND",
+        language: Language::Plpgsql,
+        volatility: Volatility::Volatile,
+        security: Security::Invoker,
+        execute: vec![role("zn_app")],
+    }
+}
+
+/// A definer function of the fixed list with a small body.
+fn depth_spec() -> FunctionSpec {
+    FunctionSpec {
+        name: id("zn_queue_depth"),
+        args: vec![(id("cap"), SqlType::Int4)],
+        returns: Returns::Table(vec![
+            (id("ready"), SqlType::Int8),
+            (id("running"), SqlType::Int8),
+            (id("tenants"), SqlType::Int8),
+        ]),
+        body: "SELECT 1::int8, 2::int8, 3::int8;",
+        language: Language::SqlAtomic,
+        volatility: Volatility::Stable,
+        security: Security::Definer {
+            owner: role("zn_across"),
+            reads: vec![ReadGrant {
+                table: id("zn_job"),
+                columns: vec![id("tenant_id"), id("state")],
+                policy: id("across"),
+            }],
+        },
+        execute: vec![role("zn_app")],
+    }
+}
+
+fn built(spec: FunctionSpec) -> DdlOp {
+    DdlOp::Function(Function::new(spec).expect("a valid function"))
+}
+
+fn refused(spec: FunctionSpec) -> String {
+    Function::new(spec).expect_err("refused").to_string()
+}
+
+#[test]
+fn an_invoker_function_has_a_fixed_search_path_and_no_public_execute() {
+    let op = built(guard_spec());
+    assert_eq!(
+        op.statements(),
+        vec![
+            "CREATE OR REPLACE FUNCTION \"zn_probe_guard\"(\"bad\" int8[], \"verdict\" text, \"op\" int4)\n \
+             RETURNS int4\n LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, pg_temp\n\
+             AS $zn$\nBEGIN\n  RETURN 0;\nEND\n$zn$"
+                .to_owned(),
+            drop_overloads("zn_probe_guard", "int8[], text, int4"),
+            "REVOKE ALL ON FUNCTION \"zn_probe_guard\"(int8[], text, int4) FROM PUBLIC".to_owned(),
+            "GRANT EXECUTE ON FUNCTION \"zn_probe_guard\"(int8[], text, int4) TO \"zn_app\"".to_owned(),
+        ]
+    );
+    assert!(op.in_transaction());
+    assert_eq!(op.lock(), Lock::NewObject);
+    let DdlOp::Function(f) = &op else {
+        unreachable!("built a function")
+    };
+    assert_eq!(f.name().as_str(), "zn_probe_guard");
+    assert!(!f.is_definer());
+    assert!(f.reads().is_empty(), "an invoker is granted nothing");
+}
+
+#[test]
+fn a_definer_function_gets_its_reads_first_and_its_owner_last() {
+    let op = built(depth_spec());
+    assert_eq!(
+        op.statements(),
+        vec![
+            "DO $zn$BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles AS r WHERE r.rolname = 'zn_across' \
+             AND NOT r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole \
+             AND NOT r.rolcreatedb AND NOT r.rolreplication \
+             AND NOT pg_has_role('zn_app', r.oid, 'MEMBER') \
+             AND NOT EXISTS (SELECT 1 FROM pg_roles AS m WHERE m.oid <> r.oid \
+             AND pg_has_role(r.oid, m.oid, 'MEMBER')) \
+             AND NOT EXISTS (SELECT 1 FROM pg_auth_members AS a JOIN pg_roles AS m ON m.oid = a.member \
+             WHERE a.roleid = r.oid AND NOT m.rolsuper AND m.oid <> (SELECT d.datdba FROM pg_database \
+             AS d WHERE d.datname = current_database())) \
+             AND NOT has_database_privilege(r.oid, current_database(), 'CREATE') \
+             AND NOT EXISTS (SELECT 1 FROM pg_namespace AS n WHERE n.nspname NOT LIKE 'pg\\_%' \
+             AND n.nspname <> 'information_schema' AND has_schema_privilege(r.oid, n.oid, 'CREATE'))) \
+             THEN RAISE EXCEPTION 'ZN-S389: role % cannot own %: it must pass the start check on the \
+             across role (ZN-H497)', 'zn_across', 'zn_queue_depth'; END IF; END$zn$"
+                .to_owned(),
+            "REVOKE SELECT ON \"zn_job\" FROM \"zn_across\"".to_owned(),
+            "GRANT SELECT (\"tenant_id\", \"state\") ON \"zn_job\" TO \"zn_across\"".to_owned(),
+            "DROP POLICY IF EXISTS \"across\" ON \"zn_job\"".to_owned(),
+            "CREATE POLICY \"across\" ON \"zn_job\" AS PERMISSIVE FOR SELECT TO \"zn_across\" USING (true)"
+                .to_owned(),
+            "CREATE OR REPLACE FUNCTION \"zn_queue_depth\"(\"cap\" int4)\n \
+             RETURNS TABLE (\"ready\" int8, \"running\" int8, \"tenants\" int8)\n \
+             LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp\n\
+             BEGIN ATOMIC\nSELECT 1::int8, 2::int8, 3::int8;\nEND"
+                .to_owned(),
+            drop_overloads("zn_queue_depth", "int4"),
+            "REVOKE ALL ON FUNCTION \"zn_queue_depth\"(int4) FROM PUBLIC".to_owned(),
+            "GRANT EXECUTE ON FUNCTION \"zn_queue_depth\"(int4) TO \"zn_app\"".to_owned(),
+            "DO $zn$BEGIN EXECUTE format('GRANT CREATE ON SCHEMA %I TO \"zn_across\"', current_schema()); END$zn$"
+                .to_owned(),
+            "ALTER FUNCTION \"zn_queue_depth\"(int4) OWNER TO \"zn_across\"".to_owned(),
+            "DO $zn$BEGIN EXECUTE format('REVOKE CREATE ON SCHEMA %I FROM \"zn_across\"', current_schema()); END$zn$"
+                .to_owned(),
+        ]
+    );
+    assert!(op.in_transaction());
+    assert_eq!(op.lock(), Lock::AccessExclusive);
+    assert!(op.unit().starts_with("BEGIN;\nDO $zn$BEGIN IF NOT EXISTS"));
+    let mut two = depth_spec();
+    two.execute.push(role("zn_jobs"));
+    let guard = built(two).statements().remove(0);
+    assert!(
+        guard.contains(
+            "AND NOT pg_has_role('zn_app', r.oid, 'MEMBER') \
+             AND NOT pg_has_role('zn_jobs', r.oid, 'MEMBER') AND NOT EXISTS"
+        ),
+        "{guard}"
+    );
+}
+
+#[test]
+fn several_execute_roles_each_get_a_grant() {
+    let mut spec = guard_spec();
+    spec.execute.push(role("zn_jobs"));
+    let statements = built(spec).statements();
+    assert_eq!(
+        statements[3..],
+        [
+            "GRANT EXECUTE ON FUNCTION \"zn_probe_guard\"(int8[], text, int4) TO \"zn_app\"",
+            "GRANT EXECUTE ON FUNCTION \"zn_probe_guard\"(int8[], text, int4) TO \"zn_jobs\"",
+        ]
+    );
+}
+
+#[test]
+fn every_listed_definer_returns_only_tenant_ids_and_counts() {
+    for Definer {
+        name,
+        returns: columns,
+        ..
+    } in DEFINERS
+    {
+        assert!(name.starts_with("zn_"), "{name}");
+        assert!(!columns.is_empty(), "{name}");
+        for (column, ty) in columns {
+            let tenant = *column == TENANT_COLUMN && *ty == SqlType::Int8;
+            let count = *column != TENANT_COLUMN && *column != "id" && ty.is_count();
+            assert!(tenant || count, "{name}.{column} {}", ty.as_sql());
+        }
+    }
+    assert!(!SqlType::Text.is_count());
+    assert!(!SqlType::Int8Array.is_count());
+}
+
+#[test]
+fn a_definer_outside_the_list_or_its_columns_is_refused() {
+    let mut spec = depth_spec();
+    spec.name = id("zn_list_rows");
+    let e = refused(spec);
+    assert!(
+        e.starts_with("ZN-S389: \"zn_list_rows\"") && e.contains("not in the fixed list"),
+        "{e}"
+    );
+
+    let mut spec = depth_spec();
+    spec.returns = Returns::Table(vec![
+        (id("ready"), SqlType::Int8),
+        (id("running"), SqlType::Int8),
+        (id("name"), SqlType::Text),
+    ]);
+    let e = refused(spec);
+    assert!(
+        e.contains("must return exactly (ready int8, running int8, tenants int8)"),
+        "{e}"
+    );
+
+    let mut spec = depth_spec();
+    spec.returns = Returns::Table(vec![
+        (id("ready"), SqlType::Int8),
+        (id("running"), SqlType::Int8),
+        (id("tenants"), SqlType::Int8),
+        (id("id"), SqlType::Int8),
+    ]);
+    assert!(refused(spec).starts_with("ZN-S389"));
+
+    let mut spec = depth_spec();
+    spec.returns = Returns::Scalar(SqlType::Int8);
+    assert!(refused(spec).starts_with("ZN-S389"));
+
+    // Other arguments make another identity in the catalog: an overload, refused.
+    let mut spec = depth_spec();
+    spec.args = vec![(id("cap"), SqlType::Int8)];
+    let e = refused(spec);
+    assert!(
+        e.starts_with("ZN-S389") && e.contains("the arguments of zn_queue_depth(int4)"),
+        "{e}"
+    );
+    let mut spec = depth_spec();
+    spec.args.push((id("more"), SqlType::Int4));
+    assert!(refused(spec).starts_with("ZN-S389"));
+}
+
+#[test]
+fn a_definer_must_be_standard_sql_read_columns_and_not_run_as_its_caller() {
+    let mut spec = depth_spec();
+    spec.language = Language::Plpgsql;
+    spec.body = "BEGIN RETURN; END";
+    let e = refused(spec);
+    assert!(
+        e.starts_with("ZN-S389") && e.contains("BEGIN ATOMIC"),
+        "{e}"
+    );
+
+    let mut spec = depth_spec();
+    spec.security = Security::Definer {
+        owner: role("zn_across"),
+        reads: vec![],
+    };
+    assert!(refused(spec).contains("it reads no table"));
+
+    let mut spec = depth_spec();
+    spec.security = Security::Definer {
+        owner: role("zn_across"),
+        reads: vec![ReadGrant {
+            table: id("zn_job"),
+            columns: vec![],
+            policy: id("across"),
+        }],
+    };
+    assert!(refused(spec).contains("its read of \"zn_job\" names no column"));
+
+    let mut spec = depth_spec();
+    spec.execute.push(role("zn_across"));
+    assert!(refused(spec).contains("its owner \"zn_across\" is in the execute list"));
+}
+
+#[test]
+fn a_function_that_cannot_be_rendered_is_refused() {
+    type Change = fn(&mut FunctionSpec);
+    let cases: [(Change, &str); 8] = [
+        (|s| s.body = "  \n ", "the body is empty"),
+        (|s| s.body = "BEGIN RETURN 0;\0 END", "the body holds NUL"),
+        (
+            |s| s.body = "BEGIN RETURN $zn$ x $zn$; END",
+            "the body holds the quote tag $zn$",
+        ),
+        (
+            |s| {
+                s.language = Language::SqlAtomic;
+                s.body = "SELECT 0";
+            },
+            "must end its last statement with ;",
+        ),
+        (
+            |s| s.args.push((id("op"), SqlType::Int8)),
+            "\"op\" is used twice",
+        ),
+        (
+            |s| s.returns = Returns::Table(vec![(id("bad"), SqlType::Int4)]),
+            "\"bad\" is used twice",
+        ),
+        (
+            |s| s.returns = Returns::Table(vec![]),
+            "the result table has no column",
+        ),
+        (|s| s.execute.clear(), "no role may execute it"),
+    ];
+    for (change, why) in cases {
+        let mut spec = guard_spec();
+        change(&mut spec);
+        let e = Function::new(spec).expect_err(why);
+        assert_eq!(e.code(), "ZN-S391", "{e}");
+        assert!(
+            e.to_string()
+                .starts_with("ZN-S391: function \"zn_probe_guard\"")
+                && e.to_string().contains(why),
+            "{e}"
+        );
+    }
+    let named = FunctionError::name("sql-0001-across", &IdentError::Empty);
+    assert_eq!(named.code(), "ZN-S391");
+    assert!(named.to_string().contains("a name is invalid"), "{named}");
+}
+
+#[test]
+fn a_partial_index_is_built_concurrently_over_the_rows_it_keeps() {
+    let index = Index {
+        name: id("zn_job__ready__ix"),
+        table: id("zn_job"),
+        columns: vec![id("tenant_id"), id("run_at")],
+        unique: false,
+    };
+    let op = DdlOp::CreatePartialIndex(PartialIndex {
+        index,
+        filter: IndexFilter::Equals {
+            column: id("state"),
+            value: Literal::Text(text("ready")),
+        },
+    });
+    assert_eq!(
+        one(&op),
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"zn_job__ready__ix\" ON \"zn_job\" \
+         (\"tenant_id\", \"run_at\") WHERE \"state\" = E'ready'"
+    );
+    assert_eq!(op.unit(), one(&op));
+    assert!(!op.in_transaction());
+    assert_eq!(op.lock(), Lock::ShareUpdateExclusive);
+}
+
+/// The statement after every `CREATE OR REPLACE FUNCTION`: each other function of `name` in the
+/// current schema dropped, so a changed signature leaves no old overload behind.
+fn drop_overloads(name: &str, types: &str) -> String {
+    format!(
+        "DO $zn$DECLARE p regprocedure; BEGIN FOR p IN SELECT o.oid::regprocedure \
+         FROM pg_catalog.pg_proc AS o WHERE o.proname = '{name}' \
+         AND o.pronamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema()) \
+         AND o.oid IS DISTINCT FROM pg_catalog.to_regprocedure(pg_catalog.format('%I.%s', \
+         pg_catalog.current_schema(), '\"{name}\"({types})')) \
+         LOOP EXECUTE pg_catalog.format('DROP FUNCTION %s', p); END LOOP; END$zn$"
+    )
+}

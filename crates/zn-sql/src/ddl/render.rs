@@ -2,8 +2,9 @@
 
 use super::{
     AppRole, Check, Column, ColumnType, CommentOn, CreateControlTable, DdlOp, DefaultExpr,
-    ForeignKey, Identity, Index, Literal, NamedCheck, OnDelete, PrimaryKey, SqlText, TENANT_COLUMN,
-    TENANT_POLICY, TableColumn,
+    ForeignKey, Function, Identity, Index, IndexFilter, Language, Literal, NamedCheck, OnDelete,
+    PartialIndex, PrimaryKey, QUOTE_TAG, ReadGrant, Returns, SEARCH_PATH, Security, SqlText,
+    TENANT_COLUMN, TENANT_POLICY, TableColumn, Volatility,
 };
 use crate::TENANT_POLICY_EXPR;
 use crate::ident::Ident;
@@ -76,6 +77,8 @@ pub(super) fn statements(op: &DdlOp) -> Vec<String> {
             vec![format!("ALTER TABLE {table} VALIDATE CONSTRAINT {name}")]
         }
         DdlOp::Comment { on, text } => vec![comment(on, text)],
+        DdlOp::Function(f) => function(f),
+        DdlOp::CreatePartialIndex(p) => vec![partial_index(p)],
     }
 }
 
@@ -283,4 +286,161 @@ fn control_table(create: &CreateControlTable) -> Vec<String> {
         out.extend(sequence_grants(&create.columns, role));
     }
     out
+}
+
+/// A definer's reads first (so it never runs without them), the function, every other function of
+/// its name in the schema dropped (an old signature `CREATE OR REPLACE` left behind), `EXECUTE` for
+/// its roles only, then a definer's owner.
+fn function(f: &Function) -> Vec<String> {
+    let spec = f.spec();
+    let signature = f.signature();
+    let mut out = Vec::new();
+    if let Security::Definer { owner, reads } = &spec.security {
+        out.push(owner_guard(f, owner));
+        out.extend(reads.iter().flat_map(|r| read_grant(r, owner)));
+    }
+    out.push(create_function(f));
+    out.push(drop_overloads(f));
+    out.push(format!("REVOKE ALL ON FUNCTION {signature} FROM PUBLIC"));
+    out.extend(
+        spec.execute
+            .iter()
+            .map(|role| format!("GRANT EXECUTE ON FUNCTION {signature} TO {role}")),
+    );
+    if let Security::Definer { owner, .. } = &spec.security {
+        // A new owner needs CREATE on the function's schema (the creating session's current
+        // schema); it holds it only inside this transaction, so nobody ever sees it committed.
+        out.push(schema_create(&format!(
+            "GRANT CREATE ON SCHEMA %I TO {owner}"
+        )));
+        out.push(format!("ALTER FUNCTION {signature} OWNER TO {owner}"));
+        out.push(schema_create(&format!(
+            "REVOKE CREATE ON SCHEMA %I FROM {owner}"
+        )));
+    }
+    out
+}
+
+fn create_function(f: &Function) -> String {
+    let spec = f.spec();
+    let args: Vec<String> = spec
+        .args
+        .iter()
+        .map(|(name, ty)| format!("{name} {}", ty.as_sql()))
+        .collect();
+    let returns = match &spec.returns {
+        Returns::Scalar(ty) => ty.as_sql().to_owned(),
+        Returns::Table(columns) => {
+            let columns: Vec<String> = columns
+                .iter()
+                .map(|(name, ty)| format!("{name} {}", ty.as_sql()))
+                .collect();
+            format!("TABLE ({})", columns.join(", "))
+        }
+    };
+    let language = match spec.language {
+        Language::SqlAtomic => "sql",
+        Language::Plpgsql => "plpgsql",
+    };
+    let volatility = match spec.volatility {
+        Volatility::Stable => "STABLE",
+        Volatility::Volatile => "VOLATILE",
+    };
+    let security = match spec.security {
+        Security::Invoker => "INVOKER",
+        Security::Definer { .. } => "DEFINER",
+    };
+    let body = spec.body.trim();
+    let body = match spec.language {
+        Language::SqlAtomic => format!("BEGIN ATOMIC\n{body}\nEND"),
+        Language::Plpgsql => format!("AS {QUOTE_TAG}\n{body}\n{QUOTE_TAG}"),
+    };
+    format!(
+        "CREATE OR REPLACE FUNCTION {}({})\n RETURNS {returns}\n LANGUAGE {language} {volatility} \
+         SECURITY {security} SET search_path = {SEARCH_PATH}\n{body}",
+        spec.name,
+        args.join(", ")
+    )
+}
+
+/// Column `SELECT` for `owner`, exactly the listed columns (the table's `SELECT` revoked first,
+/// which takes every column privilege with it), and its one permissive `SELECT` policy on the table
+/// (dropped first, so a second function reading the table renders the same policy again).
+fn read_grant(read: &ReadGrant, owner: &AppRole) -> [String; 4] {
+    let table = &read.table;
+    let policy = &read.policy;
+    [
+        format!("REVOKE SELECT ON {table} FROM {owner}"),
+        format!(
+            "GRANT SELECT ({}) ON {table} TO {owner}",
+            list(&read.columns)
+        ),
+        format!("DROP POLICY IF EXISTS {policy} ON {table}"),
+        format!(
+            "CREATE POLICY {policy} ON {table} AS PERMISSIVE FOR SELECT TO {owner} USING (true)"
+        ),
+    ]
+}
+
+/// A statement on the current schema, whose name only the server knows: `template` holds `%I`
+/// where the name goes and only quoted identifiers besides, so it needs no further quoting.
+fn schema_create(template: &str) -> String {
+    format!("DO {QUOTE_TAG}BEGIN EXECUTE format('{template}', current_schema()); END{QUOTE_TAG}")
+}
+
+fn partial_index(p: &PartialIndex) -> String {
+    let filter = match &p.filter {
+        IndexFilter::Equals { column, value } => format!("{column} = {}", literal(value)),
+    };
+    format!("{} WHERE {filter}", create_index(&p.index))
+}
+
+/// Stops the op, and so its transaction, unless `owner` passes what the server checks at start
+/// (`ZN-H497`): it exists, cannot log in, is no superuser, has no `BYPASSRLS`, `CREATEROLE`, `CREATEDB`
+/// or `REPLICATION`, is a member of no role, no role executing the function is its member (by any
+/// path) and no other role but the database owner or a superuser is its direct member, and it may
+/// create in no schema nor the database: whoever could act as that role would read every tenant's
+/// rows. Names go into literals as they are: an [`crate::Ident`] holds only `[a-z0-9_]`.
+fn owner_guard(f: &Function, owner: &AppRole) -> String {
+    let owner = owner.ident().as_str();
+    let mut members = String::new();
+    for role in &f.spec().execute {
+        members.push_str(" AND NOT pg_has_role('");
+        members.push_str(role.ident().as_str());
+        members.push_str("', r.oid, 'MEMBER')");
+    }
+    format!(
+        "DO {QUOTE_TAG}BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles AS r WHERE r.rolname = '{owner}' \
+         AND NOT r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole \
+         AND NOT r.rolcreatedb AND NOT r.rolreplication{members} \
+         AND NOT EXISTS (SELECT 1 FROM pg_roles AS m WHERE m.oid <> r.oid \
+         AND pg_has_role(r.oid, m.oid, 'MEMBER')) \
+         AND NOT EXISTS (SELECT 1 FROM pg_auth_members AS a JOIN pg_roles AS m ON m.oid = a.member \
+         WHERE a.roleid = r.oid AND NOT m.rolsuper AND m.oid <> (SELECT d.datdba FROM pg_database \
+         AS d WHERE d.datname = current_database())) \
+         AND NOT has_database_privilege(r.oid, current_database(), 'CREATE') \
+         AND NOT EXISTS (SELECT 1 FROM pg_namespace AS n WHERE n.nspname NOT LIKE 'pg\\_%' \
+         AND n.nspname <> 'information_schema' AND has_schema_privilege(r.oid, n.oid, 'CREATE'))) \
+         THEN RAISE EXCEPTION 'ZN-S389: role % cannot own %: it must pass the start check on the \
+         across role (ZN-H497)', '{owner}', '{}'; END IF; END{QUOTE_TAG}",
+        f.name().as_str()
+    )
+}
+
+/// Drops every function of `f`'s name in the current schema but `f` itself (just created, so
+/// `to_regprocedure` finds it): `CREATE OR REPLACE` with other argument types makes an overload
+/// beside the old signature instead of replacing it, and a definer left behind would keep running
+/// with its owner's rights. The name goes into a literal as it is (an [`crate::Ident`] holds only
+/// `[a-z0-9_]`); the signature holds only that name, quotes, parentheses, commas and type names.
+fn drop_overloads(f: &Function) -> String {
+    let name = f.name().as_str();
+    let signature = f.signature();
+    format!(
+        "DO {QUOTE_TAG}DECLARE p regprocedure; BEGIN FOR p IN SELECT o.oid::regprocedure \
+         FROM pg_catalog.pg_proc AS o WHERE o.proname = '{name}' \
+         AND o.pronamespace = pg_catalog.to_regnamespace(pg_catalog.current_schema()) \
+         AND o.oid IS DISTINCT FROM pg_catalog.to_regprocedure(pg_catalog.format('%I.%s', \
+         pg_catalog.current_schema(), '{signature}')) \
+         LOOP EXECUTE pg_catalog.format('DROP FUNCTION %s', p); END LOOP; END{QUOTE_TAG}"
+    )
 }

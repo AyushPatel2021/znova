@@ -90,7 +90,13 @@ znova/
                                   `render/tests/expr.rs`, live digits and tenant isolation in
                                   `tests/formula.rs` (fixture `tests/common/formula.rs`);
                                   `budget` (the answer budget: `Read::cells` over `DbConfig::answer_cells`
-                                  refused first in `Db::read` / `Tx::read`, `ZN-S332`, decisions 3)
+                                  refused first in `Db::read` / `Tx::read`, `ZN-S332`, decisions 3);
+                                  `ddl/function.rs` (`DdlOp::Function`: framework functions, the
+                                  reviewed definer list `DEFINERS`, `ZN-S389`/`ZN-S391`) and
+                                  `DdlOp::CreatePartialIndex`; `across` (the cross-tenant listings
+                                  `Db::due_tenants`, `Db::queue_depth`, the across role read for the
+                                  start check, migration `sql-0001-across`; decisions 7.1), live in
+                                  `tests/across.rs`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
     zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the

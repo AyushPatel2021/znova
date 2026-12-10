@@ -8,6 +8,8 @@
 //! - [`watch_sessions`]: every [`SESSION_PROBE_EVERY`], idle pooled connections are probed for a
 //!   session-level tenant setting (`ZN-S325`); one found marks the process unsafe, and readiness
 //!   answers `503` from then on so it is taken out of service.
+//! - [`check_across_role`]: the owner of the cross-tenant listing functions cannot be used to read
+//!   across tenants (`ZN-H497`).
 //! - [`install`]: the modules on `ZN_MODULE_PATH` are installed or upgraded through the install
 //!   executor for every tenant, and the registry is built from what is installed.
 
@@ -17,6 +19,7 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use zn_engine::registry::Registry;
 use zn_install::{Executor, Options};
+use zn_sql::across::AcrossRole;
 use zn_sql::control::Control;
 use zn_sql::ddl::AppRole;
 use zn_sql::{Db, DbError};
@@ -203,5 +206,34 @@ pub async fn install(config: &Config, control: &Control, db: &Db) -> Result<Inst
         bundles,
         release: outcome.release,
         holds,
+    })
+}
+
+/// Refuses to go on unless `across_role`, the owner of the cross-tenant listing functions
+/// (docs/decisions.md 7.1), exists and cannot be used to read across tenants: not the application
+/// role, which must not be a member of it either (it could `SET ROLE` to it), `NOLOGIN`, no
+/// superuser, `BYPASSRLS`, `CREATEROLE`, `CREATEDB` or `REPLICATION`, a member of no role, no direct
+/// member but the database owner or a superuser, `CREATE` in no schema nor the database; and unless
+/// it really owns each reviewed function as `SECURITY DEFINER` with the fixed search path and no
+/// other `SECURITY DEFINER` function exists. Runs after the framework migrations, which create the
+/// functions. One statement on the request pool, sent together with [`check_pool`]'s.
+///
+/// # Errors
+/// `ZN-H497` naming the role and the first problem, or the database error of the check.
+pub async fn check_across_role(db: &Db, across_role: &AppRole) -> Result<(), StartError> {
+    let why = match db
+        .across_role(across_role.ident())
+        .await
+        .map_err(StartError::Db)?
+    {
+        AcrossRole::Fit => return Ok(()),
+        AcrossRole::Missing => {
+            "it does not exist; create it NOLOGIN as dev/initdb/01-roles.sql does".to_owned()
+        }
+        AcrossRole::Unfit(unfit) => unfit.to_string(),
+    };
+    Err(StartError::Across {
+        role: across_role.ident().as_str().to_owned(),
+        why,
     })
 }

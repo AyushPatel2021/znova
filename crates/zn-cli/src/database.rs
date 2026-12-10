@@ -50,6 +50,10 @@ pub fn lists(config: &Config) -> Result<Vec<Vec<FrameworkMigration>>, CliError> 
         migrate::control(&config.control_role)?,
         zn_auth::framework_migrations(&config.app_role).map_err(migrate::MigrateError::from)?,
         zn_install::framework_migrations(&config.app_role).map_err(migrate::MigrateError::from)?,
+        zn_jobs::framework_migrations(&config.app_role)
+            .map_err(|e| migrate::MigrateError::Build(e.to_string()))?,
+        zn_sql::across::framework_migrations(&config.app_role, &config.across_role)
+            .map_err(|e| migrate::MigrateError::Build(e.to_string()))?,
     ])
 }
 

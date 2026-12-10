@@ -507,12 +507,15 @@ only wake a worker sooner.
   and some tenants hold millions of jobs (notes: `audit3-scale.md` X1, X2, T2, T6, H6; briefs in
   `briefs-scale.md` and the amended W1 F1):
   - *Due discovery* goes through `zn_due_tenants`, one of the fixed cross-tenant functions of 7.1 (owner,
-    2026-12-05): one statement per poll returning tenant ids and counts, whatever the tenant count. Ready
+    2026-12-05; the listing is built, `Db::due_tenants`; the worker switches to it in W1 F1): one statement per poll returning tenant ids and counts, whatever the tenant count. Ready
     jobs are found by a loose index scan over the tenant-led partial index `zn_job (tenant_id, run_at)
     WHERE state = 'ready'`, resumed round robin, so one tenant's backlog of a million due jobs never hides
-    another tenant's; due schedules by `zn_job_schedule (next_at)`, one of the two indexes not led by
-    `tenant_id` (7.1). Reason: a walk of every tenant each poll is O(tenants) and a `run_at`-ordered listing
-    would read one tenant's whole backlog first.
+    another tenant's; expired leases are walked the same way over `zn_job (tenant_id, lease_until) WHERE
+    state = 'running'`; due schedules are read over `zn_job_schedule (next_at)`, one of the two indexes not
+    led by `tenant_id` (7.1). Each of the three halves goes round robin by tenant with its own resume
+    marker (lead, 2026-12-08, after the review of #49: a held tenant must never fill a page, and one half
+    must never hold back another). Reason: a walk of every tenant each poll is O(tenants) and a
+    `run_at`-ordered listing would read one tenant's whole backlog first.
   - *Leases* read two index-ordered branches (ready by `(tenant_id, kind, run_at, id)`, expired running by
     `(tenant_id, lease_until)`, both partial indexes) instead of one `OR` that sorts the whole due set; the
     busy check is one `EXISTS` per kind. Reason: with a backlog of a million ready rows every lease, every
@@ -1556,8 +1559,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   backoff (the first try and five retries, about half a minute), so busy tables never queue every
   request behind one DDL.
 - **Cross-tenant functions: the one exception to rule 8 (owner, 2026-12-05, Q3; the migration and the
-  `zn_across` role decided by the owner, 2026-12-05, NS 1; planned: the
-  `cross-tenant` brief).** A small fixed set of reviewed `SECURITY DEFINER` functions may return only
+  `zn_across` role decided by the owner, 2026-12-05, NS 1; built: `zn_due_tenants` and
+  `zn_queue_depth` in `zn_sql::across`, 2026-12-06; `zn_change_tenants` comes with the change log).** A small fixed set of reviewed `SECURITY DEFINER` functions may return only
   tenant ids and counts across tenants. This is a documented exception to rule 8, and each function is
   tested. The set: `zn_due_tenants` (tenants with a ready job or a schedule due), `zn_queue_depth`
   (capped counts only) and `zn_change_tenants` (tenants with new change rows); adding one is a decision
@@ -1571,7 +1574,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   functions need are the only indexes not led by `tenant_id`: `zn_job_schedule (next_at)` and the change
   log's `(txid)` (ready jobs use the tenant-led partial index `zn_job (tenant_id, run_at) WHERE state =
   'ready'` with a loose index scan, so one tenant's backlog never hides another's). Tests per function:
-  its result columns are only tenant ids and counts, it runs as its owner with the fixed search path, a
+  its result columns are only tenant ids and counts (and `zn_due_tenants`' `resume`, which half a
+  marker row resumes), it runs as its owner with the fixed search path, a
   catalog test fails on any definer function outside the set, and the application role still reads
   nothing of another tenant. Reason: framework work (the job worker, change-log consumers, the queue depth
   metric) must find the tenants with work without walking every tenant, which is O(tenants) per poll,
@@ -1579,6 +1583,83 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   through its own row-level security, which stays O(tenants) per poll. There is no cross-tenant
   sweep function (owner, 2026-12-05, NS 1): cleanup runs per tenant, and a sweep that deletes across
   tenants is a write and is not covered by this exception.
+  How it is built (2026-12-06):
+  - *The op.* `DdlOp::Function` takes a `Function` only zn-sql can construct (its body a `&'static str`).
+    A definer must be named in `ddl::DEFINERS` with its exact result columns, be `LANGUAGE sql` with a
+    standard body (`BEGIN ATOMIC`, which binds every object it reads when it is created, so a temporary
+    table or a function a caller creates later changes nothing), read at least one table and not be
+    executable by its own owner (`ZN-S389`); anything unrenderable is `ZN-S391`. Rendered in one
+    transaction: a guard that raises `ZN-S389` unless the owner exists, is `NOLOGIN`, no superuser, not
+    `BYPASSRLS` and no executing role is its member; the column grants and the owner's policy per table;
+    the function; `EXECUTE` revoked from `PUBLIC` and granted to the application role; last the owner,
+    with `CREATE` on the schema granted and revoked around `ALTER FUNCTION ... OWNER TO` (a new owner
+    needs it, and nobody sees it committed). `DdlOp::CreatePartialIndex` (`IndexFilter::Equals`, a typed
+    literal, never SQL text) runs concurrently and is checked and rebuilt by the migrator like an index.
+    Right after `CREATE OR REPLACE`, the op drops every other function of the same name in the schema
+    (review of #49, 2026-12-10): a changed signature makes an overload beside the old one instead of
+    replacing it, and an old definer left behind would keep its owner's rights. So a signature change
+    is always the same op with the new arguments, never a second function.
+  - *The listings.* `Db::due_tenants(after: Resume, limit, scan) -> Due { tenants, resume: Resume }`,
+    `Resume { ready, leases, schedules }`: one statement in three halves, each round robin by tenant
+    with its own resume marker (lead, 2026-12-08: one merged walk was tried at review and rejected, a
+    half must never hold back another). Ready: a loose index scan over `zn_job__ready__ix (tenant_id,
+    run_at) WHERE state = 'ready'`, one descent per tenant, after `resume.ready` and wrapping round once
+    to it. Leases: the same walk over `zn_job__running__ix (tenant_id, lease_until) WHERE state =
+    'running'`, a tenant due when its first `lease_until` is before `now()`. Each walk stops after `scan`
+    descents (at most 10,000) or `limit` due tenants (at most 1,000). Schedules: the oldest `scan` due
+    schedules over `zn_job_schedule (next_at)`, grouped by tenant and taken round robin after
+    `resume.schedules`, `limit` of them; a tenant holds one schedule row per declared schedule, so the
+    oldest `scan` reach past a tenant only while the rows ahead of it are fewer than `scan`. The half is
+    therefore fair only under this invariant, which the worker (W1 F1, `feat/jobs-fair`) must keep:
+    every due schedule row of a listed tenant is moved past `now()` by the visit that follows, whatever
+    happens (ticked, failed, skipped for a held or suspended tenant or one at its share, a cron with no
+    next firing, a schedule the worker does not know). For held and suspended tenants it moves the row
+    to its next firing and sets `missed`, and releasing the hold wakes it; the other paths are open
+    (docs/status.md item 9). Each due tenant's counts are capped at 1,000; one
+    marker row per half, with null counts and `resume` 1, 2 or 3, names the last tenant that half
+    walked, so a walk over tenants with nothing due still advances. `Db::queue_depth(cap)`: ready jobs, running jobs and tenants holding a ready
+    job, each counted to `cap` (at most 100,000). A bound out of range is refused before anything is
+    sent (`ZN-S390`) and clamped again in the bodies (`least(greatest(..))`). Every read of a queue table
+    is ordered like the index it walks: with `LIMIT` alone the planner may pick a sequential scan,
+    which on a skewed queue (one tenant holding nearly every row) reads the whole backlog (seen in the
+    million-job test). Both run on a point reader under its statement timeout (2 s by default); the
+    maximum bounds are tested there. Callers still run the tenant admission check on each listed tenant
+    (rule 19). Migration `sql-0001-across` (zn-sql's list, after the jobs list in the server and the
+    CLI). Tested in `crates/zn-sql/tests/across.rs`: the catalog (exact `EXECUTE` holders, the across
+    role's column privileges equal to the reads, no table privilege, a stray column taken back when
+    the op runs again), two tenants with and without a tenant set, shadowing, bounds at the maximum,
+    each half round robin with its own marker past a held tenant (listed once a round, never every
+    page), the wrap path (every marker set) over 100,000 schedule rows with no sequential scan, and
+    1,000,000 ready jobs in one tenant next to 1,000 tenants with one due job each (the first
+    page reaches them, no sequential scan, one statement at 1 and at 1,000 tenants). Buffers are
+    asserted under 4 per step plus 4 per due tenant plus 1,000 (an index of a million entries is 3
+    levels deep; the 1,000 covers planning the body on a fresh connection). Measured on Postgres 18:
+    the first page (limit 100, so 100 steps, all due) 1,264 buffers on a fresh connection and 627 once
+    planned; limit and scan 1,000 over the 1,001 tenants 6,030; the maximum bounds (10,000 steps,
+    1,000 due) 33,137 in 0.11 to 0.15 s, well inside the 2 s point bound. The bound assumes the ready
+    index is vacuumed, or that an earlier scan marked its dead entries: after 100,000 of the backlog's
+    jobs were leased and finished with autovacuum off, the first page read 3,674 (the dead entries'
+    heap pages, about one page per 36 dead entries), the next 861 and after `VACUUM` 699. The test
+    allows one page per 20 dead entries on top of the bound for that first scan. Autovacuum on
+    `zn_job` is left at the server's defaults here; its per-table settings belong to the queue's
+    tables (W1 F1). The alternative of the scale
+    brief (0.3 point 4), a listing in `run_at` order over `zn_job (run_at) WHERE state = 'ready'`, read
+    17 buffers in 2 ms but its first 1,000 due rows were all the backlog's: it found 1 tenant of 1,001,
+    where the walk's first page found 100. Reason for the walk: cheap is worthless when it starves.
+  - *The role.* `ZN_ACROSS_ROLE` (`zn_across`), created by the deployment (`dev/initdb/01-roles.sql`).
+    The server refuses to start (`ZN-H497`, one statement on the request pool, sent alongside the pool
+    check, after the framework migrations) unless it exists; is not the application role nor a role the
+    application role is a member of; cannot log in; has no superuser, `BYPASSRLS`, `CREATEROLE`,
+    `CREATEDB` or `REPLICATION`; is a member of no role; has no direct member but the database owner or
+    a superuser; may create neither in the database nor in a schema; owns each reviewed function in the
+    current schema as `SECURITY DEFINER` with the fixed search path, each found by its identity
+    signature (name and argument types from `ddl::DEFINERS`, so an overload of a reviewed name is
+    another function); owns nothing else (no other function, an overload included, and no table, view
+    or sequence); and no other `SECURITY DEFINER` function exists outside the system schemas (the real
+    owner is checked, not only the role the setting names). The function op's guard requires the same of the owner before it hands a function
+    over (`ZN-S389`). Tested in `crates/zn-server/tests/startup.rs` (each refusal, a re-owned function,
+    a function made `INVOKER` or given another search path, a stray definer, an old signature of a
+    reviewed name left behind as a definer or not, a view the role owns).
 - **Three connections, three roles:** the owner (`ZN_ADMIN_DATABASE_URL`) only runs framework
   migrations; the control role (`ZN_CONTROL_DATABASE_URL`, `ZN_CONTROL_ROLE`, `zn_control` by
   default) holds the control tables and serves host lookups, tenant management and readiness; the
@@ -2277,4 +2358,4 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Search index | full-text search over large data | Postgres pg_textsearch and pg_trgm, pgvector for meaning (stack table); an external engine only as a rebuildable projection | planned |
 | Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check | planned |
 | Idempotency key | a retried request must not act twice | job keys (built); `Idempotency-Key` on API writes and actions, and on every webhook and mail send (planned) | partly |
-| Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported with the observability work | partly |
+| Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported with the observability work; the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1), exported as a metric with the observability work | partly |

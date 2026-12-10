@@ -1,0 +1,389 @@
+//! A framework function ([`super::DdlOp::Function`]): its signature, body and security, checked when it
+//! is built. Only zn-sql builds one (the constructor is crate-private and the body a `&'static str`
+//! constant), so no other crate can put function text into the database (rule 7).
+//!
+//! A `SECURITY DEFINER` function is the one way to see across tenants (docs/decisions.md 7.1
+//! "Cross-tenant functions"): it must be one of [`DEFINERS`] and return exactly the columns listed
+//! there, which are tenant ids and counts only, never row data (`ZN-S389`). It is owned by the
+//! dedicated `NOLOGIN` across role, which reads the tables through column grants and one `SELECT`
+//! policy per table ([`ReadGrant`]): FORCE row-level security applies to a table owner too, so a
+//! function owned by the table owner would see nothing.
+//!
+//! Every function runs with `search_path = pg_catalog, pg_temp`, so an object a caller creates can never
+//! stand in for a built-in, and `EXECUTE` is revoked from `PUBLIC` and granted to the listed roles only.
+
+use std::collections::HashSet;
+use std::fmt;
+
+use super::AppRole;
+use crate::ident::{Ident, IdentError};
+
+/// The dollar-quote tag around a `plpgsql` body; a body holding it cannot be rendered (`ZN-S391`).
+pub const QUOTE_TAG: &str = "$zn$";
+
+/// The search path every framework function runs with.
+pub const SEARCH_PATH: &str = "pg_catalog, pg_temp";
+
+/// One reviewed `SECURITY DEFINER` function: its name, its exact argument types (with the name, its
+/// identity in the catalog) and the exact columns it returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Definer {
+    pub name: &'static str,
+    pub args: &'static [SqlType],
+    pub returns: &'static [(&'static str, SqlType)],
+}
+
+impl Definer {
+    /// `name(type, ...)`, the identity signature the start check and the catalog test look it up by
+    /// (`to_regprocedure`), so an overload of the same name is never taken for it.
+    #[must_use]
+    pub fn signature(&self) -> String {
+        let types: Vec<&str> = self.args.iter().map(|ty| ty.as_sql()).collect();
+        format!("{}({})", self.name, types.join(", "))
+    }
+}
+
+/// The `SECURITY DEFINER` functions that may exist, each with its exact arguments and the exact
+/// columns it returns: a tenant id (`tenant_id int8`), counts (`int4` or `int8`) and, for
+/// `zn_due_tenants`, which half a marker row resumes (`resume`, 1 to 3), nothing else. Adding one is
+/// a decision recorded in docs/decisions.md 7.1; a catalog test fails on any definer function outside
+/// this list, and the start check (`ZN-H497`) on any other function or relation the across role owns.
+pub const DEFINERS: [Definer; 2] = [
+    Definer {
+        name: "zn_due_tenants",
+        args: &[
+            SqlType::Int8,
+            SqlType::Int8,
+            SqlType::Int8,
+            SqlType::Int4,
+            SqlType::Int4,
+        ],
+        returns: &[
+            ("tenant_id", SqlType::Int8),
+            ("ready", SqlType::Int4),
+            ("schedules", SqlType::Int4),
+            ("resume", SqlType::Int4),
+        ],
+    },
+    Definer {
+        name: "zn_queue_depth",
+        args: &[SqlType::Int4],
+        returns: &[
+            ("ready", SqlType::Int8),
+            ("running", SqlType::Int8),
+            ("tenants", SqlType::Int8),
+        ],
+    },
+];
+
+/// The SQL type of an argument or a result column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SqlType {
+    Int4,
+    Int8,
+    Int8Array,
+    Text,
+}
+
+impl SqlType {
+    /// The type as Postgres spells it.
+    #[must_use]
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            Self::Int4 => "int4",
+            Self::Int8 => "int8",
+            Self::Int8Array => "int8[]",
+            Self::Text => "text",
+        }
+    }
+
+    /// Whether a column of this type may hold a count.
+    #[must_use]
+    pub fn is_count(self) -> bool {
+        matches!(self, Self::Int4 | Self::Int8)
+    }
+}
+
+/// What the function returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Returns {
+    /// One value.
+    Scalar(SqlType),
+    /// Rows of these columns (`RETURNS TABLE`), in order.
+    Table(Vec<(Ident, SqlType)>),
+}
+
+/// How the body is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    /// `LANGUAGE sql` with a standard body (`BEGIN ATOMIC ... END`): every object it names is bound when
+    /// the function is created, so nothing created later (a temporary table, a function in another
+    /// schema) can change what it reads. Each statement of the body ends with `;`.
+    SqlAtomic,
+    /// `LANGUAGE plpgsql`, the body dollar-quoted with [`QUOTE_TAG`]; parsed when called, with the fixed
+    /// search path.
+    Plpgsql,
+}
+
+/// `STABLE` reads only; `VOLATILE` may write or raise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Volatility {
+    Stable,
+    Volatile,
+}
+
+/// What a definer function's owner may read of one table: `SELECT` on exactly these columns, and one
+/// permissive `SELECT` policy for the owner (`USING (true)`), named by the caller. The op revokes the
+/// owner's `SELECT` on the table (which takes its column privileges too) and grants these columns
+/// again, so a column dropped from the list is revoked; several functions reading one table
+/// therefore list the same columns and share the policy name, and each op drops and creates the
+/// policy again in its transaction, so the result never depends on the order the ops run in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadGrant {
+    pub table: Ident,
+    pub columns: Vec<Ident>,
+    pub policy: Ident,
+}
+
+/// Whose rights the function runs with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Security {
+    /// The caller's: row-level security applies as for any statement of the caller.
+    Invoker,
+    /// The owner's: `owner` (the across role) owns the function and gets `reads`.
+    Definer {
+        owner: AppRole,
+        reads: Vec<ReadGrant>,
+    },
+}
+
+/// The parts of a function, checked by [`Function::new`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FunctionSpec {
+    pub(crate) name: Ident,
+    pub(crate) args: Vec<(Ident, SqlType)>,
+    pub(crate) returns: Returns,
+    /// A constant of zn-sql: never text from a caller.
+    pub(crate) body: &'static str,
+    pub(crate) language: Language,
+    pub(crate) volatility: Volatility,
+    pub(crate) security: Security,
+    /// The roles granted `EXECUTE` (at least one); `PUBLIC` never is.
+    pub(crate) execute: Vec<AppRole>,
+}
+
+/// A checked function, rendered by [`super::DdlOp::Function`] as `CREATE OR REPLACE FUNCTION` with the
+/// fixed search path, `REVOKE ALL ... FROM PUBLIC` and `GRANT EXECUTE` to each role. A definer also
+/// gets, first, a guard that stops the op unless its owner passes the server's start check on the
+/// role (`ZN-H497`, `zn_sql::across`): it exists, is `NOLOGIN`, no superuser, not `BYPASSRLS`, no
+/// `CREATEROLE`, `CREATEDB` or `REPLICATION`, a member of no role, no executing role is its member
+/// and no other role but the database owner or a superuser either, and it may create in no schema
+/// nor the database (`ZN-S389` raised by the server); then its column grants and policies, and last
+/// its owner (`CREATE` on the schema granted to the owner, `ALTER
+/// FUNCTION ... OWNER TO`, `CREATE` revoked again, all in the op's one transaction, since a new owner
+/// needs `CREATE` on the function's schema). Rendering it again is harmless.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Function(FunctionSpec);
+
+/// Why a function cannot be built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FunctionError {
+    /// `ZN-S389`: a definer function outside [`DEFINERS`], taking other arguments or returning
+    /// other columns than its entry,
+    /// not `LANGUAGE sql` with a standard body, reading no table or a table without columns, or with
+    /// its owner in the execute list.
+    Definer { function: String, why: String },
+    /// `ZN-S391`: the function cannot be rendered: an empty body, a body holding NUL or
+    /// [`QUOTE_TAG`], a standard body not ending with `;`, a name used twice among the arguments and
+    /// result columns, an empty result table, no role to execute it, or an invalid name.
+    Unrenderable { function: String, why: String },
+}
+
+impl FunctionError {
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Definer { .. } => "ZN-S389",
+            Self::Unrenderable { .. } => "ZN-S391",
+        }
+    }
+
+    /// A name of a fixed function is not a valid identifier (`ZN-S391`).
+    pub(crate) fn name(function: &str, e: &IdentError) -> Self {
+        Self::Unrenderable {
+            function: function.to_owned(),
+            why: format!("a name is invalid: {e}"),
+        }
+    }
+}
+
+impl fmt::Display for FunctionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Definer { function, why } => write!(
+                f,
+                "ZN-S389: {function:?} cannot be a SECURITY DEFINER function: {why}; a definer \
+                 function returns only tenant ids and counts and must be in the reviewed list \
+                 (docs/decisions.md 7.1)"
+            ),
+            Self::Unrenderable { function, why } => {
+                write!(
+                    f,
+                    "ZN-S391: function {function:?} cannot be rendered: {why}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for FunctionError {}
+
+impl Function {
+    /// Checks `spec` (see [`FunctionError`]).
+    ///
+    /// # Errors
+    /// `ZN-S389` for a definer function that breaks the cross-tenant rules, `ZN-S391` for one that
+    /// cannot be rendered.
+    pub(crate) fn new(spec: FunctionSpec) -> Result<Self, FunctionError> {
+        let function = spec.name.as_str().to_owned();
+        let unrenderable = |why: &str| FunctionError::Unrenderable {
+            function: function.clone(),
+            why: why.to_owned(),
+        };
+        let body = spec.body.trim();
+        if body.is_empty() {
+            return Err(unrenderable("the body is empty"));
+        }
+        if body.contains('\0') {
+            return Err(unrenderable("the body holds NUL"));
+        }
+        match spec.language {
+            Language::Plpgsql if body.contains(QUOTE_TAG) => {
+                return Err(unrenderable("the body holds the quote tag $zn$"));
+            }
+            Language::SqlAtomic if !body.ends_with(';') => {
+                return Err(unrenderable(
+                    "a standard body must end its last statement with ;",
+                ));
+            }
+            Language::Plpgsql | Language::SqlAtomic => {}
+        }
+        let mut names = HashSet::new();
+        let columns: &[(Ident, SqlType)] = match &spec.returns {
+            Returns::Table(columns) if columns.is_empty() => {
+                return Err(unrenderable("the result table has no column"));
+            }
+            Returns::Table(columns) => columns,
+            Returns::Scalar(_) => &[],
+        };
+        if let Some((name, _)) = spec
+            .args
+            .iter()
+            .chain(columns)
+            .find(|(name, _)| !names.insert(name.as_str()))
+        {
+            return Err(unrenderable(&format!(
+                "{:?} is used twice among the arguments and result columns",
+                name.as_str()
+            )));
+        }
+        if spec.execute.is_empty() {
+            return Err(unrenderable("no role may execute it"));
+        }
+        if let Security::Definer { owner, reads } = &spec.security {
+            check_definer(&spec, owner, reads)?;
+        }
+        Ok(Self(spec))
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &Ident {
+        &self.0.name
+    }
+
+    pub(crate) fn spec(&self) -> &FunctionSpec {
+        &self.0
+    }
+
+    /// `"name"(type, ...)`: the signature `GRANT`, `REVOKE` and `ALTER FUNCTION` name it by.
+    #[must_use]
+    pub fn signature(&self) -> String {
+        let types: Vec<&str> = self.0.args.iter().map(|(_, ty)| ty.as_sql()).collect();
+        format!("{}({})", self.0.name, types.join(", "))
+    }
+
+    /// Whether it runs with its owner's rights.
+    #[must_use]
+    pub fn is_definer(&self) -> bool {
+        matches!(self.0.security, Security::Definer { .. })
+    }
+
+    /// What a definer's owner is granted to read; none for an invoker.
+    #[must_use]
+    pub fn reads(&self) -> &[ReadGrant] {
+        match &self.0.security {
+            Security::Definer { reads, .. } => reads,
+            Security::Invoker => &[],
+        }
+    }
+}
+
+fn check_definer(
+    spec: &FunctionSpec,
+    owner: &AppRole,
+    reads: &[ReadGrant],
+) -> Result<(), FunctionError> {
+    let function = spec.name.as_str();
+    let refuse = |why: String| FunctionError::Definer {
+        function: function.to_owned(),
+        why,
+    };
+    let Some(listed) = DEFINERS.iter().find(|d| d.name == function) else {
+        return Err(refuse("it is not in the fixed list".to_owned()));
+    };
+    let expected = listed.returns;
+    let args: Vec<SqlType> = spec.args.iter().map(|(_, ty)| *ty).collect();
+    if args.as_slice() != listed.args {
+        return Err(refuse(format!(
+            "it must take exactly the arguments of {}",
+            listed.signature()
+        )));
+    }
+    let returned: Vec<(&str, SqlType)> = match &spec.returns {
+        Returns::Table(columns) => columns.iter().map(|(n, t)| (n.as_str(), *t)).collect(),
+        Returns::Scalar(_) => vec![],
+    };
+    if returned.as_slice() != expected {
+        let wanted: Vec<String> = expected
+            .iter()
+            .map(|(n, t)| format!("{n} {}", t.as_sql()))
+            .collect();
+        return Err(refuse(format!(
+            "it must return exactly ({})",
+            wanted.join(", ")
+        )));
+    }
+    if spec.language != Language::SqlAtomic {
+        return Err(refuse(
+            "it must be LANGUAGE sql with a standard body (BEGIN ATOMIC), which binds what it reads \
+             when it is created"
+                .to_owned(),
+        ));
+    }
+    if reads.is_empty() {
+        return Err(refuse("it reads no table".to_owned()));
+    }
+    if let Some(read) = reads.iter().find(|r| r.columns.is_empty()) {
+        return Err(refuse(format!(
+            "its read of {:?} names no column",
+            read.table.as_str()
+        )));
+    }
+    if spec.execute.contains(owner) {
+        return Err(refuse(format!(
+            "its owner {:?} is in the execute list",
+            owner.ident().as_str()
+        )));
+    }
+    Ok(())
+}

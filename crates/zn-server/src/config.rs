@@ -102,6 +102,9 @@ pub struct Config {
     /// links in SQL instead of bound as one array; `ZN_CURSOR_MAX_BYTES` (65,536, 1,024 to
     /// 1,048,576): most bytes of one `after` cursor, refused before it is decoded.
     pub reads: Reads,
+    /// `ZN_ACROSS_ROLE`: the `NOLOGIN` role that owns the cross-tenant listing functions, `zn_across`
+    /// by default; never the application or control role, and checked at start (`ZN-H497`).
+    pub across_role: AppRole,
 }
 
 impl fmt::Debug for Config {
@@ -134,6 +137,7 @@ impl fmt::Debug for Config {
             .field("jobs_grace", &self.jobs_grace)
             .field("answer_cells", &self.answer_cells)
             .field("reads", &self.reads)
+            .field("across_role", &self.across_role)
             .finish()
     }
 }
@@ -197,20 +201,7 @@ impl Config {
                     "expected an address and port, e.g. 127.0.0.1:8080",
                 )
             })?;
-        let role = |var: &'static str, default: &str| {
-            let name = get(var).unwrap_or_else(|| default.to_owned());
-            Ident::new(&name)
-                .map_err(|e| err(var, e.to_string()))
-                .and_then(|i| AppRole::new(i).map_err(|e| err(var, e.to_string())))
-        };
-        let app_role = role("ZN_APP_ROLE", "zn_app")?;
-        let control_role = role("ZN_CONTROL_ROLE", "zn_control")?;
-        if control_role == app_role {
-            return Err(err(
-                "ZN_CONTROL_ROLE",
-                "must differ from ZN_APP_ROLE: requests must never reach the tenant list",
-            ));
-        }
+        let (app_role, control_role, across_role) = roles(&get)?;
         let log = get("ZN_LOG").unwrap_or_else(|| "info".to_owned());
         if !matches!(log.as_str(), "error" | "warn" | "info" | "debug" | "trace") {
             return Err(err("ZN_LOG", "expected error, warn, info, debug or trace"));
@@ -248,6 +239,7 @@ impl Config {
             jobs_grace: Duration::from_secs(number(&get, "ZN_JOBS_GRACE", 10, 0, 600)?),
             answer_cells: answer_cells(&get)?,
             reads: read_settings(&get)?,
+            across_role,
             listen,
             database_url: required("ZN_DATABASE_URL")?,
             admin_database_url: required("ZN_ADMIN_DATABASE_URL")?,
@@ -389,6 +381,34 @@ fn answer_cells(get: &impl Fn(&str) -> Option<String>) -> Result<u64, ConfigErro
     )
 }
 
+/// `ZN_APP_ROLE`, `ZN_CONTROL_ROLE` and `ZN_ACROSS_ROLE`, three different roles.
+fn roles(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<(AppRole, AppRole, AppRole), ConfigError> {
+    let role = |var: &'static str, default: &str| {
+        let name = get(var).unwrap_or_else(|| default.to_owned());
+        Ident::new(&name)
+            .map_err(|e| err(var, e.to_string()))
+            .and_then(|i| AppRole::new(i).map_err(|e| err(var, e.to_string())))
+    };
+    let app_role = role("ZN_APP_ROLE", "zn_app")?;
+    let control_role = role("ZN_CONTROL_ROLE", "zn_control")?;
+    if control_role == app_role {
+        return Err(err(
+            "ZN_CONTROL_ROLE",
+            "must differ from ZN_APP_ROLE: requests must never reach the tenant list",
+        ));
+    }
+    let across_role = role("ZN_ACROSS_ROLE", zn_sql::across::DEFAULT_ACROSS_ROLE)?;
+    if across_role == app_role || across_role == control_role {
+        return Err(err(
+            "ZN_ACROSS_ROLE",
+            "must differ from ZN_APP_ROLE and ZN_CONTROL_ROLE: it alone reads across tenants",
+        ));
+    }
+    Ok((app_role, control_role, across_role))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -433,6 +453,7 @@ mod tests {
         assert_eq!(c.tenant_cache, Duration::from_secs(30));
         assert_eq!(c.app_role.ident().as_str(), "zn_app");
         assert_eq!(c.control_role.ident().as_str(), "zn_control");
+        assert_eq!(c.across_role.ident().as_str(), "zn_across");
         assert_eq!(c.log, "info");
         assert!(c.jobs, "the worker runs unless switched off");
         assert_eq!((c.jobs_writers, c.jobs_grace), (2, Duration::from_secs(10)));
@@ -660,6 +681,26 @@ mod tests {
                 got.as_ref()
                     .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
                 "{var}={value}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_across_role_is_read_and_differs_from_the_other_roles() {
+        let across = with(&[("ZN_ACROSS_ROLE", "ops_across")])
+            .map(|c| c.across_role.ident().as_str().to_owned());
+        assert_eq!(across, Ok("ops_across".to_owned()));
+        for (value, wanted) in [
+            ("zn_app", "ZN-H430: ZN_ACROSS_ROLE: must differ"),
+            ("zn_control", "ZN-H430: ZN_ACROSS_ROLE: must differ"),
+            ("pg_read_all_data", "ZN-H430: ZN_ACROSS_ROLE: ZN-S340"),
+        ] {
+            let got = with(&[("ZN_ACROSS_ROLE", value)])
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            assert!(
+                got.as_ref().is_err_and(|e| e.starts_with(wanted)),
+                "{value}: {got:?}"
             );
         }
     }

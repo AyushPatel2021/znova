@@ -151,6 +151,14 @@ pub enum DbError {
     /// ([`crate::query::Read::cells`] above `max`, [`crate::query::MAX_ANSWER_CELLS`]); refused
     /// before anything is sent.
     AnswerCells { asked: u64, max: u64 },
+    /// `ZN-S390`: a cross-tenant listing ([`crate::across`]) asked with a bound outside its range
+    /// (`what` names it: the limit, the scan, the cap); refused before anything is sent.
+    Listing {
+        what: &'static str,
+        asked: u32,
+        min: u32,
+        max: u32,
+    },
 }
 
 impl DbError {
@@ -170,6 +178,7 @@ impl DbError {
             Self::OldServer(_) => "ZN-S328",
             Self::CommitUnknown(_) => "ZN-S329",
             Self::AnswerCells { .. } => "ZN-S332",
+            Self::Listing { .. } => "ZN-S390",
         }
     }
 
@@ -258,6 +267,15 @@ impl fmt::Display for DbError {
                 f,
                 "the connection was lost before the commit was answered, so it may or may not have \
                  committed: {m}; read before repeating it"
+            ),
+            Self::Listing {
+                what,
+                asked,
+                min,
+                max,
+            } => write!(
+                f,
+                "the cross-tenant listing's {what} is {asked}; it must be between {min} and {max}"
             ),
         }
     }
@@ -455,6 +473,12 @@ mod tests {
             DbError::Ended("gone".into()),
             DbError::OldServer("170004".into()),
             DbError::CommitUnknown("gone".into()),
+            DbError::Listing {
+                what: "scan",
+                asked: 10_001,
+                min: 1,
+                max: 10_000,
+            },
             DbError::ReadLocked {
                 lane: Lane::Range,
                 message: "canceling statement due to lock timeout".into(),

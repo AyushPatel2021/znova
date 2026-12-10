@@ -17,8 +17,17 @@ mod role;
 #[cfg(test)]
 mod tests;
 
+// Appended at the end of the list; the blank line keeps rustfmt from sorting it in.
+mod function;
+
 pub use literal::{Decimal, Json, SqlText};
 pub use role::{AppRole, AppRoleError};
+
+pub(crate) use function::FunctionSpec;
+pub use function::{
+    DEFINERS, Definer, Function, FunctionError, Language, QUOTE_TAG, ReadGrant, Returns,
+    SEARCH_PATH, Security, SqlType, Volatility,
+};
 
 use crate::ident::Ident;
 
@@ -223,6 +232,12 @@ pub enum DdlOp {
         on: CommentOn,
         text: SqlText,
     },
+    /// A framework function ([`Function`]): created or replaced, `EXECUTE` revoked from `PUBLIC` and
+    /// granted to its roles; a definer also gets its reads and its owner. One transaction.
+    Function(Function),
+    /// `CREATE INDEX CONCURRENTLY IF NOT EXISTS ... WHERE <filter>`: an [`Index`] over the rows the
+    /// filter keeps, run and retried like [`DdlOp::CreateIndex`].
+    CreatePartialIndex(PartialIndex),
 }
 
 impl DdlOp {
@@ -253,7 +268,10 @@ impl DdlOp {
     /// `false` for concurrent index builds and drops, which Postgres refuses inside a transaction.
     #[must_use]
     pub fn in_transaction(&self) -> bool {
-        !matches!(self, Self::CreateIndex(_) | Self::DropIndex { .. })
+        !matches!(
+            self,
+            Self::CreateIndex(_) | Self::DropIndex { .. } | Self::CreatePartialIndex(_)
+        )
     }
 
     #[must_use]
@@ -265,7 +283,11 @@ impl DdlOp {
             Self::CreateIndex(_)
             | Self::DropIndex { .. }
             | Self::ValidateConstraint { .. }
-            | Self::Comment { .. } => Lock::ShareUpdateExclusive,
+            | Self::Comment { .. }
+            | Self::CreatePartialIndex(_) => Lock::ShareUpdateExclusive,
+            // A definer's policies lock each table it reads; an invoker creates only itself.
+            Self::Function(f) if f.is_definer() => Lock::AccessExclusive,
+            Self::Function(_) => Lock::NewObject,
             Self::AddForeignKey(fk) if !fk.replace => Lock::ShareRowExclusive,
             Self::AddForeignKey(_)
             | Self::AddColumn { .. }
@@ -329,4 +351,20 @@ pub struct CreateControlTable {
 pub struct FrameworkMigration {
     pub id: &'static str,
     pub ops: Vec<DdlOp>,
+}
+
+/// An [`Index`] over only the rows `filter` keeps, such as the ready jobs of a queue. A query uses it
+/// only when its own condition implies the filter, so the filter's value is written as a constant in
+/// the query too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialIndex {
+    pub index: Index,
+    pub filter: IndexFilter,
+}
+
+/// The rows a [`PartialIndex`] keeps. Typed, so a filter never holds SQL text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexFilter {
+    /// `column = value`.
+    Equals { column: Ident, value: Literal },
 }

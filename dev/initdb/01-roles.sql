@@ -3,6 +3,11 @@
 -- bypass row-level security even with FORCE, so the application and every isolation test connect as
 -- `zn_app`: no superuser, no BYPASSRLS, cannot create roles or databases. `zn_control`: the server's
 -- control connection (host lookups, tenants), granted the control tables and nothing else.
+-- `zn_across` (ZN_ACROSS_ROLE): owns the cross-tenant listing functions (docs/decisions.md 7.1); it
+-- cannot log in, nobody may SET ROLE to it but the owner, and the server refuses to start (ZN-H497)
+-- when it can log in, is a superuser, has BYPASSRLS, is a member of a role, may create in a schema,
+-- or the application role is its member. A non-superuser owner needs `GRANT zn_across TO <owner>` to
+-- hand the functions over (here the owner is a superuser).
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'zn_app') THEN
@@ -10,6 +15,9 @@ BEGIN
   END IF;
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'zn_control') THEN
     CREATE ROLE zn_control LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+  END IF;
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'zn_across') THEN
+    CREATE ROLE zn_across NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
   END IF;
 END
 $$;
