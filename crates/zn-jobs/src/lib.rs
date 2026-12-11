@@ -5,7 +5,9 @@
 //! - [`enqueue`] adds a job inside the caller's transaction, with an optional idempotency key.
 //! - A [`Worker`] leases due jobs with `FOR UPDATE SKIP LOCKED`, runs each through the [`Handler`] of
 //!   its kind in one transaction that also marks it done (guarded by the lease token), retries
-//!   failures with backoff up to the attempt limit, and buries the rest (`dead`, the dead letter list).
+//!   failures with backoff (full jitter) up to the attempt limit, and buries the rest (`dead`, the
+//!   dead letter list). Jobs run on one slot per writer connection with a share per tenant
+//!   (`zn_fair`), and [`Worker::serve`] finds due tenants through [`Due`] in one statement per round.
 //! - [`Schedule`]s fire jobs on a cron timetable through [`tick`], one tick per tenant at a time under
 //!   an advisory lock.
 //! - Every job runs as a principal ([`RunAs`]): its user, a schedule's role, or the framework for
@@ -17,6 +19,7 @@ mod error;
 mod handler;
 mod job;
 mod schedule;
+mod serve;
 mod worker;
 
 use std::time::Duration;
@@ -28,8 +31,14 @@ use zn_sql::ddl::{AppRole, FrameworkMigration};
 pub use error::{JobsError, code};
 pub use handler::{Failure, Handler, Handlers, Running};
 pub use job::{FRAMEWORK_KINDS, Job, MAX_ATTEMPTS, NewJob, RunAs, enqueue, mismatch};
-pub use schedule::{Schedule, Ticked, firing_key, tick};
-pub use worker::{Admit, Config, Outcome, Pass, Tenants, Worker};
+pub use schedule::{
+    MAX_SPREAD, PARKED_AT, Schedule, TICK_LOCK_WAIT, TICK_RETRY, Ticked, UNKNOWN_RETRY, firing_key,
+    offset, tick, tick_or_defer, tick_spread,
+};
+pub use serve::{DUE_PAGE, Due, DuePage, DueTenant, Resume};
+pub use worker::{
+    Admit, Config, MAX_VISIT, Outcome, Pass, Tenants, Worker, code_of, digest, due_scan,
+};
 
 /// The kind of the framework sweep job.
 pub const SWEEP_KIND: &str = "zn.sweep";
@@ -48,10 +57,16 @@ const PURGE_PAGE: u32 = 1000;
 /// # Errors
 /// Never in practice: every name is a constant the tests prove valid.
 pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration>, JobsError> {
-    Ok(vec![FrameworkMigration {
-        id: "jobs-0001-queue",
-        ops: zn_sql::queue::tables(app_role)?,
-    }])
+    Ok(vec![
+        FrameworkMigration {
+            id: "jobs-0001-queue",
+            ops: zn_sql::queue::tables(app_role)?,
+        },
+        FrameworkMigration {
+            id: "jobs-0002-lease",
+            ops: zn_sql::queue::lease_indexes()?,
+        },
+    ])
 }
 
 /// The framework sweep: [`SWEEP_KIND`] jobs, hourly, run as the framework.
@@ -98,8 +113,13 @@ mod tests {
             panic!("role name");
         };
         let list = framework_migrations(&role).map_err(|e| e.to_string());
-        let shape = list.as_ref().map(|l| (l.len(), l[0].id, l[0].ops.len()));
-        assert_eq!(shape, Ok((1, "jobs-0001-queue", 4)));
+        let shape = list
+            .as_ref()
+            .map(|l| l.iter().map(|m| (m.id, m.ops.len())).collect::<Vec<_>>());
+        assert_eq!(
+            shape,
+            Ok(vec![("jobs-0001-queue", 4), ("jobs-0002-lease", 2)])
+        );
         let sql: Vec<String> = list.map_or_else(
             |_| Vec::new(),
             |l| {
@@ -113,6 +133,21 @@ mod tests {
         assert!(
             sql.iter()
                 .any(|s| s.contains("\"zn_job__idempotency_key__uq\""))
+        );
+        let lease: Vec<String> = framework_migrations(&role).map_or_else(
+            |_| Vec::new(),
+            |l| {
+                l[1].ops
+                    .iter()
+                    .flat_map(zn_sql::ddl::DdlOp::statements)
+                    .collect()
+            },
+        );
+        assert!(
+            lease.iter().any(|s| s.contains("CONCURRENTLY")
+                && s.contains("\"zn_job__kind_ready__ix\"")
+                && s.contains("WHERE \"state\" = E'ready'")),
+            "{lease:?}"
         );
         let sweep = sweep_schedule().map_err(|e| e.to_string());
         assert_eq!(

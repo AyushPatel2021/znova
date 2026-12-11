@@ -4,8 +4,9 @@
 use super::{JOB_TABLE, SCHEDULE_TABLE, STATES};
 use crate::IdentError;
 use crate::ddl::{
-    AppRole, Check, Column, ColumnType, CreateTable, DdlOp, DefaultExpr, Identity, Index, Literal,
-    NamedCheck, PrimaryKey, SqlText, TENANT_COLUMN, TableColumn,
+    AppRole, Check, Column, ColumnType, CreateTable, DdlOp, DefaultExpr, Identity, Index,
+    IndexFilter, Literal, NamedCheck, PartialIndex, PrimaryKey, SqlText, TENANT_COLUMN,
+    TableColumn,
 };
 use crate::ident::Ident;
 
@@ -142,4 +143,46 @@ pub fn tables(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
     let mut ops = job(app_role)?;
     ops.push(schedule(app_role)?);
     Ok(ops)
+}
+
+/// The ops of `jobs-0002-lease`: `zn_job_schedule.missed` (`boolean NOT NULL DEFAULT false`: a firing
+/// missed while the tenant was not admitted, run once on admission), and `zn_job (tenant_id, kind,
+/// run_at, id) WHERE state = 'ready'`, the index the lease's per-kind ready branch and the busy check
+/// read (audit 3 T6), built concurrently.
+/// The other partial indexes of the queue (ready jobs by `run_at`, running jobs by `lease_until`) come
+/// with `sql-0001-across`, whose listings walk them.
+///
+/// # Errors
+/// Never in practice: every name is a constant the tests prove valid.
+pub fn lease_indexes() -> Result<Vec<DdlOp>, IdentError> {
+    let t = JOB_TABLE;
+    let ready = SqlText::new(STATES[0])
+        .map(Literal::Text)
+        // Only a NUL makes a text unrenderable.
+        .ok_or(IdentError::InvalidChar('\0'))?;
+    // A constant default: Postgres adds the column without rewriting the table.
+    let missed = DdlOp::AddColumn {
+        table: id(SCHEDULE_TABLE)?,
+        column: Column {
+            name: id("missed")?,
+            ty: ColumnType::Boolean,
+            not_null: true,
+            default: Some(DefaultExpr::Value(Literal::Bool(false))),
+        },
+    };
+    Ok(vec![
+        missed,
+        DdlOp::CreatePartialIndex(PartialIndex {
+            index: Index {
+                name: object(t, "kind_ready", "ix")?,
+                table: id(t)?,
+                columns: vec![id(TENANT_COLUMN)?, id("kind")?, id("run_at")?, id("id")?],
+                unique: false,
+            },
+            filter: IndexFilter::Equals {
+                column: id("state")?,
+                value: ready,
+            },
+        }),
+    ])
 }

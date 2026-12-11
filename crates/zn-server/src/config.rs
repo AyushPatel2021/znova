@@ -83,13 +83,27 @@ pub struct Config {
     /// `ZN_JOBS`: `on` (default) runs the job worker and schedules in this process, `off` leaves
     /// them to another process.
     pub jobs: bool,
-    /// `ZN_JOBS_WRITERS`: connections of the job worker's own pool, 2 by default; it is also the
-    /// worker's batch (jobs run concurrently up to this many), and jobs never take the request
-    /// pool's connections.
+    /// `ZN_JOBS_WRITERS`: connections of the job worker's own pool, 2 by default; jobs run
+    /// concurrently up to this many across tenants, and never take the request pool's connections.
     pub jobs_writers: usize,
     /// `ZN_JOBS_GRACE`: seconds jobs still running at shutdown may take to finish, 10 by default;
-    /// those still running then are dropped and run again once their lease runs out.
+    /// those still running then are cut and released at once (`ready` again).
     pub jobs_grace: Duration,
+    /// `ZN_JOBS_PER_TENANT`: jobs one tenant runs at once, from 1 to the job pool's share per
+    /// tenant (one less than `ZN_JOBS_WRITERS`, the whole pool with one writer), which is the default.
+    pub jobs_per_tenant: u32,
+    /// `ZN_JOBS_SPREAD_MAX_MS`: the most a tenant's schedule firing is moved past its cron time, 1 h by
+    /// default (a sixth of the cron's interval below that: 10 minutes for hourly), at most a day; 0
+    /// fires at the exact cron time.
+    pub jobs_spread: Duration,
+    /// `ZN_JOBS_DUE_SCAN_MAX` (10,000, 1,000 to 10,000): the most due schedule rows one due listing
+    /// reads; the worker refuses to start (`ZN-J720`) when its worst case does not fit.
+    pub jobs_due_scan_max: u32,
+    /// `ZN_JOBS_DUE_PAGE` (100, 1 to 1,000): tenants one poll of the due listing asks for.
+    pub jobs_due_page: u32,
+    /// `ZN_JOBS_VISIT_MS` (10,000, 1 to 300,000): the bound of one tenant's tick and
+    /// of its burial and lease (`ZN-J709`), and of the due listing (`ZN-J718`).
+    pub jobs_visit: Duration,
     /// `ZN_ANSWER_CELLS` (250,000, 1,000 to [`MAX_ANSWER_CELLS_SETTING`] 2,500,000: until answers
     /// stream (C5b) a whole answer is built in memory, so ten times the default is the ceiling):
     /// most values one read answer holds; pages are
@@ -135,6 +149,11 @@ impl fmt::Debug for Config {
             .field("jobs", &self.jobs)
             .field("jobs_writers", &self.jobs_writers)
             .field("jobs_grace", &self.jobs_grace)
+            .field("jobs_per_tenant", &self.jobs_per_tenant)
+            .field("jobs_spread", &self.jobs_spread)
+            .field("jobs_due_scan_max", &self.jobs_due_scan_max)
+            .field("jobs_due_page", &self.jobs_due_page)
+            .field("jobs_visit", &self.jobs_visit)
             .field("answer_cells", &self.answer_cells)
             .field("reads", &self.reads)
             .field("across_role", &self.across_role)
@@ -218,6 +237,10 @@ impl Config {
         let millis = |var: &'static str, default: u64| {
             number(&get, var, default, 1, MAX_TIMEOUT_MS).map(Duration::from_millis)
         };
+        let jobs_writers = usize_of(
+            number(&get, "ZN_JOBS_WRITERS", 2, 1, 64)?,
+            "ZN_JOBS_WRITERS",
+        )?;
         Ok(Self {
             scanners,
             db_wait: millis("ZN_DB_WAIT_MS", 1000)?,
@@ -232,11 +255,19 @@ impl Config {
             write_idle: millis("ZN_DB_IDLE_IN_TRANSACTION_MS", 15_000)?,
             write_transaction: millis("ZN_DB_TRANSACTION_TIMEOUT_MS", 12_000)?,
             jobs,
-            jobs_writers: usize_of(
-                number(&get, "ZN_JOBS_WRITERS", 2, 1, 64)?,
-                "ZN_JOBS_WRITERS",
-            )?,
+            jobs_writers,
             jobs_grace: Duration::from_secs(number(&get, "ZN_JOBS_GRACE", 10, 0, 600)?),
+            jobs_per_tenant: jobs_per_tenant(&get, jobs_writers)?,
+            jobs_spread: jobs_spread(&get)?,
+            jobs_due_scan_max: jobs_due_scan_max(&get)?,
+            jobs_due_page: jobs_due_page(&get)?,
+            jobs_visit: Duration::from_millis(number(
+                &get,
+                "ZN_JOBS_VISIT_MS",
+                10_000,
+                1,
+                MAX_VISIT_MS,
+            )?),
             answer_cells: answer_cells(&get)?,
             reads: read_settings(&get)?,
             across_role,
@@ -312,6 +343,8 @@ impl Config {
 /// Largest value of a `ZN_DB_*_MS` setting: one hour.
 const MAX_TIMEOUT_MS: u64 = 3_600_000;
 
+/// Largest `ZN_JOBS_SPREAD_MAX_MS`: a day (`zn_jobs::MAX_SPREAD`).
+const MAX_SPREAD_MS: u64 = 86_400_000;
 /// Largest `ZN_ANSWER_CELLS`: ten times the default. Until answers stream (C5b), one answer is built
 /// whole in memory (a few hundred megabytes of JSON at this size), so the ceiling stays there.
 pub const MAX_ANSWER_CELLS_SETTING: u64 = 2_500_000;
@@ -379,6 +412,45 @@ fn answer_cells(get: &impl Fn(&str) -> Option<String>) -> Result<u64, ConfigErro
         1_000,
         MAX_ANSWER_CELLS_SETTING,
     )
+}
+
+/// `ZN_JOBS_PER_TENANT`: from 1 to the job pool's share per tenant (one less than `writers`, the
+/// whole pool with one writer), which is the default.
+fn jobs_per_tenant(
+    get: &impl Fn(&str) -> Option<String>,
+    writers: usize,
+) -> Result<u32, ConfigError> {
+    let share = u64::try_from(Waits::share(writers)).unwrap_or(1);
+    let n = number(get, "ZN_JOBS_PER_TENANT", share, 1, share)?;
+    u32::try_from(n).map_err(|_| err("ZN_JOBS_PER_TENANT", "too large"))
+}
+
+/// `ZN_JOBS_DUE_SCAN_MAX`: 1,000 to the listing's maximum, which is the default.
+fn jobs_due_scan_max(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
+    let max = u64::from(zn_sql::across::MAX_DUE_SCAN);
+    let n = number(get, "ZN_JOBS_DUE_SCAN_MAX", max, 1_000, max)?;
+    u32::try_from(n).map_err(|_| err("ZN_JOBS_DUE_SCAN_MAX", "too large"))
+}
+
+/// `ZN_JOBS_DUE_PAGE`: 1 to the listing's maximum page, [`zn_jobs::DUE_PAGE`] by default.
+fn jobs_due_page(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
+    let max = u64::from(zn_sql::across::MAX_DUE_LIMIT);
+    let n = number(
+        get,
+        "ZN_JOBS_DUE_PAGE",
+        u64::from(zn_jobs::DUE_PAGE),
+        1,
+        max,
+    )?;
+    u32::try_from(n).map_err(|_| err("ZN_JOBS_DUE_PAGE", "too large"))
+}
+
+/// Largest `ZN_JOBS_VISIT_MS`: [`zn_jobs::MAX_VISIT`], five minutes.
+const MAX_VISIT_MS: u64 = 300_000;
+
+/// `ZN_JOBS_SPREAD_MAX_MS`: 0 to a day, an hour by default.
+fn jobs_spread(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_JOBS_SPREAD_MAX_MS", 3_600_000, 0, MAX_SPREAD_MS).map(Duration::from_millis)
 }
 
 /// `ZN_APP_ROLE`, `ZN_CONTROL_ROLE` and `ZN_ACROSS_ROLE`, three different roles.
@@ -457,6 +529,15 @@ mod tests {
         assert_eq!(c.log, "info");
         assert!(c.jobs, "the worker runs unless switched off");
         assert_eq!((c.jobs_writers, c.jobs_grace), (2, Duration::from_secs(10)));
+        assert_eq!(
+            (c.jobs_per_tenant, c.jobs_spread),
+            (1, Duration::from_hours(1))
+        );
+        assert_eq!(
+            u128::from(MAX_SPREAD_MS),
+            zn_jobs::MAX_SPREAD.as_millis(),
+            "one maximum for the setting and the worker"
+        );
         assert_eq!((c.scanners, c.per_tenant), (4, 3));
         let ms = Duration::from_millis;
         assert_eq!(
@@ -701,6 +782,80 @@ mod tests {
             assert!(
                 got.as_ref().is_err_and(|e| e.starts_with(wanted)),
                 "{value}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn job_settings_are_read_and_checked() {
+        // The due listing's window: at its maximum and one above.
+        let scan = |v: &str| with(&[("ZN_JOBS_DUE_SCAN_MAX", v)]).map(|c| c.jobs_due_scan_max);
+        assert_eq!(with(&[]).map(|c| c.jobs_due_scan_max), Ok(10_000));
+        assert_eq!(scan("10000"), Ok(10_000));
+        assert_eq!(scan("1000"), Ok(1_000));
+        for bad in ["10001", "999"] {
+            assert!(
+                scan(bad)
+                    .map_err(|e| e.to_string())
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_DUE_SCAN_MAX")),
+                "{bad}"
+            );
+        }
+        // The share per tenant: at the pool's share (writers - 1) and one above.
+        let share = |w: &str, p: &str| {
+            with(&[("ZN_JOBS_WRITERS", w), ("ZN_JOBS_PER_TENANT", p)]).map(|c| c.jobs_per_tenant)
+        };
+        assert_eq!(share("4", "3"), Ok(3));
+        assert_eq!(share("4", "1"), Ok(1));
+        assert_eq!(share("1", "1"), Ok(1), "one writer: the whole pool");
+        assert_eq!(
+            with(&[("ZN_JOBS_WRITERS", "5")]).map(|c| c.jobs_per_tenant),
+            Ok(4),
+            "the default follows the writers"
+        );
+        for (w, p) in [("4", "4"), ("4", "0"), ("1", "2")] {
+            let refused = share(w, p).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_PER_TENANT")),
+                "{w} {p}: {refused:?}"
+            );
+        }
+        // The spread: at its maximum (a day) and one above; 0 is no spread.
+        let spread = |v: &str| with(&[("ZN_JOBS_SPREAD_MAX_MS", v)]).map(|c| c.jobs_spread);
+        assert_eq!(spread("86400000"), Ok(Duration::from_hours(24)));
+        assert_eq!(spread("0"), Ok(Duration::ZERO));
+        assert!(
+            spread("86400001")
+                .map_err(|e| e.to_string())
+                .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_SPREAD_MAX_MS"))
+        );
+    }
+
+    #[test]
+    fn the_due_page_and_the_visit_bound_are_settings_checked_at_their_limits() {
+        let page = |v: &str| with(&[("ZN_JOBS_DUE_PAGE", v)]).map(|c| c.jobs_due_page);
+        assert_eq!(with(&[]).map(|c| c.jobs_due_page), Ok(100));
+        assert_eq!(page("1"), Ok(1));
+        assert_eq!(page("1000"), Ok(1000));
+        let visit = |v: &str| with(&[("ZN_JOBS_VISIT_MS", v)]).map(|c| c.jobs_visit);
+        assert_eq!(with(&[]).map(|c| c.jobs_visit), Ok(Duration::from_secs(10)));
+        assert_eq!(visit("1"), Ok(Duration::from_millis(1)));
+        assert_eq!(visit("300000"), Ok(Duration::from_secs(300)));
+        assert_eq!(u128::from(MAX_VISIT_MS), zn_jobs::MAX_VISIT.as_millis());
+        for (var, value) in [
+            ("ZN_JOBS_DUE_PAGE", "0"),
+            ("ZN_JOBS_DUE_PAGE", "1001"),
+            ("ZN_JOBS_VISIT_MS", "0"),
+            ("ZN_JOBS_VISIT_MS", "300001"),
+        ] {
+            let refused = with(&[(var, value)]).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={value}: {refused:?}"
             );
         }
     }

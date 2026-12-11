@@ -41,11 +41,15 @@ pub async fn database() -> Result<TestDb> {
 pub fn quick() -> Config {
     Config {
         poll: Duration::from_millis(50),
-        batch: 8,
+        per_tenant: None,
         lease: Duration::from_secs(2),
         first_retry: Duration::ZERO,
         max_retry: Duration::ZERO,
         grace: Duration::from_secs(5),
+        visit: Duration::from_secs(5),
+        spread: Duration::ZERO,
+        due_scan_max: zn_sql::across::MAX_DUE_SCAN,
+        due_page: zn_jobs::DUE_PAGE,
     }
 }
 

@@ -1,0 +1,348 @@
+//! The worker's continuous loop (docs/decisions.md 2.3, audit2 F1-F4, audit 3 X1): it keeps up to one
+//! job per writer connection running across tenants, never waits for a batch, and finds due work
+//! without visiting every tenant.
+//!
+//! - **Due discovery** goes through [`Due`]: one statement per round, whatever the tenant count (in
+//!   production the cross-tenant function `zn_due_tenants`, which returns only tenant ids and
+//!   counts), in three halves (ready jobs, expired leases, due schedules), each resumed round robin
+//!   from its own marker ([`Resume`]). The loop keeps the whole marker and moves each half's part
+//!   only past tenants it served, and never past the half's own answer: a tenant left when every
+//!   slot was taken comes first in that half next round ([`advance`]). A tenant at its share counts
+//!   as served for the job halves (its jobs are running) and not for the schedule half (its tick is
+//!   owed to its first job that ends).
+//! - **Slots.** A visit takes up to [`crate::Config::per_tenant`] free slots of its tenant (enough for
+//!   its due jobs), leases at most one job per slot and spawns each job holding its slot. A tenant at
+//!   its share is skipped, never waited for; when every slot is taken the round ends, and the next one
+//!   starts after the last tenant served. A job that ends gives its slot back and wakes the loop.
+//! - **Bounds.** Each visit and each listing has a bound ([`crate::Config::visit`]): a visit that
+//!   passes it is logged (`ZN-J709`), a listing (`ZN-J718`), and the loop moves on.
+//! - **Schedule state is written where it is born** (the install executor, for a new tenant and for a
+//!   module installed or upgraded: `zn_sql::queue::schedule_state`), so a tenant whose schedule has
+//!   no firing yet is due by the listing's index too; the loop never walks every tenant.
+//! - **Shutdown** (F3): no new lease; running jobs get the grace, then are cut and each released at
+//!   once in a fresh transaction, so they run again without waiting for their leases.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::Ordering;
+use std::task::{Context, Waker};
+
+use tokio::task::{Id, JoinSet};
+use zn_sql::DbError;
+pub use zn_sql::across::Resume;
+use zn_sql::query::TenantId;
+use zn_sql::queue::Leased;
+
+use crate::error::code;
+use crate::worker::{Admit, Outcome, Worker};
+
+/// Tenants asked for per due listing.
+pub const DUE_PAGE: u32 = 100;
+/// A tenant with due work, as [`Due`] lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DueTenant {
+    pub tenant: TenantId,
+    /// What the worker may run for it (the admission check applied by the listing's owner).
+    pub admit: Admit,
+    /// Ready jobs due now (capped by the listing).
+    pub ready: u32,
+    /// Schedules due now.
+    pub schedules: u32,
+}
+
+/// One page of the due listing and where each half stopped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DuePage {
+    /// Each tenant once, whichever halves listed it (up to three times `limit`).
+    pub tenants: Vec<DueTenant>,
+    /// Where each half's walk stopped: the next `after` once every tenant it listed was served.
+    pub resume: Resume,
+}
+
+/// Lists tenants with due work (jobs to lease, due schedules), at most `limit` per half, each half
+/// after its part of `after` and wrapping round. One statement whatever the tenant count; never a
+/// walk of tenants.
+pub trait Due: Send + Sync {
+    fn due(
+        &self,
+        after: Resume,
+        limit: u32,
+    ) -> impl Future<Output = Result<DuePage, DbError>> + Send;
+}
+
+/// What a round did for the tenants of a page: whose jobs it leased (a visit with slots), and whose
+/// schedules it ticked.
+#[derive(Debug, Default)]
+struct Served {
+    jobs: HashSet<TenantId>,
+    schedules: HashSet<TenantId>,
+}
+
+/// The next marker of one half: the half's answer when the round served every tenant it listed,
+/// else the last tenant served before the first one left, in the half's walk order (after `before`,
+/// then from the start), or `before` itself when the first was left. So a marker never passes a
+/// tenant the round did not serve, and never passes the half's own answer: listed tenants after it
+/// in the walk order came from another half (the ready and lease halves share their tenants), and
+/// counting them could carry this half's marker past tenants it never walked (review of #54).
+fn advance_half(
+    before: Option<TenantId>,
+    answer: Option<TenantId>,
+    listed: &[TenantId],
+    served: &HashSet<TenantId>,
+) -> Option<TenantId> {
+    let key = |t: TenantId| (before.is_some_and(|b| t.0 <= b.0), t.0);
+    let mut order: Vec<TenantId> = listed
+        .iter()
+        .copied()
+        .filter(|&t| answer.is_some_and(|a| key(t) <= key(a)))
+        .collect();
+    order.sort_by_key(|&t| key(t));
+    let mut last = before;
+    for t in order {
+        if !served.contains(&t) {
+            return last;
+        }
+        last = Some(t);
+    }
+    answer
+}
+
+/// The marker for the next round, half by half ([`advance_half`]): a tenant with jobs to lease
+/// belongs to the ready and lease halves, one with due schedules to the schedule half.
+fn advance(before: Resume, page: &DuePage, served: &Served) -> Resume {
+    let jobs: Vec<TenantId> = page
+        .tenants
+        .iter()
+        .filter(|d| d.ready > 0)
+        .map(|d| d.tenant)
+        .collect();
+    let schedules: Vec<TenantId> = page
+        .tenants
+        .iter()
+        .filter(|d| d.schedules > 0)
+        .map(|d| d.tenant)
+        .collect();
+    Resume {
+        ready: advance_half(before.ready, page.resume.ready, &jobs, &served.jobs),
+        leases: advance_half(before.leases, page.resume.leases, &jobs, &served.jobs),
+        schedules: advance_half(
+            before.schedules,
+            page.resume.schedules,
+            &schedules,
+            &served.schedules,
+        ),
+    }
+}
+
+/// The jobs running now, by task, so the ones cut at shutdown can be released.
+#[derive(Default)]
+struct Running {
+    tasks: JoinSet<(i64, Outcome)>,
+    jobs: HashMap<Id, (TenantId, Leased)>,
+}
+
+impl Running {
+    fn ended(&mut self, joined: Result<(Id, (i64, Outcome)), tokio::task::JoinError>) {
+        match joined {
+            Ok((id, _)) => {
+                self.jobs.remove(&id);
+            }
+            Err(e) => {
+                let job = self.jobs.remove(&e.id()).map(|(_, row)| row.id);
+                if e.is_panic() {
+                    tracing::error!(code = code::PANICKED, job, "a job handler panicked");
+                }
+            }
+        }
+    }
+
+    fn reap(&mut self) {
+        while let Some(joined) = self.tasks.try_join_next_with_id() {
+            self.ended(joined);
+        }
+    }
+}
+
+/// What [`Worker::visit_listed`] did.
+enum Visited {
+    /// It ran the tenant's visit (leasing on its slots), and its tick when `ticked`.
+    Served { ticked: bool },
+    /// The tenant held its share: no lease, and its tick is owed to its first job to end.
+    AtShare,
+    /// Every slot was taken: nothing ran, and the round ends here.
+    Full,
+}
+
+/// Whether `shutdown` has completed, without waiting.
+fn fired<F: Future<Output = ()>>(shutdown: Pin<&mut F>) -> bool {
+    shutdown
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_ready()
+}
+
+impl Worker {
+    /// Runs the tenants `due` lists, round after round, until `shutdown` completes. Then it
+    /// leases nothing more and gives the jobs already running [`crate::Config::grace`] to finish;
+    /// those still running after it are cut and released at once.
+    pub async fn serve<D: Due>(&self, due: &D, shutdown: impl Future<Output = ()>) {
+        let mut shutdown = std::pin::pin!(shutdown);
+        let mut running = Running::default();
+        let mut cursor = Resume::default();
+        let mut down = false;
+        while !down {
+            running.reap();
+            down = self
+                .round(due, &mut cursor, &mut running, shutdown.as_mut())
+                .await;
+            if down {
+                break;
+            }
+            tokio::select! {
+                () = &mut shutdown => down = true,
+                () = tokio::time::sleep(self.inner.config.poll) => {}
+                () = self.inner.wake.notified() => {}
+                Some(joined) = running.tasks.join_next_with_id(), if !running.tasks.is_empty() => {
+                    running.ended(joined);
+                }
+            }
+        }
+        self.stop(running).await;
+    }
+
+    /// One round: one due listing, then a visit per listed tenant while slots are free; the marker
+    /// moves only past the tenants served. Whether shutdown came meanwhile.
+    async fn round<D: Due, F: Future<Output = ()>>(
+        &self,
+        due: &D,
+        cursor: &mut Resume,
+        running: &mut Running,
+        mut shutdown: Pin<&mut F>,
+    ) -> bool {
+        let stats = self.inner.slots.stats();
+        if stats.in_use >= stats.total {
+            return false;
+        }
+        let bound = self.inner.config.visit;
+        let page = match tokio::time::timeout(bound, due.due(*cursor, self.inner.config.due_page))
+            .await
+        {
+            Ok(Ok(page)) => page,
+            Ok(Err(e)) => {
+                tracing::warn!(code = code::DUE_LISTING, error = %e, "cannot list tenants with due work; retrying next poll");
+                return false;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    code = code::DUE_LISTING,
+                    "listing tenants with due work timed out; retrying next poll"
+                );
+                return false;
+            }
+        };
+        let mut served = Served::default();
+        let mut down = false;
+        // Ready walk order: the tenants after the ready marker first, then from the start.
+        let mut order = page.tenants.clone();
+        let after = cursor.ready;
+        order.sort_by_key(|d| (after.is_some_and(|a| d.tenant.0 <= a.0), d.tenant.0));
+        for d in &order {
+            if fired(shutdown.as_mut()) {
+                down = true;
+                break;
+            }
+            match self.visit_listed(d, running).await {
+                Visited::Served { ticked } => {
+                    served.jobs.insert(d.tenant);
+                    if ticked {
+                        served.schedules.insert(d.tenant);
+                    }
+                }
+                // Its jobs run already (it holds its share): the job halves move past it, so the
+                // tenants after it are never pinned behind it; its tick is owed
+                // ([`Worker::owe_tick`]), so the schedule half waits for it.
+                Visited::AtShare => {
+                    served.jobs.insert(d.tenant);
+                }
+                Visited::Full => break,
+            }
+        }
+        *cursor = advance(*cursor, &page, &served);
+        down
+    }
+
+    /// Visits one listed tenant: on free slots of its own, its tick (when a schedule is due) and a
+    /// lease; at its share, nothing now, but its tick is owed to the first of its jobs that ends,
+    /// on the connection that job frees ([`Worker::owe_tick`]); with every slot taken, nothing.
+    async fn visit_listed(&self, d: &DueTenant, running: &mut Running) -> Visited {
+        let wanted = d
+            .ready
+            .saturating_add(d.schedules)
+            .clamp(1, self.inner.per_tenant);
+        let slots = self.take_slots(d.tenant, wanted);
+        if slots.is_empty() {
+            let stats = self.inner.slots.stats();
+            if stats.in_use >= stats.total {
+                return Visited::Full;
+            }
+            if d.schedules > 0 {
+                self.owe_tick(d.tenant, d.admit);
+            }
+            return Visited::AtShare;
+        }
+        let tick = d.schedules > 0;
+        // Each step of the visit is bounded inside it (its tick, its lease); its commit is not, so
+        // rows it leased are always spawned.
+        match self.visit(d.tenant, d.admit, slots, tick).await {
+            Ok(visit) => {
+                for (row, slot) in visit.jobs {
+                    let job = self
+                        .clone()
+                        .job(d.tenant, row.clone(), slot, visit.deadline);
+                    let handle = running.tasks.spawn(job);
+                    running.jobs.insert(handle.id(), (d.tenant, row));
+                }
+                Visited::Served {
+                    ticked: tick && visit.tick_error.is_none() && visit.ticked.ran,
+                }
+            }
+            Err(e) => {
+                tracing::warn!(code = e.code(), tenant = d.tenant.0, error = %e, "job visit failed");
+                Visited::Served { ticked: false }
+            }
+        }
+    }
+
+    /// Stops: no new lease, the grace for running jobs, then the rest cut and released.
+    async fn stop(&self, mut running: Running) {
+        self.inner.stopping.store(true, Ordering::Release);
+        let grace = tokio::time::Instant::now() + self.inner.config.grace;
+        while !running.tasks.is_empty() {
+            match tokio::time::timeout_at(grace, running.tasks.join_next_with_id()).await {
+                Ok(Some(joined)) => running.ended(joined),
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::warn!(
+                        jobs = running.jobs.len(),
+                        "jobs still running after the shutdown grace are cut and released"
+                    );
+                    running.tasks.abort_all();
+                    while let Some(joined) = running.tasks.join_next_with_id().await {
+                        // A job that finished just before the cut keeps its outcome; only the
+                        // cut ones stay listed.
+                        if let Ok((id, _)) = joined {
+                            running.jobs.remove(&id);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        for (tenant, row) in running.jobs.values() {
+            self.release_cut(*tenant, row).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

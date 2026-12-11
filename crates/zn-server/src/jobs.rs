@@ -1,6 +1,6 @@
 //! The job worker of the serving process (docs/decisions.md 2.3): the framework sweep and every
-//! installed module schedule, run by one [`Worker`] over the control connection's tenants until
-//! shutdown. `ZN_JOBS=off` leaves it out.
+//! installed module schedule, run by one [`Worker`] over the tenants with due work until shutdown.
+//! `ZN_JOBS=off` leaves it out.
 //!
 //! - [`schedules`]: `zn:sweep` hourly, plus each module schedule under its id (`sales:expire_quotations`),
 //!   whose firings enqueue jobs of that kind run as the schedule's declared role.
@@ -23,8 +23,8 @@ use tokio::task::JoinHandle;
 use zn_auth::AuthConfig;
 use zn_engine::registry::Registry;
 use zn_jobs::{
-    Admit, Failure, Handler, Handlers, Job, NewJob, RunAs, Running, SWEEP_KIND, Schedule, Tenants,
-    Worker, enqueue,
+    Admit, Due, DuePage, DueTenant, Failure, Handler, Handlers, Job, NewJob, Resume, RunAs,
+    Running, SWEEP_KIND, Schedule, Worker, digest, enqueue,
 };
 use zn_sql::query::TenantId;
 use zn_sql::{DbError, Tx};
@@ -77,7 +77,7 @@ pub fn handlers(state: &AppState, auth: AuthConfig) -> Handlers {
 /// machinery's own settings.
 ///
 /// # Errors
-/// As [`schedules`].
+/// As [`schedules`]; `ZN-H440` with `ZN-J708` or `ZN-J719` when `config` does not fit the pool.
 pub fn worker(
     state: &AppState,
     db: zn_sql::Db,
@@ -85,18 +85,25 @@ pub fn worker(
     config: zn_jobs::Config,
 ) -> Result<Worker, StartError> {
     let schedules = schedules(state.registry())?;
-    Ok(Worker::new(db, handlers(state, auth), schedules, config))
+    Worker::new(db, handlers(state, auth), schedules, config)
+        .map_err(|e| StartError::Jobs(e.to_string()))
 }
 
-/// Runs `worker` over the tenants of `state`'s control connection, each admitted through
-/// [`crate::admission::tenant_admission`], until `stop` turns `true` or its sender is dropped. Then the worker leases nothing more and gives the jobs already running its shutdown grace
+/// Runs `worker` over the tenants with due work, each admitted through
+/// [`crate::admission::tenant_admission`], until `stop` turns `true` or its sender is dropped.
+/// Then the worker leases nothing more and gives the jobs already running its shutdown grace
 /// (`zn_jobs::Config::grace`, `ZN_JOBS_GRACE`, 10 s by default) to finish; those still running after
-/// it are dropped with their transactions, their leases run out and they run again. The handle
-/// completes once the worker has stopped.
+/// it are cut and released at once (`ready` again). The handle completes once the worker has
+/// stopped.
 #[must_use]
 pub fn spawn(worker: Worker, state: AppState, stop: watch::Receiver<bool>) -> JoinHandle<()> {
     tokio::spawn(async move {
-        worker.serve(&Admitted { state }, stopped(stop)).await;
+        let admitted = Admitted {
+            db: worker.db().clone(),
+            scan: worker.due_scan(),
+            state,
+        };
+        worker.serve(&admitted, stopped(stop)).await;
         tracing::info!("job worker stopped");
     })
 }
@@ -214,31 +221,63 @@ impl ModuleSchedule {
                 .await
                 .map_err(|e| Failure::Retry(e.to_string()))?;
         }
+        // The logic's messages are module text: their count and a digest, never the text
+        // (audit2 F5).
+        let joined = ran.messages.join("\n");
         tracing::info!(
             tenant = job.tenant.0,
             schedule = %s.id,
             read = ran.read,
             more = ran.next_after.is_some(),
-            messages = ?ran.messages,
+            messages = ran.messages.len(),
+            messages_digest = %digest(&joined),
             "schedule ran"
         );
         Ok(())
     }
 }
 
-/// The tenants of the control connection as the worker serves them: suspended ones framework work
-/// only (`Control`'s own listing), and so is every tenant the admission check refuses (a held one).
+/// The tenants with due work as the worker serves them: suspended ones framework work only, and so is
+/// every tenant the admission check refuses (a held one).
 struct Admitted {
     state: AppState,
+    /// The worker's pool, where the due listing runs.
+    db: zn_sql::Db,
+    /// The listing's window of due schedule rows, sized by the worker (`zn_jobs::due_scan`).
+    scan: u32,
 }
 
-impl Tenants for Admitted {
-    async fn tenants(&self) -> Result<Vec<(TenantId, Admit)>, DbError> {
-        let listed = self.state.control().tenants().await?;
-        Ok(listed
-            .into_iter()
-            .map(|(tenant, admit)| (tenant, admitted(&self.state, tenant, admit)))
-            .collect())
+/// Tenants with due work, one page of the cross-tenant listing (`zn_due_tenants`, on the worker's
+/// pool), with what the worker may run for each: framework work only for a suspended tenant (one
+/// control statement for the page) or one the admission check refuses. Two statements per round
+/// with due work, one when there is none; never a read of every tenant.
+impl Due for Admitted {
+    async fn due(&self, after: Resume, limit: u32) -> Result<DuePage, DbError> {
+        let limit = limit.clamp(1, zn_sql::across::MAX_DUE_LIMIT);
+        let due = self.db.due_tenants(after, limit, self.scan).await?;
+        let ids: Vec<TenantId> = due.tenants.iter().map(|d| d.tenant).collect();
+        let suspended = self.state.control().suspended_among(&ids).await?;
+        let tenants = due
+            .tenants
+            .iter()
+            .map(|d| {
+                let listed = if suspended.contains(&d.tenant) {
+                    Admit::FrameworkOnly
+                } else {
+                    Admit::All
+                };
+                DueTenant {
+                    tenant: d.tenant,
+                    admit: admitted(&self.state, d.tenant, listed),
+                    ready: d.ready,
+                    schedules: d.schedules,
+                }
+            })
+            .collect();
+        Ok(DuePage {
+            tenants,
+            resume: due.resume,
+        })
     }
 }
 
@@ -256,6 +295,14 @@ fn admitted(state: &AppState, tenant: TenantId, admit: Admit) -> Admit {
             Admit::FrameworkOnly
         }
     }
+}
+
+/// The due listing the spawned worker serves, on `db` with the window `scan`: public so the
+/// round-trip budget of a poll (rule 17: one statement idle, two with due tenants) is measured
+/// from the tests.
+#[must_use]
+pub fn due_listing(state: AppState, db: zn_sql::Db, scan: u32) -> impl Due {
+    Admitted { state, db, scan }
 }
 
 #[cfg(test)]

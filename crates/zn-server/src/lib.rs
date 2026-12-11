@@ -321,11 +321,15 @@ async fn job_worker(
     let pool = config.job_pool();
     let db = Db::connect(&pool).await.map_err(StartError::Db)?;
     startup::check_pool(&db, &config.app_role).await?;
-    // A pass leases jobs of one tenant, which holds at most its share of the writers: one job per
-    // connection it may hold, so a leased job never waits for one.
+    // One job per writer across tenants, a tenant at most its share of them (at most the pool's
+    // share per tenant, so a leased job never waits for a connection behind its own tenant).
     let pacing = zn_jobs::Config {
-        batch: u32::try_from(pool.waits.per_tenant).unwrap_or(u32::MAX),
+        per_tenant: Some(config.jobs_per_tenant),
         grace: config.jobs_grace,
+        spread: config.jobs_spread,
+        due_scan_max: config.jobs_due_scan_max,
+        due_page: config.jobs_due_page,
+        visit: config.jobs_visit,
         ..zn_jobs::Config::default()
     };
     jobs::worker(state, db, auth, pacing)

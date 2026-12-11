@@ -33,7 +33,7 @@ async fn two_workers_never_run_one_job() -> common::Result {
     }
     let recorder = Recorder::new(Act::Slow(Duration::from_millis(20)));
     let mut config = quick();
-    config.batch = 5;
+    config.per_tenant = Some(5);
     let mut workers = Vec::new();
     for _ in 0..2 {
         // Each worker on its own connections, like two processes.
@@ -41,7 +41,7 @@ async fn two_workers_never_run_one_job() -> common::Result {
         c.writers = 8;
         let db = Db::connect(&c).await?;
         let handlers = Handlers::new().with("work", recorder.clone());
-        workers.push(Worker::new(db, handlers, vec![], config));
+        workers.push(Worker::new(db, handlers, vec![], config)?);
     }
     let mut passes = 0;
     while runs(t.db(), T1).await?.len() < ids.len() && passes < 40 {
@@ -87,7 +87,7 @@ async fn a_lease_that_runs_out_lets_the_job_run_again_and_the_late_worker_rolls_
         Handlers::new().with("work", recorder.clone()),
         vec![],
         quick(),
-    );
+    )?;
     let early = worker.pass(T1).await?;
     assert!(early.outcomes.is_empty(), "a live lease is never taken");
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -118,7 +118,7 @@ async fn a_job_whose_lease_was_lost_while_running_commits_nothing() -> common::R
         Handlers::new().with("work", recorder),
         vec![],
         quick(),
-    );
+    )?;
     let owner = Admin::connect(t.owner_url()).await?;
     let steal = async {
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -149,7 +149,7 @@ async fn failures_retry_then_end_dead_at_the_attempt_limit() -> common::Result {
     let handlers = Handlers::new()
         .with("flaky", Recorder::new(Act::Retry))
         .with("broken", Recorder::new(Act::Never));
-    let worker = Worker::new(t.db().clone(), handlers, vec![], quick());
+    let worker = Worker::new(t.db().clone(), handlers, vec![], quick())?;
     let first = worker.pass(T1).await?;
     assert_eq!(
         first.outcomes,
@@ -187,12 +187,25 @@ async fn a_retry_waits_for_its_backoff_and_a_slow_job_times_out() -> common::Res
         Handlers::new().with("flaky", Recorder::new(Act::Retry)),
         vec![],
         config,
-    );
+    )?;
     assert_eq!(worker.pass(T1).await?.outcomes, [(id, Outcome::Retried)]);
-    assert!(
-        worker.pass(T1).await?.outcomes.is_empty(),
-        "not due for a minute"
-    );
+    // Full jitter: the wait is drawn from zero to the window (a minute), in whole seconds, so it is
+    // always inside the window and is zero in about one run of sixty. A job due later is not leased.
+    let owner = Admin::connect(t.owner_url()).await?;
+    let due_within = |at: &str| {
+        format!(
+            "DO $$ BEGIN IF (SELECT run_at FROM zn_job WHERE id = {id}) > now() + interval '{at}' \
+             THEN RAISE EXCEPTION 'later'; END IF; END $$"
+        )
+    };
+    owner.script(&due_within("60 seconds")).await?;
+    let later = owner.script(&due_within("1 second")).await.is_err();
+    if later {
+        assert!(
+            worker.pass(T1).await?.outcomes.is_empty(),
+            "not due before its backoff"
+        );
+    }
     let slow = add(t.db(), T2, &job("slow")).await?;
     let mut config = quick();
     config.lease = Duration::from_millis(1200);
@@ -201,7 +214,7 @@ async fn a_retry_waits_for_its_backoff_and_a_slow_job_times_out() -> common::Res
         Handlers::new().with("slow", Recorder::new(Act::Slow(Duration::from_secs(5)))),
         vec![],
         config,
-    );
+    )?;
     assert_eq!(worker.pass(T2).await?.outcomes, [(slow, Outcome::Retried)]);
     let error = row(t.db(), T2, slow).await?.2.unwrap_or_default();
     assert!(error.starts_with("ZN-J705: "), "{error}");
@@ -229,7 +242,7 @@ async fn a_lease_that_runs_out_on_the_last_attempt_buries_the_job() -> common::R
         Handlers::new().with("work", Recorder::new(Act::Succeed)),
         vec![],
         quick(),
-    );
+    )?;
     let pass = worker.pass(T1).await?;
     assert_eq!((pass.expired, pass.outcomes.len()), (1, 0));
     let (state, attempts, error) = row(t.db(), T1, id).await?;
@@ -258,7 +271,7 @@ async fn keys_enqueue_once_and_tenants_stay_apart() -> common::Result {
         Handlers::new().with("work", recorder.clone()),
         vec![],
         quick(),
-    );
+    )?;
     assert_eq!(worker.pass(T1).await?.outcomes, [(first, Outcome::Done)]);
     assert_eq!(
         recorder.started(),
@@ -281,7 +294,7 @@ async fn finished_jobs_are_purged_after_their_retention() -> common::Result {
         Handlers::new().with("work", Recorder::new(Act::Succeed)),
         vec![],
         quick(),
-    );
+    )?;
     let old = add(t.db(), T1, &job("work")).await?;
     let new = add(t.db(), T1, &job("work")).await?;
     worker.pass(T1).await?;
@@ -313,7 +326,7 @@ async fn a_panicking_job_commits_nothing_and_runs_again_once_its_lease_runs_out(
         Handlers::new().with("work", Recorder::new(Act::Panic)),
         vec![],
         config,
-    );
+    )?;
     assert_eq!(
         panicking.pass(T1).await?.outcomes,
         [(id, Outcome::Abandoned)]
@@ -335,7 +348,7 @@ async fn a_panicking_job_commits_nothing_and_runs_again_once_its_lease_runs_out(
         Handlers::new().with("work", recorder.clone()),
         vec![],
         config,
-    );
+    )?;
     assert!(
         worker.pass(T1).await?.outcomes.is_empty(),
         "the lease holds"
@@ -387,7 +400,7 @@ async fn framework_kinds_run_as_the_framework_and_a_mismatch_is_buried() -> comm
         Handlers::new().with("zn.work", recorder.clone()),
         vec![],
         quick(),
-    );
+    )?;
     let pass = worker.pass(T1).await?;
     assert_eq!(
         pass.outcomes,
@@ -396,5 +409,125 @@ async fn framework_kinds_run_as_the_framework_and_a_mismatch_is_buried() -> comm
     assert_eq!(recorder.started(), [framework]);
     let error = row(t.db(), T1, smuggled).await?.2.unwrap_or_default();
     assert!(error.starts_with("ZN-J707: kind \"zn.work\""), "{error}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_never_takes_more_than_its_limit() -> common::Result {
+    // Regression (a CI flake in deadline.rs): as `UPDATE ... WHERE id IN (SELECT ... LIMIT n FOR
+    // UPDATE SKIP LOCKED)`, a plan that ran the subquery again per row skipped the rows the statement
+    // had just updated and leased more than `n`. The candidates are now read once.
+    let t = database().await?;
+    for _ in 0..30 {
+        add(t.db(), T1, &job("work")).await?;
+        add(t.db(), T1, &job("other")).await?;
+    }
+    let kinds = ["work".to_owned(), "other".to_owned()];
+    let lease = |limit| {
+        let db = t.db().clone();
+        let kinds = kinds.clone();
+        async move {
+            let tx = db.begin(T1).await?;
+            let rows = queue::lease(&tx, limit, Duration::from_secs(60), &kinds).await?;
+            tx.commit().await?;
+            Ok::<_, zn_sql::DbError>(rows)
+        }
+    };
+    let mut leased = 0;
+    for limit in [1, 2, 3, 1, 5, 1] {
+        let rows = lease(limit).await?;
+        assert_eq!(rows.len(), usize::try_from(limit)?, "{rows:?}");
+        // Lease order: oldest first, whatever the kind.
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted);
+        leased += rows.len();
+    }
+    // Every job not leased above is still there to lease, so none was taken unseen.
+    assert_eq!(lease(100).await?.len(), 60 - leased);
+    assert!(lease(100).await?.is_empty(), "live leases are never taken");
+    Ok(())
+}
+
+fn keyed(kind: &str, key: Option<&str>, payload: serde_json::Value) -> queue::Enqueue {
+    queue::Enqueue {
+        kind: kind.into(),
+        payload,
+        run_as_user: None,
+        run_as_role: Some("test:worker".into()),
+        max_attempts: 5,
+        delay_secs: 0,
+        idempotency_key: key.map(Into::into),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_statement_enqueues_many_as_row_by_row() -> common::Result {
+    let t = database().await?;
+    let tx = t.db().begin(T1).await?;
+    assert!(
+        queue::enqueue_all(&tx, &[]).await?.is_empty(),
+        "nothing sent"
+    );
+    let held = queue::enqueue(&tx, &keyed("work", Some("held"), nothing()))
+        .await?
+        .ok_or("not enqueued")?;
+    let ids = queue::enqueue_all(
+        &tx,
+        &[
+            // A key the tenant holds adds nothing; a key listed twice is added once.
+            keyed("work", Some("held"), nothing()),
+            keyed("work", Some("twice"), nothing()),
+            keyed("work", Some("twice"), nothing()),
+            // A JSON null payload stays one (the column is NOT NULL); no key adds every time.
+            keyed("work", None, serde_json::Value::Null),
+            keyed("other", None, serde_json::json!({"n": 1})),
+        ],
+    )
+    .await?;
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    assert!(ids.is_sorted() && !ids.contains(&held), "{ids:?}");
+    tx.commit().await?;
+    let recorder = Recorder::new(Act::Succeed);
+    let worker = Worker::new(
+        t.db().clone(),
+        Handlers::new()
+            .with("work", recorder.clone())
+            .with("other", recorder.clone()),
+        vec![],
+        quick(),
+    )?;
+    let mut ran = Vec::new();
+    for _ in 0..4 {
+        ran.extend(worker.pass(T1).await?.outcomes);
+    }
+    assert_eq!(ran.len(), 4, "{ran:?}");
+    assert!(ran.iter().all(|(_, o)| *o == Outcome::Done), "{ran:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_statement_writes_many_schedule_states_the_last_of_a_name_wins() -> common::Result {
+    let t = database().await?;
+    let tx = t.db().begin(T1).await?;
+    let st = |name: &str, next_at: i64, missed: bool| queue::ScheduleState {
+        name: name.into(),
+        cron: "* * * * *".into(),
+        next_at,
+        missed,
+    };
+    queue::set_schedules(&tx, &[]).await?;
+    queue::set_schedules(
+        &tx,
+        &[st("a", 100, false), st("b", 200, true), st("a", 300, true)],
+    )
+    .await?;
+    // An existing state is updated.
+    queue::set_schedules(&tx, &[st("b", 400, false)]).await?;
+    let mut states = queue::schedules(&tx).await?;
+    tx.commit().await?;
+    states.sort_by(|x, y| x.name.cmp(&y.name));
+    assert_eq!(states, [st("a", 300, true), st("b", 400, false)]);
     Ok(())
 }

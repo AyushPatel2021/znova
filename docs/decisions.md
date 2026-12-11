@@ -389,14 +389,18 @@ only wake a worker sooner.
   with the cron it was computed from and `next_at`. The statements are fixed and parameterised in
   `zn_sql::queue` (rule 7): the query model has no `FOR UPDATE SKIP LOCKED`, `ON CONFLICT` or advisory
   locks, and only the queue needs them, so they stay out of the shared query model.
-- **Leases.** A worker leases due jobs of one tenant in one statement (`UPDATE ... WHERE id IN (SELECT
-  ... FOR UPDATE SKIP LOCKED LIMIT n)`): ready jobs whose `run_at` has passed and running jobs whose
-  lease expired; each lease counts an attempt, sets `lease_until` from the database clock (no clock
+- **Leases.** A worker leases due jobs of one tenant in one statement: the candidates (per kind the
+  oldest ready jobs whose `run_at` has passed, and running jobs whose lease expired, each branch
+  `FOR UPDATE SKIP LOCKED LIMIT n`, then the oldest `n` of them) are a `MATERIALIZED` CTE that the
+  `UPDATE` joins, so they are read exactly once (2026-12-06: as `UPDATE ... WHERE id IN (SELECT ...
+  LIMIT n FOR UPDATE SKIP LOCKED)` a plan that ran the subquery again per row skipped the rows the
+  statement had just updated and leased more than `n`, a CI flake in `deadline.rs`); each lease counts an attempt, sets `lease_until` from the database clock (no clock
   skew between workers) and a fresh random `lease_token`. A job runs in one transaction that also marks
   it `done`, guarded by its token: a worker whose lease expired and whose job was leased again can
   never complete it, so its effects roll back (database work happens exactly once per success). A
-  failure releases the job in a new transaction: `ready` again after a backoff (30 s doubling to at
-  most 1 h, no jitter: the next lease order is by `run_at`, then `id`), or `dead` once `attempts`
+  failure releases the job in a new transaction: `ready` again after a backoff drawn uniformly
+  below a window of 30 s doubling to at most 1 h (full jitter, audit2 F7, 2026-12-06: jobs that failed
+  together, a database restart, do not come back together), or `dead` once `attempts`
   reaches `max_attempts` (5 by default) or the handler says it can never succeed. A running job whose
   lease expired on its last attempt is made `dead` before the next lease (`ZN-J704`). Two workers never
   run one job at once: `SKIP LOCKED` hands each row to one lease, the token decides which run may
@@ -406,9 +410,11 @@ only wake a worker sooner.
   covers the whole run, waiting for a connection included; a job that gets one only at its deadline
   does not run. At the deadline the handler is stopped and its transaction dropped (closing the
   connection: a rollback could wait behind a running statement), and the job's transaction carries
-  `statement_timeout` up to half a margin past the deadline (still before the lease ends), so the
-  database ends any statement the worker could not. The batch is capped at the pool's writer
-  connections, so a leased job does not queue for one behind its own batch. A worker leases only the kinds it has
+  `statement_timeout` up to half a margin past the deadline (still before the lease ends), set in its
+  `BEGIN` (`zn_sql::Opening`, no statement more; fixed before the wait for a connection, which the
+  deadline bounds, and backed by the job lane's `transaction_timeout`), so the database ends any
+  statement the worker could not. Jobs run on slots (below), at most one per writer connection, so
+  a leased job does not queue for one. A worker leases only the kinds it has
   handlers for, so another worker's kinds are never buried as unknown. Framework kinds (`zn.*`) run as
   the framework only and the framework runs no other kind: `enqueue` refuses a mismatch and a row
   holding one is buried (`ZN-J707`). A failing tick is logged and the tenant's due jobs still run.
@@ -447,21 +453,103 @@ only wake a worker sooner.
   runs once with an empty batch. Reason: logic stays pure and synchronous (no host call blocking an
   engine thread on the database), and what a schedule reads is checked by `zn check` up front.
   `host.read` stays a stub.
-- **The tick.** Each worker pass, per tenant, takes `pg_try_advisory_xact_lock(<jobs namespace>,
-  <tenant id as int4>)` in a transaction; a worker that does not get it skips the tenant this pass, so
-  one tick runs per tenant at a time (two tenants whose ids differ by a multiple of 2^32 share a lock
-  and only take turns). For every installed and framework schedule, a missing state row gets the next
+- **The tick.** Each visit of a tenant with a due schedule takes `pg_try_advisory_xact_lock(
+  hashtextextended(<tenant id>, <jobs namespace>))` in a transaction (64 bits, 2026-12-06; it was the
+  id cast to `int4`, so ids that differed by a multiple of 2^32 shared a lock); a worker that does not
+  get it skips the tick this time, so one tick runs per tenant at a time. Of the due firings, the
+  kinds with a job pending are found in one statement, one `LATERAL ... LIMIT 1` probe per kind on the ready index; the firings are
+  enqueued in one statement (`queue::enqueue_all`, `jsonb_to_recordset` with `ON CONFLICT DO NOTHING`) and the new states
+  written in one (`queue::set_schedules`, an upsert; 2026-12-11, review of #54: it was one statement per schedule and per
+  firing). For every installed and framework schedule, a missing state row gets the next
   firing after now (a new schedule never fires for the past); a due one enqueues its job (idempotency
   key per firing) and moves to the next firing after now, so missed firings while no worker ran fire
   once, not once per missed minute; a cron changed by an upgrade recomputes `next_at`.
-- **The worker** lives in the serving process (`ZN_JOBS=off` turns it off; tests drive it directly). Each
-  pass walks the control connection's tenant list: tick, release expired leases on the last attempt,
-  lease up to the batch size and run the leased jobs concurrently, then sleeps the poll interval (1 s)
-  or until woken. `Worker::wake` (in process today, a NATS subject later) only shortens the sleep: a
-  lost wake-up delays a job by one poll at most. Trade-off: one cheap indexed probe per tenant per pass.
+- **The worker** lives in the serving process (`ZN_JOBS=off` turns it off; tests drive it directly).
+  Since F1 (2026-12-06, audit2 F1-F4) it is a continuous loop (`zn_jobs` `serve.rs`) on **slots**: a
+  fair semaphore (`zn_fair::Fair`) of one slot per job writer, a tenant at most `ZN_JOBS_PER_TENANT`
+  of them (default and maximum: the job pool's share per tenant, one less than the writers, `ZN-J708`
+  otherwise at start), so one tenant's slow export never holds up another tenant's mail. Each round
+  reads one page of tenants with due work (`Due`; one statement whatever the tenant count, round
+  robin from where the last round stopped), and visits each while slots are free: it takes up to its
+  share of free slots (as many as it has due work), ticks if a schedule is due, buries expired last
+  attempts, leases at most one job per slot, and spawns each job holding its slot. A tenant at its
+  share is skipped, never waited for; with every slot taken the round ends and the next starts at
+  that tenant. A visit holds its slots before its first statement, so neither it nor a job ever
+  waits for a connection. There is no batch: a job that ends gives its slot back and wakes the loop,
+  which otherwise sleeps the poll interval (1 s) or until woken. Each visit and each listing has a
+  bound of 10 s: past it the worker logs `ZN-J709` or `ZN-J718` and moves on. **Schedule state is
+  written where it is born** (owner, 2026-12-06): the install executor's per-tenant step writes the
+  tenant's `zn_job_schedule` rows for exactly its schedules (the framework sweep and every installed
+  module schedule) in one statement (`zn_sql::queue::schedule_state`), for a new tenant (`zn tenant
+  create` runs the executor for it) and for every install or upgrade; a new or changed schedule gets a
+  pending state (cron `''`, due now), which the due listing finds and whose first tick computes the
+  first firing (never one in the past), an unchanged one keeps its firing, and a removed one's state
+  is deleted. Existing tenants get theirs on the next install run, which already visits every tenant.
+  Reason: a tenant without state is due by no index, and a periodic walk of every tenant would be
+  O(tenants) work forever. **Missed firings run once on admission** (owner, 2026-12-06): a schedule
+  the tenant's admission does not let run (a module schedule of a suspended or held tenant) is still
+  ticked: its state moves to the next firing, so the tenant leaves the due listing instead of being
+  visited every round, and is marked `missed` (`zn_job_schedule.missed boolean NOT NULL DEFAULT
+  false`, added by `jobs-0002-lease`; a constant default, so no rewrite). When a hold is released, the
+  install executor sets `next_at = now()` on the tenant's marked schedules in the same transaction
+  (`zn_sql::queue::wake_missed`, one statement, only on release), so the due listing finds the tenant
+  and the next tick fires each of them once, however many firings were missed, and clears the mark.
+  A suspended tenant made active again (no command does that yet; the operator edits the control
+  row) runs its missed firing at its next firing, folded into it. A marked schedule whose kind still
+  has a job pending on admission is skipped as usual and its mark cleared (the pending job covers
+  it).
+  Within one tenant, a grown share goes before new acquires (zn-fair, approved 2026-12-06), so a
+  holder never waits behind a waiter that needs the holder's own slots. `Worker::wake` (in process
+  today, a NATS subject later) only shortens the sleep: a lost wake-up delays a job by one poll at
+  most. Slots' use, waiters and refusals are `Worker::slots` (rule 20).
   The due-tenant hint once planned here (written with the job) cannot work: the enqueue runs as the
   application role, which can write no control table, and a tenant table is unreadable across tenants.
   It is replaced by the cross-tenant listing below ("Scale").
+- **Overdue rows are bounded** (lead and owner, 2026-12-10; decisions 7.1's invariant: every due
+  schedule row of a listed tenant is moved past `now()` by the visit that follows). The due listing's
+  schedule half rereads the oldest `scan` due rows, so a row left overdue takes a place in that window
+  until something moves it. Every path that could leave one is closed: a visit ticks its tenant
+  (all schedules, admitted or not: a refused one is marked `missed`); a tick that fails moves the
+  tenant's due rows `TICK_RETRY` (60 s) ahead in a new transaction (a tick waits at most
+  `TICK_LOCK_WAIT`, 2 s, for any lock, set in its `BEGIN`, so a held schedule row fails it with
+  `55P03` well inside the visit's 10 s bound instead of the visit running out with the tick
+  dropped; the deferral skips rows another transaction holds; tested: a held row fails the tick,
+  the tenant's free rows move ahead and the next tenant waits about 2 s); a cron with no next firing is
+  parked at 9999-12-31; rows of schedules this worker does not run (a newer release's) move
+  `UNKNOWN_RETRY` (600 s) ahead on every tick; a tenant listed while every slot is taken keeps its
+  rows but is the oldest in the window, so it is served next (queueing, never hiding). The one case
+  that cannot tick at once is a tenant holding its share: all its connections on the job lane are
+  its running jobs', so its tick is owed to the first of those jobs that ends and runs on the
+  connection that job frees, before the slot goes to anyone else. Bound: at most `writers` tenants
+  hold slots, each with at most `S` due rows (`S` = the framework sweep plus every installed module
+  schedule), so at most `writers x S` rows are overdue at a time; the worker sizes the window at
+  `scan = clamp(2 x writers x (S + 1), 1000, ZN_JOBS_DUE_SCAN_MAX)`, which leaves at least as many
+  places again for every other tenant, and refuses to start (`ZN-J720`, naming the numbers to
+  change) when that is above the maximum (10,000), never starting with a window that could starve a
+  tenant. Tested: `zn_jobs::due_scan` at the bound and one above; `tests/window.rs` (twelve stuck rows
+  in front of a later tenant, a window of five: the later tenant's schedule fires and nothing stays
+  overdue). The loop keeps the listing's three resume markers (ready, leases, schedules) and moves each
+  only past tenants it served (`serve.rs` `advance`), so a tenant skipped at its share or left when
+  every slot was taken comes first in that half next round. Tested: a tenant listed with a due
+  schedule while its one job holds its whole share is owed the tick, and that job's end runs it and
+  empties the owed set, also when the job panics (`tests/fairness.rs`, `Worker::owed_ticks`).
+  Known bound (review of #54, recorded, not fixed): the schedule half's marker stops before the
+  first tenant at its share, so if every tenant of that half's page were at its share, the half would
+  list the same page until one of their jobs ends and settles its tick, and tenants past the page
+  would wait that long: at most a lease, since every job is cut at its deadline. It cannot happen
+  with the defaults: at most writers / `ZN_JOBS_PER_TENANT` tenants hold their share at once (4 with
+  4 writers), against a page of 100; it needs writers at or above the page times the share. The job
+  halves are not affected (a tenant at its share counts as served there).
+  Settings and constants (rule 18): the due page (`ZN_JOBS_DUE_PAGE`, 100, 1 to 1,000) and the visit
+  bound (`ZN_JOBS_VISIT_MS`, 10 s, 1 ms to 5 minutes; also the listing's bound) are operator settings,
+  since they trade a poll's size and patience against the database's load (`ZN-J721` in the worker,
+  `ZN-H430` at server start). The rest stay constants because each is fixed by a correctness argument
+  rather than by load: `TICK_RETRY` (60 s) and `UNKNOWN_RETRY` (600 s) only move overdue rows out of
+  the listing's window, so their value changes how soon a failing row is tried again, never a bound;
+  `TICK_LOCK_WAIT` (2 s) only lets a tick wait briefly for another worker's tenant lock instead of
+  skipping at once, and the visit bound still ends any visit that waits longer; the poll (1 s) and the lease (5 minutes) are already `zn_jobs::Config`
+  fields, and the server keeps their defaults until an operator needs to change them (making them
+  settings then is one row each, as for the two above).
 - **The session sweep** (zn-auth follow-up) is the framework schedule `zn:sweep` (jobs of kind
   `zn.sweep`), hourly at minute 17: per tenant it deletes `zn_session` rows past their absolute expiry
   or idle limit or whose auth epoch no longer matches their credential's (a password change or
@@ -490,8 +578,10 @@ only wake a worker sooner.
   than its interval never queues up behind itself. A suspended tenant (control status other than
   `active`) gets framework work only: its sweep keeps running, its module schedules neither tick nor
   lease until it is active again. At shutdown the worker leases nothing more and gives running jobs
-  `ZN_JOBS_GRACE` (10 s) to finish; those still running are dropped and run again when their lease
-  runs out. The worker has its own pool of the application role (`ZN_JOBS_WRITERS`, 2), so jobs never
+  `ZN_JOBS_GRACE` (10 s) to finish; those still running are cut and each released at once in a fresh
+  transaction (`ready` again while attempts remain, else `dead`; the lease token makes it safe), so
+  they run again without waiting for their leases (F3, 2026-12-06; a failed release is `ZN-J710`, and
+  the job then waits for its lease). The worker has its own pool of the application role (`ZN_JOBS_WRITERS`, 2), so jobs never
   take the connections of requests and sign-ins, and is built before the listener binds (`ZN-H440`
   refuses to serve).
 - **Held tenants** (2026-11-26): the worker admits every tenant through
@@ -516,19 +606,38 @@ only wake a worker sooner.
     marker (lead, 2026-12-08, after the review of #49: a held tenant must never fill a page, and one half
     must never hold back another). Reason: a walk of every tenant each poll is O(tenants) and a
     `run_at`-ordered listing would read one tenant's whole backlog first.
-  - *Leases* read two index-ordered branches (ready by `(tenant_id, kind, run_at, id)`, expired running by
+  - *Leases* (built in F1: the statement, and `jobs-0002-lease`'s `zn_job__kind_ready__ix (tenant_id, kind, run_at, id) WHERE state = 'ready'`; the running index comes with `sql-0001-across`) read two index-ordered branches (ready by `(tenant_id, kind, run_at, id)`, expired running by
     `(tenant_id, lease_until)`, both partial indexes) instead of one `OR` that sorts the whole due set; the
-    busy check is one `EXISTS` per kind. Reason: with a backlog of a million ready rows every lease, every
-    lane and every tick read and sorted all of them.
+    busy check is one `LATERAL ... LIMIT 1` probe per kind, ordered as the ready index. Reason: with a
+    backlog of a million ready rows every lease, every lane and every tick read and sorted all of them.
+    Not `EXISTS ... OR EXISTS`: with one kind in the table the planner takes `kind = k.kind` to match
+    every row and scans the table for the first match, 13,336 buffers for a kind with no job. Gate
+    (`crates/zn-sql/tests/queue_plans.rs`, 1,000,000 ready jobs of one kind in one tenant): a lease of
+    another kind and the busy check read under 100 buffers each; a lease of the backlog kind reads
+    under 100 plus 25 per job it takes (its row and the new row version's index entries).
+  - *Round trips* (rule 17, `crates/zn-jobs/tests/budget.rs`): a visit with no job sends 10
+    statements in 8 round trips (the tick's transaction with its lock, schedules and deferrals, then
+    the burial and the lease in one transaction); each job adds 5 statements in 4 round trips (its own
+    transaction: the opening with the tenant, the handler's statement, the completion, the commit). Jobs of one visit run side by side, so their round trips overlap: a visit with
+    two jobs waits no more often than with one. A tick sends the same count for one schedule as for
+    fifty: 6 statements in 5 round trips for new schedules (BEGIN with the tenant and the lock wait,
+    the tick lock, the states, the new states, COMMIT) and 8 in 7 for due ones (also the busy kinds
+    and the firings).
   - *Finished jobs* move, in their completing statement, to `zn_job_log`, range-partitioned by
     `finished_at` with partitions created ahead automatically (owner, 2026-12-05, Q2), and retention drops
     partitions instead of deleting rows; idempotency keys that must outlive the hot row live in
     `zn_job_key (tenant_id, key, expires_at)`. Reason: the hot table then holds only work in flight, and
     retention costs no WAL, bloat or vacuum.
-  - *Firings are spread*: a per-tenant firing runs at `firing + hash(tenant, schedule) mod spread`
-    (deterministic; 10 minutes for hourly, an hour for daily by default), so `zn:sweep` and a module's
-    `0 * * * *` do not make every tenant due in the same second; a declared `spread` on module schedules is
-    a later manifest contract. The tick lock keys the tenant on 64 bits. A cross-tenant sweep (deleting
+  - *Firings are spread* (built in F1, 2026-12-06): a per-tenant firing runs at the cron time plus an
+    offset below the spread, a sixth of the cron's interval and at most `ZN_JOBS_SPREAD_MAX_MS` (1 h by
+    default, at most a day, `ZN-J719`; 0 fires at the exact time): 10 minutes for hourly, an hour for
+    daily. The offset is a Weyl sequence over the tenant id shifted by a hash of the schedule's name
+    (`zn_jobs::offset`), so the same tenant always fires at the same moment and 10,000 consecutive
+    tenants put at most the even share plus two into any second (19 for 10,000 tenants over 600 s,
+    tested). Plus one is not reachable: a Weyl sequence has a discrepancy that grows with the log of
+    the count, and an offset that a tenant always keeps cannot depend on the other tenants (owner,
+    2026-12-06: plus two accepted). A declared `spread` on module schedules is a later manifest contract.
+    The tick lock keys the tenant on 64 bits (built). A cross-tenant sweep (deleting
     across tenants) is not covered by the owner's answer and stays open.
   - *Payload versions* (audit 3 H6): a kind whose payload shape changes gets a new version a worker checks
     before leasing, so release N-1 never buries release N's jobs during a rolling deploy (owner: F1 and the
@@ -1614,8 +1723,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     every due schedule row of a listed tenant is moved past `now()` by the visit that follows, whatever
     happens (ticked, failed, skipped for a held or suspended tenant or one at its share, a cron with no
     next firing, a schedule the worker does not know). For held and suspended tenants it moves the row
-    to its next firing and sets `missed`, and releasing the hold wakes it; the other paths are open
-    (docs/status.md item 9). Each due tenant's counts are capped at 1,000; one
+    to its next firing and sets `missed`, and releasing the hold wakes it; F1 closes the other paths (section 2.3 "Overdue rows are
+    bounded"). Each due tenant's counts are capped at 1,000; one
     marker row per half, with null counts and `resume` 1, 2 or 3, names the last tenant that half
     walked, so a walk over tenants with nothing due still advances. `Db::queue_depth(cap)`: ready jobs, running jobs and tenants holding a ready
     job, each counted to `cap` (at most 100,000). A bound out of range is refused before anything is
@@ -2341,7 +2450,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Sharding | data too big for one database | `tenant_id` leads every key, so tenants can move to separate databases or a sharding layer (PgDog or Citus, stack table); control would route a tenant to its database (today it maps hosts to tenants only). Decided 2026-12-05 (owner, Q1, Q2): cells, each with its own 2^40 id range per sequence, and a global placement map from host and tenant to cell (sections 3, 7.1); a tenant move tool; `scale: "large"` models hash-partitioned by tenant into 16 parts inside a database (section 5) | planned (the `cells` and `partitions` briefs) |
 | Read replicas | too many database reads | reader connections can point at replicas; a request that just wrote reads from the primary. Recorded (audit 3 R1) so no code assumes one primary for reads: (a) read-your-writes across requests through a commit LSN token returned after a write, a replica read only once `pg_last_wal_replay_lsn()` has reached it, else the primary; (b) security reads (principal, admission, access rules) stay on the primary or are bounded by lag; (c) standby conflicts: `max_standby_streaming_delay` above the longest range read, and `40001` from a replica is retried, never a 500; (d) range readers go to replicas first, point readers only with the token | planned |
 | Consistent hashing | spreading keys across servers | placement of sandbox runtimes, workers and cache shards by tenant or (tenant, module). Job firings spread by `hash(tenant, schedule)` (section 2.3, planned). Decided (Q4): the edge's host-to-instance routing by rendezvous or ring hashing with bounded load (row "Load balancer") | planned |
-| Message queue | slow work blocking requests | `zn-jobs`: Postgres queue with leases, retries, dead letter; enqueue inside the request's transaction (job.rs) | built |
+| Message queue | slow work blocking requests | `zn-jobs`: Postgres queue with leases, retries (full jitter), dead letter; enqueue inside the request's transaction (job.rs); one slot per job writer with a fair share per tenant (`zn-fair`), due tenants found in one statement per round, round robin, no batch wait, leases read once from two index-ordered branches, firings spread per tenant (section 2.3, F1) | built |
 | Pub/Sub | one event, many listeners | the Postgres change log (the transactional outbox) feeds caches, realtime, search and webhooks through consumer cursors; core NATS carries only the realtime fan-out (stack table, no JetStream). Decided (owner, 2026-12-05, Q5): one relay per cell (a leader by advisory lock) reads the change log across tenants through `zn_change_tenants` and per tenant through row-level security, and publishes `(model, ids, txid)` per tenant on core NATS (no JetStream, no field values); Postgres stays the log, so a lost message is caught up from the cursor | planned (the change-log work first, NATS later) |
 | Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers. The cursor tracks transactions in progress (`xmax` frontier and an `xip` pending set) so no long transaction stalls a consumer, and every cursor lives in Postgres (section 3, "Change log and history") | planned |
 | WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy | planned |

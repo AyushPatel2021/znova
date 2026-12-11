@@ -107,7 +107,9 @@ znova/
                                   shipped data (`src/shipped/`: read, check, load, store, value; the
                                   `zn_module_data` table), recomputes and `zn_module` records; each of
                                   these transactions retried after a lost deadlock (`retrying.rs`); a
-                                  tenant whose shipped data fails held in `zn_tenant_hold` (`hold.rs`)
+                                  tenant whose shipped data fails held in `zn_tenant_hold` (`hold.rs`);
+                                  each tenant's job schedule states written where they are born
+                                  (`tenant.rs`, `zn_sql::queue::schedule_state`)
     zn-logic/                   ● module logic against stored records, shared by the server's write path
                                   and `zn-install`: batch loading (trusted, or cut to the caller's
                                   reads), values between the database, columns and logic JSON, the
@@ -121,7 +123,11 @@ znova/
                                   its lease), schedule `tick` (a firing skipped while its kind is pending),
                                   admission per tenant (`Admit`: a suspended one gets framework work
                                   only), a shutdown grace, the queue migration, the framework sweep
-                                  and `purge`; all SQL in `zn_sql::queue`
+                                  and `purge`; all SQL in `zn_sql::queue`; job slots on `zn-fair`
+                                  (one per writer, a share per tenant), the continuous loop in
+                                  `serve.rs` (`Due` listing, round robin, visit bounds, jobs cut at
+                                  shutdown released), spread firings (`tick_spread`, `offset`), the
+                                  lease index migration `jobs-0002-lease`
     zn-egress/                  ● the only outbound network path: `Egress::send` to a `Destination`
                                   (`Public`: https only, DNS once, every answer checked against the
                                   blocked ranges in `ranges.rs`, pinned connect, certificate for the
@@ -129,6 +135,10 @@ znova/
                                   re-checked by hand, `Limits` (timeouts, body cap, content types),
                                   `connect_checked` for SMTP, logs by origin only; the only crate with
                                   hyper's client, rustls and the DNS lookup (deny.toml, check_repo)
+    zn-fair/                    ● the fair semaphore: `Fair` (a global bound with a cap per key, a key at
+                                  its cap never holds up another key, `Share` released on drop, `grow`,
+                                  `Busy::Total|Key`, `stats`); job slots now, later answer memory, egress
+                                  and the hash pool (tokio only)
     zn-auth/                    ● Principal, passwords (Argon2id), sessions, lockout per client network
                                   plus backstop, sign-in limiter, `zn_credential`/`zn_session`/
                                   `zn_login_failure` migrations, `http` (the only module with

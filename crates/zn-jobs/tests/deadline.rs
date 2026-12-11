@@ -7,9 +7,9 @@ mod common;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use common::{Act, Gauge, Recorder, T1, database, nothing, quick, row, touch_first_run};
+use common::{Act, Gauge, Recorder, T1, T2, database, nothing, quick, row, touch_first_run};
 use zn_jobs::{Config, Handlers, NewJob, Outcome, RunAs, Worker, enqueue};
-use zn_sql::query::{Insert, Value};
+use zn_sql::query::{Insert, TenantId, Value};
 use zn_sql::{Db, DbConfig};
 
 fn lease(ms: u64) -> Config {
@@ -20,7 +20,11 @@ fn lease(ms: u64) -> Config {
 }
 
 async fn add(db: &Db, job: &NewJob) -> common::Result<i64> {
-    let tx = db.begin(T1).await?;
+    add_to(db, T1, job).await
+}
+
+async fn add_to(db: &Db, tenant: TenantId, job: &NewJob) -> common::Result<i64> {
+    let tx = db.begin(tenant).await?;
     let id = enqueue(&tx, job).await?.ok_or("the key was taken")?;
     tx.commit().await?;
     Ok(id)
@@ -51,11 +55,9 @@ async fn a_job_slower_than_its_lease_never_runs_twice_at_once() -> common::Resul
             lease(1500),
         )
     };
+    let (first, second) = (worker(&gauge)?, worker(&gauge)?);
     let until = Instant::now() + Duration::from_millis(4500);
-    let (a, b) = tokio::join!(
-        keep_passing(worker(&gauge), until),
-        keep_passing(worker(&gauge), until)
-    );
+    let (a, b) = tokio::join!(keep_passing(first, until), keep_passing(second, until));
     a?;
     b?;
     assert_eq!(
@@ -101,7 +103,7 @@ async fn a_job_stuck_in_a_statement_is_cut_off_at_its_lease_end() -> common::Res
         Handlers::new().with("stuck", Recorder::new(Act::Locked)),
         vec![],
         lease(1000),
-    );
+    )?;
     let started = Instant::now();
     let pass = worker.pass(T1).await?;
     let took = started.elapsed();
@@ -117,18 +119,15 @@ async fn a_job_stuck_in_a_statement_is_cut_off_at_its_lease_end() -> common::Res
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn waiting_for_a_connection_counts_against_the_lease() -> common::Result {
     let t = database().await?;
-    // One writer shared by two workers; a batch of 2 is capped at it.
+    // One writer shared by two workers, like two processes behind one connection, each serving its
+    // own tenant. Tenants queue for the writer first come, first served, so both leases come before
+    // either job (A's tick, B's tick, A's lease, B's lease, A's job, B's job); then one job waits
+    // for the other's connection. (With one tenant its own waiters are woken together and race,
+    // and a lease that read its candidates more than once could take both jobs at once.)
     let one = Db::connect(&DbConfig::jobs(t.app_url(), 1)).await?;
-    let first = add(
-        &one,
-        &NewJob::new("hold", nothing(), RunAs::Role("test:worker".into())),
-    )
-    .await?;
-    let second = add(
-        &one,
-        &NewJob::new("hold", nothing(), RunAs::Role("test:worker".into())),
-    )
-    .await?;
+    let hold = || NewJob::new("hold", nothing(), RunAs::Role("test:worker".into()));
+    let first = add_to(&one, T1, &hold()).await?;
+    let second = add_to(&one, T2, &hold()).await?;
     // Each job holds its connection for 60% of a 2 s lease.
     let gauge = Gauge::new(Duration::from_millis(1200));
     let worker = || {
@@ -136,13 +135,10 @@ async fn waiting_for_a_connection_counts_against_the_lease() -> common::Result {
             one.clone(),
             Handlers::new().with("hold", gauge.clone()),
             vec![],
-            Config {
-                batch: 2,
-                ..lease(2000)
-            },
+            lease(2000),
         )
     };
-    let (a, b) = (worker(), worker());
+    let (a, b) = (worker()?, worker()?);
     let started = Instant::now();
     let (pa, pb) = tokio::join!(
         async {
@@ -150,27 +146,36 @@ async fn waiting_for_a_connection_counts_against_the_lease() -> common::Result {
             (p, started.elapsed())
         },
         async {
-            let p = b.pass(T1).await;
+            let p = b.pass(T2).await;
             (p, started.elapsed())
         }
     );
     let (pa, ta) = (pa.0?, pa.1);
     let (pb, tb) = (pb.0?, pb.1);
-    let mut outcomes: Vec<(i64, Outcome)> = pa.outcomes.into_iter().chain(pb.outcomes).collect();
-    outcomes.sort_unstable_by_key(|(id, _)| *id);
-    assert_eq!(outcomes.len(), 2, "each worker leased one: {outcomes:?}");
+    assert_eq!(pa.outcomes.len(), 1, "A leased its tenant's job: {pa:?}");
+    assert_eq!(pb.outcomes.len(), 1, "B leased its tenant's job: {pb:?}");
     assert_eq!(
         gauge.most.load(Ordering::SeqCst),
         1,
         "never two runs at once"
     );
-    let late = outcomes
-        .iter()
-        .find(|(_, o)| *o == Outcome::Retried)
-        .map(|(id, _)| *id)
-        .ok_or("the job that waited for the connection must stop at its deadline")?;
-    assert!([first, second].contains(&late));
-    let error = row(&one, T1, late).await?.2.unwrap_or_default();
+    let late: Vec<(TenantId, i64)> = [(T1, &pa), (T2, &pb)]
+        .into_iter()
+        .flat_map(|(tenant, p)| {
+            p.outcomes
+                .iter()
+                .filter(|(_, o)| *o == Outcome::Retried)
+                .map(move |(id, _)| (tenant, *id))
+        })
+        .collect();
+    let [(tenant, late)] = late.as_slice() else {
+        return Err(format!(
+            "exactly the job that waited for the connection stops at its deadline: {pa:?} {pb:?}"
+        )
+        .into());
+    };
+    assert!([first, second].contains(late));
+    let error = row(&one, *tenant, *late).await?.2.unwrap_or_default();
     assert!(error.starts_with("ZN-J705: "), "{error}");
     // Stopped by its deadline (1.8 s), before the lease ends (2 s), not after a full run (2.4 s).
     let last = ta.max(tb);

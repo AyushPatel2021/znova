@@ -23,19 +23,28 @@ pub fn quick() -> zn_jobs::Config {
         first_retry: Duration::ZERO,
         max_retry: Duration::ZERO,
         grace: Duration::from_secs(5),
-        batch: 2,
+        per_tenant: Some(2),
+        visit: Duration::from_secs(5),
+        spread: Duration::ZERO,
+        due_scan_max: zn_sql::across::MAX_DUE_SCAN,
+        due_page: zn_jobs::DUE_PAGE,
     }
 }
 
 /// The examples with the queue tables, and a quick worker on its own pool.
 pub async fn setup() -> Result<(Server, Worker)> {
     let (s, _) = shop(false).await?;
+    // The queue, and the cross-tenant listing the spawned worker finds due tenants through.
+    let across = zn_sql::ddl::AppRole::new(Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
     zn_server::migrate::run(
         s.db.owner_url(),
-        &[zn_jobs::framework_migrations(&app_role()?)?],
+        &[
+            zn_jobs::framework_migrations(&app_role()?)?,
+            zn_sql::across::framework_migrations(&app_role()?, &across)?,
+        ],
     )
     .await?;
-    // The job bounds, with a share of two writers so a batch of 2 of one tenant runs at once.
+    // The job bounds, with a share of two writers so two jobs of one tenant run at once.
     let mut pool = DbConfig::jobs(s.db.app_url(), 3);
     pool.waits.per_tenant = 2;
     let db = Db::connect(&pool).await?;

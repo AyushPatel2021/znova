@@ -1966,6 +1966,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-fair"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "zn-install"
 version = "0.1.0"
 dependencies = [
@@ -1975,6 +1982,7 @@ dependencies = [
  "tokio",
  "tracing",
  "zn-engine",
+ "zn-jobs",
  "zn-logic",
  "zn-runtime",
  "zn-schema",
@@ -1990,6 +1998,7 @@ dependencies = [
  "tokio",
  "tracing",
  "zn-engine",
+ "zn-fair",
  "zn-sql",
  "zn-testkit",
 ]

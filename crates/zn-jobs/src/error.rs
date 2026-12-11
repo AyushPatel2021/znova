@@ -21,6 +21,21 @@ pub mod code {
     /// A job's kind and principal do not match: `zn.*` kinds run as the framework, every other kind
     /// as a user or a role. Refused at enqueue; a row that holds one anyway is buried.
     pub const PRINCIPAL: &str = "ZN-J707";
+    /// The worker's share per tenant is 0 or above the job pool's share per tenant.
+    pub const SHARE: &str = "ZN-J708";
+    /// A tenant's visit (tick, lease) did not finish within its bound: logged, the worker moves on.
+    pub const VISIT_TIMED_OUT: &str = "ZN-J709";
+    /// A job cut at shutdown could not be released: it runs again once its lease ends.
+    pub const RELEASE_AT_SHUTDOWN: &str = "ZN-J710";
+    /// The listing of tenants with due work failed or timed out: logged, retried next poll.
+    pub const DUE_LISTING: &str = "ZN-J718";
+    /// The spread setting is above its maximum.
+    pub const SPREAD: &str = "ZN-J719";
+    /// The due listing's window of due schedule rows cannot be sized to the worst case of rows left
+    /// overdue: the worker does not start.
+    pub const SCAN: &str = "ZN-J720";
+    /// The due page or the visit bound is outside its range: the worker does not start.
+    pub const POLL: &str = "ZN-J721";
 }
 
 /// What can go wrong outside a job's own work.
@@ -32,6 +47,27 @@ pub enum JobsError {
     Names(String),
     /// `ZN-J707`: the kind and the principal of a job to enqueue do not match.
     Principal(String),
+    /// `ZN-J708`: the worker's share per tenant, and the job pool's share it may not pass.
+    Share { per_tenant: u32, pool: u32 },
+    /// `ZN-J719`: the spread setting, above `MAX_SPREAD`.
+    Spread(std::time::Duration),
+    /// `ZN-J709`: a step of a tenant's visit (its tick) did not finish within this bound.
+    TimedOut(std::time::Duration),
+    /// `ZN-J720`: the window the due listing needs (`2 x writers x (schedules + 1)`) and the most it
+    /// may read.
+    Scan {
+        needed: u64,
+        max: u32,
+        writers: u32,
+        schedules: u32,
+    },
+    /// `ZN-J721`: the setting named, its value and its range.
+    Poll {
+        setting: &'static str,
+        value: u64,
+        min: u64,
+        max: u64,
+    },
 }
 
 impl fmt::Display for JobsError {
@@ -40,6 +76,44 @@ impl fmt::Display for JobsError {
             Self::Database(e) => write!(f, "{}: the job queue is unavailable: {e}", code::DATABASE),
             Self::Names(e) => write!(f, "{}: a queue table name is invalid: {e}", code::DATABASE),
             Self::Principal(e) => write!(f, "{}: {e}", code::PRINCIPAL),
+            Self::Share { per_tenant, pool } => write!(
+                f,
+                "{}: the jobs one tenant runs at once must be between 1 and the job pool's share of {pool} connections per tenant, not {per_tenant}",
+                code::SHARE
+            ),
+            Self::Scan {
+                needed,
+                max,
+                writers,
+                schedules,
+            } => write!(
+                f,
+                "{}: the due listing must read {needed} due schedule rows (2 x {writers} job writers x ({schedules} schedules + 1)) to never miss a tenant, above its maximum of {max}: lower ZN_JOBS_WRITERS or raise ZN_JOBS_DUE_SCAN_MAX (at most 10000)",
+                code::SCAN
+            ),
+            Self::TimedOut(d) => write!(
+                f,
+                "{}: a step of the tenant's job visit did not finish within {} ms",
+                code::VISIT_TIMED_OUT,
+                d.as_millis()
+            ),
+            Self::Spread(d) => write!(
+                f,
+                "{}: the spread of schedule firings must be at most {} s, not {} s",
+                code::SPREAD,
+                crate::schedule::MAX_SPREAD.as_secs(),
+                d.as_secs()
+            ),
+            Self::Poll {
+                setting,
+                value,
+                min,
+                max,
+            } => write!(
+                f,
+                "{}: {setting} must be between {min} and {max}, not {value}",
+                code::POLL
+            ),
         }
     }
 }
@@ -48,7 +122,29 @@ impl std::error::Error for JobsError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Database(e) => Some(e),
-            Self::Names(_) | Self::Principal(_) => None,
+            Self::Names(_)
+            | Self::Principal(_)
+            | Self::Share { .. }
+            | Self::Spread(_)
+            | Self::TimedOut(_)
+            | Self::Scan { .. }
+            | Self::Poll { .. } => None,
+        }
+    }
+}
+
+impl JobsError {
+    /// The error's stable code.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Database(_) | Self::Names(_) => code::DATABASE,
+            Self::Principal(_) => code::PRINCIPAL,
+            Self::Share { .. } => code::SHARE,
+            Self::Spread(_) => code::SPREAD,
+            Self::TimedOut(_) => code::VISIT_TIMED_OUT,
+            Self::Scan { .. } => code::SCAN,
+            Self::Poll { .. } => code::POLL,
         }
     }
 }
@@ -82,5 +178,32 @@ mod tests {
         let principal = JobsError::Principal("x".into());
         assert_eq!(principal.to_string(), "ZN-J707: x");
         assert!(std::error::Error::source(&principal).is_none());
+        let share = JobsError::Share {
+            per_tenant: 3,
+            pool: 2,
+        };
+        assert!(share.to_string().starts_with("ZN-J708: "), "{share}");
+        assert!(
+            share
+                .to_string()
+                .ends_with("of 2 connections per tenant, not 3")
+        );
+        let spread = JobsError::Spread(std::time::Duration::from_secs(86_401));
+        assert_eq!(
+            spread.to_string(),
+            "ZN-J719: the spread of schedule firings must be at most 86400 s, not 86401 s"
+        );
+        assert!(std::error::Error::source(&spread).is_none());
+        let timed_out = JobsError::TimedOut(std::time::Duration::from_millis(300));
+        assert_eq!(
+            timed_out.to_string(),
+            "ZN-J709: a step of the tenant's job visit did not finish within 300 ms"
+        );
+        assert_eq!(
+            [&db, &names, &principal, &share, &spread, &timed_out].map(JobsError::code),
+            [
+                "ZN-J701", "ZN-J701", "ZN-J707", "ZN-J708", "ZN-J719", "ZN-J709"
+            ]
+        );
     }
 }

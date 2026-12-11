@@ -10,7 +10,10 @@ use common::jobs::{EXPIRE, add, job, quotation, record, setup};
 use common::shop::MIA;
 use common::{ACME, Result};
 use serde_json::{Value as Json, json};
-use zn_jobs::{NewJob, Outcome, RunAs, SWEEP_KIND};
+use zn_jobs::{DUE_PAGE, Due, NewJob, Outcome, Resume, RunAs, SWEEP_KIND};
+use zn_sql::admin::Admin;
+use zn_sql::query::TenantId;
+use zn_testkit::{Budget, measure};
 
 #[test]
 fn the_tick_fires_the_schedule_and_it_cancels_old_quotations_as_its_role() -> Result {
@@ -120,9 +123,12 @@ fn a_schedule_job_runs_only_as_its_own_role() -> Result {
             ),
         )
         .await?;
-        let pass = worker.pass(s.acme).await?;
+        // Two jobs of one tenant at once (its share): two passes. (The old lease took all three
+        // with a limit of two when the planner ran its subquery again: decisions 2.3 "Leases".)
+        let mut outcomes = worker.pass(s.acme).await?.outcomes;
+        outcomes.extend(worker.pass(s.acme).await?.outcomes);
         assert_eq!(
-            pass.outcomes,
+            outcomes,
             [
                 (as_user, Outcome::Buried),
                 (as_alice, Outcome::Buried),
@@ -200,6 +206,49 @@ fn the_spawned_worker_runs_jobs_until_the_stop_signal() -> Result {
         let running = zn_server::jobs::spawn(worker, s2.state.clone(), stopping);
         drop(stop);
         tokio::time::timeout(Duration::from_secs(5), running).await??;
+        Ok(())
+    })?
+}
+
+/// Rule 17: a poll of the due listing sends one statement when nothing is due, at one tenant and
+/// with 1,000 more tenants holding work that is not due yet, and two (the listing and the
+/// suspension check of its page) when tenants are due.
+#[test]
+fn a_poll_sends_one_statement_idle_and_two_with_due_tenants() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        // The first tick computes every schedule's next firing: nothing is due after it.
+        worker.pass(s.acme).await?;
+        worker.pass(s.beta).await?;
+        let due =
+            zn_server::jobs::due_listing(s.state.clone(), worker.db().clone(), worker.due_scan());
+        let idle = Budget {
+            statements: 1,
+            round_trips: 1,
+        };
+        let (page, sent) = measure(due.due(Resume::default(), DUE_PAGE)).await;
+        assert_eq!(page?.tenants.len(), 0);
+        idle.check("an idle poll", sent)?;
+        let owner = Admin::connect(s.db.owner_url()).await?;
+        owner
+            .script(
+                "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at) \
+                 SELECT g, 'probe', '{}', 3, now() + interval '1 hour' \
+                 FROM generate_series(1001::int8, 2000::int8) AS g",
+            )
+            .await?;
+        let (page, sent) = measure(due.due(Resume::default(), DUE_PAGE)).await;
+        assert_eq!(page?.tenants.len(), 0);
+        idle.check("an idle poll among 1,000 tenants", sent)?;
+        add(&s, &NewJob::new(SWEEP_KIND, json!({}), RunAs::Framework)).await?;
+        let (page, sent) = measure(due.due(Resume::default(), DUE_PAGE)).await;
+        let listed: Vec<TenantId> = page?.tenants.iter().map(|t| t.tenant).collect();
+        assert_eq!(listed, vec![s.acme]);
+        Budget {
+            statements: 2,
+            round_trips: 2,
+        }
+        .check("a poll with a due tenant", sent)?;
         Ok(())
     })?
 }

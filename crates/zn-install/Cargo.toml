@@ -15,6 +15,7 @@ sha2 = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 tracing = { workspace = true }
 zn-engine = { path = "../zn-engine" }
+zn-jobs = { path = "../zn-jobs" }
 zn-logic = { path = "../zn-logic" }
 zn-runtime = { path = "../zn-runtime" }
 zn-schema = { path = "../zn-schema" }

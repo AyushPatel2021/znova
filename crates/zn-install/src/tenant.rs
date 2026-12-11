@@ -1,7 +1,9 @@
 //! The data half of an install or upgrade, per tenant, as the application role (row-level security
-//! on, `docs/decisions.md` section 5): role records, then shipped data (`data/`, and `demo/` when
-//! asked), then per module whose manifest changed for the tenant its stored computes, then its
-//! `zn_module` record. A module the tenant had and the target no longer holds is forgotten (its tables
+//! on, `docs/decisions.md` section 5): role records and the schedule states, then shipped data
+//! (`data/`, and `demo/` when asked), then per module whose manifest changed for the tenant its stored
+//! computes, then its `zn_module` record. Schedule states are written here, where a schedule is born
+//! for a tenant (a new tenant, a module installed or upgraded), so the job worker's cross-tenant due
+//! listing finds the tenant without ever walking every tenant (docs/decisions.md 2.3). A module the tenant had and the target no longer holds is forgotten (its tables
 //! and data stay, retired by the schema half).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -70,10 +72,14 @@ pub(crate) struct Context<'a> {
 /// recorded, so a run that stopped part way recomputes the same set again, resuming each step.
 pub(crate) async fn sync(c: &Context<'_>, tenant: TenantId) -> Result<TenantReport, InstallError> {
     let begin = || InstallError::db(format!("opening a transaction for tenant {}", tenant.0));
+    let timetable = schedule_list(c.registry)?;
     let (before, roles) = retrying(c.retry, "the role records", async || {
         let tx = c.db.begin(tenant).await.map_err(begin())?;
         let before = record::installed(&tx).await?;
         let roles = roles::sync(&tx, c.registry).await?;
+        zn_sql::queue::schedule_state(&tx, &timetable)
+            .await
+            .map_err(InstallError::db("writing the schedule states"))?;
         tx.commit()
             .await
             .map_err(InstallError::db("committing the role records"))?;
@@ -188,4 +194,18 @@ async fn finish(
         report.removed.push(name.clone());
     }
     Ok(())
+}
+
+/// Every schedule a tenant has under `registry`, as `(name, cron)`: the framework's sweep and each
+/// installed module schedule.
+fn schedule_list(registry: &Registry) -> Result<Vec<(String, String)>, InstallError> {
+    let sweep = zn_jobs::sweep_schedule().map_err(|e| InstallError::Record(e.to_string()))?;
+    let mut list = vec![(sweep.name, sweep.cron_text)];
+    list.extend(
+        registry
+            .schedules()
+            .iter()
+            .map(|s| (s.id.clone(), s.cron_text.clone())),
+    );
+    Ok(list)
 }

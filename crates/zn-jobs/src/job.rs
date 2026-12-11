@@ -119,6 +119,14 @@ impl Job {
 /// # Errors
 /// `ZN-J707` when the kind and the principal do not match ([`mismatch`]); `ZN-J701`.
 pub async fn enqueue(tx: &Tx, job: &NewJob) -> Result<Option<i64>, JobsError> {
+    Ok(queue::enqueue(tx, &queue_row(job)?).await?)
+}
+
+/// The queue row of `job`.
+///
+/// # Errors
+/// `ZN-J707` when the kind and the principal do not match ([`mismatch`]).
+fn queue_row(job: &NewJob) -> Result<Enqueue, JobsError> {
     if let Some(why) = mismatch(&job.kind, &job.run_as) {
         return Err(JobsError::Principal(why));
     }
@@ -127,7 +135,7 @@ pub async fn enqueue(tx: &Tx, job: &NewJob) -> Result<Option<i64>, JobsError> {
         RunAs::User(u) => (Some(*u), None),
         RunAs::Role(r) => (None, Some(r.clone())),
     };
-    let row = Enqueue {
+    Ok(Enqueue {
         kind: job.kind.clone(),
         payload: job.payload.clone(),
         run_as_user: user,
@@ -135,8 +143,17 @@ pub async fn enqueue(tx: &Tx, job: &NewJob) -> Result<Option<i64>, JobsError> {
         max_attempts: job.max_attempts,
         delay_secs: u32::try_from(job.delay.as_secs()).unwrap_or(u32::MAX),
         idempotency_key: job.idempotency_key.clone(),
-    };
-    Ok(queue::enqueue(tx, &row).await?)
+    })
+}
+
+/// [`enqueue`] for every job of `jobs` in one statement (the tick's firings); the ids of those added,
+/// ascending. Nothing is sent when one of them is refused.
+///
+/// # Errors
+/// `ZN-J707` for any job whose kind and principal do not match; `ZN-J701`.
+pub(crate) async fn enqueue_all(tx: &Tx, jobs: &[NewJob]) -> Result<Vec<i64>, JobsError> {
+    let rows = jobs.iter().map(queue_row).collect::<Result<Vec<_>, _>>()?;
+    Ok(queue::enqueue_all(tx, &rows).await?)
 }
 
 #[cfg(test)]

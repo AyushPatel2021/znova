@@ -131,7 +131,9 @@ pub(crate) async fn hold(
     })
 }
 
-/// Releases `tenant`'s hold, if it has one; returns whether it had.
+/// Releases `tenant`'s hold, if it has one; returns whether it had. In the same transaction its job
+/// schedules that missed a firing while it was held become due now, so the worker runs each once
+/// (docs/decisions.md 2.3).
 ///
 /// # Errors
 /// `ZN-M080` for a database error.
@@ -151,6 +153,9 @@ pub(crate) async fn release(db: &Db, tenant: TenantId) -> Result<bool, InstallEr
     })
     .await
     .map_err(InstallError::db(&step))?;
+    zn_sql::queue::wake_missed(&tx)
+        .await
+        .map_err(InstallError::db(&step))?;
     tx.commit().await.map_err(InstallError::db(&step))?;
     Ok(true)
 }

@@ -299,6 +299,10 @@ pub async fn database() -> Result<(TestDb, Executor)> {
     for migration in zn_install::framework_migrations(&app_role()?)? {
         m.apply(&migration).await?;
     }
+    // The executor writes each tenant's schedule states into the queue's tables.
+    for migration in zn_jobs::framework_migrations(&app_role()?)? {
+        m.apply(&migration).await?;
+    }
     m.unlock().await?;
     let executor = Executor::new(t.owner_url(), app_role()?, t.db().clone());
     Ok((t, executor))
