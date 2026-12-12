@@ -17,11 +17,13 @@
 //! nested loop, so `set_config` runs before any row-level security policy reads the setting. The
 //! setting is transaction-local and the statement is its own implicit transaction: nothing survives it.
 
+mod adjust;
 mod cond;
 mod expr;
 mod read;
 mod writer;
 
+pub use adjust::{MAX_ADJUST_OWNERS, adjust};
 use cond::and_filter;
 pub use expr::{MAX_EXPR_FENCES, MAX_EXPR_NODES, MAX_LITERAL_DIGITS, MAX_STATEMENT_NODES};
 use expr::{Subst, expr};

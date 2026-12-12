@@ -400,3 +400,441 @@ fn broken_segments_never_load() {
         assert!(seen.contains(&code), "no case for {code}");
     }
 }
+
+// ── Formula scale and size (ZN-E270, ZN-E271, ZN-E273) on the formula fixture ──
+
+const FORMULAS: &str = include_str!("fixtures/formulas.json");
+
+fn formulas_json() -> Json {
+    serde_json::from_str(FORMULAS).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The record field `name` of the formula fixture.
+fn record_field<'a>(m: &'a mut Json, name: &str) -> &'a mut Json {
+    m["models"][0]["fields"]
+        .as_array_mut()
+        .and_then(|f| f.iter_mut().find(|f| f["name"] == name))
+        .unwrap_or_else(|| panic!("no field {name}"))
+}
+
+fn errors(m: Json) -> Vec<(&'static str, String)> {
+    check(&[manifest(m)])
+        .into_iter()
+        .filter(|f| f.severity == Severity::Error)
+        .map(|f| (f.code, f.pointer))
+        .collect()
+}
+
+/// The formula fixture with each `(field, formula)` on `calc:record` (`depends` derived from it, as
+/// the build does), and its errors as `(code, pointer)`.
+fn formula_findings(changes: &[(&str, Json)]) -> Vec<(&'static str, String)> {
+    let mut m = formulas_json();
+    for (name, formula) in changes {
+        let parsed: zn_engine::manifest::Formula =
+            serde_json::from_value(formula.clone()).unwrap_or_else(|e| panic!("{formula}: {e}"));
+        let field = record_field(&mut m, name);
+        field["compute"]["formula"] = formula.clone();
+        field["compute"]["depends"] = json!(parsed.paths());
+    }
+    errors(m)
+}
+
+/// `/models/0/fields/<i>/compute/formula` of the fixture's record field `name`.
+fn formula_at(name: &str) -> String {
+    let i = formulas_json()["models"][0]["fields"]
+        .as_array()
+        .and_then(|f| f.iter().position(|f| f["name"] == name))
+        .unwrap_or_else(|| panic!("no field {name}"));
+    format!("/models/0/fields/{i}/compute/formula")
+}
+
+fn field(name: &str) -> Json {
+    json!({"field": name})
+}
+
+/// A balanced `add` tree over `leaves` (depth log2, far below the nesting limit).
+fn added(leaves: &[Json]) -> Json {
+    if let [one] = leaves {
+        return one.clone();
+    }
+    let (a, b) = leaves.split_at(leaves.len() / 2);
+    json!({"op": "add", "args": [added(a), added(b)]})
+}
+
+#[test]
+fn the_formula_fixture_is_clean() {
+    assert_eq!(formula_findings(&[]), vec![]);
+}
+
+#[test]
+fn a_formula_keeps_at_most_the_decimals_of_its_field() {
+    // `amount` is decimal(16,2).
+    let at = formula_at("amount");
+    let price = field("price");
+    let cases = [
+        (
+            json!({"op": "mul", "args": [field("quantity"), price]}),
+            true,
+        ),
+        (
+            json!({"op": "mul", "args": [price, {"value": "1.5"}]}),
+            false,
+        ),
+        (
+            json!({"op": "mul", "args": [price, {"value": "1.5"}], "scale": 2}),
+            true,
+        ),
+        (
+            json!({"op": "round", "args": [field("rate")], "scale": 2}),
+            true,
+        ),
+        (field("rate"), false),
+        (
+            json!({"op": "add", "args": [price, {"value": "0.001"}]}),
+            false,
+        ),
+        (
+            json!({"op": "div", "args": [price, field("quantity")], "scale": 3}),
+            false,
+        ),
+        (field("fee"), false),
+        (
+            json!({"op": "round", "args": [field("fee")], "scale": 2}),
+            true,
+        ),
+        (
+            json!({"op": "sum", "path": "lines", "of": field("weight")}),
+            false,
+        ),
+        (
+            json!({"op": "sum", "path": "lines", "of": field("amount")}),
+            true,
+        ),
+        (
+            json!({"op": "sub", "args": [field("id"), field("quantity")]}),
+            true,
+        ),
+    ];
+    for (formula, fits) in cases {
+        let want = if fits {
+            vec![]
+        } else {
+            vec![(code::FORMULA_SCALE, at.clone())]
+        };
+        assert_eq!(
+            formula_findings(&[("amount", formula.clone())]),
+            want,
+            "{formula}"
+        );
+    }
+}
+
+#[test]
+fn a_money_formula_needs_a_known_scale() {
+    // `total` is money: any known scale is kept as computed (until per-currency rounding).
+    let at = formula_at("total");
+    let charges = json!({"op": "sum", "path": "lines", "of": field("charge")});
+    assert_eq!(
+        formula_findings(&[("total", charges.clone())]),
+        vec![(code::FORMULA_SCALE, at)]
+    );
+    let rounded = json!({"op": "round", "args": [charges], "scale": 2});
+    assert_eq!(formula_findings(&[("total", rounded)]), vec![]);
+    let exact = json!({"op": "mul", "args": [field("price"), field("rate")]});
+    assert_eq!(formula_findings(&[("total", exact)]), vec![]);
+}
+
+#[test]
+fn a_formula_scale_is_at_most_255() {
+    let at = formula_at("total");
+    let cut = |scale: u32| json!({"op": "round", "args": [field("price")], "scale": scale});
+    assert_eq!(formula_findings(&[("total", cut(255))]), vec![]);
+    assert_eq!(
+        formula_findings(&[("total", cut(256))]),
+        vec![(code::FORMULA_SCALE_MAX, format!("{at}/scale"))]
+    );
+    // An exact product past 255 decimals has no known scale (ZN-E270), cut or not: every
+    // intermediate value stays at 255 decimals or fewer, so no evaluator can differ.
+    let wide = format!("0.{}", "1".repeat(39));
+    let product = (0..6).fold(
+        json!({"value": wide}),
+        |acc, _| json!({"op": "mul", "args": [acc, {"value": wide}]}),
+    );
+    assert_eq!(
+        formula_findings(&[("total", product.clone())]),
+        vec![(code::FORMULA_SCALE, at.clone())]
+    );
+    let cut_product = json!({"op": "round", "args": [product], "scale": 2});
+    assert_eq!(
+        formula_findings(&[("total", cut_product)]),
+        vec![(code::FORMULA_SCALE, at)]
+    );
+    // At 255 exactly, the cut product is fine: 6 x 39 + 21.
+    let at_limit = (0..6).fold(
+        json!({"value": format!("0.{}", "1".repeat(21))}),
+        |acc, _| json!({"op": "mul", "args": [acc, {"value": wide}]}),
+    );
+    let cut_at_limit = json!({"op": "round", "args": [at_limit], "scale": 2});
+    assert_eq!(formula_findings(&[("total", cut_at_limit)]), vec![]);
+}
+
+#[test]
+fn a_formula_fits_one_statement_at_the_limits_and_not_one_above() {
+    let at = formula_at("doubled");
+    let size = |formula: Json| formula_findings(&[("doubled", formula)]);
+    let refused = vec![(code::FORMULA_SIZE, at)];
+    // Literals: 32, then 33.
+    let ones = |n: usize| added(&vec![json!({"value": "1"}); n]);
+    assert_eq!(size(ones(32)), vec![]);
+    assert_eq!(size(ones(33)), refused);
+    // Rendered nodes: a tree of 128 fields is 255 nodes, a round (half_up, no fence) makes 256.
+    let fields = |n: usize| added(&vec![field("quantity"); n]);
+    assert_eq!(
+        size(json!({"op": "round", "args": [fields(128)], "scale": 0})),
+        vec![]
+    );
+    assert_eq!(
+        size(json!({"op": "round", "args": [fields(129)], "scale": 0})),
+        refused
+    );
+    // A ref path counts its hops: `customer.region.factor` is 5 nodes (two hops of two, the column).
+    let factors = |n: usize| added(&vec![field("customer.region.factor"); n]);
+    let down = |f: Json| json!({"op": "round", "args": [f], "scale": 3, "mode": "down"});
+    assert_eq!(size(down(factors(42))), vec![], "42 * 5 + 41 + 1 = 252");
+    assert_eq!(size(down(factors(43))), refused, "43 * 5 + 42 + 1 = 258");
+    // Fenced subqueries: 16 divisions are 32, a half_even round one more.
+    let div = json!({"op": "div", "args": [field("quantity"), field("quantity")], "scale": 0});
+    let divs = added(&vec![div; 16]);
+    assert_eq!(size(divs.clone()), vec![]);
+    assert_eq!(
+        size(json!({"op": "round", "args": [divs], "scale": 0, "mode": "half_even"})),
+        refused
+    );
+}
+
+#[test]
+fn a_formula_counts_the_same_row_formulas_it_reads_inlined() {
+    // `amount` at 128 nodes passes alone; `taxed` reads it twice (1 + 2 * 128 = 257 nodes), and
+    // so does `doubled`, through `half` (not stored, inlined itself: 1 + 2 * (1 + 128 + 1)).
+    let tree = added(&vec![field("quantity"); 64]);
+    let amount = json!({"op": "round", "args": [tree], "scale": 2, "mode": "down"});
+    let twice = json!({"op": "add", "args": [field("amount"), field("amount")]});
+    let doubled = (code::FORMULA_SIZE, formula_at("doubled"));
+    assert_eq!(
+        formula_findings(&[("amount", amount.clone())]),
+        vec![doubled.clone()],
+        "amount itself fits at 128 nodes"
+    );
+    assert_eq!(
+        formula_findings(&[("amount", amount), ("taxed", twice)]),
+        vec![(code::FORMULA_SIZE, formula_at("taxed")), doubled]
+    );
+}
+
+#[test]
+fn a_formula_reads_numbers_that_are_stored_or_formulas() {
+    // A datetime system column is no number.
+    let at = formula_at("amount");
+    let created = json!({"op": "round", "args": [field("created_at")], "scale": 2});
+    assert_eq!(
+        formula_findings(&[("amount", created)]),
+        vec![(code::FORMULA, format!("{at}/args/0/field"))]
+    );
+    // A compute logic runs on read has no column: `half` without its formula.
+    let mut m = formulas_json();
+    record_field(&mut m, "half")["compute"] =
+        json!({"function": "calc$record$compute$half", "depends": ["amount"]});
+    assert_eq!(
+        errors(m),
+        vec![
+            (
+                code::FORMULA,
+                format!("{}/args/0/field", formula_at("doubled"))
+            ),
+            (
+                code::FORMULA,
+                format!("{}/args/1/field", formula_at("doubled"))
+            )
+        ]
+    );
+}
+
+#[test]
+fn a_stored_sum_reading_through_a_ref_is_warned_about() {
+    let warnings = |changes: &[(&str, Json)]| -> Vec<(&'static str, String)> {
+        let mut m = formulas_json();
+        for (name, formula) in changes {
+            let parsed: zn_engine::manifest::Formula = serde_json::from_value(formula.clone())
+                .unwrap_or_else(|e| panic!("{formula}: {e}"));
+            let field = record_field(&mut m, name);
+            field["compute"]["formula"] = formula.clone();
+            field["compute"]["depends"] = json!(parsed.paths());
+        }
+        check(&[manifest(m)])
+            .into_iter()
+            .filter(|f| f.code == code::SUM_THROUGH_REF)
+            .map(|f| {
+                assert_eq!(f.severity, Severity::Warning);
+                (f.code, f.pointer)
+            })
+            // `scaled` sums over the ref_many `tags`: warned about in every case (below).
+            .filter(|(_, p)| !p.starts_with(&formula_at("scaled")))
+            .collect()
+    };
+    // The fixture's `scaled` sums over a ref_many: a link change is no child write, so the owner
+    // is recomputed in full.
+    let all: Vec<_> = check(&[manifest(formulas_json())])
+        .into_iter()
+        .filter(|f| f.code == code::SUM_THROUGH_REF)
+        .map(|f| f.pointer)
+        .collect();
+    assert_eq!(
+        all,
+        vec![
+            format!("{}/args/1", formula_at("scaled")),
+            formula_at("costs")
+        ]
+    );
+    // The fixture's `costs`: sum over lines of count x product.cost.
+    assert_eq!(
+        warnings(&[]),
+        vec![(code::SUM_THROUGH_REF, formula_at("costs"))]
+    );
+    // Without the ref: no warning.
+    let own = json!({"op": "sum", "path": "lines", "of": {"op": "mul", "args": [field("count"), field("amount")]}});
+    assert_eq!(warnings(&[("costs", own)]), vec![]);
+    // Nested sums without a ref: no warning. Through a ref, the pointer names the sum.
+    let nested = json!({"op": "round", "args": [{"op": "sum", "path": "lines", "of": {"op": "sum", "path": "parts",
+        "of": {"op": "mul", "args": [field("units"), field("cost")]}}}], "scale": 2});
+    assert_eq!(warnings(&[("costs", nested)]), vec![]);
+    let through = json!({"op": "round", "args": [{"op": "sum", "path": "lines", "of": field("product.group.margin")}], "scale": 2});
+    assert_eq!(
+        warnings(&[("costs", through)]),
+        vec![(
+            code::SUM_THROUGH_REF,
+            format!("{}/args/0", formula_at("costs"))
+        )]
+    );
+    // Not stored: computed on read, nothing to keep up to date.
+    let mut m = formulas_json();
+    let costs = record_field(&mut m, "costs");
+    costs["compute"]
+        .as_object_mut()
+        .unwrap_or_else(|| panic!("compute"))
+        .remove("store");
+    let found: Vec<_> = check(&[manifest(m)])
+        .into_iter()
+        .filter(|f| f.code == code::SUM_THROUGH_REF && f.pointer.starts_with(&formula_at("costs")))
+        .collect();
+    assert_eq!(found, vec![]);
+}
+
+// ── Formula cycles (ZN-E275) and chains that would grow exponentially (ZN-E271) ──
+
+/// The formula fixture with each record field in `virtual_fields` no longer stored.
+fn without_store(m: &mut Json, virtual_fields: &[&str]) {
+    for name in virtual_fields {
+        record_field(m, name)["compute"]
+            .as_object_mut()
+            .unwrap_or_else(|| panic!("compute"))
+            .remove("store");
+    }
+}
+
+/// Errors of the formula fixture after `changes` (formulas, `depends` derived) with
+/// `virtual_fields` not stored.
+fn errors_with(changes: &[(&str, Json)], virtual_fields: &[&str]) -> Vec<(&'static str, String)> {
+    let mut m = formulas_json();
+    without_store(&mut m, virtual_fields);
+    for (name, formula) in changes {
+        let parsed: zn_engine::manifest::Formula =
+            serde_json::from_value(formula.clone()).unwrap_or_else(|e| panic!("{formula}: {e}"));
+        let field = record_field(&mut m, name);
+        field["compute"]["formula"] = formula.clone();
+        field["compute"]["depends"] = json!(parsed.paths());
+    }
+    errors(m)
+}
+
+#[test]
+fn a_formula_reading_itself_is_refused() {
+    let plus_one = |name: &str| json!({"op": "add", "args": [field(name), {"value": "1"}]});
+    let cycle = |name: &str| (code::FORMULA_CYCLE, formula_at(name));
+    // Self, stored and not stored.
+    assert_eq!(
+        errors_with(&[("amount", plus_one("amount"))], &[]),
+        vec![cycle("amount")]
+    );
+    assert_eq!(
+        errors_with(&[("half", plus_one("half"))], &[]),
+        vec![cycle("half")]
+    );
+    // Two fields, stored: `amount` reads `taxed`, `taxed` reads `amount`.
+    // Findings are sorted by pointer: field 10 before field 9.
+    let two = [("amount", plus_one("taxed")), ("taxed", plus_one("amount"))];
+    assert_eq!(
+        errors_with(&two, &[]),
+        vec![cycle("taxed"), cycle("amount")],
+    );
+    // Two fields, not stored: `half` reads `doubled`, which reads `half`.
+    let both_virtual = [("half", plus_one("doubled"))];
+    assert_eq!(
+        errors_with(&both_virtual, &["doubled"]),
+        vec![cycle("half"), cycle("doubled")]
+    );
+    // A stored formula read through a ref, or summed, is a column: no cycle. `scaled` sums the
+    // tags' points; `costs` reads the lines' products: both read stored values of other rows.
+    assert_eq!(errors_with(&[], &[]), vec![]);
+}
+
+/// Forty fields `c0` to `c39` on the record, `c<i>` adding `c<i-1>` to itself (`c0` reads `quantity`):
+/// inlined, `c<i>` has 2^(i+1) - 1 nodes.
+fn doubling_chain(stored: bool) -> Json {
+    let mut m = formulas_json();
+    let fields = m["models"][0]["fields"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("fields"));
+    for i in 0..40_u32 {
+        let formula = if i == 0 {
+            field("quantity")
+        } else {
+            let prev = format!("c{}", i - 1);
+            json!({"op": "add", "args": [field(&prev), field(&prev)]})
+        };
+        let parsed: zn_engine::manifest::Formula =
+            serde_json::from_value(formula.clone()).unwrap_or_else(|e| panic!("{e}"));
+        let mut compute = json!({"function": "calc$record$compute$half", "depends": parsed.paths(), "formula": formula});
+        if stored {
+            compute["store"] = json!(true);
+        }
+        fields.push(
+            json!({"name": format!("c{i}"), "stable_id": 100 + i, "label": format!("Chain {i}"),
+            "help": "A doubling chain", "type": {"kind": "decimal", "precision": 30, "scale": 0},
+            "readonly": true, "compute": compute}),
+        );
+    }
+    m
+}
+
+#[test]
+fn a_doubling_chain_of_forty_formulas_is_refused_fast_where_it_passes_the_limit() {
+    for stored in [true, false] {
+        let started = std::time::Instant::now();
+        let found = errors(doubling_chain(stored));
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs() < 5, "stored {stored}: {elapsed:?}");
+        // `c7` has 255 nodes, `c8` 511: c8 to c39 are refused, each once, and nothing else.
+        let refused: Vec<String> = found
+            .iter()
+            .map(|(c, p)| {
+                assert_eq!(*c, code::FORMULA_SIZE, "stored {stored}: {found:?}");
+                p.clone()
+            })
+            .collect();
+        assert_eq!(refused.len(), 32, "stored {stored}: {found:?}");
+        assert!(
+            refused[0].contains("/fields/25/"),
+            "c8 is field 17 + 8: {refused:?}"
+        );
+    }
+}

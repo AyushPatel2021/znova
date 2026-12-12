@@ -109,11 +109,6 @@ fn each_formula_mistake_has_its_pointer() {
             vec!["quantity"],
         ),
         (
-            format!("{f}/scale"),
-            json!({"op": "round", "args": [q()], "scale": 256}),
-            vec!["quantity"],
-        ),
-        (
             format!("{f}/args/1/value"),
             json!({"op": "add", "args": [q(), {"value": "1e3"}]}),
             vec!["quantity"],
@@ -551,10 +546,14 @@ fn a_mode_only_on_a_cut_and_a_scale_up_to_255() {
         at(subtotal(&nested, &["quantity"]), code::FORMULA_MODE),
         vec![format!("{f}/args/0/mode")]
     );
-    // One above the limit.
+    // One above the limit: its own finding (ZN-E273), nothing else.
     let over = json!({"op": "div", "args": [q(), {"value": "3"}], "scale": 256, "mode": "down"});
     assert_eq!(
-        at(subtotal(&over, &["quantity"]), code::FORMULA),
-        vec![format!("{f}/scale")]
+        findings(subtotal(&over, &["quantity"])),
+        vec![(
+            code::FORMULA_SCALE_MAX,
+            "sales".to_owned(),
+            format!("{f}/scale")
+        )]
     );
 }

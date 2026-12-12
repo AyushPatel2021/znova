@@ -69,12 +69,19 @@ znova/
                                   docs, import, mcp; migration tests in `zn test`)
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities,
                                   logic contract checks and `encoding` (how values cross into logic);
-                                  `compile/keyset.rs`: the rows after a cursor under a sort order
+                                  `compile/keyset.rs`: the rows after a cursor under a sort order;
+                                  `compile/formula.rs`: a formula compute to `zn_sql::query::Expr`
+                                  (`Compiler::formula`, `Compiler::for_formulas`), its result scale
+                                  and size checked by `zn check` in `check/formula.rs` (`ZN-E270`,
+                                  `E271`, cycles `E275`, the delta warning `E296`);
+                                  `tests/fixtures/formulas.json` holds the models of the formula
+                                  vectors
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
                                   `render/read.rs`, nested `record[]` decoded in `decode/records.rs`,
-                                  the answer typed in `db/read.rs`; point lookups prepared per reader
+                                  the answer typed in `db/read.rs`; `render/adjust.rs`: `Adjust`, a
+                                  stored sum moved by its owners' deltas; point lookups prepared per reader
                                   in `db/prepared.rs`; three lanes, point readers, leased range
                                   scanners and writers, each with its server-side bounds as startup
                                   options in `db/limits.rs` (`Limits`, `Waits`, `Opening`,
@@ -122,7 +129,12 @@ znova/
                                   runtime holder (bundles compiled once, loaded per tenant), call
                                   grouping and watches (`plan`), function defaults and computes before
                                   an insert (`prepare`), recomputes and logic constraints after a write
-                                  (`effects`)
+                                  (`effects`); stored formulas compiled once per plan
+                                  (`Plan::formulas`); `decimal` (own exact decimal, `Dec`, `Big`) and
+                                  `formula` (the Rust formula evaluator, `eval`, `RowSource`, and
+                                  `delta`, a child write's change to a stored sum), tested on
+                                  `spec/vectors/formula.json`; `tests/delta.rs` proves the delta
+                                  equals a full recompute over 1,000 random child writes
     zn-jobs/                    ● background jobs and schedules: `enqueue` (idempotency keys), the
                                   `Worker` (lease with SKIP LOCKED, one transaction per job with its
                                   completion, retry with backoff, dead letter, timeout, panic left to

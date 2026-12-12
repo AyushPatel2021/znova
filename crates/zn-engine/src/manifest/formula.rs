@@ -158,6 +158,84 @@ impl Formula {
     }
 }
 
+/// The scale a formula's result has, worked out without data (contracts-next 1.5): what `zn check`
+/// compares with the target field (`ZN-E270`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultScale {
+    /// Every value the formula gives has at most this many decimals (a `sum` over no rows has 0).
+    Known(u8),
+    /// A `money` input (stored at any scale), or an exact `mul` whose scale passes [`MAX_SCALE`].
+    Unknown,
+}
+
+impl Formula {
+    /// The static result scale: a field gives what `input` says for its path (`lines.amount` inside
+    /// a sum over `lines`; a `decimal(p,s)` field `s`, an `int` 0, a `money` field
+    /// [`ResultScale::Unknown`]); a literal its decimals; `add` and `sub` the larger; an exact `mul`
+    /// the sum; a node with a `scale` that scale; `sum` its term's. Any unknown operand makes `add`,
+    /// `sub` and an exact `mul` unknown. An exact `mul` anywhere in the formula whose scale passes
+    /// [`MAX_SCALE`] makes the whole formula unknown, even under a cut: every intermediate value
+    /// then has at most 255 decimals, far inside what Rust, JavaScript and Postgres compute exactly,
+    /// so the three can never differ. A malformed node (wrong arguments, a scale past
+    /// [`MAX_SCALE`]) is unknown too: `zn check` reports it on its own.
+    #[must_use]
+    pub fn scale(&self, input: &mut dyn FnMut(&str) -> ResultScale) -> ResultScale {
+        self.scale_at("", input).unwrap_or(ResultScale::Unknown)
+    }
+
+    /// The result scale; `None` when an exact `mul` in the formula passes [`MAX_SCALE`].
+    fn scale_at(
+        &self,
+        prefix: &str,
+        input: &mut dyn FnMut(&str) -> ResultScale,
+    ) -> Option<ResultScale> {
+        let known = |s: u16| {
+            u8::try_from(s)
+                .ok()
+                .filter(|s| u16::from(*s) <= MAX_SCALE)
+                .map_or(ResultScale::Unknown, ResultScale::Known)
+        };
+        Some(match self {
+            Self::Field(f) => input(&format!("{prefix}{}", f.field)),
+            Self::Value(v) => v
+                .value
+                .split_once('.')
+                .map_or(ResultScale::Known(0), |(_, d)| {
+                    u16::try_from(d.len()).map_or(ResultScale::Unknown, known)
+                }),
+            Self::Sum(s) => s.of.scale_at(&format!("{prefix}{}.", s.path), input)?,
+            Self::Op(o) => {
+                let mut scales = Vec::with_capacity(o.args.len());
+                for arg in &o.args {
+                    scales.push(arg.scale_at(prefix, input)?);
+                }
+                if o.args.len() != o.op.arity() {
+                    return Some(ResultScale::Unknown);
+                }
+                if let Some(scale) = o.scale {
+                    return Some(known(scale));
+                }
+                let (Some(ResultScale::Known(a)), Some(ResultScale::Known(b))) =
+                    (scales.first().copied(), scales.get(1).copied())
+                else {
+                    return Some(ResultScale::Unknown);
+                };
+                match o.op {
+                    Arith::Mul => {
+                        let sum = u16::from(a) + u16::from(b);
+                        if sum > MAX_SCALE {
+                            return None;
+                        }
+                        known(sum)
+                    }
+                    Arith::Add | Arith::Sub => ResultScale::Known(a.max(b)),
+                    Arith::Div | Arith::Round => ResultScale::Unknown,
+                }
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +306,98 @@ mod tests {
         assert_eq!(Arith::Div.scale(), Scale::Required);
         assert_eq!(Arith::Mul.scale(), Scale::Optional);
         assert_eq!(Arith::Sub.scale(), Scale::None);
+    }
+
+    #[test]
+    fn result_scale_per_node() -> Result<(), serde_json::Error> {
+        use serde_json::json;
+        let mut input = |path: &str| match path {
+            "a" => ResultScale::Known(2),
+            "n" => ResultScale::Known(0),
+            "lines.amount" => ResultScale::Known(3),
+            "big" => ResultScale::Known(200),
+            _ => ResultScale::Unknown,
+        };
+        let mut scale = |v: serde_json::Value| -> Result<ResultScale, serde_json::Error> {
+            Ok(parse(v)?.scale(&mut input))
+        };
+        let (a, n, fee, big) = (
+            || json!({ "field": "a" }),
+            || json!({ "field": "n" }),
+            || json!({ "field": "fee" }),
+            || json!({ "field": "big" }),
+        );
+        let digits55 = || format!("0.{}", "1".repeat(55));
+        let digits56 = || format!("0.{}", "1".repeat(56));
+        let cases = [
+            (a(), ResultScale::Known(2)),
+            (json!({ "value": "0.215" }), ResultScale::Known(3)),
+            (json!({ "value": "-7" }), ResultScale::Known(0)),
+            (
+                json!({ "op": "add", "args": [a(), n()] }),
+                ResultScale::Known(2),
+            ),
+            (
+                json!({ "op": "sub", "args": [n(), a()] }),
+                ResultScale::Known(2),
+            ),
+            (
+                json!({ "op": "mul", "args": [a(), a()] }),
+                ResultScale::Known(4),
+            ),
+            (
+                json!({ "op": "mul", "args": [a(), fee()], "scale": 1 }),
+                ResultScale::Known(1),
+            ),
+            (
+                json!({ "op": "div", "args": [fee(), a()], "scale": 5 }),
+                ResultScale::Known(5),
+            ),
+            (
+                json!({ "op": "round", "args": [fee()], "scale": 255 }),
+                ResultScale::Known(255),
+            ),
+            (
+                json!({ "op": "round", "args": [a()], "scale": 256 }),
+                ResultScale::Unknown,
+            ),
+            (
+                json!({ "op": "add", "args": [a(), fee()] }),
+                ResultScale::Unknown,
+            ),
+            (
+                json!({ "op": "mul", "args": [fee(), a()] }),
+                ResultScale::Unknown,
+            ),
+            (
+                json!({ "op": "mul", "args": [big(), { "value": digits55() }] }),
+                ResultScale::Known(255),
+            ),
+            (
+                json!({ "op": "mul", "args": [big(), { "value": digits56() }] }),
+                ResultScale::Unknown,
+            ),
+            (
+                json!({ "op": "round", "args": [{ "op": "mul", "args": [big(), { "value": digits56() }] }], "scale": 2 }),
+                ResultScale::Unknown,
+            ),
+            (
+                json!({ "op": "round", "args": [{ "op": "mul", "args": [big(), { "value": digits55() }] }], "scale": 2 }),
+                ResultScale::Known(2),
+            ),
+            (json!({ "op": "add", "args": [a()] }), ResultScale::Unknown),
+            (
+                json!({ "op": "sum", "path": "lines", "of": { "field": "amount" } }),
+                ResultScale::Known(3),
+            ),
+            (
+                json!({ "op": "add", "args": [n(), { "op": "sum", "path": "lines", "of": { "field": "nope" } }] }),
+                ResultScale::Unknown,
+            ),
+        ];
+        for (formula, want) in cases {
+            assert_eq!(scale(formula.clone())?, want, "{formula}");
+        }
+        Ok(())
     }
 }

@@ -19,6 +19,7 @@ mod authoring;
 mod bundle;
 mod fields;
 mod filters;
+mod formula;
 mod local;
 mod logic;
 mod models;
@@ -134,6 +135,11 @@ pub mod code {
     pub const WRITES_SUGGESTED: &str = "ZN-E235";
     pub const LOGIC_PATHS: &str = "ZN-E236";
     pub const FORMULA_MODE: &str = "ZN-E272";
+    pub const FORMULA_SCALE: &str = "ZN-E270";
+    pub const FORMULA_SIZE: &str = "ZN-E271";
+    pub const FORMULA_SCALE_MAX: &str = "ZN-E273";
+    pub const SUM_THROUGH_REF: &str = "ZN-E296";
+    pub const FORMULA_CYCLE: &str = "ZN-E275";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";

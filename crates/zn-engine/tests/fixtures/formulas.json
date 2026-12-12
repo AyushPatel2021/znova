@@ -1,0 +1,805 @@
+{
+  "format": 1,
+  "module": {
+    "name": "calc",
+    "version": "0.1.0",
+    "framework": "^0.1",
+    "label": "Calc",
+    "summary": "Formula computes over the vector models"
+  },
+  "models": [
+    {
+      "id": "calc:record",
+      "stable_id": 1,
+      "label": "Record",
+      "help": "A record",
+      "fields": [
+        {
+          "name": "quantity",
+          "stable_id": 1,
+          "label": "Quantity",
+          "help": "The quantity",
+          "type": {
+            "kind": "int"
+          }
+        },
+        {
+          "name": "price",
+          "stable_id": 2,
+          "label": "Price",
+          "help": "The price",
+          "type": {
+            "kind": "decimal",
+            "precision": 12,
+            "scale": 2
+          }
+        },
+        {
+          "name": "rate",
+          "stable_id": 3,
+          "label": "Rate",
+          "help": "The rate",
+          "type": {
+            "kind": "decimal",
+            "precision": 7,
+            "scale": 4
+          }
+        },
+        {
+          "name": "discount",
+          "stable_id": 4,
+          "label": "Discount",
+          "help": "The discount",
+          "type": {
+            "kind": "decimal",
+            "precision": 5,
+            "scale": 3
+          }
+        },
+        {
+          "name": "currency",
+          "stable_id": 5,
+          "label": "Currency",
+          "help": "The currency",
+          "type": {
+            "kind": "ref",
+            "target": "calc:currency"
+          }
+        },
+        {
+          "name": "fee",
+          "stable_id": 6,
+          "label": "Fee",
+          "help": "The fee",
+          "type": {
+            "kind": "money",
+            "currency": "currency"
+          }
+        },
+        {
+          "name": "customer",
+          "stable_id": 7,
+          "label": "Customer",
+          "help": "The customer",
+          "type": {
+            "kind": "ref",
+            "target": "calc:customer"
+          }
+        },
+        {
+          "name": "lines",
+          "stable_id": 8,
+          "label": "Lines",
+          "help": "The lines",
+          "type": {
+            "kind": "children",
+            "target": "calc:line",
+            "inverse": "record"
+          }
+        },
+        {
+          "name": "tags",
+          "stable_id": 9,
+          "label": "Tags",
+          "help": "The tags",
+          "type": {
+            "kind": "ref_many",
+            "target": "calc:tag"
+          }
+        },
+        {
+          "name": "amount",
+          "stable_id": 10,
+          "label": "Amount",
+          "help": "The amount",
+          "type": {
+            "kind": "decimal",
+            "precision": 16,
+            "scale": 2
+          },
+          "readonly": true,
+          "compute": {
+            "function": "calc$record$compute$amount",
+            "depends": [
+              "quantity",
+              "price"
+            ],
+            "formula": {
+              "op": "mul",
+              "args": [
+                {
+                  "field": "quantity"
+                },
+                {
+                  "field": "price"
+                }
+              ],
+              "scale": 2
+            },
+            "store": true
+          }
+        },
+        {
+          "name": "taxed",
+          "stable_id": 11,
+          "label": "Taxed",
+          "help": "The taxed",
+          "type": {
+            "kind": "decimal",
+            "precision": 18,
+            "scale": 2
+          },
+          "readonly": true,
+          "compute": {
+            "function": "calc$record$compute$taxed",
+            "depends": [
+              "amount"
+            ],
+            "formula": {
+              "op": "round",
+              "args": [
+                {
+                  "op": "mul",
+                  "args": [
+                    {
+                      "field": "amount"
+                    },
+                    {
+                      "value": "1.2"
+                    }
+                  ]
+                }
+              ],
+              "scale": 2
+            },
+            "store": true
+          }
+        },
+        {
+          "name": "total",
+          "stable_id": 12,
+          "label": "Total",
+          "help": "The total",
+          "type": {
+            "kind": "money",
+            "currency": "currency"
+          },
+          "readonly": true,
+          "compute": {
+            "function": "calc$record$compute$total",
+            "depends": [
+              "lines.amount"
+            ],
+            "formula": {
+              "op": "round",
+              "args": [
+                {
+                  "op": "sum",
+                  "path": "lines",
+                  "of": {
+                    "field": "amount"
+                  }
+                }
+              ],
+              "scale": 2
+            },
+            "store": true
+          }
+        },
+        {
+          "name": "half",
+          "stable_id": 13,
+          "label": "Half",
+          "help": "The half",
+          "type": {
+            "kind": "decimal",
+            "precision": 18,
+            "scale": 3
+          },
+          "readonly": true,
+          "compute": {
+            "function": "calc$record$compute$half",
+            "depends": [
+              "amount"
+            ],
+            "formula": {
+              "op": "div",
+              "args": [
+                {
+                  "field": "amount"
+                },
+                {
+                  "value": "2"
+                }
+              ],
+              "scale": 3,
+              "mode": "half_even"
+            }
+          }
+        },
+        {
+          "name": "doubled",
+          "stable_id": 14,
+          "label": "Doubled",
+          "help": "The doubled",
+          "type": {
+            "kind": "decimal",
+            "precision": 19,
+            "scale": 3
+          },
+          "readonly": true,
+          "compute": {
+            "function": "calc$record$compute$doubled",
+            "depends": [
+              "half"
+            ],
+            "formula": {
+              "op": "add",
+              "args": [
+                {
+                  "field": "half"
+                },
+                {
+                  "field": "half"
+                }
+              ]
+            },
+            "store": true
+          }
+        },
+        {
+          "name": "scaled",
+          "stable_id": 15,
+          "label": "Scaled",
+          "help": "The scaled",
+          "type": {
+            "kind": "decimal",
+            "precision": 20,
+            "scale": 4
+          },
+          "readonly": true,
+          "compute": {
+            "function": "calc$record$compute$scaled",
+            "depends": [
+              "customer.region.factor",
+              "tags.points"
+            ],
+            "formula": {
+              "op": "mul",
+              "args": [
+                {
+                  "field": "customer.region.factor"
+                },
+                {
+                  "op": "sum",
+                  "path": "tags",
+                  "of": {
+                    "field": "points"
+                  }
+                }
+              ],
+              "scale": 4,
+              "mode": "floor"
+            },
+            "store": true
+          }
+        },
+        {
+          "name": "costs",
+          "stable_id": 16,
+          "label": "Costs",
+          "help": "The costs",
+          "type": {
+            "kind": "decimal",
+            "precision": 20,
+            "scale": 2
+          },
+          "readonly": true,
+          "compute": {
+            "function": "calc$record$compute$costs",
+            "depends": [
+              "lines.count",
+              "lines.product.cost"
+            ],
+            "formula": {
+              "op": "sum",
+              "path": "lines",
+              "of": {
+                "op": "mul",
+                "args": [
+                  {
+                    "field": "count"
+                  },
+                  {
+                    "field": "product.cost"
+                  }
+                ]
+              }
+            },
+            "store": true
+          }
+        },
+        {
+          "name": "since",
+          "stable_id": 17,
+          "label": "Since",
+          "help": "The since",
+          "type": {
+            "kind": "decimal",
+            "precision": 20,
+            "scale": 0
+          },
+          "readonly": true,
+          "compute": {
+            "function": "calc$record$compute$since",
+            "depends": [
+              "id",
+              "version"
+            ],
+            "formula": {
+              "op": "sub",
+              "args": [
+                {
+                  "field": "id"
+                },
+                {
+                  "field": "version"
+                }
+              ]
+            },
+            "store": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "calc:customer",
+      "stable_id": 2,
+      "label": "Customer",
+      "help": "A customer",
+      "fields": [
+        {
+          "name": "name",
+          "stable_id": 1,
+          "label": "Name",
+          "help": "The name",
+          "type": {
+            "kind": "string",
+            "max": 64
+          },
+          "pii": false
+        },
+        {
+          "name": "credit",
+          "stable_id": 2,
+          "label": "Credit",
+          "help": "The credit",
+          "type": {
+            "kind": "decimal",
+            "precision": 14,
+            "scale": 2
+          }
+        },
+        {
+          "name": "region",
+          "stable_id": 3,
+          "label": "Region",
+          "help": "The region",
+          "type": {
+            "kind": "ref",
+            "target": "calc:region"
+          }
+        }
+      ],
+      "display": "name"
+    },
+    {
+      "id": "calc:region",
+      "stable_id": 3,
+      "label": "Region",
+      "help": "A region",
+      "fields": [
+        {
+          "name": "name",
+          "stable_id": 1,
+          "label": "Name",
+          "help": "The name",
+          "type": {
+            "kind": "string",
+            "max": 64
+          },
+          "pii": false
+        },
+        {
+          "name": "factor",
+          "stable_id": 2,
+          "label": "Factor",
+          "help": "The factor",
+          "type": {
+            "kind": "decimal",
+            "precision": 6,
+            "scale": 4
+          }
+        }
+      ],
+      "display": "name"
+    },
+    {
+      "id": "calc:line",
+      "stable_id": 4,
+      "label": "Line",
+      "help": "A line",
+      "fields": [
+        {
+          "name": "record",
+          "stable_id": 1,
+          "label": "Record",
+          "help": "The record",
+          "type": {
+            "kind": "ref",
+            "target": "calc:record",
+            "on_delete": "cascade"
+          },
+          "required": true
+        },
+        {
+          "name": "count",
+          "stable_id": 2,
+          "label": "Count",
+          "help": "The count",
+          "type": {
+            "kind": "int"
+          }
+        },
+        {
+          "name": "amount",
+          "stable_id": 3,
+          "label": "Amount",
+          "help": "The amount",
+          "type": {
+            "kind": "decimal",
+            "precision": 12,
+            "scale": 2
+          }
+        },
+        {
+          "name": "weight",
+          "stable_id": 4,
+          "label": "Weight",
+          "help": "The weight",
+          "type": {
+            "kind": "decimal",
+            "precision": 10,
+            "scale": 3
+          }
+        },
+        {
+          "name": "currency",
+          "stable_id": 5,
+          "label": "Currency",
+          "help": "The currency",
+          "type": {
+            "kind": "ref",
+            "target": "calc:currency"
+          }
+        },
+        {
+          "name": "charge",
+          "stable_id": 6,
+          "label": "Charge",
+          "help": "The charge",
+          "type": {
+            "kind": "money",
+            "currency": "currency"
+          }
+        },
+        {
+          "name": "product",
+          "stable_id": 7,
+          "label": "Product",
+          "help": "The product",
+          "type": {
+            "kind": "ref",
+            "target": "calc:product"
+          }
+        },
+        {
+          "name": "parts",
+          "stable_id": 8,
+          "label": "Parts",
+          "help": "The parts",
+          "type": {
+            "kind": "children",
+            "target": "calc:part",
+            "inverse": "line"
+          }
+        }
+      ]
+    },
+    {
+      "id": "calc:part",
+      "stable_id": 5,
+      "label": "Part",
+      "help": "A part",
+      "fields": [
+        {
+          "name": "line",
+          "stable_id": 1,
+          "label": "Line",
+          "help": "The line",
+          "type": {
+            "kind": "ref",
+            "target": "calc:line",
+            "on_delete": "cascade"
+          },
+          "required": true
+        },
+        {
+          "name": "units",
+          "stable_id": 2,
+          "label": "Units",
+          "help": "The units",
+          "type": {
+            "kind": "int"
+          }
+        },
+        {
+          "name": "cost",
+          "stable_id": 3,
+          "label": "Cost",
+          "help": "The cost",
+          "type": {
+            "kind": "decimal",
+            "precision": 10,
+            "scale": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": "calc:product",
+      "stable_id": 6,
+      "label": "Product",
+      "help": "A product",
+      "fields": [
+        {
+          "name": "name",
+          "stable_id": 1,
+          "label": "Name",
+          "help": "The name",
+          "type": {
+            "kind": "string",
+            "max": 64
+          },
+          "pii": false
+        },
+        {
+          "name": "cost",
+          "stable_id": 2,
+          "label": "Cost",
+          "help": "The cost",
+          "type": {
+            "kind": "decimal",
+            "precision": 12,
+            "scale": 2
+          }
+        },
+        {
+          "name": "group",
+          "stable_id": 3,
+          "label": "Group",
+          "help": "The group",
+          "type": {
+            "kind": "ref",
+            "target": "calc:group"
+          }
+        }
+      ],
+      "display": "name"
+    },
+    {
+      "id": "calc:group",
+      "stable_id": 7,
+      "label": "Group",
+      "help": "A group",
+      "fields": [
+        {
+          "name": "name",
+          "stable_id": 1,
+          "label": "Name",
+          "help": "The name",
+          "type": {
+            "kind": "string",
+            "max": 64
+          },
+          "pii": false
+        },
+        {
+          "name": "margin",
+          "stable_id": 2,
+          "label": "Margin",
+          "help": "The margin",
+          "type": {
+            "kind": "decimal",
+            "precision": 6,
+            "scale": 4
+          }
+        }
+      ],
+      "display": "name"
+    },
+    {
+      "id": "calc:tag",
+      "stable_id": 8,
+      "label": "Tag",
+      "help": "A tag",
+      "fields": [
+        {
+          "name": "name",
+          "stable_id": 1,
+          "label": "Name",
+          "help": "The name",
+          "type": {
+            "kind": "string",
+            "max": 64
+          },
+          "pii": false
+        },
+        {
+          "name": "points",
+          "stable_id": 2,
+          "label": "Points",
+          "help": "The points",
+          "type": {
+            "kind": "decimal",
+            "precision": 8,
+            "scale": 1
+          }
+        }
+      ],
+      "display": "name"
+    },
+    {
+      "id": "calc:currency",
+      "stable_id": 9,
+      "label": "Currency",
+      "help": "A currency",
+      "fields": [
+        {
+          "name": "code",
+          "stable_id": 1,
+          "label": "Code",
+          "help": "The code",
+          "type": {
+            "kind": "string",
+            "max": 3
+          },
+          "pii": false,
+          "required": true
+        }
+      ],
+      "display": "code"
+    }
+  ],
+  "roles": [
+    {
+      "id": "calc:user",
+      "label": "Calculator",
+      "help": "Works with the records"
+    }
+  ],
+  "access": [
+    {
+      "model": "calc:record",
+      "role": "calc:user",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    },
+    {
+      "model": "calc:customer",
+      "role": "calc:user",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    },
+    {
+      "model": "calc:region",
+      "role": "calc:user",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    },
+    {
+      "model": "calc:line",
+      "role": "calc:user",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    },
+    {
+      "model": "calc:part",
+      "role": "calc:user",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    },
+    {
+      "model": "calc:product",
+      "role": "calc:user",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    },
+    {
+      "model": "calc:group",
+      "role": "calc:user",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    },
+    {
+      "model": "calc:tag",
+      "role": "calc:user",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    },
+    {
+      "model": "calc:currency",
+      "role": "calc:user",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    }
+  ],
+  "logic": {
+    "file": "dist/logic.js",
+    "sha256": "5f2b8c0e6a1d4f3b9e7c2a8d0b6f4e1c3a5d7b9f2e4c6a8b0d1f3e5a7c9b2d4f",
+    "exports": [
+      "calc$record$compute$amount",
+      "calc$record$compute$costs",
+      "calc$record$compute$doubled",
+      "calc$record$compute$half",
+      "calc$record$compute$scaled",
+      "calc$record$compute$since",
+      "calc$record$compute$taxed",
+      "calc$record$compute$total"
+    ],
+    "files": [
+      {
+        "path": "logic/record.ts",
+        "line": 1
+      }
+    ]
+  }
+}

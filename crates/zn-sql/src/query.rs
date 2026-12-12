@@ -683,3 +683,25 @@ pub struct KeepLinks {
     pub of: TableRef,
     pub readable: Cond,
 }
+
+/// Adds a change to a stored sum on its owner rows (delta recompute, docs/decisions.md 4 "Delta
+/// recompute"): `column = coalesce(column, 0) + delta` for each `(owner, delta)`, in one statement
+/// whatever the number of owners, so a child write costs O(changed owners) instead of reading every
+/// child again. Like a [`Recompute`] it leaves `version`, `updated_at` and `updated_by` alone, and
+/// a zero delta writes nothing. Returns the ids of the rows it changed. `zn_logic::formula::delta`
+/// gives the deltas, with the digits SQL gives; a delta with more decimals than the column keeps is
+/// refused before anything is sent (`ZN-S312`), so the column never rounds one. Owners are written
+/// in id order, so two adjusts over overlapping owners lock them in the same order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Adjust {
+    pub tenant: TenantId,
+    pub table: Ident,
+    pub column: Ident,
+    /// The column's declared type: a `Fixed` column refuses a delta with more than its scale.
+    pub stored: Stored,
+    /// Owner row ids, each once (`ZN-S310`): callers add up the deltas of one owner first.
+    pub owners: Vec<i64>,
+    /// One canonical decimal per owner, in the same order (`ZN-S303` otherwise, `ZN-S313` for a
+    /// malformed one).
+    pub deltas: Vec<String>,
+}

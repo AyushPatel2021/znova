@@ -9,11 +9,18 @@
 //!   through: a change to the field the path reads next there (or, past a `children` hop, to the
 //!   inverse reference that ties a row to its parent) makes the owner rows reached by walking the path
 //!   back due for a recompute or a check.
+//! - A model's stored formula computes are compiled once, here, to `zn_sql::query::Expr` on the
+//!   row at [`ROOT_ALIAS`], in dependency order ([`Plan::formulas`]): the statement that computes
+//!   several inlines an earlier one where a later one reads it. Building a plan sends nothing.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 
+use zn_engine::compile::{CompileError, Compiler, ROOT_ALIAS};
 use zn_engine::manifest::{Constraint, FieldKind};
 use zn_engine::registry::{Model, ModelRef, Registry};
+use zn_sql::Ident;
+use zn_sql::query::Expr;
 
 /// The trigger of a watch only a delete of the watched rows sets off (no field has this name: `id`
 /// is a system column, never written).
@@ -58,11 +65,16 @@ pub struct Watch {
 }
 
 /// The logic of an installation, by model.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
     computes: HashMap<ModelRef, Vec<Group>>,
     defaults: HashMap<ModelRef, Vec<Group>>,
     watches: HashMap<ModelRef, Vec<Watch>>,
+    /// Stored formula computes by model: `(field, expression at ROOT_ALIAS)` in dependency order.
+    formulas: HashMap<ModelRef, Vec<(String, Expr)>>,
+    /// Formulas that did not compile: never after a clean `zn check` (`ZN-F299`), kept so a caller
+    /// can refuse to serve rather than skip one silently.
+    formula_errors: Vec<CompileError>,
 }
 
 /// Groups the fields `pick` selects by (declaring module, function), in declaration order.
@@ -153,6 +165,10 @@ impl Plan {
             if !computes.is_empty() {
                 plan.computes.insert(model.handle(), computes);
             }
+            let formulas = plan.compile_formulas(registry, model);
+            if !formulas.is_empty() {
+                plan.formulas.insert(model.handle(), formulas);
+            }
             if !defaults.is_empty() {
                 plan.defaults.insert(model.handle(), defaults);
             }
@@ -234,6 +250,44 @@ impl Plan {
             triggers: BTreeSet::from([trigger.to_owned()]),
         });
     }
+
+    // ── Formula computes (contracts-next 1.5) ──
+
+    /// The model's stored formula computes as `(field, expression)`, compiled once per registry
+    /// at [`ROOT_ALIAS`], in dependency order: a formula after the stored formulas it reads on the
+    /// same row (a later expression reads the earlier column, which the statement inlines).
+    #[must_use]
+    pub fn formulas(&self, model: ModelRef) -> &[(String, Expr)] {
+        self.formulas.get(&model).map_or(&[], Vec::as_slice)
+    }
+
+    /// Formulas that did not compile (empty after a clean `zn check`).
+    #[must_use]
+    pub fn formula_errors(&self) -> &[CompileError] {
+        &self.formula_errors
+    }
+
+    fn compile_formulas(&mut self, registry: &Registry, model: &Model) -> Vec<(String, Expr)> {
+        let Ok(root) = Ident::new(ROOT_ALIAS) else {
+            return Vec::new();
+        };
+        let mut compiler = Compiler::for_formulas(registry);
+        let mut done: Vec<(String, Expr)> = Vec::new();
+        for field in model.fields() {
+            let stored_formula = field
+                .compute
+                .as_ref()
+                .is_some_and(|c| c.store && c.formula.is_some());
+            if !stored_formula {
+                continue;
+            }
+            match compiler.formula(model.handle(), &field.name, &root) {
+                Ok(expr) => done.push((field.name.clone(), expr)),
+                Err(errors) => self.formula_errors.extend(errors),
+            }
+        }
+        formula_order(model, &root, done)
+    }
 }
 
 /// Watches as `(owner model id, target, hop fields, triggers)`, for tests and diagnostics.
@@ -253,6 +307,90 @@ pub fn describe(registry: &Registry, plan: &Plan, model: ModelRef) -> Vec<String
         ));
     }
     out.into_iter().collect()
+}
+
+/// `formulas` ordered so each comes after the formulas of the list whose column it reads on the
+/// row at `root`; a cycle (which `zn check` refuses) keeps declaration order at the end.
+fn formula_order(
+    model: &Model,
+    root: &Ident,
+    formulas: Vec<(String, Expr)>,
+) -> Vec<(String, Expr)> {
+    // Kahn's algorithm, the earliest declared ready formula first: linear in the formulas and the
+    // columns they read (with a log factor for the ready queue).
+    let by_column: HashMap<Ident, usize> = formulas
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (name, _))| {
+            model
+                .field(name)
+                .and_then(|f| f.column())
+                .map(|c| (c.clone(), i))
+        })
+        .collect();
+    let n = formulas.len();
+    let mut readers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut waiting = vec![0usize; n];
+    for (i, (_, e)) in formulas.iter().enumerate() {
+        let mut columns = Vec::new();
+        root_columns(e, root, &mut columns);
+        columns.sort();
+        columns.dedup();
+        for c in &columns {
+            if let Some(&j) = by_column.get(c).filter(|&&j| j != i) {
+                readers[j].push(i);
+                waiting[i] += 1;
+            }
+        }
+    }
+    let mut ready: BinaryHeap<Reverse<usize>> =
+        (0..n).filter(|&i| waiting[i] == 0).map(Reverse).collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(Reverse(i)) = ready.pop() {
+        order.push(i);
+        for &r in &readers[i] {
+            waiting[r] -= 1;
+            if waiting[r] == 0 {
+                ready.push(Reverse(r));
+            }
+        }
+    }
+    // A cycle (refused by `zn check`, ZN-E275) keeps its declaration order at the end.
+    let placed: HashSet<usize> = order.iter().copied().collect();
+    order.extend((0..n).filter(|i| !placed.contains(i)));
+    let mut slots: Vec<Option<(String, Expr)>> = formulas.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|i| slots.get_mut(i).and_then(Option::take))
+        .collect()
+}
+
+/// Every column of the row at `root` that `e` reads.
+fn root_columns(e: &Expr, root: &Ident, out: &mut Vec<Ident>) {
+    match e {
+        Expr::Col { col, .. } => {
+            if col.alias == *root {
+                out.push(col.column.clone());
+            }
+        }
+        Expr::Lit(_) => {}
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
+            root_columns(a, root, out);
+            root_columns(b, root, out);
+        }
+        Expr::Div { num, den, .. } => {
+            root_columns(num, root, out);
+            root_columns(den, root, out);
+        }
+        Expr::Round { arg, .. } => root_columns(arg, root, out),
+        Expr::Related(r) => {
+            if r.column.alias == *root {
+                out.push(r.column.column.clone());
+            }
+            root_columns(&r.value, root, out);
+        }
+        Expr::Sum(s) => root_columns(&s.of, root, out),
+    }
 }
 
 #[cfg(test)]

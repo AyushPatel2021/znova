@@ -1,10 +1,8 @@
-//! Formula computes against Postgres 18 as `zn_app` (row-level security on): the digits of every
-//! node and rounding mode checked against exact integer arithmetic done here, same-row formulas
-//! inside the insert and update that write their inputs, `Recompute` of sums, and tenant isolation
-//! of related values and sums.
-//!
-//! The operand cases are a hand-built table for now; the shared vector file of the formula
-//! specification replaces it (contracts-next 1.6) and this test then reads that file.
+//! Formula computes against Postgres 18 as `zn_app` (row-level security on): every case of the
+//! shared formula vectors (`spec/vectors/formula.json`, contracts-next 1.6) to the last digit, its
+//! `ops` on an operand row and its `formulas` over the records they read, rendered and run; same-row
+//! formulas inside the insert and update that write their inputs, `Recompute` of sums, and tenant
+//! isolation of related values and sums.
 
 #![allow(clippy::unwrap_used, clippy::unnecessary_wraps)]
 
@@ -13,11 +11,13 @@ mod fixture;
 
 use std::error::Error;
 
-use fixture::{col, id, setup, table};
+use fixture::{adjust_setup, col, id, setup, table, vector_setup};
+use serde_json::Value as Json;
 use zn_sql::query::{
-    Cond, Expr, Insert, Recompute, Related, Rounding, Rows, Select, Stored, Sum, TenantId, Update,
-    Value,
+    Adjust, Cond, Expr, Insert, Recompute, Related, Rounding, Rows, Select, Stored, Sum, TenantId,
+    Update, Value,
 };
+use zn_sql::render::MAX_ADJUST_OWNERS;
 use zn_sql::{Db, DbConfig, Tx};
 use zn_testkit::TestDb;
 
@@ -32,198 +32,10 @@ const MODES: [Rounding; 6] = [
     Rounding::Ceiling,
 ];
 
-// ---- exact reference arithmetic: a decimal is an integer count of 10^-scale units ----
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Dec {
-    units: i128,
-    scale: u32,
-}
-
-fn pow10(n: u32) -> i128 {
-    10_i128.pow(n)
-}
-
-fn dec(s: &str) -> Dec {
-    let (neg, digits) = match s.strip_prefix('-') {
-        Some(d) => (true, d),
-        None => (false, s),
-    };
-    let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
-    let units: i128 = format!("{int}{frac}").parse().unwrap();
-    Dec {
-        units: if neg { -units } else { units },
-        scale: u32::try_from(frac.len()).unwrap(),
-    }
-}
-
-/// Postgres's `numeric::text`: exactly `scale` decimals, `-` only for a non-zero value.
-fn text(d: Dec) -> String {
-    let digits = d.units.unsigned_abs().to_string();
-    let scale = usize::try_from(d.scale).unwrap();
-    let padded = format!("{digits:0>width$}", width = scale + 1);
-    let (int, frac) = padded.split_at(padded.len() - scale);
-    let sign = if d.units < 0 { "-" } else { "" };
-    if scale == 0 {
-        format!("{sign}{int}")
-    } else {
-        format!("{sign}{int}.{frac}")
-    }
-}
-
-fn aligned(a: Dec, b: Dec) -> (i128, i128, u32) {
-    let scale = a.scale.max(b.scale);
-    (
-        a.units * pow10(scale - a.scale),
-        b.units * pow10(scale - b.scale),
-        scale,
-    )
-}
-
-fn r_add(a: Dec, b: Dec) -> Dec {
-    let (x, y, scale) = aligned(a, b);
-    Dec {
-        units: x + y,
-        scale,
-    }
-}
-
-fn r_sub(a: Dec, b: Dec) -> Dec {
-    let (x, y, scale) = aligned(a, b);
-    Dec {
-        units: x - y,
-        scale,
-    }
-}
-
-fn r_mul(a: Dec, b: Dec) -> Dec {
-    Dec {
-        units: a.units * b.units,
-        scale: a.scale + b.scale,
-    }
-}
-
-/// `n / d` (`d` not zero) cut to an integer by `mode`.
-fn cut(n: i128, d: i128, mode: Rounding) -> i128 {
-    let (q, r) = (n / d, n % d);
-    if r == 0 {
-        return q;
-    }
-    let away = n.signum() * d.signum();
-    let (twice, whole) = (2 * r.abs(), d.abs());
-    let step = match mode {
-        Rounding::Down => false,
-        Rounding::Up => true,
-        Rounding::Floor => away < 0,
-        Rounding::Ceiling => away > 0,
-        Rounding::HalfUp => twice >= whole,
-        Rounding::HalfEven => twice > whole || (twice == whole && q % 2 != 0),
-    };
-    if step { q + away } else { q }
-}
-
-fn r_div(a: Dec, b: Dec, scale: u32, mode: Rounding) -> Option<Dec> {
-    (b.units != 0).then(|| Dec {
-        units: cut(
-            a.units * pow10(scale + b.scale),
-            b.units * pow10(a.scale),
-            mode,
-        ),
-        scale,
-    })
-}
-
-fn r_round(a: Dec, scale: u32, mode: Rounding) -> Dec {
-    let units = if a.scale <= scale {
-        a.units * pow10(scale - a.scale)
-    } else {
-        cut(a.units, pow10(a.scale - scale), mode)
-    };
-    Dec { units, scale }
-}
-
-// ---- the cases ----
-
-/// Deterministic pseudo-random decimals: up to 7 digits, scale 0-3, either sign.
-struct Lcg(u64);
-
-impl Lcg {
-    fn next(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        self.0 >> 33
-    }
-
-    fn dec(&mut self) -> String {
-        let units = i128::from(self.next() % 2_000_001) - 1_000_000;
-        let scale = u32::try_from(self.next() % 4).unwrap();
-        text(Dec { units, scale })
-    }
-}
-
 type Pair = (Option<String>, Option<String>);
 
 fn some(s: &str) -> Option<String> {
     Some(s.to_owned())
-}
-
-/// Division operands for results at `scale`: random pairs, forced ties at that scale (an odd
-/// numerator over `2 * 10^scale`), fractional and negative divisors, zero results, a zero divisor
-/// and NULL operands.
-fn div_pairs(rng: &mut Lcg, scale: u32) -> Vec<Pair> {
-    let mut pairs: Vec<Pair> = (0..24)
-        .map(|_| (Some(rng.dec()), Some(rng.dec())))
-        .collect();
-    let tie = text(Dec {
-        units: 2 * pow10(scale),
-        scale: 0,
-    });
-    let negative_tie = text(Dec {
-        units: -2 * pow10(scale),
-        scale: 0,
-    });
-    for odd in ["1", "-1", "3", "-3", "7", "-25"] {
-        pairs.push((some(odd), Some(tie.clone())));
-        pairs.push((some(odd), Some(negative_tie.clone())));
-    }
-    for (a, b) in [
-        ("1", "3"),
-        ("-1", "3"),
-        ("2", "3"),
-        ("-2", "-3"),
-        ("1000", "0.3"),
-        ("-7", "0.25"),
-        ("5", "-1.5"),
-        ("0.001", "-7"),
-        ("0", "7"),
-        ("-0.004", "1"),
-        ("1", "0"),
-        ("1", "0.000"),
-    ] {
-        pairs.push((some(a), some(b)));
-    }
-    pairs.push((None, some("2")));
-    pairs.push((some("2"), None));
-    pairs
-}
-
-/// Values to round to `scale`: random ones, forced ties at that scale (`..5` one digit further),
-/// negatives that round to zero, values with fewer decimals (zero-padded) and NULL.
-fn round_values(rng: &mut Lcg, scale: u32) -> Vec<Option<String>> {
-    let mut values: Vec<Option<String>> = (0..24).map(|_| Some(rng.dec())).collect();
-    for k in [0, 1, 2, 7, -1, -2, -8] {
-        values.push(Some(text(Dec {
-            units: 10 * k + if k < 0 { -5 } else { 5 },
-            scale: scale + 1,
-        })));
-    }
-    for v in ["-0.0004", "0.0004", "-0.4", "3", "-2.5", "0"] {
-        values.push(some(v));
-    }
-    values.push(None);
-    values
 }
 
 fn a() -> Expr {
@@ -272,205 +84,495 @@ async fn computed(
         .collect())
 }
 
-/// Checks every result against `expect`, both as decoded and as text, and that zero is never `-0`.
-fn compare(
-    what: &str,
-    pairs: &[Pair],
-    got: &[(Option<String>, Option<String>)],
-    expect: &[Option<Dec>],
-) {
-    assert_eq!(got.len(), expect.len(), "{what}");
-    for ((pair, (value, shown)), want) in pairs.iter().zip(got).zip(expect) {
-        let want = want.map(text);
-        assert_eq!(value, &want, "{what} {pair:?}");
-        assert_eq!(shown, &want, "{what} {pair:?} (numeric::text)");
-        if let Some(v) = value {
-            assert!(
-                !(v.starts_with('-') && v.bytes().all(|c| matches!(c, b'-' | b'0' | b'.'))),
-                "{what} {pair:?}: {v}"
-            );
-        }
+// ---- the shared vectors (spec/vectors/formula.json): every case to the last digit ----
+
+const VECTORS: &str = include_str!("../../../spec/vectors/formula.json");
+
+fn vectors() -> Json {
+    serde_json::from_str(VECTORS).unwrap()
+}
+
+fn text_of(v: &Json) -> Option<String> {
+    v.as_str().map(str::to_owned)
+}
+
+fn rounding(mode: Option<&Json>) -> Rounding {
+    match mode.and_then(Json::as_str).unwrap_or("half_up") {
+        "half_up" => Rounding::HalfUp,
+        "half_even" => Rounding::HalfEven,
+        "down" => Rounding::Down,
+        "up" => Rounding::Up,
+        "floor" => Rounding::Floor,
+        "ceiling" => Rounding::Ceiling,
+        other => panic!("mode {other}"),
     }
 }
 
-fn both(pair: &Pair) -> Option<(Dec, Dec)> {
-    Some((dec(pair.0.as_deref()?), dec(pair.1.as_deref()?)))
+fn scale_of(v: &Json) -> u8 {
+    u8::try_from(v.as_u64().unwrap()).unwrap()
+}
+
+/// One op case on the operand row: `a`, `b` read as written (`numeric` without a type modifier).
+fn op_expr(case: &Json) -> Expr {
+    let op = case["op"].as_str().unwrap();
+    let mode = rounding(case.get("mode"));
+    match (op, case.get("scale").map(scale_of)) {
+        ("add", None) => Expr::Add(boxed(a()), boxed(b())),
+        ("sub", None) => Expr::Sub(boxed(a()), boxed(b())),
+        ("mul", None) => Expr::Mul(boxed(a()), boxed(b())),
+        ("mul", Some(scale)) => Expr::Round {
+            arg: boxed(Expr::Mul(boxed(a()), boxed(b()))),
+            scale,
+            mode,
+        },
+        ("div", Some(scale)) => Expr::Div {
+            num: boxed(a()),
+            den: boxed(b()),
+            scale,
+            mode,
+        },
+        ("round", Some(scale)) => Expr::Round {
+            arg: boxed(a()),
+            scale,
+            mode,
+        },
+        other => panic!("op {other:?}"),
+    }
 }
 
 #[tokio::test]
-async fn every_mode_and_scale_gives_the_exact_digits() -> Result {
-    let t = TestDb::new("sql", &setup()).await?;
+async fn every_op_vector_gives_the_same_digits() -> Result {
+    let v = vectors();
+    let ops = v["ops"].as_array().unwrap();
+    assert!(ops.len() > 3000);
+    let t = TestDb::new("sql", &format!("{}{}", setup(), vector_setup(&[]))).await?;
     let tx = t.db().begin(TenantId(1)).await?;
-    let mut rng = Lcg(0x5eed);
-    for scale in 0..=3_u8 {
-        let s = u32::from(scale);
-        let pairs = div_pairs(&mut rng, s);
-        let values: Vec<Pair> = round_values(&mut rng, s)
-            .into_iter()
-            .map(|v| (v, None))
-            .collect();
-        for mode in MODES {
-            let what = format!("div {scale} {mode:?}");
-            let e = Expr::Div {
-                num: boxed(a()),
-                den: boxed(b()),
-                scale,
-                mode,
-            };
-            let expect: Vec<Option<Dec>> = pairs
-                .iter()
-                .map(|p| both(p).and_then(|(x, y)| r_div(x, y, s, mode)))
-                .collect();
-            compare(&what, &pairs, &computed(&tx, e, &pairs).await?, &expect);
-
-            let what = format!("round {scale} {mode:?}");
-            let e = Expr::Round {
-                arg: boxed(a()),
-                scale,
-                mode,
-            };
-            let expect: Vec<Option<Dec>> = values
-                .iter()
-                .map(|(v, _)| v.as_deref().map(|v| r_round(dec(v), s, mode)))
-                .collect();
-            compare(&what, &values, &computed(&tx, e, &values).await?, &expect);
-
-            // A product cut to a scale: `mul` with `scale` and `mode`.
-            let what = format!("mul {scale} {mode:?}");
-            let e = Expr::Round {
-                arg: boxed(Expr::Mul(boxed(a()), boxed(b()))),
-                scale,
-                mode,
-            };
-            let expect: Vec<Option<Dec>> = pairs
-                .iter()
-                .map(|p| both(p).map(|(x, y)| r_round(r_mul(x, y), s, mode)))
-                .collect();
-            compare(&what, &pairs, &computed(&tx, e, &pairs).await?, &expect);
+    // Every case of one (op, scale, mode) in one statement.
+    let mut groups: Vec<(String, Vec<&Json>)> = Vec::new();
+    for case in ops.iter().filter(|c| c["op"] != "sum") {
+        let key = format!("{} {} {}", case["op"], case["scale"], case["mode"]);
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, cases)) => cases.push(case),
+            None => groups.push((key, vec![case])),
         }
     }
-    // Exact operators: the scale is the larger one (add, sub) or the sum (mul).
-    let pairs = div_pairs(&mut rng, 2);
-    for (what, e, f) in [
-        (
-            "add",
-            Expr::Add(boxed(a()), boxed(b())),
-            r_add as fn(Dec, Dec) -> Dec,
-        ),
-        ("sub", Expr::Sub(boxed(a()), boxed(b())), r_sub),
-        ("mul", Expr::Mul(boxed(a()), boxed(b())), r_mul),
-    ] {
-        let expect: Vec<Option<Dec>> = pairs
+    let mut wrong = Vec::new();
+    let mut checked = 0;
+    for (key, cases) in &groups {
+        let pairs: Vec<Pair> = cases
             .iter()
-            .map(|p| both(p).map(|(x, y)| f(x, y)))
+            .map(|c| {
+                let args = c["args"].as_array().unwrap();
+                (text_of(&args[0]), args.get(1).and_then(text_of))
+            })
             .collect();
-        compare(what, &pairs, &computed(&tx, e, &pairs).await?, &expect);
+        let got = computed(&tx, op_expr(cases[0]), &pairs).await?;
+        for (case, (value, shown)) in cases.iter().zip(got) {
+            let want = text_of(&case["expect"]);
+            if value != want || shown != want {
+                wrong.push(format!("{key} {case}: got {value:?} / {shown:?}"));
+            }
+            checked += 1;
+        }
     }
-    // A literal is one parameter, exact as written.
-    let one = vec![(some("2.5"), None)];
-    let got = computed(
-        &tx,
-        Expr::Mul(boxed(a()), boxed(Expr::Lit("-0.210".into()))),
-        &one,
-    )
-    .await?;
-    assert_eq!(got, [(some("-0.5250"), some("-0.5250"))]);
+    // `sum`: each case is one row of formula_sum over its terms, all in one recompute.
+    let sums: Vec<&Json> = ops.iter().filter(|c| c["op"] == "sum").collect();
+    let ids = insert_ids(&tx, "formula_sum", &["r"], vec![vec![None]; sums.len()]).await?;
+    let terms: Vec<Vec<Option<Value>>> = sums
+        .iter()
+        .zip(&ids)
+        .flat_map(|(case, id)| {
+            case["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(move |arg| vec![Some(Value::Int(*id)), text_of(arg).map(Value::Decimal)])
+        })
+        .collect();
+    if !terms.is_empty() {
+        insert_ids(&tx, "formula_sum_term", &["sum", "v"], terms).await?;
+    }
+    let q = Recompute {
+        tenant: TenantId(1),
+        from: table("formula_sum", "t0"),
+        set: vec![(
+            id("r"),
+            Expr::Sum(Box::new(Sum {
+                rows: Rows::Children {
+                    from: table("formula_sum_term", "f1"),
+                    inverse: id("sum"),
+                },
+                of: Expr::col(col("f1", "v")),
+            })),
+        )],
+        rows: Cond::In {
+            col: col("t0", "id"),
+            values: ids.iter().map(|i| Value::Int(*i)).collect(),
+            negated: false,
+        },
+    };
+    assert_eq!(
+        tx.recompute(&q).await?.len(),
+        ids.len(),
+        "a sum is never NULL"
+    );
+    let shown = values(&tx, "formula_sum", &["r_text"], &ids).await?;
+    for (case, row) in sums.iter().zip(shown) {
+        let got = match row.first() {
+            Some(Some(Value::Text(s))) => Some(s.clone()),
+            _ => None,
+        };
+        if got != text_of(&case["expect"]) {
+            wrong.push(format!("{case}: got {got:?}"));
+        }
+        checked += 1;
+    }
     tx.rollback().await?;
+    assert_eq!(checked, ops.len());
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
     Ok(())
 }
 
-/// Beyond i128: expected digits written out (from an independent decimal implementation).
-fn big_cases() -> Vec<(Expr, &'static str, &'static str, &'static str)> {
-    let x = "1234567890123456789012345678901234567890.123";
-    let y = "-9876543210987654321098765432109876543210.5";
-    let div = |num: Expr, den: Expr, scale, mode| Expr::Div {
-        num: boxed(num),
-        den: boxed(den),
-        scale,
-        mode,
-    };
-    let round = |arg: Expr, scale, mode| Expr::Round {
-        arg: boxed(arg),
-        scale,
-        mode,
-    };
-    let product = Expr::Mul(boxed(a()), boxed(b()));
-    let tripled = Expr::Mul(boxed(a()), boxed(Expr::Lit("3".into())));
-    vec![
-        (
-            Expr::Add(boxed(a()), boxed(b())),
-            x,
-            y,
-            "-8641975320864197532086419753208641975320.377",
-        ),
-        (
-            Expr::Sub(boxed(a()), boxed(b())),
-            x,
-            y,
-            "11111111101111111110111111111011111111100.623",
-        ),
-        (
-            product,
-            x,
-            y,
-            "-12193263113702179522618503273386678859450544185293636133208238784788711395625659.8915",
-        ),
-        (
-            div(a(), b(), 3, Rounding::HalfEven),
-            x,
-            "7",
-            "176366841446208112716049382700176366841.446",
-        ),
-        (div(a(), b(), 2, Rounding::Floor), x, y, "-0.13"),
-        (
-            div(b(), a(), 30, Rounding::Ceiling),
-            x,
-            y,
-            "-8.000000072900000663390006036849",
-        ),
-        (
-            div(b(), a(), 0, Rounding::Up),
-            "0.3",
-            y,
-            "-32921810703292181070329218107032921810702",
-        ),
-        (
-            round(b(), 0, Rounding::HalfEven),
-            x,
-            y,
-            "-9876543210987654321098765432109876543210",
-        ),
-        (
-            round(b(), 0, Rounding::HalfUp),
-            x,
-            y,
-            "-9876543210987654321098765432109876543211",
-        ),
-        (
-            round(a(), 1, Rounding::Down),
-            x,
-            y,
-            "1234567890123456789012345678901234567890.1",
-        ),
-        (
-            round(tripled, 2, Rounding::HalfEven),
-            x,
-            y,
-            "3703703670370370367037037036703703703670.37",
-        ),
-    ]
+/// A field of a vector model, as its table stores it.
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Num(Stored),
+    /// A `ref` to the model.
+    Ref(&'static str),
+    /// `children` of the model through its inverse column.
+    Children(&'static str, &'static str),
+    /// `ref_many` through the link table to the model.
+    Links(&'static str, &'static str),
+}
+
+fn fixed(precision: u8, scale: u8) -> Kind {
+    Kind::Num(Stored::Fixed { precision, scale })
+}
+
+/// The table of a vector model.
+fn table_of(model: &str) -> &'static str {
+    match model {
+        "record" => "formula_record",
+        "customer" => "formula_customer",
+        "region" => "formula_region",
+        "line" => "formula_rline",
+        "part" => "formula_part",
+        "product" => "formula_good",
+        "group" => "formula_group",
+        "tag" => "formula_point",
+        other => panic!("model {other}"),
+    }
+}
+
+/// A nullable column of each vector table, for a record with no values of its own.
+fn filler(model: &str) -> &'static str {
+    match model {
+        "record" => "r",
+        "customer" => "credit",
+        "region" => "factor",
+        "line" => "amount",
+        "product" | "part" => "cost",
+        "group" => "margin",
+        "tag" => "points",
+        other => panic!("model {other}"),
+    }
+}
+
+/// The vector models (`tools/formula_vectors.py` `TOP`, `LINE`, `PART`, `TAG`, with the refs'
+/// targets); `int` and `money` columns store a value as written.
+fn kind(model: &str, field: &str) -> Kind {
+    match (model, field) {
+        ("record", "quantity" | "fee") | ("line", "count" | "charge") | ("part", "units") => {
+            Kind::Num(Stored::Exact)
+        }
+        ("record", "price") | ("line", "amount") | ("product", "cost") => fixed(12, 2),
+        ("record", "rate") => fixed(7, 4),
+        ("record", "discount") => fixed(5, 3),
+        ("record", "customer") => Kind::Ref("customer"),
+        ("record", "lines") => Kind::Children("line", "record"),
+        ("record", "tags") => Kind::Links("formula_record_point", "tag"),
+        ("customer", "credit") => fixed(14, 2),
+        ("customer", "region") => Kind::Ref("region"),
+        ("region", "factor") | ("group", "margin") => fixed(6, 4),
+        ("line", "weight") => fixed(10, 3),
+        ("line", "product") => Kind::Ref("product"),
+        ("line", "parts") => Kind::Children("part", "line"),
+        ("part", "cost") => fixed(10, 2),
+        ("product", "group") => Kind::Ref("group"),
+        ("tag", "points") => fixed(8, 1),
+        other => panic!("field {other:?}"),
+    }
+}
+
+/// The formula IR of a vector case to an `Expr` on its model at `alias`, as `zn_engine`'s
+/// `Compiler::formula` builds it: columns with their declared types, a `Related` hop per `ref`
+/// (aliases `f1`, `f2`, ...), a `Sum` over `children` or links.
+struct Translate {
+    next: usize,
+}
+
+impl Translate {
+    fn alias(&mut self) -> String {
+        self.next += 1;
+        format!("f{}", self.next)
+    }
+
+    fn expr(&mut self, f: &Json, model: &str, alias: &str) -> Expr {
+        if let Some(path) = f.get("field").and_then(Json::as_str) {
+            let segments: Vec<&str> = path.split('.').collect();
+            return self.path(model, alias, &segments, None);
+        }
+        if let Some(value) = f.get("value").and_then(Json::as_str) {
+            return Expr::Lit(value.to_owned());
+        }
+        let op = f["op"].as_str().unwrap();
+        if op == "sum" {
+            let segments: Vec<&str> = f["path"].as_str().unwrap().split('.').collect();
+            return self.path(model, alias, &segments, Some(&f["of"]));
+        }
+        let args: Vec<Expr> = f["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| self.expr(a, model, alias))
+            .collect();
+        let mut it = args.into_iter();
+        let first = boxed(it.next().unwrap());
+        let mode = rounding(f.get("mode"));
+        match (op, f.get("scale").map(scale_of)) {
+            ("add", None) => Expr::Add(first, boxed(it.next().unwrap())),
+            ("sub", None) => Expr::Sub(first, boxed(it.next().unwrap())),
+            ("mul", None) => Expr::Mul(first, boxed(it.next().unwrap())),
+            ("mul", Some(scale)) => Expr::Round {
+                arg: boxed(Expr::Mul(first, boxed(it.next().unwrap()))),
+                scale,
+                mode,
+            },
+            ("div", Some(scale)) => Expr::Div {
+                num: first,
+                den: boxed(it.next().unwrap()),
+                scale,
+                mode,
+            },
+            ("round", Some(scale)) => Expr::Round {
+                arg: first,
+                scale,
+                mode,
+            },
+            other => panic!("op {other:?}"),
+        }
+    }
+
+    fn path(&mut self, model: &str, alias: &str, segments: &[&str], sum: Option<&Json>) -> Expr {
+        let (name, rest) = segments.split_first().unwrap();
+        match (kind(model, name), rest, sum) {
+            (Kind::Num(stored), [], None) => Expr::Col {
+                col: col(alias, name),
+                stored,
+            },
+            (Kind::Ref(target), [_, ..], _) => {
+                let a = self.alias();
+                Expr::Related(Box::new(Related {
+                    column: col(alias, name),
+                    from: table(table_of(target), &a),
+                    value: self.path(target, &a, rest, sum),
+                }))
+            }
+            (Kind::Children(target, inverse), [], Some(of)) => {
+                let a = self.alias();
+                Expr::Sum(Box::new(Sum {
+                    rows: Rows::Children {
+                        from: table(table_of(target), &a),
+                        inverse: id(inverse),
+                    },
+                    of: self.expr(of, target, &a),
+                }))
+            }
+            (Kind::Links(link, target), [], Some(of)) => {
+                let l = self.alias();
+                let a = self.alias();
+                Expr::Sum(Box::new(Sum {
+                    rows: Rows::Links {
+                        link: table(link, &l),
+                        source: id("source"),
+                        target: id("target"),
+                        from: table(table_of(target), &a),
+                    },
+                    of: self.expr(of, target, &a),
+                }))
+            }
+            other => panic!("path {segments:?} on {model}: {other:?}"),
+        }
+    }
+}
+
+fn decimal(v: &Json) -> Option<Value> {
+    text_of(v).map(Value::Decimal)
+}
+
+/// Inserts one vector record of `model` (`{row, related?, children?}`) and what it reaches; `parent`
+/// is the inverse column and id of a child. A ref whose every value is null stays empty (a missing
+/// link); otherwise its record is written with the values it has.
+async fn insert_record(
+    tx: &Tx,
+    model: &'static str,
+    rec: &Json,
+    parent: Option<(&'static str, i64)>,
+) -> Result<i64> {
+    let mut columns: Vec<String> = Vec::new();
+    let mut row: Vec<Option<Value>> = Vec::new();
+    if let Some(map) = rec.get("row").and_then(Json::as_object) {
+        for (field, v) in map {
+            columns.push(field.clone());
+            row.push(decimal(v));
+        }
+    }
+    // Ref paths, grouped by their first hop.
+    let mut hops: Vec<(String, serde_json::Map<String, Json>)> = Vec::new();
+    if let Some(map) = rec.get("related").and_then(Json::as_object) {
+        for (path, v) in map {
+            let (head, tail) = path.split_once('.').unwrap();
+            match hops.iter_mut().find(|(h, _)| h == head) {
+                Some((_, m)) => {
+                    m.insert(tail.to_owned(), v.clone());
+                }
+                None => hops.push((
+                    head.to_owned(),
+                    serde_json::Map::from_iter([(tail.to_owned(), v.clone())]),
+                )),
+            }
+        }
+    }
+    for (head, paths) in hops {
+        let Kind::Ref(target) = kind(model, &head) else {
+            panic!("{head} is not a ref");
+        };
+        if paths.values().all(Json::is_null) {
+            continue;
+        }
+        let mut own = serde_json::Map::new();
+        let mut further = serde_json::Map::new();
+        for (p, v) in paths {
+            if p.contains('.') {
+                further.insert(p, v);
+            } else {
+                own.insert(p, v);
+            }
+        }
+        let target_rec = serde_json::json!({"row": own, "related": further});
+        let target_id = Box::pin(insert_record(tx, target, &target_rec, None)).await?;
+        columns.push(head);
+        row.push(Some(Value::Int(target_id)));
+    }
+    if let Some((inverse, parent_id)) = parent {
+        columns.push(inverse.to_owned());
+        row.push(Some(Value::Int(parent_id)));
+    }
+    if columns.is_empty() {
+        // A record with no values of its own (a sum term reading only through a ref).
+        columns.push(filler(model).to_owned());
+        row.push(None);
+    }
+    let names: Vec<&str> = columns.iter().map(String::as_str).collect();
+    let own_id = insert_ids(tx, table_of(model), &names, vec![row]).await?[0];
+    if let Some(map) = rec.get("children").and_then(Json::as_object) {
+        for (relation, list) in map {
+            for child in list.as_array().unwrap() {
+                match kind(model, relation) {
+                    Kind::Children(target, inverse) => {
+                        Box::pin(insert_record(tx, target, child, Some((inverse, own_id)))).await?;
+                    }
+                    Kind::Links(link, target) => {
+                        let target_id = Box::pin(insert_record(tx, target, child, None)).await?;
+                        tx.insert(&Insert {
+                            tenant: tx.tenant(),
+                            table: id(link),
+                            alias: id("t0"),
+                            columns: vec![id("source"), id("target")],
+                            computed: Vec::new(),
+                            rows: vec![vec![Some(Value::Int(own_id)), Some(Value::Int(target_id))]],
+                            returning: vec![],
+                        })
+                        .await?;
+                    }
+                    other => panic!("{relation}: {other:?}"),
+                }
+            }
+        }
+    }
+    Ok(own_id)
+}
+
+/// The `(precision, scale)` of every decimal target of the formula vectors, once each.
+fn targets(cases: &[Json]) -> Vec<(u8, u8)> {
+    let mut out: Vec<(u8, u8)> = Vec::new();
+    for case in cases {
+        let field = &case["field"];
+        if field["kind"] == "decimal" {
+            let t = (scale_of(&field["precision"]), scale_of(&field["scale"]));
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    out
 }
 
 #[tokio::test]
-async fn forty_digit_operands_stay_exact() -> Result {
-    let t = TestDb::new("sql", &setup()).await?;
-    let tx = t.db().begin(TenantId(1)).await?;
-    for (e, p, q, want) in big_cases() {
-        // One row: the plain `INSERT ... SELECT` form.
-        let got = computed(&tx, e.clone(), &[(some(p), some(q))]).await?;
-        assert_eq!(got, [(some(want), some(want))], "{e:?}");
+async fn every_formula_vector_gives_the_same_digits() -> Result {
+    let all = vectors();
+    let cases = all["formulas"].as_array().unwrap();
+    assert!(cases.len() >= 300);
+    let db = TestDb::new("sql", &vector_setup(&targets(cases))).await?;
+    let mut wrong = Vec::new();
+    for (i, case) in cases.iter().enumerate() {
+        // Each case in its own transaction, as `zn_app` under row-level security, rolled back.
+        let tx = db.db().begin(TenantId(1)).await?;
+        let record = insert_record(&tx, "record", case, None).await?;
+        let expr = Translate { next: 0 }.expr(&case["formula"], "record", "t0");
+        let mut set = vec![(id("r"), expr.clone())];
+        let field = &case["field"];
+        if field["kind"] == "decimal" {
+            let (p, s) = (scale_of(&field["precision"]), scale_of(&field["scale"]));
+            set.push((id(&format!("d_{p}_{s}")), expr));
+        }
+        let q = Recompute {
+            tenant: TenantId(1),
+            from: table("formula_record", "t0"),
+            set,
+            rows: Cond::In {
+                col: col("t0", "id"),
+                values: vec![Value::Int(record)],
+                negated: false,
+            },
+        };
+        let got = match tx.recompute(&q).await {
+            Err(e) if e.sqlstate() == Some("22003") => Some("overflow".to_owned()),
+            Err(e) => return Err(format!("formulas[{i}]: {e}").into()),
+            Ok(_) => {
+                let row = values(&tx, "formula_record", &["r_text"], &[record]).await?;
+                match row.first().and_then(|r| r.first()) {
+                    Some(Some(Value::Text(s))) => Some(s.clone()),
+                    _ => None,
+                }
+            }
+        };
+        if got != text_of(&case["expect"]) {
+            wrong.push(format!("formulas[{i}] {case}: got {got:?}"));
+        }
+        tx.rollback().await?;
     }
-    tx.rollback().await?;
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
     Ok(())
 }
 
@@ -954,6 +1056,87 @@ async fn division_and_rounding_ties_by_hand() -> Result {
             .collect();
         assert_eq!(computed(&tx, e, &values).await?, want, "round {mode:?}");
     }
+    tx.rollback().await?;
+    Ok(())
+}
+
+// ---- delta recompute: Adjust ----
+
+fn adjust_of(tenant: TenantId, owners: std::ops::RangeInclusive<i64>, delta: &str) -> Adjust {
+    let owners: Vec<i64> = owners.collect();
+    Adjust {
+        tenant,
+        table: id("formula_total"),
+        column: id("total"),
+        stored: Stored::Fixed {
+            precision: 6,
+            scale: 2,
+        },
+        deltas: vec![delta.to_owned(); owners.len()],
+        owners,
+    }
+}
+
+#[tokio::test]
+async fn adjust_sends_one_statement_per_bound_and_never_cuts_owners() -> Result {
+    let max = i64::try_from(MAX_ADJUST_OWNERS)?;
+    let t = TestDb::new("sql", &adjust_setup(MAX_ADJUST_OWNERS + 1)).await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    for (last, statements) in [(1, 1), (1000, 1), (max, 1), (max + 1, 2)] {
+        let q = adjust_of(TenantId(1), 1..=last, "0.01");
+        let (changed, counts) = zn_sql::meter::measure(tx.adjust(&q)).await;
+        assert_eq!(
+            changed?.len(),
+            usize::try_from(last)?,
+            "every owner, {last}"
+        );
+        assert_eq!(counts.statements, statements, "{last} owners: {counts}");
+    }
+    // Owner 1 got four deltas, the last owner one; `version` untouched; a zero delta writes nothing.
+    let rows = values(&tx, "formula_total", &["total", "version"], &[1, max + 1]).await?;
+    assert_eq!(
+        rows,
+        [
+            vec![d("0.04"), Some(Value::Int(1))],
+            vec![d("0.01"), Some(Value::Int(1))]
+        ]
+    );
+    assert_eq!(
+        tx.adjust(&adjust_of(TenantId(1), 1..=5, "0")).await?,
+        Vec::<i64>::new()
+    );
+    tx.commit().await?;
+    // Tenant 2 holds the same ids: none of its rows moved.
+    let two = t.db().begin(TenantId(2)).await?;
+    let rows = values(&two, "formula_total", &["total"], &[1, 2, 20]).await?;
+    assert_eq!(rows, [vec![d("0.00")], vec![d("0.00")], vec![d("0.00")]]);
+    two.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_adjust_past_the_columns_precision_is_refused_not_rounded() -> Result {
+    let t = TestDb::new("sql", &adjust_setup(2)).await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    assert_eq!(
+        tx.adjust(&adjust_of(TenantId(1), 1..=1, "9999.99")).await?,
+        [1]
+    );
+    // One cent more than `numeric(6,2)` holds: numeric field overflow, mapped to ZN-H409 by the
+    // write path like every other overflow.
+    let e = tx
+        .adjust(&adjust_of(TenantId(1), 1..=1, "0.01"))
+        .await
+        .unwrap_err();
+    assert_eq!(e.sqlstate(), Some("22003"), "{e}");
+    tx.rollback().await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    // A negative total fits too (the transaction with the overflow rolled back).
+    assert_eq!(
+        tx.adjust(&adjust_of(TenantId(1), 1..=2, "-9999.99"))
+            .await?,
+        [1, 2]
+    );
     tx.rollback().await?;
     Ok(())
 }

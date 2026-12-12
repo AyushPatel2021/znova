@@ -1310,6 +1310,81 @@ only wake a worker sooner.
     make the output the same bytes on every Python version; `tools/check_repo.py` fails when the
     committed file is not what the generator writes, and the JavaScript evaluator passes every case.
     Reason: three evaluators drift unless one file outside all three decides every digit.
+  - Formula scale checks, compile and the Rust evaluator (2026-12-11, C1b part 2; notes/handoff/
+    contracts-next.md 1.5-1.6). `zn check` works out a formula's result scale without data
+    (`Formula::scale`, `ResultScale::Known(k) | Unknown`: a `decimal(p,s)` field gives `s`, `int` 0,
+    `money` unknown; `add`/`sub` the larger, an exact `mul` the sum, unknown past 255; a node with a
+    `scale` that scale; `sum` its term's) and refuses (ZN-E270) a `decimal(p,s)` target unless the
+    result is known and at most `s`, and a `money` target unless it is known: a `numeric(p,s)` column
+    rounds more decimals silently on store, which JavaScript and Rust would not, so the database never
+    has to round. Precision (`p`) is checked at run time like every write (`22003`, `Overflow`, both
+    `ZN-H409`). ZN-E271 keeps a formula inside one statement: at most 32 literals
+    (`MAX_FORMULA_LITERALS`), 256 rendered nodes and 32 fenced subqueries (zn-sql's limits), measured
+    on the compiled expression with the same-row formulas it reads inlined, as the statement inlines
+    them; each field is measured once per model (memoised) and a measure stops at the first limit it
+    passes, and `Compiler::formula` itself stops at 256 nodes (`ZN-E271`), so a chain of formulas that
+    each read the one before twice costs linear time, never exponential. ZN-E275 refuses a formula
+    field that reads itself, directly or through formula fields inlined into it (a formula without a
+    column anywhere, a stored one on the same row), found once per registry (strongly connected
+    components, no recursion); so after a clean `zn check` compiling a formula always ends. An exact
+    `mul` anywhere in a formula whose scale passes 255 makes the result scale unknown even under a cut
+    (ZN-E270 for every target), so no intermediate value passes 255 decimals and the evaluators cannot
+    differ at Postgres' 16,383-decimal limit. ZN-E273 is a node scale above 255 (moved off ZN-E230). ZN-E230 also refuses a formula reading
+    `created_at`/`updated_at` or a compute logic runs on read (no column, nothing to inline).
+    `Compiler::formula` (`compile/formula.rs`) compiles a formula field to `query::Expr` once per
+    installed registry (`Compiler::for_formulas`: formulas read no `$ctx`, so no caller context is
+    needed): columns carry their declared type (`Stored` from the field kind, so a same-row formula
+    reads a new value as stored), each `ref` hop is a `Related` (aliases `f1`, `f2`, ...), a `sum` a
+    `Sum` over children or links, a formula field without a column is inlined where read; trusted
+    (computes read without the caller's scope, 2.2); any error is internal (`ZN-F299`), never after a
+    clean `zn check`. `zn_logic::Plan::formulas` holds a model's stored formulas in dependency order
+    (a formula after those whose column it reads), compiled when the plan is built; building it sends
+    no statement (metered). `zn_logic::decimal` (`Dec`, `Big`: base-10^9 limbs, schoolbook multiply,
+    Knuth division, the six cuts) and `zn_logic::formula::eval` give the digits of the SQL rendering
+    and the bundle on every vector (`formula/tests.rs`, and `zn-sql/tests/formula.rs` renders and runs
+    every vector on Postgres 18 as `zn_app`); used by the write path when a formula feeds logic (C4c).
+    Deviations from contracts-next 1.5-1.6, accepted by the lead (2026-12-11): `Dec`'s scale is `u16`
+    up to 16,383 and its range Postgres `numeric`'s (131,072 integer digits), not `u8`, because a
+    `money` input may hold any scale and the evaluator must give what SQL gives; `eval` answers
+    `Result<Option<Dec>, Fault>` with `Fault::Overflow` (`ZN-H409`) or `Fault::Malformed` (`ZN-E230`,
+    a formula `zn check` refuses) instead of an overflow alone, so an unchecked formula is never
+    evaluated by guess, and `eval_into` adds the target `decimal(p,s)` check; the static scale is
+    `ResultScale` because `manifest::formula::Scale` already names whether an operation takes a scale;
+    `Compiler::for_formulas` builds the compiler without a caller; ZN-E230's two new refusals above.
+    Money keeps a fixed scale until R3's currency declaration brings `scale: "currency"` (open item,
+    section 11; status Next 10).
+  - Delta recompute (2026-12-11, C1b part 2, the scale amendment; notes/handoff/audit3-scale.md T4):
+    a stored `sum` recomputed in full is O(children) per child write and serialises on the owner row
+    (a balance over 50 M lines would read them all per posting). So a child's own write moves its
+    owners' sums by a delta: `zn_logic::formula::delta(f, inverse, old, new)` gives, per owner, the
+    change of the child's term (create: plus; delete: minus; moved: minus on the old owner, plus on
+    the new; evaluated by the Rust evaluator, so the digits SQL adds), and `zn_sql::query::Adjust` /
+    `Tx::adjust` adds them in one statement (`coalesce(c, 0) + delta` from `unnest` of an id and a
+    numeric array; zero deltas write nothing; `version` untouched, like a `Recompute`), one statement
+    per `MAX_ADJUST_OWNERS` (10,000) owners, never a cut; an owner twice is refused (`ZN-S310`,
+    `UPDATE ... FROM` would drop one delta); a delta with more decimals than the column keeps is
+    refused before sending (`ZN-S312`, `Adjust.stored`), never rounded; past the column's precision
+    `22003`, `ZN-H409`. Owners are sorted by id, so the per-owner primary key probes of two
+    overlapping adjusts lock rows in the same order and wait instead of deadlocking; a deadlock with
+    another statement that locks the same rows in another order is retried like every lost deadlock
+    of the write path (zn-sql `retrying.rs`). The delta follows `sum` over one `children` relation
+    (`formula::Relation::Children`), optionally rounded to a scale every term already fits
+    (`round(sum(lines.amount), 2)`); anything else answers `None` and the owners get a full
+    `Recompute`: a sum over `ref_many` (a link change has no term of its own), a term that holds a
+    `sum` itself (a grandchild's write changes a child's term), a term with more decimals than the cut.
+    A change that fans out to more than 10,000 owners (decisions 4 "Round trips", the recompute
+    fan-out cap) goes to a job that marks them stale until done (C4c, section 11). Full `Recompute` stays for install, on demand, and the fan-out of a change to
+    something the term reads through a child's `ref` (the product's price changes every line's term):
+    `zn check` warns about such a stored sum, and about a stored sum over `ref_many` (`ZN-E296`). Proven by `zn-logic/tests/delta.rs`: 1,000
+    random child creates, updates of amount, rate and owner, and deletes over 20 owners in two tenants
+    with the same ids, as `zn_app` with row-level security forced; after every step each owner's
+    adjusted sum equals a full recompute to the last digit. Wiring into the write path is C4c's
+    (contracts-next 4.4): nothing in zn-server calls `Adjust` yet; the delta then runs in the same
+    transaction as the child write (rule 21, SQL transactions). Known limit, hot owners: one row
+    receiving most child writes serialises them on its row lock. The alternative, recorded for when a
+    benchmark shows it: an append-only balance model (each child write appends its delta as a row)
+    summed on read, with periodic snapshots that fold the old rows into one, so writers never wait on
+    one row.
 
 - **Vocabulary for core business entities is our own.** People and organisations are `contacts:contact`
   (never the reference platform's word for them); sales vocabulary uses generic terms (lead, stage, quote, order, invoice) without
@@ -2481,6 +2556,7 @@ Settled by this review:
 | LLM client crates | None; our own adapter (Anthropic + OpenAI-compatible) |
 | Small utility crates (caches, pools, JSON Schema validators) | Our own code |
 | `tokio-postgres` | Adopted behind `zn-sql`; a ready fork is kept because it has one main maintainer |
+| Decimal arithmetic for formulas (2026-12-11) | Our own `zn_logic::decimal`: the integer core (`Big`, Knuth division) is about 330 lines of code, about 560 with the decimal API, the cuts, text and the typed errors, past the "about 300" line, kept because a dependency would bring the same API surface to wrap and the vectors already prove it digit for digit; `rust_decimal` holds 28 digits while Postgres `numeric` and JavaScript `BigInt` are unbounded; `num-bigint` stays the fallback, through a wrapper, only if ours grows well past that |
 | Sharding (PgDog, Citus) | Both AGPL: only as an unmodified external service, decided when sharding is needed |
 | Self-host file storage | Local filesystem behind `zn-files`; MinIO is archived and never bundled |
 | Headless UI library | Reka UI, used only inside core components |
@@ -2503,6 +2579,8 @@ Settled by this review:
 | `writes` for creates of other models (`ctx.create`) and the 2-round-trip plan it enables | the round-trip write path |
 | Recompute fan-out at scale: a benchmark of one change reaching 1,000,000 dependent rows, and a fan-out above 10,000 rows run as a job that marks the records stale until done (4 "Module authoring", round trips) | the round-trip write path, with the jobs queue |
 | The authored logic benchmark (2.1: formula, sum, check through a ref, action per 10,000 records) as a CI gate (CLAUDE.md rule 20): run on every pull request on a quiet runner and failing on a regression past a set margin; today it runs by hand | the CI benchmark job of the rule 20 gates |
+| Per-currency rounding of money formulas: an IR addition `scale: "currency"` that cuts to the record's currency decimals, replacing the fixed scale (`ZN-E270` asks a money formula for a known scale until then) | R3, the currency declaration (status Next 10, required) |
+| Formula engine deviations from contracts-next 1.5-1.6, accepted 2026-12-11 (section 4 "Formula scale checks, compile and the Rust evaluator"): `Dec` scale `u16` (money inputs hold any scale), `eval` returns `Fault` (`Overflow` or `Malformed`), `ResultScale` (name), `Compiler::for_formulas`, ZN-E230 for `created_at`/`updated_at` and non-stored `get` computes | settled; C4c builds on them |
 
 ## 12. System design toolkit (owner, 2026-11-28)
 

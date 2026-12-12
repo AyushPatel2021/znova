@@ -111,3 +111,137 @@ fn groups_run_after_the_groups_they_read() {
     let right = group(&["q"], &["p"]);
     assert_eq!(ordered(vec![left.clone(), right.clone()]), [left, right]);
 }
+
+// ── Formula computes ──
+
+/// The formula fixture of zn-engine (the vector models), its record fields in `order` when given.
+fn formula_registry(order: Option<&[&str]>) -> Registry {
+    let mut json: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../zn-engine/tests/fixtures/formulas.json"
+    ))
+    .unwrap_or_else(|e| panic!("{e}"));
+    if let Some(order) = order {
+        let fields = json["models"][0]["fields"]
+            .as_array_mut()
+            .unwrap_or_else(|| panic!("fields"));
+        fields.sort_by_key(|f| {
+            order
+                .iter()
+                .position(|n| f["name"] == *n)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    let manifest: Manifest = serde_json::from_value(json).unwrap_or_else(|e| panic!("{e}"));
+    Registry::load(&[manifest], &Catalog::default()).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn names(plan: &Plan, model: ModelRef) -> Vec<&str> {
+    plan.formulas(model)
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect()
+}
+
+#[test]
+fn stored_formulas_are_compiled_once_with_the_plan() {
+    let reg = registry();
+    let plan = Plan::new(&reg);
+    assert_eq!(plan.formula_errors(), []);
+    let line = handle(&reg, "sales:order_line");
+    let order = handle(&reg, "sales:order");
+    assert_eq!(names(&plan, line), ["amount"]);
+    assert_eq!(names(&plan, order), ["total"]);
+    let expected = Compiler::for_formulas(&reg).formula(
+        line,
+        "amount",
+        &Ident::new(ROOT_ALIAS).unwrap_or_else(|e| panic!("{e}")),
+    );
+    assert_eq!(Ok(plan.formulas(line)[0].1.clone()), expected);
+    let contact = handle(&reg, "contacts:contact");
+    assert_eq!(plan.formulas(contact), []);
+}
+
+#[test]
+fn a_formula_comes_after_the_same_row_formulas_it_reads() {
+    // Declared in reverse: `taxed` reads `amount`; `doubled` reads `half` (not stored, inlined),
+    // which reads `amount`; `total`, `scaled`, `costs` and `since` read no formula of the row.
+    let reversed = [
+        "since", "costs", "scaled", "doubled", "half", "total", "taxed", "amount",
+    ];
+    let reg = formula_registry(Some(&reversed));
+    let plan = Plan::new(&reg);
+    assert_eq!(plan.formula_errors(), []);
+    let record = handle(&reg, "calc:record");
+    let order = names(&plan, record);
+    let at = |n: &str| order.iter().position(|o| *o == n);
+    assert_eq!(order.len(), 7, "{order:?}: half is not stored");
+    assert!(at("amount") < at("taxed"), "{order:?}");
+    assert!(at("amount") < at("doubled"), "{order:?}");
+    assert_eq!(
+        order[..2],
+        ["since", "costs"],
+        "the rest keeps declaration order"
+    );
+    // The later one reads the earlier as a column of the row, which the statement inlines.
+    let amount = Expr::Col {
+        col: zn_sql::query::Col {
+            alias: Ident::new(ROOT_ALIAS).unwrap_or_else(|e| panic!("{e}")),
+            column: reg
+                .get(record)
+                .and_then(|m| m.field("amount"))
+                .and_then(|f| f.column())
+                .cloned()
+                .unwrap_or_else(|| panic!("amount column")),
+        },
+        stored: zn_sql::query::Stored::Fixed {
+            precision: 16,
+            scale: 2,
+        },
+    };
+    let taxed = &plan.formulas(record)[at("taxed").unwrap_or_default()].1;
+    let mut reads = Vec::new();
+    root_columns(
+        taxed,
+        &Ident::new(ROOT_ALIAS).unwrap_or_else(|e| panic!("{e}")),
+        &mut reads,
+    );
+    let Expr::Col { col, .. } = &amount else {
+        panic!("a column");
+    };
+    assert_eq!(reads, std::slice::from_ref(&col.column));
+}
+
+#[test]
+fn a_formula_cycle_keeps_declaration_order() {
+    let reg = formula_registry(None);
+    let record = handle(&reg, "calc:record");
+    let model = reg.get(record).unwrap_or_else(|| panic!("record"));
+    let root = Ident::new(ROOT_ALIAS).unwrap_or_else(|e| panic!("{e}"));
+    let column = |n: &str| {
+        Expr::col(zn_sql::query::Col {
+            alias: root.clone(),
+            column: model
+                .field(n)
+                .and_then(|f| f.column())
+                .cloned()
+                .unwrap_or_else(|| panic!("{n}")),
+        })
+    };
+    let cycle = vec![
+        ("amount".to_owned(), column("taxed")),
+        ("taxed".to_owned(), column("amount")),
+    ];
+    let order: Vec<String> = formula_order(model, &root, cycle)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(order, ["amount", "taxed"]);
+}
+
+#[tokio::test]
+async fn building_a_plan_with_formulas_sends_nothing() {
+    let reg = formula_registry(None);
+    let (plan, counts) = zn_sql::meter::measure(async { Plan::new(&reg) }).await;
+    assert_eq!(plan.formulas(handle(&reg, "calc:record")).len(), 7);
+    assert_eq!(counts, zn_sql::meter::Counts::default());
+}

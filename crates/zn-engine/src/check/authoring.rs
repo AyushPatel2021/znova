@@ -4,18 +4,25 @@
 //! `ZN-E235` suggesting it). Switched-off checks are checked where the registry
 //! applies them (`registry::disable`, `ZN-E232`).
 
-use super::models::{Walk, walk};
-use super::{Finding, code};
 use crate::manifest::{Arith, FieldKind, Formula, MAX_SCALE, OpNode, Records, Rounding, Scale};
 use crate::registry::{Field, Model, Registry};
 
+use super::models::{Walk, walk};
+use super::{Finding, code};
+
 pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
+    let cyclic = super::formula::cycles(reg, findings);
     for model in reg.models() {
+        let mut clean = Vec::new();
         for field in model.fields() {
             if let Some(formula) = field.compute.as_ref().and_then(|c| c.formula.as_ref()) {
-                formula_field(reg, model, field, formula, findings);
+                let on_cycle = cyclic.contains(&(model.handle(), field.name.clone()));
+                if formula_field(reg, model, field, formula, findings) && !on_cycle {
+                    clean.push((field, formula));
+                }
             }
         }
+        super::formula::model_checks(reg, model, &clean, findings);
         follow(reg, model, findings);
         for action in &model.actions {
             if action.when.is_some() && action.records == Records::NoRecords {
@@ -37,13 +44,15 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
     }
 }
 
+/// The form of one formula (`ZN-E230`, `ZN-E272`, `ZN-E273`); whether it is clean, so the scale and
+/// size checks (`check/formula.rs`) may run on it.
 fn formula_field(
     reg: &Registry,
     model: &Model,
     field: &Field,
     formula: &Formula,
     findings: &mut Vec<Finding>,
-) {
+) -> bool {
     let module = field.origin.module.as_str();
     let at = format!("{}/compute/formula", field.origin.pointer);
     let mut push = |pointer: String, message: String, fix: &str| {
@@ -80,8 +89,10 @@ fn formula_field(
         viewer: module,
         errors: Vec::new(),
         modes: Vec::new(),
+        scales: Vec::new(),
     };
     nodes.node(model, formula, &at, 0);
+    let well_formed = nodes.errors.is_empty() && nodes.scales.is_empty();
     for (pointer, message) in nodes.errors {
         push(
             pointer,
@@ -96,6 +107,13 @@ fn formula_field(
             ),
         );
     }
+    for (pointer, message) in nodes.scales {
+        findings.push(
+            Finding::error(code::FORMULA_SCALE_MAX, module, pointer, message)
+                .fix(format!("cut to a scale of at most {MAX_SCALE}")),
+        );
+    }
+    well_formed
 }
 
 /// Formulas nest at most this deep (the SDK records far less; the cap bounds the walk).
@@ -109,6 +127,8 @@ struct Nodes<'a> {
     errors: Vec<(String, String)>,
     /// A rounding `mode` on a node that cuts nothing (`ZN-E272`).
     modes: Vec<(String, String)>,
+    /// A node scale above [`MAX_SCALE`] (`ZN-E273`).
+    scales: Vec<(String, String)>,
 }
 
 impl Nodes<'_> {
@@ -122,6 +142,21 @@ impl Nodes<'_> {
         }
         match f {
             Formula::Field(n) => match walk(self.reg, model, &n.field, self.viewer) {
+                // A compute logic runs on read has no column and no formula to inline.
+                Walk::Field(found)
+                    if found
+                        .compute
+                        .as_ref()
+                        .is_some_and(|c| !c.store && c.formula.is_none()) =>
+                {
+                    self.errors.push((
+                        format!("{at}/field"),
+                        format!(
+                            "{:?} is computed by logic on read: a formula reads stored values and other formulas",
+                            n.field
+                        ),
+                    ));
+                }
                 Walk::Field(found) if numeric(&found.kind) => {}
                 Walk::Field(found) => self.errors.push((
                     format!("{at}/field"),
@@ -131,6 +166,17 @@ impl Nodes<'_> {
                         kind_name(&found.kind)
                     ),
                 )),
+                Walk::System
+                    if matches!(
+                        n.field.rsplit('.').next(),
+                        Some("created_at" | "updated_at")
+                    ) =>
+                {
+                    self.errors.push((
+                        format!("{at}/field"),
+                        format!("{:?} is a datetime system column, not a number", n.field),
+                    ));
+                }
                 Walk::System | Walk::Broken => {}
                 Walk::Bad(why) => self
                     .errors
@@ -192,7 +238,7 @@ impl Nodes<'_> {
             (Scale::None, Some(_)) => self
                 .errors
                 .push((format!("{at}/scale"), format!("{:?} takes no scale", o.op))),
-            (_, Some(s)) if s > MAX_SCALE => self.errors.push((
+            (_, Some(s)) if s > MAX_SCALE => self.scales.push((
                 format!("{at}/scale"),
                 format!("scale {s} is above {MAX_SCALE}"),
             )),

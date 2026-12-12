@@ -14,8 +14,10 @@
 #![forbid(unsafe_code)]
 
 pub mod calendar;
+pub mod decimal;
 pub mod effects;
 pub mod error;
+pub mod formula;
 pub mod json;
 pub mod load;
 pub mod plan;
