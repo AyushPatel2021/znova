@@ -111,7 +111,22 @@ export type Values = Readonly<Record<string, unknown>>;
 export type WriteOp =
   | { readonly op: "create"; readonly model: string; readonly tmp?: string; readonly values: Values }
   | { readonly op: "update"; readonly model: string; readonly id: Id; readonly values: Values }
-  | { readonly op: "delete"; readonly model: string; readonly id: Id };
+  | { readonly op: "delete"; readonly model: string; readonly id: Id }
+  /**
+   * Mail to send after commit (decisions 4 "Mail definitions"): the definition `<module>:<name>`, the
+   * record it is about, at most 50 extra addresses, an idempotency key of at most 200 characters and a
+   * not-before time in epoch milliseconds.
+   */
+  | {
+      readonly op: "send_mail";
+      readonly mail: string;
+      readonly record: Id;
+      readonly to?: readonly string[];
+      readonly cc?: readonly string[];
+      readonly bcc?: readonly string[];
+      readonly key?: string;
+      readonly at?: number;
+    };
 
 /**
  * What actions return; the host applies the writes in op order, in one savepoint, as the calling user.

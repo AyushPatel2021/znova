@@ -199,6 +199,13 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    providers for the launcher, AI + MCP). Egress is merged (#36); step 0a contract (`feat/contract-0a`, about half
    done) resumes now that the authoring contract has landed. Owner answered
    O1-O7 on 2026-11-25 (decisions 4 "Platform choices"); secrets can start with the key file.
+   Mail M0-C4 (branch `feat/mail-sdk`, WORK IN PROGRESS, handoff notes/handoff/mail-sdk.md): manifest
+   `mails`, `mailboxes`, `capabilities.timeline` roles and action `sends`; SDK `mail(...)`,
+   `mailbox(...)`, `ctx.after.mail` recorded as the `send_mail` op; zn check ZN-E300-E306 (E307
+   reserved), SDK ZN-M105-M108. Next steps recorded there: tests, examples, docs (decisions 4,
+   structure), then the PR. Mailbox writes of inbound text need the untrusted flag before any AI path
+   reads them (AI contract, E251/E307). The send_mail limits (50 extra addresses, 200-character key)
+   become operator settings when the server applies the op (N1).
 5. Authoring contract (owner, 2026-11-25; decisions 4 "Module authoring" and "Views"): merged (#40,
    c542d73; branch `feat/authoring`; handoff in notes/handoff/authoring-contract.md). Codes
    ZN-E230-E236, ZN-M047-M055, ZN-M092-M094 and ZN-H427. Built: one file per model with sections (SDK

@@ -20,6 +20,10 @@ export interface ManifestJson {
   readonly principal?: PrincipalJson;
   /** From `schedules.ts`, sorted by name. */
   readonly schedules?: readonly ScheduleJson[];
+  /** From `mail/<name>/<name>.ts`, sorted by id. */
+  readonly mails?: readonly MailJson[];
+  /** From `mailboxes.ts`, sorted by id. */
+  readonly mailboxes?: readonly MailboxJson[];
   /** Written by the build from `logic/*.ts`, never by definitions. */
   readonly logic?: LogicJson;
 }
@@ -132,7 +136,7 @@ export interface OrderTermJson {
 
 export interface CapabilitiesJson {
   readonly history?: true;
-  readonly timeline?: true;
+  readonly timeline?: TimelineJson;
   readonly search?: readonly string[];
   readonly embed?: readonly string[];
   readonly files?: true;
@@ -196,6 +200,8 @@ export interface ActionJson {
   readonly when?: FilterJson;
   /** The fields of its records the action sets, sorted; it may set no other. */
   readonly writes?: readonly string[];
+  /** The mails the action may send (`ctx.after.mail`), sorted; it may send no other. */
+  readonly sends?: readonly string[];
 }
 
 /** One argument of an action: a value of a field kind, never stored. */
@@ -249,4 +255,59 @@ export interface ScheduleJson {
   readonly model?: string;
   readonly filter?: FilterJson;
   readonly reads?: readonly string[];
+}
+
+/** `capabilities.timeline`: messages, notes and threads on each record. */
+export interface TimelineJson {
+  /** The role that may post; without it, the model's update right. */
+  readonly post?: string;
+  /** The role that sees and writes internal notes. */
+  readonly internal?: string;
+}
+
+export type MailStream = "transactional" | "campaign";
+
+/** Who a mail is from: the company's address, the caller's, or an email field of the record. */
+export type MailFromJson = "company" | "user" | { readonly path: string };
+
+/** A mail a module sends (`mail/<name>/<name>.ts`). Keys in the Rust field order. */
+export interface MailJson {
+  readonly id: string;
+  readonly label: string;
+  readonly help: string;
+  readonly model: string;
+  readonly records: "one" | "many";
+  readonly stream: MailStream;
+  readonly to: readonly string[];
+  readonly language?: string;
+  readonly company?: string;
+  /** Left out for `"company"`, the default. */
+  readonly from?: MailFromJson;
+  readonly replies?: "anyone" | "recipients";
+  readonly roles: readonly string[];
+  readonly extra?: readonly string[];
+  readonly subject: string;
+  readonly reads?: readonly string[];
+  readonly data?: string;
+  readonly list?: string;
+  readonly expires_s?: number;
+  readonly timeline?: true;
+  readonly ai: AiMode;
+}
+
+export type MailAccept = "anyone" | "known" | "aligned";
+
+/** An inbound handler (`mailboxes.ts`). */
+export interface MailboxJson {
+  readonly id: string;
+  readonly label: string;
+  readonly help: string;
+  readonly model: string;
+  readonly role: string;
+  /** Left out for `"anyone"`, the default. */
+  readonly accept?: MailAccept;
+  readonly create: string;
+  readonly reply?: string;
+  readonly acknowledge?: string;
+  readonly writes: readonly string[];
 }

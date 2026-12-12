@@ -84,6 +84,14 @@ pub async fn apply<'s>(
             WriteOp::Create { model, .. }
             | WriteOp::Update { model, .. }
             | WriteOp::Delete { model, .. } => model,
+            // Mail definitions are in the manifest; the host that queues the send comes with mail N1.
+            WriteOp::SendMail { mail, .. } => {
+                return Err(breach(
+                    o,
+                    i,
+                    format!("sends mail {mail:?}, but this server does not send mail yet"),
+                ));
+            }
         };
         let Some(model) = state.registry().model(model_id) else {
             return Err(breach(
@@ -149,6 +157,7 @@ pub async fn apply<'s>(
                 }
                 applied.deleted.push((model.id.clone(), id));
             }
+            WriteOp::SendMail { .. } => {} // refused above
         }
     }
     Ok(applied)

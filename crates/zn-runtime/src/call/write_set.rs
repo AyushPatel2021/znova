@@ -20,6 +20,14 @@ use crate::error::LogicError;
 /// The largest integer a JavaScript number holds exactly (2^53 - 1); larger ids cross as decimal text.
 const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 
+/// Most extra addresses one `send_mail` op adds, `to`, `cc` and `bcc` together (docs/decisions.md
+/// section 4 "Mail definitions"; an operator setting once the server applies the op).
+pub const MAX_MAIL_EXTRA: usize = 50;
+/// Longest idempotency key of a `send_mail` op, in characters.
+pub const MAX_MAIL_KEY: usize = 200;
+/// Longest address, in bytes (the RFC 5321 path limit less its angle brackets).
+pub const MAX_ADDRESS: usize = 254;
+
 /// Checks an action result given as JSON.
 ///
 /// # Errors
@@ -59,8 +67,119 @@ pub fn write_set_from_json(value: Value) -> Result<WriteSet, LogicError> {
         {
             labels.resolve(i, label, model, &format!("op {i}: `id`"))?;
         }
+        // The definition's model is the host's to know: here only that an earlier create made it.
+        if let WriteOp::SendMail {
+            record: IdRef::Tmp(label),
+            ..
+        } = op
+        {
+            let model = labels.by_label.get(label).map_or("", |(_, m)| m.as_str());
+            labels.resolve(i, label, model, &format!("op {i}: `record`"))?;
+        }
     }
     Ok(set)
+}
+
+/// A plausible mail address: one `@` with a local part and a dotted domain, no space, control
+/// character, angle bracket or quote, at most [`MAX_ADDRESS`] bytes. Delivery is the real test; this
+/// keeps header injection and obvious mistakes out of the op.
+#[must_use]
+pub fn is_address(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    let plain = |part: &str| {
+        !part.is_empty()
+            && part.chars().all(|c| {
+                !c.is_control()
+                    && !c.is_whitespace()
+                    && c != '\u{feff}'
+                    && !"<>\"@,;:()[]\\".contains(c)
+            })
+    };
+    s.len() <= MAX_ADDRESS
+        && plain(local)
+        && plain(domain)
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains("..")
+}
+
+/// A `send_mail` op, its `op` key already taken.
+fn send_mail(mut obj: Map<String, Value>, at: &str) -> Result<WriteOp, LogicError> {
+    let mail = text(obj.remove("mail"), &format!("{at}: `mail`"))?;
+    if !mail.contains(':') {
+        return Err(LogicError::contract(format!(
+            "{at}: `mail` must be a mail id `<module>:<name>`"
+        )));
+    }
+    let record = match obj.remove("record") {
+        Some(v) => id_ref(&v, &format!("{at}: `record`"))?,
+        None => return Err(LogicError::contract(format!("{at}: `record` is missing"))),
+    };
+    let mut list = |key: &str| -> Result<Vec<String>, LogicError> {
+        match obj.remove(key) {
+            None => Ok(Vec::new()),
+            Some(Value::Array(items)) => items
+                .into_iter()
+                .map(|v| match v {
+                    Value::String(s) if is_address(&s) => Ok(s),
+                    _ => Err(LogicError::contract(format!(
+                        "{at}: `{key}` holds an entry that is not a mail address"
+                    ))),
+                })
+                .collect(),
+            Some(_) => Err(LogicError::contract(format!(
+                "{at}: `{key}` must be a list of addresses"
+            ))),
+        }
+    };
+    let (to, cc, bcc) = (list("to")?, list("cc")?, list("bcc")?);
+    let extra = to.len() + cc.len() + bcc.len();
+    if extra > MAX_MAIL_EXTRA {
+        return Err(LogicError::contract(format!(
+            "{at}: {extra} extra addresses, over the {MAX_MAIL_EXTRA} one send may add"
+        )));
+    }
+    let key = obj
+        .remove("key")
+        .map(|k| text(Some(k), &format!("{at}: `key`")))
+        .transpose()?;
+    if let Some(k) = &key
+        && (k.trim().is_empty() || k.chars().count() > MAX_MAIL_KEY)
+    {
+        return Err(LogicError::contract(format!(
+            "{at}: `key` must be 1 to {MAX_MAIL_KEY} characters"
+        )));
+    }
+    let at_ms = match obj.remove("at") {
+        None => None,
+        Some(Value::Number(n)) => Some(
+            n.as_i64()
+                .filter(|ms| (0..=MAX_SAFE_INTEGER).contains(ms))
+                .ok_or_else(|| {
+                    LogicError::contract(format!(
+                        "{at}: `at` must be epoch milliseconds, a non-negative safe integer"
+                    ))
+                })?,
+        ),
+        Some(_) => {
+            return Err(LogicError::contract(format!(
+                "{at}: `at` must be epoch milliseconds, a non-negative safe integer"
+            )));
+        }
+    };
+    no_extra(&obj, at)?;
+    Ok(WriteOp::SendMail {
+        mail,
+        record,
+        to,
+        cc,
+        bcc,
+        key,
+        at: at_ms,
+    })
 }
 
 /// The `tmp` labels a write set declares, for resolving ids in op order.
@@ -199,6 +318,9 @@ fn write_op(value: Value, i: usize) -> Result<WriteOp, LogicError> {
     let at = format!("op {i}");
     let mut obj = object(value, &at)?;
     let kind = text(obj.remove("op"), &format!("{at}: `op`"))?;
+    if kind == "send_mail" {
+        return send_mail(obj, &at);
+    }
     let model = text(obj.remove("model"), &format!("{at}: `model`"))?;
     if !model.contains(':') {
         return Err(LogicError::contract(format!(
@@ -235,7 +357,7 @@ fn write_op(value: Value, i: usize) -> Result<WriteOp, LogicError> {
         },
         _ => {
             return Err(LogicError::contract(format!(
-                "{at}: `op` must be create, update or delete"
+                "{at}: `op` must be create, update, delete or send_mail"
             )));
         }
     };

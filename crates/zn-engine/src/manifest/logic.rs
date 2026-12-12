@@ -70,6 +70,11 @@ pub struct Action {
     /// ZN-E234), so an empty list cannot be read as "not declared" and fail open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writes: Option<Vec<String>>,
+    /// The mails the action may send (`ctx.after.mail`), sorted; it may send no other. An action that
+    /// sends has an outbound effect, so `zn check` refuses `ai: auto` on it (ZN-E305). Present it is
+    /// never empty (ZN-E304).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sends: Option<Vec<String>>,
 }
 
 /// One argument of an action: a value of a field kind, never stored. Secrets, files and many-valued

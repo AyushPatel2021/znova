@@ -19,6 +19,7 @@ import { keptByDisabled, ownerKey, requireNoDisabledReferences } from "./disable
 import { CODES, DefinitionError } from "./errors.ts";
 import { type Decisions, EMPTY_LOCK, type Lockfile, own, parseLock, reconcile } from "./lock.ts";
 import { requireDisabledFiles, requireModelFiles } from "./load.ts";
+import { requireMailFiles } from "./mail-files.ts";
 import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
 import { glue, visibleFields } from "./glue.ts";
 import { buildLimits, evaluateInSandbox, type SandboxResult } from "./sandbox.ts";
@@ -63,6 +64,7 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
   // The parent is the trust boundary: the files must exist in the real folder, not only in the copy.
   requireDisabledFiles(dir, template.name, template.disabled);
   requireModelFiles(dir, template);
+  requireMailFiles(dir, template.name, template.json.mails ?? []);
   const lockPath = join(dir, "schema.lock.json");
   const before = existsSync(lockPath) ? readFileSync(lockPath, "utf8") : undefined;
   const owners = ownerKeys(

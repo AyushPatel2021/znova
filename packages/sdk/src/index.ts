@@ -17,11 +17,17 @@ export type { AiMode, ManifestJson, RecordsMode } from "./manifest.ts";
 export { action, logic } from "./logic.ts";
 export { defineSchedule } from "./schedule.ts";
 export type { Schedule, ScheduleDef } from "./schedule.ts";
+// Mail (decisions 4 "Mail definitions"): what a module sends and the inbound handlers it offers.
+export { mail } from "./mail.ts";
+export type { Mail, MailDef } from "./mail.ts";
+export { mailbox } from "./mailbox.ts";
+export type { InboundMail, Mailbox, MailboxCtx, MailboxDef } from "./mailbox.ts";
+export type { MailAccept, MailboxJson, MailFromJson, MailJson, MailStream, TimelineJson } from "./manifest.ts";
 export type { Action, ActionDef, PrincipalOptions } from "./logic.ts";
 export type { Batch, Column, ColumnsResult, Id, Nested, Params, TextColumn, TmpRef, TypedColumn, Values, Violation, WriteOp, WriteSet } from "./logic-types.ts";
 // The authoring contract (decisions 4 "Module authoring"): one file per model with sections.
 export { model, extend } from "./define.ts";
-export type { AccessSection, ActionCtx, ActionEntry, AuthoredExtension, AuthoredModel, CallCtx, ChainFields, CheckEntry, ComputeEntry, DefaultEntry, Effect, ExtendSections, Failure, ModelSections, OpList, OpName, RuleEntry, SuggestEntry } from "./define.ts";
+export type { AccessSection, ActionCtx, ActionEntry, AfterCtx, SendOptions, AuthoredExtension, AuthoredModel, CallCtx, ChainFields, CheckEntry, ComputeEntry, DefaultEntry, Effect, ExtendSections, Failure, ModelSections, OpList, OpName, RuleEntry, SuggestEntry } from "./define.ts";
 export { FieldChain } from "./chain.ts";
 export type { Spec } from "./chain.ts";
 // Condition and Num are types only: their values are built by the recording, never with `new`.

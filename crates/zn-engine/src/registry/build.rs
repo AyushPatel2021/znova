@@ -97,6 +97,12 @@ pub(crate) fn build(
     for m in &ordered {
         b.schedules(m);
     }
+    for m in &ordered {
+        b.mails(m);
+    }
+    for m in &ordered {
+        b.mailboxes(m);
+    }
     b.reg
 }
 
