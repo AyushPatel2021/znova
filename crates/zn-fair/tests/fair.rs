@@ -127,13 +127,16 @@ async fn a_key_at_its_cap_does_not_delay_another_key() {
             true
         }));
     }
-    // The flood holds its share and has nine callers waiting.
-    for _ in 0..10_000 {
+    // The flood holds its share and has nine callers waiting. Wait by time, not by a count of
+    // yields: on a loaded runner the twelve spawned tasks may not all have queued after 10,000
+    // yields (CI saw eight waiters).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
         let s = fair.stats();
         if s.in_use == 3 && s.waiters == 9 {
             break;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
     let s = fair.stats();
     assert_eq!((s.in_use, s.waiters), (3, 9), "{s:?}");
