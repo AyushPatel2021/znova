@@ -224,7 +224,9 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
                                                  ZN_RELATED_PAGE_MAX 1000,
                                                  ZN_COMPANIES_INLINE 1000,
-                                                 ZN_CURSOR_MAX_BYTES 65536)
+                                                 ZN_CURSOR_MAX_BYTES 65536;
+                                                 writes, decisions 8 "Waves":
+                                                 ZN_LOCK_CAP 10000 (1 to 1000000))
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
 python3 tools/formula_vectors.py                 regenerate spec/vectors/formula.json (--stdout: print)
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,

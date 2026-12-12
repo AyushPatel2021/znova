@@ -555,3 +555,131 @@ fn picked_ids(q: &Select) -> Option<u64> {
 fn is_id(q: &Select, col: &Col) -> bool {
     col.alias == q.from.alias && col.column.as_str() == "id"
 }
+
+/// Most ids a [`Guard`] probe names in its verdict (`LIMIT` of each probe): enough to point at the
+/// records, bounded whatever the write's size.
+pub const GUARD_IDS: u32 = 10;
+
+/// A verdict computed in SQL: a [`Guard`] check that fails raises its SQLSTATE (class `ZN`, which
+/// Postgres never uses), so a wave needs no answer in Rust before its `COMMIT`
+/// (docs/decisions.md 8 "Waves").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Verdict {
+    /// `ZNV01`: a record is missing or unreadable (both answer the same, rule 19).
+    Missing,
+    /// `ZNV02`: a record changed since the caller read it (its version moved).
+    Version,
+    /// `ZNV03`: a record is outside the caller's scope for the operation after the write.
+    OutOfScope,
+    /// `ZNV04`: a reference names a record that is missing or unreadable.
+    Reference,
+    /// `ZNV05`: the model's check constraint at this index is broken.
+    Check(u32),
+}
+
+impl Verdict {
+    /// The SQLSTATE the check raises.
+    #[must_use]
+    pub fn sqlstate(self) -> &'static str {
+        match self {
+            Self::Missing => "ZNV01",
+            Self::Version => "ZNV02",
+            Self::OutOfScope => "ZNV03",
+            Self::Reference => "ZNV04",
+            Self::Check(_) => "ZNV05",
+        }
+    }
+
+    /// The index a [`Verdict::Check`] carries (the guard's `rule` argument), 0 for the others.
+    #[must_use]
+    pub fn rule(self) -> u32 {
+        match self {
+            Self::Check(i) => i,
+            Self::Missing | Self::Version | Self::OutOfScope | Self::Reference => 0,
+        }
+    }
+
+    /// The verdict a raised SQLSTATE names, with the `rule` it carried.
+    #[must_use]
+    pub fn from_sqlstate(sqlstate: &str, rule: u32) -> Option<Self> {
+        Some(match sqlstate {
+            "ZNV01" => Self::Missing,
+            "ZNV02" => Self::Version,
+            "ZNV03" => Self::OutOfScope,
+            "ZNV04" => Self::Reference,
+            "ZNV05" => Self::Check(rule),
+            _ => return None,
+        })
+    }
+}
+
+/// Which rows a [`Check`] looks at, and which of them fail it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Probe {
+    /// Rows of `from` among `ids` that match `fail` (on `from.alias`): rows that break a rule after
+    /// the write.
+    Rows {
+        from: TableRef,
+        ids: Vec<i64>,
+        fail: Cond,
+    },
+    /// Listed ids with no row of `from` matching `ok` (on `from.alias`): a reference to a missing or
+    /// unreadable record.
+    Absent {
+        from: TableRef,
+        ids: Vec<i64>,
+        ok: Cond,
+    },
+}
+
+/// One check of a [`Guard`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    pub verdict: Verdict,
+    /// The op of the write set this check belongs to (in the error's `DETAIL`, mapped back by the
+    /// caller).
+    pub op: u32,
+    pub rows: Probe,
+}
+
+/// One statement holding checks, evaluated left to right; the first failing check raises its
+/// [`Verdict`] with the op and at most [`GUARD_IDS`] failing ids (`ZN-S330`): ids and the op only,
+/// never values. Rendered by [`crate::render::guard`]; it calls the `zn_guard` function
+/// ([`crate::wave::framework_migrations`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Guard {
+    pub tenant: TenantId,
+    pub checks: Vec<Check>,
+}
+
+/// Locks the rows of `from` matching `rows` (on `from.alias`) in id order (`FOR NO KEY UPDATE`)
+/// and answers their ids. More than `cap` rows fail the statement in SQL (`ZN-S334`), so a wave
+/// whose `COMMIT` is already sent cannot commit past it. `cap` is at least 1 and at most the pool's
+/// [`crate::DbConfig::lock_cap`] (the server's `ZN_LOCK_CAP`); a caller with more rows hands the
+/// work to a job that walks them in keyset pages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lock {
+    pub tenant: TenantId,
+    pub from: TableRef,
+    pub rows: Cond,
+    pub cap: u32,
+}
+
+/// Removes the links of one source record of a `ref_many` link table, `(tenant_id, source,
+/// target)`, except those to `keep`, and only to targets that are rows of `of` matching `readable`
+/// (on `of.alias`, the caller's read scope of the target model): links the caller cannot see stay.
+/// One statement whatever the number of links, so writing a whole set never reads the links into
+/// the caller. `keep` is bound as one array and may be empty (every readable link goes).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeepLinks {
+    pub tenant: TenantId,
+    /// The link table and its source and target columns.
+    pub table: Ident,
+    pub source: Ident,
+    pub target: Ident,
+    pub source_id: i64,
+    pub keep: Vec<i64>,
+    /// The target model's table, and the condition a target must meet to be seen.
+    pub of: TableRef,
+    pub readable: Cond,
+}

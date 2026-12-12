@@ -22,8 +22,8 @@ pub struct Changes<'a> {
     pub values: Vec<Option<Value>>,
     /// The field of each of `columns`.
     pub fields: Vec<&'a Field>,
-    /// `ref_many` fields with their complete new target lists.
-    pub links: Vec<(&'a Field, Vec<i64>)>,
+    /// `ref_many` fields with their complete new target lists or the links added and removed.
+    pub links: Vec<(&'a Field, Links)>,
     /// Every referenced id, checked readable before the write.
     pub refs: Vec<Refs<'a>>,
     /// New child records of `children` fields, given in a create body (docs/decisions.md 2.2).
@@ -186,18 +186,9 @@ pub fn read_at<'a>(
                 out.fields.push(field);
             }
             Storage::Link(_) => {
-                let targets = if json.is_null() {
-                    Vec::new()
-                } else {
-                    ids(json, &at, MAX_IDS)?
-                };
-                out.refs.push(Refs {
-                    field,
-                    pointer: at,
-                    positions: first_positions(json, &targets),
-                    ids: targets.clone(),
-                });
-                out.links.push((field, targets));
+                let (change, refs) = links(field, json, &at, creating)?;
+                out.refs.extend(refs);
+                out.links.push((field, change));
             }
             Storage::Virtual => return Err(not_writable(at, format!("{name:?} stores nothing"))),
         }
@@ -322,6 +313,108 @@ fn first_positions(json: &Json, ids: &[i64]) -> Vec<usize> {
         .enumerate()
         .map(|(k, id)| first.get(id).copied().unwrap_or(k))
         .collect()
+}
+
+/// What a write does to one `ref_many` field's links.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Links {
+    /// The complete new list (`"tags": [1, 2]`, at most [`MAX_IDS`]): the links not in it that the
+    /// caller can read are removed, the ones it cannot read stay.
+    Set(Vec<i64>),
+    /// Links added and removed (`"tags": {"add": [3], "remove": [1]}`, each list at most
+    /// [`MAX_IDS`]); every other link stays. The form that writes a record holding more links than
+    /// one list may name, and the only safe one for a list read with `more` (cut).
+    Delta { add: Vec<i64>, remove: Vec<i64> },
+}
+
+impl Links {
+    /// The targets of a new record: a create holds only [`Links::Set`] ([`read_at`] turns an
+    /// `add` into it).
+    pub fn targets(&self) -> &[i64] {
+        debug_assert!(
+            matches!(self, Self::Set(_)),
+            "a create holds the whole set of its links, never a delta"
+        );
+        match self {
+            Self::Set(ids) | Self::Delta { add: ids, .. } => ids,
+        }
+    }
+}
+
+/// A `ref_many` value at `at`: `null` or a list of ids (the whole set), or `{"add": [...],
+/// "remove": [...]}` (a delta; on a create only `add`, which is the whole set of a new record);
+/// with the ids it names, each checked readable before the write (a link to remove too, so a
+/// write cannot probe for records out of reach).
+///
+/// # Errors
+/// `ZN-H402` a delta with another key, with neither list, naming an id in both lists, or a
+/// `remove` on a create; `ZN-H409` an id that is not one; `ZN-H412` a list above [`MAX_IDS`].
+fn links<'a>(
+    field: &'a Field,
+    json: &Json,
+    at: &str,
+    creating: bool,
+) -> Result<(Links, Vec<Refs<'a>>), ApiError> {
+    let refs = |pointer: String, list: &Json, ids: &[i64]| Refs {
+        field,
+        pointer,
+        positions: first_positions(list, ids),
+        ids: ids.to_vec(),
+    };
+    let Some(map) = json.as_object() else {
+        let targets = if json.is_null() {
+            Vec::new()
+        } else {
+            ids(json, at, MAX_IDS)?
+        };
+        let named = refs(at.to_owned(), json, &targets);
+        return Ok((Links::Set(targets), vec![named]));
+    };
+    if let Some(key) = map.keys().find(|k| !matches!(k.as_str(), "add" | "remove")) {
+        return Err(ApiError::shape(
+            format!("{at}/{}", escape(key)),
+            "a change of links holds only add and remove, each a list of record ids",
+        ));
+    }
+    let mut named = Vec::new();
+    let mut list = |key: &str| -> Result<Vec<i64>, ApiError> {
+        let Some(json) = map.get(key) else {
+            return Ok(Vec::new());
+        };
+        let pointer = format!("{at}/{key}");
+        let ids = ids(json, &pointer, MAX_IDS)?;
+        named.push(refs(pointer, json, &ids));
+        Ok(ids)
+    };
+    let (add, remove) = (list("add")?, list("remove")?);
+    if add.is_empty() && remove.is_empty() {
+        return Err(ApiError::shape(
+            at,
+            "a change of links needs add or remove, a list of record ids",
+        ));
+    }
+    if creating && !remove.is_empty() {
+        return Err(ApiError::shape(
+            format!("{at}/remove"),
+            "a new record has no links to remove",
+        ));
+    }
+    if let Some(i) = remove.iter().position(|id| add.contains(id)) {
+        let sent = map
+            .get("remove")
+            .and_then(|json| first_positions(json, &remove).get(i).copied())
+            .unwrap_or(i);
+        return Err(ApiError::shape(
+            format!("{at}/remove/{sent}"),
+            "a record is both added and removed",
+        ));
+    }
+    let change = if creating {
+        Links::Set(add)
+    } else {
+        Links::Delta { add, remove }
+    };
+    Ok((change, named))
 }
 
 #[cfg(test)]

@@ -21,10 +21,12 @@ use zn_engine::manifest::Constraint;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Storage};
 use zn_logic::{Broken, Change, Create, Effects, LogicFault, NewRow, prepare};
-use zn_sql::query::{CmpOp, Cond, Delete, DeleteLinks, Insert, Select, TableRef, Update, Value};
+use zn_sql::query::{
+    CmpOp, Cond, Delete, DeleteLinks, Insert, KeepLinks, Select, TableRef, Update, Value,
+};
 use zn_sql::{Ident, Tx};
 
-use super::changes::{self, Changes};
+use super::changes::{self, Changes, Links};
 use super::values::from_json;
 use super::{col, id_in, id_is, ident, related_scope, root, sys};
 use crate::caller::Caller;
@@ -137,7 +139,11 @@ impl<'a> Draft<'a> {
                 .zip(&changes.values)
                 .map(|(f, v)| (f.name.clone(), v.clone()))
                 .collect(),
-            links: changes.links.clone(),
+            links: changes
+                .links
+                .iter()
+                .map(|(f, change)| (*f, change.targets().to_vec()))
+                .collect(),
         }
     }
 }
@@ -269,7 +275,8 @@ impl<'a> Writer<'a> {
         }
         for (draft, &id) in drafts.iter().zip(&ids) {
             for (field, targets) in &draft.links {
-                self.set_links(model, field, id, targets).await?;
+                // A new record holds no link yet: insert only.
+                self.insert_links(model, field, id, targets).await?;
             }
         }
         self.effects
@@ -359,8 +366,8 @@ impl<'a> Writer<'a> {
             return Err(refused.unwrap_or_else(|| conflict(id)));
         }
         self.unguard(model, id);
-        for (field, targets) in &link_sets {
-            self.set_links(model, field, id, targets).await?;
+        for (field, change) in &link_sets {
+            self.change_links(model, field, id, change).await?;
         }
         if let Some(login) = login {
             zn_auth::credential::rename(self.tx, id, &login)
@@ -546,7 +553,10 @@ impl<'a> Writer<'a> {
 
     /// Makes the links of `source` for `field` that the caller can see exactly `targets`: removes the
     /// other visible ones, adds the new ones. Links to targets the caller cannot read are left alone,
-    /// since the caller never saw them and could not have meant to drop them.
+    /// since the caller never saw them and could not have meant to drop them. Never reads the
+    /// source's links into Rust: the removal is one statement under the target's read scope
+    /// ([`zn_sql::query::KeepLinks`]), and only the listed targets are looked up, so a record with
+    /// any number of links costs the same at most three statements.
     async fn set_links(
         &self,
         model: &Model,
@@ -556,32 +566,66 @@ impl<'a> Writer<'a> {
     ) -> Result<(), ApiError> {
         let mapped = |e: zn_sql::DbError| changes::db_error(&e, model, false);
         let table = link_table(field)?;
-        let (s, t): (Ident, Ident) = (ident(LINK_SOURCE)?, ident(LINK_TARGET)?);
-        let rows = self
-            .tx
-            .select(&Select {
-                tenant: self.caller.tenant(),
-                from: table.clone(),
-                columns: vec![col(&t)?],
-                filter: Cond::Cmp {
-                    col: col(&s)?,
-                    op: CmpOp::Eq,
-                    value: Value::Int(source),
-                },
-                order: vec![],
-                limit: None,
-                offset: None,
-            })
-            .await?;
-        let current: HashSet<i64> = rows.iter().filter_map(|r| int(r.first())).collect();
-        let wanted: HashSet<i64> = targets.iter().copied().collect();
         let target = field
             .target
             .ok_or_else(|| ApiError::internal(&format!("{} has no target", field.name)))?;
-        let seen: Vec<i64> = current.difference(&wanted).copied().collect();
-        let visible = self.readable(target, &seen).await?;
-        let gone: Vec<i64> = seen.into_iter().filter(|id| visible.contains(id)).collect();
-        if !gone.is_empty() {
+        // A caller who reads none of the targets sees no link, so removes none.
+        if let Some(scope) = related_scope(self.state, self.caller, target, Operation::Read)? {
+            let Some(of) = self.state.registry().get(target) else {
+                return Err(ApiError::internal("model handle from another registry"));
+            };
+            self.tx
+                .keep_links(&KeepLinks {
+                    tenant: self.caller.tenant(),
+                    table: table.table.clone(),
+                    source: ident(LINK_SOURCE)?,
+                    target: ident(LINK_TARGET)?,
+                    source_id: source,
+                    keep: targets.to_vec(),
+                    of: root(of)?,
+                    readable: scope.rows,
+                })
+                .await
+                .map_err(mapped)?;
+        }
+        self.add_links(model, field, source, targets).await
+    }
+
+    // ── `ref_many` deltas: links added and removed, the rest kept (no data caps) ──
+
+    /// Applies `change` to the links of `source` for `field`: the whole set ([`Writer::set_links`])
+    /// or a delta ([`Writer::delta_links`]).
+    async fn change_links(
+        &self,
+        model: &Model,
+        field: &Field,
+        source: i64,
+        change: &Links,
+    ) -> Result<(), ApiError> {
+        match change {
+            Links::Set(targets) => self.set_links(model, field, source, targets).await,
+            Links::Delta { add, remove } => {
+                self.delta_links(model, field, source, add, remove).await
+            }
+        }
+    }
+
+    /// Removes the links of `source` to `remove` and adds those to `add` it does not hold yet;
+    /// every other link stays, so a record keeps any number of links whatever one request lists.
+    /// Every id was checked readable before ([`super::links::check`]). At most three statements:
+    /// the delete, the links of `add` already there, the insert of the others.
+    async fn delta_links(
+        &self,
+        model: &Model,
+        field: &Field,
+        source: i64,
+        add: &[i64],
+        remove: &[i64],
+    ) -> Result<(), ApiError> {
+        let mapped = |e: zn_sql::DbError| changes::db_error(&e, model, false);
+        let table = link_table(field)?;
+        let (s, t): (Ident, Ident) = (ident(LINK_SOURCE)?, ident(LINK_TARGET)?);
+        if !remove.is_empty() {
             self.tx
                 .delete_links(&DeleteLinks {
                     tenant: self.caller.tenant(),
@@ -589,30 +633,85 @@ impl<'a> Writer<'a> {
                     source: s.clone(),
                     target: t.clone(),
                     source_id: source,
-                    target_ids: gone,
+                    target_ids: remove.to_vec(),
                 })
                 .await
                 .map_err(mapped)?;
         }
-        let new: Vec<Vec<Option<Value>>> = targets
+        self.add_links(model, field, source, add).await
+    }
+
+    /// Adds the links of `source` to those of `add` it does not hold yet: one look-up of `add`
+    /// among its links (never all of them) and one insert of the rest.
+    async fn add_links(
+        &self,
+        model: &Model,
+        field: &Field,
+        source: i64,
+        add: &[i64],
+    ) -> Result<(), ApiError> {
+        if add.is_empty() {
+            return Ok(());
+        }
+        let table = link_table(field)?;
+        let (s, t): (Ident, Ident) = (ident(LINK_SOURCE)?, ident(LINK_TARGET)?);
+        let rows = self
+            .tx
+            .select(&Select {
+                tenant: self.caller.tenant(),
+                from: table.clone(),
+                columns: vec![col(&t)?],
+                filter: Cond::And(vec![
+                    Cond::Cmp {
+                        col: col(&s)?,
+                        op: CmpOp::Eq,
+                        value: Value::Int(source),
+                    },
+                    id_in(col(&t)?, add),
+                ]),
+                order: vec![],
+                limit: None,
+                offset: None,
+            })
+            .await?;
+        let held: HashSet<i64> = rows.iter().filter_map(|r| int(r.first())).collect();
+        let new: Vec<i64> = add
             .iter()
-            .filter(|id| !current.contains(id))
+            .copied()
+            .filter(|id| !held.contains(id))
+            .collect();
+        self.insert_links(model, field, source, &new).await
+    }
+
+    /// Inserts links of `source` to `targets` (none held yet: a new record's, or the rest of an
+    /// [`Writer::add_links`]), one statement.
+    async fn insert_links(
+        &self,
+        model: &Model,
+        field: &Field,
+        source: i64,
+        targets: &[i64],
+    ) -> Result<(), ApiError> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let table = link_table(field)?;
+        let rows: Vec<Vec<Option<Value>>> = targets
+            .iter()
             .map(|id| vec![Some(Value::Int(source)), Some(Value::Int(*id))])
             .collect();
-        if !new.is_empty() {
-            self.tx
-                .insert(&Insert {
-                    tenant: self.caller.tenant(),
-                    alias: table.alias,
-                    table: table.table,
-                    columns: vec![s, t],
-                    computed: Vec::new(),
-                    rows: new,
-                    returning: vec![],
-                })
-                .await
-                .map_err(mapped)?;
-        }
+        self.tx
+            .insert(&Insert {
+                tenant: self.caller.tenant(),
+                alias: table.alias,
+                table: table.table,
+                columns: vec![ident(LINK_SOURCE)?, ident(LINK_TARGET)?],
+                computed: Vec::new(),
+                rows,
+                returning: vec![],
+            })
+            .await
+            .map_err(|e| changes::db_error(&e, model, false))?;
         Ok(())
     }
 }

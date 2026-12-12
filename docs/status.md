@@ -364,9 +364,10 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
     the new `more` shape and the route (TypeScript builder). route-limits keeps its offset cap
     (H461), now with `after` as the way past it; its keyset part and H465 are done here.
     **Required follow-ups** (data caps left, outside the record read API):
-    - `ref_many` writes are whole sets of at most `MAX_IDS` (1,000) ids (`records/changes.rs:192`,
-      `apply.rs` `set_links`), so a record with more than 1,000 links cannot be written without
-      losing links: an add/remove delta form on the write contract, owned by window 2 `waves`.
+    - Done on `feat/waves` (item 12): `ref_many` writes take a delta form, `{"add": [...],
+      "remove": [...]}` beside the whole set (decisions 3), so a record holds any number of links
+      (`tests/answers.rs`, 5,000 links). Release note (client contract, additive): a `ref_many` value
+      may be that object; the SDK client types (`packages/`) need it.
     - `/auth/me` answers every company and role of the principal (zn-auth `http.rs` `principal_json`;
       `roundtrips.rs` CELLS "Open"): page the companies (a count and a cursor, or point the client at
       a search of the company model), owned by `shares`.
@@ -393,6 +394,16 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
     `Opening` and `DbConfig::jobs`, then the due-tenant listing from #49), no PR yet; the design prototype
     (item 7, `design/desktop-prototype`). After them: the rest of item 9's briefs (`cells`, `shares`, `waves`,
     `formula-engine`, `route-limits`), the required follow-ups of item 11, and C5b.
+    `feat/waves` (W2 C4a, 2026-12-11; decisions 8 "Waves", 5 `sql-0002-guard`): zn-sql `Wave`,
+    `Db::write|open`, `Tx::send|finish` (one round trip per wave, the commit rule, `Outcome::Unknown`
+    on a lost `COMMIT`), `Guard`/`Lock` verdicts in SQL through `zn_guard` (`ZNV01`-`ZNV06`,
+    `ZN-S316`, `S317`, `S330`, `S334`; S331 and S336 released unused: S329 and S328 cover them),
+    `DbConfig::lock_cap` and the server's `ZN_LOCK_CAP`, the `sql-0002-guard` migration in the server
+    and CLI lists, and the `ref_many` delta form (item 11). Nothing in the server writes through waves
+    yet (C4d); route budgets unchanged, plus a delta case. Review of #55: whole-set link writes never read the
+    links (`zn_sql::query::KeepLinks`), one readable check per target model, the join sends nothing
+    behind a request the client could not queue, `MAX_LOCK_CAP`. Next: C4b (array writes, version verdicts, id blocks), C4c,
+    C4d; when C4d wires `Tx::recompute` into a route, its budget goes into `roundtrips.rs`.
 
 Rules and tooling (2026-11-28): CLAUDE.md rule 21 and docs/decisions.md section 12, the system design
 toolkit with a status per concept; the reviewer agent checks rules 17-21.

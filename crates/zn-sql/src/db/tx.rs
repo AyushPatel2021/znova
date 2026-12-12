@@ -27,11 +27,11 @@ use crate::render;
 /// The connection's `client_connection_check_interval` makes the server stop that statement and roll
 /// back within about a second of the connection closing.
 pub struct Tx {
-    lane: Arc<Leased>,
-    client: Option<Pooled>,
-    tenant: TenantId,
-    failed: AtomicBool,
-    _share: Share,
+    pub(super) lane: Arc<Leased>,
+    pub(super) client: Option<Pooled>,
+    pub(super) tenant: TenantId,
+    pub(super) failed: AtomicBool,
+    pub(super) _share: Share,
 }
 
 pub(super) async fn begin(
@@ -84,7 +84,7 @@ fn ended<T>(r: Result<T, DbError>) -> Result<T, DbError> {
     r.map_err(ended_error)
 }
 
-fn ended_error(e: DbError) -> DbError {
+pub(super) fn ended_error(e: DbError) -> DbError {
     match e {
         DbError::Connect(m) => DbError::Ended(m),
         DbError::Query {
@@ -108,13 +108,13 @@ const IDLE_ENDED: &str = "25P03";
 
 /// Which end a transaction is given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verb {
+pub(super) enum Verb {
     Commit,
     Rollback,
 }
 
 impl Verb {
-    fn sql(self) -> &'static str {
+    pub(super) fn sql(self) -> &'static str {
         match self {
             Self::Commit => "COMMIT",
             Self::Rollback => "ROLLBACK",
@@ -131,7 +131,7 @@ fn session_gone(closed: bool, fatal: bool, sqlstate: Option<&str>) -> bool {
 }
 
 /// [`session_gone`] for a failure of a statement sent on `client`.
-fn gone(e: &tokio_postgres::Error, client: &Client) -> bool {
+pub(super) fn gone(e: &tokio_postgres::Error, client: &Client) -> bool {
     let fatal = e
         .as_db_error()
         .is_some_and(|d| matches!(d.parsed_severity(), Some(Severity::Fatal | Severity::Panic)));
@@ -148,7 +148,7 @@ fn gone(e: &tokio_postgres::Error, client: &Client) -> bool {
 /// (a session terminated while it waited for a synchronous standby has committed locally), so its
 /// outcome is unknown (`ZN-S329`) unless the server ended the session while it sat idle in the
 /// transaction (`25P03`), before the `COMMIT` was read.
-fn finish_failed(verb: Verb, sqlstate: Option<&str>, e: DbError, gone: bool) -> DbError {
+pub(super) fn finish_failed(verb: Verb, sqlstate: Option<&str>, e: DbError, gone: bool) -> DbError {
     if !gone {
         return e;
     }
@@ -185,7 +185,8 @@ impl Tx {
         if self.failed.load(Ordering::Acquire) {
             return Err(aborted());
         }
-        // `client` is `None` only inside `finish` and `drop`, which consume the transaction.
+        // `client` is `None` only once the transaction ended (`end`, a wave's `finish`) or in
+        // `drop`.
         self.client.as_deref().ok_or_else(aborted)
     }
 
@@ -272,19 +273,19 @@ impl Tx {
     /// that a `COMMIT` was sent, so its deadline answers "outcome unknown" instead of "stopped".
     pub async fn commit(mut self) -> Result<(), DbError> {
         if self.failed.load(Ordering::Acquire) {
-            self.finish(Verb::Rollback).await?;
+            self.end(Verb::Rollback).await?;
             return Err(aborted());
         }
         let _ = WATCH.try_with(|w| w.sent.store(true, Ordering::Release));
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return self.finish(Verb::Commit).await;
+            return self.end(Verb::Commit).await;
         };
         let (answer, answered) = tokio::sync::oneshot::channel();
         // The meter counts per task: the COMMIT is counted here, on the caller's task, until its
         // answer is in (the spawned task's own count goes nowhere).
         let _sent = meter::send(1);
         runtime.spawn(async move {
-            let outcome = self.finish(Verb::Commit).await;
+            let outcome = self.end(Verb::Commit).await;
             // The caller was cancelled before the answer: only the log sees the outcome.
             match answer.send(outcome) {
                 Ok(()) => {}
@@ -307,7 +308,7 @@ impl Tx {
     /// # Errors
     /// `ZN-S321` when the server cannot be told; the connection is then closed, which also rolls back.
     pub async fn rollback(mut self) -> Result<(), DbError> {
-        self.finish(Verb::Rollback).await
+        self.end(Verb::Rollback).await
     }
 
     /// Ends the transaction and returns the connection to the idle list, or closes it when the
@@ -315,7 +316,7 @@ impl Tx {
     /// never "nothing committed": a client repeating it could create a record twice. Requests
     /// carry no idempotency key yet (notes/handoff/owner-questions.md, question 4), so the caller
     /// reads before it repeats.
-    async fn finish(&mut self, verb: Verb) -> Result<(), DbError> {
+    async fn end(&mut self, verb: Verb) -> Result<(), DbError> {
         let Some(client) = self.client.take() else {
             return Ok(());
         };
@@ -382,7 +383,7 @@ impl Drop for Tx {
     }
 }
 
-fn aborted() -> DbError {
+pub(super) fn aborted() -> DbError {
     DbError::Query {
         sqlstate: Some("25P02".to_owned()),
         constraint: None,
@@ -392,13 +393,13 @@ fn aborted() -> DbError {
 
 /// Marks the transaction failed unless the statement it guards completes successfully: an error, or
 /// the future being dropped mid-flight, leaves the flag set. The flag only ever goes false to true.
-struct Pending<'a> {
+pub(super) struct Pending<'a> {
     failed: &'a AtomicBool,
     armed: bool,
 }
 
 impl<'a> Pending<'a> {
-    fn arm(failed: &'a AtomicBool) -> Self {
+    pub(super) fn arm(failed: &'a AtomicBool) -> Self {
         Self {
             failed,
             armed: true,
@@ -406,7 +407,7 @@ impl<'a> Pending<'a> {
     }
 
     /// The statement finished; `ok` says whether it succeeded.
-    fn settle(mut self, ok: bool) {
+    pub(super) fn settle(mut self, ok: bool) {
         self.armed = !ok;
     }
 }
@@ -421,7 +422,7 @@ impl Drop for Pending<'_> {
 
 /// The rows of a numbered insert ([`render::INSERT_ORDER`] first) in the order of their numbers,
 /// without the number: exactly one row per number from 1 to `count`.
-fn in_insert_order(rows: Vec<Row>, count: usize) -> Result<Vec<Row>, DbError> {
+pub(super) fn in_insert_order(rows: Vec<Row>, count: usize) -> Result<Vec<Row>, DbError> {
     let unmatched = |what: &str| {
         DbError::Decode(format!(
             "an insert of {count} rows returned {what}, so its rows cannot be matched to the \
@@ -475,6 +476,12 @@ impl CommitWatch {
     pub fn sent(&self) -> bool {
         self.sent.load(Ordering::Acquire)
     }
+}
+
+/// Tells the [`CommitWatch`] the caller runs under (if any) that a `COMMIT` is being sent: a wave
+/// ending in `COMMIT` sends it with its statements.
+pub(super) fn commit_sent() {
+    let _ = WATCH.try_with(|w| w.sent.store(true, Ordering::Release));
 }
 
 #[cfg(test)]

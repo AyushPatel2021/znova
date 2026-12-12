@@ -782,7 +782,7 @@ impl Tx {
 }
 
 /// The ids a [`Recompute`] returns, one per row.
-fn returned_ids(rows: &[Row]) -> Result<Vec<i64>, DbError> {
+pub(crate) fn returned_ids(rows: &[Row]) -> Result<Vec<i64>, DbError> {
     rows.iter()
         .map(|r| match r.as_slice() {
             [Some(Value::Int(id))] => Ok(*id),
@@ -795,3 +795,17 @@ fn returned_ids(rows: &[Row]) -> Result<Vec<i64>, DbError> {
 
 #[cfg(test)]
 mod tests;
+
+// Appended: a wave's verdicts and locks (C4a).
+mod guard;
+pub use guard::{guard, keep_links, lock};
+
+impl Tx {
+    /// Runs a [`crate::query::KeepLinks`] ([`keep_links`]); returns how many links it removed.
+    ///
+    /// # Errors
+    /// As [`Tx::select`].
+    pub async fn keep_links(&self, q: &crate::query::KeepLinks) -> Result<u64, DbError> {
+        self.count(q.tenant, keep_links(q)).await
+    }
+}

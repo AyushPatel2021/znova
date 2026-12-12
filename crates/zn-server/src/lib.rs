@@ -251,6 +251,8 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
             .map_err(|e| StartError::Migrate(migrate::MigrateError::Build(e.to_string())))?,
         zn_sql::across::framework_migrations(&config.app_role, &config.across_role)
             .map_err(|e| StartError::Migrate(migrate::MigrateError::Build(e.to_string())))?,
+        zn_sql::wave::framework_migrations(&config.app_role)
+            .map_err(|e| StartError::Migrate(migrate::MigrateError::Build(e.to_string())))?,
     ];
     let applied = migrate::run(&config.admin_database_url, &lists)
         .await

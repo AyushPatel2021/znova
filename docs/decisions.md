@@ -774,9 +774,25 @@ only wake a worker sooner.
     before the cursor to after it is returned twice. A consistent full walk (an export) reads one
     snapshot in one job.
   - Lists cut on one record (`GET .../records/{id}`, a write's answer) hold at least `MAX_IDS`
-    (1,000) related rows even when `ZN_RELATED_PAGE_MAX` is lower, until the `ref_many` write takes a
-    delta form (window 2 `waves`): a list read whole can then be written back whole. A list named in
-    `more` was cut: never write it back as the whole set, that would drop the rest.
+    (1,000) related rows even when `ZN_RELATED_PAGE_MAX` is lower, so a list read whole can be
+    written back whole. A list named in `more` was cut: never write it back as the whole set, that
+    would drop the rest; change it with the delta form instead.
+  - `ref_many` writes (2026-12-11, `waves`): a value is the whole set (`"tags": [1, 2]`, at most
+    `MAX_IDS` ids; links the caller can read and did not list are removed) or a delta (`"tags":
+    {"add": [3], "remove": [1]}`, each list at most `MAX_IDS`; every other link stays), so a record
+    holds any number of links, written a thousand at a time (`tests/answers.rs`: 5,000 links). On a
+    create `add` is the whole set and `remove` is refused; an id in both lists, another key or neither
+    list is `400 ZN-H402` at its pointer; every id of both lists is checked readable first (`422
+    ZN-H411`, one statement per target model for every id the write names of it), so removing
+    cannot probe for records either. Neither form ever reads a record's links into the server
+    (review of #55): a delta is the delete of `remove`, the look-up of `add` among the links and the
+    insert of the rest; a whole set is one `DELETE` of the unlisted links whose target the caller
+    can read (`zn_sql::query::KeepLinks`, an `EXISTS` under the target's read scope, over the
+    `(tenant_id, source)` key), the same look-up and insert, so its statements do not grow with the
+    links held (11 for a `PATCH` over 4,990 links or 1,000, `tests/answers.rs`); a create inserts
+    only. The worst delta (`roundtrips.rs`) is 11 statements. The look-up goes once `INSERT ... ON
+    CONFLICT DO NOTHING` can be built, which waits for C4b's array writes (the query model has no
+    conflict clause today). Logic write sets keep the whole-set form (they carry no `MAX_IDS` cap).
   - The cursor (`records/cursor.rs`): base64url of `{"m": model, "f": related field or null, "o":
     sort fields with `-` for descending, "k": the last row's keys in the record API's JSON form, or
     null to start}`. It is not signed, on purpose: the caller's scope and filter apply to every page
@@ -1560,6 +1576,12 @@ only wake a worker sooner.
       what the contract retires). When only a new release can fix the held tenants' data, the owner
       deletes their `zn_tenant_hold` rows by hand and deploys it; the run then retries them against
       it (follow-up: an explicit command).
+- **`sql-0002-guard`** (owner approved, 2026-12-05, NQ 1; built 2026-12-11): zn-sql's second framework
+  migration (`zn_sql::wave::framework_migrations`, after `sql-0001-across` in the server's and the
+  CLI's lists) creates `zn_guard(int8[], text, int4, int4)`, the function a wave's verdicts and locks
+  raise through (section 8 "Waves"), on `DdlOp::Function` as `SECURITY INVOKER` plpgsql with the fixed
+  search path, `EXECUTE` revoked from `PUBLIC` and granted to the application role only. Risk R0 (a new
+  function, nothing to backfill or contract). The next zn-sql migration is `sql-0003-request-keys`.
 
 ## 6. AI
 
@@ -2367,6 +2389,54 @@ owner and control passwords' SCRAM exchange and every row in clear text.
     uses the tenant move tool fed from a restored copy; a restore drill runs in CI on a small fixture
     (restore, start, read, write, consumers resume); file bytes are restored before metadata and the key
     file is backed up apart.
+- **Waves** (2026-12-11, contract C4a; notes/handoff/contracts-next.md 4.2; built in zn-sql, the server
+  switches to them in C4d). A write is statements sent together without waiting (`zn_sql::Wave`, items by
+  position, `db/wave.rs`): `Db::write` sends `BEGIN` with the tenant and the `Opening`, every statement and
+  `COMMIT` (or `ROLLBACK`, a dry run) in one round trip whatever the length; `Db::open` keeps the
+  transaction open for `Tx::send` and `Tx::finish` (one round trip each, the 2-round-trip path when the
+  sandbox needs answers first). At most `MAX_WAVE_ITEMS` (64) statements per wave (`ZN-S316`), every item
+  rendered and checked (tenant, answer budget, lock cap) before anything is sent.
+  - *The commit rule.* A write committed only if every statement and the `COMMIT` succeeded: a `COMMIT` in
+    an aborted transaction answers `ROLLBACK` without an error, so the first failure decides and later
+    statements (`25P02`) are not reported (`WaveError { at, error, outcome }`). `Outcome::RolledBack` when a
+    statement got a server answer before the end (the transaction was aborted there) or the end refused;
+    `Unknown` (`ZN-S329`, reused: it already means "lost after `COMMIT` was sent") when the connection was
+    lost with the `COMMIT` sent and no server answer said otherwise; `Committed` when everything succeeded
+    but an answer could not be decoded (`ZN-S322`, a bug, the write is saved). A connection seen closed
+    before sending sends nothing (`ZN-S320`); a pooled writer whose session is gone at `BEGIN` (answered,
+    so nothing ran) is replaced and the wave sent once more. A request the client cannot queue (it
+    fails on its first poll, with no server answer) stops the join from sending anything behind it,
+    above all the `COMMIT`; the connection then closes, which rolls back the part already sent
+    (review of #55; unit-tested on the join with fake requests). A failed wave aborts the transaction
+    for every later wave: `Tx::send` answers `25P02` with nothing sent and `Tx::finish` rolls back
+    (tested). A dropped wave future marks the transaction failed and the dropped `Tx` closes its
+    connection (the backend stops within its client check, tested under 1.5 s).
+  - *Verdicts in SQL.* Checks Rust does not need before `COMMIT` are a `Guard`: one `SELECT` calling
+    `zn_guard(bad int8[], verdict text, op int4, rule int4)` once per check, left to right, each probe an
+    `ARRAY(... LIMIT 10)` of failing ids (`Probe::Rows`: listed rows matching `fail`; `Probe::Absent`:
+    listed ids with no row matching `ok`). A failing check raises `ZNV01`-`ZNV05` (missing, version, out
+    of scope, reference, check `rule`), decoded to `DbError::Verdict { verdict, op, ids }` (`ZN-S330`): ids
+    and the op only, never values. Class `ZN` is outside every class Postgres uses, and `zn_guard`
+    refuses any verdict not of ours, so it cannot fake a serialization failure or a terminated session.
+    The fourth argument (not in the first sketch) carries a check's index back, and a lock's cap.
+  - *Locks.* `Lock` takes the rows of a condition `FOR NO KEY UPDATE` in id order (`ORDER BY id` below the
+    lock, so two writers on overlapping rows queue instead of deadlocking: 200 crossing rounds, no
+    `40P01`) and answers their ids. Its cap is checked in SQL: the statement locks `cap + 1` rows and a
+    row past the cap raises `ZNV06` (`ZN-S334`), because a check in Rust would come after the pipelined
+    `COMMIT`. The cap is at most the pool's `DbConfig::lock_cap`, the operator setting `ZN_LOCK_CAP`
+    (10,000 by default, 1 to `MAX_LOCK_CAP` 1,000,000, checked by `DbConfig::check`; a lock asking
+    more than the pool's cap is `ZN-S334` before sending). It protects one statement,
+    never the data: a write over more rows than the cap hands the work to a job that walks them in keyset
+    pages (the fan-out job of section 4), each page its own wave.
+  - *Prepared texts wait for C4b.* Write texts still change with the row count (one `VALUES` row per
+    record), so preparing them per writer would only churn the cache; C4b binds arrays and makes the text
+    stable, then point-shaped writes are prepared like the readers'.
+  - *The request key's seam.* Positions are the seam for whatever must run first or last in a write: an
+    `Idempotency-Key` claim is the item pushed first and its finish the last before `End::Commit`
+    (notes/handoff/idempotency-design.md); the wave needs nothing more for it.
+  - Round trips: `Db::write` 1 whatever the wave's length (a 12-statement wave is 15 statements, 1 round
+    trip, `tests/wave.rs`), `Db::open` + `Tx::send` + `Tx::finish` 3. `Db::waves()` counts waves,
+    statements, commits, failures, verdicts and unknown outcomes per pool (rule 20).
 
 ## 9. Repository
 
@@ -2460,7 +2530,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Replication | a server dies and data must survive | Postgres streaming replication and point-in-time recovery; files replicated by the object store; restore tested. Added (audit 3 R2, C3): per-tenant restore through the tenant move tool fed from a restored copy, a restore epoch that makes projections rebuild, and a restore drill in CI (section 8) | planned (operations) |
 | Leader election | pick one leader among servers | Postgres advisory locks: migrations (control/migrator.rs), schedule ticks per tenant (zn-jobs schedule.rs), install apply | built |
 | CAP theorem | the network splits: consistent or available | business data chooses consistency (a partitioned primary refuses writes); availability from replicas and the client cache, never conflicting writes | design rule |
-| SQL transactions | money and strict consistency | every write set is one transaction with version checks (ZN-H415, records/apply.rs); exact decimals (zn-sql) | built |
+| SQL transactions | money and strict consistency | every write set is one transaction with version checks (ZN-H415, records/apply.rs); exact decimals (zn-sql); waves (C4a, `zn_sql::Wave`, section 8 "Waves"): a write is one pipelined transaction, `BEGIN` to `COMMIT` in one round trip, verdicts computed in SQL by `zn_guard` so the commit rule holds without an answer in Rust, row locks in id order; the server moves onto them in C4d | built (waves in zn-sql; server in C4d) |
 | NoSQL | huge scale, flexible schema | not a store of facts (rule 6); flexible parts are typed `json` fields; projections (search, vectors, caches) may use other engines | design rule |
 | Saga pattern | one transaction across many services | a chain of jobs with the outbox and compensating steps, each idempotent, state in Postgres | planned (needs the outbox) |
 | Object storage | images, video, large files | S3-compatible storage through `zn-egress` (Operator destination); Postgres keeps metadata and access | planned (the files work) |

@@ -83,6 +83,13 @@ pub const WRITE_IDLE: Duration = Duration::from_secs(15);
 /// Request writers' transaction backstop for a leaked `Tx`: above the request deadline, so a live
 /// request is never ended by it.
 pub const WRITE_TRANSACTION: Duration = Duration::from_secs(12);
+/// Most rows one wave `Lock` locks by default ([`DbConfig::lock_cap`], the server's
+/// `ZN_LOCK_CAP`): the synchronous fan-out bound of docs/decisions.md 4; more goes to a job.
+pub const LOCK_CAP: u32 = 10_000;
+/// The largest [`DbConfig::lock_cap`]: a hundred times the default. Each locked row is marked in its
+/// tuple, not held in memory, but one statement locking more holds other writers back for longer
+/// than a request lasts.
+pub const MAX_LOCK_CAP: u32 = 1_000_000;
 /// How often a backend checks that its client is still there, on request lanes.
 pub const CLIENT_CHECK: Duration = Duration::from_secs(1);
 /// The request lanes' connection wait.
@@ -331,6 +338,7 @@ impl DbConfig {
                 per_tenant: Waits::share(4),
             },
             answer_cells: MAX_ANSWER_CELLS,
+            lock_cap: LOCK_CAP,
         }
     }
 
@@ -351,6 +359,7 @@ impl DbConfig {
                 per_tenant: Waits::share(writers),
             },
             answer_cells: MAX_ANSWER_CELLS,
+            lock_cap: LOCK_CAP,
         }
     }
 
@@ -371,6 +380,7 @@ impl DbConfig {
                 per_tenant: Waits::share(2),
             },
             answer_cells: MAX_ANSWER_CELLS,
+            lock_cap: LOCK_CAP,
         }
     }
 
@@ -425,6 +435,12 @@ impl DbConfig {
             return Err(DbError::Limits(
                 "answer_cells of 0: an answer must hold at least one value".to_owned(),
             ));
+        }
+        if self.lock_cap == 0 || self.lock_cap > MAX_LOCK_CAP {
+            return Err(DbError::Limits(format!(
+                "lock_cap of {}: a wave's lock takes 1 to {MAX_LOCK_CAP} rows",
+                self.lock_cap
+            )));
         }
         Ok(())
     }
@@ -851,6 +867,13 @@ mod tests {
         assert_eq!(DbConfig::jobs("host=h", 1).check(), Ok(()));
         // The answer budget: one value is the least, the default is the query model's.
         refused(&with(&|c| c.answer_cells = 0), "answer_cells of 0");
+        refused(&with(&|c| c.lock_cap = 0), "lock_cap of 0");
+        refused(
+            &with(&|c| c.lock_cap = MAX_LOCK_CAP + 1),
+            "lock_cap of 1000001",
+        );
+        assert_eq!(with(&|c| c.lock_cap = MAX_LOCK_CAP).check(), Ok(()));
+        assert_eq!(with(&|c| c.lock_cap = 1).check(), Ok(()));
         assert_eq!(with(&|c| c.answer_cells = 1).check(), Ok(()));
         assert_eq!(
             DbConfig::install("host=h").answer_cells,

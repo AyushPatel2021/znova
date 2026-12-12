@@ -109,6 +109,10 @@ pub struct Config {
     /// most values one read answer holds; pages are
     /// cut to it and continue with a cursor (docs/decisions.md section 3 "No data caps").
     pub answer_cells: u64,
+    /// `ZN_LOCK_CAP` (10,000, 1 to [`MAX_LOCK_CAP_SETTING`] 1,000,000): most rows one write locks
+    /// in one statement (a wave's `Lock`, `zn_sql::DbConfig::lock_cap`); a write over more rows
+    /// hands the work to a job that walks them in pages (docs/decisions.md section 8 "Waves").
+    pub lock_cap: u32,
     /// `ZN_PAGE_MAX` (10,000, 1 to 10,000): most rows or groups of one page, a larger `limit` gets
     /// a full page and `next`; `ZN_RELATED_PAGE_MAX` (1,000, 0 to 10,000): most related rows per list
     /// in one answer, a longer list continues through `more`; `ZN_COMPANIES_INLINE` (1,000, 0 to
@@ -155,6 +159,7 @@ impl fmt::Debug for Config {
             .field("jobs_due_page", &self.jobs_due_page)
             .field("jobs_visit", &self.jobs_visit)
             .field("answer_cells", &self.answer_cells)
+            .field("lock_cap", &self.lock_cap)
             .field("reads", &self.reads)
             .field("across_role", &self.across_role)
             .finish()
@@ -269,6 +274,7 @@ impl Config {
                 MAX_VISIT_MS,
             )?),
             answer_cells: answer_cells(&get)?,
+            lock_cap: lock_cap(&get)?,
             reads: read_settings(&get)?,
             across_role,
             listen,
@@ -324,13 +330,16 @@ impl Config {
             per_tenant: self.per_tenant,
         };
         db.answer_cells = self.answer_cells;
+        db.lock_cap = self.lock_cap;
         db
     }
 
     /// The job worker's own pool: one reader and `ZN_JOBS_WRITERS` job writers.
     #[must_use]
     pub fn job_pool(&self) -> DbConfig {
-        DbConfig::jobs(self.database_url.clone(), self.jobs_writers)
+        let mut db = DbConfig::jobs(self.database_url.clone(), self.jobs_writers);
+        db.lock_cap = self.lock_cap;
+        db
     }
 
     /// The install executor's data pool at startup.
@@ -479,6 +488,22 @@ fn roles(
         ));
     }
     Ok((app_role, control_role, across_role))
+}
+
+/// Largest `ZN_LOCK_CAP`: a hundred times the default. Each locked row is marked in its tuple, not
+/// held in memory, but one statement locking more stops other writers for longer than a request.
+pub const MAX_LOCK_CAP_SETTING: u64 = 1_000_000;
+
+/// `ZN_LOCK_CAP`.
+fn lock_cap(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
+    let n = number(
+        get,
+        "ZN_LOCK_CAP",
+        u64::from(zn_sql::db::LOCK_CAP),
+        1,
+        MAX_LOCK_CAP_SETTING,
+    )?;
+    u32::try_from(n).map_err(|_| err("ZN_LOCK_CAP", "too large"))
 }
 
 #[cfg(test)]
@@ -856,6 +881,29 @@ mod tests {
                     .as_ref()
                     .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
                 "{var}={value}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_lock_cap_is_a_setting_for_both_pools_within_its_range() {
+        let caps = |vars: &[(&'static str, &'static str)]| {
+            with(vars)
+                .map(|c| (c.lock_cap, c.request_pool().lock_cap, c.job_pool().lock_cap))
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(caps(&[]), Ok((10_000, 10_000, 10_000)));
+        assert_eq!(MAX_LOCK_CAP_SETTING, u64::from(zn_sql::db::MAX_LOCK_CAP));
+        assert_eq!(caps(&[("ZN_LOCK_CAP", "1")]), Ok((1, 1, 1)));
+        assert_eq!(
+            caps(&[("ZN_LOCK_CAP", "1000000")]),
+            Ok((1_000_000, 1_000_000, 1_000_000))
+        );
+        for refused in ["0", "1000001", "many"] {
+            let got = caps(&[("ZN_LOCK_CAP", refused)]);
+            assert!(
+                got.as_ref().is_err_and(|e| e.contains("ZN_LOCK_CAP")),
+                "{refused}: {got:?}"
             );
         }
     }

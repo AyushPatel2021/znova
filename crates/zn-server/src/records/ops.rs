@@ -19,7 +19,7 @@ use zn_runtime::{IdRef, Labels, LogicCode, LogicError, WriteOp, WriteSet};
 use zn_sql::query::Value;
 
 use super::apply::{Writer, fault};
-use super::changes::Changes;
+use super::changes::{Changes, Links};
 use super::fields::SYSTEM;
 use super::scope;
 use crate::error::ApiError;
@@ -255,7 +255,7 @@ impl Op<'_> {
                         }
                     }
                     readable(w, field, &stored).await?;
-                    out.links.push((field, ids));
+                    out.links.push((field, Links::Set(ids)));
                 }
                 _ => return Err(self.breach(format!("{name}: cannot be written"))),
             }

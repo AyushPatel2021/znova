@@ -591,3 +591,118 @@ fn one_record_too_wide_for_one_answer_is_refused_before_sending() -> Result {
         Ok(())
     })?
 }
+
+/// A `ref_many` written as a delta (`{"add": [...], "remove": [...]}`) keeps every link it does not
+/// name: a record reaches 5,000 links in requests of at most 1,000 ids each, loses exactly the ones
+/// removed, and keeps them all through a write of another field. The whole-set form stays at most
+/// 1,000 ids.
+#[test]
+fn a_record_holds_any_number_of_links_written_as_deltas() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let id = s
+            .create(ACME, USER, "demo:item", &json!({ "title": "Linked" }))
+            .await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO demo_tag (tenant_id, name)
+               SELECT {t}, 'link ' || g FROM generate_series(1, 5000) AS g"
+        ))
+        .await?;
+        let body = json!({ "fields": ["name"], "limit": 10_000 });
+        let (tags, _) = walk(&s, USER, "demo:tag", "search", &body).await?;
+        let tags: Vec<i64> = tags.into_iter().take(5000).collect();
+        assert_eq!(tags.len(), 5000);
+        for chunk in tags.chunks(1000) {
+            let (status, answer) =
+                patch_values(&s, id, json!({ "tags": { "add": chunk } })).await?;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
+        let all: BTreeSet<i64> = tags.iter().copied().collect();
+        let held: BTreeSet<i64> = links_of(&s, id).await?.into_iter().collect();
+        assert_eq!(held, all);
+        // Adding links already held changes nothing; removing ten keeps the other 4,990.
+        let removed: BTreeSet<i64> = tags[100..110].iter().copied().collect();
+        let body = json!({
+            "version": version_of(&s, id).await?,
+            "values": { "tags": { "add": &tags[..5], "remove": &tags[100..110] } },
+        });
+        let (answer, sent) = measure(s.patch(ACME, USER, "demo:item", id, &body)).await;
+        let (status, answer) = answer?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        // Rule 17: what an update of one field sends (7, as `PATCH` in roundtrips.rs) plus one
+        // readable check over add and remove, the delete and the links of `add` held (no insert).
+        Budget {
+            statements: 10,
+            round_trips: 9,
+        }
+        .check("a link delta", sent)?;
+        let want: BTreeSet<i64> = all.difference(&removed).copied().collect();
+        let held: BTreeSet<i64> = links_of(&s, id).await?.into_iter().collect();
+        assert_eq!((held.len(), &held), (4990, &want));
+        // A write of another field leaves every link alone.
+        let (status, answer) = patch_values(&s, id, json!({ "title": "Still linked" })).await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(links_of(&s, id).await?.len(), 4990);
+        // The whole set stays at most 1,000 ids, refused above (nothing written).
+        let (status, answer) = patch_values(&s, id, json!({ "tags": &tags[..1001] })).await?;
+        assert_eq!(
+            err(&(status, answer)),
+            (StatusCode::BAD_REQUEST, "ZN-H412", Some("/values/tags"))
+        );
+        assert_eq!(links_of(&s, id).await?.len(), 4990);
+        // A whole set never reads the record's links into the server: replacing 4,990 links by
+        // 1,000 (ten of them new) and then those by 15 (five new) send the same statements, one
+        // removal, one look-up of the listed ids, one insert, whatever the record holds.
+        let whole = |ids: Vec<i64>| {
+            let s = &s;
+            async move {
+                let body =
+                    json!({ "version": version_of(s, id).await?, "values": { "tags": &ids } });
+                let (answer, sent) = measure(s.patch(ACME, USER, "demo:item", id, &body)).await;
+                let (status, answer) = answer?;
+                if status != StatusCode::OK {
+                    return Err(format!("whole set: {status} {answer}").into());
+                }
+                Ok::<_, Box<dyn std::error::Error>>(sent)
+            }
+        };
+        let big = whole(tags[..1000].to_vec()).await?;
+        let few: Vec<i64> = tags[..10]
+            .iter()
+            .chain(&tags[4000..4005])
+            .copied()
+            .collect();
+        let small = whole(few.clone()).await?;
+        // The update's seven, the readable check, the removal, the look-up, the insert.
+        let budget = Budget {
+            statements: 11,
+            round_trips: 10,
+        };
+        budget.check("a whole set of 1,000 over 4,990 links", big)?;
+        budget.check("a whole set of 15 over 1,000 links", small)?;
+        let held: BTreeSet<i64> = links_of(&s, id).await?.into_iter().collect();
+        assert_eq!(held, few.into_iter().collect::<BTreeSet<i64>>());
+        Ok(())
+    })?
+}
+
+/// Every tag `id` links to, walked to the end.
+async fn links_of(s: &Server, id: i64) -> Result<Vec<i64>> {
+    show_more(s, id, "tags", None, &json!({ "limit": 10_000 })).await
+}
+
+/// `PATCH` item `id` with `values`, at the version it has now.
+async fn patch_values(s: &Server, id: i64, values: Json) -> Result<(StatusCode, Json)> {
+    let body = json!({ "version": version_of(s, id).await?, "values": values });
+    s.patch(ACME, USER, "demo:item", id, &body).await
+}
+
+/// The version item `id` has now.
+async fn version_of(s: &Server, id: i64) -> Result<Json> {
+    let (status, one) = s.get(ACME, USER, "demo:item", id).await?;
+    if status != StatusCode::OK {
+        return Err(format!("read {id}: {status} {one}").into());
+    }
+    Ok(one["record"]["version"].clone())
+}

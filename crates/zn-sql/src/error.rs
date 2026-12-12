@@ -5,7 +5,7 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::db::Lane;
-use crate::query::Agg;
+use crate::query::{Agg, Verdict};
 
 /// A query model value that cannot be rendered. Every one of these is a bug in the caller (the engine
 /// built an impossible statement), never a user input problem.
@@ -43,6 +43,9 @@ pub enum RenderError {
     /// `ZN-S313`: a formula decimal literal is not in canonical form. The literal is a bound value,
     /// so it is never quoted.
     MalformedDecimal,
+    /// `ZN-S317`: a [`crate::query::Guard`] or [`crate::query::Lock`] that cannot be rendered
+    /// (`why` says how: no check, a probe without ids, a lock cap of 0).
+    Guard(&'static str),
 }
 
 impl RenderError {
@@ -62,6 +65,7 @@ impl RenderError {
             Self::ExprTooLarge { .. } => "ZN-S311",
             Self::ComputedMisuse { .. } => "ZN-S312",
             Self::MalformedDecimal => "ZN-S313",
+            Self::Guard(_) => "ZN-S317",
         }
     }
 }
@@ -93,6 +97,7 @@ impl fmt::Display for RenderError {
             Self::MalformedDecimal => f.write_str(
                 "a formula literal is not a canonical decimal (-?(0|[1-9][0-9]*)(.[0-9]+)?)",
             ),
+            Self::Guard(why) => write!(f, "a guard or lock is malformed: {why}"),
         }
     }
 }
@@ -159,6 +164,22 @@ pub enum DbError {
         min: u32,
         max: u32,
     },
+    /// `ZN-S316`: a wave used wrongly (`what` says how: no statement to send, more than
+    /// [`crate::db::MAX_WAVE_ITEMS`]); refused before anything is sent.
+    Wave(String),
+    /// `ZN-S330`: a [`crate::query::Guard`] check failed in SQL: its verdict, the op it belongs
+    /// to and at most [`crate::query::GUARD_IDS`] failing ids (ids only, never values).
+    Verdict {
+        verdict: Verdict,
+        op: u32,
+        ids: Vec<i64>,
+    },
+    /// `ZN-S334`: a [`crate::query::Lock`] matched more rows than its `cap`; the statement failed in
+    /// SQL, so its wave did not commit. The work belongs in a job.
+    LockCap { cap: u32 },
+    /// `ZN-S334`: a [`crate::query::Lock`] asks a `cap` above the pool's
+    /// [`crate::DbConfig::lock_cap`]; refused before anything is sent.
+    LockCapSetting { asked: u32, max: u32 },
 }
 
 impl DbError {
@@ -179,6 +200,9 @@ impl DbError {
             Self::CommitUnknown(_) => "ZN-S329",
             Self::AnswerCells { .. } => "ZN-S332",
             Self::Listing { .. } => "ZN-S390",
+            Self::Wave(_) => "ZN-S316",
+            Self::Verdict { .. } => "ZN-S330",
+            Self::LockCap { .. } | Self::LockCapSetting { .. } => "ZN-S334",
         }
     }
 
@@ -188,6 +212,8 @@ impl DbError {
         match self {
             Self::Query { sqlstate, .. } => sqlstate.as_deref(),
             Self::ReadLocked { .. } => Some(LOCK_NOT_AVAILABLE),
+            Self::Verdict { verdict, .. } => Some(verdict.sqlstate()),
+            Self::LockCap { .. } => Some(LOCK_CAP_STATE),
             _ => None,
         }
     }
@@ -277,6 +303,21 @@ impl fmt::Display for DbError {
                 f,
                 "the cross-tenant listing's {what} is {asked}; it must be between {min} and {max}"
             ),
+            Self::Wave(what) => write!(f, "a wave cannot be sent: {what}"),
+            Self::Verdict { verdict, op, ids } => write!(
+                f,
+                "a guard found {verdict:?} ({}) for op {op}, ids {ids:?}",
+                verdict.sqlstate()
+            ),
+            Self::LockCap { cap } => write!(
+                f,
+                "a lock matched more than its cap of {cap} rows; nothing was committed (more rows \
+                 than that are work for a job)"
+            ),
+            Self::LockCapSetting { asked, max } => write!(
+                f,
+                "a lock asks a cap of {asked} rows; this pool locks at most {max} (lock_cap)"
+            ),
         }
     }
 }
@@ -295,6 +336,7 @@ impl From<tokio_postgres::Error> for DbError {
             Some(db) if ENDED.contains(&db.code().code()) => {
                 Self::Ended(format!("{} ({})", db.message(), db.code().code()))
             }
+            Some(db) if let Some(v) = verdict(db.code().code(), db.detail()) => v,
             Some(db) => {
                 let sqlstate = db.code().code();
                 Self::Query {
@@ -316,6 +358,36 @@ impl From<tokio_postgres::Error> for DbError {
 /// SQLSTATEs with which the server ends a session holding a transaction: idle in it too long
 /// (`25P03`) or in it too long at all (`25P04`).
 const ENDED: [&str; 2] = ["25P03", "25P04"];
+
+/// The SQLSTATE `zn_guard` raises when a [`crate::query::Lock`] matched more rows than its cap.
+pub(crate) const LOCK_CAP_STATE: &str = "ZNV06";
+
+/// A `zn_guard` raise (`ZNV01`-`ZNV06`, `DETAIL` `{"op": n, "rule": n, "ids": [...]}`) as its
+/// error; `None` for any other SQLSTATE, or a `DETAIL` that is not ours (then it stays a plain
+/// [`DbError::Query`], which keeps its SQLSTATE).
+fn verdict(sqlstate: &str, detail: Option<&str>) -> Option<DbError> {
+    if !sqlstate.starts_with("ZNV") {
+        return None;
+    }
+    let detail: serde_json::Value = serde_json::from_str(detail?).ok()?;
+    let number = |key: &str| {
+        detail
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+    };
+    let (op, rule) = (number("op")?, number("rule")?);
+    let ids = detail
+        .get("ids")?
+        .as_array()?
+        .iter()
+        .map(serde_json::Value::as_i64)
+        .collect::<Option<Vec<i64>>>()?;
+    if sqlstate == LOCK_CAP_STATE {
+        return Some(DbError::LockCap { cap: rule });
+    }
+    Verdict::from_sqlstate(sqlstate, rule).map(|verdict| DbError::Verdict { verdict, op, ids })
+}
 
 /// The server's message, unless it may echo a bound value: data exceptions (class `22`, e.g.
 /// `invalid input syntax for type numeric: "..."`) get a generic text instead.
@@ -525,5 +597,60 @@ mod tests {
             DbError::from(RenderError::DuplicateId(1)),
             DbError::Render(RenderError::DuplicateId(1))
         );
+    }
+
+    #[test]
+    fn a_guard_raise_decodes_to_its_verdict_and_anything_else_stays_a_query_error() {
+        // As `json_build_object(...)::text` writes it.
+        let detail = r#"{"op" : 3, "rule" : 2, "ids" : [7, 9]}"#;
+        assert_eq!(
+            verdict("ZNV05", Some(detail)),
+            Some(DbError::Verdict {
+                verdict: Verdict::Check(2),
+                op: 3,
+                ids: vec![7, 9],
+            })
+        );
+        assert_eq!(
+            verdict("ZNV02", Some(detail)),
+            Some(DbError::Verdict {
+                verdict: Verdict::Version,
+                op: 3,
+                ids: vec![7, 9],
+            })
+        );
+        let cap = verdict("ZNV06", Some(r#"{"op" : 0, "rule" : 50, "ids" : [51]}"#));
+        assert_eq!(cap, Some(DbError::LockCap { cap: 50 }));
+        assert_eq!(cap.as_ref().and_then(DbError::sqlstate), Some("ZNV06"));
+        for (state, detail) in [
+            ("23505", Some(detail)),
+            ("ZNV01", None),
+            ("ZNV01", Some("not json")),
+            ("ZNV01", Some(r#"{"op" : -1, "rule" : 0, "ids" : []}"#)),
+            ("ZNV01", Some(r#"{"op" : 1, "ids" : []}"#)),
+            ("ZNV01", Some(r#"{"op" : 1, "rule" : 0, "ids" : ["x"]}"#)),
+            ("ZNV09", Some(detail)),
+        ] {
+            assert_eq!(verdict(state, detail), None, "{state} {detail:?}");
+        }
+        let all = [
+            DbError::Wave("empty".into()),
+            DbError::Verdict {
+                verdict: Verdict::Missing,
+                op: 1,
+                ids: vec![2],
+            },
+            DbError::LockCap { cap: 3 },
+            DbError::LockCapSetting { asked: 5, max: 4 },
+        ];
+        let codes: Vec<&str> = all.iter().map(DbError::code).collect();
+        assert_eq!(codes, ["ZN-S316", "ZN-S330", "ZN-S334", "ZN-S334"]);
+        for e in &all {
+            assert!(e.to_string().starts_with(e.code()), "{e}");
+            assert_eq!(e.retry_after(), None);
+        }
+        assert_eq!(all[1].sqlstate(), Some("ZNV01"));
+        assert_eq!(RenderError::Guard("x").code(), "ZN-S317");
+        assert!(RenderError::Guard("x").to_string().starts_with("ZN-S317"));
     }
 }

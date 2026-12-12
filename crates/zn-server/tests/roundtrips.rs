@@ -779,3 +779,38 @@ fn exercises(case: &Case) -> bool {
             .zip(&got)
             .all(|(w, g)| w == g || (w.starts_with('{') && w.ends_with('}') && !g.is_empty()))
 }
+
+/// A `ref_many` delta at its worst: new links to add and one to remove (rule 17; the route is
+/// `PATCH`, whose update of one field is budgeted with the record cases).
+#[test]
+fn a_link_delta_stays_within_its_budget() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO contacts_tag (tenant_id, name) VALUES ({t}, 'a'), ({t}, 'b'), ({t}, 'c');
+             INSERT INTO contacts_contact__tags (tenant_id, source, target)
+               SELECT {t}, 1, id FROM contacts_tag WHERE tenant_id = {t} AND name = 'c'"
+        ))
+        .await?;
+        // Also the warm-up: fills the host and time-zone caches.
+        let (_, read) = s.get(ACME, ALICE, "contacts:contact", 1).await?;
+        let version = read["record"]["version"].clone();
+        let case = Case {
+            what: "add two links and remove one (a ref_many delta)",
+            route: PATCH,
+            // The update of one field (7), one readable check over add and remove, the delete,
+            // the look-up of the added ids among the links, the insert of the new ones.
+            budget: budget(11, 10),
+            method: Method::PATCH,
+            path: api("/models/contacts:contact/records/1"),
+            user: ALICE.to_owned(),
+            body: Some(json!({
+                "version": version,
+                "values": { "tags": { "add": [1, 2], "remove": [3] } },
+            })),
+            want: StatusCode::OK,
+        };
+        run(&s, &[case], false).await.map(drop)
+    })?
+}

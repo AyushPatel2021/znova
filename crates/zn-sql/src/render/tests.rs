@@ -495,3 +495,6 @@ fn a_select_for_update_locks_its_own_table_after_the_order() {
         Err(RenderError::Empty("select columns"))
     );
 }
+
+// Appended: guards and locks (C4a).
+mod guard;

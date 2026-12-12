@@ -54,6 +54,8 @@ pub fn lists(config: &Config) -> Result<Vec<Vec<FrameworkMigration>>, CliError> 
             .map_err(|e| migrate::MigrateError::Build(e.to_string()))?,
         zn_sql::across::framework_migrations(&config.app_role, &config.across_role)
             .map_err(|e| migrate::MigrateError::Build(e.to_string()))?,
+        zn_sql::wave::framework_migrations(&config.app_role)
+            .map_err(|e| migrate::MigrateError::Build(e.to_string()))?,
     ])
 }
 

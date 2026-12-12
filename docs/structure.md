@@ -96,7 +96,13 @@ znova/
                                   `DdlOp::CreatePartialIndex`; `across` (the cross-tenant listings
                                   `Db::due_tenants`, `Db::queue_depth`, the across role read for the
                                   start check, migration `sql-0001-across`; decisions 7.1), live in
-                                  `tests/across.rs`
+                                  `tests/across.rs`; waves (decisions 8 "Waves"): `db/wave.rs`
+                                  (`Wave`, `Item`, `End`, `Answers`, `WaveError`, `Outcome`,
+                                  `Db::write|open|waves`, `Tx::send|finish`, the ordered join and
+                                  the commit rule; unit tests in `db/wave/tests.rs`),
+                                  `render/guard.rs` (`Guard` and `Lock` texts, unit tests in
+                                  `render/tests/guard.rs`), `wave` (the `zn_guard` function and
+                                  migration `sql-0002-guard`), live in `tests/wave.rs`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
     zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the

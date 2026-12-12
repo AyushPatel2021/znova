@@ -37,7 +37,7 @@ fn values_split_into_columns_links_and_references() {
         );
         assert_eq!(c.values[0], None);
         assert_eq!(c.links.len(), 1);
-        assert_eq!(c.links[0].1, [2, 3]);
+        assert_eq!(c.links[0].1, Links::Set(vec![2, 3]));
         let tags = c.refs.iter().find(|r| r.field.name == "tags");
         assert_eq!(tags.map(|r| r.positions.clone()), Some(vec![0, 1]));
         let refs: Vec<(&str, &str, Vec<i64>)> = c
@@ -183,4 +183,103 @@ fn database_errors_map_to_the_values_that_caused_them() {
             code::UNAVAILABLE
         );
     });
+}
+
+#[test]
+fn a_link_change_adds_and_removes_and_keeps_the_rest() {
+    with_item(|m| {
+        let values = json!({"tags": {"add": [5, 6, 5], "remove": [2]}});
+        let Ok(c) = read(m, Some(&values), false) else {
+            panic!("a valid delta");
+        };
+        assert_eq!(
+            c.links[0].1,
+            Links::Delta {
+                add: vec![5, 6],
+                remove: vec![2]
+            }
+        );
+        // Both lists are checked readable, each at its own pointer.
+        let refs: Vec<(&str, Vec<i64>, Vec<usize>)> = c
+            .refs
+            .iter()
+            .map(|r| (r.pointer.as_str(), r.ids.clone(), r.positions.clone()))
+            .collect();
+        assert_eq!(
+            refs,
+            [
+                ("/values/tags/add", vec![5, 6], vec![0, 1]),
+                ("/values/tags/remove", vec![2], vec![0])
+            ]
+        );
+        let only =
+            read(m, Some(&json!({"tags": {"remove": [2]}})), false).map(|c| c.links[0].1.clone());
+        assert_eq!(
+            only.ok(),
+            Some(Links::Delta {
+                add: vec![],
+                remove: vec![2]
+            })
+        );
+        // On a create, `add` is the new record's whole set.
+        let created = read(m, Some(&json!({"title": "A", "tags": {"add": [3]}})), true)
+            .map(|c| c.links[0].1.clone());
+        assert_eq!(created.ok(), Some(Links::Set(vec![3])));
+        assert_eq!(Links::Set(vec![3]).targets(), [3]);
+    });
+}
+
+#[test]
+fn a_malformed_link_change_is_refused_where_it_is_wrong() {
+    let shape = code::BAD_SHAPE;
+    for (values, creating, code, pointer) in [
+        (json!({"tags": {}}), false, shape, "/values/tags"),
+        (json!({"tags": {"add": []}}), false, shape, "/values/tags"),
+        (
+            json!({"tags": {"put": [1]}}),
+            false,
+            shape,
+            "/values/tags/put",
+        ),
+        (
+            json!({"tags": {"add": [1, 2], "remove": [3, 2]}}),
+            false,
+            shape,
+            "/values/tags/remove/1",
+        ),
+        (
+            json!({"title": "A", "tags": {"remove": [1]}}),
+            true,
+            shape,
+            "/values/tags/remove",
+        ),
+        (
+            json!({"tags": {"add": "1"}}),
+            false,
+            code::BAD_VALUE,
+            "/values/tags/add",
+        ),
+        (
+            json!({"tags": {"remove": [0]}}),
+            false,
+            code::BAD_VALUE,
+            "/values/tags/remove/0",
+        ),
+    ] {
+        assert_eq!(
+            refusal_of(&values, creating),
+            Some((code, Some(pointer.to_owned()))),
+            "{values}"
+        );
+    }
+    // Each list holds at most MAX_IDS ids (at the limit and one above), so a delta of any size
+    // goes in several requests.
+    let most = i64::try_from(MAX_IDS).unwrap_or(1000);
+    let ids: Vec<i64> = (1..=most).collect();
+    assert!(refusal_of(&json!({"tags": {"add": ids}}), false).is_none());
+    let over: Vec<i64> = (1..=most + 1).collect();
+    assert_eq!(
+        refusal_of(&json!({"tags": {"remove": over}}), false),
+        Some((code::LIST_TOO_LONG, Some("/values/tags/remove".to_owned())))
+    );
 }

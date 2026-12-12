@@ -46,13 +46,17 @@ pub use limits::{
     ADMIN_LOCK, ADMIN_STATEMENT, CLIENT_CHECK, CONNECTION_WAIT, CONTROL_IDLE, CONTROL_LOCK,
     CONTROL_STATEMENT, CONTROL_TRANSACTION, INSTALL_CONNECTION_WAIT, INSTALL_LOCK,
     INSTALL_STATEMENT, JOB_CONNECTION_WAIT, JOB_IDLE, JOB_LOCK, JOB_STATEMENT, JOB_TRANSACTION,
-    LONG_IDLE, Limits, MAX_BOUND, MAX_LANE, MIN_SERVER_VERSION, Opening, POINT_STATEMENT,
-    RANGE_STATEMENT, READ_LOCK, SLOW_CLIENT_CHECK, WRITE_IDLE, WRITE_LOCK, WRITE_STATEMENT,
-    WRITE_TRANSACTION, Waits,
+    LOCK_CAP, LONG_IDLE, Limits, MAX_BOUND, MAX_LANE, MAX_LOCK_CAP, MIN_SERVER_VERSION, Opening,
+    POINT_STATEMENT, RANGE_STATEMENT, READ_LOCK, SLOW_CLIENT_CHECK, WRITE_IDLE, WRITE_LOCK,
+    WRITE_STATEMENT, WRITE_TRANSACTION, Waits,
 };
 pub use prepared::CAPACITY as PREPARED_PER_READER;
 pub use read::{Counted, Joined, NestedRow, NestedRows, ReadRow, ReadRows};
 pub use tx::{CommitWatch, Tx};
+
+// Appended: statements sent together (C4a).
+mod wave;
+pub use wave::{Answer, Answers, End, Item, MAX_WAVE_ITEMS, Outcome, Wave, WaveError, WaveStats};
 
 use crate::decode::Cell;
 use crate::error::DbError;
@@ -97,6 +101,11 @@ pub struct DbConfig {
     /// never a cap on data: callers cut their pages to it ([`Db::answer_cells`]) and continue them
     /// with a cursor. [`MAX_ANSWER_CELLS`] by default (the server's `ZN_ANSWER_CELLS`).
     pub answer_cells: u64,
+    /// Most rows one [`crate::query::Lock`] of a wave may lock: its `cap` is at most this, or the
+    /// wave is refused before sending (`ZN-S334`). A protection setting, never a cap on data: a
+    /// caller with more rows hands the work to a job that walks them in keyset pages. [`LOCK_CAP`]
+    /// by default (the server's `ZN_LOCK_CAP`).
+    pub lock_cap: u32,
 }
 
 impl DbConfig {
@@ -119,6 +128,7 @@ impl std::fmt::Debug for DbConfig {
             .field("write", &self.write)
             .field("waits", &self.waits)
             .field("answer_cells", &self.answer_cells)
+            .field("lock_cap", &self.lock_cap)
             .finish()
     }
 }
@@ -193,12 +203,18 @@ pub(crate) struct Leased {
     opener: Opener,
     /// [`DbConfig::answer_cells`], for [`Tx::read`].
     answer_cells: u64,
+    /// [`DbConfig::lock_cap`], for a wave's locks.
+    lock_cap: u32,
+    /// What the waves on this lane sent and how they ended ([`Db::waves`]).
+    waves: wave::Counters,
 }
 
 impl Leased {
     fn new(base: &Endpoint, lane: Lane, size: usize, limits: Limits, waits: Waits) -> Self {
         Self {
             answer_cells: MAX_ANSWER_CELLS,
+            lock_cap: LOCK_CAP,
+            waves: wave::Counters::default(),
             lane,
             gate: Arc::new(Gate::new(lane, size, waits.per_tenant, waits.connection)),
             census: Arc::new(Census::new(size)),
@@ -624,6 +640,7 @@ impl Db {
         }
         let write = Arc::new(Leased {
             answer_cells: config.answer_cells,
+            lock_cap: config.lock_cap,
             ..Leased::new(&pg, Lane::Write, config.writers, config.write, config.waits)
         });
         let range = (config.scanners > 0).then(|| {

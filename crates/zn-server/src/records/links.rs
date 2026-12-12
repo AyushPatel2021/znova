@@ -71,13 +71,34 @@ pub struct Refs<'a> {
 }
 
 /// Fails with `422 ZN-H411` at the first value naming a record the caller cannot read, so a write
-/// can neither point at nor probe for records out of reach.
+/// can neither point at nor probe for records out of reach. One statement per target model, over
+/// every id the write names of it (a delta's `add` and `remove` together), whatever the number of
+/// values.
 ///
 /// # Errors
 /// `ZN-H411`, database errors.
 pub async fn check(state: &AppState, caller: &Caller, refs: &[Refs<'_>]) -> Result<(), ApiError> {
+    let mut by_target: Vec<(ModelRef, Vec<i64>)> = Vec::new();
     for r in refs {
-        let visible = readable(state, caller, target_of(r.field)?, &r.ids).await?;
+        let target = target_of(r.field)?;
+        match by_target.iter_mut().find(|(m, _)| *m == target) {
+            Some((_, ids)) => ids.extend(&r.ids),
+            None => by_target.push((target, r.ids.clone())),
+        }
+    }
+    let mut seen: Vec<(ModelRef, HashSet<i64>)> = Vec::with_capacity(by_target.len());
+    for (target, mut ids) in by_target {
+        ids.sort_unstable();
+        ids.dedup();
+        seen.push((target, readable(state, caller, target, &ids).await?));
+    }
+    for r in refs {
+        let target = target_of(r.field)?;
+        let visible = seen
+            .iter()
+            .find(|(m, _)| *m == target)
+            .map(|(_, v)| v)
+            .ok_or_else(|| ApiError::internal("a reference's target was not checked"))?;
         if let Some(missing) = r.ids.iter().position(|id| !visible.contains(id)) {
             let pointer = if matches!(r.field.kind, FieldKind::RefMany { .. }) {
                 let at = r.positions.get(missing).copied().unwrap_or(missing);
