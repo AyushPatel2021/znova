@@ -364,14 +364,24 @@ async fn a_panicking_job_commits_nothing_and_runs_again_once_its_lease_runs_out(
 async fn framework_kinds_run_as_the_framework_and_a_mismatch_is_buried() -> common::Result {
     let t = database().await?;
     let tx = t.db().begin(T1).await?;
-    for bad in [
-        NewJob::new("zn.work", nothing(), RunAs::Role("test:worker".into())),
-        NewJob::new("zn.work", nothing(), RunAs::User(3)),
-        NewJob::new("work", nothing(), RunAs::Framework),
+    // A framework kind run as a user carries its caller: only the host enqueues it (`ZN-J716`).
+    for (bad, code) in [
+        (
+            NewJob::new("zn.work", nothing(), RunAs::Role("test:worker".into())),
+            "ZN-J707: ",
+        ),
+        (
+            NewJob::new("zn.work", nothing(), RunAs::User(3)),
+            "ZN-J716: ",
+        ),
+        (
+            NewJob::new("work", nothing(), RunAs::Framework),
+            "ZN-J707: ",
+        ),
     ] {
         let refused = enqueue(&tx, &bad).await.map_err(|e| e.to_string());
         assert!(
-            refused.as_ref().is_err_and(|e| e.starts_with("ZN-J707: ")),
+            refused.as_ref().is_err_and(|e| e.starts_with(code)),
             "{bad:?}: {refused:?}"
         );
     }

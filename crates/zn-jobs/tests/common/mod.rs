@@ -50,6 +50,8 @@ pub fn quick() -> Config {
         spread: Duration::ZERO,
         due_scan_max: zn_sql::across::MAX_DUE_SCAN,
         due_page: zn_jobs::DUE_PAGE,
+        effects: zn_jobs::DEFAULT_EFFECTS,
+        effects_per_tenant: None,
     }
 }
 
@@ -279,3 +281,5 @@ impl Handler for Gauge {
         })
     }
 }
+
+pub mod effect;

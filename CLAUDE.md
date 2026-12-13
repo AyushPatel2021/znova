@@ -219,7 +219,10 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_JOBS_SPREAD_MAX_MS 3600000,
                                                  ZN_JOBS_DUE_SCAN_MAX 10000,
                                                  ZN_JOBS_DUE_PAGE 100 (1..1000),
-                                                 ZN_JOBS_VISIT_MS 10000 (1..300000);
+                                                 ZN_JOBS_VISIT_MS 10000 (1..300000),
+                                                 ZN_JOBS_EFFECTS 64 (1..4096),
+                                                 ZN_JOBS_EFFECTS_PER_TENANT (effects / 4,
+                                                 1..effects);
                                                  reads, decisions 3 "No data caps":
                                                  ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
                                                  ZN_RELATED_PAGE_MAX 1000,

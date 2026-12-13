@@ -336,6 +336,8 @@ async fn job_worker(
         due_scan_max: config.jobs_due_scan_max,
         due_page: config.jobs_due_page,
         visit: config.jobs_visit,
+        effects: config.jobs_effects,
+        effects_per_tenant: Some(config.jobs_effects_per_tenant),
         ..zn_jobs::Config::default()
     };
     jobs::worker(state, db, auth, pacing)

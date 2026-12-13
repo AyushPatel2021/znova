@@ -154,7 +154,12 @@ znova/
                                   (one per writer, a share per tenant), the continuous loop in
                                   `serve.rs` (`Due` listing, round robin, visit bounds, jobs cut at
                                   shutdown released), spread firings (`tick_spread`, `offset`), the
-                                  lease index migration `jobs-0002-lease`
+                                  lease index migration `jobs-0002-lease`; effect jobs (`handler.rs`
+                                  `EffectHandler`, `Finish`, `Callers`; `effect.rs` the three-phase
+                                  runner: claim on a writer slot, perform on an effect slot with no
+                                  transaction, record always, `OutcomeSink`, `EffectKeys`;
+                                  `tests/effects.rs`), caller-carrying `zn.*` kinds
+                                  (`enqueue_caller`, the principal reloaded at run)
     zn-egress/                  ● the only outbound network path: `Egress::send` to a `Destination`
                                   (`Public`: https only, DNS once, every answer checked against the
                                   blocked ranges in `ranges.rs`, pinned connect, certificate for the

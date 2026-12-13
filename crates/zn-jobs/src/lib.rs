@@ -12,9 +12,16 @@
 //!   an advisory lock.
 //! - Every job runs as a principal ([`RunAs`]): its user, a schedule's role, or the framework for
 //!   framework work. The handler builds the caller; this crate grants nothing.
+//! - An [`EffectHandler`] runs an external effect (mail, a webhook, an AI call) in three phases:
+//!   claim in a short transaction, perform with no transaction on an effect slot
+//!   ([`Config::effects`], a share per tenant), record always ([`Finish::Later`] waits without
+//!   spending an attempt); delivery is at least once, each unit with a stable [`EffectKeys`] key.
+//!   Caller-carrying `zn.*` kinds run as the user who caused them: only the host enqueues them
+//!   ([`enqueue_caller`]) and the user is loaded again through [`Callers`] when they run.
 //!
 //! NATS may later wake workers sooner ([`Worker::wake`]); correctness never depends on it.
 
+mod effect;
 mod error;
 mod handler;
 mod job;
@@ -28,16 +35,23 @@ use zn_engine::cron::Cron;
 use zn_sql::Tx;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
 
+pub use effect::{EffectKeys, MAX_LATER, MIN_LATER, OutcomeSink, RECORD_TRIES};
 pub use error::{JobsError, code};
-pub use handler::{Failure, Handler, Handlers, Running};
-pub use job::{FRAMEWORK_KINDS, Job, MAX_ATTEMPTS, NewJob, RunAs, enqueue, mismatch};
+pub use handler::{
+    Acting, Callers, Claiming, EffectHandler, Failure, Finish, Handler, Handlers, Loading,
+    Performing, Recording, Running,
+};
+pub use job::{
+    FRAMEWORK_KINDS, Job, MAX_ATTEMPTS, NewJob, RunAs, enqueue, enqueue_caller, mismatch,
+};
 pub use schedule::{
     MAX_SPREAD, PARKED_AT, Schedule, TICK_LOCK_WAIT, TICK_RETRY, Ticked, UNKNOWN_RETRY, firing_key,
     offset, tick, tick_or_defer, tick_spread,
 };
 pub use serve::{DUE_PAGE, Due, DuePage, DueTenant, Resume};
 pub use worker::{
-    Admit, Config, MAX_VISIT, Outcome, Pass, Tenants, Worker, code_of, digest, due_scan,
+    Admit, Config, DEFAULT_EFFECTS, MAX_EFFECTS, MAX_VISIT, Outcome, Pass, Tenants, Worker,
+    code_of, digest, due_scan, effects_share,
 };
 
 /// The kind of the framework sweep job.

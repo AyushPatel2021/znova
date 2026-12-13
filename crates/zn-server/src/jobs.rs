@@ -21,11 +21,11 @@ use std::time::SystemTime;
 use serde_json::json;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use zn_auth::AuthConfig;
+use zn_auth::{AuthConfig, PrincipalSource};
 use zn_engine::registry::Registry;
 use zn_jobs::{
-    Admit, Due, DuePage, DueTenant, Failure, Handler, Handlers, Job, NewJob, Resume, RunAs,
-    Running, SWEEP_KIND, Schedule, Worker, digest, enqueue,
+    Acting, Admit, Callers, Due, DuePage, DueTenant, Failure, Handler, Handlers, Job, Loading,
+    NewJob, Resume, RunAs, Running, SWEEP_KIND, Schedule, Worker, digest, enqueue, enqueue_caller,
 };
 use zn_sql::query::TenantId;
 use zn_sql::{DbError, Tx};
@@ -33,7 +33,7 @@ use zn_sql::{DbError, Tx};
 use crate::StartError;
 use crate::caller::Caller;
 use crate::error::ApiError;
-use crate::principal::every_company;
+use crate::principal::{Principals, every_company};
 use crate::records::schedule;
 use crate::state::AppState;
 
@@ -58,7 +58,8 @@ pub fn schedules(registry: &Registry) -> Result<Vec<Schedule>, StartError> {
     Ok(all)
 }
 
-/// The handler of every kind [`schedules`] enqueues.
+/// The handler of every kind [`schedules`] enqueues, with the principal reader caller-carrying
+/// kinds need ([`with_callers`]).
 #[must_use]
 pub fn handlers(state: &AppState, auth: AuthConfig) -> Handlers {
     let sweep = Sweep {
@@ -74,7 +75,7 @@ pub fn handlers(state: &AppState, auth: AuthConfig) -> Handlers {
             },
         );
     }
-    handlers
+    with_callers(state, handlers)
 }
 
 /// The worker of `state` on `db`, its own pool of the application role (so jobs never take the
@@ -341,6 +342,54 @@ fn admitted(state: &AppState, tenant: TenantId, admit: Admit) -> Admit {
 #[must_use]
 pub fn due_listing(state: AppState, db: zn_sql::Db, scan: u32) -> impl Due {
     Admitted { state, db, scan }
+}
+
+// ── Effect jobs and caller-carrying framework kinds (mail M0-C1, docs/decisions.md 2.3) ──
+
+/// The principal reader of caller-carrying kinds (`zn.*` jobs run as the user who caused them): the
+/// sign-in path's own reader of the installed principal declaration, so a job's user is loaded
+/// exactly as a request's is, and one who can no longer sign in (inactive, gone, no company) buries
+/// the job (`ZN-J717`). The handler reads the loaded `zn_auth::Principal` back with
+/// `job.caller::<Principal>()`, so it is not read twice.
+struct Reloader {
+    principals: Principals,
+}
+
+impl Callers for Reloader {
+    fn load<'a>(&'a self, db: &'a zn_sql::Db, tenant: TenantId, user: i64) -> Loading<'a> {
+        Box::pin(async move {
+            let loaded = self.principals.load(db, tenant, user).await?;
+            Ok(loaded.map(Acting::new))
+        })
+    }
+}
+
+/// `handlers` with the principal reader caller-carrying kinds need, when an installed module
+/// declares a principal (without one no user exists to carry).
+#[must_use]
+pub fn with_callers(state: &AppState, handlers: Handlers) -> Handlers {
+    match Principals::new(state.clone()) {
+        Some(principals) => handlers.with_callers(Reloader { principals }),
+        None => handlers,
+    }
+}
+
+/// Enqueues the caller-carrying framework job `kind` (`zn.*`) for `user` of `tx`'s tenant in the
+/// caller's transaction: the host's only path for them (module code reaches none, and the module
+/// path refuses them with `ZN-J716`). The user is loaded again when the job runs.
+///
+/// # Errors
+/// `ZN-J707` unless `kind` is a framework kind; `ZN-J701`.
+pub async fn enqueue_for(
+    tx: &Tx,
+    kind: &str,
+    payload: serde_json::Value,
+    user: i64,
+    key: Option<String>,
+) -> Result<Option<i64>, zn_jobs::JobsError> {
+    let mut job = NewJob::new(kind, payload, RunAs::User(user));
+    job.idempotency_key = key;
+    enqueue_caller(tx, &job).await
 }
 
 #[cfg(test)]

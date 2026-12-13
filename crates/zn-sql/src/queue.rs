@@ -571,3 +571,31 @@ pub async fn enqueue_all(tx: &Tx, jobs: &[Enqueue]) -> Result<Vec<i64>, DbError>
     ids.sort_unstable();
     Ok(ids)
 }
+
+/// An effect job that waits without spending an attempt (`Finish::Later`): `ready` again `$4` seconds
+/// after the transaction's now, its lease's attempt given back (the lease counted it), guarded like
+/// [`complete`]. `last_error` is kept: a wait is not a failure.
+const LATER: &str = "UPDATE \"zn_job\" SET \"state\" = 'ready', \
+     \"run_at\" = now() + make_interval(secs => $4::float8), \
+     \"attempts\" = greatest(\"attempts\" - 1, 0), \"lease_until\" = NULL, \"lease_token\" = NULL ";
+
+/// Puts the job back, due `delay` after the transaction's now, without counting the attempt its lease
+/// took (an effect job waiting for a rate limit, an open breaker or deferred units); `false` as for
+/// [`complete`]. The caller bounds `delay`.
+///
+/// # Errors
+/// As [`enqueue`].
+pub async fn later(
+    tx: &Tx,
+    id: i64,
+    token: &str,
+    delay: std::time::Duration,
+) -> Result<bool, DbError> {
+    let params = bound(vec![
+        int(tx.tenant().0),
+        int(id),
+        text(token),
+        Value::Float(delay.as_secs_f64()),
+    ]);
+    release(tx, LATER, params).await
+}
