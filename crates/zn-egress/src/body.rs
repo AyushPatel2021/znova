@@ -39,14 +39,17 @@ impl Body for Full {
 }
 
 /// Reads the whole body, refusing it once it passes `cap` bytes and when the server sends nothing for
-/// `idle`.
+/// `idle`. `known` is a length already checked against the cap and reserved in the byte budget (a
+/// declared `Content-Length`): only such a trusted length is allocated up front, and the buffer never
+/// grows past the cap, so what is held stays within what was reserved.
 pub(crate) async fn read(
     mut body: Incoming,
     cap: usize,
+    known: Option<usize>,
     idle: Duration,
     origin: &str,
 ) -> Result<Vec<u8>, EgressError> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(known.map_or(0, |n| n.min(cap)));
     loop {
         let frame = tokio::time::timeout(
             idle,
@@ -71,9 +74,20 @@ pub(crate) async fn read(
                     limit: cap,
                 });
             }
-            out.extend_from_slice(&data);
+            append(&mut out, &data, cap);
         }
     }
+}
+
+/// Appends `data` (which fits under `cap`), doubling the buffer as usual but never past `cap`: a plain
+/// `extend` could reserve up to twice the cap.
+fn append(out: &mut Vec<u8>, data: &[u8], cap: usize) {
+    let needed = out.len() + data.len();
+    if needed > out.capacity() {
+        let target = needed.max(out.capacity().saturating_mul(2)).min(cap);
+        out.reserve_exact(target - out.len());
+    }
+    out.extend_from_slice(data);
 }
 
 #[cfg(test)]
@@ -97,6 +111,24 @@ mod tests {
             Pin::new(&mut body).poll_frame(&mut cx),
             Poll::Ready(None)
         ));
+    }
+
+    #[test]
+    fn growth_never_passes_the_cap() {
+        let cap = 1000;
+        let mut out = Vec::new();
+        for _ in 0..10 {
+            append(&mut out, &[7; 99], cap);
+            assert!(out.capacity() <= cap, "{}", out.capacity());
+        }
+        append(&mut out, &[7; 10], cap);
+        assert_eq!(out.len(), cap);
+        assert_eq!(out.capacity(), cap);
+        // Doubling still applies below the cap.
+        let mut small = Vec::new();
+        append(&mut small, &[1; 10], cap);
+        append(&mut small, &[1; 1], cap);
+        assert!(small.capacity() >= 20, "{}", small.capacity());
     }
 
     #[test]

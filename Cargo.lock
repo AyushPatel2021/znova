@@ -1954,6 +1954,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "zn-fair",
 ]
 
 [[package]]

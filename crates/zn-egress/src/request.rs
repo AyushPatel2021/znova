@@ -88,6 +88,10 @@ pub struct Request {
     pub(crate) headers: Vec<(String, HeaderValue)>,
     pub(crate) body: Option<Body>,
     pub(crate) limits: Limits,
+    /// The tenant the request is made for (its fair shares); `None`: the operator's own call.
+    pub(crate) tenant: Option<Tenant>,
+    /// Which cross-origin redirects the caller allows beyond the defaults.
+    pub(crate) redirects: Redirects,
 }
 
 /// A request body with its content type.
@@ -108,9 +112,15 @@ impl fmt::Debug for Body {
 }
 
 impl Request {
-    /// A request with no headers or body and [`Limits::default`].
+    /// A request made for `caller` (a tenant, or the operator's own call: there is no default), with
+    /// no headers or body and [`Limits::default`].
     #[must_use]
-    pub fn new(method: Method, url: impl Into<String>, destination: Destination) -> Self {
+    pub fn new(
+        method: Method,
+        url: impl Into<String>,
+        destination: Destination,
+        caller: Caller,
+    ) -> Self {
         Self {
             method,
             url: url.into(),
@@ -118,17 +128,19 @@ impl Request {
             headers: Vec::new(),
             body: None,
             limits: Limits::default(),
+            tenant: caller.tenant(),
+            redirects: Redirects::default(),
         }
     }
 
     #[must_use]
-    pub fn get(url: impl Into<String>, destination: Destination) -> Self {
-        Self::new(Method::Get, url, destination)
+    pub fn get(url: impl Into<String>, destination: Destination, caller: Caller) -> Self {
+        Self::new(Method::Get, url, destination, caller)
     }
 
     #[must_use]
-    pub fn post(url: impl Into<String>, destination: Destination) -> Self {
-        Self::new(Method::Post, url, destination)
+    pub fn post(url: impl Into<String>, destination: Destination, caller: Caller) -> Self {
+        Self::new(Method::Post, url, destination, caller)
     }
 
     /// Adds a header. Names are case-insensitive; adding one twice sends both values. The egress layer
@@ -155,6 +167,22 @@ impl Request {
         self.limits = limits;
         self
     }
+
+    /// Lets a 307 or 308 redirect to another origin resend the body. By default it is refused
+    /// (`ZN-G826`): the body (a file, prompt text) would reach a server the caller never named.
+    #[must_use]
+    pub fn resend_body_across_origins(mut self) -> Self {
+        self.redirects.body_across_origins = true;
+        self
+    }
+
+    /// Lets an operator request follow a redirect off its endpoint's origin; the next hop is then a
+    /// public destination with every public check. By default it is refused (`ZN-G826`).
+    #[must_use]
+    pub fn leave_operator_on_redirect(mut self) -> Self {
+        self.redirects.leave_operator = true;
+        self
+    }
 }
 
 impl fmt::Debug for Request {
@@ -170,8 +198,44 @@ impl fmt::Debug for Request {
             .field("headers", &header_names(&self.headers))
             .field("body", &self.body)
             .field("limits", &self.limits)
+            .field("tenant", &self.tenant)
+            .field("redirects", &self.redirects)
             .finish()
     }
+}
+
+/// The tenant a request or connection is made for: the key of its fair shares (resolver slots,
+/// requests in flight, body bytes in flight) and a field of its log lines. Callers build it from the
+/// tenant id they hold (`Tenant(tenant_id.0)`); this crate does not depend on zn-sql, which uses it
+/// in its tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Tenant(pub i64);
+
+/// Who a request is made for, chosen when it is built: a tenant (its fair shares, breakers and log
+/// lines), or the operator's own call (the deployment's key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Caller {
+    Operator,
+    Tenant(Tenant),
+}
+
+impl Caller {
+    pub(crate) fn tenant(self) -> Option<Tenant> {
+        match self {
+            Self::Operator => None,
+            Self::Tenant(tenant) => Some(tenant),
+        }
+    }
+}
+
+/// The cross-origin redirects a request may follow beyond the defaults (docs/decisions.md 7.2
+/// "Redirects by hand").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Redirects {
+    /// A 307 or 308 to another origin may resend the body.
+    pub(crate) body_across_origins: bool,
+    /// An operator request may follow a redirect off its origin (the next hop is public).
+    pub(crate) leave_operator: bool,
 }
 
 /// The names of `headers`, in order, for `Debug` output that never shows a value.
@@ -185,10 +249,14 @@ mod tests {
 
     #[test]
     fn sensitive_values_never_show() {
-        let r = Request::post("https://a.test/hook?token=canary-q", Destination::Public)
-            .header("Authorization", HeaderValue::sensitive("Bearer canary-h"))
-            .header("Accept", HeaderValue::plain("application/json"))
-            .body("application/json", b"{\"canary-b\":1}".to_vec());
+        let r = Request::post(
+            "https://a.test/hook?token=canary-q",
+            Destination::Public,
+            Caller::Operator,
+        )
+        .header("Authorization", HeaderValue::sensitive("Bearer canary-h"))
+        .header("Accept", HeaderValue::plain("application/json"))
+        .body("application/json", b"{\"canary-b\":1}".to_vec());
         let debug = format!("{r:?}");
         for hidden in [
             "canary-h", "canary-b", "canary-q", "token", "/hook", "Bearer",
@@ -206,7 +274,11 @@ mod tests {
         assert!(debug.contains("limits: Limits {"), "{debug}");
         let bad = format!(
             "{:?}",
-            Request::get("not a url?token=canary-q", Destination::Public)
+            Request::get(
+                "not a url?token=canary-q",
+                Destination::Public,
+                Caller::Operator
+            )
         );
         assert!(bad.contains(r#"origin: "<invalid url>""#), "{bad}");
         assert!(!bad.contains("canary-q"), "{bad}");
@@ -232,10 +304,10 @@ mod tests {
         .collect();
         assert_eq!(names, ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]);
         assert_eq!(
-            Request::get("https://a.test", Destination::Public).method,
+            Request::get("https://a.test", Destination::Public, Caller::Operator).method,
             Method::Get
         );
-        let r = Request::post("https://a.test", Destination::Public)
+        let r = Request::post("https://a.test", Destination::Public, Caller::Operator)
             .limits(Limits::default().redirects(0));
         assert_eq!(r.method, Method::Post);
         assert_eq!(r.limits.redirect_limit(), 0);

@@ -10,6 +10,7 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::body::{self, Full};
+use crate::budget::{Budget, Key};
 use crate::error::EgressError;
 use crate::limits::{Limits, MAX_HEAD, MAX_HEADERS};
 use crate::redirect::{self, Hop};
@@ -107,6 +108,7 @@ pub(crate) async fn exchange<IO>(
     limits: &Limits,
     origin: &str,
     follow: bool,
+    bytes: &Bytes<'_>,
 ) -> Result<Answer, EgressError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -153,6 +155,8 @@ where
         });
     }
     let bodiless = head || matches!(status, 204 | 304) || declared == Some(0);
+    // Trusted: checked against the cap above, and reserved below before a byte is read.
+    let known = declared.and_then(|n| usize::try_from(n).ok());
     if !bodiless && !redirect::is_redirect(status) {
         let found = answer
             .headers
@@ -167,11 +171,34 @@ where
         }
     }
     if !head {
-        answer.body =
-            body::read(incoming, limits.body_cap(), limits.read_timeout(), origin).await?;
+        // The bytes this body may take are reserved first (audit2 E3): the declared length, or the
+        // cap when none is declared; a body that cannot have one reserves nothing.
+        let reserve = if bodiless {
+            0
+        } else {
+            known.unwrap_or(limits.body_cap())
+        };
+        let _bytes = bytes
+            .budget
+            .body(bytes.tenant, u64::try_from(reserve).unwrap_or(u64::MAX))
+            .await?;
+        answer.body = body::read(
+            incoming,
+            limits.body_cap(),
+            known,
+            limits.read_timeout(),
+            origin,
+        )
+        .await?;
     }
     drop(driver);
     Ok(answer)
+}
+
+/// Where the bytes of a response body are reserved: the egress's budget, under the request's tenant.
+pub(crate) struct Bytes<'a> {
+    pub(crate) budget: &'a Budget,
+    pub(crate) tenant: Key,
 }
 
 struct Abort<T>(tokio::task::JoinHandle<T>);
@@ -199,6 +226,7 @@ mod tests {
                 .map(|(n, v)| (n.to_owned(), v))
                 .collect(),
             body,
+            redirects: crate::request::Redirects::default(),
         }
     }
 

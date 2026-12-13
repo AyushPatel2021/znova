@@ -16,6 +16,8 @@ rustls-platform-verifier = { workspace = true }
 tokio = { workspace = true, features = ["net", "time"] }
 tokio-rustls = { workspace = true }
 tracing = { workspace = true }
+# Fair shares per tenant and per origin (CLAUDE.md rule 18).
+zn-fair = { path = "../zn-fair" }
 
 [dev-dependencies]
 hyper = { workspace = true, features = ["server"] }

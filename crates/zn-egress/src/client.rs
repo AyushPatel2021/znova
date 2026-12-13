@@ -1,36 +1,64 @@
 //! [`Egress`]: the one way out. Every request and every redirect hop is admitted by its destination,
-//! resolved once, checked address by address, connected to a checked address and logged by origin.
+//! takes its fair shares (a request slot for its tenant, a slot for each origin, body bytes while a
+//! body is read), passes its origin's circuit breaker, is resolved once, checked address by address,
+//! connected to a checked address and logged by origin. A public destination that cannot be reached
+//! answers one error that names nothing (`ZN-G821`); the cause goes to the operator's log.
 
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
 use tokio::net::TcpStream;
+use zn_fair::FairStats;
 
+use crate::breaker::{Breaker, BreakerStats, Pass};
+use crate::budget::{Budget, Key};
 use crate::destination::Destination;
 use crate::error::EgressError;
-use crate::exchange::{self, Answer};
+use crate::exchange::{self, Answer, Bytes};
 use crate::limits::Limits;
+use crate::negative::NegativeStats;
+use crate::ranges::Extra;
 use crate::redirect::{Hop, is_redirect};
-use crate::request::Request;
-use crate::resolve::{self, Resolve, SystemResolver};
+use crate::request::{Request, Tenant};
+use crate::resolve::{Resolve, Resolver, SystemResolver};
 use crate::response::Response;
+use crate::settings::Settings;
 use crate::target::{Host, Scheme, Target};
 use crate::tls;
 
-/// The outbound HTTP client. Cheap to clone; build one per process.
+/// The outbound HTTP client. Cheap to clone (clones share every budget); build one per process.
 #[derive(Clone)]
 pub struct Egress {
     tls: Arc<ClientConfig>,
-    resolver: Arc<dyn Resolve>,
+    resolver: Arc<Resolver>,
+    budget: Arc<Budget>,
+    breaker: Arc<Breaker>,
+    settings: Arc<Settings>,
 }
 
 impl fmt::Debug for Egress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Egress").finish_non_exhaustive()
     }
+}
+
+/// What the budgets, the failed-name cache and the breakers of an [`Egress`] are doing (rule 20).
+/// Body bytes count in KiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EgressStats {
+    pub resolver: FairStats,
+    pub failed_names: NegativeStats,
+    pub requests: FairStats,
+    pub origins: FairStats,
+    pub tenant_origins: FairStats,
+    /// Every tenant together at one origin (the origin's slots minus the operator's reserve).
+    pub tenants_at_origin: FairStats,
+    pub body_kib: FairStats,
+    pub breaker: BreakerStats,
 }
 
 /// A TCP connection opened by [`Egress::connect_checked`] to an address that passed the checks.
@@ -61,24 +89,46 @@ impl Connected {
 }
 
 impl Egress {
-    /// A client that verifies public certificates against the system's root certificates and resolves
-    /// names with the operating system's resolver. It reads no proxy setting from the environment.
+    /// A client with [`Settings::default`] that verifies public certificates against the system's
+    /// root certificates and resolves names with the operating system's resolver. It reads no proxy
+    /// setting from the environment.
     ///
     /// # Errors
     ///
     /// `ZN-G820` when the system's root certificates cannot be loaded.
     pub fn new() -> Result<Self, EgressError> {
+        Self::with_settings(Settings::default())
+    }
+
+    /// A client like [`Egress::new`] with the deployment's settings.
+    ///
+    /// # Errors
+    ///
+    /// `ZN-G819` naming a setting out of range, `ZN-G820` as [`Egress::new`].
+    pub fn with_settings(settings: Settings) -> Result<Self, EgressError> {
+        settings.check()?;
         Ok(Self {
             tls: tls::system()?,
-            resolver: Arc::new(SystemResolver),
+            resolver: Arc::new(Resolver::new(
+                Arc::new(SystemResolver),
+                &settings,
+                Arc::default(),
+            )?),
+            budget: Arc::new(Budget::new(&settings)?),
+            breaker: Arc::new(Breaker::new(
+                settings.breaker_failures,
+                settings.breaker_cooldown,
+                settings.breaker_entries,
+            )),
+            settings: Arc::new(settings),
         })
     }
 
-    /// Uses another resolver. Its answers are checked like the system's, so it cannot widen what a
-    /// public request reaches.
+    /// Uses another resolver, with the same slots and an empty failed-name cache. Its answers are
+    /// checked like the system's, so it cannot widen what a public request reaches.
     #[must_use]
     pub fn with_resolver(mut self, resolver: Arc<dyn Resolve>) -> Self {
-        self.resolver = resolver;
+        self.resolver = Arc::new(self.resolver.with(resolver, &self.settings));
         self
     }
 
@@ -87,33 +137,77 @@ impl Egress {
     ///
     /// # Errors
     ///
-    /// A `ZN-G8xx` error; see [`EgressError`]. Nothing is sent when [`EgressError::is_refusal`].
+    /// A `ZN-G8xx` error; see [`EgressError`]. Nothing is sent when [`EgressError::is_refusal`]. A
+    /// public destination that is blocked, does not resolve, refuses or does not answer in time is
+    /// `ZN-G821` whatever the cause.
     pub async fn send(&self, request: Request) -> Result<Response, EgressError> {
         request.limits.check()?;
         let target = Target::parse(&request.url)?;
         let origin = target.origin.to_string();
         let limits = request.limits;
+        let tenant = request.tenant;
+        let _slot = self.budget.request(tenant).await.inspect_err(|e| {
+            tracing::warn!(
+                target: "zn_egress",
+                origin = %origin,
+                tenant = tenant.map(|t| t.0),
+                code = e.code(),
+                "egress failed"
+            );
+        })?;
         let first = Hop {
             target,
             destination: request.destination,
             method: request.method,
             headers: request.headers,
             body: request.body,
+            redirects: request.redirects,
+        };
+        let connecting = AtomicBool::new(false);
+        let call = Call {
+            tenant,
+            connecting: &connecting,
         };
         if let Ok(result) =
-            tokio::time::timeout(limits.total_timeout(), self.follow(first, &limits)).await
+            tokio::time::timeout(limits.total_timeout(), self.follow(first, &limits, call)).await
         {
             return result;
         }
-        tracing::warn!(target: "zn_egress", origin = %origin, code = "ZN-G813", "egress failed");
+        // The total timeout cut a public hop while it was still connecting: that says as much as a
+        // connect timeout, so it answers like one.
+        if connecting.load(Ordering::SeqCst) {
+            tracing::warn!(
+                target: "zn_egress",
+                origin = %origin,
+                tenant = tenant.map(|t| t.0),
+                code = "ZN-G821",
+                cause = "ZN-G813",
+                "egress failed"
+            );
+            return Err(EgressError::Unreachable);
+        }
+        tracing::warn!(
+            target: "zn_egress",
+            origin = %origin,
+            tenant = tenant.map(|t| t.0),
+            code = "ZN-G813",
+            "egress failed"
+        );
         Err(EgressError::TotalTimeout { origin })
     }
 
-    async fn follow(&self, mut hop: Hop, limits: &Limits) -> Result<Response, EgressError> {
+    async fn follow(
+        &self,
+        mut hop: Hop,
+        limits: &Limits,
+        call: Call<'_>,
+    ) -> Result<Response, EgressError> {
+        let tenant = call.tenant;
         let mut redirects = 0;
+        let started = Instant::now();
         loop {
             let follow = limits.redirect_limit() > 0;
-            let answer = self.logged(&hop, limits, follow).await?;
+            let answer = self.logged(&hop, limits, follow, call).await?;
             if !(follow && is_redirect(answer.status)) {
                 return Ok(Response {
                     status: answer.status,
@@ -123,48 +217,62 @@ impl Egress {
                     redirects,
                 });
             }
+            // A redirect that is not followed is logged like a failed hop (the whole chain's time).
+            let origin = hop.target.origin.to_string();
+            let destination = hop.destination.clone();
+            let refused = |e| {
+                let ms = millis(started.elapsed());
+                failed(&destination, e, &origin, tenant, ms, "egress failed")
+            };
             if redirects == limits.redirect_limit() {
-                return Err(EgressError::TooManyRedirects {
-                    origin: hop.target.origin.to_string(),
+                return Err(refused(EgressError::TooManyRedirects {
+                    origin: origin.clone(),
                     limit: limits.redirect_limit(),
-                });
+                }));
             }
-            hop = hop.redirected(answer.status, answer.location())?;
+            hop = hop
+                .redirected(answer.status, answer.location())
+                .map_err(refused)?;
             redirects += 1;
         }
     }
 
-    /// One hop, logged by origin, status, bytes and time; never the path, query or headers.
+    /// One hop, logged by origin, tenant, status, bytes and time; never the path, query or headers.
     async fn logged(
         &self,
         hop: &Hop,
         limits: &Limits,
         follow: bool,
+        call: Call<'_>,
     ) -> Result<Answer, EgressError> {
+        let tenant = call.tenant;
         let started = Instant::now();
         let origin = hop.target.origin.to_string();
-        let result = self.hop(hop, limits, follow, &origin).await;
+        let result = self.hop(hop, limits, follow, &origin, call).await;
         let ms = millis(started.elapsed());
-        match &result {
-            Ok(answer) => tracing::info!(
-                target: "zn_egress",
-                origin = %origin,
-                destination = hop.destination.label(),
-                status = answer.status,
-                bytes = answer.body.len(),
+        match result {
+            Ok(answer) => {
+                tracing::info!(
+                    target: "zn_egress",
+                    origin = %origin,
+                    destination = hop.destination.label(),
+                    tenant = tenant.map(|t| t.0),
+                    status = answer.status,
+                    bytes = answer.body.len(),
+                    ms,
+                    "egress"
+                );
+                Ok(answer)
+            }
+            Err(e) => Err(failed(
+                &hop.destination,
+                e,
+                &origin,
+                tenant,
                 ms,
-                "egress"
-            ),
-            Err(e) => tracing::warn!(
-                target: "zn_egress",
-                origin = %origin,
-                destination = hop.destination.label(),
-                code = e.code(),
-                ms,
-                "egress failed"
-            ),
+                "egress failed",
+            )),
         }
-        result
     }
 
     async fn hop(
@@ -173,15 +281,47 @@ impl Egress {
         limits: &Limits,
         follow: bool,
         origin: &str,
+        call: Call<'_>,
     ) -> Result<Answer, EgressError> {
         hop.destination.admit(&hop.target)?;
         let request = exchange::build(hop)?;
+        let pass = self.admit(call.tenant, origin)?;
+        let _origin_slots = self.budget.origin(call.tenant, origin).await?;
+        let result = self
+            .exchange(hop, request, limits, follow, origin, call)
+            .await;
+        self.report(
+            pass,
+            result.as_ref().err(),
+            &hop.destination,
+            limits.connect_timeout(),
+        );
+        result
+    }
+
+    /// Connects (TCP, then TLS for https) within the connect timeout and runs the exchange.
+    async fn exchange(
+        &self,
+        hop: &Hop,
+        request: hyper::Request<crate::body::Full>,
+        limits: &Limits,
+        follow: bool,
+        origin: &str,
+        call: Call<'_>,
+    ) -> Result<Answer, EgressError> {
+        let tenant = call.tenant;
         let timeout = limits.connect_timeout();
+        let public = matches!(hop.destination, Destination::Public);
+        call.connecting.store(public, Ordering::SeqCst);
         let connect_timeout = || EgressError::ConnectTimeout {
             origin: origin.to_owned(),
         };
         let to = &hop.target.origin;
-        let tcp = self.open(&hop.destination, &to.host, to.port, origin);
+        let tcp = self.open(&hop.destination, &to.host, to.port, origin, tenant);
+        let bytes = Bytes {
+            budget: &self.budget,
+            tenant,
+        };
         match to.scheme {
             Scheme::Http => {
                 // Only an operator origin may be plain http; a token sent over it is readable on
@@ -196,7 +336,8 @@ impl Egress {
                 let io = tokio::time::timeout(timeout, tcp)
                     .await
                     .map_err(|_| connect_timeout())??;
-                exchange::exchange(io, request, limits, origin, follow).await
+                call.connecting.store(false, Ordering::SeqCst);
+                exchange::exchange(io, request, limits, origin, follow, &bytes).await
             }
             Scheme::Https => {
                 let config = hop.destination.tls().unwrap_or(&self.tls).clone();
@@ -206,7 +347,8 @@ impl Egress {
                 })
                 .await
                 .map_err(|_| connect_timeout())??;
-                exchange::exchange(io, request, limits, origin, follow).await
+                call.connecting.store(false, Ordering::SeqCst);
+                exchange::exchange(io, request, limits, origin, follow, &bytes).await
             }
         }
     }
@@ -218,8 +360,12 @@ impl Egress {
         host: &Host,
         port: u16,
         origin: &str,
+        tenant: Key,
     ) -> Result<TcpStream, EgressError> {
-        let addrs = resolve::pinned(self.resolver.as_ref(), host, port, destination).await?;
+        let addrs = self
+            .resolver
+            .pinned(tenant, host, port, destination)
+            .await?;
         let mut last = std::io::ErrorKind::NotFound;
         for addr in addrs {
             match TcpStream::connect(addr).await {
@@ -237,16 +383,30 @@ impl Egress {
         })
     }
 
-    /// Opens a TCP connection for a protocol other than HTTP (SMTP): the same destination rules, the
-    /// same single resolution and address checks. An operator destination accepts only its own host
-    /// and port; the scheme of its endpoint is not used.
+    /// Opens a TCP connection for a protocol other than HTTP (SMTP) as the operator's own call: the
+    /// same destination rules, the same single resolution and address checks, the origin's breaker.
+    /// An operator destination accepts only its own host and port; the scheme of its endpoint is not
+    /// used.
     ///
     /// # Errors
     ///
     /// `ZN-G801` for an invalid host or port 0, `ZN-G818` for an operator host or port other than its
-    /// endpoint's, `ZN-G803`, `ZN-G804`, `ZN-G805`, or `ZN-G806` after `timeout`.
+    /// endpoint's, `ZN-G803`, `ZN-G804`, `ZN-G805`, or `ZN-G806` after `timeout` (all four are
+    /// `ZN-G821` for a public destination), `ZN-G822` without a resolver slot, `ZN-G825` while the
+    /// origin's breaker is open.
     pub async fn connect_checked(
         &self,
+        destination: &Destination,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<Connected, EgressError> {
+        self.connect(None, destination, host, port, timeout).await
+    }
+
+    async fn connect(
+        &self,
+        tenant: Key,
         destination: &Destination,
         host: &str,
         port: u16,
@@ -267,37 +427,206 @@ impl Egress {
             }
         }
         let started = Instant::now();
-        let result = tokio::time::timeout(timeout, self.open(destination, &host, port, &origin))
-            .await
-            .unwrap_or_else(|_| {
-                Err(EgressError::ConnectTimeout {
-                    origin: origin.clone(),
+        let result = match self.admit(tenant, &origin) {
+            Ok(pass) => {
+                let opened = tokio::time::timeout(
+                    timeout,
+                    self.open(destination, &host, port, &origin, tenant),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(EgressError::ConnectTimeout {
+                        origin: origin.clone(),
+                    })
                 })
-            });
+                .and_then(|stream| {
+                    let peer = stream.peer_addr().map_err(|e| EgressError::Connect {
+                        origin: origin.clone(),
+                        kind: e.kind(),
+                    })?;
+                    Ok((stream, peer))
+                });
+                self.report(pass, opened.as_ref().err(), destination, timeout);
+                opened
+            }
+            Err(e) => Err(e),
+        };
         let ms = millis(started.elapsed());
         match result {
-            Ok(stream) => {
-                let peer = stream.peer_addr().map_err(|e| EgressError::Connect {
-                    origin: origin.clone(),
-                    kind: e.kind(),
-                })?;
-                tracing::info!(target: "zn_egress", origin = %origin, destination = destination.label(), ms, "egress connect");
+            Ok((stream, peer)) => {
+                tracing::info!(target: "zn_egress", origin = %origin, destination = destination.label(), tenant = tenant.map(|t| t.0), ms, "egress connect");
                 let host = match host {
                     Host::Name(name) => name,
                     Host::Ip(ip) => ip.to_string(),
                 };
                 Ok(Connected { stream, peer, host })
             }
-            Err(e) => {
-                tracing::warn!(target: "zn_egress", origin = %origin, destination = destination.label(), code = e.code(), ms, "egress connect failed");
-                Err(e)
+            Err(e) => Err(failed(
+                destination,
+                e,
+                &origin,
+                tenant,
+                ms,
+                "egress connect failed",
+            )),
+        }
+    }
+
+    /// The caller's breaker for `origin`: leave to call it, or `ZN-G825` while it is open.
+    fn admit(&self, tenant: Key, origin: &str) -> Result<Pass<'_>, EgressError> {
+        self.breaker
+            .admit(&breaker_key(tenant, origin))
+            .ok_or_else(|| EgressError::BreakerOpen {
+                origin: origin.to_owned(),
+            })
+    }
+
+    /// Tells the caller's breaker how a call went (see [`counts_against`]).
+    fn report(
+        &self,
+        pass: Pass<'_>,
+        error: Option<&EgressError>,
+        destination: &Destination,
+        connect: Duration,
+    ) {
+        let public = matches!(destination, Destination::Public);
+        let floor = self.settings.breaker_connect_floor;
+        match error {
+            None | Some(EgressError::TooLarge { .. } | EgressError::ContentType { .. }) => {
+                pass.success();
             }
+            Some(e) if counts_against(e, public, connect >= floor) => pass.failure(),
+            Some(_) => drop(pass),
         }
     }
 }
 
+/// What a call needs past its request: the caller's key, and where to say that a public hop is
+/// connecting (so a total timeout that cuts it answers like a connect timeout).
+#[derive(Clone, Copy)]
+struct Call<'a> {
+    tenant: Key,
+    connecting: &'a AtomicBool,
+}
+
+/// A breaker is kept per caller and origin, so one tenant's failures never refuse another tenant or
+/// the operator.
+fn breaker_key(tenant: Key, origin: &str) -> String {
+    match tenant {
+        Some(t) => format!("{}|{origin}", t.0),
+        None => format!("-|{origin}"),
+    }
+}
+
+/// Whether an error counts against the caller's breaker for the origin. Only failures the caller
+/// cannot cause by its path, body or limits count: a refused connection, a TLS failure, and a
+/// connect timeout when the request allowed at least the floor. For a public destination every
+/// cause hidden behind `ZN-G821` counts alike, so the breaker's `ZN-G825` tells a tenant no more than
+/// `ZN-G821` does.
+fn counts_against(e: &EgressError, public: bool, above_floor: bool) -> bool {
+    if public && e.hidden_from_public() {
+        return true;
+    }
+    match e {
+        EgressError::Connect { .. } | EgressError::Tls { .. } => true,
+        EgressError::ConnectTimeout { .. } => above_floor,
+        _ => false,
+    }
+}
+
+/// Logs a failed hop or connection for the operator, and gives the caller the error it may see: for a
+/// public destination, blocked, unresolvable, refused and timed out are one `ZN-G821` that names
+/// nothing; the cause (host, range, kind) is in this log only.
+fn failed(
+    destination: &Destination,
+    e: EgressError,
+    origin: &str,
+    tenant: Key,
+    ms: u64,
+    message: &'static str,
+) -> EgressError {
+    let public = matches!(destination, Destination::Public);
+    if public && e.hidden_from_public() {
+        tracing::warn!(
+            target: "zn_egress",
+            origin = %origin,
+            destination = destination.label(),
+            tenant = tenant.map(|t| t.0),
+            code = "ZN-G821",
+            cause = e.code(),
+            detail = %e,
+            ms,
+            "{message}"
+        );
+        return EgressError::Unreachable;
+    }
+    tracing::warn!(
+        target: "zn_egress",
+        origin = %origin,
+        destination = destination.label(),
+        tenant = tenant.map(|t| t.0),
+        code = e.code(),
+        ms,
+        "{message}"
+    );
+    e
+}
+
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+// ── tenants, operator ranges and stats | audit2 E2, E3, E6 ──
+
+impl Egress {
+    /// Opens a TCP connection like [`Egress::connect_checked`] for `tenant`: its resolver share and
+    /// its log lines (an IMAP server a tenant configured).
+    ///
+    /// # Errors
+    ///
+    /// As [`Egress::connect_checked`].
+    pub async fn connect_checked_for(
+        &self,
+        tenant: Tenant,
+        destination: &Destination,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<Connected, EgressError> {
+        self.connect(Some(tenant), destination, host, port, timeout)
+            .await
+    }
+
+    /// Adds the deployment's own blocked ranges (`203.0.113.0/24`, `2001:db8:5::/48`: its services
+    /// on public addresses), checked for public destinations like the built-in ranges, the IPv4
+    /// inside mapped, NAT64 and 6to4 forms included. Replaces ranges given before; at most
+    /// [`MAX_BLOCKED`](crate::ranges::MAX_BLOCKED).
+    ///
+    /// # Errors
+    ///
+    /// `ZN-G827` for a range that is not `address/prefix`, has a prefix longer than its address or
+    /// bits set past the prefix, or for more ranges than the limit.
+    pub fn with_blocked(mut self, cidrs: &[&str]) -> Result<Self, EgressError> {
+        let extra = Extra::parse(cidrs)?;
+        tracing::info!(target: "zn_egress", ranges = extra.len(), "egress operator blocked ranges");
+        self.resolver = Arc::new(self.resolver.blocking(Arc::new(extra)));
+        Ok(self)
+    }
+
+    /// Slots, waits and refusals of every budget, the failed-name cache and the breakers.
+    #[must_use]
+    pub fn stats(&self) -> EgressStats {
+        EgressStats {
+            resolver: self.resolver.slots_stats(),
+            failed_names: self.resolver.negative_stats(),
+            requests: self.budget.requests_stats(),
+            origins: self.budget.origins_stats(),
+            tenant_origins: self.budget.tenant_origins_stats(),
+            tenants_at_origin: self.budget.tenants_at_origin_stats(),
+            body_kib: self.budget.bytes_stats(),
+            breaker: self.breaker.stats(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -314,5 +643,189 @@ mod tests {
     fn debug_shows_nothing_inside() {
         let egress = Egress::new().unwrap();
         assert_eq!(format!("{egress:?}"), "Egress { .. }");
+    }
+
+    fn causes() -> Vec<EgressError> {
+        vec![
+            EgressError::Blocked {
+                host: "db.internal".to_owned(),
+                cidr: "10.0.0.0/8".to_owned(),
+                why: "private network",
+            },
+            EgressError::Resolve {
+                host: "nothing.internal".to_owned(),
+                kind: std::io::ErrorKind::NotFound,
+            },
+            EgressError::Connect {
+                origin: "https://93.184.215.14:22".to_owned(),
+                kind: std::io::ErrorKind::ConnectionRefused,
+            },
+            EgressError::ConnectTimeout {
+                origin: "https://93.184.215.14:23".to_owned(),
+            },
+        ]
+    }
+
+    /// E1: the four causes a tenant could map the network with read the same, byte for byte, for a
+    /// public destination; an operator destination keeps the cause.
+    #[test]
+    fn public_causes_collapse_to_one_text() {
+        let texts: Vec<String> = causes()
+            .into_iter()
+            .map(|e| {
+                failed(
+                    &Destination::Public,
+                    e,
+                    "https://x.test",
+                    None,
+                    1,
+                    "egress failed",
+                )
+            })
+            .map(|e| format!("{e} {e:?} {}", e.code()))
+            .collect();
+        assert_eq!(
+            texts[0],
+            "ZN-G821: this address cannot be reached Unreachable ZN-G821"
+        );
+        assert!(texts.iter().all(|t| *t == texts[0]), "{texts:#?}");
+        let op = Destination::Operator(crate::Operator::new("http://db.internal").unwrap());
+        let codes: Vec<_> = causes()
+            .into_iter()
+            .map(|e| failed(&op, e, "http://db.internal", None, 1, "egress failed").code())
+            .collect();
+        assert_eq!(codes, ["ZN-G803", "ZN-G804", "ZN-G805", "ZN-G806"]);
+        // Errors that say nothing about the network pass through for a public destination too.
+        let tls = EgressError::Tls {
+            origin: "https://x.test".to_owned(),
+            detail: "expired".to_owned(),
+        };
+        assert_eq!(
+            failed(
+                &Destination::Public,
+                tls.clone(),
+                "https://x.test",
+                None,
+                1,
+                "m"
+            ),
+            tls
+        );
+    }
+
+    #[test]
+    fn only_caller_independent_failures_count() {
+        let origin = || "https://a.test".to_owned();
+        let connect = EgressError::Connect {
+            origin: origin(),
+            kind: std::io::ErrorKind::ConnectionRefused,
+        };
+        let timeout = EgressError::ConnectTimeout { origin: origin() };
+        let tls = EgressError::Tls {
+            origin: origin(),
+            detail: "bad".to_owned(),
+        };
+        for (public, above) in [(false, true), (false, false), (true, true), (true, false)] {
+            assert!(counts_against(&connect, public, above));
+            assert!(counts_against(&tls, public, above));
+        }
+        // A connect timeout counts above the floor; for a public destination always, like the
+        // other causes behind ZN-G821.
+        assert!(counts_against(&timeout, false, true));
+        assert!(!counts_against(&timeout, false, false));
+        assert!(counts_against(&timeout, true, false));
+        for cause in causes() {
+            assert!(counts_against(&cause, true, false), "{cause}");
+        }
+        // Path, body and limit dependent failures never count.
+        for e in [
+            EgressError::ReadTimeout { origin: origin() },
+            EgressError::Protocol {
+                origin: origin(),
+                detail: "closed".to_owned(),
+            },
+            EgressError::TotalTimeout { origin: origin() },
+            EgressError::Resolve {
+                host: "a.test".to_owned(),
+                kind: std::io::ErrorKind::NotFound,
+            },
+            EgressError::ResolverBusy {
+                bound: crate::Bound::Total,
+            },
+        ] {
+            assert!(!counts_against(&e, false, true), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_breaker_belongs_to_one_caller_and_origin() {
+        assert_eq!(breaker_key(None, "https://a.test"), "-|https://a.test");
+        assert_eq!(
+            breaker_key(Some(Tenant(7)), "https://a.test"),
+            "7|https://a.test"
+        );
+        let egress = Egress::with_settings(Settings {
+            breaker_failures: 1,
+            ..Settings::default()
+        })
+        .unwrap();
+        let op = Destination::Public;
+        let refused = EgressError::Connect {
+            origin: "https://a.test".to_owned(),
+            kind: std::io::ErrorKind::ConnectionRefused,
+        };
+        let pass = egress.admit(Some(Tenant(7)), "https://a.test").unwrap();
+        egress.report(pass, Some(&refused), &op, Duration::from_secs(10));
+        assert_eq!(
+            egress.admit(Some(Tenant(7)), "https://a.test").err(),
+            Some(EgressError::BreakerOpen {
+                origin: "https://a.test".to_owned()
+            })
+        );
+        // Tenant 8 and the operator still reach the origin; tenant 7 still reaches others.
+        assert!(egress.admit(Some(Tenant(8)), "https://a.test").is_ok());
+        assert!(egress.admit(None, "https://a.test").is_ok());
+        assert!(egress.admit(Some(Tenant(7)), "https://b.test").is_ok());
+        // Answers, even refused ones, count for the origin; our own refusals say nothing.
+        let pass = egress.admit(Some(Tenant(8)), "https://a.test").unwrap();
+        egress.report(
+            pass,
+            Some(&EgressError::ContentType {
+                origin: "https://a.test".to_owned(),
+                status: 200,
+                found: None,
+            }),
+            &op,
+            Duration::from_secs(10),
+        );
+        let pass = egress.admit(Some(Tenant(8)), "https://a.test").unwrap();
+        egress.report(
+            pass,
+            Some(&EgressError::ReadTimeout {
+                origin: "https://a.test".to_owned(),
+            }),
+            &op,
+            Duration::from_secs(10),
+        );
+        assert!(egress.admit(Some(Tenant(8)), "https://a.test").is_ok());
+        assert_eq!(egress.stats().breaker.trips, 1);
+    }
+
+    #[test]
+    fn stats_and_settings() {
+        let e = Egress::with_settings(Settings {
+            resolver_slots: 0,
+            ..Settings::default()
+        })
+        .unwrap_err();
+        assert_eq!(e.code(), "ZN-G819");
+        let stats = Egress::new().unwrap().stats();
+        assert_eq!(stats.resolver.total, 32);
+        assert_eq!(stats.requests.total, 256);
+        assert_eq!(stats.origins.per_key, 64);
+        assert_eq!(stats.body_kib.total, 512 * 1024);
+        assert_eq!(stats.body_kib.per_key, 256 * 1024);
+        assert_eq!(stats.breaker, BreakerStats::default());
+        assert_eq!(stats.failed_names, NegativeStats::default());
     }
 }

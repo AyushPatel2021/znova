@@ -2411,6 +2411,76 @@ storage, mail relays and every later caller go through it. Codes `ZN-G801`-`ZN-G
   their own DNS, connector, pool and proxy handling, all of which egress must replace or switch off;
   what remains is `hyper::client::conn::http1` over a socket we opened, which is what egress uses
   (hyper-util only for its tokio IO adapter).
+- **One answer for an unreachable public address** (audit2 E1, 2026-12-12). For `Destination::Public`,
+  a blocked range, a name that does not resolve, a refused connection and a connect timeout are all
+  `ZN-G821` "this address cannot be reached", byte for byte, without the host (`Display`, `Debug`,
+  code and `is_refusal` alike), at the first hop and after a redirect. Host, range and the inner code
+  (`cause`) go to the operator's warn log by origin and tenant. Reason: a tenant who can set a webhook
+  or provider URL and see the error would otherwise learn which internal names exist and in which
+  range, and scan ports by refused versus timed out. Operator destinations keep `ZN-G803`-`ZN-G806`.
+  A total timeout that ends while a public hop is still connecting answers the same `ZN-G821`. Not
+  covered: timing (a blocked literal answers at once, a slow name after the connect timeout); a TLS
+  failure (`ZN-G807`) stays visible since only public addresses get that far.
+- **The calling tenant.** `Request::new`, `get` and `post` take a required `Caller` (`Operator` or
+  `Tenant(Tenant)`), so a call can never be unattributed by forgetting a builder call; `Egress::connect_checked`
+  is the documented operator call and `connect_checked_for` takes a tenant. The operator shares one key. `zn_egress::Tenant(i64)` is egress's own
+  type, not `zn_sql::TenantId`: zn-sql's tests depend on zn-egress, so the reverse would be a cycle
+  and would put the Postgres client in the network crate. The tenant is a field of every log line.
+- **Shared bounds** (audit2 E2, E3; CLAUDE.md rule 18), all in `Settings` with a checked range
+  (`ZN-G819` naming the setting) and a test at each edge, built with `Egress::with_settings`; nothing
+  constructs an `Egress` yet, so the first caller exposes them as `ZN_EGRESS_*` (docs/status.md):
+  - *Resolver slots*: at most `resolver_slots` (32) lookups in flight, `resolver_per_tenant` (8) per
+    tenant through `zn-fair`, `ZN-G822` after `resolver_wait` (100 ms). A lookup runs in its own task
+    that holds its slot until the lookup really ends, at most `resolve_hold` (30 s, at least
+    `resolve_timeout`). The caller waits `resolve_timeout` (5 s) and then answers and writes the
+    negative entry, while the slot stays held. A blocked system lookup thus keeps counting against
+    `resolver_slots` after the caller left, and slow DNS cannot pile up blocking threads.
+  - *Failed-name cache*: a public name that failed (error, no address, deadline) is answered without a
+    lookup for `negative_ttl` (60 s; a name that starts resolving stays refused that long at most),
+    at most `negative_entries` (4,096) names, oldest out first. Operator names are never cached (a
+    passing DNS failure must not refuse the deployment's own endpoint for a minute). A hit costs zero
+    lookups (counted in `tests/budgets.rs`). A Bloom filter (section 12) is the later form if the
+    cache ever needs to remember more names than it can hold.
+  - *Requests in flight*: `requests` (256) in total, `requests_per_tenant` (32) per tenant for the
+    whole request, `requests_per_origin` (64) per origin for each hop, `ZN-G824` after
+    `request_wait` (1 s). The origin share is across tenants (it protects the destination and our
+    slots from one slow origin). `requests_per_tenant_origin` (16) is one caller's share of one origin,
+    taken before the origin's, so one tenant cannot hold more than a quarter of it. Tenants together
+    may hold at most `requests_per_origin` minus `origin_operator_reserve` (8) of an origin, so the
+    operator's own calls (object storage, a relay) are still admitted when four or more tenants
+    saturate it (tested in `budget.rs`); the reserve is 0 to the share minus 1.
+  - *Body bytes in flight*: reserved before a body is read, the declared `Content-Length` or else the
+    request's body cap, `body_bytes` (512 MiB) in total and `body_bytes_per_tenant` (256 MiB) per
+    tenant, counted in KiB, `ZN-G823` after `body_wait` (2 s). Only that trusted length is allocated
+    up front and the buffer never grows past the cap. Measured: 16 concurrent 8 MiB downloads through
+    a 16 MiB budget run two at a time and resident memory stays far under the 128 MiB an unbounded
+    read holds. The reservation ends when the body is read; the caller owns the bytes after that.
+  - *Circuit breaker per caller and origin*: kept per (tenant or operator, origin), so one tenant's
+    failures never refuse another's calls. Only failures independent of the caller count: connect
+    refused, TLS failure, and a connect timeout when the request's connect timeout is at least
+    `breaker_connect_floor` (1 s; a caller's own tiny timeout proves nothing). For a public
+    destination every cause hidden behind `ZN-G821` counts alike, so `ZN-G825` tells no more than
+    `ZN-G821`. `breaker_failures` (5) in a row open it; refused at once (`ZN-G825`, `is_busy`) for
+    `breaker_cooldown` (30 s) plus up to a fifth more at random, then one trial call: an answer
+    closes it, a failure opens it again, a trial stopped by our own refusal or cancelled lets the
+    next caller try. An answer we refuse (size, content type) counts as an answer. Only failing
+    origins have an entry, at most `breaker_entries` (4,096), a closed one evicted first; under a
+    flood of failing origins entries churn and an evicted open breaker lets a call through.
+  - `Egress::stats` reports slots, waiters and refusals of every share, the cache's hits and misses
+    and the breakers' states, trips and refusals (rule 20; exported with the observability work).
+  - `EgressError::is_busy` marks `ZN-G822`-`ZN-G825`: the same call may succeed later (a job finishes
+    it later rather than spending an attempt).
+- **Cross-origin redirects** (audit2 E4). A redirect to another origin that would resend the body
+  (307, 308, or 301/302 after a method other than `POST`) is refused (`ZN-G826`) unless the request
+  calls `resend_body_across_origins`; an operator request follows no redirect off its origin unless it
+  calls `leave_operator_on_redirect` (the next hop is then public). Reason: an object store answering
+  `307 Location: https://elsewhere/` would otherwise receive the upload's bytes elsewhere.
+- **Operator blocked ranges** (audit2 E6). `Egress::with_blocked(&["203.0.113.0/24", ...])` adds the
+  deployment's own ranges (its services on public addresses), at most 1,024, each `address/prefix`
+  with no bits past the prefix (`ZN-G827` otherwise, at construction). They are checked for public
+  destinations after the built-in ranges, the IPv4 inside mapped, NAT64 and 6to4 forms included.
+- Connection reuse (audit2 E5) stays with AI's egress work (ai-design 7.3), with streaming and the
+  pool (`ZN-G828`-`ZN-G835`).
 
 ### 7.3 Database TLS (2026-11-26)
 
@@ -2781,9 +2851,9 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Pub/Sub | one event, many listeners | the Postgres change log (the transactional outbox) feeds caches, realtime, search and webhooks through consumer cursors; core NATS carries only the realtime fan-out (stack table, no JetStream). Decided (owner, 2026-12-05, Q5): one relay per cell (a leader by advisory lock) reads the change log across tenants through `zn_change_tenants` and per tenant through row-level security, and publishes `(model, ids, txid)` per tenant on core NATS (no JetStream, no field values); Postgres stays the log, so a lost message is caught up from the cursor | planned (the change-log work first, NATS later) |
 | Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers. The cursor tracks transactions in progress (`xmax` frontier and an `xip` pending set) so no long transaction stalls a consumer, and every cursor lives in Postgres (section 3, "Change log and history") | planned |
 | WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy | planned |
-| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres | partly |
+| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres | partly |
 | API gateway | one entry point for all services | `zn-server`: host routing, tenant admission, auth, records and actions; files, AI and MCP join behind it | partly |
-| Circuit breaker | one failing service breaks the rest | the database link: a failed reopen backs the lane off with jitter and callers fail fast (built, section 8 "Limits per lane"); per outbound destination in `zn-egress` (mail, webhooks, AI, object storage): open after repeated failures, back off | partly |
+| Circuit breaker | one failing service breaks the rest | the database link: a failed reopen backs the lane off with jitter and callers fail fast (built, section 8 "Limits per lane"); per outbound origin in `zn-egress` (built, section 7.2 "Shared bounds"): open after 5 connection failures in a row, refuse at once for 30 s plus jitter, one trial call closes or reopens it, bounded entries; mail, webhooks, AI and object storage get it by calling egress | built |
 | Replication | a server dies and data must survive | Postgres streaming replication and point-in-time recovery; files replicated by the object store; restore tested. Added (audit 3 R2, C3): per-tenant restore through the tenant move tool fed from a restored copy, a restore epoch that makes projections rebuild, and a restore drill in CI (section 8) | planned (operations) |
 | Leader election | pick one leader among servers | Postgres advisory locks: migrations (control/migrator.rs), schedule ticks per tenant (zn-jobs schedule.rs), install apply | built |
 | CAP theorem | the network splits: consistent or available | business data chooses consistency (a partitioned primary refuses writes); availability from replicas and the client cache, never conflicting writes | design rule |
@@ -2792,6 +2862,6 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Saga pattern | one transaction across many services | a chain of jobs with the outbox and compensating steps, each idempotent, state in Postgres | planned (needs the outbox) |
 | Object storage | images, video, large files | S3-compatible storage through `zn-egress` (Operator destination); Postgres keeps metadata and access | planned (the files work) |
 | Search index | full-text search over large data | Postgres pg_textsearch and pg_trgm, pgvector for meaning (stack table); an external engine only as a rebuildable projection | planned |
-| Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check | planned |
+| Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check. Egress's failed-name cache is a bounded exact map with a TTL for now (section 7.2), the Bloom filter its later form if it must remember more names than it can hold | planned |
 | Idempotency key | a retried request must not act twice | job keys (built); a stable effect key per unit of an effect job, the same on every re-run, for the receiver's deduplication (built, section 2.3 "Effect jobs"); `Idempotency-Key` on API writes and actions (built, section 3 "Request keys"); on every webhook and mail send (planned) | partly: API writes, actions and effect jobs |
 | Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported with the observability work; the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1), exported as a metric with the observability work | partly |

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Hit, egress, trusting};
-use zn_egress::{Destination, Limits, Operator, Request};
+use zn_egress::{Caller, Destination, Limits, Operator, Request};
 
 #[tokio::test]
 async fn an_operator_trusting_its_ca_reaches_the_server_by_name_and_address() {
@@ -21,6 +21,7 @@ async fn an_operator_trusting_its_ca_reaches_the_server_by_name_and_address() {
             .send(Request::get(
                 tls.server.https_url(host, "/json"),
                 trusting(&origin, &tls.ca_pem),
+                Caller::Operator,
             ))
             .await
             .unwrap();
@@ -43,14 +44,21 @@ async fn certificates_that_do_not_verify_are_refused() {
     let url = tls.server.https_url("localhost", "/json");
     // Signed by a CA the endpoint does not trust.
     let e = egress
-        .send(Request::get(&url, trusting(&origin, &tls.other_ca_pem)))
+        .send(Request::get(
+            &url,
+            trusting(&origin, &tls.other_ca_pem),
+            Caller::Operator,
+        ))
         .await
         .unwrap_err();
     assert_eq!(e.code(), "ZN-G807", "{e}");
     assert!(!e.is_refusal());
     // An operator endpoint without its own CA verifies against the system's roots.
     let system = Destination::Operator(Operator::new(&origin).unwrap());
-    let e = egress.send(Request::get(&url, system)).await.unwrap_err();
+    let e = egress
+        .send(Request::get(&url, system, Caller::Operator))
+        .await
+        .unwrap_err();
     assert_eq!(e.code(), "ZN-G807", "{e}");
     // Valid for localhost and 127.0.0.1 only, not for another name pointed at the same address.
     let named = format!("https://svc.internal:{}", tls.server.port());
@@ -61,6 +69,7 @@ async fn certificates_that_do_not_verify_are_refused() {
         .send(Request::get(
             format!("{named}/json"),
             trusting(&named, &tls.ca_pem),
+            Caller::Operator,
         ))
         .await
         .unwrap_err();
@@ -77,10 +86,11 @@ async fn public_https_never_reaches_the_local_server() {
             .send(Request::get(
                 tls.server.https_url(host, "/json"),
                 Destination::Public,
+                Caller::Operator,
             ))
             .await
             .unwrap_err();
-        assert_eq!(e.code(), "ZN-G803", "{host}: {e}");
+        assert_eq!(e.code(), "ZN-G821", "{host}: {e}");
     }
     assert_eq!(tls.server.hits(), Vec::<Hit>::new());
 }
@@ -91,19 +101,26 @@ async fn redirects_out_of_the_operator_origin_are_refused_over_https() {
     let egress = egress();
     let at = |host: &str, path: &str| {
         let origin = tls.server.https_url(host, "");
-        Request::get(format!("{origin}{path}"), trusting(&origin, &tls.ca_pem))
+        Request::get(
+            format!("{origin}{path}"),
+            trusting(&origin, &tls.ca_pem),
+            Caller::Operator,
+        )
     };
-    // From 127.0.0.1 to localhost, and from localhost to 127.0.0.1: another origin, so public.
-    let e = egress
-        .send(at("127.0.0.1", "/to-other-origin"))
-        .await
-        .unwrap_err();
-    assert_eq!(e.code(), "ZN-G803", "{e}");
-    let e = egress
-        .send(at("localhost", "/to-loopback-https"))
-        .await
-        .unwrap_err();
-    assert_eq!(e.code(), "ZN-G803", "{e}");
+    // From 127.0.0.1 to localhost, and from localhost to 127.0.0.1: another origin. By default an
+    // operator follows no redirect off its origin; allowed, the next hop is public and blocked.
+    for (host, path) in [
+        ("127.0.0.1", "/to-other-origin"),
+        ("localhost", "/to-loopback-https"),
+    ] {
+        let e = egress.send(at(host, path)).await.unwrap_err();
+        assert_eq!(e.code(), "ZN-G826", "{e}");
+        let e = egress
+            .send(at(host, path).leave_operator_on_redirect())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "ZN-G821", "{e}");
+    }
     // On its own origin the redirect is followed with the operator's CA.
     let response = egress.send(at("localhost", "/to-echo")).await.unwrap();
     assert_eq!(response.redirects(), 1);
@@ -113,6 +130,8 @@ async fn redirects_out_of_the_operator_origin_are_refused_over_https() {
         paths,
         [
             "/to-other-origin",
+            "/to-other-origin",
+            "/to-loopback-https",
             "/to-loopback-https",
             "/to-echo",
             "/echo"
@@ -127,7 +146,14 @@ async fn the_handshake_counts_against_the_connect_timeout() {
     let pem = common::https().await.ca_pem;
     let limits = Limits::default().connect(Duration::from_millis(200));
     let e = egress()
-        .send(Request::get(format!("{origin}/json"), trusting(&origin, &pem)).limits(limits))
+        .send(
+            Request::get(
+                format!("{origin}/json"),
+                trusting(&origin, &pem),
+                Caller::Operator,
+            )
+            .limits(limits),
+        )
         .await
         .unwrap_err();
     assert_eq!(e.code(), "ZN-G806", "{e}");
@@ -141,6 +167,7 @@ async fn plain_http_to_a_tls_port_fails_as_a_protocol_error() {
         .send(Request::get(
             format!("{origin}/json"),
             Destination::Operator(Operator::new(&origin).unwrap()),
+            Caller::Operator,
         ))
         .await
         .unwrap_err();

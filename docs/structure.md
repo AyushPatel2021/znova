@@ -166,11 +166,18 @@ znova/
                                   name; `Operator`: a deployment endpoint, may be private), redirects
                                   re-checked by hand, `Limits` (timeouts, body cap, content types),
                                   `connect_checked` for SMTP, logs by origin only; the only crate with
-                                  hyper's client, rustls and the DNS lookup (deny.toml, check_repo)
+                                  hyper's client, rustls and the DNS lookup (deny.toml, check_repo);
+                                  shared bounds from `settings.rs` (`Settings`): resolver slots with a
+                                  share per `Tenant` in `resolve.rs`, the failed-name cache in
+                                  `negative.rs`, requests per tenant and origin and body bytes in
+                                  flight in `budget.rs` (on `zn-fair`), the breaker per origin in
+                                  `breaker.rs`; operator blocked ranges in `ranges.rs`
+                                  (`with_blocked`); one `ZN-G821` for an unreachable public address;
+                                  `Egress::stats`
     zn-fair/                    ● the fair semaphore: `Fair` (a global bound with a cap per key, a key at
                                   its cap never holds up another key, `Share` released on drop, `grow`,
-                                  `Busy::Total|Key`, `stats`); job slots now, later answer memory, egress
-                                  and the hash pool (tokio only)
+                                  `Busy::Total|Key`, `stats`); job slots and egress's shares now, later
+                                  answer memory and the hash pool (tokio only)
     zn-auth/                    ● Principal, passwords (Argon2id), sessions, lockout per client network
                                   plus backstop, sign-in limiter, `zn_credential`/`zn_session`/
                                   `zn_login_failure` migrations, `http` (the only module with
