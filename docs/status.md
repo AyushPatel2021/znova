@@ -404,6 +404,26 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
     `Opening` and `DbConfig::jobs`, then the due-tenant listing from #49), no PR yet; the design prototype
     (item 7, `design/desktop-prototype`). After them: the rest of item 9's briefs (`cells`, `shares`, `waves`,
     `formula-engine`, `route-limits`), the required follow-ups of item 11, and C5b.
+    Observability PR 1 (`obs`, branch `feat/obs`; audit2 K, audit 6.1/6.2, owner answers 21-28,
+    decisions 8 "Observability"): in progress: the `zn-obs` crate (ids, context, database hook,
+    registry, Prometheus text, sources, log queue, process figures, benches); zn-server `observe.rs`
+    (a scope per request, HTTP metrics, `zn-request-id`, `"request"` in error answers) and
+    `metrics.rs` (the operator listener) built, live tests in `crates/zn-server/tests/observe.rs`;
+    gates added (the check_repo stats rule, `tools/bench.py` with its baselines and the CI `perf` job,
+    the deny bans); docs (decisions 8 "Observability as built", 10, 12 Monitoring). PR #63 open; the
+    perf job runs `tools/bench.py check` against committed baselines. Review fixes (2026-12-13): slow
+    statement logs carry no bind parameters (`log_parameter_max_length=0`); `Db::waves` exported
+    (`zn_db_waves_total{pool,outcome}`); the stats rule reads any `pub fn x(&self) -> XStats` and wants
+    the call and the `Stats` type in code, not comments; the scrape token is checked before the rate,
+    refused scrapes have their own budget, the window is a `Limits` field; text logs redact like JSON;
+    the answer codes are read from `docs/error-codes.md` at startup; route ids by one hash lookup; the
+    request line, the scrape and the log queue made cheaper (the queue's deques are reused, so its heap
+    blocks are deterministic); a `zn-server/layer` bench (observation around a stub router).
+    Audit2 K is done for every source the server holds; known gap: `EgressShares` (no `Egress` in the
+    server yet, decisions 8 "Observability as built"). Audit 6.1 (request metrics, statement counts per
+    route) and 6.2 (the deterministic perf gate) done; latency ceilings, spans, logic, egress and job
+    metrics are PR 2. The perf baselines hold the post-fix numbers (decisions 8 "Observability as
+    built", budget against measured). Next: re-review, then merge.
     `feat/waves` (W2 C4a, 2026-12-11; decisions 8 "Waves", 5 `sql-0002-guard`): zn-sql `Wave`,
     `Db::write|open`, `Tx::send|finish` (one round trip per wave, the commit rule, `Outcome::Unknown`
     on a lost `COMMIT`), `Guard`/`Lock` verdicts in SQL through `zn_guard` (`ZNV01`-`ZNV06`,

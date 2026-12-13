@@ -2819,6 +2819,91 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   - Round trips: `Db::write` 1 whatever the wave's length (a 12-statement wave is 15 statements, 1 round
     trip, `tests/wave.rs`), `Db::open` + `Tx::send` + `Tx::finish` 3. `Db::waves()` counts waves,
     statements, commits, failures, verdicts and unknown outcomes per pool (rule 20).
+- **Observability as built** (PR 1, 2026-12-13; owner answers 21-28, audit2 K, audit 6.1/6.2;
+  notes/handoff/obs-design.md). OpenTelemetry is the standard we speak, not the SDK we link: W3C trace
+  context now, OTLP for traces in PR 2, both written by small encoders in `zn-obs` (the SDK crates,
+  `prometheus*` and `metrics*` are banned in `deny.toml`). Grafana and the VictoriaMetrics stack stay
+  optional outside services. What PR 1 built:
+  - `zn-obs` (a leaf crate, tokio only): trace and span ids, `traceparent` parsed strictly; `scope` runs
+    a unit of work (request, job, tick) in a task-local with its channel, route, tenant, user and
+    company; zn-sql's send and prepare report each request to it (`db::sent`), so every scope knows its
+    statements, round trips and database time without the test-only meter; a registry whose labels are
+    closed `&'static str` sets fixed at startup (`tenant`, `tenant_id`, `user`, `host`, `ip`, `model`,
+    `id`, `company`, `path`, `url`, `email`, `session` refused, a value named twice refused, at most
+    5,000 series, `ZN-V902`); values pulled at scrape time from every `stats()` (`Source`); the
+    Prometheus text writer; a bounded line queue drained by one thread (`ZN-V904` when it drops).
+  - zn-server `observe.rs`: one scope per request, outermost, so a deadline cut is seen with its `503
+    ZN-H419` and a request whose client went away is recorded as class `cut` by a guard inside the
+    scope. Metrics by route template (`ROUTES`, every declared route, `unmatched` for the rest) and
+    status class; errors by code (`codes()`, every `ZN-H`, `ZN-A` and `ZN-F` row of
+    `docs/error-codes.md`, compiled in with `include_str!` and read once at startup, then `other`: a
+    branch adding a code changes nothing here). `ROUTES` stays a list kept by hand (axum cannot list a
+    router's routes); `tests/observe.rs` fails on a declared route missing from it and CLAUDE.md's
+    "Nothing goes stale" map names it. A route's id is one hash lookup by its template. One request line per request (`ZN_LOG_REQUESTS`: ids, route, method, status, code,
+    channel, tenant, company and user ids, time, statements, round trips, database time), never the
+    path, query, headers, bodies, values or the client address. Every answer carries `zn-request-id`
+    (the trace id) and every JSON error answer a `"request"` member with the same id, added by the
+    layer (only to an answer with `Content-Type: application/json` of at most 64 KiB), so error.rs and
+    zn-auth are unchanged. The caller's `traceparent` is joined only with `ZN_TRACE_TRUST_PARENT=true`
+    (behind a proxy that sets or strips it). PR 1 scopes HTTP and local requests only; the job,
+    schedule, install and boot channels exist in `zn_obs::Channel` and get their scopes in PR 2 (until
+    then their statements count under `other`).
+  - zn-server `metrics.rs`: the operator listener on its own address (`ZN_METRICS_ADDR`, never
+    `ZN_LISTEN`): `GET /metrics` only, the bearer token first (`ZN_METRICS_TOKEN_FILE`, required off
+    loopback; only its SHA-256 is kept, compared in constant time, a missing and a wrong one get the
+    same `401`), then the rate (`ZN_METRICS_PER_SECOND`, `429` with `Retry-After`), then one scrape at
+    a time (`ZN_METRICS_TIMEOUT_MS`, `503`), all `ZN-V905`. Refused scrapes have a rate budget of
+    their own (the same size): a flood of bad tokens gets `429` itself and never takes the real
+    scraper's share (the token check before the rate costs one SHA-256 per refused request, which the
+    refused budget does not bound; the listener is an operator address, not a public one). The window
+    is a `Limits` field (1 s from the settings), so tests use a long one and depend on no wall clock.
+    A scrape sends no statement. Sources: both pools' lanes, prepared statements and waves
+    (`zn_db_waves_total{pool,outcome}`: committed, verdict, unknown, failed, open; and the statements
+    they sent), the job worker's job and effect slots, the tenant cache and holds, the log queue, the
+    process, the per-channel statement counters, the build. Known gaps (sources written, nothing to
+    read yet): `EgressShares` (`Egress::stats`: shares, failed names, breakers) waits for the server's
+    first `Egress`, which pushes it beside `metrics::sources`.
+  - JSON logs (`ZN_LOG_FORMAT=json`) through the line queue (`ZN_LOG_QUEUE`, `ZN_LOG_QUEUE_BYTES`), a
+    second rule-11 line redacting any field named like a password, token, secret, authorization,
+    cookie, credential or key, in any case; the text format applies the same rule (`text_fields`).
+    The queue and its writer thread swap two deques made once (room for 1,024 lines), so queuing a
+    line allocates only the line. Lines still queued after 2 s at exit are reported as `ZN-V906`.
+  - Postgres logs slow statements (`log_min_duration_statement=250ms`) without their bind parameters
+    (`log_parameter_max_length=0`: values, password hashes and token digests never reach the
+    Postgres log, rule 11; `dev/compose.yaml`, and the same setting for every deployment).
+  - Gates: `tools/check_repo.py` fails on a reporting method outside tests (any `pub fn x(&self) ->
+    XStats`, and any `pub fn stats(&self ...)`) that `metrics.rs` does not read, meaning the call
+    `.x(` and the `XStats` type in its code (comments and strings blanked first) and the method's type
+    named there, and on a file with a `Fair::new` outside tests that `metrics.rs` does not name; `tools/bench.py` runs every bench binary under valgrind
+    (cachegrind and DHAT) in the CI `perf` job against `tools/bench-baselines.json` (instructions per
+    iteration above by 2 % or below by 5 % fail, heap blocks exact); `crates/zn-server/tests/observe.rs`
+    proves the lines, series, ids, cut requests, the canaries and the listener. Postgres measures what
+    it measures best (slow statements, lock waits, query ids, I/O timing, `pg_stat_statements`:
+    `dev/compose.yaml`).
+  - Overhead, budget (notes/handoff/obs-design.md section 5) against measured, instructions (Ir) and
+    heap blocks per iteration under valgrind in the CI perf job, committed in
+    `tools/bench-baselines.json` (before the review fixes, then after):
+    | Bench | Budget | Before | After |
+    |---|---|---|---|
+    | `zn-obs/request`: scope, ids, route/tenant/user, 3 round trips, the HTTP series | 1,950 Ir (1,500 + 3 x 150), 0 blocks | 2,652 Ir, 0 | 2,460 Ir, 0 |
+    | `zn-server/line`: the JSON request line into the queue | 6,000 Ir, 1 block | 9,691 Ir, 1.03 (not deterministic) | 3,416 Ir, 1.00 |
+    | `zn-obs/render`: a scrape of 4,700 series | 3 M Ir, bounded blocks | 4.95 M Ir, 453 | 1.53 M Ir, 29 |
+    | `zn-server/layer`: `observe::layer` and `observe::route` around a stub handler on a one-route router | none set | (new) | 20,958 Ir, 34.02 |
+    What changed: the line is written by hand (digits, hex, the date cached per second) instead of
+    through `fmt`; the scrape writes each tuple's labels once into one reused buffer, bucket bounds are
+    formatted at registration and integers digit by digit, so its heap blocks no longer grow with the
+    series; the scope reads the clock only when it is used; route ids are one hash lookup; the log
+    queue's two deques are made once and swapped, so the line's one block is exact. Still above budget:
+    `zn-obs/request` by 510 Ir, accepted (2026-12-13): the three SipHash rounds of the ids (a trace id
+    is two, a span one: unique per process with no new crate, decisions 10) and the clock reads, which
+    valgrind counts in full, are most of it; cheaper ids would mean a new generator to review, for about
+    a quarter of a microsecond per request. `zn-server/layer` includes axum's own routing, the request
+    and answer types and the boxed middleware futures (most of its 34 blocks); the `zn-request-id`
+    header copies 32 bytes into a `HeaderValue` (only a `'static` value is free), and the fraction is
+    the first request's one-time setup (the HTTP registry, the route map) spread over 10,000 requests.
+    Its number is the baseline later PRs are held to.
+  - Left for PR 2: spans and their OTLP export, logic, egress and job metrics, the job, schedule,
+    install and boot scopes, `/debug/top`, the open-loop latency bench with its ceilings and A/B.
 
 ## 9. Repository
 
@@ -2871,6 +2956,7 @@ Settled by this review:
 | axum in zn-auth | axum types may appear in `zn-server` and in `zn_auth::http` only (the framework's HTTP layer), so sign-in and session middleware live next to the code they guard. `deny.toml` allows axum only in `zn-auth` and `zn-server`, and argon2, sha2, base64 and getrandom only in `zn-auth` plus the upstream crate that already depends on each (`postgres-protocol` for sha2 and base64, `rand` for getrandom) |
 | rustls in zn-sql (2026-11-26) | TLS to Postgres (7.3): `zn-sql` uses the egress TLS stack (rustls, tokio-rustls, rustls-platform-verifier; rcgen in its tests) directly as the driver's connector, so the database client stays in one crate; no new crate |
 | `tracing`, `tracing-subscriber` | Logs to stderr now; the OpenTelemetry export (section 8) plugs into the same subscriber later |
+| Observability libraries (2026-12-13) | None: W3C trace context, the Prometheus text format and (PR 2) OTLP are small encoders in `zn-obs` (section 8 "Observability as built"); `opentelemetry*`, `tracing-opentelemetry`, `prometheus*` and `metrics*` are banned in `deny.toml`. Valgrind (cachegrind, DHAT) is a CI tool from the runner image's packages, never linked or shipped |
 | Outbound HTTP and TLS (batch D) | `hyper` 1.12 client connections (no pool, connector or proxy) plus `hyper-util` for the tokio adapter; `rustls` 0.23 with the `aws-lc-rs` provider (also rustls', object stores' and mail clients' default, post-quantum key exchange, and the AEAD and HMAC later crates need) through `tokio-rustls`; `rustls-platform-verifier` for the system roots. All only in `zn-egress` (section 7.2). Rejected: `reqwest` (banned: its DNS, pool, proxy and redirect handling would all be switched off), `webpki-roots` (licence not on the allowlist; the system roots are used), `hickory-resolver` (`lookup_host` plus our own checks suffice), `ring` (no release for 20 months). `rcgen` makes test certificates at test time, so no key is committed |
 
 ## 11. Open items
@@ -2922,4 +3008,4 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Search index | full-text search over large data | Postgres pg_textsearch and pg_trgm, pgvector for meaning (stack table); an external engine only as a rebuildable projection | planned |
 | Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check. Egress's failed-name cache is a bounded exact map with a TTL for now (section 7.2), the Bloom filter its later form if it must remember more names than it can hold | planned |
 | Idempotency key | a retried request must not act twice | job keys (built); a stable effect key per unit of an effect job, the same on every re-run, for the receiver's deduplication (built, section 2.3 "Effect jobs"); `Idempotency-Key` on API writes and actions (built, section 3 "Request keys"); on every webhook and mail send (planned) | partly: API writes, actions and effect jobs |
-| Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported with the observability work; the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1), exported as a metric with the observability work | partly |
+| Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported on the operator listener (built, section 8 "Observability as built": HTTP requests, time, statements and round trips per route, errors per code, lanes, fair slots, tenants, logs, process; one request line per request with tenant and user ids, never as labels); the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1), exported as a metric with observability PR 2; alerts on budgets and traces with PR 2 | partly |

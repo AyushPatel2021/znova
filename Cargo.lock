@@ -2018,6 +2018,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-obs"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "zn-runtime"
 version = "0.1.0"
 dependencies = [
@@ -2047,10 +2054,13 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zn-auth",
+ "zn-egress",
  "zn-engine",
+ "zn-fair",
  "zn-install",
  "zn-jobs",
  "zn-logic",
+ "zn-obs",
  "zn-runtime",
  "zn-schema",
  "zn-sql",
@@ -2070,6 +2080,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "zn-egress",
+ "zn-obs",
  "zn-testkit",
 ]
 

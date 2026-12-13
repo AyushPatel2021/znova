@@ -18,6 +18,8 @@ tracing = { workspace = true }
 rustls = { workspace = true }
 rustls-platform-verifier = { workspace = true }
 tokio-rustls = { workspace = true }
+# Statements, round trips and database time per request and per channel (rule 20).
+zn-obs = { path = "../zn-obs" }
 
 [dev-dependencies]
 rcgen = { workspace = true }

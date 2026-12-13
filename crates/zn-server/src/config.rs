@@ -153,6 +153,8 @@ pub struct Config {
     /// and `ZN_IDEMPOTENCY_CLAIM_WAIT_MS` (500, 10 to 5,000: how long a claim waits for the same
     /// key in flight before `409 ZN-H472`).
     pub idempotency: Idempotency,
+    /// The logs, the request line, the trace context and the operator listener ([`ObserveConfig`]).
+    pub observe: ObserveConfig,
 }
 
 impl fmt::Debug for Config {
@@ -197,6 +199,7 @@ impl fmt::Debug for Config {
             .field("auth", &self.auth)
             .field("logic", &self.logic)
             .field("idempotency", &self.idempotency)
+            .field("observe", &self.observe)
             .finish()
     }
 }
@@ -261,10 +264,7 @@ impl Config {
                 )
             })?;
         let (app_role, control_role, across_role) = roles(&get)?;
-        let log = get("ZN_LOG").unwrap_or_else(|| "info".to_owned());
-        if !matches!(log.as_str(), "error" | "warn" | "info" | "debug" | "trace") {
-            return Err(err("ZN_LOG", "expected error, warn, info, debug or trace"));
-        }
+        let log = log_level(&get)?;
         let jobs = jobs_switch(&get)?;
         let writers = usize_of(number(&get, "ZN_DB_WRITERS", 4, 1, 256)?, "ZN_DB_WRITERS")?;
         let scanners = usize_of(number(&get, "ZN_DB_SCANNERS", 4, 0, 256)?, "ZN_DB_SCANNERS")?;
@@ -345,6 +345,7 @@ impl Config {
                 3600,
             )?),
             log,
+            observe: observe(&get, listen)?,
         })
     }
 
@@ -697,6 +698,160 @@ fn idempotency(get: &impl Fn(&str) -> Option<String>) -> Result<Idempotency, Con
             .map_err(|_| err("ZN_IDEMPOTENCY_SWEEP_BATCH", "too large"))?,
         claim_wait: Duration::from_millis(claim_wait),
     })
+}
+
+/// How the server observes itself (docs/decisions.md section 8 "Observability").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObserveConfig {
+    /// `ZN_LOG_FORMAT`: `text` (the default) or `json`, one object per line.
+    pub format: crate::logging::Format,
+    /// `ZN_LOG_REQUESTS`: `all` (the default), `slow`, `errors` (status 400 and above, cut, or slow)
+    /// or `off`.
+    pub requests: crate::observe::Requests,
+    /// `ZN_LOG_SLOW_MS` (500, 1 to 600,000): a request slower than this is logged at `warn`.
+    pub slow: Duration,
+    /// `ZN_LOG_QUEUE` (8,192, 1 to 1,048,576) lines and `ZN_LOG_QUEUE_BYTES` (4 MiB, 65,536 to
+    /// 1 GiB) bytes the log queue holds before it drops lines (`ZN-V904`).
+    pub queue_lines: usize,
+    pub queue_bytes: usize,
+    /// `ZN_METRICS_ADDR`: the operator listener (`GET /metrics`); unset, none. Never `ZN_LISTEN`.
+    pub metrics: Option<SocketAddr>,
+    /// `ZN_METRICS_TOKEN_FILE`: the file holding the bearer token scrapes present; required when
+    /// the operator listener is not on a loopback address. The path only: the token is read at
+    /// start (`metrics::Token`) and never kept in the settings.
+    pub metrics_token_file: Option<PathBuf>,
+    /// `ZN_METRICS_PER_SECOND` (10, 1 to 1,000) and `ZN_METRICS_TIMEOUT_MS` (5,000, 100 to 60,000).
+    pub metrics_limits: crate::metrics::Limits,
+    /// `ZN_TRACE_TRUST_PARENT` (`false`): join the caller's `traceparent`.
+    pub trust_parent: bool,
+}
+
+impl Default for ObserveConfig {
+    fn default() -> Self {
+        Self {
+            format: crate::logging::Format::Text,
+            requests: crate::observe::Requests::All,
+            slow: Duration::from_millis(500),
+            queue_lines: 8192,
+            queue_bytes: 4 << 20,
+            metrics: None,
+            metrics_token_file: None,
+            metrics_limits: crate::metrics::Limits::default(),
+            trust_parent: false,
+        }
+    }
+}
+
+impl ObserveConfig {
+    /// The request observation these settings describe.
+    #[must_use]
+    pub fn settings(&self) -> crate::observe::Settings {
+        crate::observe::Settings {
+            requests: self.requests,
+            slow: self.slow,
+            trust_parent: self.trust_parent,
+        }
+    }
+}
+
+/// The `ZN_LOG_*`, `ZN_METRICS_*` and `ZN_TRACE_*` settings; `listen` is the API address.
+fn observe(
+    get: &impl Fn(&str) -> Option<String>,
+    listen: SocketAddr,
+) -> Result<ObserveConfig, ConfigError> {
+    use crate::logging::Format;
+    use crate::observe::Requests;
+    let format = match get("ZN_LOG_FORMAT").as_deref().map(str::trim) {
+        None | Some("text") => Format::Text,
+        Some("json") => Format::Json,
+        Some(_) => return Err(err("ZN_LOG_FORMAT", "expected text or json")),
+    };
+    let requests = match get("ZN_LOG_REQUESTS").as_deref().map(str::trim) {
+        None | Some("all") => Requests::All,
+        Some("slow") => Requests::Slow,
+        Some("errors") => Requests::Errors,
+        Some("off") => Requests::Off,
+        Some(_) => {
+            return Err(err("ZN_LOG_REQUESTS", "expected all, slow, errors or off"));
+        }
+    };
+    let trust_parent = match get("ZN_TRACE_TRUST_PARENT").as_deref().map(str::trim) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(err("ZN_TRACE_TRUST_PARENT", "expected true or false")),
+    };
+    let lines = zn_obs::queue::MAX_LINES as u64;
+    let (min_bytes, max_bytes) = (
+        zn_obs::queue::MIN_BYTES as u64,
+        zn_obs::queue::MAX_BYTES as u64,
+    );
+    let metrics = match get("ZN_METRICS_ADDR").filter(|v| !v.trim().is_empty()) {
+        None => None,
+        Some(text) => {
+            let addr: SocketAddr = text.trim().parse().map_err(|_| {
+                err(
+                    "ZN_METRICS_ADDR",
+                    "expected an address and port, e.g. 127.0.0.1:9464",
+                )
+            })?;
+            let overlaps = addr.ip() == listen.ip()
+                || addr.ip().is_unspecified()
+                || listen.ip().is_unspecified();
+            if addr.port() == listen.port() && overlaps {
+                return Err(err(
+                    "ZN_METRICS_ADDR",
+                    "must differ from ZN_LISTEN: metrics are served on their own listener",
+                ));
+            }
+            Some(addr)
+        }
+    };
+    let metrics_token_file = get("ZN_METRICS_TOKEN_FILE")
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from);
+    if let Some(addr) = metrics
+        && !addr.ip().is_loopback()
+        && metrics_token_file.is_none()
+    {
+        return Err(err(
+            "ZN_METRICS_TOKEN_FILE",
+            "is required when ZN_METRICS_ADDR is not a loopback address",
+        ));
+    }
+    let per_second = number(get, "ZN_METRICS_PER_SECOND", 10, 1, 1000)?;
+    Ok(ObserveConfig {
+        format,
+        requests,
+        slow: Duration::from_millis(number(get, "ZN_LOG_SLOW_MS", 500, 1, 600_000)?),
+        queue_lines: usize_of(number(get, "ZN_LOG_QUEUE", 8192, 1, lines)?, "ZN_LOG_QUEUE")?,
+        queue_bytes: usize_of(
+            number(get, "ZN_LOG_QUEUE_BYTES", 4 << 20, min_bytes, max_bytes)?,
+            "ZN_LOG_QUEUE_BYTES",
+        )?,
+        metrics,
+        metrics_token_file,
+        metrics_limits: crate::metrics::Limits {
+            per_window: u32::try_from(per_second).unwrap_or(1000),
+            window: Duration::from_secs(1),
+            timeout: Duration::from_millis(number(
+                get,
+                "ZN_METRICS_TIMEOUT_MS",
+                5000,
+                100,
+                60_000,
+            )?),
+        },
+        trust_parent,
+    })
+}
+
+/// `ZN_LOG`: `error`, `warn`, `info` (the default), `debug` or `trace`.
+fn log_level(get: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigError> {
+    let log = get("ZN_LOG").unwrap_or_else(|| "info".to_owned());
+    if !matches!(log.as_str(), "error" | "warn" | "info" | "debug" | "trace") {
+        return Err(err("ZN_LOG", "expected error, warn, info, debug or trace"));
+    }
+    Ok(log)
 }
 
 #[cfg(test)]
@@ -1304,6 +1459,161 @@ mod tests {
                 sweep_batch: 10_000,
                 claim_wait: Duration::from_millis(10),
             })
+        );
+    }
+
+    #[test]
+    fn observation_defaults_and_named_values() {
+        use crate::logging::Format;
+        use crate::observe::Requests;
+        assert_eq!(with(&[]).map(|c| c.observe), Ok(ObserveConfig::default()));
+        let c = with(&[
+            ("ZN_LOG_FORMAT", "json"),
+            ("ZN_LOG_REQUESTS", "errors"),
+            ("ZN_TRACE_TRUST_PARENT", "true"),
+            ("ZN_METRICS_ADDR", "127.0.0.1:9464"),
+        ])
+        .map(|c| c.observe);
+        let Ok(o) = c else {
+            panic!("{c:?}");
+        };
+        assert_eq!(
+            (
+                o.format,
+                o.requests,
+                o.trust_parent,
+                o.metrics_token_file.clone()
+            ),
+            (Format::Json, Requests::Errors, true, None)
+        );
+        assert_eq!(o.settings().requests, Requests::Errors);
+        for (value, want) in [
+            ("all", Requests::All),
+            ("slow", Requests::Slow),
+            ("off", Requests::Off),
+        ] {
+            assert_eq!(
+                with(&[("ZN_LOG_REQUESTS", value)]).map(|c| c.observe.requests),
+                Ok(want)
+            );
+        }
+        assert_eq!(
+            with(&[
+                ("ZN_LOG_FORMAT", "text"),
+                ("ZN_TRACE_TRUST_PARENT", "false")
+            ])
+            .map(|c| (c.observe.format, c.observe.trust_parent)),
+            Ok((Format::Text, false))
+        );
+        for (var, value) in [
+            ("ZN_LOG_FORMAT", "yaml"),
+            ("ZN_LOG_REQUESTS", "some"),
+            ("ZN_TRACE_TRUST_PARENT", "yes"),
+            ("ZN_METRICS_ADDR", "localhost"),
+        ] {
+            let refused = with(&[(var, value)]).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={value}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn observation_numbers_at_their_limits() {
+        let one = |var: &'static str, value: &'static str| {
+            with(&[(var, value)])
+                .map(|c| c.observe)
+                .map_err(|e| e.to_string())
+        };
+        let ok = [
+            ("ZN_LOG_SLOW_MS", "1"),
+            ("ZN_LOG_SLOW_MS", "600000"),
+            ("ZN_LOG_QUEUE", "1"),
+            ("ZN_LOG_QUEUE", "1048576"),
+            ("ZN_LOG_QUEUE_BYTES", "65536"),
+            ("ZN_LOG_QUEUE_BYTES", "1073741824"),
+            ("ZN_METRICS_PER_SECOND", "1"),
+            ("ZN_METRICS_PER_SECOND", "1000"),
+            ("ZN_METRICS_TIMEOUT_MS", "100"),
+            ("ZN_METRICS_TIMEOUT_MS", "60000"),
+        ];
+        for (var, value) in ok {
+            assert!(one(var, value).is_ok(), "{var}={value}");
+        }
+        assert_eq!(
+            one("ZN_LOG_SLOW_MS", "600000").map(|o| o.slow),
+            Ok(Duration::from_secs(600))
+        );
+        assert_eq!(
+            one("ZN_LOG_QUEUE_BYTES", "65536").map(|o| o.queue_bytes),
+            Ok(65_536)
+        );
+        assert_eq!(
+            one("ZN_METRICS_PER_SECOND", "1000").map(|o| o.metrics_limits.per_window),
+            Ok(1000)
+        );
+        let refused = [
+            ("ZN_LOG_SLOW_MS", "0"),
+            ("ZN_LOG_SLOW_MS", "600001"),
+            ("ZN_LOG_QUEUE", "0"),
+            ("ZN_LOG_QUEUE", "1048577"),
+            ("ZN_LOG_QUEUE_BYTES", "65535"),
+            ("ZN_LOG_QUEUE_BYTES", "1073741825"),
+            ("ZN_METRICS_PER_SECOND", "0"),
+            ("ZN_METRICS_PER_SECOND", "1001"),
+            ("ZN_METRICS_TIMEOUT_MS", "99"),
+            ("ZN_METRICS_TIMEOUT_MS", "60001"),
+        ];
+        for (var, value) in refused {
+            let got = one(var, value);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={value}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_metrics_listener_is_apart_and_guarded_off_loopback() {
+        let addr = |vars: &[(&'static str, &'static str)]| {
+            with(vars)
+                .map(|c| c.observe.metrics)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(addr(&[]), Ok(None));
+        assert_eq!(addr(&[("ZN_METRICS_ADDR", " ")]), Ok(None));
+        for same in ["127.0.0.1:8080", "0.0.0.0:8080"] {
+            let got = addr(&[("ZN_METRICS_ADDR", same)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.contains("ZN_METRICS_ADDR: must differ")),
+                "{same}: {got:?}"
+            );
+        }
+        let open = addr(&[("ZN_METRICS_ADDR", "0.0.0.0:9464")]);
+        assert!(
+            open.as_ref()
+                .is_err_and(|e| e.starts_with("ZN-H430: ZN_METRICS_TOKEN_FILE")),
+            "{open:?}"
+        );
+        let guarded = with(&[
+            ("ZN_METRICS_ADDR", "0.0.0.0:9464"),
+            ("ZN_METRICS_TOKEN_FILE", "/run/secrets/metrics"),
+        ])
+        .map(|c| c.observe);
+        assert_eq!(
+            guarded
+                .as_ref()
+                .map(|o| (o.metrics.is_some(), o.metrics_token_file.clone())),
+            Ok((true, Some(PathBuf::from("/run/secrets/metrics"))))
+        );
+        assert_eq!(
+            addr(&[("ZN_METRICS_ADDR", "[::1]:9464")]).map(|a| a.is_some()),
+            Ok(true)
         );
     }
 }

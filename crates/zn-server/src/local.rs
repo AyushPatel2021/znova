@@ -111,6 +111,8 @@ impl Local {
             .map_err(|e| fail(&e))?;
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))));
+        // Counted and logged as the `local` channel, apart from client requests.
+        req.extensions_mut().insert(zn_obs::Channel::Local);
         let response = match self.app.clone().oneshot(req).await {
             Ok(r) => r,
             Err(never) => match never {},

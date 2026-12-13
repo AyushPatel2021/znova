@@ -151,3 +151,26 @@ jobs:
           tar xzf "${f}.tar.gz"
           install -m 755 "${f}/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
       - run: cargo deny check
+
+  perf:
+    name: instruction and allocation gates
+    # Rule 20 (docs/decisions.md section 8 "Observability"): every bench binary under valgrind, its
+    # instructions and heap blocks per iteration compared with tools/bench-baselines.json (above by 2 %
+    # or below by 5 % fails; blocks exact). Valgrind comes from the pinned runner image's packages.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: toolchain from rust-toolchain.toml
+        run: rustup toolchain install && rustup show active-toolchain
+      - name: valgrind (Ubuntu package, a CI tool never linked or shipped)
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends valgrind
+      - run: python3 tools/bench.py --self-test
+      - run: cargo fetch --locked
+      - run: python3 tools/bench.py check
+        env:
+          ZN_BENCH_JOBS: 4

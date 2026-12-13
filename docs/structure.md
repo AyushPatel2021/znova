@@ -40,6 +40,7 @@ znova/
   tools/code_map.py                                       ● generated code map (docs/generated/code-map.md)
   tools/base_data.py                                      ● regenerates modules/base/data/*.json
   tools/formula_vectors.py                                ● regenerates spec/vectors/formula.json (check_repo)
+  tools/bench.py  tools/bench-baselines.json              ● instruction and allocation gates (valgrind, CI perf job)
   .githooks/  .github/workflows/                          ● hooks; ci, nightly, release
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
 
@@ -68,7 +69,15 @@ znova/
                                   the four write routes (`records/key.rs`, the `ZN_IDEMPOTENCY_*`
                                   settings `Idempotency`, decisions 3 "Request keys") and per-row
                                   unique conflicts (`records/changes.rs` `conflicts`);
-                                  `tests/idempotency.rs`
+                                  `tests/idempotency.rs`;
+                                  `observe`: a `zn_obs` scope per request, HTTP metrics by route and
+                                  class, the request line, `zn-request-id` and `"request"` in error
+                                  answers (`tests/observe.rs`); `metrics`: the operator listener
+                                  (`ZN_METRICS_ADDR`, `GET /metrics`, bearer token, rate, one scrape
+                                  at a time) and every `stats()` read at scrape; `logging` also
+                                  `start` (JSON or text through the log queue) and `request`; benches
+                                  `line` (the request line) and `layer` (observation around a stub
+                                  router) for `tools/bench.py`
     zn-cli/                     ● `zn`: new, build, check, test, plan, migrate, tenant, serve (planned:
                                   docs, import, mcp; migration tests in `zn test`)
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities,
@@ -180,6 +189,16 @@ znova/
                                   its cap never holds up another key, `Share` released on drop, `grow`,
                                   `Busy::Total|Key`, `stats`); job slots and egress's shares now, later
                                   answer memory and the hash pool (tokio only)
+    zn-obs/                     ● observability, a leaf crate (tokio only; decisions 8 "Observability"):
+                                  `ids` (trace and span ids, strict `traceparent`), `context` (`scope`
+                                  of one unit of work with its ids, channel, route, tenant, user,
+                                  company and `Stats`; `snapshot`, `carry`), `db` (the hook zn-sql's
+                                  meter calls per request; process counters per channel), `registry`
+                                  (counters, gauges, histograms with closed label sets, `MAX_SERIES`,
+                                  `MAX_LABEL_VALUES`, `ZN-V902`), `source` (values read at scrape),
+                                  `text` (Prometheus text), `queue` (`LineQueue`, the bounded log
+                                  writer, `ZN-V904` notices), `process` (`/proc/self`); benches
+                                  `request` and `render` for `tools/bench.py`
     zn-auth/                    ● Principal, passwords (Argon2id), sessions, lockout per client network
                                   plus backstop, sign-in limiter, `zn_credential`/`zn_session`/
                                   `zn_login_failure` migrations, `http` (the only module with

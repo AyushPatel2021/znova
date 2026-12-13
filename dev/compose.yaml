@@ -8,8 +8,16 @@ services:
       POSTGRES_USER: znova
       POSTGRES_DB: znova
       POSTGRES_HOST_AUTH_METHOD: trust
-    # Test databases hold 7 connections each and tests run in parallel (as in CI).
-    command: ["postgres", "-c", "max_connections=300"]
+    # Test databases hold 7 connections each and tests run in parallel (as in CI). Slow statements,
+    # lock waits, query ids, I/O timing and pg_stat_statements are measured in Postgres itself
+    # (docs/decisions.md section 8 "Observability"); applied when the container is recreated. A slow
+    # statement's log line never carries its bind parameters (record values, hashes, token digests:
+    # rule 11), so log_parameter_max_length=0.
+    command: ["postgres", "-c", "max_connections=300",
+              "-c", "shared_preload_libraries=pg_stat_statements",
+              "-c", "log_min_duration_statement=250ms", "-c", "log_parameter_max_length=0",
+              "-c", "log_lock_waits=on",
+              "-c", "compute_query_id=on", "-c", "track_io_timing=on"]
     ports: ["127.0.0.1:54318:5432"]
     volumes:
       - pgdata:/var/lib/postgresql

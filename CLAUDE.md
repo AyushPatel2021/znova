@@ -30,6 +30,7 @@ Every change updates everything that describes it, in the same commit. Before co
 | a dependency (add, bump, remove) | `DEPENDENCIES.md` |
 | a rule, command or gate | this file |
 | a CLI command or its output | its help text, `docs/structure.md` section 7, and any tool that calls it |
+| an HTTP route of zn-server | `observe::ROUTES` (the metrics' route label) |
 
 Our own tools (`zn` CLI, `zn ui`, guard, checks) evolve with the framework: when a feature lands, extend the
 tool that inspects or tests it in the same change, so no tool lags behind what it checks.
@@ -178,9 +179,22 @@ Enforced now:
   exactly; `crates/zn-server/tests/roundtrips.rs` holds a budget per route and fails on a route
   without one, on a count above or below its budget, or on a read of 100 records sending more than a
   read of one.
+- Rule 20 (CI): the `perf` job runs every bench binary (`[[bench]] harness = false`, iterations as its
+  argument) under valgrind through `tools/bench.py check`: instructions per iteration above
+  `tools/bench-baselines.json` by 2 % or below it by 5 % fail, heap blocks per iteration exact, a bench
+  without a baseline or a baseline without a bench fails. `tools/check_repo.py` fails on a reporting
+  method outside tests (`pub fn x(&self) -> XStats`, or any `pub fn stats(&self ...)`) that
+  `crates/zn-server/src/metrics.rs` does not read (the call `.x(` and the `XStats` type in its code,
+  not its comments, and the method's type named), and on a `Fair::new` outside tests in a file it does
+  not name. `crates/zn-server/tests/observe.rs` proves the request lines, series and ids, cut
+  requests, that no secret, header, path, query or value reaches a line, a scrape or an error answer,
+  and the operator listener's token, rate and single scrape; `observe::codes()` reads every `ZN-H`,
+  `ZN-A` and `ZN-F` code from `docs/error-codes.md` (compiled in), and a test fails on a declared
+  route missing from `observe::ROUTES`.
 
-Pending gates (bugs to fix first): the gates for rules 18-20 are listed per finding by the audit
-(notes/handoff/audit.md, status.md item 6) and land in the PRs that fix them.
+Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
+audit (notes/handoff/audit.md, status.md item 6) and land in the PRs that fix them; rule 20's open-loop
+latency ceilings and A/B come with observability PR 2.
 
 Every other rule gets its gate in the same change that introduces the code it governs; a rule that applies
 to existing code but has no gate yet is a bug to fix first.
@@ -239,6 +253,16 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  (1024..1048576),
                                                  ZN_IDEMPOTENCY_SWEEP_BATCH 1000 (100..10000),
                                                  ZN_IDEMPOTENCY_CLAIM_WAIT_MS 500 (10..5000);
+                                                 observability, decisions 8 "Observability
+                                                 as built": ZN_LOG_FORMAT text|json,
+                                                 ZN_LOG_REQUESTS all|slow|errors|off,
+                                                 ZN_LOG_SLOW_MS 500, ZN_LOG_QUEUE 8192,
+                                                 ZN_LOG_QUEUE_BYTES 4194304, ZN_METRICS_ADDR
+                                                 (unset: no operator listener),
+                                                 ZN_METRICS_TOKEN_FILE (required off loopback),
+                                                 ZN_METRICS_PER_SECOND 10,
+                                                 ZN_METRICS_TIMEOUT_MS 5000,
+                                                 ZN_TRACE_TRUST_PARENT false;
                                                  sign-in, decisions 7.1:
                                                  ZN_AUTH_CACHE_BYTES 256 MiB,
                                                  ZN_AUTH_CACHE_TENANT_BYTES 32 MiB,
@@ -250,6 +274,9 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_LOGIC_DEADLINE_MS 10000)
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
 python3 tools/formula_vectors.py                 regenerate spec/vectors/formula.json (--stdout: print)
+python3 tools/bench.py check|update|measure      instructions and heap blocks per bench iteration under
+                                                 valgrind vs tools/bench-baselines.json (CI perf job;
+                                                 valgrind is not needed locally)
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
                                                  tenant create|token, serve (zn help;
                                                  docs/structure.md section 7)

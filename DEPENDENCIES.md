@@ -36,6 +36,7 @@ Verdicts: adopt, adopt-wrapped (only through the named `zn-*` crate), exception 
 | actions/checkout | GitHub Actions | CI checkout, pinned by commit SHA | adopt | none | MIT | 2026-11-20 |
 | actions/setup-node | GitHub Actions | CI Node from .nvmrc, pinned by commit SHA (v7.1.0) | adopt | none | MIT | 2026-11-20 |
 | pnpm | npm 12.20.0 | package manager, pinned by `packageManager` with its sha512; runs the supply-chain settings in `pnpm-workspace.yaml` (7-day cooldown, no scripts) | adopt | none | MIT | 2026-11-20 |
+| valgrind | Ubuntu package (the pinned `ubuntu-24.04` runner image) | the CI `perf` job: cachegrind (instructions) and DHAT (heap blocks) per bench iteration, run by `tools/bench.py` against `tools/bench-baselines.json`; never linked, shipped or needed locally | adopt | none (CI tool) | GPL-2.0-or-later | 2026-12-13 |
 
 ## Data sources
 

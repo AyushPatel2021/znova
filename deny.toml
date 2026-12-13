@@ -69,6 +69,15 @@ deny = [
   # Raw sockets: only the async runtime and the Postgres driver (behind zn-sql) use them. hyper-util is
   # left out on purpose: only its unused legacy client would pull socket2 in.
   { crate = "socket2", wrappers = ["tokio", "tokio-postgres"] },
+  # Observability: W3C trace context, OTLP and the Prometheus text format are small encoders in zn-obs.
+  { crate = "opentelemetry", reason = "zn-obs writes these formats itself: docs/decisions.md section 8 \"Observability\"" },
+  { crate = "opentelemetry_sdk", reason = "zn-obs writes these formats itself: docs/decisions.md section 8 \"Observability\"" },
+  { crate = "opentelemetry-otlp", reason = "zn-obs writes these formats itself: docs/decisions.md section 8 \"Observability\"" },
+  { crate = "tracing-opentelemetry", reason = "zn-obs writes these formats itself: docs/decisions.md section 8 \"Observability\"" },
+  { crate = "prometheus", reason = "zn-obs writes these formats itself: docs/decisions.md section 8 \"Observability\"" },
+  { crate = "prometheus-client", reason = "zn-obs writes these formats itself: docs/decisions.md section 8 \"Observability\"" },
+  { crate = "metrics", reason = "zn-obs writes these formats itself: docs/decisions.md section 8 \"Observability\"" },
+  { crate = "metrics-exporter-prometheus", reason = "zn-obs writes these formats itself: docs/decisions.md section 8 \"Observability\"" },
 ]
 # rquickjs `allocator` and `rust-alloc` swap QuickJS-ng's allocator and silently disable the runtime memory
 # limit (docs/decisions.md section 2.1); the runtime crate re-exports both, so ban them in both crates.

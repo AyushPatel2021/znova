@@ -1,0 +1,22 @@
+{
+  "zn-obs/render": {
+    "blocks": 29.0,
+    "iterations": 50,
+    "ir": 1534103.4
+  },
+  "zn-obs/request": {
+    "blocks": 0.0,
+    "iterations": 10000,
+    "ir": 2459.6
+  },
+  "zn-server/layer": {
+    "blocks": 34.02,
+    "iterations": 10000,
+    "ir": 20957.5
+  },
+  "zn-server/line": {
+    "blocks": 1.0,
+    "iterations": 10000,
+    "ir": 3416.0
+  }
+}

@@ -21,7 +21,7 @@ use zn_engine::manifest::LOGIC_FILE;
 use zn_engine::registry::Registry;
 use zn_runtime::{
     Bytecode, Call, LogicCode, LogicEngine, LogicError, ModuleKey, Output, Pool, PoolConfig,
-    QuickJs, Reply, Source, SourceMap,
+    PoolStats, QuickJs, Reply, Source, SourceMap,
 };
 
 use crate::error::LogicFault;
@@ -163,6 +163,13 @@ impl Runtime {
         pool.submit(key, call, deadline, Answer(tx));
         let result = answer(rx, deadline).await;
         result.map_err(|e| fault(module, &function, bundle.map.error(e)))
+    }
+
+    /// What the logic pool queued, ran and refused (rule 20, read by the server's metrics listener);
+    /// `None` when no installed module has logic.
+    #[must_use]
+    pub fn stats(&self) -> Option<PoolStats> {
+        self.pool.as_ref().map(Pool::stats)
     }
 }
 

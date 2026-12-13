@@ -1,0 +1,1047 @@
+//! The operator listener (`ZN_METRICS_ADDR`): `GET /metrics` in the Prometheus text format, on its
+//! own address, never on the API listener (docs/decisions.md section 8 "Observability").
+//!
+//! What it renders: the HTTP families of [`crate::observe::registry`], then values read at scrape
+//! time from every `stats()` the process keeps, so they cost nothing per request:
+//!
+//! - [`Lanes`]: `Db::lanes` and `Db::prepared` of each pool (`pool` = `requests`, `jobs`).
+//! - [`Waves`]: `Db::waves` of each pool, by outcome.
+//! - [`Slots`]: the fair shares. Fair: `zn_fair::Fair::stats`, through `Worker::slots`.
+//!   `Fair::new`: `crates/zn-jobs/src/worker.rs` -> pools `jobs` (`Worker::slots`) and `effects`
+//!   (`Worker::effects`).
+//! - [`EgressShares`]: `zn_egress::Egress::stats` (its fair shares, the failed-name cache, the
+//!   breakers). `Fair::new`: `crates/zn-egress/src/budget.rs` -> pools `egress_*` and `resolver`. The
+//!   server holds no `Egress` yet; the change that gives it one pushes this source beside
+//!   [`sources`].
+//! - [`Signin`]: `zn_auth::Auth::cache_stats` (the principal cache) and `Auth::hash_stats` (the
+//!   password-hashing slots: the `Hasher` of `crates/zn-auth/src/password.rs`, whose `Fair::new` is
+//!   pool `password_hash`). Pushed by `listen`, which holds the `Auth`.
+//! - [`Logic`]: `zn_logic::Runtime::stats`, the logic pool's `zn_runtime::Pool::stats` (its queues
+//!   are the `Fair::new` of `crates/zn-runtime/src/pool.rs`; their refusals are `tenant_busy` and
+//!   `busy` here).
+//! - [`Tenants`]: the tenant cache and the held tenants.
+//! - [`Logs`]: the log queue (dropped and waiting lines).
+//! - `zn_obs::process::Process`, `zn_obs::DbCounts` and [`Build`].
+//!
+//! `tools/check_repo.py` fails when a `pub fn <name>(&self) -> <...>Stats` outside tests is not
+//! read here (its type named, its `Stats` type and `.<name>(` in code, not in comments), or a file
+//! with a `Fair::new` outside tests is not named here, so no pool or cache goes unmeasured.
+//!
+//! A scrape sends no statement. Each one passes, in this order: the bearer token
+//! (`ZN_METRICS_TOKEN_FILE`; a missing and a wrong token get the same `401 ZN-V905`, compared in
+//! constant time), the rate (`ZN_METRICS_PER_SECOND`, above it `429 ZN-V905` with `Retry-After`),
+//! then one scrape at a time (waiting at most `ZN_METRICS_TIMEOUT_MS`, then `503 ZN-V905`).
+//! Refused scrapes count against a budget of their own (the same size), so a flood of bad tokens
+//! gets `429` itself but never takes the real scraper's share.
+//!
+//! The token is a secret (rule 11): only its SHA-256 is kept, `Debug` prints `[redacted]`, and no
+//! error or log line carries it.
+
+use std::fmt;
+use std::io::Read as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use zn_obs::{Collect, Family, Source};
+use zn_sql::{Db, LaneStat, LaneStats, WaveStats};
+
+use crate::config::ConfigError;
+use crate::state::AppState;
+
+/// The code of every refused scrape.
+pub const REFUSED: &str = "ZN-V905";
+
+/// Most bytes of the token file.
+pub const TOKEN_FILE_MAX: u64 = 4096;
+
+/// Fewest characters of the token.
+pub const TOKEN_MIN: usize = 16;
+
+/// The bearer token scrapes must present: its SHA-256 only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token {
+    digest: String,
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token([redacted])")
+    }
+}
+
+const TOKEN_VAR: &str = "ZN_METRICS_TOKEN_FILE";
+
+fn token_error(reason: impl Into<String>) -> ConfigError {
+    ConfigError {
+        var: TOKEN_VAR,
+        reason: reason.into(),
+    }
+}
+
+impl Token {
+    /// The token in the file at `path` (at most [`TOKEN_FILE_MAX`] bytes, surrounding white space
+    /// trimmed).
+    ///
+    /// # Errors
+    /// `ZN-H430` naming `ZN_METRICS_TOKEN_FILE`: the file cannot be read, is larger, is not text, or
+    /// holds no valid token ([`Token::parse`]). The message names the path, never the content.
+    pub fn read(path: &Path) -> Result<Self, ConfigError> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| token_error(format!("cannot open {}: {}", path.display(), e.kind())))?;
+        let mut bytes = Vec::new();
+        file.take(TOKEN_FILE_MAX + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| token_error(format!("cannot read {}: {}", path.display(), e.kind())))?;
+        if bytes.len() as u64 > TOKEN_FILE_MAX {
+            return Err(token_error(format!(
+                "{} is larger than {TOKEN_FILE_MAX} bytes",
+                path.display()
+            )));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|_| token_error(format!("{} is not UTF-8 text", path.display())))?;
+        Self::parse(&text)
+    }
+
+    /// The token `text` holds, surrounding white space trimmed.
+    ///
+    /// # Errors
+    /// `ZN-H430` when it has fewer than [`TOKEN_MIN`] characters or one that is not visible ASCII.
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        let token = text.trim();
+        if token.len() < TOKEN_MIN || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(token_error(format!(
+                "the token must be at least {TOKEN_MIN} visible ASCII characters with no space"
+            )));
+        }
+        Ok(Self {
+            digest: zn_auth::token::sha256_hex(token),
+        })
+    }
+
+    /// Whether `presented` is the token, in time independent of where they differ.
+    #[must_use]
+    pub fn matches(&self, presented: &str) -> bool {
+        let other = zn_auth::token::sha256_hex(presented);
+        // Both are 64 hex digits: a fixed-length fold, no early exit.
+        let diff = self
+            .digest
+            .bytes()
+            .zip(other.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        diff == 0 && self.digest.len() == other.len()
+    }
+}
+
+/// The token of an `Authorization: Bearer <token>` header.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+}
+
+/// How scrapes are served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Most authorised scrapes in one window, and apart from them most refused ones
+    /// (`ZN_METRICS_PER_SECOND`, 10).
+    pub per_window: u32,
+    /// The rate window (one second from the settings; tests set a longer one so no assertion
+    /// depends on the wall clock).
+    pub window: Duration,
+    /// Most time a scrape waits behind another (`ZN_METRICS_TIMEOUT_MS`, 5,000 ms).
+    pub timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            per_window: 10,
+            window: Duration::from_secs(1),
+            timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+/// A fixed rate window: its start and the scrapes it admitted.
+#[derive(Debug)]
+struct Window(Mutex<(Instant, u32)>);
+
+impl Window {
+    fn new() -> Self {
+        Self(Mutex::new((Instant::now(), 0)))
+    }
+
+    /// Whether one more fits in the window of `limits` that holds `now`.
+    fn admit(&self, limits: &Limits, now: Instant) -> bool {
+        let mut w = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if now.duration_since(w.0) >= limits.window {
+            *w = (now, 0);
+        }
+        if w.1 >= limits.per_window {
+            return false;
+        }
+        w.1 += 1;
+        true
+    }
+}
+
+/// The operator listener's state.
+pub struct Metrics {
+    sources: Vec<Box<dyn Source>>,
+    token: Option<Token>,
+    limits: Limits,
+    /// Authorised scrapes.
+    window: Window,
+    /// Refused scrapes (no or a wrong token), apart so they never take the scraper's share.
+    refused: Window,
+    one: tokio::sync::Mutex<()>,
+}
+
+impl fmt::Debug for Metrics {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Metrics")
+            .field("sources", &self.sources.len())
+            .field("token", &self.token)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Metrics {
+    /// Scrapes of `sources` (and the HTTP families), behind `token` when one is set.
+    #[must_use]
+    pub fn new(sources: Vec<Box<dyn Source>>, token: Option<Token>, limits: Limits) -> Self {
+        Self {
+            sources,
+            token,
+            limits,
+            window: Window::new(),
+            refused: Window::new(),
+            one: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Whether one more authorised scrape fits in the window that holds `now`.
+    fn admit(&self, now: Instant) -> bool {
+        self.window.admit(&self.limits, now)
+    }
+
+    /// Whether one more refused scrape fits in its own window that holds `now`.
+    fn admit_refused(&self, now: Instant) -> bool {
+        self.refused.admit(&self.limits, now)
+    }
+
+    /// The `Retry-After` of a `429`: the window in whole seconds, at least 1.
+    fn retry_after(&self) -> HeaderValue {
+        let w = self.limits.window;
+        let secs = w.as_secs() + u64::from(w.subsec_nanos() > 0);
+        HeaderValue::from(secs.max(1))
+    }
+
+    /// Renders every family now.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let mut out = String::with_capacity(64 * 1024);
+        let mut sources: Vec<&dyn Source> = self.sources.iter().map(AsRef::as_ref).collect();
+        sources.push(&Scrapes);
+        zn_obs::text::render(crate::observe::registry(), &sources, &mut out);
+        out
+    }
+}
+
+/// The operator router: `GET /metrics`, anything else `404 ZN-H418`.
+pub fn router(metrics: Arc<Metrics>) -> Router {
+    Router::new()
+        .route("/metrics", get(scrape))
+        .fallback(crate::harden::no_route)
+        .with_state(metrics)
+}
+
+/// How a scrape ended (the label `outcome` of `zn_metrics_scrapes_total`).
+const OUTCOMES: [&str; 4] = ["ok", "limited", "refused", "busy"];
+
+static OUTCOME_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The last scrape's render time, in nanoseconds.
+static LAST_RENDER: AtomicU64 = AtomicU64::new(0);
+
+fn count(outcome: usize) {
+    OUTCOME_COUNTS[outcome].fetch_add(1, Ordering::Relaxed);
+}
+
+fn refuse(status: StatusCode, message: &str) -> Response {
+    crate::error::ApiError::new(status, REFUSED, message).into_response()
+}
+
+fn limited(m: &Metrics) -> Response {
+    let mut r = refuse(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too many scrapes in this window",
+    );
+    r.headers_mut().insert(RETRY_AFTER, m.retry_after());
+    r
+}
+
+async fn scrape(State(m): State<Arc<Metrics>>, headers: HeaderMap) -> Response {
+    if let Some(token) = &m.token
+        && !bearer(&headers).is_some_and(|p| token.matches(p))
+    {
+        count(2);
+        if !m.admit_refused(Instant::now()) {
+            return limited(&m);
+        }
+        let mut r = refuse(StatusCode::UNAUTHORIZED, "a valid bearer token is required");
+        r.headers_mut().insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer"),
+        );
+        return r;
+    }
+    if !m.admit(Instant::now()) {
+        count(1);
+        return limited(&m);
+    }
+    let Ok(_one) = tokio::time::timeout(m.limits.timeout, m.one.lock()).await else {
+        count(3);
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "another scrape took too long",
+        );
+    };
+    let started = Instant::now();
+    let text = m.render();
+    LAST_RENDER.store(
+        u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    count(0);
+    let mut r = text.into_response();
+    r.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(zn_obs::text::CONTENT_TYPE),
+    );
+    r
+}
+
+const SCRAPES: Family = Family {
+    name: "zn_metrics_scrapes_total",
+    help: "Scrapes of the operator listener, by outcome (limited: 429 for an authorised scrape; \
+           refused: no or a wrong token, 401, or 429 past the refused scrapes' own budget; busy: 503).",
+};
+const SCRAPE_SECONDS: Family = Family {
+    name: "zn_obs_scrape_seconds",
+    help: "Time the previous scrape took to render.",
+};
+
+/// The listener's own counts.
+struct Scrapes;
+
+impl Source for Scrapes {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        for (i, outcome) in OUTCOMES.iter().enumerate() {
+            let n = OUTCOME_COUNTS[i].load(Ordering::Relaxed);
+            out.counter(SCRAPES, &[("outcome", outcome)], n as f64);
+        }
+        let nanos = LAST_RENDER.load(Ordering::Relaxed);
+        out.gauge(SCRAPE_SECONDS, &[], nanos as f64 / 1e9);
+    }
+}
+
+const LANE_SIZE: Family = Family {
+    name: "zn_db_lane_size",
+    help: "Connections of a lane (0: range reads share the readers).",
+};
+const LANE_IN_USE: Family = Family {
+    name: "zn_db_lane_in_use",
+    help: "Connections leased now (writers, scanners) or statements in flight (readers).",
+};
+const LANE_OPEN: Family = Family {
+    name: "zn_db_lane_open",
+    help: "Connections of a lane open now.",
+};
+const LANE_WAITS: Family = Family {
+    name: "zn_db_lane_waits_total",
+    help: "Leases that waited for a connection or for the tenant's share.",
+};
+const LANE_WAIT_SECONDS: Family = Family {
+    name: "zn_db_lane_wait_seconds_total",
+    help: "Time spent in those waits.",
+};
+const LANE_BUSY: Family = Family {
+    name: "zn_db_lane_busy_total",
+    help: "Leases refused after the wait (ZN-S327).",
+};
+const STATEMENT_TIMEOUTS: Family = Family {
+    name: "zn_db_statement_timeouts_total",
+    help: "Statements ended by statement_timeout (57014).",
+};
+const LOCK_TIMEOUTS: Family = Family {
+    name: "zn_db_lock_timeouts_total",
+    help: "Lock waits ended by lock_timeout (55P03).",
+};
+const REOPENS: Family = Family {
+    name: "zn_db_reopens_total",
+    help: "Connections opened after the pool started (a lost or closed one replaced).",
+};
+const PREPARED: Family = Family {
+    name: "zn_db_prepared_entries",
+    help: "Statements the reader connections keep prepared, summed.",
+};
+
+/// A pool's lanes (`Db::lanes`, `Db::prepared`).
+pub struct Lanes {
+    pub pool: &'static str,
+    pub db: Db,
+}
+
+impl Source for Lanes {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let lanes: LaneStats = self.db.lanes();
+        for (lane, s) in [
+            ("point", lanes.point),
+            ("range", lanes.range),
+            ("write", lanes.write),
+        ] {
+            lane_samples(out, &[("pool", self.pool), ("lane", lane)], &s);
+        }
+        out.gauge(PREPARED, &[("pool", self.pool)], self.db.prepared() as f64);
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn lane_samples(out: &mut Collect<'_>, labels: &[(&'static str, &'static str)], s: &LaneStat) {
+    out.gauge(LANE_SIZE, labels, s.size as f64);
+    out.gauge(LANE_IN_USE, labels, s.in_use as f64);
+    out.gauge(LANE_OPEN, labels, s.open as f64);
+    out.counter(LANE_WAITS, labels, s.waits as f64);
+    out.counter(LANE_WAIT_SECONDS, labels, s.wait_total.as_secs_f64());
+    out.counter(LANE_BUSY, labels, s.busy as f64);
+    out.counter(STATEMENT_TIMEOUTS, labels, s.statement_timeouts as f64);
+    out.counter(LOCK_TIMEOUTS, labels, s.lock_timeouts as f64);
+    out.counter(REOPENS, labels, s.reopens as f64);
+}
+
+const WAVES: Family = Family {
+    name: "zn_db_waves_total",
+    help: "Waves sent, by how they ended (committed; verdict: a guard or lock cap, ZN-S330/S334; \
+           unknown: the connection was lost after the COMMIT was sent, ZN-S329; failed: any other \
+           failure; open: the transaction went on in a later wave).",
+};
+const WAVE_STATEMENTS: Family = Family {
+    name: "zn_db_wave_statements_total",
+    help: "Statements sent in waves, BEGIN and the end counted as one each.",
+};
+
+/// A pool's waves (`Db::waves`): every wave counted once under one outcome.
+pub struct Waves {
+    pub pool: &'static str,
+    pub db: Db,
+}
+
+impl Source for Waves {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let w: WaveStats = self.db.waves();
+        for (outcome, n) in wave_outcomes(&w) {
+            out.counter(
+                WAVES,
+                &[("pool", self.pool), ("outcome", outcome)],
+                n as f64,
+            );
+        }
+        out.counter(WAVE_STATEMENTS, &[("pool", self.pool)], w.statements as f64);
+    }
+}
+
+/// The waves of `w` split into disjoint outcomes that sum to `w.waves`. A verdict is a known
+/// rollback, so it is never also unknown; `failed` is every other failure.
+fn wave_outcomes(w: &WaveStats) -> [(&'static str, u64); 5] {
+    let failed = w
+        .failed
+        .saturating_sub(w.verdicts)
+        .saturating_sub(w.unknown);
+    let open = w.waves.saturating_sub(w.committed).saturating_sub(w.failed);
+    [
+        ("committed", w.committed),
+        ("verdict", w.verdicts),
+        ("unknown", w.unknown),
+        ("failed", failed),
+        ("open", open),
+    ]
+}
+
+const FAIR_IN_USE: Family = Family {
+    name: "zn_fair_in_use",
+    help: "Permits of a fair share held now.",
+};
+const FAIR_TOTAL: Family = Family {
+    name: "zn_fair_permits",
+    help: "Permits of a fair share.",
+};
+const FAIR_WAITERS: Family = Family {
+    name: "zn_fair_waiters",
+    help: "Callers waiting for a permit now.",
+};
+const FAIR_KEYS: Family = Family {
+    name: "zn_fair_keys",
+    help: "Tenants holding permits or waiting for some now.",
+};
+const FAIR_REFUSED: Family = Family {
+    name: "zn_fair_refused_total",
+    help: "Refusals because every permit was in use (bound total) or the tenant held its share (key).",
+};
+
+/// The job worker's fair shares (the `zn_fair::Fair`s of crates/zn-jobs/src/worker.rs): its job
+/// slots (`Worker::slots`, pool `jobs`) and its effect slots (`Worker::effects`, pool `effects`).
+pub struct Slots {
+    pub worker: zn_jobs::Worker,
+}
+
+impl Source for Slots {
+    fn collect(&self, out: &mut Collect<'_>) {
+        fair_samples(out, "jobs", &self.worker.slots());
+        fair_samples(out, "effects", &self.worker.effects());
+    }
+}
+
+// Exact below 2^53.
+#[allow(clippy::cast_precision_loss)]
+fn fair_samples(out: &mut Collect<'_>, pool: &'static str, s: &zn_fair::FairStats) {
+    let labels = [("pool", pool)];
+    out.gauge(FAIR_TOTAL, &labels, f64::from(s.total));
+    out.gauge(FAIR_IN_USE, &labels, f64::from(s.in_use));
+    out.gauge(FAIR_WAITERS, &labels, s.waiters as f64);
+    out.gauge(FAIR_KEYS, &labels, s.keys as f64);
+    for (bound, n) in [("total", s.busy_total), ("key", s.busy_key)] {
+        out.counter(FAIR_REFUSED, &[("pool", pool), ("bound", bound)], n as f64);
+    }
+}
+
+const FAILED_NAMES: Family = Family {
+    name: "zn_egress_failed_names",
+    help: "Names in the failed-lookup cache now.",
+};
+const FAILED_NAME_LOOKUPS: Family = Family {
+    name: "zn_egress_failed_name_lookups_total",
+    help: "Lookups the failed-name cache answered (hit) or could not answer (miss).",
+};
+const FAILED_NAME_EVICTIONS: Family = Family {
+    name: "zn_egress_failed_name_evictions_total",
+    help: "Failed-name entries dropped to make room.",
+};
+const BREAKERS: Family = Family {
+    name: "zn_egress_breakers",
+    help: "Origin circuit breakers by state now (failing, open, half_open).",
+};
+const BREAKER_TRIPS: Family = Family {
+    name: "zn_egress_breaker_trips_total",
+    help: "Times a breaker opened.",
+};
+const BREAKER_REFUSALS: Family = Family {
+    name: "zn_egress_breaker_refusals_total",
+    help: "Calls refused by an open or half-open breaker (ZN-G825).",
+};
+
+/// The egress client's shares, failed-name cache and breakers (`zn_egress::Egress::stats`).
+pub struct EgressShares(pub zn_egress::Egress);
+
+impl Source for EgressShares {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let s: zn_egress::EgressStats = self.0.stats();
+        for (pool, fair) in [
+            ("resolver", &s.resolver),
+            ("egress_requests", &s.requests),
+            ("egress_origins", &s.origins),
+            ("egress_tenant_origins", &s.tenant_origins),
+            ("egress_tenants_at_origin", &s.tenants_at_origin),
+            ("egress_body_kib", &s.body_kib),
+        ] {
+            fair_samples(out, pool, fair);
+        }
+        let f = &s.failed_names;
+        out.gauge(FAILED_NAMES, &[], f.entries as f64);
+        out.counter(FAILED_NAME_LOOKUPS, &[("result", "hit")], f.hits as f64);
+        out.counter(FAILED_NAME_LOOKUPS, &[("result", "miss")], f.misses as f64);
+        out.counter(FAILED_NAME_EVICTIONS, &[], f.evictions as f64);
+        let b = &s.breaker;
+        let failing = b.entries.saturating_sub(b.open + b.half_open);
+        for (state, n) in [
+            ("failing", failing),
+            ("open", b.open),
+            ("half_open", b.half_open),
+        ] {
+            out.gauge(BREAKERS, &[("state", state)], n as f64);
+        }
+        out.counter(BREAKER_TRIPS, &[], b.trips as f64);
+        out.counter(BREAKER_REFUSALS, &[], b.refusals as f64);
+    }
+}
+
+const CACHE_HELD: Family = Family {
+    name: "zn_auth_cache_held",
+    help: "What the principal cache holds now, by unit (entries, bytes, shards: tenants with entries).",
+};
+const CACHE_EVENTS: Family = Family {
+    name: "zn_auth_cache_total",
+    help: "Principal cache lookups and puts, by event (hit, miss, stored; discarded: the tenant forgot \
+           something meanwhile; refused: no room or above a budget; evicted).",
+};
+
+/// The sign-in service's principal cache and password-hashing slots.
+pub struct Signin<S>(pub zn_auth::Auth<S>);
+
+impl<S: zn_auth::PrincipalSource> Source for Signin<S> {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let c: zn_auth::CacheStats = self.0.cache_stats();
+        for (unit, n) in [
+            ("entries", c.entries),
+            ("bytes", c.bytes),
+            ("shards", c.shards),
+        ] {
+            out.gauge(CACHE_HELD, &[("unit", unit)], n as f64);
+        }
+        for (event, n) in [
+            ("hit", c.hits),
+            ("miss", c.misses),
+            ("stored", c.stored),
+            ("discarded", c.discarded),
+            ("refused", c.refused),
+            ("evicted", c.evicted),
+        ] {
+            out.counter(CACHE_EVENTS, &[("event", event)], n as f64);
+        }
+        fair_samples(out, "password_hash", &self.0.hash_stats());
+    }
+}
+
+const LOGIC_QUEUED: Family = Family {
+    name: "zn_logic_queued",
+    help: "Module logic calls waiting in the pool's queues now.",
+};
+const LOGIC_CALLS: Family = Family {
+    name: "zn_logic_calls_total",
+    help: "Module logic calls by outcome (ran; abandoned: the caller had gone; expired: the deadline \
+           passed in the queue; late: past it at submission; tenant_busy: the tenant's queue share \
+           was full; busy: the queue was full).",
+};
+
+/// The module logic pool (`zn_logic::Runtime::stats`); nothing when no module has logic.
+pub struct Logic(pub AppState);
+
+impl Source for Logic {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let Some(p) = self.0.runtime().stats() else {
+            return;
+        };
+        let p: zn_runtime::PoolStats = p;
+        out.gauge(LOGIC_QUEUED, &[], p.queued as f64);
+        for (outcome, n) in [
+            ("ran", p.ran),
+            ("abandoned", p.abandoned),
+            ("expired", p.expired),
+            ("late", p.late),
+            ("tenant_busy", p.tenant_busy),
+            ("busy", p.busy),
+        ] {
+            out.counter(LOGIC_CALLS, &[("outcome", outcome)], n as f64);
+        }
+    }
+}
+
+const TENANTS_KNOWN: Family = Family {
+    name: "zn_tenants_known",
+    help: "Hosts in the tenant cache, known and unknown.",
+};
+const TENANTS_HELD: Family = Family {
+    name: "zn_tenants_held",
+    help: "Tenants held because the shipped data of this release failed for them.",
+};
+
+/// The tenant cache and the held tenants.
+pub struct Tenants(pub AppState);
+
+impl Source for Tenants {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        out.gauge(TENANTS_KNOWN, &[], self.0.tenants().len() as f64);
+        out.gauge(TENANTS_HELD, &[], self.0.holds().len() as f64);
+    }
+}
+
+const LOG_DROPPED: Family = Family {
+    name: "zn_obs_log_dropped_total",
+    help: "Log lines dropped because the log queue was full (ZN-V904).",
+};
+const LOG_QUEUED: Family = Family {
+    name: "zn_obs_log_queued",
+    help: "Log lines waiting to be written.",
+};
+
+/// The log queue.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Logs;
+
+impl Source for Logs {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        out.counter(LOG_DROPPED, &[], crate::logging::dropped() as f64);
+        out.gauge(LOG_QUEUED, &[], crate::logging::queued() as f64);
+    }
+}
+
+const BUILD: Family = Family {
+    name: "zn_build_info",
+    help: "The running build (always 1), by version.",
+};
+
+/// The build's version.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Build;
+
+impl Source for Build {
+    fn collect(&self, out: &mut Collect<'_>) {
+        out.gauge(BUILD, &[("version", env!("CARGO_PKG_VERSION"))], 1.0);
+    }
+}
+
+/// Every source of a running server but the sign-in service (`listen` pushes [`Signin`]): the
+/// request pool of `state`, the job worker's pool and slots when it runs, module logic, the
+/// tenants, the logs, the process, the database counters and the build.
+#[must_use]
+pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dyn Source>> {
+    let mut out: Vec<Box<dyn Source>> = vec![
+        Box::new(Lanes {
+            pool: "requests",
+            db: state.db().clone(),
+        }),
+        Box::new(Waves {
+            pool: "requests",
+            db: state.db().clone(),
+        }),
+        Box::new(Tenants(state.clone())),
+        Box::new(Logic(state.clone())),
+        Box::new(Logs),
+        Box::new(zn_obs::process::Process),
+        Box::new(zn_obs::DbCounts),
+        Box::new(Build),
+    ];
+    if let Some(w) = worker {
+        out.push(Box::new(Lanes {
+            pool: "jobs",
+            db: w.db().clone(),
+        }));
+        out.push(Box::new(Waves {
+            pool: "jobs",
+            db: w.db().clone(),
+        }));
+        out.push(Box::new(Slots { worker: w.clone() }));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A token that must never be shown, built at run time.
+    fn canary() -> String {
+        ["canary", "metrics", "6f1d2e"].join("-")
+    }
+
+    #[test]
+    fn the_token_is_checked_and_never_shown() {
+        let token = Token::parse(&format!("  {}\n", canary()));
+        let Ok(token) = token else {
+            panic!("a valid token was refused: {token:?}");
+        };
+        assert!(token.matches(&canary()));
+        assert!(!token.matches(&format!("{}x", canary())));
+        assert!(!token.matches(""));
+        assert_eq!(format!("{token:?}"), "Token([redacted])");
+        assert!(!format!("{token:?}").contains(&canary()));
+        assert!(!token.digest.contains(&canary()));
+        // At the limit and one below; a space or a control character inside.
+        assert!(Token::parse(&"a".repeat(TOKEN_MIN)).is_ok());
+        for bad in [
+            "a".repeat(TOKEN_MIN - 1),
+            format!("{} x", canary()),
+            format!("{}\u{7}", canary()),
+            format!("{}é", canary()),
+        ] {
+            let refused = Token::parse(&bad);
+            let shown = format!(
+                "{refused:?} {}",
+                refused
+                    .as_ref()
+                    .err()
+                    .map_or_else(String::new, ToString::to_string)
+            );
+            assert!(refused.is_err(), "{bad:?}");
+            assert!(shown.contains("ZN-H430: ZN_METRICS_TOKEN_FILE"), "{shown}");
+            assert!(!shown.contains(&canary()), "{shown}");
+        }
+    }
+
+    #[test]
+    fn the_token_file_is_bounded_and_its_content_never_shown() -> Result<(), std::io::Error> {
+        let dir = std::env::temp_dir().join(format!("zn-metrics-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let good = dir.join("good");
+        std::fs::write(&good, format!("{}\n", canary()))?;
+        assert!(Token::read(&good).is_ok_and(|t| t.matches(&canary())));
+        let at = dir.join("at");
+        std::fs::write(
+            &at,
+            "b".repeat(usize::try_from(TOKEN_FILE_MAX).unwrap_or(4096)),
+        )?;
+        assert!(Token::read(&at).is_ok());
+        let over = dir.join("over");
+        let mut big = canary().repeat(200);
+        big.truncate(usize::try_from(TOKEN_FILE_MAX + 1).unwrap_or(4097));
+        std::fs::write(&over, &big)?;
+        let short = dir.join("short");
+        std::fs::write(&short, "canary")?;
+        let binary = dir.join("binary");
+        std::fs::write(&binary, [0xff, 0xfe, 0x63, 0x61])?;
+        for path in [over, short, binary, dir.join("missing")] {
+            let refused = Token::read(&path);
+            let shown = refused
+                .as_ref()
+                .err()
+                .map_or_else(String::new, ToString::to_string);
+            assert!(
+                shown.starts_with("ZN-H430: ZN_METRICS_TOKEN_FILE"),
+                "{shown}"
+            );
+            assert!(!shown.contains("canary-"), "{shown}");
+        }
+        std::fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn the_bearer_scheme_is_read_in_any_case() {
+        let mut h = HeaderMap::new();
+        assert_eq!(bearer(&h), None);
+        h.insert(AUTHORIZATION, HeaderValue::from_static("Bearer abc"));
+        assert_eq!(bearer(&h), Some("abc"));
+        h.insert(AUTHORIZATION, HeaderValue::from_static("bearer  abc "));
+        assert_eq!(bearer(&h), Some("abc"));
+        h.insert(AUTHORIZATION, HeaderValue::from_static("Basic abc"));
+        assert_eq!(bearer(&h), None);
+        h.insert(AUTHORIZATION, HeaderValue::from_static("Bearer"));
+        assert_eq!(bearer(&h), None);
+    }
+
+    #[test]
+    fn the_rate_is_per_window_and_refused_scrapes_have_their_own() {
+        let m = Metrics::new(
+            Vec::new(),
+            None,
+            Limits {
+                per_window: 2,
+                window: Duration::from_secs(1),
+                timeout: Duration::from_millis(100),
+            },
+        );
+        let t0 = Instant::now();
+        assert!(m.admit(t0) && m.admit(t0));
+        assert!(!m.admit(t0 + Duration::from_millis(999)), "one above");
+        assert!(m.admit_refused(t0) && m.admit_refused(t0), "a budget apart");
+        assert!(!m.admit_refused(t0 + Duration::from_millis(999)));
+        assert!(m.admit(t0 + Duration::from_secs(1)), "the next window");
+        assert!(m.admit_refused(t0 + Duration::from_secs(1)));
+        assert_eq!(m.retry_after(), HeaderValue::from_static("1"));
+        for (window, after) in [(1500, "2"), (60_000, "60"), (10, "1")] {
+            let m = Metrics::new(
+                Vec::new(),
+                None,
+                Limits {
+                    window: Duration::from_millis(window),
+                    ..Limits::default()
+                },
+            );
+            assert_eq!(m.retry_after(), HeaderValue::from_static(after), "{window}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_token_flood_never_limits_the_scraper() {
+        use tower::ServiceExt as _;
+        let token = canary();
+        let router = router(Arc::new(Metrics::new(
+            Vec::new(),
+            Token::parse(&token).ok(),
+            Limits {
+                per_window: 2,
+                window: Duration::from_secs(60),
+                timeout: Duration::from_secs(1),
+            },
+        )));
+        let status = |bearer: String| {
+            let router = router.clone();
+            async move {
+                let req = axum::extract::Request::builder()
+                    .uri("/metrics")
+                    .header(AUTHORIZATION, bearer)
+                    .body(axum::body::Body::empty());
+                let Ok(req) = req else {
+                    panic!("a request");
+                };
+                router.oneshot(req).await.map(|r| {
+                    let after = r.headers().get(RETRY_AFTER).cloned();
+                    (r.status(), after)
+                })
+            }
+        };
+        let bad = || format!("Bearer {}x", canary());
+        let good = || format!("Bearer {}", canary());
+        let unauthorised = Ok((StatusCode::UNAUTHORIZED, None));
+        let too_many = Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            Some(HeaderValue::from_static("60")),
+        ));
+        assert_eq!(status(bad()).await, unauthorised);
+        assert_eq!(status(bad()).await, unauthorised);
+        assert_eq!(status(bad()).await, too_many, "past the refused budget");
+        assert_eq!(status(good()).await, Ok((StatusCode::OK, None)));
+        assert_eq!(status(good()).await, Ok((StatusCode::OK, None)));
+        assert_eq!(status(good()).await, too_many, "past the scraper's budget");
+        assert_eq!(status(bad()).await, too_many);
+    }
+
+    #[test]
+    fn waves_split_into_disjoint_outcomes() {
+        let w = WaveStats {
+            waves: 20,
+            statements: 70,
+            committed: 9,
+            failed: 7,
+            verdicts: 3,
+            unknown: 1,
+        };
+        let outcomes = wave_outcomes(&w);
+        assert_eq!(
+            outcomes,
+            [
+                ("committed", 9),
+                ("verdict", 3),
+                ("unknown", 1),
+                ("failed", 3),
+                ("open", 4)
+            ]
+        );
+        assert_eq!(outcomes.iter().map(|(_, n)| n).sum::<u64>(), w.waves);
+        // Inconsistent snapshots (counters read one by one) never underflow.
+        let torn = WaveStats {
+            waves: 1,
+            committed: 2,
+            failed: 1,
+            verdicts: 2,
+            unknown: 1,
+            ..WaveStats::default()
+        };
+        assert!(wave_outcomes(&torn).iter().all(|(_, n)| *n <= 2));
+    }
+
+    #[test]
+    fn a_render_holds_every_family_and_no_secret() {
+        let token = Token::parse(&canary()).ok();
+        let m = Metrics::new(
+            vec![Box::new(Logs), Box::new(Build), Box::new(zn_obs::DbCounts)],
+            token,
+            Limits::default(),
+        );
+        let text = m.render();
+        for family in [
+            "zn_http_requests_total",
+            "zn_http_in_flight",
+            "zn_obs_log_dropped_total",
+            "zn_build_info{version=\"",
+            "zn_metrics_scrapes_total{outcome=\"limited\"}",
+            "zn_obs_scrape_seconds",
+            "zn_db_statements_total",
+        ] {
+            assert!(text.contains(family), "{family}");
+        }
+        assert!(!text.contains(&canary()));
+        assert!(!format!("{m:?}").contains(&canary()));
+    }
+
+    #[tokio::test]
+    async fn a_scrape_waits_for_another_then_answers_busy() {
+        use tower::ServiceExt as _;
+        let m = Arc::new(Metrics::new(
+            Vec::new(),
+            None,
+            Limits {
+                timeout: Duration::from_millis(100),
+                ..Limits::default()
+            },
+        ));
+        let held = m.one.lock().await;
+        let get = || {
+            axum::extract::Request::builder()
+                .uri("/metrics")
+                .body(axum::body::Body::empty())
+        };
+        let Ok(req) = get() else {
+            panic!("a request");
+        };
+        let busy = router(m.clone()).oneshot(req).await;
+        assert_eq!(
+            busy.as_ref().map(Response::status).ok(),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        drop(held);
+        let Ok(req) = get() else {
+            panic!("a request");
+        };
+        let ok = router(m).oneshot(req).await;
+        assert_eq!(ok.as_ref().map(Response::status).ok(), Some(StatusCode::OK));
+        assert!(OUTCOME_COUNTS[3].load(Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn the_egress_shares_render() {
+        let Ok(egress) = zn_egress::Egress::new() else {
+            panic!("an egress client with the default settings");
+        };
+        let m = Metrics::new(
+            vec![Box::new(EgressShares(egress))],
+            None,
+            Limits::default(),
+        );
+        let text = m.render();
+        for series in [
+            "zn_fair_permits{pool=\"egress_requests\"}",
+            "zn_fair_in_use{pool=\"resolver\"}",
+            "zn_fair_refused_total{pool=\"egress_body_kib\",bound=\"key\"} 0",
+            "zn_egress_failed_name_lookups_total{result=\"miss\"} 0",
+            "zn_egress_breakers{state=\"open\"} 0",
+            "zn_egress_breaker_refusals_total 0",
+        ] {
+            assert!(text.contains(series), "{series}");
+        }
+    }
+}

@@ -12,6 +12,7 @@ members = [
   "crates/zn-jobs",
   "crates/zn-egress",
   "crates/zn-fair",
+  "crates/zn-obs",
 ]
 
 [workspace.package]
