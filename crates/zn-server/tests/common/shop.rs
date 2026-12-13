@@ -227,6 +227,8 @@ pub async fn shop(signed: bool) -> Result<(Server, Option<Auth<Principals>>)> {
     let lists = vec![
         zn_server::migrate::control(&control_role()?)?,
         zn_auth::framework_migrations(&app_role()?)?,
+        zn_sql::wave::framework_migrations(&app_role()?)?,
+        zn_sql::request_key::framework_migrations(&app_role()?)?,
     ];
     zn_server::migrate::run(db.owner_url(), &lists).await?;
     let (manifests, bundle) = manifests()?;

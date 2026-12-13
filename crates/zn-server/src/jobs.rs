@@ -5,7 +5,8 @@
 //! - [`schedules`]: `zn:sweep` hourly, plus each module schedule under its id (`sales:expire_quotations`),
 //!   whose firings enqueue jobs of that kind run as the schedule's declared role.
 //! - [`handlers`]: `zn.sweep` deletes spent sessions and failed sign-ins (`zn_auth::sweep`) and the
-//!   queue's finished rows past their retention (`zn_jobs::purge`); a module schedule kind runs one
+//!   queue's finished rows past their retention (`zn_jobs::purge`), then one batch of expired request
+//!   keys, enqueueing a keys-only follow-up while a batch is full; a module schedule kind runs one
 //!   page as the role ([`crate::records::schedule`]) and enqueues the next page, in the same
 //!   transaction, when the page was full.
 //! - Every job runs as its recorded principal and nothing more: a framework job (`zn.*`, as the
@@ -60,7 +61,11 @@ pub fn schedules(registry: &Registry) -> Result<Vec<Schedule>, StartError> {
 /// The handler of every kind [`schedules`] enqueues.
 #[must_use]
 pub fn handlers(state: &AppState, auth: AuthConfig) -> Handlers {
-    let mut handlers = Handlers::new().with(SWEEP_KIND, Sweep { auth });
+    let sweep = Sweep {
+        auth,
+        key_batch: state.idempotency().sweep_batch,
+    };
+    let mut handlers = Handlers::new().with(SWEEP_KIND, sweep);
     for s in state.registry().schedules() {
         handlers = handlers.with(
             s.id.clone(),
@@ -114,26 +119,59 @@ async fn stopped(mut stop: watch::Receiver<bool>) {
     let _ = stop.wait_for(|s| *s).await;
 }
 
-/// `zn.sweep`: spent sessions and failed sign-ins, then finished jobs past their retention.
+/// `zn.sweep`: spent sessions and failed sign-ins, finished jobs past their retention, then one
+/// batch of `key_batch` (`ZN_IDEMPOTENCY_SWEEP_BATCH`) expired request keys. A full batch enqueues
+/// a follow-up job for the keys alone (payload `{"keys": true}`), committed with this one, so each
+/// batch commits in its own short transaction and a large backlog drains job by job under the
+/// tenant's fair share instead of one long transaction. An expired key not yet swept is inert (the
+/// next claim takes it over).
 struct Sweep {
     auth: AuthConfig,
+    key_batch: u32,
 }
+
+/// The payload key of a follow-up sweep that deletes expired request keys only.
+pub const KEYS_ONLY: &str = "keys";
 
 impl Handler for Sweep {
     fn run<'a>(&'a self, job: &'a Job, tx: &'a Tx) -> Running<'a> {
         // The worker runs `zn.*` kinds as the framework only (`zn_jobs::mismatch`).
         Box::pin(async move {
-            let swept = zn_auth::sweep(tx, &self.auth, SystemTime::now())
+            let keys_only = job
+                .payload
+                .get(KEYS_ONLY)
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            let (sessions, failures, jobs) = if keys_only {
+                (0, 0, 0)
+            } else {
+                let swept = zn_auth::sweep(tx, &self.auth, SystemTime::now())
+                    .await
+                    .map_err(|e| Failure::Retry(e.to_string()))?;
+                let purged = zn_jobs::purge(tx)
+                    .await
+                    .map_err(|e| Failure::Retry(e.to_string()))?;
+                (swept.sessions, swept.failures, purged)
+            };
+            let keys = zn_sql::request_key::sweep(tx, self.key_batch)
                 .await
                 .map_err(|e| Failure::Retry(e.to_string()))?;
-            let purged = zn_jobs::purge(tx)
-                .await
-                .map_err(|e| Failure::Retry(e.to_string()))?;
+            let more = keys >= u64::from(self.key_batch);
+            if more {
+                // Keyed by this job, so a retried attempt never enqueues a second follow-up.
+                let next = NewJob::new(SWEEP_KIND, json!({ KEYS_ONLY: true }), RunAs::Framework)
+                    .key(format!("zn.sweep:keys:{}", job.id));
+                enqueue(tx, &next)
+                    .await
+                    .map_err(|e| Failure::Retry(e.to_string()))?;
+            }
             tracing::info!(
                 tenant = job.tenant.0,
-                sessions = swept.sessions,
-                failures = swept.failures,
-                jobs = purged,
+                sessions,
+                failures,
+                jobs,
+                keys,
+                more,
                 "swept"
             );
             Ok(())

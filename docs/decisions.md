@@ -814,6 +814,97 @@ only wake a worker sooner.
     memory in flight are the dynamic part (C5b). H450-H459 are the answers-and-limits block (owner
     question 6, the recommended default, accepted by the lead for now).
 
+- **Request keys** (`Idempotency-Key`, 2026-12-12; owner answers 2026-12-08 and 2026-12-11 A1, B1;
+  notes/handoff/idempotency-design.md). A write repeated with the same key acts once.
+  - *Where.* `POST .../records`, `PATCH` and `DELETE .../records/{id}`, `POST .../actions/{name}`; any other
+    route answers a key with `400 ZN-H470` (reads are idempotent already; a password's body is a secret
+    and is never fingerprinted). A key is 1 to `ZN_IDEMPOTENCY_KEY_MAX` bytes (128, 16 to 255) of
+    `[A-Za-z0-9._:~+/=-]`; empty, longer, another byte or the header twice is `ZN-H470`, never cut.
+  - *Scope and fingerprint.* Unique per `(tenant_id, principal, key)`: another user's or tenant's key gets
+    its own claim, never someone else's answer. The fingerprint is `SHA-256(salt || SHA-256(route
+    template, path params, raw body))` (each part length-prefixed, `zn_auth::token::sha256_parts`), 16
+    random bytes of salt per row against offline guessing of a secret sent in a body. The same key on
+    another route, path or body is `422 ZN-H471`. Raw bytes, not canonical JSON: a client retries with
+    the bytes it sent.
+  - *Storage.* `zn_request_key` (zn-sql `request_key`, framework migration `sql-0003-request-keys`, risk
+    R0): `(tenant_id, principal, key)` primary key (exact uniqueness, owner A1: not partitioned, since a
+    partitioned key is unique per period only), `salt`, `fingerprint` and `claim` as `bytea` of fixed
+    length (`ColumnType::Bytea` and `Check::Octets` joined the DDL model for it; they cross as hex text so
+    the value codecs stay text), `status`, `answer` (`jsonb`), `expires_at` (`ZN_IDEMPOTENCY_TTL_S`,
+    86,400, 60 to 604,800); FORCE RLS with the one tenant policy; index `(tenant_id, expires_at)`.
+  - *Flow* (owner B1: claim first). The claim is the first statement of the write's transaction, sent with
+    its `BEGIN` (`Db::open` with the claim as item 0, `Item::Fixed`: a statement only zn-sql builds):
+    `INSERT ... ON CONFLICT DO UPDATE` that takes a new or expired key and returns a live one unchanged
+    (`ours` false). A live row with the same fingerprint rolls back and replays; another fingerprint is
+    `ZN-H471`; a row held by a transaction still running is waited for up to
+    `ZN_IDEMPOTENCY_CLAIM_WAIT_MS` (500, 10 to 5,000), then `409 ZN-H472` with `Retry-After: 1`. The wait
+    is the opening's `lock_timeout` (`Opening::lock`, in the `BEGIN` text: no statement more); once its
+    row is taken the claim sets `lock_timeout` back to the session's own value (`pg_settings.reset_val`,
+    the lane's) in the same statement, so the write after it waits with the writers' bound. A burst of
+    repeats therefore answers `409 ZN-H472` within the claim wait instead of holding writers into
+    `503 ZN-H452`; the client retries with the same key and gets the replay. On a replay the claim's
+    `ON CONFLICT DO UPDATE` writes a row version that the rollback discards (one dead tuple per replay,
+    vacuumed like any other; the live row is never changed). The write runs as before; the finish, the last item before
+    `End::Commit` (`Tx::finish`), stores the answer on the claimed row and calls `zn_guard` (`ZNV01`) when
+    it matches no row, so a key never commits without its answer. A failed write rolls its claim back:
+    only committed outcomes replay, a retry after a `4xx` runs again.
+  - *What is stored.* A pointer, never field values (rule 11): a create's `{model, id, made}` with
+    `made` the names of the `children` fields it gave (bounded by the model, never by the data: a create
+    of any size is never refused for its key, data is never capped), an update's `{model, id}`, nothing
+    for a delete, an action's answer (ids and messages) up to `ZN_IDEMPOTENCY_ANSWER_BYTES` (65,536, 1,024
+    to 1,048,576; over it `422 ZN-H473`, rolled back, never cut; actions only, since only their answer
+    is stored whole). A replay reads the record again as the caller with the code a first answer uses,
+    a create's children through those names (a list longer than `ZN_RELATED_PAGE_MAX` continues in
+    `more`, as any read), so a record the caller can no longer read answers `{"id"}` (rule 9), and
+    carries `Idempotent-Replayed: true`. A replay of an update, a delete or an action tells the principal
+    cache again about the models written, as the first attempt did. A finish that fails is a `500`
+    only when its guard fired (`ZNV01`, a bug); a timeout or a lost connection there is the database's
+    answer (`ApiError::db`). A keyed request refused before its claim (body, access, links) looks its
+    key up once on a point reader (failure path only) and replays a committed request with the same
+    fingerprint, so a retry replays even after access changed.
+  - *Lost commits.* `ZN-H455` now says to repeat with the same key: the retry replays when the first
+    attempt committed and claims afresh when it did not, exactly. A keyed write ends with `Tx::finish`
+    instead of `Tx::commit`, so it does not get the spawned-commit protection (a cancelled caller cuts the
+    pipeline, the dropped connection rolls back what has not committed, the deadline answers `ZN-H455`);
+    the key resolves that outcome, tested with a commit held past the request deadline and retried.
+  - *Retention.* The per-tenant framework sweep (`zn.sweep`) deletes one batch of
+    `ZN_IDEMPOTENCY_SWEEP_BATCH` (1,000, 100 to 10,000) expired keys through `(tenant_id, expires_at)` (a
+    materialized CTE, `FOR UPDATE SKIP LOCKED`); a full batch enqueues a follow-up `zn.sweep` job for
+    the keys alone (`{"keys": true}`, keyed by the job's id so a retry adds none), committed with it.
+    Each batch commits in its own short job transaction, and a backlog drains under the tenant's fair
+    share of the job lane. An expired key not yet reached is inert (the next claim takes it over). No
+    cross-tenant scan, so not `zn maintain` (rule 8).
+  - *Security.* Admission and sign-in run before the claim; a lookup is always inside the caller's own
+    tenant and user, so neither key nor fingerprint is a secret (no constant-time compare needed); logs
+    carry the tenant, the route and the first 8 hex digits of the key's SHA-256, never the key; the
+    `Debug` of `KeyRef` and `Fixed` shows neither the key nor any bound value.
+  - *Metrics* (rule 20). `AppState::key_meter` (`KeyMeter`, `KeyStat`) counts per tenant and route:
+    claims taken, replays (after the claim or after a refusal before it), mismatches (`ZN-H471`),
+    in-flight refusals (`ZN-H472`) and the time spent opening keyed transactions (the claim's wait
+    included). Bounded by the tenants that sent a key times four routes; one short lock per count. Claims and replays run on the primary
+    (writers, point readers), never a replica. Jobs use their own keys (section 2.3).
+  - *Budgets* (rule 17, `roundtrips.rs`): a keyed create, update, delete or action sends 2 statements more
+    (claim, finish) and no round trip more (the claim's wait rides in the `BEGIN` text); a replay sends the request's own checks before the claim (an
+    order create's three link checks, an action's readable check, nothing for an update of plain fields
+    or a delete), then `BEGIN` with the claim, then the rollback beside the answer's read: one round trip
+    each (an order create 8 statements and 5 round trips, an update 5 and 2, a delete 4 and 2, an action
+    5 and 3); a key reused for another request is the checks, the claim and the rollback; a keyed request
+    refused before its claim sends 1 statement more (the look-up). A failed create with unique
+    conflicts sends 1 statement more after its rollback. Unkeyed budgets are unchanged.
+- **Unique conflicts per row** (2026-12-12, owner answer 5 of 2026-12-08; C1 of 2026-12-11: creates now,
+  multi-row updates later). After a create (a record with `children`, an action's write set) fails on a
+  unique rule (`23505`) and rolls back, one statement on a point reader (`zn_sql::collisions`,
+  `Db::collisions`) tells which rows collide: per unique rule of every model the write created rows of,
+  one `UNION ALL` branch over the rows as arrays (`unnest(...) WITH ORDINALITY`, one parameter per key
+  column, the same text for 2 rows and 1,000), an `EXISTS` probe of the tenant-led unique index per row
+  and a window over the key for repeats inside the request; NULL key columns never collide (`NULLS
+  DISTINCT`); arrays are cast to the values' type, so `1.0` = `1.00`. `409 ZN-H416` gains `conflicts`:
+  `{pointer, rule, fields, with}` per row, `with` `"existing"` or the pointer of the first earlier row
+  holding the values; the pointer names the row's first rule field the request gave (not a child's
+  inverse the server fills). Never the other record's id or any value (rule 9). No row to blame (it went
+  away meanwhile): an empty list and the fix "try again". The happy path sends nothing more; the failure
+  path one statement.
+
 ## 4. Modules, views and UI
 
 - One schema: the compiled `manifest.json` with a published JSON Schema is the contract. Database schema,
@@ -2417,8 +2508,9 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   answered `503 ZN-H455` with no `Retry-After` and the fix "read before you repeat": the outcome is
   unknown (a session terminated while it waits for a synchronous standby has already committed
   locally), so "nothing committed, retry" would let a client create a record twice. Only an
-  idle-in-transaction end (`25P03`, before the `COMMIT` was read) stays `Ended`. Until requests carry
-  an idempotency key (notes/handoff/owner-questions.md, question 4) the client reads first. `Tx::commit` runs the `COMMIT` in a task of its own, so a request cut off by its deadline (or any cancelled caller) never cuts it short: it runs to its answer, the connection goes back to the lane and the outcome is logged; the deadline middleware runs each request under a `CommitWatch`, and a request past its deadline after its `COMMIT` was sent answers `503 ZN-H455`, not `ZN-H419`. A `COMMIT`
+  idle-in-transaction end (`25P03`, before the `COMMIT` was read) stays `Ended`. A request sent with an
+  `Idempotency-Key` repeats with it and resolves exactly (section 3 "Request keys"); one sent without
+  reads first. `Tx::commit` runs the `COMMIT` in a task of its own, so a request cut off by its deadline (or any cancelled caller) never cuts it short: it runs to its answer, the connection goes back to the lane and the outcome is logged; the deadline middleware runs each request under a `CommitWatch`, and a request past its deadline after its `COMMIT` was sent answers `503 ZN-H455`, not `ZN-H419`. A `COMMIT`
   the server refuses on a healthy session (a deferred constraint, `40001`) is passed on as `ZN-S321`
   and the connection goes back to the lane. A `BEGIN` that meets a dead idle connection drops it
   first, so its place is free for the new one even on a full lane. The wait comes from one place,
@@ -2508,7 +2600,10 @@ owner and control passwords' SCRAM exchange and every row in clear text.
     stable, then point-shaped writes are prepared like the readers'.
   - *The request key's seam.* Positions are the seam for whatever must run first or last in a write: an
     `Idempotency-Key` claim is the item pushed first and its finish the last before `End::Commit`
-    (notes/handoff/idempotency-design.md); the wave needs nothing more for it.
+    (notes/handoff/idempotency-design.md); the wave needs nothing more for it but `Item::Fixed`, a
+    statement whose text only zn-sql builds. Built (section 3 "Request keys"): the server sends the
+    claim with `BEGIN` through `Db::open` and the finish with `COMMIT` through `Tx::finish`, so a keyed
+    commit relies on the key, not on `Tx::commit`'s spawned commit, when its caller is cancelled.
   - Round trips: `Db::write` 1 whatever the wave's length (a 12-statement wave is 15 statements, 1 round
     trip, `tests/wave.rs`), `Db::open` + `Tx::send` + `Tx::finish` 3. `Db::waves()` counts waves,
     statements, commits, failures, verdicts and unknown outcomes per pool (rule 20).
@@ -2614,5 +2709,5 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Object storage | images, video, large files | S3-compatible storage through `zn-egress` (Operator destination); Postgres keeps metadata and access | planned (the files work) |
 | Search index | full-text search over large data | Postgres pg_textsearch and pg_trgm, pgvector for meaning (stack table); an external engine only as a rebuildable projection | planned |
 | Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check | planned |
-| Idempotency key | a retried request must not act twice | job keys (built); `Idempotency-Key` on API writes and actions, and on every webhook and mail send (planned) | partly |
+| Idempotency key | a retried request must not act twice | job keys (built); `Idempotency-Key` on API writes and actions (built, section 3 "Request keys"); on every webhook and mail send (planned) | partly: API writes and actions |
 | Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported with the observability work; the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1), exported as a metric with the observability work | partly |

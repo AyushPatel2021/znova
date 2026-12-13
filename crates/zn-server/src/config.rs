@@ -12,7 +12,7 @@ use zn_sql::query::MAX_ANSWER_CELLS;
 use zn_sql::render::MAX_LIMIT;
 use zn_sql::{DbConfig, Ident, Waits};
 
-use crate::records::{CURSOR_MAX_BYTES, PAGE_MAX, RELATED_PAGE_MAX, Reads};
+use crate::records::{CURSOR_MAX_BYTES, Idempotency, PAGE_MAX, RELATED_PAGE_MAX, Reads, key};
 
 /// `ZN-H430`: a setting is missing or malformed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +123,13 @@ pub struct Config {
     /// `ZN_ACROSS_ROLE`: the `NOLOGIN` role that owns the cross-tenant listing functions, `zn_across`
     /// by default; never the application or control role, and checked at start (`ZN-H497`).
     pub across_role: AppRole,
+    /// `Idempotency-Key` (docs/decisions.md 3 "Request keys"): `ZN_IDEMPOTENCY_TTL_S` (86,400, 60
+    /// to 604,800: how long a key replays), `ZN_IDEMPOTENCY_KEY_MAX` (128, 16 to 255 bytes),
+    /// `ZN_IDEMPOTENCY_ANSWER_BYTES` (65,536, 1,024 to 1,048,576: most bytes of a stored answer)
+    /// `ZN_IDEMPOTENCY_SWEEP_BATCH` (1,000, 100 to 10,000: expired keys deleted per sweep job)
+    /// and `ZN_IDEMPOTENCY_CLAIM_WAIT_MS` (500, 10 to 5,000: how long a claim waits for the same
+    /// key in flight before `409 ZN-H472`).
+    pub idempotency: Idempotency,
 }
 
 impl fmt::Debug for Config {
@@ -162,6 +169,7 @@ impl fmt::Debug for Config {
             .field("lock_cap", &self.lock_cap)
             .field("reads", &self.reads)
             .field("across_role", &self.across_role)
+            .field("idempotency", &self.idempotency)
             .finish()
     }
 }
@@ -276,6 +284,7 @@ impl Config {
             answer_cells: answer_cells(&get)?,
             lock_cap: lock_cap(&get)?,
             reads: read_settings(&get)?,
+            idempotency: idempotency(&get)?,
             across_role,
             listen,
             database_url: required("ZN_DATABASE_URL")?,
@@ -504,6 +513,49 @@ fn lock_cap(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
         MAX_LOCK_CAP_SETTING,
     )?;
     u32::try_from(n).map_err(|_| err("ZN_LOCK_CAP", "too large"))
+}
+
+/// The `ZN_IDEMPOTENCY_*` settings.
+fn idempotency(get: &impl Fn(&str) -> Option<String>) -> Result<Idempotency, ConfigError> {
+    let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let ttl = number(get, "ZN_IDEMPOTENCY_TTL_S", key::TTL.as_secs(), 60, 604_800)?;
+    let key_max = number(
+        get,
+        "ZN_IDEMPOTENCY_KEY_MAX",
+        wide(key::KEY_MAX),
+        wide(key::KEY_MAX_MIN),
+        wide(key::KEY_MAX_MAX),
+    )?;
+    let answer = number(
+        get,
+        "ZN_IDEMPOTENCY_ANSWER_BYTES",
+        wide(key::ANSWER_BYTES),
+        1024,
+        1 << 20,
+    )?;
+    let batch = number(
+        get,
+        "ZN_IDEMPOTENCY_SWEEP_BATCH",
+        u64::from(key::SWEEP_BATCH),
+        100,
+        10_000,
+    )?;
+    let wait = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let claim_wait = number(
+        get,
+        "ZN_IDEMPOTENCY_CLAIM_WAIT_MS",
+        wait(key::CLAIM_WAIT),
+        wait(key::CLAIM_WAIT_MIN),
+        wait(key::CLAIM_WAIT_MAX),
+    )?;
+    Ok(Idempotency {
+        ttl: Duration::from_secs(ttl),
+        key_max: usize_of(key_max, "ZN_IDEMPOTENCY_KEY_MAX")?,
+        answer_bytes: usize_of(answer, "ZN_IDEMPOTENCY_ANSWER_BYTES")?,
+        sweep_batch: u32::try_from(batch)
+            .map_err(|_| err("ZN_IDEMPOTENCY_SWEEP_BATCH", "too large"))?,
+        claim_wait: Duration::from_millis(claim_wait),
+    })
 }
 
 #[cfg(test)]
@@ -906,5 +958,67 @@ mod tests {
                 "{refused}: {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn request_key_settings_are_read_at_and_past_their_limits() {
+        let read =
+            |vars: &[(&str, &str)]| with(vars).map(|c| c.idempotency).map_err(|e| e.to_string());
+        assert_eq!(read(&[]), Ok(Idempotency::default()));
+        let edges = [
+            (
+                "ZN_IDEMPOTENCY_TTL_S",
+                "60",
+                "604800",
+                ["59", "604801", "a day"],
+            ),
+            ("ZN_IDEMPOTENCY_KEY_MAX", "16", "255", ["15", "256", "-1"]),
+            (
+                "ZN_IDEMPOTENCY_ANSWER_BYTES",
+                "1024",
+                "1048576",
+                ["1023", "1048577", ""],
+            ),
+            (
+                "ZN_IDEMPOTENCY_SWEEP_BATCH",
+                "100",
+                "10000",
+                ["99", "10001", "x"],
+            ),
+            (
+                "ZN_IDEMPOTENCY_CLAIM_WAIT_MS",
+                "10",
+                "5000",
+                ["9", "5001", "1s"],
+            ),
+        ];
+        for (var, low, high, refused) in edges {
+            assert!(read(&[(var, low)]).is_ok(), "{var}={low}");
+            assert!(read(&[(var, high)]).is_ok(), "{var}={high}");
+            for bad in refused.into_iter().filter(|b| !b.is_empty()) {
+                let got = read(&[(var, bad)]);
+                assert!(
+                    got.as_ref().is_err_and(|e| e.contains(var)),
+                    "{var}={bad}: {got:?}"
+                );
+            }
+        }
+        let set = read(&[
+            ("ZN_IDEMPOTENCY_TTL_S", "60"),
+            ("ZN_IDEMPOTENCY_KEY_MAX", "255"),
+            ("ZN_IDEMPOTENCY_ANSWER_BYTES", "1024"),
+            ("ZN_IDEMPOTENCY_SWEEP_BATCH", "10000"),
+            ("ZN_IDEMPOTENCY_CLAIM_WAIT_MS", "10"),
+        ]);
+        assert_eq!(
+            set,
+            Ok(Idempotency {
+                ttl: Duration::from_secs(60),
+                key_max: 255,
+                answer_bytes: 1024,
+                sweep_batch: 10_000,
+                claim_wait: Duration::from_millis(10),
+            })
+        );
     }
 }

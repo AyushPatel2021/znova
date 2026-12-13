@@ -99,6 +99,30 @@ pub fn clear_cookie() -> String {
     format!("{COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax")
 }
 
+// ── Digests and random bytes for request keys (the server's `Idempotency-Key`) ──
+
+/// SHA-256 of `parts`, each length-prefixed (8 bytes, big-endian) so no two lists of parts hash
+/// alike by moving a byte across a boundary. sha2 stays behind this crate (deny.toml wrappers).
+#[must_use]
+pub fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
+/// `N` bytes from the operating system's random source.
+///
+/// # Errors
+/// `ZN-A516` when the random source fails.
+pub fn random_bytes<const N: usize>() -> Result<[u8; N], AuthError> {
+    let mut bytes = [0_u8; N];
+    getrandom::fill(&mut bytes).map_err(|_| AuthError::Random)?;
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +195,16 @@ mod tests {
         let clear = clear_cookie();
         assert!(clear.starts_with("__Host-zn_session=;") && clear.contains("Max-Age=0"));
         assert!(clear.contains("Secure") && clear.contains("HttpOnly") && clear.contains("Path=/"));
+    }
+
+    #[test]
+    fn parts_are_length_prefixed_and_random_bytes_differ() {
+        let ab_c = sha256_parts(&[b"ab", b"c"]);
+        assert_ne!(ab_c, sha256_parts(&[b"a", b"bc"]));
+        assert_ne!(ab_c, sha256_parts(&[b"abc"]));
+        assert_eq!(ab_c, sha256_parts(&[b"ab", b"c"]));
+        assert_ne!(sha256_parts(&[]), sha256_parts(&[b""]));
+        let (a, b) = (random_bytes::<16>(), random_bytes::<16>());
+        assert!(matches!((a, b), (Ok(a), Ok(b)) if a != b));
     }
 }

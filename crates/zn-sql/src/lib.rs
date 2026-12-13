@@ -29,6 +29,9 @@ pub mod keyset;
 pub mod across;
 pub mod wave;
 
+pub mod collisions;
+pub mod request_key;
+
 pub use db::{
     CommitWatch, Db, DbConfig, Lane, LaneStat, LaneStats, Limits, Opening, PoolRole, Row, Tx,
     Waits, block_on,
@@ -39,4 +42,6 @@ pub use keyset::keyset;
 pub use render::{TENANT_POLICY_EXPR, TENANT_SETTING};
 
 // Appended: waves (C4a).
-pub use db::{Answer, Answers, End, Item, MAX_WAVE_ITEMS, Outcome, Wave, WaveError, WaveStats};
+pub use db::{
+    Answer, Answers, End, Fixed, Item, MAX_WAVE_ITEMS, Outcome, Wave, WaveError, WaveStats,
+};

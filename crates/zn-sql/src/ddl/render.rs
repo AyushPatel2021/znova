@@ -137,6 +137,7 @@ fn column_type(ty: ColumnType) -> String {
         ColumnType::Date => "date".into(),
         ColumnType::Timestamptz => "timestamptz".into(),
         ColumnType::Jsonb => "jsonb".into(),
+        ColumnType::Bytea => "bytea".into(),
     }
 }
 
@@ -180,6 +181,12 @@ fn check(check: &Check) -> String {
         Check::OneOf { column, values } => {
             let values: Vec<String> = values.iter().map(quote).collect();
             format!("{column} IN ({})", values.join(", "))
+        }
+        Check::Octets { column, min, max } if min == max => {
+            format!("octet_length({column}) = {min}")
+        }
+        Check::Octets { column, min, max } => {
+            format!("octet_length({column}) BETWEEN {min} AND {max}")
         }
     }
 }

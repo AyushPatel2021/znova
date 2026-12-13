@@ -41,9 +41,12 @@ use zn_engine::registry::{Action, Model, Operation};
 use zn_logic::load::{Locked, Tree, load, load_locked};
 use zn_runtime::{Call, Expect, Output};
 use zn_sql::query::{Cond, Select};
+use zn_sql::request_key::Stored;
 
 use super::apply::{Refused, Writer, fault, int, out_of_scope};
 use super::args::args;
+use super::changes;
+use super::key::{self, Keyed, Opened, Route};
 use super::ops::{self, Origin};
 use super::values::ids;
 use super::write::rollback;
@@ -126,34 +129,42 @@ fn ai_name(ai: Ai) -> &'static str {
     }
 }
 
-/// `POST /models/{model}/actions/{name}`: `200` with what the action wrote and its messages.
-pub async fn run(
-    State(state): State<AppState>,
-    caller: Caller,
-    Path((model_id, name)): Path<(String, String)>,
-    headers: HeaderMap,
+/// What an action call needs, read and checked before its transaction.
+struct Acting<'a> {
+    model: &'a Model,
+    action: &'a Action,
+    ids: Vec<i64>,
+    args: Json,
+    when: Option<Cond>,
+}
+
+async fn acting<'a>(
+    state: &'a AppState,
+    caller: &Caller,
+    (model_id, name): (&str, &str),
+    headers: &HeaderMap,
     bytes: Result<Bytes, BytesRejection>,
-) -> Result<Response, ApiError> {
-    let Some(model) = state.registry().model(&model_id) else {
-        return Err(no_action(&model_id, &name));
+) -> Result<Acting<'a>, ApiError> {
+    let Some(model) = state.registry().model(model_id) else {
+        return Err(no_action(model_id, name));
     };
-    let (action, read) = runnable(&state, &caller, model, &name)?;
-    let json = json_body(&headers, bytes)?;
+    let (action, read) = runnable(state, caller, model, name)?;
+    let json = json_body(headers, bytes)?;
     let b = body::object(&json, &["ids", "args"])?;
     let ids = record_ids(action.records, b.get("ids"))?;
-    let args = args(&state, &caller, action, b.get("args")).await?;
+    let args = args(state, caller, action, b.get("args")).await?;
     let when = if ids.is_empty() {
         None
     } else {
-        when(&state, &caller, model, action)?
+        when(state, caller, model, action)?
     };
     if !ids.is_empty() {
-        let found = readable(&state, &caller, model, &read, &ids, when.clone()).await?;
+        let found = readable(state, caller, model, &read, &ids, when.clone()).await?;
         if ids.iter().any(|id| !found.contains(id)) {
             // Only on a refusal: unreadable records are not found; readable ones the action does not
             // apply to are named as such.
             let seen = match when {
-                Some(_) => readable(&state, &caller, model, &read, &ids, None).await?,
+                Some(_) => readable(state, caller, model, &read, &ids, None).await?,
                 None => found.clone(),
             };
             if let Some(missing) = ids.iter().find(|id| !seen.contains(id)) {
@@ -164,29 +175,74 @@ pub async fn run(
             }
         }
     }
-    let tx = state.db().begin(caller.tenant()).await?;
+    Ok(Acting {
+        model,
+        action,
+        ids,
+        args,
+        when,
+    })
+}
+
+/// `POST /models/{model}/actions/{name}`: `200` with what the action wrote and its messages.
+pub async fn run(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path((model_id, name)): Path<(String, String)>,
+    headers: HeaderMap,
+    bytes: Result<Bytes, BytesRejection>,
+) -> Result<Response, ApiError> {
+    let keyed = Keyed::read(
+        &state,
+        &caller,
+        &headers,
+        Route::Action,
+        &[&model_id, &name],
+        key::raw(&bytes),
+    )?;
+    let a = match acting(&state, &caller, (&model_id, &name), &headers, bytes).await {
+        Ok(a) => a,
+        Err(e) => {
+            let stored = key::refused(&state, keyed.as_ref(), e).await?;
+            return Ok(acted_again(&state, &caller, &stored));
+        }
+    };
+    let (tx, claim) = match key::begin(&state, &caller, keyed.as_ref()).await? {
+        Opened::Fresh(tx, claim) => (tx, claim),
+        Opened::Replay(tx, stored) => {
+            let again = acted_again(&state, &caller, &stored);
+            return Ok(key::replay(tx, async { again }).await);
+        }
+    };
+    let (model, action) = (a.model, a.action);
     let mut w = Writer::new(&state, &tx, &caller);
-    if let Some(when) = &when {
+    if let Some(when) = &a.when {
         // Carried by the first write of each record too, inside this transaction.
         let name = action.name.clone();
         let refused: Refused = Box::new(move |id| not_applicable(&name, id));
-        w.guard(model.handle(), &ids, when.clone(), Some(refused));
+        w.guard(model.handle(), &a.ids, when.clone(), Some(refused));
     }
-    let done = execute(&mut w, model, action, &ids, args, when.as_ref()).await;
+    let done = execute(&mut w, model, action, &a.ids, a.args, a.when.as_ref()).await;
+    let created = w.collided();
     drop(w);
     match done {
         Ok(answer) => {
-            tx.commit().await?;
-            let written = ["updated", "deleted"]
-                .iter()
-                .filter_map(|k| answer[*k].as_array())
-                .flatten()
-                .filter_map(|op| op["model"].as_str());
-            state.principals_changed(caller.tenant(), written);
+            key::commit(&state, tx, claim.as_ref(), StatusCode::OK, &answer).await?;
+            state.principals_changed(caller.tenant(), written(&answer));
             Ok(respond(StatusCode::OK, &answer))
         }
-        Err(e) => Err(rollback(tx, e).await),
+        Err(e) => {
+            let e = rollback(tx, e).await;
+            Err(changes::conflicts(&state, caller.tenant(), created, e).await)
+        }
     }
+}
+
+/// An action repeated with its key: the answer it gave (ids and messages, never field values),
+/// and the principal cache told again about the models it wrote.
+fn acted_again(state: &AppState, caller: &Caller, stored: &Stored) -> Response {
+    state.principals_changed(caller.tenant(), written(&stored.answer));
+    key::replayed(respond(StatusCode::OK, &stored.answer))
 }
 
 async fn execute(
@@ -314,4 +370,13 @@ fn not_applicable(action: &str, id: i64) -> ApiError {
         format!("action {action:?} does not apply to record {id}"),
     )
     .fix("run the action only on the records it applies to; reload them, their state may have changed")
+}
+
+/// The models an action's answer says it updated or deleted.
+fn written(answer: &Json) -> impl Iterator<Item = &str> {
+    ["updated", "deleted"]
+        .into_iter()
+        .filter_map(|k| answer[k].as_array())
+        .flatten()
+        .filter_map(|op| op["model"].as_str())
 }

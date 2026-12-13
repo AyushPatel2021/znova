@@ -15,7 +15,7 @@ use zn_sql::control::Control;
 use zn_sql::query::TenantId;
 
 use crate::admission::Holds;
-use crate::records::Reads;
+use crate::records::{Idempotency, KeyMeter, Reads};
 use crate::tenant::TenantCache;
 use crate::zones::Zones;
 
@@ -41,6 +41,10 @@ struct Inner {
     holds: RwLock<Arc<Holds>>,
     /// The operator's read settings ([`AppState::set_reads`]); the defaults until set.
     reads: OnceLock<Reads>,
+    /// The operator's request key settings ([`AppState::set_idempotency`]); the defaults until set.
+    idempotency: OnceLock<Idempotency>,
+    /// What keyed writes did, per tenant and route (rule 20).
+    key_meter: KeyMeter,
 }
 
 impl AppState {
@@ -89,6 +93,8 @@ impl AppState {
                 unsafe_pool: AtomicBool::new(false),
                 holds: RwLock::new(Arc::new(holds)),
                 reads: OnceLock::new(),
+                idempotency: OnceLock::new(),
+                key_meter: KeyMeter::default(),
             }),
         }
     }
@@ -209,6 +215,26 @@ impl AppState {
     #[must_use]
     pub fn reads(&self) -> &Reads {
         self.inner.reads.get_or_init(Reads::default)
+    }
+
+    /// Sets the operator's request key settings; as [`AppState::set_reads`], only the first call
+    /// counts and it must come before the first request.
+    pub fn set_idempotency(&self, settings: Idempotency) {
+        if self.inner.idempotency.set(settings).is_err() {
+            tracing::warn!("request key settings were already fixed; the later ones are ignored");
+        }
+    }
+
+    /// The operator's request key settings ([`Idempotency::default`] unless set first).
+    #[must_use]
+    pub fn idempotency(&self) -> &Idempotency {
+        self.inner.idempotency.get_or_init(Idempotency::default)
+    }
+
+    /// What keyed writes did since start, per tenant and route ([`KeyMeter`], rule 20).
+    #[must_use]
+    pub fn key_meter(&self) -> &KeyMeter {
+        &self.inner.key_meter
     }
 }
 

@@ -183,6 +183,50 @@ fn the_sweep_purges_old_jobs_and_runs_as_the_framework_only() -> Result {
 }
 
 #[test]
+fn the_key_sweep_commits_one_batch_per_job_and_follows_up_while_full() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let t = s.acme.0;
+        // 2,500 expired keys (the batch is 1,000) and one live key.
+        s.owner(&format!(
+            "INSERT INTO zn_request_key (tenant_id, principal, key, salt, fingerprint, claim, \
+             status, answer, expires_at) SELECT {t}, 1, 'k' || g, decode(repeat('00', 16), 'hex'), \
+             decode(repeat('00', 32), 'hex'), decode(repeat('00', 16), 'hex'), 201, '{{}}', \
+             now() - interval '1 minute' FROM generate_series(1, 2501) g; \
+             UPDATE zn_request_key SET expires_at = now() + interval '1 day' \
+             WHERE tenant_id = {t} AND key = 'k2501'"
+        ))
+        .await?;
+        add(&s, &NewJob::new(SWEEP_KIND, json!({}), RunAs::Framework)).await?;
+        let mut done = Vec::new();
+        for _ in 0..6 {
+            let pass = worker.pass(s.acme).await?;
+            done.extend(pass.outcomes);
+            if done.len() >= 3 {
+                break;
+            }
+        }
+        // 1,000 and 1,000 (each full, each enqueuing the next) then 500: three jobs, three commits.
+        assert_eq!(done.len(), 3, "{done:?}");
+        assert!(done.iter().all(|(_, o)| *o == Outcome::Done), "{done:?}");
+        s.owner(&format!(
+            "DO $$ BEGIN \
+               IF (SELECT count(*) FROM zn_request_key WHERE tenant_id = {t}) <> 1 THEN \
+                 RAISE EXCEPTION 'expired keys left or the live key swept'; END IF; \
+               IF (SELECT count(*) FROM zn_job WHERE tenant_id = {t} AND kind = 'zn.sweep' \
+                   AND payload = '{{\"keys\": true}}'::jsonb) <> 2 THEN \
+                 RAISE EXCEPTION 'not two follow-ups'; END IF; \
+             END $$"
+        ))
+        .await?;
+        // The last batch was not full: nothing more is due.
+        let after = worker.pass(s.acme).await?;
+        assert!(after.outcomes.is_empty(), "{after:?}");
+        Ok(())
+    })?
+}
+
+#[test]
 fn the_spawned_worker_runs_jobs_until_the_stop_signal() -> Result {
     zn_sql::block_on(async {
         let (s, worker) = setup().await?;

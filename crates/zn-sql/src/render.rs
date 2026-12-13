@@ -811,3 +811,7 @@ impl Tx {
         self.count(q.tenant, keep_links(q)).await
     }
 }
+
+// Appended: unique conflicts per row (idempotency).
+mod collisions;
+pub use collisions::collisions;

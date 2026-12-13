@@ -64,7 +64,11 @@ znova/
                                   keyset cursors `next`/`after` and `more` (`records/cursor.rs`),
                                   one related list paged on its own (`records/related.rs`,
                                   `.../records/{id}/related/{field}`), paged groups
-                                  (`records/group.rs`); `tests/answers.rs`
+                                  (`records/group.rs`); `tests/answers.rs`; `Idempotency-Key` on
+                                  the four write routes (`records/key.rs`, the `ZN_IDEMPOTENCY_*`
+                                  settings `Idempotency`, decisions 3 "Request keys") and per-row
+                                  unique conflicts (`records/changes.rs` `conflicts`);
+                                  `tests/idempotency.rs`
     zn-cli/                     ● `zn`: new, build, check, test, plan, migrate, tenant, serve (planned:
                                   docs, import, mcp; migration tests in `zn test`)
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities,
@@ -109,7 +113,12 @@ znova/
                                   the commit rule; unit tests in `db/wave/tests.rs`),
                                   `render/guard.rs` (`Guard` and `Lock` texts, unit tests in
                                   `render/tests/guard.rs`), `wave` (the `zn_guard` function and
-                                  migration `sql-0002-guard`), live in `tests/wave.rs`
+                                  migration `sql-0002-guard`), live in `tests/wave.rs`;
+                                  `request_key` (`zn_request_key`, migration
+                                  `sql-0003-request-keys`: claim, guarded finish, look-up, sweep;
+                                  wave item `Item::Fixed`) and `collisions` (unique conflicts per
+                                  row in one statement, `render/collisions.rs`), live in
+                                  `tests/request_key.rs`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
     zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the

@@ -71,13 +71,22 @@ fn api(path: &str) -> String {
     format!("/api/v1{path}")
 }
 
-/// Sends `case` (signed: with its cookie from a client socket) and returns what it sent.
-async fn send(s: &Server, case: &Case, signed: bool) -> Result<(StatusCode, Json, Counts)> {
+/// Sends `case` (signed: with its cookie from a client socket; with `key` as its
+/// `Idempotency-Key`) and returns what it sent.
+async fn send(
+    s: &Server,
+    case: &Case,
+    signed: bool,
+    key: Option<&str>,
+) -> Result<(StatusCode, Json, Counts)> {
     let mut req = Request::builder()
         .method(case.method.clone())
         .uri(&case.path)
         .header(header::HOST, ACME)
         .header("sec-fetch-site", "same-origin");
+    if let Some(key) = key {
+        req = req.header("idempotency-key", key);
+    }
     if !case.user.is_empty() {
         req = if signed {
             req.header(header::COOKIE, &case.user)
@@ -107,7 +116,7 @@ async fn run(s: &Server, cases: &[Case], signed: bool) -> Result<Vec<Json>> {
         if !exercises(case) {
             return Err(format!("{what}: sends {} {}", case.method, case.path).into());
         }
-        let (status, body, sent) = send(s, case, signed).await?;
+        let (status, body, sent) = send(s, case, signed, None).await?;
         if status != case.want {
             return Err(format!("{what}: {status} {body}").into());
         }
@@ -813,4 +822,183 @@ fn a_link_delta_stays_within_its_budget() -> Result {
         };
         run(&s, &[case], false).await.map(drop)
     })?
+}
+
+/// Runs keyed cases in order, each with its `Idempotency-Key`, and reports every budget that is
+/// off, and any unexpected answer; the bodies in order.
+async fn run_keyed(s: &Server, cases: &[(Case, &str)]) -> Result<Vec<Json>> {
+    let mut off = Vec::new();
+    let mut bodies = Vec::new();
+    for (case, key) in cases {
+        let what = format!("{} ({}, key {key})", case.what, case.route);
+        if !exercises(case) {
+            return Err(format!("{what}: sends {} {}", case.method, case.path).into());
+        }
+        let (status, body, sent) = send(s, case, false, Some(key)).await?;
+        if status != case.want {
+            return Err(format!("{what}: {status} {body}").into());
+        }
+        if let Err(e) = case.budget.check(&what, sent) {
+            off.push(e);
+        }
+        bodies.push(body);
+    }
+    if off.is_empty() {
+        Ok(bodies)
+    } else {
+        Err(off.join("\n").into())
+    }
+}
+
+/// Keyed writes (`Idempotency-Key`, docs/decisions.md 3 "Request keys"): the claim rides with
+/// `BEGIN` and the finish with `COMMIT` (one statement each, no round trip of their own); a
+/// replay is the request's own checks before the claim, `BEGIN` with the claim, then the rollback
+/// beside the answer's read (one round trip); a key reused for another request is the checks, the
+/// claim and the rollback; a keyed request refused before its claim looks its key up once.
+/// Unkeyed budgets are unchanged (the cases above).
+#[test]
+fn keyed_writes_stay_within_their_budget() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let lines = [("Pen", "2", "1.50"), ("Ink", "1", "4")];
+        let first = s
+            .create(ACME, ALICE, "sales:order", &order("S1", RICH, &lines))
+            .await?;
+        let id = s
+            .create(ACME, ALICE, "sales:order", &order("S2", RICH, &lines))
+            .await?;
+        let (_, read) = s.get(ACME, ALICE, "sales:order", id).await?;
+        let version = read["record"]["version"].clone();
+        let cases = keyed_cases(id, first, &version, &lines);
+        let bodies = run_keyed(&s, &cases).await?;
+        let new = bodies
+            .first()
+            .and_then(|b| b["record"]["id"].as_i64())
+            .ok_or("no id")?;
+        let delete = |what, budget| Case {
+            what,
+            budget,
+            ..delete_case(new)
+        };
+        let deletes = [
+            (
+                delete("delete an order with a key", budget(10, 7)),
+                "key-delete-0001",
+            ),
+            (
+                delete("delete it again with the same key: a replay", budget(4, 2)),
+                "key-delete-0001",
+            ),
+        ];
+        run_keyed(&s, &deletes).await.map(drop)
+    })?
+}
+
+/// The keyed cases, in the order they run.
+fn keyed_cases(
+    id: i64,
+    first: i64,
+    version: &Json,
+    lines: &[(&str, &str, &str)],
+) -> Vec<(Case, &'static str)> {
+    let create = |what, budget, number: &str, want| Case {
+        what,
+        route: CREATE,
+        budget,
+        method: Method::POST,
+        path: api(&format!("{ORDERS}/records")),
+        user: ALICE.to_owned(),
+        body: Some(json!({ "values": order(number, RICH, lines) })),
+        want,
+    };
+    let update = |what, budget| Case {
+        what,
+        route: PATCH,
+        budget,
+        method: Method::PATCH,
+        path: api(&format!("{ORDERS}/records/{id}")),
+        user: ALICE.to_owned(),
+        body: Some(json!({ "version": version, "values": { "terms": "Net 60" } })),
+        want: StatusCode::OK,
+    };
+    let confirm = |what, budget| {
+        post(
+            what,
+            ACTION,
+            budget,
+            "actions/confirm",
+            json!({ "ids": [first] }),
+        )
+    };
+    vec![
+        (
+            create(
+                "create an order with two lines, with a key",
+                budget(24, 21),
+                "S3",
+                StatusCode::CREATED,
+            ),
+            "key-create-0001",
+        ),
+        (
+            create(
+                // Its link checks before the claim (3), `BEGIN` with the claim, then the rollback
+                // beside the answer's read.
+                "the same create again: a replay",
+                budget(8, 5),
+                "S3",
+                StatusCode::CREATED,
+            ),
+            "key-create-0001",
+        ),
+        (
+            create(
+                // The link checks, `BEGIN` with the claim, the rollback.
+                "the key with another body: refused",
+                budget(7, 5),
+                "S4",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            "key-create-0001",
+        ),
+        (
+            Case {
+                body: Some(json!({ "values": 1 })),
+                ..create(
+                    "a keyed create refused before its claim: one look-up",
+                    budget(1, 1),
+                    "S5",
+                    StatusCode::BAD_REQUEST,
+                )
+            },
+            "key-create-0002",
+        ),
+        (
+            create(
+                // The write up to the failing insert, its rollback, then one collision statement.
+                "a keyed create whose number is taken: the conflicts in one statement more",
+                budget(10, 8),
+                "S1",
+                StatusCode::CONFLICT,
+            ),
+            "key-create-0003",
+        ),
+        (
+            update("update one field with a key", budget(9, 6)),
+            "key-update-0001",
+        ),
+        (
+            update("the same update again: a replay", budget(5, 2)),
+            "key-update-0001",
+        ),
+        (
+            confirm("confirm one order with a key", budget(10, 7)),
+            "key-action-0001",
+        ),
+        (
+            // The readable check before the claim, `BEGIN` with the claim, the rollback.
+            confirm("the same confirm again: a replay", budget(5, 3)),
+            "key-action-0001",
+        ),
+    ]
 }

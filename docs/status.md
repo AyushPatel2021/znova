@@ -405,6 +405,24 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
     links (`zn_sql::query::KeepLinks`), one readable check per target model, the join sends nothing
     behind a request the client could not queue, `MAX_LOCK_CAP`. Next: C4b (array writes, version verdicts, id blocks), C4c,
     C4d; when C4d wires `Tx::recompute` into a route, its budget goes into `roundtrips.rs`.
+    `feat/idempotency` (2026-12-12, PR open, notes/handoff/idempotency.md; design
+    notes/handoff/idempotency-design.md with the owner's answers A1, B1, C1; decisions 3 "Request
+    keys" and "Unique conflicts per row"): zn-sql `request_key` (`zn_request_key`,
+    `sql-0003-request-keys`: claim, finish guarded by `zn_guard`, look-up, sweep), `collisions`
+    (unique conflicts per row in one statement), `ColumnType::Bytea`, `Check::Octets` and
+    `Item::Fixed`; zn-auth `token::sha256_parts`, `random_bytes`; zn-server `records/key.rs`
+    (`Idempotency-Key` on the four write routes, `ZN-H470`-`H473`, the `ZN_IDEMPOTENCY_*`
+    settings, `ZN_IDEMPOTENCY_CLAIM_WAIT_MS` in the opening, `KeyMeter` per tenant and route), the key
+    sweep in `zn.sweep` (one batch per job, a follow-up while full), `conflicts` on `ZN-H416`.
+    Review of #59: refused-before-claim replays tested (a link turned unreadable, another body, an
+    action whose `when` no longer holds), a deterministic `ZN-H472`, creates store the children's
+    field names instead of their ids (no `ZN-H473` on creates), principal cache told on replays. Tests: zn-sql
+    `tests/request_key.rs`, zn-server `tests/idempotency.rs` and the keyed budgets in
+    `roundtrips.rs`. Next, kept queued (owner C, 2026-12-11): per-row unique conflicts for
+    multi-row UPDATE (an action's write set of updates), the same statement with a self join for
+    unchanged key columns. Applying an `ai: confirm` proposal sends `proposal:<id>` as its key and
+    MCP tool calls `mcp:<call id>` when those channels land. Also next: a write rate limiter
+    (rule 19: replays are rate limited; none exists on writes today).
 
 Rules and tooling (2026-11-28): CLAUDE.md rule 21 and docs/decisions.md section 12, the system design
 toolkit with a status per concept; the reviewer agent checks rules 17-21.

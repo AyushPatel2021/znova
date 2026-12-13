@@ -66,6 +66,14 @@ pub mod code {
     pub const COMMIT_UNKNOWN: &str = "ZN-H455";
     /// `400`: an `after` cursor that is not one this read gave (`records/cursor.rs`).
     pub const BAD_CURSOR: &str = "ZN-H457";
+    /// `400`: an `Idempotency-Key` malformed, repeated or on a route that takes none.
+    pub const BAD_KEY: &str = "ZN-H470";
+    /// `422`: the key was used for another request (route, path or body differ).
+    pub const KEY_REUSED: &str = "ZN-H471";
+    /// `409` with `Retry-After`: the key belongs to a request still running.
+    pub const KEY_IN_FLIGHT: &str = "ZN-H472";
+    /// `422`: the answer is larger than a key keeps; nothing was saved.
+    pub const KEY_ANSWER_TOO_LARGE: &str = "ZN-H473";
 }
 
 impl ApiError {
@@ -236,7 +244,10 @@ impl ApiError {
                     code::COMMIT_UNKNOWN,
                     "the outcome is unknown: the change may or may not have been saved",
                 )
-                .fix("read the record before you repeat the change")
+                .fix(
+                    "repeat it with the same Idempotency-Key, or read the record first when you \
+                     sent none",
+                )
             }
             DbError::Connect(_) => {
                 tracing::warn!(error = %e, "database unavailable");

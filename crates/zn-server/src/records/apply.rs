@@ -128,11 +128,18 @@ fn link_table(field: &Field) -> Result<TableRef, ApiError> {
 pub(crate) struct Draft<'a> {
     pub values: BTreeMap<String, Option<Value>>,
     pub links: Vec<(&'a Field, Vec<i64>)>,
+    /// Where its values stand in the request (`/values`, `/values/lines/2`, `/ops/3/values`), for
+    /// the per-row conflicts of a failed create.
+    pub at: String,
+    /// The field the server fills (a child's inverse), never named by a conflict's pointer.
+    pub filled: Option<String>,
 }
 
 impl<'a> Draft<'a> {
-    pub fn of(changes: &Changes<'a>) -> Self {
+    pub fn of(changes: &Changes<'a>, at: impl Into<String>) -> Self {
         Self {
+            at: at.into(),
+            filled: None,
             values: changes
                 .fields
                 .iter()
@@ -157,6 +164,18 @@ pub(crate) struct Writer<'a> {
     effects: Effects<'a>,
     /// The page records whose first update or delete must still match the page ([`Writer::guard`]).
     guard: Option<Guard>,
+    /// The rows created so far of models with unique rules, and whether an insert then met a
+    /// unique rule (`23505`): what [`Writer::collided`] hands to the conflict probe.
+    created: Vec<Created>,
+    collided: bool,
+}
+
+/// A row this write created, with its values as sent, where the request gave it.
+pub(crate) struct Created {
+    pub model: ModelRef,
+    pub at: String,
+    pub filled: Option<String>,
+    pub values: BTreeMap<String, Option<Value>>,
 }
 
 impl<'a> Writer<'a> {
@@ -176,6 +195,8 @@ impl<'a> Writer<'a> {
             params,
             effects,
             guard: None,
+            created: Vec::new(),
+            collided: false,
         }
     }
 
@@ -255,6 +276,19 @@ impl<'a> Writer<'a> {
                 v
             })
             .collect();
+        if model
+            .constraints
+            .iter()
+            .any(|c| matches!(c, Constraint::Unique { .. }))
+        {
+            self.created
+                .extend(drafts.iter().zip(&rows).map(|(d, r)| Created {
+                    model: model.handle(),
+                    at: d.at.clone(),
+                    filled: d.filled.clone(),
+                    values: r.values.clone(),
+                }));
+        }
         let inserted = self
             .tx
             .insert(&Insert {
@@ -267,7 +301,12 @@ impl<'a> Writer<'a> {
                 returning: vec![ident("id")?],
             })
             .await
-            .map_err(|e| changes::db_error(&e, model, false))?;
+            .map_err(|e| {
+                // Only a unique rule's index: another `23505` (a primary key, a link table) is
+                // answered as it is, without the per-row probe.
+                self.collided |= changes::unique_rule(&e, model).is_some();
+                changes::db_error(&e, model, false)
+            })?;
         // In insert order: `Tx::insert` matches each returned row to its row by number.
         let ids: Vec<i64> = inserted.iter().filter_map(|r| int(r.first())).collect();
         if ids.len() != drafts.len() {
@@ -828,6 +867,20 @@ impl Writer<'_> {
             Ok(Some(refused(id)))
         } else {
             Ok(None)
+        }
+    }
+}
+
+// ── Unique conflicts per row (request keys) ──
+
+impl Writer<'_> {
+    /// The rows this write created when one of its inserts met a unique rule (`23505`), for the
+    /// per-row conflict probe after the rollback; empty otherwise.
+    pub fn collided(&mut self) -> Vec<Created> {
+        if self.collided {
+            std::mem::take(&mut self.created)
+        } else {
+            Vec::new()
         }
     }
 }

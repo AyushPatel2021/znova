@@ -40,6 +40,9 @@ pub mod schedule;
 mod values;
 mod write;
 
+// Appended: `Idempotency-Key` (request keys).
+pub mod key;
+
 use axum::Router;
 use axum::routing::{get, post};
 use zn_engine::compile::{Access, Compiler, ROOT_ALIAS, Scope};
@@ -64,6 +67,8 @@ pub const RELATED_LIMIT_MANY: u32 = 50;
 
 pub use cursor::CURSOR_MAX_BYTES;
 pub use page::{PAGE_MAX, RELATED_PAGE_MAX, Reads};
+
+pub use key::{Idempotency, KeyMeter, KeyStat};
 
 /// The record routes, to nest under `/api/v1`.
 pub fn routes() -> Router<AppState> {

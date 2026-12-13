@@ -82,6 +82,7 @@ pub fn app(
         .route("/health/ready", get(health::ready))
         .with_state(state)
         .nest("/api/v1", api)
+        .route_layer(from_fn(records::key::other_routes))
         .fallback(harden::no_route)
         .method_not_allowed_fallback(harden::no_method)
         .layer(DefaultBodyLimit::max(body_limit))
@@ -253,6 +254,8 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
             .map_err(|e| StartError::Migrate(migrate::MigrateError::Build(e.to_string())))?,
         zn_sql::wave::framework_migrations(&config.app_role)
             .map_err(|e| StartError::Migrate(migrate::MigrateError::Build(e.to_string())))?,
+        zn_sql::request_key::framework_migrations(&config.app_role)
+            .map_err(|e| StartError::Migrate(e.into()))?,
     ];
     let applied = migrate::run(&config.admin_database_url, &lists)
         .await
@@ -294,6 +297,7 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     );
     // Before anything reads it: the defaults would be fixed by the first request otherwise.
     state.set_reads(config.reads);
+    state.set_idempotency(config.idempotency);
     let auth_config = AuthConfig::default();
     // Built before the listener binds, so a worker that cannot start (`ZN-H440`) refuses to serve.
     let worker = if config.jobs {

@@ -19,12 +19,14 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value as Json, json};
 use zn_engine::compile::Scope;
 use zn_engine::manifest::FieldKind;
-use zn_engine::registry::{Field, Model, Operation};
+use zn_engine::registry::{Field, Model, Operation, Storage};
 use zn_sql::Tx;
+use zn_sql::request_key::Stored;
 
 use super::apply::{Draft, Writer, out_of_scope};
 use super::body::escape;
 use super::changes::{self, Changes, Place};
+use super::key::{self, Keyed, Opened, Route};
 use super::read::one;
 use super::{body, links, model, path_id, scope};
 use crate::caller::Caller;
@@ -123,6 +125,36 @@ async fn nested<'a>(
     Ok(out)
 }
 
+/// What a create needs, read and checked before its transaction.
+struct Creating<'a> {
+    model: &'a Model,
+    scope: Scope,
+    changes: Changes<'a>,
+    children: Vec<Nested<'a>>,
+}
+
+async fn creating<'a>(
+    state: &'a AppState,
+    caller: &Caller,
+    model_id: &str,
+    headers: &HeaderMap,
+    bytes: Result<Bytes, BytesRejection>,
+) -> Result<Creating<'a>, ApiError> {
+    let model = model(state, model_id)?;
+    let json = json_body(headers, bytes)?;
+    let b = body::object(&json, &["values"])?;
+    let scope = scope(state, caller, model, Operation::Create, None)?;
+    let changes = changes::read(model, b.get("values"), true)?;
+    links::check(state, caller, &changes.refs).await?;
+    let children = nested(state, caller, &changes.children).await?;
+    Ok(Creating {
+        model,
+        scope,
+        changes,
+        children,
+    })
+}
+
 /// `POST /models/{model}/records` with `{"values": {...}}`: `201` and the new record, with the ids of
 /// the child records it created under each `children` field it gave.
 pub async fn create(
@@ -132,35 +164,95 @@ pub async fn create(
     headers: HeaderMap,
     bytes: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
-    let model = model(&state, &model_id)?;
-    let json = json_body(&headers, bytes)?;
-    let b = body::object(&json, &["values"])?;
-    let scope = scope(&state, &caller, model, Operation::Create, None)?;
-    let changes = changes::read(model, b.get("values"), true)?;
-    links::check(&state, &caller, &changes.refs).await?;
-    let children = nested(&state, &caller, &changes.children).await?;
-    let tx = state.db().begin(caller.tenant()).await?;
-    let mut w = Writer::new(&state, &tx, &caller);
-    let (id, made) = match create_in(&mut w, model, &scope, &changes, &children).await {
-        Ok(done) => done,
+    let keyed = Keyed::read(
+        &state,
+        &caller,
+        &headers,
+        Route::Create,
+        &[&model_id],
+        key::raw(&bytes),
+    )?;
+    let c = match creating(&state, &caller, &model_id, &headers, bytes).await {
+        Ok(c) => c,
         Err(e) => {
-            drop(w);
-            return Err(rollback(tx, e).await);
+            let stored = key::refused(&state, keyed.as_ref(), e).await?;
+            let model = model(&state, &model_id)?;
+            return created_again(&state, &caller, model, &stored).await;
         }
     };
+    let (tx, claim) = match key::begin(&state, &caller, keyed.as_ref()).await? {
+        Opened::Fresh(tx, claim) => (tx, claim),
+        Opened::Replay(tx, stored) => {
+            return key::replay(tx, created_again(&state, &caller, c.model, &stored)).await;
+        }
+    };
+    let mut w = Writer::new(&state, &tx, &caller);
+    let done = create_in(&mut w, c.model, &c.scope, &c.changes, &c.children).await;
+    let created = w.collided();
     drop(w);
+    let (id, made) = match done {
+        Ok(done) => done,
+        Err(e) => {
+            let e = rollback(tx, e).await;
+            return Err(changes::conflicts(&state, caller.tenant(), created, e).await);
+        }
+    };
     // ponytail: the outbox row for this change is written here once the outbox table lands.
-    tx.commit().await?;
-    let (mut record, more) = one(&state, &caller, model, id, None)
+    let made: serde_json::Map<String, Json> = made
+        .into_iter()
+        .map(|(field, ids)| (field, json!(ids)))
+        .collect();
+    // A pointer bounded by the model, never by the data: the record's id and the names of the
+    // `children` fields the request gave; a replay reads them again.
+    let names: Vec<&str> = made.keys().map(String::as_str).collect();
+    let stored = json!({ "model": c.model.id, "id": id, "made": names });
+    key::commit(&state, tx, claim.as_ref(), StatusCode::CREATED, &stored).await?;
+    created_answer(&state, &caller, c.model, id, &made).await
+}
+
+/// `201` with the record as the caller now reads it and the child ids it created.
+async fn created_answer(
+    state: &AppState,
+    caller: &Caller,
+    model: &Model,
+    id: i64,
+    made: &serde_json::Map<String, Json>,
+) -> Result<Response, ApiError> {
+    let (mut record, more) = one(state, caller, model, id, None)
         .await?
         .unwrap_or_else(|| (json!({ "id": id }), json!({})));
     for (field, ids) in made {
-        record[field] = json!(ids);
+        record[field] = ids.clone();
     }
     Ok(respond(
         StatusCode::CREATED,
         &json!({ "record": record, "more": more }),
     ))
+}
+
+/// A create repeated with its key: the record as the caller reads it now, with the `children`
+/// fields the create gave read again (a list longer than `ZN_RELATED_PAGE_MAX` continues in
+/// `more`), so the stored answer never grows with the write.
+async fn created_again(
+    state: &AppState,
+    caller: &Caller,
+    model: &Model,
+    stored: &Stored,
+) -> Result<Response, ApiError> {
+    let id = key::stored_id(stored)?;
+    let made: Vec<&str> = stored.answer["made"]
+        .as_array()
+        .map_or_else(Vec::new, |names| {
+            names.iter().filter_map(Json::as_str).collect()
+        });
+    let fields = (!made.is_empty()).then(|| replay_fields(model, &made));
+    let (record, more) = one(state, caller, model, id, fields)
+        .await?
+        .unwrap_or_else(|| (json!({ "id": id }), json!({})));
+    Ok(key::replayed(respond(
+        StatusCode::CREATED,
+        &json!({ "record": record, "more": more }),
+    )))
 }
 
 async fn create_in(
@@ -170,7 +262,7 @@ async fn create_in(
     changes: &Changes<'_>,
     children: &[Nested<'_>],
 ) -> Result<(i64, Vec<(String, Vec<i64>)>), ApiError> {
-    let ids = w.create(model, vec![Draft::of(changes)]).await?;
+    let ids = w.create(model, vec![Draft::of(changes, "/values")]).await?;
     let Some(&id) = ids.first() else {
         return Err(ApiError::internal("insert returned no id"));
     };
@@ -180,10 +272,12 @@ async fn create_in(
         let drafts = n
             .rows
             .iter()
-            .map(|c| {
-                let mut d = Draft::of(c);
+            .enumerate()
+            .map(|(i, c)| {
+                let mut d = Draft::of(c, format!("/values/{}/{i}", escape(&n.field.name)));
                 d.values
                     .insert(n.inverse.name.clone(), Some(zn_sql::query::Value::Int(id)));
+                d.filled = Some(n.inverse.name.clone());
                 d
             })
             .collect();
@@ -202,6 +296,47 @@ async fn create_in(
     Ok((id, made))
 }
 
+/// What an update needs, read and checked before its transaction.
+struct Updating<'a> {
+    model: &'a Model,
+    id: i64,
+    version: i64,
+    scope: Scope,
+    changes: Changes<'a>,
+}
+
+async fn updating<'a>(
+    state: &'a AppState,
+    caller: &Caller,
+    (model_id, id): (&str, &str),
+    headers: &HeaderMap,
+    bytes: Result<Bytes, BytesRejection>,
+) -> Result<Updating<'a>, ApiError> {
+    let model = model(state, model_id)?;
+    let id = path_id(id)?;
+    let json = json_body(headers, bytes)?;
+    let b = body::object(&json, &["version", "values"])?;
+    let Some(version) = b.get("version").and_then(Json::as_i64) else {
+        return Err(ApiError::shape(
+            "/version",
+            "version is required: the version you read",
+        ));
+    };
+    let scope = scope(state, caller, model, Operation::Update, None)?;
+    let changes = changes::read(model, b.get("values"), false)?;
+    if changes.is_empty() {
+        return Err(ApiError::shape("/values", "nothing to change"));
+    }
+    links::check(state, caller, &changes.refs).await?;
+    Ok(Updating {
+        model,
+        id,
+        version,
+        scope,
+        changes,
+    })
+}
+
 /// `PATCH /models/{model}/records/{id}` with `{"version": n, "values": {...}}`.
 pub async fn update(
     State(state): State<AppState>,
@@ -210,37 +345,73 @@ pub async fn update(
     headers: HeaderMap,
     bytes: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
-    let model = model(&state, &model_id)?;
-    let id = path_id(&id)?;
-    let json = json_body(&headers, bytes)?;
-    let b = body::object(&json, &["version", "values"])?;
-    let Some(version) = b.get("version").and_then(Json::as_i64) else {
-        return Err(ApiError::shape(
-            "/version",
-            "version is required: the version you read",
-        ));
+    let keyed = Keyed::read(
+        &state,
+        &caller,
+        &headers,
+        Route::Update,
+        &[&model_id, &id],
+        key::raw(&bytes),
+    )?;
+    let u = match updating(&state, &caller, (&model_id, &id), &headers, bytes).await {
+        Ok(u) => u,
+        Err(e) => {
+            let stored = key::refused(&state, keyed.as_ref(), e).await?;
+            let model = model(&state, &model_id)?;
+            return updated_again(&state, &caller, model, &stored).await;
+        }
     };
-    let scope = scope(&state, &caller, model, Operation::Update, None)?;
-    let changes = changes::read(model, b.get("values"), false)?;
-    if changes.is_empty() {
-        return Err(ApiError::shape("/values", "nothing to change"));
-    }
-    links::check(&state, &caller, &changes.refs).await?;
-    let tx = state.db().begin(caller.tenant()).await?;
+    let (model, id) = (u.model, u.id);
+    let (tx, claim) = match key::begin(&state, &caller, keyed.as_ref()).await? {
+        Opened::Fresh(tx, claim) => (tx, claim),
+        Opened::Replay(tx, stored) => {
+            return key::replay(tx, updated_again(&state, &caller, model, &stored)).await;
+        }
+    };
     let mut w = Writer::new(&state, &tx, &caller);
     let done = async {
-        w.update(model, &scope, id, Some(version), changes).await?;
+        w.update(model, &u.scope, id, Some(u.version), u.changes)
+            .await?;
         w.settle(Some((model.handle(), id))).await?;
-        finish(&w, &[(model, &scope, id)]).await
+        finish(&w, &[(model, &u.scope, id)]).await
     }
     .await;
     drop(w);
     if let Err(e) = done {
         return Err(rollback(tx, e).await);
     }
-    tx.commit().await?;
+    let stored = json!({ "model": model.id, "id": id });
+    key::commit(&state, tx, claim.as_ref(), StatusCode::OK, &stored).await?;
     state.principals_changed(caller.tenant(), std::iter::once(model.id.as_str()));
     answer(&state, &caller, model, id, StatusCode::OK).await
+}
+
+/// An update repeated with its key: the record as the caller reads it now. The principal cache is
+/// told again, as after the first attempt (whose answer may have been lost before it was).
+async fn updated_again(
+    state: &AppState,
+    caller: &Caller,
+    model: &Model,
+    stored: &Stored,
+) -> Result<Response, ApiError> {
+    let id = key::stored_id(stored)?;
+    state.principals_changed(caller.tenant(), std::iter::once(model.id.as_str()));
+    answer(state, caller, model, id, StatusCode::OK)
+        .await
+        .map(key::replayed)
+}
+
+/// What a delete needs, checked before its transaction.
+fn deleting<'a>(
+    state: &'a AppState,
+    caller: &Caller,
+    model_id: &str,
+    id: &str,
+) -> Result<(&'a Model, i64, Scope), ApiError> {
+    let model = model(state, model_id)?;
+    let id = path_id(id)?;
+    let scope = scope(state, caller, model, Operation::Delete, None)?;
+    Ok((model, id, scope))
 }
 
 /// `DELETE /models/{model}/records/{id}`: `204`.
@@ -248,11 +419,30 @@ pub async fn delete(
     State(state): State<AppState>,
     caller: Caller,
     Path((model_id, id)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let model = model(&state, &model_id)?;
-    let id = path_id(&id)?;
-    let scope = scope(&state, &caller, model, Operation::Delete, None)?;
-    let tx = state.db().begin(caller.tenant()).await?;
+    let keyed = Keyed::read(
+        &state,
+        &caller,
+        &headers,
+        Route::Delete,
+        &[&model_id, &id],
+        &[],
+    )?;
+    let (model, id, scope) = match deleting(&state, &caller, &model_id, &id) {
+        Ok(d) => d,
+        Err(e) => {
+            key::refused(&state, keyed.as_ref(), e).await?;
+            return Ok(deleted_again(&state, &caller, &model_id));
+        }
+    };
+    let (tx, claim) = match key::begin(&state, &caller, keyed.as_ref()).await? {
+        Opened::Fresh(tx, claim) => (tx, claim),
+        Opened::Replay(tx, _) => {
+            let again = deleted_again(&state, &caller, &model.id);
+            return Ok(key::replay(tx, async { again }).await);
+        }
+    };
     let mut w = Writer::new(&state, &tx, &caller);
     let done = async {
         if !w.delete(model, &scope, id).await? {
@@ -266,7 +456,35 @@ pub async fn delete(
         return Err(rollback(tx, e).await);
     }
     // ponytail: the outbox row for this delete is written here once the outbox table lands.
-    tx.commit().await?;
+    key::commit(
+        &state,
+        tx,
+        claim.as_ref(),
+        StatusCode::NO_CONTENT,
+        &json!({}),
+    )
+    .await?;
     state.principals_changed(caller.tenant(), std::iter::once(model.id.as_str()));
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// A delete repeated with its key: `204` again, and the principal cache told again.
+fn deleted_again(state: &AppState, caller: &Caller, model_id: &str) -> Response {
+    state.principals_changed(caller.tenant(), std::iter::once(model_id));
+    key::replayed(StatusCode::NO_CONTENT.into_response())
+}
+
+/// The fields a create's replay reads: those a plain read of one record gives (stored and linked,
+/// never secret) and the `children` fields the create gave (`made`, names the model still has).
+fn replay_fields<'m>(model: &'m Model, made: &[&str]) -> Vec<&'m str> {
+    model
+        .fields()
+        .iter()
+        .filter(|f| {
+            !f.secret
+                && (matches!(f.storage, Storage::Column(_) | Storage::Link(_))
+                    || made.contains(&f.name.as_str()))
+        })
+        .map(|f| f.name.as_str())
+        .collect()
 }
