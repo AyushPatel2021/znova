@@ -283,3 +283,23 @@ fn a_malformed_link_change_is_refused_where_it_is_wrong() {
         Some((code::LIST_TOO_LONG, Some("/values/tags/remove".to_owned())))
     );
 }
+
+#[test]
+fn only_a_unique_rules_own_index_is_a_rule_conflict() {
+    with_item(|m| {
+        let hit = unique_rule(&query("23505", Some("demo_item__email__uq")), m);
+        assert_eq!(
+            hit.map(|(fields, message)| (fields.to_vec(), message)),
+            Some((vec!["email".to_owned()], "Email already used"))
+        );
+        for e in [
+            // Another index (a primary key, a link table), no constraint name, another error.
+            query("23505", Some("demo_item__pk")),
+            query("23505", None),
+            query("23514", Some("demo_item__email__uq")),
+            DbError::Connect("x".into()),
+        ] {
+            assert_eq!(unique_rule(&e, m), None, "{e:?}");
+        }
+    });
+}

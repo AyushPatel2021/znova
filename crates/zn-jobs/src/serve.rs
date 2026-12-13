@@ -20,7 +20,13 @@
 //!   module installed or upgraded: `zn_sql::queue::schedule_state`), so a tenant whose schedule has
 //!   no firing yet is due by the listing's index too; the loop never walks every tenant.
 //! - **Shutdown** (F3): no new lease; running jobs get the grace, then are cut and each released at
-//!   once in a fresh transaction, so they run again without waiting for their leases.
+//!   once in a fresh transaction, so they run again without waiting for their leases. Effect jobs
+//!   still running after the grace are told to stop: each records what finished (bounded by
+//!   [`crate::effect::RECORD_TRIES`] tries of the visit bound), and only those still running after
+//!   that are cut and released like plain jobs.
+//! - **Effect jobs** run on effect slots ([`crate::Config::effects`], a share per tenant), never on
+//!   a writer slot while they perform: a visit takes the tenant's free effect slots after its tick,
+//!   as many as its ready jobs (and the jobs the tick enqueued), and leases effect kinds on them.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -135,11 +141,13 @@ fn advance(before: Resume, page: &DuePage, served: &Served) -> Resume {
     }
 }
 
-/// The jobs running now, by task, so the ones cut at shutdown can be released.
+/// The jobs running now, by task, so the ones cut at shutdown can be released: plain jobs and
+/// effect jobs apart (effects are told to stop and record before they are cut).
 #[derive(Default)]
 struct Running {
     tasks: JoinSet<(i64, Outcome)>,
     jobs: HashMap<Id, (TenantId, Leased)>,
+    effects: JoinSet<(i64, Outcome)>,
 }
 
 impl Running {
@@ -159,6 +167,9 @@ impl Running {
 
     fn reap(&mut self) {
         while let Some(joined) = self.tasks.try_join_next_with_id() {
+            self.ended(joined);
+        }
+        while let Some(joined) = self.effects.try_join_next_with_id() {
             self.ended(joined);
         }
     }
@@ -203,6 +214,9 @@ impl Worker {
                 () = tokio::time::sleep(self.inner.config.poll) => {}
                 () = self.inner.wake.notified() => {}
                 Some(joined) = running.tasks.join_next_with_id(), if !running.tasks.is_empty() => {
+                    running.ended(joined);
+                }
+                Some(joined) = running.effects.join_next_with_id(), if !running.effects.is_empty() => {
                     running.ended(joined);
                 }
             }
@@ -291,15 +305,25 @@ impl Worker {
             return Visited::AtShare;
         }
         let tick = d.schedules > 0;
+        // Effect slots only for ready jobs (the visit adds the ones its tick enqueues), taken after
+        // the tick, so a schedule-only visit sends no effect lease.
+        let effects = d.ready.min(self.effects_per_tenant());
         // Each step of the visit is bounded inside it (its tick, its lease); its commit is not, so
         // rows it leased are always spawned.
-        match self.visit(d.tenant, d.admit, slots, tick).await {
+        match self.visit(d.tenant, d.admit, slots, effects, tick).await {
             Ok(visit) => {
                 for (row, slot) in visit.jobs {
                     let job = self
                         .clone()
                         .job(d.tenant, row.clone(), slot, visit.deadline);
                     let handle = running.tasks.spawn(job);
+                    running.jobs.insert(handle.id(), (d.tenant, row));
+                }
+                for (row, slot) in visit.effects {
+                    let job = self
+                        .clone()
+                        .job(d.tenant, row.clone(), slot, visit.deadline);
+                    let handle = running.effects.spawn(job);
                     running.jobs.insert(handle.id(), (d.tenant, row));
                 }
                 Visited::Served {
@@ -313,33 +337,82 @@ impl Worker {
         }
     }
 
-    /// Stops: no new lease, the grace for running jobs, then the rest cut and released.
+    /// Stops: no new lease, the grace for every running job, then plain jobs cut (freeing their
+    /// writer slots for the effects' records), effects told to stop and record, and every job
+    /// still listed released.
     async fn stop(&self, mut running: Running) {
         self.inner.stopping.store(true, Ordering::Release);
         let grace = tokio::time::Instant::now() + self.inner.config.grace;
-        while !running.tasks.is_empty() {
-            match tokio::time::timeout_at(grace, running.tasks.join_next_with_id()).await {
+        // Both sets run meanwhile: waiting for one, then the other, until the same instant gives
+        // each the whole grace.
+        grace_for(&mut running, false, grace).await;
+        grace_for(&mut running, true, grace).await;
+        if !running.tasks.is_empty() {
+            tracing::warn!(
+                jobs = running.tasks.len(),
+                "jobs still running after the shutdown grace are cut and released"
+            );
+            running.tasks.abort_all();
+            while let Some(joined) = running.tasks.join_next_with_id().await {
+                // A job that finished just before the cut keeps its outcome; only the cut ones
+                // stay listed.
+                if let Ok((id, _)) = joined {
+                    running.jobs.remove(&id);
+                }
+            }
+        }
+        self.stop_effects(&mut running).await;
+        for (tenant, row) in running.jobs.values() {
+            self.release_cut(*tenant, row).await;
+        }
+    }
+
+    /// Effect jobs still running after the grace are told to stop: each records what finished (a
+    /// perform stops at once; its record is bounded by the record tries of the visit bound), and
+    /// those still running after that are cut and stay listed for release.
+    async fn stop_effects(&self, running: &mut Running) {
+        if running.effects.is_empty() {
+            return;
+        }
+        self.cut_effects();
+        let tries = crate::effect::RECORD_TRIES.saturating_add(1);
+        let bound = tokio::time::Instant::now() + self.inner.config.visit.saturating_mul(tries);
+        while !running.effects.is_empty() {
+            match tokio::time::timeout_at(bound, running.effects.join_next_with_id()).await {
                 Ok(Some(joined)) => running.ended(joined),
-                Ok(None) => break,
+                Ok(None) => return,
                 Err(_) => {
                     tracing::warn!(
-                        jobs = running.jobs.len(),
-                        "jobs still running after the shutdown grace are cut and released"
+                        jobs = running.effects.len(),
+                        "effect jobs still recording after the shutdown bound are cut and released"
                     );
-                    running.tasks.abort_all();
-                    while let Some(joined) = running.tasks.join_next_with_id().await {
-                        // A job that finished just before the cut keeps its outcome; only the
-                        // cut ones stay listed.
+                    running.effects.abort_all();
+                    while let Some(joined) = running.effects.join_next_with_id().await {
                         if let Ok((id, _)) = joined {
                             running.jobs.remove(&id);
                         }
                     }
-                    break;
+                    return;
                 }
             }
         }
-        for (tenant, row) in running.jobs.values() {
-            self.release_cut(*tenant, row).await;
+    }
+}
+
+/// Collects the jobs of one set (`effects` or the plain ones) that end before `grace`.
+async fn grace_for(running: &mut Running, effects: bool, grace: tokio::time::Instant) {
+    loop {
+        let set = if effects {
+            &mut running.effects
+        } else {
+            &mut running.tasks
+        };
+        if set.is_empty() {
+            return;
+        }
+        match tokio::time::timeout_at(grace, set.join_next_with_id()).await {
+            Ok(Some(joined)) => running.ended(joined),
+            Ok(None) | Err(_) => return,
         }
     }
 }

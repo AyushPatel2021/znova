@@ -79,6 +79,9 @@
           "type": {"kind": "ref", "target": "demo:item", "on_delete": "cascade"}, "required": true},
          {"name": "text", "stable_id": 2, "label": "Text", "help": "What it says",
           "type": {"kind": "string"}, "pii": true}
+       ],
+       "constraints": [
+         {"kind": "unique", "name": "text", "fields": ["item", "text"], "message": "This note is already on the item"}
        ]},
       {"id": "demo:vault", "stable_id": 6, "label": "Vault", "help": "Only managers see it",
        "fields": [

@@ -313,9 +313,8 @@ impl Tx {
 
     /// Ends the transaction and returns the connection to the idle list, or closes it when the
     /// session is gone ([`finish_failed`] says what that reports). A lost `COMMIT` is `ZN-S329`,
-    /// never "nothing committed": a client repeating it could create a record twice. Requests
-    /// carry no idempotency key yet (notes/handoff/owner-questions.md, question 4), so the caller
-    /// reads before it repeats.
+    /// never "nothing committed": a client repeating it could create a record twice. A request
+    /// with an `Idempotency-Key` repeats with it ([`crate::request_key`]); one without reads first.
     async fn end(&mut self, verb: Verb) -> Result<(), DbError> {
         let Some(client) = self.client.take() else {
             return Ok(());

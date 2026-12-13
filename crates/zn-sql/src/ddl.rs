@@ -59,6 +59,9 @@ pub enum ColumnType {
     Date,
     Timestamptz,
     Jsonb,
+    /// Raw bytes (framework tables only: no field kind maps to it). Bound and returned as
+    /// hex text (`\\x...` in, `encode(.., 'hex')` out), so the value codecs stay text.
+    Bytea,
 }
 
 /// A constant in DDL (defaults, check values). Text is always rendered as an escape string.
@@ -119,6 +122,8 @@ pub enum Check {
     MaxChars { column: Ident, max: u32 },
     /// `column IN (values...)`; an empty list allows only NULL.
     OneOf { column: Ident, values: Vec<SqlText> },
+    /// `octet_length(column) BETWEEN min AND max` (`min` = `max` for an exact length).
+    Octets { column: Ident, min: u32, max: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

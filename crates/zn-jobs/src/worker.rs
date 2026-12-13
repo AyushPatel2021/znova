@@ -36,8 +36,8 @@ use zn_sql::queue::{self, Leased};
 use zn_sql::{Db, DbError, Opening, Tx, Waits};
 
 use crate::error::{JobsError, code};
-use crate::handler::{Failure, Handlers};
-use crate::job::{FRAMEWORK_KINDS, Job, mismatch};
+use crate::handler::{Entry, Failure, Handlers, Runs};
+use crate::job::{FRAMEWORK_KINDS, Job, RunAs, refused};
 use crate::schedule::{MAX_SPREAD, Schedule, Ticked, tick_or_defer};
 
 /// Most characters of a job's `last_error` (the column allows 2,000).
@@ -73,6 +73,12 @@ pub struct Config {
     /// Tenants one poll of the due listing asks for (`ZN_JOBS_DUE_PAGE`, [`crate::DUE_PAGE`] by
     /// default, 1 to `zn_sql::across::MAX_DUE_LIMIT`, `ZN-J721`).
     pub due_page: u32,
+    /// Effect jobs performing at once across tenants (`ZN_JOBS_EFFECTS`, 64, 1 to [`MAX_EFFECTS`],
+    /// `ZN-J715`): a perform holds no connection, so this bounds the effects, not the pool.
+    pub effects: u32,
+    /// Effect jobs one tenant performs at once (`ZN_JOBS_EFFECTS_PER_TENANT`, 1 to `effects`,
+    /// `ZN-J715`); `None`: a quarter of `effects`, at least one ([`effects_share`]).
+    pub effects_per_tenant: Option<u32>,
 }
 
 impl Default for Config {
@@ -88,6 +94,8 @@ impl Default for Config {
             spread: Duration::from_hours(1),
             due_scan_max: zn_sql::across::MAX_DUE_SCAN,
             due_page: crate::DUE_PAGE,
+            effects: DEFAULT_EFFECTS,
+            effects_per_tenant: None,
         }
     }
 }
@@ -126,11 +134,15 @@ pub enum Outcome {
     Retried,
     /// Failed for good, or could not run at all: `dead`.
     Buried,
-    /// Its lease was no longer this worker's when it finished: its work rolled back.
+    /// Its lease was no longer this worker's when it finished: its work rolled back (an effect
+    /// job's recorded outcomes stay, guarded by their claim tokens).
     LeaseLost,
     /// The handler panicked, or the queue could not be written: the lease runs out and the job is
     /// leased again (or buried on its last attempt).
     Abandoned,
+    /// An effect job recorded its outcomes and waits ([`crate::Finish::Later`]): `ready` again
+    /// later, the attempt not counted.
+    Later,
 }
 
 /// What one pass did for a tenant.
@@ -204,6 +216,12 @@ pub(crate) struct Inner {
     /// them on the connection it frees, before its slot goes to anyone else (at most one entry per
     /// tenant holding slots, so bounded by the slots).
     pub(crate) owed: std::sync::Mutex<HashMap<TenantId, Admit>>,
+    /// One slot per effect performing at once ([`Config::effects`]), a share per tenant.
+    pub(crate) effects: Fair<TenantId>,
+    /// Effects one tenant performs at once.
+    pub(crate) effects_per_tenant: u32,
+    /// Set at shutdown once the grace has run out: effect performs stop and record what finished.
+    pub(crate) cut: tokio::sync::watch::Sender<bool>,
 }
 
 /// Runs jobs of every tenant it is given. Cheap to clone; clones share one wake signal and the slots.
@@ -220,6 +238,7 @@ impl std::fmt::Debug for Worker {
             .field("config", &self.inner.config)
             .field("per_tenant", &self.inner.per_tenant)
             .field("slots", &self.inner.slots.stats())
+            .field("effects", &self.inner.effects.stats())
             .field("stopping", &self.inner.stopping)
             .finish_non_exhaustive()
     }
@@ -257,6 +276,8 @@ pub(crate) struct Visit {
     pub(crate) tick_error: Option<JobsError>,
     pub(crate) expired: u64,
     pub(crate) jobs: Vec<(Leased, Share<TenantId>)>,
+    /// Effect jobs, each with its effect slot.
+    pub(crate) effects: Vec<(Leased, Share<TenantId>)>,
     pub(crate) deadline: Instant,
 }
 
@@ -265,6 +286,8 @@ impl Worker {
     /// with one slot per writer connection of `db`.
     ///
     /// # Errors
+    /// `ZN-J713` when a caller-carrying kind is no framework kind or has no principal reader;
+    /// `ZN-J715` when the effects or their share per tenant is outside its range ([`check_effects`]);
     /// `ZN-J708` when `config.per_tenant` is 0 or above the pool's share per tenant; `ZN-J719` when
     /// `config.spread` is above [`MAX_SPREAD`]; `ZN-J720` when the due listing's window cannot cover
     /// the worst case ([`due_scan`]); `ZN-J721` when the due page or the visit bound is outside its
@@ -279,6 +302,15 @@ impl Worker {
             return Err(JobsError::Spread(config.spread));
         }
         check_poll(&config)?;
+        handlers.check()?;
+        let effects_per_tenant = check_effects(&config)?;
+        let effects =
+            Fair::new(config.effects, effects_per_tenant).map_err(|_| JobsError::Effects {
+                setting: "ZN_JOBS_EFFECTS_PER_TENANT",
+                value: u64::from(effects_per_tenant),
+                min: 1,
+                max: u64::from(config.effects),
+            })?;
         let writers = u32::try_from(db.writers()).unwrap_or(u32::MAX);
         let pool = u32::try_from(Waits::share(db.writers())).unwrap_or(u32::MAX);
         let per_tenant = config.per_tenant.unwrap_or(pool);
@@ -301,6 +333,9 @@ impl Worker {
                 wake: Notify::new(),
                 stopping: AtomicBool::new(false),
                 owed: std::sync::Mutex::new(HashMap::new()),
+                effects,
+                effects_per_tenant,
+                cut: tokio::sync::watch::Sender::new(false),
             }),
         })
     }
@@ -334,11 +369,19 @@ impl Worker {
     /// As [`Worker::pass`].
     pub async fn pass_admitted(&self, tenant: TenantId, admit: Admit) -> Result<Pass, JobsError> {
         let slots = self.take_slots(tenant, self.inner.per_tenant);
-        let visit = self.visit(tenant, admit, slots, true).await?;
-        let ids: Vec<i64> = visit.jobs.iter().map(|(row, _)| row.id).collect();
+        let visit = self
+            .visit(tenant, admit, slots, self.inner.effects_per_tenant, true)
+            .await?;
+        let ids: Vec<i64> = visit
+            .jobs
+            .iter()
+            .chain(&visit.effects)
+            .map(|(row, _)| row.id)
+            .collect();
         let jobs: Vec<PassJob> = visit
             .jobs
             .into_iter()
+            .chain(visit.effects)
             .map(|(row, slot)| -> PassJob {
                 Box::pin(self.clone().job(tenant, row, slot, visit.deadline))
             })
@@ -372,14 +415,17 @@ impl Worker {
         slots
     }
 
-    /// One visit of `tenant` on `slots`: the tick (when `tick`), then in one transaction the burial
-    /// of expired last attempts and a lease of at most one job per slot. Slots the lease did not
-    /// use are given back.
+    /// One visit of `tenant` on `slots`: the tick (when `tick`), then up to `effects` effect slots
+    /// (more by the jobs the tick enqueued, at most the tenant's share), then in one transaction the
+    /// burial of expired last attempts, a lease of at most one plain job per slot and, when it holds
+    /// effect slots, a lease of at most one effect job per effect slot, sent together with the plain
+    /// one (one round trip). Slots the leases did not use are given back.
     pub(crate) async fn visit(
         &self,
         tenant: TenantId,
         admit: Admit,
         mut slots: Vec<Share<TenantId>>,
+        effects: u32,
         tick: bool,
     ) -> Result<Visit, JobsError> {
         let config = self.inner.config;
@@ -409,27 +455,46 @@ impl Worker {
         } else {
             (Ticked::default(), None)
         };
+        // Effect slots after the tick: only for the effect jobs that may be ready now.
+        let fired = u32::try_from(ticked.enqueued.len()).unwrap_or(u32::MAX);
+        let wanted = effects
+            .saturating_add(fired)
+            .min(self.inner.effects_per_tenant);
+        let mut effect_slots = self.take_effects(tenant, admit, wanted);
         // Before the transaction starts: the database counts the lease from that start.
         let started = Instant::now();
-        let kinds: Vec<String> = self
-            .inner
-            .handlers
-            .kinds()
-            .into_iter()
-            .filter(|k| admit.kind(k))
-            .collect();
+        let (kinds, effect_kinds) = self.leased_kinds(admit);
         let limit = u32::try_from(slots.len()).unwrap_or(u32::MAX);
+        let effect_limit = if effect_kinds.is_empty() {
+            0
+        } else {
+            u32::try_from(effect_slots.len()).unwrap_or(u32::MAX)
+        };
         // The burial and the lease are bounded; the commit is not (it runs to its answer in its
         // own task, decisions 8), so a bound that fires never leaves leased rows unspawned.
         let lease = async {
             let tx = self.inner.db.begin(tenant).await?;
             let expired = queue::bury_expired(&tx).await?;
-            let leased = if self.inner.stopping.load(Ordering::Acquire) || limit == 0 {
-                Vec::new()
-            } else {
-                queue::lease(&tx, limit, config.lease, &kinds).await?
+            let stopping = self.inner.stopping.load(Ordering::Acquire);
+            let plain = async {
+                if stopping || limit == 0 || kinds.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    queue::lease(&tx, limit, config.lease, &kinds).await
+                }
             };
-            Ok::<_, DbError>((tx, expired, leased))
+            // Effect kinds in their own lease, limited by the effect slots (an effect job never
+            // takes a writer slot to perform), pipelined with the plain one: one statement more,
+            // no round trip more (decisions 2.3 "Effect jobs").
+            let effect = async {
+                if stopping || effect_limit == 0 {
+                    Ok(Vec::new())
+                } else {
+                    queue::lease(&tx, effect_limit, config.lease, &effect_kinds).await
+                }
+            };
+            let (leased, effects) = tokio::try_join!(plain, effect)?;
+            Ok::<_, DbError>((tx, expired, leased, effects))
         };
         let Ok(found) = tokio::time::timeout(config.visit, lease).await else {
             tracing::warn!(
@@ -443,17 +508,20 @@ impl Worker {
                 tick_error,
                 expired: 0,
                 jobs: Vec::new(),
+                effects: Vec::new(),
                 deadline: started,
             });
         };
-        let (tx, expired, leased) = found?;
+        let (tx, expired, leased, effects) = found?;
         tx.commit().await?;
         slots.truncate(leased.len());
+        effect_slots.truncate(effects.len());
         Ok(Visit {
             ticked,
             tick_error,
             expired,
             jobs: leased.into_iter().zip(slots).collect(),
+            effects: effects.into_iter().zip(effect_slots).collect(),
             deadline: started + config.lease.saturating_sub(config.margin()),
         })
     }
@@ -467,6 +535,7 @@ impl Worker {
         deadline: Instant,
     ) -> (i64, Outcome) {
         let id = row.id;
+        let effect = self.is_effect(&row.kind);
         let run = std::pin::pin!(self.run(tenant, row, deadline));
         // A panicking handler is caught here, so the owed tick is settled and the slot given back
         // whatever the job did; its lease runs out and it is leased again.
@@ -474,7 +543,11 @@ impl Worker {
             tracing::error!(code = code::PANICKED, job = id, "a job handler panicked");
             (id, Outcome::Abandoned)
         });
-        self.settle_tick(tenant).await;
+        // An effect job holds an effect slot, not a writer slot: each of its phases that holds one
+        // settles the owed tick on it (`effect.rs`).
+        if !effect {
+            self.settle_tick(tenant).await;
+        }
         drop(slot);
         outcome
     }
@@ -497,12 +570,21 @@ impl Worker {
         row: &Leased,
         deadline: Instant,
     ) -> Result<Outcome, DbError> {
+        let entry = self.inner.handlers.entry(&row.kind).cloned();
+        if let Some(Entry {
+            runs: Runs::Effect(effect),
+            caller,
+        }) = &entry
+        {
+            return crate::effect::run(self, tenant, row, deadline, effect.as_ref(), *caller).await;
+        }
+        let caller = entry.is_some_and(|e| e.caller);
         let never = |why: String| Failure::Never(why);
         let Some(job) = Job::of(tenant, row) else {
             let why = format!("{}: the job names both a user and a role", code::NO_HANDLER);
             return self.release(tenant, row, &never(why)).await;
         };
-        if let Some(why) = mismatch(&job.kind, &job.run_as) {
+        if let Some(why) = refused(&job.kind, &job.run_as, caller) {
             let why = format!("{}: {why}", code::PRINCIPAL);
             return self.release(tenant, row, &never(why)).await;
         }
@@ -514,6 +596,11 @@ impl Worker {
                 row.kind
             );
             return self.release(tenant, row, &never(why)).await;
+        };
+        // A caller-carrying job's user, loaded again before its transaction opens.
+        let job = match self.reload(job, caller).await {
+            Ok(job) => job,
+            Err(failure) => return self.release(tenant, row, &failure).await,
         };
         let timed_out = || {
             Failure::Retry(format!(
@@ -582,7 +669,7 @@ impl Worker {
     /// Releases a failed job in a new transaction: retried while attempts remain and the failure
     /// allows it, else buried. The log line carries the error's code and digest, never its text
     /// (module text may hold anything the logic wrote).
-    async fn release(
+    pub(crate) async fn release(
         &self,
         tenant: TenantId,
         row: &Leased,
@@ -668,10 +755,10 @@ impl Worker {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Ticks `tenant` if it is owed one, on the connection the job that just ended freed (its slot
-    /// is still held), bounded like a visit; a failure is logged and the next listing finds the
-    /// tenant again.
-    async fn settle_tick(&self, tenant: TenantId) {
+    /// Ticks `tenant` if it is owed one, on the connection the job or effect phase that just ended
+    /// freed (its writer slot is still held), bounded like a visit; a failure is logged and the next
+    /// listing finds the tenant again.
+    pub(crate) async fn settle_tick(&self, tenant: TenantId) {
         let owed = self.owed().remove(&tenant);
         let Some(admit) = owed else {
             return;
@@ -716,6 +803,140 @@ impl Worker {
     pub fn owed_ticks(&self) -> usize {
         self.owed().len()
     }
+
+    // ── Effect jobs and caller-carrying kinds (mail M0-C1) ──
+
+    /// The effect slots: in use, waiting, tenants holding some, refusals (rule 20).
+    #[must_use]
+    pub fn effects(&self) -> FairStats {
+        self.inner.effects.stats()
+    }
+
+    /// Effect jobs one tenant performs at once.
+    #[must_use]
+    pub fn effects_per_tenant(&self) -> u32 {
+        self.inner.effects_per_tenant
+    }
+
+    /// Up to `n` effect slots of `tenant` free now: none when the worker runs no effect kind or
+    /// `admit` does not let effects run (a held or suspended tenant).
+    pub(crate) fn take_effects(
+        &self,
+        tenant: TenantId,
+        admit: Admit,
+        n: u32,
+    ) -> Vec<Share<TenantId>> {
+        let mut slots = Vec::new();
+        if admit != Admit::All || self.inner.handlers.effect_kinds().is_empty() {
+            return slots;
+        }
+        while u32::try_from(slots.len()).unwrap_or(u32::MAX) < n {
+            match self.inner.effects.try_acquire(&tenant, 1) {
+                Ok(slot) => slots.push(slot),
+                Err(_) => break,
+            }
+        }
+        slots
+    }
+
+    /// What a visit leases under `admit`: the plain kinds and the effect kinds. A tenant admitted
+    /// for framework work only (held or suspended) gets the plain framework kinds that run as the
+    /// framework: no effect and no caller-carrying kind (rule 19).
+    pub(crate) fn leased_kinds(&self, admit: Admit) -> (Vec<String>, Vec<String>) {
+        let handlers = &self.inner.handlers;
+        let mut plain = Vec::new();
+        let mut effects = Vec::new();
+        for kind in handlers.kinds() {
+            let Some(entry) = handlers.entry(&kind) else {
+                continue;
+            };
+            let all = admit == Admit::All;
+            match entry.runs {
+                Runs::Effect(_) if all => effects.push(kind),
+                Runs::Plain(_) if admit.kind(&kind) && (all || !entry.caller) => plain.push(kind),
+                Runs::Effect(_) | Runs::Plain(_) => {}
+            }
+        }
+        (plain, effects)
+    }
+
+    pub(crate) fn is_effect(&self, kind: &str) -> bool {
+        self.inner
+            .handlers
+            .entry(kind)
+            .is_some_and(|e| matches!(e.runs, Runs::Effect(_)))
+    }
+
+    /// `job` carrying its principal, loaded again through the host's reader when `caller`: one
+    /// who can no longer act is `ZN-J717`, never retried; a reader that fails or passes the visit
+    /// bound is retried.
+    pub(crate) async fn reload(&self, job: Job, caller: bool) -> Result<Job, Failure> {
+        if !caller {
+            return Ok(job);
+        }
+        let RunAs::User(user) = job.run_as else {
+            return Err(Failure::Never(format!(
+                "{}: a caller-carrying job runs as a user",
+                code::PRINCIPAL
+            )));
+        };
+        let Some(callers) = self.inner.handlers.callers() else {
+            return Err(Failure::Never(format!(
+                "{}: no principal reader for caller-carrying kinds",
+                code::EFFECT_MISUSE
+            )));
+        };
+        let load = callers.load(&self.inner.db, job.tenant, user);
+        match tokio::time::timeout(self.inner.config.visit, load).await {
+            Ok(Ok(Some(acting))) => Ok(job.acting(acting)),
+            Ok(Ok(None)) => Err(Failure::Never(format!(
+                "{}: the user {user} the job runs as can no longer act",
+                code::CALLER_GONE
+            ))),
+            Ok(Err(e)) => Err(Failure::Retry(format!(
+                "{}: the job's user could not be loaded ({})",
+                code::DATABASE,
+                e.code()
+            ))),
+            Err(_) => Err(Failure::Retry(format!(
+                "{}: loading the job's user did not finish within the visit bound",
+                code::TIMED_OUT
+            ))),
+        }
+    }
+
+    /// [`Worker::release`] for a job that holds no writer slot (an effect job between its phases):
+    /// it takes one first, waiting at most the visit bound, so the release's transaction never
+    /// waits for a connection behind running jobs, and pays the owed tick on it before giving it
+    /// back; without one it waits for the pool's own lane, logged (`ZN-J709`).
+    pub(crate) async fn release_unslotted(
+        &self,
+        tenant: TenantId,
+        row: &Leased,
+        failure: &Failure,
+    ) -> Result<Outcome, DbError> {
+        let wait = self.inner.config.visit;
+        let slot = self.inner.slots.acquire(&tenant, 1, wait).await.ok();
+        if slot.is_none() {
+            tracing::warn!(
+                code = code::VISIT_TIMED_OUT,
+                tenant = tenant.0,
+                job = row.id,
+                "no writer slot came free within the visit bound; releasing the effect job without one"
+            );
+        }
+        let released = self.release(tenant, row, failure).await;
+        if slot.is_some() {
+            self.settle_tick(tenant).await;
+        }
+        drop(slot);
+        released
+    }
+
+    /// At shutdown, once the grace ran out: every effect perform stops and records what finished.
+    pub(crate) fn cut_effects(&self) {
+        self.inner.cut.send_replace(true);
+    }
 }
 
 /// The fewest rows the due listing reads (its window of the oldest due schedule rows).
@@ -750,7 +971,7 @@ pub fn due_scan(writers: u32, schedules: u32, max: u32) -> Result<u32, JobsError
 }
 
 /// Polls `fut` to its output, or `None` when a poll panicked (the future is not polled again).
-async fn caught<F: Future>(mut fut: Pin<&mut F>) -> Option<F::Output> {
+pub(crate) async fn caught<F: Future>(mut fut: Pin<&mut F>) -> Option<F::Output> {
     std::future::poll_fn(move |cx| {
         match std::panic::catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
             Ok(Poll::Ready(output)) => Poll::Ready(Some(output)),
@@ -829,6 +1050,47 @@ pub(crate) fn check_poll(config: &Config) -> Result<(), JobsError> {
         });
     }
     Ok(())
+}
+
+/// Effect jobs performing at once by default (`ZN_JOBS_EFFECTS`).
+pub const DEFAULT_EFFECTS: u32 = 64;
+/// The most effect jobs performing at once (`ZN_JOBS_EFFECTS`): each holds a task and its outcomes
+/// in memory, never a connection.
+pub const MAX_EFFECTS: u32 = 4096;
+
+/// The default effects share per tenant: a quarter of `effects`, at least one, so one tenant's
+/// campaign never takes every effect slot.
+#[must_use]
+pub fn effects_share(effects: u32) -> u32 {
+    effects.div_ceil(4).max(1)
+}
+
+/// The effects share per tenant `config` asks for, or `ZN-J715` unless the effects are 1 to
+/// [`MAX_EFFECTS`] and the share 1 to the effects.
+///
+/// # Errors
+/// `ZN-J715` naming the setting, its value and its range.
+pub(crate) fn check_effects(config: &Config) -> Result<u32, JobsError> {
+    if !(1..=MAX_EFFECTS).contains(&config.effects) {
+        return Err(JobsError::Effects {
+            setting: "ZN_JOBS_EFFECTS",
+            value: u64::from(config.effects),
+            min: 1,
+            max: u64::from(MAX_EFFECTS),
+        });
+    }
+    let share = config
+        .effects_per_tenant
+        .unwrap_or_else(|| effects_share(config.effects));
+    if !(1..=config.effects).contains(&share) {
+        return Err(JobsError::Effects {
+            setting: "ZN_JOBS_EFFECTS_PER_TENANT",
+            value: u64::from(share),
+            min: 1,
+            max: u64::from(config.effects),
+        });
+    }
+    Ok(share)
 }
 
 #[cfg(test)]
@@ -957,5 +1219,40 @@ mod tests {
             );
         }
         assert_eq!(check_poll(&Config::default()), Ok(()));
+    }
+
+    #[test]
+    fn the_effects_and_their_share_are_checked_at_their_limits() {
+        let with = |effects: u32, per_tenant: Option<u32>| {
+            check_effects(&Config {
+                effects,
+                effects_per_tenant: per_tenant,
+                ..Config::default()
+            })
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(with(DEFAULT_EFFECTS, None), Ok(16), "a quarter by default");
+        assert_eq!(with(1, None), Ok(1));
+        assert_eq!(with(3, None), Ok(1));
+        assert_eq!(with(MAX_EFFECTS, None), Ok(1024));
+        assert_eq!(with(MAX_EFFECTS, Some(MAX_EFFECTS)), Ok(MAX_EFFECTS));
+        assert_eq!(with(64, Some(1)), Ok(1));
+        assert_eq!(with(64, Some(64)), Ok(64));
+        for (effects, share, setting) in [
+            (0, None, "ZN_JOBS_EFFECTS"),
+            (MAX_EFFECTS + 1, None, "ZN_JOBS_EFFECTS"),
+            (64, Some(0), "ZN_JOBS_EFFECTS_PER_TENANT"),
+            (64, Some(65), "ZN_JOBS_EFFECTS_PER_TENANT"),
+        ] {
+            let refused = with(effects, share);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-J715: {setting} "))),
+                "{effects}, {share:?}: {refused:?}"
+            );
+        }
+        assert_eq!(effects_share(0), 1);
+        assert_eq!(effects_share(5), 2);
     }
 }

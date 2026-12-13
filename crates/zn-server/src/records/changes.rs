@@ -219,23 +219,12 @@ pub fn db_error(e: &DbError, model: &Model, deleting: bool) -> ApiError {
     let conflict = |c, m: String| ApiError::new(StatusCode::CONFLICT, c, m);
     match e.sqlstate() {
         Some("23505") => {
-            let DbError::Query { constraint, .. } = e else {
+            if !matches!(e, DbError::Query { .. }) {
                 return ApiError::db(e);
-            };
-            let hit = model.constraints.iter().find_map(|c| match c {
-                Constraint::Unique {
-                    name,
-                    fields,
-                    message,
-                } => {
-                    let physical = object_name(&model.table, name, ObjectKind::Unique).ok()?;
-                    (constraint.as_deref() == Some(physical.as_str())).then_some((fields, message))
-                }
-                Constraint::Check { .. } | Constraint::Logic { .. } => None,
-            });
-            match hit {
+            }
+            match unique_rule(e, model) {
                 Some((fields, message)) => {
-                    let mut err = conflict(code::UNIQUE, message.clone());
+                    let mut err = conflict(code::UNIQUE, message.to_owned());
                     if let Some(first) = fields.first() {
                         err = err.at(format!("/values/{}", escape(first)));
                     }
@@ -415,6 +404,169 @@ fn links<'a>(
         Links::Delta { add, remove }
     };
     Ok((change, named))
+}
+
+// ── Unique conflicts per row (notes/handoff/idempotency-design.md part 2) ──
+
+/// One unique rule of the probe: its model's rows and how to name it.
+struct ProbedRule<'r> {
+    name: &'r str,
+    fields: &'r [String],
+    message: &'r str,
+    /// The probed rows: where each stands in the request and what the server filled.
+    rows: Vec<&'r super::apply::Created>,
+}
+
+impl ProbedRule<'_> {
+    /// The pointer of row `i`'s first field in the rule that the request gave (not the inverse
+    /// the server fills), or its first field.
+    fn pointer(&self, i: usize) -> Option<String> {
+        let row = self.rows.get(i)?;
+        let field = self
+            .fields
+            .iter()
+            .find(|f| row.filled.as_deref() != Some(f.as_str()))
+            .or_else(|| self.fields.first())?;
+        Some(format!("{}/{}", row.at, escape(field)))
+    }
+}
+
+/// `e` (a failed create's `409 ZN-H416`, already rolled back) with `conflicts`: every created row
+/// that collides on a unique rule, with an existing record or an earlier row of the same write.
+/// One statement on a point reader; never the other record's id or any value. When no row can be
+/// blamed (the colliding record went away meanwhile) the list is empty and the fix says to try
+/// again. Any other error, or no created row, is passed on unchanged.
+pub async fn conflicts(
+    state: &crate::state::AppState,
+    tenant: zn_sql::query::TenantId,
+    created: Vec<super::apply::Created>,
+    mut e: ApiError,
+) -> ApiError {
+    if e.code != code::UNIQUE || created.is_empty() {
+        return e;
+    }
+    let registry = state.registry();
+    let mut probed = Vec::new();
+    let mut rules = Vec::new();
+    let mut models: Vec<_> = Vec::new();
+    for c in &created {
+        if !models.contains(&c.model) {
+            models.push(c.model);
+        }
+    }
+    for handle in models {
+        let Some(model) = registry.get(handle) else {
+            continue;
+        };
+        let rows: Vec<_> = created.iter().filter(|c| c.model == handle).collect();
+        for constraint in &model.constraints {
+            let Constraint::Unique {
+                name,
+                fields,
+                message,
+            } = constraint
+            else {
+                continue;
+            };
+            let columns: Option<Vec<Ident>> = fields
+                .iter()
+                .map(|f| model.field(f).and_then(Field::column).cloned())
+                .collect();
+            let Some(columns) = columns else {
+                continue;
+            };
+            rules.push(zn_sql::collisions::RuleRows {
+                table: model.table.clone(),
+                columns,
+                rows: rows
+                    .iter()
+                    .map(|r| {
+                        fields
+                            .iter()
+                            .map(|f| r.values.get(f).cloned().flatten())
+                            .collect()
+                    })
+                    .collect(),
+            });
+            probed.push(ProbedRule {
+                name,
+                fields,
+                message,
+                rows: rows.clone(),
+            });
+        }
+    }
+    if rules.is_empty() {
+        return e;
+    }
+    let probe = zn_sql::collisions::Probe { tenant, rules };
+    let found = match state.db().collisions(&probe).await {
+        Ok(found) => found,
+        Err(err) => {
+            tracing::warn!(code = err.code(), "the unique conflict probe failed");
+            return e;
+        }
+    };
+    let mut list = Vec::with_capacity(found.len());
+    for c in found {
+        let Some(rule) = probed.get(c.rule) else {
+            continue;
+        };
+        let Some(pointer) = rule.pointer(c.row) else {
+            continue;
+        };
+        let with = match c.with {
+            zn_sql::collisions::With::Existing => Json::from("existing"),
+            zn_sql::collisions::With::Row(i) => rule
+                .rows
+                .get(i)
+                .map_or(Json::Null, |r| Json::from(r.at.as_str())),
+        };
+        if list.is_empty() {
+            e.message = rule.message.to_owned();
+            e.pointer = Some(pointer.clone());
+        }
+        list.push(serde_json::json!({
+            "pointer": pointer,
+            "rule": rule.name,
+            "fields": rule.fields,
+            "with": with,
+        }));
+    }
+    if list.is_empty() {
+        e = e.fix("try again: the record holding these values may have changed meanwhile");
+    }
+    e.extra = Some(Box::new(("conflicts", Json::Array(list))));
+    e
+}
+
+/// The unique rule of `model` whose index refused a write (`23505`): its fields and message;
+/// `None` for another error or another index (a primary key, a link table's), which the per-row
+/// conflict probe leaves alone.
+#[must_use]
+pub fn unique_rule<'m>(e: &DbError, model: &'m Model) -> Option<(&'m [String], &'m str)> {
+    let DbError::Query {
+        sqlstate: Some(sqlstate),
+        constraint: Some(constraint),
+        ..
+    } = e
+    else {
+        return None;
+    };
+    if sqlstate != "23505" {
+        return None;
+    }
+    model.constraints.iter().find_map(|c| match c {
+        Constraint::Unique {
+            name,
+            fields,
+            message,
+        } => {
+            let physical = object_name(&model.table, name, ObjectKind::Unique).ok()?;
+            (constraint == physical.as_str()).then_some((fields.as_slice(), message.as_str()))
+        }
+        Constraint::Check { .. } | Constraint::Logic { .. } => None,
+    })
 }
 
 #[cfg(test)]

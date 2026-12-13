@@ -5,7 +5,8 @@
 //! - [`schedules`]: `zn:sweep` hourly, plus each module schedule under its id (`sales:expire_quotations`),
 //!   whose firings enqueue jobs of that kind run as the schedule's declared role.
 //! - [`handlers`]: `zn.sweep` deletes spent sessions and failed sign-ins (`zn_auth::sweep`) and the
-//!   queue's finished rows past their retention (`zn_jobs::purge`); a module schedule kind runs one
+//!   queue's finished rows past their retention (`zn_jobs::purge`), then one batch of expired request
+//!   keys, enqueueing a keys-only follow-up while a batch is full; a module schedule kind runs one
 //!   page as the role ([`crate::records::schedule`]) and enqueues the next page, in the same
 //!   transaction, when the page was full.
 //! - Every job runs as its recorded principal and nothing more: a framework job (`zn.*`, as the
@@ -20,11 +21,11 @@ use std::time::SystemTime;
 use serde_json::json;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use zn_auth::AuthConfig;
+use zn_auth::{AuthConfig, PrincipalSource};
 use zn_engine::registry::Registry;
 use zn_jobs::{
-    Admit, Due, DuePage, DueTenant, Failure, Handler, Handlers, Job, NewJob, Resume, RunAs,
-    Running, SWEEP_KIND, Schedule, Worker, digest, enqueue,
+    Acting, Admit, Callers, Due, DuePage, DueTenant, Failure, Handler, Handlers, Job, Loading,
+    NewJob, Resume, RunAs, Running, SWEEP_KIND, Schedule, Worker, digest, enqueue, enqueue_caller,
 };
 use zn_sql::query::TenantId;
 use zn_sql::{DbError, Tx};
@@ -32,7 +33,7 @@ use zn_sql::{DbError, Tx};
 use crate::StartError;
 use crate::caller::Caller;
 use crate::error::ApiError;
-use crate::principal::every_company;
+use crate::principal::{Principals, every_company};
 use crate::records::schedule;
 use crate::state::AppState;
 
@@ -57,10 +58,15 @@ pub fn schedules(registry: &Registry) -> Result<Vec<Schedule>, StartError> {
     Ok(all)
 }
 
-/// The handler of every kind [`schedules`] enqueues.
+/// The handler of every kind [`schedules`] enqueues, with the principal reader caller-carrying
+/// kinds need ([`with_callers`]).
 #[must_use]
 pub fn handlers(state: &AppState, auth: AuthConfig) -> Handlers {
-    let mut handlers = Handlers::new().with(SWEEP_KIND, Sweep { auth });
+    let sweep = Sweep {
+        auth,
+        key_batch: state.idempotency().sweep_batch,
+    };
+    let mut handlers = Handlers::new().with(SWEEP_KIND, sweep);
     for s in state.registry().schedules() {
         handlers = handlers.with(
             s.id.clone(),
@@ -69,7 +75,7 @@ pub fn handlers(state: &AppState, auth: AuthConfig) -> Handlers {
             },
         );
     }
-    handlers
+    with_callers(state, handlers)
 }
 
 /// The worker of `state` on `db`, its own pool of the application role (so jobs never take the
@@ -114,26 +120,59 @@ async fn stopped(mut stop: watch::Receiver<bool>) {
     let _ = stop.wait_for(|s| *s).await;
 }
 
-/// `zn.sweep`: spent sessions and failed sign-ins, then finished jobs past their retention.
+/// `zn.sweep`: spent sessions and failed sign-ins, finished jobs past their retention, then one
+/// batch of `key_batch` (`ZN_IDEMPOTENCY_SWEEP_BATCH`) expired request keys. A full batch enqueues
+/// a follow-up job for the keys alone (payload `{"keys": true}`), committed with this one, so each
+/// batch commits in its own short transaction and a large backlog drains job by job under the
+/// tenant's fair share instead of one long transaction. An expired key not yet swept is inert (the
+/// next claim takes it over).
 struct Sweep {
     auth: AuthConfig,
+    key_batch: u32,
 }
+
+/// The payload key of a follow-up sweep that deletes expired request keys only.
+pub const KEYS_ONLY: &str = "keys";
 
 impl Handler for Sweep {
     fn run<'a>(&'a self, job: &'a Job, tx: &'a Tx) -> Running<'a> {
         // The worker runs `zn.*` kinds as the framework only (`zn_jobs::mismatch`).
         Box::pin(async move {
-            let swept = zn_auth::sweep(tx, &self.auth, SystemTime::now())
+            let keys_only = job
+                .payload
+                .get(KEYS_ONLY)
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            let (sessions, failures, jobs) = if keys_only {
+                (0, 0, 0)
+            } else {
+                let swept = zn_auth::sweep(tx, &self.auth, SystemTime::now())
+                    .await
+                    .map_err(|e| Failure::Retry(e.to_string()))?;
+                let purged = zn_jobs::purge(tx)
+                    .await
+                    .map_err(|e| Failure::Retry(e.to_string()))?;
+                (swept.sessions, swept.failures, purged)
+            };
+            let keys = zn_sql::request_key::sweep(tx, self.key_batch)
                 .await
                 .map_err(|e| Failure::Retry(e.to_string()))?;
-            let purged = zn_jobs::purge(tx)
-                .await
-                .map_err(|e| Failure::Retry(e.to_string()))?;
+            let more = keys >= u64::from(self.key_batch);
+            if more {
+                // Keyed by this job, so a retried attempt never enqueues a second follow-up.
+                let next = NewJob::new(SWEEP_KIND, json!({ KEYS_ONLY: true }), RunAs::Framework)
+                    .key(format!("zn.sweep:keys:{}", job.id));
+                enqueue(tx, &next)
+                    .await
+                    .map_err(|e| Failure::Retry(e.to_string()))?;
+            }
             tracing::info!(
                 tenant = job.tenant.0,
-                sessions = swept.sessions,
-                failures = swept.failures,
-                jobs = purged,
+                sessions,
+                failures,
+                jobs,
+                keys,
+                more,
                 "swept"
             );
             Ok(())
@@ -303,6 +342,54 @@ fn admitted(state: &AppState, tenant: TenantId, admit: Admit) -> Admit {
 #[must_use]
 pub fn due_listing(state: AppState, db: zn_sql::Db, scan: u32) -> impl Due {
     Admitted { state, db, scan }
+}
+
+// ── Effect jobs and caller-carrying framework kinds (mail M0-C1, docs/decisions.md 2.3) ──
+
+/// The principal reader of caller-carrying kinds (`zn.*` jobs run as the user who caused them): the
+/// sign-in path's own reader of the installed principal declaration, so a job's user is loaded
+/// exactly as a request's is, and one who can no longer sign in (inactive, gone, no company) buries
+/// the job (`ZN-J717`). The handler reads the loaded `zn_auth::Principal` back with
+/// `job.caller::<Principal>()`, so it is not read twice.
+struct Reloader {
+    principals: Principals,
+}
+
+impl Callers for Reloader {
+    fn load<'a>(&'a self, db: &'a zn_sql::Db, tenant: TenantId, user: i64) -> Loading<'a> {
+        Box::pin(async move {
+            let loaded = self.principals.load(db, tenant, user).await?;
+            Ok(loaded.map(Acting::new))
+        })
+    }
+}
+
+/// `handlers` with the principal reader caller-carrying kinds need, when an installed module
+/// declares a principal (without one no user exists to carry).
+#[must_use]
+pub fn with_callers(state: &AppState, handlers: Handlers) -> Handlers {
+    match Principals::new(state.clone()) {
+        Some(principals) => handlers.with_callers(Reloader { principals }),
+        None => handlers,
+    }
+}
+
+/// Enqueues the caller-carrying framework job `kind` (`zn.*`) for `user` of `tx`'s tenant in the
+/// caller's transaction: the host's only path for them (module code reaches none, and the module
+/// path refuses them with `ZN-J716`). The user is loaded again when the job runs.
+///
+/// # Errors
+/// `ZN-J707` unless `kind` is a framework kind; `ZN-J701`.
+pub async fn enqueue_for(
+    tx: &Tx,
+    kind: &str,
+    payload: serde_json::Value,
+    user: i64,
+    key: Option<String>,
+) -> Result<Option<i64>, zn_jobs::JobsError> {
+    let mut job = NewJob::new(kind, payload, RunAs::User(user));
+    job.idempotency_key = key;
+    enqueue_caller(tx, &job).await
 }
 
 #[cfg(test)]

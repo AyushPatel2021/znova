@@ -137,3 +137,77 @@ async fn overdue(owner: &Admin, tenant: TenantId) -> common::Result {
         .await?;
     Ok(())
 }
+
+// ── Effect jobs (mail M0-C1) ──
+
+/// The statement budget of each effect kind the tests register: a visit that leases one job of it,
+/// claims, performs (no statement) and records it. The same for 1 unit and for 100: claim and record
+/// batch their units, never a statement per unit.
+///
+/// `test:send`: the visit as [`IDLE`] (10 statements in 8 round trips; a worker with only effect
+/// kinds sends the effect lease in place of the plain one), the claim transaction 5 in 4 (BEGIN
+/// with the tenant and the opening, the handler's select and update, COMMIT), the perform none,
+/// the record transaction 5 in 4 (BEGIN, the handler's update, the completion, COMMIT).
+const EFFECT_BUDGETS: &[(&str, Budget)] = &[(
+    "test:send",
+    Budget {
+        statements: 20,
+        round_trips: 16,
+    },
+)];
+
+/// A visit of a worker with plain and effect kinds that holds effect slots: the effect lease is sent
+/// together with the plain one, so one statement more than [`IDLE`] and no round trip more
+/// (decisions 2.3 "Effect jobs").
+const IDLE_BOTH: Budget = Budget {
+    statements: IDLE.statements + 1,
+    round_trips: IDLE.round_trips,
+};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_with_both_kinds_sends_its_effect_lease_in_the_same_round_trip() -> common::Result
+{
+    let t = database().await?;
+    let units = common::effect::Units::new(common::effect::Plan::default());
+    let handlers = Handlers::new()
+        .with("work", Recorder::new(Act::Succeed))
+        .with_effect("test:send", units);
+    let worker = Worker::new(t.db().clone(), handlers, vec![], quick())?;
+    // Warm the statement caches.
+    worker.pass(T1).await?;
+    let (pass, sent) = measure(worker.pass(T1)).await;
+    assert_eq!(pass?.outcomes.len(), 0);
+    IDLE_BOTH.check("an idle visit of a worker with both kinds", sent)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_effect_kind_has_a_budget_and_keeps_it_at_one_unit_and_at_a_hundred() -> common::Result
+{
+    let t = database().await?;
+    common::effect::units_table(t.owner_url()).await?;
+    let units = common::effect::Units::new(common::effect::Plan::default());
+    let handlers = Handlers::new().with_effect("test:send", units);
+    let worker = Worker::new(t.db().clone(), handlers.clone(), vec![], quick())?;
+    // Warm the statement caches.
+    worker.pass(T1).await?;
+    for kind in handlers.effect_kinds() {
+        let Some((_, budget)) = EFFECT_BUDGETS.iter().find(|(k, _)| *k == kind) else {
+            return Err(format!("the effect kind {kind:?} has no statement budget").into());
+        };
+        let mut sent = Vec::new();
+        for (first, n) in [(1, 1), (1000, 100)] {
+            let tx = t.db().begin(T1).await?;
+            let job = NewJob::new(kind.clone(), nothing(), RunAs::Role("test:sender".into()));
+            let id = enqueue(&tx, &job).await?.ok_or("key")?;
+            tx.commit().await?;
+            common::effect::add_units(t.owner_url(), T1, id, first, n).await?;
+            let (pass, counts) = measure(worker.pass(T1)).await;
+            assert_eq!(pass?.outcomes, [(id, zn_jobs::Outcome::Done)]);
+            budget.check(&format!("an effect job of {kind} with {n} units"), counts)?;
+            sent.push(counts);
+        }
+        assert_eq!(sent[0], sent[1], "1 unit and 100 units");
+    }
+    Ok(())
+}

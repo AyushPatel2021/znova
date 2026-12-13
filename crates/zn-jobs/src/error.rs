@@ -36,6 +36,19 @@ pub mod code {
     pub const SCAN: &str = "ZN-J720";
     /// The due page or the visit bound is outside its range: the worker does not start.
     pub const POLL: &str = "ZN-J721";
+    /// An effect handler or its registration broke the contract (a `Finish::Later` beyond
+    /// `MAX_LATER`, a caller-carrying kind outside `zn.*` or without the host's principal reader).
+    pub const EFFECT_MISUSE: &str = "ZN-J713";
+    /// An effect job's record transaction failed after its perform: the units it performed run again
+    /// (at least once, with the same effect keys).
+    pub const RECORD_FAILED: &str = "ZN-J714";
+    /// The effects setting or the effects share per tenant is outside its range.
+    pub const EFFECTS: &str = "ZN-J715";
+    /// A caller-carrying framework kind was enqueued through the module path: only the host enqueues
+    /// them (`enqueue_caller`).
+    pub const HOST_ONLY: &str = "ZN-J716";
+    /// The user a caller-carrying job runs as can no longer act (gone, inactive): it is buried.
+    pub const CALLER_GONE: &str = "ZN-J717";
 }
 
 /// What can go wrong outside a job's own work.
@@ -68,6 +81,17 @@ pub enum JobsError {
         min: u64,
         max: u64,
     },
+    /// `ZN-J713`: what broke the effect contract.
+    Misuse(String),
+    /// `ZN-J715`: the setting named, its value and its range.
+    Effects {
+        setting: &'static str,
+        value: u64,
+        min: u64,
+        max: u64,
+    },
+    /// `ZN-J716`: the caller-carrying kind enqueued through the module path.
+    HostOnly(String),
 }
 
 impl fmt::Display for JobsError {
@@ -114,6 +138,22 @@ impl fmt::Display for JobsError {
                 "{}: {setting} must be between {min} and {max}, not {value}",
                 code::POLL
             ),
+            Self::Misuse(e) => write!(f, "{}: {e}", code::EFFECT_MISUSE),
+            Self::Effects {
+                setting,
+                value,
+                min,
+                max,
+            } => write!(
+                f,
+                "{}: {setting} must be between {min} and {max}, not {value}",
+                code::EFFECTS
+            ),
+            Self::HostOnly(kind) => write!(
+                f,
+                "{}: kind {kind:?} carries its caller and is enqueued by the host only",
+                code::HOST_ONLY
+            ),
         }
     }
 }
@@ -128,7 +168,10 @@ impl std::error::Error for JobsError {
             | Self::Spread(_)
             | Self::TimedOut(_)
             | Self::Scan { .. }
-            | Self::Poll { .. } => None,
+            | Self::Poll { .. }
+            | Self::Misuse(_)
+            | Self::Effects { .. }
+            | Self::HostOnly(_) => None,
         }
     }
 }
@@ -145,6 +188,9 @@ impl JobsError {
             Self::TimedOut(_) => code::VISIT_TIMED_OUT,
             Self::Scan { .. } => code::SCAN,
             Self::Poll { .. } => code::POLL,
+            Self::Misuse(_) => code::EFFECT_MISUSE,
+            Self::Effects { .. } => code::EFFECTS,
+            Self::HostOnly(_) => code::HOST_ONLY,
         }
     }
 }
@@ -204,6 +250,34 @@ mod tests {
             [
                 "ZN-J701", "ZN-J701", "ZN-J707", "ZN-J708", "ZN-J719", "ZN-J709"
             ]
+        );
+    }
+
+    #[test]
+    fn effect_errors_carry_their_codes() {
+        let misuse = JobsError::Misuse("x".into());
+        let effects = JobsError::Effects {
+            setting: "ZN_JOBS_EFFECTS",
+            value: 0,
+            min: 1,
+            max: 4096,
+        };
+        let host = JobsError::HostOnly("zn.mail.send".into());
+        assert_eq!(misuse.to_string(), "ZN-J713: x");
+        assert_eq!(
+            effects.to_string(),
+            "ZN-J715: ZN_JOBS_EFFECTS must be between 1 and 4096, not 0"
+        );
+        assert_eq!(
+            host.to_string(),
+            "ZN-J716: kind \"zn.mail.send\" carries its caller and is enqueued by the host only"
+        );
+        for e in [&misuse, &effects, &host] {
+            assert!(std::error::Error::source(e).is_none());
+        }
+        assert_eq!(
+            [&misuse, &effects, &host].map(JobsError::code),
+            ["ZN-J713", "ZN-J715", "ZN-J716"]
         );
     }
 }

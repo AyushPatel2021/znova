@@ -56,7 +56,9 @@ pub use tx::{CommitWatch, Tx};
 
 // Appended: statements sent together (C4a).
 mod wave;
-pub use wave::{Answer, Answers, End, Item, MAX_WAVE_ITEMS, Outcome, Wave, WaveError, WaveStats};
+pub use wave::{
+    Answer, Answers, End, Fixed, Item, MAX_WAVE_ITEMS, Outcome, Wave, WaveError, WaveStats,
+};
 
 use crate::decode::Cell;
 use crate::error::DbError;

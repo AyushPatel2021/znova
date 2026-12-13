@@ -121,7 +121,13 @@ pub async fn apply<'s>(
                 let changes = ctx.changes(w, model, values, true).await?;
                 let s = scope(state, w.caller, model, Operation::Create, None)?;
                 let ids = w
-                    .create(model, vec![super::apply::Draft::of(&changes)])
+                    .create(
+                        model,
+                        vec![super::apply::Draft::of(
+                            &changes,
+                            format!("/ops/{i}/values"),
+                        )],
+                    )
                     .await?;
                 let Some(&id) = ids.first() else {
                     return Err(ApiError::internal("insert returned no id"));

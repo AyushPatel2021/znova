@@ -519,8 +519,9 @@ only wake a worker sooner.
   `UNKNOWN_RETRY` (600 s) ahead on every tick; a tenant listed while every slot is taken keeps its
   rows but is the oldest in the window, so it is served next (queueing, never hiding). The one case
   that cannot tick at once is a tenant holding its share: all its connections on the job lane are
-  its running jobs', so its tick is owed to the first of those jobs that ends and runs on the
-  connection that job frees, before the slot goes to anyone else. Bound: at most `writers` tenants
+  its running jobs' (or effect jobs' claims and records, which hold writer slots too), so its tick
+  is owed to the first of those jobs or effect phases that ends and runs on the connection it
+  frees, before the slot goes to anyone else. Bound: at most `writers` tenants
   hold slots, each with at most `S` due rows (`S` = the framework sweep plus every installed module
   schedule), so at most `writers x S` rows are overdue at a time; the worker sizes the window at
   `scan = clamp(2 x writers x (S + 1), 1000, ZN_JOBS_DUE_SCAN_MAX)`, which leaves at least as many
@@ -532,7 +533,8 @@ only wake a worker sooner.
   only past tenants it served (`serve.rs` `advance`), so a tenant skipped at its share or left when
   every slot was taken comes first in that half next round. Tested: a tenant listed with a due
   schedule while its one job holds its whole share is owed the tick, and that job's end runs it and
-  empties the owed set, also when the job panics (`tests/fairness.rs`, `Worker::owed_ticks`).
+  empties the owed set, also when the job panics (`tests/fairness.rs`, `Worker::owed_ticks`), and
+  the same when an effect job's record holds the share (`tests/effects.rs`).
   Known bound (review of #54, recorded, not fixed): the schedule half's marker stops before the
   first tenant at its share, so if every tenant of that half's page were at its share, the half would
   list the same page until one of their jobs ends and settles its tick, and tenants past the page
@@ -642,6 +644,88 @@ only wake a worker sooner.
   - *Payload versions* (audit 3 H6): a kind whose payload shape changes gets a new version a worker checks
     before leasing, so release N-1 never buries release N's jobs during a rolling deploy (owner: F1 and the
     effect-job brief).
+- **Effect jobs** (mail M0-C1, 2026-12-12; mail design 2.6, contract C1 for mail, webhooks and AI
+  effects). A job whose work is an external effect (an SMTP conversation, a webhook call, an AI
+  request) never holds a transaction or a connection while the effect happens, so it is a second
+  handler shape, `zn_jobs::EffectHandler`, in three phases: **claim** in its own short
+  transaction, committed before anything is performed (the handler marks the units it takes with
+  its own claim token and returns them); **perform** with no transaction open, starting no new
+  unit after its soft deadline (the hard deadline less the margin) and pushing each finished
+  unit's outcome into an `OutcomeSink` at once; at the hard deadline (the lease's end less the
+  margin, as for every job), at shutdown's cut, or on a panic the perform is dropped or caught;
+  **record** always runs, in a fresh transaction, with whatever outcomes were gathered, even after
+  the lease was lost: the handler writes them guarded by its claim tokens, then the worker
+  finishes the job guarded by the lease token. A lost lease skips the job's row and keeps the
+  outcomes the claim tokens still guard (another run that re-claimed the units owns them). The
+  handler's types are its own (`type Claim`, `type Outcome`); `Handlers` stores a crate-private
+  erased object built by a blanket impl, so no downcast exists. Record gets the claim and the
+  outcomes by reference, so a failed or panicking record transaction is tried again (a panic is
+  caught like a perform's): at most 3 tries (`RECORD_TRIES`) with full-jitter backoff from 100 ms,
+  each bounded by the visit bound, its wait for a writer slot included; then `ZN-J714` (logged
+  with the count) and the job is left to its lease. **Delivery is at least once, never exactly
+  once:** a crash between perform and record, or a record that failed three times, runs the units
+  again on the next lease (counted as an attempt) while the job has attempts left. On its last
+  attempt the lease's end buries it (`ZN-J704`, as for every job: attempts stay bounded, so a
+  perform that crashes the process every time cannot run forever) and the units it claimed stay
+  the handler's, under its claim token: the handler's own claim expiry (mail's `claim_until`) lets
+  a later claim take them again (review of #58; tested: a failed record on the last attempt
+  leaves the units claimed and not done). Every unit has a stable effect key
+  (`EffectKeys::key(unit)`: tenant, job id and the unit's own identity, its row id or its index in
+  the job's full unit list fixed at enqueue, never its position in a claim, which after partial
+  progress would hand a later unit an earlier unit's key; review of #58), which the handler passes
+  to the receiver's own deduplication (an idempotency header, a fixed Message-ID), so a re-run
+  never acts twice where the receiver deduplicates (lead, 2026-12-12; tested: a re-run after
+  `ZN-J714`, after a crash and after partial progress hands each unit its own key, and a re-sent
+  unit the same key).
+  `Finish::Done` completes the job; `Finish::Later(wait)` puts it back `ready` `wait` after the
+  record transaction's now (the database clock, no skew) and gives back the attempt its lease took
+  (`zn_sql::queue::later`: `attempts - 1`), so a rate limit, an open breaker or deferred units wait
+  without spending the five attempts (tested: five waits then a success, one attempt). A wait is
+  at least a second (`MIN_LATER`: a shorter one, zero included, is raised to it, so a handler that
+  waits without progress never spins on its effect slot; tested) and at most a week (`MAX_LATER`);
+  a longer one is a handler bug, `ZN-J713`, and the outcomes are kept while the job is buried in
+  the same transaction; the handler's own give-up time bounds how often it waits. **Slots:** a perform holds only an effect slot (`zn_fair`, `ZN_JOBS_EFFECTS` 64, 1 to
+  4,096, a share per tenant `ZN_JOBS_EFFECTS_PER_TENANT`, a quarter of them by default, so one
+  tenant's campaign never takes every slot; `ZN-J715`; `Worker::effects` for rule 20); the claim
+  and the record each hold one writer slot only for their transaction, so writer slots stay the
+  worker's guard of its connections, and each pays its tenant's owed tick on that slot before
+  giving it back (as a plain job's end does, "Overdue rows are bounded"). The claim waits at most
+  the visit bound for its writer slot (and at most until its deadline for a connection); one that
+  gets neither never started, so the job is put back `ready` after a jittered 1 to 2 s with the
+  attempt its lease took given back (`zn_sql::queue::later`, review of #58: a tenant whose
+  writers are busy must not burn its effect jobs' attempts; tested). A claim whose own handler
+  runs to the deadline is retried and counted, like any job that does. A visit takes the tenant's
+  free effect slots after its tick, as many as its ready jobs plus the jobs the tick enqueued (at
+  most its share), and leases effect kinds in a second lease statement limited by them, sent
+  together with the plain lease (pipelined: one statement more, no round trip more, and only when
+  the worker has effect kinds and holds effect slots, so workers without effects keep their counts;
+  folding both into one statement would rewrite the plan-gated lease for every worker, review of
+  #58). At shutdown, effect performs still
+  running after the grace are told to stop and record what finished; only those still recording
+  after `(RECORD_TRIES + 1) x` the visit bound are cut and released like plain jobs.
+  **Round trips** (rule 17, `tests/budget.rs`, the test effect kind): a visit leasing one effect
+  job, its claim (BEGIN with the tenant and the opening, the handler's select and update, COMMIT),
+  its perform (none) and its record (BEGIN, the handler's update, the completion, COMMIT) send the
+  same count for 1 unit and for 100: 20 statements in 16 round trips (the visit 10 in 8 as an
+  idle one, the effect lease in place of the plain one; the claim 5 in 4; the record 5 in 4). An
+  idle visit of a worker with both plain and effect kinds holding effect slots is 11 in 8 (the two
+  leases pipelined). A caller-carrying job's reload adds 3 statements in 1 round trip (the user
+  row, its companies and its roles sent together; `zn-server` `tests/jobs.rs`).
+  Waves are not used yet because the job's own finish is a fixed queue statement and wave items are query-model only: once
+  `feat/idempotency` lands `Item::Fixed`, claim and record each become one wave (status.md).
+  **Caller-carrying framework kinds:** a `zn.*` kind registered with `Handlers::with_caller` or
+  `with_caller_effect` runs as the user who caused it (`run_as_user`), not as the framework. Only the
+  host enqueues one (`zn_jobs::enqueue_caller`; the serving process's `zn_server::jobs::enqueue_for`);
+  the module path (`enqueue`) refuses a `zn.*` kind run as a user with `ZN-J716`, and a registered
+  caller kind run as anything but a user is buried (`ZN-J707`). When it runs, the worker loads the
+  user again through the host's reader (`Callers`, in the server the sign-in path's principal
+  reader, bounded by the visit bound) before the handler; one who can no longer act is buried with
+  `ZN-J717` (never retried), and the handler reads the loaded principal back with
+  `job.caller::<Principal>()`, so it is read once. Registering caller kinds without a reader, or a
+  caller kind outside `zn.*`, is `ZN-J713` at start. **Admission:** a held or suspended tenant
+  (`Admit::FrameworkOnly`) runs no effect kind and no caller-carrying kind, only the framework's
+  plain work (rule 19; tested). Logs carry codes and counts only, never outcome text (audit2 F5;
+  tested with a canary in every outcome).
 - **Codes:** `ZN-J7xx` (docs/error-codes.md).
 
 ## 3. Data
@@ -813,6 +897,97 @@ only wake a worker sooner.
     `count(*)` with no cap, so an exact count is always reachable. The byte budget, streaming and
     memory in flight are the dynamic part (C5b). H450-H459 are the answers-and-limits block (owner
     question 6, the recommended default, accepted by the lead for now).
+
+- **Request keys** (`Idempotency-Key`, 2026-12-12; owner answers 2026-12-08 and 2026-12-11 A1, B1;
+  notes/handoff/idempotency-design.md). A write repeated with the same key acts once.
+  - *Where.* `POST .../records`, `PATCH` and `DELETE .../records/{id}`, `POST .../actions/{name}`; any other
+    route answers a key with `400 ZN-H470` (reads are idempotent already; a password's body is a secret
+    and is never fingerprinted). A key is 1 to `ZN_IDEMPOTENCY_KEY_MAX` bytes (128, 16 to 255) of
+    `[A-Za-z0-9._:~+/=-]`; empty, longer, another byte or the header twice is `ZN-H470`, never cut.
+  - *Scope and fingerprint.* Unique per `(tenant_id, principal, key)`: another user's or tenant's key gets
+    its own claim, never someone else's answer. The fingerprint is `SHA-256(salt || SHA-256(route
+    template, path params, raw body))` (each part length-prefixed, `zn_auth::token::sha256_parts`), 16
+    random bytes of salt per row against offline guessing of a secret sent in a body. The same key on
+    another route, path or body is `422 ZN-H471`. Raw bytes, not canonical JSON: a client retries with
+    the bytes it sent.
+  - *Storage.* `zn_request_key` (zn-sql `request_key`, framework migration `sql-0003-request-keys`, risk
+    R0): `(tenant_id, principal, key)` primary key (exact uniqueness, owner A1: not partitioned, since a
+    partitioned key is unique per period only), `salt`, `fingerprint` and `claim` as `bytea` of fixed
+    length (`ColumnType::Bytea` and `Check::Octets` joined the DDL model for it; they cross as hex text so
+    the value codecs stay text), `status`, `answer` (`jsonb`), `expires_at` (`ZN_IDEMPOTENCY_TTL_S`,
+    86,400, 60 to 604,800); FORCE RLS with the one tenant policy; index `(tenant_id, expires_at)`.
+  - *Flow* (owner B1: claim first). The claim is the first statement of the write's transaction, sent with
+    its `BEGIN` (`Db::open` with the claim as item 0, `Item::Fixed`: a statement only zn-sql builds):
+    `INSERT ... ON CONFLICT DO UPDATE` that takes a new or expired key and returns a live one unchanged
+    (`ours` false). A live row with the same fingerprint rolls back and replays; another fingerprint is
+    `ZN-H471`; a row held by a transaction still running is waited for up to
+    `ZN_IDEMPOTENCY_CLAIM_WAIT_MS` (500, 10 to 5,000), then `409 ZN-H472` with `Retry-After: 1`. The wait
+    is the opening's `lock_timeout` (`Opening::lock`, in the `BEGIN` text: no statement more); once its
+    row is taken the claim sets `lock_timeout` back to the session's own value (`pg_settings.reset_val`,
+    the lane's) in the same statement, so the write after it waits with the writers' bound. A burst of
+    repeats therefore answers `409 ZN-H472` within the claim wait instead of holding writers into
+    `503 ZN-H452`; the client retries with the same key and gets the replay. On a replay the claim's
+    `ON CONFLICT DO UPDATE` writes a row version that the rollback discards (one dead tuple per replay,
+    vacuumed like any other; the live row is never changed). The write runs as before; the finish, the last item before
+    `End::Commit` (`Tx::finish`), stores the answer on the claimed row and calls `zn_guard` (`ZNV01`) when
+    it matches no row, so a key never commits without its answer. A failed write rolls its claim back:
+    only committed outcomes replay, a retry after a `4xx` runs again.
+  - *What is stored.* A pointer, never field values (rule 11): a create's `{model, id, made}` with
+    `made` the names of the `children` fields it gave (bounded by the model, never by the data: a create
+    of any size is never refused for its key, data is never capped), an update's `{model, id}`, nothing
+    for a delete, an action's answer (ids and messages) up to `ZN_IDEMPOTENCY_ANSWER_BYTES` (65,536, 1,024
+    to 1,048,576; over it `422 ZN-H473`, rolled back, never cut; actions only, since only their answer
+    is stored whole). A replay reads the record again as the caller with the code a first answer uses,
+    a create's children through those names (a list longer than `ZN_RELATED_PAGE_MAX` continues in
+    `more`, as any read), so a record the caller can no longer read answers `{"id"}` (rule 9), and
+    carries `Idempotent-Replayed: true`. A replay of an update, a delete or an action tells the principal
+    cache again about the models written, as the first attempt did. A finish that fails is a `500`
+    only when its guard fired (`ZNV01`, a bug); a timeout or a lost connection there is the database's
+    answer (`ApiError::db`). A keyed request refused before its claim (body, access, links) looks its
+    key up once on a point reader (failure path only) and replays a committed request with the same
+    fingerprint, so a retry replays even after access changed.
+  - *Lost commits.* `ZN-H455` now says to repeat with the same key: the retry replays when the first
+    attempt committed and claims afresh when it did not, exactly. A keyed write ends with `Tx::finish`
+    instead of `Tx::commit`, so it does not get the spawned-commit protection (a cancelled caller cuts the
+    pipeline, the dropped connection rolls back what has not committed, the deadline answers `ZN-H455`);
+    the key resolves that outcome, tested with a commit held past the request deadline and retried.
+  - *Retention.* The per-tenant framework sweep (`zn.sweep`) deletes one batch of
+    `ZN_IDEMPOTENCY_SWEEP_BATCH` (1,000, 100 to 10,000) expired keys through `(tenant_id, expires_at)` (a
+    materialized CTE, `FOR UPDATE SKIP LOCKED`); a full batch enqueues a follow-up `zn.sweep` job for
+    the keys alone (`{"keys": true}`, keyed by the job's id so a retry adds none), committed with it.
+    Each batch commits in its own short job transaction, and a backlog drains under the tenant's fair
+    share of the job lane. An expired key not yet reached is inert (the next claim takes it over). No
+    cross-tenant scan, so not `zn maintain` (rule 8).
+  - *Security.* Admission and sign-in run before the claim; a lookup is always inside the caller's own
+    tenant and user, so neither key nor fingerprint is a secret (no constant-time compare needed); logs
+    carry the tenant, the route and the first 8 hex digits of the key's SHA-256, never the key; the
+    `Debug` of `KeyRef` and `Fixed` shows neither the key nor any bound value.
+  - *Metrics* (rule 20). `AppState::key_meter` (`KeyMeter`, `KeyStat`) counts per tenant and route:
+    claims taken, replays (after the claim or after a refusal before it), mismatches (`ZN-H471`),
+    in-flight refusals (`ZN-H472`) and the time spent opening keyed transactions (the claim's wait
+    included). Bounded by the tenants that sent a key times four routes; one short lock per count. Claims and replays run on the primary
+    (writers, point readers), never a replica. Jobs use their own keys (section 2.3).
+  - *Budgets* (rule 17, `roundtrips.rs`): a keyed create, update, delete or action sends 2 statements more
+    (claim, finish) and no round trip more (the claim's wait rides in the `BEGIN` text); a replay sends the request's own checks before the claim (an
+    order create's three link checks, an action's readable check, nothing for an update of plain fields
+    or a delete), then `BEGIN` with the claim, then the rollback beside the answer's read: one round trip
+    each (an order create 8 statements and 5 round trips, an update 5 and 2, a delete 4 and 2, an action
+    5 and 3); a key reused for another request is the checks, the claim and the rollback; a keyed request
+    refused before its claim sends 1 statement more (the look-up). A failed create with unique
+    conflicts sends 1 statement more after its rollback. Unkeyed budgets are unchanged.
+- **Unique conflicts per row** (2026-12-12, owner answer 5 of 2026-12-08; C1 of 2026-12-11: creates now,
+  multi-row updates later). After a create (a record with `children`, an action's write set) fails on a
+  unique rule (`23505`) and rolls back, one statement on a point reader (`zn_sql::collisions`,
+  `Db::collisions`) tells which rows collide: per unique rule of every model the write created rows of,
+  one `UNION ALL` branch over the rows as arrays (`unnest(...) WITH ORDINALITY`, one parameter per key
+  column, the same text for 2 rows and 1,000), an `EXISTS` probe of the tenant-led unique index per row
+  and a window over the key for repeats inside the request; NULL key columns never collide (`NULLS
+  DISTINCT`); arrays are cast to the values' type, so `1.0` = `1.00`. `409 ZN-H416` gains `conflicts`:
+  `{pointer, rule, fields, with}` per row, `with` `"existing"` or the pointer of the first earlier row
+  holding the values; the pointer names the row's first rule field the request gave (not a child's
+  inverse the server fills). Never the other record's id or any value (rule 9). No row to blame (it went
+  away meanwhile): an empty list and the fix "try again". The happy path sends nothing more; the failure
+  path one statement.
 
 ## 4. Modules, views and UI
 
@@ -2465,8 +2640,9 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   answered `503 ZN-H455` with no `Retry-After` and the fix "read before you repeat": the outcome is
   unknown (a session terminated while it waits for a synchronous standby has already committed
   locally), so "nothing committed, retry" would let a client create a record twice. Only an
-  idle-in-transaction end (`25P03`, before the `COMMIT` was read) stays `Ended`. Until requests carry
-  an idempotency key (notes/handoff/owner-questions.md, question 4) the client reads first. `Tx::commit` runs the `COMMIT` in a task of its own, so a request cut off by its deadline (or any cancelled caller) never cuts it short: it runs to its answer, the connection goes back to the lane and the outcome is logged; the deadline middleware runs each request under a `CommitWatch`, and a request past its deadline after its `COMMIT` was sent answers `503 ZN-H455`, not `ZN-H419`. A `COMMIT`
+  idle-in-transaction end (`25P03`, before the `COMMIT` was read) stays `Ended`. A request sent with an
+  `Idempotency-Key` repeats with it and resolves exactly (section 3 "Request keys"); one sent without
+  reads first. `Tx::commit` runs the `COMMIT` in a task of its own, so a request cut off by its deadline (or any cancelled caller) never cuts it short: it runs to its answer, the connection goes back to the lane and the outcome is logged; the deadline middleware runs each request under a `CommitWatch`, and a request past its deadline after its `COMMIT` was sent answers `503 ZN-H455`, not `ZN-H419`. A `COMMIT`
   the server refuses on a healthy session (a deferred constraint, `40001`) is passed on as `ZN-S321`
   and the connection goes back to the lane. A `BEGIN` that meets a dead idle connection drops it
   first, so its place is free for the new one even on a full lane. The wait comes from one place,
@@ -2556,7 +2732,10 @@ owner and control passwords' SCRAM exchange and every row in clear text.
     stable, then point-shaped writes are prepared like the readers'.
   - *The request key's seam.* Positions are the seam for whatever must run first or last in a write: an
     `Idempotency-Key` claim is the item pushed first and its finish the last before `End::Commit`
-    (notes/handoff/idempotency-design.md); the wave needs nothing more for it.
+    (notes/handoff/idempotency-design.md); the wave needs nothing more for it but `Item::Fixed`, a
+    statement whose text only zn-sql builds. Built (section 3 "Request keys"): the server sends the
+    claim with `BEGIN` through `Db::open` and the finish with `COMMIT` through `Tx::finish`, so a keyed
+    commit relies on the key, not on `Tx::commit`'s spawned commit, when its caller is cancelled.
   - Round trips: `Db::write` 1 whatever the wave's length (a 12-statement wave is 15 statements, 1 round
     trip, `tests/wave.rs`), `Db::open` + `Tx::send` + `Tx::finish` 3. `Db::waves()` counts waves,
     statements, commits, failures, verdicts and unknown outcomes per pool (rule 20).
@@ -2646,7 +2825,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Sharding | data too big for one database | `tenant_id` leads every key, so tenants can move to separate databases or a sharding layer (PgDog or Citus, stack table); control would route a tenant to its database (today it maps hosts to tenants only). Decided 2026-12-05 (owner, Q1, Q2): cells, each with its own 2^40 id range per sequence, and a global placement map from host and tenant to cell (sections 3, 7.1); a tenant move tool; `scale: "large"` models hash-partitioned by tenant into 16 parts inside a database (section 5) | planned (the `cells` and `partitions` briefs) |
 | Read replicas | too many database reads | reader connections can point at replicas; a request that just wrote reads from the primary. Recorded (audit 3 R1) so no code assumes one primary for reads: (a) read-your-writes across requests through a commit LSN token returned after a write, a replica read only once `pg_last_wal_replay_lsn()` has reached it, else the primary; (b) security reads (principal, admission, access rules) stay on the primary or are bounded by lag; (c) standby conflicts: `max_standby_streaming_delay` above the longest range read, and `40001` from a replica is retried, never a 500; (d) range readers go to replicas first, point readers only with the token | planned |
 | Consistent hashing | spreading keys across servers | placement of sandbox runtimes, workers and cache shards by tenant or (tenant, module). Job firings spread by `hash(tenant, schedule)` (section 2.3, planned). Decided (Q4): the edge's host-to-instance routing by rendezvous or ring hashing with bounded load (row "Load balancer") | planned |
-| Message queue | slow work blocking requests | `zn-jobs`: Postgres queue with leases, retries (full jitter), dead letter; enqueue inside the request's transaction (job.rs); one slot per job writer with a fair share per tenant (`zn-fair`), due tenants found in one statement per round, round robin, no batch wait, leases read once from two index-ordered branches, firings spread per tenant (section 2.3, F1) | built |
+| Message queue | slow work blocking requests | `zn-jobs`: Postgres queue with leases, retries (full jitter), dead letter; enqueue inside the request's transaction (job.rs); one slot per job writer with a fair share per tenant (`zn-fair`), due tenants found in one statement per round, round robin, no batch wait, leases read once from two index-ordered branches, firings spread per tenant (section 2.3, F1); effect jobs in three phases (claim, perform with no transaction on an effect slot with a share per tenant, record always) with `Finish::Later` costing no attempt (section 2.3 "Effect jobs") | built |
 | Pub/Sub | one event, many listeners | the Postgres change log (the transactional outbox) feeds caches, realtime, search and webhooks through consumer cursors; core NATS carries only the realtime fan-out (stack table, no JetStream). Decided (owner, 2026-12-05, Q5): one relay per cell (a leader by advisory lock) reads the change log across tenants through `zn_change_tenants` and per tenant through row-level security, and publishes `(model, ids, txid)` per tenant on core NATS (no JetStream, no field values); Postgres stays the log, so a lost message is caught up from the cursor | planned (the change-log work first, NATS later) |
 | Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers. The cursor tracks transactions in progress (`xmax` frontier and an `xip` pending set) so no long transaction stalls a consumer, and every cursor lives in Postgres (section 3, "Change log and history") | planned |
 | WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy | planned |
@@ -2662,5 +2841,5 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Object storage | images, video, large files | S3-compatible storage through `zn-egress` (Operator destination); Postgres keeps metadata and access | planned (the files work) |
 | Search index | full-text search over large data | Postgres pg_textsearch and pg_trgm, pgvector for meaning (stack table); an external engine only as a rebuildable projection | planned |
 | Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check | planned |
-| Idempotency key | a retried request must not act twice | job keys (built); `Idempotency-Key` on API writes and actions, and on every webhook and mail send (planned) | partly |
+| Idempotency key | a retried request must not act twice | job keys (built); a stable effect key per unit of an effect job, the same on every re-run, for the receiver's deduplication (built, section 2.3 "Effect jobs"); `Idempotency-Key` on API writes and actions (built, section 3 "Request keys"); on every webhook and mail send (planned) | partly: API writes, actions and effect jobs |
 | Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported with the observability work; the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1), exported as a metric with the observability work | partly |

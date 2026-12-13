@@ -219,14 +219,24 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_JOBS_SPREAD_MAX_MS 3600000,
                                                  ZN_JOBS_DUE_SCAN_MAX 10000,
                                                  ZN_JOBS_DUE_PAGE 100 (1..1000),
-                                                 ZN_JOBS_VISIT_MS 10000 (1..300000);
+                                                 ZN_JOBS_VISIT_MS 10000 (1..300000),
+                                                 ZN_JOBS_EFFECTS 64 (1..4096),
+                                                 ZN_JOBS_EFFECTS_PER_TENANT (effects / 4,
+                                                 1..effects);
                                                  reads, decisions 3 "No data caps":
                                                  ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
                                                  ZN_RELATED_PAGE_MAX 1000,
                                                  ZN_COMPANIES_INLINE 1000,
                                                  ZN_CURSOR_MAX_BYTES 65536;
                                                  writes, decisions 8 "Waves":
-                                                 ZN_LOCK_CAP 10000 (1 to 1000000))
+                                                 ZN_LOCK_CAP 10000 (1 to 1000000);
+                                                 request keys, decisions 3 "Request keys":
+                                                 ZN_IDEMPOTENCY_TTL_S 86400 (60..604800),
+                                                 ZN_IDEMPOTENCY_KEY_MAX 128 (16..255),
+                                                 ZN_IDEMPOTENCY_ANSWER_BYTES 65536
+                                                 (1024..1048576),
+                                                 ZN_IDEMPOTENCY_SWEEP_BATCH 1000 (100..10000),
+                                                 ZN_IDEMPOTENCY_CLAIM_WAIT_MS 500 (10..5000))
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
 python3 tools/formula_vectors.py                 regenerate spec/vectors/formula.json (--stdout: print)
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,

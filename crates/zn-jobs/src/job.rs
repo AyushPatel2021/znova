@@ -8,6 +8,7 @@ use zn_sql::query::TenantId;
 use zn_sql::queue::{self, Enqueue, Leased};
 
 use crate::error::JobsError;
+use crate::handler::Acting;
 
 /// Leases a job gets unless it says otherwise.
 pub const MAX_ATTEMPTS: u32 = 5;
@@ -71,6 +72,8 @@ pub struct Job {
     /// This lease's attempt, from 1.
     pub attempt: i64,
     pub max_attempts: i64,
+    /// A caller-carrying job's principal, loaded again before its handler runs ([`Job::caller`]).
+    acting: Option<Acting>,
 }
 
 /// The prefix of the framework's own kinds (`zn.sweep`): run as the framework, never by module code.
@@ -109,6 +112,7 @@ impl Job {
             run_as,
             attempt: row.attempts,
             max_attempts: row.max_attempts,
+            acting: None,
         })
     }
 }
@@ -117,7 +121,9 @@ impl Job {
 /// idempotency key is already taken.
 ///
 /// # Errors
-/// `ZN-J707` when the kind and the principal do not match ([`mismatch`]); `ZN-J701`.
+/// `ZN-J716` for a framework kind run as a user (caller-carrying kinds are enqueued by the host,
+/// [`enqueue_caller`]); `ZN-J707` when the kind and the principal do not match ([`mismatch`]);
+/// `ZN-J701`.
 pub async fn enqueue(tx: &Tx, job: &NewJob) -> Result<Option<i64>, JobsError> {
     Ok(queue::enqueue(tx, &queue_row(job)?).await?)
 }
@@ -125,17 +131,26 @@ pub async fn enqueue(tx: &Tx, job: &NewJob) -> Result<Option<i64>, JobsError> {
 /// The queue row of `job`.
 ///
 /// # Errors
-/// `ZN-J707` when the kind and the principal do not match ([`mismatch`]).
+/// `ZN-J716` for a framework kind run as a user; `ZN-J707` when the kind and the principal do not
+/// match ([`mismatch`]).
 fn queue_row(job: &NewJob) -> Result<Enqueue, JobsError> {
+    if job.kind.starts_with(FRAMEWORK_KINDS) && matches!(job.run_as, RunAs::User(_)) {
+        return Err(JobsError::HostOnly(job.kind.clone()));
+    }
     if let Some(why) = mismatch(&job.kind, &job.run_as) {
         return Err(JobsError::Principal(why));
     }
+    Ok(row_of(job))
+}
+
+/// The queue row of a job already checked.
+fn row_of(job: &NewJob) -> Enqueue {
     let (user, role) = match &job.run_as {
         RunAs::Framework => (None, None),
         RunAs::User(u) => (Some(*u), None),
         RunAs::Role(r) => (None, Some(r.clone())),
     };
-    Ok(Enqueue {
+    Enqueue {
         kind: job.kind.clone(),
         payload: job.payload.clone(),
         run_as_user: user,
@@ -143,7 +158,7 @@ fn queue_row(job: &NewJob) -> Result<Enqueue, JobsError> {
         max_attempts: job.max_attempts,
         delay_secs: u32::try_from(job.delay.as_secs()).unwrap_or(u32::MAX),
         idempotency_key: job.idempotency_key.clone(),
-    })
+    }
 }
 
 /// [`enqueue`] for every job of `jobs` in one statement (the tick's firings); the ids of those added,
@@ -154,6 +169,53 @@ fn queue_row(job: &NewJob) -> Result<Enqueue, JobsError> {
 pub(crate) async fn enqueue_all(tx: &Tx, jobs: &[NewJob]) -> Result<Vec<i64>, JobsError> {
     let rows = jobs.iter().map(queue_row).collect::<Result<Vec<_>, _>>()?;
     Ok(queue::enqueue_all(tx, &rows).await?)
+}
+
+// ── Caller-carrying framework kinds (mail M0-C1) ──
+
+impl Job {
+    /// The principal of a caller-carrying job as the host's [`crate::Callers`] loaded it before the
+    /// handler ran, when it is a `T`; `None` for every other job.
+    #[must_use]
+    pub fn caller<T: std::any::Any>(&self) -> Option<&T> {
+        self.acting.as_ref().and_then(Acting::get)
+    }
+
+    /// The same job carrying `acting`.
+    pub(crate) fn acting(mut self, acting: Acting) -> Self {
+        self.acting = Some(acting);
+        self
+    }
+}
+
+/// Why `kind` may not run as `run_as` when `caller` says whether the worker registered it as
+/// caller-carrying: such a kind runs as a user and nothing else; every other kind as [`mismatch`]
+/// says.
+pub(crate) fn refused(kind: &str, run_as: &RunAs, caller: bool) -> Option<String> {
+    match (caller, run_as) {
+        (true, RunAs::User(_)) => None,
+        (true, other) => Some(format!(
+            "kind {kind:?} carries its caller and runs as a user only, not {other:?}"
+        )),
+        (false, _) => mismatch(kind, run_as),
+    }
+}
+
+/// Adds the caller-carrying framework job `job` (a `zn.*` kind run as the user who caused it) to the
+/// queue of `tx`'s tenant, committed with `tx`. **The host only:** the serving process calls it for
+/// work it starts on a user's behalf (a mail send); module code reaches no path to it, and the module
+/// path ([`enqueue`]) refuses such a job with `ZN-J716`. The user is loaded again when it runs.
+///
+/// # Errors
+/// `ZN-J707` unless the kind is a framework kind and the job runs as a user; `ZN-J701`.
+pub async fn enqueue_caller(tx: &Tx, job: &NewJob) -> Result<Option<i64>, JobsError> {
+    if !job.kind.starts_with(FRAMEWORK_KINDS) || !matches!(job.run_as, RunAs::User(_)) {
+        return Err(JobsError::Principal(format!(
+            "a caller-carrying job is a {FRAMEWORK_KINDS}* kind run as a user, not {:?} as {:?}",
+            job.kind, job.run_as
+        )));
+    }
+    Ok(queue::enqueue(tx, &row_of(job)).await?)
 }
 
 #[cfg(test)]
@@ -217,5 +279,36 @@ mod tests {
         ] {
             assert!(mismatch(kind, &run_as).is_some(), "{kind} {run_as:?}");
         }
+    }
+
+    #[test]
+    fn caller_carrying_kinds_run_as_a_user_and_only_the_host_enqueues_them() {
+        let user = RunAs::User(3);
+        assert_eq!(refused("zn.mail.send", &user, true), None);
+        for other in [RunAs::Framework, RunAs::Role("sales:manager".into())] {
+            assert!(refused("zn.mail.send", &other, true).is_some(), "{other:?}");
+        }
+        // Not registered as caller-carrying: the plain rule.
+        assert!(refused("zn.mail.send", &user, false).is_some());
+        assert_eq!(refused("zn.sweep", &RunAs::Framework, false), None);
+        let job = NewJob::new("zn.mail.send", json!({}), user.clone());
+        assert_eq!(
+            queue_row(&job).map_err(|e| e.code()),
+            Err("ZN-J716"),
+            "the module path refuses it"
+        );
+        let role = NewJob::new("zn.mail.send", json!({}), RunAs::Role("r".into()));
+        assert_eq!(queue_row(&role).map_err(|e| e.code()), Err("ZN-J707"));
+        let row = row_of(&job.clone().key("k"));
+        assert_eq!(
+            (row.run_as_user, row.run_as_role, row.idempotency_key),
+            (Some(3), None, Some("k".to_owned()))
+        );
+        let t = TenantId(3);
+        let plain = Job::of(t, &leased(Some(4), None));
+        assert_eq!(plain.as_ref().and_then(|j| j.caller::<i64>()), None);
+        let carried = plain.map(|j| j.acting(Acting::new(9_i64)));
+        assert_eq!(carried.as_ref().and_then(|j| j.caller::<i64>()), Some(&9));
+        assert_eq!(carried.as_ref().and_then(|j| j.caller::<u8>()), None);
     }
 }

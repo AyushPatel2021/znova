@@ -183,6 +183,50 @@ fn the_sweep_purges_old_jobs_and_runs_as_the_framework_only() -> Result {
 }
 
 #[test]
+fn the_key_sweep_commits_one_batch_per_job_and_follows_up_while_full() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let t = s.acme.0;
+        // 2,500 expired keys (the batch is 1,000) and one live key.
+        s.owner(&format!(
+            "INSERT INTO zn_request_key (tenant_id, principal, key, salt, fingerprint, claim, \
+             status, answer, expires_at) SELECT {t}, 1, 'k' || g, decode(repeat('00', 16), 'hex'), \
+             decode(repeat('00', 32), 'hex'), decode(repeat('00', 16), 'hex'), 201, '{{}}', \
+             now() - interval '1 minute' FROM generate_series(1, 2501) g; \
+             UPDATE zn_request_key SET expires_at = now() + interval '1 day' \
+             WHERE tenant_id = {t} AND key = 'k2501'"
+        ))
+        .await?;
+        add(&s, &NewJob::new(SWEEP_KIND, json!({}), RunAs::Framework)).await?;
+        let mut done = Vec::new();
+        for _ in 0..6 {
+            let pass = worker.pass(s.acme).await?;
+            done.extend(pass.outcomes);
+            if done.len() >= 3 {
+                break;
+            }
+        }
+        // 1,000 and 1,000 (each full, each enqueuing the next) then 500: three jobs, three commits.
+        assert_eq!(done.len(), 3, "{done:?}");
+        assert!(done.iter().all(|(_, o)| *o == Outcome::Done), "{done:?}");
+        s.owner(&format!(
+            "DO $$ BEGIN \
+               IF (SELECT count(*) FROM zn_request_key WHERE tenant_id = {t}) <> 1 THEN \
+                 RAISE EXCEPTION 'expired keys left or the live key swept'; END IF; \
+               IF (SELECT count(*) FROM zn_job WHERE tenant_id = {t} AND kind = 'zn.sweep' \
+                   AND payload = '{{\"keys\": true}}'::jsonb) <> 2 THEN \
+                 RAISE EXCEPTION 'not two follow-ups'; END IF; \
+             END $$"
+        ))
+        .await?;
+        // The last batch was not full: nothing more is due.
+        let after = worker.pass(s.acme).await?;
+        assert!(after.outcomes.is_empty(), "{after:?}");
+        Ok(())
+    })?
+}
+
+#[test]
 fn the_spawned_worker_runs_jobs_until_the_stop_signal() -> Result {
     zn_sql::block_on(async {
         let (s, worker) = setup().await?;
@@ -249,6 +293,142 @@ fn a_poll_sends_one_statement_idle_and_two_with_due_tenants() -> Result {
             round_trips: 2,
         }
         .check("a poll with a due tenant", sent)?;
+        Ok(())
+    })?
+}
+
+// ── Effect jobs and caller-carrying kinds (mail M0-C1) ──
+
+/// The statement budget of every effect kind the server registers (rule 17, mail design 7.1): none
+/// yet; mail's `zn.mail.*` kinds add theirs here with a counting test.
+const EFFECT_BUDGETS: &[(&str, Budget)] = &[];
+
+#[test]
+fn every_effect_kind_of_the_server_has_a_statement_budget() -> Result {
+    zn_sql::block_on(async {
+        let (s, _worker) = setup().await?;
+        let handlers = zn_server::jobs::handlers(&s.state, zn_auth::AuthConfig::default());
+        for kind in handlers.effect_kinds() {
+            assert!(
+                EFFECT_BUDGETS.iter().any(|(k, _)| *k == kind),
+                "the effect kind {kind:?} has no statement budget"
+            );
+        }
+        Ok(())
+    })?
+}
+
+/// Records the principal each run carried.
+#[derive(Clone, Default)]
+struct WhoAmI(std::sync::Arc<std::sync::Mutex<Vec<Option<i64>>>>);
+
+impl zn_jobs::Handler for WhoAmI {
+    fn run<'a>(&'a self, job: &'a zn_jobs::Job, _tx: &'a zn_sql::Tx) -> zn_jobs::Running<'a> {
+        let user = job.caller::<zn_auth::Principal>().map(|p| p.user);
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(user);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn a_caller_carrying_job_runs_as_its_reloaded_user_and_an_inactive_one_is_buried() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let seen = WhoAmI::default();
+        let handlers = zn_server::jobs::handlers(&s.state, zn_auth::AuthConfig::default())
+            .with_caller("zn.test.whoami", seen.clone());
+        let caller_worker =
+            zn_jobs::Worker::new(worker.db().clone(), handlers, vec![], common::jobs::quick())?;
+        // Bob can no longer sign in.
+        s.owner("UPDATE base_user SET active = false WHERE id = 2")
+            .await?;
+        let tx = s.db.db().begin(s.acme).await?;
+        // The module path refuses a caller-carrying job.
+        let refused = zn_jobs::enqueue(
+            &tx,
+            &NewJob::new("zn.test.whoami", json!({}), RunAs::User(1)),
+        )
+        .await
+        .map_err(|e| e.code());
+        assert_eq!(refused, Err("ZN-J716"));
+        let alice =
+            zn_server::jobs::enqueue_for(&tx, "zn.test.whoami", json!({}), 1, Some("a".into()))
+                .await?
+                .ok_or("key")?;
+        let bob = zn_server::jobs::enqueue_for(&tx, "zn.test.whoami", json!({}), 2, None)
+            .await?
+            .ok_or("key")?;
+        let again =
+            zn_server::jobs::enqueue_for(&tx, "zn.test.whoami", json!({}), 1, Some("a".into()))
+                .await?;
+        assert_eq!(again, None, "the key is taken");
+        tx.commit().await?;
+        let mut outcomes = caller_worker.pass(s.acme).await?.outcomes;
+        outcomes.sort_unstable_by_key(|o| o.0);
+        assert_eq!(outcomes, [(alice, Outcome::Done), (bob, Outcome::Buried)]);
+        let (state, error) = job(&s, bob).await?;
+        assert_eq!(state, "dead");
+        assert!(
+            error.as_deref().is_some_and(|e| e.starts_with("ZN-J717: ")),
+            "{error:?}"
+        );
+        // The handler read Alice's principal as the sign-in path loads it; Bob's never ran.
+        let users = seen
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(users, [Some(1)]);
+        Ok(())
+    })?
+}
+
+/// Rule 17: reloading a caller-carrying job's user (`Principals::load`, the sign-in path's reader)
+/// adds this to the job's own statements: the user row, its companies and its roles sent together.
+const RELOAD: Budget = Budget {
+    statements: 3,
+    round_trips: 1,
+};
+
+#[test]
+fn reloading_a_callers_user_keeps_its_statement_budget() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        let seen = WhoAmI::default();
+        let handlers = zn_server::jobs::handlers(&s.state, zn_auth::AuthConfig::default())
+            .with_caller("zn.test.whoami", seen.clone())
+            .with("test:plain", seen.clone());
+        let w = zn_jobs::Worker::new(worker.db().clone(), handlers, vec![], common::jobs::quick())?;
+        let run = async |kind: &str| -> Result<zn_testkit::Counts> {
+            let tx = s.db.db().begin(s.acme).await?;
+            if kind == "test:plain" {
+                let job = NewJob::new(kind, json!({}), RunAs::Role("test:worker".into()));
+                zn_jobs::enqueue(&tx, &job).await?.ok_or("key")?;
+            } else {
+                zn_server::jobs::enqueue_for(&tx, kind, json!({}), 1, None)
+                    .await?
+                    .ok_or("key")?;
+            }
+            tx.commit().await?;
+            let (pass, sent) = measure(w.pass(s.acme)).await;
+            let outcomes: Vec<Outcome> = pass?.outcomes.into_iter().map(|o| o.1).collect();
+            assert_eq!(outcomes, [Outcome::Done], "{kind}");
+            Ok(sent)
+        };
+        // Warm the statement caches of both paths.
+        run("test:plain").await?;
+        run("zn.test.whoami").await?;
+        let plain = run("test:plain").await?;
+        let caller = run("zn.test.whoami").await?;
+        let reload = zn_testkit::Counts {
+            statements: caller.statements.saturating_sub(plain.statements),
+            round_trips: caller.round_trips.saturating_sub(plain.round_trips),
+            ..caller
+        };
+        RELOAD.check("a caller-carrying job's reload", reload)?;
         Ok(())
     })?
 }

@@ -108,6 +108,9 @@ pub enum Item {
     Guard(Guard),
     /// [`Answer::Ids`], locked, in id order; more than its cap fails the wave with `ZN-S334`.
     Lock(Lock),
+    /// [`Answer::Rows`] or [`Answer::Count`]: a fixed statement of this crate (a request key's
+    /// claim and finish, [`crate::request_key`]).
+    Fixed(Fixed),
 }
 
 impl Item {
@@ -122,6 +125,7 @@ impl Item {
             Self::Recompute(q) => q.tenant,
             Self::Guard(q) => q.tenant,
             Self::Lock(q) => q.tenant,
+            Self::Fixed(q) => q.tenant,
         }
     }
 
@@ -138,6 +142,7 @@ impl Item {
             Self::Recompute(_) => "recompute",
             Self::Guard(_) => "guard",
             Self::Lock(_) => "lock",
+            Self::Fixed(q) => q.what,
         }
     }
 
@@ -147,6 +152,7 @@ impl Item {
             Self::Read(_) | Self::Select(_) | Self::Recompute(_) | Self::Lock(_) => true,
             Self::Insert(q) => !q.returning.is_empty(),
             Self::Update(_) | Self::Delete(_) | Self::DeleteLinks(_) | Self::Guard(_) => false,
+            Self::Fixed(q) => q.rows,
         }
     }
 
@@ -172,6 +178,7 @@ impl Item {
                 }
                 render::lock(q)?
             }
+            Self::Fixed(q) => q.statement.clone(),
         })
     }
 }
@@ -721,6 +728,8 @@ fn answer(item: &Item, raw: Raw) -> Result<Answer, DbError> {
             render::returned_ids(&decoded(&rows)?).map(Answer::Ids)
         }
         (Item::Guard(_), Raw::Count(_)) => Ok(Answer::Done),
+        (Item::Fixed(q), Raw::Rows(rows)) if q.rows => decoded(&rows).map(Answer::Rows),
+        (Item::Fixed(q), Raw::Count(n)) if !q.rows => Ok(Answer::Count(n)),
         (
             Item::Insert(_) | Item::Update(_) | Item::Delete(_) | Item::DeleteLinks(_),
             Raw::Count(n),
@@ -824,6 +833,30 @@ impl Db {
         tx.failed.store(false, Ordering::Release);
         let judged = tx.run(Some(&begin), &wave.items, &statements, end).await;
         Ok((tx, judged))
+    }
+}
+
+/// A statement whose text is a constant of this crate ([`Item::Fixed`]): built only here, so no
+/// other crate puts SQL text into a wave (CLAUDE.md rule 7). Its `Debug` shows its kind, tenant and
+/// how many parameters it binds, never their values (a request key, a stored answer).
+#[derive(Clone, PartialEq)]
+pub struct Fixed {
+    pub(crate) tenant: TenantId,
+    pub(crate) statement: Statement,
+    /// Whether it answers rows (else an affected-row count).
+    pub(crate) rows: bool,
+    /// Its kind, for logs.
+    pub(crate) what: &'static str,
+}
+
+impl std::fmt::Debug for Fixed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fixed")
+            .field("what", &self.what)
+            .field("tenant", &self.tenant)
+            .field("rows", &self.rows)
+            .field("params", &self.statement.params.len())
+            .finish_non_exhaustive()
     }
 }
 

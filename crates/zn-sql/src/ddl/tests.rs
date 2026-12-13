@@ -455,6 +455,56 @@ fn the_policy_compares_the_tenant_column_with_the_tenant_setting() {
     );
 }
 
+#[test]
+fn bytes_columns_and_their_length_checks() {
+    let op = DdlOp::CreateTable(CreateTable {
+        table: id("zn_sample"),
+        columns: vec![
+            plain("tenant_id", ColumnType::Bigint, true, None),
+            plain("seed", ColumnType::Bytea, true, None),
+            plain("digest", ColumnType::Bytea, false, None),
+        ],
+        primary_key: PrimaryKey {
+            name: id("zn_sample__seed__pk"),
+            columns: vec![id("tenant_id"), id("seed")],
+        },
+        checks: vec![
+            NamedCheck {
+                name: id("zn_sample__seed__ck"),
+                check: Check::Octets {
+                    column: id("seed"),
+                    min: 16,
+                    max: 16,
+                },
+            },
+            NamedCheck {
+                name: id("zn_sample__digest__ck"),
+                check: Check::Octets {
+                    column: id("digest"),
+                    min: 1,
+                    max: 255,
+                },
+            },
+        ],
+        app_role: AppRole::new(id("zn_app")).expect("an application role"),
+    });
+    let first = op.statements().remove(0);
+    assert_eq!(
+        first,
+        "CREATE TABLE \"zn_sample\" (\n  \"tenant_id\" bigint NOT NULL,\n  \
+         \"seed\" bytea NOT NULL,\n  \"digest\" bytea,\n  \
+         CONSTRAINT \"zn_sample__seed__pk\" PRIMARY KEY (\"tenant_id\", \"seed\"),\n  \
+         CONSTRAINT \"zn_sample__seed__ck\" CHECK (octet_length(\"seed\") = 16),\n  \
+         CONSTRAINT \"zn_sample__digest__ck\" CHECK (octet_length(\"digest\") BETWEEN 1 AND 255)\n)"
+    );
+    // An existing table gains one the same way as any other column.
+    let add = DdlOp::AddColumn {
+        table: id("zn_sample"),
+        column: col("extra", ColumnType::Bytea, false, None),
+    };
+    assert!(one(&add).contains("\"extra\" bytea"), "{}", one(&add));
+}
+
 mod control;
 
 mod function;

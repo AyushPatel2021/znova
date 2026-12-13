@@ -208,6 +208,9 @@ impl Server {
         if signed {
             lists.push(zn_auth::framework_migrations(&app_role()?)?);
         }
+        // `zn_guard` and the request keys the keyed writes use.
+        lists.push(zn_sql::wave::framework_migrations(&app_role()?)?);
+        lists.push(zn_sql::request_key::framework_migrations(&app_role()?)?);
         zn_server::migrate::run(db.owner_url(), &lists).await?;
         install(&owner).await?;
         let control = Control::connect(&control_url(&db)?).await?;
