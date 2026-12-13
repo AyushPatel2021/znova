@@ -1167,6 +1167,19 @@ export const Order = model("sales:order", {
         if (skipped.length > 0) ctx.message(`Already cancelled: ${skipped.join(", ")}`);
       },
     },
+    /** Mails the quotation (`mail/quote_sent`) after commit; the key makes a repeated click send nothing new. */
+    send_quote: {
+      label: "Send quotation",
+      help: "Mails the quotation to the customer",
+      ai: "confirm",
+      records: "one",
+      roles: ["user"],
+      when: (o) => o.state.is("draft"),
+      sends: ["quote_sent"],
+      run(order, ctx) {
+        ctx.after.mail("sales:quote_sent", order, { key: `quote:${order.id}` });
+      },
+    },
     /** Runs only on cancelled orders (`when`): any other is refused, so nothing is reopened twice. */
     reopen: {
       label: "Back to quotation",
@@ -1234,7 +1247,7 @@ export const OrderLine = model("sales:order_line", {
     follow: "order",
   },
 });
-const __znS = [{"k":"money"},{"lines":{"k":"children","s":{"amount":{"k":"decimal"}},"a":["description","order","price","quantity"]}},{"op":"round","args":[{"op":"sum","path":"lines","of":{"field":"amount"}}],"scale":2},{"k":"date"},{"total":{"k":"money"},"customer":{"k":"ref","s":{"credit_limit":{"k":"decimal"}},"a":["birthday","company","email","extra","kind","name","notes","orders","owner","parent","people","phone","photo","tags","website"]}},["cancel_reason","currency","lines","number","ordered_at","quoted_on","salesperson","state","terms"],{"state":{"k":"enum"},"number":{"k":"string"}},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["ordered_at","state"],{"state":{"k":"enum"},"number":{"k":"string"}},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["cancel_reason","state"],{},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["cancel_reason","state"],{"k":"decimal"},{"quantity":{"k":"decimal"},"price":{"k":"decimal"}},{"op":"mul","args":[{"field":"quantity"},{"field":"price"}],"scale":2}];
+const __znS = [{"k":"money"},{"lines":{"k":"children","s":{"amount":{"k":"decimal"}},"a":["description","order","price","quantity"]}},{"op":"round","args":[{"op":"sum","path":"lines","of":{"field":"amount"}}],"scale":2},{"k":"date"},{"total":{"k":"money"},"customer":{"k":"ref","s":{"credit_limit":{"k":"decimal"}},"a":["birthday","company","email","extra","kind","name","notes","orders","owner","parent","people","phone","photo","tags","website"]}},["cancel_reason","currency","lines","number","ordered_at","quoted_on","salesperson","state","terms"],{"state":{"k":"enum"},"number":{"k":"string"}},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["ordered_at","state"],{"state":{"k":"enum"},"number":{"k":"string"}},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["cancel_reason","state"],{},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["sales:quote_sent"],{},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["cancel_reason","state"],{"k":"decimal"},{"quantity":{"k":"decimal"},"price":{"k":"decimal"}},{"op":"mul","args":[{"field":"quantity"},{"field":"price"}],"scale":2}];
 export function sales$order$compute$total(batch) {
   return __znRecords.formula(__znS[2], "total", __znS[0], __znS[1], batch, __znDecimal);
 }
@@ -1254,10 +1267,14 @@ export function sales$order$action$cancel(batch, params) {
   const e = __znRuntime.definition("sales:order")["actions"]["cancel"];
   return __znRecords.action((rs, c) => e.batch(rs, c), true, "sales:order", __znS[9], __znS[10], batch, params, __znS[11]);
 }
+export function sales$order$action$send_quote(batch, params) {
+  const e = __znRuntime.definition("sales:order")["actions"]["send_quote"];
+  return __znRecords.action((r, c) => e.run(r, c), false, "sales:order", __znS[12], __znS[13], batch, params, undefined, __znS[14]);
+}
 export function sales$order$action$reopen(batch, params) {
   const e = __znRuntime.definition("sales:order")["actions"]["reopen"];
-  return __znRecords.action((r, c) => e.run(r, c), false, "sales:order", __znS[12], __znS[13], batch, params, __znS[14]);
+  return __znRecords.action((r, c) => e.run(r, c), false, "sales:order", __znS[15], __znS[16], batch, params, __znS[17]);
 }
 export function sales$order_line$compute$amount(batch) {
-  return __znRecords.formula(__znS[17], "amount", __znS[15], __znS[16], batch, __znDecimal);
+  return __znRecords.formula(__znS[20], "amount", __znS[18], __znS[19], batch, __znDecimal);
 }

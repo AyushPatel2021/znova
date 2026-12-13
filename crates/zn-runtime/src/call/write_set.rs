@@ -777,6 +777,8 @@ mod tests {
             "a\\b@example.com",
             "a\u{feff}@example.com",
             "a\u{0}@example.com",
+            "a\u{a0}b@example.com",
+            "a\u{2028}b@example.com",
             too_long.as_str(),
         ] {
             assert!(!is_address(bad), "{bad:?}");

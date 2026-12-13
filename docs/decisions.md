@@ -1050,8 +1050,9 @@ only wake a worker sooner.
       write); `extend(..., { checks: { name: false } })` switches off a logic check of the target only
       (ZN-E232), never a database constraint.
     - Not built yet, refused with ZN-M053 until they land: field-level `access.fields`, a new check on
-      another module's model, an override of another module's compute (`base`), `ctx.after` (needs the
-      jobs outbox). Formulas run through the generated JavaScript; rendering them to SQL needs an
+      another module's model, an override of another module's compute (`base`), `ctx.after.job` (needs
+      the jobs outbox; `ctx.after` is an object, and `ctx.after.mail` records the `send_mail` op, see
+      "Mail definitions" below). Formulas run through the generated JavaScript; rendering them to SQL needs an
       expression node in the zn-sql query model, which is the next contract change (made alone, then
       announced), not part of this one.
     - Inside an action: related records of one path are one object per record (an identity map per
@@ -1385,6 +1386,53 @@ only wake a worker sooner.
     benchmark shows it: an append-only balance model (each child write appends its delta as a row)
     summed on read, with periodic snapshots that fold the old rows into one, so writers never wait on
     one row.
+  - Mail definitions (2026-12-13, Mail M0-C4; the design is notes/handoff/mail-design.md section 6;
+    mail uses the codes reserved for its branch, `ZN-E300`-`E307` and `ZN-M105`-`M108`, in place of the
+    design's draft E280-E289, which stay free):
+    - Layout: `mail/<name>/<name>.ts` exports exactly one `mail("<module>:<name>", {...})`, beside
+      `<name>.html` and `<name>.css`, an optional `<name>.test.ts` and nothing else (ZN-M106);
+      `mailboxes.ts` exports `mailbox(...)` results (ZN-M107). A role name without a module is the
+      module's own. The sandbox loads the mail files like model files and the build checks again that
+      every folder gave its definition.
+    - Manifest (additive, format 1): top-level `mails` and `mailboxes` after `schedules`, sorted by id.
+      A mail holds id, label, help, model, `records` (`one` or `many`), `stream` (`transactional` or
+      `campaign`, paired with one and many), `to` (1 to 10 paths ending in `email` fields), optional
+      `language`, `company` and `from` (`company`, the default and left out, `user` or `{ path }`),
+      `replies` (`anyone` or `recipients`), `roles` (at least one), `extra` (roles that may add their
+      own addresses, transactional only), `subject` with `{path}` slots each listed in `reads`,
+      `data` (an exported function), `list` (campaign only), `expires_s` and `timeline`, and `ai`
+      (`confirm` or `never`; campaigns `never`). A mailbox holds id, label, help, model, `role` (its
+      functions run as that role, never as a user), `accept` (`anyone`, the default, `known` or
+      `aligned`), `create`, `reply`, `acknowledge` (a transactional mail on the same model) and
+      `writes` (sorted, at least one). `capabilities.timeline` is an object `{ post?, internal? }` of
+      role ids; `true` in older manifests reads as `{}`. An action may declare `sends: [mail ids]`,
+      never empty and never with `ai: "auto"`.
+    - Sending: `ctx.after.mail("<id>", record, { to?, cc?, bcc?, key?, at? })` records `{ op:
+      "send_mail", mail, record: id | { tmp }, to?, cc?, bcc?, key?, at? }` (`at` in epoch
+      milliseconds) in the action's write set, so the send is queued in the action's transaction and
+      composed after commit as the caller; a rolled-back action sends nothing. The SDK refuses a mail
+      the action's `sends` leaves out (ZN-M108) and zn-runtime parses the op with the same limits. The
+      server refuses the op with `logic.contract` ("this server does not send mail yet") until mail N1
+      applies it.
+    - Limits are named constants until the server applies the op, then operator settings (N1):
+      `MAX_MAIL_EXTRA` 50 extra addresses over `to`, `cc` and `bcc` together, `MAX_MAIL_KEY` 200
+      characters for the idempotency key, `MAX_ADDRESS` 254 bytes per address, `MAX_MAIL_TO` 10
+      recipient paths per definition, 64 bytes for a mail or mailbox name. Each is tested at the limit
+      and one past it, and packages/sdk/test/mail.test.ts reads the Rust constants and fails when the
+      SDK's differ.
+    - `expires_s` is at most 72 hours (ZN-E302). The design's own example says `"7d"`, against its
+      rule of 72 hours; the rule stands, because a message still undelivered after three days (a quote,
+      a reset link) is stale by the time it arrives.
+    - `zn check`: E300 paths (resolved as the module sees them, at most 4 steps, ending in the right
+      kind, never a secret, every subject slot read, at most 64 reads), E301 shape, E302 expiry, E303 a
+      model or role unknown or not visible (mails, mailboxes, timeline roles), E304 `sends`, E305
+      `sends` against the AI mode, E306 mailboxes (writes stored, non-computed, non-file fields, the
+      role may create, the acknowledgement fits). E307 is reserved: inbound text written to a field not
+      declared untrusted, which lands with the AI contract's untrusted flag (E251) before any AI path
+      reads what a mailbox wrote.
+    - Not in this step: compiling templates and checking `reads` against them (T2), `z-if`
+      conditions, attachments, the `post_message` op, running `data` and the mailbox functions (N1,
+      N4), campaign sends over a filter (N3), and typed paths through the generated registry.
 
 - **Vocabulary for core business entities is our own.** People and organisations are `contacts:contact`
   (never the reference platform's word for them); sales vocabulary uses generic terms (lead, stage, quote, order, invoice) without
