@@ -211,7 +211,7 @@ def run(cwd: Path, staged: bool) -> list[str]:
     files = git("ls-files", cwd=cwd).splitlines()
     return (check_config(files, cwd) + check_docs(files, cwd, staged) + check_unsafe(files, cwd)
             + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd)
-            + check_vectors(files, cwd))
+            + check_vectors(files, cwd) + check_semaphores(files, cwd))
 
 
 def self_test() -> None:
@@ -258,6 +258,9 @@ def self_test() -> None:
         "crates/zn-sql/src/db.rs": "fn o() { cfg.connect(NoTls); tokio_postgres::connect(u, NoTls); }\n"
                                    "pub(crate) fn open_owned() {}\n",
         "crates/zn-sql/src/tls.rs": "fn h() { connector.connect(self.name, socket) }\n",
+        "crates/zn-sql/src/db/lane.rs": "fn l() { Arc::new(Semaphore::new(size)) }\n",
+        "crates/zn-a/src/fair.rs": "// Semaphore::new in a comment\nfn f() { Fair::new(4, 2); "
+                                   "let s = \"Semaphore::new(1)\"; }\n",
     }
     bad = {
         ".cargo/config.toml": "",
@@ -307,6 +310,11 @@ def self_test() -> None:
         "crates/zn-a/src/nested.rs": "#[cfg(test)]\nmod early {\n    /* /* */ { */\n    fn t() { DbConfig::new(u); }\n}\n"
                                      "fn after() { DbConfig::new(u) }\n",
         "crates/zn-a/src/unclosed.rs": "#[cfg(test)]\nmod t {\n    fn t() { DbConfig::new(u); }\n",
+        "crates/zn-a/src/sem.rs": "fn s() { Semaphore::new(4) }\nuse tokio::sync::Semaphore as Gate;\n"
+                                  "fn t() { tokio::sync::Semaphore\n    ::const_new(1) }\n"
+                                  "type Lock = tokio::sync::Semaphore;\nfn u() { Lock::new(2) }\n"
+                                  "fn v() { <Semaphore>::new(3) }\nfn w() { <tokio::sync::Semaphore as Default>::default() }\n",
+        "crates/zn-a/src/sem_use.rs": "fn x() { Gate::new(1) }\nfn y() { r#Lock::const_new(1) }\n",
         "crates/zn-sql/src/control.rs": "fn c() { tokio_postgres::connect(u, NoTls) }\nfn d() { cfg.connect(NoTls) }\n"
                                         "fn e() { cfg.connect_raw(s, connector.clone()) }\n"
                                         "use tokio_postgres::{Config, connect};\nfn f() { let o = open_owned; }\n",
@@ -365,10 +373,21 @@ def self_test() -> None:
                          "unclosed.rs:1: a #[cfg(test)] mod whose braces never close",
                          f"unclosed.rs:3: {LIMIT} (DbConfig::new)",
                          f"control.rs:1: {LIMIT} (tokio_postgres::connect)", f"control.rs:2: {LIMIT}",
-                         f"control.rs:3: {LIMIT}", f"control.rs:4: {LIMIT}", f"control.rs:5: {LIMIT} (open_owned)"):
+                         f"control.rs:3: {LIMIT}", f"control.rs:4: {LIMIT}", f"control.rs:5: {LIMIT} (open_owned)",
+                         f"sem.rs:1: {SEMAPHORE}", f"sem.rs:2: {SEMAPHORE}", f"sem.rs:3: {SEMAPHORE}",
+                         f"sem.rs:5: {SEMAPHORE} (type Lock", f"sem.rs:6: {SEMAPHORE} (Lock::new)",
+                         f"sem.rs:7: {SEMAPHORE} (<Semaphore>::)", f"sem.rs:8: {SEMAPHORE} (<tokio::sync::Semaphore",
+                         f"sem_use.rs:1: {SEMAPHORE} (Gate::new)", f"sem_use.rs:2: {SEMAPHORE} (r#Lock::const_new)"):
             assert expected in found, f"self-test: no error mentioning {expected!r} in:\n{found}"
-        for unexpected in ("nested.rs:4:", "quiet.rs", "zn-sql/src/db.rs", "zn-sql/src/tls.rs"):
+        for unexpected in ("nested.rs:4:", "quiet.rs", "zn-sql/src/db.rs", "zn-sql/src/tls.rs", "lane.rs", "fair.rs"):
             assert unexpected not in found, f"self-test: an error mentioning {unexpected!r} in:\n{found}"
+        # An allowlist entry whose file holds no semaphore any more, or is gone, is stale.
+        files = git("ls-files", cwd=root).splitlines()
+        stale = "\n".join(check_semaphores(files, root, {"crates/zn-a/src/fair.rs": "r", "crates/zn-a/src/gone.rs": "r",
+                                                         "crates/zn-sql/src/db/lane.rs": "r"}))
+        for expected in ("crates/zn-a/src/fair.rs: a stale", "crates/zn-a/src/gone.rs: a stale"):
+            assert expected in stale, f"self-test: no error mentioning {expected!r} in:\n{stale}"
+        assert "lane.rs" not in stale, stale
     with tempfile.TemporaryDirectory() as tmp:
         # The formula vectors: the generator's output passes, one hand-edited vector fails.
         root = Path(tmp)
@@ -476,7 +495,13 @@ def without_test_mods(code: str) -> tuple[str, int | None]:
 def unbounded_names(blank: dict[str, str]) -> dict[str, str]:
     """Every name that stands for `Control`, `Admin` or `DbConfig` in any scanned file (`X as A`,
     `type A = path::X;`, chains of them), mapped to the call that opens without limits."""
-    names = dict(UNBOUNDED_TYPES)
+    return alias_names(blank, UNBOUNDED_TYPES)
+
+
+def alias_names(blank: dict[str, str], base: dict[str, str]) -> dict[str, str]:
+    """`base` and every name that stands for one of its names in any of the `blank` files (`X as A`,
+    `type A = path::X;`, chains of them), each mapped to the value of the name it stands for."""
+    names = dict(base)
     grew = True
     while grew:
         grew = False
@@ -600,6 +625,56 @@ def check_vectors(files: list[str], cwd: Path) -> list[str]:
         return [f"{VECTOR_FILE} is not what {VECTOR_GENERATOR} writes: run python3 {VECTOR_GENERATOR} and commit "
                 "the result (never edit the vectors by hand)"]
     return []
+
+
+# CLAUDE.md rule 18, "a fair share per tenant" (audit "proposed rule 4"): every semaphore in the crates' src/
+# goes through zn-fair, whose `Fair` bounds the total and each tenant, or is listed here with the reason it
+# may stay a plain semaphore for now. An alias of the type (`Semaphore as X`, `type X = Semaphore;`, in any
+# crate file) counts as a use, and so does every constructor or qualified path through the type or an alias
+# (`X::new`, `X::const_new`, `<X>::`, `<path::X as Trait>::`). An allowlist entry whose file is gone or holds
+# no semaphore any more is stale and fails.
+SEMAPHORE = "a plain semaphore: use zn_fair::Fair (a total and a share per tenant)"
+SEMAPHORE_ALLOWED = {
+    # C3's writer and scanner share per tenant, built before zn-fair; it moves onto zn-fair in its own PR
+    # (notes/handoff/briefs-window2.md 0.1).
+    "crates/zn-sql/src/db/lane.rs": "the request lanes' share per tenant, until it moves onto zn-fair",
+}
+FAIR_DIR = "crates/zn-fair/"
+
+
+def check_semaphores(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
+    allowed = SEMAPHORE_ALLOWED if allowed is None else allowed
+    sources = [f for f in files if f.endswith(".rs") and f.startswith("crates/") and "/src/" in f]
+    blank = {f: blank_rust(read(f, cwd) or "") for f in sources}
+    names = alias_names(blank, {"Semaphore": "Semaphore"})
+    patterns = []
+    for name in names:
+        n = re.escape(name)
+        patterns.append(re.compile(rf"\b(?:r#)?{n}\s*::\s*(?:r#)?\w*new\w*"
+                                   rf"|<\s*(?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*(?:r#)?{n}\b"
+                                   rf"(?:\s+as\s+[\w:\s<>,]*?)?\s*>\s*::"))
+    errors, used = [], set()
+    for f, code in blank.items():
+        if f.startswith(FAIR_DIR):
+            continue
+        found = [m for p in patterns for m in p.finditer(code)]
+        found += [m for m in ALIAS_AS.finditer(code) if m.group(1) in names]
+        for m in ALIAS_TYPE.finditer(code):
+            last = LAST_SEGMENT.search(m.group(2))
+            if last and last.group(1) in names:
+                found.append(m)
+        if found:
+            used.add(f)
+        if f in allowed:
+            continue
+        for m in sorted(found, key=lambda m: m.start()):
+            n = code.count("\n", 0, m.start()) + 1
+            errors.append(f"{f}:{n}: {SEMAPHORE} ({' '.join(m.group(0).split())}), or list it in "
+                          "tools/check_repo.py SEMAPHORE_ALLOWED with the reason")
+    for f in sorted(set(allowed) - used):
+        errors.append(f"{f}: a stale SEMAPHORE_ALLOWED entry in tools/check_repo.py: the file is gone or holds no "
+                      "semaphore; remove the entry")
+    return errors
 
 
 if __name__ == "__main__":

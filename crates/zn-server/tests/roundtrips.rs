@@ -673,7 +673,9 @@ fn every_route_has_a_budget() -> Result {
         .collect();
     let over: Vec<&str> = CELLS
         .iter()
-        .filter(|(_, c, _)| matches!(c, Cells::At(n) if *n > MAX_ANSWER_CELLS))
+        .filter(
+            |(_, c, _)| matches!(c, Cells::At(n) | Cells::AtPlusRoles(n) if *n > MAX_ANSWER_CELLS),
+        )
         .map(|(r, ..)| *r)
         .collect();
     if unstated.is_empty() && stale.is_empty() && over.is_empty() {
@@ -697,10 +699,11 @@ enum Cells {
     Budget,
     /// A fixed bound from the route's caps.
     At(u64),
+    /// A fixed bound from the route's caps plus one value per role the installed modules declare
+    /// (a principal's roles: the registry bounds them, not the data).
+    AtPlusRoles(u64),
     /// A write set's summary (the ids it touched and its messages), not a read answer.
     Summary,
-    /// Not bounded yet: an open audit finding, named in the formula.
-    Open,
 }
 
 /// The worst-case answer cells of every route, as a function of its caps (`fields.rs`, `read.rs`,
@@ -757,8 +760,10 @@ const CELLS: &[(&str, Cells, &str)] = &[
     ),
     (
         ME,
-        Cells::Open,
-        "the principal with every role and company it holds: unbounded (audit2 C)",
+        Cells::AtPlusRoles(100_009),
+        "9 fields + at most ZN_COMPANIES_INLINE (<= 100,000) companies, the rest counted and read \
+         by keyset (companies_after) through a search of the company model + one per role the \
+         user holds (at most the roles the installed modules declare)",
     ),
     (LOGOUT, Cells::Nothing, "no body"),
     (LOGIN, Cells::Nothing, "the user id"),

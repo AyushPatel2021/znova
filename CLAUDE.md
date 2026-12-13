@@ -160,7 +160,9 @@ Enforced now:
   server-side bounds cannot be added unnoticed; decisions 8), and the formula vectors
   (`spec/vectors/formula.json` is byte for byte what `tools/formula_vectors.py` writes, both read from the
   index; `packages/sdk/test/formula-vectors.test.ts` checks the same and runs every vector through
-  `@znova/sdk/decimal` and the bundle's formula evaluator).
+  `@znova/sdk/decimal` and the bundle's formula evaluator), and fair shares (every `Semaphore::new` or
+  `Semaphore as` in a crate's `src/` goes through `zn-fair` or is listed in `SEMAPHORE_ALLOWED` with
+  its reason; today only zn-sql's `db/lane.rs` until it moves onto `zn-fair`; rule 18).
 - Modules (CI): every module in `modules/` builds with `zn-build --frozen` and matches its committed
   `dist/`; `zn check` passes over all of them (`crates/zn-engine/tests/modules.rs`, and through the
   `zn` CLI in `crates/zn-cli/tests/modules.rs`), and so does `zn test` (every module's model, lib and logic tests in
@@ -236,7 +238,16 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_IDEMPOTENCY_ANSWER_BYTES 65536
                                                  (1024..1048576),
                                                  ZN_IDEMPOTENCY_SWEEP_BATCH 1000 (100..10000),
-                                                 ZN_IDEMPOTENCY_CLAIM_WAIT_MS 500 (10..5000))
+                                                 ZN_IDEMPOTENCY_CLAIM_WAIT_MS 500 (10..5000);
+                                                 sign-in, decisions 7.1:
+                                                 ZN_AUTH_CACHE_BYTES 256 MiB,
+                                                 ZN_AUTH_CACHE_TENANT_BYTES 32 MiB,
+                                                 ZN_AUTH_CACHE_TENANT_ENTRIES 12500,
+                                                 ZN_AUTH_HASH_PER_TENANT (half the
+                                                 hash slots), ZN_AUTH_TOUCH_PERCENT 10;
+                                                 logic, decisions 2.1:
+                                                 ZN_LOGIC_QUEUE_PER_TENANT 256,
+                                                 ZN_LOGIC_DEADLINE_MS 10000)
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
 python3 tools/formula_vectors.py                 regenerate spec/vectors/formula.json (--stdout: print)
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,

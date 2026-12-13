@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 zn-engine = { path = "../zn-engine" }
 zn-runtime = { path = "../zn-runtime" }
 zn-sql = { path = "../zn-sql" }

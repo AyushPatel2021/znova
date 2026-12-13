@@ -6,7 +6,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use zn_auth::AuthConfig;
 use zn_engine::compile::INLINE_COMPANIES;
+use zn_runtime::PoolConfig;
 use zn_sql::ddl::AppRole;
 use zn_sql::query::MAX_ANSWER_CELLS;
 use zn_sql::render::MAX_LIMIT;
@@ -129,6 +131,21 @@ pub struct Config {
     /// `ZN_ACROSS_ROLE`: the `NOLOGIN` role that owns the cross-tenant listing functions, `zn_across`
     /// by default; never the application or control role, and checked at start (`ZN-H497`).
     pub across_role: AppRole,
+    /// Sign-in and sessions (`zn_auth::AuthConfig`, defaults elsewhere): `ZN_AUTH_CACHE_BYTES`
+    /// (256 MiB, 1 MiB to 64 GiB) and `ZN_AUTH_CACHE_TENANT_BYTES` (32 MiB or the whole cache if
+    /// smaller, 64 KiB to `ZN_AUTH_CACHE_BYTES`), the principal cache's budgets in all and per
+    /// tenant; `ZN_AUTH_CACHE_TENANT_ENTRIES` (12,500, 1 to the cache's 100,000 entries), the
+    /// sessions of one tenant held in it; `ZN_AUTH_HASH_PER_TENANT` (half the hashing slots, at
+    /// least 1, up to all of them),
+    /// the hashes one tenant computes at once; `ZN_AUTH_TOUCH_PERCENT` (10, 1 to 50), the share of
+    /// the idle window after which a session's `last_seen` is written again. `/auth/me` lists
+    /// `ZN_COMPANIES_INLINE` companies.
+    pub auth: AuthConfig,
+    /// Module logic (`zn_runtime::PoolConfig`, defaults elsewhere): `ZN_LOGIC_QUEUE_PER_TENANT`
+    /// (256, 1 to the thread queue of 1,024), the calls of one tenant waiting per engine thread
+    /// (one more is `ZN-L610`); `ZN_LOGIC_DEADLINE_MS` (10,000, 1 to 3,600,000), the longest a
+    /// call takes from submission to answer, queue included (then `ZN-L609`).
+    pub logic: PoolConfig,
     /// `Idempotency-Key` (docs/decisions.md 3 "Request keys"): `ZN_IDEMPOTENCY_TTL_S` (86,400, 60
     /// to 604,800: how long a key replays), `ZN_IDEMPOTENCY_KEY_MAX` (128, 16 to 255 bytes),
     /// `ZN_IDEMPOTENCY_ANSWER_BYTES` (65,536, 1,024 to 1,048,576: most bytes of a stored answer)
@@ -177,6 +194,8 @@ impl fmt::Debug for Config {
             .field("lock_cap", &self.lock_cap)
             .field("reads", &self.reads)
             .field("across_role", &self.across_role)
+            .field("auth", &self.auth)
+            .field("logic", &self.logic)
             .field("idempotency", &self.idempotency)
             .finish()
     }
@@ -262,6 +281,7 @@ impl Config {
             number(&get, "ZN_JOBS_WRITERS", 2, 1, 64)?,
             "ZN_JOBS_WRITERS",
         )?;
+        let reads = read_settings(&get)?;
         let (jobs_effects, jobs_effects_per_tenant) = jobs_effects(&get)?;
         Ok(Self {
             scanners,
@@ -288,7 +308,9 @@ impl Config {
             jobs_effects_per_tenant,
             answer_cells: answer_cells(&get)?,
             lock_cap: lock_cap(&get)?,
-            reads: read_settings(&get)?,
+            auth: auth_settings(&get, &reads)?,
+            logic: logic_settings(&get)?,
+            reads,
             idempotency: idempotency(&get)?,
             across_role,
             listen,
@@ -518,6 +540,93 @@ fn lock_cap(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
         MAX_LOCK_CAP_SETTING,
     )?;
     u32::try_from(n).map_err(|_| err("ZN_LOCK_CAP", "too large"))
+}
+
+/// A count of bytes or items as a setting's bound.
+fn wide(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// `ZN_AUTH_CACHE_BYTES`, `ZN_AUTH_CACHE_TENANT_BYTES`, `ZN_AUTH_CACHE_TENANT_ENTRIES`,
+/// `ZN_AUTH_HASH_PER_TENANT` and `ZN_AUTH_TOUCH_PERCENT` over the defaults of [`AuthConfig`]; `/auth/me` lists as many companies
+/// as `$ctx companies` binds inline.
+fn auth_settings(
+    get: &impl Fn(&str) -> Option<String>,
+    reads: &Reads,
+) -> Result<AuthConfig, ConfigError> {
+    let d = AuthConfig::default();
+    let bytes = usize_of(
+        number(
+            get,
+            "ZN_AUTH_CACHE_BYTES",
+            wide(d.principal_cache_bytes),
+            1 << 20,
+            1 << 36,
+        )?,
+        "ZN_AUTH_CACHE_BYTES",
+    )?;
+    let tenant_bytes = usize_of(
+        number(
+            get,
+            "ZN_AUTH_CACHE_TENANT_BYTES",
+            wide(d.principal_cache_tenant_bytes.min(bytes)),
+            1 << 16,
+            wide(bytes),
+        )?,
+        "ZN_AUTH_CACHE_TENANT_BYTES",
+    )?;
+    let tenant_entries = usize_of(
+        number(
+            get,
+            "ZN_AUTH_CACHE_TENANT_ENTRIES",
+            wide(d.principal_cache_tenant_capacity),
+            1,
+            wide(d.principal_cache_capacity),
+        )?,
+        "ZN_AUTH_CACHE_TENANT_ENTRIES",
+    )?;
+    let hash_per_tenant = usize_of(
+        number(
+            get,
+            "ZN_AUTH_HASH_PER_TENANT",
+            wide(d.hash_per_tenant),
+            1,
+            wide(d.hash_concurrency),
+        )?,
+        "ZN_AUTH_HASH_PER_TENANT",
+    )?;
+    let touch_percent = u32::try_from(number(get, "ZN_AUTH_TOUCH_PERCENT", 10, 1, 50)?)
+        .map_err(|_| err("ZN_AUTH_TOUCH_PERCENT", "too large"))?;
+    Ok(AuthConfig {
+        principal_cache_bytes: bytes,
+        principal_cache_tenant_bytes: tenant_bytes,
+        principal_cache_tenant_capacity: tenant_entries,
+        hash_per_tenant,
+        touch_percent,
+        me_companies: reads.companies_inline,
+        ..d
+    })
+}
+
+/// `ZN_LOGIC_QUEUE_PER_TENANT` and `ZN_LOGIC_DEADLINE_MS` over the defaults of [`PoolConfig`].
+fn logic_settings(get: &impl Fn(&str) -> Option<String>) -> Result<PoolConfig, ConfigError> {
+    let d = PoolConfig::default();
+    let queue_per_tenant = usize_of(
+        number(
+            get,
+            "ZN_LOGIC_QUEUE_PER_TENANT",
+            wide(d.queue_per_tenant),
+            1,
+            wide(d.queue),
+        )?,
+        "ZN_LOGIC_QUEUE_PER_TENANT",
+    )?;
+    let deadline = number(get, "ZN_LOGIC_DEADLINE_MS", 10_000, 1, MAX_TIMEOUT_MS)?;
+    Ok(PoolConfig {
+        queue_per_tenant,
+        call_deadline: Duration::from_millis(deadline),
+        ..d
+    })
 }
 
 /// `ZN_JOBS_EFFECTS` (1 to [`zn_jobs::MAX_EFFECTS`], [`zn_jobs::DEFAULT_EFFECTS`] by default) and
@@ -988,6 +1097,110 @@ mod tests {
             assert!(
                 got.as_ref().is_err_and(|e| e.contains("ZN_LOCK_CAP")),
                 "{refused}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_and_logic_settings_are_read_at_their_limits() {
+        let read = |vars: &[(&'static str, &'static str)]| {
+            with(vars).map_err(|e| e.to_string()).map(|c| {
+                (
+                    c.auth.principal_cache_bytes,
+                    c.auth.principal_cache_tenant_bytes,
+                    c.auth.touch_percent,
+                    c.auth.me_companies,
+                    c.logic.queue_per_tenant,
+                    c.logic.call_deadline,
+                    c.auth.principal_cache_tenant_capacity,
+                )
+            })
+        };
+        let defaults = read(&[]);
+        assert_eq!(
+            defaults,
+            Ok((
+                256 << 20,
+                32 << 20,
+                10,
+                1_000,
+                256,
+                Duration::from_secs(10),
+                12_500
+            ))
+        );
+        let c = with(&[]).map_err(|e| e.to_string());
+        let Ok(c) = c else {
+            panic!("{c:?}");
+        };
+        assert_eq!(c.auth.validate(), Ok(()));
+        assert_eq!(c.logic.validate(), Ok(()));
+        assert_eq!(
+            c.auth.hash_per_tenant,
+            AuthConfig::default().hash_per_tenant
+        );
+        // At each limit.
+        let low = read(&[
+            ("ZN_AUTH_CACHE_BYTES", "1048576"),
+            ("ZN_AUTH_CACHE_TENANT_BYTES", "65536"),
+            ("ZN_AUTH_TOUCH_PERCENT", "1"),
+            ("ZN_COMPANIES_INLINE", "0"),
+            ("ZN_LOGIC_QUEUE_PER_TENANT", "1"),
+            ("ZN_LOGIC_DEADLINE_MS", "1"),
+            ("ZN_AUTH_CACHE_TENANT_ENTRIES", "1"),
+        ]);
+        assert_eq!(
+            low,
+            Ok((1 << 20, 1 << 16, 1, 0, 1, Duration::from_millis(1), 1))
+        );
+        // A small cache makes its tenant budget the whole cache by default.
+        let small = read(&[("ZN_AUTH_CACHE_BYTES", "1048576")]).map(|r| r.1);
+        assert_eq!(small, Ok(1 << 20));
+        let high = read(&[
+            ("ZN_AUTH_CACHE_BYTES", "68719476736"),
+            ("ZN_AUTH_CACHE_TENANT_BYTES", "68719476736"),
+            ("ZN_AUTH_TOUCH_PERCENT", "50"),
+            ("ZN_LOGIC_QUEUE_PER_TENANT", "1024"),
+            ("ZN_LOGIC_DEADLINE_MS", "3600000"),
+            ("ZN_AUTH_CACHE_TENANT_ENTRIES", "100000"),
+        ]);
+        assert_eq!(
+            high,
+            Ok((
+                1 << 36,
+                1 << 36,
+                50,
+                1_000,
+                1_024,
+                Duration::from_secs(3600),
+                100_000
+            ))
+        );
+        let per_tenant = AuthConfig::default().hash_concurrency.to_string();
+        let all = with(&[("ZN_AUTH_HASH_PER_TENANT", per_tenant.as_str())]);
+        assert!(all.is_ok_and(|c| c.auth.validate().is_ok()));
+        // One past each limit.
+        let over = (AuthConfig::default().hash_concurrency + 1).to_string();
+        for (var, value) in [
+            ("ZN_AUTH_CACHE_BYTES", "1048575"),
+            ("ZN_AUTH_CACHE_BYTES", "68719476737"),
+            ("ZN_AUTH_CACHE_TENANT_BYTES", "65535"),
+            ("ZN_AUTH_CACHE_TENANT_BYTES", "268435457"),
+            ("ZN_AUTH_HASH_PER_TENANT", "0"),
+            ("ZN_AUTH_HASH_PER_TENANT", over.as_str()),
+            ("ZN_AUTH_TOUCH_PERCENT", "0"),
+            ("ZN_AUTH_TOUCH_PERCENT", "51"),
+            ("ZN_LOGIC_QUEUE_PER_TENANT", "0"),
+            ("ZN_LOGIC_QUEUE_PER_TENANT", "1025"),
+            ("ZN_LOGIC_DEADLINE_MS", "0"),
+            ("ZN_LOGIC_DEADLINE_MS", "3600001"),
+            ("ZN_AUTH_CACHE_TENANT_ENTRIES", "0"),
+            ("ZN_AUTH_CACHE_TENANT_ENTRIES", "100001"),
+        ] {
+            let got = with(&[(var, value)]).map(|_| ());
+            assert!(
+                got.as_ref().is_err_and(|e| e.var == var),
+                "{var}={value}: {got:?}"
             );
         }
     }

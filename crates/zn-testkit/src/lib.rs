@@ -34,6 +34,9 @@
 //! - [`measure`]`(future)` and [`Budget::check`]: the statements, syncs and round trips a future sends
 //!   to Postgres, for the round-trip budget tests (CLAUDE.md rule 17; zn-sql's `meter` feature, which
 //!   only this crate enables).
+//! - [`fairness::fairness`]`(flood, workers, ready, within, probe, probes)`: one tenant's probes
+//!   while another floods the same resource, once the flood presses it, for the fair-share tests
+//!   (rule 18). It times nothing: each probe asserts its own admission (decisions 12).
 //!
 //! # How it works
 //!
@@ -57,6 +60,7 @@
 //! (`znova`), `ZN_TEST_PG_APP` (`zn_app`), matching `dev/compose.yaml` and CI.
 
 mod budget;
+pub mod fairness;
 mod sweep;
 
 use std::collections::HashSet;

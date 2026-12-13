@@ -79,7 +79,9 @@ fn an_example_user_signs_in_and_reads_records() -> Result {
         assert_eq!(
             me,
             json!({ "tenant": s.acme.0, "user": 3, "roles": ["sales:manager"], "company": 1,
-                    "companies": [1], "tz": "Asia/Tokyo" })
+                    "companies": [1], "companies_count": 1, "companies_more": false,
+                    "companies_after": null,
+                    "tz": "Asia/Tokyo" })
         );
         // Mia manages users: she sets Alice's and Bob's passwords; the login comes from the record.
         for (id, who) in [(1, "alice"), (2, "bob")] {
@@ -385,7 +387,22 @@ async fn five_thousand_companies(inline: Option<usize>) -> Result {
         .map_err(|e| e.to_string())?;
     let (status, _, me) = call(&s, Method::GET, ME, Some(&alice), None).await?;
     assert_eq!(status, StatusCode::OK, "{me}");
-    assert_eq!(me["companies"].as_array().map(Vec::len), Some(5001));
+    // `/auth/me` lists the first 1,000 (`me_companies`) and says there are more; the rest are read
+    // through a search of the company model.
+    assert_eq!(me["companies"].as_array().map(Vec::len), Some(1_000));
+    assert_eq!(
+        (&me["companies_count"], &me["companies_more"]),
+        (&json!(5001), &json!(true))
+    );
+    // The keyset cursor for the rest is the last id listed, the highest of the page.
+    let listed: Vec<i64> = me["companies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Json::as_i64)
+        .collect();
+    assert!(listed.windows(2).all(|w| w[0] < w[1]), "lowest first");
+    assert_eq!(me["companies_after"].as_i64(), listed.last().copied());
     let count = |filter: Json| {
         let (s, alice) = (&s, alice.clone());
         async move {

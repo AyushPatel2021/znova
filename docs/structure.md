@@ -120,9 +120,11 @@ znova/
                                   row in one statement, `render/collisions.rs`), live in
                                   `tests/request_key.rs`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
-    zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`
+    zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`; the pool's caller deadline, abandoned-call skip and per-tenant queue share (`pool.rs` on `zn-fair`, scripted-engine tests in `pool/tests.rs`)
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the
-                                  round-trip budget tests (dev-dependency only)
+                                  round-trip budget tests, `fairness` (probes that assert their own
+                                  admission while another tenant floods a shared resource; times
+                                  nothing) (dev-dependency only)
     zn-install/                 ● module install/upgrade executor: modules from `ZN_MODULE_PATH`, bundle
                                   checks (SHA-256, trial load, exports), the schema plan applied once per
                                   database (`zn_schema_release`, `zn_flag`), per tenant role records,
@@ -181,8 +183,11 @@ znova/
     zn-auth/                    ● Principal, passwords (Argon2id), sessions, lockout per client network
                                   plus backstop, sign-in limiter, `zn_credential`/`zn_session`/
                                   `zn_login_failure` migrations, `http` (the only module with
-                                  axum: login/logout/me routes, `protect`, Fetch Metadata check); later
-                                  passkeys, OAuth 2.1 server, API keys
+                                  axum: login/logout/me routes, `protect`, Fetch Metadata check), the
+                                  principal cache (`cache.rs`: a shard per tenant, byte budgets; unit
+                                  tests in `cache/tests.rs`), the hash pool's per-tenant share on
+                                  `zn-fair` (`password.rs`; `tests/fairness.rs`); later passkeys,
+                                  OAuth 2.1 server, API keys
     zn-mail/  zn-files/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/  zn-ai/   ○
 
   packages/                     TypeScript

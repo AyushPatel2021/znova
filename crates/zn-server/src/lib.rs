@@ -286,7 +286,8 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     startup::check_pool(&install_db, &config.app_role).await?;
     let installed = startup::install(&config, &control, &install_db).await?;
     drop(install_db);
-    let (registry, runtime) = compile_logic(installed.registry, installed.bundles).await?;
+    let (registry, runtime) =
+        compile_logic(config.logic, installed.registry, installed.bundles).await?;
     let state = AppState::with_logic(
         db.clone(),
         control,
@@ -298,7 +299,7 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     // Before anything reads it: the defaults would be fixed by the first request otherwise.
     state.set_reads(config.reads);
     state.set_idempotency(config.idempotency);
-    let auth_config = AuthConfig::default();
+    let auth_config = config.auth.clone();
     // Built before the listener binds, so a worker that cannot start (`ZN-H440`) refuses to serve.
     let worker = if config.jobs {
         Some(job_worker(&config, &state, auth_config.clone()).await?)
@@ -345,11 +346,12 @@ async fn job_worker(
 
 /// Compiles every installed module's logic once, off the async reactor.
 async fn compile_logic(
+    pool: zn_runtime::PoolConfig,
     registry: Registry,
     bundles: std::collections::HashMap<String, String>,
 ) -> Result<(Registry, std::sync::Arc<zn_logic::Runtime>), StartError> {
     tokio::task::spawn_blocking(move || {
-        zn_logic::Runtime::new(zn_runtime::PoolConfig::default(), &registry, &bundles)
+        zn_logic::Runtime::new(pool, &registry, &bundles)
             .map(|r| (registry, std::sync::Arc::new(r)))
             .map_err(|e| StartError::Logic(e.to_string()))
     })

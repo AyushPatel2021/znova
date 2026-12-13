@@ -4,7 +4,12 @@
 //! the request extensions; this module reads them and puts a [`Principal`] there for the handlers.
 //!
 //! - [`Auth::routes`]: `POST /login` (`{"login", "password"}` as JSON, sets the session cookie),
-//!   `POST /logout` (ends the session, clears the cookie, always `204`), `GET /me` (the principal).
+//!   `POST /logout` (ends the session, clears the cookie, always `204`), `GET /me` (the principal,
+//!   its companies, lowest id first, listed up to [`crate::AuthConfig::me_companies`] with their
+//!   count, whether the list goes on and `companies_after`, the last id listed when it does (else
+//!   `null`); the client reads the rest by keyset through a search of the company model with
+//!   `id > companies_after` and `id in $ctx companies`, sorted by `id`, so the pages join without a
+//!   gap or an overlap and no answer grows with a user's companies, CLAUDE.md rule 18).
 //!   The server nests them under `/api/v1/auth` (`zn_server::with_auth`).
 //! - [`Auth::protect`]: wraps every route of a router; requests without a live session get `401`.
 //!
@@ -49,7 +54,11 @@ pub struct ClientIp(pub IpAddr);
 impl<S: PrincipalSource> Auth<S> {
     /// `POST /login`, `POST /logout` and `GET /me` (the last behind [`Auth::protect`]).
     pub fn routes(&self) -> Router {
-        let me = self.protect(Router::new().route("/me", get(me)));
+        let inline = self.config().me_companies;
+        let me = self.protect(Router::new().route(
+            "/me",
+            get(move |req: Request| async move { me(&req, inline) }),
+        ));
         Router::new()
             .route("/login", post(login::<S>))
             .route("/logout", post(logout::<S>))
@@ -280,22 +289,28 @@ async fn logout<S: PrincipalSource>(State(auth): State<Auth<S>>, req: Request) -
     }
 }
 
-/// The principal as JSON.
+/// The principal as JSON. `companies` is ascending (the principal source reads them lowest first),
+/// so `companies_after` is a keyset cursor for the rest.
 #[must_use]
-pub fn principal_json(p: &Principal) -> Value {
+pub fn principal_json(p: &Principal, inline: usize) -> Value {
+    let listed = p.companies.get(..inline).unwrap_or(&p.companies);
+    let more = listed.len() < p.companies.len();
     json!({
         "tenant": p.tenant.0,
         "user": p.user,
         "roles": p.roles,
         "company": p.company,
-        "companies": p.companies,
+        "companies": listed,
+        "companies_count": p.companies.len(),
+        "companies_more": more,
+        "companies_after": if more { listed.last().copied() } else { None },
         "tz": p.tz,
     })
 }
 
-async fn me(req: Request) -> Response {
+fn me(req: &Request, inline: usize) -> Response {
     match req.extensions().get::<Principal>() {
-        Some(p) => json_response(StatusCode::OK, &principal_json(p)),
+        Some(p) => json_response(StatusCode::OK, &principal_json(p, inline)),
         None => error_response(&AuthError::NotSignedIn),
     }
 }

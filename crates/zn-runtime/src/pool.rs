@@ -10,6 +10,19 @@
 //! [`PoolConfig::max_per_thread`] (least recently used goes first), and a runtime that hit a limit is
 //! never reused. Each thread queues at most [`PoolConfig::queue`] calls and refuses more as busy. A panic
 //! while running a call drops that thread's runtimes and fails the call; the thread lives on.
+//!
+//! Every call carries its caller's deadline (docs/decisions.md 2.1 "Pool"; audit 2.3, 3.4):
+//!
+//! - A deadline already past at submission is refused at once (`logic.late`, `ZN-L611`).
+//! - One tenant holds at most [`PoolConfig::queue_per_tenant`] of a thread's queue (a
+//!   [`zn_fair::Fair`] per thread, tried without waiting): one more is `logic.tenant_busy`
+//!   (`ZN-L610`) at once, while other tenants' calls still queue.
+//! - When the thread takes a call off its queue, a call whose caller is gone ([`Reply::closed`]) is
+//!   dropped without running and without an answer, and a call whose deadline passed while it waited
+//!   is answered `logic.expired` (`ZN-L609`) without running. Neither is a call: it costs no runtime.
+//! - A call that runs gets the CPU deadline `min(its own, deadline - now)`.
+//!
+//! [`Pool::stats`] counts each outcome (rule 20).
 
 mod config;
 #[cfg(test)]
@@ -18,6 +31,7 @@ mod tests;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
@@ -25,9 +39,15 @@ use std::time::{Duration, Instant};
 
 pub use config::PoolConfig;
 
+use zn_fair::{Busy, Fair, Share};
+
 use crate::call::{Call, Output};
 use crate::engine::{Bytecode, LogicEngine, LogicInstance, Source};
 use crate::error::{LogicCode, LogicError};
+
+/// How long past a call's deadline [`Pool::call`] still waits for its answer: a running call is cut
+/// at its deadline, and the engine notices the interrupt within this.
+pub const ANSWER_GRACE: Duration = Duration::from_secs(1);
 
 /// Which runtime a call needs: a module's logic for one tenant.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -46,15 +66,74 @@ impl ModuleKey {
     }
 }
 
-type Reply = Box<dyn FnOnce(Result<Output, LogicError>) + Send>;
+/// Where a call's result goes. Any `FnOnce(Result<Output, LogicError>) + Send + 'static` is one
+/// whose caller never goes away; an async caller implements it over its channel, so that a call
+/// whose caller has gone is never run ([`Reply::closed`]).
+pub trait Reply: Send + 'static {
+    /// Delivers the result; runs on the engine thread, or on the submitting thread when the call is
+    /// refused at once.
+    fn send(self: Box<Self>, result: Result<Output, LogicError>);
+
+    /// `true` once nobody waits for the result (the request was dropped); such a call is skipped.
+    fn closed(&self) -> bool {
+        false
+    }
+}
+
+impl<F> Reply for F
+where
+    F: FnOnce(Result<Output, LogicError>) + Send + 'static,
+{
+    fn send(self: Box<Self>, result: Result<Output, LogicError>) {
+        (*self)(result);
+    }
+}
 
 enum Job {
     Call {
         key: ModuleKey,
         call: Call,
-        reply: Reply,
+        deadline: Instant,
+        reply: Box<dyn Reply>,
+        /// The call's place in its tenant's share of the queue, given back when the thread takes
+        /// it off the queue.
+        queued: Share<i64>,
     },
     Count(mpsc::Sender<usize>),
+}
+
+/// What the pool did with the calls submitted to it (rule 20): counts since start, and the calls
+/// waiting now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolStats {
+    /// Calls waiting in every thread's queue now.
+    pub queued: u64,
+    /// Calls that ran (whatever their result).
+    pub ran: u64,
+    /// Calls dropped unrun because their caller had gone.
+    pub abandoned: u64,
+    /// Calls answered `logic.expired`: the deadline passed while they waited.
+    pub expired: u64,
+    /// Calls refused `logic.late`: the deadline had passed at submission.
+    pub late: u64,
+    /// Calls refused `logic.tenant_busy`: the tenant's share of the thread's queue was full.
+    pub tenant_busy: u64,
+    /// Calls refused `logic.unavailable` because the thread's queue was full.
+    pub busy: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    ran: AtomicU64,
+    abandoned: AtomicU64,
+    expired: AtomicU64,
+    late: AtomicU64,
+    tenant_busy: AtomicU64,
+    busy: AtomicU64,
+}
+
+fn bump(counter: &AtomicU64) {
+    counter.fetch_add(1, Ordering::Relaxed);
 }
 
 struct Registered {
@@ -66,12 +145,15 @@ struct Shared<E> {
     engine: E,
     config: PoolConfig,
     modules: RwLock<HashMap<ModuleKey, Arc<Registered>>>,
+    counters: Counters,
 }
 
 /// Engine threads and the installed modules.
 pub struct Pool<E: LogicEngine> {
     shared: Arc<Shared<E>>,
     senders: Vec<SyncSender<Job>>,
+    /// Per thread: its queue's places, a tenant at most `queue_per_tenant` of them.
+    queues: Vec<Fair<i64>>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -87,14 +169,23 @@ impl<E: LogicEngine> Pool<E> {
             engine,
             config,
             modules: RwLock::new(HashMap::new()),
+            counters: Counters::default(),
         });
         let mut pool = Self {
             shared,
             senders: Vec::new(),
+            queues: Vec::new(),
             handles: Vec::new(),
         };
+        let places = u32::try_from(config.queue)
+            .map_err(|_| LogicError::input("pool config: queue must fit in 32 bits"))?;
+        let per_tenant = u32::try_from(config.queue_per_tenant)
+            .map_err(|_| LogicError::input("pool config: queue_per_tenant out of range"))?;
         for i in 0..config.threads {
-            let (tx, rx) = mpsc::sync_channel(config.queue);
+            let queue = Fair::new(places, per_tenant)
+                .map_err(|e| LogicError::input(format!("pool config: {e}")))?;
+            // One place more than the calls it queues, for the count job of `loaded`.
+            let (tx, rx) = mpsc::sync_channel(config.queue.saturating_add(1));
             let shared = Arc::clone(&pool.shared);
             let handle = std::thread::Builder::new()
                 .name(format!("zn-logic-{i}"))
@@ -102,6 +193,7 @@ impl<E: LogicEngine> Pool<E> {
                 .spawn(move || worker(&shared, &rx))
                 .map_err(|e| unavailable(&format!("cannot start an engine thread: {e}")))?;
             pool.senders.push(tx);
+            pool.queues.push(queue);
             pool.handles.push(handle);
         }
         Ok(pool)
@@ -170,44 +262,70 @@ impl<E: LogicEngine> Pool<E> {
         Ok(modules.get(key).map(|r| r.version.clone()))
     }
 
-    /// Queues a call on the module's engine thread; `reply` runs there with the result (or here at once
-    /// when the thread is busy or gone). For async callers: send the result through a oneshot channel
-    /// from `reply`.
-    pub fn submit(
-        &self,
-        key: ModuleKey,
-        call: Call,
-        reply: impl FnOnce(Result<Output, LogicError>) + Send + 'static,
-    ) {
+    /// Queues a call on the module's engine thread, to finish by `deadline`; `reply` runs there with
+    /// the result (or here at once when the deadline has passed, the tenant's share of the queue is
+    /// full, or the thread is busy or gone). For async callers: implement [`Reply`] over a oneshot
+    /// channel, so a call whose caller has gone is skipped.
+    pub fn submit(&self, key: ModuleKey, call: Call, deadline: Instant, reply: impl Reply) {
+        let reply: Box<dyn Reply> = Box::new(reply);
+        let counters = &self.shared.counters;
+        if Instant::now() >= deadline {
+            bump(&counters.late);
+            return reply.send(Err(late()));
+        }
         let thread = self.thread_of(&key);
+        let (Some(tx), Some(queue)) = (self.senders.get(thread), self.queues.get(thread)) else {
+            return reply.send(Err(gone()));
+        };
+        let queued = match queue.try_acquire(&key.tenant, 1) {
+            Ok(share) => share,
+            Err(Busy::Key) => {
+                bump(&counters.tenant_busy);
+                return reply.send(Err(tenant_busy()));
+            }
+            Err(Busy::Total) => {
+                bump(&counters.busy);
+                return reply.send(Err(busy()));
+            }
+        };
         let job = Job::Call {
             key,
             call,
-            reply: Box::new(reply),
-        };
-        let Some(tx) = self.senders.get(thread) else {
-            return;
+            deadline,
+            reply,
+            queued,
         };
         // Only a `Job::Call` was sent, so only it can come back.
         match tx.try_send(job) {
-            Err(TrySendError::Full(Job::Call { reply, .. })) => reply(Err(busy())),
-            Err(TrySendError::Disconnected(Job::Call { reply, .. })) => reply(Err(gone())),
+            Err(TrySendError::Full(Job::Call { reply, .. })) => {
+                bump(&counters.busy);
+                reply.send(Err(busy()));
+            }
+            Err(TrySendError::Disconnected(Job::Call { reply, .. })) => reply.send(Err(gone())),
             Ok(()) | Err(_) => {}
         }
     }
 
-    /// Runs a call and waits for it. Never call this from an async reactor thread; use
-    /// [`Pool::submit`] there.
+    /// Runs a call and waits for it, at most [`PoolConfig::call_deadline`] plus [`ANSWER_GRACE`] (a
+    /// running call is cut at its deadline; the grace covers the engine noticing). Never call this
+    /// from an async reactor thread; use [`Pool::submit`] there.
     ///
     /// # Errors
-    /// The call's [`LogicError`], or `logic.unavailable` when the engine thread is busy or gone.
+    /// The call's [`LogicError`], `logic.unavailable` when the engine thread is busy or gone,
+    /// `logic.tenant_busy` or `logic.expired`.
     pub fn call(&self, key: ModuleKey, call: Call) -> Result<Output, LogicError> {
         let (tx, rx) = mpsc::sync_channel(1);
-        self.submit(key, call, move |result| {
+        let deadline = Instant::now() + self.shared.config.call_deadline;
+        self.submit(key, call, deadline, move |result| {
             // The receiver waits below; a failed send means it is gone, so the result has no reader.
             let _ = tx.send(result);
         });
-        rx.recv().unwrap_or_else(|_| Err(gone()))
+        let waited = deadline.saturating_duration_since(Instant::now()) + ANSWER_GRACE;
+        match rx.recv_timeout(waited) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => Err(expired()),
+            Err(RecvTimeoutError::Disconnected) => Err(gone()),
+        }
     }
 
     /// Runtimes alive across all engine threads.
@@ -225,6 +343,32 @@ impl<E: LogicEngine> Pool<E> {
             total += count_rx.recv().map_err(|_| gone())?;
         }
         Ok(total)
+    }
+
+    /// The configuration the pool runs with.
+    #[must_use]
+    pub fn config(&self) -> &PoolConfig {
+        &self.shared.config
+    }
+
+    /// What the pool did with its calls, and the calls waiting now.
+    #[must_use]
+    pub fn stats(&self) -> PoolStats {
+        let c = &self.shared.counters;
+        let load = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        PoolStats {
+            queued: self
+                .queues
+                .iter()
+                .map(|q| u64::from(q.stats().in_use))
+                .sum(),
+            ran: load(&c.ran),
+            abandoned: load(&c.abandoned),
+            expired: load(&c.expired),
+            late: load(&c.late),
+            tenant_busy: load(&c.tenant_busy),
+            busy: load(&c.busy),
+        }
     }
 
     fn thread_of(&self, key: &ModuleKey) -> usize {
@@ -259,16 +403,40 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, rx: &Receiver<Job>) {
     let tick = (shared.config.idle / 4).clamp(Duration::from_millis(5), Duration::from_secs(60));
     loop {
         match rx.recv_timeout(tick) {
-            Ok(Job::Call { key, call, reply }) => {
-                let result =
-                    catch_unwind(AssertUnwindSafe(|| run(shared, &mut slots, &key, &call)))
-                        .unwrap_or_else(|_| {
-                            // A runtime may be half-updated after a panic; start this thread afresh.
-                            slots.clear();
-                            Err(unavailable("the engine thread recovered from a panic"))
-                        });
-                // A panicking reply is the caller's bug; it must not take the engine thread down.
-                let _ = catch_unwind(AssertUnwindSafe(|| reply(result)));
+            Ok(Job::Call {
+                key,
+                mut call,
+                deadline,
+                reply,
+                queued,
+            }) => {
+                // Off the queue: the place goes back to the tenant's share.
+                drop(queued);
+                let counters = &shared.counters;
+                // A panicking check is the caller's bug too: its call is treated as abandoned.
+                let closed = catch_unwind(AssertUnwindSafe(|| reply.closed())).unwrap_or(true);
+                if closed {
+                    // Nobody waits for it: never run, never answered.
+                    bump(&counters.abandoned);
+                } else {
+                    let now = Instant::now();
+                    let result = if now >= deadline {
+                        bump(&counters.expired);
+                        Err(expired())
+                    } else {
+                        let own = shared.config.limits.effective_cpu(call.cpu);
+                        call.cpu = Some(own.min(deadline - now));
+                        bump(&counters.ran);
+                        catch_unwind(AssertUnwindSafe(|| run(shared, &mut slots, &key, &call)))
+                            .unwrap_or_else(|_| {
+                                // A runtime may be half-updated after a panic; start afresh.
+                                slots.clear();
+                                Err(unavailable("the engine thread recovered from a panic"))
+                            })
+                    };
+                    // A panicking reply is the caller's bug; it must not take the thread down.
+                    let _ = catch_unwind(AssertUnwindSafe(|| reply.send(result)));
+                }
             }
             Ok(Job::Count(tx)) => {
                 // The asker may have given up; then the count has no reader.
@@ -352,6 +520,27 @@ fn busy() -> LogicError {
 
 fn gone() -> LogicError {
     unavailable("the engine thread is gone")
+}
+
+fn late() -> LogicError {
+    LogicError::new(
+        LogicCode::Late,
+        "the call's deadline had passed when it was submitted",
+    )
+}
+
+fn tenant_busy() -> LogicError {
+    LogicError::new(
+        LogicCode::TenantBusy,
+        "the tenant's calls queued on this engine thread are at their cap",
+    )
+}
+
+fn expired() -> LogicError {
+    LogicError::new(
+        LogicCode::Expired,
+        "the call's deadline passed while it waited for its engine thread",
+    )
 }
 
 fn poisoned_lock() -> LogicError {

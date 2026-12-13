@@ -1919,6 +1919,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tower",
+ "zn-fair",
  "zn-sql",
  "zn-testkit",
 ]
@@ -2022,6 +2023,7 @@ version = "0.1.0"
 dependencies = [
  "rquickjs",
  "serde_json",
+ "zn-fair",
 ]
 
 [[package]]
@@ -2075,5 +2077,6 @@ dependencies = [
 name = "zn-testkit"
 version = "0.1.0"
 dependencies = [
+ "tokio",
  "zn-sql",
 ]

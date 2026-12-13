@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use zn_sql::Db;
 use zn_sql::query::TenantId;
 
-use crate::cache::Cache;
+use crate::cache::{Bounds, Cache, CacheStats};
 use crate::config::AuthConfig;
 use crate::error::{AuthError, LoginRule};
 use crate::limiter::Limiter;
@@ -103,17 +103,25 @@ impl<S: PrincipalSource> Auth<S> {
     /// cannot be drawn).
     pub fn new(db: Db, source: S, config: AuthConfig) -> Result<Self, AuthError> {
         config.validate()?;
-        let hasher = Hasher::new(config.hash, config.hash_concurrency, config.hash_wait)?;
+        let hasher = Hasher::new(
+            config.hash,
+            config.hash_concurrency,
+            config.hash_per_tenant,
+            config.hash_wait,
+        )?;
         let limiter = Limiter::new(
             config.per_login,
             config.per_network,
             config.limiter_capacity,
         )?;
         let names = Names::new().map_err(|_| AuthError::Config("table names"))?;
-        let cache = Cache::new(
-            time::span(config.principal_cache_ttl),
-            config.principal_cache_capacity,
-        );
+        let cache = Cache::new(Bounds {
+            ttl: time::span(config.principal_cache_ttl),
+            capacity: config.principal_cache_capacity,
+            bytes: config.principal_cache_bytes,
+            tenant_bytes: config.principal_cache_tenant_bytes,
+            tenant_capacity: config.principal_cache_tenant_capacity,
+        });
         Ok(Self {
             inner: Arc::new(Inner {
                 db,
@@ -162,9 +170,10 @@ impl<S: PrincipalSource> Auth<S> {
         Ok(Some(principal))
     }
 
-    /// The caller behind a session token, moving the session's expiry when it was last seen more
-    /// than `touch_every` ago. A session read less than `principal_cache_ttl` ago is answered from
-    /// memory without a database round trip, unless it is due a touch ([`crate::cache`]).
+    /// The caller behind a session token, moving the session's expiry when it was last written more
+    /// than [`AuthConfig::touch_every`] ago (`touch_percent` of the idle window). A session read
+    /// less than `principal_cache_ttl` ago is answered from memory without a database round trip,
+    /// unless it is due a touch ([`crate::cache`]); between touches nothing is written.
     ///
     /// # Errors
     /// `ZN-A502` when the token is malformed, unknown, expired or revoked, or its user no longer
@@ -190,10 +199,8 @@ impl<S: PrincipalSource> Auth<S> {
         let i = &*self.inner;
         let now = time::micros(at);
         let sha = token::presented(token).ok_or(AuthError::NotSignedIn)?;
-        let touch_every = time::span(i.config.touch_every);
-        if let Some((session, principal)) = i.cache.get(tenant, &sha, now)
-            && now.saturating_sub(session.last_seen) < touch_every
-        {
+        let touch_every = time::span(i.config.touch_every());
+        if let Some((_, principal)) = i.cache.get(tenant, &sha, now, touch_every) {
             return Ok(principal);
         }
         let generation = i.cache.generation();
@@ -240,7 +247,7 @@ impl<S: PrincipalSource> Auth<S> {
         };
         match ended {
             // A session ended, or may have: a request that read it meanwhile cannot store it back.
-            Ok(true) | Err(_) => i.cache.forget_token(tenant, &sha),
+            Ok(true) | Err(_) => i.cache.forget_token(tenant, &sha, now),
             // Nothing ended here: unknown, expired, or ended by someone else, who forgot it.
             Ok(false) => i.cache.drop_token(tenant, &sha),
         }
@@ -264,10 +271,10 @@ impl<S: PrincipalSource> Auth<S> {
         let i = &*self.inner;
         let login = normalize_login(login)?;
         password::check_new(password, second_factor)?;
-        let hash = i.hasher.hash(password).await?;
+        let hash = i.hasher.hash(tenant, password).await?;
         let now = time::micros(SystemTime::now());
         let set = store::set_password(&i.db, &i.names, tenant, user, &login, hash, now).await;
-        i.cache.forget_user(tenant, user);
+        i.cache.forget_user(tenant, user, now);
         set
     }
 
@@ -280,7 +287,7 @@ impl<S: PrincipalSource> Auth<S> {
         let i = &*self.inner;
         let now = time::micros(SystemTime::now());
         let revoked = store::revoke_sessions(&i.db, &i.names, tenant, user, now).await;
-        i.cache.forget_user(tenant, user);
+        i.cache.forget_user(tenant, user, now);
         revoked
     }
 
@@ -289,7 +296,21 @@ impl<S: PrincipalSource> Auth<S> {
     /// deactivated, roles or companies changed); other processes see such a change within
     /// `principal_cache_ttl`.
     pub fn forget_principals(&self, tenant: TenantId) {
-        self.inner.cache.forget_tenant(tenant);
+        let now = time::micros(SystemTime::now());
+        self.inner.cache.forget_tenant(tenant, now);
+    }
+
+    /// What the principal cache holds and did: entries, bytes, shards, hits, misses, discarded and
+    /// refused puts, evictions (rule 20).
+    #[must_use]
+    pub fn cache_stats(&self) -> CacheStats {
+        self.inner.cache.stats()
+    }
+
+    /// The password-hashing slots: in use, waiters, refusals per bound (rule 20).
+    #[must_use]
+    pub fn hash_stats(&self) -> zn_fair::FairStats {
+        self.inner.hasher.stats()
     }
 }
 

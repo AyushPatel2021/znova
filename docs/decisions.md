@@ -141,6 +141,26 @@ As built in `zn-runtime` (2026-11-21):
   its call. The config is checked: `threads x max_per_thread x memory_bytes` must fit
   `memory_budget` (4 GiB by default), and the thread stack must be twice the engine's stack limit. Async
   callers use `Pool::submit` with a reply callback.
+- **Call deadlines and queue shares** (2026-12-12, audit 2.3 and 3.4): `Pool::submit` takes the
+  caller's deadline and a `Reply` that says when its caller has gone. A deadline already past is
+  refused at once (`logic.late`, `ZN-L611`); one tenant holds at most `queue_per_tenant`
+  (`ZN_LOGIC_QUEUE_PER_TENANT`, 256 of the 1,024 places) of a thread's queue, through a `zn_fair::Fair`
+  per thread tried without waiting, and one more is `logic.tenant_busy` (`ZN-L610`) at once while
+  other tenants' calls still queue. When the thread takes a call, a call whose caller is gone is
+  dropped unrun and unanswered, and one whose deadline passed is answered `logic.expired` (`ZN-L609`)
+  unrun: neither costs a runtime, so a saturated host never runs work nobody waits for. A call that
+  runs gets `min(its CPU limit, deadline - now)`. `zn_logic::Runtime` submits with the earlier of
+  `call_deadline` (`ZN_LOGIC_DEADLINE_MS`, 10 s) from now and the request's own deadline
+  (`zn_logic::runtime::within`, set by the server's hardening layer from `ZN_REQUEST_TIMEOUT_MS`), and
+  awaits the answer at most until then: a request's logic calls share its budget, and a call made after
+  it is `ZN-L611` at once (2026-12-13, rev61). Jobs and other paths outside a request keep
+  `call_deadline`. The blocking `Pool::call` waits at most the deadline plus `ANSWER_GRACE` (1 s). The
+  queue share bounds how many calls a tenant has queued on a thread, not their order: each thread's
+  queue is one bounded FIFO (1,024 places), so a tenant's calls wait behind every call queued before
+  them, at most the queue's length; order across tenants (least-loaded dispatch, a weighted pick) is
+  the later design below. `Pool::stats` counts ran,
+  abandoned, expired, late, tenant-busy and busy calls and the calls queued. Not here: least-loaded
+  dispatch and a runtime budget by use (audit 5.1), which need a measured design.
 - Measured on the development laptop under load (`cargo run -p zn-runtime --release --example bench`,
   ranges over runs at load average 3 to 6): runtime from bytecode 0.18-0.47 ms, idle runtime 103 KiB,
   first 10k-row batch on a cold runtime 1.2-2.6 ms, a no-op call through the bridge 1.4-3.7 us (the bare
@@ -2133,7 +2153,33 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   token hash), the session row and the principal it read, and answers a request from memory (no round
   trip) until the earlier of `AuthConfig::principal_cache_ttl` (10 s by default, at most 60 s, zero
   turns it off) after that read and the session's own expiry, and only while no touch of `last_seen`
-  is due. The bound: a revoked or ended session, a changed password, a deactivated user or changed
+  is due. A session is touched once `touch_percent` (`ZN_AUTH_TOUCH_PERCENT`, 10 by default, 1 to 50)
+  of its idle window has passed since the last write (owner question 20; 48 minutes at the 8-hour
+  default, audit 4.8 and audit2 C4): a read inside it writes nothing, cached or not, and idle expiry is
+  exact to within that share. **Shards and bounds** (2026-12-12, audit2 C1 and C3): one shard per
+  tenant behind its own lock, so a forget, prune or eviction of one tenant never holds up another's
+  reads; `forget_tenant` empties one shard (the entries are freed after its lock), `forget_user` scans
+  one. The generation is a global clock read before the database read, and every forget stamps only its
+  own shard, so a forget in one tenant never discards another tenant's put; an empty shard is removed by
+  a prune a minute after its last forget, behind a watermark that still refuses puts begun before it;
+  a prune never removes a shard a put or forget is holding (its reference count is checked under the
+  map's write lock, where no new reference can be taken), so that caller's stamp and counted entry never
+  land on a shard the map no longer reaches (rev61). Each shard orders its keys by last use, so the
+  least recently used entry is found in logarithmic time under the tenant's lock. At most
+  `principal_cache_tenant_capacity` (`ZN_AUTH_CACHE_TENANT_ENTRIES`, 12,500, an eighth of the 100,000
+  entries) sessions of one tenant are held, so one tenant cannot take every entry slot. Bytes are
+  counted per entry (token, roles, companies, zone): at most `principal_cache_bytes`
+  (`ZN_AUTH_CACHE_BYTES`, 256 MiB) in all and `principal_cache_tenant_bytes`
+  (`ZN_AUTH_CACHE_TENANT_BYTES`, 32 MiB) per tenant; a tenant at either budget, or a full cache, drops
+  expired entries and then evicts that tenant's least recently used sessions, never another tenant's;
+  an entry above a budget on its own is not cached (its requests read the database), never refused, so
+  a user in any number of companies signs in (decisions 3, no data caps; NQ 2's caps were dropped).
+  `Auth::cache_stats` reports entries, bytes, shards, hits, misses, discarded and refused puts and
+  evictions; `Auth::hash_stats` the hash slots. `/auth/me` lists at most `ZN_COMPANIES_INLINE`
+  companies, lowest id first, with `companies_count`, `companies_more` and `companies_after` (the last
+  id listed when more follow, else `null`); the client reads the rest by keyset through a search of the
+  company model with `id > companies_after` and `id in $ctx companies`, sorted by `id`, so the pages
+  join without a gap or an overlap. The bound: a revoked or ended session, a changed password, a deactivated user or changed
   roles or companies are never served from the cache longer than `principal_cache_ttl` after the
   change. In the process that makes the change they are dropped at once: logout drops the session,
   `set_password` and `revoke_sessions` drop the user, and a committed record-API update, delete or
@@ -2150,7 +2196,7 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   jobs or schedules, and another process (a second server, the CLI's `zn tenant token
   --reset-password`), until revocation over NATS (section 7) pushes them. At most
   `principal_cache_capacity` (100,000) entries; a full cache prunes expired entries at most once a
-  second and otherwise stores nothing new. Reason: two round trips before every handler
+  second and otherwise evicts within the tenant or stores nothing new. Reason: two round trips before every handler
   were the largest fixed cost of a request.
 - **The principal reader as built** (2026-11-22, `zn-server` `principal.rs`): the user row, the
   company links and the role keys are three concurrent scoped reads; the role keys come in one
@@ -2273,15 +2319,27 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     user. Epochs start at the creation time in microseconds and only grow, so a deleted and re-created
     credential never revives an old session (the cascade removes them as well).
   - Passwords: Argon2id, floor `m=19456 KiB, t=2, p=1`, raised by `HashParams::calibrate`; a weaker stored
-    hash is replaced at the next sign-in. Hashing runs on the blocking pool behind a semaphore with a
-    wait limit (`ZN-A505`); memory times concurrency must fit `hash_memory_budget_kib` (1 GiB), and a
+    hash is replaced at the next sign-in. Hashing runs on the blocking pool behind a fair semaphore
+    (`zn_fair::Fair`, 2026-12-12, audit 3.4): at most `hash_concurrency` hashes at once and at most
+    `hash_per_tenant` (`ZN_AUTH_HASH_PER_TENANT`, half the slots by default, at least 1) of one tenant,
+    unknown logins hashing their dummy under their tenant's share, so a sign-in flood on one tenant
+    leaves slots for every other, proven by admission and never by a latency bound: tenant 1 holding
+    its whole share with three sign-ins queued behind it, tenant 2 signs in while all three still wait
+    and nobody is refused, and released they answer `ZN-A501` (`service/login.rs` tests); and under a
+    real flood with a zero `hash_wait` every sign-in of the other tenant is served at once and the pool
+    never runs out (`zn-auth/tests/fairness.rs` through `zn_testkit::fairness`); a wait
+    longer than `hash_wait` answers `ZN-A505` (every slot busy) or `ZN-A532` (the tenant's share full),
+    both 503 with one message; memory times concurrency must fit `hash_memory_budget_kib` (1 GiB), and a
     stored hash whose own parameters exceed the accepted maximum is refused before any work. New passwords: 15 to 256 code points, 8 with a second factor (NIST
     SP 800-63B); breached-password checks arrive with `zn-egress`. Logins are trimmed and lowercased.
   - Sign-in answers `ZN-A501` alike for unknown login, wrong password, locked account and a user
     whose principal no longer loads (the principal is loaded after the hash, before any session or
     counter reset; a principal of another tenant is `ZN-A514`). Every `ZN-A501` is held to
     `failure_floor` (500 ms by default, above one hash plus one write) after the request started, so
-    timing does not tell them apart either. A sign-in whose credential changed after verification
+    timing does not tell them apart either. A locked attempt still passes the hash pool's admission (a
+    slot of its tenant's share, taken and given back at once, no hashing), and the busy answers
+    `ZN-A505` and `ZN-A532` are held to the same floor, so under a saturated pool a locked login and an
+    unknown one answer alike (2026-12-12; closes the batch B follow-up). A sign-in whose credential changed after verification
     (epoch or hash) never writes its rehash and answers `ZN-A501`.
   - Lockout (lead decision 2026-11-21, ASVS 5.0 level 3). A lock keyed on the login alone lets anyone
     who knows a login keep its owner out, so locks are keyed on `(tenant, login, client network)`,
@@ -2840,7 +2898,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 
 | Concept | Use it when | In znova | Status |
 |---|---|---|---|
-| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38 |
+| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12) |
 | Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
 | CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links | planned (client, files) |
 | Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs); to come: an index for every declared filter, sort and rule path, and an unindexed path as a `zn check` finding (rule 18) | partly |
@@ -2851,7 +2909,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Pub/Sub | one event, many listeners | the Postgres change log (the transactional outbox) feeds caches, realtime, search and webhooks through consumer cursors; core NATS carries only the realtime fan-out (stack table, no JetStream). Decided (owner, 2026-12-05, Q5): one relay per cell (a leader by advisory lock) reads the change log across tenants through `zn_change_tenants` and per tenant through row-level security, and publishes `(model, ids, txid)` per tenant on core NATS (no JetStream, no field values); Postgres stays the log, so a lost message is caught up from the cursor | planned (the change-log work first, NATS later) |
 | Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers. The cursor tracks transactions in progress (`xmax` frontier and an `xip` pending set) so no long transaction stalls a consumer, and every cursor lives in Postgres (section 3, "Change log and history") | planned |
 | WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy | planned |
-| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres | partly |
+| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres | partly |
 | API gateway | one entry point for all services | `zn-server`: host routing, tenant admission, auth, records and actions; files, AI and MCP join behind it | partly |
 | Circuit breaker | one failing service breaks the rest | the database link: a failed reopen backs the lane off with jitter and callers fail fast (built, section 8 "Limits per lane"); per outbound origin in `zn-egress` (built, section 7.2 "Shared bounds"): open after 5 connection failures in a row, refuse at once for 30 s plus jitter, one trial call closes or reopens it, bounded entries; mail, webhooks, AI and object storage get it by calling egress | built |
 | Replication | a server dies and data must survive | Postgres streaming replication and point-in-time recovery; files replicated by the object store; restore tested. Added (audit 3 R2, C3): per-tenant restore through the tenant move tool fed from a restored copy, a restore epoch that makes projections rebuild, and a restore drill in CI (section 8) | planned (operations) |

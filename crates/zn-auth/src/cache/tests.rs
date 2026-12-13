@@ -1,0 +1,623 @@
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use super::*;
+
+/// Never due a touch in these tests unless one asks.
+const NO_TOUCH: Micros = Micros::MAX;
+
+fn session(user: i64, expires_at: Micros) -> Session {
+    Session {
+        id: user,
+        user,
+        created_at: 0,
+        last_seen: 0,
+        expires_at,
+    }
+}
+
+fn principal(tenant: i64, user: i64) -> Principal {
+    Principal {
+        tenant: TenantId(tenant),
+        user,
+        roles: vec![],
+        company: 1,
+        companies: vec![1],
+        tz: crate::UTC.to_owned(),
+    }
+}
+
+/// Every token in these tests has one length, so every plain entry costs the same.
+fn one() -> usize {
+    entry_bytes("a", &principal(1, 1))
+}
+
+fn bounds(ttl: Micros, capacity: usize) -> Bounds {
+    Bounds {
+        ttl,
+        capacity,
+        bytes: usize::MAX,
+        tenant_bytes: usize::MAX,
+        tenant_capacity: usize::MAX,
+    }
+}
+
+fn cache(ttl: Micros, capacity: usize) -> Cache {
+    Cache::new(bounds(ttl, capacity))
+}
+
+fn hit(c: &Cache, tenant: i64, sha: &str, now: Micros) -> Option<i64> {
+    c.get(TenantId(tenant), sha, now, NO_TOUCH)
+        .map(|(_, p)| p.user)
+}
+
+/// Stores a plain entry for `user` of `tenant` under `sha` at `now`, with a fresh generation.
+fn put(c: &Cache, tenant: i64, sha: &str, user: i64, now: Micros) {
+    c.put(
+        TenantId(tenant),
+        sha,
+        (session(user, 1_000_000_000), principal(tenant, user)),
+        c.generation(),
+        now,
+    );
+}
+
+#[test]
+fn an_entry_lives_until_the_ttl_or_the_session_expiry() {
+    let c = cache(10, 8);
+    c.put(
+        TenantId(1),
+        "a",
+        (session(7, 1_000), principal(1, 7)),
+        c.generation(),
+        100,
+    );
+    assert_eq!(hit(&c, 1, "a", 100), Some(7));
+    assert_eq!(hit(&c, 1, "a", 109), Some(7));
+    assert_eq!(hit(&c, 1, "a", 110), None, "the ttl ended");
+    assert_eq!(
+        c.stats().entries,
+        0,
+        "an expired entry is dropped when found"
+    );
+    // The session's own expiry comes first.
+    c.put(
+        TenantId(1),
+        "b",
+        (session(7, 105), principal(1, 7)),
+        c.generation(),
+        100,
+    );
+    assert_eq!(hit(&c, 1, "b", 104), Some(7));
+    assert_eq!(hit(&c, 1, "b", 105), None);
+    // Another tenant's token is another entry.
+    put(&c, 1, "a", 7, 100);
+    assert_eq!(hit(&c, 2, "a", 100), None);
+}
+
+#[test]
+fn a_session_due_a_touch_is_not_served() {
+    let c = cache(1_000, 8);
+    put(&c, 1, "a", 7, 0);
+    let get = |now| c.get(TenantId(1), "a", now, 50).map(|(_, p)| p.user);
+    assert_eq!(get(49), Some(7));
+    assert_eq!(get(50), None, "due a touch: read again");
+    assert_eq!(
+        c.stats().entries,
+        1,
+        "the entry waits for the put after the read"
+    );
+}
+
+#[test]
+fn a_zero_ttl_stores_nothing() {
+    let c = cache(0, 8);
+    put(&c, 1, "a", 7, 100);
+    assert_eq!(hit(&c, 1, "a", 100), None);
+    assert_eq!(c.stats().entries, 0);
+}
+
+#[test]
+fn forgetting_drops_by_token_user_or_tenant() {
+    let c = cache(10, 8);
+    put(&c, 1, "a", 7, 0);
+    put(&c, 1, "b", 7, 0);
+    put(&c, 1, "c", 8, 0);
+    put(&c, 2, "d", 7, 0);
+    c.forget_token(TenantId(1), "a", 0);
+    assert_eq!((hit(&c, 1, "a", 0), hit(&c, 1, "b", 0)), (None, Some(7)));
+    c.forget_user(TenantId(1), 7, 0);
+    assert_eq!(
+        (hit(&c, 1, "b", 0), hit(&c, 1, "c", 0), hit(&c, 2, "d", 0)),
+        (None, Some(8), Some(7))
+    );
+    c.forget_tenant(TenantId(1), 0);
+    assert_eq!((hit(&c, 1, "c", 0), hit(&c, 2, "d", 0)), (None, Some(7)));
+    let stats = c.stats();
+    assert_eq!((stats.entries, stats.bytes), (1, one()), "{stats:?}");
+}
+
+#[test]
+fn a_read_racing_a_forget_of_its_tenant_is_not_stored() {
+    let c = cache(10, 8);
+    let seen = c.generation();
+    c.forget_user(TenantId(1), 7, 0);
+    let entry = (session(7, 1_000), principal(1, 7));
+    c.put(TenantId(1), "a", entry.clone(), seen, 0);
+    assert_eq!(hit(&c, 1, "a", 0), None);
+    assert_eq!(c.stats().discarded, 1);
+    c.put(TenantId(1), "a", entry, c.generation(), 0);
+    assert_eq!(hit(&c, 1, "a", 0), Some(7));
+}
+
+#[test]
+fn a_forget_in_one_tenant_never_discards_another_tenants_put() {
+    let c = cache(10, 8);
+    // Tenant 2 has a shard already; tenant 3 has none yet (its first sign-in).
+    put(&c, 2, "z", 9, 0);
+    let seen = c.generation();
+    c.forget_tenant(TenantId(1), 0);
+    c.forget_user(TenantId(1), 7, 0);
+    c.forget_token(TenantId(1), "a", 0);
+    for (tenant, sha) in [(2, "b"), (3, "c")] {
+        c.put(
+            TenantId(tenant),
+            sha,
+            (session(7, 1_000), principal(tenant, 7)),
+            seen,
+            0,
+        );
+        assert_eq!(hit(&c, tenant, sha, 0), Some(7), "tenant {tenant}");
+    }
+    // The tenant that forgot refuses the racing put, even with no entry before.
+    c.put(
+        TenantId(1),
+        "d",
+        (session(7, 1_000), principal(1, 7)),
+        seen,
+        0,
+    );
+    assert_eq!(hit(&c, 1, "d", 0), None);
+}
+
+#[test]
+fn a_forget_of_a_tenant_without_entries_still_refuses_its_racing_put() {
+    let c = cache(10, 8);
+    let seen = c.generation();
+    c.forget_tenant(TenantId(4), 0);
+    c.put(
+        TenantId(4),
+        "a",
+        (session(7, 1_000), principal(4, 7)),
+        seen,
+        0,
+    );
+    assert_eq!(hit(&c, 4, "a", 0), None);
+}
+
+#[test]
+fn an_empty_shard_is_reclaimed_and_old_puts_stay_refused() {
+    let c = Cache::new(Bounds {
+        ttl: 10,
+        capacity: 1,
+        bytes: usize::MAX,
+        tenant_bytes: usize::MAX,
+        tenant_capacity: usize::MAX,
+    });
+    let seen = c.generation();
+    c.forget_tenant(TenantId(1), 0);
+    put(&c, 2, "b", 8, 0);
+    assert_eq!(c.stats().shards, 2);
+    // Full: the put of tenant 3 prunes; tenant 2's entry has expired, tenant 1's shard is old.
+    put(&c, 3, "c", 9, RECLAIM_AFTER);
+    assert_eq!(hit(&c, 3, "c", RECLAIM_AFTER), Some(9));
+    assert_eq!(c.stats().shards, 1, "tenants 1 and 2 reclaimed, 3 made");
+    // A put that began before tenant 1's forget is still refused by a new shard.
+    c.put(
+        TenantId(1),
+        "a",
+        (session(7, RECLAIM_AFTER * 2), principal(1, 7)),
+        seen,
+        RECLAIM_AFTER,
+    );
+    assert_eq!(hit(&c, 1, "a", RECLAIM_AFTER), None);
+}
+
+#[test]
+fn a_full_cache_prunes_then_evicts_only_within_the_tenant() {
+    const P: Micros = PRUNE_EVERY;
+    let c = cache(2 * P, 2);
+    let entry = |tenant, user| (session(user, 10 * P), principal(tenant, user));
+    c.put(TenantId(1), "a", entry(1, 1), c.generation(), 0);
+    c.put(TenantId(2), "b", entry(2, 2), c.generation(), 0);
+    // Full of live entries: a tenant with none there is refused, never evicting another's.
+    c.put(TenantId(3), "c", entry(3, 3), c.generation(), 5);
+    assert_eq!(hit(&c, 3, "c", 5), None);
+    assert_eq!((hit(&c, 1, "a", 5), hit(&c, 2, "b", 5)), (Some(1), Some(2)));
+    // A tenant with an entry makes room by evicting its own.
+    c.put(TenantId(1), "d", entry(1, 4), c.generation(), 6);
+    assert_eq!((hit(&c, 1, "d", 6), hit(&c, 1, "a", 6)), (Some(4), None));
+    assert_eq!(hit(&c, 2, "b", 6), Some(2));
+    // An existing key is replaced in place.
+    c.put(TenantId(2), "b", entry(2, 2), c.generation(), P);
+    assert_eq!(c.stats().entries, 2);
+    // Once "d" expired, and a second after the last prune, it makes room for tenant 3.
+    c.put(TenantId(3), "c", entry(3, 3), c.generation(), 2 * P + 7);
+    assert_eq!(
+        (hit(&c, 3, "c", 2 * P + 7), hit(&c, 2, "b", 2 * P + 7)),
+        (Some(3), Some(2))
+    );
+    let stats = c.stats();
+    assert_eq!(
+        (stats.entries, stats.refused, stats.evicted),
+        (2, 1, 1),
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn a_full_cache_prunes_at_most_once_a_second() {
+    let c = cache(10, 1);
+    let entry = |user| (session(user, 10 * PRUNE_EVERY), principal(1, user));
+    c.put(TenantId(1), "a", entry(1), c.generation(), 0);
+    // Full and live: pruned at 5, nothing to drop, tenant 2 refused.
+    c.put(TenantId(2), "b", entry(2), c.generation(), 5);
+    assert_eq!(hit(&c, 2, "b", 5), None);
+    // "a" has expired by 20, but the last prune was under a second ago: still refused.
+    c.put(TenantId(2), "b", entry(2), c.generation(), 20);
+    assert_eq!(c.stats().entries, 1);
+    assert_eq!(hit(&c, 2, "b", 20), None);
+    // A second later the prune runs again and makes room.
+    c.put(TenantId(2), "c", entry(3), c.generation(), 5 + PRUNE_EVERY);
+    assert_eq!(hit(&c, 2, "c", 5 + PRUNE_EVERY), Some(3));
+}
+
+#[test]
+fn a_tenant_at_its_byte_budget_evicts_its_own_least_recently_used() {
+    let c = Cache::new(Bounds {
+        ttl: 1_000,
+        capacity: 100,
+        bytes: usize::MAX,
+        tenant_bytes: 3 * one(),
+        tenant_capacity: usize::MAX,
+    });
+    // At the limit: three entries fit.
+    for (sha, user) in [("a", 1), ("b", 2), ("c", 3)] {
+        put(&c, 1, sha, user, 0);
+    }
+    assert_eq!(c.stats().entries, 3);
+    // "a" is used, so "b" is now the least recently used.
+    assert_eq!(hit(&c, 1, "a", 1), Some(1));
+    // One above: "b" goes, nothing of tenant 2 is touched.
+    put(&c, 2, "x", 9, 1);
+    put(&c, 1, "d", 4, 2);
+    assert_eq!(
+        [
+            hit(&c, 1, "a", 3),
+            hit(&c, 1, "b", 3),
+            hit(&c, 1, "c", 3),
+            hit(&c, 1, "d", 3),
+            hit(&c, 2, "x", 3)
+        ],
+        [Some(1), None, Some(3), Some(4), Some(9)]
+    );
+    let stats = c.stats();
+    assert_eq!((stats.entries, stats.bytes), (4, 4 * one()));
+    assert_eq!(stats.evicted, 1);
+}
+
+#[test]
+fn insertion_stops_at_the_global_byte_budget() {
+    let c = Cache::new(Bounds {
+        ttl: 1_000,
+        capacity: 100,
+        bytes: 2 * one(),
+        tenant_bytes: usize::MAX,
+        tenant_capacity: usize::MAX,
+    });
+    // At the limit: two entries of two tenants.
+    put(&c, 1, "a", 1, 0);
+    put(&c, 2, "b", 2, 0);
+    assert_eq!(c.stats().bytes, 2 * one());
+    // One above: tenant 3 has nothing to evict and is refused; the others stay.
+    put(&c, 3, "c", 3, 0);
+    assert_eq!(hit(&c, 3, "c", 0), None);
+    assert_eq!((hit(&c, 1, "a", 0), hit(&c, 2, "b", 0)), (Some(1), Some(2)));
+    assert_eq!(c.stats().bytes, 2 * one());
+}
+
+#[test]
+fn many_companies_are_counted_and_never_refuse_the_principal() {
+    let c = Cache::new(Bounds {
+        ttl: 1_000,
+        capacity: 100,
+        bytes: usize::MAX,
+        tenant_bytes: 32 * 1024,
+        tenant_capacity: usize::MAX,
+    });
+    let mut big = principal(1, 7);
+    big.companies = (1..=5_001).collect();
+    let size = entry_bytes("a", &big);
+    assert!(size > 5_001 * 8, "{size}");
+    // Above the tenant's budget on its own: not stored, counted as refused, nothing evicted.
+    put(&c, 1, "small", 8, 0);
+    c.put(
+        TenantId(1),
+        "a",
+        (session(7, 1_000), big.clone()),
+        c.generation(),
+        0,
+    );
+    assert_eq!(hit(&c, 1, "a", 0), None);
+    assert_eq!(hit(&c, 1, "small", 0), Some(8));
+    assert_eq!(c.stats().refused, 1);
+    // Within a budget that holds it, it is stored and counted at its size.
+    let roomy = Cache::new(bounds(1_000, 100));
+    roomy.put(
+        TenantId(1),
+        "a",
+        (session(7, 1_000), big),
+        roomy.generation(),
+        0,
+    );
+    assert_eq!(roomy.stats().bytes, size);
+    assert_eq!(
+        roomy
+            .get(TenantId(1), "a", 0, NO_TOUCH)
+            .map(|(_, p)| p.companies.len()),
+        Some(5_001)
+    );
+}
+
+#[test]
+fn refused_tokens_leave_the_cache_working_for_everyone_else() {
+    let c = cache(10, 8);
+    let entry = (session(7, 1_000), principal(1, 7));
+    c.put(TenantId(1), "a", entry.clone(), c.generation(), 0);
+    let before = c.generation();
+    for n in 0..10_000 {
+        c.drop_token(TenantId(1), &format!("unknown{n}"));
+        c.drop_token(TenantId(9), &format!("unknown{n}"));
+    }
+    assert_eq!(c.generation(), before, "no clock move per refused token");
+    assert_eq!(c.stats().shards, 1, "no shard made for a refused token");
+    assert_eq!(hit(&c, 1, "a", 0), Some(7));
+    // A read that started before the flood still stores.
+    c.put(TenantId(1), "b", entry.clone(), before, 0);
+    assert_eq!(hit(&c, 1, "b", 0), Some(7));
+    // The refused token's own entry goes.
+    c.drop_token(TenantId(1), "b");
+    assert_eq!((hit(&c, 1, "b", 0), c.stats().entries), (None, 1));
+    // Ending a session moves the clock.
+    c.forget_token(TenantId(1), "a", 0);
+    assert_ne!(c.generation(), before);
+    assert_eq!(c.stats().entries, 0);
+}
+
+#[test]
+fn stats_count_hits_misses_and_puts() {
+    let c = cache(10, 8);
+    let seen = c.generation();
+    put(&c, 1, "a", 7, 0);
+    assert_eq!(hit(&c, 1, "a", 0), Some(7));
+    assert_eq!(hit(&c, 1, "b", 0), None);
+    c.forget_user(TenantId(2), 7, 0);
+    c.put(
+        TenantId(2),
+        "c",
+        (session(7, 1_000), principal(2, 7)),
+        seen,
+        0,
+    );
+    assert_eq!(
+        c.stats(),
+        CacheStats {
+            entries: 1,
+            bytes: one(),
+            shards: 2,
+            hits: 1,
+            misses: 1,
+            stored: 1,
+            discarded: 1,
+            refused: 0,
+            evicted: 0,
+        }
+    );
+}
+
+/// Only stops a hung test; nothing is bounded by it.
+const HUNG: Duration = Duration::from_mins(1);
+
+#[test]
+fn a_tenant_whose_shard_lock_is_held_never_holds_up_another_tenant() {
+    // Audit2 C1 proven by state, not time: tenant 1's shard lock is held here for the whole test, as
+    // a forget, an eviction or a prune holds it, while tenant 2 reads, stores and forgets on another
+    // thread. Had any of those taken tenant 1's lock, the thread could not finish while it is held.
+    let c = Arc::new(cache(1_000_000_000, 1_000_000));
+    put(&c, 1, "a", 1, 0);
+    put(&c, 2, "b", 2, 0);
+    let Some(shard) = c.shard(TenantId(1)) else {
+        panic!("tenant 1's shard");
+    };
+    let held = lock(&shard);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let other = {
+        let c = Arc::clone(&c);
+        std::thread::spawn(move || {
+            let read = hit(&c, 2, "b", 0);
+            put(&c, 2, "c", 3, 0);
+            let stored = hit(&c, 2, "c", 0);
+            c.drop_token(TenantId(2), "c");
+            c.forget_user(TenantId(2), 2, 0);
+            c.forget_token(TenantId(2), "b", 0);
+            c.forget_tenant(TenantId(2), 0);
+            let left = c.stats().entries;
+            // The receiver may have given up on a hung run; nothing to do then.
+            let _ = tx.send((read, stored, left));
+        })
+    };
+    let done = rx.recv_timeout(HUNG);
+    drop(held);
+    assert!(other.join().is_ok());
+    assert_eq!(
+        done,
+        Ok((Some(2), Some(3), 1)),
+        "tenant 2 read, stored and forgot while tenant 1's lock was held; tenant 1's entry stays"
+    );
+    assert_eq!(hit(&c, 1, "a", 0), Some(1));
+}
+
+#[test]
+fn reads_stay_right_while_another_tenant_forgets_in_a_loop() {
+    // The same property under real contention: every read of tenant 2 finds its entry while tenant
+    // 1 is stored and forgotten over and over. Counts, not durations, end the loop.
+    let c = Arc::new(cache(1_000_000_000, 1_000_000));
+    for n in 0..1_000 {
+        put(&c, 2, &format!("b{n}"), n, 0);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let rounds = Arc::new(AtomicU64::new(0));
+    let churn = {
+        let (c, stop, rounds) = (Arc::clone(&c), Arc::clone(&stop), Arc::clone(&rounds));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                for n in 0..1_000 {
+                    put(&c, 1, &format!("a{n}"), n, 0);
+                }
+                c.forget_user(TenantId(1), 7, 0);
+                c.forget_tenant(TenantId(1), 0);
+                rounds.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+    let mut n = 0_i64;
+    while n < 20_000 || rounds.load(Ordering::Relaxed) < 3 {
+        assert_eq!(hit(&c, 2, &format!("b{}", n % 1_000), 0), Some(n % 1_000));
+        n += 1;
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(churn.join().is_ok());
+    assert_eq!(
+        c.stats().entries,
+        1_000,
+        "tenant 1 forgotten, tenant 2 whole"
+    );
+}
+
+#[test]
+fn a_tenant_at_its_entry_share_evicts_its_own_least_recently_used() {
+    let c = Cache::new(Bounds {
+        tenant_capacity: 3,
+        ..bounds(1_000, 100)
+    });
+    // At the limit: three entries of tenant 1 fit.
+    for (sha, user) in [("a", 1), ("b", 2), ("c", 3)] {
+        put(&c, 1, sha, user, 0);
+    }
+    assert_eq!(c.stats().entries, 3);
+    // "a" then "b" are used, so "c" is now the least recently used.
+    assert_eq!((hit(&c, 1, "a", 1), hit(&c, 1, "b", 1)), (Some(1), Some(2)));
+    // One above: "c" goes; tenant 2 still stores beside the full share of tenant 1.
+    put(&c, 1, "d", 4, 2);
+    put(&c, 2, "x", 9, 2);
+    assert_eq!(
+        [
+            hit(&c, 1, "a", 3),
+            hit(&c, 1, "b", 3),
+            hit(&c, 1, "c", 3),
+            hit(&c, 1, "d", 3),
+            hit(&c, 2, "x", 3)
+        ],
+        [Some(1), Some(2), None, Some(4), Some(9)]
+    );
+    // Replacing a held key does not count twice against the share.
+    put(&c, 1, "d", 5, 4);
+    let stats = c.stats();
+    assert_eq!(
+        (stats.entries, stats.evicted, stats.bytes),
+        (4, 1, 4 * one())
+    );
+    // The order by use stays one key per entry through takes, evictions and replacements.
+    let Some(shard) = c.shard(TenantId(1)) else {
+        panic!("tenant 1's shard");
+    };
+    let s = lock(&shard);
+    assert_eq!(s.by_use.len(), s.entries.len());
+    assert!(
+        s.by_use
+            .iter()
+            .all(|(t, k)| s.entries.get(k).is_some_and(|e| e.used == *t))
+    );
+}
+
+#[test]
+fn eviction_follows_use_order_across_many_entries() {
+    let c = Cache::new(Bounds {
+        tenant_capacity: 100,
+        ..bounds(1_000, 1_000)
+    });
+    for n in 0..100 {
+        put(&c, 1, &format!("k{n}"), n, 0);
+    }
+    // Use the even keys: the odd ones become the oldest, in their own order.
+    for n in (0..100).step_by(2) {
+        assert_eq!(hit(&c, 1, &format!("k{n}"), 1), Some(n));
+    }
+    for n in 100..110 {
+        put(&c, 1, &format!("k{n}"), n, 2);
+    }
+    // The ten evicted are k1, k3, ..., k19.
+    let gone: Vec<i64> = (0..110)
+        .filter(|n| hit(&c, 1, &format!("k{n}"), 3).is_none())
+        .collect();
+    assert_eq!(gone, (1..20).step_by(2).collect::<Vec<i64>>());
+    assert_eq!(c.stats().evicted, 10);
+}
+
+#[test]
+fn a_shard_held_by_a_put_or_forget_survives_a_prune() {
+    // A put or forget that found tenant 1's shard before a prune (it holds the shard, as between
+    // `shard_or_new` and its lock) keeps the shard in the map: the stamp it reads and the entry it
+    // counts stay reachable, so a racing put is discarded and nothing leaks from the global counts.
+    let c = Cache::new(Bounds {
+        capacity: 1,
+        ..bounds(10, 1)
+    });
+    let before_forget = c.generation();
+    c.forget_tenant(TenantId(1), 0);
+    let in_flight = c.shard(TenantId(1));
+    assert!(in_flight.is_some());
+    // Full, a second past the last prune and the forget old enough: the prune would reclaim it.
+    put(&c, 2, "b", 2, 0);
+    put(&c, 3, "c", 3, RECLAIM_AFTER);
+    assert_eq!(c.stats().shards, 2, "tenant 2 reclaimed, tenant 1 held");
+    let kept = c.shard(TenantId(1));
+    assert!(
+        matches!((&kept, &in_flight), (Some(k), Some(f)) if Arc::ptr_eq(k, f)),
+        "the same shard"
+    );
+    drop(kept);
+    // The racing put, its generation taken before the forget, finds the stamp and is discarded.
+    c.put(
+        TenantId(1),
+        "a",
+        (session(7, RECLAIM_AFTER * 4), principal(1, 7)),
+        before_forget,
+        RECLAIM_AFTER,
+    );
+    let stats = c.stats();
+    assert_eq!(
+        (stats.entries, stats.bytes, stats.discarded),
+        (1, one(), 1),
+        "only tenant 3's entry is counted: {stats:?}"
+    );
+    // Once nobody holds it, the next prune reclaims it.
+    drop(in_flight);
+    put(&c, 4, "d", 4, 3 * RECLAIM_AFTER);
+    let stats = c.stats();
+    assert_eq!(
+        (stats.shards, stats.entries, stats.bytes),
+        (1, 1, one()),
+        "{stats:?}"
+    );
+}

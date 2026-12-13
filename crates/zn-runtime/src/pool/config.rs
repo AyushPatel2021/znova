@@ -5,6 +5,9 @@ use std::time::Duration;
 use crate::call::Limits;
 use crate::error::LogicError;
 
+/// Calls waiting per thread by default.
+const QUEUE: usize = 1024;
+
 /// Pool sizing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolConfig {
@@ -23,6 +26,13 @@ pub struct PoolConfig {
     /// The most memory all runtimes may hold together: `threads * max_per_thread * limits.memory_bytes`
     /// must fit in it.
     pub memory_budget: usize,
+    /// Calls of one tenant waiting per thread (1 to `queue`); one more is refused at once as
+    /// `logic.tenant_busy` (`ZN-L610`), while other tenants' calls still queue (CLAUDE.md rule 18,
+    /// a fair share per tenant).
+    pub queue_per_tenant: usize,
+    /// The longest a call may take from its submission to its answer, its wait in the queue
+    /// included, when the caller names no tighter deadline (`Pool::call`, `zn_logic::Runtime`).
+    pub call_deadline: Duration,
 }
 
 impl Default for PoolConfig {
@@ -42,6 +52,15 @@ impl PoolConfig {
         if self.threads == 0 || self.max_per_thread == 0 || self.queue == 0 {
             return bad("threads, max_per_thread and queue must be at least 1");
         }
+        if self.queue_per_tenant == 0 || self.queue_per_tenant > self.queue {
+            return bad("queue_per_tenant must be between 1 and queue");
+        }
+        if u32::try_from(self.queue).is_err() {
+            return bad("queue must fit in 32 bits");
+        }
+        if self.call_deadline.is_zero() {
+            return bad("call_deadline must be positive");
+        }
         if self.limits.cpu > self.limits.max_cpu {
             return bad("limits.cpu must not exceed limits.max_cpu");
         }
@@ -60,7 +79,8 @@ impl PoolConfig {
 
     /// The default for a machine with `cores` cores: one engine thread per core, but never more threads
     /// than the 4 GiB budget holds runtimes at the default limits (64 on a larger machine), so the
-    /// default always passes [`PoolConfig::validate`]; then as many runtimes per thread as fit.
+    /// default always passes [`PoolConfig::validate`]; then as many runtimes per thread as fit. A
+    /// thread queues 1,024 calls, a tenant at most a quarter of them; a call answers within 10 s.
     #[must_use]
     pub fn for_cores(cores: usize) -> Self {
         let limits = Limits::default();
@@ -71,9 +91,11 @@ impl PoolConfig {
             limits,
             idle: Duration::from_secs(600),
             max_per_thread: (memory_budget / (threads * limits.memory_bytes)).max(1),
-            queue: 1024,
+            queue: QUEUE,
             thread_stack_bytes: 8 << 20,
             memory_budget,
+            queue_per_tenant: QUEUE / 4,
+            call_deadline: Duration::from_secs(10),
         }
     }
 }
@@ -86,12 +108,22 @@ mod tests {
     #[test]
     fn the_default_fits_its_budget() {
         assert_eq!(PoolConfig::default().validate(), Ok(()));
+        let c = PoolConfig::default();
+        assert_eq!((c.queue, c.queue_per_tenant), (1024, 256));
+        // The tenant share at both ends of its range.
+        for queue_per_tenant in [1, c.queue] {
+            let at = PoolConfig {
+                queue_per_tenant,
+                ..c
+            };
+            assert_eq!(at.validate(), Ok(()), "{queue_per_tenant}");
+        }
     }
 
     #[test]
     fn every_bad_setting_is_named() {
         type Break = fn(&mut PoolConfig);
-        let cases: [(Break, &str); 8] = [
+        let cases: [(Break, &str); 12] = [
             (|c| c.threads = 0, "at least 1"),
             (|c| c.max_per_thread = 0, "at least 1"),
             (|c| c.queue = 0, "at least 1"),
@@ -106,6 +138,16 @@ mod tests {
                 "memory_budget",
             ),
             (|c| c.limits.memory_bytes = 0, "memory_bytes"),
+            (|c| c.queue_per_tenant = 0, "queue_per_tenant"),
+            (|c| c.queue_per_tenant = c.queue + 1, "queue_per_tenant"),
+            (
+                |c| {
+                    c.queue = usize::MAX;
+                    c.queue_per_tenant = 1;
+                },
+                "32 bits",
+            ),
+            (|c| c.call_deadline = Duration::ZERO, "call_deadline"),
         ];
         for (breaks, needle) in cases {
             let mut config = PoolConfig::default();

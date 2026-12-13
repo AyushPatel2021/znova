@@ -55,7 +55,7 @@ pub use engine::{Bytecode, LogicEngine, LogicInstance, Source};
 pub use error::{
     Frame, LogicCode, LogicError, MAX_FRAMES, MAX_MESSAGE, MAX_NAME, MAX_STACK, parse_stack,
 };
-pub use pool::{ModuleKey, Pool, PoolConfig};
+pub use pool::{ANSWER_GRACE, ModuleKey, Pool, PoolConfig, PoolStats, Reply};
 pub use quickjs::{Instance as QuickJsInstance, QuickJs};
 pub use source_map::SourceMap;
 
