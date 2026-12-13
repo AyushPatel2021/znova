@@ -164,7 +164,7 @@ fn definition(reg: &Registry, model: &Model, mail: &Mail, findings: &mut Vec<Fin
     }
 }
 
-/// The `{path}` slots of a subject; an unpaired brace or a slot that is not a dotted snake_case path
+/// The `{path}` slots of a subject; an unpaired brace or a slot that is not a dotted `snake_case` path
 /// is an error.
 fn slots(subject: &str) -> Result<Vec<&str>, String> {
     let mut out = Vec::new();

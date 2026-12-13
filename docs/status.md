@@ -202,7 +202,8 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    Mail M0-C4 (branch `feat/mail-sdk`, WORK IN PROGRESS, handoff notes/handoff/mail-sdk.md): manifest
    `mails`, `mailboxes`, `capabilities.timeline` roles and action `sends`; SDK `mail(...)`,
    `mailbox(...)`, `ctx.after.mail` recorded as the `send_mail` op; zn check ZN-E300-E306 (E307
-   reserved), SDK ZN-M105-M108. Next steps recorded there: tests, examples, docs (decisions 4,
+   reserved), SDK ZN-M105-M108. zn check cases for every code (crates/zn-engine/tests/mail.rs) and
+   send_mail parsing at its limits are in; next the SDK tests, the sales example, docs (decisions 4,
    structure), then the PR. Mailbox writes of inbound text need the untrusted flag before any AI path
    reads them (AI contract, E251/E307). The send_mail limits (50 extra addresses, 200-character key)
    become operator settings when the server applies the op (N1).

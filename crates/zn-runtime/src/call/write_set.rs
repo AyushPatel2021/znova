@@ -434,7 +434,7 @@ mod tests {
             ),
             (
                 op(json!({ "op": "upsert", "model": "a:b" })),
-                "create, update or delete",
+                "create, update, delete or send_mail",
             ),
             (
                 op(json!({ "op": "create", "model": "a:b", "values": [] })),
@@ -594,5 +594,192 @@ mod tests {
         };
         assert_eq!(ws.labels().resolve(3, "x", "a:b", "op 3"), Ok(1));
         assert_eq!(Labels::default(), WriteSet::default().labels());
+    }
+
+    // ── send_mail (docs/decisions.md section 4 "Mail definitions") ──
+
+    fn send(extra: &[(&str, Value)]) -> Value {
+        let mut op = json!({ "op": "send_mail", "mail": "sales:quote_sent", "record": 4 });
+        for (key, value) in extra {
+            op[*key] = value.clone();
+        }
+        json!({ "ops": [op] })
+    }
+
+    fn addresses(n: usize) -> Value {
+        json!(
+            (0..n)
+                .map(|i| format!("a{i}@example.com"))
+                .collect::<Vec<_>>()
+        )
+    }
+
+    #[test]
+    fn send_mail_parses_with_and_without_options() {
+        let ws = write_set_from_json(send(&[])).expect("valid op");
+        assert_eq!(
+            ws.ops,
+            [WriteOp::SendMail {
+                mail: "sales:quote_sent".into(),
+                record: IdRef::Id(4),
+                to: Vec::new(),
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                key: None,
+                at: None,
+            }]
+        );
+        let ws = write_set_from_json(send(&[
+            ("record", json!("9007199254740993")),
+            ("to", json!(["buyer@example.com"])),
+            ("cc", json!(["desk@example.org"])),
+            ("bcc", json!(["archive@mail.example.net"])),
+            ("key", json!("quote:4:v1")),
+            ("at", json!(1_795_399_200_000_i64)),
+        ]))
+        .expect("valid op");
+        assert_eq!(
+            ws.ops,
+            [WriteOp::SendMail {
+                mail: "sales:quote_sent".into(),
+                record: IdRef::Id(9_007_199_254_740_993),
+                to: vec!["buyer@example.com".into()],
+                cc: vec!["desk@example.org".into()],
+                bcc: vec!["archive@mail.example.net".into()],
+                key: Some("quote:4:v1".into()),
+                at: Some(1_795_399_200_000),
+            }]
+        );
+    }
+
+    #[test]
+    fn send_mail_names_a_record_an_earlier_create_made() {
+        let ws = write_set_from_json(json!({ "ops": [
+            create("sales:order", "o"),
+            { "op": "send_mail", "mail": "sales:quote_sent", "record": { "tmp": "o" } },
+        ]}))
+        .expect("valid write set");
+        assert!(
+            matches!(&ws.ops[1], WriteOp::SendMail { record: IdRef::Tmp(t), .. } if t == "o"),
+            "{:?}",
+            ws.ops[1]
+        );
+        let mail =
+            json!({ "op": "send_mail", "mail": "sales:quote_sent", "record": { "tmp": "o" } });
+        let cases = [
+            (vec![mail.clone()], "no create"),
+            (vec![mail, create("sales:order", "o")], "declared by op 1"),
+        ];
+        for (ops, expected) in cases {
+            let msg = contract_message(write_set_from_json(json!({ "ops": ops })));
+            assert!(msg.contains(expected), "{msg}");
+        }
+    }
+
+    #[test]
+    fn send_mail_takes_extra_addresses_up_to_the_limit_and_not_one_more() {
+        let half = MAX_MAIL_EXTRA / 2;
+        let at_limit = send(&[
+            ("to", addresses(half)),
+            ("bcc", addresses(MAX_MAIL_EXTRA - half)),
+        ]);
+        assert!(write_set_from_json(at_limit).is_ok());
+        let over = send(&[
+            ("to", addresses(half)),
+            ("cc", addresses(MAX_MAIL_EXTRA - half)),
+            ("bcc", addresses(1)),
+        ]);
+        let msg = contract_message(write_set_from_json(over));
+        assert!(msg.contains("51 extra addresses, over the 50"), "{msg}");
+    }
+
+    #[test]
+    fn send_mail_takes_a_key_up_to_the_limit_and_not_one_more() {
+        let key = "\u{e9}".repeat(MAX_MAIL_KEY);
+        assert!(
+            write_set_from_json(send(&[("key", json!(key))])).is_ok(),
+            "counted in characters"
+        );
+        for bad in [
+            json!("k".repeat(MAX_MAIL_KEY + 1)),
+            json!(" "),
+            json!(""),
+            json!(7),
+        ] {
+            let msg = contract_message(write_set_from_json(send(&[("key", bad)])));
+            assert!(msg.contains("`key`"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn send_mail_refuses_malformed_ops() {
+        let cases = [
+            (send(&[("mail", json!("quote_sent"))]), "mail id"),
+            (send(&[("mail", json!(3))]), "`mail`"),
+            (
+                json!({ "ops": [{ "op": "send_mail", "mail": "a:b" }] }),
+                "`record` is missing",
+            ),
+            (send(&[("record", json!(0))]), "positive"),
+            (send(&[("to", json!("a@example.com"))]), "list of addresses"),
+            (
+                send(&[("cc", json!(["not an address"]))]),
+                "not a mail address",
+            ),
+            (send(&[("bcc", json!([1]))]), "not a mail address"),
+            (send(&[("at", json!(-1))]), "epoch milliseconds"),
+            (send(&[("at", json!(1.5))]), "epoch milliseconds"),
+            (
+                send(&[("at", json!(9_007_199_254_740_992_i64))]),
+                "epoch milliseconds",
+            ),
+            (send(&[("at", json!("2026-12-13"))]), "epoch milliseconds"),
+            (send(&[("model", json!("sales:order"))]), "unknown key"),
+            (send(&[("subject", json!("Hi"))]), "unknown key"),
+        ];
+        for (value, expected) in cases {
+            let msg = contract_message(write_set_from_json(value));
+            assert!(msg.contains(expected), "{msg}");
+        }
+    }
+
+    #[test]
+    fn addresses_are_plausible_and_cannot_inject_headers() {
+        let longest = format!(
+            "{}@example.com",
+            "a".repeat(MAX_ADDRESS - "@example.com".len())
+        );
+        for good in [
+            "a@example.com",
+            "first.last+tag@mail.example.org",
+            longest.as_str(),
+        ] {
+            assert!(is_address(good), "{good}");
+        }
+        let too_long = format!("a{longest}");
+        for bad in [
+            "",
+            "a",
+            "@example.com",
+            "a@",
+            "a@localhost",
+            "a@.example.com",
+            "a@example.com.",
+            "a@example..com",
+            "a@b@example.com",
+            "a b@example.com",
+            "a@example.com\r\nBcc: x@example.com",
+            "a@example.com\n",
+            "<a@example.com>",
+            "\"a\"@example.com",
+            "a,b@example.com",
+            "a;b@example.com",
+            "a\\b@example.com",
+            "a\u{feff}@example.com",
+            "a\u{0}@example.com",
+            too_long.as_str(),
+        ] {
+            assert!(!is_address(bad), "{bad:?}");
+        }
     }
 }
