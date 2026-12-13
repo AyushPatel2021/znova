@@ -10,7 +10,7 @@ use zn_auth::{Auth, AuthConfig, Principal, PrincipalSource, Rate, framework_migr
 use zn_sql::admin::Admin;
 use zn_sql::ddl::AppRole;
 use zn_sql::query::{Col, Cond, Select, TableRef, TenantId, Value};
-use zn_sql::{Db, DbError, Ident};
+use zn_sql::{Db, DbConfig, DbError, Ident};
 use zn_testkit::TestDb;
 
 pub type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -90,6 +90,23 @@ pub async fn database() -> Result<TestDb> {
         }
     }
     Ok(t)
+}
+
+/// The longest a test's own database lane waits for a free connection. Only a guard against a hung
+/// test: a test that runs more writers at once than the testkit's lane serves must not fail on the
+/// production wait (`ZN-S327`) when a loaded runner is slow.
+pub const PATIENT_WAIT: Duration = Duration::from_secs(60);
+
+/// A handle on `t`'s database shaped like the testkit's (three writers, two per tenant) whose lane
+/// waits [`PATIENT_WAIT`], for tests that start more concurrent writers than the lane has.
+pub async fn patient_db(t: &TestDb) -> Result<Db> {
+    let mut config = DbConfig::new(t.app_url());
+    config.readers = 1;
+    config.writers = 3;
+    config.scanners = 3;
+    config.waits.per_tenant = 2;
+    config.waits.connection = PATIENT_WAIT;
+    Ok(Db::connect(&config).await?)
 }
 
 pub fn auth(t: &TestDb, config: AuthConfig) -> Result<Auth<Fixture>> {

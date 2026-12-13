@@ -7,10 +7,11 @@ use std::net::IpAddr;
 use std::time::{Duration, SystemTime};
 
 use common::{
-    ADDRESS, ELSEWHERE, PASSWORD, Result, T1, auth, config, database, failed_count, network_counts,
+    ADDRESS, ELSEWHERE, Fixture, PASSWORD, Result, T1, auth, config, database, failed_count,
+    network_counts, patient_db,
 };
 use tokio::task::JoinSet;
-use zn_auth::{AuthConfig, AuthError};
+use zn_auth::{Auth, AuthConfig, AuthError};
 
 const LOGIN: &str = "ada@example.org";
 const WRONG: &str = "wrong passphrase here";
@@ -152,7 +153,9 @@ async fn the_backstop_slows_a_distributed_attack_but_never_locks_for_ever() -> R
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_failures_are_all_counted() -> Result {
     let t = database().await?;
-    let a = auth(&t, config())?;
+    // Eight writers at once on a lane of three: they queue for a connection, and a loaded runner
+    // must not turn that queue into `Busy`, so this test's pool waits long (a hung-test guard only).
+    let a = Auth::new(patient_db(&t).await?, Fixture, config())?;
     a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
     let mut set = JoinSet::new();
     for _ in 0..8 {
