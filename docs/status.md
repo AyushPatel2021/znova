@@ -420,7 +420,11 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
     action whose `when` no longer holds), a deterministic `ZN-H472`, creates store the children's
     field names instead of their ids (no `ZN-H473` on creates), principal cache told on replays. Tests: zn-sql
     `tests/request_key.rs`, zn-server `tests/idempotency.rs` and the keyed budgets in
-    `roundtrips.rs`. Next, kept queued (owner C, 2026-12-11): per-row unique conflicts for
+    `roundtrips.rs`. Follow-up tests (`test/idempotency-followups`): a replayed create with children
+    equals the fresh answer (also at 1,000 children, the most a write sets; a create's answer never continues in `more`, since the one-record page is at least that), a replayed update and
+    action drop the cached principal again (`tests/principal.rs`), and `KeyMeter::snapshot` per
+    tenant and route after a claim, replay, mismatch and in-flight refusal. The key metrics are
+    recorded but not exported until the observability PR wires them. Next, kept queued (owner C, 2026-12-11): per-row unique conflicts for
     multi-row UPDATE (an action's write set of updates), the same statement with a self join for
     unchanged key columns. Applying an `ai: confirm` proposal sends `proposal:<id>` as its key and
     MCP tool calls `mcp:<call id>` when those channels land. Also next: a write rate limiter

@@ -671,3 +671,149 @@ fn a_key_held_past_the_claim_wait_answers_409_quickly() -> Result {
         Ok(())
     })?
 }
+
+/// Bodies of a keyed create with children, fresh and replayed, are the same JSON: the children are
+/// read again through the names the claim stored, also at the most a write sets whole (1,000: the
+/// one-record page is never smaller, so a create's answer never continues in `more`).
+#[test]
+fn a_replayed_create_with_children_answers_exactly_like_the_fresh_one() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let few = json!({ "title": "Few", "notes": [{ "text": "a" }] });
+        let many = json!({
+            "title": "Many",
+            "notes": (0..1000).map(|i| json!({ "text": format!("n{i}") })).collect::<Vec<_>>(),
+        });
+        for (key, values, kept) in [("key-kids-few-1", &few, 1), ("key-kids-many1", &many, 1000)] {
+            let (status, h, fresh) = create(&s, ACME, USER, key, values).await?;
+            assert_eq!(status, StatusCode::CREATED, "{key}: {fresh}");
+            assert!(!replayed(&h));
+            let listed = fresh["record"]["notes"].as_array().map(Vec::len);
+            assert_eq!(listed, Some(kept), "{key}");
+            assert!(
+                !fresh["more"]
+                    .as_object()
+                    .is_some_and(|more| more.contains_key("notes")),
+                "{key}: more"
+            );
+            let (status, h, again) = create(&s, ACME, USER, key, values).await?;
+            assert_eq!(status, StatusCode::CREATED, "{key}");
+            assert!(replayed(&h));
+            assert_eq!(again, fresh, "the replay of {key}");
+        }
+        assert_eq!(titled(&s, ACME, USER, "Many").await?, 1);
+        Ok(())
+    })?
+}
+
+/// An order with its lines, through the spec examples: fresh and replay are equal.
+#[test]
+fn a_replayed_order_with_lines_answers_exactly_like_the_fresh_one() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let path = "/api/v1/models/sales:order/records";
+        let lines = [("Pen", "2", "1.50"), ("Ink", "1", "4"), ("Pad", "3", "2")];
+        for (key, number, lines) in [
+            ("key-order-0001", "K1", &lines[..1]),
+            ("key-order-0002", "K2", &lines[..]),
+        ] {
+            let body = json!({ "values": order(number, RICH, lines) });
+            let keys = [key];
+            let send = || keyed(&s, Method::POST, ACME, path, ALICE, &keys, Some(&body));
+            let (status, h, fresh) = send().await?;
+            assert_eq!(status, StatusCode::CREATED, "{fresh}");
+            assert!(!replayed(&h));
+            let (status, h, again) = send().await?;
+            assert_eq!(status, StatusCode::CREATED, "{again}");
+            assert!(replayed(&h));
+            assert_eq!(again, fresh, "the replay of {key}");
+        }
+        Ok(())
+    })?
+}
+
+/// What the key meter counts, per tenant and route: a claim, a replay, a key sent for another
+/// request and a claim that gave up on a key in flight.
+#[test]
+fn the_key_meter_counts_claims_replays_mismatches_and_in_flight_refusals() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        s.state.set_idempotency(Idempotency {
+            claim_wait: Duration::from_millis(200),
+            ..Idempotency::default()
+        });
+        assert_eq!(s.state.key_meter().snapshot(), vec![]);
+        let values = json!({ "title": "Metered" });
+        let (status, _, first) = create(&s, ACME, USER, "key-meter-001", &values).await?;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        let (_, h, _) = create(&s, ACME, USER, "key-meter-001", &values).await?;
+        assert!(replayed(&h));
+        let other = json!({ "title": "Another" });
+        let (status, _, body) = create(&s, ACME, USER, "key-meter-001", &other).await?;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "ZN-H471")
+        );
+        // A key held by another session: this repeat answers 409.
+        let hold = s.owner(
+            "BEGIN; SELECT 1 FROM zn_request_key WHERE key = 'key-meter-001' FOR UPDATE; \
+             SELECT pg_sleep(2); COMMIT",
+        );
+        let repeat = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            create(&s, ACME, USER, "key-meter-001", &values).await
+        };
+        let (released, answer) = tokio::join!(hold, repeat);
+        released?;
+        let (status, _, body) = answer?;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "ZN-H472"),
+            "{body}"
+        );
+        // Another tenant and another route count apart.
+        let (status, _, _) = create(&s, BETA, USER, "key-meter-001", &values).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = first["record"]["id"].as_i64().ok_or("no id")?;
+        let change = json!({ "version": first["record"]["version"], "values": { "weight": 1 } });
+        let path = format!("{ITEMS}/{id}");
+        let (status, _, _) = keyed(
+            &s,
+            Method::PATCH,
+            ACME,
+            &path,
+            USER,
+            &["key-meter-002"],
+            Some(&change),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let counts =
+            |claimed, replayed, mismatched, in_flight| (claimed, replayed, mismatched, in_flight);
+        let got: Vec<_> = s
+            .state
+            .key_meter()
+            .snapshot()
+            .into_iter()
+            .map(|(t, route, st)| {
+                let tenant = if t == s.acme { "acme" } else { "beta" };
+                (
+                    tenant,
+                    route,
+                    counts(st.claimed, st.replayed, st.mismatched, st.in_flight),
+                    st.claim_time > Duration::ZERO,
+                )
+            })
+            .collect();
+        let mut want = vec![
+            ("acme", "create", counts(1, 1, 1, 1), true),
+            ("acme", "update", counts(1, 0, 0, 0), true),
+            ("beta", "create", counts(1, 0, 0, 0), true),
+        ];
+        let mut got = got;
+        got.sort_by_key(|(tenant, route, ..)| (*tenant, *route));
+        want.sort_by_key(|(tenant, route, ..)| (*tenant, *route));
+        assert_eq!(got, want);
+        Ok(())
+    })?
+}
