@@ -273,6 +273,7 @@ const __znRecords = (() => {// Write per record, run per batch (decisions 4 "Mod
  
 
 const CODE_WRITE = "ZN-M055";
+const CODE_MAIL = "ZN-M108";
 const CODE_READ = "ZN-M052";
 
 /** One batch level as rows see it: columns and validity. */
@@ -648,10 +649,13 @@ class Recorder {
            model        ;
   /** The action's `writes`, when it declares them: the only fields of its records it may set. */
                    writes                                 ;
+  /** The action's `sends`: the only mails `ctx.after.mail` may send. */
+                   sends                                 ;
 
-  constructor(model        , writes                    ) {
+  constructor(model        , writes                    , sends                    ) {
     this.model = model;
     this.writes = writes === undefined ? undefined : new Set(writes);
+    this.sends = sends === undefined ? undefined : new Set(sends);
   }
 
   /** Refuses a change to field `name` of the batch's records that the action's `writes` leaves out. */
@@ -691,9 +695,77 @@ class Recorder {
     this.ops.push({ op: "delete", model, id: target.id.toString() });
   }
 
+  /** `ctx.after.mail(id, record, options)`: a `send_mail` op, checked as the server checks it (ZN-M108). */
+  sendMail(id         , record         , options         )       {
+    const bad = (why        )        => {
+      throw fail(CODE_MAIL, `ctx.after.mail: ${why}`);
+    };
+    if (typeof id !== "string") return bad("give the mail id as a string, e.g. \"sales:quote_sent\"");
+    if (this.sends === undefined || !this.sends.has(id)) return bad(`${id} is not in the action's sends (${[...(this.sends ?? [])].join(", ") || "none"})`);
+    let target         ;
+    if (typeof record === "bigint") target = encode(record, undefined, "record");
+    else if (typeof record === "object" && record !== null) {
+      if (Object.hasOwn(record, "tmp") && Object.hasOwn(record, "model")) {
+        const tmp = (record                 ).tmp;
+        if (!this.creates.has(tmp)) return bad(`the created record ${tmp} is not part of this run`);
+        target = { tmp };
+      } else if ("id" in record && typeof (record                   ).id === "bigint") target = encode((record                  ).id, undefined, "record");
+    }
+    if (target === undefined) return bad("the record is a record of the batch, one this run created, or an id (bigint)");
+    const op                                                                                                                              = { op: "send_mail", mail: id, record: target };
+    if (options !== undefined) {
+      if (typeof options !== "object" || options === null || Array.isArray(options)) return bad("options is an object: { to?, cc?, bcc?, key?, at? }");
+      let extra = 0;
+      for (const [key, value] of Object.entries(options)) {
+        if (key === "to" || key === "cc" || key === "bcc") {
+          if (!Array.isArray(value) || !value.every((a) => typeof a === "string" && isAddress(a))) return bad(`${key} is a list of mail addresses`);
+          extra += value.length;
+          op[key] = [...(value            )];
+        } else if (key === "key") {
+          if (typeof value !== "string" || value.trim() === "" || [...value].length > MAX_MAIL_KEY) return bad(`key must be 1 to ${MAX_MAIL_KEY} characters`);
+          op.key = value;
+        } else if (key === "at") {
+          if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return bad("at is epoch milliseconds, a non-negative safe integer");
+          op.at = value;
+        } else {
+          return bad(`unknown option ${JSON.stringify(key)}: use to, cc, bcc, key or at`);
+        }
+      }
+      if (extra > MAX_MAIL_EXTRA) return bad(`${extra} extra addresses, over the ${MAX_MAIL_EXTRA} one send may add`);
+    }
+    this.ops.push(op           );
+  }
+
   result()           {
     return this.messages.length === 0 ? { ops: this.ops } : { ops: this.ops, messages: this.messages };
   }
+}
+
+/** Most extra addresses one `send_mail` op adds, `to`, `cc` and `bcc` together (zn-runtime `MAX_MAIL_EXTRA`). */
+       const MAX_MAIL_EXTRA = 50;
+/** Longest idempotency key of a `send_mail` op, in characters (zn-runtime `MAX_MAIL_KEY`). */
+       const MAX_MAIL_KEY = 200;
+/** Longest address, in bytes (zn-runtime `MAX_ADDRESS`). */
+       const MAX_ADDRESS = 254;
+
+/** A plausible mail address, as zn-runtime's `is_address` accepts it. */
+       function isAddress(s        )          {
+  const at = s.indexOf("@");
+  if (at < 0) return false;
+  const [local, domain] = [s.slice(0, at), s.slice(at + 1)];
+  // Every char but control, whitespace, a lone surrogate and the specials a header would need quoted.
+  const plain = (part        )          => part !== "" && !/[\p{Cc}\p{Cs}\s<>"@,;:()[\]\\]/u.test(part);
+  return utf8Length(s) <= MAX_ADDRESS && plain(local) && plain(domain) && domain.includes(".") && !domain.startsWith(".") && !domain.endsWith(".") && !domain.includes("..");
+}
+
+/** UTF-8 length of `s` in bytes (the logic engine has no TextEncoder). */
+function utf8Length(s        )         {
+  let n = 0;
+  for (const ch of s) {
+    const c = ch.codePointAt(0) ?? 0;
+    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+  }
+  return n;
 }
 
 /** A value as a write set holds it (decisions 2.1, the "In JSON" column). */
@@ -885,9 +957,14 @@ function actionCtx(params        , rec          )                          {
       if (typeof text !== "string") throw fail(CODE_WRITE, "ctx.message takes text");
       rec.messages.push(text);
     },
-    after() {
-      throw fail("ZN-M053", "ctx.after effects are declared but not run yet: they need the jobs outbox");
-    },
+    after: Object.freeze({
+      mail(id         , record         , options          ) {
+        rec.sendMail(id, record, options);
+      },
+      job() {
+        throw fail("ZN-M053", "ctx.after.job effects are declared but not run yet: they need the jobs outbox");
+      },
+    }),
   });
 }
 
@@ -901,8 +978,9 @@ function actionCtx(params        , rec          )                          {
   batch       ,
   params        ,
   writes                    ,
+  sends                    ,
 )           {
-  const rec = new Recorder(model, writes);
+  const rec = new Recorder(model, writes, sends);
   const Draft = draftClass(reads, fields);
   const ctx = actionCtx(params, rec);
   if (batchForm) {
@@ -975,7 +1053,7 @@ function unloaded(list                    , name        )                     {
 function isCreated(v                                         )                     {
   return Object.hasOwn(v, "tmp");
 }
-return { action, check, checkBatch, compute, defaults, evaluate, formula, rowClass, suggest };
+return { MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, action, check, checkBatch, compute, defaults, evaluate, formula, isAddress, rowClass, suggest };
 })();
                                        
 
