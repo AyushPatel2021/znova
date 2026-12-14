@@ -88,6 +88,10 @@ pub struct LaneStat {
     pub lock_timeouts: u64,
     /// Connections opened after the pool started (a lost or closed one replaced).
     pub reopens: u64,
+    /// Scanners dropped in the middle of an answer (a page the answer budget cut, or a read
+    /// stopped on this side), each replaced by a reopen (`docs/decisions.md` section 3 "Bytes and
+    /// memory in flight").
+    pub cut_drops: u64,
 }
 
 /// Every lane's [`LaneStat`].
@@ -108,6 +112,7 @@ pub(crate) struct Counters {
     lock_timeouts: AtomicU64,
     reopens: AtomicU64,
     in_flight: AtomicUsize,
+    cut_drops: AtomicU64,
 }
 
 impl Counters {
@@ -123,11 +128,17 @@ impl Counters {
             statement_timeouts: get(&self.statement_timeouts),
             lock_timeouts: get(&self.lock_timeouts),
             reopens: get(&self.reopens),
+            cut_drops: get(&self.cut_drops),
         }
     }
 
     pub(crate) fn reopened(&self) {
         self.reopens.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A scanner dropped in the middle of an answer.
+    pub(crate) fn cut_dropped(&self) {
+        self.cut_drops.fetch_add(1, Ordering::Relaxed);
     }
 
     fn waited(&self, d: Duration) {

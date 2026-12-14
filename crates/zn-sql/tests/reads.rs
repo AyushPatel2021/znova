@@ -57,6 +57,7 @@ fn items_with_groups(tenant: i64, scope: &Cond) -> Read {
         }],
         nested: vec![],
         count: None,
+        names: zn_sql::query::Names::default(),
     }
 }
 
@@ -90,6 +91,7 @@ fn groups_with_items(tenant: i64, cap: u32) -> Read {
             cap,
         }],
         count: Some(10),
+        names: zn_sql::query::Names::default(),
     }
 }
 

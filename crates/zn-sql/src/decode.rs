@@ -15,7 +15,7 @@ use tokio_postgres::types::{FromSql, Type};
 
 use crate::query::Value;
 
-pub(crate) use records::Records;
+pub(crate) use records::{Field, Records, elements, fields, record};
 
 type BoxError = Box<dyn Error + Sync + Send>;
 
@@ -53,6 +53,32 @@ impl<'a> FromSql<'a> for Cell {
 
     fn accepts(ty: &Type) -> bool {
         SUPPORTED.contains(ty)
+    }
+}
+
+/// One result cell's bytes as they came, of any type: `None` for SQL NULL. Its length is the cell's
+/// share of the row's wire size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Raw<'a>(pub(crate) Option<&'a [u8]>);
+
+impl<'a> FromSql<'a> for Raw<'a> {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, BoxError> {
+        Ok(Self(Some(raw)))
+    }
+
+    fn from_sql_null(_: &Type) -> Result<Self, BoxError> {
+        Ok(Self(None))
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+}
+
+impl Raw<'_> {
+    /// The cell's bytes (0 for NULL).
+    pub(crate) fn len(self) -> usize {
+        self.0.map_or(0, <[u8]>::len)
     }
 }
 

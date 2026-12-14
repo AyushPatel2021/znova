@@ -7,8 +7,12 @@
 //! `children` only when asked for. Secret fields are never returned, and asking for one is
 //! the same error as asking for an unknown field. `children.field` (`lines.quantity`) asks for the
 //! child rows themselves, with their system fields and the stored fields named, instead of their ids.
+//!
+//! The selection follows the model's field order, whatever order `fields` names them in, so every
+//! order of one set renders one SQL text (one prepared statement, audit2 B1); the answer's keys are
+//! in byte order anyway.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::http::StatusCode;
 use zn_engine::manifest::FieldKind;
@@ -120,6 +124,8 @@ pub fn select<'a>(
     };
     // Sub-fields asked for per `children` field: (pointer, name) in request order.
     let mut subs: HashMap<&str, Vec<(String, &'a str)>> = HashMap::new();
+    // The fields asked for, checked in request order (pointers as sent).
+    let mut wanted: HashSet<&str> = HashSet::new();
     for (i, &name) in requested.iter().enumerate() {
         let at = format!("/fields/{i}");
         if SYSTEM.contains(&name) {
@@ -139,20 +145,25 @@ pub fn select<'a>(
             }
             subs.entry(&f.name).or_default().push((at.clone(), tail));
         }
-        if out.names.contains(&name) || out.related.iter().any(|r| r.field.name == name) {
-            continue;
+        if let (Storage::Virtual, kind) = (&f.storage, &f.kind)
+            && !matches!(kind, FieldKind::Children { .. })
+        {
+            return Err(unknown(at, model, name).fix("this field is computed on read, which is not available yet; store the compute to read it"));
         }
-        match (&f.storage, &f.kind) {
-            (Storage::Column(c), _) => out.push(f, c)?,
-            (Storage::Link(_), _) | (Storage::Virtual, FieldKind::Children { .. }) => {
-                out.related.push(Related {
-                    field: f,
-                    rows: None,
-                });
-            }
-            (Storage::Virtual, _) => {
-                return Err(unknown(at, model, name).fix("this field is computed on read, which is not available yet; store the compute to read it"));
-            }
+        wanted.insert(f.name.as_str());
+    }
+    // In the model's field order: one text per set of fields.
+    for f in model
+        .fields()
+        .iter()
+        .filter(|f| wanted.contains(&f.name.as_str()))
+    {
+        match &f.storage {
+            Storage::Column(c) => out.push(f, c)?,
+            Storage::Link(_) | Storage::Virtual => out.related.push(Related {
+                field: f,
+                rows: None,
+            }),
         }
     }
     for r in &mut out.related {

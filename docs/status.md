@@ -394,7 +394,7 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
       `Select` of the user's own links, needed by `Ctx::for_user`): `bounded-selects` must not cap it.
     - Metrics (rule 20, with `obs`): pages cut to the answer budget, `ZN-H450` and `ZN-H457`, per
       endpoint and tenant.
-    - Raise the `ZN_ANSWER_CELLS` ceiling (2,500,000) once answers stream (C5b).
+    - Raise the `ZN_ANSWER_CELLS` ceiling (2,500,000): answers stream since C5b; it waits for the decoded size per value to be measured.
     - A nullable leading sort key gets no keyset range (its nulls sort last, outside any `>=`), so a
       deep page on it filters in index order: a split scan (the values, then the nulls) with
       `order-index`.
@@ -404,6 +404,54 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
     `Opening` and `DbConfig::jobs`, then the due-tenant listing from #49), no PR yet; the design prototype
     (item 7, `design/desktop-prototype`). After them: the rest of item 9's briefs (`cells`, `shares`, `waves`,
     `formula-engine`, `route-limits`), the required follow-ups of item 11, and C5b.
+    C5b (`answers-stream`, branch `feat/answer-stream`, PR #67, 2026-12-12/13; decisions 3 "Bytes
+    and memory in flight", 8): reads answered row by row from the driver's row stream (zn-sql
+    `db/read.rs`), each row counted as the JSON the server writes from it (`db/read/size.rs`: values
+    exactly, keys once per read from the longer of the column's name and the name written
+    (`query::Read::names`, so a renamed field counts its new name), decimals from their header
+    before decoding and their text charged first, record braces, `refs` entries, `more` and
+    `next` cursors and `deferred` entries from bounds; the server checks every answer's body
+    against its count),
+    a page ending before the row that would pass `ZN_ANSWER_BYTES` (16 MiB) with `next`, a first row
+    over it alone fitted (related rows that fit, the rest in `more`; its largest values that are not
+    sort keys left out: `null` in the record and their own bytes in a top-level `deferred` side table,
+    also on a write's answer), never refused for size; answer memory per pool (`db/memory.rs`,
+    `ZN_ANSWER_MEMORY` 256 MiB in 64 KiB permits of `zn_fair::Fair`, a tenant at most half, the first
+    permit before sending: `ZN-S335`, `503 ZN-H452`, 0 statements; a row charged its wire bytes plus
+    twice the larger of its wire bytes and its JSON, the JSON and nested values after decoding, so
+    a numeric row holds about five times its wire bytes), owned by the response bytes until hyper frees them (`records/json.rs`,
+    `Bytes::from_owner`); the job and install pools take the same settings; answers written in one
+    pass with the same bytes as the value tree (every zn-server test response checked);
+    `Db::read_list` and `Db::groups`; a scanner kept on a statement error and dropped (counted,
+    `LaneStat::cut_drops`) on a cut or a stop on this side; the prepared cache keyed by a 64-bit hash
+    under its own random keys, an O(1) segmented LRU (audit2 B2), selections in field order (audit2
+    B1). Closes audit2 A1 (dynamic part), B1, B2 and audit 2.1. Tests: zn-sql `tests/stream.rs` (at
+    the byte limit and one byte under it, a reader answering behind a cut read, a cut scanner gone
+    from `pg_stat_activity` (polled up to 30 s), deferred values charged to memory, `ZN-S335` with
+    nothing sent and a tenant at most half, control characters counted as JSON, groups cut before a
+    cursor that would not fit, a decode error, a
+    statement timeout and a caller gone mid-stream giving back memory and scanner), zn-server
+    `tests/answers.rs` (100 records of 1 MiB walked by `next` on search and on a read of their ids,
+    deferred values on search, GET, a write's answer and show more, pages of control characters
+    within the budget as JSON with memory covering the body, 100 integer fields of long names and
+    a page of long decimals walked with every body within the budget (twenty fields renamed to
+    63-byte names), side tables of many small related values with refs, `more` and `deferred` and
+    pages of 3,000 small groups within the budget, money values of `1e-16000`, groups and tied NULL sort keys cut by
+    bytes walked to the end, a fitted record's list walked through `related`, memory held until the
+    body is freed, `503` with `Retry-After`) and `tests/memory.rs` (17 concurrent maximal answers
+    within the tenant's half, resident memory sampled). Release note (client contract): a page may
+    end before `limit` with `next` when its rows pass `ZN_ANSWER_BYTES`; a value over it reads
+    `null` and is listed in `"deferred": {"<field>": {"<id>": <bytes>}}`; `503 ZN-H452` also means
+    the answer memory stayed full.
+    **Next, high priority (right after C5b):** deferred values get a field read route (substring chunks
+    over keyset or a server cursor in zn-sql), a route budget and rule 19 tests; then the `deferred`
+    side table gains an `href`. A byte-cut range read keeps its scanner (a portal with a row limit or
+    a query cancel instead of a dropped connection, decisions 3 "Cut short"; today each cut costs a
+    reconnect, about 5 ms on the dev Postgres, 10 to 20 ms with TLS and SCRAM). Also: raise the
+    `ZN_ANSWER_CELLS` ceiling once the decoded size per value is measured; answer bytes, memory and
+    cut drops per endpoint and tenant as metrics with the observability work (`Db::answers` and
+    `Db::lanes` expose the counts now); charge the `refs` and `more` side tables; a byte budget for a
+    wave's `Read` items.
     Observability PR 1 (`obs`, branch `feat/obs`; audit2 K, audit 6.1/6.2, owner answers 21-28,
     decisions 8 "Observability"): in progress: the `zn-obs` crate (ids, context, database hook,
     registry, Prometheus text, sources, log queue, process figures, benches); zn-server `observe.rs`

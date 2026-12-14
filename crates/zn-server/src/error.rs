@@ -257,6 +257,11 @@ impl ApiError {
                 tracing::error!(error = %e, "a database connection was refused for its settings");
                 unavailable()
             }
+            // Appended (C5b): the answer memory stayed full for the wait; busy, never too big.
+            DbError::AnswerMemory {
+                tenant_share,
+                waited_ms,
+            } => answer_memory_busy(*tenant_share, *waited_ms),
             _ => Self::internal(&e.to_string()),
         }
     }
@@ -305,6 +310,23 @@ impl IntoResponse for ApiError {
         }
         response
     }
+}
+
+/// `503 ZN-H452` for `ZN-S335`: the answer memory stayed full for the wait (C5b; busy, never too
+/// big). The log line says which bound held it, never the tenant.
+fn answer_memory_busy(tenant_share: bool, waited_ms: u64) -> ApiError {
+    tracing::warn!(
+        code = code::BUSY,
+        zn_sql = "ZN-S335",
+        tenant_share,
+        waited_ms,
+        "no answer memory came within the wait"
+    );
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        code::BUSY,
+        "the server is busy answering other reads; retry shortly",
+    )
 }
 
 #[cfg(test)]

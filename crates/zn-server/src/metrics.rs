@@ -19,9 +19,14 @@
 //! - [`Logic`]: `zn_logic::Runtime::stats`, the logic pool's `zn_runtime::Pool::stats` (its queues
 //!   are the `Fair::new` of `crates/zn-runtime/src/pool.rs`; their refusals are `tenant_busy` and
 //!   `busy` here).
+//! - [`Answers`]: `Db::answers` of each pool, its answer memory (`Fair::new`:
+//!   `crates/zn-sql/src/db/memory.rs` -> pools `answers_requests` and `answers_jobs`, in 64 KiB
+//!   permits).
 //! - [`Tenants`]: the tenant cache and the held tenants.
 //! - [`Logs`]: the log queue (dropped and waiting lines).
 //! - `zn_obs::process::Process`, `zn_obs::DbCounts` and [`Build`].
+//! - [`Undercounted`]: answers written longer than zn-sql counted them
+//!   (`crate::records::undercounted`; never expected).
 //!
 //! `tools/check_repo.py` fails when a `pub fn <name>(&self) -> <...>Stats` outside tests is not
 //! read here (its type named, its `Stats` type and `.<name>(` in code, not in comments), or a file
@@ -51,6 +56,7 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RE
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use zn_obs::{Collect, Family, Source};
+use zn_sql::db::AnswerStats;
 use zn_sql::{Db, LaneStat, LaneStats, WaveStats};
 
 use crate::config::ConfigError;
@@ -431,6 +437,7 @@ fn lane_samples(out: &mut Collect<'_>, labels: &[(&'static str, &'static str)], 
     out.counter(STATEMENT_TIMEOUTS, labels, s.statement_timeouts as f64);
     out.counter(LOCK_TIMEOUTS, labels, s.lock_timeouts as f64);
     out.counter(REOPENS, labels, s.reopens as f64);
+    out.counter(CUT_DROPS, labels, s.cut_drops as f64);
 }
 
 const WAVES: Family = Family {
@@ -745,6 +752,10 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
         Box::new(zn_obs::process::Process),
         Box::new(zn_obs::DbCounts),
         Box::new(Build),
+        Box::new(Answers {
+            pool: "answers_requests",
+            db: state.db().clone(),
+        }),
     ];
     if let Some(w) = worker {
         out.push(Box::new(Lanes {
@@ -756,8 +767,51 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
             db: w.db().clone(),
         }));
         out.push(Box::new(Slots { worker: w.clone() }));
+        out.push(Box::new(Answers {
+            pool: "answers_jobs",
+            db: w.db().clone(),
+        }));
     }
+    out.push(Box::new(Undercounted));
     out
+}
+
+const CUT_DROPS: Family = Family {
+    name: "zn_db_cut_drops_total",
+    help: "Scanners dropped in the middle of an answer (a page the answer budget cut, or a read \
+           stopped on this side), each replaced by a reopen.",
+};
+
+/// A pool's answer memory (`Db::answers`): a fair share in 64 KiB permits, a tenant at most half.
+pub struct Answers {
+    /// The fair-share pool label: `answers_requests`, `answers_jobs`.
+    pub pool: &'static str,
+    pub db: Db,
+}
+
+impl Source for Answers {
+    fn collect(&self, out: &mut Collect<'_>) {
+        let s: AnswerStats = self.db.answers();
+        fair_samples(out, self.pool, &s);
+    }
+}
+
+const UNDERCOUNTED: Family = Family {
+    name: "zn_answer_undercounted_total",
+    help: "Answers written longer than zn-sql counted them for the byte budget and the answer \
+           memory (never expected; each one is also logged).",
+};
+
+/// Answers written longer than counted (`crate::records::undercounted`, checked by
+/// `records/json.rs` `Out::body` on every answer).
+pub struct Undercounted;
+
+impl Source for Undercounted {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        out.counter(UNDERCOUNTED, &[], crate::records::undercounted() as f64);
+    }
 }
 
 #[cfg(test)]

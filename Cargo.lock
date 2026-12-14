@@ -2071,6 +2071,7 @@ dependencies = [
 name = "zn-sql"
 version = "0.1.0"
 dependencies = [
+ "futures-core",
  "rcgen",
  "rustls",
  "rustls-platform-verifier",
@@ -2080,6 +2081,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "zn-egress",
+ "zn-fair",
  "zn-obs",
  "zn-testkit",
 ]

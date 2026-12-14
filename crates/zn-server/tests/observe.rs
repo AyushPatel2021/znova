@@ -582,6 +582,8 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
             text.contains("zn_db_waves_total{pool=\"requests\",outcome=\"committed\"}"),
             "{text}"
         );
+        // Every answer written within what zn-sql counted for it.
+        assert!(text.contains("zn_answer_undercounted_total 0"), "{text}");
         // Module logic: its series exactly when a module has logic.
         assert_eq!(
             text.contains("zn_logic_calls_total{outcome=\"ran\"}"),

@@ -10,21 +10,30 @@
 //! related list cut carries its cursor in `more` (`POST .../records/{id}/related/{field}`).
 //! [`RELATED_LIMIT_MANY`] related rows per list by default on `search` and `read`, `ZN_RELATED_PAGE_MAX`
 //! on one record.
+//!
+//! The rows arrive within the answer's byte budget (`ZN_ANSWER_BYTES`) and the process's answer
+//! memory (`ZN_ANSWER_MEMORY`): a page whose rows pass the budget ends early and carries `next` like a
+//! full one, a single record over it keeps fewer related rows (named in `more`) and answers its
+//! largest values as `null`, listed with their bytes in the `deferred` side table, and a read that
+//! gets no memory within a second answers `503 ZN-H452` with nothing sent. The answer is written
+//! once, into bytes that own its memory until hyper frees them (`records/json.rs`).
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use serde_json::{Map, Value as Json, json};
+use serde_json::{Value as Json, json};
 use zn_engine::compile::{Compiler, Scope};
 use zn_engine::manifest::OrderTerm;
 use zn_engine::registry::{Model, Operation};
 use zn_sql::DbError;
+use zn_sql::db::ReadRows;
 use zn_sql::query::{Agg, Aggregate, Cond, Read, Select, Value};
 
 use super::fields::{Defaults, select};
-use super::graph::{self, Found};
+use super::graph::{self, Plan};
+use super::json::{Body, response};
 use super::{
     COUNT_CAP, DEFAULT_LIMIT, MAX_IDS, RELATED_LIMIT_MANY, body, id_in, id_is, model, page,
     path_id, root, scope, sys,
@@ -39,7 +48,8 @@ use crate::state::AppState;
 pub enum Paging {
     /// A search: a full page may have a next one.
     Search,
-    /// A read of this many ids: a page cut below them has a next one.
+    /// A read of this many ids: a page cut below them, or ended early by the answer budget, has a
+    /// next one.
     Ids(usize),
     /// One record: no next page.
     One,
@@ -64,19 +74,44 @@ pub struct Query<'a> {
     pub paging: Paging,
 }
 
-/// Runs a read of `model` under `scope` in one statement and returns the records with their side
-/// tables and the next page's cursor.
+/// A read done: its plan, its rows and whether a next page may follow.
+pub struct Fetched<'a> {
+    plan: Plan<'a>,
+    rows: ReadRows,
+    paged: Option<u32>,
+}
+
+impl Fetched<'_> {
+    /// No record came back (none matched, or none the caller may read).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows.rows.is_empty()
+    }
+
+    /// The answer body: `{"capped"?, "count"?, "more", "next"?, <key>, "refs"}`, `records` (a list)
+    /// with `next` when `many`, else `record` (`docs/decisions.md` 7.1).
+    ///
+    /// # Errors
+    /// Internal, for a row without its sort keys.
+    pub fn body(self, many: bool) -> Result<Body, ApiError> {
+        self.plan.write(self.rows, self.paged, many)
+    }
+}
+
+/// Runs a read of `model` under `scope` in one statement and returns its rows, ready to be written
+/// as records with their side tables and the next page's cursor.
 ///
 /// # Errors
 /// Field, order, cursor (`400 ZN-H457`) and database errors; `422 ZN-H450` when one record with
-/// these fields could hold more values than one answer may (nothing is sent then).
-pub async fn fetch(
-    state: &AppState,
-    caller: &Caller,
-    model: &Model,
+/// these fields could hold more values than one answer may, and `503 ZN-H452` when no answer
+/// memory comes (nothing is sent then).
+pub async fn fetch<'a>(
+    state: &'a AppState,
+    caller: &'a Caller,
+    model: &'a Model,
     scope: &Scope,
-    q: Query<'_>,
-) -> Result<Found, ApiError> {
+    q: Query<'a>,
+) -> Result<Fetched<'a>, ApiError> {
     let reg = state.registry();
     let sel = select(reg, model, q.fields.as_deref(), q.defaults)?;
     let mut compiler = Compiler::new(reg, &caller.ctx);
@@ -97,7 +132,7 @@ pub async fn fetch(
         caller,
         &mut compiler,
         model,
-        sel,
+        &sel,
         root,
         q.related_limit,
     )?;
@@ -109,9 +144,13 @@ pub async fn fetch(
     let applied = plan.read.root.limit.unwrap_or(0);
     let paged = match q.paging {
         Paging::Search => Some(applied),
-        Paging::Ids(n) => usize::try_from(applied)
-            .is_ok_and(|a| a < n)
-            .then_some(applied),
+        // Not cut below its ids, a read still pages when the answer budget ends it early: a page
+        // of 0 rows is never "full", so only that cut carries `next`.
+        Paging::Ids(n) => Some(if usize::try_from(applied).is_ok_and(|a| a < n) {
+            applied
+        } else {
+            0
+        }),
         Paging::One => None,
     };
     let rows = match state.db().read(&plan.read).await {
@@ -120,36 +159,12 @@ pub async fn fetch(
         Err(DbError::AnswerCells { asked, max }) => return Err(page::too_wide(asked, max)),
         Err(e) => return Err(e.into()),
     };
-    plan.answer(rows, paged)
+    Ok(Fetched { plan, rows, paged })
 }
 
-/// The answer body: `{<key>: records, "refs": {...}, "more": {...}}`, plus `next` on a read of
-/// many and `count` and `capped` when counted.
-fn answer(key: &str, found: Found, many: bool) -> Json {
-    let mut body = Map::new();
-    let records = if many {
-        Json::Array(found.records)
-    } else {
-        found.records.into_iter().next().unwrap_or(Json::Null)
-    };
-    body.insert(key.to_owned(), records);
-    body.insert("refs".to_owned(), Json::Object(found.refs));
-    body.insert("more".to_owned(), Json::Object(found.more));
-    if many {
-        body.insert(
-            "next".to_owned(),
-            found.next.map_or(Json::Null, Json::String),
-        );
-    }
-    if let Some(c) = found.count {
-        body.insert("count".to_owned(), json!(c.n));
-        body.insert("capped".to_owned(), json!(c.capped));
-    }
-    Json::Object(body)
-}
-
-/// One record by id under the caller's read scope with the `more` of its related lists, `None`
-/// when it cannot be read.
+/// One record by id under the caller's read scope with the `more` of its related lists and the
+/// `deferred` of its values left out for their size (`null` when none was), `None` when it cannot
+/// be read.
 ///
 /// # Errors
 /// As [`fetch`].
@@ -159,7 +174,7 @@ pub async fn one(
     model: &Model,
     id: i64,
     fields: Option<Vec<&str>>,
-) -> Result<Option<(Json, Json)>, ApiError> {
+) -> Result<Option<(Json, Json, Json)>, ApiError> {
     let scope = scope(state, caller, model, Operation::Read, None)?;
     let q = Query {
         fields,
@@ -174,11 +189,18 @@ pub async fn one(
         paging: Paging::One,
     };
     let found = fetch(state, caller, model, &scope, q).await?;
-    Ok(found
-        .records
-        .into_iter()
-        .next()
-        .map(|r| (r, Json::Object(found.more))))
+    if found.is_empty() {
+        return Ok(None);
+    }
+    // A write's answer edits the record, so it reads the written bytes back as a value.
+    let body = found.body(false)?;
+    let mut answer: Json = serde_json::from_slice(&body.bytes)
+        .map_err(|e| ApiError::internal(&format!("a written answer does not parse: {e}")))?;
+    Ok(Some((
+        answer["record"].take(),
+        answer["more"].take(),
+        answer["deferred"].take(),
+    )))
 }
 
 /// An optional cursor string at `/after`.
@@ -249,7 +271,7 @@ pub async fn search(
         paging: Paging::Search,
     };
     let found = fetch(&state, &caller, model, &scope, q).await?;
-    Ok(respond(StatusCode::OK, &answer("records", found, true)))
+    Ok(response(StatusCode::OK, found.body(true)?))
 }
 
 /// `POST /models/{model}/read`: the readable records among `ids`, in the model's order.
@@ -285,7 +307,7 @@ pub async fn read_many(
         paging: Paging::Ids(ids.len()),
     };
     let found = fetch(&state, &caller, model, &scope, q).await?;
-    Ok(respond(StatusCode::OK, &answer("records", found, true)))
+    Ok(response(StatusCode::OK, found.body(true)?))
 }
 
 /// `GET /models/{model}/records/{id}[?related_limit=n]`.
@@ -313,10 +335,10 @@ pub async fn read_one(
         paging: Paging::One,
     };
     let found = fetch(&state, &caller, model, &scope, q).await?;
-    if found.records.is_empty() {
+    if found.is_empty() {
         return Err(ApiError::no_record(id));
     }
-    Ok(respond(StatusCode::OK, &answer("record", found, false)))
+    Ok(response(StatusCode::OK, found.body(false)?))
 }
 
 /// `POST /models/{model}/count`: `{"count": n, "capped": bool}`; without `exact`, counting stops at
@@ -366,6 +388,7 @@ pub async fn count(
                 refs: vec![],
                 nested: vec![],
                 count: Some(COUNT_CAP),
+                names: zn_sql::query::Names::default(),
             })
             .await?;
         found.count.map_or((0, false), |c| (c.n, c.capped))

@@ -247,6 +247,9 @@ pub struct Read {
     /// after `cap + 1`; the answer says whether the cap was passed. At most
     /// [`crate::render::MAX_LIMIT`].
     pub count: Option<u32>,
+    /// The names the answer is written under, where the caller writes it as JSON (only their
+    /// lengths count: the answer's size, `db/read/size.rs`). Never part of the statement.
+    pub names: Names,
 }
 
 /// `LEFT JOIN <from> ON <from>.tenant_id = $1 AND <from>.tenant_id = <parent>.tenant_id AND
@@ -288,6 +291,27 @@ pub struct Nested {
     pub order: Vec<OrderBy>,
     /// At most [`crate::render::MAX_LIMIT`].
     pub cap: u32,
+}
+
+/// The byte lengths of the names a [`Read`]'s answer is written under, when the caller writes it
+/// as JSON: a field keeps its name when it is renamed, its column does not, so a key may be longer
+/// than its column's name. A length of 0, or one missing, stands for the column's own name (a
+/// value written under no key, such as a sort key read for a cursor, counts it all the same).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Names {
+    /// Per root column.
+    pub root: Vec<u32>,
+    /// Per nested read, in order.
+    pub nested: Vec<NestedNames>,
+}
+
+/// The names of one nested read's answer ([`Names`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NestedNames {
+    /// The list's own key; 0 for the longest a name can be.
+    pub list: u32,
+    /// Per column of its rows.
+    pub columns: Vec<u32>,
 }
 
 impl Cond {

@@ -27,6 +27,7 @@
 
 mod lane;
 mod limits;
+mod memory;
 mod prepared;
 mod read;
 mod redact;
@@ -50,8 +51,14 @@ pub use limits::{
     POINT_STATEMENT, RANGE_STATEMENT, READ_LOCK, SLOW_CLIENT_CHECK, WRITE_IDLE, WRITE_LOCK,
     WRITE_STATEMENT, WRITE_TRANSACTION, Waits,
 };
+pub use memory::{
+    ANSWER_BYTES_LIMIT, ANSWER_MEMORY, ANSWER_MEMORY_LIMIT, ANSWER_WAIT, AnswerStats, CELL, FACTOR,
+    Held, MAX_ANSWER_BYTES, MIN_ANSWER_BYTES, PERMIT, charge,
+};
 pub use prepared::CAPACITY as PREPARED_PER_READER;
-pub use read::{Counted, Joined, NestedRow, NestedRows, ReadRow, ReadRows};
+pub use read::{
+    Counted, Deferred, Fit, Groups, Joined, Memory, NestedRow, NestedRows, ReadRow, ReadRows,
+};
 pub use tx::{CommitWatch, Tx};
 
 // Appended: statements sent together (C4a).
@@ -69,7 +76,9 @@ use crate::render;
 use crate::tls::{self, Tls};
 use lane::{Backoff, Census, Counters, Gate, Pooled, Reopen, Reserved};
 pub(crate) use limits::Bounded;
+use memory::AnswerBudget;
 use prepared::{Reader, Shape, is_point};
+use read::Sink;
 
 /// One result row, values in select-list order; `None` is SQL NULL.
 pub type Row = Vec<Option<Value>>;
@@ -108,6 +117,16 @@ pub struct DbConfig {
     /// caller with more rows hands the work to a job that walks them in keyset pages. [`LOCK_CAP`]
     /// by default (the server's `ZN_LOCK_CAP`).
     pub lock_cap: u32,
+    /// Most bytes one read answer keeps, as the JSON the server writes and as wire bytes
+    /// ([`MAX_ANSWER_BYTES`] by default, the server's `ZN_ANSWER_BYTES`; `db/read/size.rs`): a
+    /// page whose rows pass it ends before the row that would, and continues
+    /// with a cursor; a first row over it alone keeps fewer related rows and defers its largest
+    /// values. A protection setting for one answer's size, never a cap on data.
+    pub answer_bytes: u64,
+    /// Answer memory every read of the pool shares ([`ANSWER_MEMORY`] by default, the server's
+    /// `ZN_ANSWER_MEMORY`), a tenant at most half (`db/memory.rs`): a read that cannot get its first
+    /// permit within [`ANSWER_WAIT`] is refused with nothing sent (`ZN-S335`).
+    pub answer_memory: u64,
 }
 
 impl DbConfig {
@@ -131,6 +150,8 @@ impl std::fmt::Debug for DbConfig {
             .field("waits", &self.waits)
             .field("answer_cells", &self.answer_cells)
             .field("lock_cap", &self.lock_cap)
+            .field("answer_bytes", &self.answer_bytes)
+            .field("answer_memory", &self.answer_memory)
             .finish()
     }
 }
@@ -152,6 +173,8 @@ struct Inner {
     write: Arc<Leased>,
     /// [`DbConfig::answer_cells`].
     answer_cells: u64,
+    /// [`DbConfig::answer_bytes`] and the answer memory.
+    answers: Arc<AnswerBudget>,
 }
 
 /// One shared reader and the single reopen in flight for it.
@@ -207,6 +230,9 @@ pub(crate) struct Leased {
     answer_cells: u64,
     /// [`DbConfig::lock_cap`], for a wave's locks.
     lock_cap: u32,
+    /// The pool's answer budget, for [`Tx::read`]; `None` (a lane built apart from a pool): no byte
+    /// budget and no answer memory.
+    answers: Option<Arc<AnswerBudget>>,
     /// What the waves on this lane sent and how they ended ([`Db::waves`]).
     waves: wave::Counters,
 }
@@ -216,6 +242,7 @@ impl Leased {
         Self {
             answer_cells: MAX_ANSWER_CELLS,
             lock_cap: LOCK_CAP,
+            answers: None,
             waves: wave::Counters::default(),
             lane,
             gate: Arc::new(Gate::new(lane, size, waits.per_tenant, waits.connection)),
@@ -322,6 +349,11 @@ impl Leased {
         self.gate
             .counters
             .snapshot(self.gate.size(), self.gate.in_use(), self.census.live())
+    }
+
+    /// Counts a scanner dropped in the middle of an answer ([`LaneStat::cut_drops`]).
+    fn dropped(&self) {
+        self.gate.counters.cut_dropped();
     }
 }
 
@@ -640,9 +672,14 @@ impl Db {
                 reopen: Reopen::new(),
             });
         }
+        let answers = Arc::new(AnswerBudget::new(
+            config.answer_bytes,
+            config.answer_memory,
+        )?);
         let write = Arc::new(Leased {
             answer_cells: config.answer_cells,
             lock_cap: config.lock_cap,
+            answers: Some(answers.clone()),
             ..Leased::new(&pg, Lane::Write, config.writers, config.write, config.waits)
         });
         let range = (config.scanners > 0).then(|| {
@@ -673,6 +710,7 @@ impl Db {
                 range,
                 write,
                 answer_cells: config.answer_cells,
+                answers,
             }),
         })
     }
@@ -878,12 +916,139 @@ impl Db {
     ///
     /// # Errors
     /// As [`Db::select`]; `ZN-S322` when the answer does not have the read's shape.
+    ///
+    /// The rows arrive one at a time within the answer budget (`db/read.rs`): the page ends early
+    /// ([`ReadRows::cut`]) at [`DbConfig::answer_bytes`] or when answer memory runs short, a first
+    /// row over the budget alone is fitted ([`Fit::Page`]), and the answer holds its memory until
+    /// it is dropped. The first permit is taken before the statement is sent.
+    ///
+    /// # Errors
+    /// As [`Db::select`]; `ZN-S322` when the answer does not have the read's shape; `ZN-S332` above
+    /// the cell bound and `ZN-S335` when no answer memory comes, both with nothing sent.
     pub async fn read(&self, q: &Read) -> Result<ReadRows, DbError> {
+        self.read_fit(q, Fit::Page).await
+    }
+
+    /// [`Db::read`] for a page of one related list: its first related row is kept even when it
+    /// alone is over the budget ([`Fit::List`]).
+    ///
+    /// # Errors
+    /// As [`Db::read`].
+    pub async fn read_list(&self, q: &Read) -> Result<ReadRows, DbError> {
+        self.read_fit(q, Fit::List).await
+    }
+
+    async fn read_fit(&self, q: &Read, fit: Fit) -> Result<ReadRows, DbError> {
         crate::budget::check(q, self.inner.answer_cells)?;
-        let rows = self
-            .raw_read(&render::scoped_read(q)?, is_point(&q.root))
-            .await?;
-        read::decode(q, &rows)
+        let st = render::scoped_read(q)?;
+        let shape = is_point(&q.root);
+        let answers = &self.inner.answers;
+        let held = answers.memory.first(q.root.tenant).await?;
+        let decoder = read::Decoder::new(q, answers.bytes, fit);
+        let mut sink = Sink::new(
+            decoder,
+            Some(held),
+            self.grow_wait(shape),
+            answers.memory.tenant_bytes(),
+        );
+        let cut = self.stream_read(&st, shape, &mut sink).await?;
+        let (decoder, memory) = sink.finish();
+        decoder.finish(cut, memory)
+    }
+
+    /// Groups and measures like [`Db::aggregate`], within the answer budget: the page ends early
+    /// ([`Groups::cut`]) at [`DbConfig::answer_bytes`] or when answer memory runs short (the first
+    /// group is always kept), and the answer holds its memory until it is dropped.
+    ///
+    /// # Errors
+    /// As [`Db::aggregate`]; `ZN-S335` when no answer memory comes, with nothing sent.
+    pub async fn groups(&self, q: &Aggregate) -> Result<Groups, DbError> {
+        let st = render::scoped_aggregate(q)?;
+        let shape = Shape::Range(q.tenant);
+        let answers = &self.inner.answers;
+        let held = answers.memory.first(q.tenant).await?;
+        let mut sink = Sink::new(
+            read::Flat::new(answers.bytes),
+            Some(held),
+            self.grow_wait(shape),
+            answers.memory.tenant_bytes(),
+        );
+        let cut = self.stream_read(&st, shape, &mut sink).await?;
+        let (flat, memory) = sink.finish();
+        Ok(flat.groups(cut, memory))
+    }
+
+    /// Most bytes one answer keeps on this pool ([`DbConfig::answer_bytes`]).
+    #[must_use]
+    pub fn answer_bytes(&self) -> u64 {
+        self.inner.answers.bytes
+    }
+
+    /// The answer memory: permits in use, waiters, tenants and refusals (rule 20).
+    #[must_use]
+    pub fn answers(&self) -> AnswerStats {
+        self.inner.answers.memory.stats()
+    }
+
+    /// How long a read on `shape` waits for more answer memory once rows arrive: a range read on a
+    /// leased scanner [`ANSWER_WAIT`]; a read on a shared reader not at all.
+    fn grow_wait(&self, shape: Shape) -> Duration {
+        match (shape, &self.inner.range) {
+            (Shape::Range(_), Some(_)) => self.inner.answers.memory.wait(),
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// Runs a scoped read on its lane like [`Db::raw_read`] and feeds its rows to `sink` as they
+    /// come; `true` when the page ended early. A range read cut short drops its scanner, which
+    /// closes the connection so the backend stops sending the rest within its client check; a
+    /// point read cut short leaves the rest to the shared reader's connection, which reads and
+    /// discards it, so the reader stays usable.
+    async fn stream_read<T: read::Take>(
+        &self,
+        st: &Statement,
+        shape: Shape,
+        sink: &mut Sink<T>,
+    ) -> Result<bool, DbError> {
+        match (shape, &self.inner.range) {
+            (Shape::Point, _) => self.stream_on_reader(st, true, sink).await,
+            (Shape::Range(tenant), Some(lane)) => {
+                lane.seen(Box::pin(scan_stream(lane, st, tenant, sink)).await)
+            }
+            (Shape::Range(_), None) => self.stream_on_reader(st, false, sink).await,
+        }
+    }
+
+    /// [`Db::on_reader`] for a streamed answer: a connection found closed when the statement is
+    /// sent is reopened and the statement sent once more; rows already read are never read twice.
+    async fn stream_on_reader<T: read::Take>(
+        &self,
+        st: &Statement,
+        prepare: bool,
+        sink: &mut Sink<T>,
+    ) -> Result<bool, DbError> {
+        let i = self.inner.next.fetch_add(1, Ordering::Relaxed) % self.inner.readers.len();
+        let slot = &self.inner.readers[i];
+        let counters = &self.inner.point_counters;
+        let _flying = counters.flying();
+        let mut reader = lock(&slot.reader).clone();
+        if reader.client.is_closed() {
+            reader = self.reopen(slot, &reader).await?;
+        }
+        let started = match reader.stream(st, prepare).await {
+            Err(_) if reader.client.is_closed() => {
+                let fresh = self.reopen(slot, &reader).await?;
+                fresh.stream(st, prepare).await
+            }
+            started => started,
+        };
+        let (rows, _sent) = counters.seen(Lane::Point, started)?;
+        // A failure on this side leaves the statement's rest to the shared reader's connection,
+        // which reads and discards it like the rest of a cut page.
+        counters.seen(
+            Lane::Point,
+            Box::pin(sink.read(rows)).await.map_err(DbError::from),
+        )
     }
 
     /// Most values one [`Read`] answer may hold on this pool ([`DbConfig::answer_cells`]): callers
@@ -966,6 +1131,71 @@ async fn scan(
             }
         }
     }
+}
+
+/// A range read on a leased scanner like [`scan`], its rows fed to `sink` as they come. The
+/// scanner goes back to the lane when the rows were read to the end or the statement itself
+/// failed (the connection then has the statement behind it); a read cut short, or stopped on this
+/// side (a row that does not decode, no memory for the first row), drops it instead: its socket
+/// closes and the backend stops sending the rest.
+async fn scan_stream<T: read::Take>(
+    lane: &Arc<Leased>,
+    st: &Statement,
+    tenant: TenantId,
+    sink: &mut Sink<T>,
+) -> Result<bool, DbError> {
+    let _share = lane.gate.acquire(tenant).await?;
+    let mut held = Scan {
+        lane,
+        client: lane.take_idle(),
+    };
+    let mut retried = false;
+    loop {
+        let client = match held.client.take() {
+            Some(c) => c,
+            None => lane.connection().await?,
+        };
+        let client = held.client.insert(client);
+        match stream_raw(client, st).await {
+            Err(_) if client.is_closed() && !retried => {
+                held.client = None;
+                retried = true;
+            }
+            Err(e) => {
+                held.done();
+                return Err(e);
+            }
+            Ok((rows, _sent)) => {
+                let read = sink.read(rows).await;
+                if matches!(
+                    read,
+                    Ok(false)
+                        | Err(read::Failed {
+                            statement: true,
+                            ..
+                        })
+                ) {
+                    held.done();
+                } else {
+                    lane.dropped();
+                }
+                return read.map_err(DbError::from);
+            }
+        }
+    }
+}
+
+/// Starts a rendered statement and returns its rows as they come, with the meter's mark of the
+/// statement in flight.
+pub(crate) async fn stream_raw(
+    client: &Client,
+    st: &Statement,
+) -> Result<(tokio_postgres::RowStream, meter::Sent), DbError> {
+    let texts = texts(&st.params);
+    let refs = text_params(&texts);
+    let sent = meter::send(1);
+    let rows = client.query_typed_raw(&st.sql, refs).await?;
+    Ok((rows, sent))
 }
 
 #[cfg(test)]

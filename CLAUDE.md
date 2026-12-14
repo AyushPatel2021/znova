@@ -246,6 +246,12 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_CURSOR_MAX_BYTES 65536;
                                                  writes, decisions 8 "Waves":
                                                  ZN_LOCK_CAP 10000 (1 to 1000000);
+                                                 answers, decisions 3 "Bytes and memory in
+                                                 flight": ZN_ANSWER_BYTES 16777216 (65536 to
+                                                 1073741824), ZN_ANSWER_MEMORY 268435456 or
+                                                 6 x ZN_ANSWER_BYTES if larger (6 x
+                                                 ZN_ANSWER_BYTES to 274877906944; per pool:
+                                                 requests and jobs each, install at start);
                                                  request keys, decisions 3 "Request keys":
                                                  ZN_IDEMPOTENCY_TTL_S 86400 (60..604800),
                                                  ZN_IDEMPOTENCY_KEY_MAX 128 (16..255),

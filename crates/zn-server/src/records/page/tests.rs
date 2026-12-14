@@ -40,6 +40,7 @@ fn read(columns: usize, limit: u32) -> Read {
         refs: vec![],
         nested: vec![],
         count: None,
+        names: zn_sql::query::Names::default(),
     }
 }
 

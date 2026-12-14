@@ -53,10 +53,10 @@ async fn answer(
     id: i64,
     status: StatusCode,
 ) -> Result<Response, ApiError> {
-    let (record, more) = one(state, caller, model, id, None)
+    let (record, more, deferred) = one(state, caller, model, id, None)
         .await?
-        .unwrap_or_else(|| (json!({ "id": id }), json!({})));
-    Ok(respond(status, &json!({ "record": record, "more": more })))
+        .unwrap_or_else(|| (json!({ "id": id }), json!({}), Json::Null));
+    Ok(respond(status, &answered(record, more, deferred)))
 }
 
 /// Rolls back and returns `e`.
@@ -218,15 +218,15 @@ async fn created_answer(
     id: i64,
     made: &serde_json::Map<String, Json>,
 ) -> Result<Response, ApiError> {
-    let (mut record, more) = one(state, caller, model, id, None)
+    let (mut record, more, deferred) = one(state, caller, model, id, None)
         .await?
-        .unwrap_or_else(|| (json!({ "id": id }), json!({})));
+        .unwrap_or_else(|| (json!({ "id": id }), json!({}), Json::Null));
     for (field, ids) in made {
         record[field] = ids.clone();
     }
     Ok(respond(
         StatusCode::CREATED,
-        &json!({ "record": record, "more": more }),
+        &answered(record, more, deferred),
     ))
 }
 
@@ -246,12 +246,12 @@ async fn created_again(
             names.iter().filter_map(Json::as_str).collect()
         });
     let fields = (!made.is_empty()).then(|| replay_fields(model, &made));
-    let (record, more) = one(state, caller, model, id, fields)
+    let (record, more, deferred) = one(state, caller, model, id, fields)
         .await?
-        .unwrap_or_else(|| (json!({ "id": id }), json!({})));
+        .unwrap_or_else(|| (json!({ "id": id }), json!({}), Json::Null));
     Ok(key::replayed(respond(
         StatusCode::CREATED,
-        &json!({ "record": record, "more": more }),
+        &answered(record, more, deferred),
     )))
 }
 
@@ -487,4 +487,17 @@ fn replay_fields<'m>(model: &'m Model, made: &[&str]) -> Vec<&'m str> {
         })
         .map(|f| f.name.as_str())
         .collect()
+}
+
+/// A write's answer: `{"record", "more"}`, and `deferred` when a value of the record was left out
+/// for its size (it reads `null` in the record; `docs/decisions.md` section 3 "Bytes and memory in
+/// flight").
+fn answered(record: Json, more: Json, deferred: Json) -> Json {
+    let mut answer = serde_json::Map::new();
+    answer.insert("record".to_owned(), record);
+    answer.insert("more".to_owned(), more);
+    if !deferred.is_null() {
+        answer.insert("deferred".to_owned(), deferred);
+    }
+    Json::Object(answer)
 }

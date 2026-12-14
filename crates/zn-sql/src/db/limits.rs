@@ -15,6 +15,10 @@ use std::time::Duration;
 
 use tokio_postgres::Client;
 
+use super::memory::{
+    self, ANSWER_BYTES_LIMIT, ANSWER_MEMORY, ANSWER_MEMORY_LIMIT, MAX_ANSWER_BYTES,
+    MIN_ANSWER_BYTES,
+};
 use super::{DbConfig, Endpoint, Owned, open_owned};
 use crate::error::DbError;
 use crate::query::{MAX_ANSWER_CELLS, TenantId};
@@ -339,6 +343,8 @@ impl DbConfig {
             },
             answer_cells: MAX_ANSWER_CELLS,
             lock_cap: LOCK_CAP,
+            answer_bytes: MAX_ANSWER_BYTES,
+            answer_memory: ANSWER_MEMORY,
         }
     }
 
@@ -360,6 +366,8 @@ impl DbConfig {
             },
             answer_cells: MAX_ANSWER_CELLS,
             lock_cap: LOCK_CAP,
+            answer_bytes: MAX_ANSWER_BYTES,
+            answer_memory: ANSWER_MEMORY,
         }
     }
 
@@ -381,6 +389,8 @@ impl DbConfig {
             },
             answer_cells: MAX_ANSWER_CELLS,
             lock_cap: LOCK_CAP,
+            answer_bytes: MAX_ANSWER_BYTES,
+            answer_memory: ANSWER_MEMORY,
         }
     }
 
@@ -440,6 +450,29 @@ impl DbConfig {
             return Err(DbError::Limits(format!(
                 "lock_cap of {}: a wave's lock takes 1 to {MAX_LOCK_CAP} rows",
                 self.lock_cap
+            )));
+        }
+        self.check_answers()
+    }
+
+    /// The answer memory rules of [`DbConfig::check`]: `answer_bytes` from [`MIN_ANSWER_BYTES`] to
+    /// [`ANSWER_BYTES_LIMIT`], and `answer_memory` at least twice the memory of the largest answer
+    /// (a tenant's half holds one) and at most [`ANSWER_MEMORY_LIMIT`].
+    fn check_answers(&self) -> Result<(), DbError> {
+        if !(MIN_ANSWER_BYTES..=ANSWER_BYTES_LIMIT).contains(&self.answer_bytes) {
+            return Err(DbError::Limits(format!(
+                "answer_bytes of {}: one answer holds {MIN_ANSWER_BYTES} to {ANSWER_BYTES_LIMIT} \
+                 bytes",
+                self.answer_bytes
+            )));
+        }
+        let least = memory::charge(self.answer_bytes, self.answer_bytes, 0).saturating_mul(2);
+        if self.answer_memory < least || self.answer_memory > ANSWER_MEMORY_LIMIT {
+            return Err(DbError::Limits(format!(
+                "answer_memory of {}: at least {least} (a tenant's half holds the largest answer, \
+                 {} times answer_bytes) and at most {ANSWER_MEMORY_LIMIT}",
+                self.answer_memory,
+                memory::FACTOR
             )));
         }
         Ok(())
@@ -1050,6 +1083,51 @@ mod tests {
                 supported(bad).err().map(|e| e.code()),
                 Some("ZN-S328"),
                 "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn answer_bytes_and_memory_are_checked_at_their_limits() {
+        let base = DbConfig::requests("host=h");
+        let with = |f: &dyn Fn(&mut DbConfig)| {
+            let mut c = base.clone();
+            f(&mut c);
+            c
+        };
+        // Answer bytes and memory: at each limit, and one past it.
+        refused(
+            &with(&|c| c.answer_bytes = MIN_ANSWER_BYTES - 1),
+            "answer_bytes of 65535",
+        );
+        refused(
+            &with(&|c| c.answer_bytes = ANSWER_BYTES_LIMIT + 1),
+            "answer_bytes of 1073741825",
+        );
+        let at = |bytes: u64, mem: u64| {
+            with(&|c| {
+                c.answer_bytes = bytes;
+                c.answer_memory = mem;
+            })
+        };
+        assert_eq!(at(MIN_ANSWER_BYTES, 6 * MIN_ANSWER_BYTES).check(), Ok(()));
+        refused(
+            &at(MIN_ANSWER_BYTES, 6 * MIN_ANSWER_BYTES - 1),
+            "answer_memory of 393215: at least 393216",
+        );
+        assert_eq!(at(ANSWER_BYTES_LIMIT, ANSWER_MEMORY_LIMIT).check(), Ok(()));
+        refused(
+            &at(MIN_ANSWER_BYTES, ANSWER_MEMORY_LIMIT + 1),
+            "and at most 274877906944",
+        );
+        for c in [
+            DbConfig::requests("h"),
+            DbConfig::jobs("h", 1),
+            DbConfig::install("h"),
+        ] {
+            assert_eq!(
+                (c.answer_bytes, c.answer_memory),
+                (MAX_ANSWER_BYTES, ANSWER_MEMORY)
             );
         }
     }

@@ -65,7 +65,12 @@ znova/
                                   keyset cursors `next`/`after` and `more` (`records/cursor.rs`),
                                   one related list paged on its own (`records/related.rs`,
                                   `.../records/{id}/related/{field}`), paged groups
-                                  (`records/group.rs`); `tests/answers.rs`; `Idempotency-Key` on
+                                  (`records/group.rs`); `tests/answers.rs`;
+                                  answers written in one pass into bytes that own their
+                                  answer memory until freed (`records/json.rs`; decisions 3
+                                  "Bytes and memory in flight"), deferred values `null` and
+                                  listed in a `deferred` side table; `tests/memory.rs` (resident
+                                  memory of concurrent maximal answers, its own binary); `Idempotency-Key` on
                                   the four write routes (`records/key.rs`, the `ZN_IDEMPOTENCY_*`
                                   settings `Idempotency`, decisions 3 "Request keys") and per-row
                                   unique conflicts (`records/changes.rs` `conflicts`);
@@ -111,6 +116,12 @@ znova/
                                   `tests/formula.rs` (fixture `tests/common/formula.rs`);
                                   `budget` (the answer budget: `Read::cells` over `DbConfig::answer_cells`
                                   refused first in `Db::read` / `Tx::read`, `ZN-S332`, decisions 3);
+                                  answers read row by row within `DbConfig::answer_bytes` (`db/read.rs`:
+                                  `Sink`, `Decoder`, pages cut early, a first row fitted with
+                                  deferred values; `db/read/size.rs`: each row counted as the JSON
+                                  the server writes, keys, cursors and side tables included) and
+                                  the answer memory per pool, a tenant at most
+                                  half (`db/memory.rs`, `ZN-S335`), live in `tests/stream.rs`;
                                   `ddl/function.rs` (`DdlOp::Function`: framework functions, the
                                   reviewed definer list `DEFINERS`, `ZN-S389`/`ZN-S391`) and
                                   `DdlOp::CreatePartialIndex`; `across` (the cross-tenant listings

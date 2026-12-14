@@ -112,8 +112,8 @@ pub struct Config {
     /// `ZN_JOBS_EFFECTS_PER_TENANT` (a quarter of `ZN_JOBS_EFFECTS`, at least 1; 1 to
     /// `ZN_JOBS_EFFECTS`): effect jobs one tenant performs at once.
     pub jobs_effects_per_tenant: u32,
-    /// `ZN_ANSWER_CELLS` (250,000, 1,000 to [`MAX_ANSWER_CELLS_SETTING`] 2,500,000: until answers
-    /// stream (C5b) a whole answer is built in memory, so ten times the default is the ceiling):
+    /// `ZN_ANSWER_CELLS` (250,000, 1,000 to [`MAX_ANSWER_CELLS_SETTING`] 2,500,000: ten times the
+    /// default; answers now stream within `ZN_ANSWER_BYTES`, so it may rise once measured):
     /// most values one read answer holds; pages are
     /// cut to it and continue with a cursor (docs/decisions.md section 3 "No data caps").
     pub answer_cells: u64,
@@ -131,6 +131,8 @@ pub struct Config {
     /// `ZN_ACROSS_ROLE`: the `NOLOGIN` role that owns the cross-tenant listing functions, `zn_across`
     /// by default; never the application or control role, and checked at start (`ZN-H497`).
     pub across_role: AppRole,
+    /// `ZN_ANSWER_BYTES` and `ZN_ANSWER_MEMORY` ([`Answers`]).
+    pub answers: Answers,
     /// Sign-in and sessions (`zn_auth::AuthConfig`, defaults elsewhere): `ZN_AUTH_CACHE_BYTES`
     /// (256 MiB, 1 MiB to 64 GiB) and `ZN_AUTH_CACHE_TENANT_BYTES` (32 MiB or the whole cache if
     /// smaller, 64 KiB to `ZN_AUTH_CACHE_BYTES`), the principal cache's budgets in all and per
@@ -155,6 +157,24 @@ pub struct Config {
     pub idempotency: Idempotency,
     /// The logs, the request line, the trace context and the operator listener ([`ObserveConfig`]).
     pub observe: ObserveConfig,
+}
+
+/// The answer budget of the request pool (docs/decisions.md section 3 "Bytes and memory in
+/// flight"): protection settings for one answer and for the answers in flight, never caps on data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Answers {
+    /// `ZN_ANSWER_BYTES` (16 MiB, 64 KiB to 1 GiB): most bytes one read answer keeps (as the JSON
+    /// written, keys and cursors included, and as wire bytes); a page whose rows pass it ends
+    /// early with `next`, and a single record over it keeps fewer related rows and leaves its
+    /// largest values out (`null`, listed in the `deferred` side table)
+    /// (`zn_sql::DbConfig::answer_bytes`).
+    pub bytes: u64,
+    /// `ZN_ANSWER_MEMORY` (256 MiB, at least six times `ZN_ANSWER_BYTES`, at most 256 GiB): the
+    /// answer memory every read of one pool shares, a tenant at most half; a read that gets none
+    /// within a second answers `503 ZN-H452` (`zn_sql::DbConfig::answer_memory`). The request, job
+    /// and install pools each hold this much, so a serving process holds at most twice it (the
+    /// install pool lives only during start).
+    pub memory: u64,
 }
 
 impl fmt::Debug for Config {
@@ -196,6 +216,7 @@ impl fmt::Debug for Config {
             .field("lock_cap", &self.lock_cap)
             .field("reads", &self.reads)
             .field("across_role", &self.across_role)
+            .field("answers", &self.answers)
             .field("auth", &self.auth)
             .field("logic", &self.logic)
             .field("idempotency", &self.idempotency)
@@ -345,6 +366,7 @@ impl Config {
                 3600,
             )?),
             log,
+            answers: answer_budget(&get)?,
             observe: observe(&get, listen)?,
         })
     }
@@ -368,6 +390,8 @@ impl Config {
         };
         db.answer_cells = self.answer_cells;
         db.lock_cap = self.lock_cap;
+        db.answer_bytes = self.answers.bytes;
+        db.answer_memory = self.answers.memory;
         db
     }
 
@@ -376,13 +400,18 @@ impl Config {
     pub fn job_pool(&self) -> DbConfig {
         let mut db = DbConfig::jobs(self.database_url.clone(), self.jobs_writers);
         db.lock_cap = self.lock_cap;
+        db.answer_bytes = self.answers.bytes;
+        db.answer_memory = self.answers.memory;
         db
     }
 
-    /// The install executor's data pool at startup.
+    /// The install executor's data pool at startup, with the same answer budget as the others.
     #[must_use]
     pub fn install_pool(&self) -> DbConfig {
-        DbConfig::install(self.database_url.clone())
+        let mut db = DbConfig::install(self.database_url.clone());
+        db.answer_bytes = self.answers.bytes;
+        db.answer_memory = self.answers.memory;
+        db
     }
 }
 
@@ -391,8 +420,8 @@ const MAX_TIMEOUT_MS: u64 = 3_600_000;
 
 /// Largest `ZN_JOBS_SPREAD_MAX_MS`: a day (`zn_jobs::MAX_SPREAD`).
 const MAX_SPREAD_MS: u64 = 86_400_000;
-/// Largest `ZN_ANSWER_CELLS`: ten times the default. Until answers stream (C5b), one answer is built
-/// whole in memory (a few hundred megabytes of JSON at this size), so the ceiling stays there.
+/// Largest `ZN_ANSWER_CELLS`: ten times the default. Answers stream within `ZN_ANSWER_BYTES` and
+/// `ZN_ANSWER_MEMORY` now (C5b); the ceiling stays until the decoded size per value is measured.
 pub const MAX_ANSWER_CELLS_SETTING: u64 = 2_500_000;
 
 /// A page size already checked to lie within `u32` (at most `MAX_LIMIT`).
@@ -541,6 +570,27 @@ fn lock_cap(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
         MAX_LOCK_CAP_SETTING,
     )?;
     u32::try_from(n).map_err(|_| err("ZN_LOCK_CAP", "too large"))
+}
+
+/// `ZN_ANSWER_BYTES` and `ZN_ANSWER_MEMORY`: the memory at least twice what the largest answer
+/// holds (`zn_sql::db::charge`), so a tenant's half holds one.
+fn answer_budget(get: &impl Fn(&str) -> Option<String>) -> Result<Answers, ConfigError> {
+    let bytes = number(
+        get,
+        "ZN_ANSWER_BYTES",
+        zn_sql::db::MAX_ANSWER_BYTES,
+        zn_sql::db::MIN_ANSWER_BYTES,
+        zn_sql::db::ANSWER_BYTES_LIMIT,
+    )?;
+    let least = zn_sql::db::charge(bytes, bytes, 0).saturating_mul(2);
+    let memory = number(
+        get,
+        "ZN_ANSWER_MEMORY",
+        zn_sql::db::ANSWER_MEMORY.max(least),
+        least,
+        zn_sql::db::ANSWER_MEMORY_LIMIT,
+    )?;
+    Ok(Answers { bytes, memory })
 }
 
 /// A count of bytes or items as a setting's bound.
@@ -1252,6 +1302,63 @@ mod tests {
             assert!(
                 got.as_ref().is_err_and(|e| e.contains("ZN_LOCK_CAP")),
                 "{refused}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_answer_budget_is_a_setting_at_its_limits() {
+        let pool = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| {
+                    let p = c.request_pool();
+                    (p.answer_bytes, p.answer_memory, p.check().is_ok())
+                })
+                .map_err(|e| e.to_string())
+        };
+        let mib = 1u64 << 20;
+        assert_eq!(pool(&[]), Ok((16 * mib, 256 * mib, true)));
+        // The job and install pools take the same budget (rule 18: no pool without one).
+        let c = with(&[("ZN_ANSWER_BYTES", "65536"), ("ZN_ANSWER_MEMORY", "393216")])
+            .unwrap_or_else(|e| panic!("{e}"));
+        for p in [c.job_pool(), c.install_pool()] {
+            assert_eq!((p.answer_bytes, p.answer_memory), (65_536, 393_216));
+        }
+        // The smallest answer, with the least memory for it, and one byte less of either.
+        assert_eq!(
+            pool(&[("ZN_ANSWER_BYTES", "65536"), ("ZN_ANSWER_MEMORY", "393216")]),
+            Ok((65_536, 393_216, true))
+        );
+        // A larger answer raises the default memory to what it needs.
+        assert_eq!(
+            pool(&[("ZN_ANSWER_BYTES", "67108864")]),
+            Ok((64 * mib, 384 * mib, true))
+        );
+        assert_eq!(
+            pool(&[
+                ("ZN_ANSWER_BYTES", "1073741824"),
+                ("ZN_ANSWER_MEMORY", "274877906944")
+            ]),
+            Ok((1 << 30, 256 << 30, true))
+        );
+        for (pairs, var) in [
+            (&[("ZN_ANSWER_BYTES", "65535")][..], "ZN_ANSWER_BYTES"),
+            (&[("ZN_ANSWER_BYTES", "1073741825")][..], "ZN_ANSWER_BYTES"),
+            (
+                &[("ZN_ANSWER_BYTES", "65536"), ("ZN_ANSWER_MEMORY", "393215")][..],
+                "ZN_ANSWER_MEMORY",
+            ),
+            (
+                &[("ZN_ANSWER_MEMORY", "274877906945")][..],
+                "ZN_ANSWER_MEMORY",
+            ),
+            (&[("ZN_ANSWER_MEMORY", "100663295")][..], "ZN_ANSWER_MEMORY"),
+        ] {
+            let got = pool(pairs);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{pairs:?}: {got:?}"
             );
         }
     }

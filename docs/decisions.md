@@ -823,8 +823,8 @@ only wake a worker sooner.
   capped" to the record API; replaces the refusals of 2026-12-04). Reason (owner, 2026-12-05): a list,
   search, relation or company set must work at any size, so a read answers a page and says how it
   goes on; only one answer's size is bounded, by the operator.
-  - Settings (operator, `zn_server::config::Config`): `ZN_ANSWER_CELLS` (250,000, 1,000 to 2,500,000 until answers stream, C5b: one answer is built
-    whole in memory;
+  - Settings (operator, `zn_server::config::Config`): `ZN_ANSWER_CELLS` (250,000, 1,000 to 2,500,000; answers now
+    stream within `ZN_ANSWER_BYTES` and `ZN_ANSWER_MEMORY`, so the ceiling may rise once measured;
     `zn_sql::DbConfig::answer_cells`, `Db::answer_cells`), `ZN_PAGE_MAX` (10,000, at most the
     renderer's `MAX_LIMIT`), `ZN_RELATED_PAGE_MAX` (1,000), `ZN_COMPANIES_INLINE` (1,000; section
     7.1), `ZN_CURSOR_MAX_BYTES` (65,536, 1,024 to 1,048,576: one `after` cursor, refused before it
@@ -915,8 +915,103 @@ only wake a worker sooner.
     its statements; a page cut to the budget and a page after a cursor are one statement, a bad cursor
     sends none. Counts: the capped count stops at 10,000 ("10,000+") and `count {exact: true}` is one
     `count(*)` with no cap, so an exact count is always reachable. The byte budget, streaming and
-    memory in flight are the dynamic part (C5b). H450-H459 are the answers-and-limits block (owner
-    question 6, the recommended default, accepted by the lead for now).
+    memory in flight are the dynamic part (C5b, below). H450-H459 are the answers-and-limits block
+    (owner question 6, the recommended default, accepted by the lead for now).
+  - **Bytes and memory in flight** (C5b, 2026-12-12). Every read (`Db::read`, `Db::read_list`,
+    `Db::groups`, `Tx::read`) is answered row by row from the driver's row stream (`RowStream`,
+    never collected first), each row counted as the JSON the server writes from it (re-review of
+    #67, `db/read/size.rs`): every value exactly as the record API writes it (an integer's digits,
+    a float's shortest text, a string with its quotes and escapes, a decimal, date or timestamp as
+    quoted text), with its key and punctuation (`"name":` and a comma, the key widths taken once per
+    read from the longer of each column's name and the name the server writes it under, carried in
+    `query::Read::names`: a field renamed since its column was created keeps its column, so its
+    key may be longer), every record's braces (nested and related rows too),
+    and, from bounds, what the answer adds around them: a related list's key, the `more` cursor of
+    a list that was cut and the page's `next` cursor (names at their longest, 63 bytes, the model
+    127; keys counted from the row; base64), a `refs` entry per reference, a `deferred` entry per
+    value left out, and the envelope with a `refs` key per join. A group counts `{"key":[],
+    "values":[]}`, its values and a `next` cursor holding all of them. The count is never below the
+    body: the server compares the two on every answer (`records/json.rs` `Out::body`, logged and
+    counted if ever above; every zn-server test fails on one). A `json` value not yet decoded is
+    counted by its wire text, which Postgres writes with spaces. A decimal is counted from its
+    header without decoding it: a money field is an unconstrained `numeric` (`zn-schema`
+    `column.rs`), as are sums and averages, so its text can be far longer than its wire bytes
+    (`1e-16000` is 10 bytes and 16,002 characters, Postgres allows 16,383 fraction digits and
+    131,072 integer digits); what a row's decimals decode to beyond their wire bytes is worked out
+    before decoding (`size::spread`), a row whose decimals alone pass the budget is never decoded
+    (but the first, which is fitted from its wire form, its large values deferred), and the rest
+    is charged to answer memory before decoding, so no decode spike goes uncharged.
+    The page's wire bytes (`Row::raw_size_bytes`, length words included) stay within the budget
+    too, so a page of small numbers under short names, whose JSON is smaller than its wire, is
+    still bounded in memory. A row whose wire bytes would pass the budget never decodes; one that
+    passes it as JSON is decoded, then left for the next page (never the first row):
+    - Bytes: a page whose rows would pass `ZN_ANSWER_BYTES` (`DbConfig::answer_bytes`, 16 MiB,
+      64 KiB to 1 GiB) ends before the row that would pass it (`ReadRows::cut`, `Groups::cut`),
+      and the record API answers `next` from the last row kept, as for a full page (a search, and
+      a read of ids even when its ids fit one page). The first row
+      always comes: when it alone is over the budget its related lists keep the largest equal
+      number of rows that fits (named in `more`), and then its largest values that are not sort
+      keys are left out (their own bytes reported, never their content); a page of one related
+      list (`Db::read_list`) keeps its first row and defers that row's values first, so its `next`
+      always moves on. Nothing is refused for its size (owner, data is never capped). Client
+      contract (review of #67): a deferred value reads `null` in its record and is named in a
+      top-level side table, `"deferred": {"<field>": {"<record id>": <bytes>}}`, present only when
+      a value was left out (search, read, `GET`, a page of one list, and a write's answer), so it is
+      never mistaken for a value inside a `json` field and a client writing the record back leaves
+      it out instead of sending a marker.
+      Deferred values get their own field read route next (substring chunks over keyset or a
+      server cursor, its own budget and rule 19 tests; then the marker gains an `href`): until
+      then a client reads such a value whole only by raising `ZN_ANSWER_BYTES`. The sort keys,
+      ids and joined displays are never deferred, so a row whose keys alone pass the budget is
+      answered over it.
+    - Memory: every read of a pool shares `ZN_ANSWER_MEMORY` (`DbConfig::answer_memory`, 256 MiB,
+      at least six times `ZN_ANSWER_BYTES`, at most 256 GiB) in 64 KiB permits of a `zn_fair::Fair`
+      keyed by tenant, a tenant at most half (`db/memory.rs`). The first permit is taken before the
+      statement is sent, waiting at most 1 s (`ANSWER_WAIT`), else `ZN-S335`, answered `503
+      ZN-H452` with `Retry-After: 1` and nothing sent. A row is charged its wire bytes (the wire
+      buffer) plus twice the larger of its wire bytes and its JSON (the decoded values, no larger
+      than their JSON text, and the written output) plus 64 bytes a value (`CELL`): before it is
+      decoded its JSON is not known and its wire bytes stand in (x 3, `FACTOR`); a first row is
+      charged at most the tenant's half (the driver has already buffered it, so it is never refused
+      for its size). Once decoded, the charge grows to its JSON (keys, cursors and side table
+      entries included, all counted in the row's size) and to the values inside its related lists,
+      so the memory held is never below the body written. A numeric value decodes to text about
+      twice its wire bytes and is written as much again, so a numeric row holds about five times
+      its wire bytes (wire plus 2 x 2 x wire), which the charge counts; a small integer under a
+      30-character name is about five times its wire bytes as JSON, also counted. The largest
+      answer stays within 3 x `ZN_ANSWER_BYTES` (its JSON and its wire bytes are each at most the
+      budget), so the floor of six times keeps a tenant's half holding one. A
+      range read on a leased scanner waits up to 1 s for each grow; a point read on a shared reader
+      and a `Tx::read` never wait (pipelined neighbours must not stall behind it; a transaction
+      holds its locks meanwhile). A grow refused after the first row ends the page there (`next`),
+      so memory pressure gives smaller pages, never a refusal once rows came. Every pool takes the
+      settings (requests, jobs, and install at start), each with its own memory, so a serving
+      process holds at most twice `ZN_ANSWER_MEMORY`. A wave's `Read` items have no byte budget
+      yet: they decode after the wave is received, inside the cell budget (`ZN_ANSWER_CELLS`).
+    - Release point: the answer's memory travels in `ReadRows::memory` into the response bytes
+      (`records/json.rs`, `Bytes::from_owner`): it goes back when the last `Bytes` sharing the
+      buffer is dropped, after hyper has written it, not when the JSON is built
+      (`crates/zn-server/tests/memory.rs` samples the resident memory of 17 concurrent maximal
+      answers against the bound). A write's answer (`read::one`) reads its bytes back as a value.
+    - Cut short: a range read cut by the budget, or stopped on this side (a row that does not
+      decode, no memory for the first row, a caller gone), drops its scanner (the socket closes,
+      the backend stops within the client check, the lane opens a replacement in the background);
+      a statement that fails itself keeps its scanner, since the connection has it behind it. A
+      point read cut short leaves the rest to the shared reader's connection, which reads and
+      discards it, so the reader stays usable (`zn-sql/tests/stream.rs`); a `Tx::read` cut short
+      leaves the rest to its writer connection before the transaction's next statement. Cost of
+      a drop (review of #67): a new connection measured 4.7 ms on the dev Postgres (pgbench `-C`,
+      trust, no TLS); with TLS and SCRAM expect 10 to 20 ms, against a 16 MiB page that takes
+      about 130 ms to send at 1 Gbit/s, so under 15% at the default budget and dominant near the
+      64 KiB floor. Each drop is counted (`LaneStat::cut_drops`; per tenant with the request
+      metrics). Planned (status.md next steps, high priority): stop a cut range read without
+      losing the connection, by a portal (`Execute` with a row limit inside a read-only
+      transaction, which costs two statements more per page and so needs a budget change) or a
+      query cancel (a second connection to the server for the cancel request).
+    - One JSON pass: the record API writes each answer straight from the decoded rows into the
+      body bytes, no `serde_json::Value` tree between them, with every object's keys in byte order
+      and `serde_json`'s escapes, so the bytes are what the tree gave (every response of the
+      zn-server test suite is checked to equal its value re-serialized).
 
 - **Request keys** (`Idempotency-Key`, 2026-12-12; owner answers 2026-12-08 and 2026-12-11 A1, B1;
   notes/handoff/idempotency-design.md). A write repeated with the same key acts once.
@@ -2618,7 +2713,13 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   Point lookups are prepared (2026-11-26): a read whose root rows are picked by id at the top of its
   filter (`t0.id = $n`, `t0.id = ANY($n)`) is a primary-key probe for every tenant, so each reader
   connection keeps it as a named statement keyed by SQL text (at most 256, the least recently used
-  dropped first, gone with the connection) and later runs skip parse and planning. A form read is a
+  dropped first, gone with the connection) and later runs skip parse and planning. The cache is keyed
+  by a 64-bit hash of the text computed once per call, the text kept to compare on a hit (a second
+  text with the same hash is never cached), and is a segmented LRU in O(1) per call: a text enters
+  probation and moves to a protected segment (at most four fifths) when used again; eviction takes
+  the oldest probation entry first, so one-off texts never push out statements in steady use
+  (audit2 B1, B2; the cost of a hit is a counted gate in `db/prepared.rs`). A read's selection
+  follows the model's field order whatever order `fields` names, so each set of fields is one text. A form read is a
   point shape, so its nested `children` and `ref_many` laterals ride along in the same generic plan
   (each an index probe on the related table's `(tenant_id, inverse)` key, capped). A miss runs unnamed
   and prepares in the same wave, so a prepare never costs a round trip; a hit refused with `0A000` (a
@@ -2859,8 +2960,11 @@ owner and control passwords' SCRAM exchange and every row in clear text.
     is a `Limits` field (1 s from the settings), so tests use a long one and depend on no wall clock.
     A scrape sends no statement. Sources: both pools' lanes, prepared statements and waves
     (`zn_db_waves_total{pool,outcome}`: committed, verdict, unknown, failed, open; and the statements
-    they sent), the job worker's job and effect slots, the tenant cache and holds, the log queue, the
-    process, the per-channel statement counters, the build. Known gaps (sources written, nothing to
+    they sent), each pool's answer memory (`zn_fair_*{pool="answers_requests|answers_jobs"}`) and
+    scanners dropped mid-answer (`zn_db_cut_drops_total{pool,lane}`; C5b), answers written
+    longer than counted (`zn_answer_undercounted_total`, never expected; C5b), the job worker's job
+    and effect slots, the tenant cache and holds, the log queue, the process, the per-channel
+    statement counters, the build. Known gaps (sources written, nothing to
     read yet): `EgressShares` (`Egress::stats`: shares, failed names, breakers) waits for the server's
     first `Egress`, which pushes it beside `metrics::sources`.
   - JSON logs (`ZN_LOG_FORMAT=json`) through the line queue (`ZN_LOG_QUEUE`, `ZN_LOG_QUEUE_BYTES`), a
@@ -2984,7 +3088,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 
 | Concept | Use it when | In znova | Status |
 |---|---|---|---|
-| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12) |
+| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b) |
 | Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
 | CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links | planned (client, files) |
 | Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs); to come: an index for every declared filter, sort and rule path, and an unindexed path as a `zn check` finding (rule 18) | partly |
@@ -2995,7 +3099,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Pub/Sub | one event, many listeners | the Postgres change log (the transactional outbox) feeds caches, realtime, search and webhooks through consumer cursors; core NATS carries only the realtime fan-out (stack table, no JetStream). Decided (owner, 2026-12-05, Q5): one relay per cell (a leader by advisory lock) reads the change log across tenants through `zn_change_tenants` and per tenant through row-level security, and publishes `(model, ids, txid)` per tenant on core NATS (no JetStream, no field values); Postgres stays the log, so a lost message is caught up from the cursor | planned (the change-log work first, NATS later) |
 | Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers. The cursor tracks transactions in progress (`xmax` frontier and an `xip` pending set) so no long transaction stalls a consumer, and every cursor lives in Postgres (section 3, "Change log and history") | planned |
 | WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy | planned |
-| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres | partly |
+| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); answer memory per process with a tenant at most half, `503 ZN-H452` and `Retry-After` when it stays full (built, section 3 "Bytes and memory in flight"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres | partly |
 | API gateway | one entry point for all services | `zn-server`: host routing, tenant admission, auth, records and actions; files, AI and MCP join behind it | partly |
 | Circuit breaker | one failing service breaks the rest | the database link: a failed reopen backs the lane off with jitter and callers fail fast (built, section 8 "Limits per lane"); per outbound origin in `zn-egress` (built, section 7.2 "Shared bounds"): open after 5 connection failures in a row, refuse at once for 30 s plus jitter, one trial call closes or reopens it, bounded entries; mail, webhooks, AI and object storage get it by calling egress | built |
 | Replication | a server dies and data must survive | Postgres streaming replication and point-in-time recovery; files replicated by the object store; restore tested. Added (audit 3 R2, C3): per-tenant restore through the tenant move tool fed from a restored copy, a restore epoch that makes projections rebuild, and a restore drill in CI (section 8) | planned (operations) |
