@@ -24,7 +24,7 @@ import { copyDefinitions, removeCopy } from "./copy.ts";
 import { disabledNames, disabledOf } from "./disabled.ts";
 import { type Code, CODES, DefinitionError } from "./errors.ts";
 import type { SandboxError } from "./evaluate.ts";
-import { type CheckedFiles, checkModuleFiles } from "./shadow.ts";
+import { type CheckedFiles, checkFolders } from "./shadow.ts";
 import { DEFINITION_LIMITS, type DefinitionLimits, MAX_DEFINITION_LIMITS } from "./snapshot.ts";
 
 const SDK_SRC = fileURLToPath(new URL(".", import.meta.url));
@@ -129,7 +129,8 @@ export async function evaluateInSandbox(
   limits: DefinitionLimits = buildLimits(),
   bounds: { readonly parser?: string } = {},
 ): Promise<Evaluated> {
-  const reported = await reportOf(dir, limits, bounds);
+  const [reported] = await reportsOf([dir], limits, bounds);
+  if (reported === undefined) throw new DefinitionError(`evaluating ${dir} reported nothing`, undefined, CODES.evaluation);
   try {
     return bundleOf(reported, glueOf);
   } finally {
@@ -370,24 +371,38 @@ export function buildLimits(given: Partial<DefinitionLimits> = {}, env: Readonly
 // ── The two halves of an evaluation, for a build of many folders in dependency order ──
 
 /**
- * What the sandbox reported for the module folder `dir`, before anything is bundled: the first half of
- * {@link evaluateInSandbox}, which needs nothing outside the folder, so a build of many folders can
+ * What the sandbox reported for each module folder of `dirs`, before anything is bundled: the first half
+ * of {@link evaluateInSandbox}, which needs nothing outside each folder, so a build of many folders can
  * evaluate them all, then order them by their reported `depends` before any glue reads a dependency's
- * manifest. The private copy is kept for {@link bundleOf}; the caller removes it (`copy.ts`
- * `removeCopy`) whatever happens. On a failure the copy is already removed.
+ * manifest. One process does what is shared: the startup probe runs once (`requireSandboxedNode`, kept
+ * per process) and beside the copies and their check, and one parser reads every copy
+ * (`shadow.ts` `checkFolders`); each folder still gets a sandbox of its own, granted only its copy.
+ * The private copies are kept for {@link bundleOf}; the caller removes them (`copy.ts` `removeCopy`)
+ * whatever happens. On a failure every copy is already removed.
  */
-export async function reportOf(dir: string, limits: DefinitionLimits = buildLimits(), bounds: { readonly parser?: string } = {}): Promise<Reported> {
+export async function reportsOf(dirs: readonly string[], limits: DefinitionLimits = buildLimits(), bounds: { readonly parser?: string } = {}): Promise<Reported[]> {
   const prlimit = prlimitPath();
-  await requireSandboxedNode();
-  const copy = copyDefinitions(dir);
+  // Started now, awaited with the check: its refusal (a rejected promise) is handled by Promise.all.
+  const pinned = requireSandboxedNode();
+  const copies: string[] = [];
   try {
+    for (const dir of dirs) copies.push(copyDefinitions(dir));
     // Every file the sandbox may load, read with TypeScript's parser before any module code runs
     // (ZN-M092); the sandbox loads only these bytes (their hashes travel with the request).
-    const checked = await checkModuleFiles(copy, bounds);
-    const reported = await run(prlimit, copy, dir, checked, limits);
-    return { ...reported, copy, hints: checked.hints };
+    const [, checked] = await Promise.all([pinned, checkFolders(copies, bounds, dirs)]);
+    const reports: Reported[] = [];
+    for (const [i, dir] of dirs.entries()) {
+      const copy = copies[i];
+      const files = checked[i];
+      if (copy === undefined || files === undefined) throw new DefinitionError(`the check of ${dir} gave no result`, undefined, CODES.evaluation);
+      reports.push({ ...(await run(prlimit, copy, dir, files, limits)), copy, hints: files.hints });
+    }
+    return reports;
   } catch (error) {
-    removeCopy(copy);
+    // The probe may still run; its outcome is not needed any more, and a failure of it is kept from
+    // becoming an unhandled rejection.
+    pinned.catch(() => undefined);
+    for (const copy of copies) removeCopy(copy);
     throw error;
   }
 }

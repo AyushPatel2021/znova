@@ -12,7 +12,9 @@
 // The parser runs in a child process of its own (which starts the TypeScript compiler), in a process
 // group the build stops: within SHADOW_TIMEOUT_MS, as soon as the child exits, and when the answer is in.
 // Its stderr is kept up to SHADOW_STDERR_BYTES for the error message; its answer is capped at
-// SHADOW_OUTPUT_BYTES.
+// SHADOW_OUTPUT_BYTES. A build of many module folders sends them all to one parser (`checkFolders`), with
+// both bounds multiplied by the number of folders, since starting the compiler costs more than reading a
+// folder (measured: six folders 3.7 s one by one, 0.7 s together).
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -24,13 +26,13 @@ import { fileURLToPath } from "node:url";
 import { type FileHint, type HintList, MAX_HINTS, readHint } from "./arithmetic.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 
-/** Most time the parser may take over one module folder (it is capped at 32 MB by `copy.ts`). */
+/** Most time the parser may take over one module folder (it is capped at 32 MB by `copy.ts`); a check of many folders gets it once per folder with files. */
 export const SHADOW_TIMEOUT_MS = 30_000;
 /** Most time the parser waits for the compiler to close once it has the answer. */
 export const SHADOW_CLOSE_MS = 2_000;
 /** How much of the parser's stderr is kept for the error message; the rest is dropped. */
 export const SHADOW_STDERR_BYTES = 16 * 1024;
-/** Most the parser may answer on stdout; more stops it. */
+/** Most the parser may answer on stdout per module folder; more stops it. */
 export const SHADOW_OUTPUT_BYTES = 4 * 1024 * 1024;
 /** Deepest syntax tree node the check reads (the file is 0, a statement 1); deeper is ZN-M092. */
 export const MAX_SHADOW_DEPTH = 1_000;
@@ -76,9 +78,21 @@ export interface Read {
 
 /** {@link findShadowedBuilders}, with the arithmetic hints of the same parse. */
 export async function readSources(sources: ReadonlyMap<string, string>, bounds: { readonly timeoutMs?: number; readonly parser?: string } = {}): Promise<Read> {
-  const found = new Map<string, Shadow | undefined>();
-  if (sources.size === 0) return { found, hints: { hints: [], more: 0 } };
-  const timeoutMs = bounds.timeoutMs ?? SHADOW_TIMEOUT_MS;
+  if (sources.size === 0) return { found: new Map(), hints: { hints: [], more: 0 } };
+  const { parsed, stderr } = await ask({ files: [...sources] }, bounds, 1);
+  return readAnswer(parsed, sources, stderr);
+}
+
+/**
+ * Send `request` to a new parser process and return its answer as JSON, with the stderr it printed.
+ * Bounded by the timeout and output cap of one folder times `folders`.
+ *
+ * @throws {DefinitionError} ZN-M036 when the parser fails, answers too much or something not JSON, or
+ * does not answer in time.
+ */
+async function ask(request: unknown, bounds: { readonly timeoutMs?: number; readonly parser?: string }, folders: number): Promise<{ readonly parsed: unknown; readonly stderr: string }> {
+  const timeoutMs = (bounds.timeoutMs ?? SHADOW_TIMEOUT_MS) * folders;
+  const outputBytes = SHADOW_OUTPUT_BYTES * folders;
   const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", bounds.parser ?? PARSER], { env: {}, stdio: ["pipe", "pipe", "pipe"], detached: true });
   const stop = (): void => {
     // The whole group: the parser and the compiler it started.
@@ -95,7 +109,7 @@ export async function readSources(sources: ReadonlyMap<string, string>, bounds: 
   child.stderr.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
     stdout += chunk;
-    if (stdout.length > SHADOW_OUTPUT_BYTES) {
+    if (stdout.length > outputBytes) {
       overflow = true;
       stop();
     }
@@ -115,25 +129,30 @@ export async function readSources(sources: ReadonlyMap<string, string>, bounds: 
       });
       child.on("close", (code, signal) => {
         clearTimeout(timer);
-        if (overflow) return reject(parserFailed(`answered more than ${SHADOW_OUTPUT_BYTES / 1024 / 1024} MB`, stderr));
+        if (overflow) return reject(parserFailed(`answered more than ${outputBytes / 1024 / 1024} MB`, stderr));
         if (code !== 0) return reject(parserFailed(`failed (${signal ?? `exit code ${String(code)}`})`, stderr));
         resolve(stdout);
       });
-      child.stdin.end(JSON.stringify({ files: [...sources] }));
+      child.stdin.end(JSON.stringify(request));
     });
-    let parsed: { readonly found?: unknown; readonly hints?: unknown; readonly more?: unknown };
     try {
-      parsed = JSON.parse(answer) as { readonly found?: unknown; readonly hints?: unknown; readonly more?: unknown };
+      return { parsed: JSON.parse(answer) as unknown, stderr };
     } catch {
       throw parserFailed("answered something that is not JSON", stderr);
     }
-    if (!Array.isArray(parsed.found)) throw parserFailed("answered without findings", stderr);
-    for (const entry of parsed.found as readonly (readonly [string, Shadow | null])[]) found.set(entry[0], entry[1] ?? undefined);
-    for (const name of sources.keys()) if (!found.has(name)) throw parserFailed(`did not read ${name}`, stderr);
-    return { found, hints: hintsOf(parsed.hints, parsed.more, found) };
   } finally {
     stop();
   }
+}
+
+/** One folder's answer: a finding (or none) for each of `sources`, and the hints of the clean files. */
+function readAnswer(raw: unknown, sources: ReadonlyMap<string, string>, stderr: string): Read {
+  const parsed = (typeof raw === "object" && raw !== null ? raw : {}) as { readonly found?: unknown; readonly hints?: unknown; readonly more?: unknown };
+  if (!Array.isArray(parsed.found)) throw parserFailed("answered without findings", stderr);
+  const found = new Map<string, Shadow | undefined>();
+  for (const entry of parsed.found as readonly (readonly [string, Shadow | null])[]) found.set(entry[0], entry[1] ?? undefined);
+  for (const name of sources.keys()) if (!found.has(name)) throw parserFailed(`did not read ${name}`, stderr);
+  return { found, hints: hintsOf(parsed.hints, parsed.more, found) };
 }
 
 /** What the check settled about the files of a module folder, for the sandbox (`hooks.ts`). */
@@ -160,36 +179,9 @@ export interface ModuleFiles extends CheckedFiles {
  * or a disabled one) fails nothing. `bounds` is for tests, as in {@link readSources}.
  */
 export async function checkModuleFiles(dir: string, bounds: { readonly timeoutMs?: number; readonly parser?: string } = {}): Promise<ModuleFiles> {
-  const sources = new Map<string, string>();
-  const bytesOf = new Map<string, Uint8Array>();
-  const unreadable = new Map<string, { readonly reason: string; readonly fix: string }>();
-  const utf8 = new TextDecoder("utf-8", { fatal: true });
-  const walk = (at: string): void => {
-    for (const entry of readdirSync(join(dir, at)).sort()) {
-      const name = at === "" ? entry : `${at}/${entry}`;
-      const stat = lstatSync(join(dir, name));
-      if (stat.isDirectory()) {
-        walk(name);
-      } else if (stat.isFile() && entry.endsWith(".ts") && !entry.endsWith(".test.ts")) {
-        const bytes = readFileSync(join(dir, name));
-        try {
-          sources.set(name, utf8.decode(bytes));
-          bytesOf.set(name, bytes);
-        } catch {
-          unreadable.set(name, { reason: `${name} is not UTF-8 text, so the check of today, always and never cannot read it`, fix: "save the file as UTF-8" });
-        }
-      }
-    }
-  };
-  walk("");
-  const hashes = new Map<string, string>();
-  const read = await readSources(sources, bounds);
-  for (const [name, shadow] of read.found) {
-    if (shadow?.unreadable === true) unreadable.set(name, { reason: `${name}:${shadow.line} ${shadow.what}`, fix: shadow.fix });
-    else if (shadow !== undefined) throw new DefinitionError(`${name}:${shadow.line} ${shadow.what}`, shadow.fix, CODES.recordedCall);
-    else hashes.set(name, createHash("sha256").update(bytesOf.get(name) ?? new Uint8Array()).digest("hex"));
-  }
-  return { hashes, unreadable, hints: read.hints };
+  const [files] = await checkFolders([dir], bounds);
+  if (files === undefined) throw parserFailed(`gave no result for ${dir}`, "");
+  return files;
 }
 
 /**
@@ -213,4 +205,80 @@ function hintsOf(raw: unknown, rawMore: unknown, found: ReadonlyMap<string, Shad
     }
   }
   return { hints, more };
+}
+
+// ── Many module folders, one parser process ──
+
+/**
+ * {@link readSources} of many module folders' files at once (one map per folder), read by one parser
+ * process, so the compiler starts once; each folder's answer is read and capped as if it came alone.
+ * The time and output bounds are those of one folder times the number of folders with files.
+ */
+export async function readFolders(folders: readonly ReadonlyMap<string, string>[], bounds: { readonly timeoutMs?: number; readonly parser?: string } = {}): Promise<Read[]> {
+  const busy = folders.filter((sources) => sources.size > 0).length;
+  if (busy === 0) return folders.map(() => ({ found: new Map(), hints: { hints: [], more: 0 } }));
+  const { parsed, stderr } = await ask({ groups: folders.map((sources) => [...sources]) }, bounds, busy);
+  const groups = typeof parsed === "object" && parsed !== null ? (parsed as { readonly groups?: unknown }).groups : undefined;
+  if (!Array.isArray(groups) || groups.length !== folders.length) throw parserFailed("answered without one result per module folder", stderr);
+  return folders.map((sources, i) => readAnswer((groups as readonly unknown[])[i], sources, stderr));
+}
+
+/**
+ * {@link checkModuleFiles} of many module folders (private copies), all read by one parser process; the
+ * result of each folder is the one it would get alone. A ZN-M092 names its folder as `shown` gives it
+ * (the original folder, not the copy) when there is more than one.
+ */
+export async function checkFolders(
+  dirs: readonly string[],
+  bounds: { readonly timeoutMs?: number; readonly parser?: string } = {},
+  shown: readonly string[] = dirs,
+): Promise<ModuleFiles[]> {
+  const walked = dirs.map((dir) => walkFolder(dir));
+  const reads = await readFolders(
+    walked.map((w) => w.sources),
+    bounds,
+  );
+  return walked.map(({ bytesOf, unreadable }, i) => {
+    const read = reads[i];
+    if (read === undefined) throw parserFailed(`gave no result for ${shown[i] ?? ""}`, "");
+    const where = dirs.length > 1 ? `${shown[i] ?? ""}: ` : "";
+    const hashes = new Map<string, string>();
+    for (const [name, shadow] of read.found) {
+      if (shadow?.unreadable === true) unreadable.set(name, { reason: `${name}:${shadow.line} ${shadow.what}`, fix: shadow.fix });
+      else if (shadow !== undefined) throw new DefinitionError(`${where}${name}:${shadow.line} ${shadow.what}`, shadow.fix, CODES.recordedCall);
+      else hashes.set(name, createHash("sha256").update(bytesOf.get(name) ?? new Uint8Array()).digest("hex"));
+    }
+    return { hashes, unreadable, hints: read.hints };
+  });
+}
+
+/** Every `.ts` file but tests of `dir`: its text, or why it is not UTF-8, and its exact bytes. */
+function walkFolder(dir: string): {
+  readonly sources: Map<string, string>;
+  readonly bytesOf: Map<string, Uint8Array>;
+  readonly unreadable: Map<string, { readonly reason: string; readonly fix: string }>;
+} {
+  const sources = new Map<string, string>();
+  const bytesOf = new Map<string, Uint8Array>();
+  const unreadable = new Map<string, { readonly reason: string; readonly fix: string }>();
+  const utf8 = new TextDecoder("utf-8", { fatal: true });
+  const walk = (at: string): void => {
+    for (const entry of readdirSync(join(dir, at)).sort()) {
+      const name = at === "" ? entry : `${at}/${entry}`;
+      const stat = lstatSync(join(dir, name));
+      if (stat.isDirectory()) {
+        walk(name);
+      } else if (stat.isFile() && entry.endsWith(".ts") && !entry.endsWith(".test.ts")) {
+        const bytes = readFileSync(join(dir, name));
+        try {
+          sources.set(name, utf8.decode(bytes));
+          bytesOf.set(name, bytes);
+        } catch {
+          unreadable.set(name, { reason: `${name} is not UTF-8 text, so the check of today, always and never cannot read it`, fix: "save the file as UTF-8" });
+        }
+      }
+    }
+  };
+  walk("");
+  return { sources, bytesOf, unreadable };
 }

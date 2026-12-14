@@ -30,7 +30,7 @@ import { requireMailFiles } from "./mail-files.ts";
 import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
 import { glue, visibleFields } from "./glue.ts";
 import { removeCopy } from "./copy.ts";
-import { buildLimits, bundleOf, type Reported, reportOf, type SandboxResult } from "./sandbox.ts";
+import { buildLimits, bundleOf, type Reported, reportsOf, type SandboxResult } from "./sandbox.ts";
 import type { DefinitionLimits } from "./snapshot.ts";
 import { checkManifest, currentOf, functionReferences, type LogicResult, numberTemplate, readLogic, readTemplate, type Template } from "./template.ts";
 
@@ -314,14 +314,13 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
   if (twice !== undefined) throw new DefinitionError(`the module folder ${twice} is given twice`, "give each module folder once", CODES.buildOrder);
   const limits = buildLimits(options.definitionLimits);
   const bounds = options.parser === undefined ? {} : { parser: options.parser };
-  const copies: string[] = [];
+  const reports = await reportsOf(dirs, limits, bounds);
   try {
-    const pending: Pending[] = [];
-    for (const dir of dirs) {
-      const reported = await reportOf(dir, limits, bounds);
-      copies.push(reported.copy);
-      pending.push({ dir, modulePath: options.modulePath ?? defaultModulePath(dir), reported, template: readTemplate(reported.template) });
-    }
+    const pending = dirs.map((dir, i): Pending => {
+      const reported = reports[i];
+      if (reported === undefined) throw new DefinitionError(`evaluating ${dir} reported nothing`, undefined, CODES.evaluation);
+      return { dir, modulePath: options.modulePath ?? defaultModulePath(dir), reported, template: readTemplate(reported.template) };
+    });
     const results: BuildResult[] = [];
     for (const next of buildOrder(pending)) {
       const result = finish(next, decisions, options.frozen === true);
@@ -330,7 +329,7 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
     }
     return results;
   } finally {
-    for (const copy of copies) removeCopy(copy);
+    for (const reported of reports) removeCopy(reported.copy);
   }
 }
 

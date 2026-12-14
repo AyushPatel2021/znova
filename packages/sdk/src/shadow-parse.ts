@@ -1,9 +1,12 @@
-// The parsing half of the ZN-M092 check (`shadow.ts`): a child process of the build, started per
-// module folder, so the build can bound it (time, output) and stop it with the TypeScript compiler it
-// starts. Reads `{"files": [[name, text], ...]}` on stdin and writes `{"found": [[name, shadow or
-// null], ...], "hints": [[name, arithmetic hints], ...], "more": n}` on stdout, then exits. The hints
-// (ZN-M111, `arithmetic.ts`) are read from the same syntax tree of each file that has no finding, at most
-// MAX_HINTS over the folder (`more` counts the rest), so the answer stays small whatever the files hold.
+// The parsing half of the ZN-M092 check (`shadow.ts`): a child process of the build, started once per
+// build, so the build can bound it (time, output) and stop it with the TypeScript compiler it starts.
+// Reads `{"files": [[name, text], ...]}` on stdin and writes `{"found": [[name, shadow or null], ...],
+// "hints": [[name, arithmetic hints], ...], "more": n}` on stdout, then exits. A build of many module
+// folders sends `{"groups": [[[name, text], ...], ...]}`, one group per folder, and gets
+// `{"groups": [{found, hints, more}, ...]}` in the same order: one compiler reads them all, which costs
+// about one compiler start instead of one per folder. The hints (ZN-M111, `arithmetic.ts`) are read from
+// the same syntax tree of each file that has no finding, at most MAX_HINTS per folder (`more` counts the
+// rest), so the answer stays small whatever the files hold.
 //
 // Each file is first stripped of its types by Node's own `stripTypeScriptTypes` in strip mode (types
 // become spaces, so offsets and lines stay), exactly as Node does when it loads the file: the check
@@ -71,30 +74,39 @@ function stripped(text: string): { readonly text: string } | { readonly error: s
   }
 }
 
-/** Each of `files`' finding, read by one parser process. */
-async function check(files: readonly (readonly [string, string])[]): Promise<{ found: [string, Shadow | null][]; hints: [string, ArithmeticHint[]][]; more: number }> {
-  const out: [string, Shadow | null][] = [];
-  const hints: [string, ArithmeticHint[]][] = [];
-  let listed = 0;
-  let more = 0;
+/** What the parser answers for one folder's files. */
+interface Answer {
+  readonly found: [string, Shadow | null][];
+  readonly hints: [string, ArithmeticHint[]][];
+  more: number;
+}
+
+/** Each group's files' findings (a group is one module folder), all read by one compiler. */
+async function check(groups: readonly (readonly (readonly [string, string])[])[]): Promise<Answer[]> {
+  const answers: Answer[] = groups.map(() => ({ found: [], hints: [], more: 0 }));
   const texts = new Map<string, string>();
-  const virtual = new Map<string, string>();
-  files.forEach(([name, raw], i) => {
-    const result = stripped(raw);
-    if ("error" in result) {
-      out.push([name, { at: 0, line: 1, unreadable: true, what: `cannot be stripped of its types as Node loads it (${result.error.split("\n")[0] ?? ""})`, fix: "use only TypeScript that Node strips: no enum, namespace or parameter property" }]);
-      return;
-    }
-    // Virtual names by index: a module file name never becomes part of a parser path.
-    const path = `${VIRTUAL_ROOT}/f${i}.mjs`;
-    texts.set(path, result.text);
-    virtual.set(path, name);
+  const virtual = new Map<string, { readonly group: number; readonly name: string }>();
+  groups.forEach((files, g) => {
+    files.forEach(([name, raw], i) => {
+      const result = stripped(raw);
+      if ("error" in result) {
+        answers[g]?.found.push([name, { at: 0, line: 1, unreadable: true, what: `cannot be stripped of its types as Node loads it (${result.error.split("\n")[0] ?? ""})`, fix: "use only TypeScript that Node strips: no enum, namespace or parameter property" }]);
+        return;
+      }
+      // Virtual names by index: a module file name never becomes part of a parser path.
+      const path = `${VIRTUAL_ROOT}/g${g}f${i}.mjs`;
+      texts.set(path, result.text);
+      virtual.set(path, { group: g, name });
+    });
   });
-  if (virtual.size === 0) return { found: out, hints, more };
+  if (virtual.size === 0) return answers;
+  const listed = groups.map(() => 0);
   const api = new API({ cwd: VIRTUAL_ROOT, fs: createVirtualFileSystem(Object.fromEntries(texts)) });
   try {
     const snapshot = await api.updateSnapshot({ openFiles: [...virtual.keys()] });
-    for (const [path, name] of virtual) {
+    for (const [path, { group, name }] of virtual) {
+      const answer = answers[group];
+      if (answer === undefined) throw new Error(`no answer for folder ${String(group)}`);
       const text = texts.get(path) ?? "";
       const program = (await snapshot.getDefaultProjectForFile(path))?.program;
       const file = await program?.getSourceFile(path);
@@ -102,19 +114,19 @@ async function check(files: readonly (readonly [string, string])[]): Promise<{ f
       const syntax = (await program.getSyntacticDiagnostics(path))[0];
       const lineOf = lineTable(text);
       const shadow = syntax === undefined ? shadowIn(file, lineOf) : unreadable(lineOf, syntax.pos, syntax.text);
-      out.push([name, shadow ?? null]);
+      answer.found.push([name, shadow ?? null]);
       if (shadow === undefined) {
-        const found = arithmeticHints([...file.statements], (node) => node.getStart(file), lineOf, MAX_HINTS - listed);
-        listed += found.hints.length;
-        more += found.more;
-        if (found.hints.length > 0) hints.push([name, found.hints]);
+        const found = arithmeticHints([...file.statements], (node) => node.getStart(file), lineOf, MAX_HINTS - (listed[group] ?? 0));
+        listed[group] = (listed[group] ?? 0) + found.hints.length;
+        answer.more += found.more;
+        if (found.hints.length > 0) answer.hints.push([name, found.hints]);
       }
     }
   } finally {
     // Bounded: the build stops this process and the compiler anyway once it has the answer.
     await Promise.race([api.close(), new Promise<void>((done) => setTimeout(() => done(), SHADOW_CLOSE_MS))]);
   }
-  return { found: out, hints, more };
+  return answers;
 }
 
 /**
@@ -264,6 +276,7 @@ function isAssigned(node: Node): boolean {
 process.stdin.setEncoding("utf8");
 let input = "";
 for await (const chunk of process.stdin) input += chunk;
-const request = JSON.parse(input) as { readonly files: readonly (readonly [string, string])[] };
-const answer = await check(request.files);
+type Files = readonly (readonly [string, string])[];
+const request = JSON.parse(input) as { readonly files?: Files; readonly groups?: readonly Files[] };
+const answer = request.groups === undefined ? ((await check([request.files ?? []]))[0] ?? { found: [], hints: [], more: 0 }) : { groups: await check(request.groups) };
 process.stdout.write(JSON.stringify(answer), () => process.exit(0));
