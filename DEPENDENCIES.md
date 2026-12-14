@@ -35,6 +35,7 @@ Verdicts: adopt, adopt-wrapped (only through the named `zn-*` crate), exception 
 |---|---|---|---|---|---|---|
 | cargo-deny | release binary 0.20.2 | licence, ban, source and advisory checks (local `~/.local/bin`, CI checksum-pinned) | adopt | none | MIT OR Apache-2.0 | 2026-11-20 |
 | actions/checkout | GitHub Actions | CI checkout, pinned by commit SHA | adopt | none | MIT | 2026-11-20 |
+| pnpm audit exceptions | pnpm 12.20.0 `audit.ignore` | none today. The daily scan fails on any advisory; one that does not apply is listed by GHSA id under `audit.ignore` in `pnpm-workspace.yaml` with a comment giving the reason, and gets its own row here | rule | none | n/a | 2026-12-15 |
 | actions/cache | GitHub Actions | CI cargo and pnpm caches: `restore` on every run, `save` on pushes to main only, pinned by commit SHA (v6.1.0, released 2026-06-26) | adopt | none | MIT | 2026-12-15 |
 | actions/setup-node | GitHub Actions | CI Node from .nvmrc, pinned by commit SHA (v7.1.0) | adopt | none | MIT | 2026-11-20 |
 | pnpm | npm 12.20.0 | package manager, pinned by `packageManager` with its sha512; runs the supply-chain settings in `pnpm-workspace.yaml` (7-day cooldown, no scripts) | adopt | none | MIT | 2026-11-20 |

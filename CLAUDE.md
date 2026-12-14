@@ -192,7 +192,9 @@ Enforced now:
   wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only. CI sets
   `CARGO_INCREMENTAL=0` and `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and installs only rustfmt and clippy
   (`RUSTUP_TOOLCHAIN` overrides the file for editor components). `.github/workflows/scan.yml` (RO1) runs
-  `cargo deny check` and `pnpm audit` daily and on demand, read-only, and fails loudly.
+  `cargo deny check` and `pnpm audit` daily and on demand, read-only, and fails loudly. `pnpm audit` keeps
+  its default level (any severity fails); an advisory that does not apply is tolerated only through
+  `audit.ignore` (a GHSA id) in `pnpm-workspace.yaml` with a reason beside it and a line in DEPENDENCIES.md.
 - Modules (CI): every module in `modules/` builds with `zn-build --frozen` and matches its committed
   `dist/`; `zn check` passes over all of them (`crates/zn-engine/tests/modules.rs`, and through the
   `zn` CLI in `crates/zn-cli/tests/modules.rs`), and so does `zn test` (every module's model, lib and logic tests in

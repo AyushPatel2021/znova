@@ -34,6 +34,11 @@ jobs:
           echo "${CARGO_DENY_SHA256}  ${f}.tar.gz" | sha256sum -c -
           tar xzf "${f}.tar.gz"
           install -m 755 "${f}/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+      - name: toolchain (the pinned channel, minimal)
+        run: |
+          ch=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$ch" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
       - run: cargo deny check
       # actions/setup-node v7.1.0, pinned by commit SHA
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1

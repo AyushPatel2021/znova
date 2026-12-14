@@ -32,6 +32,7 @@ jobs:
     outputs:
       code: ${{ steps.diff.outputs.code }}
     steps:
+      # actions/checkout v7.0.1, pinned by commit SHA
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
@@ -45,9 +46,14 @@ jobs:
           set -euo pipefail
           code=true
           if [ "$EVENT" = pull_request ]; then
-            git diff --name-only "$BASE...$HEAD" | tee "$RUNNER_TEMP/changed.txt"
-            if ! grep -vE '^(docs/|[^/]*\.md$)' "$RUNNER_TEMP/changed.txt" | grep -q . \
-               && ! grep -qx 'docs/error-codes.md' "$RUNNER_TEMP/changed.txt"; then
+            f="$RUNNER_TEMP/changed.txt"
+            # --no-renames: a file moved into docs/ must list its old path too. Output goes to a file, never
+            # a pipe: grep -q closing early would SIGPIPE the writer and flip the result on a large change.
+            git diff --no-renames --name-only "$BASE...$HEAD" > "$f"
+            cat "$f"
+            # An empty list runs everything. docs/error-codes.md is compiled in, so it counts as code.
+            if [ -s "$f" ] && ! grep -qvE '^(docs/|[^/]*\.md$)' "$f" \
+               && ! grep -qxF 'docs/error-codes.md' "$f"; then
               code=false
             fi
           fi
@@ -77,7 +83,8 @@ jobs:
   rust:
     name: fmt, clippy, test
     needs: [changes, repo]
-    if: needs.changes.outputs.code == 'true'
+    # Fails safe: a failed or cancelled `changes` leaves the output empty and everything runs.
+    if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -119,12 +126,14 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             target
-          key: cargo-rust-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: |
-            cargo-rust-${{ runner.os }}-
+          key: cargo-rust-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          # A pull request may start from an older entry of the same toolchain; main restores an exact hit
+          # only, so a saved entry never carries the leftovers of the one before (the cache stays bounded).
+          restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-rust-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
       - name: application role (no superuser, so row-level security applies)
         run: psql -h 127.0.0.1 -p 54318 -U znova -d znova -v ON_ERROR_STOP=1 -f dev/initdb/01-roles.sql
       # Every test database holds 7 connections (zn-testkit: 1 reader, 3 scanners, 3 writers) and the
@@ -160,12 +169,6 @@ jobs:
             pnpm-${{ runner.os }}-
       - name: the TypeScript workspace
         run: pnpm install --frozen-lockfile
-      - name: pnpm store cache save (main only)
-        if: github.ref == 'refs/heads/main' && steps.pnpm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
-        with:
-          path: ${{ steps.pnpm-store.outputs.path }}
-          key: pnpm-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
       - run: cargo fmt --all --check
       - run: cargo fetch --locked
       - run: cargo clippy --frozen --all-targets -- -D warnings
@@ -178,10 +181,11 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             target
-          key: cargo-rust-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: cargo-rust-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
       - name: disk after the tests
         if: always()
         run: df -h /
@@ -239,7 +243,8 @@ jobs:
   deny:
     name: cargo-deny
     needs: [changes, repo]
-    if: needs.changes.outputs.code == 'true'
+    # Fails safe: a failed or cancelled `changes` leaves the output empty and everything runs.
+    if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -257,6 +262,13 @@ jobs:
           echo "${CARGO_DENY_SHA256}  ${f}.tar.gz" | sha256sum -c -
           tar xzf "${f}.tar.gz"
           install -m 755 "${f}/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+      # The minimal pinned toolchain for `cargo metadata`; RUSTUP_TOOLCHAIN overrides rust-toolchain.toml,
+      # so rust-analyzer and rust-src are not downloaded.
+      - name: toolchain (the pinned channel, minimal)
+        run: |
+          ch=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$ch" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
       - run: cargo deny check
 
   perf:
@@ -265,7 +277,8 @@ jobs:
     # instructions and heap blocks per iteration compared with tools/bench-baselines.json (above by 2 %
     # or below by 5 % fails; blocks exact). Valgrind comes from the pinned runner image's packages.
     needs: [changes, repo]
-    if: needs.changes.outputs.code == 'true'
+    # Fails safe: a failed or cancelled `changes` leaves the output empty and everything runs.
+    if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -284,12 +297,14 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             target
-          key: cargo-perf-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: |
-            cargo-perf-${{ runner.os }}-
+          key: cargo-perf-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          # A pull request may start from an older entry of the same toolchain; main restores an exact hit
+          # only, so a saved entry never carries the leftovers of the one before (the cache stays bounded).
+          restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-perf-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
       - name: valgrind (Ubuntu package, a CI tool never linked or shipped)
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends valgrind
       - run: python3 tools/bench.py --self-test
@@ -304,7 +319,8 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             target
-          key: cargo-perf-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: cargo-perf-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
