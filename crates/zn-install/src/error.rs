@@ -248,13 +248,7 @@ impl fmt::Display for InstallError {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            Self::PageRows { given } => write!(
-                f,
-                "{given:?} rows per recompute page: give a whole number from {} to {} \
-                 (ZN_INSTALL_PAGE_ROWS, zn migrate --page-rows)",
-                crate::PageRows::MIN,
-                crate::PageRows::MAX
-            ),
+            Self::PageRows { .. } => self.fmt_setting(f),
         }
     }
 }
@@ -286,6 +280,20 @@ impl InstallError {
                 "the database refuses the shipped {model} record(s) {}: {error}; a tenant record \
                  may already hold a unique value: change or delete it, then run again",
                 keys.join(", ")
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// The text of a refused setting (`ZN-M110`).
+    fn fmt_setting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PageRows { given } => write!(
+                f,
+                "{given:?} rows per recompute page: give a whole number from {} to {} \
+                 (ZN_INSTALL_PAGE_ROWS, zn migrate --page-rows)",
+                crate::PageRows::MIN,
+                crate::PageRows::MAX
             ),
             _ => Ok(()),
         }

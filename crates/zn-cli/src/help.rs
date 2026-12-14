@@ -120,7 +120,7 @@ tenant through the install executor (the same library the server's start uses):
   --mark-dev          flag the database as a dev database first, the only kind a dev build (files
                       switched off in module.ts) is applied to; never do this in production
   --page-rows N       rows per recompute page for this run, 1 to 10000 (default
-                      ZN_INSTALL_PAGE_ROWS, else 500; out of range is ZN-M110): one transaction
+                      ZN_INSTALL_PAGE_ROWS, else 2000; out of range is ZN-M110): one transaction
                       per page, each holding its rows locked until it commits
 Prints the release recorded, the steps run and what each tenant's data steps did.
 ";

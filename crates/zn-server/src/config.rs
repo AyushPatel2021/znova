@@ -157,7 +157,7 @@ pub struct Config {
     pub idempotency: Idempotency,
     /// The logs, the request line, the trace context and the operator listener ([`ObserveConfig`]).
     pub observe: ObserveConfig,
-    /// `ZN_INSTALL_PAGE_ROWS` (500, 1 to 10,000; [`zn_install::PageRows`]): rows per recompute page
+    /// `ZN_INSTALL_PAGE_ROWS` (2,000, 1 to 10,000; [`zn_install::PageRows`]): rows per recompute page
     /// of the install executor at start, `zn migrate` (its `--page-rows` overrides it) and `zn
     /// tenant create`; out of range is `ZN-M110` (docs/decisions.md section 5 "Recompute pages").
     pub install_page_rows: zn_install::PageRows,
@@ -373,8 +373,7 @@ impl Config {
             log,
             answers: answer_budget(&get)?,
             observe: observe(&get, listen)?,
-            install_page_rows: zn_install::PageRows::from_vars(&get)
-                .map_err(|e| err(zn_install::PageRows::VAR, e.to_string()))?,
+            install_page_rows: install_page_rows(&get)?,
         })
     }
 
@@ -909,6 +908,13 @@ fn log_level(get: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigErro
         return Err(err("ZN_LOG", "expected error, warn, info, debug or trace"));
     }
     Ok(log)
+}
+
+/// `ZN_INSTALL_PAGE_ROWS` ([`zn_install::PageRows`]); its `ZN-M110` inside `ZN-H430`.
+fn install_page_rows(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<zn_install::PageRows, ConfigError> {
+    zn_install::PageRows::from_vars(get).map_err(|e| err(zn_install::PageRows::VAR, e.to_string()))
 }
 
 #[cfg(test)]
@@ -1738,11 +1744,11 @@ mod tests {
                 .map(|c| c.install_page_rows.get().get())
                 .map_err(|e| e.to_string())
         };
-        assert_eq!(rows(&[]), Ok(500), "the default");
+        assert_eq!(rows(&[]), Ok(2000), "the default");
         // Both ends of the range, and one past each.
         assert_eq!(rows(&[("ZN_INSTALL_PAGE_ROWS", "1")]), Ok(1));
         assert_eq!(rows(&[("ZN_INSTALL_PAGE_ROWS", "10000")]), Ok(10_000));
-        for bad in ["0", "10001", "x", "", "-5", "1e3"] {
+        for bad in ["0", "10001", "x", "-5", "1e3"] {
             let got = rows(&[("ZN_INSTALL_PAGE_ROWS", bad)]);
             assert!(
                 got.as_ref()

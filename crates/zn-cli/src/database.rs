@@ -351,7 +351,7 @@ pub async fn serve(rest: &[String], env: &Env) -> Result<u8, CliError> {
 }
 
 /// The rows per recompute page of one `zn migrate`: `--page-rows`, else `ZN_INSTALL_PAGE_ROWS`
-/// (`config`, 500 by default).
+/// (`config`, 2,000 by default).
 ///
 /// # Errors
 /// `ZN-M110` when `--page-rows` is not a whole number from 1 to 10,000.

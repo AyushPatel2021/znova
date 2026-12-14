@@ -408,9 +408,12 @@ async fn one_page(
     )
     .await?;
     let result = compute(job, p.group, p.specs, batch).await?;
-    let rows = changed(model, p.fields, p.specs, &result, &page)?;
+    let mut rows = changed(model, p.fields, p.specs, &result, &page)?;
     let written = rows.len() as u64;
-    if !rows.is_empty() {
+    // One statement, or more when the page's values pass the protocol's bind parameters.
+    let per = write_rows(p.columns.len());
+    while !rows.is_empty() {
+        let rest = rows.split_off(rows.len().min(per));
         tx.update(&Update {
             tenant: job.tenant,
             from: TableRef {
@@ -424,6 +427,7 @@ async fn one_page(
         })
         .await
         .map_err(InstallError::db(format!("writing {}", model.id)))?;
+        rows = rest;
     }
     record::advance(&tx, &p.group.module, p.step, last).await?;
     tx.commit().await.map_err(InstallError::db(format!(
@@ -431,6 +435,14 @@ async fn one_page(
         model.id
     )))?;
     Ok(Some((last, written)))
+}
+
+/// Rows one page write sends in one statement: each row binds its id and one value per output
+/// column, and the statement binds the tenant, within the protocol's `zn_sql::render::MAX_PARAMS`.
+/// A page of [`crate::PageRows::DEFAULT`] rows is one statement up to 31 output columns, a page of
+/// [`crate::PageRows::MAX`] up to 5.
+fn write_rows(columns: usize) -> usize {
+    ((zn_sql::render::MAX_PARAMS - 1) / columns.saturating_add(1)).max(1)
 }
 
 #[cfg(test)]

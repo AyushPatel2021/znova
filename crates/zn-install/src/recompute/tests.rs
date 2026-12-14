@@ -137,3 +137,25 @@ fn a_due_compute_makes_what_reads_it_through_a_path_due_and_runs_first() {
         "a field no compute writes"
     );
 }
+
+#[test]
+fn a_page_write_stays_within_the_bind_parameters() {
+    let max = zn_sql::render::MAX_PARAMS;
+    // Postgres tables hold at most 1,600 columns.
+    for columns in [1, 5, 6, 31, 32, 1000, 1600] {
+        let per = write_rows(columns);
+        assert!(
+            per * (columns + 1) < max,
+            "{columns}: {per} rows fit with the tenant"
+        );
+        assert!(
+            (per + 1) * (columns + 1) + 1 > max,
+            "{columns}: {per} rows is the most that fits"
+        );
+    }
+    let default = crate::PageRows::DEFAULT.get().get() as usize;
+    let most = crate::PageRows::MAX as usize;
+    assert!(write_rows(31) >= default && write_rows(32) < default);
+    assert!(write_rows(5) >= most && write_rows(6) < most);
+    assert_eq!(write_rows(usize::MAX), 1, "never zero");
+}

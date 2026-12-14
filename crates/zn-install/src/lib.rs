@@ -396,18 +396,22 @@ impl PageRows {
             })
     }
 
-    /// The setting as written in the environment or on the command line: decimal digits only.
+    /// The setting as written in the environment or on the command line: decimal digits only,
+    /// surrounding white space ignored (as the server's other numeric settings).
     ///
     /// # Errors
-    /// `ZN-M110` when `text` is not a whole number from [`PageRows::MIN`] to [`PageRows::MAX`].
+    /// `ZN-M110` when `text` is not a whole number from [`PageRows::MIN`] to [`PageRows::MAX`]; the
+    /// error quotes at most its first 32 characters.
     pub fn parse(text: &str) -> Result<Self, InstallError> {
         let refused = || InstallError::PageRows {
             given: text.chars().take(32).collect(),
         };
-        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        let digits = text.trim();
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return Err(refused());
         }
-        text.parse::<u64>()
+        digits
+            .parse::<u64>()
             .map_err(|_| refused())
             .and_then(Self::new)
             .map_err(|_| refused())
@@ -435,5 +439,70 @@ impl Default for PageRows {
 }
 
 /// [`PageRows::DEFAULT`] as a number, from 1 to [`PageRows::MAX`] (checked below at compile time).
-const DEFAULT_PAGE_ROWS: u32 = 500;
+const DEFAULT_PAGE_ROWS: u32 = 2000;
 const _: () = assert!(DEFAULT_PAGE_ROWS >= PageRows::MIN && DEFAULT_PAGE_ROWS <= PageRows::MAX);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn given(e: InstallError) -> String {
+        assert_eq!(e.code(), "ZN-M110", "{e}");
+        match e {
+            InstallError::PageRows { given } => given,
+            other => panic!("{other}"),
+        }
+    }
+
+    #[test]
+    fn page_rows_hold_from_one_to_the_page_read_limit() {
+        assert_eq!(PageRows::DEFAULT.get().get(), 2000);
+        assert_eq!(PageRows::default(), PageRows::DEFAULT);
+        assert_eq!(Options::default().page_rows, PageRows::DEFAULT);
+        for at in [1, 2000, 10_000] {
+            assert_eq!(PageRows::new(at).map(|p| u64::from(p.get().get())), Ok(at));
+        }
+        for past in [0, 10_001, u64::from(u32::MAX) + 1, u64::MAX] {
+            assert_eq!(PageRows::new(past).map_err(given), Err(past.to_string()));
+        }
+    }
+
+    #[test]
+    fn page_rows_parse_digits_only() {
+        let rows = |text: &str| PageRows::parse(text).map(|p| p.get().get());
+        assert_eq!(rows("1"), Ok(1));
+        assert_eq!(rows("10000"), Ok(10_000));
+        assert_eq!(rows(" 2500\n"), Ok(2500), "white space around is ignored");
+        assert_eq!(rows("0010000"), Ok(10_000), "leading zeros");
+        for bad in [
+            "0", "10001", "", " ", "-1", "+5", "1e3", "2 000", "2,000", "x",
+        ] {
+            assert_eq!(rows(bad).map_err(given), Err(bad.to_owned()), "{bad:?}");
+        }
+        let long = "9".repeat(40);
+        assert_eq!(
+            rows(&long).map_err(given),
+            Err("9".repeat(32)),
+            "quoted cut"
+        );
+        let text = PageRows::parse("0").map_err(|e| e.to_string());
+        assert_eq!(
+            text,
+            Err(
+                "ZN-M110: \"0\" rows per recompute page: give a whole number from 1 to 10000 \
+                 (ZN_INSTALL_PAGE_ROWS, zn migrate --page-rows)"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn page_rows_come_from_the_environment() {
+        let unset = PageRows::from_vars(|_| None);
+        assert_eq!(unset, Ok(PageRows::DEFAULT));
+        let set = PageRows::from_vars(|k| (k == PageRows::VAR).then(|| "10000".to_owned()));
+        assert_eq!(set.map(|p| p.get().get()), Ok(10_000));
+        let bad = PageRows::from_vars(|k| (k == PageRows::VAR).then(|| "10001".to_owned()));
+        assert_eq!(bad.map_err(given), Err("10001".to_owned()));
+    }
+}

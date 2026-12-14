@@ -1882,7 +1882,56 @@ only wake a worker sooner.
     with `Options::retry` like the DDL steps (`zn_install::retrying`). A failed try rolled back, so the
     next one rebuilds its state (a new shipped-data `Load`) from what is committed. Reason: these
     transactions meet the tenants' own traffic, which can deadlock with them or hold a row they write.
-  - Codes `ZN-M070`-`ZN-M087`.
+  - **Recompute pages** (2026-12-14, R1 and R3): the rows per recompute page are the operator setting
+    `ZN_INSTALL_PAGE_ROWS` (`zn_install::PageRows`), **2,000 by default, 1 to 10,000**, out of range
+    refused with `ZN-M110` before anything connects; `zn migrate --page-rows` overrides it for one run,
+    and the server's start and `zn tenant create` read it too. The top is the page read's own limit
+    (`zn_sql::render::MAX_LIMIT`, 10,000 rows per select). A page's write is one `UPDATE` while its
+    values fit the protocol's 65,535 bind parameters (a 2,000-row page up to 31 output columns, a
+    10,000-row page up to 5) and is split into more statements past that, so every allowed size works
+    for every compute group. **A page locks its rows as it reads them** (`Tx::select_for_update`,
+    `FOR NO KEY UPDATE`, id order like a wave's `Lock`) and holds them until it commits. Reason: the
+    write path computes stored values too, so an edit committed between a page's read and its write
+    used to be overwritten with a value computed from what the edit replaced (and an edit in flight
+    went unseen when the page found nothing to change); now the edit waits for the page, or the page
+    waits for the edit (at most the install pool's 5 s `lock_timeout`, then the page is retried) and
+    computes from its committed values. Rows a page reads through a path (`ref`, `children`) are not
+    locked: an edit of one recomputes its dependents on the write path, whose write of a locked row
+    waits for the page and lands after it. The other option, writing only where the depends still
+    hold what was read, was rejected: it needs a per-row condition in `Update` (a query model change)
+    and cannot check depends read through a path at all.
+    - **Measured** (`crates/zn-install/examples/recompute_pages.rs`: the fixture's stored
+      `shop:item.total` over 1,000,000 rows of one tenant through `Executor::run` on the install
+      pool's bounds, dev Postgres 18 on a shared 2-core VM; `change` clears every total first so every
+      row is written, `same` writes none; two editors updating random rows on the request pool's
+      bounds; commits and WAL from `pg_stat_database` and `pg_current_wal_lsn`, the longest page
+      transaction sampled from `pg_stat_activity` every 10 ms; 50,000 rows per page is refused by
+      the page read's limit, so it was not run). Commits per million rows: 2,000 at 500, 500 at 2,000,
+      100 at 10,000 (plus about 30 per run). Peak process memory: 10 MB, 12 MB, 23 MB. Longest page
+      transaction: up to 0.46 s at 500, up to 0.30 s at 2,000, up to 1.10 s at 10,000 (0.84 to 1.10 s
+      whenever rows change). Wall time, `change`: 38 to 65 s at 500, 30 to 49 s at 2,000, 54 to 84 s
+      at 10,000; `same`: 15 to 37 s, 10 to 28 s, 8 to 28 s (each range is several runs under the
+      other builders' load; the VM is noisy, so read the counts first). The lock (interleaved runs
+      with and without it, after a first pass without): every row a page reads is marked, so a run
+      that changes nothing writes 56 to 68 MB of WAL per million rows instead of under 5 MB (a lock
+      record per row, every heap page dirtied once), and a run that changes every row writes 45 to
+      80 % more WAL; wall time and memory moved within the noise. The editors' p99 with the lock was
+      10 to 20 ms at 500 and 2,000 rows per page (11 to 16 ms without) and 52 ms at 10,000 (21 ms
+      without); their slowest edit 28 to 215 ms at 500 and 2,000, 795 ms at 10,000.
+    - **Why 2,000**: a quarter of the commits of 500 and the fastest wall time in both modes, at
+      2 MB more memory; 10,000 was slower than 2,000 in every run that changed rows and only
+      slightly faster when none changed, and its pages run near 1 s: that is the compute call's whole CPU
+      deadline (`zn_runtime::Limits::cpu`, 1 s, which every compute call gets, the install's
+      included; `ZN_LOGIC_DEADLINE_MS` is the server's queue-to-answer bound and does not reach the
+      install's own runtime) and half the request writers' 2 s `lock_timeout` an edit of a locked row
+      waits before it answers `409`. A page of 2,000 holds its rows a quarter of a second here, well
+      inside both.
+    - **A page past the deadline**: a compute call that runs out of CPU fails the run with `ZN-M081`
+      (`ZN-L601` inside), is not tried again (only `40P01`/`55P03` are), holds no tenant, and stops
+      the run there, so later tenants are not moved this run; the pages committed before it stay, and
+      the next run resumes at it (`a_page_past_the_logic_deadline_stops_the_run_and_a_rerun_resumes_there`).
+      A heavy compute is fixed with a smaller `ZN_INSTALL_PAGE_ROWS` or a lighter function.
+  - Codes `ZN-M070`-`ZN-M087`, `ZN-M110`.
 - **Shipped data** (2026-11-22, agreed between module `base` and the install executor). A module ships
   records in `data/*.json` (and `demo/*.json`, installed only with `--demo`) in the format of
   structure.md section 3: one model per file, a `snake_case` `key` per record, values in the record

@@ -449,7 +449,7 @@ zn plan [--json]                                schema plan of ZN_MODULE_PATH, r
 zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
                                                 framework migrations, then install or upgrade;
                                                 --page-rows: rows per recompute page, 1 to
-                                                10000 (ZN_INSTALL_PAGE_ROWS, 500; ZN-M110)
+                                                10000 (ZN_INSTALL_PAGE_ROWS, 2000; ZN-M110)
 zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
          [--company-values JSON] [--role R]     tenant, host, modules, company, first administrator
                                                 and a sign-in token (installed release only)

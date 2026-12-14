@@ -377,7 +377,8 @@ async fn a_page_past_the_logic_deadline_stops_the_run_and_a_rerun_resumes_there(
     );
     let steps = rows(t.db(), T1, "zn_module_step", &["cursor"]).await?;
     assert_eq!(steps, [vec![Some(int(ids[1]))]], "the cursor after it");
-    assert!(zn_install::held(t.db(), &[T1, T2]).await?.is_empty());
+    let held = zn_install::held(t.db(), &[T1, T2]).await?;
+    assert_eq!(held, Vec::<zn_install::Hold>::new(), "nobody held");
     for tenant in [T1, T2] {
         let tx = t.db().begin(tenant).await?;
         assert_eq!(record::installed(&tx).await?["shop"].version, "1.0.0");
@@ -415,10 +416,11 @@ async fn a_page_past_the_logic_deadline_stops_the_run_and_a_rerun_resumes_there(
 
 #[tokio::test]
 async fn a_recompute_page_waits_for_an_edit_in_flight_and_computes_from_it() -> Result {
-    // The item's stored total already holds what V2 computes from its committed price, so a page
-    // that read without locking would write nothing and keep that total while an edit in flight
-    // changes the price under it. The page locks its rows instead: it waits for the edit (and with
-    // one try and a 300 ms lock bound fails with 55P03), then computes from the committed edit.
+    // A rebuilt bundle recomputes the item total (no schema change, which would wait for the edit's
+    // table lock first). The stored total already holds what it computes from the committed price,
+    // so a page that read without locking would write nothing and keep that total while an edit in
+    // flight changes the price under it. The page locks its rows instead: it waits for the edit
+    // (and with one try and a 300 ms lock bound fails with 55P03), then computes from the edit.
     let (t, executor) = database().await?;
     let path = common::ModulePath::new()?;
     run(&executor, &path.shop(Shop::V1)?).await?;
@@ -431,7 +433,7 @@ async fn a_recompute_page_waits_for_an_edit_in_flight_and_computes_from_it() -> 
             Some(txt("thing")),
             Some(dec("1.00")),
             Some(int(1)),
-            Some(dec("2.00")),
+            Some(dec("1.00")),
         ]],
     )
     .await?;
@@ -456,7 +458,12 @@ async fn a_recompute_page_waits_for_an_edit_in_flight_and_computes_from_it() -> 
             filter: zn_sql::query::Cond::True,
         })
         .await?;
-    let v2 = path.shop(Shop::V2)?;
+    let bundle = format!("{}\n// rebuilt\n", common::LOGIC);
+    let mut manifest = common::shop(Shop::V1);
+    manifest["logic"]["sha256"] =
+        serde_json::json!(zn_install::bundle::sha256_hex(bundle.as_bytes()));
+    path.write(&manifest, Some(&bundle), None)?;
+    let rebuilt = path.load()?;
     let once = Options {
         retry: zn_install::Retry {
             attempts: 1,
@@ -464,7 +471,7 @@ async fn a_recompute_page_waits_for_an_edit_in_flight_and_computes_from_it() -> 
         },
         ..Options::default()
     };
-    match impatient.run(&v2, &[T1], &once).await {
+    match impatient.run(&rebuilt, &[T1], &once).await {
         Err(zn_install::InstallError::Db { step, error }) => {
             assert_eq!(error.sqlstate(), Some("55P03"), "{step}: {error}");
             assert_eq!(step, "reading shop:item");
@@ -483,12 +490,12 @@ async fn a_recompute_page_waits_for_an_edit_in_flight_and_computes_from_it() -> 
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         holder.commit().await
     };
-    let (ran, released) = tokio::join!(impatient.run(&v2, &[T1], &patient), release);
+    let (ran, released) = tokio::join!(impatient.run(&rebuilt, &[T1], &patient), release);
     released?;
     assert_eq!(ran?.tenants[0].recomputed, 1);
     assert_eq!(
         rows(t.db(), T1, "shop_item", &["price", "total"]).await?,
-        [vec![Some(dec("3.00")), Some(dec("6.00"))]],
+        [vec![Some(dec("3.00")), Some(dec("3.00"))]],
         "computed from the committed edit"
     );
     Ok(())
