@@ -1,4 +1,4 @@
-//! Unique conflicts per row (notes/handoff/idempotency-design.md part 2; docs/decisions.md 3
+//! Unique conflicts per row (docs/decisions.md 3
 //! "Unique conflicts per row"): after a create failed on a unique rule (`23505`) and rolled back,
 //! one statement tells which of the rows it sent collide, and with what: a record that already
 //! holds the values, or an earlier row of the same write. Nothing runs on the happy path.

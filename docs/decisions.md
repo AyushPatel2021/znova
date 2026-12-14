@@ -1014,7 +1014,7 @@ only wake a worker sooner.
       zn-server test suite is checked to equal its value re-serialized).
 
 - **Request keys** (`Idempotency-Key`, 2026-12-12; owner answers 2026-12-08 and 2026-12-11 A1, B1;
-  notes/handoff/idempotency-design.md). A write repeated with the same key acts once.
+  design kept in the private research notes). A write repeated with the same key acts once.
   - *Where.* `POST .../records`, `PATCH` and `DELETE .../records/{id}`, `POST .../actions/{name}`; any other
     route answers a key with `400 ZN-H470` (reads are idempotent already; a password's body is a secret
     and is never fingerprinted). A key is 1 to `ZN_IDEMPOTENCY_KEY_MAX` bytes (128, 16 to 255) of
@@ -1548,7 +1548,7 @@ only wake a worker sooner.
     - What one entry prefetches is bounded (rule 18, ZN-E236): a `depends` or `reads` list of a compute,
       logic check, action or schedule names at most 64 paths (`MAX_LOGIC_PATHS`), each at most 4 fields
       long (`MAX_PATH_STEPS`).
-  - Formulas in SQL (2026-12-02, C1a, built in zn-sql; notes/handoff/contracts-next.md 1): a formula
+  - Formulas in SQL (2026-12-02, C1a, built in zn-sql): a formula
     compiles to `zn_sql::query::Expr` and renders in `render/expr.rs`. Values are exact decimals; a
     NULL operand gives NULL; a cut to a scale is applied once, to the exact value, by one of six modes
     (`half_up` default, `half_even`, `down`, `up`, `floor`, `ceiling`, the names of
@@ -1578,8 +1578,7 @@ only wake a worker sooner.
     follow-up, not optional** (owner, 2026-12-05: it must be dynamic at any cost): per-currency rounding,
     with the decimal places taken from the record's currency, replaces the fixed scale once the currency
     declaration (R3) exists.
-  - Formula rounding modes and the shared vectors (2026-12-06, C1b part 1; notes/handoff/contracts-next.md
-    1.5-1.6): `mul` with a `scale`, `div` and `round` take an optional `mode` (the six names of
+  - Formula rounding modes and the shared vectors (2026-12-06, C1b part 1): `mul` with a `scale`, `div` and `round` take an optional `mode` (the six names of
     `@znova/sdk/decimal` `Rounding`), written into the manifest only when it is not `half_up`, so every
     manifest without one keeps its bytes and each formula has one form; the schema refuses it on `add`, `sub` and an exact `mul`, and an explicit `half_up` anywhere. SDK:
     `times(x, scale, mode)`, `div(x, scale, mode)`, `round(scale, mode)`, interpreted from the parse like
@@ -1601,8 +1600,7 @@ only wake a worker sooner.
     make the output the same bytes on every Python version; `tools/check_repo.py` fails when the
     committed file is not what the generator writes, and the JavaScript evaluator passes every case.
     Reason: three evaluators drift unless one file outside all three decides every digit.
-  - Formula scale checks, compile and the Rust evaluator (2026-12-11, C1b part 2; notes/handoff/
-    contracts-next.md 1.5-1.6). `zn check` works out a formula's result scale without data
+  - Formula scale checks, compile and the Rust evaluator (2026-12-11, C1b part 2). `zn check` works out a formula's result scale without data
     (`Formula::scale`, `ResultScale::Known(k) | Unknown`: a `decimal(p,s)` field gives `s`, `int` 0,
     `money` unknown; `add`/`sub` the larger, an exact `mul` the sum, unknown past 255; a node with a
     `scale` that scale; `sum` its term's) and refuses (ZN-E270) a `decimal(p,s)` target unless the
@@ -1644,7 +1642,7 @@ only wake a worker sooner.
     `Compiler::for_formulas` builds the compiler without a caller; ZN-E230's two new refusals above.
     Money keeps a fixed scale until R3's currency declaration brings `scale: "currency"` (open item,
     section 11; status Next 10).
-  - Delta recompute (2026-12-11, C1b part 2, the scale amendment; notes/handoff/audit3-scale.md T4):
+  - Delta recompute (2026-12-11, C1b part 2, the scale amendment):
     a stored `sum` recomputed in full is O(children) per child write and serialises on the owner row
     (a balance over 50 M lines would read them all per posting). So a child's own write moves its
     owners' sums by a delta: `zn_logic::formula::delta(f, inverse, old, new)` gives, per owner, the
@@ -2932,7 +2930,7 @@ owner and control passwords' SCRAM exchange and every row in clear text.
     uses the tenant move tool fed from a restored copy; a restore drill runs in CI on a small fixture
     (restore, start, read, write, consumers resume); file bytes are restored before metadata and the key
     file is backed up apart.
-- **Waves** (2026-12-11, contract C4a; notes/handoff/contracts-next.md 4.2; built in zn-sql, the server
+- **Waves** (2026-12-11, contract C4a; built in zn-sql, the server
   switches to them in C4d). A write is statements sent together without waiting (`zn_sql::Wave`, items by
   position, `db/wave.rs`): `Db::write` sends `BEGIN` with the tenant and the `Opening`, every statement and
   `COMMIT` (or `ROLLBACK`, a dry run) in one round trip whatever the length; `Db::open` keeps the
@@ -2976,7 +2974,7 @@ owner and control passwords' SCRAM exchange and every row in clear text.
     stable, then point-shaped writes are prepared like the readers'.
   - *The request key's seam.* Positions are the seam for whatever must run first or last in a write: an
     `Idempotency-Key` claim is the item pushed first and its finish the last before `End::Commit`
-    (notes/handoff/idempotency-design.md); the wave needs nothing more for it but `Item::Fixed`, a
+    (design in the private research notes); the wave needs nothing more for it but `Item::Fixed`, a
     statement whose text only zn-sql builds. Built (section 3 "Request keys"): the server sends the
     claim with `BEGIN` through `Db::open` and the finish with `COMMIT` through `Tx::finish`, so a keyed
     commit relies on the key, not on `Tx::commit`'s spawned commit, when its caller is cancelled.
@@ -2984,7 +2982,7 @@ owner and control passwords' SCRAM exchange and every row in clear text.
     trip, `tests/wave.rs`), `Db::open` + `Tx::send` + `Tx::finish` 3. `Db::waves()` counts waves,
     statements, commits, failures, verdicts and unknown outcomes per pool (rule 20).
 - **Observability as built** (PR 1, 2026-12-13; owner answers 21-28, audit2 K, audit 6.1/6.2;
-  notes/handoff/obs-design.md). OpenTelemetry is the standard we speak, not the SDK we link: W3C trace
+  design in the private research notes). OpenTelemetry is the standard we speak, not the SDK we link: W3C trace
   context now, OTLP for traces in PR 2, both written by small encoders in `zn-obs` (the SDK crates,
   `prometheus*` and `metrics*` are banned in `deny.toml`). Grafana and the VictoriaMetrics stack stay
   optional outside services. What PR 1 built:
@@ -3047,7 +3045,7 @@ owner and control passwords' SCRAM exchange and every row in clear text.
     proves the lines, series, ids, cut requests, the canaries and the listener. Postgres measures what
     it measures best (slow statements, lock waits, query ids, I/O timing, `pg_stat_statements`:
     `dev/compose.yaml`).
-  - Overhead, budget (notes/handoff/obs-design.md section 5) against measured, instructions (Ir) and
+  - Overhead, budget (the design's overhead section, private research notes) against measured, instructions (Ir) and
     heap blocks per iteration under valgrind in the CI perf job, committed in
     `tools/bench-baselines.json` (before the review fixes, then after):
     | Bench | Budget | Before | After |

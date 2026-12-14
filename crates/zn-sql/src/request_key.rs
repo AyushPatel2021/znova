@@ -1,4 +1,4 @@
-//! Request keys (`Idempotency-Key`, notes/handoff/idempotency-design.md; docs/decisions.md 3
+//! Request keys (`Idempotency-Key`; docs/decisions.md 3
 //! "Request keys"): the table `zn_request_key` and its fixed statements, in the framework migration
 //! `sql-0003-request-keys`. The query model has no `ON CONFLICT`, so the statements live here,
 //! next to their table, as the queue's do (CLAUDE.md rule 7).
