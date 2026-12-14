@@ -22,6 +22,7 @@ mod filters;
 mod formula;
 mod local;
 mod logic;
+mod mail;
 mod models;
 pub(crate) mod names;
 mod params;
@@ -140,6 +141,21 @@ pub mod code {
     pub const FORMULA_SCALE_MAX: &str = "ZN-E273";
     pub const SUM_THROUGH_REF: &str = "ZN-E296";
     pub const FORMULA_CYCLE: &str = "ZN-E275";
+    // Mail definitions, the actions that send them, mailboxes and the timeline (decisions 4 "Mail").
+    pub const MAIL_PATH: &str = "ZN-E300";
+    pub const MAIL_SHAPE: &str = "ZN-E301";
+    pub const MAIL_EXPIRES: &str = "ZN-E302";
+    pub const MAIL_REFERENCE: &str = "ZN-E303";
+    pub const ACTION_SENDS: &str = "ZN-E304";
+    pub const SENDS_AI: &str = "ZN-E305";
+    pub const MAILBOX: &str = "ZN-E306";
+    /// Reserved: a mailbox writes inbound text to a field not declared untrusted. Lands with the
+    /// `untrusted` field flag of the AI contract (ZN-E251).
+    pub const MAILBOX_UNTRUSTED: &str = "ZN-E307";
+    /// A mail's `company` path ends in a ref that does not point to the company model.
+    pub const MAIL_COMPANY: &str = "ZN-E309";
+    /// Warning: no role that may run an action may send a mail it lists in `sends`.
+    pub const SENDS_ROLES: &str = "ZN-E308";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";
@@ -244,6 +260,7 @@ pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<F
     filters::check(&registry, &mut findings);
     logic::check(&registry, &mut findings);
     schedules::check(&registry, &mut findings);
+    mail::check(&registry, &mut findings);
     authoring::check(&registry, &mut findings);
     findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
     findings.dedup();

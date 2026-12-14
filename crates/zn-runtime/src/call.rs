@@ -18,7 +18,9 @@ use crate::batch::{Batch, ColumnType};
 pub(crate) use json::json_cost;
 pub use json::violations_from_json;
 pub use limits::Limits;
-pub use write_set::{Labels, write_set_from_json};
+pub use write_set::{
+    Labels, MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, is_address, write_set_from_json,
+};
 
 /// One output column a compute declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +40,8 @@ pub enum Expect {
     /// Constraints: an array of `{ row, message, field? }`, empty when every row passes.
     Violations,
     /// Actions: `{ ops: [{ op: "create", model, tmp?, values } | { op: "update", model, id, values } |
-    /// { op: "delete", model, id }], messages?: [string] }`. An `id` is a positive safe integer, its
+    /// { op: "delete", model, id } | { op: "send_mail", mail, record, to?, cc?, bcc?, key?, at? }],
+    /// messages?: [string] }`. An `id` is a positive safe integer, its
     /// decimal text, or `{ tmp: "<label>" }` naming the record an earlier `create` with that `tmp` makes
     /// (see [`Labels`]). The host applies it in a savepoint.
     WriteSet,
@@ -110,6 +113,24 @@ pub enum WriteOp {
     Delete {
         model: String,
         id: IdRef,
+    },
+    /// Mail to send after commit (`ctx.after.mail`, docs/decisions.md section 4 "Mail definitions"):
+    /// the host checks the definition, the caller's roles and the record, and queues the send in the
+    /// action's transaction, so a rolled-back action sends nothing.
+    SendMail {
+        /// The definition, `<module>:<name>`.
+        mail: String,
+        /// The record the mail is about: a stored id or a record an earlier `create` made.
+        record: IdRef,
+        /// Extra addresses, at most [`MAX_MAIL_EXTRA`] over `to`, `cc` and `bcc` together; only for
+        /// a caller holding the definition's `extra` role.
+        to: Vec<String>,
+        cc: Vec<String>,
+        bcc: Vec<String>,
+        /// Idempotency key, at most [`MAX_MAIL_KEY`] characters: a repeated key sends nothing new.
+        key: Option<String>,
+        /// Send not before this time, epoch milliseconds (UTC), as datetimes cross.
+        at: Option<i64>,
     },
 }
 

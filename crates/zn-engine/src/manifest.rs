@@ -5,6 +5,7 @@
 
 mod formula;
 mod logic;
+mod mail;
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +14,10 @@ pub use formula::{
     ValueNode,
 };
 pub use logic::{Action, Ai, LOGIC_FILE, Logic, LogicFile, Param, Principal, Records, Schedule};
+pub use mail::{
+    Accept, MAX_MAIL_EXPIRES_S, MAX_MAIL_TO, Mail, MailFrom, MailRecords, Mailbox, Replies, Stream,
+    Timeline,
+};
 
 use crate::filter::Filter;
 
@@ -52,6 +57,12 @@ pub struct Manifest {
     /// role. Serialized before `logic`, which the build appends last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schedules: Vec<Schedule>,
+    /// Mail the module sends (`mail/<name>/<name>.ts`), sorted by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mails: Vec<Mail>,
+    /// Inbound handlers the module offers (`mailboxes.ts`), sorted by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mailboxes: Vec<Mailbox>,
     /// The module's logic bundle, written by the build when the module has `logic/*.ts` files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logic: Option<Logic>,
@@ -265,9 +276,13 @@ pub struct Capabilities {
     /// Field-level change history.
     #[serde(default, skip_serializing_if = "is_false")]
     pub history: bool,
-    /// Messages and activity feed on each record.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub timeline: bool,
+    /// Messages, notes and threads on each record, with the roles that post and see internal notes.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "mail::timeline"
+    )]
+    pub timeline: Option<Timeline>,
     /// Included in global and full-text search over these fields.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub search: Vec<String>,

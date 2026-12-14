@@ -56,6 +56,14 @@ export const CODES = {
   formulaMember: "ZN-M093",
   /** A file of the module folder the definitions load is not a `.ts` ES module (a `.cts`, `.mts`, `.js` or `.json` file, or a `.ts` file Node would run as CommonJS). */
   moduleFormat: "ZN-M094",
+  /** A `mail(...)` definition is malformed: id, options or a combination the stream refuses. */
+  mail: "ZN-M105",
+  /** The `mail/` folder is not one folder per definition holding `<name>.ts`, `<name>.html` and `<name>.css`. */
+  mailFiles: "ZN-M106",
+  /** A `mailbox(...)` definition or `mailboxes.ts` is malformed. */
+  mailbox: "ZN-M107",
+  /** `ctx.after.mail` was called with a mail the action's `sends` leaves out, or a malformed target or option. */
+  sendMail: "ZN-M108",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

@@ -212,6 +212,35 @@ fn an_op_outside_the_rules_is_a_contract_breach() -> Result {
     })?
 }
 
+/// The server does not send mail yet: an action returning `send_mail`, alone or after a create in the
+/// same set, is a contract breach and commits nothing.
+#[test]
+fn a_send_mail_op_is_refused_and_commits_nothing() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let a = alice_order(&s, "S1").await?;
+        for (name, body) in [
+            ("send_quote", json!({ "ids": [a] })),
+            ("mail_new_order", json!({})),
+        ] {
+            let answer = act(&s, ALICE, name, &body).await?;
+            assert_eq!(err(&answer).0, StatusCode::INTERNAL_SERVER_ERROR, "{name}");
+            assert_eq!(err(&answer).1, "ZN-H423", "{name}");
+            let message = answer.1["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("ZN-L604") && message.contains("does not send mail yet"),
+                "{name}: {message}"
+            );
+        }
+        // Only the order made above exists: the create before the refused send was rolled back.
+        let (_, count) = s
+            .post(ACME, ALICE, "sales:order", "count", &json!({}))
+            .await?;
+        assert_eq!(count["count"], json!(1));
+        Ok(())
+    })?
+}
+
 #[test]
 fn write_set_rules_and_logic_failures_answer_with_their_codes() -> Result {
     zn_sql::block_on(async {

@@ -187,7 +187,7 @@
       "display": "name",
       "capabilities": {
         "history": true,
-        "timeline": true,
+        "timeline": {},
         "search": [
           "name",
           "email"

@@ -162,8 +162,9 @@ export function glue(manifest: ManifestJson, behaviour: BehaviourJson, visible: 
         const reads = at(shapeOf(visible, entry.model, entry.uses, what));
         const fields = at(writable(visible, entry.model));
         const run = entry.batch ? "(rs, c) => e.batch(rs, c)" : "(r, c) => e.run(r, c)";
-        const writes = entry.writes === undefined ? "" : `, __znS[${at(entry.writes)}]`;
-        fns.push(`export function ${fn}(batch, params) {\n  const e = ${def};\n  return __znRecords.action(${run}, ${String(entry.batch)}, ${model}, __znS[${reads}], __znS[${fields}], batch, params${writes});\n}`);
+        const writes = entry.writes === undefined ? (entry.sends === undefined ? "" : ", undefined") : `, __znS[${at(entry.writes)}]`;
+        const sends = entry.sends === undefined ? "" : `, __znS[${at(entry.sends)}]`;
+        fns.push(`export function ${fn}(batch, params) {\n  const e = ${def};\n  return __znRecords.action(${run}, ${String(entry.batch)}, ${model}, __znS[${reads}], __znS[${fields}], batch, params${writes}${sends});\n}`);
         break;
       }
       case "suggest": {

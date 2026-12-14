@@ -202,7 +202,7 @@ pub fn action_write_set<E: LogicEngine>(engine: &E) {
         LogicCode::Contract,
     );
     assert!(
-        bad.message.contains("create, update or delete"),
+        bad.message.contains("create, update, delete or send_mail"),
         "{}",
         bad.message
     );

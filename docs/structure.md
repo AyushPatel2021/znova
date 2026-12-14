@@ -93,7 +93,11 @@ znova/
                                   and size checked by `zn check` in `check/formula.rs` (`ZN-E270`,
                                   `E271`, cycles `E275`, the delta warning `E296`);
                                   `tests/fixtures/formulas.json` holds the models of the formula
-                                  vectors
+                                  vectors; mail definitions, mailboxes, action `sends` and timeline
+                                  roles: `manifest/mail.rs`, `registry/mail.rs` (ids, shape, expiry,
+                                  model and roles: `ZN-E301`-`E303`), `check/mail.rs` (paths,
+                                  subject slots, sends, mailboxes: `E300`, `E303`-`E306`),
+                                  `tests/mail.rs`
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -224,7 +228,9 @@ znova/
     sdk/                        ● @znova/sdk: defineModule, model()/extend() sections (define.ts), field
                                   chains (chain.ts), conditions, formulas, roles, the filter AST, logic
                                   bundle and generated glue (`zn-build`, bundle.ts, glue.ts), the records
-                                  runtime (records.ts), the typed registry (`zn-types`, registry.ts);
+                                  runtime (records.ts, also `ctx.after.mail` and the `send_mail` op),
+                                  mail definitions (mail.ts, the `mail/` layout in mail-files.ts) and
+                                  mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
                                   `@znova/sdk/decimal` (exact decimal arithmetic, inlined into bundles),
                                   `@znova/sdk/testing` (model test helpers, inlined into test modules)
     client/                     ● @znova/client: shell, renderers, record store, registries, tokens
@@ -291,8 +297,16 @@ modules/<name>/
     <report>.ts             defineReport: data shaping only
     <report>.test.ts
     assets/
-  mail/<template>/
-    <template>.html  <template>.css  <template>.ts         restricted template, CSS inlined at send
+  mail/<name>/
+    <name>.ts               export const QuoteSent = mail("<module>:<name>", { label, help, model,
+                            records, stream, to, roles, subject, reads, ai, ... }): exactly one per
+                            folder; an action lists it in `sends` and calls ctx.after.mail(...)
+    <name>.html  <name>.css the body (z-block, z-field) and its styles, CSS inlined at send (the
+                            template compiler is a later step); nothing else in the folder
+    <name>.test.ts          optional
+  mailboxes.ts              export const Support = mailbox("<module>:<name>", { model, role, create,
+                            writes, ... }): inbound handlers; the functions are exports of a model or
+                            lib file
   i18n/
     en.json                 generated source catalogue (committed)
     <lang>.json             translations

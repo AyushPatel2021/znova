@@ -16,6 +16,8 @@
     "rules": { "type": "array", "items": { "$ref": "#/$defs/rule" } },
     "principal": { "$ref": "#/$defs/principal" },
     "schedules": { "description": "From schedules.ts, sorted by name.", "type": "array", "items": { "$ref": "#/$defs/schedule" } },
+    "mails": { "description": "From mail/<name>/<name>.ts, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/mail" } },
+    "mailboxes": { "description": "From mailboxes.ts, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/mailbox" } },
     "logic": { "$ref": "#/$defs/logic" }
   },
   "$defs": {
@@ -269,7 +271,7 @@
       "additionalProperties": false,
       "properties": {
         "history": { "type": "boolean" },
-        "timeline": { "type": "boolean" },
+        "timeline": { "description": "Messages, notes and threads on each record; true in older manifests means no roles given.", "oneOf": [{ "type": "boolean" }, { "$ref": "#/$defs/timeline" }] },
         "search": { "$ref": "#/$defs/names" },
         "embed": { "$ref": "#/$defs/names" },
         "files": { "type": "boolean" },
@@ -337,7 +339,8 @@
         "reads": { "description": "Field paths loaded into the batch besides id.", "$ref": "#/$defs/names" },
         "params": { "description": "Arguments the caller gives, in display order; checked like field values and passed as params.args.", "type": "array", "items": { "$ref": "#/$defs/param" } },
         "when": { "description": "The records the action applies to; the action is refused when a record of the batch does not match.", "$ref": "filter-ast.schema.json" },
-        "writes": { "description": "The fields of the model the action sets, sorted; it may set no other on the model's records. Left out when not declared, never empty.", "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 }
+        "writes": { "description": "The fields of the model the action sets, sorted; it may set no other on the model's records. Left out when not declared, never empty.", "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 },
+        "sends": { "description": "The mails the action may send (ctx.after.mail), sorted; it may send no other. Left out when it sends none, never empty; an action that sends is never ai auto.", "type": "array", "items": { "$ref": "#/$defs/qualified" }, "minItems": 1 }
       }
     },
     "param": {
@@ -461,6 +464,60 @@
         "model": { "$ref": "#/$defs/qualified" },
         "filter": { "$ref": "filter-ast.schema.json" },
         "reads": { "description": "Field paths loaded into the batch besides id.", "$ref": "#/$defs/names" }
+      }
+    },
+    "timeline": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "post": { "description": "The role that may post notes and free-form mail; without it, the model's update right.", "$ref": "#/$defs/qualified" },
+        "internal": { "description": "The role that sees and writes internal notes.", "$ref": "#/$defs/qualified" }
+      }
+    },
+    "mail": {
+      "description": "A mail the module sends: rendered from mail/<name>/<name>.html and .css after commit, as the caller.",
+      "type": "object",
+      "required": ["id", "label", "help", "model", "records", "stream", "to", "roles", "subject", "ai"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/qualified" },
+        "label": { "$ref": "#/$defs/text" },
+        "help": { "$ref": "#/$defs/text" },
+        "model": { "$ref": "#/$defs/qualified" },
+        "records": { "description": "one with stream transactional, many with campaign.", "enum": ["one", "many"] },
+        "stream": { "enum": ["transactional", "campaign"] },
+        "to": { "description": "Paths ending in an email field: the recipients.", "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1, "maxItems": 10 },
+        "language": { "description": "Path ending in a string or enum field holding the recipient's language code.", "type": "string", "minLength": 1 },
+        "company": { "description": "Path ending in a ref to the company whose brand and sender the mail uses.", "type": "string", "minLength": 1 },
+        "from": { "description": "Left out for company, the default.", "oneOf": [{ "enum": ["company", "user"] }, { "type": "object", "required": ["path"], "additionalProperties": false, "properties": { "path": { "type": "string", "minLength": 1 } } }] },
+        "replies": { "description": "A reply token in Reply-To, and whose replies post onto the thread.", "enum": ["anyone", "recipients"] },
+        "roles": { "description": "Any one of them may send it.", "type": "array", "items": { "$ref": "#/$defs/qualified" }, "minItems": 1 },
+        "extra": { "description": "Roles that may add addresses of their own (transactional only).", "type": "array", "items": { "$ref": "#/$defs/qualified" } },
+        "subject": { "description": "Text with {path} slots, each path in reads.", "$ref": "#/$defs/text" },
+        "reads": { "$ref": "#/$defs/names" },
+        "data": { "$ref": "#/$defs/function" },
+        "list": { "description": "Campaign only: the subscription list whose unsubscribes it honours.", "$ref": "#/$defs/snake" },
+        "expires_s": { "description": "Seconds after which an undelivered message is given up.", "type": "integer", "minimum": 1, "maximum": 259200 },
+        "timeline": { "description": "The sent message is posted on the record's timeline.", "const": true },
+        "ai": { "description": "confirm or never: auto is refused, campaigns take never.", "enum": ["confirm", "never"] }
+      }
+    },
+    "mailbox": {
+      "description": "An inbound handler: aliases bound to it turn messages into records of model, its functions run once per message as role.",
+      "type": "object",
+      "required": ["id", "label", "help", "model", "role", "create", "writes"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/qualified" },
+        "label": { "$ref": "#/$defs/text" },
+        "help": { "$ref": "#/$defs/text" },
+        "model": { "$ref": "#/$defs/qualified" },
+        "role": { "$ref": "#/$defs/qualified" },
+        "accept": { "description": "Left out for anyone, the default.", "enum": ["anyone", "known", "aligned"] },
+        "create": { "$ref": "#/$defs/function" },
+        "reply": { "$ref": "#/$defs/function" },
+        "acknowledge": { "description": "A transactional mail on model, sent at most once a day per sender.", "$ref": "#/$defs/qualified" },
+        "writes": { "description": "The fields of model the functions may set, sorted.", "type": "array", "items": { "$ref": "#/$defs/snake" }, "minItems": 1 }
       }
     }
   }

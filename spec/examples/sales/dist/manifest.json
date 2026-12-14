@@ -272,6 +272,29 @@
           ]
         },
         {
+          "name": "send_quote",
+          "label": "Send quotation",
+          "help": "Mails the quotation to the customer",
+          "function": "sales$order$action$send_quote",
+          "ai": "confirm",
+          "records": "one",
+          "roles": [
+            "sales:user"
+          ],
+          "reads": [
+            "quoted_on",
+            "total"
+          ],
+          "when": [
+            "state",
+            "=",
+            "draft"
+          ],
+          "sends": [
+            "sales:quote_sent"
+          ]
+        },
+        {
           "name": "reopen",
           "label": "Back to quotation",
           "help": "Puts the selected cancelled orders back to quotations and clears the reason",
@@ -543,14 +566,45 @@
       ]
     }
   ],
+  "mails": [
+    {
+      "id": "sales:quote_sent",
+      "label": "Quotation sent",
+      "help": "Mails the quotation to the customer, from the company's address",
+      "model": "sales:order",
+      "records": "one",
+      "stream": "transactional",
+      "to": [
+        "customer.email"
+      ],
+      "replies": "recipients",
+      "roles": [
+        "sales:user"
+      ],
+      "extra": [
+        "sales:manager"
+      ],
+      "subject": "Quotation {number}",
+      "reads": [
+        "number",
+        "customer.name",
+        "quoted_on",
+        "total",
+        "terms"
+      ],
+      "expires_s": 172800,
+      "ai": "confirm"
+    }
+  ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "33c638d7c7fed5797042aaa15647c1883978939c4cb88e482c34a76bc9e37be2",
+    "sha256": "91a7f37aaebfb29ea8d2617fda2e3ca095374841d247dfdc59415a7745eaf7f6",
     "exports": [
       "expireQuotations",
       "sales$order$action$cancel",
       "sales$order$action$confirm",
       "sales$order$action$reopen",
+      "sales$order$action$send_quote",
       "sales$order$check$within_credit_limit",
       "sales$order$compute$total",
       "sales$order$default$quoted_on",
@@ -571,19 +625,19 @@
       },
       {
         "path": "models/contacts_contact.ts",
-        "line": 980
+        "line": 1063
       },
       {
         "path": "models/order.ts",
-        "line": 995
+        "line": 1078
       },
       {
         "path": "models/order_line.ts",
-        "line": 1130
+        "line": 1227
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 1159
+        "line": 1256
       }
     ]
   }

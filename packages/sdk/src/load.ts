@@ -20,6 +20,9 @@ import type { Extension, Model } from "./model.ts";
 import type { Module } from "./module.ts";
 import type { Roles } from "./roles.ts";
 import type { Schedule } from "./schedule.ts";
+import type { Mail } from "./mail.ts";
+import { mailFolders } from "./mail-files.ts";
+import type { Mailbox } from "./mailbox.ts";
 import type { CheckedFiles } from "./shadow.ts";
 import type { Security } from "./security.ts";
 import { viewOf } from "./snapshot.ts";
@@ -165,7 +168,8 @@ export async function loadModule(dir: string, checked: CheckedFiles, afterModule
   // them up, so a patched `URL` cannot point an import elsewhere.
   const modelsDir = join(root, "models");
   const modelFiles = existsSync(modelsDir) ? readdirSync(modelsDir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).sort() : [];
-  const named = ["module.ts", "security.ts", "roles.ts", "schedules.ts", ...modelFiles.map((f) => `models/${f}`)];
+  const mailNames = mailFolders(root);
+  const named = ["module.ts", "security.ts", "roles.ts", "schedules.ts", "mailboxes.ts", ...modelFiles.map((f) => `models/${f}`), ...mailNames.map((n) => `mail/${n}/${n}.ts`)];
   const urls: ReadonlyMap<string, string> = new Map(named.map((file) => [file, pathToFileURL(join(root, file)).href]));
   const present = new Set(named.filter((file) => existsSync(join(root, file))));
   // Never removed: definition code may still run (promise callbacks) after loading returns, and the
@@ -205,7 +209,10 @@ export async function loadModule(dir: string, checked: CheckedFiles, afterModule
       ? viewOf(expectKind<Roles>(await importDefault(entry("roles.ts")), "roles", "roles.ts", "export default defineRoles({ ... })"), "the default export of roles.ts")
       : undefined;
     const schedules = present.has("schedules.ts") ? await importSchedules(entry("schedules.ts")) : [];
-    return { module, models, extensions, security, roles, schedules };
+    const mails: Mail[] = [];
+    for (const name of mailNames) mails.push(await importMail(entry(`mail/${name}/${name}.ts`), module.name, name));
+    const mailboxes = present.has("mailboxes.ts") ? await importMailboxes(entry("mailboxes.ts")) : [];
+    return { module, models, extensions, security, roles, schedules, mails, mailboxes };
   } finally {
     loading = false;
   }
@@ -335,6 +342,32 @@ async function importSchedules(path: string): Promise<Schedule[]> {
   const twice = names.find((name, i) => names.indexOf(name) !== i);
   if (twice !== undefined) throw new DefinitionError(`schedule ${twice} is defined twice in schedules.ts`, "give each schedule its own name");
   return found.sort((a, b) => (a.json.name < b.json.name ? -1 : 1));
+}
+
+/** `mail/<name>/<name>.ts` exports exactly one `mail(...)` result, whose id is `<module>:<name>`. */
+async function importMail(url: string, module: string, name: string): Promise<Mail> {
+  const file = `mail/${name}/${name}.ts`;
+  const found = [...new Set(Object.values(await importModule(url)).filter((value): value is Mail => isKind(value, "mail")))];
+  if (found.length !== 1 || found[0] === undefined) {
+    throw new DefinitionError(`${file} exports ${found.length} mail definitions`, "export exactly one mail(...) result per mail folder", CODES.mailFiles);
+  }
+  const mail = viewOf(found[0], `the mail ${file} exports`);
+  if (mail.json.id !== `${module}:${name}`) {
+    throw new DefinitionError(`${file} defines ${mail.json.id}`, `name it ${module}:${name}, or move it to mail/${mail.json.id.slice(mail.json.id.indexOf(":") + 1)}/`, CODES.mailFiles);
+  }
+  return mail;
+}
+
+/** Every `mailbox(...)` result `mailboxes.ts` exports, sorted by id; the same one twice counts once. */
+async function importMailboxes(path: string): Promise<Mailbox[]> {
+  const found = [...new Set(Object.values(await importModule(path)).filter((value): value is Mailbox => isKind(value, "mailbox")))].map((b) => viewOf(b, "a mailbox mailboxes.ts exports"));
+  if (found.length === 0) {
+    throw new DefinitionError("mailboxes.ts exports no mailbox", 'export each mailbox: export const Support = mailbox("<module>:support", { ... })', CODES.mailbox);
+  }
+  const ids = found.map((b) => b.json.id);
+  const twice = ids.find((id, i) => ids.indexOf(id) !== i);
+  if (twice !== undefined) throw new DefinitionError(`mailbox ${twice} is defined twice in mailboxes.ts`, "give each mailbox its own name", CODES.mailbox);
+  return found.sort((a, b) => (a.json.id < b.json.id ? -1 : 1));
 }
 
 // ── Stream prototypes (rev40j) ──
