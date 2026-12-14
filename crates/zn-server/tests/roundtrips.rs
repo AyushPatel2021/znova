@@ -1007,3 +1007,101 @@ fn keyed_cases(
         ),
     ]
 }
+
+// ── Writes of many records and children (SV-1) ──
+
+/// A create of an order with `n` lines, of a contact with `n` people (each with an owner and two
+/// tags, so every child names records the caller must read and links to add), and a confirm of `n`
+/// orders (`first..first + n`), with their budgets for `n`.
+fn many_cases(n: usize, first: i64, budgets: [Budget; 3]) -> Vec<Case> {
+    let lines: Vec<(&str, &str, &str)> = vec![("Pen", "2", "1.50"); n];
+    let people: Vec<Json> = (1..=n)
+        .map(|i| json!({ "name": format!("Person {i}"), "owner": 1, "tags": [1, 2] }))
+        .collect();
+    let ids: Vec<i64> = (first..).take(n).collect();
+    let [lines_budget, people_budget, confirm_budget] = budgets;
+    vec![
+        Case {
+            what: "create an order with n lines",
+            route: CREATE,
+            budget: lines_budget,
+            method: Method::POST,
+            path: api(&format!("{ORDERS}/records")),
+            user: ALICE.to_owned(),
+            body: Some(json!({ "values": order(&format!("L{n}"), RICH, &lines) })),
+            want: StatusCode::CREATED,
+        },
+        Case {
+            what: "create a contact with n people, each with an owner and two tags",
+            route: CREATE,
+            budget: people_budget,
+            method: Method::POST,
+            path: api("/models/contacts:contact/records"),
+            user: ALICE.to_owned(),
+            body: Some(json!({ "values": {
+                "name": format!("Organisation {n}"), "kind": "organisation", "tags": [1],
+                "people": people,
+            } })),
+            want: StatusCode::CREATED,
+        },
+        post(
+            "confirm n orders",
+            ACTION,
+            confirm_budget,
+            "actions/confirm",
+            json!({ "ids": ids }),
+        ),
+    ]
+}
+
+/// A create with 100 children sends what a create with one sends: the children are inserted in one
+/// statement, their links in one per field, the records they name checked in one per target model
+/// together with the parent's, and every written record's scope in one per model. A confirm of 100
+/// orders sends what it sends for one plus the per-record update (its version read and its write).
+#[test]
+fn a_write_sends_the_same_for_one_child_or_a_hundred() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO contacts_tag (tenant_id, name) VALUES ({t}, 'a'), ({t}, 'b');
+             INSERT INTO sales_order (tenant_id, number, customer, currency, salesperson, state)
+               SELECT {t}, 'C' || g, 1, 1, 1, 'draft' FROM generate_series(1, 102) AS g"
+        ))
+        .await?;
+        // The warm-up: fills the host and time-zone caches and starts the module's runtime.
+        s.create(
+            ACME,
+            ALICE,
+            "sales:order",
+            &order("W1", RICH, &[("Pen", "1", "1")]),
+        )
+        .await?;
+        let (status, _) = s
+            .post(
+                ACME,
+                ALICE,
+                "sales:order",
+                "actions/confirm",
+                &json!({ "ids": [1] }),
+            )
+            .await?;
+        if status != StatusCode::OK {
+            return Err(format!("warm-up confirm: {status}").into());
+        }
+        let one = [budget(21, 20), budget(15, 14), budget(8, 7)];
+        let hundred = [budget(120, 119), budget(411, 410), budget(305, 304)];
+        let mut off = Vec::new();
+        if let Err(e) = run(&s, &many_cases(1, 2, one), false).await {
+            off.push(e.to_string());
+        }
+        if let Err(e) = run(&s, &many_cases(100, 3, hundred), false).await {
+            off.push(e.to_string());
+        }
+        if off.is_empty() {
+            Ok(())
+        } else {
+            Err(off.join("\n").into())
+        }
+    })?
+}
