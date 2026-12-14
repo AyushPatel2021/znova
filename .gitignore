@@ -16,3 +16,7 @@ docs/generated/
 
 # Python bytecode of tools/*.py
 __pycache__/
+
+# Private sibling folders: the research repo and the owner's design work are not part of this repository
+/notes/
+/design/

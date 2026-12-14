@@ -3020,6 +3020,16 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   check). Files are split by feature and kept readable instead. Reason: a hard line count forced splits by
   arbitrary chunk and churned agent work, while what matters is that a file holds one feature. This
   project rule overrides the general 500-line rule in the owner's machine-wide instructions for znova.
+- **Public repository, source available, GitHub-hosted CI** (owner, 2026-12-14). The repository is public
+  under the PolyForm Strict License 1.0.0: anyone may read the code and run it for noncommercial purposes;
+  nobody may distribute it, change it, build new work from it or use it commercially without a separate
+  licence from the author. It is source available, not open source, and the README says so. Reason: a public
+  repository gets free GitHub Actions minutes, and the private one ran out mid month, which failed the
+  checks of open pull requests. CI therefore runs on GitHub-hosted runners only; the self-hosted VM runner
+  and the `ZN_RUNNER` switch are retired. The private repository, with pull requests #1 to #67 and old
+  branches, is kept as `znova-private` (its pull request refs cannot be deleted and still held an old work
+  email address, so the public repository is a new repository with the same `main`, not the old one made
+  public). Outside contributors need approval before any workflow runs on their pull request.
 
 ## 10. Dependencies and supply chain
 
