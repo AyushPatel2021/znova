@@ -123,7 +123,12 @@ Order of work:
    cache for the `rust` and `perf` jobs, keyed on the lockfile and toolchain, saved on `main` only. CI-2: lighter
    debug info, no incremental builds and only the needed toolchain components in CI. CI-3: a changes job so
    docs-only changes skip the slow jobs (a job-level `if`, so the five required checks still report), a failing
-   cheap job stops the slow ones, a pnpm cache.
+   cheap job stops the slow ones, a pnpm cache. **In a pull request** (branch `ci/cache-skip-schedule`): the
+   `changes` job skips `rust`, `perf` and `cargo-deny` on a change of only markdown or `docs/` (not
+   `docs/error-codes.md`, which two crates compile in); caches are restored on every run and saved on `main`
+   only; the daily scan is `.github/workflows/scan.yml`.
+   Measured cold on the pull request: `rust` 7m35s (8m11s before), `perf` 5m41s (5m52s), warm numbers after the
+   first push to `main` saves the caches.
 5. **Server, first group** (SV-1, SV-2, SV-3, SEC-1, SEC-2, SEC-3):
    SV-1 removes the per-record and per-field loops on the write path (one statement per model and field, one scope
    check per model) with 100-record and 100-child write cases in the round-trip test. SV-2 turns the principal
@@ -706,12 +711,12 @@ Rules: CLAUDE.md, "Routines". The lead updates the last done and next due column
 
 | Routine | How often | Last done | Next due |
 |---|---|---|---|
-| RO1 Dependency and advisory scan (CI schedule) | daily | not yet (queued with CI-3) | when the schedule lands |
+| RO1 Dependency and advisory scan (CI schedule) | daily | 2026-12-15 (started: `.github/workflows/scan.yml`, `cargo deny check` and `pnpm audit`; first scheduled run 2026-12-16 05:17 UTC) | daily; read a failed run the same day. GitHub disables a scheduled workflow after 60 days without repository activity: re-enable it if that happens |
 | RO8 Action and crate update pass (7-day cooldown) | weekly | not yet | first week after the CI cache pull request |
 | RO2 Upgrade test gate, previous release to current, with data; a second run changes nothing | every pull request touching manifests, migrations, install | not yet (queued) | when the gate lands |
 | RO3 VM housekeeping (disk, scratch databases, worktrees, branches) | weekly | not yet | by 2026-12-21 |
 | RO4 Autopilot usage report; owner questions open over 7 days and pull requests over 3 days | weekly | not yet | by 2026-12-21 |
 | RO5 Security review by the strongest model | monthly, and before the first customer | not yet | by 2027-01-14, or before the first customer |
-| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | not yet | start by listing the lessons a script could catch |
+| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-15 (first instance: `check_private_paths` in `tools/check_repo.py`, no tracked file names a path in the private notes folder) | next time a lesson repeats; start by listing the lessons a script could catch |
 | RO7 Restore drill | quarterly, and before the first customer | not yet | before the first customer |
 | GitHub vulnerability alerts | on | 2026-12-14 | n/a |

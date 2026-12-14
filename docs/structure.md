@@ -41,7 +41,7 @@ znova/
   tools/base_data.py                                      ● regenerates modules/base/data/*.json
   tools/formula_vectors.py                                ● regenerates spec/vectors/formula.json (check_repo)
   tools/bench.py  tools/bench-baselines.json              ● instruction and allocation gates (valgrind, CI perf job)
-  .githooks/  .github/workflows/                          ● hooks; ci, nightly, release
+  .githooks/  .github/workflows/                          ● hooks; ci, scan (daily advisories), nightly, release
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
