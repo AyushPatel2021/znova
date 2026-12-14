@@ -3030,6 +3030,17 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   branches, is kept as `znova-private` (its pull request refs cannot be deleted and still held an old work
   email address, so the public repository is a new repository with the same `main`, not the old one made
   public). Outside contributors need approval before any workflow runs on their pull request.
+- **Scheduled whole-system reviews, read-only and measured in turns** (owner, 2026-12-14). Agents building
+  one feature at a time each see only their part, so problems between parts and slow drift from these rules
+  go unseen. A review of the whole system runs at least every two weeks and after every 15 merged PRs. Read-only
+  reviews are cheap and good at structure, security and rule drift, but they rank speed by reading, which is a
+  guess; measured reviews turn guesses into numbers but cost compile time and database space and miss design
+  issues. So the two alternate, and a speed change needs numbers either way. The two numbers (two weeks, 15 PRs)
+  are defaults the owner can change. How it runs: CLAUDE.md, "Agents work as one team".
+- **Recurring routines beyond reviews** (owner, 2026-12-14): advisories, upgrades, security, housekeeping, usage
+  and restore are checked on a timer, not when someone remembers, because a gate that runs only on pull requests
+  never sees a dependency that became vulnerable after it merged or a backup that stopped restoring. The list and
+  the cadence are in CLAUDE.md "Routines"; the log is `docs/status.md` "Routines".
 
 ## 10. Dependencies and supply chain
 

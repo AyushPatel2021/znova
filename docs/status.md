@@ -596,3 +596,28 @@ Commit and push it whenever a report or handoff changes.
   required, no force push, linear history), the licence (PolyForm Strict 1.0.0), private vulnerability
   reporting, secret scanning with push protection, and approval before workflows run for outside contributors.
 - Crates stay unpublished (`publish = false`); decide per crate when a release is planned.
+
+## System reviews
+
+Schedule and rules: CLAUDE.md, "Whole-system reviews". The lead adds one row per review and sets the next due
+date. Reports are kept in the private notes; this table is the public log.
+
+| Date | Kind | Areas | Result |
+|---|---|---|---|
+| 2026-12-14 | read-only code review, five agents | SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and docs | about 55 findings ranked P1 to P3, P1 queued. Next due by 2026-12-28, kind: measured (benches, statement counts, a 1 million row backfill in the scratch database) |
+
+## Routines
+
+Rules: CLAUDE.md, "Routines". The lead updates the last done and next due columns.
+
+| Routine | How often | Last done | Next due |
+|---|---|---|---|
+| Dependency and advisory scan (CI schedule) | daily | not scheduled yet (queued) | when the schedule lands |
+| Action and crate update pass (7-day cooldown) | weekly | not yet | first week after the CI cache PR |
+| Upgrade test, previous release to current | every PR touching manifests, migrations, install | not yet (queued) | when the gate lands |
+| Security review by the strongest model | monthly, and before the first customer | not yet | by 2027-01-14 |
+| VM housekeeping (disk, scratch databases, worktrees, branches) | weekly | not yet | by 2026-12-21 |
+| Autopilot usage report (`auto usage`) | weekly | not yet | by 2026-12-21 |
+| Open owner questions over 7 days, PRs over 3 days | weekly | not yet | by 2026-12-21 |
+| Restore drill | quarterly, and before the first customer | not yet | before the first customer |
+| GitHub vulnerability alerts | on | 2026-12-14 | n/a |
