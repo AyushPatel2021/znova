@@ -284,6 +284,7 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
         contract: a.switch("contract"),
         downgrade: a.switch("downgrade"),
         page_rows,
+        page_lock: config.install.lock,
         ..Options::default()
     };
     let outcome = executor.run(&modules, &tenants, &options).await?;
@@ -334,6 +335,18 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
                 format!(", forgot {}", t.removed.join(", "))
             }
         )?;
+        let p = t.paging;
+        if p.pages > 0 {
+            writeln!(
+                out,
+                "tenant {} recompute: {} page(s), longest {} ms (compute {} ms), {} lock retry(s)",
+                t.tenant.0,
+                p.pages,
+                p.longest_page.as_millis(),
+                p.longest_compute.as_millis(),
+                p.lock_retries
+            )?;
+        }
     }
     Ok(())
 }
@@ -351,13 +364,14 @@ pub async fn serve(rest: &[String], env: &Env) -> Result<u8, CliError> {
 }
 
 /// The rows per recompute page of one `zn migrate`: `--page-rows`, else `ZN_INSTALL_PAGE_ROWS`
-/// (`config`, 2,000 by default).
+/// (`config`, 2,000 by default). The variable is checked even when the flag overrides it: `config`
+/// read it first.
 ///
 /// # Errors
 /// `ZN-M110` when `--page-rows` is not a whole number from 1 to 10,000.
 fn page_rows(a: &args::Args, config: &Config) -> Result<zn_install::PageRows, CliError> {
     a.value("page-rows")
-        .map_or(Ok(config.install_page_rows), |text| {
+        .map_or(Ok(config.install.rows), |text| {
             Ok(zn_install::PageRows::parse(text)?)
         })
 }

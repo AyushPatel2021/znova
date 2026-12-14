@@ -500,3 +500,204 @@ async fn a_recompute_page_waits_for_an_edit_in_flight_and_computes_from_it() -> 
     );
     Ok(())
 }
+
+/// `people` and `shop` V1 with a bundle unlike any before, so a run recomputes every stored compute.
+fn rebuilt(path: &common::ModulePath, n: u32) -> Result<Vec<zn_install::Module>> {
+    let bundle = format!("{}\n// rebuilt {n}\n", common::LOGIC);
+    let mut manifest = common::shop(Shop::V1);
+    manifest["logic"]["sha256"] =
+        serde_json::json!(zn_install::bundle::sha256_hex(bundle.as_bytes()));
+    path.write(&manifest, Some(&bundle), None)?;
+    path.load()
+}
+
+/// Writes `value` into one column of every row of `ids`, as `zn_app`.
+async fn set_all(db: &zn_sql::Db, ids: &[i64], column: &str, value: Option<Value>) -> Result {
+    set_all_waiting(db, None, ids, column, value).await
+}
+
+/// [`set_all`] with its own lock wait (`None`: the pool's).
+async fn set_all_waiting(
+    db: &zn_sql::Db,
+    lock: Option<std::time::Duration>,
+    ids: &[i64],
+    column: &str,
+    value: Option<Value>,
+) -> Result {
+    let opening = zn_sql::Opening {
+        statement: None,
+        lock,
+    };
+    let tx = db.begin_with(T1, opening).await?;
+    tx.update(&zn_sql::query::Update {
+        tenant: T1,
+        from: zn_sql::query::TableRef {
+            table: zn_sql::Ident::new("shop_item")?,
+            alias: zn_sql::Ident::new("i")?,
+        },
+        columns: vec![zn_sql::Ident::new(column)?],
+        computed: Vec::new(),
+        rows: ids.iter().map(|&id| (id, vec![value.clone()])).collect(),
+        filter: zn_sql::query::Cond::True,
+    })
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_edit_of_a_row_a_waiting_page_holds_never_answers_a_lock_timeout() -> Result {
+    // A page locks items 1 and 2, then waits for item 3, which another transaction holds (a long job,
+    // say). It waits only the page lock wait (500 ms), below the request writers' 2 s, then rolls
+    // back and pauses before it tries again, so a user editing item 1 meanwhile always gets the row
+    // before their own lock wait ends: no 409. With the install pool's 5 s wait on the page instead,
+    // every such edit would fail.
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    run(&executor, &path.shop(Shop::V1)?).await?;
+    let item = |p: &str| vec![Some(txt("thing")), Some(dec(p)), Some(int(1))];
+    let ids = insert(
+        t.db(),
+        T1,
+        "shop_item",
+        &["name", "price", "qty"],
+        vec![item("1.00"), item("2.00"), item("3.00")],
+    )
+    .await?;
+    let requests = zn_sql::Db::connect(&zn_sql::DbConfig::requests(t.app_url())).await?;
+    let holder = t.db().begin(T1).await?;
+    holder
+        .update(&zn_sql::query::Update {
+            tenant: T1,
+            from: zn_sql::query::TableRef {
+                table: zn_sql::Ident::new("shop_item")?,
+                alias: zn_sql::Ident::new("i")?,
+            },
+            columns: vec![zn_sql::Ident::new("name")?],
+            computed: Vec::new(),
+            rows: vec![(ids[2], vec![Some(txt("held"))])],
+            filter: zn_sql::query::Cond::True,
+        })
+        .await?;
+    let modules = rebuilt(&path, 1)?;
+    let paged = Options {
+        page_rows: zn_install::PageRows::new(3)?,
+        ..Options::default()
+    };
+    // The editor probes item 1 with a 1 ms lock wait. A probe that times out means the page holds
+    // item 1 while it waits for item 3; only then does a real edit run, with the request writers'
+    // own lock wait (2 s). Three such rounds, each followed by the editor's edit going through, mean
+    // the page let item 1 go between them: it gave up on item 3 and tried again. Counted, never
+    // timed; the probe cap only stops a run where the page never waits.
+    let editor = async {
+        let edit = |lock| set_all_waiting(&requests, lock, &ids[..1], "name", Some(txt("edited")));
+        let lock_timeout = |e: &dyn std::error::Error| e.to_string().contains("55P03");
+        let (mut contended, mut edits, mut timeouts, mut probes) = (0_u32, 0_u32, 0_u32, 0_u32);
+        while contended < 3 && probes < 100_000 {
+            probes += 1;
+            match edit(Some(std::time::Duration::from_millis(1))).await {
+                Ok(()) => {}
+                Err(e) if lock_timeout(e.as_ref()) => {
+                    contended += 1;
+                    match edit(None).await {
+                        Ok(()) => edits += 1,
+                        Err(e) if lock_timeout(e.as_ref()) => timeouts += 1,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            tokio::task::yield_now().await;
+        }
+        holder.commit().await?;
+        Ok::<_, Box<dyn std::error::Error>>((contended, edits, timeouts))
+    };
+    let (ran, edited) = tokio::join!(executor.run(&modules, &[T1], &paged), editor);
+    let (contended, edits, timeouts) = edited?;
+    let report = &ran?.tenants[0];
+    assert_eq!(
+        (contended, edits, timeouts),
+        (3, 3, 0),
+        "the page held item 1 three times and no edit answered a lock timeout"
+    );
+    assert!(
+        report.paging.lock_retries >= 1,
+        "the page waited for item 3: {:?}",
+        report.paging
+    );
+    assert_eq!(report.recomputed, 3);
+    assert_eq!(report.paging.pages, 1, "one page, committed once");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_costs_the_same_statements_at_any_size_plus_one_per_extra_write() -> Result {
+    // Rule 17: a page sends the same statements for one row as for a full page, and a write split
+    // into more statements (here forced with `page_write_rows`) adds exactly one statement per extra
+    // part, while every changed row is written and the cursor advances once.
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    run(&executor, &path.shop(Shop::V1)?).await?;
+    let item = |p: &str| vec![Some(txt("thing")), Some(dec(p)), Some(int(1))];
+    let first = insert(
+        t.db(),
+        T1,
+        "shop_item",
+        &["name", "price", "qty"],
+        vec![item("1.00")],
+    )
+    .await?;
+    let paged = Options {
+        page_rows: zn_install::PageRows::new(10)?,
+        ..Options::default()
+    };
+    let modules = rebuilt(&path, 1)?;
+    let (one, one_row) = zn_testkit::measure(Box::pin(executor.run(&modules, &[T1], &paged))).await;
+    assert_eq!(one?.tenants[0].recomputed, 1);
+
+    let more: Vec<Vec<Option<Value>>> = (2..=10).map(|n| item(&format!("{n}.00"))).collect();
+    let mut ids = first;
+    ids.extend(insert(t.db(), T1, "shop_item", &["name", "price", "qty"], more).await?);
+    set_all(t.db(), &ids, "total", None).await?;
+    let modules = rebuilt(&path, 2)?;
+    let (full, full_page) =
+        zn_testkit::measure(Box::pin(executor.run(&modules, &[T1], &paged))).await;
+    let full = full?;
+    assert_eq!(full.tenants[0].recomputed, 10);
+    assert_eq!(full.tenants[0].paging.pages, 1);
+    assert_eq!(
+        full_page, one_row,
+        "a full page sends what a one-row page sends"
+    );
+
+    set_all(t.db(), &ids, "total", None).await?;
+    let split = Options {
+        page_write_rows: std::num::NonZeroUsize::new(4),
+        ..paged
+    };
+    let modules = rebuilt(&path, 3)?;
+    let (parts, three_parts) =
+        zn_testkit::measure(Box::pin(executor.run(&modules, &[T1], &split))).await;
+    let parts = parts?;
+    assert_eq!(parts.tenants[0].recomputed, 10);
+    assert_eq!(parts.tenants[0].paging.pages, 1, "the cursor advanced once");
+    assert_eq!(
+        three_parts.statements,
+        one_row.statements + 2,
+        "4 + 4 + 2 rows: two statements more"
+    );
+    let totals: Vec<Option<Value>> = rows(t.db(), T1, "shop_item", &["total"])
+        .await?
+        .into_iter()
+        .map(|mut r| r.remove(0))
+        .collect();
+    let expected: Vec<Option<Value>> = (1..=10).map(|n| Some(dec(&format!("{n}.00")))).collect();
+    assert_eq!(totals, expected, "every changed row written");
+    assert!(
+        rows(t.db(), T1, "zn_module_step", &["cursor"])
+            .await?
+            .is_empty(),
+        "progress cleared"
+    );
+    Ok(())
+}

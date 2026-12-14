@@ -65,7 +65,8 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
             &open.modules,
             &[tenant],
             &Options {
-                page_rows: config.install_page_rows,
+                page_rows: config.install.rows,
+                page_lock: config.install.lock,
                 ..Options::default()
             },
         )

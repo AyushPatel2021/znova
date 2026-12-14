@@ -1,0 +1,302 @@
+//! The recompute page settings (docs/decisions.md section 5 "Recompute pages"): how many rows one page
+//! takes ([`PageRows`], `ZN_INSTALL_PAGE_ROWS`) and how long a page waits for a row another
+//! transaction holds ([`PageLock`], `ZN_INSTALL_PAGE_LOCK_MS`). Each is made only through its
+//! checked constructors, so a value out of range never reaches the executor.
+
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+use crate::error::InstallError;
+
+/// Rows per recompute page: the operator setting `ZN_INSTALL_PAGE_ROWS`, which `zn migrate
+/// --page-rows` overrides for one run. A page is one transaction that reads and locks its rows,
+/// calls the compute once on all of them and writes what changed, so the page size trades commits
+/// (one per page) against how long each page holds its rows locked and how much one compute call
+/// must do within its deadline (`zn_runtime::Limits::cpu`, 1 s of wall time on the engine thread,
+/// the batch's conversion included).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PageRows(NonZeroU32);
+
+impl PageRows {
+    /// The environment variable that sets it.
+    pub const VAR: &'static str = "ZN_INSTALL_PAGE_ROWS";
+    /// The fewest rows per page: one row per transaction, the slowest and the gentlest.
+    pub const MIN: u32 = 1;
+    /// The most rows per page: what one read of the page may ask for (`zn_sql::render::MAX_LIMIT`).
+    pub const MAX: u32 = zn_sql::render::MAX_LIMIT;
+    /// The default, chosen by the benchmark in docs/decisions.md section 5 "Recompute pages".
+    pub const DEFAULT: Self = Self(NonZeroU32::MIN.saturating_add(DEFAULT_PAGE_ROWS - 1));
+
+    /// `rows` per page.
+    ///
+    /// # Errors
+    /// `ZN-M110` when `rows` is not from [`PageRows::MIN`] to [`PageRows::MAX`].
+    pub fn new(rows: u64) -> Result<Self, InstallError> {
+        u32::try_from(rows)
+            .ok()
+            .filter(|r| (Self::MIN..=Self::MAX).contains(r))
+            .and_then(NonZeroU32::new)
+            .map(Self)
+            .ok_or_else(|| InstallError::PageRows {
+                given: rows.to_string(),
+            })
+    }
+
+    /// The setting as written in the environment or on the command line: decimal digits only,
+    /// surrounding white space ignored (as the server's other numeric settings).
+    ///
+    /// # Errors
+    /// `ZN-M110` when `text` is not a whole number from [`PageRows::MIN`] to [`PageRows::MAX`]; the
+    /// error quotes at most its first 32 characters.
+    pub fn parse(text: &str) -> Result<Self, InstallError> {
+        let refused = || InstallError::PageRows {
+            given: quoted(text),
+        };
+        number(text)
+            .ok_or_else(refused)
+            .and_then(|n| Self::new(n).map_err(|_| refused()))
+    }
+
+    /// The setting from the environment through `get` (unset: [`PageRows::DEFAULT`]).
+    ///
+    /// # Errors
+    /// `ZN-M110`, as [`PageRows::parse`].
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, InstallError> {
+        get(Self::VAR).map_or(Ok(Self::DEFAULT), |text| Self::parse(&text))
+    }
+
+    /// The rows per page.
+    #[must_use]
+    pub const fn get(self) -> NonZeroU32 {
+        self.0
+    }
+}
+
+impl Default for PageRows {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// [`PageRows::DEFAULT`] as a number, from 1 to [`PageRows::MAX`] (checked below at compile time).
+const DEFAULT_PAGE_ROWS: u32 = 2000;
+const _: () = assert!(DEFAULT_PAGE_ROWS >= PageRows::MIN && DEFAULT_PAGE_ROWS <= PageRows::MAX);
+
+/// How long a recompute page waits for a row another transaction holds before it gives up, rolls
+/// back (releasing every row it locked) and is tried again after a pause: the operator setting
+/// `ZN_INSTALL_PAGE_LOCK_MS`, sent as the page transaction's `lock_timeout`. While a page waits it
+/// keeps the rows it has locked so far, and a user's edit of one of them waits as long; the server
+/// therefore refuses a value not below the request writers' `ZN_DB_LOCK_TIMEOUT_MS` (2 s by default),
+/// so such an edit gets its row before it would answer `409`, and unset it follows that wait
+/// ([`PageLock::under`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PageLock(Duration);
+
+impl PageLock {
+    /// The environment variable that sets it, in milliseconds.
+    pub const VAR: &'static str = "ZN_INSTALL_PAGE_LOCK_MS";
+    /// The shortest wait, in milliseconds.
+    pub const MIN_MS: u64 = 1;
+    /// The longest wait, in milliseconds: a minute.
+    pub const MAX_MS: u64 = 60_000;
+    /// The default: a quarter of the request writers' default 2 s lock wait.
+    pub const DEFAULT: Self = Self(Duration::from_millis(500));
+
+    /// A wait of `ms` milliseconds.
+    ///
+    /// # Errors
+    /// `ZN-M112` when `ms` is not from [`PageLock::MIN_MS`] to [`PageLock::MAX_MS`].
+    pub fn new(ms: u64) -> Result<Self, InstallError> {
+        if (Self::MIN_MS..=Self::MAX_MS).contains(&ms) {
+            Ok(Self(Duration::from_millis(ms)))
+        } else {
+            Err(InstallError::PageLock {
+                given: ms.to_string(),
+            })
+        }
+    }
+
+    /// The setting as written in the environment: decimal digits only (milliseconds), surrounding
+    /// white space ignored.
+    ///
+    /// # Errors
+    /// `ZN-M112` when `text` is not a whole number from [`PageLock::MIN_MS`] to
+    /// [`PageLock::MAX_MS`]; the error quotes at most its first 32 characters.
+    pub fn parse(text: &str) -> Result<Self, InstallError> {
+        let refused = || InstallError::PageLock {
+            given: quoted(text),
+        };
+        number(text)
+            .ok_or_else(refused)
+            .and_then(|n| Self::new(n).map_err(|_| refused()))
+    }
+
+    /// The setting from the environment through `get` (unset: [`PageLock::DEFAULT`]).
+    ///
+    /// # Errors
+    /// `ZN-M112`, as [`PageLock::parse`].
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, InstallError> {
+        get(Self::VAR).map_or(Ok(Self::DEFAULT), |text| Self::parse(&text))
+    }
+
+    /// The wait.
+    #[must_use]
+    pub const fn get(self) -> Duration {
+        self.0
+    }
+
+    /// The default under the request writers' lock wait `writers`: [`PageLock::DEFAULT`], or a
+    /// quarter of `writers` when that is shorter, and never under [`PageLock::MIN_MS`].
+    #[must_use]
+    pub fn under(writers: Duration) -> Self {
+        let quarter = (writers / 4).max(Duration::from_millis(Self::MIN_MS));
+        Self(quarter.min(Self::DEFAULT.0))
+    }
+}
+
+impl Default for PageLock {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// `text` as a whole number: decimal digits only, white space around ignored.
+fn number(text: &str) -> Option<u64> {
+    let digits = text.trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// What a refusal quotes of a refused setting: at most its first 32 characters.
+fn quoted(text: &str) -> String {
+    text.chars().take(32).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn given(e: InstallError) -> (&'static str, String) {
+        let code = e.code();
+        match e {
+            InstallError::PageRows { given } | InstallError::PageLock { given } => (code, given),
+            other => panic!("{other}"),
+        }
+    }
+
+    #[test]
+    fn page_rows_hold_from_one_to_the_page_read_limit() {
+        assert_eq!(PageRows::DEFAULT.get().get(), 2000);
+        assert_eq!(PageRows::default(), PageRows::DEFAULT);
+        assert_eq!(crate::Options::default().page_rows, PageRows::DEFAULT);
+        for at in [1, 2000, 10_000] {
+            assert_eq!(PageRows::new(at).map(|p| u64::from(p.get().get())), Ok(at));
+        }
+        for past in [0, 10_001, u64::from(u32::MAX) + 1, u64::MAX] {
+            assert_eq!(
+                PageRows::new(past).map_err(given),
+                Err(("ZN-M110", past.to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn page_rows_parse_digits_only() {
+        let rows = |text: &str| PageRows::parse(text).map(|p| p.get().get());
+        assert_eq!(rows("1"), Ok(1));
+        assert_eq!(rows("10000"), Ok(10_000));
+        assert_eq!(rows(" 2500\n"), Ok(2500), "white space around is ignored");
+        assert_eq!(rows("0010000"), Ok(10_000), "leading zeros");
+        for bad in [
+            "0", "10001", "", " ", "-1", "+5", "1e3", "2 000", "2,000", "x",
+        ] {
+            assert_eq!(
+                rows(bad).map_err(given),
+                Err(("ZN-M110", bad.to_owned())),
+                "{bad:?}"
+            );
+        }
+        let long = "9".repeat(40);
+        assert_eq!(
+            rows(&long).map_err(given),
+            Err(("ZN-M110", "9".repeat(32))),
+            "quoted cut"
+        );
+        let text = PageRows::parse("0").map_err(|e| e.to_string());
+        assert_eq!(
+            text,
+            Err(
+                "ZN-M110: \"0\" rows per recompute page: give a whole number from 1 to 10000 \
+                 (ZN_INSTALL_PAGE_ROWS, zn migrate --page-rows)"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn page_rows_come_from_the_environment() {
+        let unset = PageRows::from_vars(|_| None);
+        assert_eq!(unset, Ok(PageRows::DEFAULT));
+        let set = PageRows::from_vars(|k| (k == PageRows::VAR).then(|| "10000".to_owned()));
+        assert_eq!(set.map(|p| p.get().get()), Ok(10_000));
+        let bad = PageRows::from_vars(|k| (k == PageRows::VAR).then(|| "10001".to_owned()));
+        assert_eq!(bad.map_err(given), Err(("ZN-M110", "10001".to_owned())));
+    }
+
+    #[test]
+    fn the_page_lock_wait_holds_from_one_millisecond_to_a_minute() {
+        assert_eq!(PageLock::DEFAULT.get(), Duration::from_millis(500));
+        assert_eq!(PageLock::default(), PageLock::DEFAULT);
+        assert_eq!(crate::Options::default().page_lock, PageLock::DEFAULT);
+        for at in [1, 500, 60_000] {
+            assert_eq!(
+                PageLock::new(at).map(PageLock::get),
+                Ok(Duration::from_millis(at))
+            );
+        }
+        for past in [0, 60_001, u64::MAX] {
+            assert_eq!(
+                PageLock::new(past).map_err(given),
+                Err(("ZN-M112", past.to_string()))
+            );
+        }
+        let ms = |text: &str| PageLock::parse(text).map(PageLock::get);
+        assert_eq!(ms(" 250 "), Ok(Duration::from_millis(250)));
+        for bad in ["0", "60001", "", "0.5", "500ms", "-1"] {
+            assert_eq!(
+                ms(bad).map_err(given),
+                Err(("ZN-M112", bad.to_owned())),
+                "{bad:?}"
+            );
+        }
+        let unset = PageLock::from_vars(|_| None);
+        assert_eq!(unset, Ok(PageLock::DEFAULT));
+        let set = PageLock::from_vars(|k| (k == PageLock::VAR).then(|| "60000".to_owned()));
+        assert_eq!(set.map(PageLock::get), Ok(Duration::from_secs(60)));
+        let text = PageLock::parse("0").map_err(|e| e.to_string());
+        assert_eq!(
+            text,
+            Err(
+                "ZN-M112: \"0\" ms for a recompute page's lock wait: give a whole number from 1 \
+                 to 60000 (ZN_INSTALL_PAGE_LOCK_MS)"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn the_default_page_lock_wait_follows_a_shorter_writers_wait() {
+        let under = |ms| PageLock::under(Duration::from_millis(ms)).get().as_millis();
+        assert_eq!(
+            under(2000),
+            500,
+            "the default writers' wait gives the default"
+        );
+        assert_eq!(under(60_000), 500, "a longer writers' wait never raises it");
+        assert_eq!(under(1999), 499, "a shorter one gives a quarter");
+        assert_eq!(under(3), 1, "never under one millisecond");
+        assert_eq!(under(0), 1);
+    }
+}

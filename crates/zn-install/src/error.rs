@@ -1,4 +1,4 @@
-//! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x` or `ZN-M110` code
+//! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M110` or `ZN-M112` code
 //! (`docs/error-codes.md`).
 
 use std::fmt;
@@ -88,6 +88,10 @@ pub enum InstallError {
     /// are not a whole number from [`crate::PageRows::MIN`] to [`crate::PageRows::MAX`]; `given` is
     /// the value as written.
     PageRows { given: String },
+    /// `ZN-M112`: a recompute page's lock wait (`ZN_INSTALL_PAGE_LOCK_MS`) is not a whole number of
+    /// milliseconds from [`crate::PageLock::MIN_MS`] to [`crate::PageLock::MAX_MS`]; `given` is the
+    /// value as written.
+    PageLock { given: String },
 }
 
 impl InstallError {
@@ -118,6 +122,7 @@ impl InstallError {
             Self::DataRefused { .. } => "ZN-M090",
             Self::ContractHeld { .. } => "ZN-M091",
             Self::PageRows { .. } => "ZN-M110",
+            Self::PageLock { .. } => "ZN-M112",
         }
     }
 
@@ -248,7 +253,7 @@ impl fmt::Display for InstallError {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            Self::PageRows { .. } => self.fmt_setting(f),
+            Self::PageRows { .. } | Self::PageLock { .. } => self.fmt_setting(f),
         }
     }
 }
@@ -294,6 +299,14 @@ impl InstallError {
                  (ZN_INSTALL_PAGE_ROWS, zn migrate --page-rows)",
                 crate::PageRows::MIN,
                 crate::PageRows::MAX
+            ),
+            Self::PageLock { given } => write!(
+                f,
+                "{given:?} ms for a recompute page's lock wait: give a whole number from {} to {} \
+                 ({})",
+                crate::PageLock::MIN_MS,
+                crate::PageLock::MAX_MS,
+                crate::PageLock::VAR
             ),
             _ => Ok(()),
         }
@@ -381,6 +394,7 @@ mod tests {
                 tenants: vec![1, 2],
             },
             InstallError::PageRows { given: "0".into() },
+            InstallError::PageLock { given: "0".into() },
         ];
         let mut codes: Vec<&str> = all.iter().map(InstallError::code).collect();
         for e in &all {

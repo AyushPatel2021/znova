@@ -159,3 +159,63 @@ fn a_page_write_stays_within_the_bind_parameters() {
     assert!(write_rows(5) >= most && write_rows(6) < most);
     assert_eq!(write_rows(usize::MAX), 1, "never zero");
 }
+
+#[test]
+fn a_page_keeps_its_patience_with_a_shorter_lock_wait() {
+    // The longest a retry waits in all: every lock wait and every pause in full.
+    let patience = |r: Retry, wait: Duration| -> Duration {
+        (0..r.attempts - 1)
+            .map(|n| r.delay(n))
+            .fold(wait * r.attempts, |a, b| a + b)
+    };
+    let budget = patience(Retry::DEFAULT, zn_sql::db::INSTALL_LOCK);
+    assert_eq!(
+        budget,
+        Duration::from_millis(37_750),
+        "6 x 5 s and 0.25 to 4 s"
+    );
+    let page = page_retry(Retry::DEFAULT, Duration::from_millis(500));
+    assert_eq!(page.attempts, 27);
+    assert_eq!(
+        page.max_delay,
+        Duration::from_secs(1),
+        "pauses of at most 1 s"
+    );
+    assert_eq!(page.first_delay, Retry::DEFAULT.first_delay);
+    for wait in [1, 50, 500, 1999, 5000, 60_000] {
+        let wait = Duration::from_millis(wait);
+        let page = page_retry(Retry::DEFAULT, wait);
+        assert!(patience(page, wait) >= budget, "{wait:?}: as patient");
+        assert!(
+            page.attempts >= Retry::DEFAULT.attempts,
+            "never fewer tries"
+        );
+        let fewer = Retry {
+            attempts: page.attempts - 1,
+            ..page
+        };
+        assert!(
+            page.attempts == Retry::DEFAULT.attempts || patience(fewer, wait) < budget,
+            "{wait:?}: no try more than needed"
+        );
+    }
+    let once = Retry {
+        attempts: 1,
+        ..Retry::DEFAULT
+    };
+    assert_eq!(
+        page_retry(once, Duration::from_millis(1)),
+        once,
+        "one try stays one"
+    );
+    let instant = Retry {
+        attempts: 3,
+        first_delay: Duration::ZERO,
+        max_delay: Duration::ZERO,
+    };
+    assert_eq!(
+        page_retry(instant, Duration::from_millis(1)).attempts,
+        15_000,
+        "no pauses: as many 1 ms waits as three 5 s ones"
+    );
+}

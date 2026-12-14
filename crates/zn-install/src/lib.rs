@@ -25,6 +25,7 @@ pub mod apply;
 pub mod bundle;
 pub mod error;
 pub mod hold;
+pub mod pages;
 pub mod recompute;
 pub mod record;
 pub mod release;
@@ -36,7 +37,6 @@ pub mod source;
 pub mod tenant;
 
 use std::collections::HashMap;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use zn_engine::manifest::Manifest;
@@ -52,6 +52,8 @@ use zn_sql::query::TenantId;
 pub use apply::{Retry, plan_sha256};
 pub use error::InstallError;
 pub use hold::{Hold, held};
+pub use pages::{PageLock, PageRows};
+pub use recompute::Paging;
 pub use release::State;
 pub use schema::framework_migrations;
 pub use source::{Module, load_module, load_path};
@@ -79,6 +81,15 @@ pub struct Options {
     pub downgrade: bool,
     /// Rows per recompute page ([`PageRows`]: `ZN_INSTALL_PAGE_ROWS`, `zn migrate --page-rows`).
     pub page_rows: PageRows,
+    /// How long a recompute page waits for a row another transaction holds ([`PageLock`]:
+    /// `ZN_INSTALL_PAGE_LOCK_MS`); a page that gave up is tried again under `retry`, stretched so the
+    /// page keeps the patience it had with the install pool's 5 s lock wait
+    /// (docs/decisions.md section 5 "Recompute pages").
+    pub page_lock: PageLock,
+    /// The most rows one statement of a recompute page's write sends; `None` sends as many as the
+    /// protocol's bind parameters allow, which is also the ceiling of a smaller value (a test proves
+    /// the split write with it).
+    pub page_write_rows: Option<std::num::NonZeroUsize>,
     pub retry: Retry,
     /// Load each module's `demo/` records as well as its `data/` ones (`--demo`). Demo records once
     /// loaded stay; a run without the flag neither updates nor retires them.
@@ -93,6 +104,8 @@ impl Default for Options {
             contract: false,
             downgrade: false,
             page_rows: PageRows::DEFAULT,
+            page_lock: PageLock::DEFAULT,
+            page_write_rows: None,
             retry: Retry::DEFAULT,
             demo: false,
         }
@@ -241,12 +254,24 @@ impl Executor {
                 files: &files,
                 demo: options.demo,
                 rows: options.page_rows.get(),
+                page_lock: options.page_lock.get(),
+                write_rows: options.page_write_rows,
                 retry: options.retry,
             };
             for &tenant in tenants {
                 // Boxed: the data steps' future is large, and the executor's future stays small.
                 match Box::pin(tenant::sync(&context, tenant)).await {
                     Ok(report) => {
+                        let p = report.paging;
+                        tracing::info!(
+                            tenant = tenant.0,
+                            recomputed = report.recomputed,
+                            pages = p.pages,
+                            longest_page_ms = p.longest_page.as_millis(),
+                            longest_compute_ms = p.longest_compute.as_millis(),
+                            lock_retries = p.lock_retries,
+                            "tenant data steps done"
+                        );
                         if hold::release(&self.db, tenant).await? {
                             tracing::info!(tenant = tenant.0, "tenant released");
                         }
@@ -358,151 +383,4 @@ async fn runtime(
     .await
     .map_err(|e| InstallError::Record(format!("compiling the logic bundles: {e}")))?;
     Ok(built?)
-}
-
-/// Rows per recompute page (docs/decisions.md section 5 "Recompute pages"): the operator setting
-/// `ZN_INSTALL_PAGE_ROWS`, which `zn migrate --page-rows` overrides for one run. A page is one
-/// transaction that reads its rows, calls the compute once on all of them and writes what changed, so
-/// the page size trades commits (one per page) against how long each page holds its rows locked and
-/// how much one compute call must do within its CPU deadline (`zn_runtime::Limits::cpu`, 1 s).
-///
-/// Only [`PageRows::new`], [`PageRows::parse`] and [`PageRows::DEFAULT`] make one, so a value out of
-/// range never reaches the executor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PageRows(NonZeroU32);
-
-impl PageRows {
-    /// The environment variable that sets it.
-    pub const VAR: &'static str = "ZN_INSTALL_PAGE_ROWS";
-    /// The fewest rows per page: one row per transaction, the slowest and the gentlest.
-    pub const MIN: u32 = 1;
-    /// The most rows per page: what one read of the page may ask for (`zn_sql::render::MAX_LIMIT`).
-    pub const MAX: u32 = zn_sql::render::MAX_LIMIT;
-    /// The default, chosen by the benchmark in docs/decisions.md section 5 "Recompute pages".
-    pub const DEFAULT: Self = Self(NonZeroU32::MIN.saturating_add(DEFAULT_PAGE_ROWS - 1));
-
-    /// `rows` per page.
-    ///
-    /// # Errors
-    /// `ZN-M110` when `rows` is not from [`PageRows::MIN`] to [`PageRows::MAX`].
-    pub fn new(rows: u64) -> Result<Self, InstallError> {
-        u32::try_from(rows)
-            .ok()
-            .filter(|r| (Self::MIN..=Self::MAX).contains(r))
-            .and_then(NonZeroU32::new)
-            .map(Self)
-            .ok_or_else(|| InstallError::PageRows {
-                given: rows.to_string(),
-            })
-    }
-
-    /// The setting as written in the environment or on the command line: decimal digits only,
-    /// surrounding white space ignored (as the server's other numeric settings).
-    ///
-    /// # Errors
-    /// `ZN-M110` when `text` is not a whole number from [`PageRows::MIN`] to [`PageRows::MAX`]; the
-    /// error quotes at most its first 32 characters.
-    pub fn parse(text: &str) -> Result<Self, InstallError> {
-        let refused = || InstallError::PageRows {
-            given: text.chars().take(32).collect(),
-        };
-        let digits = text.trim();
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(refused());
-        }
-        digits
-            .parse::<u64>()
-            .map_err(|_| refused())
-            .and_then(Self::new)
-            .map_err(|_| refused())
-    }
-
-    /// The setting from the environment through `get` (unset: [`PageRows::DEFAULT`]).
-    ///
-    /// # Errors
-    /// `ZN-M110`, as [`PageRows::parse`].
-    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, InstallError> {
-        get(Self::VAR).map_or(Ok(Self::DEFAULT), |text| Self::parse(&text))
-    }
-
-    /// The rows per page.
-    #[must_use]
-    pub const fn get(self) -> NonZeroU32 {
-        self.0
-    }
-}
-
-impl Default for PageRows {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
-/// [`PageRows::DEFAULT`] as a number, from 1 to [`PageRows::MAX`] (checked below at compile time).
-const DEFAULT_PAGE_ROWS: u32 = 2000;
-const _: () = assert!(DEFAULT_PAGE_ROWS >= PageRows::MIN && DEFAULT_PAGE_ROWS <= PageRows::MAX);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn given(e: InstallError) -> String {
-        assert_eq!(e.code(), "ZN-M110", "{e}");
-        match e {
-            InstallError::PageRows { given } => given,
-            other => panic!("{other}"),
-        }
-    }
-
-    #[test]
-    fn page_rows_hold_from_one_to_the_page_read_limit() {
-        assert_eq!(PageRows::DEFAULT.get().get(), 2000);
-        assert_eq!(PageRows::default(), PageRows::DEFAULT);
-        assert_eq!(Options::default().page_rows, PageRows::DEFAULT);
-        for at in [1, 2000, 10_000] {
-            assert_eq!(PageRows::new(at).map(|p| u64::from(p.get().get())), Ok(at));
-        }
-        for past in [0, 10_001, u64::from(u32::MAX) + 1, u64::MAX] {
-            assert_eq!(PageRows::new(past).map_err(given), Err(past.to_string()));
-        }
-    }
-
-    #[test]
-    fn page_rows_parse_digits_only() {
-        let rows = |text: &str| PageRows::parse(text).map(|p| p.get().get());
-        assert_eq!(rows("1"), Ok(1));
-        assert_eq!(rows("10000"), Ok(10_000));
-        assert_eq!(rows(" 2500\n"), Ok(2500), "white space around is ignored");
-        assert_eq!(rows("0010000"), Ok(10_000), "leading zeros");
-        for bad in [
-            "0", "10001", "", " ", "-1", "+5", "1e3", "2 000", "2,000", "x",
-        ] {
-            assert_eq!(rows(bad).map_err(given), Err(bad.to_owned()), "{bad:?}");
-        }
-        let long = "9".repeat(40);
-        assert_eq!(
-            rows(&long).map_err(given),
-            Err("9".repeat(32)),
-            "quoted cut"
-        );
-        let text = PageRows::parse("0").map_err(|e| e.to_string());
-        assert_eq!(
-            text,
-            Err(
-                "ZN-M110: \"0\" rows per recompute page: give a whole number from 1 to 10000 \
-                 (ZN_INSTALL_PAGE_ROWS, zn migrate --page-rows)"
-                    .to_owned()
-            )
-        );
-    }
-
-    #[test]
-    fn page_rows_come_from_the_environment() {
-        let unset = PageRows::from_vars(|_| None);
-        assert_eq!(unset, Ok(PageRows::DEFAULT));
-        let set = PageRows::from_vars(|k| (k == PageRows::VAR).then(|| "10000".to_owned()));
-        assert_eq!(set.map(|p| p.get().get()), Ok(10_000));
-        let bad = PageRows::from_vars(|k| (k == PageRows::VAR).then(|| "10001".to_owned()));
-        assert_eq!(bad.map_err(given), Err("10001".to_owned()));
-    }
 }

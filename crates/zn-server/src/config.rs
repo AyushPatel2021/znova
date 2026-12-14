@@ -157,10 +157,23 @@ pub struct Config {
     pub idempotency: Idempotency,
     /// The logs, the request line, the trace context and the operator listener ([`ObserveConfig`]).
     pub observe: ObserveConfig,
-    /// `ZN_INSTALL_PAGE_ROWS` (2,000, 1 to 10,000; [`zn_install::PageRows`]): rows per recompute page
-    /// of the install executor at start, `zn migrate` (its `--page-rows` overrides it) and `zn
-    /// tenant create`; out of range is `ZN-M110` (docs/decisions.md section 5 "Recompute pages").
-    pub install_page_rows: zn_install::PageRows,
+    /// The install executor's recompute pages at start, in `zn migrate` and `zn tenant create`
+    /// ([`InstallPages`]).
+    pub install: InstallPages,
+}
+
+/// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallPages {
+    /// `ZN_INSTALL_PAGE_ROWS` (2,000, 1 to 10,000; [`zn_install::PageRows`]): rows per page; `zn
+    /// migrate --page-rows` overrides it; out of range is `ZN-M110`.
+    pub rows: zn_install::PageRows,
+    /// `ZN_INSTALL_PAGE_LOCK_MS` (500 or a quarter of `ZN_DB_LOCK_TIMEOUT_MS` if shorter, 1 to
+    /// 60,000 and below `ZN_DB_LOCK_TIMEOUT_MS`; [`zn_install::PageLock`]): how long a page waits
+    /// for a row another transaction holds; out of range is `ZN-M112`. Below the request writers'
+    /// lock wait, so a user's edit of a row the page holds while it waits gets the row before it
+    /// would answer `409`.
+    pub lock: zn_install::PageLock,
 }
 
 /// The answer budget of the request pool (docs/decisions.md section 3 "Bytes and memory in
@@ -225,7 +238,7 @@ impl fmt::Debug for Config {
             .field("logic", &self.logic)
             .field("idempotency", &self.idempotency)
             .field("observe", &self.observe)
-            .field("install_page_rows", &self.install_page_rows)
+            .field("install", &self.install)
             .finish()
     }
 }
@@ -373,7 +386,7 @@ impl Config {
             log,
             answers: answer_budget(&get)?,
             observe: observe(&get, listen)?,
-            install_page_rows: install_page_rows(&get)?,
+            install: install_pages(&get)?,
         })
     }
 
@@ -910,11 +923,25 @@ fn log_level(get: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigErro
     Ok(log)
 }
 
-/// `ZN_INSTALL_PAGE_ROWS` ([`zn_install::PageRows`]); its `ZN-M110` inside `ZN-H430`.
-fn install_page_rows(
-    get: &impl Fn(&str) -> Option<String>,
-) -> Result<zn_install::PageRows, ConfigError> {
-    zn_install::PageRows::from_vars(get).map_err(|e| err(zn_install::PageRows::VAR, e.to_string()))
+/// `ZN_INSTALL_PAGE_ROWS` and `ZN_INSTALL_PAGE_LOCK_MS` ([`InstallPages`]); their `ZN-M110` and
+/// `ZN-M112` inside `ZN-H430`. The page lock wait must stay below `ZN_DB_LOCK_TIMEOUT_MS`, read
+/// here as the request writers read it.
+fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, ConfigError> {
+    use zn_install::{PageLock, PageRows};
+    let rows = PageRows::from_vars(get).map_err(|e| err(PageRows::VAR, e.to_string()))?;
+    let write_lock = number(get, "ZN_DB_LOCK_TIMEOUT_MS", 2000, 1, MAX_TIMEOUT_MS)?;
+    let Some(text) = get(PageLock::VAR) else {
+        let lock = PageLock::under(Duration::from_millis(write_lock));
+        return Ok(InstallPages { rows, lock });
+    };
+    let lock = PageLock::parse(&text).map_err(|e| err(PageLock::VAR, e.to_string()))?;
+    if lock.get() >= Duration::from_millis(write_lock) {
+        return Err(err(
+            PageLock::VAR,
+            format!("must be below ZN_DB_LOCK_TIMEOUT_MS ({write_lock} ms)"),
+        ));
+    }
+    Ok(InstallPages { rows, lock })
 }
 
 #[cfg(test)]
@@ -1741,7 +1768,7 @@ mod tests {
     fn install_page_rows_is_read_and_bounded() {
         let rows = |pairs: &[(&str, &str)]| {
             with(pairs)
-                .map(|c| c.install_page_rows.get().get())
+                .map(|c| c.install.rows.get().get())
                 .map_err(|e| e.to_string())
         };
         assert_eq!(rows(&[]), Ok(2000), "the default");
@@ -1754,6 +1781,61 @@ mod tests {
                 got.as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_INSTALL_PAGE_ROWS: ZN-M110")),
                 "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn install_page_lock_is_read_bounded_and_below_the_writers_lock_wait() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.install.lock.get().as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(500), "the default");
+        let derived = |writers| ms(&[("ZN_DB_LOCK_TIMEOUT_MS", writers)]);
+        assert_eq!(
+            derived("1"),
+            Ok(1),
+            "never under 1 ms, so start is never refused"
+        );
+        assert_eq!(
+            derived("1000"),
+            Ok(250),
+            "a quarter of a shorter writers' wait"
+        );
+        assert_eq!(derived("60000"), Ok(500), "never above the default");
+        assert_eq!(ms(&[("ZN_INSTALL_PAGE_LOCK_MS", "1")]), Ok(1));
+        assert_eq!(ms(&[("ZN_INSTALL_PAGE_LOCK_MS", "1999")]), Ok(1999));
+        let top = [
+            ("ZN_INSTALL_PAGE_LOCK_MS", "60000"),
+            ("ZN_DB_LOCK_TIMEOUT_MS", "60001"),
+        ];
+        assert_eq!(
+            ms(&top),
+            Ok(60_000),
+            "the top, below a longer writers' wait"
+        );
+        for bad in ["0", "60001", "x"] {
+            let got = ms(&[("ZN_INSTALL_PAGE_LOCK_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_INSTALL_PAGE_LOCK_MS: ZN-M112")),
+                "{bad:?}: {got:?}"
+            );
+        }
+        for (page, writers) in [("2000", "2000"), ("700", "500")] {
+            let got = ms(&[
+                ("ZN_INSTALL_PAGE_LOCK_MS", page),
+                ("ZN_DB_LOCK_TIMEOUT_MS", writers),
+            ]);
+            assert_eq!(
+                got,
+                Err(format!(
+                    "ZN-H430: ZN_INSTALL_PAGE_LOCK_MS: must be below ZN_DB_LOCK_TIMEOUT_MS \
+                     ({writers} ms)"
+                )),
+                "{page} against {writers}"
             );
         }
     }
