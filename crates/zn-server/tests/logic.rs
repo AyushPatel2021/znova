@@ -302,3 +302,174 @@ fn moving_a_line_recomputes_both_orders() -> Result {
         Ok(())
     })?
 }
+
+// ── Children written together (SV-1): one statement per model and field, the same answers ──
+
+/// `{"values": {...}}` creating contact `name` with `people`, as Alice.
+async fn create_contact(
+    s: &common::Server,
+    name: &str,
+    tags: &Json,
+    people: Json,
+) -> Result<(StatusCode, Json)> {
+    let values = json!({ "name": name, "kind": "organisation", "tags": tags, "people": people });
+    s.post(
+        ACME,
+        ALICE,
+        "contacts:contact",
+        "records",
+        &json!({ "values": values }),
+    )
+    .await
+}
+
+/// The sorted tag ids of each of `ids`' records, as Alice reads them.
+async fn tags_of(s: &common::Server, ids: &[i64]) -> Result<Vec<Vec<i64>>> {
+    let (_, read) = s
+        .post(
+            ACME,
+            ALICE,
+            "contacts:contact",
+            "read",
+            &json!({ "ids": ids, "fields": ["tags"] }),
+        )
+        .await?;
+    let records = read["records"].as_array().ok_or("no records")?;
+    let mut out = Vec::new();
+    for id in ids {
+        let r = records
+            .iter()
+            .find(|r| r["id"].as_i64() == Some(*id))
+            .ok_or("a record is missing")?;
+        let mut tags: Vec<i64> = r["tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_i64().or_else(|| t["id"].as_i64()))
+            .collect();
+        tags.sort_unstable();
+        out.push(tags);
+    }
+    Ok(out)
+}
+
+/// The links of every new child go in one statement per field, each child keeping its own; the
+/// records the parent and its children name are checked together, and the first unreadable one in
+/// request order answers (a parent's before a child's, then a child's before an error reading a
+/// later child), so nothing is created.
+#[test]
+fn children_are_linked_and_checked_together_with_the_same_answers() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO contacts_tag (tenant_id, name) VALUES ({t}, 'a'), ({t}, 'b')"
+        ))
+        .await?;
+        let people = json!([
+            { "name": "P1", "owner": 1, "tags": [1, 2] },
+            { "name": "P2", "tags": [2] },
+            { "name": "P3" },
+        ]);
+        let (status, made) = create_contact(&s, "Org", &json!([1]), people).await?;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        let org = made["record"]["id"].as_i64().ok_or("no id")?;
+        let kids: Vec<i64> = made["record"]["people"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Json::as_i64)
+            .collect();
+        assert_eq!(kids.len(), 3, "{made}");
+        let mut all = vec![org];
+        all.extend(&kids);
+        assert_eq!(
+            tags_of(&s, &all).await?,
+            vec![vec![1], vec![1, 2], vec![2], vec![]]
+        );
+
+        let refused =
+            |pointer: &'static str| (StatusCode::UNPROCESSABLE_ENTITY, "ZN-H411", Some(pointer));
+        // A later child's missing tag, at its entry.
+        let people = json!([{ "name": "Q1", "tags": [1] }, { "name": "Q2", "tags": [2, 99] }]);
+        let answer = create_contact(&s, "Bad1", &json!([1]), people).await?;
+        assert_eq!(err(&answer), refused("/values/people/1/tags/1"));
+        // The parent's first, then the first child's.
+        let people = json!([{ "name": "Q1", "tags": [98] }]);
+        let answer = create_contact(&s, "Bad2", &json!([97]), people.clone()).await?;
+        assert_eq!(err(&answer), refused("/values/tags/0"));
+        let answer = create_contact(&s, "Bad3", &json!([1]), people).await?;
+        assert_eq!(err(&answer), refused("/values/people/0/tags/0"));
+        // A child naming a missing record before a later child that is malformed: the reference.
+        let people = json!([{ "name": "Q1", "owner": 99 }, { "tags": [1] }]);
+        let answer = create_contact(&s, "Bad4", &json!([1]), people).await?;
+        assert_eq!(err(&answer), refused("/values/people/0/owner"));
+        // The malformed child alone answers for itself.
+        let people = json!([{ "name": "Q1", "owner": 1 }, { "tags": [1] }]);
+        let answer = create_contact(&s, "Bad5", &json!([1]), people).await?;
+        assert_eq!(err(&answer).2, Some("/values/people/1/name"), "{answer:?}");
+        let (_, count) = s
+            .post(
+                ACME,
+                ALICE,
+                "contacts:contact",
+                "count",
+                &json!({ "filter": ["name", "in", ["Q1", "Q2", "Bad1", "Bad2", "Bad3", "Bad4", "Bad5"]], "exact": true }),
+            )
+            .await?;
+        assert_eq!(count["count"], 0, "{count}");
+        Ok(())
+    })?
+}
+
+/// Children outside the caller's create scope roll the whole create back with `ZN-H403`, however
+/// many there are and whichever is out (their scope is checked in one statement): Alice may create
+/// an order for Bob, but no line on it (a line follows its order's update rules).
+#[test]
+fn children_outside_the_scope_roll_the_create_back() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let lines = [("Pen", "1", "1"), ("Ink", "2", "3"), ("Pad", "1", "4")];
+        let mut values = order("BOB1", RICH, &lines);
+        values["salesperson"] = json!(2);
+        let answer = s
+            .post(
+                ACME,
+                ALICE,
+                "sales:order",
+                "records",
+                &json!({ "values": values }),
+            )
+            .await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::FORBIDDEN, "ZN-H403", None),
+            "{answer:?}"
+        );
+        let (_, count) = s
+            .post(
+                ACME,
+                BOB,
+                "sales:order",
+                "count",
+                &json!({ "filter": ["number", "=", "BOB1"], "exact": true }),
+            )
+            .await?;
+        assert_eq!(count["count"], 0, "{count}");
+        // Her own order with the same lines is created whole.
+        let id = s
+            .create(ACME, ALICE, "sales:order", &order("OWN2", RICH, &lines))
+            .await?;
+        let (_, count) = s
+            .post(
+                ACME,
+                ALICE,
+                "sales:order_line",
+                "count",
+                &json!({ "filter": ["order", "=", id], "exact": true }),
+            )
+            .await?;
+        assert_eq!(count["count"], 3, "{count}");
+        Ok(())
+    })?
+}
