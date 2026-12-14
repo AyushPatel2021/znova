@@ -8,13 +8,14 @@ import { join } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 
-import { type ArithmeticHint, arithmeticWarnings, MAX_HINT_DEPTH, MAX_HINT_FORMULA_CHARS, MAX_HINTS } from "../src/arithmetic.ts";
+import { type ArithmeticHint, arithmeticWarnings, MAX_HINT_DEPTH, MAX_HINT_FORMULA_CHARS, MAX_HINTS, resultScale } from "../src/arithmetic.ts";
 import { build } from "../src/build.ts";
 import { main, warningText } from "../src/cli/build.ts";
 import type { BuildWarning } from "../src/errors.ts";
+import type { FormulaJson } from "../src/formula.ts";
 import type { FieldJson, ManifestJson } from "../src/manifest.ts";
 import { checkModuleFiles, readSources } from "../src/shadow.ts";
-import { MODULE_TS, withScratch, writeModule } from "./helpers.ts";
+import { MODULE_TS, REPO, withScratch, writeModule } from "./helpers.ts";
 
 const HEAD = 'import { f, model } from "@znova/sdk";\nimport { add, div, mul, round, sub } from "@znova/sdk/decimal";\n';
 
@@ -330,7 +331,7 @@ test("the manifest confirms a hint: decimal or money fields, columns only, a for
     code: "ZN-M111",
     file: "models/item.ts",
     line: 7,
-    message: "t is only arithmetic on its uses; write it as a formula so it runs in SQL, not in the sandbox: t: { formula: (o) => o.a.plus(o.b) } (a formula gives an empty value when an operand is empty or a divisor is zero)",
+    message: "t is only arithmetic on its uses; write it as a formula so it runs in SQL, not in the sandbox: t: { formula: (o) => o.a.plus(o.b) } (the get fails on an empty operand or a zero divisor, where the formula gives an empty value)",
   });
   assert.deepEqual(note, { code: "ZN-M111", message: `3 more get computes may be only arithmetic; the build reads at most ${MAX_HINTS} per module folder` });
   assert.equal(warningText(warning), `ZN-M111: models/item.ts:7 warning: ${warning.message}`);
@@ -412,7 +413,7 @@ test("the build confirms hints against the manifest, prints them on stderr, and 
       ["ok: (o) => o.a.plus(o.b)", "cut: (o) => o.a.plus(o.c).round(2)", "four: (o) => o.a.plus(o.c)"]
         .map((f) => {
           const field = f.slice(0, f.indexOf(":"));
-          return `zn-build: ZN-M111: models/item.ts:${lineOf(field)} warning: ${field} is only arithmetic on its uses; write it as a formula so it runs in SQL, not in the sandbox: ${field}: { formula: ${f.slice(field.length + 2)} } (a formula gives an empty value when an operand is empty or a divisor is zero)\n`;
+          return `zn-build: ZN-M111: models/item.ts:${lineOf(field)} warning: ${field} is only arithmetic on its uses; write it as a formula so it runs in SQL, not in the sandbox: ${field}: { formula: ${f.slice(field.length + 2)} } (the get fails on an empty operand or a zero divisor, where the formula gives an empty value)\n`;
         })
         .join(""),
     );
@@ -425,4 +426,35 @@ test("the build confirms hints against the manifest, prints them on stderr, and 
     assert.equal(silent.err, "");
     assert.deepEqual(readFileSync(join(root, "dist", "manifest.json")), manifest);
   });
+});
+
+test("resultScale gives every formula vector's own result scale, as zn check works it out (a drift from zn-engine Formula::scale fails here)", () => {
+  // Each case's expect is its value at the formula's own result scale (tools/formula_vectors.py), and its
+  // target passes ZN-E270: a known scale, at most s for decimal(p,s). The one value with fewer decimals
+  // is a sum over no rows ("0"), so a formula with a sum gives at most its scale.
+  const vectors = JSON.parse(readFileSync(join(REPO, "spec", "vectors", "formula.json"), "utf8")) as {
+    readonly formulas: readonly {
+      readonly formula: FormulaJson;
+      readonly inputs: Readonly<Record<string, { readonly kind: string; readonly scale?: number }>>;
+      readonly field: { readonly kind: string; readonly scale?: number };
+      readonly expect: string | null;
+    }[];
+  };
+  let compared = 0;
+  for (const [i, c] of vectors.formulas.entries()) {
+    const scale = resultScale(c.formula, (path) => {
+      const input = c.inputs[path];
+      return input?.kind === "int" ? 0 : input?.kind === "decimal" ? input.scale : undefined;
+    });
+    assert.ok(scale !== undefined, `case ${i}: the result scale is known`);
+    if (c.field.kind === "decimal") assert.ok(scale <= (c.field.scale ?? -1), `case ${i}: fits decimal(p,${String(c.field.scale)})`);
+    if (c.expect === null || c.expect === "overflow") continue;
+    const dot = c.expect.indexOf(".");
+    const decimals = dot < 0 ? 0 : c.expect.length - dot - 1;
+    const what = `case ${i}: ${JSON.stringify(c.formula)} gives ${c.expect}, static scale ${scale}`;
+    if (JSON.stringify(c.formula).includes('"op":"sum"')) assert.ok(decimals <= scale, what);
+    else assert.equal(decimals, scale, what);
+    compared += 1;
+  }
+  assert.ok(compared > 250, `${compared} cases compared`);
 });

@@ -58,7 +58,10 @@ export const MAX_HINT_DEPTH = 32;
 export const MAX_HINTS = 50;
 /** Longest formula a hint prints (`(o) => ...`); a longer one is no hint. */
 export const MAX_HINT_FORMULA_CHARS = 500;
-/** Most literals in one formula (`zn check`'s ZN-E271 limit, `MAX_FORMULA_LITERALS` in zn-engine). */
+/**
+ * Most literals in one formula: a copy of `zn check`'s ZN-E271 limit, `MAX_FORMULA_LITERALS` in
+ * zn-engine (`crates/zn-engine/src/check/formula.rs`); change both together.
+ */
 const MAX_FORMULA_LITERALS = 32;
 
 /** A `get` compute that a formula could replace, as the parser found it. */
@@ -360,7 +363,7 @@ export function arithmeticWarning(file: string, hint: ArithmeticHint): BuildWarn
     code: CODES.arithmeticGet,
     file,
     line: hint.line,
-    message: `${hint.field} is only arithmetic on its uses; write it as a formula so it runs in SQL, not in the sandbox: ${hint.field}: { formula: ${hint.formula} } (a formula gives an empty value when an operand is empty or a divisor is zero)`,
+    message: `${hint.field} is only arithmetic on its uses; write it as a formula so it runs in SQL, not in the sandbox: ${hint.field}: { formula: ${hint.formula} } (the get fails on an empty operand or a zero divisor, where the formula gives an empty value)`,
   };
 }
 
@@ -403,23 +406,25 @@ function literals(ast: FormulaJson): number {
 }
 
 /**
- * The static result scale of `ast` as `zn check` works it out (zn-engine `Formula::scale`), `undefined`
- * for unknown: a field what `input` gives (a `money` field is unknown), a literal its decimals, `add` and
- * `sub` the larger, an exact `mul` the sum, a node with a `scale` that scale. An exact `mul` anywhere whose
- * scale passes MAX_FORMULA_SCALE makes the whole formula unknown, even under a cut.
+ * The static result scale of `ast` as `zn check` works it out, `undefined` for unknown: a field what
+ * `input` gives for its path (`lines.amount` inside a sum over `lines`; a `money` field is unknown), a
+ * literal its decimals, `add` and `sub` the larger, an exact `mul` the sum, a node with a `scale` that
+ * scale, `sum` its term's. An exact `mul` anywhere whose scale passes MAX_FORMULA_SCALE makes the whole
+ * formula unknown, even under a cut. A copy of zn-engine `Formula::scale`
+ * (`crates/zn-engine/src/manifest/formula.rs`): change both together. `test/arithmetic.test.ts` runs it
+ * over every case of `spec/vectors/formula.json`, whose expected values carry the result scale.
  */
-function resultScale(ast: FormulaJson, input: (path: string) => number | undefined): number | undefined {
+export function resultScale(ast: FormulaJson, input: (path: string) => number | undefined): number | undefined {
   let passed = false;
-  const at = (node: FormulaJson): number | undefined => {
-    if ("field" in node) return input(node.field);
+  const at = (node: FormulaJson, prefix: string): number | undefined => {
+    if ("field" in node) return input(`${prefix}${node.field}`);
     if ("value" in node) {
       const dot = node.value.indexOf(".");
       const decimals = dot < 0 ? 0 : node.value.length - dot - 1;
       return decimals <= MAX_FORMULA_SCALE ? decimals : undefined;
     }
-    // A hint never prints a sum.
-    if (node.op === "sum") return undefined;
-    const scales = node.args.map(at);
+    if (node.op === "sum") return at(node.of, `${prefix}${node.path}.`);
+    const scales = node.args.map((arg) => at(arg, prefix));
     if ("scale" in node && node.scale !== undefined) return node.scale <= MAX_FORMULA_SCALE ? node.scale : undefined;
     const [a, b] = scales;
     if (a === undefined || b === undefined) return undefined;
@@ -429,6 +434,6 @@ function resultScale(ast: FormulaJson, input: (path: string) => number | undefin
     }
     return node.op === "add" || node.op === "sub" ? Math.max(a, b) : undefined;
   };
-  const scale = at(ast);
+  const scale = at(ast, "");
   return passed ? undefined : scale;
 }

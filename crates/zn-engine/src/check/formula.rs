@@ -19,7 +19,8 @@ use super::models::{Walk, walk};
 use super::{Finding, code};
 
 /// Most literals one formula may hold, the same-row formulas it reads inlined: each is one bound
-/// parameter of the statement that computes it (CLAUDE.md rule 18).
+/// parameter of the statement that computes it (CLAUDE.md rule 18). Copied as `MAX_FORMULA_LITERALS`
+/// in `packages/sdk/src/arithmetic.ts` (the ZN-M111 hint); change both together.
 pub const MAX_FORMULA_LITERALS: usize = 32;
 
 /// A formula field: its model and name.
