@@ -1919,6 +1919,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tower",
+ "zn-fair",
  "zn-sql",
  "zn-testkit",
 ]
@@ -1954,6 +1955,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "zn-fair",
 ]
 
 [[package]]
@@ -2016,11 +2018,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-obs"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "zn-runtime"
 version = "0.1.0"
 dependencies = [
  "rquickjs",
  "serde_json",
+ "zn-fair",
 ]
 
 [[package]]
@@ -2044,10 +2054,13 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zn-auth",
+ "zn-egress",
  "zn-engine",
+ "zn-fair",
  "zn-install",
  "zn-jobs",
  "zn-logic",
+ "zn-obs",
  "zn-runtime",
  "zn-schema",
  "zn-sql",
@@ -2058,6 +2071,7 @@ dependencies = [
 name = "zn-sql"
 version = "0.1.0"
 dependencies = [
+ "futures-core",
  "rcgen",
  "rustls",
  "rustls-platform-verifier",
@@ -2067,6 +2081,8 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "zn-egress",
+ "zn-fair",
+ "zn-obs",
  "zn-testkit",
 ]
 
@@ -2074,5 +2090,6 @@ dependencies = [
 name = "zn-testkit"
 version = "0.1.0"
 dependencies = [
+ "tokio",
  "zn-sql",
 ]

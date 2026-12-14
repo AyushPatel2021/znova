@@ -170,19 +170,27 @@ impl Server {
     /// A fresh database with the control tables, the fixture and two tenants; the router with
     /// `deadline` as the request deadline and a 64 KiB body limit.
     pub async fn with_deadline(deadline: Duration) -> Result<Self> {
-        Self::build(deadline, false, None).await.map(|(s, _)| s)
+        Self::build(deadline, false, None, &[])
+            .await
+            .map(|(s, _)| s)
     }
 
     /// The server with the real auth layer and sign-in routes, and the [`zn_auth::Auth`] behind them
     /// (to set passwords).
     pub async fn signed() -> Result<(Self, Auth<DemoUsers>)> {
-        let (s, auth) = Self::build(Duration::from_secs(10), true, None).await?;
+        let (s, auth) = Self::build(Duration::from_secs(10), true, None, &[]).await?;
         Ok((s, auth.ok_or("no auth")?))
     }
 
     /// The server whose request pool holds at most `cells` values per answer (`ZN_ANSWER_CELLS`).
     pub async fn with_answer_cells(cells: u64) -> Result<Self> {
-        Self::build(Duration::from_secs(10), false, Some(cells))
+        Self::with_pool(&|c| c.answer_cells = cells).await
+    }
+
+    /// The server whose request pool is the test pool's settings with `tune` applied (answer bytes
+    /// and memory, `ZN_ANSWER_BYTES` and `ZN_ANSWER_MEMORY`).
+    pub async fn with_pool(tune: &(dyn Fn(&mut zn_sql::DbConfig) + Sync)) -> Result<Self> {
+        Self::build(Duration::from_secs(10), false, Some(tune), &[])
             .await
             .map(|(s, _)| s)
     }
@@ -190,7 +198,8 @@ impl Server {
     async fn build(
         deadline: Duration,
         signed: bool,
-        cells: Option<u64>,
+        tune: Option<&(dyn Fn(&mut zn_sql::DbConfig) + Sync)>,
+        renames: &[Rename<'_>],
     ) -> Result<(Self, Option<Auth<DemoUsers>>)> {
         let db = TestDb::new("server", "SELECT 1").await?;
         let owner = Admin::connect(db.owner_url()).await?;
@@ -219,15 +228,13 @@ impl Server {
         let beta = control.create_tenant("Beta").await?;
         control.add_host(ACME, acme).await?;
         control.add_host(BETA, beta).await?;
-        let manifests: Vec<Manifest> = serde_json::from_str(FIXTURE)?;
-        let registry = zn_server::load_registry(&manifests, &Catalog::default(), false)?;
-        let pool = match cells {
-            Some(answer_cells) => {
-                zn_sql::Db::connect(&zn_sql::DbConfig {
-                    answer_cells,
-                    ..zn_sql::DbConfig::requests(db.app_url())
-                })
-                .await?
+        let (manifests, catalog) = renamed(renames)?;
+        let registry = zn_server::load_registry(&manifests, &catalog, false)?;
+        let pool = match tune {
+            Some(tune) => {
+                let mut config = zn_sql::DbConfig::requests(db.app_url());
+                tune(&mut config);
+                zn_sql::Db::connect(&config).await?
             }
             None => db.db().clone(),
         };
@@ -235,7 +242,9 @@ impl Server {
             pool,
             control,
             registry,
-            Duration::from_secs(30),
+            // An hour, not the default 30 s: a long test (the answer budget walks 100 MiB) must not
+            // cross an expiry, whose host read would be one more statement in a measured request.
+            Duration::from_secs(3600),
             demo_logic(&manifests)?,
             zn_server::admission::Holds::none(),
         );
@@ -282,6 +291,21 @@ impl Server {
         } else {
             serde_json::from_slice(&bytes)?
         };
+        // The golden check of the one-pass writer (C5b): every JSON answer is byte for byte what
+        // writing its value tree gives (keys in byte order, compact, the same escapes).
+        if !bytes.is_empty() && serde_json::to_vec(&body)? != bytes {
+            return Err(format!(
+                "the answer is not written as its value tree writes: {}",
+                String::from_utf8_lossy(&bytes)
+            )
+            .into());
+        }
+        // No answer is written longer than zn-sql counted it for the byte budget and the answer
+        // memory (`zn_server::records::undercounted`, counted across the test binary).
+        let under = zn_server::records::undercounted();
+        if under > 0 {
+            return Err(format!("{under} answers written longer than counted").into());
+        }
         Ok((status, headers, body))
     }
 
@@ -420,3 +444,61 @@ pub fn err(answer: &(StatusCode, Json)) -> (StatusCode, &str, Option<&str>) {
 
 pub mod jobs;
 pub mod shop;
+
+// ── renamed fields (C5b: answers counted under the names they are written with) ──
+
+/// A field of the fixture renamed after install: `(model, field, new name)`.
+pub type Rename<'a> = (&'a str, &'a str, &'a str);
+
+/// The fixture with `renames` applied, and the catalog that keeps each renamed field's column
+/// (its installed name), as a rename does.
+fn renamed(renames: &[Rename<'_>]) -> Result<(Vec<Manifest>, Catalog)> {
+    use zn_engine::physical::{FieldKey, ModelKey};
+    let mut manifests: Vec<Manifest> = serde_json::from_str(FIXTURE)?;
+    let mut catalog = Catalog::default();
+    for &(model, field, to) in renames {
+        let m = manifests
+            .iter_mut()
+            .find_map(|man| {
+                let module = man.module.name.clone();
+                man.models
+                    .iter_mut()
+                    .find(|m| m.id == model)
+                    .map(|m| (module, m))
+            })
+            .ok_or_else(|| format!("no model {model}"))?;
+        let (module, m) = m;
+        let stable = m.stable_id;
+        let f = m
+            .fields
+            .iter_mut()
+            .find(|f| f.name == field)
+            .ok_or_else(|| format!("no field {field}"))?;
+        to.clone_into(&mut f.name);
+        catalog.insert_column(
+            FieldKey {
+                model: ModelKey {
+                    module: module.clone(),
+                    stable_id: stable,
+                },
+                declared_by: module,
+                stable_id: f.stable_id,
+            },
+            zn_sql::Ident::new(field)?,
+        );
+    }
+    Ok((manifests, catalog))
+}
+
+impl Server {
+    /// [`Server::with_pool`] over the fixture with `renames` applied after install: each renamed
+    /// field keeps its column and is read and written under its new name.
+    pub async fn with_renamed(
+        tune: &(dyn Fn(&mut zn_sql::DbConfig) + Sync),
+        renames: &[Rename<'_>],
+    ) -> Result<Self> {
+        Self::build(Duration::from_secs(10), false, Some(tune), renames)
+            .await
+            .map(|(s, _)| s)
+    }
+}

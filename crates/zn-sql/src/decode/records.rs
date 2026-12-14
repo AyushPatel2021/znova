@@ -63,6 +63,12 @@ impl<'a> Reader<'a> {
 }
 
 fn array(raw: &[u8]) -> Result<Vec<Vec<Option<Value>>>, BoxError> {
+    elements(raw)?.into_iter().map(record).collect()
+}
+
+/// The bytes of each element of a `record[]` cell, in order, none decoded yet (a read cut to its
+/// answer budget decodes only the ones it keeps).
+pub(crate) fn elements(raw: &[u8]) -> Result<Vec<&[u8]>, BoxError> {
     let mut r = Reader(raw);
     let ndim = r.i32()?;
     let _has_nulls = r.i32()?;
@@ -75,28 +81,36 @@ fn array(raw: &[u8]) -> Result<Vec<Vec<Option<Value>>>, BoxError> {
     }
     let len = usize::try_from(r.i32()?).map_err(|_| "negative record array length")?;
     let _lower = r.i32()?;
-    let mut rows = Vec::with_capacity(len.min(4096));
+    let mut out = Vec::with_capacity(len.min(4096));
     for _ in 0..len {
-        let bytes = r.value()?.ok_or("a nested row is NULL")?;
-        rows.push(record(bytes)?);
+        out.push(r.value()?.ok_or("a nested row is NULL")?);
     }
     if !r.0.is_empty() {
         return Err("record array has trailing bytes".into());
     }
-    Ok(rows)
+    Ok(out)
 }
 
-fn record(raw: &[u8]) -> Result<Vec<Option<Value>>, BoxError> {
+/// One value of a record: its type and its bytes, `None` for NULL.
+pub(crate) type Field<'a> = (Type, Option<&'a [u8]>);
+
+/// One record's values, decoded.
+pub(crate) fn record(raw: &[u8]) -> Result<Vec<Option<Value>>, BoxError> {
+    fields(raw)?
+        .into_iter()
+        .map(|(ty, bytes)| bytes.map(|b| decode(&ty, b)).transpose())
+        .collect()
+}
+
+/// One record's values as their type and bytes (`None` for NULL), none decoded yet.
+pub(crate) fn fields(raw: &[u8]) -> Result<Vec<Field<'_>>, BoxError> {
     let mut r = Reader(raw);
     let n = usize::try_from(r.i32()?).map_err(|_| "negative record column count")?;
     let mut row = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         let oid = r.u32()?;
         let ty = Type::from_oid(oid).ok_or_else(|| format!("unsupported type oid {oid}"))?;
-        row.push(match r.value()? {
-            Some(bytes) => Some(decode(&ty, bytes)?),
-            None => None,
-        });
+        row.push((ty, r.value()?));
     }
     if !r.0.is_empty() {
         return Err("record has trailing bytes".into());

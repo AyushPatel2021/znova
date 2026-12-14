@@ -79,7 +79,9 @@ fn an_example_user_signs_in_and_reads_records() -> Result {
         assert_eq!(
             me,
             json!({ "tenant": s.acme.0, "user": 3, "roles": ["sales:manager"], "company": 1,
-                    "companies": [1], "tz": "Asia/Tokyo" })
+                    "companies": [1], "companies_count": 1, "companies_more": false,
+                    "companies_after": null,
+                    "tz": "Asia/Tokyo" })
         );
         // Mia manages users: she sets Alice's and Bob's passwords; the login comes from the record.
         for (id, who) in [(1, "alice"), (2, "bob")] {
@@ -385,7 +387,22 @@ async fn five_thousand_companies(inline: Option<usize>) -> Result {
         .map_err(|e| e.to_string())?;
     let (status, _, me) = call(&s, Method::GET, ME, Some(&alice), None).await?;
     assert_eq!(status, StatusCode::OK, "{me}");
-    assert_eq!(me["companies"].as_array().map(Vec::len), Some(5001));
+    // `/auth/me` lists the first 1,000 (`me_companies`) and says there are more; the rest are read
+    // through a search of the company model.
+    assert_eq!(me["companies"].as_array().map(Vec::len), Some(1_000));
+    assert_eq!(
+        (&me["companies_count"], &me["companies_more"]),
+        (&json!(5001), &json!(true))
+    );
+    // The keyset cursor for the rest is the last id listed, the highest of the page.
+    let listed: Vec<i64> = me["companies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Json::as_i64)
+        .collect();
+    assert!(listed.windows(2).all(|w| w[0] < w[1]), "lowest first");
+    assert_eq!(me["companies_after"].as_i64(), listed.last().copied());
     let count = |filter: Json| {
         let (s, alice) = (&s, alice.clone());
         async move {
@@ -422,4 +439,111 @@ async fn five_thousand_companies(inline: Option<usize>) -> Result {
 #[test]
 fn five_thousand_companies_bound_as_one_array_grant_the_same() -> Result {
     zn_sql::block_on(five_thousand_companies(Some(100_000)))?
+}
+
+/// A keyed write whose answer was lost is repeated with its key and replays; the replay tells the
+/// principal cache again, as the first attempt did, so a user changed meanwhile is read afresh at
+/// their next request rather than after the cache's time to live. Here the "meanwhile" is a change
+/// made behind the server's back (the first attempt's own notice is long past).
+#[test]
+fn a_replayed_write_to_the_principal_model_drops_the_cached_principal_again() -> Result {
+    zn_sql::block_on(async {
+        let (s, auth) = shop(true).await?;
+        let auth = auth.ok_or("no auth")?;
+        for (id, login, who) in [(3, "mia@example.org", "mia"), (2, "bob@example.org", "bob")] {
+            auth.set_password(s.acme, id, login, &secret(who), false)
+                .await?;
+        }
+        let mia = sign_in(&s, "mia@example.org", "mia")
+            .await?
+            .map_err(|e| e.to_string())?;
+        let bob = sign_in(&s, "bob@example.org", "bob")
+            .await?
+            .map_err(|e| e.to_string())?;
+        let zone = |cookie: &str| {
+            let (s, cookie) = (&s, cookie.to_owned());
+            async move {
+                let (_, _, me) = call(s, Method::GET, ME, Some(&cookie), None).await?;
+                Ok::<_, Box<dyn std::error::Error>>(me["tz"].clone())
+            }
+        };
+        let keyed = |method, path: String, key: &'static str, body: Json| {
+            let (s, mia) = (&s, mia.clone());
+            async move {
+                let mut req = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::HOST, ACME)
+                    .header("sec-fetch-site", "same-origin")
+                    .header(header::COOKIE, mia)
+                    .header("idempotency-key", key)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))?;
+                let addr: SocketAddr = "192.0.2.10:50000".parse()?;
+                req.extensions_mut().insert(ConnectInfo(addr));
+                let (status, headers, body) = s.send(req).await?;
+                let again = headers
+                    .get("idempotent-replayed")
+                    .is_some_and(|v| v == "true");
+                Ok::<_, Box<dyn std::error::Error>>((status, again, body))
+            }
+        };
+        // An update: first attempt, then Bob's zone is cached, then changed behind the server's
+        // back; the replay drops the cache, so Bob's next request reads the change at once.
+        let (_, _, record) = call(&s, Method::GET, &format!("{USER}/2"), Some(&mia), None).await?;
+        let patch =
+            json!({ "version": record["record"]["version"], "values": { "tz": "Asia/Tokyo" } });
+        let (status, again, body) = keyed(
+            Method::PATCH,
+            format!("{USER}/2"),
+            "key-zone-patch1",
+            patch.clone(),
+        )
+        .await?;
+        assert_eq!((status, again), (StatusCode::OK, false), "{body}");
+        assert_eq!(zone(&bob).await?, json!("Asia/Tokyo"));
+        s.owner("UPDATE base_user SET tz = 'Europe/Paris' WHERE id = 2")
+            .await?;
+        assert_eq!(
+            zone(&bob).await?,
+            json!("Asia/Tokyo"),
+            "still the cached one"
+        );
+        let (status, again, body) =
+            keyed(Method::PATCH, format!("{USER}/2"), "key-zone-patch1", patch).await?;
+        assert_eq!((status, again), (StatusCode::OK, true), "{body}");
+        assert_eq!(
+            zone(&bob).await?,
+            json!("Europe/Paris"),
+            "an update's replay"
+        );
+        // An action writing the user: the same.
+        let action = json!({ "args": { "user": 2, "tz": "Asia/Tokyo" } });
+        let action_path = "/api/v1/models/sales:order/actions/set_zone".to_owned();
+        let (status, again, body) = keyed(
+            Method::POST,
+            action_path.clone(),
+            "key-zone-action",
+            action.clone(),
+        )
+        .await?;
+        assert_eq!((status, again), (StatusCode::OK, false), "{body}");
+        assert_eq!(zone(&bob).await?, json!("Asia/Tokyo"));
+        s.owner("UPDATE base_user SET tz = 'Europe/Rome' WHERE id = 2")
+            .await?;
+        assert_eq!(
+            zone(&bob).await?,
+            json!("Asia/Tokyo"),
+            "still the cached one"
+        );
+        let (status, again, body) =
+            keyed(Method::POST, action_path, "key-zone-action", action).await?;
+        assert_eq!((status, again), (StatusCode::OK, true), "{body}");
+        assert_eq!(
+            zone(&bob).await?,
+            json!("Europe/Rome"),
+            "an action's replay"
+        );
+        Ok(())
+    })?
 }

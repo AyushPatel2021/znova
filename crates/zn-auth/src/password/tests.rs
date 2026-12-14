@@ -1,9 +1,11 @@
 use super::*;
 
 const GOOD: &str = "correct horse battery staple";
+const T: TenantId = TenantId(1);
 
 fn hasher() -> Hasher {
-    Hasher::new(HashParams::FLOOR, 2, Duration::from_secs(30)).expect("floor parameters are valid")
+    Hasher::new(HashParams::FLOOR, 2, 2, Duration::from_secs(30))
+        .expect("floor parameters are valid")
 }
 
 #[test]
@@ -45,7 +47,7 @@ fn params_below_the_floor_or_absurd_are_refused() {
         );
     }
     assert!(matches!(
-        Hasher::new(HashParams::FLOOR, 0, Duration::from_secs(1)),
+        Hasher::new(HashParams::FLOOR, 0, 1, Duration::from_secs(1)),
         Err(AuthError::Config("hash concurrency"))
     ));
 }
@@ -100,12 +102,12 @@ fn hash_verify_and_rehash() -> Result<(), AuthError> {
     zn_sql::block_on(async {
         let h = hasher();
         assert!(format!("{h:?}").contains("Hasher"));
-        let stored = h.hash(GOOD).await?;
+        let stored = h.hash(T, GOOD).await?;
         assert!(
             stored.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
             "{stored}"
         );
-        let ok = h.verify(GOOD, Some(&stored)).await?;
+        let ok = h.verify(T, GOOD, Some(&stored)).await?;
         assert_eq!(
             ok,
             Verdict {
@@ -113,7 +115,9 @@ fn hash_verify_and_rehash() -> Result<(), AuthError> {
                 rehash: false
             }
         );
-        let wrong = h.verify("not the password at all", Some(&stored)).await?;
+        let wrong = h
+            .verify(T, "not the password at all", Some(&stored))
+            .await?;
         assert_eq!(
             wrong,
             Verdict {
@@ -122,7 +126,7 @@ fn hash_verify_and_rehash() -> Result<(), AuthError> {
             }
         );
         // Unknown login: the dummy hash runs and never matches.
-        let unknown = h.verify(GOOD, None).await?;
+        let unknown = h.verify(T, GOOD, None).await?;
         assert_eq!(
             unknown,
             Verdict {
@@ -133,13 +137,13 @@ fn hash_verify_and_rehash() -> Result<(), AuthError> {
         // Longer than any accepted password: never matches, even when it is the stored one.
         let long = "x".repeat(MAX_CHARS + 1);
         let long_hash = hash_with(HashParams::FLOOR, &long)?;
-        assert!(!h.verify(&long, Some(&long_hash)).await?.matches);
+        assert!(!h.verify(T, &long, Some(&long_hash)).await?.matches);
         // A stored hash asking for more than the accepted maximum is refused before any work.
         for (from, to) in [("m=19456", "m=2000000"), ("t=2", "t=65"), ("p=1", "p=17")] {
             let tampered = stored.replace(from, to);
             assert!(
                 matches!(
-                    h.verify(GOOD, Some(&tampered)).await,
+                    h.verify(T, GOOD, Some(&tampered)).await,
                     Err(AuthError::Hash(_))
                 ),
                 "{tampered}"
@@ -147,7 +151,7 @@ fn hash_verify_and_rehash() -> Result<(), AuthError> {
         }
         // A garbage stored value is an error, not a mismatch.
         assert!(matches!(
-            h.verify(GOOD, Some("not a phc string")).await,
+            h.verify(T, GOOD, Some("not a phc string")).await,
             Err(AuthError::Hash(_))
         ));
 
@@ -159,10 +163,11 @@ fn hash_verify_and_rehash() -> Result<(), AuthError> {
                 parallelism: 1,
             },
             1,
+            1,
             Duration::from_secs(30),
         )?;
         assert_eq!(stronger.params().iterations, 3);
-        let v = stronger.verify(GOOD, Some(&stored)).await?;
+        let v = stronger.verify(T, GOOD, Some(&stored)).await?;
         assert_eq!(
             v,
             Verdict {
@@ -171,7 +176,7 @@ fn hash_verify_and_rehash() -> Result<(), AuthError> {
             }
         );
         let v = stronger
-            .verify("wrong password here", Some(&stored))
+            .verify(T, "wrong password here", Some(&stored))
             .await?;
         assert_eq!(
             v,
@@ -222,27 +227,102 @@ fn needs_rehash_reads_the_phc_string() -> Result<(), AuthError> {
 #[test]
 fn a_full_queue_answers_busy() -> Result<(), AuthError> {
     zn_sql::block_on(async {
-        let h = Hasher::new(HashParams::FLOOR, 1, Duration::from_millis(1))?;
-        // Hold the only slot.
-        let held = h.permits.clone().acquire_owned().await;
+        let h = Hasher::new(HashParams::FLOOR, 1, 1, Duration::from_millis(1))?;
+        // Another tenant holds the only slot: every slot is busy.
+        let held = h.permits.try_acquire(&TenantId(2), 1);
         assert!(held.is_ok());
-        assert!(matches!(h.hash(GOOD).await, Err(AuthError::Busy)));
-        assert!(matches!(h.verify(GOOD, None).await, Err(AuthError::Busy)));
+        assert!(matches!(h.hash(T, GOOD).await, Err(AuthError::Busy)));
+        assert!(matches!(
+            h.verify(T, GOOD, None).await,
+            Err(AuthError::Busy)
+        ));
+        assert!(matches!(h.admit(T).await, Err(AuthError::Busy)));
         drop(held);
-        assert!(h.hash(GOOD).await.is_ok());
-        // A closed semaphore is also busy, never a panic.
-        h.permits.close();
-        assert!(matches!(h.hash(GOOD).await, Err(AuthError::Busy)));
+        assert!(h.hash(T, GOOD).await.is_ok());
+        assert_eq!(h.admit(T).await, Ok(()));
+        assert_eq!(h.stats().in_use, 0, "admit gives its slot back at once");
         Ok(())
     })
     .map_err(AuthError::Database)?
 }
 
 #[test]
+fn a_tenant_at_its_share_waits_while_another_tenant_hashes() -> Result<(), AuthError> {
+    zn_sql::block_on(async {
+        // Four slots, a tenant at most two of them.
+        let h = Hasher::new(HashParams::FLOOR, 4, 2, Duration::from_millis(20))?;
+        // At the limit: tenant 1 holds its two.
+        let first = h.permits.try_acquire(&T, 1);
+        let second = h.permits.try_acquire(&T, 1);
+        assert!(first.is_ok() && second.is_ok());
+        // One above: refused with the tenant's own code, never a wait without bound.
+        assert!(matches!(
+            h.verify(T, GOOD, None).await,
+            Err(AuthError::TenantBusy)
+        ));
+        assert!(matches!(h.admit(T).await, Err(AuthError::TenantBusy)));
+        // A canary passphrase refused on the share never reaches the error or its Debug form.
+        let canary = "canary passphrase 5d1e9a7c";
+        let refused = h.verify(T, canary, None).await;
+        let shown = format!(
+            "{refused:?} {:?}",
+            refused.as_ref().map_err(ToString::to_string)
+        );
+        assert!(refused.is_err() && !shown.contains(canary), "{shown}");
+        // Nor does one that reached the hashing path and failed there (`ZN-A513`, a stored hash
+        // this crate cannot read).
+        let failed = h
+            .verify(TenantId(2), canary, Some("$argon2id$v=19$m=1,t=1,p=1$bad"))
+            .await;
+        let shown = format!(
+            "{failed:?} {:?}",
+            failed.as_ref().map_err(ToString::to_string)
+        );
+        assert!(
+            matches!(failed, Err(AuthError::Hash(_))) && !shown.contains(canary),
+            "{shown}"
+        );
+        // Tenant 2 still hashes while tenant 1 is at its share.
+        assert!(!h.verify(TenantId(2), GOOD, None).await?.matches);
+        let stats = h.stats();
+        assert_eq!(
+            (stats.total, stats.per_key, stats.in_use, stats.busy_key),
+            (4, 2, 2, 3),
+            "{stats:?}"
+        );
+        drop((first, second));
+        assert!(h.hash(T, GOOD).await.is_ok());
+        Ok(())
+    })
+    .map_err(AuthError::Database)?
+}
+
+#[test]
+fn the_share_per_tenant_is_checked() {
+    for (concurrency, per_tenant, ok) in [(2, 0, false), (2, 1, true), (2, 2, true), (2, 3, false)]
+    {
+        let built = Hasher::new(
+            HashParams::FLOOR,
+            concurrency,
+            per_tenant,
+            Duration::from_secs(1),
+        );
+        match built {
+            Ok(_) => assert!(ok, "{per_tenant}"),
+            Err(e) => {
+                assert!(!ok, "{per_tenant}");
+                assert_eq!(e, AuthError::Config("hash per tenant"));
+            }
+        }
+    }
+}
+
+#[test]
 fn a_panicking_task_is_an_error() {
     let result = zn_sql::block_on(async {
         let h = hasher();
-        h.run(|| -> Result<(), AuthError> { panic!("boom") }).await
+        h.run(T, || -> Result<(), AuthError> { panic!("boom") })
+            .await
     });
     assert!(matches!(result, Ok(Err(AuthError::Hash(_)))));
 }

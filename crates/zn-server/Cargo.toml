@@ -22,7 +22,19 @@ zn-install = { path = "../zn-install" }
 zn-logic = { path = "../zn-logic" }
 zn-runtime = { path = "../zn-runtime" }
 zn-jobs = { path = "../zn-jobs" }
+zn-obs = { path = "../zn-obs" }
+zn-fair = { path = "../zn-fair" }
+zn-egress = { path = "../zn-egress" }
 
 [dev-dependencies]
 zn-schema = { path = "../zn-schema" }
 zn-testkit = { path = "../zn-testkit" }
+
+# Instruction and allocation benches (tools/bench.py runs them under valgrind): `<bench> <iterations>`.
+[[bench]]
+name = "line"
+harness = false
+
+[[bench]]
+name = "layer"
+harness = false

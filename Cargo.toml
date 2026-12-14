@@ -12,6 +12,7 @@ members = [
   "crates/zn-jobs",
   "crates/zn-egress",
   "crates/zn-fair",
+  "crates/zn-obs",
 ]
 
 [workspace.package]
@@ -47,6 +48,8 @@ tokio-rustls = { version = "0.26.6", default-features = false }
 rustls-platform-verifier = { version = "0.7.1", default-features = false }
 # Test certificates for zn-egress's local TLS server (dev only).
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
+# The `Stream` trait only, to read a tokio-postgres `RowStream` row by row (zn-sql); already in the tree.
+futures-core = { version = "0.3.34", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

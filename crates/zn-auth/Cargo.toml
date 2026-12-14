@@ -16,6 +16,7 @@ getrandom = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
+zn-fair = { path = "../zn-fair" }
 zn-sql = { path = "../zn-sql" }
 
 [dev-dependencies]

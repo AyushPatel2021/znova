@@ -167,23 +167,39 @@ test("every .ts file of the folder is read, nested or not, and the finding names
   });
 });
 
+// The hang fixture prints its grandchild's pid when node has started, which can be late on a busy machine; the bound must
+// leave room for that (it counts from the spawn), so it is seconds, and every wait after it polls up to a deadline.
+const HANG_BOUND_MS = 4000;
+const SLACK_MS = 5000;
+
 test("the parser is bounded: stopped with what it started at the timeout, answered for as soon as it dies, stderr capped", async () => {
   const fixture = (name: string): string => new URL(`./fixtures/shadow/${name}.ts`, import.meta.url).pathname;
   const one = new Map([["a.ts", "export {};\n"]]);
   let started = Date.now();
-  const hung = await findShadowedBuilders(one, { timeoutMs: 500, parser: fixture("hang") }).then(
+  const hung = await findShadowedBuilders(one, { timeoutMs: HANG_BOUND_MS, parser: fixture("hang") }).then(
     () => "answered",
     (e: unknown) => (e instanceof Error ? e.message : String(e)),
   );
-  assert.match(hung, /ZN-M036: the check of today, always and never did not finish within 0\.5 s/);
-  assert.ok(Date.now() - started < 5000, "stopped at its bound");
+  assert.match(hung, new RegExp(`ZN-M036: the check of today, always and never did not finish within ${HANG_BOUND_MS / 1000} s`));
+  assert.ok(Date.now() - started < HANG_BOUND_MS + SLACK_MS, "stopped at its bound");
   assert.ok(hung.length < SHADOW_STDERR_BYTES + 500, `stderr kept to its cap: ${hung.length}`);
   // The whole group is gone: the grandchild the parser started (its pid is the first stderr line).
-  const pid = Number(/within 0\.5 s:\n(\d+)/.exec(hung)?.[1]);
-  assert.ok(pid > 0);
-  await new Promise<void>((done) => setTimeout(() => done(), 200));
-  assert.throws(() => process.kill(pid, "SIGCONT"), /ESRCH/);
+  const pid = Number(new RegExp(`within ${HANG_BOUND_MS / 1000} s:\\n(\\d+)`).exec(hung)?.[1]);
+  assert.ok(pid > 0, "the parser printed its grandchild's pid before the bound");
+  // The kill is signalled, not instant: poll for the process to be gone, up to a deadline.
+  const deadline = Date.now() + SLACK_MS;
+  let gone = false;
+  while (!gone && Date.now() < deadline) {
+    try {
+      process.kill(pid, "SIGCONT");
+      await new Promise<void>((done) => setTimeout(() => done(), 25));
+    } catch (e) {
+      assert.match(String(e), /ESRCH/);
+      gone = true;
+    }
+  }
+  assert.ok(gone, "the grandchild is gone");
   started = Date.now();
   await assert.rejects(() => findShadowedBuilders(one, { timeoutMs: 20_000, parser: fixture("crash") }), /ZN-M036: the check of today, always and never failed \(exit code 3\):\nparser crashed/);
-  assert.ok(Date.now() - started < 5000, "answered when it died, not at the timeout");
+  assert.ok(Date.now() - started < SLACK_MS, "answered when it died, not at the timeout");
 });

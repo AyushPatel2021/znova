@@ -39,6 +39,9 @@ mod related;
 pub mod schedule;
 mod values;
 mod write;
+// Appended: read answers written in one pass (C5b).
+mod json;
+pub use json::undercounted;
 
 // Appended: `Idempotency-Key` (request keys).
 pub mod key;

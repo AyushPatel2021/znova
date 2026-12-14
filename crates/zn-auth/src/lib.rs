@@ -61,7 +61,11 @@ pub trait PrincipalSource: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<Principal>, zn_sql::DbError>> + Send;
 }
 
-pub use config::{AuthConfig, PRINCIPAL_CACHE_TTL_MAX};
+pub use cache::CacheStats;
+pub use config::{
+    AuthConfig, PRINCIPAL_CACHE_BYTES, PRINCIPAL_CACHE_TENANT_BYTES,
+    PRINCIPAL_CACHE_TENANT_CAPACITY, PRINCIPAL_CACHE_TTL_MAX,
+};
 pub use error::{AuthError, LoginRule, PasswordRule};
 pub use limiter::{Limiter, Rate};
 pub use schema::{LOGIN_MAX_CHARS, framework_migrations};

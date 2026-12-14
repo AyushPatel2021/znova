@@ -40,6 +40,7 @@ znova/
   tools/code_map.py                                       ● generated code map (docs/generated/code-map.md)
   tools/base_data.py                                      ● regenerates modules/base/data/*.json
   tools/formula_vectors.py                                ● regenerates spec/vectors/formula.json (check_repo)
+  tools/bench.py  tools/bench-baselines.json              ● instruction and allocation gates (valgrind, CI perf job)
   .githooks/  .github/workflows/                          ● hooks; ci, nightly, release
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
 
@@ -64,11 +65,24 @@ znova/
                                   keyset cursors `next`/`after` and `more` (`records/cursor.rs`),
                                   one related list paged on its own (`records/related.rs`,
                                   `.../records/{id}/related/{field}`), paged groups
-                                  (`records/group.rs`); `tests/answers.rs`; `Idempotency-Key` on
+                                  (`records/group.rs`); `tests/answers.rs`;
+                                  answers written in one pass into bytes that own their
+                                  answer memory until freed (`records/json.rs`; decisions 3
+                                  "Bytes and memory in flight"), deferred values `null` and
+                                  listed in a `deferred` side table; `tests/memory.rs` (resident
+                                  memory of concurrent maximal answers, its own binary); `Idempotency-Key` on
                                   the four write routes (`records/key.rs`, the `ZN_IDEMPOTENCY_*`
                                   settings `Idempotency`, decisions 3 "Request keys") and per-row
                                   unique conflicts (`records/changes.rs` `conflicts`);
-                                  `tests/idempotency.rs`
+                                  `tests/idempotency.rs`;
+                                  `observe`: a `zn_obs` scope per request, HTTP metrics by route and
+                                  class, the request line, `zn-request-id` and `"request"` in error
+                                  answers (`tests/observe.rs`); `metrics`: the operator listener
+                                  (`ZN_METRICS_ADDR`, `GET /metrics`, bearer token, rate, one scrape
+                                  at a time) and every `stats()` read at scrape; `logging` also
+                                  `start` (JSON or text through the log queue) and `request`; benches
+                                  `line` (the request line) and `layer` (observation around a stub
+                                  router) for `tools/bench.py`
     zn-cli/                     ● `zn`: new, build, check, test, plan, migrate, tenant, serve (planned:
                                   docs, import, mcp; migration tests in `zn test`)
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities,
@@ -106,6 +120,12 @@ znova/
                                   `tests/formula.rs` (fixture `tests/common/formula.rs`);
                                   `budget` (the answer budget: `Read::cells` over `DbConfig::answer_cells`
                                   refused first in `Db::read` / `Tx::read`, `ZN-S332`, decisions 3);
+                                  answers read row by row within `DbConfig::answer_bytes` (`db/read.rs`:
+                                  `Sink`, `Decoder`, pages cut early, a first row fitted with
+                                  deferred values; `db/read/size.rs`: each row counted as the JSON
+                                  the server writes, keys, cursors and side tables included) and
+                                  the answer memory per pool, a tenant at most
+                                  half (`db/memory.rs`, `ZN-S335`), live in `tests/stream.rs`;
                                   `ddl/function.rs` (`DdlOp::Function`: framework functions, the
                                   reviewed definer list `DEFINERS`, `ZN-S389`/`ZN-S391`) and
                                   `DdlOp::CreatePartialIndex`; `across` (the cross-tenant listings
@@ -124,9 +144,11 @@ znova/
                                   row in one statement, `render/collisions.rs`), live in
                                   `tests/request_key.rs`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
-    zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`
+    zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`; the pool's caller deadline, abandoned-call skip and per-tenant queue share (`pool.rs` on `zn-fair`, scripted-engine tests in `pool/tests.rs`)
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the
-                                  round-trip budget tests (dev-dependency only)
+                                  round-trip budget tests, `fairness` (probes that assert their own
+                                  admission while another tenant floods a shared resource; times
+                                  nothing) (dev-dependency only)
     zn-install/                 ● module install/upgrade executor: modules from `ZN_MODULE_PATH`, bundle
                                   checks (SHA-256, trial load, exports), the schema plan applied once per
                                   database (`zn_schema_release`, `zn_flag`), per tenant role records,
@@ -170,16 +192,36 @@ znova/
                                   name; `Operator`: a deployment endpoint, may be private), redirects
                                   re-checked by hand, `Limits` (timeouts, body cap, content types),
                                   `connect_checked` for SMTP, logs by origin only; the only crate with
-                                  hyper's client, rustls and the DNS lookup (deny.toml, check_repo)
+                                  hyper's client, rustls and the DNS lookup (deny.toml, check_repo);
+                                  shared bounds from `settings.rs` (`Settings`): resolver slots with a
+                                  share per `Tenant` in `resolve.rs`, the failed-name cache in
+                                  `negative.rs`, requests per tenant and origin and body bytes in
+                                  flight in `budget.rs` (on `zn-fair`), the breaker per origin in
+                                  `breaker.rs`; operator blocked ranges in `ranges.rs`
+                                  (`with_blocked`); one `ZN-G821` for an unreachable public address;
+                                  `Egress::stats`
     zn-fair/                    ● the fair semaphore: `Fair` (a global bound with a cap per key, a key at
                                   its cap never holds up another key, `Share` released on drop, `grow`,
-                                  `Busy::Total|Key`, `stats`); job slots now, later answer memory, egress
-                                  and the hash pool (tokio only)
+                                  `Busy::Total|Key`, `stats`); job slots and egress's shares now, later
+                                  answer memory and the hash pool (tokio only)
+    zn-obs/                     ● observability, a leaf crate (tokio only; decisions 8 "Observability"):
+                                  `ids` (trace and span ids, strict `traceparent`), `context` (`scope`
+                                  of one unit of work with its ids, channel, route, tenant, user,
+                                  company and `Stats`; `snapshot`, `carry`), `db` (the hook zn-sql's
+                                  meter calls per request; process counters per channel), `registry`
+                                  (counters, gauges, histograms with closed label sets, `MAX_SERIES`,
+                                  `MAX_LABEL_VALUES`, `ZN-V902`), `source` (values read at scrape),
+                                  `text` (Prometheus text), `queue` (`LineQueue`, the bounded log
+                                  writer, `ZN-V904` notices), `process` (`/proc/self`); benches
+                                  `request` and `render` for `tools/bench.py`
     zn-auth/                    ● Principal, passwords (Argon2id), sessions, lockout per client network
                                   plus backstop, sign-in limiter, `zn_credential`/`zn_session`/
                                   `zn_login_failure` migrations, `http` (the only module with
-                                  axum: login/logout/me routes, `protect`, Fetch Metadata check); later
-                                  passkeys, OAuth 2.1 server, API keys
+                                  axum: login/logout/me routes, `protect`, Fetch Metadata check), the
+                                  principal cache (`cache.rs`: a shard per tenant, byte budgets; unit
+                                  tests in `cache/tests.rs`), the hash pool's per-tenant share on
+                                  `zn-fair` (`password.rs`; `tests/fairness.rs`); later passkeys,
+                                  OAuth 2.1 server, API keys
     zn-mail/  zn-files/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/  zn-ai/   ○
 
   packages/                     TypeScript

@@ -4,8 +4,8 @@
 use std::fmt;
 
 use crate::destination::Destination;
-use crate::error::{EgressError, RedirectProblem};
-use crate::request::{Body, HeaderValue, Method, header_names};
+use crate::error::{EgressError, RedirectProblem, RedirectRefusal};
+use crate::request::{Body, HeaderValue, Method, Redirects, header_names};
 use crate::target::Target;
 
 /// Header names dropped on a redirect to another origin even when the caller sent them as plain
@@ -24,6 +24,8 @@ pub(crate) struct Hop {
     pub(crate) method: Method,
     pub(crate) headers: Vec<(String, HeaderValue)>,
     pub(crate) body: Option<Body>,
+    /// The cross-origin redirects the caller allows; kept for every hop of the chain.
+    pub(crate) redirects: Redirects,
 }
 
 impl Hop {
@@ -32,7 +34,8 @@ impl Hop {
     ///
     /// 303, and 301 or 302 after a `POST`, continue as a body-less `GET` (a `HEAD` stays a `HEAD`);
     /// 307 and 308 repeat the method and body. Leaving the origin drops every sensitive header and
-    /// the credential headers.
+    /// the credential headers, and is refused (`ZN-G826`) when it would resend the body or leave an
+    /// operator endpoint, unless the request allows it.
     pub(crate) fn redirected(
         self,
         status: u16,
@@ -62,6 +65,18 @@ impl Hop {
         };
         let mut headers = self.headers;
         if next.origin != self.target.origin {
+            let refuse = |refusal| EgressError::RedirectRefused {
+                origin: origin.clone(),
+                refusal,
+            };
+            if matches!(self.destination, Destination::Operator(_))
+                && !self.redirects.leave_operator
+            {
+                return Err(refuse(RedirectRefusal::LeavesOperator));
+            }
+            if body.is_some() && !self.redirects.body_across_origins {
+                return Err(refuse(RedirectRefusal::BodyAcrossOrigins));
+            }
             headers.retain(|(name, value)| {
                 !value.is_sensitive() && !CREDENTIAL_HEADERS.contains(&name.as_str())
             });
@@ -73,6 +88,7 @@ impl Hop {
             method,
             headers,
             body,
+            redirects: self.redirects,
         })
     }
 }
@@ -86,6 +102,7 @@ impl fmt::Debug for Hop {
             .field("method", &self.method)
             .field("headers", &header_names(&self.headers))
             .field("body", &self.body)
+            .field("redirects", &self.redirects)
             .finish()
     }
 }
@@ -110,7 +127,16 @@ mod tests {
                 content_type: "application/json".to_owned(),
                 bytes: b"{}".to_vec(),
             }),
+            redirects: Redirects::default(),
         }
+    }
+
+    fn allowing(mut h: Hop, body_across_origins: bool, leave_operator: bool) -> Hop {
+        h.redirects = Redirects {
+            body_across_origins,
+            leave_operator,
+        };
+        h
     }
 
     fn names(h: &Hop) -> Vec<&str> {
@@ -140,11 +166,20 @@ mod tests {
 
     #[test]
     fn another_origin_drops_secrets_and_credentials() {
-        let h = hop("https://a.test/x", Method::Get, Destination::Public);
+        let h = allowing(
+            hop("https://a.test/x", Method::Get, Destination::Public),
+            true,
+            false,
+        );
         let next = h.redirected(307, Some(Ok("https://b.test/y"))).unwrap();
         assert_eq!(names(&next), ["accept"]);
+        assert!(next.redirects.body_across_origins, "kept for the next hop");
         // Another port is another origin too.
-        let h = hop("https://a.test/x", Method::Get, Destination::Public);
+        let h = allowing(
+            hop("https://a.test/x", Method::Get, Destination::Public),
+            true,
+            false,
+        );
         let next = h
             .redirected(308, Some(Ok("https://a.test:8443/y")))
             .unwrap();
@@ -193,9 +228,13 @@ mod tests {
             .redirected(302, Some(Ok("/b")))
             .unwrap();
         assert_eq!(next.destination.label(), "operator");
-        let next = hop("http://s3.internal:9000/a", Method::Get, op)
-            .redirected(302, Some(Ok("http://127.0.0.1/")))
-            .unwrap();
+        let next = allowing(
+            hop("http://s3.internal:9000/a", Method::Get, op),
+            true,
+            true,
+        )
+        .redirected(302, Some(Ok("http://127.0.0.1/")))
+        .unwrap();
         assert_eq!(next.destination.label(), "public");
         // The public destination then refuses plain HTTP before anything is resolved.
         assert_eq!(
@@ -224,5 +263,77 @@ mod tests {
             "{debug}"
         );
         assert!(debug.contains("len: 2"), "{debug}");
+    }
+
+    fn refusal(h: Hop, status: u16, location: &str) -> Option<RedirectRefusal> {
+        match h.redirected(status, Some(Ok(location))) {
+            Err(EgressError::RedirectRefused { origin, refusal }) => {
+                assert!(origin.starts_with("http"), "{origin}");
+                Some(refusal)
+            }
+            Err(other) => panic!("{other}"),
+            Ok(_) => None,
+        }
+    }
+
+    #[test]
+    fn a_body_never_follows_to_another_origin_unless_allowed() {
+        let public = |m| hop("https://a.test/x", m, Destination::Public);
+        let body = Some(RedirectRefusal::BodyAcrossOrigins);
+        for status in [307, 308] {
+            assert_eq!(
+                refusal(public(Method::Post), status, "https://b.test/"),
+                body
+            );
+            assert_eq!(refusal(public(Method::Post), status, "/same-origin"), None);
+            assert_eq!(
+                refusal(
+                    allowing(public(Method::Post), true, false),
+                    status,
+                    "https://b.test/"
+                ),
+                None
+            );
+            // Without a body there is nothing to resend.
+            let mut bare = public(Method::Get);
+            bare.body = None;
+            assert_eq!(refusal(bare, status, "https://b.test/"), None);
+        }
+        // 301 keeps a PUT's body: refused across origins too. 303 drops it: followed.
+        assert_eq!(refusal(public(Method::Put), 301, "https://b.test/"), body);
+        assert_eq!(refusal(public(Method::Put), 303, "https://b.test/"), None);
+        assert_eq!(refusal(public(Method::Post), 302, "https://b.test/"), None);
+    }
+
+    #[test]
+    fn an_operator_follows_no_redirect_off_its_origin_unless_allowed() {
+        let op = || Destination::Operator(Operator::new("http://s3.internal:9000").unwrap());
+        let get = || {
+            let mut h = hop("http://s3.internal:9000/a", Method::Get, op());
+            h.body = None;
+            h
+        };
+        let leaves = Some(RedirectRefusal::LeavesOperator);
+        assert_eq!(refusal(get(), 302, "https://cdn.test/a"), leaves);
+        assert_eq!(refusal(get(), 307, "http://s3.internal:9001/a"), leaves);
+        assert_eq!(refusal(get(), 302, "/b"), None);
+        assert_eq!(
+            refusal(allowing(get(), false, true), 302, "https://cdn.test/a"),
+            None
+        );
+        // Allowed to leave, a body still does not follow unless that is allowed too.
+        let post = || hop("http://s3.internal:9000/a", Method::Put, op());
+        assert_eq!(
+            refusal(allowing(post(), false, true), 307, "https://cdn.test/a"),
+            Some(RedirectRefusal::BodyAcrossOrigins)
+        );
+        assert_eq!(
+            refusal(allowing(post(), true, true), 307, "https://cdn.test/a"),
+            None
+        );
+        assert_eq!(
+            refusal(allowing(post(), true, false), 307, "https://cdn.test/a"),
+            leaves
+        );
     }
 }

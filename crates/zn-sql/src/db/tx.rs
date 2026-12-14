@@ -7,7 +7,8 @@ use tokio_postgres::Client;
 use tokio_postgres::error::{Severity, SqlState};
 
 use super::lane::{Pooled, Share};
-use super::{Leased, Opening, ReadRows, Row, execute, run, run_raw};
+use super::read::{Decoder, Fit, Sink};
+use super::{Leased, Opening, ReadRows, Row, execute, run, stream_raw};
 use crate::error::{DbError, RenderError};
 use crate::meter;
 use crate::query::{
@@ -343,18 +344,39 @@ impl Tx {
         self.count(q.tenant, render::delete_links(q)).await
     }
 
-    /// A [`Read`] inside the transaction (sees its own uncommitted writes).
+    /// A [`Read`] inside the transaction (sees its own uncommitted writes), within the pool's
+    /// answer budget like [`super::Db::read`]: the rows arrive one at a time, the page ends early
+    /// ([`ReadRows::cut`]) at the byte budget or when answer memory runs short (a grow never waits:
+    /// the transaction holds its locks meanwhile), and the answer holds its memory. A page cut
+    /// short leaves the rest of its rows to the connection, which reads and discards them before
+    /// the transaction's next statement.
     ///
     /// # Errors
-    /// As [`Tx::select`].
+    /// As [`Tx::select`]; `ZN-S335` when no answer memory comes, with nothing sent.
     pub async fn read(&self, q: &Read) -> Result<ReadRows, DbError> {
         crate::budget::check(q, self.lane.answer_cells)?;
         let client = self.client(q.root.tenant)?;
         let st = render::read(q)?;
+        let (bytes, held, wait, tenant_bytes) = match &self.lane.answers {
+            Some(a) => (
+                a.bytes,
+                Some(a.memory.first(q.root.tenant).await?),
+                std::time::Duration::ZERO,
+                a.memory.tenant_bytes(),
+            ),
+            None => (u64::MAX, None, std::time::Duration::ZERO, u64::MAX),
+        };
+        let mut sink = Sink::new(Decoder::new(q, bytes, Fit::Page), held, wait, tenant_bytes);
         let guard = Pending::arm(&self.failed);
-        let r = self.lane.seen(ended(run_raw(client, &st).await));
+        let r = match stream_raw(client, &st).await {
+            Ok((rows, _sent)) => sink.read(rows).await.map_err(DbError::from),
+            Err(e) => Err(e),
+        };
+        let r = self.lane.seen(ended(r));
         guard.settle(r.is_ok());
-        super::read::decode(q, &r?)
+        let cut = r?;
+        let (decoder, memory) = sink.finish();
+        decoder.finish(cut, memory)
     }
 
     /// A [`Select`] that locks the rows it returns until the transaction ends

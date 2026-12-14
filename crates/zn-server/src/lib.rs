@@ -29,7 +29,9 @@ pub mod health;
 pub mod jobs;
 pub mod local;
 pub mod logging;
+pub mod metrics;
 pub mod migrate;
+pub mod observe;
 pub mod principal;
 pub mod records;
 pub mod startup;
@@ -62,19 +64,41 @@ use crate::state::AppState;
 
 /// The application: health checks, and the record API under `/api/v1` behind the tenant layer and
 /// whatever `protect` adds (the auth layer and its routes). `protect` receives the API router with
-/// its state applied; without an auth layer every API request is `401`.
+/// its state applied; without an auth layer every API request is `401`. Requests are observed with
+/// the default [`observe::Settings`].
 pub fn app(
     state: AppState,
     deadline: Duration,
     body_limit: usize,
     protect: impl FnOnce(Router) -> Router,
 ) -> Router {
+    app_with(
+        state,
+        deadline,
+        body_limit,
+        observe::Settings::default(),
+        protect,
+    )
+}
+
+/// [`app`] with the request observation `settings` ([`observe`]): its layer outermost, so a request
+/// cut by the deadline is seen with its answer; the route named once matched, the tenant once the
+/// tenant layer resolved it (also for a held tenant), the user behind the auth layer.
+pub fn app_with(
+    state: AppState,
+    deadline: Duration,
+    body_limit: usize,
+    settings: observe::Settings,
+    protect: impl FnOnce(Router) -> Router,
+) -> Router {
     let api = protect(
         records::routes()
             .route_layer(from_fn(route_span))
+            .route_layer(from_fn(observe::principal))
             .with_state(state.clone()),
     )
     .layer(from_fn_with_state(state.clone(), admission::layer))
+    .layer(from_fn(observe::tenant))
     .layer(from_fn_with_state(state.clone(), tenant::layer))
     .layer(from_fn(client_ip));
     Router::new()
@@ -83,10 +107,12 @@ pub fn app(
         .with_state(state)
         .nest("/api/v1", api)
         .route_layer(from_fn(records::key::other_routes))
+        .route_layer(from_fn(observe::route))
         .fallback(harden::no_route)
         .method_not_allowed_fallback(harden::no_method)
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(from_fn_with_state(deadline, harden::layer))
+        .layer(from_fn_with_state(settings, observe::layer))
 }
 
 /// A startup failure, with a stable code.
@@ -242,6 +268,14 @@ async fn shutdown_signal() {
 /// # Errors
 /// [`StartError`] when startup fails or serving stops with an error.
 pub async fn serve(config: Config) -> Result<(), StartError> {
+    // Read first, so a missing or bad token file refuses to start before any work.
+    let token = config
+        .observe
+        .metrics_token_file
+        .as_deref()
+        .map(metrics::Token::read)
+        .transpose()
+        .map_err(StartError::Config)?;
     let lists = vec![
         migrate::control(&config.control_role).map_err(StartError::Migrate)?,
         zn_auth::framework_migrations(&config.app_role)
@@ -286,7 +320,8 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     startup::check_pool(&install_db, &config.app_role).await?;
     let installed = startup::install(&config, &control, &install_db).await?;
     drop(install_db);
-    let (registry, runtime) = compile_logic(installed.registry, installed.bundles).await?;
+    let (registry, runtime) =
+        compile_logic(config.logic, installed.registry, installed.bundles).await?;
     let state = AppState::with_logic(
         db.clone(),
         control,
@@ -298,7 +333,7 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     // Before anything reads it: the defaults would be fixed by the first request otherwise.
     state.set_reads(config.reads);
     state.set_idempotency(config.idempotency);
-    let auth_config = AuthConfig::default();
+    let auth_config = config.auth.clone();
     // Built before the listener binds, so a worker that cannot start (`ZN-H440`) refuses to serve.
     let worker = if config.jobs {
         Some(job_worker(&config, &state, auth_config.clone()).await?)
@@ -310,10 +345,11 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     // service holding the reader): a cycle that lives exactly as long as the process.
     if let Some(source) = principal::Principals::new(state.clone()) {
         let auth = Auth::new(db, source, auth_config);
-        listen(config, state, auth, worker).await
+        listen(config, state, auth, worker, token).await
     } else {
         tracing::warn!("no installed module declares a principal: nobody can sign in");
-        listen(config, state, Auth::new(db, NoUsers, auth_config), worker).await
+        let auth = Auth::new(db, NoUsers, auth_config);
+        listen(config, state, auth, worker, token).await
     }
 }
 
@@ -345,11 +381,12 @@ async fn job_worker(
 
 /// Compiles every installed module's logic once, off the async reactor.
 async fn compile_logic(
+    pool: zn_runtime::PoolConfig,
     registry: Registry,
     bundles: std::collections::HashMap<String, String>,
 ) -> Result<(Registry, std::sync::Arc<zn_logic::Runtime>), StartError> {
     tokio::task::spawn_blocking(move || {
-        zn_logic::Runtime::new(zn_runtime::PoolConfig::default(), &registry, &bundles)
+        zn_logic::Runtime::new(pool, &registry, &bundles)
             .map(|r| (registry, std::sync::Arc::new(r)))
             .map_err(|e| StartError::Logic(e.to_string()))
     })
@@ -357,25 +394,46 @@ async fn compile_logic(
     .map_err(|e| StartError::Logic(e.to_string()))?
 }
 
-/// Serves `state` behind `auth`, with `worker` beside it, until a shutdown signal.
+/// Serves `state` behind `auth`, with `worker` beside it, until a shutdown signal; the operator
+/// listener beside them when `ZN_METRICS_ADDR` is set, behind `token`.
 async fn listen<S: PrincipalSource>(
     config: Config,
     state: AppState,
     auth: Result<Auth<S>, AuthError>,
     worker: Option<zn_jobs::Worker>,
+    token: Option<metrics::Token>,
 ) -> Result<(), StartError> {
     let auth = auth.map_err(StartError::Auth)?;
     state.set_passwords(std::sync::Arc::new(auth.clone()));
-    let router = app(
+    let router = app_with(
         state.clone(),
         config.request_timeout,
         config.body_limit,
+        config.observe.settings(),
         with_auth(&auth),
     );
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|e| StartError::Serve(format!("{}: {e}", config.listen)))?;
     tracing::info!(listen = %config.listen, "serving");
+    let operator = match config.observe.metrics {
+        Some(addr) => Some(
+            operator(
+                addr,
+                metrics::Metrics::new(
+                    {
+                        let mut sources = metrics::sources(&state, worker.as_ref());
+                        sources.push(Box::new(metrics::Signin(auth.clone())));
+                        sources
+                    },
+                    token,
+                    config.observe.metrics_limits,
+                ),
+            )
+            .await?,
+        ),
+        None => None,
+    };
     // Started only once nothing can fail before serving, so every exit below aborts it.
     let watch = startup::watch_sessions(state.clone(), startup::SESSION_PROBE_EVERY);
     // One shutdown for both: the signal ends serving and the worker; serving failing ends the worker
@@ -393,6 +451,9 @@ async fn listen<S: PrincipalSource>(
     .await
     .map_err(|e| StartError::Serve(e.to_string()));
     watch.abort();
+    if let Some(operator) = operator {
+        operator.abort();
+    }
     if let Some(worker) = worker
         && let Err(e) = worker.await
     {
@@ -442,4 +503,21 @@ impl PrincipalSource for NoUsers {
     ) -> impl Future<Output = Result<Option<Principal>, DbError>> + Send {
         std::future::ready(Ok(None))
     }
+}
+
+/// Binds the operator listener on `addr` and serves `metrics` there until aborted.
+async fn operator(
+    addr: SocketAddr,
+    metrics: metrics::Metrics,
+) -> Result<tokio::task::JoinHandle<()>, StartError> {
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| StartError::Serve(format!("ZN_METRICS_ADDR {addr}: {e}")))?;
+    tracing::info!(metrics = %addr, "serving metrics");
+    let router = metrics::router(std::sync::Arc::new(metrics));
+    Ok(tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, router).await {
+            tracing::error!(error = %e, "the metrics listener stopped");
+        }
+    }))
 }

@@ -22,11 +22,19 @@ pub enum LogicCode {
     Input,
     /// `ZN-L608 logic.unavailable`: the runtime pool is shut down or a worker thread is gone.
     Unavailable,
+    /// `ZN-L609 logic.expired`: the call's deadline passed while it waited in its engine thread's
+    /// queue; it never ran.
+    Expired,
+    /// `ZN-L610 logic.tenant_busy`: the tenant's calls queued on this engine thread are at their cap
+    /// ([`crate::PoolConfig::queue_per_tenant`]); refused at once, other tenants' calls still queue.
+    TenantBusy,
+    /// `ZN-L611 logic.late`: the call's deadline had already passed when it was submitted.
+    Late,
 }
 
 impl LogicCode {
     /// Every code, in numbering order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 11] = [
         Self::Timeout,
         Self::Memory,
         Self::Error,
@@ -35,6 +43,9 @@ impl LogicCode {
         Self::Load,
         Self::Input,
         Self::Unavailable,
+        Self::Expired,
+        Self::TenantBusy,
+        Self::Late,
     ];
 
     /// The stable `ZN-L6xx` code.
@@ -49,6 +60,9 @@ impl LogicCode {
             Self::Load => "ZN-L606",
             Self::Input => "ZN-L607",
             Self::Unavailable => "ZN-L608",
+            Self::Expired => "ZN-L609",
+            Self::TenantBusy => "ZN-L610",
+            Self::Late => "ZN-L611",
         }
     }
 
@@ -64,6 +78,9 @@ impl LogicCode {
             Self::Load => "logic.load",
             Self::Input => "logic.input",
             Self::Unavailable => "logic.unavailable",
+            Self::Expired => "logic.expired",
+            Self::TenantBusy => "logic.tenant_busy",
+            Self::Late => "logic.late",
         }
     }
 }

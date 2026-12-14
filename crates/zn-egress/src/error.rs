@@ -41,6 +41,67 @@ pub enum RedirectProblem {
     BadLocation,
 }
 
+/// Which bound of a shared budget refused (`ZN-G822`, `ZN-G823`, `ZN-G824`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bound {
+    /// The whole process's bound: every slot, permit or byte was in use for the whole wait.
+    Total,
+    /// The tenant's share (or the operator's, for a call without a tenant).
+    Tenant,
+    /// The destination origin's share.
+    Origin,
+    /// The tenant's (or the operator's) share of one destination origin.
+    TenantOrigin,
+}
+
+impl Bound {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Total => "every slot is in use",
+            Self::Tenant => "the tenant's share is in use",
+            Self::Origin => "the destination's share is in use",
+            Self::TenantOrigin => "the tenant's share of the destination is in use",
+        }
+    }
+}
+
+/// Why a redirect to another origin is not followed (`ZN-G826`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedirectRefusal {
+    /// A 307 or 308 would resend the body to another origin
+    /// ([`Request::resend_body_across_origins`](crate::Request::resend_body_across_origins) allows
+    /// it).
+    BodyAcrossOrigins,
+    /// An operator request would leave its endpoint's origin
+    /// ([`Request::leave_operator_on_redirect`](crate::Request::leave_operator_on_redirect) allows
+    /// it).
+    LeavesOperator,
+}
+
+/// Why an operator blocked range is refused (`ZN-G827`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CidrProblem {
+    /// Not `address/prefix` with an IPv4 or IPv6 address and a decimal prefix length.
+    Syntax,
+    /// The prefix length is above 32 (IPv4) or 128 (IPv6).
+    Prefix,
+    /// The address has bits set past the prefix (`10.0.0.1/8`): the range is ambiguous.
+    HostBits,
+    /// More ranges than [`MAX_BLOCKED`](crate::ranges::MAX_BLOCKED).
+    TooMany,
+}
+
+impl CidrProblem {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Syntax => "not address/prefix",
+            Self::Prefix => "a prefix longer than the address",
+            Self::HostBits => "bits set past the prefix",
+            Self::TooMany => "more ranges than the limit of 1024",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EgressError {
@@ -54,7 +115,7 @@ pub enum EgressError {
     /// `ZN-G803`: the host is, or resolves to, an address in a blocked range; nothing was sent.
     Blocked {
         host: String,
-        cidr: &'static str,
+        cidr: String,
         why: &'static str,
     },
     /// `ZN-G804`: the name did not resolve, or resolved to no address.
@@ -99,6 +160,25 @@ pub enum EgressError {
     /// `ZN-G820`: TLS could not be set up: no usable system root certificates, or an invalid operator
     /// CA certificate.
     TlsSetup(String),
+    /// `ZN-G821`: a public destination cannot be reached. One code and one text, without the host,
+    /// for a blocked, unresolvable, refusing or silent address, so the answer tells a tenant nothing
+    /// about the operator's network; the cause is in the operator's warn log only.
+    Unreachable,
+    /// `ZN-G822`: no resolver slot came free within the short wait.
+    ResolverBusy { bound: Bound },
+    /// `ZN-G823`: the response body's bytes did not fit the in-flight byte budget within the wait.
+    BodyBudget { bound: Bound },
+    /// `ZN-G824`: too many requests in flight, for the process, the tenant or the origin.
+    Concurrency { bound: Bound },
+    /// `ZN-G825`: the origin's circuit breaker is open after repeated connection failures.
+    BreakerOpen { origin: String },
+    /// `ZN-G826`: a redirect to another origin that the request did not allow.
+    RedirectRefused {
+        origin: String,
+        refusal: RedirectRefusal,
+    },
+    /// `ZN-G827`: an operator blocked range is invalid (`index` counts from 0).
+    InvalidCidr { index: usize, problem: CidrProblem },
 }
 
 impl EgressError {
@@ -125,6 +205,13 @@ impl EgressError {
             Self::OutsideOperator { .. } => "ZN-G818",
             Self::Limits(_) => "ZN-G819",
             Self::TlsSetup(_) => "ZN-G820",
+            Self::Unreachable => "ZN-G821",
+            Self::ResolverBusy { .. } => "ZN-G822",
+            Self::BodyBudget { .. } => "ZN-G823",
+            Self::Concurrency { .. } => "ZN-G824",
+            Self::BreakerOpen { .. } => "ZN-G825",
+            Self::RedirectRefused { .. } => "ZN-G826",
+            Self::InvalidCidr { .. } => "ZN-G827",
         }
     }
 
@@ -143,6 +230,7 @@ impl EgressError {
                 | Self::OutsideOperator { .. }
                 | Self::Limits(_)
                 | Self::TlsSetup(_)
+                | Self::InvalidCidr { .. }
         )
     }
 
@@ -202,6 +290,35 @@ impl EgressError {
             }
             Self::Limits(what) => format!("egress limit out of range: {what}"),
             Self::TlsSetup(detail) => format!("TLS setup failed: {detail}"),
+            Self::Unreachable => "this address cannot be reached".to_owned(),
+            Self::ResolverBusy { bound } => {
+                format!("no name lookup slot came free in time: {}", bound.text())
+            }
+            Self::BodyBudget { bound } => format!(
+                "the response body does not fit the bytes in flight in time: {}",
+                bound.text()
+            ),
+            Self::Concurrency { bound } => {
+                format!("too many outbound requests in flight: {}", bound.text())
+            }
+            Self::BreakerOpen { origin } => format!(
+                "calls to {origin} are paused after repeated connection failures; retry later"
+            ),
+            Self::RedirectRefused { origin, refusal } => match refusal {
+                RedirectRefusal::BodyAcrossOrigins => format!(
+                    "{origin} redirected to another origin with the body; the request does not \
+                     allow resending it"
+                ),
+                RedirectRefusal::LeavesOperator => format!(
+                    "{origin} redirected off the operator endpoint; the request does not allow it"
+                ),
+            },
+            Self::InvalidCidr { index, problem } => {
+                format!(
+                    "operator blocked range {index} is invalid: {}",
+                    problem.text()
+                )
+            }
         }
     }
 }
@@ -214,13 +331,40 @@ impl fmt::Display for EgressError {
 
 impl std::error::Error for EgressError {}
 
+impl EgressError {
+    /// True when a shared budget or a breaker refused: the destination may be fine and the same
+    /// request can succeed later (a job finishes it later rather than spending an attempt).
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::ResolverBusy { .. }
+                | Self::BodyBudget { .. }
+                | Self::Concurrency { .. }
+                | Self::BreakerOpen { .. }
+        )
+    }
+
+    /// True for the errors a public destination answers as [`EgressError::Unreachable`]: blocked,
+    /// unresolvable, refused and timed out (E1: the difference would map the operator's network).
+    pub(crate) fn hidden_from_public(&self) -> bool {
+        matches!(
+            self,
+            Self::Blocked { .. }
+                | Self::Resolve { .. }
+                | Self::Connect { .. }
+                | Self::ConnectTimeout { .. }
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn all() -> Vec<EgressError> {
         let origin = || "https://a.test:443".to_owned();
-        vec![
+        let mut errors = vec![
             EgressError::InvalidUrl(UrlProblem::Unparsable),
             EgressError::InvalidUrl(UrlProblem::UserInfo),
             EgressError::InvalidUrl(UrlProblem::Host),
@@ -232,7 +376,7 @@ mod tests {
             },
             EgressError::Blocked {
                 host: "a.test".to_owned(),
-                cidr: "10.0.0.0/8",
+                cidr: "10.0.0.0/8".to_owned(),
                 why: "private network",
             },
             EgressError::Resolve {
@@ -295,6 +439,50 @@ mod tests {
             },
             EgressError::Limits("total"),
             EgressError::TlsSetup("no roots".to_owned()),
+        ];
+        errors.extend(gates());
+        errors
+    }
+
+    /// The errors of the shared bounds, redirects and operator ranges (audit2 E1-E4, E6).
+    fn gates() -> Vec<EgressError> {
+        let origin = || "https://a.test:443".to_owned();
+        vec![
+            EgressError::Unreachable,
+            EgressError::ResolverBusy {
+                bound: Bound::Total,
+            },
+            EgressError::BodyBudget {
+                bound: Bound::Tenant,
+            },
+            EgressError::Concurrency {
+                bound: Bound::Origin,
+            },
+            EgressError::BreakerOpen { origin: origin() },
+            EgressError::RedirectRefused {
+                origin: origin(),
+                refusal: RedirectRefusal::BodyAcrossOrigins,
+            },
+            EgressError::RedirectRefused {
+                origin: origin(),
+                refusal: RedirectRefusal::LeavesOperator,
+            },
+            EgressError::InvalidCidr {
+                index: 0,
+                problem: CidrProblem::Syntax,
+            },
+            EgressError::InvalidCidr {
+                index: 1,
+                problem: CidrProblem::Prefix,
+            },
+            EgressError::InvalidCidr {
+                index: 2,
+                problem: CidrProblem::HostBits,
+            },
+            EgressError::InvalidCidr {
+                index: 1024,
+                problem: CidrProblem::TooMany,
+            },
         ]
     }
 
@@ -309,7 +497,7 @@ mod tests {
             codes.push(e.code());
         }
         codes.dedup();
-        assert_eq!(codes.len(), 20, "one code per variant");
+        assert_eq!(codes.len(), 27, "one code per variant");
     }
 
     #[test]
@@ -323,8 +511,59 @@ mod tests {
             refusals,
             [
                 "ZN-G801", "ZN-G801", "ZN-G801", "ZN-G801", "ZN-G801", "ZN-G802", "ZN-G803",
-                "ZN-G808", "ZN-G809", "ZN-G810", "ZN-G818", "ZN-G819", "ZN-G820"
+                "ZN-G808", "ZN-G809", "ZN-G810", "ZN-G818", "ZN-G819", "ZN-G820", "ZN-G827",
+                "ZN-G827", "ZN-G827", "ZN-G827"
             ]
         );
+    }
+
+    #[test]
+    fn busy_and_hidden_from_public() {
+        let codes = |f: fn(&EgressError) -> bool| -> Vec<&'static str> {
+            let mut c: Vec<_> = all()
+                .iter()
+                .filter(|e| f(e))
+                .map(EgressError::code)
+                .collect();
+            c.dedup();
+            c
+        };
+        assert_eq!(
+            codes(EgressError::is_busy),
+            ["ZN-G822", "ZN-G823", "ZN-G824", "ZN-G825"]
+        );
+        assert_eq!(
+            codes(EgressError::hidden_from_public),
+            ["ZN-G803", "ZN-G804", "ZN-G805", "ZN-G806"]
+        );
+    }
+
+    #[test]
+    fn the_public_text_names_nothing() {
+        assert_eq!(
+            EgressError::Unreachable.to_string(),
+            "ZN-G821: this address cannot be reached"
+        );
+        let texts: Vec<_> = all()
+            .iter()
+            .filter(|e| e.code() >= "ZN-G821")
+            .map(ToString::to_string)
+            .collect();
+        for text in &texts {
+            assert!(
+                !text.contains("a.test") || text.contains("https://a.test:443"),
+                "{text}"
+            );
+        }
+        assert!(texts.iter().any(|t| t.contains("tenant's share")));
+        assert!(texts.iter().any(|t| t.contains("destination's share")));
+        assert!(texts.iter().any(|t| t.contains("every slot")));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("off the operator endpoint"))
+        );
+        assert!(texts.iter().any(|t| t.contains("bits set past the prefix")));
+        assert!(texts.iter().any(|t| t.contains("limit of 1024")));
     }
 }

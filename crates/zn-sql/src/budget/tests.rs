@@ -54,6 +54,7 @@ fn read(columns: usize, refs: usize, limit: Option<u32>) -> Read {
         refs: (0..refs).map(|i| join("t0", &format!("r{i}"))).collect(),
         nested: vec![],
         count: None,
+        names: crate::query::Names::default(),
     }
 }
 

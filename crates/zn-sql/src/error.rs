@@ -180,6 +180,11 @@ pub enum DbError {
     /// `ZN-S334`: a [`crate::query::Lock`] asks a `cap` above the pool's
     /// [`crate::DbConfig::lock_cap`]; refused before anything is sent.
     LockCapSetting { asked: u32, max: u32 },
+    /// `ZN-S335`: a read could not get the answer memory it needed within its wait
+    /// ([`crate::DbConfig::answer_memory`]): before it was sent (nothing sent), or for its first row.
+    /// `tenant_share` when the tenant held its half, else every permit was in use. Busy, not too
+    /// big: retry shortly.
+    AnswerMemory { tenant_share: bool, waited_ms: u64 },
 }
 
 impl DbError {
@@ -203,6 +208,7 @@ impl DbError {
             Self::Wave(_) => "ZN-S316",
             Self::Verdict { .. } => "ZN-S330",
             Self::LockCap { .. } | Self::LockCapSetting { .. } => "ZN-S334",
+            Self::AnswerMemory { .. } => "ZN-S335",
         }
     }
 
@@ -224,7 +230,9 @@ impl DbError {
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::Busy { .. } | Self::ReadLocked { .. } => Some(Duration::from_secs(1)),
+            Self::Busy { .. } | Self::ReadLocked { .. } | Self::AnswerMemory { .. } => {
+                Some(Duration::from_secs(1))
+            }
             _ => match self.sqlstate() {
                 Some(LOCK_NOT_AVAILABLE) => Some(Duration::from_secs(1)),
                 Some(QUERY_CANCELED) => Some(Duration::from_secs(2)),
@@ -317,6 +325,18 @@ impl fmt::Display for DbError {
             Self::LockCapSetting { asked, max } => write!(
                 f,
                 "a lock asks a cap of {asked} rows; this pool locks at most {max} (lock_cap)"
+            ),
+            Self::AnswerMemory {
+                tenant_share,
+                waited_ms,
+            } => write!(
+                f,
+                "no answer memory came within {waited_ms} ms ({}); retry shortly",
+                if *tenant_share {
+                    "the tenant holds its share"
+                } else {
+                    "every permit is in use"
+                }
             ),
         }
     }
@@ -652,5 +672,22 @@ mod tests {
         assert_eq!(all[1].sqlstate(), Some("ZNV01"));
         assert_eq!(RenderError::Guard("x").code(), "ZN-S317");
         assert!(RenderError::Guard("x").to_string().starts_with("ZN-S317"));
+    }
+
+    #[test]
+    fn answer_memory_busy_is_retried_shortly_and_names_its_bound() {
+        for (tenant_share, says) in [
+            (true, "the tenant holds its share"),
+            (false, "every permit is in use"),
+        ] {
+            let e = DbError::AnswerMemory {
+                tenant_share,
+                waited_ms: 1000,
+            };
+            assert_eq!(e.code(), "ZN-S335");
+            assert_eq!(e.retry_after(), Some(Duration::from_secs(1)));
+            let text = e.to_string();
+            assert!(text.starts_with("ZN-S335") && text.contains(says), "{text}");
+        }
     }
 }

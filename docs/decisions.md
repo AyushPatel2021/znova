@@ -141,6 +141,26 @@ As built in `zn-runtime` (2026-11-21):
   its call. The config is checked: `threads x max_per_thread x memory_bytes` must fit
   `memory_budget` (4 GiB by default), and the thread stack must be twice the engine's stack limit. Async
   callers use `Pool::submit` with a reply callback.
+- **Call deadlines and queue shares** (2026-12-12, audit 2.3 and 3.4): `Pool::submit` takes the
+  caller's deadline and a `Reply` that says when its caller has gone. A deadline already past is
+  refused at once (`logic.late`, `ZN-L611`); one tenant holds at most `queue_per_tenant`
+  (`ZN_LOGIC_QUEUE_PER_TENANT`, 256 of the 1,024 places) of a thread's queue, through a `zn_fair::Fair`
+  per thread tried without waiting, and one more is `logic.tenant_busy` (`ZN-L610`) at once while
+  other tenants' calls still queue. When the thread takes a call, a call whose caller is gone is
+  dropped unrun and unanswered, and one whose deadline passed is answered `logic.expired` (`ZN-L609`)
+  unrun: neither costs a runtime, so a saturated host never runs work nobody waits for. A call that
+  runs gets `min(its CPU limit, deadline - now)`. `zn_logic::Runtime` submits with the earlier of
+  `call_deadline` (`ZN_LOGIC_DEADLINE_MS`, 10 s) from now and the request's own deadline
+  (`zn_logic::runtime::within`, set by the server's hardening layer from `ZN_REQUEST_TIMEOUT_MS`), and
+  awaits the answer at most until then: a request's logic calls share its budget, and a call made after
+  it is `ZN-L611` at once (2026-12-13, rev61). Jobs and other paths outside a request keep
+  `call_deadline`. The blocking `Pool::call` waits at most the deadline plus `ANSWER_GRACE` (1 s). The
+  queue share bounds how many calls a tenant has queued on a thread, not their order: each thread's
+  queue is one bounded FIFO (1,024 places), so a tenant's calls wait behind every call queued before
+  them, at most the queue's length; order across tenants (least-loaded dispatch, a weighted pick) is
+  the later design below. `Pool::stats` counts ran,
+  abandoned, expired, late, tenant-busy and busy calls and the calls queued. Not here: least-loaded
+  dispatch and a runtime budget by use (audit 5.1), which need a measured design.
 - Measured on the development laptop under load (`cargo run -p zn-runtime --release --example bench`,
   ranges over runs at load average 3 to 6): runtime from bytecode 0.18-0.47 ms, idle runtime 103 KiB,
   first 10k-row batch on a cold runtime 1.2-2.6 ms, a no-op call through the bridge 1.4-3.7 us (the bare
@@ -803,8 +823,8 @@ only wake a worker sooner.
   capped" to the record API; replaces the refusals of 2026-12-04). Reason (owner, 2026-12-05): a list,
   search, relation or company set must work at any size, so a read answers a page and says how it
   goes on; only one answer's size is bounded, by the operator.
-  - Settings (operator, `zn_server::config::Config`): `ZN_ANSWER_CELLS` (250,000, 1,000 to 2,500,000 until answers stream, C5b: one answer is built
-    whole in memory;
+  - Settings (operator, `zn_server::config::Config`): `ZN_ANSWER_CELLS` (250,000, 1,000 to 2,500,000; answers now
+    stream within `ZN_ANSWER_BYTES` and `ZN_ANSWER_MEMORY`, so the ceiling may rise once measured;
     `zn_sql::DbConfig::answer_cells`, `Db::answer_cells`), `ZN_PAGE_MAX` (10,000, at most the
     renderer's `MAX_LIMIT`), `ZN_RELATED_PAGE_MAX` (1,000), `ZN_COMPANIES_INLINE` (1,000; section
     7.1), `ZN_CURSOR_MAX_BYTES` (65,536, 1,024 to 1,048,576: one `after` cursor, refused before it
@@ -895,8 +915,103 @@ only wake a worker sooner.
     its statements; a page cut to the budget and a page after a cursor are one statement, a bad cursor
     sends none. Counts: the capped count stops at 10,000 ("10,000+") and `count {exact: true}` is one
     `count(*)` with no cap, so an exact count is always reachable. The byte budget, streaming and
-    memory in flight are the dynamic part (C5b). H450-H459 are the answers-and-limits block (owner
-    question 6, the recommended default, accepted by the lead for now).
+    memory in flight are the dynamic part (C5b, below). H450-H459 are the answers-and-limits block
+    (owner question 6, the recommended default, accepted by the lead for now).
+  - **Bytes and memory in flight** (C5b, 2026-12-12). Every read (`Db::read`, `Db::read_list`,
+    `Db::groups`, `Tx::read`) is answered row by row from the driver's row stream (`RowStream`,
+    never collected first), each row counted as the JSON the server writes from it (re-review of
+    #67, `db/read/size.rs`): every value exactly as the record API writes it (an integer's digits,
+    a float's shortest text, a string with its quotes and escapes, a decimal, date or timestamp as
+    quoted text), with its key and punctuation (`"name":` and a comma, the key widths taken once per
+    read from the longer of each column's name and the name the server writes it under, carried in
+    `query::Read::names`: a field renamed since its column was created keeps its column, so its
+    key may be longer), every record's braces (nested and related rows too),
+    and, from bounds, what the answer adds around them: a related list's key, the `more` cursor of
+    a list that was cut and the page's `next` cursor (names at their longest, 63 bytes, the model
+    127; keys counted from the row; base64), a `refs` entry per reference, a `deferred` entry per
+    value left out, and the envelope with a `refs` key per join. A group counts `{"key":[],
+    "values":[]}`, its values and a `next` cursor holding all of them. The count is never below the
+    body: the server compares the two on every answer (`records/json.rs` `Out::body`, logged and
+    counted if ever above; every zn-server test fails on one). A `json` value not yet decoded is
+    counted by its wire text, which Postgres writes with spaces. A decimal is counted from its
+    header without decoding it: a money field is an unconstrained `numeric` (`zn-schema`
+    `column.rs`), as are sums and averages, so its text can be far longer than its wire bytes
+    (`1e-16000` is 10 bytes and 16,002 characters, Postgres allows 16,383 fraction digits and
+    131,072 integer digits); what a row's decimals decode to beyond their wire bytes is worked out
+    before decoding (`size::spread`), a row whose decimals alone pass the budget is never decoded
+    (but the first, which is fitted from its wire form, its large values deferred), and the rest
+    is charged to answer memory before decoding, so no decode spike goes uncharged.
+    The page's wire bytes (`Row::raw_size_bytes`, length words included) stay within the budget
+    too, so a page of small numbers under short names, whose JSON is smaller than its wire, is
+    still bounded in memory. A row whose wire bytes would pass the budget never decodes; one that
+    passes it as JSON is decoded, then left for the next page (never the first row):
+    - Bytes: a page whose rows would pass `ZN_ANSWER_BYTES` (`DbConfig::answer_bytes`, 16 MiB,
+      64 KiB to 1 GiB) ends before the row that would pass it (`ReadRows::cut`, `Groups::cut`),
+      and the record API answers `next` from the last row kept, as for a full page (a search, and
+      a read of ids even when its ids fit one page). The first row
+      always comes: when it alone is over the budget its related lists keep the largest equal
+      number of rows that fits (named in `more`), and then its largest values that are not sort
+      keys are left out (their own bytes reported, never their content); a page of one related
+      list (`Db::read_list`) keeps its first row and defers that row's values first, so its `next`
+      always moves on. Nothing is refused for its size (owner, data is never capped). Client
+      contract (review of #67): a deferred value reads `null` in its record and is named in a
+      top-level side table, `"deferred": {"<field>": {"<record id>": <bytes>}}`, present only when
+      a value was left out (search, read, `GET`, a page of one list, and a write's answer), so it is
+      never mistaken for a value inside a `json` field and a client writing the record back leaves
+      it out instead of sending a marker.
+      Deferred values get their own field read route next (substring chunks over keyset or a
+      server cursor, its own budget and rule 19 tests; then the marker gains an `href`): until
+      then a client reads such a value whole only by raising `ZN_ANSWER_BYTES`. The sort keys,
+      ids and joined displays are never deferred, so a row whose keys alone pass the budget is
+      answered over it.
+    - Memory: every read of a pool shares `ZN_ANSWER_MEMORY` (`DbConfig::answer_memory`, 256 MiB,
+      at least six times `ZN_ANSWER_BYTES`, at most 256 GiB) in 64 KiB permits of a `zn_fair::Fair`
+      keyed by tenant, a tenant at most half (`db/memory.rs`). The first permit is taken before the
+      statement is sent, waiting at most 1 s (`ANSWER_WAIT`), else `ZN-S335`, answered `503
+      ZN-H452` with `Retry-After: 1` and nothing sent. A row is charged its wire bytes (the wire
+      buffer) plus twice the larger of its wire bytes and its JSON (the decoded values, no larger
+      than their JSON text, and the written output) plus 64 bytes a value (`CELL`): before it is
+      decoded its JSON is not known and its wire bytes stand in (x 3, `FACTOR`); a first row is
+      charged at most the tenant's half (the driver has already buffered it, so it is never refused
+      for its size). Once decoded, the charge grows to its JSON (keys, cursors and side table
+      entries included, all counted in the row's size) and to the values inside its related lists,
+      so the memory held is never below the body written. A numeric value decodes to text about
+      twice its wire bytes and is written as much again, so a numeric row holds about five times
+      its wire bytes (wire plus 2 x 2 x wire), which the charge counts; a small integer under a
+      30-character name is about five times its wire bytes as JSON, also counted. The largest
+      answer stays within 3 x `ZN_ANSWER_BYTES` (its JSON and its wire bytes are each at most the
+      budget), so the floor of six times keeps a tenant's half holding one. A
+      range read on a leased scanner waits up to 1 s for each grow; a point read on a shared reader
+      and a `Tx::read` never wait (pipelined neighbours must not stall behind it; a transaction
+      holds its locks meanwhile). A grow refused after the first row ends the page there (`next`),
+      so memory pressure gives smaller pages, never a refusal once rows came. Every pool takes the
+      settings (requests, jobs, and install at start), each with its own memory, so a serving
+      process holds at most twice `ZN_ANSWER_MEMORY`. A wave's `Read` items have no byte budget
+      yet: they decode after the wave is received, inside the cell budget (`ZN_ANSWER_CELLS`).
+    - Release point: the answer's memory travels in `ReadRows::memory` into the response bytes
+      (`records/json.rs`, `Bytes::from_owner`): it goes back when the last `Bytes` sharing the
+      buffer is dropped, after hyper has written it, not when the JSON is built
+      (`crates/zn-server/tests/memory.rs` samples the resident memory of 17 concurrent maximal
+      answers against the bound). A write's answer (`read::one`) reads its bytes back as a value.
+    - Cut short: a range read cut by the budget, or stopped on this side (a row that does not
+      decode, no memory for the first row, a caller gone), drops its scanner (the socket closes,
+      the backend stops within the client check, the lane opens a replacement in the background);
+      a statement that fails itself keeps its scanner, since the connection has it behind it. A
+      point read cut short leaves the rest to the shared reader's connection, which reads and
+      discards it, so the reader stays usable (`zn-sql/tests/stream.rs`); a `Tx::read` cut short
+      leaves the rest to its writer connection before the transaction's next statement. Cost of
+      a drop (review of #67): a new connection measured 4.7 ms on the dev Postgres (pgbench `-C`,
+      trust, no TLS); with TLS and SCRAM expect 10 to 20 ms, against a 16 MiB page that takes
+      about 130 ms to send at 1 Gbit/s, so under 15% at the default budget and dominant near the
+      64 KiB floor. Each drop is counted (`LaneStat::cut_drops`; per tenant with the request
+      metrics). Planned (status.md next steps, high priority): stop a cut range read without
+      losing the connection, by a portal (`Execute` with a row limit inside a read-only
+      transaction, which costs two statements more per page and so needs a budget change) or a
+      query cancel (a second connection to the server for the cancel request).
+    - One JSON pass: the record API writes each answer straight from the decoded rows into the
+      body bytes, no `serde_json::Value` tree between them, with every object's keys in byte order
+      and `serde_json`'s escapes, so the bytes are what the tree gave (every response of the
+      zn-server test suite is checked to equal its value re-serialized).
 
 - **Request keys** (`Idempotency-Key`, 2026-12-12; owner answers 2026-12-08 and 2026-12-11 A1, B1;
   notes/handoff/idempotency-design.md). A write repeated with the same key acts once.
@@ -2181,7 +2296,33 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   token hash), the session row and the principal it read, and answers a request from memory (no round
   trip) until the earlier of `AuthConfig::principal_cache_ttl` (10 s by default, at most 60 s, zero
   turns it off) after that read and the session's own expiry, and only while no touch of `last_seen`
-  is due. The bound: a revoked or ended session, a changed password, a deactivated user or changed
+  is due. A session is touched once `touch_percent` (`ZN_AUTH_TOUCH_PERCENT`, 10 by default, 1 to 50)
+  of its idle window has passed since the last write (owner question 20; 48 minutes at the 8-hour
+  default, audit 4.8 and audit2 C4): a read inside it writes nothing, cached or not, and idle expiry is
+  exact to within that share. **Shards and bounds** (2026-12-12, audit2 C1 and C3): one shard per
+  tenant behind its own lock, so a forget, prune or eviction of one tenant never holds up another's
+  reads; `forget_tenant` empties one shard (the entries are freed after its lock), `forget_user` scans
+  one. The generation is a global clock read before the database read, and every forget stamps only its
+  own shard, so a forget in one tenant never discards another tenant's put; an empty shard is removed by
+  a prune a minute after its last forget, behind a watermark that still refuses puts begun before it;
+  a prune never removes a shard a put or forget is holding (its reference count is checked under the
+  map's write lock, where no new reference can be taken), so that caller's stamp and counted entry never
+  land on a shard the map no longer reaches (rev61). Each shard orders its keys by last use, so the
+  least recently used entry is found in logarithmic time under the tenant's lock. At most
+  `principal_cache_tenant_capacity` (`ZN_AUTH_CACHE_TENANT_ENTRIES`, 12,500, an eighth of the 100,000
+  entries) sessions of one tenant are held, so one tenant cannot take every entry slot. Bytes are
+  counted per entry (token, roles, companies, zone): at most `principal_cache_bytes`
+  (`ZN_AUTH_CACHE_BYTES`, 256 MiB) in all and `principal_cache_tenant_bytes`
+  (`ZN_AUTH_CACHE_TENANT_BYTES`, 32 MiB) per tenant; a tenant at either budget, or a full cache, drops
+  expired entries and then evicts that tenant's least recently used sessions, never another tenant's;
+  an entry above a budget on its own is not cached (its requests read the database), never refused, so
+  a user in any number of companies signs in (decisions 3, no data caps; NQ 2's caps were dropped).
+  `Auth::cache_stats` reports entries, bytes, shards, hits, misses, discarded and refused puts and
+  evictions; `Auth::hash_stats` the hash slots. `/auth/me` lists at most `ZN_COMPANIES_INLINE`
+  companies, lowest id first, with `companies_count`, `companies_more` and `companies_after` (the last
+  id listed when more follow, else `null`); the client reads the rest by keyset through a search of the
+  company model with `id > companies_after` and `id in $ctx companies`, sorted by `id`, so the pages
+  join without a gap or an overlap. The bound: a revoked or ended session, a changed password, a deactivated user or changed
   roles or companies are never served from the cache longer than `principal_cache_ttl` after the
   change. In the process that makes the change they are dropped at once: logout drops the session,
   `set_password` and `revoke_sessions` drop the user, and a committed record-API update, delete or
@@ -2198,7 +2339,7 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   jobs or schedules, and another process (a second server, the CLI's `zn tenant token
   --reset-password`), until revocation over NATS (section 7) pushes them. At most
   `principal_cache_capacity` (100,000) entries; a full cache prunes expired entries at most once a
-  second and otherwise stores nothing new. Reason: two round trips before every handler
+  second and otherwise evicts within the tenant or stores nothing new. Reason: two round trips before every handler
   were the largest fixed cost of a request.
 - **The principal reader as built** (2026-11-22, `zn-server` `principal.rs`): the user row, the
   company links and the role keys are three concurrent scoped reads; the role keys come in one
@@ -2321,15 +2462,27 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     user. Epochs start at the creation time in microseconds and only grow, so a deleted and re-created
     credential never revives an old session (the cascade removes them as well).
   - Passwords: Argon2id, floor `m=19456 KiB, t=2, p=1`, raised by `HashParams::calibrate`; a weaker stored
-    hash is replaced at the next sign-in. Hashing runs on the blocking pool behind a semaphore with a
-    wait limit (`ZN-A505`); memory times concurrency must fit `hash_memory_budget_kib` (1 GiB), and a
+    hash is replaced at the next sign-in. Hashing runs on the blocking pool behind a fair semaphore
+    (`zn_fair::Fair`, 2026-12-12, audit 3.4): at most `hash_concurrency` hashes at once and at most
+    `hash_per_tenant` (`ZN_AUTH_HASH_PER_TENANT`, half the slots by default, at least 1) of one tenant,
+    unknown logins hashing their dummy under their tenant's share, so a sign-in flood on one tenant
+    leaves slots for every other, proven by admission and never by a latency bound: tenant 1 holding
+    its whole share with three sign-ins queued behind it, tenant 2 signs in while all three still wait
+    and nobody is refused, and released they answer `ZN-A501` (`service/login.rs` tests); and under a
+    real flood with a zero `hash_wait` every sign-in of the other tenant is served at once and the pool
+    never runs out (`zn-auth/tests/fairness.rs` through `zn_testkit::fairness`); a wait
+    longer than `hash_wait` answers `ZN-A505` (every slot busy) or `ZN-A532` (the tenant's share full),
+    both 503 with one message; memory times concurrency must fit `hash_memory_budget_kib` (1 GiB), and a
     stored hash whose own parameters exceed the accepted maximum is refused before any work. New passwords: 15 to 256 code points, 8 with a second factor (NIST
     SP 800-63B); breached-password checks arrive with `zn-egress`. Logins are trimmed and lowercased.
   - Sign-in answers `ZN-A501` alike for unknown login, wrong password, locked account and a user
     whose principal no longer loads (the principal is loaded after the hash, before any session or
     counter reset; a principal of another tenant is `ZN-A514`). Every `ZN-A501` is held to
     `failure_floor` (500 ms by default, above one hash plus one write) after the request started, so
-    timing does not tell them apart either. A sign-in whose credential changed after verification
+    timing does not tell them apart either. A locked attempt still passes the hash pool's admission (a
+    slot of its tenant's share, taken and given back at once, no hashing), and the busy answers
+    `ZN-A505` and `ZN-A532` are held to the same floor, so under a saturated pool a locked login and an
+    unknown one answer alike (2026-12-12; closes the batch B follow-up). A sign-in whose credential changed after verification
     (epoch or hash) never writes its rehash and answers `ZN-A501`.
   - Lockout (lead decision 2026-11-21, ASVS 5.0 level 3). A lock keyed on the login alone lets anyone
     who knows a login keep its owner out, so locks are keyed on `(tenant, login, client network)`,
@@ -2459,6 +2612,76 @@ storage, mail relays and every later caller go through it. Codes `ZN-G801`-`ZN-G
   their own DNS, connector, pool and proxy handling, all of which egress must replace or switch off;
   what remains is `hyper::client::conn::http1` over a socket we opened, which is what egress uses
   (hyper-util only for its tokio IO adapter).
+- **One answer for an unreachable public address** (audit2 E1, 2026-12-12). For `Destination::Public`,
+  a blocked range, a name that does not resolve, a refused connection and a connect timeout are all
+  `ZN-G821` "this address cannot be reached", byte for byte, without the host (`Display`, `Debug`,
+  code and `is_refusal` alike), at the first hop and after a redirect. Host, range and the inner code
+  (`cause`) go to the operator's warn log by origin and tenant. Reason: a tenant who can set a webhook
+  or provider URL and see the error would otherwise learn which internal names exist and in which
+  range, and scan ports by refused versus timed out. Operator destinations keep `ZN-G803`-`ZN-G806`.
+  A total timeout that ends while a public hop is still connecting answers the same `ZN-G821`. Not
+  covered: timing (a blocked literal answers at once, a slow name after the connect timeout); a TLS
+  failure (`ZN-G807`) stays visible since only public addresses get that far.
+- **The calling tenant.** `Request::new`, `get` and `post` take a required `Caller` (`Operator` or
+  `Tenant(Tenant)`), so a call can never be unattributed by forgetting a builder call; `Egress::connect_checked`
+  is the documented operator call and `connect_checked_for` takes a tenant. The operator shares one key. `zn_egress::Tenant(i64)` is egress's own
+  type, not `zn_sql::TenantId`: zn-sql's tests depend on zn-egress, so the reverse would be a cycle
+  and would put the Postgres client in the network crate. The tenant is a field of every log line.
+- **Shared bounds** (audit2 E2, E3; CLAUDE.md rule 18), all in `Settings` with a checked range
+  (`ZN-G819` naming the setting) and a test at each edge, built with `Egress::with_settings`; nothing
+  constructs an `Egress` yet, so the first caller exposes them as `ZN_EGRESS_*` (docs/status.md):
+  - *Resolver slots*: at most `resolver_slots` (32) lookups in flight, `resolver_per_tenant` (8) per
+    tenant through `zn-fair`, `ZN-G822` after `resolver_wait` (100 ms). A lookup runs in its own task
+    that holds its slot until the lookup really ends, at most `resolve_hold` (30 s, at least
+    `resolve_timeout`). The caller waits `resolve_timeout` (5 s) and then answers and writes the
+    negative entry, while the slot stays held. A blocked system lookup thus keeps counting against
+    `resolver_slots` after the caller left, and slow DNS cannot pile up blocking threads.
+  - *Failed-name cache*: a public name that failed (error, no address, deadline) is answered without a
+    lookup for `negative_ttl` (60 s; a name that starts resolving stays refused that long at most),
+    at most `negative_entries` (4,096) names, oldest out first. Operator names are never cached (a
+    passing DNS failure must not refuse the deployment's own endpoint for a minute). A hit costs zero
+    lookups (counted in `tests/budgets.rs`). A Bloom filter (section 12) is the later form if the
+    cache ever needs to remember more names than it can hold.
+  - *Requests in flight*: `requests` (256) in total, `requests_per_tenant` (32) per tenant for the
+    whole request, `requests_per_origin` (64) per origin for each hop, `ZN-G824` after
+    `request_wait` (1 s). The origin share is across tenants (it protects the destination and our
+    slots from one slow origin). `requests_per_tenant_origin` (16) is one caller's share of one origin,
+    taken before the origin's, so one tenant cannot hold more than a quarter of it. Tenants together
+    may hold at most `requests_per_origin` minus `origin_operator_reserve` (8) of an origin, so the
+    operator's own calls (object storage, a relay) are still admitted when four or more tenants
+    saturate it (tested in `budget.rs`); the reserve is 0 to the share minus 1.
+  - *Body bytes in flight*: reserved before a body is read, the declared `Content-Length` or else the
+    request's body cap, `body_bytes` (512 MiB) in total and `body_bytes_per_tenant` (256 MiB) per
+    tenant, counted in KiB, `ZN-G823` after `body_wait` (2 s). Only that trusted length is allocated
+    up front and the buffer never grows past the cap. Measured: 16 concurrent 8 MiB downloads through
+    a 16 MiB budget run two at a time and resident memory stays far under the 128 MiB an unbounded
+    read holds. The reservation ends when the body is read; the caller owns the bytes after that.
+  - *Circuit breaker per caller and origin*: kept per (tenant or operator, origin), so one tenant's
+    failures never refuse another's calls. Only failures independent of the caller count: connect
+    refused, TLS failure, and a connect timeout when the request's connect timeout is at least
+    `breaker_connect_floor` (1 s; a caller's own tiny timeout proves nothing). For a public
+    destination every cause hidden behind `ZN-G821` counts alike, so `ZN-G825` tells no more than
+    `ZN-G821`. `breaker_failures` (5) in a row open it; refused at once (`ZN-G825`, `is_busy`) for
+    `breaker_cooldown` (30 s) plus up to a fifth more at random, then one trial call: an answer
+    closes it, a failure opens it again, a trial stopped by our own refusal or cancelled lets the
+    next caller try. An answer we refuse (size, content type) counts as an answer. Only failing
+    origins have an entry, at most `breaker_entries` (4,096), a closed one evicted first; under a
+    flood of failing origins entries churn and an evicted open breaker lets a call through.
+  - `Egress::stats` reports slots, waiters and refusals of every share, the cache's hits and misses
+    and the breakers' states, trips and refusals (rule 20; exported with the observability work).
+  - `EgressError::is_busy` marks `ZN-G822`-`ZN-G825`: the same call may succeed later (a job finishes
+    it later rather than spending an attempt).
+- **Cross-origin redirects** (audit2 E4). A redirect to another origin that would resend the body
+  (307, 308, or 301/302 after a method other than `POST`) is refused (`ZN-G826`) unless the request
+  calls `resend_body_across_origins`; an operator request follows no redirect off its origin unless it
+  calls `leave_operator_on_redirect` (the next hop is then public). Reason: an object store answering
+  `307 Location: https://elsewhere/` would otherwise receive the upload's bytes elsewhere.
+- **Operator blocked ranges** (audit2 E6). `Egress::with_blocked(&["203.0.113.0/24", ...])` adds the
+  deployment's own ranges (its services on public addresses), at most 1,024, each `address/prefix`
+  with no bits past the prefix (`ZN-G827` otherwise, at construction). They are checked for public
+  destinations after the built-in ranges, the IPv4 inside mapped, NAT64 and 6to4 forms included.
+- Connection reuse (audit2 E5) stays with AI's egress work (ai-design 7.3), with streaming and the
+  pool (`ZN-G828`-`ZN-G835`).
 
 ### 7.3 Database TLS (2026-11-26)
 
@@ -2538,7 +2761,13 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   Point lookups are prepared (2026-11-26): a read whose root rows are picked by id at the top of its
   filter (`t0.id = $n`, `t0.id = ANY($n)`) is a primary-key probe for every tenant, so each reader
   connection keeps it as a named statement keyed by SQL text (at most 256, the least recently used
-  dropped first, gone with the connection) and later runs skip parse and planning. A form read is a
+  dropped first, gone with the connection) and later runs skip parse and planning. The cache is keyed
+  by a 64-bit hash of the text computed once per call, the text kept to compare on a hit (a second
+  text with the same hash is never cached), and is a segmented LRU in O(1) per call: a text enters
+  probation and moves to a protected segment (at most four fifths) when used again; eviction takes
+  the oldest probation entry first, so one-off texts never push out statements in steady use
+  (audit2 B1, B2; the cost of a hit is a counted gate in `db/prepared.rs`). A read's selection
+  follows the model's field order whatever order `fields` names, so each set of fields is one text. A form read is a
   point shape, so its nested `children` and `ref_many` laterals ride along in the same generic plan
   (each an index probe on the related table's `(tenant_id, inverse)` key, capped). A miss runs unnamed
   and prepares in the same wave, so a prepare never costs a round trip; a hit refused with `0A000` (a
@@ -2739,6 +2968,94 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   - Round trips: `Db::write` 1 whatever the wave's length (a 12-statement wave is 15 statements, 1 round
     trip, `tests/wave.rs`), `Db::open` + `Tx::send` + `Tx::finish` 3. `Db::waves()` counts waves,
     statements, commits, failures, verdicts and unknown outcomes per pool (rule 20).
+- **Observability as built** (PR 1, 2026-12-13; owner answers 21-28, audit2 K, audit 6.1/6.2;
+  notes/handoff/obs-design.md). OpenTelemetry is the standard we speak, not the SDK we link: W3C trace
+  context now, OTLP for traces in PR 2, both written by small encoders in `zn-obs` (the SDK crates,
+  `prometheus*` and `metrics*` are banned in `deny.toml`). Grafana and the VictoriaMetrics stack stay
+  optional outside services. What PR 1 built:
+  - `zn-obs` (a leaf crate, tokio only): trace and span ids, `traceparent` parsed strictly; `scope` runs
+    a unit of work (request, job, tick) in a task-local with its channel, route, tenant, user and
+    company; zn-sql's send and prepare report each request to it (`db::sent`), so every scope knows its
+    statements, round trips and database time without the test-only meter; a registry whose labels are
+    closed `&'static str` sets fixed at startup (`tenant`, `tenant_id`, `user`, `host`, `ip`, `model`,
+    `id`, `company`, `path`, `url`, `email`, `session` refused, a value named twice refused, at most
+    5,000 series, `ZN-V902`); values pulled at scrape time from every `stats()` (`Source`); the
+    Prometheus text writer; a bounded line queue drained by one thread (`ZN-V904` when it drops).
+  - zn-server `observe.rs`: one scope per request, outermost, so a deadline cut is seen with its `503
+    ZN-H419` and a request whose client went away is recorded as class `cut` by a guard inside the
+    scope. Metrics by route template (`ROUTES`, every declared route, `unmatched` for the rest) and
+    status class; errors by code (`codes()`, every `ZN-H`, `ZN-A` and `ZN-F` row of
+    `docs/error-codes.md`, compiled in with `include_str!` and read once at startup, then `other`: a
+    branch adding a code changes nothing here). `ROUTES` stays a list kept by hand (axum cannot list a
+    router's routes); `tests/observe.rs` fails on a declared route missing from it and CLAUDE.md's
+    "Nothing goes stale" map names it. A route's id is one hash lookup by its template. One request line per request (`ZN_LOG_REQUESTS`: ids, route, method, status, code,
+    channel, tenant, company and user ids, time, statements, round trips, database time), never the
+    path, query, headers, bodies, values or the client address. Every answer carries `zn-request-id`
+    (the trace id) and every JSON error answer a `"request"` member with the same id, added by the
+    layer (only to an answer with `Content-Type: application/json` of at most 64 KiB), so error.rs and
+    zn-auth are unchanged. The caller's `traceparent` is joined only with `ZN_TRACE_TRUST_PARENT=true`
+    (behind a proxy that sets or strips it). PR 1 scopes HTTP and local requests only; the job,
+    schedule, install and boot channels exist in `zn_obs::Channel` and get their scopes in PR 2 (until
+    then their statements count under `other`).
+  - zn-server `metrics.rs`: the operator listener on its own address (`ZN_METRICS_ADDR`, never
+    `ZN_LISTEN`): `GET /metrics` only, the bearer token first (`ZN_METRICS_TOKEN_FILE`, required off
+    loopback; only its SHA-256 is kept, compared in constant time, a missing and a wrong one get the
+    same `401`), then the rate (`ZN_METRICS_PER_SECOND`, `429` with `Retry-After`), then one scrape at
+    a time (`ZN_METRICS_TIMEOUT_MS`, `503`), all `ZN-V905`. Refused scrapes have a rate budget of
+    their own (the same size): a flood of bad tokens gets `429` itself and never takes the real
+    scraper's share (the token check before the rate costs one SHA-256 per refused request, which the
+    refused budget does not bound; the listener is an operator address, not a public one). The window
+    is a `Limits` field (1 s from the settings), so tests use a long one and depend on no wall clock.
+    A scrape sends no statement. Sources: both pools' lanes, prepared statements and waves
+    (`zn_db_waves_total{pool,outcome}`: committed, verdict, unknown, failed, open; and the statements
+    they sent), each pool's answer memory (`zn_fair_*{pool="answers_requests|answers_jobs"}`) and
+    scanners dropped mid-answer (`zn_db_cut_drops_total{pool,lane}`; C5b), answers written
+    longer than counted (`zn_answer_undercounted_total`, never expected; C5b), the job worker's job
+    and effect slots, the tenant cache and holds, the log queue, the process, the per-channel
+    statement counters, the build. Known gaps (sources written, nothing to
+    read yet): `EgressShares` (`Egress::stats`: shares, failed names, breakers) waits for the server's
+    first `Egress`, which pushes it beside `metrics::sources`.
+  - JSON logs (`ZN_LOG_FORMAT=json`) through the line queue (`ZN_LOG_QUEUE`, `ZN_LOG_QUEUE_BYTES`), a
+    second rule-11 line redacting any field named like a password, token, secret, authorization,
+    cookie, credential or key, in any case; the text format applies the same rule (`text_fields`).
+    The queue and its writer thread swap two deques made once (room for 1,024 lines), so queuing a
+    line allocates only the line. Lines still queued after 2 s at exit are reported as `ZN-V906`.
+  - Postgres logs slow statements (`log_min_duration_statement=250ms`) without their bind parameters
+    (`log_parameter_max_length=0`: values, password hashes and token digests never reach the
+    Postgres log, rule 11; `dev/compose.yaml`, and the same setting for every deployment).
+  - Gates: `tools/check_repo.py` fails on a reporting method outside tests (any `pub fn x(&self) ->
+    XStats`, and any `pub fn stats(&self ...)`) that `metrics.rs` does not read, meaning the call
+    `.x(` and the `XStats` type in its code (comments and strings blanked first) and the method's type
+    named there, and on a file with a `Fair::new` outside tests that `metrics.rs` does not name; `tools/bench.py` runs every bench binary under valgrind
+    (cachegrind and DHAT) in the CI `perf` job against `tools/bench-baselines.json` (instructions per
+    iteration above by 2 % or below by 5 % fail, heap blocks exact); `crates/zn-server/tests/observe.rs`
+    proves the lines, series, ids, cut requests, the canaries and the listener. Postgres measures what
+    it measures best (slow statements, lock waits, query ids, I/O timing, `pg_stat_statements`:
+    `dev/compose.yaml`).
+  - Overhead, budget (notes/handoff/obs-design.md section 5) against measured, instructions (Ir) and
+    heap blocks per iteration under valgrind in the CI perf job, committed in
+    `tools/bench-baselines.json` (before the review fixes, then after):
+    | Bench | Budget | Before | After |
+    |---|---|---|---|
+    | `zn-obs/request`: scope, ids, route/tenant/user, 3 round trips, the HTTP series | 1,950 Ir (1,500 + 3 x 150), 0 blocks | 2,652 Ir, 0 | 2,460 Ir, 0 |
+    | `zn-server/line`: the JSON request line into the queue | 6,000 Ir, 1 block | 9,691 Ir, 1.03 (not deterministic) | 3,416 Ir, 1.00 |
+    | `zn-obs/render`: a scrape of 4,700 series | 3 M Ir, bounded blocks | 4.95 M Ir, 453 | 1.53 M Ir, 29 |
+    | `zn-server/layer`: `observe::layer` and `observe::route` around a stub handler on a one-route router | none set | (new) | 20,958 Ir, 34.02 |
+    What changed: the line is written by hand (digits, hex, the date cached per second) instead of
+    through `fmt`; the scrape writes each tuple's labels once into one reused buffer, bucket bounds are
+    formatted at registration and integers digit by digit, so its heap blocks no longer grow with the
+    series; the scope reads the clock only when it is used; route ids are one hash lookup; the log
+    queue's two deques are made once and swapped, so the line's one block is exact. Still above budget:
+    `zn-obs/request` by 510 Ir, accepted (2026-12-13): the three SipHash rounds of the ids (a trace id
+    is two, a span one: unique per process with no new crate, decisions 10) and the clock reads, which
+    valgrind counts in full, are most of it; cheaper ids would mean a new generator to review, for about
+    a quarter of a microsecond per request. `zn-server/layer` includes axum's own routing, the request
+    and answer types and the boxed middleware futures (most of its 34 blocks); the `zn-request-id`
+    header copies 32 bytes into a `HeaderValue` (only a `'static` value is free), and the fraction is
+    the first request's one-time setup (the HTTP registry, the route map) spread over 10,000 requests.
+    Its number is the baseline later PRs are held to.
+  - Left for PR 2: spans and their OTLP export, logic, egress and job metrics, the job, schedule,
+    install and boot scopes, `/debug/top`, the open-loop latency bench with its ceilings and A/B.
 
 ## 9. Repository
 
@@ -2751,6 +3068,27 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   check). Files are split by feature and kept readable instead. Reason: a hard line count forced splits by
   arbitrary chunk and churned agent work, while what matters is that a file holds one feature. This
   project rule overrides the general 500-line rule in the owner's machine-wide instructions for znova.
+- **Public repository, source available, GitHub-hosted CI** (owner, 2026-12-14). The repository is public
+  under the PolyForm Strict License 1.0.0: anyone may read the code and run it for noncommercial purposes;
+  nobody may distribute it, change it, build new work from it or use it commercially without a separate
+  licence from the author. It is source available, not open source, and the README says so. Reason: a public
+  repository gets free GitHub Actions minutes, and the private one ran out mid month, which failed the
+  checks of open pull requests. CI therefore runs on GitHub-hosted runners only; the self-hosted VM runner
+  and the `ZN_RUNNER` switch are retired. The private repository, with pull requests #1 to #67 and old
+  branches, is kept as `znova-private` (its pull request refs cannot be deleted and still held an old work
+  email address, so the public repository is a new repository with the same `main`, not the old one made
+  public). Outside contributors need approval before any workflow runs on their pull request.
+- **Scheduled whole-system reviews, read-only and measured in turns** (owner, 2026-12-14). Agents building
+  one feature at a time each see only their part, so problems between parts and slow drift from these rules
+  go unseen. A review of the whole system runs at least every two weeks and after every 15 merged PRs. Read-only
+  reviews are cheap and good at structure, security and rule drift, but they rank speed by reading, which is a
+  guess; measured reviews turn guesses into numbers but cost compile time and database space and miss design
+  issues. So the two alternate, and a speed change needs numbers either way. The two numbers (two weeks, 15 PRs)
+  are defaults the owner can change. How it runs: CLAUDE.md, "Agents work as one team".
+- **Recurring routines beyond reviews** (owner, 2026-12-14): advisories, upgrades, security, housekeeping, usage
+  and restore are checked on a timer, not when someone remembers, because a gate that runs only on pull requests
+  never sees a dependency that became vulnerable after it merged or a backup that stopped restoring. The list and
+  the cadence are in CLAUDE.md "Routines"; the log is `docs/status.md` "Routines".
 
 ## 10. Dependencies and supply chain
 
@@ -2791,6 +3129,7 @@ Settled by this review:
 | axum in zn-auth | axum types may appear in `zn-server` and in `zn_auth::http` only (the framework's HTTP layer), so sign-in and session middleware live next to the code they guard. `deny.toml` allows axum only in `zn-auth` and `zn-server`, and argon2, sha2, base64 and getrandom only in `zn-auth` plus the upstream crate that already depends on each (`postgres-protocol` for sha2 and base64, `rand` for getrandom) |
 | rustls in zn-sql (2026-11-26) | TLS to Postgres (7.3): `zn-sql` uses the egress TLS stack (rustls, tokio-rustls, rustls-platform-verifier; rcgen in its tests) directly as the driver's connector, so the database client stays in one crate; no new crate |
 | `tracing`, `tracing-subscriber` | Logs to stderr now; the OpenTelemetry export (section 8) plugs into the same subscriber later |
+| Observability libraries (2026-12-13) | None: W3C trace context, the Prometheus text format and (PR 2) OTLP are small encoders in `zn-obs` (section 8 "Observability as built"); `opentelemetry*`, `tracing-opentelemetry`, `prometheus*` and `metrics*` are banned in `deny.toml`. Valgrind (cachegrind, DHAT) is a CI tool from the runner image's packages, never linked or shipped |
 | Outbound HTTP and TLS (batch D) | `hyper` 1.12 client connections (no pool, connector or proxy) plus `hyper-util` for the tokio adapter; `rustls` 0.23 with the `aws-lc-rs` provider (also rustls', object stores' and mail clients' default, post-quantum key exchange, and the AEAD and HMAC later crates need) through `tokio-rustls`; `rustls-platform-verifier` for the system roots. All only in `zn-egress` (section 7.2). Rejected: `reqwest` (banned: its DNS, pool, proxy and redirect handling would all be switched off), `webpki-roots` (licence not on the allowlist; the system roots are used), `hickory-resolver` (`lookup_host` plus our own checks suffice), `ring` (no release for 20 months). `rcgen` makes test certificates at test time, so no key is committed |
 
 ## 11. Open items
@@ -2818,7 +3157,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 
 | Concept | Use it when | In znova | Status |
 |---|---|---|---|
-| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38 |
+| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b) |
 | Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
 | CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links | planned (client, files) |
 | Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs); to come: an index for every declared filter, sort and rule path, and an unindexed path as a `zn check` finding (rule 18) | partly |
@@ -2829,9 +3168,9 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Pub/Sub | one event, many listeners | the Postgres change log (the transactional outbox) feeds caches, realtime, search and webhooks through consumer cursors; core NATS carries only the realtime fan-out (stack table, no JetStream). Decided (owner, 2026-12-05, Q5): one relay per cell (a leader by advisory lock) reads the change log across tenants through `zn_change_tenants` and per tenant through row-level security, and publishes `(model, ids, txid)` per tenant on core NATS (no JetStream, no field values); Postgres stays the log, so a lost message is caught up from the cursor | planned (the change-log work first, NATS later) |
 | Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers. The cursor tracks transactions in progress (`xmax` frontier and an `xip` pending set) so no long transaction stalls a consumer, and every cursor lives in Postgres (section 3, "Change log and history") | planned |
 | WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy | planned |
-| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres | partly |
+| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); answer memory per process with a tenant at most half, `503 ZN-H452` and `Retry-After` when it stays full (built, section 3 "Bytes and memory in flight"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres | partly |
 | API gateway | one entry point for all services | `zn-server`: host routing, tenant admission, auth, records and actions; files, AI and MCP join behind it | partly |
-| Circuit breaker | one failing service breaks the rest | the database link: a failed reopen backs the lane off with jitter and callers fail fast (built, section 8 "Limits per lane"); per outbound destination in `zn-egress` (mail, webhooks, AI, object storage): open after repeated failures, back off | partly |
+| Circuit breaker | one failing service breaks the rest | the database link: a failed reopen backs the lane off with jitter and callers fail fast (built, section 8 "Limits per lane"); per outbound origin in `zn-egress` (built, section 7.2 "Shared bounds"): open after 5 connection failures in a row, refuse at once for 30 s plus jitter, one trial call closes or reopens it, bounded entries; mail, webhooks, AI and object storage get it by calling egress | built |
 | Replication | a server dies and data must survive | Postgres streaming replication and point-in-time recovery; files replicated by the object store; restore tested. Added (audit 3 R2, C3): per-tenant restore through the tenant move tool fed from a restored copy, a restore epoch that makes projections rebuild, and a restore drill in CI (section 8) | planned (operations) |
 | Leader election | pick one leader among servers | Postgres advisory locks: migrations (control/migrator.rs), schedule ticks per tenant (zn-jobs schedule.rs), install apply | built |
 | CAP theorem | the network splits: consistent or available | business data chooses consistency (a partitioned primary refuses writes); availability from replicas and the client cache, never conflicting writes | design rule |
@@ -2840,6 +3179,6 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Saga pattern | one transaction across many services | a chain of jobs with the outbox and compensating steps, each idempotent, state in Postgres | planned (needs the outbox) |
 | Object storage | images, video, large files | S3-compatible storage through `zn-egress` (Operator destination); Postgres keeps metadata and access | planned (the files work) |
 | Search index | full-text search over large data | Postgres pg_textsearch and pg_trgm, pgvector for meaning (stack table); an external engine only as a rebuildable projection | planned |
-| Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check | planned |
+| Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check. Egress's failed-name cache is a bounded exact map with a TTL for now (section 7.2), the Bloom filter its later form if it must remember more names than it can hold | planned |
 | Idempotency key | a retried request must not act twice | job keys (built); a stable effect key per unit of an effect job, the same on every re-run, for the receiver's deduplication (built, section 2.3 "Effect jobs"); `Idempotency-Key` on API writes and actions (built, section 3 "Request keys"); on every webhook and mail send (planned) | partly: API writes, actions and effect jobs |
-| Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported with the observability work; the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1), exported as a metric with the observability work | partly |
+| Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported on the operator listener (built, section 8 "Observability as built": HTTP requests, time, statements and round trips per route, errors per code, lanes, fair slots, tenants, logs, process; one request line per request with tenant and user ids, never as labels); the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1), exported as a metric with observability PR 2; alerts on budgets and traces with PR 2 | partly |

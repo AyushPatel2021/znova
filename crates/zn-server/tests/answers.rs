@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 
 use axum::http::{Method, StatusCode};
 use common::shop::{ALICE, shop};
-use common::{ACME, OTHER, Result, Server, USER, err};
+use common::{ACME, BETA, OTHER, Result, Server, USER, err};
 use serde_json::{Value as Json, json};
 use zn_testkit::{Budget, measure};
 
@@ -705,4 +705,608 @@ async fn version_of(s: &Server, id: i64) -> Result<Json> {
         return Err(format!("read {id}: {status} {one}").into());
     }
     Ok(one["record"]["version"].clone())
+}
+
+// ── bytes and memory in flight (C5b) ──
+
+/// `count` items of `demo:item` for `tenant`, each with a body of `bytes` characters (`marker`
+/// leading it) and titles `i001`, `i002`, ...
+async fn bodies(s: &Server, tenant: i64, count: usize, bytes: usize, marker: &str) -> Result {
+    s.owner(&format!(
+        "INSERT INTO demo_item (tenant_id, title, body, created_by)
+           SELECT {tenant}, 'i' || lpad(g::text, 3, '0'), '{marker}' || repeat('b', {bytes}), 7
+           FROM generate_series(1, {count}) AS g"
+    ))
+    .await
+}
+
+/// 100 records of 1 MiB with `limit` 10,000 pass the default 16 MiB byte budget: each page ends
+/// before the row that would pass it and carries `next` (one statement a page), and the cursor walks
+/// every record once; a read by ids does the same with the same ids.
+#[test]
+fn an_answer_past_the_byte_budget_is_a_page_whose_cursor_walks_every_row() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        // The warm-up fills the host and time-zone caches, as in a running server.
+        s.post(ACME, USER, "demo:tag", "search", &json!({ "limit": 1 }))
+            .await?;
+        bodies(&s, s.acme.0, 100, 1 << 20, "").await?;
+        let asked = json!({ "fields": ["title", "body"], "limit": 10_000 });
+        let (found, pages) = walk(&s, USER, "demo:item", "search", &asked).await?;
+        once(&found, 100)?;
+        assert!(pages.len() >= 7, "pages of at most 16 MiB: {pages:?}");
+        assert!(pages.iter().all(|n| (1..=16).contains(n)), "{pages:?}");
+        let asked = json!({ "ids": found, "fields": ["title", "body"] });
+        let (read, pages) = walk(&s, USER, "demo:item", "read", &asked).await?;
+        once(&read, 100)?;
+        assert!(pages.len() >= 7, "{pages:?}");
+        Ok(())
+    })?
+}
+
+/// A record whose own value is over the byte budget is answered, never refused: the value reads
+/// `null` and the `deferred` side table gives its size (never its content), the rest of the record
+/// as usual, on `search`, `GET`, a write's answer and a page of one related list.
+#[test]
+fn a_value_over_the_byte_budget_is_answered_deferred() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::with_pool(&|c| c.answer_bytes = 64 * 1024).await?;
+        let canary = "CANARY-7f3a91";
+        bodies(&s, s.acme.0, 1, 100_000, canary).await?;
+        let (status, found) = s
+            .post(
+                ACME,
+                USER,
+                "demo:item",
+                "search",
+                &json!({ "fields": ["body"] }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        let record = &found["records"][0];
+        let size = 100_000 + canary.len();
+        let id = record["id"].as_i64().ok_or("no id")?;
+        assert_eq!(record["body"], Json::Null, "{found}");
+        assert_eq!(
+            found["deferred"],
+            json!({ "body": { id.to_string(): size } })
+        );
+        assert_eq!(record["title"], Json::Null, "not asked for");
+        assert!(!found.to_string().contains(canary));
+        let (status, one) = s.get(ACME, USER, "demo:item", id).await?;
+        assert_eq!(status, StatusCode::OK, "{one}");
+        assert_eq!(one["record"]["title"], json!("i001"));
+        assert_eq!(one["record"]["body"], Json::Null);
+        assert_eq!(one["deferred"]["body"][id.to_string()], json!(size));
+        assert!(!one.to_string().contains(canary));
+        // A write's answer tells the same, so writing the record back never sends `null` for it.
+        let (status, wrote) = s
+            .patch(
+                ACME,
+                USER,
+                "demo:item",
+                id,
+                &json!({ "version": 1, "values": { "title": "i001b" } }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{wrote}");
+        assert_eq!(wrote["record"]["title"], json!("i001b"));
+        assert_eq!(wrote["record"]["body"], Json::Null);
+        assert_eq!(wrote["deferred"]["body"][id.to_string()], json!(size));
+        assert!(!wrote.to_string().contains(canary));
+        // A page of one related list keeps its first row, its long text deferred, and moves on.
+        // Note texts are unique, so each of the three ends in its own digit.
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO demo_note (tenant_id, item, text)
+               SELECT {t}, {id}, repeat('n', 99999) || g FROM generate_series(1, 3) g"
+        ))
+        .await?;
+        let path = format!("/api/v1/models/demo:item/records/{id}/related/notes");
+        let mut body = json!({ "fields": ["text"], "limit": 10 });
+        let mut seen = Vec::new();
+        loop {
+            let (status, page) = s
+                .call(Method::POST, ACME, &path, Some(USER), Some(&body))
+                .await?;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            let rows = page["records"].as_array().cloned().unwrap_or_default();
+            assert_eq!(rows.len(), 1, "{page}");
+            assert_eq!(rows[0]["text"], Json::Null);
+            let row = rows[0]["id"].as_i64().ok_or("no row id")?.to_string();
+            assert_eq!(page["deferred"], json!({ "text": { row: 100_000 } }));
+            seen.extend(ids(&page["records"]));
+            match &page["next"] {
+                Json::String(next) => body["after"] = json!(next),
+                _ => break,
+            }
+            assert!(seen.len() <= 3, "the pages move on: {seen:?}");
+        }
+        once(&seen, 3)?;
+        Ok(())
+    })?
+}
+
+/// A search on `host` whose response is kept unread, so its answer memory stays held.
+async fn held(s: &Server, host: &str) -> Result<axum::response::Response> {
+    use tower::ServiceExt as _;
+    let req = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/models/demo:item/search")
+        .header(axum::http::header::HOST, host)
+        .header("x-test-user", USER)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            json!({ "fields": ["title"], "limit": 1 }).to_string(),
+        ))?;
+    Ok(s.app.clone().oneshot(req).await?)
+}
+
+/// The answer memory is shared fairly: an answer holds its memory until its body is written, a
+/// tenant holding its half waits a second and answers `503 ZN-H452` with `Retry-After` and nothing
+/// sent, while another tenant's read still gets memory; once the bodies are written it reads again.
+#[test]
+fn answer_memory_is_held_until_written_and_a_tenant_takes_at_most_half() -> Result {
+    zn_sql::block_on(async {
+        // Six permits of 64 KiB: three a tenant.
+        let s = Server::with_pool(&|c| {
+            c.answer_bytes = 64 * 1024;
+            c.answer_memory = 6 * 64 * 1024;
+        })
+        .await?;
+        bodies(&s, s.acme.0, 3, 10, "").await?;
+        bodies(&s, s.beta.0, 1, 10, "").await?;
+        let mut kept = Vec::new();
+        for _ in 0..3 {
+            let r = held(&s, ACME).await?;
+            assert_eq!(r.status(), StatusCode::OK);
+            kept.push(r);
+        }
+        assert_eq!(
+            s.state.db().answers().in_use,
+            3,
+            "held by the unwritten bodies"
+        );
+        let started = std::time::Instant::now();
+        let (answer, sent) = measure(s.post(ACME, USER, "demo:item", "search", &json!({}))).await;
+        let answer = answer?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::SERVICE_UNAVAILABLE, "ZN-H452", None),
+            "{}",
+            answer.1
+        );
+        assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+        Budget {
+            statements: 0,
+            round_trips: 0,
+        }
+        .check("a read refused for memory", sent)?;
+        let busy = held(&s, ACME).await?;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            busy.headers()
+                .get("retry-after")
+                .map(|v| v.as_bytes().to_vec()),
+            Some(b"1".to_vec())
+        );
+        let (status, other) = s
+            .post(BETA, USER, "demo:item", "search", &json!({}))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{other}");
+        // Writing the bodies gives the memory back.
+        for r in kept {
+            axum::body::to_bytes(r.into_body(), usize::MAX).await?;
+        }
+        assert_eq!(s.state.db().answers().in_use, 0);
+        let (status, _) = s
+            .post(ACME, USER, "demo:item", "search", &json!({}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        Ok(())
+    })?
+}
+
+/// A search on `host` asking `asked`, its response kept unread so its answer memory stays held.
+async fn unread(s: &Server, host: &str, asked: &Json) -> Result<axum::response::Response> {
+    use tower::ServiceExt as _;
+    let req = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/models/demo:item/search")
+        .header(axum::http::header::HOST, host)
+        .header("x-test-user", USER)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(asked.to_string()))?;
+    Ok(s.app.clone().oneshot(req).await?)
+}
+
+/// Follows `next` of `verb` on `demo:item` from `asked`: every page.
+async fn pages(s: &Server, verb: &str, asked: &Json) -> Result<Vec<Json>> {
+    let mut body = asked.clone();
+    let mut out = Vec::new();
+    loop {
+        let (status, page) = s.post(ACME, USER, "demo:item", verb, &body).await?;
+        if status != StatusCode::OK {
+            return Err(format!("{verb} {body}: {status} {page}").into());
+        }
+        let next = page["next"].clone();
+        out.push(page);
+        match next {
+            Json::String(next) => body["after"] = json!(next),
+            Json::Null => return Ok(out),
+            other => return Err(format!("next is {other}").into()),
+        }
+        if out.len() > 100 {
+            return Err("the pages do not end".into());
+        }
+    }
+}
+
+/// Values count as the JSON they become: 12 records of 5,000 control characters (30,000 bytes each
+/// as JSON, 5,000 on the wire) on a 64 KiB budget come two to a page, every body within the
+/// budget, and the answer memory held covers the body until it is written.
+#[test]
+fn every_page_stays_within_the_byte_budget_as_json() -> Result {
+    zn_sql::block_on(async {
+        const BUDGET: usize = 64 * 1024;
+        let s = Server::with_pool(&|c| c.answer_bytes = 64 * 1024).await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO demo_item (tenant_id, title, body, created_by)
+               SELECT {t}, 'c' || lpad(g::text, 3, '0'), repeat(chr(1), 5000), 7
+               FROM generate_series(1, 12) AS g"
+        ))
+        .await?;
+        let asked = json!({ "fields": ["title", "body"], "limit": 100 });
+        let walked = pages(&s, "search", &asked).await?;
+        let mut seen = Vec::new();
+        for page in &walked {
+            let len = page.to_string().len();
+            assert!(len <= BUDGET, "{len} bytes");
+            assert!((1..=2).contains(&records(page)), "{page:.200}");
+            seen.extend(ids(&page["records"]));
+        }
+        once(&seen, 12)?;
+        let r = unread(&s, ACME, &asked).await?;
+        assert_eq!(r.status(), StatusCode::OK);
+        let held = u64::from(s.state.db().answers().in_use) * 64 * 1024;
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX).await?;
+        assert!(
+            held >= u64::try_from(body.len())?,
+            "{held} < {}",
+            body.len()
+        );
+        // The bytes own the memory: it goes back with the last of them.
+        assert!(s.state.db().answers().in_use > 0);
+        drop(body);
+        assert_eq!(s.state.db().answers().in_use, 0, "freed: given back");
+        Ok(())
+    })?
+}
+
+/// Groups the byte budget ends early carry `next`, and the walk reaches every group once.
+#[test]
+fn groups_cut_by_bytes_walk_to_every_group() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::with_pool(&|c| c.answer_bytes = 64 * 1024).await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO demo_item (tenant_id, title, body, created_by)
+               SELECT {t}, 'g', lpad(g::text, 3, '0') || repeat('b', 20000), 7
+               FROM generate_series(1, 10) AS g"
+        ))
+        .await?;
+        let mut body = json!({ "group_by": ["body"], "limit": 100 });
+        let mut keys = Vec::new();
+        let mut sizes = Vec::new();
+        loop {
+            let (status, page) = s.post(ACME, USER, "demo:item", "group", &body).await?;
+            assert_eq!(status, StatusCode::OK, "{page:.300}");
+            let groups = page["groups"].as_array().ok_or("no groups")?;
+            sizes.push(groups.len());
+            for g in groups {
+                let key = g["key"][0].as_str().ok_or("no key")?;
+                keys.push(key.get(..3).unwrap_or_default().to_owned());
+            }
+            match &page["next"] {
+                Json::String(next) => body["after"] = json!(next),
+                _ => break,
+            }
+            assert!(sizes.len() <= 10, "{sizes:?}");
+        }
+        let want: Vec<String> = (1..=10).map(|g| format!("{g:03}")).collect();
+        assert_eq!(keys, want, "every group once, in order");
+        assert!(sizes.iter().all(|n| *n <= 3), "{sizes:?}");
+        Ok(())
+    })?
+}
+
+/// A page the byte budget ends early at tied and NULL sort keys continues after the exact row:
+/// the walk by weight (four NULL, four 1, four 2), both ways, reaches every record once.
+#[test]
+fn a_cut_at_tied_and_null_sort_keys_walks_every_row_once() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::with_pool(&|c| c.answer_bytes = 64 * 1024).await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO demo_item (tenant_id, title, body, created_by, weight)
+               SELECT {t}, 'w', repeat('b', 20000), 7, (ARRAY[NULL, 1, 2])[1 + g % 3]
+               FROM generate_series(1, 12) AS g"
+        ))
+        .await?;
+        for order in [
+            json!([{ "field": "weight" }]),
+            json!([{ "field": "weight", "desc": true }]),
+        ] {
+            let asked = json!({ "fields": ["weight", "body"], "order": order, "limit": 100 });
+            let walked = pages(&s, "search", &asked).await?;
+            assert!(walked.len() >= 4, "{} pages", walked.len());
+            let seen: Vec<i64> = walked.iter().flat_map(|p| ids(&p["records"])).collect();
+            once(&seen, 12)?;
+        }
+        Ok(())
+    })?
+}
+
+/// A record whose related list does not fit beside it keeps what fits, and the `more` cursor walks
+/// the rest through `.../related/{field}`: every note once.
+#[test]
+fn a_fitted_record_continues_its_list_through_related() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::with_pool(&|c| c.answer_bytes = 64 * 1024).await?;
+        bodies(&s, s.acme.0, 1, 10, "").await?;
+        let (_, found) = s
+            .post(ACME, USER, "demo:item", "search", &json!({ "limit": 1 }))
+            .await?;
+        let id = found["records"][0]["id"].as_i64().ok_or("no id")?;
+        let t = s.acme.0;
+        // Six notes of 30,000 characters: two fit a page, never all six.
+        s.owner(&format!(
+            "INSERT INTO demo_note (tenant_id, item, text)
+               SELECT {t}, {id}, repeat('n', 29999) || g FROM generate_series(1, 6) g"
+        ))
+        .await?;
+        let asked = json!({ "ids": [id], "fields": ["title", "notes.text"] });
+        let (status, one) = s.post(ACME, USER, "demo:item", "read", &asked).await?;
+        assert_eq!(status, StatusCode::OK, "{one:.300}");
+        let mut seen = ids(&one["records"][0]["notes"]);
+        assert!(seen.len() < 6, "the list was fitted: {}", seen.len());
+        let cursor = one["more"]["notes"][id.to_string()]
+            .as_str()
+            .ok_or("no more cursor")?
+            .to_owned();
+        let path = format!("/api/v1/models/demo:item/records/{id}/related/notes");
+        let mut body = json!({ "fields": ["text"], "after": cursor });
+        loop {
+            let (status, page) = s
+                .call(Method::POST, ACME, &path, Some(USER), Some(&body))
+                .await?;
+            assert_eq!(status, StatusCode::OK, "{page:.300}");
+            seen.extend(ids(&page["records"]));
+            match &page["next"] {
+                Json::String(next) => body["after"] = json!(next),
+                _ => break,
+            }
+            assert!(seen.len() <= 6, "{seen:?}");
+        }
+        once(&seen, 6)?;
+        Ok(())
+    })?
+}
+
+/// Every key counts with its value: 100 integer fields with 30-character names (a one-digit value
+/// is 35 bytes as JSON against 12 on the wire) and 20 decimals of 60 digits (about twice their
+/// wire bytes as text) each walk all 150 rows once on a 64 KiB budget, every body within the
+/// budget exactly and covered by the answer memory it holds, and the fullest page at least half
+/// the budget. Twenty of the integer fields are renamed after install to 63-byte names (their
+/// columns keep the 30-byte ones), so their keys are counted as written, not as stored.
+#[test]
+fn long_names_and_long_decimals_stay_within_the_byte_budget() -> Result {
+    zn_sql::block_on(async {
+        const BUDGET: usize = 64 * 1024;
+        let columns: Vec<String> = (0..100)
+            .map(|i| format!("reading_counter_for_period_{i:03}"))
+            .collect();
+        let longer: Vec<String> = columns[..20]
+            .iter()
+            .map(|c| format!("{c}_{}", "r".repeat(32)))
+            .collect();
+        let renames: Vec<(&str, &str, &str)> = columns
+            .iter()
+            .zip(&longer)
+            .map(|(c, l)| ("demo:wide", c.as_str(), l.as_str()))
+            .collect();
+        let s = Server::with_renamed(&|c| c.answer_bytes = 64 * 1024, &renames).await?;
+        let t = s.acme.0;
+        let ints: Vec<String> = longer.iter().chain(&columns[20..]).cloned().collect();
+        assert!(longer.iter().all(|l| l.len() == 63));
+        let decimals: Vec<String> = (0..20)
+            .map(|i| format!("precise_measured_amount_{i:03}"))
+            .collect();
+        let long = "1234567890123456789012345678901234567890.12345678901234567890";
+        let values: Vec<String> = columns
+            .iter()
+            .map(|_| "g % 10".to_owned())
+            .chain(decimals.iter().map(|_| format!("'{long}'::numeric + g")))
+            .collect();
+        s.owner(&format!(
+            "INSERT INTO demo_wide (tenant_id, created_by, {}, {})
+               SELECT {t}, 7, {} FROM generate_series(1, 150) AS g",
+            columns.join(", "),
+            decimals.join(", "),
+            values.join(", ")
+        ))
+        .await?;
+        for fields in [&ints, &decimals] {
+            let asked = json!({ "fields": fields, "limit": 1000 });
+            let walked = written_pages(&s, "demo:wide", "search", &asked).await?;
+            let mut seen = Vec::new();
+            for (len, page) in &walked {
+                assert!(*len <= BUDGET, "{len} bytes over {BUDGET}");
+                seen.extend(ids(&page["records"]));
+            }
+            once(&seen, 150)?;
+            let fullest = walked.iter().map(|(len, _)| *len).max().unwrap_or(0);
+            assert!(
+                walked.len() > 1 && fullest >= BUDGET / 2,
+                "{} pages, the fullest {fullest} bytes",
+                walked.len()
+            );
+        }
+        Ok(())
+    })?
+}
+
+/// Follows `next` of `verb` (`search`, `group`) on `model` from `asked`: each page's body length
+/// and the page, checking that the answer memory held covers each body until it is freed and
+/// that no answer was written longer than zn-sql counted it.
+async fn written_pages(
+    s: &Server,
+    model: &str,
+    verb: &str,
+    asked: &Json,
+) -> Result<Vec<(usize, Json)>> {
+    use tower::ServiceExt as _;
+    let mut body = asked.clone();
+    let mut out = Vec::new();
+    loop {
+        let req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v1/models/{model}/{verb}"))
+            .header(axum::http::header::HOST, ACME)
+            .header("x-test-user", USER)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))?;
+        let r = s.app.clone().oneshot(req).await?;
+        let status = r.status();
+        let held = u64::from(s.state.db().answers().in_use) * 64 * 1024;
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await?;
+        let page: Json = serde_json::from_slice(&bytes)?;
+        if status != StatusCode::OK {
+            return Err(format!("{verb} {body}: {status} {page}").into());
+        }
+        assert!(
+            held >= u64::try_from(bytes.len())?,
+            "{held} held < {} written",
+            bytes.len()
+        );
+        assert_eq!(
+            zn_server::records::undercounted(),
+            0,
+            "written over its count"
+        );
+        let next = page["next"].clone();
+        out.push((bytes.len(), page));
+        match next {
+            Json::String(next) => body["after"] = json!(next),
+            Json::Null => return Ok(out),
+            other => return Err(format!("next is {other}").into()),
+        }
+        if out.len() > 100 {
+            return Err("the pages do not end".into());
+        }
+    }
+}
+
+/// The parts counted from bounds, checked against what is written: pages of records with two
+/// references, a cut list of tags and a cut list of notes each (many small values, so their `refs`
+/// and `more` entries weigh), the first record with a value over the budget (`deferred`), and
+/// pages of many small groups. Every page is within the 64 KiB budget, and no answer is written
+/// longer than zn-sql counted it (`Out::body` compares the two on every answer).
+#[test]
+fn side_tables_and_group_pages_are_counted_within_the_budget() -> Result {
+    zn_sql::block_on(async {
+        const BUDGET: usize = 64 * 1024;
+        let s = Server::with_pool(&|c| c.answer_bytes = 64 * 1024).await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO demo_unit (tenant_id, code) VALUES ({t}, 'kg');
+             INSERT INTO demo_group (tenant_id, name) VALUES ({t}, 'first group');
+             INSERT INTO demo_tag (tenant_id, name)
+               SELECT {t}, 't' || g FROM generate_series(1, 8) AS g;
+             INSERT INTO demo_item (tenant_id, title, body, unit, \"group\", created_by)
+               SELECT {t}, 'r' || lpad(g::text, 3, '0'),
+                      CASE WHEN g = 1 THEN repeat('x', 100000) ELSE 'b' END,
+                      (SELECT id FROM demo_unit WHERE tenant_id = {t}),
+                      (SELECT id FROM demo_group WHERE tenant_id = {t}), 7
+               FROM generate_series(1, 120) AS g;
+             INSERT INTO demo_item__tags (tenant_id, source, target)
+               SELECT {t}, i.id, g.id FROM demo_item i, demo_tag g
+               WHERE i.tenant_id = {t} AND g.tenant_id = {t};
+             INSERT INTO demo_note (tenant_id, item, text)
+               SELECT {t}, i.id, 'n' || g FROM demo_item i, generate_series(1, 12) AS g
+               WHERE i.tenant_id = {t}"
+        ))
+        .await?;
+        let asked = json!({
+            "fields": ["title", "body", "unit", "group", "tags", "notes.text"],
+            "related_limit": 5,
+            "limit": 1000,
+        });
+        let walked = written_pages(&s, "demo:item", "search", &asked).await?;
+        let mut seen = Vec::new();
+        for (len, page) in &walked {
+            assert!(*len <= BUDGET, "{len} bytes over {BUDGET}");
+            seen.extend(ids(&page["records"]));
+        }
+        once(&seen, 120)?;
+        let first = &walked.first().ok_or("no page")?.1;
+        assert!(first["deferred"]["body"].is_object(), "{first:.300}");
+        for (_, page) in &walked {
+            assert!(page["more"]["tags"].is_object() && page["more"]["notes"].is_object());
+            assert!(page["refs"]["demo:unit"].is_object(), "{page:.300}");
+        }
+        assert!(walked.len() > 2, "{} pages", walked.len());
+        // Many small groups: 3,000 titles, each a group of its own.
+        s.owner(&format!(
+            "INSERT INTO demo_item (tenant_id, title, body, created_by)
+               SELECT {t}, 'g' || lpad(g::text, 5, '0'), 'b', 7
+               FROM generate_series(1, 3000) AS g"
+        ))
+        .await?;
+        let asked = json!({ "group_by": ["title"], "limit": 10000 });
+        let groups = written_pages(&s, "demo:item", "group", &asked).await?;
+        let mut keys = 0;
+        for (len, page) in &groups {
+            assert!(*len <= BUDGET, "{len} bytes over {BUDGET}");
+            keys += page["groups"].as_array().map_or(0, Vec::len);
+        }
+        assert_eq!(keys, 3120, "every group once");
+        assert!(groups.len() > 1, "{} pages", groups.len());
+        Ok(())
+    })?
+}
+
+/// A money field is an unconstrained `numeric`, so a value can be far longer as text than on the
+/// wire (`1e-16000`: 10 bytes, 16,002 characters): 40 such records on a 64 KiB budget come a few
+/// to a page, counted from the decimal's header before it is decoded, every body within the
+/// budget and covered by the memory held, and the walk reaches every record once.
+#[test]
+fn decimals_far_longer_than_their_wire_bytes_are_counted_before_decoding() -> Result {
+    zn_sql::block_on(async {
+        const BUDGET: usize = 64 * 1024;
+        let s = Server::with_pool(&|c| c.answer_bytes = 64 * 1024).await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO demo_item (tenant_id, title, amount, created_by)
+               SELECT {t}, 'd' || lpad(g::text, 3, '0'), '1e-16000'::numeric, 7
+               FROM generate_series(1, 40) AS g"
+        ))
+        .await?;
+        let asked = json!({ "fields": ["title", "amount"], "limit": 1000 });
+        let walked = written_pages(&s, "demo:item", "search", &asked).await?;
+        let mut seen = Vec::new();
+        for (len, page) in &walked {
+            assert!(*len <= BUDGET, "{len} bytes over {BUDGET}");
+            let n = records(page);
+            assert!((1..=4).contains(&n), "{n} records of 16 kB in 64 KiB");
+            seen.extend(ids(&page["records"]));
+        }
+        once(&seen, 40)?;
+        let amount = walked[0].1["records"][0]["amount"]
+            .as_str()
+            .map_or(0, str::len);
+        assert_eq!(amount, 16_002);
+        Ok(())
+    })?
 }

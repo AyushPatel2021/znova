@@ -30,6 +30,7 @@ Every change updates everything that describes it, in the same commit. Before co
 | a dependency (add, bump, remove) | `DEPENDENCIES.md` |
 | a rule, command or gate | this file |
 | a CLI command or its output | its help text, `docs/structure.md` section 7, and any tool that calls it |
+| an HTTP route of zn-server | `observe::ROUTES` (the metrics' route label) |
 
 Our own tools (`zn` CLI, `zn ui`, guard, checks) evolve with the framework: when a feature lands, extend the
 tool that inspects or tests it in the same change, so no tool lags behind what it checks.
@@ -59,6 +60,26 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   batch fits in memory and finishes inside one usage window. Design-heavy work runs
   on the `rust-builder` / `ts-builder` agents (Opus); mechanical work (docs sync, renames, test fill-in)
   on `docs-sync` or a Sonnet agent. Reviews use the read-only `reviewer` agent.
+- **Whole-system reviews, on a schedule** (owner, 2026-12-14). Building without looking back piles up blind
+  spots, so the lead reviews the whole system with several agents (one per area: SQL and engine, server and
+  auth, runtime and jobs, TypeScript SDK, CI, docs and security) at least every two weeks and after every 15
+  merged PRs, whichever comes first, before new builders start. Two kinds, in turns. A read-only code review
+  (no builds) finds structure, design, security and drift from these rules and ranks what to fix. A measured
+  review runs what the first one only guessed: the bench gate, statement counts, a large scratch database,
+  clippy and tests over everything (drop the scratch database after). Reading alone never justifies a speed
+  change: a speed finding stays a guess until measured numbers or the PR's own before and after show it. Each
+  agent reports at most 12 findings in under 5,000 characters (file:line, fix, gain, effort, verified or
+  guess); the lead checks the top findings itself before queuing them, files the reports in the private notes,
+  puts the P1 items in `docs/status.md` Next, and re-checks the previous review's open items first. The log of
+  reviews and the next due date: `docs/status.md`, "System reviews".
+- **Routines** (owner, 2026-12-14): besides reviews, the lead keeps these going and logs each in `docs/status.md`
+  "Routines": dependency and advisory scan daily (CI schedule) and an action and crate update pass weekly inside
+  the 7-day cooldown; the upgrade test (previous release to current, with data, a second run changes nothing) on
+  every PR that touches manifests, migrations or install; a security review by the strongest model monthly and
+  before the first real customer; VM housekeeping weekly (disk, scratch databases, worktrees, stale branches);
+  the autopilot usage report weekly; a lesson that repeats becomes a gate in `tools/guard.sh` or
+  `tools/check_repo.py`; a restore drill quarterly and before the first customer; owner questions open over 7
+  days and PRs open over 3 days are raised weekly.
 
 ## Non-negotiable
 
@@ -73,7 +94,7 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
    "Views"); widgets are named and typed.
 4. **Split by feature.** Keep each file focused on one feature and readable; split when a file mixes
    features, never by arbitrary chunk. There is no fixed line limit (owner, 2026-11-22); for this
-   repository this overrides the 500-line rule in the machine-wide /home/erp/CLAUDE.md.
+   repository this overrides the 500-line rule in the owner's machine-wide CLAUDE.md.
 5. **Framework never imports a module**, not even `base`. Modules use only `@znova/sdk` and
    `@znova/client`, and other modules only through their declared public surface.
 6. **Postgres is the only store of facts.** Everything else is a rebuildable projection.
@@ -160,7 +181,9 @@ Enforced now:
   server-side bounds cannot be added unnoticed; decisions 8), and the formula vectors
   (`spec/vectors/formula.json` is byte for byte what `tools/formula_vectors.py` writes, both read from the
   index; `packages/sdk/test/formula-vectors.test.ts` checks the same and runs every vector through
-  `@znova/sdk/decimal` and the bundle's formula evaluator).
+  `@znova/sdk/decimal` and the bundle's formula evaluator), and fair shares (every `Semaphore::new` or
+  `Semaphore as` in a crate's `src/` goes through `zn-fair` or is listed in `SEMAPHORE_ALLOWED` with
+  its reason; today only zn-sql's `db/lane.rs` until it moves onto `zn-fair`; rule 18).
 - Modules (CI): every module in `modules/` builds with `zn-build --frozen` and matches its committed
   `dist/`; `zn check` passes over all of them (`crates/zn-engine/tests/modules.rs`, and through the
   `zn` CLI in `crates/zn-cli/tests/modules.rs`), and so does `zn test` (every module's model, lib and logic tests in
@@ -176,9 +199,22 @@ Enforced now:
   exactly; `crates/zn-server/tests/roundtrips.rs` holds a budget per route and fails on a route
   without one, on a count above or below its budget, or on a read of 100 records sending more than a
   read of one.
+- Rule 20 (CI): the `perf` job runs every bench binary (`[[bench]] harness = false`, iterations as its
+  argument) under valgrind through `tools/bench.py check`: instructions per iteration above
+  `tools/bench-baselines.json` by 2 % or below it by 5 % fail, heap blocks per iteration exact, a bench
+  without a baseline or a baseline without a bench fails. `tools/check_repo.py` fails on a reporting
+  method outside tests (`pub fn x(&self) -> XStats`, or any `pub fn stats(&self ...)`) that
+  `crates/zn-server/src/metrics.rs` does not read (the call `.x(` and the `XStats` type in its code,
+  not its comments, and the method's type named), and on a `Fair::new` outside tests in a file it does
+  not name. `crates/zn-server/tests/observe.rs` proves the request lines, series and ids, cut
+  requests, that no secret, header, path, query or value reaches a line, a scrape or an error answer,
+  and the operator listener's token, rate and single scrape; `observe::codes()` reads every `ZN-H`,
+  `ZN-A` and `ZN-F` code from `docs/error-codes.md` (compiled in), and a test fails on a declared
+  route missing from `observe::ROUTES`.
 
-Pending gates (bugs to fix first): the gates for rules 18-20 are listed per finding by the audit
-(notes/handoff/audit.md, status.md item 6) and land in the PRs that fix them.
+Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
+audit (notes/handoff/audit.md, status.md item 6) and land in the PRs that fix them; rule 20's open-loop
+latency ceilings and A/B come with observability PR 2.
 
 Every other rule gets its gate in the same change that introduces the code it governs; a rule that applies
 to existing code but has no gate yet is a bug to fix first.
@@ -230,15 +266,43 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_CURSOR_MAX_BYTES 65536;
                                                  writes, decisions 8 "Waves":
                                                  ZN_LOCK_CAP 10000 (1 to 1000000);
+                                                 answers, decisions 3 "Bytes and memory in
+                                                 flight": ZN_ANSWER_BYTES 16777216 (65536 to
+                                                 1073741824), ZN_ANSWER_MEMORY 268435456 or
+                                                 6 x ZN_ANSWER_BYTES if larger (6 x
+                                                 ZN_ANSWER_BYTES to 274877906944; per pool:
+                                                 requests and jobs each, install at start);
                                                  request keys, decisions 3 "Request keys":
                                                  ZN_IDEMPOTENCY_TTL_S 86400 (60..604800),
                                                  ZN_IDEMPOTENCY_KEY_MAX 128 (16..255),
                                                  ZN_IDEMPOTENCY_ANSWER_BYTES 65536
                                                  (1024..1048576),
                                                  ZN_IDEMPOTENCY_SWEEP_BATCH 1000 (100..10000),
-                                                 ZN_IDEMPOTENCY_CLAIM_WAIT_MS 500 (10..5000))
+                                                 ZN_IDEMPOTENCY_CLAIM_WAIT_MS 500 (10..5000);
+                                                 observability, decisions 8 "Observability
+                                                 as built": ZN_LOG_FORMAT text|json,
+                                                 ZN_LOG_REQUESTS all|slow|errors|off,
+                                                 ZN_LOG_SLOW_MS 500, ZN_LOG_QUEUE 8192,
+                                                 ZN_LOG_QUEUE_BYTES 4194304, ZN_METRICS_ADDR
+                                                 (unset: no operator listener),
+                                                 ZN_METRICS_TOKEN_FILE (required off loopback),
+                                                 ZN_METRICS_PER_SECOND 10,
+                                                 ZN_METRICS_TIMEOUT_MS 5000,
+                                                 ZN_TRACE_TRUST_PARENT false;
+                                                 sign-in, decisions 7.1:
+                                                 ZN_AUTH_CACHE_BYTES 256 MiB,
+                                                 ZN_AUTH_CACHE_TENANT_BYTES 32 MiB,
+                                                 ZN_AUTH_CACHE_TENANT_ENTRIES 12500,
+                                                 ZN_AUTH_HASH_PER_TENANT (half the
+                                                 hash slots), ZN_AUTH_TOUCH_PERCENT 10;
+                                                 logic, decisions 2.1:
+                                                 ZN_LOGIC_QUEUE_PER_TENANT 256,
+                                                 ZN_LOGIC_DEADLINE_MS 10000)
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
 python3 tools/formula_vectors.py                 regenerate spec/vectors/formula.json (--stdout: print)
+python3 tools/bench.py check|update|measure      instructions and heap blocks per bench iteration under
+                                                 valgrind vs tools/bench-baselines.json (CI perf job;
+                                                 valgrind is not needed locally)
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
                                                  tenant create|token, serve (zn help;
                                                  docs/structure.md section 7)

@@ -49,7 +49,8 @@ fn requested_fields_are_checked_with_pointers() {
     let (columns, related) = sel.as_ref().map_or_else(|_| Default::default(), names);
     assert_eq!(columns.len(), 7, "{columns:?}");
     assert_eq!(columns.last().map(String::as_str), Some("title"));
-    assert_eq!(related, ["notes", "tags"]);
+    // The selection follows the model's field order, not the request.
+    assert_eq!(related, ["tags", "notes"]);
     for (fields, pointer) in [
         (vec!["title", "token"], "/fields/1"),
         (vec!["nope"], "/fields/0"),
@@ -108,7 +109,7 @@ fn children_sub_fields_select_the_child_rows() {
     assert_eq!(related, ["notes"]);
     let rows = sel.related[0].rows.as_ref().map(|r| r.names.clone());
     let mut want: Vec<&str> = SYSTEM.to_vec();
-    want.extend(["text", "item"]);
+    want.extend(["item", "text"]);
     assert_eq!(rows, Some(want));
     // The child's `ref` column is marked like a root one.
     let refs = sel.related[0].rows.as_ref().map(|r| r.refs.len());
@@ -157,4 +158,32 @@ fn a_read_of_many_leaves_ref_many_out_of_its_default() {
         panic!("selection");
     };
     assert_eq!(names(&named).1, ["tags"]);
+}
+
+/// audit2 B1: every order of one set of fields is one selection, in the model's field order, so it
+/// renders one SQL text (one prepared statement).
+#[test]
+fn every_order_of_one_set_of_fields_is_one_selection() {
+    let reg = demo();
+    let Some(item) = reg.model("demo:item") else {
+        panic!("no item");
+    };
+    let pick = |fields: &[&str]| {
+        select(&reg, item, Some(fields), Defaults::Columns)
+            .map(|s| (names(&s), s.columns.clone()))
+            .map_err(|e| e.message)
+    };
+    let a = pick(&["title", "code", "tags", "notes"]);
+    let b = pick(&["notes", "code", "tags", "title"]);
+    assert!(a.is_ok(), "{a:?}");
+    assert_eq!(a, b);
+    // The field order is the model's.
+    let order: Vec<&str> = item
+        .fields()
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|n| ["title", "code"].contains(n))
+        .collect();
+    let columns = a.map_or_default(|((c, _), _)| c[6..].to_vec());
+    assert_eq!(columns, order);
 }

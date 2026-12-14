@@ -211,7 +211,7 @@ def run(cwd: Path, staged: bool) -> list[str]:
     files = git("ls-files", cwd=cwd).splitlines()
     return (check_config(files, cwd) + check_docs(files, cwd, staged) + check_unsafe(files, cwd)
             + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd)
-            + check_vectors(files, cwd))
+            + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd))
 
 
 def self_test() -> None:
@@ -220,7 +220,7 @@ def self_test() -> None:
         "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.0"\n',
         ".nvmrc": "26.13.1\n",
         "docs/error-codes.md": "| ZN-E101 | x |\n",
-        "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n  zn-testkit/\n  zn-sql/\n",
+        "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n  zn-testkit/\n  zn-sql/\n  zn-server/\n",
         "DEPENDENCIES.md": "| serde | crates.io |\n",
         "Cargo.toml": '[workspace]\nmembers = ["crates/*", "tools/zn-t/"]\n\n'
                       '[workspace.dependencies]\nserde = "1"\n\n[workspace.lints.rust]\nunsafe_code = "forbid"\n'
@@ -258,6 +258,11 @@ def self_test() -> None:
         "crates/zn-sql/src/db.rs": "fn o() { cfg.connect(NoTls); tokio_postgres::connect(u, NoTls); }\n"
                                    "pub(crate) fn open_owned() {}\n",
         "crates/zn-sql/src/tls.rs": "fn h() { connector.connect(self.name, socket) }\n",
+        "crates/zn-sql/src/db/lane.rs": "fn l() { Arc::new(Semaphore::new(size)) }\n",
+        "crates/zn-a/src/fair.rs": "// Semaphore::new in a comment\nfn f() { Fair::new(4, 2); "
+                                   "let s = \"Semaphore::new(1)\"; }\n",
+        # The stats rule: the operator listener names the file of that fair share.
+        "crates/zn-server/src/metrics.rs": "//! Fair::new: crates/zn-a/src/fair.rs -> pool \"a\".\n",
     }
     bad = {
         ".cargo/config.toml": "",
@@ -307,6 +312,11 @@ def self_test() -> None:
         "crates/zn-a/src/nested.rs": "#[cfg(test)]\nmod early {\n    /* /* */ { */\n    fn t() { DbConfig::new(u); }\n}\n"
                                      "fn after() { DbConfig::new(u) }\n",
         "crates/zn-a/src/unclosed.rs": "#[cfg(test)]\nmod t {\n    fn t() { DbConfig::new(u); }\n",
+        "crates/zn-a/src/sem.rs": "fn s() { Semaphore::new(4) }\nuse tokio::sync::Semaphore as Gate;\n"
+                                  "fn t() { tokio::sync::Semaphore\n    ::const_new(1) }\n"
+                                  "type Lock = tokio::sync::Semaphore;\nfn u() { Lock::new(2) }\n"
+                                  "fn v() { <Semaphore>::new(3) }\nfn w() { <tokio::sync::Semaphore as Default>::default() }\n",
+        "crates/zn-a/src/sem_use.rs": "fn x() { Gate::new(1) }\nfn y() { r#Lock::const_new(1) }\n",
         "crates/zn-sql/src/control.rs": "fn c() { tokio_postgres::connect(u, NoTls) }\nfn d() { cfg.connect(NoTls) }\n"
                                         "fn e() { cfg.connect_raw(s, connector.clone()) }\n"
                                         "use tokio_postgres::{Config, connect};\nfn f() { let o = open_owned; }\n",
@@ -365,10 +375,21 @@ def self_test() -> None:
                          "unclosed.rs:1: a #[cfg(test)] mod whose braces never close",
                          f"unclosed.rs:3: {LIMIT} (DbConfig::new)",
                          f"control.rs:1: {LIMIT} (tokio_postgres::connect)", f"control.rs:2: {LIMIT}",
-                         f"control.rs:3: {LIMIT}", f"control.rs:4: {LIMIT}", f"control.rs:5: {LIMIT} (open_owned)"):
+                         f"control.rs:3: {LIMIT}", f"control.rs:4: {LIMIT}", f"control.rs:5: {LIMIT} (open_owned)",
+                         f"sem.rs:1: {SEMAPHORE}", f"sem.rs:2: {SEMAPHORE}", f"sem.rs:3: {SEMAPHORE}",
+                         f"sem.rs:5: {SEMAPHORE} (type Lock", f"sem.rs:6: {SEMAPHORE} (Lock::new)",
+                         f"sem.rs:7: {SEMAPHORE} (<Semaphore>::)", f"sem.rs:8: {SEMAPHORE} (<tokio::sync::Semaphore",
+                         f"sem_use.rs:1: {SEMAPHORE} (Gate::new)", f"sem_use.rs:2: {SEMAPHORE} (r#Lock::const_new)"):
             assert expected in found, f"self-test: no error mentioning {expected!r} in:\n{found}"
-        for unexpected in ("nested.rs:4:", "quiet.rs", "zn-sql/src/db.rs", "zn-sql/src/tls.rs"):
+        for unexpected in ("nested.rs:4:", "quiet.rs", "zn-sql/src/db.rs", "zn-sql/src/tls.rs", "lane.rs", "fair.rs"):
             assert unexpected not in found, f"self-test: an error mentioning {unexpected!r} in:\n{found}"
+        # An allowlist entry whose file holds no semaphore any more, or is gone, is stale.
+        files = git("ls-files", cwd=root).splitlines()
+        stale = "\n".join(check_semaphores(files, root, {"crates/zn-a/src/fair.rs": "r", "crates/zn-a/src/gone.rs": "r",
+                                                         "crates/zn-sql/src/db/lane.rs": "r"}))
+        for expected in ("crates/zn-a/src/fair.rs: a stale", "crates/zn-a/src/gone.rs: a stale"):
+            assert expected in stale, f"self-test: no error mentioning {expected!r} in:\n{stale}"
+        assert "lane.rs" not in stale, stale
     with tempfile.TemporaryDirectory() as tmp:
         # The formula vectors: the generator's output passes, one hand-edited vector fails.
         root = Path(tmp)
@@ -395,6 +416,7 @@ def self_test() -> None:
         git("mv", VECTOR_GENERATOR, "tools/renamed.py", cwd=root)
         found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
         assert found and VECTOR_GENERATOR in found[0], "vectors without their generator must fail"
+    stats_self_test()
     print("check_repo self-test passed")
 
 
@@ -476,7 +498,13 @@ def without_test_mods(code: str) -> tuple[str, int | None]:
 def unbounded_names(blank: dict[str, str]) -> dict[str, str]:
     """Every name that stands for `Control`, `Admin` or `DbConfig` in any scanned file (`X as A`,
     `type A = path::X;`, chains of them), mapped to the call that opens without limits."""
-    names = dict(UNBOUNDED_TYPES)
+    return alias_names(blank, UNBOUNDED_TYPES)
+
+
+def alias_names(blank: dict[str, str], base: dict[str, str]) -> dict[str, str]:
+    """`base` and every name that stands for one of its names in any of the `blank` files (`X as A`,
+    `type A = path::X;`, chains of them), each mapped to the value of the name it stands for."""
+    names = dict(base)
     grew = True
     while grew:
         grew = False
@@ -600,6 +628,175 @@ def check_vectors(files: list[str], cwd: Path) -> list[str]:
         return [f"{VECTOR_FILE} is not what {VECTOR_GENERATOR} writes: run python3 {VECTOR_GENERATOR} and commit "
                 "the result (never edit the vectors by hand)"]
     return []
+
+
+# Rule 20 and audit2 K (docs/decisions.md section 8 "Observability"): every method that reports a pool, cache or
+# share outside tests is read by the operator listener's file, and every file that builds a fair share
+# (`Fair::new`) outside tests is named there, so nothing goes unmeasured. A reporting method is any
+# `pub fn <name>(&self) -> <path::>XStats` and any `pub fn stats(&self ...)`. It counts as read when METRICS_FILE
+# names, in code (comments and strings blanked first, so a comment never satisfies it), the call `.<name>(` and
+# the returned `XStats` type, and names the method's own type (the impl's last path segment, without generics)
+# in code or in its comments (a `Fair` is reached through its holder's method; the file says which). A file with
+# a `Fair::new` is matched by its path, in code or comments.
+METRICS_FILE = "crates/zn-server/src/metrics.rs"
+STATS_FN = re.compile(r"\bpub\s+fn\s+(\w+)\s*(?:<[^>]*>)?\s*\(\s*&\s*self\b([^)]*)\)\s*"
+                      r"(?:->\s*(?:[\w]+::)*(\w+))?")
+# An item `impl` starts its line (an argument's or a return's `impl Trait` does not).
+IMPL_OF = re.compile(r"^[ \t]*(?:unsafe\s+)?impl\b\s*(?:<[^{]*?>)?\s*(?:[\w:]+(?:<[^{]*?>)?\s+for\s+)?"
+                     r"(?:[\w]+::)*(\w+)", re.M)
+FAIR_NEW = re.compile(r"\bFair\s*::\s*(?:<[^>]*>\s*::\s*)?new\b")
+
+
+def reporting(m: re.Match) -> str | None:
+    """The `Stats` type a matched method returns ("" for a `stats` method returning something else), or None
+    when the method reports nothing."""
+    name, args, returned = m.group(1), m.group(2), m.group(3) or ""
+    if returned.endswith("Stats") and not args.strip(" ,"):
+        return returned
+    return "" if name == "stats" else None
+
+
+def check_stats(files: list[str], cwd: Path) -> list[str]:
+    crates, _ = rust_crates(files, cwd)
+    sources = [f for f in files if f.endswith(".rs") and any(f.startswith(f"{d}/src/") for d in crates)]
+    blank = {f: blank_rust(read(f, cwd) or "") for f in sources}
+    test_only = []
+    for f, code in blank.items():
+        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
+        test_only += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
+    named = read(METRICS_FILE, cwd) or "" if METRICS_FILE in files else ""
+    named_code = blank_rust(named)
+    errors = []
+    for f, code in blank.items():
+        if any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_only):
+            continue
+        code, _ = without_test_mods(code)
+        for m in STATS_FN.finditer(code):
+            returned = reporting(m)
+            impls = list(IMPL_OF.finditer(code, 0, m.start()))
+            if returned is None or not impls:
+                continue
+            owner, method = impls[-1].group(1), m.group(1)
+            missing = [] if re.search(rf"\b{re.escape(owner)}\b", named) else [f"the type {owner}"]
+            if not re.search(rf"\.\s*{re.escape(method)}\s*\(", named_code):
+                missing.append(f"a call .{method}()")
+            if returned and not re.search(rf"\b{re.escape(returned)}\b", named_code):
+                missing.append(f"the type {returned} in code")
+            if missing:
+                n = code.count("\n", 0, m.start()) + 1
+                errors.append(f"{f}:{n}: {owner}::{method} reports stats but the metrics listener does not read it "
+                              f"(missing in {METRICS_FILE}: {', '.join(missing)}): add a Source for it there "
+                              f"(CLAUDE.md rule 20)")
+        if f != METRICS_FILE:
+            for m in FAIR_NEW.finditer(code):
+                if f not in named:
+                    n = code.count("\n", 0, m.start()) + 1
+                    errors.append(f"{f}:{n}: a fair share (Fair::new) the metrics listener does not name: give it "
+                                  f"a pool label in {METRICS_FILE} and name this file there (CLAUDE.md rule 20)")
+    return errors
+
+
+def stats_self_test() -> None:
+    """The stats rule: read methods and named files pass; an unread method, one named only in a comment, an
+    unnamed file fail; tests, comments and methods that report nothing are skipped."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        reader = ("//! Pool. Fair::new: crates/zn-a/src/lib.rs -> pool \"a\".\n"
+                  "fn read(p: &Pool<u8>, c: &Cache, d: &Db) {\n"
+                  "    let _: S = p.stats();\n    let _: CacheStats = c.stats();\n"
+                  "    let _: zn_x::WaveStats = d.waves();\n}\n")
+        tree = {
+            "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n',
+            "crates/zn-a/Cargo.toml": '[package]\nname = "zn-a"\n',
+            "crates/zn-a/src/lib.rs": "mod pool;\n#[cfg(test)]\nmod tests;\n"
+                                      "impl<K: Eq> Pool<K> {\n    pub fn stats(&self) -> S { S }\n}\n"
+                                      "// pub fn stats(&self) in a comment\n"
+                                      "fn f() { let s = Fair::new(2, 1); }\n"
+                                      "#[cfg(test)]\nmod inline {\n    impl Probe { pub fn stats(&self) {} }\n"
+                                      "    fn t() { Fair::new(1, 1); }\n}\n",
+            "crates/zn-a/src/pool.rs": "impl Show for Cache {\n    fn fmt(&self) {}\n}\n"
+                                       "impl Cache {\n    pub fn stats(&self) -> CacheStats { CacheStats }\n}\n"
+                                       "impl Db {\n    fn take(r: impl Reply) {}\n"
+                                       "    pub fn waves(&self) -> crate::WaveStats { todo() }\n"
+                                       "    pub fn name(&self) -> Name { Name }\n"
+                                       "    pub fn at(&self, i: usize) -> AtStats { todo() }\n}\n",
+            "crates/zn-a/src/tests.rs": "impl Mock { pub fn stats(&self) {} }\nfn t() { Fair::new(1, 1); }\n",
+            "crates/zn-server/Cargo.toml": '[package]\nname = "zn-server"\n',
+            METRICS_FILE: reader,
+        }
+        for path, text in tree.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(text)
+        git("add", *tree, cwd=root)
+        found = check_stats(git("ls-files", cwd=root).splitlines(), root)
+        assert found == [], f"self-test: the stats rule refused a read tree: {found}"
+        # Named only in comments: the calls and Stats types no longer count.
+        commented = "".join(f"// {line}\n" for line in reader.splitlines())
+        (root / METRICS_FILE).write_text(commented.replace("// //! Pool.", "//! Pool, Cache, Db."))
+        git("add", METRICS_FILE, cwd=root)
+        found = check_stats(git("ls-files", cwd=root).splitlines(), root)
+        for expected in ("lib.rs:5: Pool::stats", "pool.rs:5: Cache::stats", "the type CacheStats in code",
+                         "pool.rs:9: Db::waves", "a call .waves()", "the type WaveStats in code"):
+            assert any(expected in e for e in found), f"self-test: no error mentioning {expected!r} in:\n{found}"
+        assert len(found) == 3, f"self-test: unexpected stats errors: {found}"
+        (root / METRICS_FILE).write_text("//! Pool only.\nfn read(p: &Pool<u8>) {\n    let _: S = p.stats();\n}\n")
+        git("add", METRICS_FILE, cwd=root)
+        found = check_stats(git("ls-files", cwd=root).splitlines(), root)
+        for expected in ("pool.rs:5: Cache::stats", "the type Cache,", "pool.rs:9: Db::waves", "the type Db,",
+                         "lib.rs:8: a fair share"):
+            assert any(expected in e for e in found), f"self-test: no error mentioning {expected!r} in:\n{found}"
+        assert len(found) == 3, f"self-test: tests or comments were checked by the stats rule: {found}"
+
+
+# CLAUDE.md rule 18, "a fair share per tenant" (audit "proposed rule 4"): every semaphore in the crates' src/
+# goes through zn-fair, whose `Fair` bounds the total and each tenant, or is listed here with the reason it
+# may stay a plain semaphore for now. An alias of the type (`Semaphore as X`, `type X = Semaphore;`, in any
+# crate file) counts as a use, and so does every constructor or qualified path through the type or an alias
+# (`X::new`, `X::const_new`, `<X>::`, `<path::X as Trait>::`). An allowlist entry whose file is gone or holds
+# no semaphore any more is stale and fails.
+SEMAPHORE = "a plain semaphore: use zn_fair::Fair (a total and a share per tenant)"
+SEMAPHORE_ALLOWED = {
+    # C3's writer and scanner share per tenant, built before zn-fair; it moves onto zn-fair in its own PR
+    # (notes/handoff/briefs-window2.md 0.1).
+    "crates/zn-sql/src/db/lane.rs": "the request lanes' share per tenant, until it moves onto zn-fair",
+}
+FAIR_DIR = "crates/zn-fair/"
+
+
+def check_semaphores(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
+    allowed = SEMAPHORE_ALLOWED if allowed is None else allowed
+    sources = [f for f in files if f.endswith(".rs") and f.startswith("crates/") and "/src/" in f]
+    blank = {f: blank_rust(read(f, cwd) or "") for f in sources}
+    names = alias_names(blank, {"Semaphore": "Semaphore"})
+    patterns = []
+    for name in names:
+        n = re.escape(name)
+        patterns.append(re.compile(rf"\b(?:r#)?{n}\s*::\s*(?:r#)?\w*new\w*"
+                                   rf"|<\s*(?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*(?:r#)?{n}\b"
+                                   rf"(?:\s+as\s+[\w:\s<>,]*?)?\s*>\s*::"))
+    errors, used = [], set()
+    for f, code in blank.items():
+        if f.startswith(FAIR_DIR):
+            continue
+        found = [m for p in patterns for m in p.finditer(code)]
+        found += [m for m in ALIAS_AS.finditer(code) if m.group(1) in names]
+        for m in ALIAS_TYPE.finditer(code):
+            last = LAST_SEGMENT.search(m.group(2))
+            if last and last.group(1) in names:
+                found.append(m)
+        if found:
+            used.add(f)
+        if f in allowed:
+            continue
+        for m in sorted(found, key=lambda m: m.start()):
+            n = code.count("\n", 0, m.start()) + 1
+            errors.append(f"{f}:{n}: {SEMAPHORE} ({' '.join(m.group(0).split())}), or list it in "
+                          "tools/check_repo.py SEMAPHORE_ALLOWED with the reason")
+    for f in sorted(set(allowed) - used):
+        errors.append(f"{f}: a stale SEMAPHORE_ALLOWED entry in tools/check_repo.py: the file is gone or holds no "
+                      "semaphore; remove the entry")
+    return errors
 
 
 if __name__ == "__main__":

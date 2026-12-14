@@ -191,15 +191,51 @@ fn principal_as_json() {
         tz: "Europe/Brussels".to_owned(),
     };
     assert_eq!(
-        principal_json(&p),
-        json!({"tenant": 1, "user": 7, "roles": ["contacts:manager"], "company": 3, "companies": [3, 4], "tz": "Europe/Brussels"})
+        principal_json(&p, 1_000),
+        json!({"tenant": 1, "user": 7, "roles": ["contacts:manager"], "company": 3, "companies": [3, 4], "companies_count": 2, "companies_more": false, "companies_after": null, "tz": "Europe/Brussels"})
     );
+}
+
+#[test]
+fn me_lists_companies_up_to_its_bound_and_says_how_many() {
+    let p = Principal {
+        tenant: TenantId(1),
+        user: 7,
+        roles: vec![],
+        company: 1,
+        companies: (1..=1_001).collect(),
+        tz: crate::UTC.to_owned(),
+    };
+    let listed = |inline| {
+        let v = principal_json(&p, inline);
+        (
+            v["companies"].as_array().map(Vec::len),
+            v["companies_count"].clone(),
+            v["companies_more"].clone(),
+            v["companies_after"].clone(),
+        )
+    };
+    // One under, at and one above the number of companies; the cursor is the last id listed.
+    assert_eq!(
+        listed(1_000),
+        (Some(1_000), json!(1_001), json!(true), json!(1_000))
+    );
+    assert_eq!(
+        listed(1_001),
+        (Some(1_001), json!(1_001), json!(false), json!(null))
+    );
+    assert_eq!(
+        listed(1_002),
+        (Some(1_001), json!(1_001), json!(false), json!(null))
+    );
+    // None listed: no cursor either, the client starts from the lowest id.
+    assert_eq!(listed(0), (Some(0), json!(1_001), json!(true), json!(null)));
 }
 
 #[test]
 fn me_without_a_principal_is_not_signed_in() -> Result<(), zn_sql::DbError> {
     zn_sql::block_on(async {
-        let r = me(Request::new(Body::empty())).await;
+        let r = me(&Request::new(Body::empty()), 1_000);
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     })
 }

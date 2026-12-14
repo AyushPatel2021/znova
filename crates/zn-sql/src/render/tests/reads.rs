@@ -58,6 +58,7 @@ fn read_of(refs: Vec<RefJoin>, nested: Vec<Nested>, count: Option<u32>) -> Read 
         refs,
         nested,
         count,
+        names: crate::query::Names::default(),
     }
 }
 

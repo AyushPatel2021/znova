@@ -5,8 +5,15 @@
 //! filter) is a primary-key probe for every tenant, so a generic plan is as good as a custom one and
 //! the planning can be skipped. Each reader connection keeps those statements by SQL text (the
 //! access predicates are part of the text, so one entry is one shape for one role set), at most
-//! [`CAPACITY`], the least recently used dropped first. Range shapes (searches, lists, counts) stay unnamed and are
-//! planned per call, so a skewed tenant never runs on a plan costed for another.
+//! [`CAPACITY`]. Range shapes (searches, lists, counts) stay unnamed and are planned per call, so a
+//! skewed tenant never runs on a plan costed for another.
+//!
+//! The cache is keyed by a 64-bit hash of the text, computed once per call, and keeps the text to
+//! compare on a hit (two texts with one hash: the second is never cached). It is a segmented LRU in
+//! O(1) per call: a text enters a probation segment and moves to a protected one (at most
+//! [`PROTECTED`] entries) when it is used again; eviction takes the least recently used probation
+//! entry first, so a run of one-off texts (a caller cycling field lists) churns only probation and
+//! never pushes out the statements in steady use.
 //!
 //! A miss runs the statement unnamed and prepares it in the same wave (pipelined on the connection),
 //! so it costs no extra round trip; the next call with the same text skips the parse and the plan. A
@@ -15,15 +22,16 @@
 //! per client) is dropped and run again as a miss, once. The cache lives and dies with its
 //! connection.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::future::{Future, poll_fn};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::pin::pin;
 use std::sync::Mutex;
 use std::task::Poll;
 
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::Type;
-use tokio_postgres::{Row as PgRow, Statement as Prepared};
+use tokio_postgres::{Row as PgRow, RowStream, Statement as Prepared};
 
 use super::{Owned, lock, text_params};
 use crate::error::DbError;
@@ -33,56 +41,227 @@ use crate::query::{CmpOp, Cond, Select, Statement, TenantId};
 
 /// Most statements one reader connection keeps prepared.
 pub const CAPACITY: usize = 256;
+/// Most of them in the protected segment (used at least twice): four fifths.
+pub const PROTECTED: usize = CAPACITY * 4 / 5;
 
 /// One reader connection and the statements prepared on it.
 pub(crate) struct Reader {
     pub(crate) client: Owned,
     cache: Mutex<Cache<Prepared>>,
+    /// The cache's own random hash keys, so no text's key can be known ahead (a crafted set of
+    /// texts sharing keys would only evict each other: a hit compares the text).
+    hasher: RandomState,
 }
 
-/// Statements by SQL text, at most [`CAPACITY`].
-struct Cache<T> {
-    by_sql: HashMap<String, T>,
-    /// Insertion order, oldest first.
-    order: VecDeque<String>,
+/// The cache key of a text under fixed hash keys (the tests' caches).
+#[cfg(test)]
+fn key(sql: &str) -> u64 {
+    BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one(sql)
 }
 
-impl<T> Default for Cache<T> {
+/// Hashes a `u64` key to itself: the key is already a hash.
+#[derive(Default)]
+struct Pass(u64);
+
+impl Hasher for Pass {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*b);
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+}
+
+/// No slot.
+const NIL: usize = usize::MAX;
+const PROBATION: usize = 0;
+const PROTECT: usize = 1;
+
+struct Slot<T> {
+    key: u64,
+    sql: String,
+    value: T,
+    prev: usize,
+    next: usize,
+    segment: usize,
+}
+
+/// A list of slots, most recently used at the head.
+#[derive(Clone, Copy)]
+struct Segment {
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl Default for Segment {
     fn default() -> Self {
         Self {
-            by_sql: HashMap::new(),
-            order: VecDeque::new(),
+            head: NIL,
+            tail: NIL,
+            len: 0,
         }
+    }
+}
+
+/// Statements by text hash, at most `capacity`, in two segments (see the module comment).
+struct Cache<T> {
+    by_key: HashMap<u64, usize, BuildHasherDefault<Pass>>,
+    slots: Vec<Option<Slot<T>>>,
+    free: Vec<usize>,
+    segments: [Segment; 2],
+    capacity: usize,
+    protected: usize,
+    /// Text bytes compared and slots touched, for the cost gate of the tests.
+    #[cfg(test)]
+    work: u64,
+}
+
+impl<T: Clone> Default for Cache<T> {
+    fn default() -> Self {
+        Self::with_capacity(CAPACITY, PROTECTED)
     }
 }
 
 impl<T: Clone> Cache<T> {
-    /// The statement for `sql`, now the most recently used.
-    fn get(&mut self, sql: &str) -> Option<T> {
-        let found = self.by_sql.get(sql).cloned()?;
-        if self.order.back().is_none_or(|s| s != sql) {
-            self.order.retain(|s| s != sql);
-            self.order.push_back(sql.to_owned());
+    fn with_capacity(capacity: usize, protected: usize) -> Self {
+        Self {
+            by_key: HashMap::with_capacity_and_hasher(capacity, BuildHasherDefault::default()),
+            slots: Vec::with_capacity(capacity),
+            free: Vec::new(),
+            segments: [Segment::default(); 2],
+            capacity: capacity.max(1),
+            protected: protected.min(capacity),
+            #[cfg(test)]
+            work: 0,
         }
-        Some(found)
     }
 
-    fn insert(&mut self, sql: String, st: T) {
-        if self.by_sql.contains_key(&sql) {
+    fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    fn slot(&self, i: usize) -> Option<&Slot<T>> {
+        self.slots.get(i).and_then(Option::as_ref)
+    }
+
+    fn slot_mut(&mut self, i: usize) -> Option<&mut Slot<T>> {
+        #[cfg(test)]
+        {
+            self.work += 1;
+        }
+        self.slots.get_mut(i).and_then(Option::as_mut)
+    }
+
+    /// Takes slot `i` out of its segment.
+    fn unlink(&mut self, i: usize) {
+        let Some((prev, next, seg)) = self.slot(i).map(|s| (s.prev, s.next, s.segment)) else {
+            return;
+        };
+        match self.slot_mut(prev) {
+            Some(p) => p.next = next,
+            None => self.segments[seg].head = next,
+        }
+        match self.slot_mut(next) {
+            Some(n) => n.prev = prev,
+            None => self.segments[seg].tail = prev,
+        }
+        self.segments[seg].len -= 1;
+    }
+
+    /// Puts slot `i` at the head of segment `seg`.
+    fn push_front(&mut self, i: usize, seg: usize) {
+        let head = self.segments[seg].head;
+        if let Some(s) = self.slot_mut(i) {
+            s.prev = NIL;
+            s.next = head;
+            s.segment = seg;
+        }
+        match self.slot_mut(head) {
+            Some(h) => h.prev = i,
+            None => self.segments[seg].tail = i,
+        }
+        self.segments[seg].head = i;
+        self.segments[seg].len += 1;
+    }
+
+    /// The slot of `sql`, comparing the text kept against it.
+    fn find(&mut self, key: u64, sql: &str) -> Option<usize> {
+        let i = *self.by_key.get(&key)?;
+        #[cfg(test)]
+        {
+            self.work += u64::try_from(sql.len()).unwrap_or(u64::MAX);
+        }
+        (self.slot(i)?.sql == sql).then_some(i)
+    }
+
+    /// The statement for `sql`, now the most recently used of the protected segment.
+    fn get(&mut self, key: u64, sql: &str) -> Option<T> {
+        let i = self.find(key, sql)?;
+        self.unlink(i);
+        self.push_front(i, PROTECT);
+        if self.segments[PROTECT].len > self.protected {
+            let tail = self.segments[PROTECT].tail;
+            self.unlink(tail);
+            self.push_front(tail, PROBATION);
+        }
+        self.slot(i).map(|s| s.value.clone())
+    }
+
+    /// Keeps `value` for `sql` in probation, evicting the least recently used probation entry (a
+    /// protected one when probation is empty) when full. A text already cached, or another text
+    /// with the same hash, keeps its entry.
+    fn insert(&mut self, key: u64, sql: String, value: T) {
+        if self.by_key.contains_key(&key) {
             return;
         }
-        while self.order.len() >= CAPACITY {
-            if let Some(old) = self.order.pop_front() {
-                self.by_sql.remove(&old);
-            }
+        if self.len() >= self.capacity {
+            let seg = if self.segments[PROBATION].len > 0 {
+                PROBATION
+            } else {
+                PROTECT
+            };
+            let tail = self.segments[seg].tail;
+            self.drop_slot(tail);
         }
-        self.order.push_back(sql.clone());
-        self.by_sql.insert(sql, st);
+        let slot = Slot {
+            key,
+            sql,
+            value,
+            prev: NIL,
+            next: NIL,
+            segment: PROBATION,
+        };
+        let i = if let Some(i) = self.free.pop() {
+            self.slots[i] = Some(slot);
+            i
+        } else {
+            self.slots.push(Some(slot));
+            self.slots.len() - 1
+        };
+        self.by_key.insert(key, i);
+        self.push_front(i, PROBATION);
     }
 
-    fn remove(&mut self, sql: &str) {
-        self.by_sql.remove(sql);
-        self.order.retain(|s| s != sql);
+    fn drop_slot(&mut self, i: usize) {
+        self.unlink(i);
+        if let Some(s) = self.slots.get_mut(i).and_then(Option::take) {
+            self.by_key.remove(&s.key);
+            self.free.push(i);
+        }
+    }
+
+    fn remove(&mut self, key: u64, sql: &str) {
+        if let Some(i) = self.find(key, sql) {
+            self.drop_slot(i);
+        }
     }
 }
 
@@ -91,12 +270,13 @@ impl Reader {
         Self {
             client,
             cache: Mutex::new(Cache::default()),
+            hasher: RandomState::new(),
         }
     }
 
     /// How many statements this connection keeps prepared.
     pub(crate) fn prepared(&self) -> usize {
-        lock(&self.cache).by_sql.len()
+        lock(&self.cache).len()
     }
 
     /// Runs `st`, prepared when `point` and planned per call otherwise.
@@ -107,13 +287,14 @@ impl Reader {
             let _sent = meter::send(1);
             return Ok(self.client.query_typed(&st.sql, &refs).await?);
         }
-        let cached = lock(&self.cache).get(&st.sql);
+        let key = self.hasher.hash_one(st.sql.as_str());
+        let cached = lock(&self.cache).get(key, &st.sql);
         if let Some(prepared) = cached {
             let params: Vec<_> = refs.iter().map(|(p, _)| *p).collect();
             let _sent = meter::send(1);
             match self.client.query(&prepared, &params).await {
                 Err(e) if e.code().is_some_and(stale) => {
-                    lock(&self.cache).remove(&st.sql);
+                    lock(&self.cache).remove(key, &st.sql);
                 }
                 done => return Ok(done?),
             }
@@ -132,9 +313,55 @@ impl Reader {
         let rows = rows?;
         // The read succeeded; a prepare that did not only means the next call is planned again.
         if let Ok(prepared) = prepared {
-            lock(&self.cache).insert(st.sql.clone(), prepared);
+            lock(&self.cache).insert(key, st.sql.clone(), prepared);
         }
         Ok(rows)
+    }
+
+    /// Starts `st` and returns its rows as they come, prepared when `point` like [`Reader::run`],
+    /// with the meter's mark of the statement in flight (held until the rows are read). On a miss
+    /// the prepare is sent first: its answer then comes before the rows, which the caller reads
+    /// only once both have answered (a prepare queued behind unread rows would never be answered,
+    /// the connection holding at most one batch of an unread answer).
+    pub(crate) async fn stream(
+        &self,
+        st: &Statement,
+        point: bool,
+    ) -> Result<(RowStream, meter::Sent), DbError> {
+        let texts = texts(&st.params);
+        let refs = text_params(&texts);
+        if !point {
+            let sent = meter::send(1);
+            let rows = self.client.query_typed_raw(&st.sql, refs).await?;
+            return Ok((rows, sent));
+        }
+        let key = self.hasher.hash_one(st.sql.as_str());
+        let cached = lock(&self.cache).get(key, &st.sql);
+        if let Some(prepared) = cached {
+            let params = refs.iter().map(|(p, _)| *p);
+            let sent = meter::send(1);
+            match self.client.query_raw(&prepared, params).await {
+                Err(e) if e.code().is_some_and(stale) => {
+                    lock(&self.cache).remove(key, &st.sql);
+                }
+                done => return Ok((done?, sent)),
+            }
+        }
+        let types = vec![Type::TEXT; st.params.len()];
+        let sent = meter::send(1);
+        let (prepared, rows) = {
+            let _prepare = meter::prepare();
+            Box::pin(both(
+                self.client.prepare_typed(&st.sql, &types),
+                self.client.query_typed_raw(&st.sql, refs),
+            ))
+            .await
+        };
+        let rows = rows?;
+        if let Ok(prepared) = prepared {
+            lock(&self.cache).insert(key, st.sql.clone(), prepared);
+        }
+        Ok((rows, sent))
     }
 }
 
@@ -299,40 +526,131 @@ mod tests {
         }
     }
 
+    fn filled(n: usize) -> Cache<usize> {
+        let mut c: Cache<usize> = Cache::default();
+        for i in 0..n {
+            let sql = format!("q{i}");
+            c.insert(key(&sql), sql, i);
+        }
+        c
+    }
+
+    fn has(c: &mut Cache<usize>, sql: &str) -> bool {
+        c.find(key(sql), sql).is_some()
+    }
+
     #[test]
     fn the_cache_drops_its_oldest_entry_when_full() {
-        let mut c: Cache<usize> = Cache::default();
-        for i in 0..=CAPACITY {
-            c.insert(format!("q{i}"), i);
-        }
-        assert_eq!(c.by_sql.len(), CAPACITY);
-        assert!(!c.by_sql.contains_key("q0") && c.by_sql.contains_key("q1"));
+        let mut c = filled(CAPACITY + 1);
+        assert_eq!(c.len(), CAPACITY);
+        assert!(!has(&mut c, "q0") && has(&mut c, "q1"));
         // A text already cached keeps its first statement and its place.
-        c.insert("q1".into(), 99);
-        assert_eq!(c.by_sql.get("q1"), Some(&1));
-        assert_eq!(c.order.len(), CAPACITY);
-        c.remove("q1");
-        assert!(!c.by_sql.contains_key("q1"));
-        assert_eq!(c.order.len(), CAPACITY - 1);
-        c.insert("q1".into(), 5);
-        assert_eq!(c.order.back().map(String::as_str), Some("q1"));
+        c.insert(key("q1"), "q1".into(), 99);
+        assert_eq!(c.get(key("q1"), "q1"), Some(1));
+        c.remove(key("q1"), "q1");
+        assert!(!has(&mut c, "q1"));
+        assert_eq!(c.len(), CAPACITY - 1);
+        c.insert(key("q1"), "q1".into(), 5);
+        assert_eq!(c.get(key("q1"), "q1"), Some(5));
+        // A removed slot is reused, so the slab never grows past the capacity.
+        assert!(c.slots.len() <= CAPACITY + 1);
+        assert!(stale(&SqlState::FEATURE_NOT_SUPPORTED));
+        assert!(stale(&SqlState::INVALID_SQL_STATEMENT_NAME));
+        assert!(!stale(&SqlState::UNIQUE_VIOLATION));
     }
 
     #[test]
     fn a_hit_is_the_last_to_go() {
+        let mut c = filled(CAPACITY);
+        assert_eq!(c.get(key("q0"), "q0"), Some(0));
+        assert_eq!(c.get(key("nope"), "nope"), None);
+        c.insert(key("new"), "new".into(), 1);
+        assert!(has(&mut c, "q0"), "used again, so protected");
+        assert!(
+            !has(&mut c, "q1"),
+            "the least recently used probation entry went"
+        );
+        assert_eq!(c.len(), CAPACITY);
+    }
+
+    #[test]
+    fn another_text_with_the_same_hash_is_never_answered_from_the_cache() {
+        let mut c: Cache<usize> = Cache::default();
+        c.insert(7, "first".into(), 1);
+        assert_eq!(c.get(7, "second"), None);
+        c.insert(7, "second".into(), 2);
+        assert_eq!(c.get(7, "first"), Some(1), "the first text keeps the entry");
+        c.remove(7, "second");
+        assert_eq!(c.len(), 1, "removing the other text leaves it");
+    }
+
+    #[test]
+    fn one_off_texts_never_push_out_a_statement_in_use() {
+        let mut c: Cache<usize> = Cache::default();
+        c.insert(key("hot"), "hot".into(), 0);
+        assert_eq!(c.get(key("hot"), "hot"), Some(0));
+        // 1,000 texts each seen once (a caller cycling field lists) only churn probation.
+        for i in 0..1000 {
+            let sql = format!("one-off {i}");
+            c.insert(key(&sql), sql, i);
+        }
+        assert_eq!(c.get(key("hot"), "hot"), Some(0));
+        assert_eq!(c.len(), CAPACITY);
+        // The protected segment holds at most its share; the rest goes back to probation.
+        let mut p: Cache<usize> = Cache::with_capacity(4, 2);
+        for i in 0..4 {
+            let sql = format!("p{i}");
+            p.insert(key(&sql), sql.clone(), i);
+            p.get(key(&sql), &sql);
+        }
+        assert_eq!(p.segments[PROTECT].len, 2);
+        assert_eq!(p.segments[PROBATION].len, 2);
+        // A full cache with nothing in probation evicts the oldest protected entry.
+        let mut q: Cache<usize> = Cache::with_capacity(2, 2);
+        for sql in ["a", "b"] {
+            q.insert(key(sql), sql.into(), 0);
+            q.get(key(sql), sql);
+        }
+        q.insert(key("c"), "c".into(), 0);
+        assert!(!has(&mut q, "a") && has(&mut q, "b") && has(&mut q, "c"));
+    }
+
+    /// The cost gate of a hit (rule 20, audit2 B2): on a full cache of 4 KiB texts a hit compares
+    /// one text and touches a fixed handful of slots, whatever the capacity, and a miss compares
+    /// none. Counted, not timed, so it is the same on every machine.
+    #[test]
+    fn a_hit_on_a_full_cache_costs_one_text_compare_and_a_few_slots() {
+        const TEXT: usize = 4096;
+        /// Slots touched by one hit at most: unlink (2), push to the head (2), and the protected
+        /// segment's overflow moved back (4).
+        const SLOTS: u64 = 8;
+        let text = |i: usize| format!("{i:0>TEXT$}");
         let mut c: Cache<usize> = Cache::default();
         for i in 0..CAPACITY {
-            c.insert(format!("q{i}"), i);
+            let sql = text(i);
+            c.insert(key(&sql), sql, i);
         }
-        assert_eq!(c.get("q0"), Some(0));
-        assert_eq!(c.get("nope"), None);
-        c.insert("new".into(), 1);
-        assert!(c.by_sql.contains_key("q0"), "used last, so kept");
-        assert!(!c.by_sql.contains_key("q1"), "the least recently used went");
-        assert_eq!(c.order.len(), CAPACITY);
-        assert!(stale(&SqlState::FEATURE_NOT_SUPPORTED));
-        assert!(stale(&SqlState::INVALID_SQL_STATEMENT_NAME));
-        assert!(!stale(&SqlState::UNIQUE_VIOLATION));
+        for i in 0..CAPACITY {
+            let sql = text(i);
+            c.get(key(&sql), &sql);
+        }
+        for round in 0..3 {
+            for i in [0, CAPACITY / 2, CAPACITY - 1] {
+                let sql = text(i);
+                let k = key(&sql);
+                c.work = 0;
+                assert_eq!(c.get(k, &sql), Some(i));
+                let bytes = u64::try_from(TEXT).unwrap_or(0);
+                assert!(
+                    c.work >= bytes && c.work <= bytes + SLOTS,
+                    "round {round}, entry {i}: {} units",
+                    c.work
+                );
+            }
+        }
+        c.work = 0;
+        assert_eq!(c.get(key("absent"), "absent"), None);
+        assert_eq!(c.work, 0, "a miss compares no text");
     }
 
     /// A connection to the test server's maintenance database (the same settings `zn-testkit` uses).

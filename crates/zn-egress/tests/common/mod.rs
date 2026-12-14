@@ -204,6 +204,22 @@ async fn route(
         "/to-other-origin" => redirect(302, &format!("{scheme}://localhost:{port}/echo")),
         "/to-metadata" => redirect(302, "https://169.254.169.254/latest/meta-data/"),
         "/to-mapped" => redirect(301, &format!("https://[::ffff:127.0.0.1]:{port}/json")),
+        "/post-to-other-origin" => redirect(307, &format!("{scheme}://localhost:{port}/echo")),
+        // 8 MiB in 64 KiB chunks made as they are sent, without a Content-Length.
+        "/large" => reply(
+            200,
+            Some("application/octet-stream"),
+            TestBody::Chunks {
+                left: 128,
+                size: 64 * 1024,
+            },
+        ),
+        // 1 MiB with its Content-Length.
+        "/mib" => reply(
+            200,
+            Some("application/octet-stream"),
+            full(vec![b'y'; 1024 * 1024]),
+        ),
         _ => reply(404, json, full(r#"{"error":"not found"}"#)),
     })
 }
@@ -245,7 +261,12 @@ impl Server {
 }
 
 pub async fn http() -> Server {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    http_on(0).await
+}
+
+/// A plain HTTP server on 127.0.0.1 at `port` (0: any free port).
+pub async fn http_on(port: u16) -> Server {
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let port = addr.port();
     let hits = Hits::default();
@@ -484,4 +505,121 @@ pub fn echoed(body: &[u8], key: &str) -> String {
     let rest = &text[start..];
     let rest = rest.strip_prefix('"').unwrap_or(rest);
     rest[..rest.find(['"', ',', '}']).unwrap()].to_owned()
+}
+
+// ── budgets and breaker fixtures | audit2 E2, E3 ──
+
+/// A resolver that counts its calls and the calls in flight. By name: `slow*` sleeps 10 s and then
+/// answers the loopback address, `bad*` fails, `private*` answers 10.0.0.1, anything else answers
+/// the loopback address at once.
+#[derive(Clone, Default)]
+pub struct Counting {
+    pub calls: Arc<std::sync::atomic::AtomicUsize>,
+    pub live: Arc<std::sync::atomic::AtomicUsize>,
+    pub peak: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct Live(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Counting {
+    pub fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn peak(&self) -> usize {
+        self.peak.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl zn_egress::Resolve for Counting {
+    fn resolve<'a>(&'a self, name: &'a str, port: u16) -> zn_egress::Answers<'a> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.calls.fetch_add(1, SeqCst);
+        let live = self.live.fetch_add(1, SeqCst) + 1;
+        self.peak.fetch_max(live, SeqCst);
+        let guard = Live(self.live.clone());
+        Box::pin(async move {
+            let _guard = guard;
+            if name.starts_with("slow") {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            if name.starts_with("bad") {
+                return Err(std::io::Error::other("no such host"));
+            }
+            let ip = if name.starts_with("private") {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1))
+            } else {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            };
+            Ok(vec![SocketAddr::new(ip, port)])
+        })
+    }
+}
+
+/// An HTTP server that, while unhealthy, accepts each connection and closes it at once (a protocol
+/// failure for the client); while healthy it serves the usual routes. Counts accepted connections.
+pub struct Flaky {
+    pub server: Server,
+    pub healthy: Arc<std::sync::atomic::AtomicBool>,
+    pub accepted: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Flaky {
+    pub fn set_healthy(&self, healthy: bool) {
+        self.healthy
+            .store(healthy, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn accepted(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+pub async fn flaky() -> Flaky {
+    use std::sync::atomic::Ordering::SeqCst;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
+    let hits = Hits::default();
+    let seen = hits.clone();
+    let healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (is_healthy, count) = (healthy.clone(), accepted.clone());
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            count.fetch_add(1, SeqCst);
+            if !is_healthy.load(SeqCst) {
+                drop(stream);
+                continue;
+            }
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req| route(req, port, "http", seen.clone()));
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    Flaky {
+        server: Server { addr, hits, task },
+        healthy,
+        accepted,
+    }
+}
+
+/// The resident memory of this process in KiB (Linux), for the byte budget test.
+pub fn rss_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
 }

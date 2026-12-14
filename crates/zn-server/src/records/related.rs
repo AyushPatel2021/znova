@@ -9,14 +9,16 @@
 //! list nested, the keyset condition inside the list's filter and the page as its cap. A record the
 //! caller cannot read answers `404` like a missing one; a list into a model the caller cannot read is
 //! empty, as in the record itself. The page is cut to the answer budget like every read
-//! (`page::fit`), keeping at least one row.
+//! (`page::fit`), keeping at least one row, and to the byte budget while it arrives
+//! (`zn_sql::Db::read_list`): a page whose rows pass `ZN_ANSWER_BYTES` ends early with `next`, and a
+//! first row over it alone is kept with its largest values left out (`null`, listed in the
+//! `deferred` side table), so the next page always moves past it.
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use serde_json::{Value as Json, json};
 use zn_engine::compile::Compiler;
 use zn_engine::manifest::FieldKind;
 use zn_engine::registry::Operation;
@@ -24,10 +26,11 @@ use zn_sql::DbError;
 use zn_sql::query::{Cond, Select};
 
 use super::fields::{Defaults, select};
+use super::json::response;
 use super::read::opt_after;
 use super::{DEFAULT_LIMIT, body, graph, id_is, model, page, path_id, root, scope};
 use crate::caller::Caller;
-use crate::error::{ApiError, code, json as respond};
+use crate::error::{ApiError, code};
 use crate::harden::json_body;
 use crate::state::AppState;
 
@@ -86,25 +89,18 @@ pub async fn page(
         limit: Some(1),
         offset: None,
     };
-    let mut plan = graph::plan(reg, &caller, &mut compiler, model, sel, parent, limit)?;
+    let mut plan = graph::plan(reg, &caller, &mut compiler, model, &sel, parent, limit)?;
     if let Some(after) = after {
         plan.after_related(0, after, state.reads().cursor_max_bytes)?;
     }
     page::fit(&mut plan.read, state.db().answer_cells(), 1)?;
-    let rows = match state.db().read(&plan.read).await {
+    let rows = match state.db().read_list(&plan.read).await {
         Ok(rows) => rows,
         Err(DbError::AnswerCells { asked, max }) => return Err(page::too_wide(asked, max)),
         Err(e) => return Err(e.into()),
     };
-    let Some((records, refs, next)) = plan.list(rows)? else {
+    let Some(body) = plan.list(rows)? else {
         return Err(ApiError::no_record(id));
     };
-    Ok(respond(
-        StatusCode::OK,
-        &json!({
-            "records": records,
-            "refs": Json::Object(refs),
-            "next": next.map_or(Json::Null, Json::String),
-        }),
-    ))
+    Ok(response(StatusCode::OK, body))
 }

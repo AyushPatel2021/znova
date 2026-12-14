@@ -27,6 +27,7 @@ Verdicts: adopt, adopt-wrapped (only through the named `zn-*` crate), exception 
 | tokio-rustls | crates.io 0.26.6 | the TLS handshake over a tokio socket; default features off (rustls' features apply) | adopt-wrapped | zn-egress, zn-sql (Postgres TLS) | MIT OR Apache-2.0 | 2026-11-24 |
 | rustls-platform-verifier | crates.io 0.7.1 | certificate verification against the system's root certificates (on Linux: rustls-native-certs plus WebPKI); default features off. The image needs the system CA bundle | adopt-wrapped | zn-egress, zn-sql (Postgres TLS) | MIT OR Apache-2.0 | 2026-11-24 |
 | rcgen | crates.io 0.14.10 | test CAs and server certificates generated at test time, for zn-egress's local TLS server and zn-sql's TLS proxy in front of the dev Postgres, so no private key is ever committed (dev only); features `aws_lc_rs` only | adopt | zn-egress, zn-sql (dev) | MIT OR Apache-2.0 | 2026-11-24 |
+| futures-core | crates.io 0.3.34 | the `Stream` trait only, to read a tokio-postgres `RowStream` row by row so each read is cut to its byte budget while it arrives (zn-sql `db/read.rs`); default features off; already in the tree through tokio-postgres | adopt | none (zn-sql only) | MIT OR Apache-2.0 | 2026-12-12 |
 
 ## Tools and CI
 
@@ -36,6 +37,7 @@ Verdicts: adopt, adopt-wrapped (only through the named `zn-*` crate), exception 
 | actions/checkout | GitHub Actions | CI checkout, pinned by commit SHA | adopt | none | MIT | 2026-11-20 |
 | actions/setup-node | GitHub Actions | CI Node from .nvmrc, pinned by commit SHA (v7.1.0) | adopt | none | MIT | 2026-11-20 |
 | pnpm | npm 12.20.0 | package manager, pinned by `packageManager` with its sha512; runs the supply-chain settings in `pnpm-workspace.yaml` (7-day cooldown, no scripts) | adopt | none | MIT | 2026-11-20 |
+| valgrind | Ubuntu package (the pinned `ubuntu-24.04` runner image) | the CI `perf` job: cachegrind (instructions) and DHAT (heap blocks) per bench iteration, run by `tools/bench.py` against `tools/bench-baselines.json`; never linked, shipped or needed locally | adopt | none (CI tool) | GPL-2.0-or-later | 2026-12-13 |
 
 ## Data sources
 

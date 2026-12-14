@@ -7,6 +7,9 @@
 //! same unit is still in flight rides the same wave (the client pipelines them), so three reads
 //! awaited together with `try_join!` are three statements, three syncs and one round trip.
 //!
+//! The same choke point feeds the observability context (`zn_obs::db::sent`), always on: the
+//! production numbers per request and per channel (docs/decisions.md section 8 "Observability").
+//!
 //! The counter exists only with the `meter` feature, which only `zn-testkit` (a dev-dependency)
 //! enables: a release build compiles [`send`] to nothing. [`measure`] scopes a future: everything it
 //! awaits on its own task is counted; work it spawns onto other tasks is not.
@@ -90,6 +93,8 @@ pub use on::measure;
 pub(crate) struct Sent {
     #[cfg(feature = "meter")]
     counted: bool,
+    /// The same request in the observability context (always on, outside tests too).
+    _observed: zn_obs::db::InFlight,
 }
 
 impl Drop for Sent {
@@ -103,12 +108,12 @@ impl Drop for Sent {
 
 /// Records a request of `statements` statements that ends with one sync; hold the guard until the
 /// answer is in.
-#[cfg_attr(not(feature = "meter"), allow(unused_variables))]
 #[must_use]
 pub(crate) fn send(statements: u32) -> Sent {
     Sent {
         #[cfg(feature = "meter")]
         counted: on::start(statements, false),
+        _observed: zn_obs::db::sent(statements, false),
     }
 }
 
@@ -118,6 +123,7 @@ pub(crate) fn prepare() -> Sent {
     Sent {
         #[cfg(feature = "meter")]
         counted: on::start(0, true),
+        _observed: zn_obs::db::sent(0, true),
     }
 }
 

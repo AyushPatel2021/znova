@@ -100,7 +100,9 @@ pub(crate) fn fault(e: LogicFault) -> ApiError {
             use zn_runtime::LogicCode as L;
             let status = match error.code {
                 L::Error => StatusCode::UNPROCESSABLE_ENTITY,
-                L::Timeout | L::Memory | L::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                L::Timeout | L::Memory | L::Unavailable | L::Expired | L::TenantBusy | L::Late => {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
                 L::Contract | L::NotFound | L::Load | L::Input => {
                     tracing::error!(module, function, error = %error, "module logic failed");
                     StatusCode::INTERNAL_SERVER_ERROR

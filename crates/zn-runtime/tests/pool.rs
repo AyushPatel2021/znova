@@ -1,7 +1,7 @@
 //! The runtime pool: install, hot reload, eviction, poisoned runtimes, concurrency.
 
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use zn_runtime::{
@@ -29,7 +29,14 @@ fn config(threads: usize) -> PoolConfig {
         queue: 64,
         thread_stack_bytes: 4 << 20,
         memory_budget: 64 << 30,
+        queue_per_tenant: 64,
+        call_deadline: Duration::from_secs(30),
     }
+}
+
+/// A deadline far enough away for any test call.
+fn later() -> Instant {
+    Instant::now() + Duration::from_secs(60)
 }
 
 fn json_call(function: &str) -> Call {
@@ -214,6 +221,7 @@ fn many_callers_at_once() {
             pool.submit(
                 ModuleKey::new(tenant, "sales"),
                 json_call("count"),
+                later(),
                 move |r| {
                     tx.send((tenant, r)).expect("collector alive");
                 },
@@ -280,24 +288,29 @@ fn a_full_queue_answers_busy() {
         QuickJs,
         PoolConfig {
             queue: 1,
+            queue_per_tenant: 1,
             ..config(1)
         },
     )
     .expect("pool");
+    // Two tenants on the one thread, so the queue's total, not a tenant's share, refuses.
     let key = ModuleKey::new(1, "sales");
-    pool.install(key.clone(), "1.0.0", &version_source(1))
-        .expect("install");
+    let other = ModuleKey::new(2, "sales");
+    for k in [&key, &other] {
+        pool.install(k.clone(), "1.0.0", &version_source(1))
+            .expect("install");
+    }
     let (tx, rx) = mpsc::channel();
     let spin = json_call("spin").cpu(Duration::from_secs(2));
     let first = tx.clone();
-    pool.submit(key.clone(), spin, move |r| {
+    pool.submit(key.clone(), spin, later(), move |r| {
         first.send(("spin", r)).expect("alive");
     });
     // Until the thread takes the spinning call the queue (depth 1) is full, and a submission is
     // refused at once, on this thread. Retry until one is queued instead of sleeping a fixed time.
     let queued = (0..2000).find_map(|_| {
         let (probe, answer) = mpsc::channel();
-        pool.submit(key.clone(), json_call("version"), move |r| {
+        pool.submit(other.clone(), json_call("version"), later(), move |r| {
             probe.send(r).expect("alive");
         });
         match answer.try_recv() {
@@ -312,7 +325,7 @@ fn a_full_queue_answers_busy() {
     });
     let queued = queued.expect("the engine thread never took the spinning call");
     let refused = tx.clone();
-    pool.submit(key.clone(), json_call("version"), move |r| {
+    pool.submit(key.clone(), json_call("version"), later(), move |r| {
         refused.send(("refused", r)).expect("alive");
     });
     drop(tx);
@@ -330,6 +343,7 @@ fn a_full_queue_answers_busy() {
             ("spin", Some(LogicCode::Timeout)),
         ]
     );
+    // The spinning runtime hit its limit and was dropped; tenant 2's stays.
     assert_eq!(pool.loaded().expect("loaded"), 1);
 }
 
@@ -339,7 +353,7 @@ fn a_panicking_reply_does_not_kill_the_engine_thread() {
     let key = ModuleKey::new(1, "sales");
     pool.install(key.clone(), "1.0.0", &version_source(1))
         .expect("install");
-    pool.submit(key.clone(), json_call("version"), |_| {
+    pool.submit(key.clone(), json_call("version"), later(), |_| {
         panic!("a caller bug")
     });
     assert_eq!(json_of(&pool, &key, "version"), json!(1));
@@ -358,4 +372,42 @@ fn an_invalid_config_is_refused() {
     .err()
     .map(|e| e.code);
     assert_eq!(err, Some(LogicCode::Input));
+}
+
+#[test]
+fn a_call_queued_past_its_deadline_never_runs() {
+    let pool = Pool::new(QuickJs, config(1)).expect("pool");
+    let (busy, other) = (ModuleKey::new(1, "sales"), ModuleKey::new(2, "sales"));
+    for k in [&busy, &other] {
+        pool.install(k.clone(), "1.0.0", &version_source(1))
+            .expect("install");
+    }
+    let (tx, rx) = mpsc::channel();
+    let spin = json_call("spin").cpu(Duration::from_millis(300));
+    let first = tx.clone();
+    pool.submit(busy, spin, later(), move |r| {
+        first.send(("spin", r)).expect("alive");
+    });
+    // Queued behind the spinning call with 50 ms to live: skipped when its turn comes.
+    let soon = Instant::now() + Duration::from_millis(50);
+    pool.submit(other.clone(), json_call("count"), soon, move |r| {
+        tx.send(("count", r)).expect("alive");
+    });
+    let mut answers: Vec<(&str, Option<LogicCode>)> = rx
+        .iter()
+        .take(2)
+        .map(|(name, r)| (name, r.err().map(|e| e.code)))
+        .collect();
+    answers.sort_by_key(|(name, _)| *name);
+    assert_eq!(
+        answers,
+        vec![
+            ("count", Some(LogicCode::Expired)),
+            ("spin", Some(LogicCode::Timeout))
+        ]
+    );
+    // Tenant 2's counter never moved: the expired call did not run.
+    assert_eq!(json_of(&pool, &other, "count"), json!(1));
+    let stats = pool.stats();
+    assert_eq!((stats.expired, stats.queued), (1, 0), "{stats:?}");
 }

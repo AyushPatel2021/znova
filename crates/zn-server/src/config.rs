@@ -6,7 +6,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use zn_auth::AuthConfig;
 use zn_engine::compile::INLINE_COMPANIES;
+use zn_runtime::PoolConfig;
 use zn_sql::ddl::AppRole;
 use zn_sql::query::MAX_ANSWER_CELLS;
 use zn_sql::render::MAX_LIMIT;
@@ -110,8 +112,8 @@ pub struct Config {
     /// `ZN_JOBS_EFFECTS_PER_TENANT` (a quarter of `ZN_JOBS_EFFECTS`, at least 1; 1 to
     /// `ZN_JOBS_EFFECTS`): effect jobs one tenant performs at once.
     pub jobs_effects_per_tenant: u32,
-    /// `ZN_ANSWER_CELLS` (250,000, 1,000 to [`MAX_ANSWER_CELLS_SETTING`] 2,500,000: until answers
-    /// stream (C5b) a whole answer is built in memory, so ten times the default is the ceiling):
+    /// `ZN_ANSWER_CELLS` (250,000, 1,000 to [`MAX_ANSWER_CELLS_SETTING`] 2,500,000: ten times the
+    /// default; answers now stream within `ZN_ANSWER_BYTES`, so it may rise once measured):
     /// most values one read answer holds; pages are
     /// cut to it and continue with a cursor (docs/decisions.md section 3 "No data caps").
     pub answer_cells: u64,
@@ -129,6 +131,23 @@ pub struct Config {
     /// `ZN_ACROSS_ROLE`: the `NOLOGIN` role that owns the cross-tenant listing functions, `zn_across`
     /// by default; never the application or control role, and checked at start (`ZN-H497`).
     pub across_role: AppRole,
+    /// `ZN_ANSWER_BYTES` and `ZN_ANSWER_MEMORY` ([`Answers`]).
+    pub answers: Answers,
+    /// Sign-in and sessions (`zn_auth::AuthConfig`, defaults elsewhere): `ZN_AUTH_CACHE_BYTES`
+    /// (256 MiB, 1 MiB to 64 GiB) and `ZN_AUTH_CACHE_TENANT_BYTES` (32 MiB or the whole cache if
+    /// smaller, 64 KiB to `ZN_AUTH_CACHE_BYTES`), the principal cache's budgets in all and per
+    /// tenant; `ZN_AUTH_CACHE_TENANT_ENTRIES` (12,500, 1 to the cache's 100,000 entries), the
+    /// sessions of one tenant held in it; `ZN_AUTH_HASH_PER_TENANT` (half the hashing slots, at
+    /// least 1, up to all of them),
+    /// the hashes one tenant computes at once; `ZN_AUTH_TOUCH_PERCENT` (10, 1 to 50), the share of
+    /// the idle window after which a session's `last_seen` is written again. `/auth/me` lists
+    /// `ZN_COMPANIES_INLINE` companies.
+    pub auth: AuthConfig,
+    /// Module logic (`zn_runtime::PoolConfig`, defaults elsewhere): `ZN_LOGIC_QUEUE_PER_TENANT`
+    /// (256, 1 to the thread queue of 1,024), the calls of one tenant waiting per engine thread
+    /// (one more is `ZN-L610`); `ZN_LOGIC_DEADLINE_MS` (10,000, 1 to 3,600,000), the longest a
+    /// call takes from submission to answer, queue included (then `ZN-L609`).
+    pub logic: PoolConfig,
     /// `Idempotency-Key` (docs/decisions.md 3 "Request keys"): `ZN_IDEMPOTENCY_TTL_S` (86,400, 60
     /// to 604,800: how long a key replays), `ZN_IDEMPOTENCY_KEY_MAX` (128, 16 to 255 bytes),
     /// `ZN_IDEMPOTENCY_ANSWER_BYTES` (65,536, 1,024 to 1,048,576: most bytes of a stored answer)
@@ -136,6 +155,26 @@ pub struct Config {
     /// and `ZN_IDEMPOTENCY_CLAIM_WAIT_MS` (500, 10 to 5,000: how long a claim waits for the same
     /// key in flight before `409 ZN-H472`).
     pub idempotency: Idempotency,
+    /// The logs, the request line, the trace context and the operator listener ([`ObserveConfig`]).
+    pub observe: ObserveConfig,
+}
+
+/// The answer budget of the request pool (docs/decisions.md section 3 "Bytes and memory in
+/// flight"): protection settings for one answer and for the answers in flight, never caps on data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Answers {
+    /// `ZN_ANSWER_BYTES` (16 MiB, 64 KiB to 1 GiB): most bytes one read answer keeps (as the JSON
+    /// written, keys and cursors included, and as wire bytes); a page whose rows pass it ends
+    /// early with `next`, and a single record over it keeps fewer related rows and leaves its
+    /// largest values out (`null`, listed in the `deferred` side table)
+    /// (`zn_sql::DbConfig::answer_bytes`).
+    pub bytes: u64,
+    /// `ZN_ANSWER_MEMORY` (256 MiB, at least six times `ZN_ANSWER_BYTES`, at most 256 GiB): the
+    /// answer memory every read of one pool shares, a tenant at most half; a read that gets none
+    /// within a second answers `503 ZN-H452` (`zn_sql::DbConfig::answer_memory`). The request, job
+    /// and install pools each hold this much, so a serving process holds at most twice it (the
+    /// install pool lives only during start).
+    pub memory: u64,
 }
 
 impl fmt::Debug for Config {
@@ -177,7 +216,11 @@ impl fmt::Debug for Config {
             .field("lock_cap", &self.lock_cap)
             .field("reads", &self.reads)
             .field("across_role", &self.across_role)
+            .field("answers", &self.answers)
+            .field("auth", &self.auth)
+            .field("logic", &self.logic)
             .field("idempotency", &self.idempotency)
+            .field("observe", &self.observe)
             .finish()
     }
 }
@@ -242,10 +285,7 @@ impl Config {
                 )
             })?;
         let (app_role, control_role, across_role) = roles(&get)?;
-        let log = get("ZN_LOG").unwrap_or_else(|| "info".to_owned());
-        if !matches!(log.as_str(), "error" | "warn" | "info" | "debug" | "trace") {
-            return Err(err("ZN_LOG", "expected error, warn, info, debug or trace"));
-        }
+        let log = log_level(&get)?;
         let jobs = jobs_switch(&get)?;
         let writers = usize_of(number(&get, "ZN_DB_WRITERS", 4, 1, 256)?, "ZN_DB_WRITERS")?;
         let scanners = usize_of(number(&get, "ZN_DB_SCANNERS", 4, 0, 256)?, "ZN_DB_SCANNERS")?;
@@ -262,6 +302,7 @@ impl Config {
             number(&get, "ZN_JOBS_WRITERS", 2, 1, 64)?,
             "ZN_JOBS_WRITERS",
         )?;
+        let reads = read_settings(&get)?;
         let (jobs_effects, jobs_effects_per_tenant) = jobs_effects(&get)?;
         Ok(Self {
             scanners,
@@ -288,7 +329,9 @@ impl Config {
             jobs_effects_per_tenant,
             answer_cells: answer_cells(&get)?,
             lock_cap: lock_cap(&get)?,
-            reads: read_settings(&get)?,
+            auth: auth_settings(&get, &reads)?,
+            logic: logic_settings(&get)?,
+            reads,
             idempotency: idempotency(&get)?,
             across_role,
             listen,
@@ -323,6 +366,8 @@ impl Config {
                 3600,
             )?),
             log,
+            answers: answer_budget(&get)?,
+            observe: observe(&get, listen)?,
         })
     }
 
@@ -345,6 +390,8 @@ impl Config {
         };
         db.answer_cells = self.answer_cells;
         db.lock_cap = self.lock_cap;
+        db.answer_bytes = self.answers.bytes;
+        db.answer_memory = self.answers.memory;
         db
     }
 
@@ -353,13 +400,18 @@ impl Config {
     pub fn job_pool(&self) -> DbConfig {
         let mut db = DbConfig::jobs(self.database_url.clone(), self.jobs_writers);
         db.lock_cap = self.lock_cap;
+        db.answer_bytes = self.answers.bytes;
+        db.answer_memory = self.answers.memory;
         db
     }
 
-    /// The install executor's data pool at startup.
+    /// The install executor's data pool at startup, with the same answer budget as the others.
     #[must_use]
     pub fn install_pool(&self) -> DbConfig {
-        DbConfig::install(self.database_url.clone())
+        let mut db = DbConfig::install(self.database_url.clone());
+        db.answer_bytes = self.answers.bytes;
+        db.answer_memory = self.answers.memory;
+        db
     }
 }
 
@@ -368,8 +420,8 @@ const MAX_TIMEOUT_MS: u64 = 3_600_000;
 
 /// Largest `ZN_JOBS_SPREAD_MAX_MS`: a day (`zn_jobs::MAX_SPREAD`).
 const MAX_SPREAD_MS: u64 = 86_400_000;
-/// Largest `ZN_ANSWER_CELLS`: ten times the default. Until answers stream (C5b), one answer is built
-/// whole in memory (a few hundred megabytes of JSON at this size), so the ceiling stays there.
+/// Largest `ZN_ANSWER_CELLS`: ten times the default. Answers stream within `ZN_ANSWER_BYTES` and
+/// `ZN_ANSWER_MEMORY` now (C5b); the ceiling stays until the decoded size per value is measured.
 pub const MAX_ANSWER_CELLS_SETTING: u64 = 2_500_000;
 
 /// A page size already checked to lie within `u32` (at most `MAX_LIMIT`).
@@ -520,6 +572,114 @@ fn lock_cap(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
     u32::try_from(n).map_err(|_| err("ZN_LOCK_CAP", "too large"))
 }
 
+/// `ZN_ANSWER_BYTES` and `ZN_ANSWER_MEMORY`: the memory at least twice what the largest answer
+/// holds (`zn_sql::db::charge`), so a tenant's half holds one.
+fn answer_budget(get: &impl Fn(&str) -> Option<String>) -> Result<Answers, ConfigError> {
+    let bytes = number(
+        get,
+        "ZN_ANSWER_BYTES",
+        zn_sql::db::MAX_ANSWER_BYTES,
+        zn_sql::db::MIN_ANSWER_BYTES,
+        zn_sql::db::ANSWER_BYTES_LIMIT,
+    )?;
+    let least = zn_sql::db::charge(bytes, bytes, 0).saturating_mul(2);
+    let memory = number(
+        get,
+        "ZN_ANSWER_MEMORY",
+        zn_sql::db::ANSWER_MEMORY.max(least),
+        least,
+        zn_sql::db::ANSWER_MEMORY_LIMIT,
+    )?;
+    Ok(Answers { bytes, memory })
+}
+
+/// A count of bytes or items as a setting's bound.
+fn wide(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// `ZN_AUTH_CACHE_BYTES`, `ZN_AUTH_CACHE_TENANT_BYTES`, `ZN_AUTH_CACHE_TENANT_ENTRIES`,
+/// `ZN_AUTH_HASH_PER_TENANT` and `ZN_AUTH_TOUCH_PERCENT` over the defaults of [`AuthConfig`]; `/auth/me` lists as many companies
+/// as `$ctx companies` binds inline.
+fn auth_settings(
+    get: &impl Fn(&str) -> Option<String>,
+    reads: &Reads,
+) -> Result<AuthConfig, ConfigError> {
+    let d = AuthConfig::default();
+    let bytes = usize_of(
+        number(
+            get,
+            "ZN_AUTH_CACHE_BYTES",
+            wide(d.principal_cache_bytes),
+            1 << 20,
+            1 << 36,
+        )?,
+        "ZN_AUTH_CACHE_BYTES",
+    )?;
+    let tenant_bytes = usize_of(
+        number(
+            get,
+            "ZN_AUTH_CACHE_TENANT_BYTES",
+            wide(d.principal_cache_tenant_bytes.min(bytes)),
+            1 << 16,
+            wide(bytes),
+        )?,
+        "ZN_AUTH_CACHE_TENANT_BYTES",
+    )?;
+    let tenant_entries = usize_of(
+        number(
+            get,
+            "ZN_AUTH_CACHE_TENANT_ENTRIES",
+            wide(d.principal_cache_tenant_capacity),
+            1,
+            wide(d.principal_cache_capacity),
+        )?,
+        "ZN_AUTH_CACHE_TENANT_ENTRIES",
+    )?;
+    let hash_per_tenant = usize_of(
+        number(
+            get,
+            "ZN_AUTH_HASH_PER_TENANT",
+            wide(d.hash_per_tenant),
+            1,
+            wide(d.hash_concurrency),
+        )?,
+        "ZN_AUTH_HASH_PER_TENANT",
+    )?;
+    let touch_percent = u32::try_from(number(get, "ZN_AUTH_TOUCH_PERCENT", 10, 1, 50)?)
+        .map_err(|_| err("ZN_AUTH_TOUCH_PERCENT", "too large"))?;
+    Ok(AuthConfig {
+        principal_cache_bytes: bytes,
+        principal_cache_tenant_bytes: tenant_bytes,
+        principal_cache_tenant_capacity: tenant_entries,
+        hash_per_tenant,
+        touch_percent,
+        me_companies: reads.companies_inline,
+        ..d
+    })
+}
+
+/// `ZN_LOGIC_QUEUE_PER_TENANT` and `ZN_LOGIC_DEADLINE_MS` over the defaults of [`PoolConfig`].
+fn logic_settings(get: &impl Fn(&str) -> Option<String>) -> Result<PoolConfig, ConfigError> {
+    let d = PoolConfig::default();
+    let queue_per_tenant = usize_of(
+        number(
+            get,
+            "ZN_LOGIC_QUEUE_PER_TENANT",
+            wide(d.queue_per_tenant),
+            1,
+            wide(d.queue),
+        )?,
+        "ZN_LOGIC_QUEUE_PER_TENANT",
+    )?;
+    let deadline = number(get, "ZN_LOGIC_DEADLINE_MS", 10_000, 1, MAX_TIMEOUT_MS)?;
+    Ok(PoolConfig {
+        queue_per_tenant,
+        call_deadline: Duration::from_millis(deadline),
+        ..d
+    })
+}
+
 /// `ZN_JOBS_EFFECTS` (1 to [`zn_jobs::MAX_EFFECTS`], [`zn_jobs::DEFAULT_EFFECTS`] by default) and
 /// `ZN_JOBS_EFFECTS_PER_TENANT` (1 to the effects, [`zn_jobs::effects_share`] of them by default).
 fn jobs_effects(get: &impl Fn(&str) -> Option<String>) -> Result<(u32, u32), ConfigError> {
@@ -588,6 +748,160 @@ fn idempotency(get: &impl Fn(&str) -> Option<String>) -> Result<Idempotency, Con
             .map_err(|_| err("ZN_IDEMPOTENCY_SWEEP_BATCH", "too large"))?,
         claim_wait: Duration::from_millis(claim_wait),
     })
+}
+
+/// How the server observes itself (docs/decisions.md section 8 "Observability").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObserveConfig {
+    /// `ZN_LOG_FORMAT`: `text` (the default) or `json`, one object per line.
+    pub format: crate::logging::Format,
+    /// `ZN_LOG_REQUESTS`: `all` (the default), `slow`, `errors` (status 400 and above, cut, or slow)
+    /// or `off`.
+    pub requests: crate::observe::Requests,
+    /// `ZN_LOG_SLOW_MS` (500, 1 to 600,000): a request slower than this is logged at `warn`.
+    pub slow: Duration,
+    /// `ZN_LOG_QUEUE` (8,192, 1 to 1,048,576) lines and `ZN_LOG_QUEUE_BYTES` (4 MiB, 65,536 to
+    /// 1 GiB) bytes the log queue holds before it drops lines (`ZN-V904`).
+    pub queue_lines: usize,
+    pub queue_bytes: usize,
+    /// `ZN_METRICS_ADDR`: the operator listener (`GET /metrics`); unset, none. Never `ZN_LISTEN`.
+    pub metrics: Option<SocketAddr>,
+    /// `ZN_METRICS_TOKEN_FILE`: the file holding the bearer token scrapes present; required when
+    /// the operator listener is not on a loopback address. The path only: the token is read at
+    /// start (`metrics::Token`) and never kept in the settings.
+    pub metrics_token_file: Option<PathBuf>,
+    /// `ZN_METRICS_PER_SECOND` (10, 1 to 1,000) and `ZN_METRICS_TIMEOUT_MS` (5,000, 100 to 60,000).
+    pub metrics_limits: crate::metrics::Limits,
+    /// `ZN_TRACE_TRUST_PARENT` (`false`): join the caller's `traceparent`.
+    pub trust_parent: bool,
+}
+
+impl Default for ObserveConfig {
+    fn default() -> Self {
+        Self {
+            format: crate::logging::Format::Text,
+            requests: crate::observe::Requests::All,
+            slow: Duration::from_millis(500),
+            queue_lines: 8192,
+            queue_bytes: 4 << 20,
+            metrics: None,
+            metrics_token_file: None,
+            metrics_limits: crate::metrics::Limits::default(),
+            trust_parent: false,
+        }
+    }
+}
+
+impl ObserveConfig {
+    /// The request observation these settings describe.
+    #[must_use]
+    pub fn settings(&self) -> crate::observe::Settings {
+        crate::observe::Settings {
+            requests: self.requests,
+            slow: self.slow,
+            trust_parent: self.trust_parent,
+        }
+    }
+}
+
+/// The `ZN_LOG_*`, `ZN_METRICS_*` and `ZN_TRACE_*` settings; `listen` is the API address.
+fn observe(
+    get: &impl Fn(&str) -> Option<String>,
+    listen: SocketAddr,
+) -> Result<ObserveConfig, ConfigError> {
+    use crate::logging::Format;
+    use crate::observe::Requests;
+    let format = match get("ZN_LOG_FORMAT").as_deref().map(str::trim) {
+        None | Some("text") => Format::Text,
+        Some("json") => Format::Json,
+        Some(_) => return Err(err("ZN_LOG_FORMAT", "expected text or json")),
+    };
+    let requests = match get("ZN_LOG_REQUESTS").as_deref().map(str::trim) {
+        None | Some("all") => Requests::All,
+        Some("slow") => Requests::Slow,
+        Some("errors") => Requests::Errors,
+        Some("off") => Requests::Off,
+        Some(_) => {
+            return Err(err("ZN_LOG_REQUESTS", "expected all, slow, errors or off"));
+        }
+    };
+    let trust_parent = match get("ZN_TRACE_TRUST_PARENT").as_deref().map(str::trim) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(err("ZN_TRACE_TRUST_PARENT", "expected true or false")),
+    };
+    let lines = zn_obs::queue::MAX_LINES as u64;
+    let (min_bytes, max_bytes) = (
+        zn_obs::queue::MIN_BYTES as u64,
+        zn_obs::queue::MAX_BYTES as u64,
+    );
+    let metrics = match get("ZN_METRICS_ADDR").filter(|v| !v.trim().is_empty()) {
+        None => None,
+        Some(text) => {
+            let addr: SocketAddr = text.trim().parse().map_err(|_| {
+                err(
+                    "ZN_METRICS_ADDR",
+                    "expected an address and port, e.g. 127.0.0.1:9464",
+                )
+            })?;
+            let overlaps = addr.ip() == listen.ip()
+                || addr.ip().is_unspecified()
+                || listen.ip().is_unspecified();
+            if addr.port() == listen.port() && overlaps {
+                return Err(err(
+                    "ZN_METRICS_ADDR",
+                    "must differ from ZN_LISTEN: metrics are served on their own listener",
+                ));
+            }
+            Some(addr)
+        }
+    };
+    let metrics_token_file = get("ZN_METRICS_TOKEN_FILE")
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from);
+    if let Some(addr) = metrics
+        && !addr.ip().is_loopback()
+        && metrics_token_file.is_none()
+    {
+        return Err(err(
+            "ZN_METRICS_TOKEN_FILE",
+            "is required when ZN_METRICS_ADDR is not a loopback address",
+        ));
+    }
+    let per_second = number(get, "ZN_METRICS_PER_SECOND", 10, 1, 1000)?;
+    Ok(ObserveConfig {
+        format,
+        requests,
+        slow: Duration::from_millis(number(get, "ZN_LOG_SLOW_MS", 500, 1, 600_000)?),
+        queue_lines: usize_of(number(get, "ZN_LOG_QUEUE", 8192, 1, lines)?, "ZN_LOG_QUEUE")?,
+        queue_bytes: usize_of(
+            number(get, "ZN_LOG_QUEUE_BYTES", 4 << 20, min_bytes, max_bytes)?,
+            "ZN_LOG_QUEUE_BYTES",
+        )?,
+        metrics,
+        metrics_token_file,
+        metrics_limits: crate::metrics::Limits {
+            per_window: u32::try_from(per_second).unwrap_or(1000),
+            window: Duration::from_secs(1),
+            timeout: Duration::from_millis(number(
+                get,
+                "ZN_METRICS_TIMEOUT_MS",
+                5000,
+                100,
+                60_000,
+            )?),
+        },
+        trust_parent,
+    })
+}
+
+/// `ZN_LOG`: `error`, `warn`, `info` (the default), `debug` or `trace`.
+fn log_level(get: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigError> {
+    let log = get("ZN_LOG").unwrap_or_else(|| "info".to_owned());
+    if !matches!(log.as_str(), "error" | "warn" | "info" | "debug" | "trace") {
+        return Err(err("ZN_LOG", "expected error, warn, info, debug or trace"));
+    }
+    Ok(log)
 }
 
 #[cfg(test)]
@@ -993,6 +1307,167 @@ mod tests {
     }
 
     #[test]
+    fn the_answer_budget_is_a_setting_at_its_limits() {
+        let pool = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| {
+                    let p = c.request_pool();
+                    (p.answer_bytes, p.answer_memory, p.check().is_ok())
+                })
+                .map_err(|e| e.to_string())
+        };
+        let mib = 1u64 << 20;
+        assert_eq!(pool(&[]), Ok((16 * mib, 256 * mib, true)));
+        // The job and install pools take the same budget (rule 18: no pool without one).
+        let c = with(&[("ZN_ANSWER_BYTES", "65536"), ("ZN_ANSWER_MEMORY", "393216")])
+            .unwrap_or_else(|e| panic!("{e}"));
+        for p in [c.job_pool(), c.install_pool()] {
+            assert_eq!((p.answer_bytes, p.answer_memory), (65_536, 393_216));
+        }
+        // The smallest answer, with the least memory for it, and one byte less of either.
+        assert_eq!(
+            pool(&[("ZN_ANSWER_BYTES", "65536"), ("ZN_ANSWER_MEMORY", "393216")]),
+            Ok((65_536, 393_216, true))
+        );
+        // A larger answer raises the default memory to what it needs.
+        assert_eq!(
+            pool(&[("ZN_ANSWER_BYTES", "67108864")]),
+            Ok((64 * mib, 384 * mib, true))
+        );
+        assert_eq!(
+            pool(&[
+                ("ZN_ANSWER_BYTES", "1073741824"),
+                ("ZN_ANSWER_MEMORY", "274877906944")
+            ]),
+            Ok((1 << 30, 256 << 30, true))
+        );
+        for (pairs, var) in [
+            (&[("ZN_ANSWER_BYTES", "65535")][..], "ZN_ANSWER_BYTES"),
+            (&[("ZN_ANSWER_BYTES", "1073741825")][..], "ZN_ANSWER_BYTES"),
+            (
+                &[("ZN_ANSWER_BYTES", "65536"), ("ZN_ANSWER_MEMORY", "393215")][..],
+                "ZN_ANSWER_MEMORY",
+            ),
+            (
+                &[("ZN_ANSWER_MEMORY", "274877906945")][..],
+                "ZN_ANSWER_MEMORY",
+            ),
+            (&[("ZN_ANSWER_MEMORY", "100663295")][..], "ZN_ANSWER_MEMORY"),
+        ] {
+            let got = pool(pairs);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{pairs:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_and_logic_settings_are_read_at_their_limits() {
+        let read = |vars: &[(&'static str, &'static str)]| {
+            with(vars).map_err(|e| e.to_string()).map(|c| {
+                (
+                    c.auth.principal_cache_bytes,
+                    c.auth.principal_cache_tenant_bytes,
+                    c.auth.touch_percent,
+                    c.auth.me_companies,
+                    c.logic.queue_per_tenant,
+                    c.logic.call_deadline,
+                    c.auth.principal_cache_tenant_capacity,
+                )
+            })
+        };
+        let defaults = read(&[]);
+        assert_eq!(
+            defaults,
+            Ok((
+                256 << 20,
+                32 << 20,
+                10,
+                1_000,
+                256,
+                Duration::from_secs(10),
+                12_500
+            ))
+        );
+        let c = with(&[]).map_err(|e| e.to_string());
+        let Ok(c) = c else {
+            panic!("{c:?}");
+        };
+        assert_eq!(c.auth.validate(), Ok(()));
+        assert_eq!(c.logic.validate(), Ok(()));
+        assert_eq!(
+            c.auth.hash_per_tenant,
+            AuthConfig::default().hash_per_tenant
+        );
+        // At each limit.
+        let low = read(&[
+            ("ZN_AUTH_CACHE_BYTES", "1048576"),
+            ("ZN_AUTH_CACHE_TENANT_BYTES", "65536"),
+            ("ZN_AUTH_TOUCH_PERCENT", "1"),
+            ("ZN_COMPANIES_INLINE", "0"),
+            ("ZN_LOGIC_QUEUE_PER_TENANT", "1"),
+            ("ZN_LOGIC_DEADLINE_MS", "1"),
+            ("ZN_AUTH_CACHE_TENANT_ENTRIES", "1"),
+        ]);
+        assert_eq!(
+            low,
+            Ok((1 << 20, 1 << 16, 1, 0, 1, Duration::from_millis(1), 1))
+        );
+        // A small cache makes its tenant budget the whole cache by default.
+        let small = read(&[("ZN_AUTH_CACHE_BYTES", "1048576")]).map(|r| r.1);
+        assert_eq!(small, Ok(1 << 20));
+        let high = read(&[
+            ("ZN_AUTH_CACHE_BYTES", "68719476736"),
+            ("ZN_AUTH_CACHE_TENANT_BYTES", "68719476736"),
+            ("ZN_AUTH_TOUCH_PERCENT", "50"),
+            ("ZN_LOGIC_QUEUE_PER_TENANT", "1024"),
+            ("ZN_LOGIC_DEADLINE_MS", "3600000"),
+            ("ZN_AUTH_CACHE_TENANT_ENTRIES", "100000"),
+        ]);
+        assert_eq!(
+            high,
+            Ok((
+                1 << 36,
+                1 << 36,
+                50,
+                1_000,
+                1_024,
+                Duration::from_secs(3600),
+                100_000
+            ))
+        );
+        let per_tenant = AuthConfig::default().hash_concurrency.to_string();
+        let all = with(&[("ZN_AUTH_HASH_PER_TENANT", per_tenant.as_str())]);
+        assert!(all.is_ok_and(|c| c.auth.validate().is_ok()));
+        // One past each limit.
+        let over = (AuthConfig::default().hash_concurrency + 1).to_string();
+        for (var, value) in [
+            ("ZN_AUTH_CACHE_BYTES", "1048575"),
+            ("ZN_AUTH_CACHE_BYTES", "68719476737"),
+            ("ZN_AUTH_CACHE_TENANT_BYTES", "65535"),
+            ("ZN_AUTH_CACHE_TENANT_BYTES", "268435457"),
+            ("ZN_AUTH_HASH_PER_TENANT", "0"),
+            ("ZN_AUTH_HASH_PER_TENANT", over.as_str()),
+            ("ZN_AUTH_TOUCH_PERCENT", "0"),
+            ("ZN_AUTH_TOUCH_PERCENT", "51"),
+            ("ZN_LOGIC_QUEUE_PER_TENANT", "0"),
+            ("ZN_LOGIC_QUEUE_PER_TENANT", "1025"),
+            ("ZN_LOGIC_DEADLINE_MS", "0"),
+            ("ZN_LOGIC_DEADLINE_MS", "3600001"),
+            ("ZN_AUTH_CACHE_TENANT_ENTRIES", "0"),
+            ("ZN_AUTH_CACHE_TENANT_ENTRIES", "100001"),
+        ] {
+            let got = with(&[(var, value)]).map(|_| ());
+            assert!(
+                got.as_ref().is_err_and(|e| e.var == var),
+                "{var}={value}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_effects_and_their_share_are_settings_checked_at_their_limits() {
         let effects = |vars: &[(&'static str, &'static str)]| {
             with(vars)
@@ -1091,6 +1566,161 @@ mod tests {
                 sweep_batch: 10_000,
                 claim_wait: Duration::from_millis(10),
             })
+        );
+    }
+
+    #[test]
+    fn observation_defaults_and_named_values() {
+        use crate::logging::Format;
+        use crate::observe::Requests;
+        assert_eq!(with(&[]).map(|c| c.observe), Ok(ObserveConfig::default()));
+        let c = with(&[
+            ("ZN_LOG_FORMAT", "json"),
+            ("ZN_LOG_REQUESTS", "errors"),
+            ("ZN_TRACE_TRUST_PARENT", "true"),
+            ("ZN_METRICS_ADDR", "127.0.0.1:9464"),
+        ])
+        .map(|c| c.observe);
+        let Ok(o) = c else {
+            panic!("{c:?}");
+        };
+        assert_eq!(
+            (
+                o.format,
+                o.requests,
+                o.trust_parent,
+                o.metrics_token_file.clone()
+            ),
+            (Format::Json, Requests::Errors, true, None)
+        );
+        assert_eq!(o.settings().requests, Requests::Errors);
+        for (value, want) in [
+            ("all", Requests::All),
+            ("slow", Requests::Slow),
+            ("off", Requests::Off),
+        ] {
+            assert_eq!(
+                with(&[("ZN_LOG_REQUESTS", value)]).map(|c| c.observe.requests),
+                Ok(want)
+            );
+        }
+        assert_eq!(
+            with(&[
+                ("ZN_LOG_FORMAT", "text"),
+                ("ZN_TRACE_TRUST_PARENT", "false")
+            ])
+            .map(|c| (c.observe.format, c.observe.trust_parent)),
+            Ok((Format::Text, false))
+        );
+        for (var, value) in [
+            ("ZN_LOG_FORMAT", "yaml"),
+            ("ZN_LOG_REQUESTS", "some"),
+            ("ZN_TRACE_TRUST_PARENT", "yes"),
+            ("ZN_METRICS_ADDR", "localhost"),
+        ] {
+            let refused = with(&[(var, value)]).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={value}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn observation_numbers_at_their_limits() {
+        let one = |var: &'static str, value: &'static str| {
+            with(&[(var, value)])
+                .map(|c| c.observe)
+                .map_err(|e| e.to_string())
+        };
+        let ok = [
+            ("ZN_LOG_SLOW_MS", "1"),
+            ("ZN_LOG_SLOW_MS", "600000"),
+            ("ZN_LOG_QUEUE", "1"),
+            ("ZN_LOG_QUEUE", "1048576"),
+            ("ZN_LOG_QUEUE_BYTES", "65536"),
+            ("ZN_LOG_QUEUE_BYTES", "1073741824"),
+            ("ZN_METRICS_PER_SECOND", "1"),
+            ("ZN_METRICS_PER_SECOND", "1000"),
+            ("ZN_METRICS_TIMEOUT_MS", "100"),
+            ("ZN_METRICS_TIMEOUT_MS", "60000"),
+        ];
+        for (var, value) in ok {
+            assert!(one(var, value).is_ok(), "{var}={value}");
+        }
+        assert_eq!(
+            one("ZN_LOG_SLOW_MS", "600000").map(|o| o.slow),
+            Ok(Duration::from_secs(600))
+        );
+        assert_eq!(
+            one("ZN_LOG_QUEUE_BYTES", "65536").map(|o| o.queue_bytes),
+            Ok(65_536)
+        );
+        assert_eq!(
+            one("ZN_METRICS_PER_SECOND", "1000").map(|o| o.metrics_limits.per_window),
+            Ok(1000)
+        );
+        let refused = [
+            ("ZN_LOG_SLOW_MS", "0"),
+            ("ZN_LOG_SLOW_MS", "600001"),
+            ("ZN_LOG_QUEUE", "0"),
+            ("ZN_LOG_QUEUE", "1048577"),
+            ("ZN_LOG_QUEUE_BYTES", "65535"),
+            ("ZN_LOG_QUEUE_BYTES", "1073741825"),
+            ("ZN_METRICS_PER_SECOND", "0"),
+            ("ZN_METRICS_PER_SECOND", "1001"),
+            ("ZN_METRICS_TIMEOUT_MS", "99"),
+            ("ZN_METRICS_TIMEOUT_MS", "60001"),
+        ];
+        for (var, value) in refused {
+            let got = one(var, value);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={value}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_metrics_listener_is_apart_and_guarded_off_loopback() {
+        let addr = |vars: &[(&'static str, &'static str)]| {
+            with(vars)
+                .map(|c| c.observe.metrics)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(addr(&[]), Ok(None));
+        assert_eq!(addr(&[("ZN_METRICS_ADDR", " ")]), Ok(None));
+        for same in ["127.0.0.1:8080", "0.0.0.0:8080"] {
+            let got = addr(&[("ZN_METRICS_ADDR", same)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.contains("ZN_METRICS_ADDR: must differ")),
+                "{same}: {got:?}"
+            );
+        }
+        let open = addr(&[("ZN_METRICS_ADDR", "0.0.0.0:9464")]);
+        assert!(
+            open.as_ref()
+                .is_err_and(|e| e.starts_with("ZN-H430: ZN_METRICS_TOKEN_FILE")),
+            "{open:?}"
+        );
+        let guarded = with(&[
+            ("ZN_METRICS_ADDR", "0.0.0.0:9464"),
+            ("ZN_METRICS_TOKEN_FILE", "/run/secrets/metrics"),
+        ])
+        .map(|c| c.observe);
+        assert_eq!(
+            guarded
+                .as_ref()
+                .map(|o| (o.metrics.is_some(), o.metrics_token_file.clone())),
+            Ok((true, Some(PathBuf::from("/run/secrets/metrics"))))
+        );
+        assert_eq!(
+            addr(&[("ZN_METRICS_ADDR", "[::1]:9464")]).map(|a| a.is_some()),
+            Ok(true)
         );
     }
 }

@@ -69,6 +69,9 @@ pub enum AuthError {
     LoginTaken,
     /// `ZN-A518`: configuration outside the allowed range (`what` names the setting).
     Config(&'static str),
+    /// `ZN-A532`: the tenant's share of the password-hashing slots (`hash_per_tenant`) stayed full
+    /// for the configured wait; answered like `ZN-A505`.
+    TenantBusy,
 }
 
 impl AuthError {
@@ -93,6 +96,7 @@ impl AuthError {
             Self::Random => "ZN-A516",
             Self::LoginTaken => "ZN-A517",
             Self::Config(_) => "ZN-A518",
+            Self::TenantBusy => "ZN-A532",
         }
     }
 
@@ -103,7 +107,7 @@ impl AuthError {
             Self::InvalidCredentials | Self::NotSignedIn => 401,
             Self::CrossSite => 403,
             Self::TooManyAttempts { .. } => 429,
-            Self::Busy | Self::Database(_) | Self::Contention => 503,
+            Self::Busy | Self::TenantBusy | Self::Database(_) | Self::Contention => 503,
             Self::BadRequest { .. } => 400,
             Self::NotJson => 415,
             Self::BodyTooLarge { .. } => 413,
@@ -151,7 +155,9 @@ impl AuthError {
             Self::NotSignedIn => Some("sign in again"),
             Self::CrossSite => Some("send the request from the application's own origin"),
             Self::TooManyAttempts { .. } => Some("wait for the Retry-After delay"),
-            Self::Busy | Self::Contention | Self::Database(_) => Some("retry shortly"),
+            Self::Busy | Self::TenantBusy | Self::Contention | Self::Database(_) => {
+                Some("retry shortly")
+            }
             Self::BadRequest { .. } => Some("send {\"login\": string, \"password\": string}"),
             Self::NotJson => Some("send Content-Type: application/json"),
             Self::BodyTooLarge { .. } => Some("send a smaller body"),
@@ -178,7 +184,7 @@ impl AuthError {
                 "too many sign-in attempts; retry in {} s",
                 retry_after.as_secs().max(1)
             ),
-            Self::Busy => "too many sign-ins at once".to_owned(),
+            Self::Busy | Self::TenantBusy => "too many sign-ins at once".to_owned(),
             Self::BadRequest { message, .. } => (*message).to_owned(),
             Self::NotJson => "the body must be JSON".to_owned(),
             Self::BodyTooLarge { limit } => format!("the body is larger than {limit} bytes"),
@@ -257,13 +263,17 @@ mod tests {
             AuthError::Random,
             AuthError::LoginTaken,
             AuthError::Config("hash_concurrency"),
+            AuthError::TenantBusy,
         ]
     }
 
     #[test]
     fn codes_are_unique_and_in_order() {
         let codes: Vec<&str> = all().iter().map(AuthError::code).collect();
-        let expected: Vec<String> = (501..=518).map(|n| format!("ZN-A{n}")).collect();
+        let expected: Vec<String> = (501..=518)
+            .chain([532])
+            .map(|n| format!("ZN-A{n}"))
+            .collect();
         assert_eq!(codes, expected);
     }
 
@@ -282,7 +292,7 @@ mod tests {
             statuses,
             [
                 401, 401, 403, 429, 503, 400, 415, 413, 422, 422, 500, 503, 500, 500, 503, 500,
-                409, 500
+                409, 500, 503
             ]
         );
     }
@@ -328,6 +338,12 @@ mod tests {
         assert!(texts[0].contains("at most 256"));
         assert!(texts[1].contains("at most 254"));
         assert!(texts[2].contains("control character"));
+        // One answer shape for both busy codes.
+        let (busy, share) = (AuthError::Busy, AuthError::TenantBusy);
+        assert_eq!(
+            (busy.status(), busy.public_message(), busy.fix()),
+            (share.status(), share.public_message(), share.fix())
+        );
         assert!(more.iter().all(|e| e.fix().is_some()));
         assert!(
             AuthError::TooManyAttempts {

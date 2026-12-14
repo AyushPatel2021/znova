@@ -5,7 +5,10 @@
 mod common;
 
 use common::Capture;
-use zn_egress::{Destination, Egress, HeaderValue, Limits, Operator, Request};
+use zn_egress::{
+    Caller, Destination, Egress, EgressError, HeaderValue, Limits, Operator, Request, Settings,
+    Tenant,
+};
 
 #[tokio::test]
 async fn logs_carry_no_path_query_header_or_body() {
@@ -18,6 +21,7 @@ async fn logs_carry_no_path_query_header_or_body() {
         Request::post(
             server.url("/to-echo?token=canary-query"),
             Destination::Operator(Operator::new(&origin).unwrap()),
+            Caller::Operator,
         )
         .header(
             "Authorization",
@@ -39,12 +43,14 @@ async fn logs_carry_no_path_query_header_or_body() {
                 server.port()
             ),
             Destination::Public,
+            Caller::Operator,
         ))
         .await
         .unwrap_err();
-    assert_eq!(e.code(), "ZN-G803");
+    assert_eq!(e.code(), "ZN-G821");
     assert!(!e.to_string().contains("canary"), "{e}");
     assert!(!e.to_string().contains("secret-path"), "{e}");
+    assert!(!e.to_string().contains("127.0.0.1"), "{e}");
 
     let op = Destination::Operator(Operator::new(&origin).unwrap());
     let timeout = std::time::Duration::from_secs(2);
@@ -56,7 +62,9 @@ async fn logs_carry_no_path_query_header_or_body() {
         .connect_checked(&Destination::Public, "localhost", 25, timeout)
         .await
         .unwrap_err();
-    assert_eq!(e.code(), "ZN-G803");
+    assert_eq!(e.code(), "ZN-G821");
+
+    tenant_refusals(&egress, &server, &origin).await;
 
     let lines = capture.lines();
     assert!(lines.len() >= 4, "{lines:#?}");
@@ -93,8 +101,74 @@ async fn logs_carry_no_path_query_header_or_body() {
         lines.iter().any(|l| l.contains("code=\"ZN-G814\"")),
         "{lines:#?}"
     );
+    assert_tenant_causes(&lines);
+}
+
+// ── tenant requests | audit2 E1, E3, E4 ──
+
+/// A tenant's requests that the budgets and the redirect rules refuse, and a public name that does
+/// not resolve: the canaries stay out of every error (and, checked by the caller, every log line).
+#[allow(
+    clippy::unwrap_used,
+    reason = "part of the test: a failure should panic"
+)]
+async fn tenant_refusals(egress: &Egress, server: &common::Server, origin: &str) {
+    let operator = || Destination::Operator(Operator::new(origin).unwrap());
+    let request = |url: String, destination: Destination| {
+        Request::post(url, destination, Caller::Tenant(Tenant(7)))
+            .header("X-Api-Key", HeaderValue::sensitive("canary-header"))
+            .body("application/json", b"{\"canary-body\":1}".to_vec())
+    };
+    let unknown = Egress::new()
+        .unwrap()
+        .with_resolver(std::sync::Arc::new(common::Fixed::Fail));
+    let public = request(
+        "https://nothing.internal/hook?token=canary-query".to_owned(),
+        Destination::Public,
+    );
+    let unreachable = unknown.send(public).await.unwrap_err();
+    assert_eq!(unreachable, EgressError::Unreachable);
+    let leaves = request(
+        server.url("/post-to-other-origin?token=canary-query"),
+        operator(),
+    );
+    let redirect = egress.send(leaves).await.unwrap_err();
+    assert_eq!(redirect.code(), "ZN-G826");
+    let tight = Egress::with_settings(Settings {
+        body_bytes: 1024 * 1024,
+        body_bytes_per_tenant: 1024 * 1024,
+        ..Settings::default()
+    })
+    .unwrap();
+    let big = request(server.url("/chunked?token=canary-query"), operator())
+        .limits(Limits::default().max_body(2 * 1024 * 1024));
+    let budget = tight.send(big).await.unwrap_err();
+    assert_eq!(budget.code(), "ZN-G823");
+    for e in [unreachable, redirect, budget] {
+        assert!(!format!("{e} {e:?}").contains("canary"), "{e}");
+    }
+}
+
+/// The operator's log keeps the cause of a public ZN-G821 (code, host, range) and the tenant.
+fn assert_tenant_causes(lines: &[String]) {
     assert!(
-        lines.iter().any(|l| l.contains("code=\"ZN-G803\"")),
+        lines.iter().any(|l| l.contains("code=\"ZN-G821\"")
+            && l.contains("cause=\"ZN-G803\"")
+            && l.contains("127.0.0.0/8")),
         "{lines:#?}"
     );
+    assert!(
+        lines.iter().any(|l| l.contains("cause=\"ZN-G804\"")
+            && l.contains("nothing.internal")
+            && l.contains("tenant=7")),
+        "{lines:#?}"
+    );
+    for code in ["ZN-G826", "ZN-G823"] {
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains(&format!("code=\"{code}\"")) && l.contains("tenant=7")),
+            "{code}: {lines:#?}"
+        );
+    }
 }

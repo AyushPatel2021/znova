@@ -4,6 +4,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::error::{CidrProblem, EgressError};
+
 /// One blocked block of addresses, named for logs and errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockedRange {
@@ -167,6 +169,112 @@ const fn mask128(bits: u32) -> u128 {
     } else {
         u128::MAX << (128 - bits)
     }
+}
+
+// ── operator ranges (audit2 E6) ──
+
+/// The most blocked ranges a deployment may add with
+/// [`Egress::with_blocked`](crate::Egress::with_blocked).
+pub const MAX_BLOCKED: usize = 1024;
+
+/// Blocked ranges from the deployment's configuration (its own services on public addresses), checked
+/// like the built-in ranges: after them, on the parsed address, and on the IPv4 address inside a
+/// mapped, translated, NAT64 or 6to4 form.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Extra {
+    v4: Vec<(u32, u32, String)>,
+    v6: Vec<(u128, u32, String)>,
+}
+
+impl Extra {
+    /// Parses `address/prefix` ranges (`203.0.113.0/24`, `2001:db8:5::/48`); the address must have no
+    /// bits set past the prefix.
+    pub(crate) fn parse(cidrs: &[&str]) -> Result<Self, EgressError> {
+        if cidrs.len() > MAX_BLOCKED {
+            return Err(EgressError::InvalidCidr {
+                index: MAX_BLOCKED,
+                problem: CidrProblem::TooMany,
+            });
+        }
+        let mut extra = Self::default();
+        for (index, text) in cidrs.iter().enumerate() {
+            let invalid = |problem| EgressError::InvalidCidr { index, problem };
+            let (address, prefix) = text
+                .split_once('/')
+                .ok_or_else(|| invalid(CidrProblem::Syntax))?;
+            // Canonical decimal only: no sign, no space, no leading zero ("08").
+            let digits = !prefix.is_empty()
+                && prefix.len() <= 3
+                && prefix.bytes().all(|b| b.is_ascii_digit())
+                && (prefix == "0" || !prefix.starts_with('0'));
+            let address: IpAddr = address.parse().map_err(|_| invalid(CidrProblem::Syntax))?;
+            let bits: u32 = if digits {
+                prefix.parse().map_err(|_| invalid(CidrProblem::Syntax))?
+            } else {
+                return Err(invalid(CidrProblem::Syntax));
+            };
+            match address {
+                IpAddr::V4(v4) => {
+                    if bits > 32 {
+                        return Err(invalid(CidrProblem::Prefix));
+                    }
+                    let net = u32::from(v4);
+                    if net & !mask32(bits) != 0 {
+                        return Err(invalid(CidrProblem::HostBits));
+                    }
+                    extra.v4.push((net, bits, format!("{v4}/{bits}")));
+                }
+                IpAddr::V6(v6) => {
+                    if bits > 128 {
+                        return Err(invalid(CidrProblem::Prefix));
+                    }
+                    let net = u128::from(v6);
+                    if net & !mask128(bits) != 0 {
+                        return Err(invalid(CidrProblem::HostBits));
+                    }
+                    extra.v6.push((net, bits, format!("{v6}/{bits}")));
+                }
+            }
+        }
+        Ok(extra)
+    }
+
+    /// How many ranges the deployment added.
+    pub(crate) fn len(&self) -> usize {
+        self.v4.len() + self.v6.len()
+    }
+
+    /// The operator range `ip` falls in, as written in canonical form.
+    fn find(&self, ip: IpAddr) -> Option<&str> {
+        let in_v4 = |ip: Ipv4Addr| {
+            let ip = u32::from(ip);
+            self.v4
+                .iter()
+                .find(|(net, bits, _)| ip & mask32(*bits) == *net)
+                .map(|(_, _, cidr)| cidr.as_str())
+        };
+        match ip {
+            IpAddr::V4(v4) => in_v4(v4),
+            IpAddr::V6(v6) => {
+                let bits = u128::from(v6);
+                self.v6
+                    .iter()
+                    .find(|(net, prefix, _)| bits & mask128(*prefix) == *net)
+                    .map(|(_, _, cidr)| cidr.as_str())
+                    .or_else(|| embedded_v4(bits).and_then(in_v4))
+            }
+        }
+    }
+}
+
+/// The range `ip` falls in, built-in or the deployment's: its CIDR and why it is blocked.
+pub(crate) fn refused(ip: IpAddr, extra: &Extra) -> Option<(String, &'static str)> {
+    if let Some(range) = blocked(ip) {
+        return Some((range.cidr.to_owned(), range.why));
+    }
+    extra
+        .find(ip)
+        .map(|cidr| (cidr.to_owned(), "operator blocked range"))
 }
 
 #[cfg(test)]
@@ -393,5 +501,83 @@ mod tests {
 
     fn ip_v6(s: &str) -> Ipv6Addr {
         s.parse().unwrap_or_else(|e| panic!("{s}: {e}"))
+    }
+
+    fn problem(cidrs: &[&str]) -> (usize, CidrProblem) {
+        match Extra::parse(cidrs) {
+            Err(EgressError::InvalidCidr { index, problem }) => (index, problem),
+            other => panic!("{cidrs:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn operator_ranges_parse_strictly() {
+        let extra = Extra::parse(&[
+            "203.0.114.0/24",
+            "2a00:1450::/32",
+            "8.8.8.8/32",
+            "0.0.0.0/0",
+        ])
+        .unwrap();
+        assert_eq!(extra.len(), 4);
+        assert_eq!(Extra::parse(&[]).unwrap(), Extra::default());
+        assert_eq!(Extra::parse(&["::/0", "::1/128"]).unwrap().len(), 2);
+        for (bad, at, want) in [
+            ("10.0.0.0", 0, CidrProblem::Syntax),
+            ("10.0.0.0/", 0, CidrProblem::Syntax),
+            ("10.0.0.0/+8", 0, CidrProblem::Syntax),
+            ("10.0.0.0/ 8", 0, CidrProblem::Syntax),
+            ("10.0.0.0/1000", 0, CidrProblem::Syntax),
+            ("10.0.0.0/08", 0, CidrProblem::Syntax),
+            ("10.0.0.0/00", 0, CidrProblem::Syntax),
+            ("10.0.0/8", 0, CidrProblem::Syntax),
+            ("example.com/8", 0, CidrProblem::Syntax),
+            ("10.0.0.0/33", 0, CidrProblem::Prefix),
+            ("2a00::/129", 0, CidrProblem::Prefix),
+            ("10.0.0.1/8", 0, CidrProblem::HostBits),
+            ("2a00::1/64", 0, CidrProblem::HostBits),
+        ] {
+            assert_eq!(problem(&["8.8.8.0/24", bad]), (at + 1, want), "{bad}");
+        }
+    }
+
+    #[test]
+    fn operator_ranges_are_capped_at_the_limit() {
+        let texts: Vec<String> = (0..=MAX_BLOCKED)
+            .map(|i| format!("{}.{}.0.0/16", 11 + i / 256, i % 256))
+            .collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        assert_eq!(
+            Extra::parse(&refs[..MAX_BLOCKED]).unwrap().len(),
+            MAX_BLOCKED
+        );
+        assert_eq!(problem(&refs), (MAX_BLOCKED, CidrProblem::TooMany));
+    }
+
+    #[test]
+    fn operator_ranges_block_like_the_built_in_ones() {
+        let extra = Extra::parse(&["203.0.114.0/24", "2a00:1450::/32"]).unwrap();
+        let hit = |s: &str| refused(ip(s), &extra);
+        let op = |cidr: &str| Some((cidr.to_owned(), "operator blocked range"));
+        assert_eq!(hit("203.0.114.0"), op("203.0.114.0/24"));
+        assert_eq!(hit("203.0.114.255"), op("203.0.114.0/24"));
+        assert_eq!(hit("203.0.115.0"), None);
+        assert_eq!(
+            hit("203.0.113.255"),
+            Some(("203.0.113.0/24".to_owned(), "documentation"))
+        );
+        assert_eq!(hit("2a00:1450:ffff::1"), op("2a00:1450::/32"));
+        assert_eq!(hit("2a00:1451::"), None);
+        // The IPv4 inside a mapped, NAT64 or 6to4 form is judged by the operator's IPv4 ranges too.
+        assert_eq!(hit("::ffff:203.0.114.9"), op("203.0.114.0/24"));
+        assert_eq!(hit("64:ff9b::203.0.114.9"), op("203.0.114.0/24"));
+        assert_eq!(hit("2002:cb00:7209::"), op("203.0.114.0/24"));
+        assert_eq!(hit("2002:cb00:7309::"), None);
+        // Built-in ranges come first and keep their names.
+        assert_eq!(
+            hit("10.1.2.3"),
+            Some(("10.0.0.0/8".to_owned(), "private network"))
+        );
+        assert_eq!(refused(ip("8.8.8.8"), &Extra::default()), None);
     }
 }

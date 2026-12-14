@@ -15,14 +15,17 @@
 //! most `limit` groups (a larger `limit` than `ZN_PAGE_MAX` gets that many) of `group_by` keys and
 //! measure values ([`cells`]), cut to the answer budget (`ZN_ANSWER_CELLS`); a full page carries
 //! `next`, the keyset cursor after its last group's keys, which `after` continues (one statement,
-//! the keys' order is the groups' own). Nothing is cut without `next`.
+//! the keys' order is the groups' own). The groups arrive within the answer's byte budget
+//! (`ZN_ANSWER_BYTES`, `zn_sql::Db::groups`): a page whose groups pass it ends early and carries
+//! `next` too. Nothing is cut without `next`. The answer is written once, into the body
+//! (`records/json.rs`).
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use serde_json::{Value as Json, json};
+use serde_json::Value as Json;
 use zn_engine::compile::Compiler;
 use zn_engine::manifest::FieldKind;
 use zn_engine::registry::{Field, Model, Operation};
@@ -30,11 +33,11 @@ use zn_sql::keyset;
 use zn_sql::query::{Agg, Aggregate, Col, Cond, Dir, OrderBy};
 
 use super::cursor::Keys;
+use super::json::{Body, First, Out, response};
 use super::read::opt_after;
-use super::values::to_json;
 use super::{DEFAULT_LIMIT, body, col, model, root, scope};
 use crate::caller::Caller;
-use crate::error::{ApiError, code, json as respond};
+use crate::error::{ApiError, code};
 use crate::harden::json_body;
 use crate::state::AppState;
 
@@ -212,9 +215,9 @@ pub async fn group(
         .unwrap_or(DEFAULT_LIMIT)
         .min(state.reads().page_max);
     let limit = page_of(asked, width + measures.len(), state.db().answer_cells());
-    let rows = state
+    let found = state
         .db()
-        .aggregate(&Aggregate {
+        .groups(&Aggregate {
             tenant: caller.tenant(),
             from: root(model)?,
             group_by,
@@ -223,23 +226,59 @@ pub async fn group(
             limit: Some(limit),
         })
         .await?;
-    let full = width > 0 && limit > 0 && usize::try_from(limit).ok() == Some(rows.len());
-    let next = match rows.last().filter(|_| full) {
-        Some(row) => Json::String(keys.after(row)?),
-        None => Json::Null,
+    let full = limit > 0 && usize::try_from(limit).ok() == Some(found.rows.len());
+    let next = match found
+        .rows
+        .last()
+        .filter(|_| width > 0 && (full || found.cut))
+    {
+        Some(row) => Some(keys.after(row)?),
+        None => None,
     };
-    let groups: Vec<Json> = rows
-        .into_iter()
-        .map(|row| {
-            let mut values: Vec<Json> = row.into_iter().map(to_json).collect();
-            let rest = values.split_off(width.min(values.len()));
-            json!({ "key": values, "values": rest })
-        })
-        .collect();
-    Ok(respond(
+    Ok(response(
         StatusCode::OK,
-        &json!({ "groups": groups, "next": next }),
+        written(
+            &found.rows,
+            width,
+            next.as_deref(),
+            found.bytes,
+            found.memory,
+        ),
     ))
+}
+
+/// `{"groups": [{"key": [...], "values": [...]}, ...], "next": <cursor> | null}` in one pass, each
+/// row's first `width` values its key.
+fn written(
+    rows: &[zn_sql::Row],
+    width: usize,
+    next: Option<&str>,
+    size: u64,
+    memory: zn_sql::db::Memory,
+) -> Body {
+    let mut out = Out::for_size(size);
+    out.raw("{\"groups\":[");
+    let mut groups = First::new();
+    for row in rows {
+        out.next(&mut groups);
+        let (key, values) = row.split_at(width.min(row.len()));
+        for (name, part) in [("{\"key\":[", key), ("],\"values\":[", values)] {
+            out.raw(name);
+            let mut first = First::new();
+            for v in part {
+                out.next(&mut first);
+                out.value(v.as_ref());
+            }
+        }
+        out.raw("]}");
+    }
+    out.raw("],\"next\":");
+    match next {
+        Some(cursor) => out.string(cursor),
+        None => out.raw("null"),
+    }
+    out.raw("}");
+    out.body(size, memory)
 }
 
 /// Values a group answer can hold: `limit` groups, each its `group_by` keys and `measures` values.
@@ -274,6 +313,38 @@ mod tests {
         // Always at least one group; an empty page stays empty.
         assert_eq!(page_of(10, 16, 1), 1);
         assert_eq!(page_of(0, 16, 1), 0);
+    }
+
+    #[test]
+    fn groups_are_written_as_the_tree_wrote_them() {
+        use zn_sql::query::Value;
+        let rows = vec![
+            vec![Some(Value::Text("draft".into())), Some(Value::Int(3))],
+            vec![None, Some(Value::Decimal("1.50".into()))],
+        ];
+        let body = written(&rows, 1, Some("abc"), 4096, zn_sql::db::Memory::default());
+        let tree = serde_json::json!({
+            "groups": [
+                {"key": ["draft"], "values": [3]},
+                {"key": [null], "values": ["1.50"]},
+            ],
+            "next": "abc",
+        });
+        assert_eq!(body.bytes, tree.to_string().into_bytes());
+        let empty = written(&[], 0, None, 4096, zn_sql::db::Memory::default());
+        assert_eq!(empty.bytes, br#"{"groups":[],"next":null}"#.to_vec());
+        // No group_by: every value is a measure.
+        let total = written(
+            &[vec![Some(Value::Int(9))]],
+            0,
+            None,
+            4096,
+            zn_sql::db::Memory::default(),
+        );
+        assert_eq!(
+            total.bytes,
+            br#"{"groups":[{"key":[],"values":[9]}],"next":null}"#.to_vec()
+        );
     }
 
     #[test]

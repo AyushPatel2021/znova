@@ -2,10 +2,12 @@
 //!
 //! - Parameters never go below the floor `m = 19456 KiB, t = 2, p = 1`; [`HashParams::calibrate`] raises
 //!   them until one hash takes a target time on this machine.
-//! - Hashing is CPU- and memory-heavy, so it runs on the blocking pool behind a semaphore: at most
-//!   `concurrency` hashes at once, and a caller that waits longer than `wait` gets `ZN-A505` instead of
-//!   queueing without bound. The permit travels with the blocking task, so a cancelled request cannot
-//!   push the count above the limit.
+//! - Hashing is CPU- and memory-heavy, so it runs on the blocking pool behind a fair semaphore
+//!   ([`zn_fair::Fair`], audit 3.4): at most `concurrency` hashes at once and at most `per_tenant` of
+//!   them for one tenant, so a sign-in flood on one tenant (unknown logins hash a dummy) cannot take
+//!   every slot. A caller that waits longer than `wait` gets `ZN-A505` when every slot was busy, or
+//!   `ZN-A532` when its tenant held its share, instead of queueing without bound. The permit travels
+//!   with the blocking task, so a cancelled request cannot push the count above the limit.
 //! - Verifying an unknown login hashes against a dummy hash, so its timing matches a known one.
 //! - New passwords follow NIST SP 800-63B: at least 15 code points when the password is the only
 //!   factor, 8 with a second factor, at most 256, any characters.
@@ -15,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use argon2::password_hash::Error as PhcError;
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
-use tokio::sync::Semaphore;
+use zn_fair::{Busy, Fair, FairStats};
+use zn_sql::query::TenantId;
 
 use crate::error::{AuthError, PasswordRule};
 
@@ -167,11 +170,12 @@ pub struct Verdict {
     pub rehash: bool,
 }
 
-/// Hashes and verifies passwords on the blocking pool, a bounded number at a time.
+/// Hashes and verifies passwords on the blocking pool, a bounded number at a time and a bounded
+/// number per tenant.
 #[derive(Clone)]
 pub struct Hasher {
     params: HashParams,
-    permits: Arc<Semaphore>,
+    permits: Fair<TenantId>,
     wait: Duration,
     dummy: Arc<str>,
 }
@@ -186,23 +190,36 @@ impl std::fmt::Debug for Hasher {
 }
 
 impl Hasher {
-    /// A hasher with `params`, at most `concurrency` hashes at once, and callers waiting at most
-    /// `wait` for a slot. Computes the dummy hash, so it takes one hash's time.
+    /// A hasher with `params`, at most `concurrency` hashes at once and `per_tenant` of them for one
+    /// tenant (1 to `concurrency`), and callers waiting at most `wait` for a slot. Computes the
+    /// dummy hash, so it takes one hash's time.
     ///
     /// # Errors
-    /// `ZN-A518` invalid parameters or zero concurrency, `ZN-A513`, `ZN-A516`.
-    pub fn new(params: HashParams, concurrency: usize, wait: Duration) -> Result<Self, AuthError> {
+    /// `ZN-A518` invalid parameters, zero concurrency or a share outside 1 to `concurrency`,
+    /// `ZN-A513`, `ZN-A516`.
+    pub fn new(
+        params: HashParams,
+        concurrency: usize,
+        per_tenant: usize,
+        wait: Duration,
+    ) -> Result<Self, AuthError> {
         let params = params.validate()?;
-        if concurrency == 0 || concurrency > Semaphore::MAX_PERMITS {
-            return Err(AuthError::Config("hash concurrency"));
-        }
+        let total = u32::try_from(concurrency)
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or(AuthError::Config("hash concurrency"))?;
+        let share = u32::try_from(per_tenant)
+            .ok()
+            .filter(|n| (1..=total).contains(n))
+            .ok_or(AuthError::Config("hash per tenant"))?;
+        let permits = Fair::new(total, share).map_err(|_| AuthError::Config("hash per tenant"))?;
         let mut seed = [0_u8; 32];
         getrandom::fill(&mut seed).map_err(|_| AuthError::Random)?;
         let dummy_password = crate::token::hex(&seed);
         let dummy = hash_with(params, &dummy_password)?;
         Ok(Self {
             params,
-            permits: Arc::new(Semaphore::new(concurrency)),
+            permits,
             wait,
             dummy: dummy.into(),
         })
@@ -213,15 +230,39 @@ impl Hasher {
         self.params
     }
 
-    /// Runs `work` on the blocking pool once a slot is free.
+    /// Slots in use, waiters and refusals per bound (rule 20).
+    #[must_use]
+    pub fn stats(&self) -> FairStats {
+        self.permits.stats()
+    }
+
+    /// Waits for a slot of `tenant`'s share and gives it back at once: the same admission and the
+    /// same refusals as a hash, without the work. Sign-in runs it for a locked account, so a
+    /// saturated pool answers locked and unknown logins alike.
+    ///
+    /// # Errors
+    /// `ZN-A505` or `ZN-A532`, as [`Hasher::hash`].
+    pub async fn admit(&self, tenant: TenantId) -> Result<(), AuthError> {
+        self.slot(tenant).await.map(drop)
+    }
+
+    async fn slot(&self, tenant: TenantId) -> Result<zn_fair::Share<TenantId>, AuthError> {
+        self.permits
+            .acquire(&tenant, 1, self.wait)
+            .await
+            .map_err(|busy| match busy {
+                Busy::Total => AuthError::Busy,
+                Busy::Key => AuthError::TenantBusy,
+            })
+    }
+
+    /// Runs `work` on the blocking pool once a slot of `tenant`'s share is free.
     async fn run<T: Send + 'static>(
         &self,
+        tenant: TenantId,
         work: impl FnOnce() -> Result<T, AuthError> + Send + 'static,
     ) -> Result<T, AuthError> {
-        let permit = tokio::time::timeout(self.wait, self.permits.clone().acquire_owned())
-            .await
-            .map_err(|_| AuthError::Busy)?
-            .map_err(|_| AuthError::Busy)?;
+        let permit = self.slot(tenant).await?;
         tokio::task::spawn_blocking(move || {
             let result = work();
             drop(permit);
@@ -231,23 +272,31 @@ impl Hasher {
         .map_err(|_| AuthError::Hash("the hashing task did not finish".to_owned()))?
     }
 
-    /// A PHC string for `password` with the current parameters. Does not check the length rules
-    /// ([`check_new`] does).
+    /// A PHC string for `password` with the current parameters, hashed under `tenant`'s share. Does
+    /// not check the length rules ([`check_new`] does).
     ///
     /// # Errors
-    /// `ZN-A505` no free slot in time, `ZN-A513`, `ZN-A516`.
-    pub async fn hash(&self, password: &str) -> Result<String, AuthError> {
+    /// `ZN-A505` no free slot in time, `ZN-A532` the tenant's share stayed full, `ZN-A513`,
+    /// `ZN-A516`.
+    pub async fn hash(&self, tenant: TenantId, password: &str) -> Result<String, AuthError> {
         let params = self.params;
         let password = password.to_owned();
-        self.run(move || hash_with(params, &password)).await
+        self.run(tenant, move || hash_with(params, &password)).await
     }
 
     /// Checks `password` against `stored`, or against the dummy hash when there is no stored hash
     /// (unknown login) or the password is longer than any accepted one; both of those never match.
+    /// Runs under `tenant`'s share, the dummy too.
     ///
     /// # Errors
-    /// `ZN-A505` no free slot in time, `ZN-A513` when `stored` is not a hash this crate can read.
-    pub async fn verify(&self, password: &str, stored: Option<&str>) -> Result<Verdict, AuthError> {
+    /// `ZN-A505` no free slot in time, `ZN-A532` the tenant's share stayed full, `ZN-A513` when
+    /// `stored` is not a hash this crate can read.
+    pub async fn verify(
+        &self,
+        tenant: TenantId,
+        password: &str,
+        stored: Option<&str>,
+    ) -> Result<Verdict, AuthError> {
         let too_long = password.chars().take(MAX_CHARS + 1).count() > MAX_CHARS;
         let real = stored.filter(|_| !too_long).map(str::to_owned);
         let target = real.clone().unwrap_or_else(|| self.dummy.to_string());
@@ -258,7 +307,7 @@ impl Hasher {
         };
         let params = self.params;
         let matches = self
-            .run(move || verify_with(params, &candidate, &target))
+            .run(tenant, move || verify_with(params, &candidate, &target))
             .await?;
         let matches = matches && real.is_some();
         let rehash = matches && real.as_deref().is_some_and(|s| self.needs_rehash(s));
@@ -283,6 +332,12 @@ impl Hasher {
         p.m_cost() < self.params.memory_kib
             || p.t_cost() < self.params.iterations
             || p.p_cost() != self.params.parallelism
+    }
+
+    /// Holds `n` slots of `tenant`'s share, so a test can fill the pool without hashing.
+    #[cfg(test)]
+    pub(crate) fn hold(&self, tenant: TenantId, n: u32) -> Option<zn_fair::Share<TenantId>> {
+        self.permits.try_acquire(&tenant, n).ok()
     }
 }
 

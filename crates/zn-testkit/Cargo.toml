@@ -9,4 +9,5 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
 zn-sql = { path = "../zn-sql", features = ["admin", "meter"] }

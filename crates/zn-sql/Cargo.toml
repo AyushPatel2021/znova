@@ -18,6 +18,12 @@ tracing = { workspace = true }
 rustls = { workspace = true }
 rustls-platform-verifier = { workspace = true }
 tokio-rustls = { workspace = true }
+# Reads answered row by row (`db/read.rs`): the trait `RowStream` implements.
+futures-core = { workspace = true }
+# Answer memory per pool, a fair share per tenant (`db/memory.rs`).
+zn-fair = { path = "../zn-fair" }
+# Statements, round trips and database time per request and per channel (rule 20).
+zn-obs = { path = "../zn-obs" }
 
 [dev-dependencies]
 rcgen = { workspace = true }

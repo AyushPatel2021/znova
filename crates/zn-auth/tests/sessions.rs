@@ -467,3 +467,82 @@ async fn unknown_tokens_and_their_logouts_never_stop_a_read_in_flight_from_being
     assert_eq!((hit.map(|p| p.user), sent.statements), (Ok(7), 0));
     Ok(())
 }
+
+/// A session is written once `touch_percent` of its idle window has passed, never per request
+/// (audit 4.8, owner question 20): an authenticated read inside that window sends one read and no
+/// write, even with the cache off; past it one touch moves the expiry; with the cache on, a read
+/// inside the window sends nothing at all.
+#[tokio::test]
+async fn a_read_inside_the_touch_window_writes_nothing() -> Result {
+    let t = database().await?;
+    let idle = Duration::from_hours(8);
+    let uncached = auth(
+        &t,
+        AuthConfig {
+            session_idle: idle,
+            touch_percent: 10,
+            principal_cache_ttl: Duration::ZERO,
+            ..config()
+        },
+    )?;
+    assert_eq!(uncached.config().touch_every(), Duration::from_mins(48));
+    uncached.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let t0 = SystemTime::now();
+    let s = uncached.login_at(T1, LOGIN, PASSWORD, ADDRESS, t0).await?;
+    let read = |at| zn_testkit::measure(uncached.authenticate_at(T1, &s.token, at));
+    // Inside the window, at its last microsecond: only the session read.
+    for at in [
+        Duration::from_mins(1),
+        Duration::from_mins(48) - Duration::from_micros(1),
+    ] {
+        let (who, sent) = read(t0 + at).await;
+        assert_eq!((who.map(|p| p.user), sent.statements), (Ok(7), 1), "{at:?}");
+    }
+    // At the window's end: the read and a touch.
+    let (who, touched) = read(t0 + Duration::from_mins(48)).await;
+    assert_eq!(who.map(|p| p.user), Ok(7));
+    assert!(touched.statements > 1, "{touched}");
+    // The touch moved the expiry: alive past the first idle window.
+    let late = t0 + idle + Duration::from_mins(30);
+    assert_eq!(
+        uncached
+            .authenticate_at(T1, &s.token, late)
+            .await
+            .map(|p| p.user),
+        Ok(7)
+    );
+    // With the cache on, a read inside the window is answered from memory.
+    let cached = auth(&t, config())?;
+    let s = cached.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    cached.authenticate(T1, &s.token).await?;
+    let (who, sent) = zn_testkit::measure(cached.authenticate(T1, &s.token)).await;
+    assert_eq!((who.map(|p| p.user), sent.statements), (Ok(7), 0));
+    let stats = cached.cache_stats();
+    assert!(
+        stats.hits >= 1 && stats.stored >= 1 && stats.entries == 1,
+        "{stats:?}"
+    );
+    Ok(())
+}
+
+/// A tenant whose principals are forgotten in a loop (admins editing users) never empties another
+/// tenant's cached sessions (audit2 C1).
+#[tokio::test]
+async fn forgetting_one_tenants_principals_leaves_another_tenants_cached() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    a.set_password(T2, 7, LOGIN, PASSWORD, false).await?;
+    let s = a.login(T2, LOGIN, PASSWORD, ADDRESS).await?;
+    a.authenticate(T2, &s.token).await?;
+    for _ in 0..100 {
+        a.forget_principals(T1);
+    }
+    let (who, sent) = zn_testkit::measure(a.authenticate(T2, &s.token)).await;
+    assert_eq!((who.map(|p| p.user), sent.statements), (Ok(7), 0));
+    // Forgetting its own tenant drops it.
+    a.forget_principals(T2);
+    let (who, sent) = zn_testkit::measure(a.authenticate(T2, &s.token)).await;
+    assert_eq!(who.map(|p| p.user), Ok(7));
+    assert!(sent.statements > 0, "read again");
+    Ok(())
+}
