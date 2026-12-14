@@ -183,7 +183,16 @@ Enforced now:
   index; `packages/sdk/test/formula-vectors.test.ts` checks the same and runs every vector through
   `@znova/sdk/decimal` and the bundle's formula evaluator), and fair shares (every `Semaphore::new` or
   `Semaphore as` in a crate's `src/` goes through `zn-fair` or is listed in `SEMAPHORE_ALLOWED` with
-  its reason; today only zn-sql's `db/lane.rs` until it moves onto `zn-fair`; rule 18).
+  its reason; today only zn-sql's `db/lane.rs` until it moves onto `zn-fair`; rule 18), and private
+  paths (routine RO6: no tracked text file names a path into the private notes folder, `check_private_paths`;
+  a JSON pointer such as `/values/notes/0` is fine).
+- CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
+  that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
+  never workflow-level `paths:`, so the five required checks always report. `rust`, `perf` and `cargo-deny`
+  wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only. CI sets
+  `CARGO_INCREMENTAL=0` and `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and installs only rustfmt and clippy
+  (`RUSTUP_TOOLCHAIN` overrides the file for editor components). `.github/workflows/scan.yml` (RO1) runs
+  `cargo deny check` and `pnpm audit` daily and on demand, read-only, and fails loudly.
 - Modules (CI): every module in `modules/` builds with `zn-build --frozen` and matches its committed
   `dist/`; `zn check` passes over all of them (`crates/zn-engine/tests/modules.rs`, and through the
   `zn` CLI in `crates/zn-cli/tests/modules.rs`), and so does `zn test` (every module's model, lib and logic tests in

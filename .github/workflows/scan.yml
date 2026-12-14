@@ -1,0 +1,45 @@
+name: scan
+# RO1 (docs/status.md "Routines"): a daily advisory scan of both lockfiles, so a new advisory against a
+# dependency we already ship is noticed the day it is published, not on the next pull request. Its own file:
+# ci.yml runs on pushes and pull requests with a per-ref concurrency group and a changes job, none of which
+# a scheduled run wants. A failure fails the run loudly (GitHub emails the owner); no issue is opened, so
+# the workflow needs no write permission at all. No secrets, no pull_request_target, hosted runner only.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+permissions: {}
+env:
+  CARGO_DENY_VERSION: 0.20.2
+  CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+
+jobs:
+  advisories:
+    name: advisories (cargo-deny and pnpm audit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # actions/checkout v7.0.1, pinned by commit SHA
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: install cargo-deny (release binary, checksum verified)
+        run: |
+          set -euo pipefail
+          f="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          base="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}"
+          curl -sSfLO "${base}/${f}.tar.gz"
+          echo "${CARGO_DENY_SHA256}  ${f}.tar.gz" | sha256sum -c -
+          tar xzf "${f}.tar.gz"
+          install -m 755 "${f}/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+      - run: cargo deny check
+      # actions/setup-node v7.1.0, pinned by commit SHA
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .nvmrc
+      - name: pnpm (exact version, no install scripts)
+        run: npm install -g --ignore-scripts pnpm@12.20.0
+      - name: pnpm audit (the lockfile against the advisory database; nothing is installed)
+        run: pnpm audit

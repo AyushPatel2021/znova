@@ -211,7 +211,8 @@ def run(cwd: Path, staged: bool) -> list[str]:
     files = git("ls-files", cwd=cwd).splitlines()
     return (check_config(files, cwd) + check_docs(files, cwd, staged) + check_unsafe(files, cwd)
             + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd)
-            + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd))
+            + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd)
+            + check_private_paths(files, cwd))
 
 
 def self_test() -> None:
@@ -417,6 +418,7 @@ def self_test() -> None:
         found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
         assert found and VECTOR_GENERATOR in found[0], "vectors without their generator must fail"
     stats_self_test()
+    private_paths_self_test()
     print("check_repo self-test passed")
 
 
@@ -797,6 +799,57 @@ def check_semaphores(files: list[str], cwd: Path, allowed: dict[str, str] | None
         errors.append(f"{f}: a stale SEMAPHORE_ALLOWED entry in tools/check_repo.py: the file is gone or holds no "
                       "semaphore; remove the entry")
     return errors
+
+
+
+
+# Routine RO6 (docs/status.md "Routines"; the lesson of the notes paths that reached a public file): the
+# private notes folder is not part of this repository, so no tracked text file may name a path inside it.
+# The word alone is fine (`/values/notes/0` is a JSON pointer in the fixtures): the handoff folder is
+# refused wherever it is named, and any other `notes/<file>.<ext>` only when it is not part of a longer path
+# (nothing before it but a space, quote, bracket or the start of the line). The patterns are written with
+# `[/]` so this file does not match itself.
+PRIVATE_HANDOFF = re.compile(r"(?<![\w.\-])(?:\./)?notes[/]handoff\b")
+PRIVATE_NOTE_FILE = re.compile(r"(?<![\w/.\-])(?:\./)?notes[/][\w.\-]+\.(?:md|json|txt|toml|ya?ml)\b")
+
+
+def private_paths(text: str) -> list[int]:
+    """Line numbers (1-based) naming a path into the private notes folder."""
+    return [n for n, line in enumerate(text.splitlines(), 1)
+            if PRIVATE_HANDOFF.search(line) or PRIVATE_NOTE_FILE.search(line)]
+
+
+def check_private_paths(files: list[str], cwd: Path) -> list[str]:
+    errors = []
+    for f in files:
+        try:
+            text = read(f, cwd) or ""
+        except UnicodeDecodeError:  # a binary file: not text, nothing to scan
+            continue
+        errors += [f"{f}:{n}: a path into the private notes folder (rule RO6): name the decision section, "
+                   "never a notes path" for n in private_paths(text)]
+    return errors
+
+
+def private_paths_self_test() -> None:
+    folder = "no" + "tes/"
+    for line in (f"see {folder}handoff/audit.md", f"`{folder}handoff/`", f'"{folder}plan.md"', f"(./{folder}x.json)",
+                 f"/home/u/znova/{folder}handoff/a.md", f"{folder}handoff"):
+        assert private_paths(line) == [1], line
+    for line in ('"/values/notes/0"', "rule('/values/notes/2/text', '/values/notes/0')", "/notes/", "/notes/\n",
+                 "a_notes/b.md", "the notes/ folder", "release notes/changelog", '{"values": {"notes": [1]}}',
+                 "crates/x/notes/readme.md", "/values/notes/handoffs.md"):
+        assert private_paths(line) == [], line
+    assert private_paths("ok\n" + folder + "handoff/x\nok") == [2]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "a.md").write_text(f"x {folder}handoff/y.md\n")
+        (root / "b.bin").write_bytes(b"\xff\xfe" + folder.encode() + b"handoff")
+        (root / "c.json").write_text('{"p": "/values/notes/0"}\n')
+        git("add", "a.md", "b.bin", "c.json", cwd=root)
+        found = check_private_paths(["a.md", "b.bin", "c.json"], root)
+        assert len(found) == 1 and found[0].startswith("a.md:1:"), found
 
 
 if __name__ == "__main__":
