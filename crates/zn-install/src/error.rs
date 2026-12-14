@@ -1,4 +1,4 @@
-//! Typed errors of the install executor, each with a stable `ZN-M07x`/`ZN-M08x` code
+//! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M110` or `ZN-M112` code
 //! (`docs/error-codes.md`).
 
 use std::fmt;
@@ -84,6 +84,14 @@ pub enum InstallError {
     },
     /// `ZN-M091`: a new target would first run the contract of `release` while `tenants` are held.
     ContractHeld { release: i64, tenants: Vec<i64> },
+    /// `ZN-M110`: the rows per recompute page (`ZN_INSTALL_PAGE_ROWS`, `zn migrate --page-rows`)
+    /// are not a whole number from [`crate::PageRows::MIN`] to [`crate::PageRows::MAX`]; `given` is
+    /// the value as written.
+    PageRows { given: String },
+    /// `ZN-M112`: a recompute page's lock wait (`ZN_INSTALL_PAGE_LOCK_MS`) is not a whole number of
+    /// milliseconds from [`crate::PageLock::MIN_MS`] to [`crate::PageLock::MAX_MS`]; `given` is the
+    /// value as written.
+    PageLock { given: String },
 }
 
 impl InstallError {
@@ -113,6 +121,8 @@ impl InstallError {
             Self::DataBroken { .. } => "ZN-M089",
             Self::DataRefused { .. } => "ZN-M090",
             Self::ContractHeld { .. } => "ZN-M091",
+            Self::PageRows { .. } => "ZN-M110",
+            Self::PageLock { .. } => "ZN-M112",
         }
     }
 
@@ -243,6 +253,7 @@ impl fmt::Display for InstallError {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            Self::PageRows { .. } | Self::PageLock { .. } => self.fmt_setting(f),
         }
     }
 }
@@ -274,6 +285,28 @@ impl InstallError {
                 "the database refuses the shipped {model} record(s) {}: {error}; a tenant record \
                  may already hold a unique value: change or delete it, then run again",
                 keys.join(", ")
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// The text of a refused setting (`ZN-M110`).
+    fn fmt_setting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PageRows { given } => write!(
+                f,
+                "{given:?} rows per recompute page: give a whole number from {} to {} \
+                 (ZN_INSTALL_PAGE_ROWS, zn migrate --page-rows)",
+                crate::PageRows::MIN,
+                crate::PageRows::MAX
+            ),
+            Self::PageLock { given } => write!(
+                f,
+                "{given:?} ms for a recompute page's lock wait: give a whole number from {} to {} \
+                 ({})",
+                crate::PageLock::MIN_MS,
+                crate::PageLock::MAX_MS,
+                crate::PageLock::VAR
             ),
             _ => Ok(()),
         }
@@ -360,6 +393,8 @@ mod tests {
                 release: 4,
                 tenants: vec![1, 2],
             },
+            InstallError::PageRows { given: "0".into() },
+            InstallError::PageLock { given: "0".into() },
         ];
         let mut codes: Vec<&str> = all.iter().map(InstallError::code).collect();
         for e in &all {

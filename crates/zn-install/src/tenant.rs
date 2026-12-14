@@ -38,6 +38,8 @@ pub struct TenantReport {
     pub removed: Vec<String>,
     /// Rows whose stored computes changed.
     pub recomputed: u64,
+    /// What the recompute pages did: how many, the longest, the longest compute call, lock retries.
+    pub paging: recompute::Paging,
 }
 
 /// The SHA-256 of a manifest as installed: of its JSON text (struct fields in declaration order, maps
@@ -63,6 +65,10 @@ pub(crate) struct Context<'a> {
     /// Whether `demo/` files load (and so may retire demo keys).
     pub demo: bool,
     pub rows: NonZeroU32,
+    /// The page transactions' `lock_timeout`.
+    pub page_lock: std::time::Duration,
+    /// The most rows per write statement of a page (`None`: as many as the bind parameters allow).
+    pub write_rows: Option<std::num::NonZeroUsize>,
     /// How often a transaction that lost a deadlock or found its locks busy is tried again.
     pub retry: Retry,
 }
@@ -94,6 +100,7 @@ pub(crate) async fn sync(c: &Context<'_>, tenant: TenantId) -> Result<TenantRepo
         modules: vec![],
         removed: vec![],
         recomputed: 0,
+        paging: recompute::Paging::default(),
     };
     let order = |m: &&Manifest| {
         c.registry
@@ -135,10 +142,12 @@ pub(crate) async fn sync(c: &Context<'_>, tenant: TenantId) -> Result<TenantRepo
         runtime: c.runtime,
         target_sha256: &run_key,
         rows: c.rows,
+        page_lock: c.page_lock,
+        write_rows: c.write_rows,
         retry: c.retry,
     };
     for &call in &scheduled {
-        report.recomputed += recompute::run(&job, call).await?;
+        report.recomputed += recompute::run(&job, call, &mut report.paging).await?;
     }
     for (manifest, previous, sha, logic_sha) in changed {
         let name = &manifest.module.name;

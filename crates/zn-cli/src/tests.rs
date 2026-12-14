@@ -147,3 +147,28 @@ fn module_path_resolves_against_the_working_folder() {
     assert_eq!(Env::default().module_path(), Vec::<PathBuf>::new());
     assert!(Env::from_process().is_ok());
 }
+
+#[test]
+fn migrate_refuses_page_rows_out_of_range_before_connecting() {
+    let dir = Scratch::new("pagerows");
+    // Nothing listens on these: a run that got past the refusal would fail to connect instead.
+    let unreachable = "host=/nonexistent-zn-socket user=zn_app dbname=none";
+    let mut vars = vec![
+        ("ZN_DATABASE_URL", unreachable),
+        ("ZN_ADMIN_DATABASE_URL", unreachable),
+        ("ZN_CONTROL_DATABASE_URL", unreachable),
+        ("ZN_MODULE_PATH", "modules"),
+    ];
+    for bad in ["0", "10001", "many"] {
+        let (status, out, err) = zn(&["migrate", "--page-rows", bad], dir.path(), &vars);
+        assert_eq!((status, out.as_str()), (1, ""), "{bad}: {err}");
+        assert!(err.starts_with("ZN-M110: "), "{bad}: {err}");
+    }
+    vars.push(("ZN_INSTALL_PAGE_ROWS", "10001"));
+    let (status, _, err) = zn(&["migrate"], dir.path(), &vars);
+    assert_eq!(status, 1, "{err}");
+    assert!(
+        err.starts_with("ZN-H430: ZN_INSTALL_PAGE_ROWS: ZN-M110: "),
+        "{err}"
+    );
+}

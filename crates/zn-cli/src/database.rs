@@ -31,6 +31,7 @@ const MIGRATE_OPTS: &[Opt] = &[
     Opt::switch("contract"),
     Opt::switch("downgrade"),
     Opt::switch("mark-dev"),
+    Opt::value("page-rows"),
 ];
 
 /// The server's configuration from `env`.
@@ -246,11 +247,13 @@ fn write_plan(
 /// `zn migrate`.
 ///
 /// # Errors
-/// `ZN-H430`, `ZN-H431`, `ZN-H434`, database errors and the executor's `ZN-M` errors.
+/// `ZN-H430`, `ZN-H431`, `ZN-H434`, `ZN-M110`, database errors and the executor's `ZN-M` errors.
 pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, CliError> {
     let a = args::parse(rest, MIGRATE_OPTS, "migrate")?;
     a.at_most(0, "migrate")?;
     let config = config(env)?;
+    // Refused before anything connects.
+    let page_rows = page_rows(&a, &config)?;
     let modules = zn_install::load_path(&config.module_path)?;
     let applied = migrate::run(&config.admin_database_url, &lists(&config)?).await?;
     if applied.is_empty() {
@@ -280,6 +283,8 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
         approved: a.value("confirm-risk").map(str::to_owned),
         contract: a.switch("contract"),
         downgrade: a.switch("downgrade"),
+        page_rows,
+        page_lock: config.install.lock,
         ..Options::default()
     };
     let outcome = executor.run(&modules, &tenants, &options).await?;
@@ -330,6 +335,18 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
                 format!(", forgot {}", t.removed.join(", "))
             }
         )?;
+        let p = t.paging;
+        if p.pages > 0 {
+            writeln!(
+                out,
+                "tenant {} recompute: {} page(s), longest {} ms (compute {} ms), {} lock retry(s)",
+                t.tenant.0,
+                p.pages,
+                p.longest_page.as_millis(),
+                p.longest_compute.as_millis(),
+                p.lock_retries
+            )?;
+        }
     }
     Ok(())
 }
@@ -344,6 +361,19 @@ pub async fn serve(rest: &[String], env: &Env) -> Result<u8, CliError> {
     let config = config(env)?;
     zn_server::serve(config).await?;
     Ok(0)
+}
+
+/// The rows per recompute page of one `zn migrate`: `--page-rows`, else `ZN_INSTALL_PAGE_ROWS`
+/// (`config`, 2,000 by default). The variable is checked even when the flag overrides it: `config`
+/// read it first.
+///
+/// # Errors
+/// `ZN-M110` when `--page-rows` is not a whole number from 1 to 10,000.
+fn page_rows(a: &args::Args, config: &Config) -> Result<zn_install::PageRows, CliError> {
+    a.value("page-rows")
+        .map_or(Ok(config.install.rows), |text| {
+            Ok(zn_install::PageRows::parse(text)?)
+        })
 }
 
 #[cfg(test)]

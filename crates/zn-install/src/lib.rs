@@ -25,6 +25,7 @@ pub mod apply;
 pub mod bundle;
 pub mod error;
 pub mod hold;
+pub mod pages;
 pub mod recompute;
 pub mod record;
 pub mod release;
@@ -36,7 +37,6 @@ pub mod source;
 pub mod tenant;
 
 use std::collections::HashMap;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use zn_engine::manifest::Manifest;
@@ -52,6 +52,8 @@ use zn_sql::query::TenantId;
 pub use apply::{Retry, plan_sha256};
 pub use error::InstallError;
 pub use hold::{Hold, held};
+pub use pages::{PageLock, PageRows};
+pub use recompute::Paging;
 pub use release::State;
 pub use schema::framework_migrations;
 pub use source::{Module, load_module, load_path};
@@ -77,8 +79,20 @@ pub struct Options {
     /// `ZN-M085`), except one that only lowers versions, which is an older release starting during a
     /// rolling deploy: it plans and applies nothing.
     pub downgrade: bool,
-    /// Rows per recompute page.
-    pub page_rows: NonZeroU32,
+    /// Rows per recompute page ([`PageRows`]: `ZN_INSTALL_PAGE_ROWS`, `zn migrate --page-rows`).
+    pub page_rows: PageRows,
+    /// How long a recompute page waits for a row another transaction holds ([`PageLock`]:
+    /// `ZN_INSTALL_PAGE_LOCK_MS`); a page that gave up is tried again under `retry`, stretched so the
+    /// page keeps the patience it had with the install pool's 5 s lock wait
+    /// (docs/decisions.md section 5 "Recompute pages").
+    pub page_lock: PageLock,
+    /// For tests only, not a tuning knob: the most rows one statement of a recompute page's write
+    /// sends; `None` (the default, and the only value outside tests) sends as many as the
+    /// protocol's bind parameters allow, which is also the ceiling of a smaller value. It lets the
+    /// integration tests force a split write on a few rows; public because those tests are another
+    /// crate, hidden from the documentation.
+    #[doc(hidden)]
+    pub page_write_rows: Option<std::num::NonZeroUsize>,
     pub retry: Retry,
     /// Load each module's `demo/` records as well as its `data/` ones (`--demo`). Demo records once
     /// loaded stay; a run without the flag neither updates nor retires them.
@@ -92,7 +106,9 @@ impl Default for Options {
             approved: None,
             contract: false,
             downgrade: false,
-            page_rows: NonZeroU32::MIN.saturating_add(499),
+            page_rows: PageRows::DEFAULT,
+            page_lock: PageLock::DEFAULT,
+            page_write_rows: None,
             retry: Retry::DEFAULT,
             demo: false,
         }
@@ -240,13 +256,25 @@ impl Executor {
                 target,
                 files: &files,
                 demo: options.demo,
-                rows: options.page_rows,
+                rows: options.page_rows.get(),
+                page_lock: options.page_lock.get(),
+                write_rows: options.page_write_rows,
                 retry: options.retry,
             };
             for &tenant in tenants {
                 // Boxed: the data steps' future is large, and the executor's future stays small.
                 match Box::pin(tenant::sync(&context, tenant)).await {
                     Ok(report) => {
+                        let p = report.paging;
+                        tracing::info!(
+                            tenant = tenant.0,
+                            recomputed = report.recomputed,
+                            pages = p.pages,
+                            longest_page_ms = p.longest_page.as_millis(),
+                            longest_compute_ms = p.longest_compute.as_millis(),
+                            lock_retries = p.lock_retries,
+                            "tenant data steps done"
+                        );
                         if hold::release(&self.db, tenant).await? {
                             tracing::info!(tenant = tenant.0, "tenant released");
                         }

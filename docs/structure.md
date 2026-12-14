@@ -157,7 +157,8 @@ znova/
                                   these transactions retried after a lost deadlock (`retrying.rs`); a
                                   tenant whose shipped data fails held in `zn_tenant_hold` (`hold.rs`);
                                   each tenant's job schedule states written where they are born
-                                  (`tenant.rs`, `zn_sql::queue::schedule_state`)
+                                  (`tenant.rs`, `zn_sql::queue::schedule_state`); the recompute page
+                                  settings, rows and lock wait (`pages.rs`)
     zn-logic/                   ● module logic against stored records, shared by the server's write path
                                   and `zn-install`: batch loading (trusted, or cut to the caller's
                                   reads), values between the database, columns and logic JSON, the
@@ -460,8 +461,12 @@ zn check [dir...] [--json]                      engine checks plus the bundle lo
 zn test [dir] [--json]                          model, lib and logic tests in QuickJS against the
                                                 built bundle
 zn plan [--json]                                schema plan of ZN_MODULE_PATH, risk levels, SHA-256
-zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev]
-                                                framework migrations, then install or upgrade
+zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
+                                                framework migrations, then install or upgrade;
+                                                --page-rows: rows per recompute page, 1 to
+                                                10000 (ZN_INSTALL_PAGE_ROWS, 2000; ZN-M110);
+                                                prints each tenant's recompute pages, longest
+                                                page and compute call, and lock retries
 zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
          [--company-values JSON] [--role R]     tenant, host, modules, company, first administrator
                                                 and a sign-in token (installed release only)

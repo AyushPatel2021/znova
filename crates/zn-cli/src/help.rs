@@ -16,7 +16,7 @@ Modules
 
 Database
   plan [--json]                       what migrate would change, with risk levels and the plan SHA-256
-  migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev]
+  migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
                                       framework migrations, then install or upgrade the modules
   tenant create <name> --host <host> --admin <login>
                                       a tenant, its host, its modules and its first administrator
@@ -113,7 +113,7 @@ installed release over ZN_DATABASE_URL. Writes nothing.
 ";
 
 pub const MIGRATE: &str = "\
-zn migrate [--confirm-risk <plan sha256>] [--contract] [--downgrade] [--mark-dev]
+zn migrate [--confirm-risk <plan sha256>] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
 
 Applies the framework migrations, then installs or upgrades the modules on ZN_MODULE_PATH for every
 tenant through the install executor (the same library the server's start uses):
@@ -123,7 +123,16 @@ tenant through the install executor (the same library the server's start uses):
   --downgrade         accept a target that removes installed modules or lowers their version
   --mark-dev          flag the database as a dev database first, the only kind a dev build (files
                       switched off in module.ts) is applied to; never do this in production
-Prints the release recorded, the steps run and what each tenant's data steps did.
+  --page-rows N       rows per recompute page for this run, 1 to 10000 (default
+                      ZN_INSTALL_PAGE_ROWS, else 2000; out of range is ZN-M110, and the variable
+                      is checked even when this overrides it): one transaction per page, each
+                      holding its rows locked until it commits (ZN_INSTALL_PAGE_LOCK_MS, 500 or
+                      a quarter of ZN_DB_LOCK_TIMEOUT_MS if shorter, is how long a page waits for
+                      a row another transaction holds; ZN-M112). A user's edit of a locked row
+                      waits that plus the page's compute and write, so pages near 10000 rows
+                      can make it answer 409 after ZN_DB_LOCK_TIMEOUT_MS (2000)
+Prints the release recorded, the steps run and what each tenant's data steps did (with its recompute
+pages: how many, the longest page and compute call, and the lock retries).
 ";
 
 pub const SERVE: &str = "\

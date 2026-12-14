@@ -6,15 +6,25 @@
 //!
 //! A data migration: keyset pages in id order, one transaction per page that writes the changed values
 //! and the step's cursor (`zn_module_step`) together, so a run that stopped resumes after the last page
-//! that committed and a second run changes nothing (only values that differ are written). Computes
+//! that committed and a second run changes nothing (only values that differ are written). A page
+//! locks its rows as it reads them (`FOR NO KEY UPDATE`, in id order like a write's wave) and holds
+//! them until it commits, so an edit of one of them between the read and the write waits for the
+//! page and is never overwritten with a value computed from what it replaced; an edit already in
+//! flight is waited for (at most [`crate::PageLock`], below the request writers' lock wait, then
+//! the page rolls back, releasing its rows, and is tried again) and its committed values are what
+//! the page computes from. Rows a page reads through a path (a
+//! `ref`, `children`) are not locked: an edit of one recomputes its dependents on the write path,
+//! whose write of a locked row waits for the page and lands after it (docs/decisions.md section 5
+//! "Recompute pages"). [`crate::PageRows`] sets the page size. Computes
 //! receive empty params, so a stored value never depends on who or when. Framework writes leave
 //! `version`, `updated_at` and `updated_by` alone: no user changed the record.
 //!
 //! A new logic constraint does not check existing rows; it holds from the next write of each.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use zn_engine::manifest::{Field, Manifest};
@@ -23,12 +33,12 @@ use zn_logic::plan::{Group, Plan, Target};
 use zn_logic::{Runtime, load, values};
 use zn_runtime::{Batch, Call, ColumnSpec, Expect, Output};
 use zn_sql::query::{CmpOp, Col, Cond, Dir, OrderBy, Select, TableRef, Update, Value};
-use zn_sql::{Db, Ident};
+use zn_sql::{Db, Ident, Opening};
 
 use crate::apply::Retry;
 use crate::error::InstallError;
 use crate::record;
-use crate::retrying::retrying;
+use crate::retrying::retrying_counted;
 
 /// The stored computes `manifest` declares (on its own models and the models it extends), with the
 /// id of the model each is on.
@@ -207,8 +217,9 @@ async fn page(
         limit: Some(rows.get()),
         offset: None,
     };
+    // Locked until the page commits: see the module documentation.
     let found = tx
-        .select(&q)
+        .select_for_update(&q)
         .await
         .map_err(InstallError::db(format!("reading {}", model.id)))?;
     let mut page = Page {
@@ -236,16 +247,36 @@ pub(crate) struct Job<'a> {
     /// so progress toward another target is never reused.
     pub target_sha256: &'a str,
     pub rows: NonZeroU32,
-    /// How often a page that lost a deadlock or found its locks busy is tried again.
+    /// The page transactions' `lock_timeout` ([`crate::PageLock`]).
+    pub page_lock: Duration,
+    /// The most rows per write statement (`None`: as many as the bind parameters allow).
+    pub write_rows: Option<NonZeroUsize>,
+    /// How often a page that lost a deadlock or found its locks busy is tried again, before
+    /// [`page_retry`] stretches it to the page lock wait.
     pub retry: Retry,
 }
 
-/// Recomputes `due` for the job's tenant; returns how many rows changed.
+/// What the recompute pages of one tenant's run did (rule 20), for picking `ZN_INSTALL_PAGE_ROWS`
+/// and `ZN_INSTALL_PAGE_LOCK_MS` from real numbers: reported per tenant and logged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Paging {
+    /// Pages committed (the read that finds no more rows is not one).
+    pub pages: u64,
+    /// The longest committed page, from opening its transaction to its commit.
+    pub longest_page: Duration,
+    /// The longest compute call of one page (the engine's deadline is `zn_runtime::Limits::cpu`).
+    pub longest_compute: Duration,
+    /// Page tries that lost a deadlock or waited past the page lock wait and were tried again.
+    pub lock_retries: u64,
+}
+
+/// Recomputes `due` for the job's tenant; returns how many rows changed and adds its pages to
+/// `paging`.
 ///
 /// # Errors
 /// `ZN-M080` database, `ZN-M081` logic, `ZN-M083` a value that does not fit, `ZN-M079` a group the
 /// plan does not hold or whose module has no logic.
-pub(crate) async fn run(job: &Job<'_>, due: Due) -> Result<u64, InstallError> {
+pub(crate) async fn run(job: &Job<'_>, due: Due, paging: &mut Paging) -> Result<u64, InstallError> {
     let (Some(model), Some(group)) = (job.registry.get(due.model), due.group(job.plan)) else {
         return Err(InstallError::Record(
             "a recompute the installed plan does not hold".into(),
@@ -296,14 +327,19 @@ pub(crate) async fn run(job: &Job<'_>, due: Due) -> Result<u64, InstallError> {
         step: &step,
     };
     let mut written = 0;
-    // Each page is one transaction, tried again from its cursor after a lost deadlock.
-    while let Some((last, rows)) = retrying(job.retry, &step, async || {
+    let retry = page_retry(job.retry, job.page_lock);
+    // Each page is one transaction, tried again from its cursor after a lost deadlock or a row held
+    // past the page lock wait (rolled back, so it holds nothing while it pauses).
+    while let Some(page) = retrying_counted(retry, &step, &mut paging.lock_retries, async || {
         one_page(job, &pass, cursor).await
     })
     .await?
     {
-        written += rows;
-        cursor = last;
+        written += page.written;
+        cursor = page.last;
+        paging.pages += 1;
+        paging.longest_page = paging.longest_page.max(page.took);
+        paging.longest_compute = paging.longest_compute.max(page.compute);
     }
     Ok(written)
 }
@@ -368,17 +404,28 @@ struct Pass<'a> {
     step: &'a str,
 }
 
+/// One committed page: its last id, the rows it changed, how long it took and how long its compute
+/// call took.
+struct Paged {
+    last: i64,
+    written: u64,
+    took: Duration,
+    compute: Duration,
+}
+
 /// Recomputes the page after `cursor` in one transaction, advancing the step's cursor with it;
-/// returns the page's last id and the rows that changed, or `None` past the last row.
-async fn one_page(
-    job: &Job<'_>,
-    p: &Pass<'_>,
-    cursor: i64,
-) -> Result<Option<(i64, u64)>, InstallError> {
+/// returns what the page did, or `None` past the last row.
+async fn one_page(job: &Job<'_>, p: &Pass<'_>, cursor: i64) -> Result<Option<Paged>, InstallError> {
     let model = p.model;
+    let started = Instant::now();
+    // The page lock wait rides in the BEGIN text: no statement more.
+    let opening = Opening {
+        statement: None,
+        lock: Some(job.page_lock),
+    };
     let tx = job
         .db
-        .begin(job.tenant)
+        .begin_with(job.tenant, opening)
         .await
         .map_err(InstallError::db("opening a transaction"))?;
     let page = page(&tx, model, p.columns, cursor, job.rows).await?;
@@ -398,10 +445,16 @@ async fn one_page(
         &load::Trusted,
     )
     .await?;
+    let computing = Instant::now();
     let result = compute(job, p.group, p.specs, batch).await?;
-    let rows = changed(model, p.fields, p.specs, &result, &page)?;
+    let compute_took = computing.elapsed();
+    let mut rows = changed(model, p.fields, p.specs, &result, &page)?;
     let written = rows.len() as u64;
-    if !rows.is_empty() {
+    // One statement, or more when the page's values pass the protocol's bind parameters.
+    let most = write_rows(p.columns.len());
+    let per = job.write_rows.map_or(most, |n| n.get().min(most));
+    while !rows.is_empty() {
+        let rest = rows.split_off(rows.len().min(per));
         tx.update(&Update {
             tenant: job.tenant,
             from: TableRef {
@@ -415,14 +468,60 @@ async fn one_page(
         })
         .await
         .map_err(InstallError::db(format!("writing {}", model.id)))?;
+        rows = rest;
     }
     record::advance(&tx, &p.group.module, p.step, last).await?;
     tx.commit().await.map_err(InstallError::db(format!(
         "committing a page of {}",
         model.id
     )))?;
-    Ok(Some((last, written)))
+    Ok(Some(Paged {
+        last,
+        written,
+        took: started.elapsed(),
+        compute: compute_took,
+    }))
 }
+
+/// Rows one page write sends in one statement: each row binds its id and one value per output
+/// column, and the statement binds the tenant, within the protocol's `zn_sql::render::MAX_PARAMS`.
+/// A page of [`crate::PageRows::DEFAULT`] rows is one statement up to 31 output columns, a page of
+/// [`crate::PageRows::MAX`] up to 5.
+fn write_rows(columns: usize) -> usize {
+    ((zn_sql::render::MAX_PARAMS - 1) / columns.saturating_add(1)).max(1)
+}
+
+/// The retries of a page whose transaction waits `lock` for a held row: `retry` (made for the install
+/// pool's 5 s lock wait, `zn_sql::db::INSTALL_LOCK`) stretched to as many tries as keep the same
+/// patience with the shorter wait, pausing at most 1 s between them, so a page that keeps finding a
+/// row held waits as long in all as it did before but holds its rows for at most `lock` at a time.
+/// Never fewer tries than `retry` has, and one try stays one try. The patience counted is the
+/// longest: every lock wait plus every pause in full.
+#[must_use]
+pub fn page_retry(retry: Retry, lock: Duration) -> Retry {
+    if retry.attempts <= 1 {
+        return retry;
+    }
+    let patience = |r: &Retry, wait: Duration| -> Duration {
+        (0..r.attempts.saturating_sub(1))
+            .map(|n| r.delay(n))
+            .fold(wait.saturating_mul(r.attempts), Duration::saturating_add)
+    };
+    let budget = patience(&retry, zn_sql::db::INSTALL_LOCK);
+    let mut page = Retry {
+        attempts: retry.attempts,
+        first_delay: retry.first_delay,
+        max_delay: retry.max_delay.min(Duration::from_secs(1)),
+    };
+    // Bounded: each try adds at least the lock wait, 1 ms or more.
+    while patience(&page, lock) < budget && page.attempts < MAX_PAGE_TRIES {
+        page.attempts += 1;
+    }
+    page
+}
+
+/// The most tries [`page_retry`] gives a page.
+const MAX_PAGE_TRIES: u32 = 100_000;
 
 #[cfg(test)]
 mod tests;

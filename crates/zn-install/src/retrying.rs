@@ -32,6 +32,21 @@ pub(crate) fn again(retry: Retry, tried: u32, e: &InstallError) -> bool {
 pub(crate) async fn retrying<T>(
     retry: Retry,
     step: &str,
+    attempt: impl AsyncFnMut() -> Result<T, InstallError>,
+) -> Result<T, InstallError> {
+    let mut retried = 0;
+    retrying_counted(retry, step, &mut retried, attempt).await
+}
+
+/// [`retrying`], adding to `retried` each failed try that is tried again (rule 20: an operator sees
+/// how often pages waited for locks).
+///
+/// # Errors
+/// The last try's error.
+pub(crate) async fn retrying_counted<T>(
+    retry: Retry,
+    step: &str,
+    retried: &mut u64,
     mut attempt: impl AsyncFnMut() -> Result<T, InstallError>,
 ) -> Result<T, InstallError> {
     let mut tried = 0;
@@ -42,6 +57,7 @@ pub(crate) async fn retrying<T>(
                 tracing::warn!(step, ?wait, error = %e, "deadlocked or locks busy; trying again");
                 tokio::time::sleep(wait).await;
                 tried += 1;
+                *retried += 1;
             }
             other => return other,
         }
@@ -115,5 +131,31 @@ mod tests {
         .await;
         assert!(other.is_err());
         assert_eq!(tries.load(Ordering::SeqCst), 1, "not a database error");
+    }
+
+    #[tokio::test]
+    async fn each_retried_try_is_counted() {
+        let tries = AtomicU32::new(0);
+        let mut retried = 5;
+        let lost = || InstallError::Db {
+            step: "s".into(),
+            error: failed("55P03"),
+        };
+        let third = retrying_counted(QUICK, "s", &mut retried, async || {
+            if tries.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err(lost())
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        assert_eq!(third, Ok(()));
+        assert_eq!(retried, 7, "two retries added to what was counted");
+        let never = retrying_counted(QUICK, "s", &mut retried, async || -> Result<(), _> {
+            Err(lost())
+        })
+        .await;
+        assert!(never.is_err());
+        assert_eq!(retried, 9, "the last failed try is not retried");
     }
 }
