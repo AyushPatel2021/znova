@@ -8,6 +8,8 @@ on:
   schedule:
     - cron: "17 5 * * *"
   workflow_dispatch:
+  pull_request: # TEMP-SCAN-CHECK
+    paths: [".github/workflows/scan.yml"]
 permissions: {}
 env:
   CARGO_DENY_VERSION: 0.20.2
