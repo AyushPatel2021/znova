@@ -294,7 +294,7 @@ test("the typed registry lists every model's fields with their kinds", () => {
 
 /** A manifest with what the contract changes on purpose taken out. */
 /** Actions the contract's examples added (`<model> <action>`): new behaviour, not a changed one. */
-const NEW_ACTIONS: ReadonlySet<string> = new Set(["sales:order reopen"]);
+const NEW_ACTIONS: ReadonlySet<string> = new Set(["sales:order reopen", "sales:order send_quote"]);
 
 function comparable(m: ManifestJson): unknown {
   const json = JSON.parse(JSON.stringify(m)) as Record<string, unknown> & {
@@ -303,6 +303,9 @@ function comparable(m: ManifestJson): unknown {
     models?: { id: string; actions?: { name: string }[] }[];
   };
   delete json["logic"];
+  // Mail definitions are new in the mail contract; `timeline: true` now reads back as `{}`.
+  delete json["mails"];
+  delete json["mailboxes"];
   json.access?.sort((a, b) => `${a.model} ${a.role}`.localeCompare(`${b.model} ${b.role}`));
   json.rules?.sort((a, b) => `${a.model} ${a.name}`.localeCompare(`${b.model} ${b.name}`));
   for (const model of json.models ?? []) {
@@ -316,7 +319,8 @@ function comparable(m: ManifestJson): unknown {
       // Function names change (generated glue, checked by misnamed); formulas, writes, follow and
       // action when are new in the contract.
       if (k === "function" || k === "default_function") out[k] = "<function>";
-      else if (k !== "formula" && k !== "writes" && k !== "follow" && k !== "when") out[k] = strip(v);
+      else if (k === "timeline" && typeof v === "object" && v !== null && Object.keys(v).length === 0) out[k] = true;
+      else if (k !== "formula" && k !== "sends" && k !== "writes" && k !== "follow" && k !== "when") out[k] = strip(v);
     }
     return out;
   };
