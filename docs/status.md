@@ -147,8 +147,10 @@ Order of work:
    **SDK-2 in a pull request** (branch `fix/sdk-build-order`): `zn-build` takes many folders, evaluates them all,
    then writes them in dependency order (`buildMany`; `ZN-M120` a folder or module twice or a cycle, `ZN-M121` a
    dependency neither given nor built on the module path, both before anything is written); `pnpm build:modules`
-   and `pnpm build:examples` are one process each; no committed `dist/` changed. SDK-1 (one parser for all
-   folders, the probe beside the first copy and check) follows, measured before and after.
+   and `pnpm build:examples` are one process each; no committed `dist/` changed. **SDK-1 in a pull request
+   stacked on it** (branch `perf/sdk-build-many`): one parser process reads every folder of a build (`readFolders`,
+   hints still capped per folder) and the startup probe runs beside the copies and their check; each folder keeps a
+   sandbox of its own. The 5 examples: 25 processes on `main`, 17 with SDK-2, 9 with SDK-1 (numbers in the PR).
 9. **R4: the per-request compile of filters, order and access rules.** Measure it first with benches in the bench
    gate; only if it is a real share of a request, compile per model and role set into a cached template. No cache
    on a guess.

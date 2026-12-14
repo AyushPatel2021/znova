@@ -14,7 +14,7 @@ import { main, warningText } from "../src/cli/build.ts";
 import type { BuildWarning } from "../src/errors.ts";
 import type { FormulaJson } from "../src/formula.ts";
 import type { FieldJson, ManifestJson } from "../src/manifest.ts";
-import { checkModuleFiles, readSources } from "../src/shadow.ts";
+import { checkModuleFiles, readFolders, readSources } from "../src/shadow.ts";
 import { MODULE_TS, REPO, withScratch, writeModule } from "./helpers.ts";
 
 const HEAD = 'import { f, model } from "@znova/sdk";\nimport { add, div, mul, round, sub } from "@znova/sdk/decimal";\n';
@@ -457,4 +457,17 @@ test("resultScale gives every formula vector's own result scale, as zn check wor
     compared += 1;
   }
   assert.ok(compared > 250, `${compared} cases compared`);
+});
+
+test("the hint cap is per folder when one parser reads many folders", async () => {
+  const computes = (n: number): string =>
+    `${HEAD}export const Item = model("crm:item", {\n  computes: {\n${Array.from({ length: n }, (_, i) => `    t${i}: { uses: (o) => [o.a, o.b], get: (o) => add(o.a, o.b) },\n`).join("")}  },\n});\n`;
+  const [full, small] = await readFolders([new Map([["a.ts", computes(MAX_HINTS + 10)]]), new Map([["a.ts", computes(3)]])]);
+  assert.equal(full?.hints.hints.length, MAX_HINTS);
+  assert.equal(full?.hints.more, 10);
+  assert.deepEqual(
+    small?.hints.hints.map((h) => `${h.file}:${h.line}:${h.field}`),
+    ["a.ts:5:t0", "a.ts:6:t1", "a.ts:7:t2"],
+  );
+  assert.equal(small?.hints.more, 0);
 });

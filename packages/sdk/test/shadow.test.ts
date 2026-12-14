@@ -8,7 +8,7 @@ import { join } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 
-import { checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, SHADOW_STDERR_BYTES } from "../src/shadow.ts";
+import { checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, readFolders, readSources, SHADOW_STDERR_BYTES } from "../src/shadow.ts";
 import { withScratch, writeModule } from "./helpers.ts";
 
 const SDK = 'import { always, f, model, never, today } from "@znova/sdk";\n';
@@ -202,4 +202,35 @@ test("the parser is bounded: stopped with what it started at the timeout, answer
   started = Date.now();
   await assert.rejects(() => findShadowedBuilders(one, { timeoutMs: 20_000, parser: fixture("crash") }), /ZN-M036: the check of today, always and never failed \(exit code 3\):\nparser crashed/);
   assert.ok(Date.now() - started < SLACK_MS, "answered when it died, not at the timeout");
+});
+
+test("one parser reads many folders and each gets what it gets alone, with the same file names apart", async () => {
+  const bound = `${SDK}const always = 1;\nvoid always;\n`;
+  const clean = `${SDK}export const m = model({ access: { rules: { all: { where: () => always() } } } });\n`;
+  const folders = [new Map([["models/a.ts", bound], ["models/b.ts", clean]]), new Map<string, string>(), new Map([["models/a.ts", clean]])];
+  const together = await readFolders(folders);
+  assert.equal(together.length, 3);
+  for (const [i, sources] of folders.entries()) {
+    const alone = await readSources(sources);
+    assert.deepEqual(together[i]?.found, alone.found, `folder ${String(i)}`);
+    assert.deepEqual(together[i]?.hints, alone.hints, `folder ${String(i)}`);
+  }
+  assert.match(together[0]?.found.get("models/a.ts")?.what ?? "", /binds or uses always/);
+  assert.equal(together[2]?.found.get("models/a.ts"), undefined);
+  // No files at all: no parser.
+  assert.deepEqual(await readFolders([new Map(), new Map()], { parser: "/nonexistent/parser.ts" }), [
+    { found: new Map(), hints: { hints: [], more: 0 } },
+    { found: new Map(), hints: { hints: [], more: 0 } },
+  ]);
+});
+
+test("a ZN-M092 found by the check of many folders names the folder; one folder alone is named as before", async () => {
+  await withScratch(async (dir) => {
+    const one = writeModule(join(dir, "one"), { "models/a.ts": `${SDK}export const x = 1;\n` });
+    const two = writeModule(join(dir, "two"), { "models/a.ts": `${SDK}const always = 1;\nvoid always;\n` });
+    await assert.rejects(() => checkFolders([one, two], {}, ["first", "second"]), /ZN-M092: second: models\/a\.ts:2 binds or uses always/);
+    await assert.rejects(() => checkModuleFiles(two), /ZN-M092: models\/a\.ts:2 binds or uses always/);
+    const [first] = await checkFolders([one]);
+    assert.deepEqual(first, await checkModuleFiles(one));
+  });
 });

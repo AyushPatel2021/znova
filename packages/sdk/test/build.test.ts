@@ -273,3 +273,22 @@ test("a build of many folders refuses a cycle, a folder twice, one module twice 
     await assert.rejects(() => buildMany({ dirs: [one, two], decisions }), /ZN-M032: --rename and --retire apply to one module folder; got 2/);
   });
 });
+
+test("a build of many folders starts one parser for all of them", async () => {
+  await withScratch(async (dir) => {
+    const log = join(dir, "parser.log");
+    const parser = new URL("./fixtures/shadow/count.ts", import.meta.url).pathname;
+    const folder = (name: string, depends: readonly string[]): string =>
+      writeModule(join(dir, name), { "module.ts": MODULE_TS(name, depends), "models/item.ts": MODEL_TS(`${name}:item`, ["name"]), "parser-log.ts": `// ${log}\n` });
+    const dirs = [folder("one", []), folder("two", ["one"]), folder("three", ["one", "two"])];
+    const results = await buildMany({ dirs, parser });
+    assert.deepEqual(
+      results.map((r) => r.manifest.module.name),
+      ["one", "two", "three"],
+    );
+    assert.equal(readFileSync(log, "utf8"), "started\n");
+    // One folder alone starts its own.
+    await build({ dir: dirs[0] ?? "", parser });
+    assert.equal(readFileSync(log, "utf8"), "started\nstarted\n");
+  });
+});
