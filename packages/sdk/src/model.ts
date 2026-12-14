@@ -34,8 +34,11 @@ export interface OrderTerm<F extends Fields> {
 export interface Capabilities<F extends Fields> {
   /** Field-level change history. */
   readonly history?: boolean;
-  /** Messages and activity feed on each record. */
-  readonly timeline?: boolean;
+  /**
+   * Messages, notes and threads on each record: `true`, or the roles that post (default: the model's
+   * update right) and that see internal notes, as role ids.
+   */
+  readonly timeline?: boolean | { readonly post?: string; readonly internal?: string };
   /** Fields included in global and full-text search. */
   readonly search?: readonly (keyof F & string)[];
   /** Field paths kept in the semantic index. */

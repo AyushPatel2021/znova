@@ -18,7 +18,7 @@ export type EntryJson =
   /** `checks.<name>` with `test` (per record) or `batch` (the rows together). */
   | { readonly kind: "check"; readonly model: string; readonly name: string; readonly uses: readonly string[]; readonly batch: boolean; readonly field?: string }
   /** `actions.<name>` with `run` (per record) or `batch` (the records together). */
-  | { readonly kind: "action"; readonly model: string; readonly name: string; readonly uses: readonly string[]; readonly batch: boolean; readonly writes?: readonly string[] }
+  | { readonly kind: "action"; readonly model: string; readonly name: string; readonly uses: readonly string[]; readonly batch: boolean; readonly writes?: readonly string[]; readonly sends?: readonly string[] }
   /** `suggest.<field>`: proposals while a form is edited (held for the frontend; exported only). */
   | { readonly kind: "suggest"; readonly model: string; readonly name: string; readonly uses: readonly string[] };
 
@@ -91,12 +91,16 @@ export function readBehaviour(value: unknown): BehaviourJson {
         return { kind, model, name, uses: uses(), batch: flag(), ...(typeof field === "string" ? { field } : {}) };
       }
       case "action": {
-        allowed(["uses", "batch", "writes"]);
-        const raw = e["writes"];
-        if (raw === undefined) return { kind, model, name, uses: uses(), batch: flag() };
-        const list = Array.isArray(raw) ? (raw as unknown[]) : bad(`${at}.writes`);
-        const writes = list.map((w, j) => (typeof w === "string" && SNAKE.test(w) ? w : bad(`${at}.writes/${j}`)));
-        return { kind, model, name, uses: uses(), batch: flag(), writes };
+        allowed(["uses", "batch", "writes", "sends"]);
+        const names = (key: "writes" | "sends", pattern: RegExp): readonly string[] | undefined => {
+          const raw = e[key];
+          if (raw === undefined) return undefined;
+          const list = Array.isArray(raw) ? (raw as unknown[]) : bad(`${at}.${key}`);
+          return list.map((w, j) => (typeof w === "string" && pattern.test(w) ? w : bad(`${at}.${key}/${j}`)));
+        };
+        const writes = names("writes", SNAKE);
+        const sends = names("sends", MODEL_ID);
+        return { kind, model, name, uses: uses(), batch: flag(), ...(writes === undefined ? {} : { writes }), ...(sends === undefined ? {} : { sends }) };
       }
     }
   });

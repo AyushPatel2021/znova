@@ -6,12 +6,14 @@
 import { DefinitionError } from "./errors.ts";
 import type { FieldDef } from "./fields.ts";
 import { principalJson } from "./logic.ts";
-import type { CapabilitiesJson, FieldJson, ManifestJson, ModelExtensionJson, ModelJson, RoleJson } from "./manifest.ts";
+import type { CapabilitiesJson, FieldJson, ManifestJson, ModelExtensionJson, ModelJson, RoleJson, TimelineJson } from "./manifest.ts";
 import { MANIFEST_FORMAT } from "./manifest.ts";
 import type { Capabilities, Extension, Fields, Model } from "./model.ts";
 import type { Module } from "./module.ts";
 import { type Roles, rolesOf } from "./roles.ts";
 import type { Schedule } from "./schedule.ts";
+import type { Mail } from "./mail.ts";
+import type { Mailbox } from "./mailbox.ts";
 import type { Role, Security } from "./security.ts";
 import type { Authored } from "./define.ts";
 import type { ModelAccessJson, RecordRuleJson } from "./manifest.ts";
@@ -25,6 +27,10 @@ export interface ModuleParts {
   readonly roles?: Roles | undefined;
   /** From `schedules.ts`, sorted by name. */
   readonly schedules: readonly Schedule[];
+  /** From `mail/<name>/<name>.ts`, sorted by id. */
+  readonly mails?: readonly Mail[];
+  /** From `mailboxes.ts`, sorted by id. */
+  readonly mailboxes?: readonly Mailbox[];
 }
 
 /** What a model file written with `model()` / `extend()` adds (`define.ts`). */
@@ -104,6 +110,14 @@ export function validateParts(parts: ModuleParts): void {
     if (!reachable(json.run_as)) unreachable(`role of schedule ${json.name}`, json.run_as);
     if (json.model !== undefined && !reachable(json.model)) unreachable(`model of schedule ${json.name}`, json.model);
   }
+  for (const { json } of [...(parts.mails ?? []), ...(parts.mailboxes ?? [])]) {
+    if (owner(json.id) !== name) errors.push(`${json.id} must be named ${name}:<name> in module ${name}`);
+    if (!reachable(json.model)) unreachable(`model of ${json.id}`, json.model);
+    for (const role of [...("roles" in json ? json.roles : []), ...("extra" in json ? (json.extra ?? []) : []), ...("role" in json ? [json.role] : [])]) {
+      if (!reachable(role)) unreachable(`role of ${json.id}`, role);
+    }
+    if ("acknowledge" in json && json.acknowledge !== undefined && !reachable(json.acknowledge)) unreachable(`acknowledgement of ${json.id}`, json.acknowledge);
+  }
   const principals = parts.models.filter((m) => m.options.principal !== undefined).map((m) => m.id);
   if (principals.length > 1) errors.push(`principal is declared on ${principals.join(" and ")}: users live in one model`);
   if (errors.length > 0) {
@@ -142,6 +156,8 @@ export function emitTemplate(parts: ModuleParts): ManifestJson {
   const holder = parts.models.find((m) => m.options.principal !== undefined);
   const principal = holder?.options.principal === undefined ? undefined : principalJson(holder.id, holder.fields, holder.options.principal);
   const schedules = parts.schedules.map((s) => s.json);
+  const mails = [...(parts.mails ?? [])].map((m) => m.json).sort((a, b) => (a.id < b.id ? -1 : 1));
+  const mailboxes = [...(parts.mailboxes ?? [])].map((b) => b.json).sort((a, b) => (a.id < b.id ? -1 : 1));
   return {
     format: MANIFEST_FORMAT,
     module: info,
@@ -152,6 +168,8 @@ export function emitTemplate(parts: ModuleParts): ManifestJson {
     ...(rules.length > 0 ? { rules } : {}),
     ...(principal !== undefined ? { principal } : {}),
     ...(schedules.length > 0 ? { schedules } : {}),
+    ...(mails.length > 0 ? { mails } : {}),
+    ...(mailboxes.length > 0 ? { mailboxes } : {}),
   };
 }
 
@@ -180,7 +198,7 @@ function modelJson(model: Model): ModelJson {
 function capabilitiesJson(caps: Capabilities<Fields>): CapabilitiesJson {
   return {
     ...(caps.history === true ? { history: true as const } : {}),
-    ...(caps.timeline === true ? { timeline: true as const } : {}),
+    ...(caps.timeline === undefined || caps.timeline === false ? {} : { timeline: timelineJson(caps.timeline) }),
     ...(caps.search !== undefined && caps.search.length > 0 ? { search: [...caps.search] } : {}),
     ...(caps.embed !== undefined && caps.embed.length > 0 ? { embed: [...caps.embed] } : {}),
     ...(caps.files === true ? { files: true as const } : {}),
@@ -215,4 +233,10 @@ function fieldJson(name: string, def: FieldDef): FieldJson {
 export function sentence(name: string): string {
   const words = name.replaceAll("_", " ");
   return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** `capabilities.timeline` as the engine writes it: an object, `post` before `internal`. */
+function timelineJson(timeline: true | { readonly post?: string; readonly internal?: string }): TimelineJson {
+  if (timeline === true) return {};
+  return { ...(timeline.post === undefined ? {} : { post: timeline.post }), ...(timeline.internal === undefined ? {} : { internal: timeline.internal }) };
 }

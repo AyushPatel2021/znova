@@ -9,6 +9,7 @@ mod actions;
 mod build;
 mod disable;
 mod graph;
+mod mail;
 mod principal;
 mod schedules;
 mod security;
@@ -24,7 +25,8 @@ pub use graph::install_set;
 use crate::check::Finding;
 use crate::filter::Filter;
 use crate::manifest::{
-    Ai, Capabilities, Compute, Constraint, FieldKind, Logic, Manifest, OrderTerm, Records, RuleOps,
+    Accept, Ai, Capabilities, Compute, Constraint, FieldKind, Logic, MailFrom, MailRecords,
+    Manifest, OrderTerm, Records, Replies, RuleOps, Stream,
 };
 use crate::physical::{Catalog, FieldKey, ModelKey};
 
@@ -174,6 +176,8 @@ pub struct Action {
     /// The model's fields it sets (`zn check` ZN-E234); `None` when it declares none, never an empty
     /// list (refused by the check, so it cannot stand for "any field").
     pub writes: Option<Vec<String>>,
+    /// The mails it may send (`zn check` ZN-E304/E305); `None` when it sends none, never empty.
+    pub sends: Option<Vec<String>>,
     pub origin: Origin,
 }
 
@@ -243,6 +247,59 @@ pub struct Schedule {
     pub origin: Origin,
 }
 
+/// A mail a module sends (manifest `mails`), its model and roles resolved. Paths and combinations are
+/// checked by `check::mail`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mail {
+    /// `<module>:<name>`.
+    pub id: String,
+    pub label: String,
+    pub help: String,
+    pub model: ModelRef,
+    pub records: MailRecords,
+    pub stream: Stream,
+    /// Paths from `model` ending in an `email` field.
+    pub to: Vec<String>,
+    pub language: Option<String>,
+    pub company: Option<String>,
+    pub from: MailFrom,
+    pub replies: Option<Replies>,
+    /// Any one of them may send it (implied roles count).
+    pub roles: Vec<RoleRef>,
+    /// Roles that may add addresses of their own.
+    pub extra: Vec<RoleRef>,
+    pub subject: String,
+    pub reads: Vec<String>,
+    /// Exported function of the declaring module's logic bundle.
+    pub data: Option<String>,
+    pub list: Option<String>,
+    pub expires_s: Option<u32>,
+    pub timeline: bool,
+    pub ai: Ai,
+    pub origin: Origin,
+}
+
+/// An inbound handler (manifest `mailboxes`), its model and role resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mailbox {
+    /// `<module>:<name>`.
+    pub id: String,
+    pub label: String,
+    pub help: String,
+    pub model: ModelRef,
+    /// The role its functions run as.
+    pub role: RoleRef,
+    pub accept: Accept,
+    /// Exported functions of the declaring module's logic bundle.
+    pub create: String,
+    pub reply: Option<String>,
+    /// The id of a transactional mail on `model`.
+    pub acknowledge: Option<String>,
+    /// The fields of `model` its functions may set.
+    pub writes: Vec<String>,
+    pub origin: Origin,
+}
+
 /// The roles a caller holds, with everything they imply. Membership is a bit test.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RoleSet(Vec<bool>);
@@ -271,6 +328,9 @@ pub struct Registry {
     warnings: Vec<Finding>,
     principal: Option<Principal>,
     schedules: Vec<Schedule>,
+    mails: Vec<Mail>,
+    mail_index: HashMap<String, usize>,
+    mailboxes: Vec<Mailbox>,
 }
 
 impl Registry {
@@ -410,6 +470,24 @@ impl Registry {
     #[must_use]
     pub fn schedule(&self, id: &str) -> Option<&Schedule> {
         self.schedules.iter().find(|s| s.id == id)
+    }
+
+    /// Every mail definition, in install order of the declaring modules.
+    #[must_use]
+    pub fn mails(&self) -> &[Mail] {
+        &self.mails
+    }
+
+    /// The mail `<module>:<name>` (a hash lookup: the send path asks for it on every op).
+    #[must_use]
+    pub fn mail(&self, id: &str) -> Option<&Mail> {
+        self.mail_index.get(id).and_then(|&i| self.mails.get(i))
+    }
+
+    /// Every mailbox, in install order of the declaring modules.
+    #[must_use]
+    pub fn mailboxes(&self) -> &[Mailbox] {
+        &self.mailboxes
     }
 }
 

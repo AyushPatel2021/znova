@@ -60,6 +60,17 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
             true,
         );
     }
+    for (i, mail) in m.mails.iter().enumerate() {
+        if let Some(data) = &mail.data {
+            b.function(data, &format!("/mails/{i}/data"), true);
+        }
+    }
+    for (i, mailbox) in m.mailboxes.iter().enumerate() {
+        b.function(&mailbox.create, &format!("/mailboxes/{i}/create"), true);
+        if let Some(reply) = &mailbox.reply {
+            b.function(reply, &format!("/mailboxes/{i}/reply"), true);
+        }
+    }
 }
 
 /// `logic/<snake_case>.ts`, `models/<snake_case>.ts`, `lib/<snake_case>.ts` or `lib/<snake_case>.server.ts`

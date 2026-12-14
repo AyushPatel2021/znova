@@ -95,6 +95,20 @@ export const Order = model("sales:order", {
         if (skipped.length > 0) ctx.message(`Already cancelled: ${skipped.join(", ")}`);
       },
     },
+    /** Mails the quotation (`mail/quote_sent`) after commit; the key makes a repeated click send nothing new, and a revised quotation (another date or total) goes out again. */
+    send_quote: {
+      label: "Send quotation",
+      help: "Mails the quotation to the customer",
+      ai: "confirm",
+      records: "one",
+      roles: ["user"],
+      when: (o) => o.state.is("draft"),
+      uses: (o) => [o.quoted_on, o.total],
+      sends: ["quote_sent"],
+      run(order, ctx) {
+        ctx.after.mail("sales:quote_sent", order, { key: `quote:${order.id}:${order.quoted_on}:${order.total}` });
+      },
+    },
     /** Runs only on cancelled orders (`when`): any other is refused, so nothing is reopened twice. */
     reopen: {
       label: "Back to quotation",

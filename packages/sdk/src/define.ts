@@ -101,6 +101,29 @@ export interface Effect {
   readonly args?: Json;
 }
 
+/** Options of one mail send (`ctx.after.mail`). */
+export interface SendOptions {
+  /** Extra addresses, at most 50 over `to`, `cc` and `bcc`; only for a caller holding the mail's `extra` role. */
+  readonly to?: readonly string[];
+  readonly cc?: readonly string[];
+  readonly bcc?: readonly string[];
+  /** Idempotency key, 1 to 200 visible characters (no space or control character): a repeated key sends nothing new (`quote:${o.id}:${o.quoted_on}`: a revised quote re-sends). */
+  readonly key?: string;
+  /** Send not before this time, epoch milliseconds (UTC). */
+  readonly at?: number;
+}
+
+/** Effects declared in an action, run after its transaction commits; a rolled-back action runs none. */
+export interface AfterCtx {
+  /**
+   * Send the mail `id` (listed in the action's `sends`) about `record`: a record of the batch, one this
+   * run created, or an id. Composed after commit as the caller (decisions 4 "Mail definitions").
+   */
+  mail(id: string, record: { readonly id: bigint } | Created | bigint, options?: SendOptions): void;
+  /** A job of this module or a dependency, enqueued in the action's transaction (not built yet: ZN-M053). */
+  job(effect: Effect): void;
+}
+
 export interface ActionCtx<P> extends CallCtx {
   /** The caller's arguments, in the JSON encoding of write-set values. */
   readonly args: { readonly [K in keyof P]: Json };
@@ -110,8 +133,8 @@ export interface ActionCtx<P> extends CallCtx {
   delete(record: { readonly id: bigint } | Created): void;
   /** Tell the caller something once the action has run. */
   message(text: string): void;
-  /** Declare an effect to run after commit. */
-  after(effect: Effect): void;
+  /** Declare effects to run after commit: `ctx.after.mail(...)`. */
+  readonly after: AfterCtx;
 }
 
 interface ActionBase<F, P> {
@@ -132,6 +155,11 @@ interface ActionBase<F, P> {
    * off are known before it runs, so it is planned in 2 round trips (`zn check` suggests it, ZN-E235).
    */
   readonly writes?: readonly Names<F>[];
+  /**
+   * The mails the action may send with `ctx.after.mail` (`quote_sent` is this module's, `sales:quote_sent`
+   * another's); sending any other is refused (ZN-M108). An action that sends is never `ai: "auto"`.
+   */
+  readonly sends?: readonly string[];
   /** Arguments the caller gives, as field chains. */
   readonly params?: P;
   /** Records it applies to; the action is refused on any other. */
@@ -173,7 +201,11 @@ export interface AccessSection<F> {
 
 export interface Capabilities<F> {
   readonly history?: boolean;
-  readonly timeline?: boolean;
+  /**
+   * Messages, notes and threads on each record: `true`, or `{ post, internal }`: the role that may post
+   * (default: the model's update right) and the role that sees internal notes (`user` is this module's).
+   */
+  readonly timeline?: boolean | { readonly post?: string; readonly internal?: string };
   readonly search?: readonly Names<F>[];
   readonly embed?: readonly string[];
   readonly files?: boolean;
@@ -420,7 +452,7 @@ function actionsOf(id: string, names: readonly string[], actions: { readonly [na
   return Object.entries(actions).map(([name, raw]) => {
     requireSnake(`action of ${id}`, name);
     // Each option read once: what is checked is what is recorded.
-    const { run, batch: batchFn, uses: usesLambda, writes: writesList, params: args, label, help, ai, records, roles, when: whenLambda } = raw as ActionBase<unknown, ChainFields> & {
+    const { run, batch: batchFn, uses: usesLambda, writes: writesList, sends: sendsList, params: args, label, help, ai, records, roles, when: whenLambda } = raw as ActionBase<unknown, ChainFields> & {
       readonly run?: unknown;
       readonly batch?: unknown;
     };
@@ -429,7 +461,8 @@ function actionsOf(id: string, names: readonly string[], actions: { readonly [na
     if (typeof (batch ? batchFn : run) !== "function") throw fail(`action ${name} of ${id}: ${batch ? "batch" : "run"} is not a function`);
     const uses = usesLambda === undefined ? [] : recordPaths(`action ${name} of ${id}`, usesLambda, names);
     const writes = writesList === undefined ? undefined : writesOf(`action ${name} of ${id}`, writesList, names);
-    entries.push({ kind: "action", model: id, name, uses, batch, ...(writes === undefined ? {} : { writes }) });
+    const sends = sendsList === undefined ? undefined : sendsOf(`action ${name} of ${id}`, module, sendsList, ai);
+    entries.push({ kind: "action", model: id, name, uses, batch, ...(writes === undefined ? {} : { writes }), ...(sends === undefined ? {} : { sends }) });
     const params: { [arg: string]: FieldDef } = {};
     for (const [arg, chain] of Object.entries(args ?? {})) {
       if (!isChain(chain)) throw fail(`argument ${arg} of action ${name} of ${id} is not a field chain`);
@@ -447,8 +480,8 @@ function actionsOf(id: string, names: readonly string[], actions: { readonly [na
       ...(Object.keys(params).length > 0 ? { params } : {}),
     });
     const when = whenLambda === undefined ? undefined : recordCondition(`when of action ${name} of ${id}`, whenLambda, names);
-    if (when === undefined && writes === undefined) return built;
-    return { json: { ...built.json, ...(when === undefined ? {} : { when }), ...(writes === undefined ? {} : { writes }) } };
+    if (when === undefined && writes === undefined && sends === undefined) return built;
+    return { json: { ...built.json, ...(when === undefined ? {} : { when }), ...(writes === undefined ? {} : { writes }), ...(sends === undefined ? {} : { sends }) } };
   });
 }
 
@@ -476,7 +509,7 @@ function orderTerms(id: string, order: string): { field: string; desc?: boolean 
 /** A section as the recorders read it, whatever model it was typed against. */
 interface LooseCaps {
   readonly history?: boolean;
-  readonly timeline?: boolean;
+  readonly timeline?: unknown;
   readonly search?: readonly string[];
   readonly embed?: readonly string[];
   readonly files?: boolean;
@@ -497,7 +530,7 @@ function capabilities(id: string, names: readonly string[], caps: LooseCaps): No
   const immutable = immutableWhen === undefined ? undefined : recordCondition(`immutableWhen of ${id}`, immutableWhen, names);
   return {
     ...(history === undefined ? {} : { history }),
-    ...(timeline === undefined ? {} : { timeline }),
+    ...(timeline === undefined ? {} : { timeline: timelineOption(id, timeline) }),
     ...(search === undefined ? {} : { search }),
     ...(embed === undefined ? {} : { embed: embed as readonly never[] }),
     ...(files === undefined ? {} : { files }),
@@ -574,6 +607,43 @@ function writesOf(what: string, writes: unknown, names: readonly string[]): stri
     }
     if (out.has(name)) throw fail(`writes of ${what} names ${name} twice`, "list each field once");
     out.add(name);
+  }
+  return [...out].sort();
+}
+
+// ── timeline (decisions 4 "Mail definitions") ──
+
+/** `capabilities.timeline` with its role names made role ids of the model's module. */
+function timelineOption(id: string, timeline: unknown): boolean | { readonly post?: string; readonly internal?: string } {
+  if (typeof timeline === "boolean") return timeline;
+  const fix = 'write timeline: true, or { post: "<role>", internal: "<role>" }';
+  if (typeof timeline !== "object" || timeline === null || Array.isArray(timeline)) throw fail(`timeline of ${id} is ${JSON.stringify(timeline)}`, fix);
+  const module = id.slice(0, id.indexOf(":"));
+  const out: { post?: string; internal?: string } = {};
+  for (const [key, role] of Object.entries(timeline)) {
+    if (key !== "post" && key !== "internal") throw fail(`timeline of ${id} has the option ${JSON.stringify(key)}`, fix);
+    if (typeof role !== "string") throw fail(`timeline.${key} of ${id} is not a role`, fix);
+    out[key] = roleId(module, role);
+  }
+  return out;
+}
+
+// ── Action sends (decisions 4 "Mail definitions") ──
+
+/** `sends` of an action, sorted: mail ids, a bare name taken as the module's own, each once. */
+function sendsOf(what: string, module: string, sends: unknown, ai: unknown): string[] {
+  const fix = 'list the mails it sends: sends: ["quote_sent"]';
+  if (!Array.isArray(sends)) throw new DefinitionError(`sends of ${what} is not a list of mail ids`, fix, CODES.sendMail);
+  if (sends.length === 0) throw new DefinitionError(`sends of ${what} is empty`, `${fix}, or leave sends out when it sends none`, CODES.sendMail);
+  if (ai === "auto") throw new DefinitionError(`${what} sends mail and AI could run it without asking`, 'an action that sends mail reaches people outside the tenant: use ai "confirm" or "never"', CODES.sendMail);
+  const out = new Set<string>();
+  for (const entry of sends as unknown[]) {
+    const id = typeof entry === "string" && !entry.includes(":") ? `${module}:${entry}` : entry;
+    if (typeof id !== "string" || !/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*:[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(id)) {
+      throw new DefinitionError(`sends of ${what} names ${JSON.stringify(entry)}, which is not a mail id`, fix, CODES.sendMail);
+    }
+    if (out.has(id)) throw new DefinitionError(`sends of ${what} names ${id} twice`, "list each mail once", CODES.sendMail);
+    out.add(id);
   }
   return [...out].sort();
 }
