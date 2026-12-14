@@ -62,6 +62,10 @@ version, else $NVM_DIR/versions/node/v<version>/bin/node ($NVM_DIR defaults to ~
 sees only PATH, HOME, NVM_DIR, ZN_NODE, ZN_LOG, ZN_MODULE_PATH, TMPDIR and zn-build's limits on each
 definition, ZN_BUILD_DEFINITION_DEPTH (default 64 levels, at most 1000) and
 ZN_BUILD_DEFINITION_NODES (default 100000 values). Exits with zn-build's status.
+
+zn-build's output passes through: its warnings (ZN-M111, a get compute that is only decimal
+arithmetic and could be a formula that runs in SQL) on stderr; they change neither the manifest
+nor the exit status.
 ";
 
 pub const CHECK: &str = "\

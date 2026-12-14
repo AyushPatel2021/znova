@@ -22,7 +22,8 @@ import { type Closure, isClosure, type Recorder } from "./interpret.ts";
 import { frozen, interpreted, parseRecorded, refusePrimitive } from "./paths.ts";
 import { P } from "./primordials.ts";
 import type { FieldsOf, LooseModel, SpecOf } from "./rows.ts";
-import type { RecordingGrammar } from "./grammar.ts";
+import { parseRecordedLambda, type RecordingGrammar } from "./grammar.ts";
+import { findRecordingOperator } from "./scan.ts";
 
 const OPERATOR_FIX = "use methods, not operators: o.quantity.times(o.price, 2), o.total.minus(o.discount)";
 
@@ -298,4 +299,19 @@ export function recordFormula(what: string, lambda: unknown, fields: readonly st
  */
 export function formulaValue(ast: FormulaJson): Num {
   return num(ast);
+}
+
+/**
+ * {@link recordFormula} of a formula lambda given as source text, never as a function: the build checks
+ * that the formula a ZN-M111 hint prints records (`arithmetic.ts`). The same operator scan, grammar and
+ * recorder as a module's own formula; a refusal is a `DefinitionError` like there.
+ */
+export function recordFormulaSource(what: string, source: string, fields: readonly string[] | undefined): FormulaJson {
+  const found = findRecordingOperator(source);
+  if (found !== undefined) throw new DefinitionError(`the formula of ${what} uses the operator ${found.operator}`, OPERATOR_FIX, CODES.authoring);
+  const parsed = parseRecordedLambda(source, FORMULA_GRAMMAR);
+  if (!("lambda" in parsed)) throw new DefinitionError(`the formula of ${what} holds ${parsed.refused.what}`, OPERATOR_FIX, CODES.recordedCall);
+  const result = interpreted(parsed.lambda, [ROOT], formulaRecorder(what, fields), (reason) => `the formula of ${what} failed: ${reason}`, CODES.authoring, OPERATOR_FIX);
+  if (!isNum(result)) throw new DefinitionError(`the formula of ${what} returned ${typeof result}, not a formula value`, OPERATOR_FIX, CODES.authoring);
+  return result.ast;
 }
