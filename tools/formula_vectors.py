@@ -5,8 +5,7 @@
     tools/formula_vectors.py --stdout   print it (tools/check_repo.py compares it with the committed file)
 
 Every formula evaluator (the logic bundle's JavaScript, zn-logic's Rust, the SQL zn-sql renders) must give
-these results to the last digit (docs/decisions.md 4 "Module authoring", notes/handoff/contracts-next.md
-1.2 and 1.6). They come from Python's `decimal` module, an implementation independent of all three, so a
+these results to the last digit (docs/decisions.md 4 "Module authoring" and "Formulas in SQL"). They come from Python's `decimal` module, an implementation independent of all three, so a
 mistake the three share cannot pass. Standard library only; a fixed seed and our own generator
 (splitmix64), so the output is the same bytes on every Python version.
 

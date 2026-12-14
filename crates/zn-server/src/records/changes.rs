@@ -406,7 +406,7 @@ fn links<'a>(
     Ok((change, named))
 }
 
-// ── Unique conflicts per row (notes/handoff/idempotency-design.md part 2) ──
+// ── Unique conflicts per row (docs/decisions.md 3) ──
 
 /// One unique rule of the probe: its model's rows and how to name it.
 struct ProbedRule<'r> {

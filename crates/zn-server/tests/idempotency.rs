@@ -1,4 +1,4 @@
-//! `Idempotency-Key` end to end, as `zn_app` (notes/handoff/idempotency-design.md, docs/decisions.md
+//! `Idempotency-Key` end to end, as `zn_app` (docs/decisions.md
 //! 3 "Request keys"): a repeat replays and writes once, keys belong to their user and tenant, a key
 //! reused for another request or sent on a route that takes none is refused, a replay after read
 //! access is gone answers like a fresh unreadable record, a held tenant never reaches the claim, no

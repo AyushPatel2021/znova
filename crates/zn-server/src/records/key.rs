@@ -1,4 +1,4 @@
-//! `Idempotency-Key` on the four write routes (notes/handoff/idempotency-design.md, docs/decisions.md
+//! `Idempotency-Key` on the four write routes (docs/decisions.md
 //! 3 "Request keys"): a request repeated with the same key acts once.
 //!
 //! - The key (1 to `ZN_IDEMPOTENCY_KEY_MAX` bytes of `[A-Za-z0-9._:~+/=-]`) is the caller's: unique
