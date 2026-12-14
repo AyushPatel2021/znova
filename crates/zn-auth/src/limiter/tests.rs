@@ -210,7 +210,7 @@ fn a_refused_64_does_not_drain_its_neighbours_share() {
     }
 }
 
-/// The audit's flood (notes/handoff/audit.md 4.1) at the default settings: 200 000 attempts from one
+/// The audit's flood at the default settings: 200 000 attempts from one
 /// /48, cycling through every one of its 65 536 /64s, never stop another network from signing in.
 #[test]
 fn a_48_flooding_fresh_64s_never_locks_out_another_network() {

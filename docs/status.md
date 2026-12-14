@@ -20,6 +20,17 @@ every session and after every context compaction; update it in the same commit a
 - No ticket IDs for this project.
 - **No fixed line limit** (2026-11-22): files are split by feature and kept readable; the guard no
   longer counts lines.
+- **The owner's standing job (2026-12-14): the repository is public and it stays tidy and safe.**
+  - Every change goes branch, pull request, reviewer agent, green CI, squash merge. Nothing goes straight to `main`.
+  - GitHub Actions grow with the code: a job or check lands with every feature (module builds, `zn check` and
+    `zn test`, the perf and security gates, each new crate). Actions are pinned by commit SHA and upgraded as far
+    as the 7-day cooldown allows. Use caching, path filters and concurrency groups. Every job is fast and green;
+    a red or missing check is a bug to fix first.
+  - CI is GitHub-hosted only: never self-hosted runners, never `pull_request_target`.
+  - Nothing private in the repository: no email but the owner's public one, no IP addresses, tokens, local paths,
+    private notes or handoffs.
+  - `main` is protected: required checks, linear history, squash merge through a pull request only. Push
+    protection is on: a blocked push is fixed (remove the secret), never bypassed.
 
 ## Backend milestone (owner, 2026-11-20)
 
@@ -56,7 +67,7 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
 | `znova.in` coming-soon page (`deploy/landing/`), VM cleaned of old deploys | done |
 | Batch B: `zn-runtime` | merged (#3); follow-ups merged (#7, 3ce5e9d); json_cost charges 3x the text for the parser scratch buffer (#9). Follow-up: ban serde_json `preserve_order`, `arbitrary_precision` and `float_roundtrip` in deny.toml (they change what json_cost bounds) |
 | Batch B: `zn-auth` | merged (#4): passwords, sessions, lockout per client network plus backstop, limiter, axum routes, `protect`, Fetch Metadata guard, tests as `zn_app`; the 3 security must-fixes re-checked before merge. Follow-ups: the `failure_floor` does not cover `ZN-A505` (a locked account never hashes, so under a saturated hash pool an unknown login can answer A505 where a locked one answers A501); a DB error ending the previous cookie session after a successful sign-in leaves the new session row unused until it expires |
-| Batch B: `zn-server` (`zn-sql` `DeleteLinks`, `DdlOp::CreateControlTable`, `ddl::FrameworkMigration`, `zn_sql::control` with `migrator`; config, migration runner, tenant layer, record API, hardening, health, shutdown) | merged (#6, 10c1aaa); review follow-ups in Next item 1 |
+| Batch B: `zn-server` (`zn-sql` `DeleteLinks`, `DdlOp::CreateControlTable`, `ddl::FrameworkMigration`, `zn_sql::control` with `migrator`; config, migration runner, tenant layer, record API, hardening, health, shutdown) | merged (#6, 10c1aaa); review follow-ups in background item 1 |
 | Batch C started: module logic contract (decisions 2.1, 2.2, 7.1) | merged (#12, reviewed twice): manifest `logic`, `principal`, `default_function`, model `actions`, constraint kind `logic`; `zn_engine::encoding`; registry and `zn check` codes `ZN-E176`-`ZN-E183`; SDK `bundle.ts` (logic bundle built in the sandbox), `logic.ts` (`action`, `logic`, principal), `logic-types.ts`, build codes `ZN-M038`-`ZN-M040`; examples: base declares the principal, sales has logic |
 | Contract: `module.ts` `disabled` (owner-approved debugging switch, decisions 5) | merged (#14, fe46833): SDK skips listed `models/`/`logic/` files, keeps their lockfile entries, `ZN-M041`/`ZN-M042`; manifest `module.disabled`; `zn check` `ZN-E184`-`ZN-E186`; planner keeps disabled models and extension fields with warning `ZN-M011` (first producer of `Plan.warnings`); `Plan::has_disabled`, `Registry::has_disabled` and `zn_schema::installed_after` for the install executor, which refuses a dev build on a non-dev database |
 | Contract Step 0: write-set `tmp` labels, action `params`, `@znova/sdk/decimal`, scanner import check | merged (#18, 9900ee4; branch `contract/write-sets-action-params`, decisions 2.1/2.2): `zn_runtime` `IdRef`, `WriteSet::labels`/`Labels::id`, string ids in write sets; manifest `actions[].params` (registry `Param`, `zn check` `ZN-E187`); SDK `action({ params })`, `Params.args`, `TmpRef`; `@znova/sdk/decimal` inlined by zn-build (`logic.files` entry `@znova/sdk/decimal`); `import()` found with the TypeScript scanner; sales example gains `cancel` (`reason`) and uses the library. HTTP `children` nested creates specified, not built |
@@ -74,22 +85,88 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
 | Fix: insert `RETURNING` order | merged (#37, d22725e): Postgres does not document the order of `RETURNING` rows, so `zn_sql::render::insert` with `returning` and more than one row is a `MERGE ... ON FALSE` (Postgres 17 or later) over a numbered `VALUES` list returning each row's number first (one row stays a plain `INSERT` returning `1`), and `Tx::insert` puts the rows back in insert order by number (`ZN-S322` when they do not match); the record API create and the shipped-data loader rely on that order. Tests: renderer shapes, the matching on shuffled rows, 600 rows against Postgres 18, unique, reference and check errors keep their SQLSTATE and constraint |
 | Security fixes 1 (audit 4.1, 4.3, 4.4) | merged (#39, 56b8c58): (1) sign-in limiter: networks counted at /32 and /24 (IPv4) and /64, /56, /48 (IPv6), all or nothing, a full map evicts its least recently used bucket instead of refusing everyone, logins kept as keyed 16-byte digests, refilled buckets dropped a few per attempt, `limiter_capacity` at least 4 (`zn_auth` limiter; flood of one /48 at the defaults leaves other networks signing in); (2) a caller's filter or sort naming a secret field or a relation into an unreadable model (incl. sorting on a `ref_many`/`children` into one) gets byte for byte the `ZN-F201` of a missing field, fix lists only what the caller may use (`crates/zn-engine/tests/access.rs`); (3) Postgres TLS in `zn-sql` (decisions 7.3): `sslmode` `verify-full` (default off this machine) or `disable` (only on it, `ZN-S370`), `sslrootcert` file or `system`, rustls connector, verify-full needs a TCP host name (`ZN-S375`), `ZN-S370`-`ZN-S375`; opening a connection is bounded as a whole by `connect_timeout` per host (`ZN-S320` "timed out"); `tests/tls.rs` through a TLS proxy (test-time CA, upstream through zn-egress) to the dev Postgres: verify-full reaches it; another CA, the system roots, a name not in the certificate and a server without TLS are refused; a server that accepts and stays silent (with TLS or without) times out. Follow-ups: channel binding, client certificates, a CI Postgres with TLS on; make reads consistent with errors: read and search return `"orders": []` for a `children`/`ref_many` field into a model the caller cannot read, while a filter or sort on it says the field does not exist (decisions 7 "Unreadable looks missing in errors") |
 | C3: per-lane limits, writer wait, cancel on drop | merged (#44, 6e0a06e; branch `feat/db-limits`; decisions 8 "Limits per lane"): zn-sql `db/limits.rs` (`Limits` as startup options for every lane, read back once per connection with `server_version_num`: other values `ZN-S326`, a server older than 18 `ZN-S328`; `Waits`, `Opening` in the `BEGIN` text with no statement more; `DbConfig::requests|jobs|install|check|check_requests|check_jobs`, the decisions 8 defaults as named constants) and `db/lane.rs` (point readers shared and never cancelled, range reads on leased scanners, writers; waits bounded by `Waits::connection` with a per-tenant share, `ZN-S327`; a dropped `Tx` or range read aborts its connection's driver so the socket closes with the statement in flight and the backend stops within the client check; single-flight reader reopen, 100 ms to 5 s full-jitter backoff, `ZN-S320` fail-fast; `Db::lanes` metrics); `DbError::Ended` (`25P03`/`25P04`/lost inside a transaction); `Control::connect_with`, `Admin::connect_with` (`Admin::connect` stays unbounded for test setup). zn-server: the `ZN_DB_*` settings, request, job and install pools (13 connections per process, owner question 3), `check_requests` against `ZN_REQUEST_TIMEOUT_MS` at start, `ApiError::db` answers `503 ZN-H452`/`ZN-H453`, `409 ZN-H454` with `Retry-After`, `503 ZN-H419` for an ended transaction, each API request in a span with its route; the job batch is the tenant's share. zn-cli pools on the install bounds; zn-install retries with jitter, DDL `lock_timeout` 3 s with five retries (zn-schema `LOCK_TIMEOUT_MS`). Gate: `tools/check_repo.py` limits check. Tests: unit (limits text, every `check` refusal at and past its limit, `Opening` text, readback mismatch, version 179999 vs 180000, the fair gate, backoff, mapping rows), live `crates/zn-sql/tests/limits.rs` (each lane's settings as applied, a 3 s point read ends at 2 s with the reader answering right after, a dropped range read and a dropped transaction stop on the server within 1.5 s, a held row fails a write in 2 s, every writer leased refuses after 1 s, a tenant at its share waits while another gets the last writer, scanners shared per tenant, an opening for one transaction, idle and overlong transactions ended, five callers on a closed reader reopen once) and `crates/zn-server/tests/limits.rs` (a held-up search never delays a form read, open loop; `409 ZN-H454`, `503 ZN-H452`, `503 ZN-H453` with `Retry-After`); `roundtrips.rs` budgets unchanged. Next: F1 job fairness on `Opening` and `DbConfig::jobs` (one statement fewer per job). Review fixes (rev44): a census per leased lane bounds refills and lazy opens to the lane size; a returned connection wakes only its tenant's waiters; concurrent failed opens double the backoff once; the `Migrator` opens on the owner bounds (statement bound off) and closes its socket on drop; a read's `55P03` is `DbError::ReadLocked` (`503 ZN-H452`), a connection lost at `ROLLBACK` `DbError::Ended` (`503 ZN-H419`), a server of 16 or older `ZN-S328`; every retry runner sleeps the jittered `Retry::wait`; zn-auth answers `Retry-After` from `DbError::retry_after`; the zn-testkit pool has 3 scanners (7 connections, `max_connections 300` in CI and `dev/compose.yaml`); the gate catches aliases, raw opens and early test modules. Review fixes (rev44b): a connection lost at `COMMIT` is `DbError::CommitUnknown` (`ZN-S329`, `503 ZN-H455` with no `Retry-After`: read before repeating; owner question 4, idempotency keys, comes later), a `COMMIT` the server refuses keeps its connection, a `BEGIN` on a dead idle writer drops it before opening a new one (live: a full 1-writer lane recovers), a lease's wait and open share the connect bound, `LaneStat.open` is real for the readers, `ApiError` carries `Retry-After` from `DbError::retry_after`; the limits gate matches paths not calls (function references, `r#`, `<T>::`, `type` and cross-file aliases), blanks nested comments, fails closed on a test module that never closes and refuses tokio-postgres's own connect outside `db.rs`; CI checks `max_connections` is 300 after the restart. Review fixes (rev44c): merged main (#43, #46); the `COMMIT` runs in its own task so a cancelled caller never cuts it short, and a request past its deadline after its `COMMIT` was sent answers `503 ZN-H455` (`CommitWatch`; live in zn-sql and through the API); the gate catches `<path::DbConfig as Trait>::` and generic `type` aliases. **Release note:** the DDL lock text in every plan script changed (`SET lock_timeout = '2000ms'` to `'3000ms'`), so every plan SHA changes: approvals of R2/R3 plans (`--confirm-risk <sha>`) issued before this upgrade must be issued again. |
-| Contract C1a: formula `Expr` in the query model | merged (#43, f2ebdba; branch `feat/formula-expr`; unit tests in `render/tests/expr.rs`, live tests in `tests/formula.rs`; notes/handoff/contracts-next.md 1.1-1.4, 1.7-1.9, zn-sql parts): `zn_sql::query` `Rounding`, `Expr`, `Related`, `Rows`, `Sum`, `Recompute`; `Insert` gains `alias` and `computed`, `Update` gains `computed` (every literal in the workspace passes empty lists); `render/expr.rs` renders exact decimal arithmetic (division by `div`/`mod`, never `/`; `half_up` as `round`, `down` as `trunc`, the other modes and every division in `OFFSET 0`-fenced subqueries), same-row formulas inside the `INSERT`/`UPDATE` that writes their inputs, and `render::recompute` / `Tx::recompute` (one statement per owner model and formula group, unchanged rows not written, `version` untouched); `Expr::Col` carries the column's declared type (`Stored`) so a same-row formula reads a new value as stored; `MAX_EXPR_NODES`, `MAX_EXPR_FENCES`, `MAX_STATEMENT_NODES`, `MAX_LITERAL_DIGITS`; `ZN-S311`-`ZN-S313`. C1b fills `Stored` from the field kind. Not wired into the server yet (C1b, C4). Open item for C4c: `Recompute` with `rows` TRUE stays allowed in zn-sql (it recomputes every row of the tenant); the 10,000-row fan-out cap of decisions 4 sends a larger recompute to a job |
-| Contract C1b part 1: formula rounding `mode`, SDK, shared vectors | merged (#50, b5abe19; branch `feat/formula-sdk`; notes/handoff/briefs-window2.md 1, contracts-next.md 1.5-1.6): manifest `mode` (`half_up` default, written only when not the default) on `mul` with a scale, `div` and `round`, refused elsewhere by the schema and by `zn check` (`ZN-E272`, also an explicit `half_up`); formula scale at most 255 (`MAX_FORMULA_SCALE`, zn-engine `MAX_SCALE`); zn-engine `OpNode.mode: Option<Rounding>`; SDK `times(x, scale, mode)`, `div(x, scale, mode)`, `round(scale, mode)`, a wrong argument count refused (`ZN-M047`), the bundle's evaluator cuts by the mode. `spec/vectors/formula.json` (3,040 ops, 320 formulas; scales up to 255) generated by `tools/formula_vectors.py` (Python `decimal`, checked against exact fractions inside the generator), gated by `tools/check_repo.py` (byte for byte) and passed by `@znova/sdk/decimal` and the bundle's evaluator (`packages/sdk/test/formula-vectors.test.ts`). The Rust and SQL consumers are `formula-engine`'s (C1b part 2) |
-| C1b part 2: formula scale checks, engine compile, Rust evaluator, SQL on the vectors, delta recompute | PR open (branch `feat/formula-engine`; notes/handoff/briefs-window2.md 2 with the 2026-12-05 scale amendment, contracts-next.md 1.5-1.6; decisions 4 "Formula scale checks, compile and the Rust evaluator" and "Delta recompute"): `zn_logic::decimal` (`Dec`, `Big`: own exact decimal, base-10^9 limbs, Knuth division, the six cuts, Postgres `numeric`'s range) and `zn_logic::formula` (`eval`, `eval_into`, `RowSource`, `Fault`) pass every `ops` and `formulas` vector, and `zn-sql/tests/formula.rs` renders and runs every vector on Postgres 18 as `zn_app` (the hand-built table is gone); `zn check` refuses a formula whose result scale does not fit its field (`ZN-E270`, `ResultScale`, `Formula::scale`), one over 32 literals, 256 rendered nodes or 32 fences with the same-row formulas it reads inlined (`ZN-E271`), a node scale above 255 (`ZN-E273`, was `ZN-E230`), and formula cycles (`ZN-E275`); the checks live in `check/formula.rs`; `Compiler::formula` (`compile/formula.rs`: `Stored` from the field kind, `Related` hops, `Sum` over children and links, non-stored formulas inlined) and `Plan::formulas` (compiled once, dependency order, nothing sent). Delta recompute: `zn_logic::formula::delta`, `zn_sql::query::Adjust` / `Tx::adjust` (one statement per 10,000 owners), the warning `ZN-E296` (a stored sum reading through a ref), and a 1,000-step property test against a full `Recompute` (`zn-logic/tests/delta.rs`). Nothing in zn-server calls `Compiler::formula`, `eval` or `Adjust` yet (C4c, C4d) |
-| Authoring contract: one file per model, typed conditions, sandboxed build | merged (#40, c542d73; decisions 4 "Module authoring"; handoff notes/handoff/authoring-contract.md; details in Next item 5): SDK `model()` / `extend()` with sections, typed model ids, conditions interpreted from source (no module code runs while recording), actions with `when` (row-locked) and `writes`, access `follow`, `ZN-E230`-`ZN-E236`, `ZN-M047`-`ZN-M055`, `ZN-M092`-`ZN-M094`, `ZN-H427`; modules/base and the spec examples moved to it |
+| Contract C1a: formula `Expr` in the query model | merged (#43, f2ebdba; branch `feat/formula-expr`; unit tests in `render/tests/expr.rs`, live tests in `tests/formula.rs`): `zn_sql::query` `Rounding`, `Expr`, `Related`, `Rows`, `Sum`, `Recompute`; `Insert` gains `alias` and `computed`, `Update` gains `computed` (every literal in the workspace passes empty lists); `render/expr.rs` renders exact decimal arithmetic (division by `div`/`mod`, never `/`; `half_up` as `round`, `down` as `trunc`, the other modes and every division in `OFFSET 0`-fenced subqueries), same-row formulas inside the `INSERT`/`UPDATE` that writes their inputs, and `render::recompute` / `Tx::recompute` (one statement per owner model and formula group, unchanged rows not written, `version` untouched); `Expr::Col` carries the column's declared type (`Stored`) so a same-row formula reads a new value as stored; `MAX_EXPR_NODES`, `MAX_EXPR_FENCES`, `MAX_STATEMENT_NODES`, `MAX_LITERAL_DIGITS`; `ZN-S311`-`ZN-S313`. C1b fills `Stored` from the field kind. Not wired into the server yet (C1b, C4). Open item for C4c: `Recompute` with `rows` TRUE stays allowed in zn-sql (it recomputes every row of the tenant); the 10,000-row fan-out cap of decisions 4 sends a larger recompute to a job |
+| Contract C1b part 1: formula rounding `mode`, SDK, shared vectors | merged (#50, b5abe19; branch `feat/formula-sdk`): manifest `mode` (`half_up` default, written only when not the default) on `mul` with a scale, `div` and `round`, refused elsewhere by the schema and by `zn check` (`ZN-E272`, also an explicit `half_up`); formula scale at most 255 (`MAX_FORMULA_SCALE`, zn-engine `MAX_SCALE`); zn-engine `OpNode.mode: Option<Rounding>`; SDK `times(x, scale, mode)`, `div(x, scale, mode)`, `round(scale, mode)`, a wrong argument count refused (`ZN-M047`), the bundle's evaluator cuts by the mode. `spec/vectors/formula.json` (3,040 ops, 320 formulas; scales up to 255) generated by `tools/formula_vectors.py` (Python `decimal`, checked against exact fractions inside the generator), gated by `tools/check_repo.py` (byte for byte) and passed by `@znova/sdk/decimal` and the bundle's evaluator (`packages/sdk/test/formula-vectors.test.ts`). The Rust and SQL consumers are `formula-engine`'s (C1b part 2) |
+| C1b part 2: formula scale checks, engine compile, Rust evaluator, SQL on the vectors, delta recompute | PR open (branch `feat/formula-engine`; with the 2026-12-05 scale amendment; decisions 4 "Formula scale checks, compile and the Rust evaluator" and "Delta recompute"): `zn_logic::decimal` (`Dec`, `Big`: own exact decimal, base-10^9 limbs, Knuth division, the six cuts, Postgres `numeric`'s range) and `zn_logic::formula` (`eval`, `eval_into`, `RowSource`, `Fault`) pass every `ops` and `formulas` vector, and `zn-sql/tests/formula.rs` renders and runs every vector on Postgres 18 as `zn_app` (the hand-built table is gone); `zn check` refuses a formula whose result scale does not fit its field (`ZN-E270`, `ResultScale`, `Formula::scale`), one over 32 literals, 256 rendered nodes or 32 fences with the same-row formulas it reads inlined (`ZN-E271`), a node scale above 255 (`ZN-E273`, was `ZN-E230`), and formula cycles (`ZN-E275`); the checks live in `check/formula.rs`; `Compiler::formula` (`compile/formula.rs`: `Stored` from the field kind, `Related` hops, `Sum` over children and links, non-stored formulas inlined) and `Plan::formulas` (compiled once, dependency order, nothing sent). Delta recompute: `zn_logic::formula::delta`, `zn_sql::query::Adjust` / `Tx::adjust` (one statement per 10,000 owners), the warning `ZN-E296` (a stored sum reading through a ref), and a 1,000-step property test against a full `Recompute` (`zn-logic/tests/delta.rs`). Nothing in zn-server calls `Compiler::formula`, `eval` or `Adjust` yet (C4c, C4d) |
+| Authoring contract: one file per model, typed conditions, sandboxed build | merged (#40, c542d73; decisions 4 "Module authoring"; details in background item 5): SDK `model()` / `extend()` with sections, typed model ids, conditions interpreted from source (no module code runs while recording), actions with `when` (row-locked) and `writes`, access `follow`, `ZN-E230`-`ZN-E236`, `ZN-M047`-`ZN-M055`, `ZN-M092`-`ZN-M094`, `ZN-H427`; modules/base and the spec examples moved to it |
 | Build hint: a `get` compute that is only arithmetic | in review (#6, branch `feat/sdk-get-hint`; decisions 4 "Module authoring"; review rev6 fixed): `zn-build` warns `ZN-M111` with the formula that would run in SQL; `packages/sdk/src/arithmetic.ts` is an allowlist over the TypeScript syntax tree of the ZN-M092 parse (no new parser; only top-level `export const` `model()`/`extend()`; only the `@znova/sdk/decimal` helpers, no operators), confirmed against the manifest (`decimal`/`money` columns, the formula records through `recordFormulaSource` and fits the field's scale like ZN-E270); bounded (`MAX_HINTS` 50 per folder, `MAX_HINT_FORMULA_CHARS` 500, `MAX_HINT_DEPTH` 32; line numbers by a table), the parser's hint list checked entry by entry; the first warning channel of the SDK build (`BuildWarning` in `errors.ts`, `BuildResult.warnings`, printed by `cli/build.ts` on stderr, no change to the manifest or the exit status); tests `packages/sdk/test/arithmetic.test.ts` |
 | C5a: answer budget | merged (#45, 67c0d5c; decisions 3 "Answer budget"): cells counted before sending (`Read::cells`, `ZN-S332`), `related_limit`, no `ref_many` in the default selection; its refusals (`ZN-H450` for a big read, `ZN-H402` for a large `limit`) were replaced by pages in #48 |
 | Fix: pin-project-lite | merged (#46, 4b11949): 0.2.19, every older version was yanked |
 | Docs: owner's scale decisions | merged (#47, 4c1e4af): cell id ranges, partitioning, cross-tenant functions, migrations out of startup, routing, realtime, and no data caps (decisions 2.3, 3, 5, 7.1, 8, 11, 12; rule 18) |
-| No data caps: pages, keyset cursors, show more | merged (#48, 44690e4; decisions 3 "No data caps", 7.1; details in Next item 11): pages cut to the answer budget with `next`/`after` cursors (`ZN-H457`), related lists paged per field, company sets of any size, operator settings `ZN_ANSWER_CELLS`, `ZN_PAGE_MAX`, `ZN_RELATED_PAGE_MAX`, `ZN_COMPANIES_INLINE`, `ZN_CURSOR_MAX_BYTES` |
+| No data caps: pages, keyset cursors, show more | merged (#48, 44690e4; decisions 3 "No data caps", 7.1; details in background item 11): pages cut to the answer budget with `next`/`after` cursors (`ZN-H457`), related lists paged per field, company sets of any size, operator settings `ZN_ANSWER_CELLS`, `ZN_PAGE_MAX`, `ZN_RELATED_PAGE_MAX`, `ZN_COMPANIES_INLINE`, `ZN_CURSOR_MAX_BYTES` |
 | F1: job fairness across tenants | PR #54 open (branch `feat/jobs-fair`; decisions 2.3, 8, 12): `crates/zn-fair` (fair semaphore: a cap per key, a key at its cap never holds up another, grows before acquires); zn-jobs slots on it (one per job writer, `ZN_JOBS_PER_TENANT`, `ZN-J708`), the loop in `serve.rs` (due tenants through `zn_due_tenants`, three resume markers moved only past tenants served and never past a half's own answer, a tenant at its share counted served for the job halves, no batch wait, the tick and the lease bounded but never the commit, `ZN-J709`/`ZN-J718`, jobs cut at shutdown released, `ZN-J710`); overdue rows bounded (ticks wait at most 2 s for a lock, failed ticks deferred, crons with no next firing parked, unknown schedules deferred, owed ticks settled by the ending job even when it panics, the window sized or `ZN-J720`); schedule state written by the install executor; missed firings of a held or suspended tenant run once on admission; the lease read once from two index-ordered branches (`jobs-0002-lease`; fixes the `deadline.rs` flake); spread firings (`ZN-J719`); 64-bit tick lock; full jitter; logs with code and digest only. Gates added: `crates/zn-jobs/tests/budget.rs` (a visit 10 statements, each job 5) and the plan gate `crates/zn-sql/tests/queue_plans.rs` (1,000,000 ready jobs: a lease of another kind and the busy check under 100 buffers; it found the busy check scanning the whole backlog, now `LATERAL ... LIMIT 1` probes). Server poll budget in `crates/zn-server/tests/jobs.rs` (idle 1 statement at 1 and with 1,000 more tenants, a page with a due tenant 2; `zn_server::jobs::due_listing`). `ZN_JOBS_DUE_PAGE` (100) and `ZN_JOBS_VISIT_MS` (10 s) are settings (`ZN-J721`, `ZN-H430`; decisions 2.3 records why the other constants stay). Among 1,000 tenants a due job runs within 2 polls (`crates/zn-jobs/tests/window.rs`). The tick enqueues its firings in one statement and writes its states in one (`queue::enqueue_all`, `queue::set_schedules`): 6 statements for new schedules, 8 for due ones, the same for 1 and 50 schedules (`budget.rs`). An owed tick runs when the at-share tenant's job ends or panics (`fairness.rs`; gauge `Worker::owed_ticks`); the bound of a schedule page full of at-share tenants is recorded in decisions 2.3. Next: merge #54. |
-| Gates: zn-egress before its first caller (audit2 E1-E4, E6) | PR open (branch `feat/egress-gates`; notes/handoff/briefs-window2.md 7; decisions 7.2 "One answer for an unreachable public address", "Shared bounds", "Cross-origin redirects", "Operator blocked ranges", 12): a public destination that is blocked, unknown, refusing or silent answers one `ZN-G821` naming nothing (cause in the warn log); required `Caller` (Operator | Tenant) in `Request::new/get/post`, `connect_checked_for` (own `Tenant(i64)`); `Settings` (every limit named, ranged, tested at each edge): resolver slots 32 / 8 per tenant with a slot held until the lookup really ends (`resolve_hold` 30 s; `ZN-G822`), failed-name cache (60 s, 4,096 names, public only), requests 256 / 32 per tenant / 64 per origin / 16 per tenant and origin, 8 per origin reserved for the operator (`ZN-G824`), body bytes in flight 512 / 256 MiB reserved before reading with trusted-length allocation (`ZN-G823`), breaker per caller and origin (5 caller-independent failures, connect timeouts above 1 s only, 30 s + jitter, `ZN-G825`); a total timeout while connecting is `ZN-G821` too; cross-origin body resends and operator redirects off-origin refused unless allowed (`ZN-G826`); `Egress::with_blocked` (`ZN-G827`); `Egress::stats`; `tests/budgets.rs` (byte-identical answers, 1,000 sends against a 10 s resolver use 32 slots and the rest fail fast, a tenant at its share does not delay another, a cache hit costs no lookup, shares at the limit, 16 x 8 MiB downloads through 16 MiB with resident memory measured, breaker open, refuse, trial) and the log canary extended. E5 (connection reuse) stays with AI egress (ai-design 7.3). Next step: expose `zn_egress::Settings` as `ZN_EGRESS_*` server settings (range-checked, CLAUDE.md, decisions 8) when the first caller (mail, webhooks, AI, files) builds an `Egress` |
+| Gates: zn-egress before its first caller (audit2 E1-E4, E6) | PR open (branch `feat/egress-gates`; decisions 7.2 "One answer for an unreachable public address", "Shared bounds", "Cross-origin redirects", "Operator blocked ranges", 12): a public destination that is blocked, unknown, refusing or silent answers one `ZN-G821` naming nothing (cause in the warn log); required `Caller` (Operator | Tenant) in `Request::new/get/post`, `connect_checked_for` (own `Tenant(i64)`); `Settings` (every limit named, ranged, tested at each edge): resolver slots 32 / 8 per tenant with a slot held until the lookup really ends (`resolve_hold` 30 s; `ZN-G822`), failed-name cache (60 s, 4,096 names, public only), requests 256 / 32 per tenant / 64 per origin / 16 per tenant and origin, 8 per origin reserved for the operator (`ZN-G824`), body bytes in flight 512 / 256 MiB reserved before reading with trusted-length allocation (`ZN-G823`), breaker per caller and origin (5 caller-independent failures, connect timeouts above 1 s only, 30 s + jitter, `ZN-G825`); a total timeout while connecting is `ZN-G821` too; cross-origin body resends and operator redirects off-origin refused unless allowed (`ZN-G826`); `Egress::with_blocked` (`ZN-G827`); `Egress::stats`; `tests/budgets.rs` (byte-identical answers, 1,000 sends against a 10 s resolver use 32 slots and the rest fail fast, a tenant at its share does not delay another, a cache hit costs no lookup, shares at the limit, 16 x 8 MiB downloads through 16 MiB with resident memory measured, breaker open, refuse, trial) and the log canary extended. E5 (connection reuse) stays with AI egress (ai-design 7.3). Next step: expose `zn_egress::Settings` as `ZN_EGRESS_*` server settings (range-checked, CLAUDE.md, decisions 8) when the first caller (mail, webhooks, AI, files) builds an `Egress` |
 | Mail M0-C1: effect jobs | PR #58 open (branch `feat/effect-jobs`; decisions 2.3 "Effect jobs", 12): `zn_jobs::EffectHandler` (claim in its own transaction on a writer slot, perform with no transaction on an effect slot, record always, even after a lost lease), `Finish::Done`/`Later` (`zn_sql::queue::later`: no attempt spent, at most a week, `ZN-J713`), `OutcomeSink`, `EffectKeys` (a stable key per unit for the receiver's deduplication; at least once), record tried 3 times then `ZN-J714`, `ZN_JOBS_EFFECTS` 64 and `ZN_JOBS_EFFECTS_PER_TENANT` (`ZN-J715`, `ZN-H430`, `Worker::effects`), caller-carrying `zn.*` kinds (`enqueue_caller` host only, `ZN-J716` on the module path, the user reloaded through `Callers`, `ZN-J717`; the server's reader is the sign-in principal reader, `zn_server::jobs::enqueue_for`), held or suspended tenants run no effect or caller kind. Review fixes on #58: effect keys from the unit's own identity (never its claim position), every effect phase holding a writer slot pays the owed tick, a claim with no writer slot or connection within its bound is put back with its attempt given back, the record's slot wait inside its visit bound, record panics caught, `MIN_LATER` (1 s), last-attempt units stay the handler's (documented), the effect lease pipelined with the plain one (11 statements in 8 for an idle visit with both kinds), the caller reload budgeted (3 in 1). Tests `crates/zn-jobs/tests/effects.rs`; effect budget in `tests/budget.rs` (20 statements in 16 round trips, the same at 1 and 100 units). Next: fold the effect job's claim and record finish into one wave each via `Item::Fixed` once `feat/idempotency` lands; then mail M0-C2 (partitions), M0-C3 (egress TLS and DoH), M0-C4 (TypeScript manifest and SDK). |
 | Gates: fair shares and bounds in zn-auth and zn-runtime | branch `feat/fair-shares` (audit2 C1, C3, C4; audit 2.3, 3.4 partly, 4.8; decisions 2.1, 7.1, 8, 12): the principal cache sharded per tenant (a forget of one tenant never discards another's put; `forget_tenant` empties one shard, `forget_user` scans one) and bounded in bytes and entries (`ZN_AUTH_CACHE_BYTES` 256 MiB, `ZN_AUTH_CACHE_TENANT_BYTES` 32 MiB, `ZN_AUTH_CACHE_TENANT_ENTRIES` 12,500; a tenant at a budget evicts its own least recently used through an ordered index, an entry too large is only not cached, never refused; a prune never removes a shard a put or forget holds); sessions touched once 10 % of the idle window has passed (`ZN_AUTH_TOUCH_PERCENT`; a read inside it writes nothing, cached or not); the hash pool on `zn-fair` with a share per tenant (`ZN_AUTH_HASH_PER_TENANT`, `ZN-A532`), locked logins pass the same admission, and `failure_floor` covers `ZN-A505`/`ZN-A532` (closes the batch B follow-up); `/auth/me` lists `ZN_COMPANIES_INLINE` companies with `companies_count`, `companies_more` and the keyset cursor `companies_after`; sandbox calls carry the caller's deadline (`ZN_LOGIC_DEADLINE_MS`; `ZN-L609` expired in the queue, `ZN-L611` late at submit), a call whose caller is gone never runs, a tenant queues at most `ZN_LOGIC_QUEUE_PER_TENANT` calls per engine thread (`ZN-L610`), a running call gets `min(its CPU limit, deadline - now)`, and a request's logic calls take the request's deadline when earlier (`zn_logic::runtime::within`); `Pool::stats`, `Auth::cache_stats`, `Auth::hash_stats`; `zn_testkit::fairness`. NQ 2's company caps dropped (owner: no cap). |
 
 
 ## Next, in order (resume here)
+
+**The improvement queue comes first (owner, 2026-12-14: "whatever is best for speed and good in design").** Each
+item is its own pull request in the standard flow, with its docs in the same commit. One compiling Rust builder at
+a time, a TypeScript builder beside it. Speed findings are measured before and after (statement counts, bench gate
+numbers, memory); a cache or a rewrite is never built on a guess. Items that need the owner wait: the key meter
+item (metrics per tenant, SV-12(a)), the SDK-12 item, CI-6, any migration, any module version bump.
+
+Order of work:
+
+1. **R1 and R3: recompute page size and the page row lock** (pull request open). The page size becomes a named
+   setting with a benchmarked default; a page now locks its rows, or writes only where the inputs still hold what
+   was read, so a concurrent change is never overwritten.
+2. **T1: a build hint when a `get` is only arithmetic** (in progress). Arithmetic belongs in a `formula`, which
+   runs in SQL with no sandbox call; the build says so.
+3. **R2: skip tenants that are already up to date** at start and at deploy, with one statement instead of one per
+   tenant. Bounded parallel tenants under the migration lock is a proposal inside the same pull request (fair
+   share, load cap).
+4. **CI-1, CI-2, CI-3** (with the daily advisory scan, routine RO1, in the same pull request). CI-1: a Rust build
+   cache for the `rust` and `perf` jobs, keyed on the lockfile and toolchain, saved on `main` only. CI-2: lighter
+   debug info, no incremental builds and only the needed toolchain components in CI. CI-3: a changes job so
+   docs-only changes skip the slow jobs (a job-level `if`, so the five required checks still report), a failing
+   cheap job stops the slow ones, a pnpm cache.
+5. **Server, first group** (SV-1, SV-2, SV-3, SEC-1, SEC-2, SEC-3):
+   SV-1 removes the per-record and per-field loops on the write path (one statement per model and field, one scope
+   check per model) with 100-record and 100-child write cases in the round-trip test. SV-2 turns the principal
+   refresh into one joined statement with one in-flight refresh per token. SV-3 stops cloning the principal on
+   every request (shared pointers built once). SEC-1 stops a flood of random host names from reaching the control
+   database (a per-address limit first, evict one entry, not clear the map). SEC-2 adds a short negative cache for
+   unknown session tokens and a per-address limit on 401s. SEC-3 gives the listeners a header-read timeout, a
+   connection cap and a per-tenant in-flight cap (this absorbs the earlier listener caps item, rule 18).
+6. **Runtime, first group** (RT-1, RT-3, RT-2): RT-1 sizes the runtime cache from measured memory, not the worst
+   case limit, with eviction counters; RT-3 builds a module runtime once per module version and not twice per
+   first call; RT-2 makes the logic queue fair in run time, not only in queue places.
+7. **SQL-5**: a `zn check` finding for a filter, sort or rule path with no index (rule 18); the planner adds the
+   index afterwards.
+8. **SDK, first group, beside the Rust work** (SDK-1, SDK-2, with T2): build many modules in one process (one
+   probe, one parser) and in dependency order, so a module never reads a stale manifest of its dependency.
+9. **R4: the per-request compile of filters, order and access rules.** Measure it first with benches in the bench
+   gate; only if it is a real share of a request, compile per model and role set into a cached template. No cache
+   on a guess.
+10. **T2: skip modules whose sources are unchanged and build independent modules in parallel**, keeping
+    `pnpm build:modules --frozen` exact (a skipped module is still proven equal to its committed `dist/`).
+11. **C1: source file and line in the manifest**, so check, install and API errors say `models/order.ts:42`. A
+    contract change, made alone, after R2 and T1.
+12. **Second and third groups by lane** (smaller or later findings from the 2026-12-14 review: formula evaluation
+    speed, smaller logic bundles, prepared statements for fixed write statements, one date grammar, purity checks
+    on a real syntax tree, job and input loading statements, redacting `Debug` on lease types, the docs pointer
+    cleanup, gates for SQL built outside `zn-sql` and for secret-shaped strings, and the P3 list).
+13. **Design notes the owner reads before anything is built:** D1 native column-wise decimal functions for the
+    sandbox (decide after T1 shows what authors still write as `get`); D2 built-in Rust features for heavy
+    set-based work such as stock reservation (when the Inventory app starts); D3 the recipe for an external call
+    in the middle of a business flow (effect jobs after commit, reserve then confirm), with a worked example; D4
+    the OpenAPI document derived from the manifests (check first whether it exists).
+
+Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
+- Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
+  code point through the Rust format-character check (or a Unicode version bump chore); the `E308` and `E309`
+  constants in numeric order in `check.rs`.
+- Streamed reads: a read route for deferred values; keep the scanner on a byte cut.
+- Observability: wire `EgressShares` when the server gets an `Egress`; assert waves failed and open in the metrics;
+  the log queue preallocates 1024 entries while `ZN_LOG_QUEUE` defaults to 8192, so align them.
+
+### Background by area (older list; cited elsewhere as "background item N")
+
+The numbered list below is the background of what was built and what remains in each area; where it
+disagrees with the order above, the order above wins.
 
 1. Batch B is done (auth #4, server #6, runtime #7/#9/#10, engine ref guard #8, code map #11, logic
    contract #12). The `disabled: [...]` contract is done (row above, decisions 5): `models/` and `logic/`
@@ -98,7 +175,7 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    `zn_schema::installed_after(installed, target)` as the installed state: done in `zn-install`
    (row above), which also fixed owner renames for disabled extensions by the owner's stable key, in
    `installed_after` and in the SDK (`keptByDisabled` gets the owners' current ids from their
-   lockfiles, `build.ts` `ownerIds`). Final-review follow-ups of #6 (notes/handoff/server-core.md) are done: retry 40P01
+   lockfiles, `build.ts` `ownerIds`). Final-review follow-ups of #6 are done: retry 40P01
    in the migration runner (shipped-data loader row); the probe test, the `ref_many` pointer positions
    and the refusal of an app role that can `SET ROLE` to an owner or superuser (logic wiring row).
    Module base follow-ups (#20; the shipped data comes from Unicode CLDR 49.0.0 since #24, 66a0154,
@@ -175,7 +252,7 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    into `zn-build` or `zn check`; CI also runs `zn check` and `zn test` over modules/ through the CLI
    (`crates/zn-cli/tests/modules.rs`), next to `crates/zn-engine/tests/modules.rs` and the node:test
    logic tests; guard
-   `created_by`/`updated_by` like refs now that `base:user` has read rules (Next item 2): every
+   `created_by`/`updated_by` like refs now that `base:user` has read rules (background item 2): every
    reference model shows admin user ids to `base:user` callers who cannot read those users (rule 9),
    so keep it high. Also: `zn_install::bundle::check` trial-loads every bundle at install (a local
    probe on modules/base passed: hash, QuickJS load, exports), but nothing in CI runs it on
@@ -215,7 +292,7 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    the record's model and readability and the caller's mail roles. Mailbox writes of inbound text need the untrusted flag before any AI
    path reads them (AI contract, E251/E307).
 5. Authoring contract (owner, 2026-11-25; decisions 4 "Module authoring" and "Views"): merged (#40,
-   c542d73; branch `feat/authoring`; handoff in notes/handoff/authoring-contract.md). Codes
+   c542d73; branch `feat/authoring`). Codes
    ZN-E230-E236, ZN-M047-M055, ZN-M092-M094 and ZN-H427. Built: one file per model with sections (SDK
    `model()` / `extend()`, field chains, glue, the per-record runtime, the typed registry); modules/base
    and every spec example moved to it; `formula`/`get` computes; the typed condition language, refusing
@@ -256,7 +333,7 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    inside actions; `writes` for creates; formulas in SQL (`Expr`, the next contract). Then the
    shipped-data cycle fix (two passes inside one transaction for files that reference each other;
    required-both-ways cycles refused).
-6. Round trips (CLAUDE.md rule 17; a bug to fix first, research in notes/handoff/roundtrips-research.md).
+6. Round trips (CLAUDE.md rule 17; a bug to fix first, research in the private notes).
    Today on main: open a form 28-32 statements over 6 HTTP calls, a list page with count 16-17, create an
    order with 5 lines 37, update one field 10 (23 with computes), an action on 100 records about 311,
    plus 2 for sign-in on every request; every statement is planned fresh. Targets: form 1, list with
@@ -275,7 +352,7 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
    pool timeouts (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`) and a
    cancel on deadline, and a response byte budget: one read may return 10,000 rows, each with up to
    1,000 related rows per related field (`RELATED_CAP`), so the answer needs a size limit and paging
-   of related lists (both contract changes; handoff `notes/handoff/roundtrips.md`). Part 2, writes and actions
+   of related lists (both contract changes). Part 2, writes and actions
    (pipelined transactions, checks as SQL), follows the authoring contract.
    C5a answer budget, static part (merged, #45, 67c0d5c; branch `feat/answer-budget`; decisions 3 "Answer budget"):
    zn-sql `Read::cells`, `MAX_ANSWER_CELLS` (250,000) and `ZN-S332` checked first in
@@ -314,14 +391,14 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
 7. Design prototype (alongside backend work, branch `design/desktop-prototype`): the home is built per docs/design.md (owner photo, liquid glass, minimal clock, desktop-style dock, light/dark sheets); the launcher overview, tab redesign and motion pass are done; next the owner's launcher list (screen shrink/grow overview, focus model, result-card alignment) and the audit. Reports/mail are recorded in decisions (owner, 2026-11-22).
 8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the
    client, then `zn ui`; then the held UI-realtime functions.
-9. Scale (audit 3, 2026-12-05; `notes/handoff/audit3-scale.md`): production at scale with many tenants,
+9. Scale (audit 3, 2026-12-05): production at scale with many tenants,
    very large tenants, many instances and many clusters. The owner decided Q1 (each cluster, a cell, gets
    its own 2^40 id range now), Q2 (opt-in `scale: "large"` hash partitioning by tenant into 16 parts; the
    change log, finished jobs and audit partitioned by time, partitions created ahead automatically), Q3
    (a small fixed set of reviewed `SECURITY DEFINER` functions returning only tenant ids and counts, the
    documented exception to rule 8) and Q6 (a separate `zn migrate` step in production, servers only check
    the schema version, single-machine self-host may migrate at startup); all recorded in decisions 2.3, 3,
-   5, 7.1, 8, 11 and 12 as planned. Briefs in `notes/handoff/briefs-scale.md`: `cross-tenant` (X1, PR #49 open, being
+   5, 7.1, 8, 11 and 12 as planned. Briefs (private notes): `cross-tenant` (X1, PR #49 open, being
    reworked; C3 merged as #44), `cells` (P1 cell ranges early, before production
    data; then placement and the tenant move tool), `partitions` (after `order-index`, before
    `text-search`; then finished jobs by time), `migrate-out` (after `admission`, before `boot-sync`),
@@ -493,8 +570,7 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
     links (`zn_sql::query::KeepLinks`), one readable check per target model, the join sends nothing
     behind a request the client could not queue, `MAX_LOCK_CAP`. Next: C4b (array writes, version verdicts, id blocks), C4c,
     C4d; when C4d wires `Tx::recompute` into a route, its budget goes into `roundtrips.rs`.
-    `feat/idempotency` (2026-12-12, PR open, notes/handoff/idempotency.md; design
-    notes/handoff/idempotency-design.md with the owner's answers A1, B1, C1; decisions 3 "Request
+    `feat/idempotency` (2026-12-12, PR open; design in the private notes with the owner's answers A1, B1, C1; decisions 3 "Request
     keys" and "Unique conflicts per row"): zn-sql `request_key` (`zn_request_key`,
     `sql-0003-request-keys`: claim, finish guarded by `zn_guard`, look-up, sweep), `collisions`
     (unique conflicts per row in one statement), `ColumnType::Bytea`, `Check::Octets` and
@@ -588,18 +664,21 @@ toolkit with a status per concept; the reviewer agent checks rules 17-21.
 
 ## Waiting on the owner
 
-- Nothing blocking. Later: the machine-wide default Node stays 26.8.2 for now (owner, 2026-11-20); the
-  owner deletes the old GitLab project themselves.
-- Scale (audit 3, Next item 9): answered 2026-12-05: Q1 to Q6 and NS 1-5. Still proposals until the owner
-  decides them: the per-database size ceiling and the custom-field filter limits.
-- Everything in `notes/handoff/owner-questions.md` that the owner answered (7-17, 19, 20, 1, Q1-Q6, NS 1-5,
-  design, `jobs-0002-lease`) is settled and not waiting. Still unanswered there, running on the lead's
-  recommended defaults: 2-6, 18 (`sql-0001-guard`) and 21-36.
+Nothing is blocking: every numbered question is answered (2026-12-14). What is left:
+- Scale proposals the owner has not decided yet: a per-database size ceiling and the custom-field filter limits
+  (background item 9).
+- A standing rule: the migrations for the job table's parent-trace column and for `zn_tenant_state` are shown to
+  the owner before they are written; the earlier approval does not cover writing them.
+- One open question: what the install recompute does when a page passes its 1 s CPU deadline. Today the run stops
+  and resumes at that page, so later tenants wait for the next run. Recommended: halve the page and retry, then
+  hold only that tenant and carry on with the others. It is a follow-up to the recompute page size pull request.
+- Later: the machine-wide default Node stays 26.8.2 for now (owner, 2026-11-20); the owner deletes the old GitLab
+  project themselves.
 
 ## Private research
 
-`notes/` (untracked here) is its own private repo, `znova-research`: research reports and agent handoffs.
-Commit and push it whenever a report or handoff changes.
+Research reports and agent handoffs live in a separate private repository kept beside this clone, never part of
+this one. It is committed and pushed whenever a report or handoff changes.
 
 ## Release checklist (later)
 
@@ -615,7 +694,11 @@ date. Reports are kept in the private notes; this table is the public log.
 
 | Date | Kind | Areas | Result |
 |---|---|---|---|
-| 2026-12-14 | read-only code review, five agents | SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and docs | about 55 findings ranked P1 to P3, P1 queued. Next due by 2026-12-28, kind: measured (benches, statement counts, a 1 million row backfill in the scratch database) |
+| 2026-12-14 | read-only code review (nothing built or run) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI, docs and security | about 55 findings ranked P1 to P3; the P1 items are in Next above |
+
+Next review: due by 2026-12-28, or after 15 more merged pull requests, whichever comes first, before new builders
+start. Kind: measured (benches, statement counts, a large scratch database, clippy and tests over everything); it
+also re-checks the open items of this one.
 
 ## Routines
 
@@ -623,12 +706,12 @@ Rules: CLAUDE.md, "Routines". The lead updates the last done and next due column
 
 | Routine | How often | Last done | Next due |
 |---|---|---|---|
-| Dependency and advisory scan (CI schedule) | daily | not scheduled yet (queued) | when the schedule lands |
-| Action and crate update pass (7-day cooldown) | weekly | not yet | first week after the CI cache PR |
-| Upgrade test, previous release to current | every PR touching manifests, migrations, install | not yet (queued) | when the gate lands |
-| Security review by the strongest model | monthly, and before the first customer | not yet | by 2027-01-14 |
-| VM housekeeping (disk, scratch databases, worktrees, branches) | weekly | not yet | by 2026-12-21 |
-| Autopilot usage report (`auto usage`) | weekly | not yet | by 2026-12-21 |
-| Open owner questions over 7 days, PRs over 3 days | weekly | not yet | by 2026-12-21 |
-| Restore drill | quarterly, and before the first customer | not yet | before the first customer |
+| RO1 Dependency and advisory scan (CI schedule) | daily | not yet (queued with CI-3) | when the schedule lands |
+| RO8 Action and crate update pass (7-day cooldown) | weekly | not yet | first week after the CI cache pull request |
+| RO2 Upgrade test gate, previous release to current, with data; a second run changes nothing | every pull request touching manifests, migrations, install | not yet (queued) | when the gate lands |
+| RO3 VM housekeeping (disk, scratch databases, worktrees, branches) | weekly | not yet | by 2026-12-21 |
+| RO4 Autopilot usage report; owner questions open over 7 days and pull requests over 3 days | weekly | not yet | by 2026-12-21 |
+| RO5 Security review by the strongest model | monthly, and before the first customer | not yet | by 2027-01-14, or before the first customer |
+| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | not yet | start by listing the lessons a script could catch |
+| RO7 Restore drill | quarterly, and before the first customer | not yet | before the first customer |
 | GitHub vulnerability alerts | on | 2026-12-14 | n/a |
