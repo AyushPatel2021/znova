@@ -103,7 +103,9 @@ znova/
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
                                   `render/read.rs`, nested `record[]` decoded in `decode/records.rs`,
                                   the answer typed in `db/read.rs`; `render/adjust.rs`: `Adjust`, a
-                                  stored sum moved by its owners' deltas; point lookups prepared per reader
+                                  stored sum moved by its owners' deltas; `render/links.rs`:
+                                  `InsertLinks`, the links of many records of one `ref_many` field in
+                                  one statement (two arrays); point lookups prepared per reader
                                   in `db/prepared.rs`; three lanes, point readers, leased range
                                   scanners and writers, each with its server-side bounds as startup
                                   options in `db/limits.rs` (`Limits`, `Waits`, `Opening`,

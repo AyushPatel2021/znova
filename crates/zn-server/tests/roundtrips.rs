@@ -384,7 +384,7 @@ fn record_cases(id: i64, first: i64, version: &Json, lines: &[(&str, &str, &str)
         Case {
             what: "create an order with two lines",
             route: CREATE,
-            budget: budget(22, 21),
+            budget: budget(21, 20),
             method: Method::POST,
             path: api(&format!("{ORDERS}/records")),
             user: ALICE.to_owned(),
@@ -939,7 +939,7 @@ fn keyed_cases(
         (
             create(
                 "create an order with two lines, with a key",
-                budget(24, 21),
+                budget(23, 20),
                 "S3",
                 StatusCode::CREATED,
             ),
@@ -1056,8 +1056,9 @@ fn many_cases(n: usize, first: i64, budgets: [Budget; 3]) -> Vec<Case> {
 
 /// A create with 100 children sends what a create with one sends: the children are inserted in one
 /// statement, their links in one per field, the records they name checked in one per target model
-/// together with the parent's, and every written record's scope in one per model. A confirm of 100
-/// orders sends what it sends for one plus the per-record update (its version read and its write).
+/// together with the parent's, and every written record's scope in one per model and scope. A
+/// confirm of 100 orders sends what it sends for one plus each order's update (its version read and
+/// its write); its scope checks are one statement.
 #[test]
 fn a_write_sends_the_same_for_one_child_or_a_hundred() -> Result {
     zn_sql::block_on(async {
@@ -1089,8 +1090,14 @@ fn a_write_sends_the_same_for_one_child_or_a_hundred() -> Result {
         if status != StatusCode::OK {
             return Err(format!("warm-up confirm: {status}").into());
         }
-        let one = [budget(21, 20), budget(15, 14), budget(8, 7)];
-        let hundred = [budget(120, 119), budget(411, 410), budget(305, 304)];
+        // Before SV-1 the creates sent one statement more per line (its scope check) and four more
+        // per person (its scope check, its two link checks, its links' insert): 120 and 411 at 100.
+        let creates = [budget(21, 20), budget(13, 12)];
+        // A confirm sends 8 for one order and 2 more per order (its version read and its update,
+        // ops apply in order, each with its own version and refusal; decisions 8 "Write budgets"),
+        // no longer 3 (its scope check is one statement for all): 206 at 100, 305 before.
+        let one = [creates[0], creates[1], budget(8, 7)];
+        let hundred = [creates[0], creates[1], budget(206, 205)];
         let mut off = Vec::new();
         if let Err(e) = run(&s, &many_cases(1, 2, one), false).await {
             off.push(e.to_string());

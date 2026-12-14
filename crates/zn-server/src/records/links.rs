@@ -70,14 +70,14 @@ pub struct Refs<'a> {
     pub positions: Vec<usize>,
 }
 
-/// Fails with `422 ZN-H411` at the first value naming a record the caller cannot read, so a write
-/// can neither point at nor probe for records out of reach. One statement per target model, over
-/// every id the write names of it (a delta's `add` and `remove` together), whatever the number of
-/// values.
+/// Fails with `422 ZN-H411` at the first value of `refs` (in their order) naming a record the caller
+/// cannot read, so a write can neither point at nor probe for records out of reach. One statement
+/// per target model, over every id the write names of it (a delta's `add` and `remove` together, a
+/// parent's and all its new children's values), whatever the number of values or records.
 ///
 /// # Errors
 /// `ZN-H411`, database errors.
-pub async fn check(state: &AppState, caller: &Caller, refs: &[Refs<'_>]) -> Result<(), ApiError> {
+pub async fn check(state: &AppState, caller: &Caller, refs: &[&Refs<'_>]) -> Result<(), ApiError> {
     let mut by_target: Vec<(ModelRef, Vec<i64>)> = Vec::new();
     for r in refs {
         let target = target_of(r.field)?;

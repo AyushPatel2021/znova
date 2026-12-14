@@ -17,7 +17,7 @@
 
 use axum::http::StatusCode;
 use serde_json::Value as Json;
-use zn_engine::compile::{Access, Compiler};
+use zn_engine::compile::{Access, Compiler, Scope};
 use zn_engine::registry::{Model, Operation, Schedule};
 use zn_logic::LogicFault;
 use zn_logic::load::{Tree, load};
@@ -25,7 +25,7 @@ use zn_runtime::{Batch, Call, Expect, LogicCode, LogicError, Output};
 use zn_sql::Tx;
 use zn_sql::query::{CmpOp, Cond, Dir, OrderBy, Select, Value};
 
-use super::apply::{Writer, fault, int, out_of_scope};
+use super::apply::{Writer, fault, int};
 use super::ops::{self, Origin};
 use super::{Sees, root, sys};
 use crate::caller::Caller;
@@ -153,11 +153,9 @@ pub async fn run(
     let mut checks = Vec::new();
     ops::apply(&mut w, &origin, &set, &mut checks).await?;
     w.settle(None).await?;
-    for (m, scope, id) in &checks {
-        if !w.in_scope(m, scope, *id).await? {
-            return Err(out_of_scope());
-        }
-    }
+    // Every written record's scope, one statement per model and scope (rule 17).
+    let checks: Vec<(&Model, &Scope, i64)> = checks.iter().map(|(m, s, id)| (*m, s, *id)).collect();
+    w.check_scopes(&checks).await?;
     let full = u32::try_from(ids.len()).is_ok_and(|n| n == PAGE);
     Ok(Ran {
         read: ids.len(),

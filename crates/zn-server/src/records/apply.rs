@@ -8,8 +8,11 @@
 //! - Every change is noted for [`zn_logic::Effects`]; [`Writer::settle`] then recomputes what depends
 //!   on it and checks logic constraints, failing with `422 ZN-H422` when one is broken.
 //!
-//! Access stays the caller's: the handler checks each record against the caller's scope after its
-//! write ([`Writer::in_scope`]) before anything commits.
+//! Access stays the caller's: the handler checks every record against the caller's scope after its
+//! write ([`Writer::check_scopes`], one statement per model and scope) before anything commits.
+//!
+//! Round trips (CLAUDE.md rule 17): the records of one create, and their links, are written in one
+//! statement per model and per `ref_many` field whatever their number.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::SystemTime;
@@ -22,7 +25,8 @@ use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Storage};
 use zn_logic::{Broken, Change, Create, Effects, LogicFault, NewRow, prepare};
 use zn_sql::query::{
-    CmpOp, Cond, Delete, DeleteLinks, Insert, KeepLinks, Select, TableRef, Update, Value,
+    CmpOp, Cond, Delete, DeleteLinks, Insert, InsertLinks, KeepLinks, Select, TableRef, Update,
+    Value,
 };
 use zn_sql::{Ident, Tx};
 
@@ -207,14 +211,6 @@ impl<'a> Writer<'a> {
         &self.params
     }
 
-    /// Whether record `id` of `model` lies inside `scope`, seen from inside the transaction.
-    ///
-    /// # Errors
-    /// Database errors.
-    pub async fn in_scope(&self, model: &Model, scope: &Scope, id: i64) -> Result<bool, ApiError> {
-        self.matches(model, scope.rows.clone(), id).await
-    }
-
     /// Creates `drafts` of `model` together and returns their ids, in order.
     ///
     /// # Errors
@@ -314,12 +310,7 @@ impl<'a> Writer<'a> {
         if ids.len() != drafts.len() {
             return Err(ApiError::internal("insert returned another number of ids"));
         }
-        for (draft, &id) in drafts.iter().zip(&ids) {
-            for (field, targets) in &draft.links {
-                // A new record holds no link yet: insert only.
-                self.insert_links(model, field, id, targets).await?;
-            }
-        }
+        self.create_links(model, &drafts, &ids).await?;
         self.effects
             .note(model.handle(), &ids, &Change::Created)
             .await
@@ -716,40 +707,34 @@ impl<'a> Writer<'a> {
             })
             .await?;
         let held: HashSet<i64> = rows.iter().filter_map(|r| int(r.first())).collect();
-        let new: Vec<i64> = add
+        let new: Vec<(i64, i64)> = add
             .iter()
-            .copied()
             .filter(|id| !held.contains(id))
+            .map(|&id| (source, id))
             .collect();
-        self.insert_links(model, field, source, &new).await
+        self.insert_links(model, field, new).await
     }
 
-    /// Inserts links of `source` to `targets` (none held yet: a new record's, or the rest of an
-    /// [`Writer::add_links`]), one statement.
+    /// Inserts the `(source, target)` links `pairs` of `field` (none held yet: new records', or the
+    /// rest of an [`Writer::add_links`]), from any number of sources: one statement
+    /// ([`zn_sql::query::InsertLinks`], two arrays) per `zn_sql::render::MAX_LINK_PAIRS` pairs.
     async fn insert_links(
         &self,
         model: &Model,
         field: &Field,
-        source: i64,
-        targets: &[i64],
+        pairs: Vec<(i64, i64)>,
     ) -> Result<(), ApiError> {
-        if targets.is_empty() {
+        if pairs.is_empty() {
             return Ok(());
         }
         let table = link_table(field)?;
-        let rows: Vec<Vec<Option<Value>>> = targets
-            .iter()
-            .map(|id| vec![Some(Value::Int(source)), Some(Value::Int(*id))])
-            .collect();
         self.tx
-            .insert(&Insert {
+            .insert_links(&InsertLinks {
                 tenant: self.caller.tenant(),
-                alias: table.alias,
                 table: table.table,
-                columns: vec![ident(LINK_SOURCE)?, ident(LINK_TARGET)?],
-                computed: Vec::new(),
-                rows,
-                returning: vec![],
+                source: ident(LINK_SOURCE)?,
+                target: ident(LINK_TARGET)?,
+                pairs,
             })
             .await
             .map_err(|e| changes::db_error(&e, model, false))?;
@@ -884,5 +869,122 @@ impl Writer<'_> {
         } else {
             Vec::new()
         }
+    }
+}
+
+// ── One statement per model and field (links) and per model and scope (checks), rule 17 ──
+
+impl Writer<'_> {
+    /// Inserts the links of the new records `ids` (`drafts` in the same order): a new record holds
+    /// no link yet, so insert only, every record's links of one field in one statement.
+    async fn create_links(
+        &self,
+        model: &Model,
+        drafts: &[Draft<'_>],
+        ids: &[i64],
+    ) -> Result<(), ApiError> {
+        let mut links: Vec<(&Field, Vec<(i64, i64)>)> = Vec::new();
+        for (draft, &id) in drafts.iter().zip(ids) {
+            for (field, targets) in &draft.links {
+                let pairs = targets.iter().map(|&t| (id, t));
+                match links.iter_mut().find(|(f, _)| f.name == field.name) {
+                    Some((_, all)) => all.extend(pairs),
+                    None => links.push((field, pairs.collect())),
+                }
+            }
+        }
+        for (field, pairs) in links {
+            self.insert_links(model, field, pairs).await?;
+        }
+        Ok(())
+    }
+
+    /// Fails with `403 ZN-H403` unless every record of `checks` (a model, the caller's scope of the
+    /// operation that wrote it, its id) lies inside its scope, seen from inside the transaction: a
+    /// caller cannot write a record out of its own reach. One statement per model and scope over
+    /// all its ids (`id = ANY(...)`), whatever the number of records; a record gone by now (deleted
+    /// later in the same write) is out of scope too.
+    ///
+    /// # Errors
+    /// `ZN-H403`, database errors.
+    pub async fn check_scopes(&self, checks: &[(&Model, &Scope, i64)]) -> Result<(), ApiError> {
+        for ((model, scope), ids) in scope_groups(checks) {
+            let found = self
+                .tx
+                .select(&Select {
+                    tenant: self.caller.tenant(),
+                    from: root(model)?,
+                    columns: vec![sys("id")?],
+                    filter: Cond::And(vec![scope.rows.clone(), id_in(sys("id")?, &ids)]),
+                    order: vec![],
+                    limit: None,
+                    offset: None,
+                })
+                .await?;
+            let inside: HashSet<i64> = found.iter().filter_map(|r| int(r.first())).collect();
+            if ids.iter().any(|id| !inside.contains(id)) {
+                return Err(out_of_scope());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `checks` grouped by model and scope, in the order each group first appears, each group's ids
+/// once in that order.
+fn scope_groups<'c, 'm>(
+    checks: &'c [(&'m Model, &'c Scope, i64)],
+) -> Vec<((&'m Model, &'c Scope), Vec<i64>)> {
+    let keyed: Vec<((&Model, &Scope), i64)> =
+        checks.iter().map(|&(m, s, id)| ((m, s), id)).collect();
+    grouped(&keyed, |(m, s), (n, t)| {
+        m.handle() == n.handle() && (std::ptr::eq(*s, *t) || s.rows == t.rows)
+    })
+}
+
+/// `items` grouped by `same` keys, in the order each group first appears, each group's ids once in
+/// the order they first appear.
+fn grouped<K: Copy>(items: &[(K, i64)], same: impl Fn(&K, &K) -> bool) -> Vec<(K, Vec<i64>)> {
+    let mut groups: Vec<(K, Vec<i64>, HashSet<i64>)> = Vec::new();
+    for &(key, id) in items {
+        match groups.iter_mut().find(|(k, ..)| same(k, &key)) {
+            Some((_, ids, seen)) => {
+                if seen.insert(id) {
+                    ids.push(id);
+                }
+            }
+            None => groups.push((key, vec![id], HashSet::from([id]))),
+        }
+    }
+    groups.into_iter().map(|(k, ids, _)| (k, ids)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grouped;
+
+    #[test]
+    fn checks_group_by_key_in_first_order_with_each_id_once() {
+        let items = [
+            (("a", 1), 5),
+            (("b", 1), 7),
+            (("a", 1), 3),
+            (("a", 2), 5),
+            (("a", 1), 5),
+        ];
+        let same = |x: &(&str, i32), y: &(&str, i32)| x == y;
+        assert_eq!(
+            grouped(&items, same),
+            vec![
+                (("a", 1), vec![5, 3]),
+                (("b", 1), vec![7]),
+                (("a", 2), vec![5])
+            ]
+        );
+        assert_eq!(grouped(&[], same), vec![]);
+        // One key for all: one group, whatever the number of records.
+        let many: Vec<((), i64)> = (1..=100).map(|id| ((), id)).collect();
+        let all = grouped(&many, |(), ()| true);
+        assert_eq!((all.len(), all[0].1.len()), (1, 100));
     }
 }

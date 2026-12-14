@@ -6,7 +6,9 @@
 //!   are set by the server, `created_by` on create.
 //! - A create may list new child records under a `children` field (docs/decisions.md 2.2): they are
 //!   created after the parent in the same transaction, their inverse reference filled by the server,
-//!   each checked against the caller's create access on the child model.
+//!   each checked against the caller's create access on the child model. Whatever their number, the
+//!   records they and the parent name are checked in one statement per target model, the children
+//!   inserted in one statement, their links in one per field, and the scopes in one per model.
 //! - After the write the rows must still lie inside the caller's create or update scope, or the
 //!   transaction is rolled back with `403 ZN-H403`: a caller cannot write a record out of its own
 //!   reach. A broken logic constraint rolls back with `422 ZN-H422`.
@@ -23,7 +25,7 @@ use zn_engine::registry::{Field, Model, Operation, Storage};
 use zn_sql::Tx;
 use zn_sql::request_key::Stored;
 
-use super::apply::{Draft, Writer, out_of_scope};
+use super::apply::{Draft, Writer};
 use super::body::escape;
 use super::changes::{self, Changes, Place};
 use super::key::{self, Keyed, Opened, Route};
@@ -34,14 +36,10 @@ use crate::error::{ApiError, json as respond};
 use crate::harden::json_body;
 use crate::state::AppState;
 
-/// Commits, or rolls back and fails when a record left its scope.
+/// Fails when a record left its scope (one statement per model and scope), so the handler rolls
+/// back.
 async fn finish(w: &Writer<'_>, checks: &[(&Model, &Scope, i64)]) -> Result<(), ApiError> {
-    for (model, scope, id) in checks {
-        if !w.in_scope(model, scope, *id).await? {
-            return Err(out_of_scope());
-        }
-    }
-    Ok(())
+    w.check_scopes(checks).await
 }
 
 /// The record as the caller now reads it, or just its id when it may write but not read it, with
@@ -76,33 +74,41 @@ struct Nested<'a> {
     rows: Vec<Changes<'a>>,
 }
 
-/// Reads the new child records `changes` lists, with the caller's create access on each child model.
-async fn nested<'a>(
+/// Reads the new child records `changes` lists, with the caller's create access on each child model:
+/// the children read, up to the first error, and that error. The records they name are checked by
+/// the caller, together with the parent's ([`creating`]), before that error is answered, so the
+/// first error in request order answers as when each child was checked as it was read.
+fn nested<'a>(
     state: &'a AppState,
     caller: &Caller,
     children: &[(&'a Field, Vec<Json>)],
-) -> Result<Vec<Nested<'a>>, ApiError> {
+) -> (Vec<Nested<'a>>, Option<ApiError>) {
     let mut out = Vec::with_capacity(children.len());
     for (field, items) in children {
         let at = format!("/values/{}", escape(&field.name));
         let (FieldKind::Children { inverse, .. }, Some(target)) = (&field.kind, field.target)
         else {
-            return Err(ApiError::internal(&format!(
-                "{} is not children",
-                field.name
-            )));
+            let e = ApiError::internal(&format!("{} is not children", field.name));
+            return (out, Some(e));
         };
         let (Some(child), Some(inv)) = (
             state.registry().get(target),
             state.registry().get(target).and_then(|m| m.field(inverse)),
         ) else {
-            return Err(ApiError::internal(&format!(
-                "{} has no inverse",
-                field.name
-            )));
+            let e = ApiError::internal(&format!("{} has no inverse", field.name));
+            return (out, Some(e));
         };
-        let scope = scope(state, caller, child, Operation::Create, None).map_err(|e| e.at(&at))?;
-        let mut rows = Vec::with_capacity(items.len());
+        let scope = match scope(state, caller, child, Operation::Create, None) {
+            Ok(scope) => scope,
+            Err(e) => return (out, Some(e.at(&at))),
+        };
+        let mut n = Nested {
+            field,
+            model: child,
+            scope,
+            inverse: inv,
+            rows: Vec::with_capacity(items.len()),
+        };
         for (i, item) in items.iter().enumerate() {
             let place = Place {
                 at: &format!("{at}/{i}"),
@@ -110,19 +116,17 @@ async fn nested<'a>(
                 nested: false,
                 filled: Some(inverse),
             };
-            let c = changes::read_at(child, Some(item), &place)?;
-            links::check(state, caller, &c.refs).await?;
-            rows.push(c);
+            match changes::read_at(child, Some(item), &place) {
+                Ok(c) => n.rows.push(c),
+                Err(e) => {
+                    out.push(n);
+                    return (out, Some(e));
+                }
+            }
         }
-        out.push(Nested {
-            field,
-            model: child,
-            scope,
-            inverse: inv,
-            rows,
-        });
+        out.push(n);
     }
-    Ok(out)
+    (out, None)
 }
 
 /// What a create needs, read and checked before its transaction.
@@ -145,8 +149,18 @@ async fn creating<'a>(
     let b = body::object(&json, &["values"])?;
     let scope = scope(state, caller, model, Operation::Create, None)?;
     let changes = changes::read(model, b.get("values"), true)?;
-    links::check(state, caller, &changes.refs).await?;
-    let children = nested(state, caller, &changes.children).await?;
+    let (children, stopped) = nested(state, caller, &changes.children);
+    // Every record the parent and its children name, in one statement per target model (rule 17);
+    // the first unreadable one in request order answers, then an error reading a later child, as
+    // when each was checked as it was read.
+    let mut refs: Vec<&links::Refs<'_>> = changes.refs.iter().collect();
+    for n in &children {
+        refs.extend(n.rows.iter().flat_map(|c| &c.refs));
+    }
+    links::check(state, caller, &refs).await?;
+    if let Some(e) = stopped {
+        return Err(e);
+    }
     Ok(Creating {
         model,
         scope,
@@ -327,7 +341,8 @@ async fn updating<'a>(
     if changes.is_empty() {
         return Err(ApiError::shape("/values", "nothing to change"));
     }
-    links::check(state, caller, &changes.refs).await?;
+    let refs: Vec<&links::Refs<'_>> = changes.refs.iter().collect();
+    links::check(state, caller, &refs).await?;
     Ok(Updating {
         model,
         id,

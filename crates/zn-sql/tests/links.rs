@@ -1,12 +1,15 @@
-//! Link tables of `ref_many` fields, as `zn_app`: links are added with a plain insert and removed with
-//! `DeleteLinks`, which never reaches another tenant's links or other sources of the same tenant.
+//! Link tables of `ref_many` fields, as `zn_app`: links are added with a plain insert or with
+//! `InsertLinks` (many sources in one statement) and removed with `DeleteLinks`, which never reaches
+//! another tenant's links or other sources of the same tenant.
 mod common;
 
 use std::error::Error;
 
 use common::{col, id, table};
 use zn_sql::ddl::{AppRole, DdlOp};
-use zn_sql::query::{Cond, DeleteLinks, Dir, Insert, OrderBy, Select, TenantId, Value};
+use zn_sql::query::{
+    Cond, DeleteLinks, Dir, Insert, InsertLinks, OrderBy, Select, TenantId, Value,
+};
 use zn_testkit::TestDb;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -111,5 +114,59 @@ async fn a_statement_for_another_tenant_is_refused_and_empty_targets_render_noth
     assert_eq!(err.as_ref().map(zn_sql::DbError::code), Some("ZN-S302"));
     tx.rollback().await?;
     assert_eq!(pairs(&t.db().select(&links(2)).await?).len(), 4);
+    Ok(())
+}
+
+fn add(tenant: i64, pairs: Vec<(i64, i64)>) -> InsertLinks {
+    InsertLinks {
+        tenant: TenantId(tenant),
+        table: id("demo_item__tags"),
+        source: id("source"),
+        target: id("target"),
+        pairs,
+    }
+}
+
+/// The links of several sources in one statement, as `zn_app`: only the tenant's own table rows
+/// change, a link already held is the primary key's `23505`, another tenant's statement is refused
+/// before anything is sent and no pairs render nothing.
+#[tokio::test]
+async fn links_of_many_sources_are_added_in_one_statement() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    let new = vec![(7, 2), (6, 3), (7, 4), (6, 2)];
+    assert_eq!(tx.insert_links(&add(1, new)).await?, 4);
+    tx.commit().await?;
+    assert_eq!(
+        pairs(&t.db().select(&links(1)).await?),
+        [
+            (1, 2),
+            (1, 3),
+            (1, 4),
+            (5, 2),
+            (6, 2),
+            (6, 3),
+            (7, 2),
+            (7, 4)
+        ]
+    );
+    assert_eq!(
+        pairs(&t.db().select(&links(2)).await?),
+        [(1, 2), (1, 3), (1, 4), (5, 2)]
+    );
+    let tx = t.db().begin(TenantId(1)).await?;
+    let err = tx.insert_links(&add(1, vec![(8, 1), (1, 2)])).await.err();
+    assert_eq!(
+        err.as_ref().and_then(zn_sql::DbError::sqlstate),
+        Some("23505")
+    );
+    tx.rollback().await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    let err = tx.insert_links(&add(2, vec![(8, 1)])).await.err();
+    assert_eq!(err.as_ref().map(zn_sql::DbError::code), Some("ZN-S323"));
+    let err = tx.insert_links(&add(1, vec![])).await.err();
+    assert_eq!(err.as_ref().map(zn_sql::DbError::code), Some("ZN-S302"));
+    tx.rollback().await?;
+    assert_eq!(pairs(&t.db().select(&links(1)).await?).len(), 8);
     Ok(())
 }

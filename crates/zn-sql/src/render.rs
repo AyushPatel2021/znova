@@ -815,3 +815,7 @@ impl Tx {
 // Appended: unique conflicts per row (idempotency).
 mod collisions;
 pub use collisions::collisions;
+
+// Appended: links of many records in one statement (SV-1).
+mod links;
+pub use links::{MAX_LINK_PAIRS, insert_links};
