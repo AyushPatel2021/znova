@@ -758,7 +758,7 @@ def stats_self_test() -> None:
 SEMAPHORE = "a plain semaphore: use zn_fair::Fair (a total and a share per tenant)"
 SEMAPHORE_ALLOWED = {
     # C3's writer and scanner share per tenant, built before zn-fair; it moves onto zn-fair in its own PR
-    # (notes/handoff/briefs-window2.md 0.1).
+    # (the contract brief, private research notes).
     "crates/zn-sql/src/db/lane.rs": "the request lanes' share per tenant, until it moves onto zn-fair",
 }
 FAIR_DIR = "crates/zn-fair/"

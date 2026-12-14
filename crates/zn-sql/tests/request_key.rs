@@ -1,5 +1,5 @@
 //! Request keys and unique conflicts per row against Postgres 18, as `zn_app` with FORCE row-level
-//! security (notes/handoff/idempotency-design.md, docs/decisions.md 3 "Request keys"): a claim is
+//! security (docs/decisions.md 3 "Request keys"): a claim is
 //! the caller's, returned unchanged once committed, waited for while in flight and taken over once
 //! expired; keys of other tenants and users are apart; the finish guards its row in SQL; the sweep
 //! deletes only its tenant's expired keys, one bounded batch at a time; collisions name rows only.

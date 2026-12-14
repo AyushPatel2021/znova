@@ -42,8 +42,8 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   announced to every agent building on it. Nobody changes a shared contract silently.
 - Agents commit work in progress at least every 30 minutes AND push it to GitHub
   (`git push -u origin <branch>`), and keep a handoff in their worktree, so a stop (usage limit, crash,
-  the laptop closing) loses nothing. Handoffs are copied to `notes/handoff/` and pushed to the private
-  research repo.
+  the laptop closing) loses nothing. Handoffs are also copied to the private research notes (a separate
+  private repository, never part of this one) and pushed there.
 - **Fast checks locally, full runs in CI.** Locally run only what the change touches: `cargo fmt --all
   --check`, `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo test -p <crate>`,
   `tools/guard.sh`, `python3 tools/check_repo.py` (plus `pnpm typecheck && pnpm test` for TypeScript).
@@ -213,7 +213,7 @@ Enforced now:
   route missing from `observe::ROUTES`.
 
 Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
-audit (notes/handoff/audit.md, status.md item 6) and land in the PRs that fix them; rule 20's open-loop
+audit (kept in the private research notes; status.md background item 6) and land in the PRs that fix them; rule 20's open-loop
 latency ceilings and A/B come with observability PR 2.
 
 Every other rule gets its gate in the same change that introduces the code it governs; a rule that applies
