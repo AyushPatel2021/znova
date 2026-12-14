@@ -74,7 +74,7 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
    "Views"); widgets are named and typed.
 4. **Split by feature.** Keep each file focused on one feature and readable; split when a file mixes
    features, never by arbitrary chunk. There is no fixed line limit (owner, 2026-11-22); for this
-   repository this overrides the 500-line rule in the machine-wide /home/erp/CLAUDE.md.
+   repository this overrides the 500-line rule in the owner's machine-wide CLAUDE.md.
 5. **Framework never imports a module**, not even `base`. Modules use only `@znova/sdk` and
    `@znova/client`, and other modules only through their declared public surface.
 6. **Postgres is the only store of facts.** Everything else is a rebuildable projection.

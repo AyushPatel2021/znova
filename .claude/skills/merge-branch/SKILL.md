@@ -1,6 +1,6 @@
 ---
 name: merge-branch
-description: Land one znova branch on main through a pull request: review, bring up to date (rebase or merge main), CI on GitHub (or the self-hosted runner), then squash-merge when green. Use whenever an agent branch is ready.
+description: Land one znova branch on main through a pull request: review, bring up to date (rebase or merge main), CI on GitHub, then squash-merge when green. Use whenever an agent branch is ready.
 ---
 
 One branch at a time. Nothing merges on a red or pending check. Heavy runs happen in CI, not locally.

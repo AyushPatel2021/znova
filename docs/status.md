@@ -563,8 +563,11 @@ toolkit with a status per concept; the reviewer agent checks rules 17-21.
   and regenerates `docs/generated/code-map.md` (`tools/code_map.py`): a per-file overview for agents.
 - Code navigation: the typescript-lsp and rust-analyzer-lsp plugins (local settings; rust-analyzer from the
   pinned toolchain) give go-to-definition and find-references.
-- CI runs on GitHub-hosted runners. The self-hosted VM runner `znova-vm` stays installed as a fallback:
-  set the repo variable `ZN_RUNNER` to `["self-hosted","znova"]` to use it.
+- CI runs on GitHub-hosted runners only. The repository has been public since 2026-12-14, so the minutes are
+  free; the self-hosted VM runner `znova-vm` is retired and `ZN_RUNNER` is gone from `ci.yml`.
+- The public repository starts at the same `main` as the private one, so commit hashes are unchanged. Pull
+  requests #1 to #67 mentioned in this file live in the private archive `znova-private`; numbers start again
+  at #1 here. Licence: PolyForm Strict 1.0.0 (source available, not open source; decisions 9).
 - Personal `.claude/settings.local.json` turns off unrelated plugins and skills (SEO, video, marketing
   design, the minimal-code mode, other-domain skills), and enables typescript-lsp, rust-analyzer-lsp, security-guidance and
   context7 for this project only.
@@ -589,7 +592,7 @@ Commit and push it whenever a report or handoff changes.
 
 ## Release checklist (later)
 
-- Turn on branch protection for `main` (required checks, no force push, linear history): GitHub allows it
-  on private repositories only with Pro. Until then the Bash hook, deny rules and `merge-branch` skill hold it.
-- Choose the project licence (crates are unpublished until then; cargo-deny skips private crates).
-- Enable GitHub private vulnerability reporting once the repository is public (unavailable while private).
+- Done 2026-12-14 with the move to a public repository: branch protection on `main` (the five CI checks
+  required, no force push, linear history), the licence (PolyForm Strict 1.0.0), private vulnerability
+  reporting, secret scanning with push protection, and approval before workflows run for outside contributors.
+- Crates stay unpublished (`publish = false`); decide per crate when a release is planned.
