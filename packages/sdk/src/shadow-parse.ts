@@ -1,8 +1,9 @@
 // The parsing half of the ZN-M092 check (`shadow.ts`): a child process of the build, started per
 // module folder, so the build can bound it (time, output) and stop it with the TypeScript compiler it
 // starts. Reads `{"files": [[name, text], ...]}` on stdin and writes `{"found": [[name, shadow or
-// null], ...], "hints": [[name, arithmetic hints], ...]}` on stdout, then exits. The hints (ZN-M111,
-// `arithmetic.ts`) are read from the same syntax tree of each file that has no finding.
+// null], ...], "hints": [[name, arithmetic hints], ...], "more": n}` on stdout, then exits. The hints
+// (ZN-M111, `arithmetic.ts`) are read from the same syntax tree of each file that has no finding, at most
+// MAX_HINTS over the folder (`more` counts the rest), so the answer stays small whatever the files hold.
 //
 // Each file is first stripped of its types by Node's own `stripTypeScriptTypes` in strip mode (types
 // become spaces, so offsets and lines stay), exactly as Node does when it loads the file: the check
@@ -53,7 +54,7 @@ import {
 import { API } from "typescript/unstable/async";
 import { createVirtualFileSystem } from "typescript/unstable/fs";
 
-import { type ArithmeticHint, arithmeticHints } from "./arithmetic.ts";
+import { type ArithmeticHint, arithmeticHints, MAX_HINTS } from "./arithmetic.ts";
 import { MAX_SHADOW_DEPTH, SHADOW_CLOSE_MS, type Shadow } from "./shadow.ts";
 
 /** The SDK functions a recorded lambda may call by name; the recorder always takes them as the SDK's own. */
@@ -71,9 +72,11 @@ function stripped(text: string): { readonly text: string } | { readonly error: s
 }
 
 /** Each of `files`' finding, read by one parser process. */
-async function check(files: readonly (readonly [string, string])[]): Promise<{ found: [string, Shadow | null][]; hints: [string, ArithmeticHint[]][] }> {
+async function check(files: readonly (readonly [string, string])[]): Promise<{ found: [string, Shadow | null][]; hints: [string, ArithmeticHint[]][]; more: number }> {
   const out: [string, Shadow | null][] = [];
   const hints: [string, ArithmeticHint[]][] = [];
+  let listed = 0;
+  let more = 0;
   const texts = new Map<string, string>();
   const virtual = new Map<string, string>();
   files.forEach(([name, raw], i) => {
@@ -87,7 +90,7 @@ async function check(files: readonly (readonly [string, string])[]): Promise<{ f
     texts.set(path, result.text);
     virtual.set(path, name);
   });
-  if (virtual.size === 0) return { found: out, hints };
+  if (virtual.size === 0) return { found: out, hints, more };
   const api = new API({ cwd: VIRTUAL_ROOT, fs: createVirtualFileSystem(Object.fromEntries(texts)) });
   try {
     const snapshot = await api.updateSnapshot({ openFiles: [...virtual.keys()] });
@@ -97,31 +100,47 @@ async function check(files: readonly (readonly [string, string])[]): Promise<{ f
       const file = await program?.getSourceFile(path);
       if (program === undefined || file === undefined) throw new Error(`the TypeScript parser did not read ${name}`);
       const syntax = (await program.getSyntacticDiagnostics(path))[0];
-      const shadow = syntax === undefined ? shadowIn(file, text) : unreadable(text, syntax.pos, syntax.text);
+      const lineOf = lineTable(text);
+      const shadow = syntax === undefined ? shadowIn(file, lineOf) : unreadable(lineOf, syntax.pos, syntax.text);
       out.push([name, shadow ?? null]);
       if (shadow === undefined) {
-        const found = arithmeticHints([...file.statements], (node) => node.getStart(file), (at) => lineAt(text, at), MAX_SHADOW_DEPTH);
-        if (found.length > 0) hints.push([name, found]);
+        const found = arithmeticHints([...file.statements], (node) => node.getStart(file), lineOf, MAX_HINTS - listed);
+        listed += found.hints.length;
+        more += found.more;
+        if (found.hints.length > 0) hints.push([name, found.hints]);
       }
     }
   } finally {
     // Bounded: the build stops this process and the compiler anyway once it has the answer.
     await Promise.race([api.close(), new Promise<void>((done) => setTimeout(() => done(), SHADOW_CLOSE_MS))]);
   }
-  return { found: out, hints };
+  return { found: out, hints, more };
 }
 
-/** 1-based line of offset `at` in `text`. */
-function lineAt(text: string, at: number): number {
-  let line = 1;
-  for (let i = text.indexOf("\n"); i >= 0 && i < at; i = text.indexOf("\n", i + 1)) line += 1;
-  return line;
+/**
+ * The 1-based line of an offset in `text`: one table of line starts, built once per file, and a binary
+ * search per question, so many questions about one large file stay cheap.
+ */
+function lineTable(text: string): (at: number) => number {
+  const starts = [0];
+  for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) starts.push(i + 1);
+  return (at) => {
+    // The last start at or before `at`.
+    let low = 0;
+    let high = starts.length - 1;
+    while (low < high) {
+      const mid = (low + high + 1) >>> 1;
+      if ((starts[mid] ?? 0) <= at) low = mid;
+      else high = mid - 1;
+    }
+    return low + 1;
+  };
 }
 
-function unreadable(text: string, at: number, message: string): Shadow {
+function unreadable(lineOf: (at: number) => number, at: number, message: string): Shadow {
   return {
     at,
-    line: lineAt(text, at),
+    line: lineOf(at),
     unreadable: true,
     what: `does not parse (${message}), so the check of today, always and never cannot read it`,
     fix: "fix the syntax error, and use only TypeScript that Node strips (no enum, namespace or parameter property); every .ts file of the module folder must parse",
@@ -129,11 +148,12 @@ function unreadable(text: string, at: number, message: string): Shadow {
 }
 
 /**
- * The first refused use of a builder name in `file` (the stripped `text`), walking in source order; a
- * node deeper than {@link MAX_SHADOW_DEPTH} (the source file is depth 0, its statements 1) is refused
- * before the walk goes further, so no source can overflow the stack.
+ * The first refused use of a builder name in `file` (`lineOf` gives the line of an offset in its
+ * stripped text), walking in source order; a node deeper than {@link MAX_SHADOW_DEPTH} (the source file
+ * is depth 0, its statements 1) is refused before the walk goes further, so no source can overflow the
+ * stack.
  */
-function shadowIn(file: SourceFile, text: string): Shadow | undefined {
+function shadowIn(file: SourceFile, lineOf: (at: number) => number): Shadow | undefined {
   const imported = plainImports(file);
   let found: Shadow | undefined;
   const visit = (node: Node, depth: number): void => {
@@ -142,7 +162,7 @@ function shadowIn(file: SourceFile, text: string): Shadow | undefined {
       const at = node.getStart(file);
       found = {
         at,
-        line: lineAt(text, at),
+        line: lineOf(at),
         what: `nests deeper than ${MAX_SHADOW_DEPTH} levels, which the check of today, always and never does not read`,
         fix: "split the expression or the statement into named parts",
       };
@@ -154,7 +174,7 @@ function shadowIn(file: SourceFile, text: string): Shadow | undefined {
         const at = node.getStart(file);
         found = {
           at,
-          line: lineAt(text, at),
+          line: lineOf(at),
           what,
           fix: `import ${node.text} from "@znova/sdk" as it is (import { ${node.text} } from "@znova/sdk") and never bind, alias or assign the name: a recorded lambda's ${node.text}() is always the SDK's`,
         };

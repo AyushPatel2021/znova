@@ -1256,12 +1256,17 @@ only wake a worker sooner.
     Live in the form: `formula` runs in the browser on the form's own values; a `get` compute runs on the
     server through the same call as `suggest`, as the calling user (unreadable related rows read as
     empty), and its value is a preview until the save recomputes it with the write path's trusted read.
-    A `get` that is only arithmetic on its `uses` (one return of `+ - *`, literals and the
-    `@znova/sdk/decimal` helpers) gets a build warning, `ZN-M111`, with the formula that would run in SQL
-    instead (owner, 2026-12-14: exact decimal arithmetic in the sandbox is the largest measured logic
-    cost, section 2.1); an allowlist over the syntax tree, conservative (`/` and every call, loop, `if`,
-    string or ref read outside `uses` are not flagged), advisory only (stderr, no change to the manifest or
-    the exit status).
+    A `get` that is only decimal arithmetic on its `uses` gets a build warning, `ZN-M111`, with the formula
+    that would run in SQL instead (owner, 2026-12-14: exact decimal arithmetic in the sandbox is the
+    largest measured logic cost, section 2.1). Two checks must agree, since a false hint is worse than a
+    missed one: an allowlist over the syntax tree (only a top-level `export const` of `model()` or
+    `extend()`; one return of the `@znova/sdk/decimal` helpers `add`, `sub`, `mul`, `div`, `round` on
+    one-hop `uses` fields and decimal string literals, a number literal only as the scale; no operator,
+    since in a `get` a decimal is a string and an int a bigint), then the manifest (the computed field and
+    every field read `decimal` or `money` and columns, the printed formula records through the SDK's
+    formula recording and its result scale fits the field as `zn check`'s ZN-E270 requires). Bounded
+    (at most 50 hints per module folder, then one line with how many more; a formula of at most 500
+    characters; depth 32) and advisory only (stderr, no change to the manifest or the exit status).
   - Actions may assign (`order.state = "confirmed"`, `order.set({...})`, `order.lines.add({...})`,
     `ctx.create(...)`): recorded into the write set, applied by the host through the normal write path in
     one transaction (still a proposal; AI-safe; all-or-nothing). Effects: jobs are enqueued inside that

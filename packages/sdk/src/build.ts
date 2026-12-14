@@ -13,10 +13,11 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 
+import { arithmeticWarnings } from "./arithmetic.ts";
 import { readBehaviour } from "./behaviour.ts";
 import { type Bundle, GLUE_PATH } from "./bundle.ts";
 import { keptByDisabled, ownerKey, requireNoDisabledReferences } from "./disabled.ts";
-import { CODES, DefinitionError } from "./errors.ts";
+import { type BuildWarning, CODES, DefinitionError } from "./errors.ts";
 import { type Decisions, EMPTY_LOCK, type Lockfile, own, parseLock, reconcile } from "./lock.ts";
 import { requireDisabledFiles, requireModelFiles } from "./load.ts";
 import { requireMailFiles } from "./mail-files.ts";
@@ -36,6 +37,8 @@ export interface BuildOptions {
   readonly modulePath?: readonly string[];
   /** Limits on each definition; default: `ZN_BUILD_DEFINITION_DEPTH` / `ZN_BUILD_DEFINITION_NODES`, then 64 and 100,000. */
   readonly definitionLimits?: Partial<DefinitionLimits>;
+  /** For tests: another parser script for the check of the module files (`shadow.ts`). */
+  readonly parser?: string;
 }
 
 export interface BuildResult {
@@ -43,7 +46,7 @@ export interface BuildResult {
   readonly lock: Lockfile;
   readonly notes: readonly string[];
   /** Advisory findings (ZN-M111): they change neither the manifest nor the exit status. */
-  readonly warnings: readonly string[];
+  readonly warnings: readonly BuildWarning[];
   readonly manifestPath: string;
   readonly lockPath: string;
   readonly lockChanged: boolean;
@@ -60,7 +63,7 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
     throw new DefinitionError("--rename and --retire change the lockfile and cannot be combined with --frozen", undefined, CODES.badDecision);
   }
   const modulePath = options.modulePath ?? defaultModulePath(dir);
-  const evaluated = await evaluateInSandbox(dir, (reported) => glueOf(dir, reported, modulePath), buildLimits(options.definitionLimits));
+  const evaluated = await evaluateInSandbox(dir, (reported) => glueOf(dir, reported, modulePath), buildLimits(options.definitionLimits), options.parser === undefined ? {} : { parser: options.parser });
   const template = readTemplate(evaluated.template);
   const logic = sameBundle(readLogic(evaluated.logic), evaluated.bundle);
   // The parent is the trust boundary: the files must exist in the real folder, not only in the copy.
@@ -110,7 +113,7 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
   if (logic === undefined) rmSync(logicPath, { recursive: true, force: true });
   else writeFileSync(logicPath, logic.text);
   if (lockChanged) writeFileSync(lockPath, lockText);
-  return { manifest, lock, notes, warnings: evaluated.warnings, manifestPath, lockPath, lockChanged, logicPath: logic === undefined ? undefined : logicPath };
+  return { manifest, lock, notes, warnings: arithmeticWarnings(manifest, evaluated.hints), manifestPath, lockPath, lockChanged, logicPath: logic === undefined ? undefined : logicPath };
 }
 
 function defaultModulePath(dir: string): string[] {

@@ -502,9 +502,11 @@ it. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:le
 private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux): before it starts,
 every `.ts` file of the copy but tests is stripped by Node and read with TypeScript's own parser, in a
 bounded child process (`shadow-parse.ts`), for a `today`, `always` or `never` that is not the SDK's
-(`packages/sdk/src/shadow.ts`, ZN-M092; the same parse also finds a `get` compute that is only arithmetic,
-`arithmetic.ts`, and `zn-build` prints it as the warning ZN-M111 on stderr, the formula that would run in SQL;
-it changes neither the manifest nor the exit status), the Node pin is enforced (version at least `.nvmrc`'s, and a startup probe,
+(`packages/sdk/src/shadow.ts`, ZN-M092; the same parse also finds a `get` compute that is only decimal
+helpers on its `uses`, `arithmetic.ts`, at most 50 per folder; once the manifest is built, the build keeps
+those whose fields are `decimal` or `money` and whose printed formula records and fits the field's scale,
+and `zn-build` prints them as the warning ZN-M111 on stderr, `zn build` passing them through; they change
+neither the manifest nor the exit status), the Node pin is enforced (version at least `.nvmrc`'s, and a startup probe,
 `probe.ts`, under the sandbox's flags must see every route to the result channel refused), and the sandbox's result is
 authenticated with an HMAC, every definition is fixed when it is made (`snapshot.ts`: the build reads a JSON
 snapshot taken then), and inside it the loader's hooks

@@ -134,3 +134,16 @@ export function requireFunction(what: string, name: unknown): asserts name is st
     throw new DefinitionError(`${what} ${JSON.stringify(name)} is not a function name`, "name a function exported by a file in logic/, e.g. confirmOrders");
   }
 }
+
+/**
+ * An advisory finding of the build (ZN-M111 is the first): printed on stderr by `zn-build`
+ * (`cli/build.ts`), never a change to the manifest or the exit status.
+ */
+export interface BuildWarning {
+  readonly code: Code;
+  /** The module file (relative to the module folder) and 1-based line; absent for a note on the whole folder. */
+  readonly file?: string;
+  readonly line?: number;
+  /** Plain words, without the code or the place. */
+  readonly message: string;
+}
