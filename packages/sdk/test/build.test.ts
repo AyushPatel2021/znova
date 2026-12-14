@@ -246,11 +246,18 @@ test("many folders build in dependency order, so a module never reads its depend
       results.map((r) => r.manifest.module.name),
       written,
     );
-    // Folders that do not depend on each other keep the order given.
-    const order = await buildMany({ dirs: [sales, base, contacts], frozen: true });
+    // Folders that do not depend on each other keep the order given; in a diamond each module is written once.
+    const [invoicing, bridge] = (["invoicing", "sales_invoicing"] as const).map((name) => copyExample(name, dir));
+    assert.ok(invoicing !== undefined && bridge !== undefined);
+    const independent = await buildMany({ dirs: [invoicing, sales, contacts, base], frozen: true });
     assert.deepEqual(
-      order.map((r) => r.manifest.module.name),
-      ["base", "contacts", "sales"],
+      independent.map((r) => r.manifest.module.name),
+      ["base", "contacts", "invoicing", "sales"],
+    );
+    const diamond = await buildMany({ dirs: [bridge, invoicing, sales, contacts, base], frozen: true });
+    assert.deepEqual(
+      diamond.map((r) => r.manifest.module.name),
+      ["base", "contacts", "sales", "invoicing", "sales_invoicing"],
     );
   });
 });
@@ -271,5 +278,40 @@ test("a build of many folders refuses a cycle, a folder twice, one module twice 
     // --rename and --retire name one module's keys.
     const decisions = { renames: new Map([["one:a", "one:b"]]), retires: new Set<string>() };
     await assert.rejects(() => buildMany({ dirs: [one, two], decisions }), /ZN-M032: --rename and --retire apply to one module folder; got 2/);
+    // A dependency counts as built on the module path with its lockfile alone.
+    writeFileSync(join(three, "schema.lock.json"), `${JSON.stringify({ format: 1, models: {}, retired_models: [], extensions: [] }, null, 2)}\n`);
+    const built = await buildMany({ dirs: [one, two] });
+    assert.deepEqual(
+      built.map((r) => r.manifest.module.name),
+      ["two", "one"],
+    );
+  });
+});
+
+test("a module built in the run is read from its own folder, never from a copy on the dependent's module path", async () => {
+  await withScratch(async (dir) => {
+    // p1 holds the new base and contacts; p2 holds sales beside stale copies of both.
+    const [base, contacts] = (["base", "contacts"] as const).map((name) => copyExample(name, join(dir, "p1")));
+    const [staleBase, staleContacts, sales] = (["base", "contacts", "sales"] as const).map((name) => copyExample(name, join(dir, "p2")));
+    assert.ok(base !== undefined && contacts !== undefined && staleBase !== undefined && staleContacts !== undefined && sales !== undefined);
+    const model = join(contacts, "models/contact.ts");
+    const anchor = '    website: f.url("Website")';
+    assert.equal(readFileSync(model, "utf8").split(anchor).length, 2);
+    writeFileSync(model, readFileSync(model, "utf8").replace(anchor, `    rank: f.int("Rank").help("Sort rank"),\n${anchor}`));
+    // The stale copy of contacts on the module path of sales differs from what the run writes: refused.
+    await assert.rejects(
+      () => buildMany({ dirs: [sales, contacts, base] }),
+      /ZN-M120: module contacts is built in this run at .*p1\/contacts\/dist\/manifest\.json, but the module path of .*p2\/sales also holds .*p2\/contacts\/dist\/manifest\.json, which differs from it/,
+    );
+    assert.equal(readFileSync(join(sales, "dist/logic.js"), "utf8").includes('"rank"'), false);
+    // Without the copies, sales reads base and contacts from the run's own folders, outside its module path.
+    rmSync(staleBase, { recursive: true, force: true });
+    rmSync(staleContacts, { recursive: true, force: true });
+    const results = await buildMany({ dirs: [sales, contacts, base] });
+    assert.deepEqual(
+      results.map((r) => r.manifest.module.name),
+      ["base", "contacts", "sales"],
+    );
+    assert.match(readFileSync(join(sales, "dist/logic.js"), "utf8"), /"customer":\{"k":"ref","s":\{"credit_limit":\{"k":"decimal"\}\},"a":\[[^\]]*"rank"/);
   });
 });
