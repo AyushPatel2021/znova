@@ -60,6 +60,18 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   batch fits in memory and finishes inside one usage window. Design-heavy work runs
   on the `rust-builder` / `ts-builder` agents (Opus); mechanical work (docs sync, renames, test fill-in)
   on `docs-sync` or a Sonnet agent. Reviews use the read-only `reviewer` agent.
+- **Whole-system reviews, on a schedule** (owner, 2026-12-14). Building without looking back piles up blind
+  spots, so the lead reviews the whole system with several agents (one per area: SQL and engine, server and
+  auth, runtime and jobs, TypeScript SDK, CI, docs and security) at least every two weeks and after every 15
+  merged PRs, whichever comes first, before new builders start. Two kinds, in turns. A read-only code review
+  (no builds) finds structure, design, security and drift from these rules and ranks what to fix. A measured
+  review runs what the first one only guessed: the bench gate, statement counts, a large scratch database,
+  clippy and tests over everything (drop the scratch database after). Reading alone never justifies a speed
+  change: a speed finding stays a guess until measured numbers or the PR's own before and after show it. Each
+  agent reports at most 12 findings in under 5,000 characters (file:line, fix, gain, effort, verified or
+  guess); the lead checks the top findings itself before queuing them, files the reports in the private notes,
+  puts the P1 items in `docs/status.md` Next, and re-checks the previous review's open items first. The log of
+  reviews and the next due date: `docs/status.md`, "System reviews".
 
 ## Non-negotiable
 

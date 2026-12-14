@@ -596,3 +596,12 @@ Commit and push it whenever a report or handoff changes.
   required, no force push, linear history), the licence (PolyForm Strict 1.0.0), private vulnerability
   reporting, secret scanning with push protection, and approval before workflows run for outside contributors.
 - Crates stay unpublished (`publish = false`); decide per crate when a release is planned.
+
+## System reviews
+
+Schedule and rules: CLAUDE.md, "Whole-system reviews". The lead adds one row per review and sets the next due
+date. Reports are kept in the private notes; this table is the public log.
+
+| Date | Kind | Areas | Result |
+|---|---|---|---|
+| 2026-12-14 | read-only code review, five agents | SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and docs | about 55 findings ranked P1 to P3, P1 queued. Next due by 2026-12-28, kind: measured (benches, statement counts, a 1 million row backfill in the scratch database) |
