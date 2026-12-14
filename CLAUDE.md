@@ -72,6 +72,14 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   guess); the lead checks the top findings itself before queuing them, files the reports in the private notes,
   puts the P1 items in `docs/status.md` Next, and re-checks the previous review's open items first. The log of
   reviews and the next due date: `docs/status.md`, "System reviews".
+- **Routines** (owner, 2026-12-14): besides reviews, the lead keeps these going and logs each in `docs/status.md`
+  "Routines": dependency and advisory scan daily (CI schedule) and an action and crate update pass weekly inside
+  the 7-day cooldown; the upgrade test (previous release to current, with data, a second run changes nothing) on
+  every PR that touches manifests, migrations or install; a security review by the strongest model monthly and
+  before the first real customer; VM housekeeping weekly (disk, scratch databases, worktrees, stale branches);
+  the autopilot usage report weekly; a lesson that repeats becomes a gate in `tools/guard.sh` or
+  `tools/check_repo.py`; a restore drill quarterly and before the first customer; owner questions open over 7
+  days and PRs open over 3 days are raised weekly.
 
 ## Non-negotiable
 

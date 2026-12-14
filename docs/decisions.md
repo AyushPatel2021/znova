@@ -3037,6 +3037,10 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   guess; measured reviews turn guesses into numbers but cost compile time and database space and miss design
   issues. So the two alternate, and a speed change needs numbers either way. The two numbers (two weeks, 15 PRs)
   are defaults the owner can change. How it runs: CLAUDE.md, "Agents work as one team".
+- **Recurring routines beyond reviews** (owner, 2026-12-14): advisories, upgrades, security, housekeeping, usage
+  and restore are checked on a timer, not when someone remembers, because a gate that runs only on pull requests
+  never sees a dependency that became vulnerable after it merged or a backup that stopped restoring. The list and
+  the cadence are in CLAUDE.md "Routines"; the log is `docs/status.md` "Routines".
 
 ## 10. Dependencies and supply chain
 
