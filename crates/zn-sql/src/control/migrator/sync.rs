@@ -5,7 +5,7 @@
 //! target it finished (a SHA-256 the install executor computes and this crate never looks into) and
 //! when. The executor finds the tenants whose row holds the current key in one statement for up to
 //! [`SYNC_PAGE`] tenants, deletes the others' rows before it touches any of them, and writes a row
-//! only after a tenant's data half finished, so a tenant a run stopped part way, held or never
+//! only after a tenant's data half finished (for all of a run's finished tenants at once), so a tenant a run stopped part way, held or never
 //! reached has no row and runs again. A control table like `zn_schema_release`: no row-level
 //! security, `REVOKE ALL FROM PUBLIC`, read and written by the owner only, never by the
 //! application role; it holds tenant ids and keys, never row data.
@@ -21,8 +21,8 @@ use crate::query::{TenantId, Value};
 
 /// `zn_tenant_sync (tenant_id, sync_sha256, synced_at)`: the target each tenant last finished.
 pub const SYNC_TABLE: &str = "zn_tenant_sync";
-/// The most tenants one statement of [`Migrator::synced_among`] or [`Migrator::forget_synced`] names;
-/// more are sent a page at a time, never refused.
+/// The most tenants one statement of [`Migrator::synced_among`], [`Migrator::forget_synced`] or
+/// [`Migrator::mark_synced`] names; more are sent a page at a time, never refused.
 pub const SYNC_PAGE: usize = 10_000;
 
 /// The tenants among `$2` (a JSON array of ids) whose row holds key `$1`.
@@ -32,9 +32,10 @@ const SYNCED_AMONG: &str = "SELECT \"tenant_id\" FROM \"zn_tenant_sync\" \
 /// Deletes the rows of the tenants among `$1` (a JSON array of ids).
 const FORGET: &str = "DELETE FROM \"zn_tenant_sync\" \
      WHERE \"tenant_id\" IN (SELECT jsonb_array_elements_text($1::jsonb)::int8)";
-/// Records that tenant `$1` finished the target of key `$2`.
+/// Records that the tenants among `$1` (a JSON array of ids) finished the target of key `$2`.
 const MARK: &str = "INSERT INTO \"zn_tenant_sync\" (\"tenant_id\", \"sync_sha256\") \
-     VALUES ($1::int8, $2::text) ON CONFLICT (\"tenant_id\") \
+     SELECT DISTINCT jsonb_array_elements_text($1::jsonb)::int8, $2::text \
+     ON CONFLICT (\"tenant_id\") \
      DO UPDATE SET \"sync_sha256\" = EXCLUDED.\"sync_sha256\", \"synced_at\" = now()";
 
 /// The op creating `zn_tenant_sync`, owner only. The install executor's framework migration list
@@ -117,13 +118,17 @@ impl Migrator {
         Ok(())
     }
 
-    /// Records that `tenant` finished the target of key `key`, replacing its earlier row.
+    /// Records that `tenants` finished the target of key `key`, replacing their earlier rows: one
+    /// statement per [`SYNC_PAGE`] tenants, none for no tenant.
     ///
     /// # Errors
     /// `ZN-S321`.
-    pub async fn mark_synced(&self, tenant: TenantId, key: &str) -> Result<(), DbError> {
-        let params = vec![Value::Int(tenant.0), Value::Text(key.to_owned())];
-        execute(&self.client, &stmt(MARK, params)).await.map(drop)
+    pub async fn mark_synced(&self, tenants: &[TenantId], key: &str) -> Result<(), DbError> {
+        for page in tenants.chunks(SYNC_PAGE) {
+            let params = vec![ids(page), Value::Text(key.to_owned())];
+            execute(&self.client, &stmt(MARK, params)).await?;
+        }
+        Ok(())
     }
 }
 

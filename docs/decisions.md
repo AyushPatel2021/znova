@@ -2055,6 +2055,39 @@ only wake a worker sooner.
       learns its ids from that keyset read, so using it adds a statement; merging the two needs
       zn-logic to build a batch from rows already read, a change to its public surface left for
       later (one statement less per page).
+  - **Tenants already up to date** (2026-12-15, R2): a run skips a tenant whose row in the control
+    table `zn_tenant_sync` (`zn_sql::control::sync_table`) holds the run's key: the SHA-256
+    (`zn_install::sync::key`) of the code (zn-install's version and `zn_install::sync::SYNC_VERSION`,
+    raised whenever the data half changes what it writes for the same target), whether demo files
+    load, the framework's sweep schedule, every target module's manifest SHA-256 (its logic SHA-256
+    inside) and the text of every shipped file the run loads. Under the migration lock it finds those
+    tenants in one statement (`Migrator::synced_among`, 10,000 tenant ids per statement), reads holds
+    only for the others (a held tenant never has a row), deletes the others' rows in one statement
+    before it touches any of them (`forget_synced`), and records the tenants it moved in full in one
+    statement at the end, also when a later tenant stops the run (`mark_synced`). So a run that
+    stopped part way (step cursors left), a held tenant, a new tenant, a module added or removed, and
+    a changed manifest, bundle, shipped file or code never match; a record lost to a crash only moves
+    that tenant again. The run's holds (`Outcome::holds`) replace the server's start and `zn tenant
+    create` reading them again, and the logic runtime is built only when a tenant moves, so a run
+    with nothing to do sends 7 statements whatever the number of tenants (measured with
+    `crates/zn-install/examples/start_tenants.rs`, 1,000 tenants: 22,006 statements and about 5 s
+    before, 7 statements and 21 ms after; a run that moves every tenant sends 3 more than before).
+    Reason: the table is owner only (no row-level security, no grant to the application role, tenant
+    ids and keys only, like `zn_schema_release`) and read and written on the executor's owner
+    connection, which rule 19 allows. The other option, a cross-tenant definer over `zn_module`,
+    `zn_module_step` and `zn_tenant_hold` (7.1), would add a function to the reviewed set and still
+    could not tell a changed shipped file, which no tenant row records. An unchanged shipped file
+    writes nothing (a key loaded before changes only where its shipped value changed), so skipping a
+    tenant changes no data. Tests: `crates/zn-install/tests/skip.rs` and the shipped-data tests.
+  - **The data half's engine pool** (2026-12-15, RT-8): one engine thread and runtimes for two
+    tenants (`install_pool`), since the data half moves one tenant at a time and makes one compute
+    call at a time, instead of the server's one thread per core; the bundles' checks (compile and
+    trial load) run on a blocking thread, off the async one. Measured at 1,000 tenants on a 2-core
+    VM: at most 6 threads before, 5 for a run that moves every tenant, 4 for one with nothing to do
+    (peak memory 9.1 MB and 8.4 MB with the fixture's small bundle); each engine thread reserves an
+    8 MiB stack, so a 64-core server saves 63 of them. The migration lock is still held through the
+    data half: releasing it after the schema half would let two runs move the same tenant at once
+    and race on its finished target, which nothing here provides for.
   - Codes `ZN-M070`-`ZN-M091`, `ZN-M110`, `ZN-M112`.
 - **Shipped data** (2026-11-22, agreed between module `base` and the install executor). A module ships
   records in `data/*.json` (and `demo/*.json`, installed only with `--demo`) in the format of

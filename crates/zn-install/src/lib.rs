@@ -306,8 +306,10 @@ impl Executor {
     }
 
     /// Moves `todo` to the target one tenant after another. Their finished targets are forgotten
-    /// first, so a tenant this run stops part way, or holds, is never skipped by a later run; each
-    /// tenant moved in full is recorded with `key`. `holds` are the holds among `todo` before.
+    /// first, so a tenant this run stops part way, or holds, is never skipped by a later run; the
+    /// tenants moved in full are recorded with `key` in one statement at the end, also when a later
+    /// tenant stops the run (a record lost to a crash only moves that tenant again). `holds` are the
+    /// holds among `todo` before.
     async fn move_tenants(
         &self,
         m: &Migrator,
@@ -326,6 +328,23 @@ impl Executor {
             held: Vec::new(),
             holds: Vec::new(),
         };
+        let walked = self.walk(context, todo, &mut before, &mut moved).await;
+        let done: Vec<TenantId> = moved.reports.iter().map(|r| r.tenant).collect();
+        let marked = m.mark_synced(&done, key).await;
+        walked?;
+        marked.map_err(InstallError::db("recording the tenants' finished target"))?;
+        moved.holds = todo.iter().filter_map(|t| before.remove(t)).collect();
+        Ok(moved)
+    }
+
+    /// The walk of [`Executor::move_tenants`]: each tenant's data half, then its release or its hold.
+    async fn walk(
+        &self,
+        context: &tenant::Context<'_>,
+        todo: &[TenantId],
+        before: &mut HashMap<TenantId, Hold>,
+        moved: &mut Moved,
+    ) -> Result<(), InstallError> {
         for &tenant in todo {
             // Boxed: the data steps' future is large, and the executor's future stays small.
             match Box::pin(tenant::sync(context, tenant)).await {
@@ -344,9 +363,6 @@ impl Executor {
                         tracing::info!(tenant = tenant.0, "tenant released");
                     }
                     before.remove(&tenant);
-                    m.mark_synced(tenant, key)
-                        .await
-                        .map_err(InstallError::db("recording the tenant's finished target"))?;
                     moved.reports.push(report);
                 }
                 Err(e) if hold::holds(&e) => {
@@ -358,8 +374,7 @@ impl Executor {
                 Err(e) => return Err(e),
             }
         }
-        moved.holds = todo.iter().filter_map(|t| before.remove(t)).collect();
-        Ok(moved)
+        Ok(())
     }
 
     /// The installed state (the newest schema release; empty on a fresh database) and whether the

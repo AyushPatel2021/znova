@@ -5,6 +5,7 @@
 //! ```text
 //! cargo run -p zn-install --release --example start_tenants -j 2 -- setup 1000
 //! cargo run -p zn-install --release --example start_tenants -j 2 -- run
+//! cargo run -p zn-install --release --example start_tenants -j 2 -- forget
 //! cargo run -p zn-install --release --example start_tenants -j 2 -- drop
 //! ```
 //!
@@ -13,7 +14,9 @@
 //! to `<tenants>` to it. `run` runs the same target again for those tenants (`ZN_BENCH_TENANTS`,
 //! 1,000 by default) and reports its wall time, the statements and round trips it sent, the
 //! process's threads before the run and at most during it (sampled every 2 ms), and its peak memory
-//! (`VmHWM`). Run each measurement in its own process. `drop` removes the database.
+//! (`VmHWM`). `forget` deletes every tenant's finished target, so the next `run` moves them all
+//! again (the walk a start made before tenants were skipped). Run each measurement in its own
+//! process. `drop` removes the database.
 #![allow(clippy::print_stdout, reason = "a benchmark reports on stdout")]
 
 #[path = "../tests/common/mod.rs"]
@@ -160,6 +163,13 @@ async fn run(server: &Server, n: u64) -> Result {
     Ok(())
 }
 
+async fn forget(server: &Server, n: u64) -> Result {
+    let m = Migrator::connect(&server.url(&server.owner, &server.db), 2000).await?;
+    m.forget_synced(&tenants(n)?).await?;
+    println!("forgot the finished targets of {n} tenants");
+    Ok(())
+}
+
 async fn drop_database(server: &Server) -> Result {
     let admin = Admin::connect(&server.url(&server.owner, "postgres")).await?;
     let name = Ident::new(&server.db)?;
@@ -189,7 +199,8 @@ async fn main() -> Result {
     {
         ["setup", n] => setup(&server, n.parse()?).await,
         ["run"] => run(&server, bench_tenants()).await,
+        ["forget"] => forget(&server, bench_tenants()).await,
         ["drop"] => drop_database(&server).await,
-        _ => Err("usage: setup <tenants> | run | drop".into()),
+        _ => Err("usage: setup <tenants> | run | forget | drop".into()),
     }
 }

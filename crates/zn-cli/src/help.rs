@@ -128,7 +128,8 @@ tenant through the install executor (the same library the server's start uses):
                       waits that plus the page's compute and write, so pages near 10000 rows
                       can make it answer 409 after ZN_DB_LOCK_TIMEOUT_MS (2000)
 Prints the release recorded, the steps run and what each tenant's data steps did (with its recompute
-pages: how many, the longest page and compute call, and the lock retries).
+pages: how many, the longest page and compute call, and the lock retries), and how many tenants were
+already up to date and skipped (their last finished target is this one).
 ";
 
 pub const SERVE: &str = "\
