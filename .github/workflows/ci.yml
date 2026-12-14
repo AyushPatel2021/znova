@@ -51,9 +51,13 @@ jobs:
             # a pipe: grep -q closing early would SIGPIPE the writer and flip the result on a large change.
             git diff --no-renames --name-only "$BASE...$HEAD" > "$f"
             cat "$f"
-            # An empty list runs everything. docs/error-codes.md is compiled in, so it counts as code.
-            if [ -s "$f" ] && ! grep -qvE '^(docs/|[^/]*\.md$)' "$f" \
-               && ! grep -qxF 'docs/error-codes.md' "$f"; then
+            # An empty list runs everything. docs/error-codes.md is compiled in, so it counts as code. Only
+            # grep's exit code exactly 1 (no match) counts: 2 is an error and must not skip the code jobs.
+            set +e
+            grep -qvE '^(docs/|[^/]*\.md$)' "$f"; a=$?
+            grep -qxF 'docs/error-codes.md' "$f"; b=$?
+            set -e
+            if [ -s "$f" ] && [ "$a" -eq 1 ] && [ "$b" -eq 1 ]; then
               code=false
             fi
           fi

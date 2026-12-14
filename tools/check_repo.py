@@ -811,10 +811,13 @@ def check_semaphores(files: list[str], cwd: Path, allowed: dict[str, str] | None
 # with `handoff`. A path that starts with `~` or `/home/` or `/Users/` is always a path. The patterns are
 # written with `[/]` so this file does not match itself.
 PRIVATE_NOTES = re.compile(r"(?<![\w.\-])notes[/](?P<rest>[\w.\-/]+)")
-PRIVATE_PROSE = re.compile(r"\b(?:release|patch|speaker|meeting|lecture|study) notes[/]", re.I)
+PRIVATE_HANDOFF = re.compile(r"(?<![\w.\-])notes[/]handoff\b")
+PRIVATE_PROSE = re.compile(r"\brelease notes[/](?=\w+(?!\S*\.\w))", re.I)
 
 
 def private_path_in(line: str) -> bool:
+    if PRIVATE_HANDOFF.search(line):  # the handoff folder is a path whatever precedes it
+        return True
     line = PRIVATE_PROSE.sub("prose ", line)
     for m in PRIVATE_NOTES.finditer(line):
         rest = m.group("rest")
@@ -857,10 +860,11 @@ def private_paths_self_test() -> None:
     for line in (f"see {folder}handoff/audit.md", f"`{folder}handoff/`", f'"{folder}plan.md"', f"(./{folder}x.json)",
                  f"/home/u/znova/{folder}handoff/a.md", f"{folder}handoff", f"{folder}reviews/2026-12.md",
                  f"{folder}plan", f"{folder}audit.py", f"~/Projects/x/{folder}plan.md", f"~/Projects/x/{folder}plan",
-                 f"/Users/u/x/{folder}a", f"see {folder}plan.md for it", f"a/b/{folder}handoff/x"):
+                 f"/Users/u/x/{folder}a", f"see {folder}plan.md for it", f"a/b/{folder}handoff/x", f"release {folder}handoff/x.md", f"patch {folder}handoff",
+                 f"meeting {folder}plan.md", f"the study {folder}handoff/a.md", f"release {folder}plan.md"):
         assert private_paths(line) == [1], line
     for line in ('"/values/notes/0"', "rule('/values/notes/2/text', '/values/notes/0')", "/notes/", "/notes/\n",
-                 "a_notes/b.md", "the notes/ folder", "release notes/changelog.md", "Release notes/changelog",
+                 "a_notes/b.md", "the notes/ folder", "release notes/changelog", "Release notes/changelog",
                  '{"values": {"notes": [1]}}', "/values/notes/title", "/values/notes/2/", "notes/"):
         assert private_paths(line) == [], line
     assert private_paths("ok\n" + folder + "handoff/x\nok") == [2]
