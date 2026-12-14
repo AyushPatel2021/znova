@@ -281,6 +281,10 @@
           "roles": [
             "sales:user"
           ],
+          "reads": [
+            "quoted_on",
+            "total"
+          ],
           "when": [
             "state",
             "=",
@@ -594,7 +598,7 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "dd438c32c2927f3cc77142189013f4145fe75898f87f3470f19243d3fc911ade",
+    "sha256": "91a7f37aaebfb29ea8d2617fda2e3ca095374841d247dfdc59415a7745eaf7f6",
     "exports": [
       "expireQuotations",
       "sales$order$action$cancel",
@@ -629,11 +633,11 @@
       },
       {
         "path": "models/order_line.ts",
-        "line": 1226
+        "line": 1227
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 1255
+        "line": 1256
       }
     ]
   }

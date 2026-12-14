@@ -103,6 +103,7 @@ export const Order = model("sales:order", {
       records: "one",
       roles: ["user"],
       when: (o) => o.state.is("draft"),
+      uses: (o) => [o.quoted_on, o.total],
       sends: ["quote_sent"],
       run(order, ctx) {
         ctx.after.mail("sales:quote_sent", order, { key: `quote:${order.id}:${order.quoted_on}:${order.total}` });
