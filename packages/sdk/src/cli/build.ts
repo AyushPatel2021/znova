@@ -4,7 +4,7 @@ import { relative } from "node:path";
 import process from "node:process";
 
 import { build } from "../build.ts";
-import { DefinitionError } from "../errors.ts";
+import { type BuildWarning, DefinitionError } from "../errors.ts";
 import type { Decisions } from "../lock.ts";
 
 export const HELP = `usage: zn-build <module-dir> [--rename OLD=NEW]... [--retire KEY]... [--frozen] [--module-path DIR]...
@@ -33,6 +33,12 @@ bundle's SHA-256, its exports and the line each source file starts on.
 Each definition may nest at most ZN_BUILD_DEFINITION_DEPTH objects and arrays deep (default 64, at
 most 1000) and hold at most ZN_BUILD_DEFINITION_NODES values (default 100000, a shared object counted
 each time it is used); more is refused (ZN-M036).
+
+A get compute in an exported model() or extend() whose body is only add, sub, mul, div or round of
+@znova/sdk/decimal on decimal or money fields of its uses (and decimal string literals) prints a warning
+on stderr (ZN-M111) with the formula that would run in SQL instead, when that formula records and its
+scale fits the field; at most 50 per module folder, then one line with how many more. Warnings change
+neither the manifest nor the exit status.
 
 A name that disappears alone is retired. A name that disappears while another appears in the same
 model fails the build until --rename or --retire says which.
@@ -92,15 +98,17 @@ function renameKeys(spec: string): [string, string] {
   return [oldKey, newKey];
 }
 
-export async function main(argv: readonly string[]): Promise<number> {
+/** The CLI; `bounds` is for tests (another parser script for the check of the module files, `shadow.ts`). */
+export async function main(argv: readonly string[], bounds: { readonly parser?: string } = {}): Promise<number> {
   try {
     const args = parseArgs(argv);
     if (args === undefined) {
       process.stdout.write(HELP);
       return 0;
     }
-    const result = await build({ dir: args.dir, decisions: args.decisions, frozen: args.frozen, ...(args.modulePath === undefined ? {} : { modulePath: args.modulePath }) });
+    const result = await build({ dir: args.dir, decisions: args.decisions, frozen: args.frozen, ...(args.modulePath === undefined ? {} : { modulePath: args.modulePath }), ...bounds });
     for (const note of result.notes) process.stdout.write(`${note}\n`);
+    for (const warning of result.warnings) process.stderr.write(`zn-build: ${warningText(warning)}\n`);
     const shown = (path: string): string => relative(process.cwd(), path);
     const written = [result.manifestPath, ...(result.logicPath === undefined ? [] : [result.logicPath]), ...(result.lockChanged ? [result.lockPath] : [])];
     process.stdout.write(`wrote ${written.map(shown).join(", ")}\n`);
@@ -109,4 +117,10 @@ export async function main(argv: readonly string[]): Promise<number> {
     process.stderr.write(`zn-build: ${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   }
+}
+
+/** A warning as one line: `ZN-M111: models/item.ts:12 warning: ...`, or without the place for a note on the folder. */
+export function warningText(warning: BuildWarning): string {
+  const place = warning.file === undefined ? "" : `${warning.file}${warning.line === undefined ? "" : `:${warning.line}`} `;
+  return `${warning.code}: ${place}warning: ${warning.message}`;
 }

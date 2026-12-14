@@ -18,6 +18,7 @@ import { dirname, join } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import type { HintList } from "./arithmetic.ts";
 import { type Bundle, bundleLogic } from "./bundle.ts";
 import { copyDefinitions, removeCopy } from "./copy.ts";
 import { disabledNames, disabledOf } from "./disabled.ts";
@@ -108,6 +109,8 @@ export interface SandboxResult {
 export interface Evaluated extends SandboxResult {
   /** Built here from the copy's `logic/`, so the text written never comes from module code. */
   readonly bundle: Bundle | undefined;
+  /** The ZN-M111 hints of the check of the module files (`arithmetic.ts`): advisory, the build confirms them against the manifest. */
+  readonly hints: HintList;
 }
 
 /**
@@ -117,20 +120,26 @@ export interface Evaluated extends SandboxResult {
  * the logic bundle rebuilt here from the same private copy, less the logic files the reported
  * `module.disabled` lists. Bundling is pure (file reads and Node's type
  * stripper), so the two must agree; the build writes this process's text and takes only the exports
- * from the sandbox, which evaluated it. `limits` bound each definition (`snapshot.ts`).
+ * from the sandbox, which evaluated it. `limits` bound each definition (`snapshot.ts`); `bounds` is for
+ * tests (another parser script for the check, `shadow.ts`).
  */
-export async function evaluateInSandbox(dir: string, glueOf: (reported: SandboxResult) => string = () => "", limits: DefinitionLimits = buildLimits()): Promise<Evaluated> {
+export async function evaluateInSandbox(
+  dir: string,
+  glueOf: (reported: SandboxResult) => string = () => "",
+  limits: DefinitionLimits = buildLimits(),
+  bounds: { readonly parser?: string } = {},
+): Promise<Evaluated> {
   const prlimit = prlimitPath();
   await requireSandboxedNode();
   const copy = copyDefinitions(dir);
   try {
     // Every file the sandbox may load, read with TypeScript's parser before any module code runs
     // (ZN-M092); the sandbox loads only these bytes (their hashes travel with the request).
-    const checked = await checkModuleFiles(copy);
+    const checked = await checkModuleFiles(copy, bounds);
     const reported = await run(prlimit, copy, dir, checked, limits);
     const disabled = disabledOf(reported.template);
     const bundle = bundleLogic(copy, disabledNames(disabled, "logic"), { glue: glueOf(reported), disabledModels: disabledNames(disabled, "models") });
-    return { ...reported, bundle };
+    return { ...reported, bundle, hints: checked.hints };
   } finally {
     removeCopy(copy);
   }

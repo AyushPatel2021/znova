@@ -176,8 +176,13 @@ impl Formula {
     /// `sub` and an exact `mul` unknown. An exact `mul` anywhere in the formula whose scale passes
     /// [`MAX_SCALE`] makes the whole formula unknown, even under a cut: every intermediate value
     /// then has at most 255 decimals, far inside what Rust, JavaScript and Postgres compute exactly,
-    /// so the three can never differ. A malformed node (wrong arguments, a scale past
+    /// so the three evaluators can never differ. A malformed node (wrong arguments, a scale past
     /// [`MAX_SCALE`]) is unknown too: `zn check` reports it on its own.
+    ///
+    /// This rule has one copy outside Rust: `resultScale` in `packages/sdk/src/arithmetic.ts`, which
+    /// keeps the build's ZN-M111 hint to formulas this check accepts. Change both together;
+    /// `packages/sdk/test/arithmetic.test.ts` runs the copy over every case of
+    /// `spec/vectors/formula.json`.
     #[must_use]
     pub fn scale(&self, input: &mut dyn FnMut(&str) -> ResultScale) -> ResultScale {
         self.scale_at("", input).unwrap_or(ResultScale::Unknown)
