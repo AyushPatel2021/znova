@@ -10,8 +10,9 @@
 //! locks its rows as it reads them (`FOR NO KEY UPDATE`, in id order like a write's wave) and holds
 //! them until it commits, so an edit of one of them between the read and the write waits for the
 //! page and is never overwritten with a value computed from what it replaced; an edit already in
-//! flight is waited for (at most the install pool's `lock_timeout`, then the page is tried again)
-//! and its committed values are what the page computes from. Rows a page reads through a path (a
+//! flight is waited for (at most [`crate::PageLock`], below the request writers' lock wait, then
+//! the page rolls back, releasing its rows, and is tried again) and its committed values are what
+//! the page computes from. Rows a page reads through a path (a
 //! `ref`, `children`) are not locked: an edit of one recomputes its dependents on the write path,
 //! whose write of a locked row waits for the page and lands after it (docs/decisions.md section 5
 //! "Recompute pages"). [`crate::PageRows`] sets the page size. Computes

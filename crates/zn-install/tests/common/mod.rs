@@ -51,7 +51,7 @@ function times(batch, factor) {
     const p = cents(price[i]);
     if (p === null || !present(valid, i)) { total.push(null); continue; }
     if (price[i] === "13.00") throw new Error("unlucky price");
-    if (price[i] === "99.99") for (;;) {} // runs into the call's CPU deadline
+    if (price[i] === "99.99") for (;;) {} // runs into the call's deadline
     total.push(text(p * qty[i] * factor));
   }
   return { cols: { total } };

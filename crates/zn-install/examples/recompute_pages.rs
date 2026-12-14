@@ -20,6 +20,16 @@
 //! would, and report how long their edits waited. Run each configuration in its own process: the peak
 //! memory reported is the process's (`VmHWM`). `drop` removes the database.
 //!
+//! The run reports the executor's own page numbers (`zn_install::Paging`): pages committed, the
+//! longest page transaction (open to commit), the longest compute call of one page, and the page
+//! tries retried after a lock wait. Commits and WAL are read around a run from outside, since
+//! zn-sql's admin connection returns no rows (the benchmark's numbers in decisions came this way):
+//!
+//! ```text
+//! select xact_commit, pg_current_wal_lsn() from pg_stat_database where datname = 'scratch_recompute';
+//! select pg_wal_lsn_diff('<lsn after>', '<lsn before>');
+//! ```
+//!
 //! The run stops itself when the machine's available memory falls under 2.5 GiB.
 #![allow(clippy::print_stdout, reason = "a benchmark reports on stdout")]
 
@@ -31,7 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{LOGIC, ModulePath, Result, Shop, T1, app_role};
-use zn_install::{Executor, Options, PageRows};
+use zn_install::{Executor, Options, PageRows, Paging};
 use zn_sql::admin::Admin;
 use zn_sql::control::Migrator;
 use zn_sql::query::{Cond, TableRef, Update, Value};
@@ -259,6 +269,16 @@ async fn run(server: &Server, page: PageRows, mode: &str, writers: u64) -> Resul
     guard.await?;
     let outcome = outcome?;
     let recomputed: u64 = outcome.tenants.iter().map(|t| t.recomputed).sum();
+    let paging = outcome
+        .tenants
+        .iter()
+        .map(|t| t.paging)
+        .fold(Paging::default(), |all, t| Paging {
+            pages: all.pages + t.pages,
+            longest_page: all.longest_page.max(t.longest_page),
+            longest_compute: all.longest_compute.max(t.longest_compute),
+            lock_retries: all.lock_retries + t.lock_retries,
+        });
     edits.waits.sort();
     let pick = |q: usize| {
         edits
@@ -268,11 +288,15 @@ async fn run(server: &Server, page: PageRows, mode: &str, writers: u64) -> Resul
     };
     println!(
         "page={} mode={mode} rows={rows} wall_ms={} recomputed={recomputed} pages={} \
+         longest_page_ms={} longest_compute_ms={} lock_retries={} \
          peak_rss_kib={} edits={} edit_p50_us={} edit_p99_us={} edit_max_us={} \
          edit_lock_timeouts={} edit_errors={}",
         page.get(),
         wall.as_millis(),
-        rows.div_ceil(u64::from(page.get().get())),
+        paging.pages,
+        paging.longest_page.as_millis(),
+        paging.longest_compute.as_millis(),
+        paging.lock_retries,
         status_kib("/proc/self/status", "VmHWM:"),
         edits.waits.len(),
         pick(50),

@@ -335,7 +335,8 @@ async fn a_compute_reading_a_recomputed_field_runs_after_it() -> Result {
 
 #[tokio::test]
 async fn a_page_past_the_logic_deadline_stops_the_run_and_a_rerun_resumes_there() -> Result {
-    // A compute gets the runtime's CPU deadline per call (`zn_runtime::Limits::cpu`, 1 s), one call
+    // A compute gets the runtime's deadline per call (`zn_runtime::Limits::cpu`, 1 s of wall time
+    // on the engine thread, the batch's conversion included), one call
     // per page: a page whose call runs past it fails the run with ZN-M081 (logic.timeout), is not
     // tried again (only lost deadlocks and busy locks are) and holds no tenant; the pages before it
     // stay, and the tenants after it are not moved this run.
