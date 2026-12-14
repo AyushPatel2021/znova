@@ -446,8 +446,10 @@ zn check [dir...] [--json]                      engine checks plus the bundle lo
 zn test [dir] [--json]                          model, lib and logic tests in QuickJS against the
                                                 built bundle
 zn plan [--json]                                schema plan of ZN_MODULE_PATH, risk levels, SHA-256
-zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev]
-                                                framework migrations, then install or upgrade
+zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
+                                                framework migrations, then install or upgrade;
+                                                --page-rows: rows per recompute page, 1 to
+                                                10000 (ZN_INSTALL_PAGE_ROWS, 500; ZN-M110)
 zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
          [--company-values JSON] [--role R]     tenant, host, modules, company, first administrator
                                                 and a sign-in token (installed release only)

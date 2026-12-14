@@ -77,8 +77,8 @@ pub struct Options {
     /// `ZN-M085`), except one that only lowers versions, which is an older release starting during a
     /// rolling deploy: it plans and applies nothing.
     pub downgrade: bool,
-    /// Rows per recompute page.
-    pub page_rows: NonZeroU32,
+    /// Rows per recompute page ([`PageRows`]: `ZN_INSTALL_PAGE_ROWS`, `zn migrate --page-rows`).
+    pub page_rows: PageRows,
     pub retry: Retry,
     /// Load each module's `demo/` records as well as its `data/` ones (`--demo`). Demo records once
     /// loaded stay; a run without the flag neither updates nor retires them.
@@ -92,7 +92,7 @@ impl Default for Options {
             approved: None,
             contract: false,
             downgrade: false,
-            page_rows: NonZeroU32::MIN.saturating_add(499),
+            page_rows: PageRows::DEFAULT,
             retry: Retry::DEFAULT,
             demo: false,
         }
@@ -240,7 +240,7 @@ impl Executor {
                 target,
                 files: &files,
                 demo: options.demo,
-                rows: options.page_rows,
+                rows: options.page_rows.get(),
                 retry: options.retry,
             };
             for &tenant in tenants {
@@ -359,3 +359,81 @@ async fn runtime(
     .map_err(|e| InstallError::Record(format!("compiling the logic bundles: {e}")))?;
     Ok(built?)
 }
+
+/// Rows per recompute page (docs/decisions.md section 5 "Recompute pages"): the operator setting
+/// `ZN_INSTALL_PAGE_ROWS`, which `zn migrate --page-rows` overrides for one run. A page is one
+/// transaction that reads its rows, calls the compute once on all of them and writes what changed, so
+/// the page size trades commits (one per page) against how long each page holds its rows locked and
+/// how much one compute call must do within its CPU deadline (`zn_runtime::Limits::cpu`, 1 s).
+///
+/// Only [`PageRows::new`], [`PageRows::parse`] and [`PageRows::DEFAULT`] make one, so a value out of
+/// range never reaches the executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PageRows(NonZeroU32);
+
+impl PageRows {
+    /// The environment variable that sets it.
+    pub const VAR: &'static str = "ZN_INSTALL_PAGE_ROWS";
+    /// The fewest rows per page: one row per transaction, the slowest and the gentlest.
+    pub const MIN: u32 = 1;
+    /// The most rows per page: what one read of the page may ask for (`zn_sql::render::MAX_LIMIT`).
+    pub const MAX: u32 = zn_sql::render::MAX_LIMIT;
+    /// The default, chosen by the benchmark in docs/decisions.md section 5 "Recompute pages".
+    pub const DEFAULT: Self = Self(NonZeroU32::MIN.saturating_add(DEFAULT_PAGE_ROWS - 1));
+
+    /// `rows` per page.
+    ///
+    /// # Errors
+    /// `ZN-M110` when `rows` is not from [`PageRows::MIN`] to [`PageRows::MAX`].
+    pub fn new(rows: u64) -> Result<Self, InstallError> {
+        u32::try_from(rows)
+            .ok()
+            .filter(|r| (Self::MIN..=Self::MAX).contains(r))
+            .and_then(NonZeroU32::new)
+            .map(Self)
+            .ok_or_else(|| InstallError::PageRows {
+                given: rows.to_string(),
+            })
+    }
+
+    /// The setting as written in the environment or on the command line: decimal digits only.
+    ///
+    /// # Errors
+    /// `ZN-M110` when `text` is not a whole number from [`PageRows::MIN`] to [`PageRows::MAX`].
+    pub fn parse(text: &str) -> Result<Self, InstallError> {
+        let refused = || InstallError::PageRows {
+            given: text.chars().take(32).collect(),
+        };
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(refused());
+        }
+        text.parse::<u64>()
+            .map_err(|_| refused())
+            .and_then(Self::new)
+            .map_err(|_| refused())
+    }
+
+    /// The setting from the environment through `get` (unset: [`PageRows::DEFAULT`]).
+    ///
+    /// # Errors
+    /// `ZN-M110`, as [`PageRows::parse`].
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, InstallError> {
+        get(Self::VAR).map_or(Ok(Self::DEFAULT), |text| Self::parse(&text))
+    }
+
+    /// The rows per page.
+    #[must_use]
+    pub const fn get(self) -> NonZeroU32 {
+        self.0
+    }
+}
+
+impl Default for PageRows {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// [`PageRows::DEFAULT`] as a number, from 1 to [`PageRows::MAX`] (checked below at compile time).
+const DEFAULT_PAGE_ROWS: u32 = 500;
+const _: () = assert!(DEFAULT_PAGE_ROWS >= PageRows::MIN && DEFAULT_PAGE_ROWS <= PageRows::MAX);

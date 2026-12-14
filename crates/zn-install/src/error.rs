@@ -1,4 +1,4 @@
-//! Typed errors of the install executor, each with a stable `ZN-M07x`/`ZN-M08x` code
+//! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x` or `ZN-M110` code
 //! (`docs/error-codes.md`).
 
 use std::fmt;
@@ -84,6 +84,10 @@ pub enum InstallError {
     },
     /// `ZN-M091`: a new target would first run the contract of `release` while `tenants` are held.
     ContractHeld { release: i64, tenants: Vec<i64> },
+    /// `ZN-M110`: the rows per recompute page (`ZN_INSTALL_PAGE_ROWS`, `zn migrate --page-rows`)
+    /// are not a whole number from [`crate::PageRows::MIN`] to [`crate::PageRows::MAX`]; `given` is
+    /// the value as written.
+    PageRows { given: String },
 }
 
 impl InstallError {
@@ -113,6 +117,7 @@ impl InstallError {
             Self::DataBroken { .. } => "ZN-M089",
             Self::DataRefused { .. } => "ZN-M090",
             Self::ContractHeld { .. } => "ZN-M091",
+            Self::PageRows { .. } => "ZN-M110",
         }
     }
 
@@ -243,6 +248,13 @@ impl fmt::Display for InstallError {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            Self::PageRows { given } => write!(
+                f,
+                "{given:?} rows per recompute page: give a whole number from {} to {} \
+                 (ZN_INSTALL_PAGE_ROWS, zn migrate --page-rows)",
+                crate::PageRows::MIN,
+                crate::PageRows::MAX
+            ),
         }
     }
 }
@@ -360,6 +372,7 @@ mod tests {
                 release: 4,
                 tenants: vec![1, 2],
             },
+            InstallError::PageRows { given: "0".into() },
         ];
         let mut codes: Vec<&str> = all.iter().map(InstallError::code).collect();
         for e in &all {

@@ -6,7 +6,15 @@
 //!
 //! A data migration: keyset pages in id order, one transaction per page that writes the changed values
 //! and the step's cursor (`zn_module_step`) together, so a run that stopped resumes after the last page
-//! that committed and a second run changes nothing (only values that differ are written). Computes
+//! that committed and a second run changes nothing (only values that differ are written). A page
+//! locks its rows as it reads them (`FOR NO KEY UPDATE`, in id order like a write's wave) and holds
+//! them until it commits, so an edit of one of them between the read and the write waits for the
+//! page and is never overwritten with a value computed from what it replaced; an edit already in
+//! flight is waited for (at most the install pool's `lock_timeout`, then the page is tried again)
+//! and its committed values are what the page computes from. Rows a page reads through a path (a
+//! `ref`, `children`) are not locked: an edit of one recomputes its dependents on the write path,
+//! whose write of a locked row waits for the page and lands after it (docs/decisions.md section 5
+//! "Recompute pages"). [`crate::PageRows`] sets the page size. Computes
 //! receive empty params, so a stored value never depends on who or when. Framework writes leave
 //! `version`, `updated_at` and `updated_by` alone: no user changed the record.
 //!
@@ -207,8 +215,9 @@ async fn page(
         limit: Some(rows.get()),
         offset: None,
     };
+    // Locked until the page commits: see the module documentation.
     let found = tx
-        .select(&q)
+        .select_for_update(&q)
         .await
         .map_err(InstallError::db(format!("reading {}", model.id)))?;
     let mut page = Page {

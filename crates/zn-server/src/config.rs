@@ -157,6 +157,10 @@ pub struct Config {
     pub idempotency: Idempotency,
     /// The logs, the request line, the trace context and the operator listener ([`ObserveConfig`]).
     pub observe: ObserveConfig,
+    /// `ZN_INSTALL_PAGE_ROWS` (500, 1 to 10,000; [`zn_install::PageRows`]): rows per recompute page
+    /// of the install executor at start, `zn migrate` (its `--page-rows` overrides it) and `zn
+    /// tenant create`; out of range is `ZN-M110` (docs/decisions.md section 5 "Recompute pages").
+    pub install_page_rows: zn_install::PageRows,
 }
 
 /// The answer budget of the request pool (docs/decisions.md section 3 "Bytes and memory in
@@ -221,6 +225,7 @@ impl fmt::Debug for Config {
             .field("logic", &self.logic)
             .field("idempotency", &self.idempotency)
             .field("observe", &self.observe)
+            .field("install_page_rows", &self.install_page_rows)
             .finish()
     }
 }
@@ -368,6 +373,8 @@ impl Config {
             log,
             answers: answer_budget(&get)?,
             observe: observe(&get, listen)?,
+            install_page_rows: zn_install::PageRows::from_vars(&get)
+                .map_err(|e| err(zn_install::PageRows::VAR, e.to_string()))?,
         })
     }
 
@@ -1722,5 +1729,26 @@ mod tests {
             addr(&[("ZN_METRICS_ADDR", "[::1]:9464")]).map(|a| a.is_some()),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn install_page_rows_is_read_and_bounded() {
+        let rows = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.install_page_rows.get().get())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(rows(&[]), Ok(500), "the default");
+        // Both ends of the range, and one past each.
+        assert_eq!(rows(&[("ZN_INSTALL_PAGE_ROWS", "1")]), Ok(1));
+        assert_eq!(rows(&[("ZN_INSTALL_PAGE_ROWS", "10000")]), Ok(10_000));
+        for bad in ["0", "10001", "x", "", "-5", "1e3"] {
+            let got = rows(&[("ZN_INSTALL_PAGE_ROWS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_INSTALL_PAGE_ROWS: ZN-M110")),
+                "{bad:?}: {got:?}"
+            );
+        }
     }
 }

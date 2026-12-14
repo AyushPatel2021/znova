@@ -166,7 +166,7 @@ async fn a_recompute_that_failed_resumes_after_its_last_page() -> Result {
     )
     .await?;
     let paged = Options {
-        page_rows: std::num::NonZeroU32::MIN,
+        page_rows: zn_install::PageRows::new(1)?,
         ..Options::default()
     };
     let v2 = path.shop(Shop::V2)?;
@@ -330,5 +330,166 @@ async fn a_compute_reading_a_recomputed_field_runs_after_it() -> Result {
     );
     let totals = rows(t.db(), T1, "bill_invoice", &["total"]).await?;
     assert_eq!(totals, [vec![Some(dec("10.00"))]]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_past_the_logic_deadline_stops_the_run_and_a_rerun_resumes_there() -> Result {
+    // A compute gets the runtime's CPU deadline per call (`zn_runtime::Limits::cpu`, 1 s), one call
+    // per page: a page whose call runs past it fails the run with ZN-M081 (logic.timeout), is not
+    // tried again (only lost deadlocks and busy locks are) and holds no tenant; the pages before it
+    // stay, and the tenants after it are not moved this run.
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    run(&executor, &path.shop(Shop::V1)?).await?;
+    let item = |p: &str| vec![Some(txt("thing")), Some(dec(p)), Some(int(1))];
+    let ids = insert(
+        t.db(),
+        T1,
+        "shop_item",
+        &["name", "price", "qty"],
+        vec![item("1.00"), item("2.00"), item("99.99"), item("4.00")],
+    )
+    .await?;
+    let paged = Options {
+        page_rows: zn_install::PageRows::new(2)?,
+        ..Options::default()
+    };
+    let v2 = path.shop(Shop::V2)?;
+    let failed = executor.run(&v2, &[T1, T2], &paged).await;
+    match failed {
+        Err(zn_install::InstallError::Logic { error, .. }) => {
+            assert_eq!(error.code.code(), "ZN-L601", "{error}");
+        }
+        other => panic!("expected ZN-M081 with logic.timeout, got {other:?}"),
+    }
+    let totals = async || -> Result<Vec<Option<Value>>> {
+        Ok(rows(t.db(), T1, "shop_item", &["total"])
+            .await?
+            .into_iter()
+            .map(|mut r| r.remove(0))
+            .collect())
+    };
+    assert_eq!(
+        totals().await?,
+        [Some(dec("2.00")), Some(dec("4.00")), None, None],
+        "the first page stays"
+    );
+    let steps = rows(t.db(), T1, "zn_module_step", &["cursor"]).await?;
+    assert_eq!(steps, [vec![Some(int(ids[1]))]], "the cursor after it");
+    assert!(zn_install::held(t.db(), &[T1, T2]).await?.is_empty());
+    for tenant in [T1, T2] {
+        let tx = t.db().begin(tenant).await?;
+        assert_eq!(record::installed(&tx).await?["shop"].version, "1.0.0");
+        tx.rollback().await?;
+    }
+
+    // Fix the row and run again: it resumes at the page that timed out.
+    let tx = t.db().begin(T1).await?;
+    tx.update(&zn_sql::query::Update {
+        tenant: T1,
+        from: zn_sql::query::TableRef {
+            table: zn_sql::Ident::new("shop_item")?,
+            alias: zn_sql::Ident::new("i")?,
+        },
+        columns: vec![zn_sql::Ident::new("price")?],
+        computed: Vec::new(),
+        rows: vec![(ids[2], vec![Some(dec("3.00"))])],
+        filter: zn_sql::query::Cond::True,
+    })
+    .await?;
+    tx.commit().await?;
+    let outcome = executor.run(&v2, &[T1, T2], &paged).await?;
+    assert_eq!(outcome.tenants[0].recomputed, 2, "only the second page");
+    assert_eq!(
+        totals().await?,
+        [
+            Some(dec("2.00")),
+            Some(dec("4.00")),
+            Some(dec("6.00")),
+            Some(dec("8.00"))
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_recompute_page_waits_for_an_edit_in_flight_and_computes_from_it() -> Result {
+    // The item's stored total already holds what V2 computes from its committed price, so a page
+    // that read without locking would write nothing and keep that total while an edit in flight
+    // changes the price under it. The page locks its rows instead: it waits for the edit (and with
+    // one try and a 300 ms lock bound fails with 55P03), then computes from the committed edit.
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    run(&executor, &path.shop(Shop::V1)?).await?;
+    let ids = insert(
+        t.db(),
+        T1,
+        "shop_item",
+        &["name", "price", "qty", "total"],
+        vec![vec![
+            Some(txt("thing")),
+            Some(dec("1.00")),
+            Some(int(1)),
+            Some(dec("2.00")),
+        ]],
+    )
+    .await?;
+    let mut impatient_pool = zn_sql::DbConfig::install(t.app_url());
+    impatient_pool.write.lock = std::time::Duration::from_millis(300);
+    let impatient = zn_install::Executor::new(
+        t.owner_url(),
+        common::app_role()?,
+        zn_sql::Db::connect(&impatient_pool).await?,
+    );
+    let holder = t.db().begin(T1).await?;
+    holder
+        .update(&zn_sql::query::Update {
+            tenant: T1,
+            from: zn_sql::query::TableRef {
+                table: zn_sql::Ident::new("shop_item")?,
+                alias: zn_sql::Ident::new("i")?,
+            },
+            columns: vec![zn_sql::Ident::new("price")?],
+            computed: Vec::new(),
+            rows: vec![(ids[0], vec![Some(dec("3.00"))])],
+            filter: zn_sql::query::Cond::True,
+        })
+        .await?;
+    let v2 = path.shop(Shop::V2)?;
+    let once = Options {
+        retry: zn_install::Retry {
+            attempts: 1,
+            ..zn_install::Retry::DEFAULT
+        },
+        ..Options::default()
+    };
+    match impatient.run(&v2, &[T1], &once).await {
+        Err(zn_install::InstallError::Db { step, error }) => {
+            assert_eq!(error.sqlstate(), Some("55P03"), "{step}: {error}");
+            assert_eq!(step, "reading shop:item");
+        }
+        other => panic!("expected the page to wait for the edit, got {other:?}"),
+    }
+    let patient = Options {
+        retry: zn_install::Retry {
+            attempts: 30,
+            first_delay: std::time::Duration::from_millis(50),
+            max_delay: std::time::Duration::from_millis(200),
+        },
+        ..Options::default()
+    };
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        holder.commit().await
+    };
+    let (ran, released) = tokio::join!(impatient.run(&v2, &[T1], &patient), release);
+    released?;
+    assert_eq!(ran?.tenants[0].recomputed, 1);
+    assert_eq!(
+        rows(t.db(), T1, "shop_item", &["price", "total"]).await?,
+        [vec![Some(dec("3.00")), Some(dec("6.00"))]],
+        "computed from the committed edit"
+    );
     Ok(())
 }

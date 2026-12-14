@@ -61,7 +61,14 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
     };
     let outcome = open
         .executor
-        .run(&open.modules, &[tenant], &Options::default())
+        .run(
+            &open.modules,
+            &[tenant],
+            &Options {
+                page_rows: config.install_page_rows,
+                ..Options::default()
+            },
+        )
         .await?;
     let shape = shape(&outcome.registry, request)?;
     let state = open

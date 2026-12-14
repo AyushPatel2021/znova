@@ -266,6 +266,9 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_CURSOR_MAX_BYTES 65536;
                                                  writes, decisions 8 "Waves":
                                                  ZN_LOCK_CAP 10000 (1 to 1000000);
+                                                 install, decisions 5 "Recompute pages":
+                                                 ZN_INSTALL_PAGE_ROWS 500 (1 to 10000,
+                                                 ZN-M110; zn migrate --page-rows);
                                                  answers, decisions 3 "Bytes and memory in
                                                  flight": ZN_ANSWER_BYTES 16777216 (65536 to
                                                  1073741824), ZN_ANSWER_MEMORY 268435456 or
