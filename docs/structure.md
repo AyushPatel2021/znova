@@ -502,7 +502,9 @@ it. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:le
 private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux): before it starts,
 every `.ts` file of the copy but tests is stripped by Node and read with TypeScript's own parser, in a
 bounded child process (`shadow-parse.ts`), for a `today`, `always` or `never` that is not the SDK's
-(`packages/sdk/src/shadow.ts`, ZN-M092), the Node pin is enforced (version at least `.nvmrc`'s, and a startup probe,
+(`packages/sdk/src/shadow.ts`, ZN-M092; the same parse also finds a `get` compute that is only arithmetic,
+`arithmetic.ts`, and `zn-build` prints it as the warning ZN-M111 on stderr, the formula that would run in SQL;
+it changes neither the manifest nor the exit status), the Node pin is enforced (version at least `.nvmrc`'s, and a startup probe,
 `probe.ts`, under the sandbox's flags must see every route to the result channel refused), and the sandbox's result is
 authenticated with an HMAC, every definition is fixed when it is made (`snapshot.ts`: the build reads a JSON
 snapshot taken then), and inside it the loader's hooks

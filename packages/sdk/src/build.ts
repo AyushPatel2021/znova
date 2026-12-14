@@ -42,6 +42,8 @@ export interface BuildResult {
   readonly manifest: ManifestJson;
   readonly lock: Lockfile;
   readonly notes: readonly string[];
+  /** Advisory findings (ZN-M111): they change neither the manifest nor the exit status. */
+  readonly warnings: readonly string[];
   readonly manifestPath: string;
   readonly lockPath: string;
   readonly lockChanged: boolean;
@@ -108,7 +110,7 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
   if (logic === undefined) rmSync(logicPath, { recursive: true, force: true });
   else writeFileSync(logicPath, logic.text);
   if (lockChanged) writeFileSync(lockPath, lockText);
-  return { manifest, lock, notes, manifestPath, lockPath, lockChanged, logicPath: logic === undefined ? undefined : logicPath };
+  return { manifest, lock, notes, warnings: evaluated.warnings, manifestPath, lockPath, lockChanged, logicPath: logic === undefined ? undefined : logicPath };
 }
 
 function defaultModulePath(dir: string): string[] {

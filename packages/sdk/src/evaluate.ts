@@ -152,6 +152,7 @@ setDefinitionLimits({ depth: limit(request.limits?.depth, DEFINITION_LIMITS.dept
 const checked: CheckedFiles = {
   hashes: new Map(Object.entries(request.hashes ?? {}).filter((e): e is [string, string] => typeof e[1] === "string")),
   unreadable: new Map(Object.entries(request.unreadable ?? {}).map(([file, why]) => [file, { reason: String(why.reason), fix: String(why.fix) }])),
+  warnings: [],
 };
 freezeExit();
 sealGlobals();

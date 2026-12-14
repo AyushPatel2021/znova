@@ -108,6 +108,8 @@ export interface SandboxResult {
 export interface Evaluated extends SandboxResult {
   /** Built here from the copy's `logic/`, so the text written never comes from module code. */
   readonly bundle: Bundle | undefined;
+  /** Warnings of the check of the module files (ZN-M111): advisory, never an error. */
+  readonly warnings: readonly string[];
 }
 
 /**
@@ -130,7 +132,7 @@ export async function evaluateInSandbox(dir: string, glueOf: (reported: SandboxR
     const reported = await run(prlimit, copy, dir, checked, limits);
     const disabled = disabledOf(reported.template);
     const bundle = bundleLogic(copy, disabledNames(disabled, "logic"), { glue: glueOf(reported), disabledModels: disabledNames(disabled, "models") });
-    return { ...reported, bundle };
+    return { ...reported, bundle, warnings: checked.warnings };
   } finally {
     removeCopy(copy);
   }

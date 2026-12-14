@@ -21,6 +21,7 @@ import { join } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import type { ArithmeticHint } from "./arithmetic.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 
 /** Most time the parser may take over one module folder (it is capped at 32 MB by `copy.ts`). */
@@ -64,8 +65,20 @@ export async function findShadowedBuilders(
   sources: ReadonlyMap<string, string>,
   bounds: { readonly timeoutMs?: number; readonly parser?: string } = {},
 ): Promise<Map<string, Shadow | undefined>> {
+  return (await readSources(sources, bounds)).found;
+}
+
+/** What the parser read of the files: the ZN-M092 finding of each and, for a clean file, its ZN-M111 hints. */
+export interface Read {
+  readonly found: Map<string, Shadow | undefined>;
+  readonly hints: Map<string, readonly ArithmeticHint[]>;
+}
+
+/** {@link findShadowedBuilders}, with the arithmetic hints of the same parse. */
+export async function readSources(sources: ReadonlyMap<string, string>, bounds: { readonly timeoutMs?: number; readonly parser?: string } = {}): Promise<Read> {
   const found = new Map<string, Shadow | undefined>();
-  if (sources.size === 0) return found;
+  const hints = new Map<string, readonly ArithmeticHint[]>();
+  if (sources.size === 0) return { found, hints };
   const timeoutMs = bounds.timeoutMs ?? SHADOW_TIMEOUT_MS;
   const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", bounds.parser ?? PARSER], { env: {}, stdio: ["pipe", "pipe", "pipe"], detached: true });
   const stop = (): void => {
@@ -109,16 +122,20 @@ export async function findShadowedBuilders(
       });
       child.stdin.end(JSON.stringify({ files: [...sources] }));
     });
-    let parsed: { readonly found?: unknown };
+    let parsed: { readonly found?: unknown; readonly hints?: unknown };
     try {
-      parsed = JSON.parse(answer) as { readonly found?: unknown };
+      parsed = JSON.parse(answer) as { readonly found?: unknown; readonly hints?: unknown };
     } catch {
       throw parserFailed("answered something that is not JSON", stderr);
     }
     if (!Array.isArray(parsed.found)) throw parserFailed("answered without findings", stderr);
     for (const entry of parsed.found as readonly (readonly [string, Shadow | null])[]) found.set(entry[0], entry[1] ?? undefined);
     for (const name of sources.keys()) if (!found.has(name)) throw parserFailed(`did not read ${name}`, stderr);
-    return found;
+    // Advisory: a malformed or absent list is no hint, never a failed build.
+    if (Array.isArray(parsed.hints)) {
+      for (const entry of parsed.hints as readonly (readonly [string, readonly ArithmeticHint[]])[]) if (sources.has(entry[0]) && Array.isArray(entry[1])) hints.set(entry[0], entry[1]);
+    }
+    return { found, hints };
   } finally {
     stop();
   }
@@ -130,6 +147,8 @@ export interface CheckedFiles {
   readonly hashes: ReadonlyMap<string, string>;
   /** Each file Node could not load as it is (not UTF-8, not strippable, not parsable), to why. */
   readonly unreadable: ReadonlyMap<string, { readonly reason: string; readonly fix: string }>;
+  /** The ZN-M111 hints of the clean files, as ready messages (`arithmetic.ts`); they change nothing. */
+  readonly warnings: readonly string[];
 }
 
 /**
@@ -166,11 +185,21 @@ export async function checkModuleFiles(dir: string): Promise<CheckedFiles> {
   };
   walk("");
   const hashes = new Map<string, string>();
-  for (const [name, shadow] of await findShadowedBuilders(sources)) {
+  const read = await readSources(sources);
+  const warnings: string[] = [];
+  for (const [name, shadow] of read.found) {
     if (shadow?.unreadable === true) unreadable.set(name, { reason: `${name}:${shadow.line} ${shadow.what}`, fix: shadow.fix });
     else if (shadow !== undefined) throw new DefinitionError(`${name}:${shadow.line} ${shadow.what}`, shadow.fix, CODES.recordedCall);
-    else hashes.set(name, createHash("sha256").update(bytesOf.get(name) ?? new Uint8Array()).digest("hex"));
+    else {
+      hashes.set(name, createHash("sha256").update(bytesOf.get(name) ?? new Uint8Array()).digest("hex"));
+      for (const hint of read.hints.get(name) ?? []) warnings.push(arithmeticWarning(name, hint));
+    }
   }
-  return { hashes, unreadable };
+  return { hashes, unreadable, warnings };
 }
 
+
+/** The ZN-M111 warning for one hint, in plain words. */
+export function arithmeticWarning(file: string, hint: ArithmeticHint): string {
+  return `${CODES.arithmeticGet}: ${file}:${hint.line} warning: ${hint.field} is only arithmetic on its uses; write it as a formula so it runs in SQL, not in the sandbox: ${hint.field}: { formula: ${hint.formula} } (a formula gives an empty value when an operand is empty or a divisor is zero)`;
+}

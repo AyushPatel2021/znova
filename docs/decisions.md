@@ -1256,6 +1256,12 @@ only wake a worker sooner.
     Live in the form: `formula` runs in the browser on the form's own values; a `get` compute runs on the
     server through the same call as `suggest`, as the calling user (unreadable related rows read as
     empty), and its value is a preview until the save recomputes it with the write path's trusted read.
+    A `get` that is only arithmetic on its `uses` (one return of `+ - *`, literals and the
+    `@znova/sdk/decimal` helpers) gets a build warning, `ZN-M111`, with the formula that would run in SQL
+    instead (owner, 2026-12-14: exact decimal arithmetic in the sandbox is the largest measured logic
+    cost, section 2.1); an allowlist over the syntax tree, conservative (`/` and every call, loop, `if`,
+    string or ref read outside `uses` are not flagged), advisory only (stderr, no change to the manifest or
+    the exit status).
   - Actions may assign (`order.state = "confirmed"`, `order.set({...})`, `order.lines.add({...})`,
     `ctx.create(...)`): recorded into the write set, applied by the host through the normal write path in
     one transaction (still a proposal; AI-safe; all-or-nothing). Effects: jobs are enqueued inside that

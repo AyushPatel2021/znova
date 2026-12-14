@@ -64,6 +64,8 @@ export const CODES = {
   mailbox: "ZN-M107",
   /** `ctx.after.mail` was called with a mail the action's `sends` leaves out, or a malformed target or option. */
   sendMail: "ZN-M108",
+  /** A warning, never an error: a `get` compute is only arithmetic on its `uses`, so a `formula` would run in SQL. */
+  arithmeticGet: "ZN-M111",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

@@ -1,7 +1,8 @@
 // The parsing half of the ZN-M092 check (`shadow.ts`): a child process of the build, started per
 // module folder, so the build can bound it (time, output) and stop it with the TypeScript compiler it
 // starts. Reads `{"files": [[name, text], ...]}` on stdin and writes `{"found": [[name, shadow or
-// null], ...]}` on stdout, then exits.
+// null], ...], "hints": [[name, arithmetic hints], ...]}` on stdout, then exits. The hints (ZN-M111,
+// `arithmetic.ts`) are read from the same syntax tree of each file that has no finding.
 //
 // Each file is first stripped of its types by Node's own `stripTypeScriptTypes` in strip mode (types
 // become spaces, so offsets and lines stay), exactly as Node does when it loads the file: the check
@@ -52,6 +53,7 @@ import {
 import { API } from "typescript/unstable/async";
 import { createVirtualFileSystem } from "typescript/unstable/fs";
 
+import { type ArithmeticHint, arithmeticHints } from "./arithmetic.ts";
 import { MAX_SHADOW_DEPTH, SHADOW_CLOSE_MS, type Shadow } from "./shadow.ts";
 
 /** The SDK functions a recorded lambda may call by name; the recorder always takes them as the SDK's own. */
@@ -69,8 +71,9 @@ function stripped(text: string): { readonly text: string } | { readonly error: s
 }
 
 /** Each of `files`' finding, read by one parser process. */
-async function check(files: readonly (readonly [string, string])[]): Promise<[string, Shadow | null][]> {
+async function check(files: readonly (readonly [string, string])[]): Promise<{ found: [string, Shadow | null][]; hints: [string, ArithmeticHint[]][] }> {
   const out: [string, Shadow | null][] = [];
+  const hints: [string, ArithmeticHint[]][] = [];
   const texts = new Map<string, string>();
   const virtual = new Map<string, string>();
   files.forEach(([name, raw], i) => {
@@ -84,7 +87,7 @@ async function check(files: readonly (readonly [string, string])[]): Promise<[st
     texts.set(path, result.text);
     virtual.set(path, name);
   });
-  if (virtual.size === 0) return out;
+  if (virtual.size === 0) return { found: out, hints };
   const api = new API({ cwd: VIRTUAL_ROOT, fs: createVirtualFileSystem(Object.fromEntries(texts)) });
   try {
     const snapshot = await api.updateSnapshot({ openFiles: [...virtual.keys()] });
@@ -94,13 +97,18 @@ async function check(files: readonly (readonly [string, string])[]): Promise<[st
       const file = await program?.getSourceFile(path);
       if (program === undefined || file === undefined) throw new Error(`the TypeScript parser did not read ${name}`);
       const syntax = (await program.getSyntacticDiagnostics(path))[0];
-      out.push([name, (syntax === undefined ? shadowIn(file, text) : unreadable(text, syntax.pos, syntax.text)) ?? null]);
+      const shadow = syntax === undefined ? shadowIn(file, text) : unreadable(text, syntax.pos, syntax.text);
+      out.push([name, shadow ?? null]);
+      if (shadow === undefined) {
+        const found = arithmeticHints([...file.statements], (node) => node.getStart(file), (at) => lineAt(text, at), MAX_SHADOW_DEPTH);
+        if (found.length > 0) hints.push([name, found]);
+      }
     }
   } finally {
     // Bounded: the build stops this process and the compiler anyway once it has the answer.
     await Promise.race([api.close(), new Promise<void>((done) => setTimeout(() => done(), SHADOW_CLOSE_MS))]);
   }
-  return out;
+  return { found: out, hints };
 }
 
 /** 1-based line of offset `at` in `text`. */
@@ -237,5 +245,5 @@ process.stdin.setEncoding("utf8");
 let input = "";
 for await (const chunk of process.stdin) input += chunk;
 const request = JSON.parse(input) as { readonly files: readonly (readonly [string, string])[] };
-const found = await check(request.files);
-process.stdout.write(JSON.stringify({ found }), () => process.exit(0));
+const answer = await check(request.files);
+process.stdout.write(JSON.stringify(answer), () => process.exit(0));

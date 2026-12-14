@@ -34,6 +34,10 @@ Each definition may nest at most ZN_BUILD_DEFINITION_DEPTH objects and arrays de
 most 1000) and hold at most ZN_BUILD_DEFINITION_NODES values (default 100000, a shared object counted
 each time it is used); more is refused (ZN-M036).
 
+A get compute that is only arithmetic on its uses (add, sub, mul, div, round of @znova/sdk/decimal, + - *)
+prints a warning on stderr (ZN-M111) with the formula that would run in SQL instead; it changes neither
+the manifest nor the exit status.
+
 A name that disappears alone is retired. A name that disappears while another appears in the same
 model fails the build until --rename or --retire says which.
 `;
@@ -101,6 +105,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
     const result = await build({ dir: args.dir, decisions: args.decisions, frozen: args.frozen, ...(args.modulePath === undefined ? {} : { modulePath: args.modulePath }) });
     for (const note of result.notes) process.stdout.write(`${note}\n`);
+    for (const warning of result.warnings) process.stderr.write(`zn-build: ${warning}\n`);
     const shown = (path: string): string => relative(process.cwd(), path);
     const written = [result.manifestPath, ...(result.logicPath === undefined ? [] : [result.logicPath]), ...(result.lockChanged ? [result.lockPath] : [])];
     process.stdout.write(`wrote ${written.map(shown).join(", ")}\n`);
