@@ -66,6 +66,10 @@ export const CODES = {
   sendMail: "ZN-M108",
   /** A warning, never an error: a `get` compute is only arithmetic on its `uses`, so a `formula` would run in SQL. */
   arithmeticGet: "ZN-M111",
+  /** The folders of one build cannot be ordered: a folder given twice, two folders of one module, or a dependency cycle among them. */
+  buildOrder: "ZN-M120",
+  /** A module depends on one that is neither among the folders being built nor built on the module path. */
+  dependencyMissing: "ZN-M121",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

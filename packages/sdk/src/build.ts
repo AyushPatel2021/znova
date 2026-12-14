@@ -7,6 +7,12 @@
 // Fields added to another module's model are numbered per extended model, identified by its owner's
 // stable id; that id is read from the owner's lockfile, found beside this module folder or on
 // `ZN_MODULE_PATH`. Builds share no state, so several may run at once.
+//
+// A build of many folders (`buildMany`) evaluates every folder first, then writes them in dependency
+// order, so a module's glue and owner ids are read from a dependency built in the same run, never from
+// its stale committed `dist/manifest.json` or `schema.lock.json`. Two folders of one module or a cycle is
+// ZN-M120, a dependency neither among the folders nor on the module path ZN-M121; both before anything
+// is written.
 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -23,9 +29,10 @@ import { requireDisabledFiles, requireModelFiles } from "./load.ts";
 import { requireMailFiles } from "./mail-files.ts";
 import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
 import { glue, visibleFields } from "./glue.ts";
-import { buildLimits, evaluateInSandbox, type SandboxResult } from "./sandbox.ts";
+import { removeCopy } from "./copy.ts";
+import { buildLimits, bundleOf, type Reported, reportOf, type SandboxResult } from "./sandbox.ts";
 import type { DefinitionLimits } from "./snapshot.ts";
-import { checkManifest, currentOf, functionReferences, type LogicResult, numberTemplate, readLogic, readTemplate } from "./template.ts";
+import { checkManifest, currentOf, functionReferences, type LogicResult, numberTemplate, readLogic, readTemplate, type Template } from "./template.ts";
 
 export interface BuildOptions {
   /** The module folder (holds `module.ts`). */
@@ -56,15 +63,32 @@ export interface BuildResult {
 
 type OwnerKey = { readonly module: string; readonly model: number };
 
+export interface BuildManyOptions extends Omit<BuildOptions, "dir"> {
+  /** The module folders; each is written after the folders of the modules it depends on. */
+  readonly dirs: readonly string[];
+  /** Called with each result as soon as its files are written, in the order they are written. */
+  readonly onBuilt?: (result: BuildResult) => void;
+}
+
 export async function build(options: BuildOptions): Promise<BuildResult> {
-  const dir = realpathSync(resolve(options.dir));
-  const decisions = options.decisions ?? { renames: new Map(), retires: new Set() };
-  if (options.frozen === true && (decisions.renames.size > 0 || decisions.retires.size > 0)) {
-    throw new DefinitionError("--rename and --retire change the lockfile and cannot be combined with --frozen", undefined, CODES.badDecision);
-  }
-  const modulePath = options.modulePath ?? defaultModulePath(dir);
-  const evaluated = await evaluateInSandbox(dir, (reported) => glueOf(dir, reported, modulePath), buildLimits(options.definitionLimits), options.parser === undefined ? {} : { parser: options.parser });
-  const template = readTemplate(evaluated.template);
+  const { dir, ...rest } = options;
+  const [result] = await buildMany({ ...rest, dirs: [dir] });
+  if (result === undefined) throw new DefinitionError(`the build of ${dir} wrote nothing`, undefined, CODES.evaluation);
+  return result;
+}
+
+/** One evaluated folder of a build, waiting for its dependencies to be written. */
+interface Pending {
+  readonly dir: string;
+  readonly modulePath: readonly string[];
+  readonly reported: Reported;
+  readonly template: Template;
+}
+
+/** Writes one evaluated folder, whose dependencies in the same run are written already. */
+function finish(pending: Pending, decisions: Decisions, frozen: boolean): BuildResult {
+  const { dir, modulePath, template } = pending;
+  const evaluated = bundleOf(pending.reported, (reported) => glueOf(dir, reported, modulePath));
   const logic = sameBundle(readLogic(evaluated.logic), evaluated.bundle);
   // The parent is the trust boundary: the files must exist in the real folder, not only in the copy.
   requireDisabledFiles(dir, template.name, template.disabled);
@@ -86,7 +110,7 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
   const { lock, notes } = reconcile(previous, { models: [...current.models, ...kept.models], extensions: [...current.extensions, ...kept.extensions] }, decisions);
   const lockText = toJson(lock);
   const lockChanged = lockText !== before;
-  if (lockChanged && options.frozen === true) {
+  if (lockChanged && frozen) {
     throw new DefinitionError(
       `schema.lock.json of ${template.name} is out of date${notes.length > 0 ? `: ${notes.join("; ")}` : ""}`,
       "run the build without --frozen and commit schema.lock.json",
@@ -264,4 +288,104 @@ function ownerIds(dir: string, lock: Lockfile, modulePath: readonly string[]): M
     ids.set(ownerKey(ext.module, ext.model), first.id);
   }
   return ids;
+}
+
+// ── Many folders in one build, in dependency order ──
+
+/**
+ * Build every folder of `options.dirs`: each is evaluated in the sandbox first (an evaluation reads
+ * nothing outside its folder), then they are ordered by the `depends` they reported and written one by
+ * one, each after the folders of the modules it depends on (otherwise in the order given), so glue and
+ * owner ids come from what this run wrote. Refused before anything is written: a folder given twice or
+ * two folders of one module, a cycle among them (ZN-M120), a dependency neither among them nor on the
+ * module path (ZN-M121). `--rename` and `--retire` name one module's keys, so they take one folder.
+ */
+export async function buildMany(options: BuildManyOptions): Promise<BuildResult[]> {
+  const decisions = options.decisions ?? { renames: new Map(), retires: new Set() };
+  const decided = decisions.renames.size > 0 || decisions.retires.size > 0;
+  if (options.frozen === true && decided) {
+    throw new DefinitionError("--rename and --retire change the lockfile and cannot be combined with --frozen", undefined, CODES.badDecision);
+  }
+  if (options.dirs.length > 1 && decided) {
+    throw new DefinitionError(`--rename and --retire apply to one module folder; got ${String(options.dirs.length)}`, "build the module they name alone", CODES.badDecision);
+  }
+  const dirs = options.dirs.map((d) => realpathSync(resolve(d)));
+  const twice = dirs.find((d, i) => dirs.indexOf(d) !== i);
+  if (twice !== undefined) throw new DefinitionError(`the module folder ${twice} is given twice`, "give each module folder once", CODES.buildOrder);
+  const limits = buildLimits(options.definitionLimits);
+  const bounds = options.parser === undefined ? {} : { parser: options.parser };
+  const copies: string[] = [];
+  try {
+    const pending: Pending[] = [];
+    for (const dir of dirs) {
+      const reported = await reportOf(dir, limits, bounds);
+      copies.push(reported.copy);
+      pending.push({ dir, modulePath: options.modulePath ?? defaultModulePath(dir), reported, template: readTemplate(reported.template) });
+    }
+    const results: BuildResult[] = [];
+    for (const next of buildOrder(pending)) {
+      const result = finish(next, decisions, options.frozen === true);
+      options.onBuilt?.(result);
+      results.push(result);
+    }
+    return results;
+  } finally {
+    for (const copy of copies) removeCopy(copy);
+  }
+}
+
+/**
+ * `pending` with every module after the modules it depends on, otherwise in the given order: a depth-first
+ * walk of each module's `depends` in declared order. Refuses two folders of one module and a cycle
+ * (ZN-M120, naming the cycle), and a dependency neither among them nor on the module path (ZN-M121).
+ */
+function buildOrder(pending: readonly Pending[]): Pending[] {
+  const byName = new Map<string, Pending>();
+  for (const p of pending) {
+    const other = byName.get(p.template.name);
+    if (other !== undefined) {
+      throw new DefinitionError(`${other.dir} and ${p.dir} are both module ${p.template.name}`, "give one folder of each module", CODES.buildOrder);
+    }
+    byName.set(p.template.name, p);
+  }
+  for (const p of pending) {
+    for (const name of p.template.depends) {
+      if (byName.has(name) || onModulePath(p.dir, name, p.modulePath)) continue;
+      const folders = [...new Set(p.modulePath.map((f) => resolve(p.dir, f)))];
+      throw new DefinitionError(
+        `module ${p.template.name} depends on ${name}, which is neither among the folders being built nor built on the module path (looked for ${name}/dist/manifest.json and ${name}/schema.lock.json in ${folders.join(", ")})`,
+        `build ${name} in the same run (zn-build <${name}-dir> <${p.template.name}-dir>), or name the folder that holds it with --module-path`,
+        CODES.dependencyMissing,
+      );
+    }
+  }
+  const order: Pending[] = [];
+  const done = new Set<string>();
+  const walking: string[] = [];
+  const visit = (p: Pending): void => {
+    const name = p.template.name;
+    if (done.has(name)) return;
+    const at = walking.indexOf(name);
+    if (at >= 0) {
+      throw new DefinitionError(`the modules being built depend on each other in a cycle: ${[...walking.slice(at), name].join(" -> ")}`, "remove one of these depends", CODES.buildOrder);
+    }
+    walking.push(name);
+    for (const dep of p.template.depends) {
+      const next = byName.get(dep);
+      if (next !== undefined) visit(next);
+    }
+    walking.pop();
+    done.add(name);
+    order.push(p);
+  };
+  for (const p of pending) visit(p);
+  return order;
+}
+
+/** Whether a folder on the module path holds module `name` built: its `dist/manifest.json` or its `schema.lock.json`. */
+function onModulePath(dir: string, name: string, modulePath: readonly string[]): boolean {
+  return modulePath.some((f) => {
+    const folder = join(resolve(dir, f), name);
+    return existsSync(join(folder, "dist", "manifest.json")) || existsSync(join(folder, "schema.lock.json"));
+  });
 }
