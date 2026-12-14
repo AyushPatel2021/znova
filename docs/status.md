@@ -126,6 +126,8 @@ Order of work:
    `changes` job skips `rust`, `perf` and `cargo-deny` on a change of only markdown or `docs/` (not
    `docs/error-codes.md`, which two crates compile in); caches are restored on every run and saved on `main`
    only; the daily scan is `.github/workflows/scan.yml`.
+   Measured cold on the pull request: `rust` 7m35s (8m11s before), `perf` 5m41s (5m52s), warm numbers after the
+   first push to `main` saves the caches.
 5. **Server, first group** (SV-1, SV-2, SV-3, SEC-1, SEC-2, SEC-3):
    SV-1 removes the per-record and per-field loops on the write path (one statement per model and field, one scope
    check per model) with 100-record and 100-child write cases in the round-trip test. SV-2 turns the principal
