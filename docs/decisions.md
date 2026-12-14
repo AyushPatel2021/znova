@@ -1641,7 +1641,7 @@ only wake a worker sooner.
     `ResultScale` because `manifest::formula::Scale` already names whether an operation takes a scale;
     `Compiler::for_formulas` builds the compiler without a caller; ZN-E230's two new refusals above.
     Money keeps a fixed scale until R3's currency declaration brings `scale: "currency"` (open item,
-    section 11; status Next 10).
+    section 11; status background item 10).
   - Delta recompute (2026-12-11, C1b part 2, the scale amendment):
     a stored `sum` recomputed in full is O(children) per child write and serialises on the owner row
     (a balance over 50 M lines would read them all per posting). So a child's own write moves its
@@ -3158,7 +3158,7 @@ Settled by this review:
 | `writes` for creates of other models (`ctx.create`) and the 2-round-trip plan it enables | the round-trip write path |
 | Recompute fan-out at scale: a benchmark of one change reaching 1,000,000 dependent rows, and a fan-out above 10,000 rows run as a job that marks the records stale until done (4 "Module authoring", round trips) | the round-trip write path, with the jobs queue |
 | The authored logic benchmark (2.1: formula, sum, check through a ref, action per 10,000 records) as a CI gate (CLAUDE.md rule 20): run on every pull request on a quiet runner and failing on a regression past a set margin; today it runs by hand | the CI benchmark job of the rule 20 gates |
-| Per-currency rounding of money formulas: an IR addition `scale: "currency"` that cuts to the record's currency decimals, replacing the fixed scale (`ZN-E270` asks a money formula for a known scale until then) | R3, the currency declaration (status Next 10, required) |
+| Per-currency rounding of money formulas: an IR addition `scale: "currency"` that cuts to the record's currency decimals, replacing the fixed scale (`ZN-E270` asks a money formula for a known scale until then) | R3, the currency declaration (status background item 10, required) |
 | Formula engine deviations from contracts-next 1.5-1.6, accepted 2026-12-11 (section 4 "Formula scale checks, compile and the Rust evaluator"): `Dec` scale `u16` (money inputs hold any scale), `eval` returns `Fault` (`Overflow` or `Malformed`), `ResultScale` (name), `Compiler::for_formulas`, ZN-E230 for `created_at`/`updated_at` and non-stored `get` computes | settled; C4c builds on them |
 
 ## 12. System design toolkit (owner, 2026-11-28)

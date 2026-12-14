@@ -213,7 +213,7 @@ Enforced now:
   route missing from `observe::ROUTES`.
 
 Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
-audit (kept in the private research notes; status.md item 6) and land in the PRs that fix them; rule 20's open-loop
+audit (kept in the private research notes; status.md background item 6) and land in the PRs that fix them; rule 20's open-loop
 latency ceilings and A/B come with observability PR 2.
 
 Every other rule gets its gate in the same change that introduces the code it governs; a rule that applies
