@@ -154,7 +154,15 @@ pub async fn install(config: &Config, control: &Control, db: &Db) -> Result<Inst
         db.clone(),
     );
     let outcome = executor
-        .run(&modules, &tenants, &Options::default())
+        .run(
+            &modules,
+            &tenants,
+            &Options {
+                page_rows: config.install.rows,
+                page_lock: config.install.lock,
+                ..Options::default()
+            },
+        )
         .await
         .map_err(StartError::Install)?;
     if outcome.older {
