@@ -9,7 +9,7 @@ use super::logic::{MAX_LOGIC_PATHS, MAX_PATH_STEPS};
 use super::models::{Walk, walk};
 use super::{Finding, code};
 use crate::manifest::{Ai, FieldKind, MailFrom, MailRecords, Stream};
-use crate::registry::{Action, Mail, Mailbox, Model, Operation, Registry};
+use crate::registry::{Action, Mail, Mailbox, Model, ModelRef, Operation, Registry};
 
 pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
     for mail in reg.mails() {
@@ -44,7 +44,7 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
 enum End {
     Email,
     Language,
-    Ref,
+    Company,
     Readable,
 }
 
@@ -53,7 +53,7 @@ impl End {
         match self {
             Self::Email => matches!(kind, FieldKind::Email),
             Self::Language => matches!(kind, FieldKind::String { .. } | FieldKind::Enum { .. }),
-            Self::Ref => matches!(kind, FieldKind::Ref { .. }),
+            Self::Company => matches!(kind, FieldKind::Ref { .. }),
             Self::Readable => !matches!(kind, FieldKind::File { .. }),
         }
     }
@@ -62,10 +62,17 @@ impl End {
         match self {
             Self::Email => "an email field",
             Self::Language => "a string or enum field holding a language code",
-            Self::Ref => "a ref field (the company)",
+            Self::Company => "a ref field (the company)",
             Self::Readable => "a field that is not a file",
         }
     }
+}
+
+/// The company model: what the sign-in user's `company` field points to, when the installation
+/// declares a principal.
+fn company_model(reg: &Registry) -> Option<ModelRef> {
+    let p = reg.principal()?;
+    reg.get(p.model)?.field(&p.company)?.target
 }
 
 fn definition(reg: &Registry, model: &Model, mail: &Mail, findings: &mut Vec<Finding>) {
@@ -125,7 +132,7 @@ fn definition(reg: &Registry, model: &Model, mail: &Mail, findings: &mut Vec<Fin
             model,
             module,
             path,
-            End::Ref,
+            End::Company,
             &format!("{at}/company"),
             findings,
         );
@@ -212,7 +219,28 @@ fn end(
             Walk::Field(f) if f.secret => {
                 format!("{path:?} is secret, and mail never carries secrets")
             }
-            Walk::Field(f) if want.fits(&f.kind) => return,
+            Walk::Field(f) if want.fits(&f.kind) => match (want, company_model(reg), f.target) {
+                (End::Company, Some(company), target) if target != Some(company) => {
+                    let name = |t: Option<ModelRef>| {
+                        t.and_then(|t| reg.get(t)).map_or("?", |m| m.id.as_str())
+                    };
+                    findings.push(
+                        Finding::error(
+                            code::MAIL_COMPANY,
+                            module,
+                            at,
+                            format!(
+                                "{path:?} points to {:?}, not to the company model {:?}",
+                                name(target),
+                                name(Some(company))
+                            ),
+                        )
+                        .fix("name a ref field to the company model, the one the sign-in user's company points to"),
+                    );
+                    return;
+                }
+                _ => return,
+            },
             Walk::Field(_) => format!("{path:?} is not {}", want.wanted()),
             Walk::System if matches!(want, End::Readable) => return,
             Walk::System => format!("{path:?} is a system column, not {}", want.wanted()),
@@ -236,6 +264,7 @@ fn sent_by(reg: &Registry, action: &Action, sends: &[String], findings: &mut Vec
     let module = action.origin.module.as_str();
     let ai_at = format!("{}/ai", action.origin.pointer);
     let at = &format!("{}/sends", action.origin.pointer);
+    let roles = &action.roles;
     let (ai, action) = (action.ai, action.name.as_str());
     if sends.is_empty() {
         findings.push(
@@ -302,6 +331,21 @@ fn sent_by(reg: &Registry, action: &Action, sends: &[String], findings: &mut Vec
                     format!("action {action:?} lets AI propose it, but sends {id:?}, which AI may never send"),
                 )
                 .fix(format!("set the action's ai to \"never\", or the mail's ai of {id} to \"confirm\"")),
+            );
+        } else if !roles.is_empty()
+            && !roles.iter().any(|r| {
+                let held = reg.role_set(reg.role_at(*r).map(|r| r.id.as_str()));
+                mail.roles.iter().any(|m| held.contains(*m))
+            })
+        {
+            findings.push(
+                Finding::warning(
+                    code::SENDS_ROLES,
+                    module,
+                    at.clone(),
+                    format!("no role that may run action {action:?} may send {id:?}, so the send is always refused"),
+                )
+                .fix("let a role of the action hold one of the mail's roles, or change the mail's roles"),
             );
         }
     }
@@ -387,6 +431,20 @@ fn inbound(reg: &Registry, model: &Model, b: &Mailbox, findings: &mut Vec<Findin
             ),
             format!(
                 "grant {role} create on {} in its access section, or run the mailbox as a role that has it",
+                model.id
+            ),
+        );
+    }
+    if b.reply.is_some() && !model.allows(&roles, Operation::Update) {
+        let role = reg.role_at(b.role).map_or("", |r| r.id.as_str());
+        error(
+            "reply".to_owned(),
+            format!(
+                "role {role:?} cannot update {:?}, so a reply on a thread would change nothing",
+                model.id
+            ),
+            format!(
+                "grant {role} update on {} in its access section, or run the mailbox as a role that has it",
                 model.id
             ),
         );

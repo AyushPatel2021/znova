@@ -152,6 +152,10 @@ pub mod code {
     /// Reserved: a mailbox writes inbound text to a field not declared untrusted. Lands with the
     /// `untrusted` field flag of the AI contract (ZN-E251).
     pub const MAILBOX_UNTRUSTED: &str = "ZN-E307";
+    /// A mail's `company` path ends in a ref that does not point to the company model.
+    pub const MAIL_COMPANY: &str = "ZN-E309";
+    /// Warning: no role that may run an action may send a mail it lists in `sends`.
+    pub const SENDS_ROLES: &str = "ZN-E308";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";

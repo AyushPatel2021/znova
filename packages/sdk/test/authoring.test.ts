@@ -317,10 +317,10 @@ function comparable(m: ManifestJson): unknown {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
       // Function names change (generated glue, checked by misnamed); formulas, writes, follow and
-      // action when are new in the contract.
+      // action `when` are new in the contract.
       if (k === "function" || k === "default_function") out[k] = "<function>";
       else if (k === "timeline" && typeof v === "object" && v !== null && Object.keys(v).length === 0) out[k] = true;
-      else if (k !== "formula" && k !== "sends" && k !== "writes" && k !== "follow" && k !== "when") out[k] = strip(v);
+      else if (k !== "formula" && k !== "writes" && k !== "follow" && k !== "when") out[k] = strip(v);
     }
     return out;
   };

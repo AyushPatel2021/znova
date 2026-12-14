@@ -9,7 +9,8 @@
 //! - two test functions are appended to the bundle with their actions: `quick_order` creates an order
 //!   with two lines through `tmp` labels, `rename_role` writes a read-only field of another module,
 //!   `bad_op` returns the write set its `case` argument names (or throws), `set_zone` sets a user's
-//!   time zone (a manager's action writing the principal model);
+//!   time zone (a manager's action writing the principal model), `mail_new_order` creates an order and
+//!   then returns a `send_mail` op (refused until the server sends mail);
 //! - authoring-contract actions: `confirm_draft` is `confirm` with `when: state = draft`, and
 //!   `set_terms` (`setTerms`) declares `writes: ["terms"]` and also sets the state when asked;
 //!   `note_draft` (`noteOrder`, `when: state = draft`) writes only another record (it creates order
@@ -100,6 +101,12 @@ export function setTerms(batch, params) {
 export function purgePage(batch) {
   return { ops: Array.from(batch.cols["id"], (id) => ({ op: "delete", model: "sales:order", id: String(id) })) };
 }
+export function mailNewOrder(batch, params) {
+  return { ops: [
+    { op: "create", model: "sales:order", tmp: "o", values: { number: "M1", customer: 1, currency: 1, salesperson: params.user } },
+    { op: "send_mail", mail: "sales:quote_sent", record: { tmp: "o" } },
+  ] };
+}
 export function setZone(batch, params) {
   return { ops: [{ op: "update", model: "base:user", id: params.args.user, values: { tz: params.args.tz } }] };
 }
@@ -158,6 +165,11 @@ pub fn manifests() -> Result<(Vec<Manifest>, String)> {
                 ],
             }),
             json!({
+                "name": "mail_new_order", "label": "Mail new order", "help": "Creates an order, then asks to mail it",
+                "function": "mailNewOrder", "ai": "confirm", "records": "none", "roles": ["sales:user"],
+                "sends": ["sales:quote_sent"],
+            }),
+            json!({
                 "name": "set_zone", "label": "Set zone", "help": "Sets a user's time zone",
                 "function": "setZone", "ai": "never", "records": "none", "roles": ["sales:manager"],
                 "params": [
@@ -181,6 +193,7 @@ pub fn manifests() -> Result<(Vec<Manifest>, String)> {
         json!("expireAndMore"),
         json!("purgePage"),
         json!("setZone"),
+        json!("mailNewOrder"),
     ]);
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     sales["access"]

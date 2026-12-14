@@ -465,8 +465,7 @@
         "filter": { "$ref": "filter-ast.schema.json" },
         "reads": { "description": "Field paths loaded into the batch besides id.", "$ref": "#/$defs/names" }
       }
-    }
-,
+    },
     "timeline": {
       "type": "object",
       "additionalProperties": false,
@@ -500,7 +499,7 @@
         "list": { "description": "Campaign only: the subscription list whose unsubscribes it honours.", "$ref": "#/$defs/snake" },
         "expires_s": { "description": "Seconds after which an undelivered message is given up.", "type": "integer", "minimum": 1, "maximum": 259200 },
         "timeline": { "description": "The sent message is posted on the record's timeline.", "const": true },
-        "ai": { "description": "confirm or never: auto is refused, campaigns take never.", "enum": ["auto", "confirm", "never"] }
+        "ai": { "description": "confirm or never: auto is refused, campaigns take never.", "enum": ["confirm", "never"] }
       }
     },
     "mailbox": {

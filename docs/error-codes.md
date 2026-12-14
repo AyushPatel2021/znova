@@ -195,8 +195,10 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-E303` | A mail, mailbox or timeline names a model or role that is unknown or belongs to a module not in depends | Name one the module sees, or add its module to depends |
 | `ZN-E304` | An action's `sends` is empty, names a mail its module does not see, or names campaign mail | List transactional mails of the module or of one in depends |
 | `ZN-E305` | An action that sends mail is `ai: auto`, or `confirm` while it sends a mail with `ai: never` | Use ai `confirm` or `never`, at least as strict as each mail it sends |
-| `ZN-E306` | A mailbox writes no field, or a field its model does not have, its module does not see, or that is computed, secret, a file or children; its role cannot create records of its model; its `acknowledge` is not a transactional one-record mail on its model | Fix the named entry |
+| `ZN-E306` | A mailbox writes no field, or a field its model does not have, its module does not see, or that is computed, secret, a file or children; its role cannot create records of its model, or cannot update them when `reply` is set; its `acknowledge` is not a transactional one-record mail on its model | Fix the named entry |
 | `ZN-E307` | Reserved: a mailbox writes inbound text to a field not declared untrusted (lands with the AI contract's `untrusted` field flag, ZN-E251) | (not emitted yet) |
+| `ZN-E308` | Warning: no role that may run an action may send a mail it lists in `sends` (its roles, with the ones they imply, hold none of the mail's `roles`), so the send is always refused | Let a role of the action hold one of the mail's roles, or change the mail's roles |
+| `ZN-E309` | A mail's `company` path ends in a ref that does not point to the company model (the one the principal's `company` field points to; not checked without a principal) | Name a ref field to the company model |
 | `ZN-F214` | Caller filter has too many groups and conditions | Simplify the filter |
 | `ZN-F215` | Caller filter list, or all its lists, hold too many values | Split the request |
 | `ZN-F216` | Declared filter names a field of a module not in `depends` | Add that module to `depends` |

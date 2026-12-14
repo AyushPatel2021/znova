@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{all_json, manifest};
+use common::{all_json, json, manifest};
 use serde_json::{Value as Json, json};
 use zn_engine::check::{check, code};
 use zn_engine::manifest::{Accept, MailFrom, MailRecords, Stream, Timeline};
@@ -324,6 +324,12 @@ fn cases() -> Vec<(&'static str, String, Vec<Json>)> {
             m[SALES]["mails"][0]["ai"] = json!("never");
             m
         }),
+        // A send no role of the action can make is warned about (ZN-E308).
+        (code::SENDS_ROLES, format!("{ACTION}/sends/0"), {
+            let mut m = action("sends", json!(["sales:quote_sent"]));
+            m[SALES]["mails"][0]["roles"] = json!(["sales:manager"]);
+            m
+        }),
         // Mailboxes (ZN-E306).
         (code::MAILBOX, b("writes"), mailbox("writes", json!([]))),
         (
@@ -380,6 +386,12 @@ fn cases() -> Vec<(&'static str, String, Vec<Json>)> {
             );
             let mut m = mailbox("acknowledge", json!("sales:line_noted"));
             m[SALES]["mails"] = json!([line]);
+            m
+        }),
+        // A reply on a thread changes the record, so the role needs update (ZN-E306).
+        (code::MAILBOX, b("reply"), {
+            let mut m = mailbox("reply", json!("confirmOrders"));
+            m[SALES]["access"][0]["update"] = json!(false);
             m
         }),
         // Functions against the bundle.
@@ -527,4 +539,45 @@ fn a_timeline_flag_reads_as_no_roles() {
         .model("sales:order")
         .unwrap_or_else(|| panic!("no orders"));
     assert_eq!(order.capabilities.timeline, None);
+}
+
+/// The limits a definition may sit on: ten `to` paths, 64 `reads`, a 64-character name.
+#[test]
+fn definitions_at_their_limits_are_clean() {
+    let name = format!("sales:q{}x", "_x".repeat(31));
+    assert_eq!(name.len(), "sales:".len() + 64);
+    let mut at = quote();
+    at["id"] = json!(name);
+    at["to"] = json!(vec!["customer.email"; 10]);
+    at["reads"] = json!(vec!["number"; 64]);
+    let found = findings(with(&[at], &[]));
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// With a principal declared, `company` must end in a ref to the company model it points to.
+#[test]
+fn a_mail_company_is_a_ref_to_the_company_model() {
+    let base = json(include_str!(
+        "../../../spec/examples/base/dist/manifest.json"
+    ));
+    let install = |company: &str| {
+        let mut m = with(&[set(quote(), "company", json!(company))], &[]);
+        m[SALES]["module"]["depends"] = json!(["contacts", "base"]);
+        let fields = m[SALES]["models"][ORDER]["fields"].as_array_mut();
+        if let Some(f) = fields {
+            f.push(json!({"name": "company", "stable_id": 90, "label": "Company", "help": "Which company sells",
+                          "type": {"kind": "ref", "target": "base:company"}}));
+        }
+        m.push(base.clone());
+        m
+    };
+    assert_eq!(findings(install("company")), []);
+    assert_eq!(
+        findings(install("currency")),
+        [(
+            code::MAIL_COMPANY,
+            "sales".to_owned(),
+            format!("{AT}/company")
+        )]
+    );
 }

@@ -503,7 +503,7 @@ class Recorder {
           extra += value.length;
           op[key] = [...(value as string[])];
         } else if (key === "key") {
-          if (typeof value !== "string" || value.trim() === "" || [...value].length > MAX_MAIL_KEY) return bad(`key must be 1 to ${MAX_MAIL_KEY} characters`);
+          if (typeof value !== "string" || !isMailKey(value)) return bad(`key must be 1 to ${MAX_MAIL_KEY} visible characters, with no space or control character`);
           op.key = value;
         } else if (key === "at") {
           if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return bad("at is epoch milliseconds, a non-negative safe integer");
@@ -529,13 +529,18 @@ export const MAX_MAIL_KEY = 200;
 /** Longest address, in bytes (zn-runtime `MAX_ADDRESS`). */
 export const MAX_ADDRESS = 254;
 
+/** A `send_mail` key as zn-runtime accepts it: visible characters only (no control, format or white space character). */
+export function isMailKey(s: string): boolean {
+  return s !== "" && [...s].length <= MAX_MAIL_KEY && !/[\p{Cc}\p{Cf}\s]/u.test(s);
+}
+
 /** A plausible mail address, as zn-runtime's `is_address` accepts it. */
 export function isAddress(s: string): boolean {
   const at = s.indexOf("@");
   if (at < 0) return false;
   const [local, domain] = [s.slice(0, at), s.slice(at + 1)];
-  // Every char but control, whitespace, a lone surrogate and the specials a header would need quoted.
-  const plain = (part: string): boolean => part !== "" && !/[\p{Cc}\p{Cs}\s<>"@,;:()[\]\\]/u.test(part);
+  // Every char but control, format, whitespace, a lone surrogate and the specials a header would need quoted.
+  const plain = (part: string): boolean => part !== "" && !/[\p{Cc}\p{Cf}\p{Cs}\s<>"@,;:()[\]\\]/u.test(part);
   return utf8Length(s) <= MAX_ADDRESS && plain(local) && plain(domain) && domain.includes(".") && !domain.startsWith(".") && !domain.endsWith(".") && !domain.includes("..");
 }
 

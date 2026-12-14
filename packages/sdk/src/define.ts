@@ -107,7 +107,7 @@ export interface SendOptions {
   readonly to?: readonly string[];
   readonly cc?: readonly string[];
   readonly bcc?: readonly string[];
-  /** Idempotency key, at most 200 characters: a repeated key sends nothing new (`quote:${o.id}:${o.version}`). */
+  /** Idempotency key, 1 to 200 visible characters (no space or control character): a repeated key sends nothing new (`quote:${o.id}:${o.quoted_on}`: a revised quote re-sends). */
   readonly key?: string;
   /** Send not before this time, epoch milliseconds (UTC). */
   readonly at?: number;

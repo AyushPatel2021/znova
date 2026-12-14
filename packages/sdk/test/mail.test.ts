@@ -160,6 +160,9 @@ test("mail() refuses what zn check refuses, with ZN-M105", () => {
   const longest = `q${"_x".repeat((MAX_MAIL_NAME - 2) / 2)}x`;
   assert.equal(longest.length, MAX_MAIL_NAME);
   assert.equal(mail(`sales:${longest}`, QUOTE).json.id, `sales:${longest}`);
+  const paths = (n: number): string[] => Array.from({ length: n }, (_, i) => `f${i}`);
+  assert.equal(mail("sales:quote_sent", { ...QUOTE, to: Array.from({ length: MAX_MAIL_TO }, () => "customer.email") }).json.to?.length, MAX_MAIL_TO, "ten recipient paths pass");
+  assert.equal(mail("sales:quote_sent", { ...QUOTE, reads: ["number", "customer.name", ...paths(62)] }).json.reads?.length, 64, "64 read paths pass");
   assert.throws(() => mail(`sales:${longest}x`, QUOTE), /ZN-M105: mail name "q.*" is 65 characters long, more than 64/);
 });
 
@@ -401,7 +404,7 @@ test("ctx.after.mail refuses a mail the action's sends leaves out and a malforme
     [(o, ctx) => ctx.after.mail("t:quote_sent", o, { cc: ["a@example.com\r\nBcc: b@example.com"] }), /cc is a list of mail addresses/],
     [(o, ctx) => ctx.after.mail("t:quote_sent", o, { at: -1 }), /at is epoch milliseconds/],
     [(o, ctx) => ctx.after.mail("t:quote_sent", o, { at: 1.5 }), /at is epoch milliseconds/],
-    [(o, ctx) => ctx.after.mail("t:quote_sent", o, { key: " " }), /key must be 1 to 200 characters/],
+    [(o, ctx) => ctx.after.mail("t:quote_sent", o, { key: " " }), /key must be 1 to 200 visible characters/],
   ];
   for (const [body, message] of cases) assert.throws(() => send(body), message, message.source);
   assert.throws(() => send((_, ctx) => ctx.after.job({ job: "t:x" })), /ZN-M053: ctx\.after\.job effects are declared but not run yet/);
@@ -417,7 +420,11 @@ test("ctx.after.mail takes 50 extra addresses and a 200-character key, and not o
   );
   const key = "é".repeat(records.MAX_MAIL_KEY);
   assert.deepEqual((send((o, ctx) => ctx.after.mail("t:quote_sent", o, { key })) as { ops: { key: string }[] }).ops[0]?.key, key, "counted in characters");
-  assert.throws(() => send((o, ctx) => ctx.after.mail("t:quote_sent", o, { key: `${key}x` })), /key must be 1 to 200 characters/);
+  assert.throws(() => send((o, ctx) => ctx.after.mail("t:quote_sent", o, { key: `${key}x` })), /key must be 1 to 200 visible characters/);
+  for (const bad of ["a b", "a\nb", "a\r", "a\u0000b", "a\u200bb", "a\u202eb"]) {
+    assert.throws(() => send((o, ctx) => ctx.after.mail("t:quote_sent", o, { key: bad })), /key must be 1 to 200 visible characters/, JSON.stringify(bad));
+  }
+  assert.ok(records.isMailKey("quote:4:2"));
 });
 
 test("addresses are plausible and cannot inject headers, as zn-runtime decides", () => {
@@ -444,6 +451,9 @@ test("addresses are plausible and cannot inject headers, as zn-runtime decides",
     "a\ufeff@example.com",
     "a\u0000@example.com",
     "a\u00a0b@example.com",
+    "a\u200bb@example.com",
+    "a\u202eb@example.com",
+    "a@exam\u00adple.com",
     "a\u2028b@example.com",
     "a\ud800@example.com",
     `a${longest}`,

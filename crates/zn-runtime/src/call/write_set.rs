@@ -80,6 +80,26 @@ pub fn write_set_from_json(value: Value) -> Result<WriteSet, LogicError> {
     Ok(set)
 }
 
+/// A Unicode format character (category Cf): invisible, and able to reorder or hide the text around
+/// it (U+202E, U+200B, a byte-order mark), so addresses and keys refuse it. The ranges are those of
+/// Unicode 16; the TypeScript side checks `\p{Cf}`.
+fn is_format(c: char) -> bool {
+    matches!(u32::from(c),
+        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF
+        | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+}
+
+/// An idempotency key is visible characters only: no control character, line break, white space or
+/// format character (it lands in logs and headers).
+fn is_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.chars().count() <= MAX_MAIL_KEY
+        && k.chars()
+            .all(|c| !c.is_control() && !c.is_whitespace() && !is_format(c))
+}
+
 /// A plausible mail address: one `@` with a local part and a dotted domain, no space, control
 /// character, angle bracket or quote, at most [`MAX_ADDRESS`] bytes. Delivery is the real test; this
 /// keeps header injection and obvious mistakes out of the op.
@@ -93,7 +113,7 @@ pub fn is_address(s: &str) -> bool {
             && part.chars().all(|c| {
                 !c.is_control()
                     && !c.is_whitespace()
-                    && c != '\u{feff}'
+                    && !is_format(c)
                     && !"<>\"@,;:()[]\\".contains(c)
             })
     };
@@ -147,10 +167,10 @@ fn send_mail(mut obj: Map<String, Value>, at: &str) -> Result<WriteOp, LogicErro
         .map(|k| text(Some(k), &format!("{at}: `key`")))
         .transpose()?;
     if let Some(k) = &key
-        && (k.trim().is_empty() || k.chars().count() > MAX_MAIL_KEY)
+        && !is_key(k)
     {
         return Err(LogicError::contract(format!(
-            "{at}: `key` must be 1 to {MAX_MAIL_KEY} characters"
+            "{at}: `key` must be 1 to {MAX_MAIL_KEY} visible characters, with no space or control character"
         )));
     }
     let at_ms = match obj.remove("at") {
@@ -705,6 +725,12 @@ mod tests {
             json!(" "),
             json!(""),
             json!(7),
+            json!("a b"),
+            json!("a\nb"),
+            json!("a\r"),
+            json!("a\u{0}b"),
+            json!("a\u{200b}b"),
+            json!("a\u{202e}b"),
         ] {
             let msg = contract_message(write_set_from_json(send(&[("key", bad)])));
             assert!(msg.contains("`key`"), "{msg}");
@@ -778,6 +804,9 @@ mod tests {
             "a\u{feff}@example.com",
             "a\u{0}@example.com",
             "a\u{a0}b@example.com",
+            "a\u{200b}b@example.com",
+            "a\u{202e}b@example.com",
+            "a@exam\u{ad}ple.com",
             "a\u{2028}b@example.com",
             too_long.as_str(),
         ] {
