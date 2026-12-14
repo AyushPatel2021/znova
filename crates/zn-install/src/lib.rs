@@ -16,7 +16,9 @@
 //!    (through [`zn_logic::Plan`] and the [`zn_logic::Runtime`] holder), and the tenant's `zn_module`
 //!    records ([`tenant`]). Each of these transactions is tried again after a lost deadlock or a busy
 //!    lock. A tenant whose shipped data fails (`ZN-M089`, `ZN-M090`) is held ([`hold`]) and the run
-//!    carries on with the others; a later run that moves it to the target releases it.
+//!    carries on with the others; a later run that moves it to the target releases it. A tenant whose
+//!    last finished target has the run's key is skipped: found for every tenant in one statement, so
+//!    a start with nothing to do costs one statement, not one walk per tenant ([`sync`]).
 //!
 //! Every step is safe to run again: a run that stopped part way resumes where it stopped.
 #![forbid(unsafe_code)]
@@ -34,6 +36,7 @@ pub mod roles;
 pub mod schema;
 pub mod shipped;
 pub mod source;
+pub mod sync;
 pub mod tenant;
 
 use std::collections::HashMap;
@@ -137,6 +140,13 @@ pub struct Outcome {
     pub tenants: Vec<TenantReport>,
     /// The tenants this run held: their shipped data failed, so they stay where they were.
     pub held: Vec<Hold>,
+    /// Every hold among the run's tenants when it ended, in their order: the ones it held and the
+    /// ones still held from before, so a caller need not read them again (a tenant already up to
+    /// date is never held).
+    pub holds: Vec<Hold>,
+    /// The tenants already up to date ([`sync`]): their last finished target has this run's key, so
+    /// the run did not move them.
+    pub skipped: usize,
     /// The registry of the target, resolved through the installed catalog.
     pub registry: Registry,
 }
@@ -178,19 +188,18 @@ impl Executor {
         tenants: &[TenantId],
         options: &Options,
     ) -> Result<Outcome, InstallError> {
-        let mut bundles = HashMap::new();
-        for module in modules {
-            if bundle::check(module)?.is_some()
-                && let Some(text) = &module.bundle
-            {
-                bundles.insert(module.name().to_owned(), text.clone());
-            }
-        }
+        // Compiling and trial-loading the bundles runs their code: on a blocking thread, off the
+        // async one.
+        let all = modules.to_vec();
+        let bundles = tokio::task::spawn_blocking(move || check_bundles(&all))
+            .await
+            .map_err(|e| InstallError::Record(format!("checking the logic bundles: {e}")))??;
         let mut raw = Vec::new();
         for module in modules {
             raw.extend(shipped::read(module)?);
         }
         let target: Vec<Manifest> = modules.iter().map(|m| m.manifest.clone()).collect();
+        let key = sync::key(&sync::code(), &target, &raw, options.demo)?;
         let retired = source::retired(modules);
         self.check_data_role().await?;
         let m = self.migrator().await?;
@@ -202,6 +211,7 @@ impl Executor {
             retired: &retired,
             bundles: &bundles,
             shipped: &raw,
+            key: &key,
         };
         let result = self.locked(&m, &input, tenants, options).await;
         // Ending the connection releases the lock as well; unlocking first lets a waiter go sooner.
@@ -227,25 +237,39 @@ impl Executor {
             .into_iter()
             .filter(|f| options.demo || f.kind == shipped::Kind::Data)
             .collect();
+        // One statement for every tenant (a page of 10,000 at a time): the ones already up to date.
+        let synced: std::collections::HashSet<TenantId> = m
+            .synced_among(input.key, tenants)
+            .await
+            .map_err(InstallError::db("reading the tenants already up to date"))?
+            .into_iter()
+            .collect();
+        let stale: Vec<TenantId> = tenants
+            .iter()
+            .copied()
+            .filter(|t| !synced.contains(t))
+            .collect();
+        // A held tenant never has a finished target, so the holds are among the others.
+        let holds = hold::held(&self.db, &stale).await?;
         let gate = apply::Gate {
             allowed: options.allowed,
             approved: options.approved.clone(),
             contract: options.contract,
             downgrade: options.downgrade,
             retry: options.retry,
-            held: hold::held(&self.db, tenants)
-                .await?
-                .iter()
-                .map(|h| h.tenant.0)
-                .collect(),
+            held: holds.iter().map(|h| h.tenant.0).collect(),
         };
         let schema = apply::schema(m, target, retired, &self.app_role, &gate).await?;
         let registry =
             Registry::load(target, &schema.state.catalog()?).map_err(InstallError::Manifests)?;
-        let mut reports = Vec::with_capacity(tenants.len());
-        let mut held = Vec::new();
-        let tenants = if schema.older { &[][..] } else { tenants };
-        if !tenants.is_empty() {
+        let todo = if schema.older { &[][..] } else { &stale[..] };
+        let moved = if todo.is_empty() {
+            Moved {
+                reports: Vec::new(),
+                held: Vec::new(),
+                holds,
+            }
+        } else {
             let plan = Plan::new(&registry);
             let runtime = Arc::new(runtime(&registry, input.bundles).await?);
             let context = tenant::Context {
@@ -261,33 +285,9 @@ impl Executor {
                 write_rows: options.page_write_rows,
                 retry: options.retry,
             };
-            for &tenant in tenants {
-                // Boxed: the data steps' future is large, and the executor's future stays small.
-                match Box::pin(tenant::sync(&context, tenant)).await {
-                    Ok(report) => {
-                        let p = report.paging;
-                        tracing::info!(
-                            tenant = tenant.0,
-                            recomputed = report.recomputed,
-                            pages = p.pages,
-                            longest_page_ms = p.longest_page.as_millis(),
-                            longest_compute_ms = p.longest_compute.as_millis(),
-                            lock_retries = p.lock_retries,
-                            "tenant data steps done"
-                        );
-                        if hold::release(&self.db, tenant).await? {
-                            tracing::info!(tenant = tenant.0, "tenant released");
-                        }
-                        reports.push(report);
-                    }
-                    Err(e) if hold::holds(&e) => {
-                        tracing::error!(tenant = tenant.0, error = %e, "tenant held");
-                        held.push(hold::hold(&self.db, tenant, &e).await?);
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
+            self.move_tenants(m, input.key, &context, todo, holds)
+                .await?
+        };
         Ok(Outcome {
             state: schema.state,
             dev: schema.dev,
@@ -297,10 +297,69 @@ impl Executor {
             contracted: schema.contracted,
             ran: schema.ran,
             older: schema.older,
-            tenants: reports,
-            held,
+            tenants: moved.reports,
+            held: moved.held,
+            holds: moved.holds,
+            skipped: synced.len(),
             registry,
         })
+    }
+
+    /// Moves `todo` to the target one tenant after another. Their finished targets are forgotten
+    /// first, so a tenant this run stops part way, or holds, is never skipped by a later run; each
+    /// tenant moved in full is recorded with `key`. `holds` are the holds among `todo` before.
+    async fn move_tenants(
+        &self,
+        m: &Migrator,
+        key: &str,
+        context: &tenant::Context<'_>,
+        todo: &[TenantId],
+        holds: Vec<Hold>,
+    ) -> Result<Moved, InstallError> {
+        m.forget_synced(todo).await.map_err(InstallError::db(
+            "forgetting the targets of the tenants to move",
+        ))?;
+        let mut before: HashMap<TenantId, Hold> =
+            holds.into_iter().map(|h| (h.tenant, h)).collect();
+        let mut moved = Moved {
+            reports: Vec::with_capacity(todo.len()),
+            held: Vec::new(),
+            holds: Vec::new(),
+        };
+        for &tenant in todo {
+            // Boxed: the data steps' future is large, and the executor's future stays small.
+            match Box::pin(tenant::sync(context, tenant)).await {
+                Ok(report) => {
+                    let p = report.paging;
+                    tracing::info!(
+                        tenant = tenant.0,
+                        recomputed = report.recomputed,
+                        pages = p.pages,
+                        longest_page_ms = p.longest_page.as_millis(),
+                        longest_compute_ms = p.longest_compute.as_millis(),
+                        lock_retries = p.lock_retries,
+                        "tenant data steps done"
+                    );
+                    if hold::release(&self.db, tenant).await? {
+                        tracing::info!(tenant = tenant.0, "tenant released");
+                    }
+                    before.remove(&tenant);
+                    m.mark_synced(tenant, key)
+                        .await
+                        .map_err(InstallError::db("recording the tenant's finished target"))?;
+                    moved.reports.push(report);
+                }
+                Err(e) if hold::holds(&e) => {
+                    tracing::error!(tenant = tenant.0, error = %e, "tenant held");
+                    let h = hold::hold(&self.db, tenant, &e).await?;
+                    before.insert(tenant, h.clone());
+                    moved.held.push(h);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        moved.holds = todo.iter().filter_map(|t| before.remove(t)).collect();
+        Ok(moved)
     }
 
     /// The installed state (the newest schema release; empty on a fresh database) and whether the
@@ -368,6 +427,16 @@ struct Input<'a> {
     /// Each module's checked logic bundle text, by module name.
     bundles: &'a HashMap<String, String>,
     shipped: &'a [shipped::RawFile],
+    /// The run's key for the data half ([`sync::key`]).
+    key: &'a str,
+}
+
+/// What moving the tenants left: the reports of the tenants moved, the ones held, and every hold
+/// among them at the end.
+struct Moved {
+    reports: Vec<TenantReport>,
+    held: Vec<Hold>,
+    holds: Vec<Hold>,
 }
 
 /// The logic runtime of the data steps: each bundle compiled once (off the async reactor) and loaded
@@ -380,10 +449,36 @@ async fn runtime(
         return Ok(Runtime::empty());
     }
     let (registry, bundles) = (registry.clone(), bundles.clone());
-    let built = tokio::task::spawn_blocking(move || {
-        Runtime::new(PoolConfig::default(), &registry, &bundles)
-    })
-    .await
-    .map_err(|e| InstallError::Record(format!("compiling the logic bundles: {e}")))?;
+    let built =
+        tokio::task::spawn_blocking(move || Runtime::new(install_pool(), &registry, &bundles))
+            .await
+            .map_err(|e| InstallError::Record(format!("compiling the logic bundles: {e}")))?;
     Ok(built?)
+}
+
+/// The engine pool of the data steps: one thread, since they move one tenant at a time and make one
+/// compute call at a time (the server's pool has one per core), and runtimes for at most two
+/// tenants, the one being moved and the one before (the least recently used goes first), within a
+/// budget of exactly that. Its limits per call are the server's defaults.
+fn install_pool() -> PoolConfig {
+    let one = PoolConfig::for_cores(1);
+    PoolConfig {
+        max_per_thread: 2,
+        memory_budget: 2 * one.limits.memory_bytes,
+        ..one
+    }
+}
+
+/// Checks every module's bundle ([`bundle::check`]); returns each checked bundle's text by module
+/// name. Blocking.
+fn check_bundles(modules: &[Module]) -> Result<HashMap<String, String>, InstallError> {
+    let mut bundles = HashMap::new();
+    for module in modules {
+        if bundle::check(module)?.is_some()
+            && let Some(text) = &module.bundle
+        {
+            bundles.insert(module.name().to_owned(), text.clone());
+        }
+    }
+    Ok(bundles)
 }

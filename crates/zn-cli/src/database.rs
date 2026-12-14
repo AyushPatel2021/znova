@@ -348,6 +348,9 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
             )?;
         }
     }
+    if o.skipped > 0 {
+        writeln!(out, "{} tenant(s) already up to date: skipped", o.skipped)?;
+    }
     Ok(())
 }
 

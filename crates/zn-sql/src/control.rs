@@ -28,8 +28,8 @@ use crate::query::{Statement, TenantId, Value};
 pub mod migrator;
 
 pub use migrator::{
-    DEV, FLAG_TABLE, MIGRATION_LOCK, Migrator, RELEASE_TABLE, Release, ReleasePhase, ledger,
-    release_tables,
+    DEV, FLAG_TABLE, MIGRATION_LOCK, Migrator, RELEASE_TABLE, Release, ReleasePhase, SYNC_PAGE,
+    SYNC_TABLE, ledger, release_tables, sync_table,
 };
 
 /// `zn_tenant (id, name, status, created_at)`.

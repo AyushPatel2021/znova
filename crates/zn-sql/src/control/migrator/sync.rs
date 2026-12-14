@@ -1,0 +1,164 @@
+//! Which tenants already have the install target, on the owner connection (`docs/decisions.md`
+//! section 5 "Tenants already up to date").
+//!
+//! `zn_tenant_sync` holds one row per tenant whose data half last finished in full: the key of the
+//! target it finished (a SHA-256 the install executor computes and this crate never looks into) and
+//! when. The executor finds the tenants whose row holds the current key in one statement for up to
+//! [`SYNC_PAGE`] tenants, deletes the others' rows before it touches any of them, and writes a row
+//! only after a tenant's data half finished, so a tenant a run stopped part way, held or never
+//! reached has no row and runs again. A control table like `zn_schema_release`: no row-level
+//! security, `REVOKE ALL FROM PUBLIC`, read and written by the owner only, never by the
+//! application role; it holds tenant ids and keys, never row data.
+
+use super::{Migrator, stmt};
+use crate::db::{execute, run};
+use crate::ddl::{
+    self, ColumnType, CreateControlTable, DdlOp, DefaultExpr, PrimaryKey, TableColumn,
+};
+use crate::error::DbError;
+use crate::ident::{Ident, IdentError};
+use crate::query::{TenantId, Value};
+
+/// `zn_tenant_sync (tenant_id, sync_sha256, synced_at)`: the target each tenant last finished.
+pub const SYNC_TABLE: &str = "zn_tenant_sync";
+/// The most tenants one statement of [`Migrator::synced_among`] or [`Migrator::forget_synced`] names;
+/// more are sent a page at a time, never refused.
+pub const SYNC_PAGE: usize = 10_000;
+
+/// The tenants among `$2` (a JSON array of ids) whose row holds key `$1`.
+const SYNCED_AMONG: &str = "SELECT \"tenant_id\" FROM \"zn_tenant_sync\" \
+     WHERE \"sync_sha256\" = $1::text \
+     AND \"tenant_id\" IN (SELECT jsonb_array_elements_text($2::jsonb)::int8)";
+/// Deletes the rows of the tenants among `$1` (a JSON array of ids).
+const FORGET: &str = "DELETE FROM \"zn_tenant_sync\" \
+     WHERE \"tenant_id\" IN (SELECT jsonb_array_elements_text($1::jsonb)::int8)";
+/// Records that tenant `$1` finished the target of key `$2`.
+const MARK: &str = "INSERT INTO \"zn_tenant_sync\" (\"tenant_id\", \"sync_sha256\") \
+     VALUES ($1::int8, $2::text) ON CONFLICT (\"tenant_id\") \
+     DO UPDATE SET \"sync_sha256\" = EXCLUDED.\"sync_sha256\", \"synced_at\" = now()";
+
+/// The op creating `zn_tenant_sync`, owner only. The install executor's framework migration list
+/// holds it.
+///
+/// # Errors
+/// Never in practice: the names are fixed and valid.
+pub fn sync_table() -> Result<DdlOp, IdentError> {
+    let column = |name: &str, ty, default| -> Result<TableColumn, IdentError> {
+        Ok(TableColumn::Plain(ddl::Column {
+            name: Ident::new(name)?,
+            ty,
+            not_null: true,
+            default,
+        }))
+    };
+    Ok(DdlOp::CreateControlTable(CreateControlTable {
+        table: Ident::new(SYNC_TABLE)?,
+        columns: vec![
+            column("tenant_id", ColumnType::Bigint, None)?,
+            column("sync_sha256", ColumnType::Text, None)?,
+            column("synced_at", ColumnType::Timestamptz, Some(DefaultExpr::Now))?,
+        ],
+        primary_key: PrimaryKey {
+            name: Ident::new("zn_tenant_sync__tenant_id__pk")?,
+            columns: vec![Ident::new("tenant_id")?],
+        },
+        checks: vec![],
+        control_role: None,
+    }))
+}
+
+/// `tenants` as a JSON array of ids.
+fn ids(tenants: &[TenantId]) -> Value {
+    Value::Json(serde_json::Value::Array(
+        tenants.iter().map(|t| t.0.into()).collect(),
+    ))
+}
+
+impl Migrator {
+    /// The tenants of `tenants` whose last finished target has key `key`, in the order of
+    /// `tenants`: one statement per [`SYNC_PAGE`] tenants, none for no tenant.
+    ///
+    /// # Errors
+    /// `ZN-S321` (`42P01` before the table exists); `ZN-S322` for a row of another shape.
+    pub async fn synced_among(
+        &self,
+        key: &str,
+        tenants: &[TenantId],
+    ) -> Result<Vec<TenantId>, DbError> {
+        let mut found = std::collections::HashSet::new();
+        for page in tenants.chunks(SYNC_PAGE) {
+            let params = vec![Value::Text(key.to_owned()), ids(page)];
+            for row in run(&self.client, &stmt(SYNCED_AMONG, params)).await? {
+                match row.as_slice() {
+                    [Some(Value::Int(id))] => found.insert(*id),
+                    _ => {
+                        return Err(DbError::Decode(
+                            "a tenant sync row has another shape".to_owned(),
+                        ));
+                    }
+                };
+            }
+        }
+        Ok(tenants
+            .iter()
+            .copied()
+            .filter(|t| found.contains(&t.0))
+            .collect())
+    }
+
+    /// Deletes the rows of `tenants`: one statement per [`SYNC_PAGE`] tenants, none for no tenant.
+    ///
+    /// # Errors
+    /// `ZN-S321`.
+    pub async fn forget_synced(&self, tenants: &[TenantId]) -> Result<(), DbError> {
+        for page in tenants.chunks(SYNC_PAGE) {
+            execute(&self.client, &stmt(FORGET, vec![ids(page)])).await?;
+        }
+        Ok(())
+    }
+
+    /// Records that `tenant` finished the target of key `key`, replacing its earlier row.
+    ///
+    /// # Errors
+    /// `ZN-S321`.
+    pub async fn mark_synced(&self, tenant: TenantId, key: &str) -> Result<(), DbError> {
+        let params = vec![Value::Int(tenant.0), Value::Text(key.to_owned())];
+        execute(&self.client, &stmt(MARK, params)).await.map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_table_is_an_owner_only_control_table_led_by_the_tenant() {
+        let op = sync_table().unwrap_or_else(|e| panic!("{e}"));
+        let statements = op.statements();
+        assert_eq!(statements.len(), 2, "{statements:#?}");
+        assert!(
+            statements[0].contains("\"tenant_id\" bigint NOT NULL"),
+            "{}",
+            statements[0]
+        );
+        assert!(
+            statements[0].contains("PRIMARY KEY (\"tenant_id\")"),
+            "{}",
+            statements[0]
+        );
+        assert_eq!(
+            statements[1],
+            "REVOKE ALL ON \"zn_tenant_sync\" FROM PUBLIC"
+        );
+        assert!(statements.iter().all(|s| !s.contains("GRANT")));
+    }
+
+    #[test]
+    fn tenants_go_as_one_json_array() {
+        assert_eq!(
+            ids(&[TenantId(3), TenantId(1)]),
+            Value::Json(serde_json::json!([3, 1]))
+        );
+        assert_eq!(ids(&[]), Value::Json(serde_json::json!([])));
+    }
+}

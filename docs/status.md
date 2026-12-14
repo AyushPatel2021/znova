@@ -115,7 +115,7 @@ Order of work:
    was read, so a concurrent change is never overwritten.
 2. **T1: a build hint when a `get` is only arithmetic** (in progress). Arithmetic belongs in a `formula`, which
    runs in SQL with no sandbox call; the build says so.
-3. **R2: skip tenants that are already up to date** at start and at deploy, with one statement instead of one per
+3. **R2: skip tenants that are already up to date** (in progress) at start and at deploy, with one statement instead of one per
    tenant. Bounded parallel tenants under the migration lock is a proposal inside the same pull request (fair
    share, load cap).
 4. **CI-1, CI-2, CI-3** (with the daily advisory scan, routine RO1, in the same pull request). CI-1: a Rust build
@@ -212,9 +212,8 @@ disagrees with the order above, the order above wins.
    it); a recompute page now locks its rows as it reads them (R3, decisions 5 "Recompute pages"); rows
    the previous release writes after their page was recomputed
    keep stale values for new stored computes until the next recompute (re-run release N's recomputes when
-   it is contracted); QuickJS compile and calls run on the async thread (`spawn_blocking` once the CLI or
-   concurrent callers use the executor); every start walks every tenant under the migration lock even
-   when nothing changed (skip when the release and every tenant's SHAs match); the migration-lock wait
+   it is contracted); every start walks every tenant under the migration lock even when nothing
+   changed (R2 skips the tenants already up to date; decisions 5 "Tenants already up to date"); the migration-lock wait
    logs nothing while it polls; a module removed with `Options::downgrade` and later added back plans
    `CREATE TABLE` over its retired tables (keep removed modules' retired ids in the release state); the
    manifest SHA hashes the serialised struct, so a new manifest field recomputes everything;
