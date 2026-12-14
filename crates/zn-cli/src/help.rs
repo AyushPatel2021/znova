@@ -124,7 +124,9 @@ tenant through the install executor (the same library the server's start uses):
                       is checked even when this overrides it): one transaction per page, each
                       holding its rows locked until it commits (ZN_INSTALL_PAGE_LOCK_MS, 500 or
                       a quarter of ZN_DB_LOCK_TIMEOUT_MS if shorter, is how long a page waits for
-                      a row another transaction holds; ZN-M112)
+                      a row another transaction holds; ZN-M112). A user's edit of a locked row
+                      waits that plus the page's compute and write, so pages near 10000 rows
+                      can make it answer 409 after ZN_DB_LOCK_TIMEOUT_MS (2000)
 Prints the release recorded, the steps run and what each tenant's data steps did (with its recompute
 pages: how many, the longest page and compute call, and the lock retries).
 ";

@@ -86,9 +86,12 @@ pub struct Options {
     /// page keeps the patience it had with the install pool's 5 s lock wait
     /// (docs/decisions.md section 5 "Recompute pages").
     pub page_lock: PageLock,
-    /// The most rows one statement of a recompute page's write sends; `None` sends as many as the
-    /// protocol's bind parameters allow, which is also the ceiling of a smaller value (a test proves
-    /// the split write with it).
+    /// For tests only, not a tuning knob: the most rows one statement of a recompute page's write
+    /// sends; `None` (the default, and the only value outside tests) sends as many as the
+    /// protocol's bind parameters allow, which is also the ceiling of a smaller value. It lets the
+    /// integration tests force a split write on a few rows; public because those tests are another
+    /// crate, hidden from the documentation.
+    #[doc(hidden)]
     pub page_write_rows: Option<std::num::NonZeroUsize>,
     pub retry: Retry,
     /// Load each module's `demo/` records as well as its `data/` ones (`--demo`). Demo records once

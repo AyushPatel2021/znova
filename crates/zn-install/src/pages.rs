@@ -87,8 +87,9 @@ const _: () = assert!(DEFAULT_PAGE_ROWS >= PageRows::MIN && DEFAULT_PAGE_ROWS <=
 /// `ZN_INSTALL_PAGE_LOCK_MS`, sent as the page transaction's `lock_timeout`. While a page waits it
 /// keeps the rows it has locked so far, and a user's edit of one of them waits as long; the server
 /// therefore refuses a value not below the request writers' `ZN_DB_LOCK_TIMEOUT_MS` (2 s by default),
-/// so such an edit gets its row before it would answer `409`, and unset it follows that wait
-/// ([`PageLock::under`]).
+/// so such an edit gets its row before it would answer `409` while the page's compute and write
+/// stay under about 1.5 s (large pages, near 10,000 rows, weaken this), and unset it follows that
+/// wait ([`PageLock::under`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PageLock(Duration);
 

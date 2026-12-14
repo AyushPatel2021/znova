@@ -172,7 +172,8 @@ pub struct InstallPages {
     /// 60,000 and below `ZN_DB_LOCK_TIMEOUT_MS`; [`zn_install::PageLock`]): how long a page waits
     /// for a row another transaction holds; out of range is `ZN-M112`. Below the request writers'
     /// lock wait, so a user's edit of a row the page holds while it waits gets the row before it
-    /// would answer `409`.
+    /// would answer `409`, while the page's compute and write stay under about 1.5 s (pages near
+    /// 10,000 rows weaken this).
     pub lock: zn_install::PageLock,
 }
 

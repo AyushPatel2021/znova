@@ -1975,8 +1975,9 @@ only wake a worker sooner.
       (6 tries: 30 s of waits and 7.75 s of pauses) by capping each pause at 1 s and adding tries
       until the waits and pauses reach it again (27 tries at 500 ms); one try stays one. An edit
       of a row a page holds therefore waits at most the page lock wait plus that page's compute
-      and write, inside the writers' 2 s while those stay under 1.5 s (a 2,000-row page computed
-      and wrote in a quarter of a second here, see Measured). Postgres bounds each lock wait on
+      and write, inside the writers' 2 s while those stay under about 1.5 s (a 2,000-row page
+      computed and wrote in a quarter of a second here, see Measured). Large pages weaken this: at
+      10,000 rows a page measured 1.10 s and once 1.5 s, so an edit there can still answer `409`. Postgres bounds each lock wait on
       its own, so a page that meets several held rows in turn keeps its earlier rows through each
       of those waits: the bound is per held row the page meets, and a page lock wait of 1 ms makes
       a page give up at the first one. This is the new fair-share concern
