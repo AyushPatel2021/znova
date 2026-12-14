@@ -239,8 +239,9 @@ docker compose -f dev/compose.yaml up -d --wait  Postgres 18 :54318, Valkey :637
 docker compose -f dev/compose.yaml down          stop (add -v to delete data)
 nvm use && pnpm install --frozen-lockfile        TypeScript workspace (Node from .nvmrc)
 pnpm typecheck && pnpm test                      SDK type checks and tests
-pnpm build:examples                              rebuild spec/examples manifests
-pnpm build:modules [--frozen]                    rebuild every module in modules/ (CI: --frozen,
+pnpm build:examples [--frozen]                   rebuild spec/examples manifests
+pnpm build:modules [--frozen]                    rebuild every module in modules/ in one zn-build
+                                                 run, in dependency order (CI: --frozen,
                                                  no diff allowed); zn-build (and zn build) env:
                                                  ZN_BUILD_DEFINITION_DEPTH 64 (max 1000),
                                                  ZN_BUILD_DEFINITION_NODES 100000 (limits on each
