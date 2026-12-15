@@ -153,10 +153,12 @@ pub async fn warm(state: &AppState, deadline: Duration) {
         })
         .await;
     let (hosts, pages, ms) = (warmed.hosts, warmed.pages, started.elapsed().as_millis());
+    let skipped = warmed.skipped;
     match warmed.end {
-        WarmEnd::Done => tracing::info!(hosts, pages, ms, "host cache warmed"),
+        WarmEnd::Done => tracing::info!(hosts, skipped, pages, ms, "host cache warmed"),
         WarmEnd::Deadline => tracing::warn!(
             hosts,
+            skipped,
             pages,
             ms,
             "warming the host cache stopped at ZN_TENANT_CACHE_WARM_MS: the other hosts are looked up on first use"
@@ -164,6 +166,7 @@ pub async fn warm(state: &AppState, deadline: Duration) {
         WarmEnd::Failed(e) => tracing::warn!(
             code = e.code(),
             hosts,
+            skipped,
             pages,
             "warming the host cache failed: the other hosts are looked up on first use"
         ),

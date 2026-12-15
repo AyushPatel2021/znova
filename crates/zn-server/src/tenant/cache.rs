@@ -7,10 +7,11 @@
 //! strictly an expired one first, which would scan the whole map), never the whole map. Misses live
 //! a short time ([`MISS_TTL`]): a repeat of an unknown host costs nothing. A known host past the TTL
 //! stays as a stale entry until it is refreshed or evicted. A host is looked up once for all
-//! concurrent requests that ask for it: the requests queued behind a lookup take its answer, success
-//! or failure, and send nothing. One never known (or evicted since) is looked up only after the
-//! client's network got a token for it ([`super::lookups`]), while the refresh of a stale known host
-//! takes none, so a client draining its network's allowance never stops the tenants already served.
+//! concurrent requests that ask for it: the requests queued behind a lookup, and only those, take
+//! its answer, success or failure, and send nothing. One never known (or evicted since) is looked
+//! up only after the client's network got a token for it ([`super::lookups`]), while the refresh of
+//! a stale known host takes none, so a client draining its network's allowance never stops the
+//! tenants already served.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -142,6 +143,18 @@ pub struct Warmed<E> {
     pub hosts: usize,
     pub pages: usize,
     pub end: WarmEnd<E>,
+    /// Hosts left out because their shard was full (each shard holds its share of the room).
+    pub skipped: usize,
+}
+
+/// What warming did with one host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WarmOne {
+    Added,
+    /// Already cached: refreshed in place.
+    Kept,
+    /// Its shard was full: left out, evicting nothing.
+    Skipped,
 }
 
 struct Shard {
@@ -177,8 +190,16 @@ fn arc(host: &str) -> Arc<str> {
 /// lookup's own type, cloned, behind `Any` because the cache is not generic over it.
 type Answer = Result<Option<TenantId>, Box<dyn Any + Send + Sync>>;
 
-/// A host's lookup lock, holding the answer of the last lookup made under it.
-type Turn = tokio::sync::Mutex<Option<Answer>>;
+/// A host's lookup lock and the answer of the last lookup made under it, numbered: an answer goes
+/// only to the requests that queued before it was published, never to one that came later.
+#[derive(Default)]
+struct Turn {
+    /// Answers published under this lock; read and raised only under `pending`, so a request's
+    /// [`Slot::take`] falls wholly before or after each publication.
+    done: AtomicU64,
+    /// The last answer with its number (`done` when it was published).
+    answer: tokio::sync::Mutex<Option<(u64, Answer)>>,
+}
 
 type Pending = Mutex<HashMap<String, Arc<Turn>>>;
 
@@ -372,8 +393,9 @@ impl TenantCache {
     /// # Errors
     /// [`Refused::Limited`] when the network has none left (nothing is sent);
     /// [`Refused::Lookup`] with whatever `lookup` fails with, for every request queued behind it
-    /// too (failures are not cached once the queue is gone, and a stale known host stays stale: it
-    /// is not served past its TTL, and its next refresh takes no token either).
+    /// too (failures are never cached: a request that comes after the answer looks up again, and a
+    /// stale known host stays stale: it is not served past its TTL, and its next refresh takes no
+    /// token either).
     pub async fn resolve<E, F>(
         &self,
         host: &str,
@@ -388,19 +410,21 @@ impl TenantCache {
             return Ok(found);
         }
         let slot = Slot::take(&self.pending, host);
-        let mut turn = slot.lock().lock().await;
+        let mut turn = slot.lock().answer.lock().await;
         // The lookup of a request ahead in the queue answers this one too, success or failure, so
         // N requests for one host send one statement even while the lookups fail (a cancelled or
-        // refused one left no answer). An error of another type cannot happen (one lookup per
-        // host and process); it would only mean a lookup of its own.
+        // refused one left no answer). Only an answer published after this request queued counts:
+        // one from before is not cached, so serving it to a later request would be a failure (or a
+        // zero TTL answer) kept past its lookup. An error of another type cannot happen (one lookup
+        // per host and process); it would only mean a lookup of its own.
         match turn.as_ref() {
-            Some(Ok(found)) => return Ok(*found),
-            Some(Err(e)) => {
+            Some((at, Ok(found))) if *at > slot.seen => return Ok(*found),
+            Some((at, Err(e))) if *at > slot.seen => {
                 if let Some(e) = e.downcast_ref::<E>() {
                     return Err(Refused::Lookup(e.clone()));
                 }
             }
-            None => {}
+            _ => {}
         }
         // Or the entry was evicted, or answered from outside the queue.
         let taken = match self.peek(host, Instant::now()) {
@@ -430,10 +454,11 @@ impl TenantCache {
             Ok(None) => bump(&self.counters.missing),
             Err(_) => bump(&self.counters.failed),
         }
-        *turn = Some(match &found {
+        let answer: Answer = match &found {
             Ok(found) => Ok(*found),
             Err(e) => Err(Box::new(e.clone())),
-        });
+        };
+        *turn = Some((slot.publish(), answer));
         drop(turn);
         let found = found.map_err(Refused::Lookup)?;
         self.put(host, found, now);
@@ -473,6 +498,7 @@ impl TenantCache {
             hosts: 0,
             pages: 0,
             end: WarmEnd::Done,
+            skipped: 0,
         };
         if self.ttl.is_zero() || deadline.is_zero() {
             warmed.end = WarmEnd::Off;
@@ -505,8 +531,10 @@ impl TenantCache {
                 if warmed.hosts >= room {
                     break;
                 }
-                if self.warm_one(&host, tenant, at) {
-                    warmed.hosts += 1;
+                match self.warm_one(&host, tenant, at) {
+                    WarmOne::Added => warmed.hosts += 1,
+                    WarmOne::Skipped => warmed.skipped += 1,
+                    WarmOne::Kept => {}
                 }
                 after = host;
             }
@@ -517,20 +545,24 @@ impl TenantCache {
         warmed
     }
 
-    /// Adds `host` as known when its shard has room or holds it already (refreshed in place);
-    /// answers whether it was added.
-    fn warm_one(&self, host: &str, tenant: TenantId, at: Instant) -> bool {
+    /// Adds `host` as known when its shard has room or holds it already (refreshed in place).
+    fn warm_one(&self, host: &str, tenant: TenantId, at: Instant) -> WarmOne {
         let mut shard = self.shard(host);
         if !shard.hits.has_room() && shard.hits.get_mut(host).is_none() {
-            return false;
+            return WarmOne::Skipped;
         }
         drop(shard);
-        self.store(host, Some(tenant), at) == Some(Put::Added)
+        if self.store(host, Some(tenant), at) == Some(Put::Added) {
+            WarmOne::Added
+        } else {
+            WarmOne::Kept
+        }
     }
 
     /// Marks the cached known `host` stale, as if past the TTL: its next request refreshes it,
     /// without spending the network's allowance (after a host is removed, say). Answers whether
     /// `host` was a cached known host.
+    #[doc(hidden)]
     pub fn expire(&self, host: &str) -> bool {
         let mut shard = self.shard(host);
         shard
@@ -548,22 +580,31 @@ struct Slot<'a> {
     host: &'a str,
     /// `None` only while dropping.
     lock: Option<Arc<Turn>>,
+    /// The answers published under the lock when this share was taken: only a later one is this
+    /// request's.
+    seen: u64,
 }
 
 impl<'a> Slot<'a> {
     fn take(pending: &'a Pending, host: &'a str) -> Self {
-        let lock = Arc::clone(
-            pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(host.to_owned())
-                .or_default(),
-        );
+        let mut map = pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let lock = Arc::clone(map.entry(host.to_owned()).or_default());
+        let seen = lock.done.load(Ordering::Relaxed);
+        drop(map);
         Self {
             pending,
             host,
             lock: Some(lock),
+            seen,
         }
+    }
+
+    /// Numbers the answer about to be stored under the held lock: one past the last, raised under
+    /// `pending`, so every share taken before this call accepts it and every share taken after
+    /// does not.
+    fn publish(&self) -> u64 {
+        let _map = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        self.lock().done.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     fn lock(&self) -> &Turn {
@@ -573,7 +614,10 @@ impl<'a> Slot<'a> {
 }
 
 /// Stands in for a slot's lock after it was released; never reached.
-static NEVER_HELD: Turn = tokio::sync::Mutex::const_new(None);
+static NEVER_HELD: Turn = Turn {
+    done: AtomicU64::new(0),
+    answer: tokio::sync::Mutex::const_new(None),
+};
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {

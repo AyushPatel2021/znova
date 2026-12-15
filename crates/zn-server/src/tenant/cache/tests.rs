@@ -453,7 +453,8 @@ fn warming_reads_the_served_hosts_page_by_page_up_to_the_room() {
         Warmed {
             hosts: 2_500,
             pages: 3,
-            end: WarmEnd::Done
+            end: WarmEnd::Done,
+            skipped: 0,
         }
     );
     assert_eq!(reads.swap(0, Ordering::SeqCst), 3);
@@ -480,7 +481,8 @@ fn warming_reads_the_served_hosts_page_by_page_up_to_the_room() {
         Warmed {
             hosts: 2_000,
             pages: 3,
-            end: WarmEnd::Done
+            end: WarmEnd::Done,
+            skipped: 0,
         }
     );
     assert_eq!(reads.swap(0, Ordering::SeqCst), 3);
@@ -502,7 +504,8 @@ fn warming_reads_the_served_hosts_page_by_page_up_to_the_room() {
         Warmed {
             hosts: MIN_KNOWN,
             pages: 1,
-            end: WarmEnd::Done
+            end: WarmEnd::Done,
+            skipped: 0,
         }
     );
     assert_eq!(reads.swap(0, Ordering::SeqCst), 1);
@@ -513,7 +516,8 @@ fn warming_reads_the_served_hosts_page_by_page_up_to_the_room() {
         Warmed {
             hosts: 0,
             pages: 0,
-            end: WarmEnd::Off
+            end: WarmEnd::Off,
+            skipped: 0,
         }
     );
     // So does a zero warm-up time (`ZN_TENANT_CACHE_WARM_MS=0`).
@@ -523,7 +527,8 @@ fn warming_reads_the_served_hosts_page_by_page_up_to_the_room() {
         Warmed {
             hosts: 0,
             pages: 0,
-            end: WarmEnd::Off
+            end: WarmEnd::Off,
+            skipped: 0,
         }
     );
     assert_eq!(reads.load(Ordering::SeqCst), 0);
@@ -547,7 +552,8 @@ fn a_failed_page_keeps_the_hosts_before_it() {
         Warmed {
             hosts: added,
             pages: 1,
-            end: WarmEnd::Failed("connection lost")
+            end: WarmEnd::Failed("connection lost"),
+            skipped: 0,
         }
     );
     assert_eq!(cache.stats().known, u64::from(WARM_PAGE));
@@ -572,7 +578,8 @@ fn warming_stops_at_its_deadline_and_keeps_the_pages_read() {
         Warmed {
             hosts: added,
             pages: 1,
-            end: WarmEnd::Deadline
+            end: WarmEnd::Deadline,
+            skipped: 0,
         }
     );
     assert_eq!(cache.stats().known, u64::from(WARM_PAGE));
@@ -581,16 +588,40 @@ fn warming_stops_at_its_deadline_and_keeps_the_pages_read() {
 #[test]
 fn warming_counts_only_the_hosts_it_adds() {
     let rt = runtime();
-    // One shard of three: the room is the bound set, while the shard holds three at most.
-    let cache = TenantCache::bounded(Duration::from_secs(30), 3, 3, 1, DEFAULT_NETWORKS);
+    // 64 shards of 16 (the room of 1,000 split, rounded up, so 1,024 in all) and 5,000 hosts
+    // served: shards fill unevenly, so hosts of a full shard are skipped well before the room is.
+    let cache = TenantCache::bounded(
+        Duration::from_secs(30),
+        MIN_KNOWN,
+        MIN_UNKNOWN,
+        SHARDS,
+        DEFAULT_NETWORKS,
+    );
     cache.set_bounds(HostBounds {
-        known: 5,
+        known: MIN_KNOWN,
         ..HostBounds::DEFAULT
     });
-    let hosts = served(10);
-    let reads = AtomicUsize::new(0);
+    let hosts = served(5_000);
+    // What warming must do, worked out from the cache's own shard choice: a host is added while
+    // its shard has room and the room is not full, else skipped.
+    let per_shard = MIN_KNOWN.div_ceil(SHARDS);
+    let mut held = [0_usize; SHARDS];
+    let (mut added, mut skipped) = (0, 0);
+    for (host, _) in &hosts {
+        if added == MIN_KNOWN {
+            break;
+        }
+        let shard =
+            usize::try_from(cache.hasher.hash_one(host.as_str()) % cache.shard_count).unwrap_or(0);
+        if held[shard] < per_shard {
+            held[shard] += 1;
+            added += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    assert!(skipped > 0, "the input reaches a full shard");
     let page = async |after: &str, limit: u32| -> Result<Vec<(String, TenantId)>, ()> {
-        reads.fetch_add(1, Ordering::SeqCst);
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         Ok(hosts
             .iter()
@@ -599,12 +630,16 @@ fn warming_counts_only_the_hosts_it_adds() {
             .cloned()
             .collect())
     };
-    // The bound set makes one shard of five: five of the page's ten are added, then the room is
-    // full and the rest are left, never evicting a host already warmed.
     let warmed = rt.block_on(cache.warm(Duration::from_secs(60), page));
-    assert_eq!((warmed.hosts, warmed.end), (5, WarmEnd::Done));
-    assert_eq!(cache.stats().known, 5);
-    assert_eq!(cache.stats().evicted_known, 0);
+    assert_eq!(
+        (warmed.hosts, warmed.skipped, warmed.end),
+        (added, skipped, WarmEnd::Done)
+    );
+    assert!(warmed.skipped > 0, "the full-shard skip ran");
+    assert!(warmed.hosts <= MIN_KNOWN);
+    let stats = cache.stats();
+    assert_eq!(u64::try_from(warmed.hosts).ok(), Some(stats.known));
+    assert_eq!(stats.evicted_known, 0, "warming never evicts");
 }
 
 /// N requests for `host` at once from `client`, each with its own copy of `lookup`.
@@ -684,4 +719,51 @@ fn requests_queued_behind_a_refresh_take_its_answer_success_or_failure() {
         (stats.found, stats.failed, stats.refreshed, stats.limited),
         (1, 1, 2, 0)
     );
+}
+
+#[test]
+fn an_answer_goes_only_to_the_requests_queued_before_it() {
+    let rt = runtime();
+    let calls = AtomicUsize::new(0);
+    let failing = async || -> Result<Option<TenantId>, &'static str> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Err("control down")
+    };
+    let found = async || -> Result<Option<TenantId>, &'static str> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(TenantId(4)))
+    };
+    // A failure is never cached, whatever the TTL, and with a zero TTL neither is a success: each
+    // request that comes after an answer looks up again, even while another request's share keeps
+    // the host's slot alive (as overlapping arrivals do).
+    let runs: [(Duration, bool); 3] = [
+        (Duration::from_secs(3600), false),
+        (Duration::ZERO, false),
+        (Duration::ZERO, true),
+    ];
+    for (ttl, succeeds) in runs {
+        let cache = TenantCache::new(ttl);
+        cache.set_unknown_hosts(HostRate::new(10, Duration::from_hours(24)));
+        let share = Slot::take(&cache.pending, "acme.example");
+        let answers = [0, 1].map(|_| {
+            if succeeds {
+                rt.block_on(cache.resolve("acme.example", None, found))
+            } else {
+                rt.block_on(cache.resolve("acme.example", None, failing))
+            }
+        });
+        let want = if succeeds {
+            Ok(Some(TenantId(4)))
+        } else {
+            Err(Refused::Lookup("control down"))
+        };
+        assert!(answers.iter().all(|a| *a == want), "{answers:?}");
+        assert_eq!(
+            calls.swap(0, Ordering::SeqCst),
+            2,
+            "a later request sends its own lookup ({ttl:?}, {succeeds})"
+        );
+        drop(share);
+        assert!(cache.pending.lock().is_ok_and(|p| p.is_empty()));
+    }
 }
