@@ -27,10 +27,8 @@ pub struct Hold {
 pub fn holds(e: &InstallError) -> bool {
     matches!(
         e,
-        InstallError::DataBroken { .. }
-            | InstallError::DataRefused { .. }
-            | InstallError::PageDeadline { rows: 0 | 1, .. }
-    )
+        InstallError::DataBroken { .. } | InstallError::DataRefused { .. }
+    ) || matches!(e, InstallError::PageDeadline(page) if page.rows <= 1)
 }
 
 fn names() -> Result<HoldNames, InstallError> {
@@ -202,14 +200,16 @@ mod tests {
             keys: vec![],
             error: zn_sql::DbError::Connect("x".into()),
         };
-        let deadline = |rows| InstallError::PageDeadline {
-            model: "atlas:currency".into(),
-            module: "atlas".into(),
-            function: "rate".into(),
-            rows,
-            first: 1,
-            last: i64::from(rows),
-            error: zn_runtime::LogicError::new(zn_runtime::LogicCode::Timeout, "x"),
+        let deadline = |rows| {
+            InstallError::PageDeadline(Box::new(crate::error::PastDeadline {
+                model: "atlas:currency".into(),
+                module: "atlas".into(),
+                function: "rate".into(),
+                rows,
+                first: 1,
+                last: i64::from(rows),
+                error: zn_runtime::LogicError::new(zn_runtime::LogicCode::Timeout, "x"),
+            }))
         };
         assert!(holds(&broken));
         assert!(holds(&refused));

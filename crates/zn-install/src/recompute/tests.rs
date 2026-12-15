@@ -262,19 +262,15 @@ fn only_a_compute_past_the_deadline_becomes_a_page_deadline_naming_its_rows() {
         error: zn_runtime::LogicError::new(code, "x"),
     };
     match past_deadline(logic(LogicCode::Timeout), model, &page, rows) {
-        InstallError::PageDeadline {
-            model: id,
-            module,
-            function,
-            rows,
-            first,
-            last,
-            error,
-        } => {
-            assert_eq!(id, model.id);
-            assert_eq!((module.as_str(), function.as_str()), ("m", "f"));
-            assert_eq!((rows, first, last), (3, 4, 12), "the rows the page held");
-            assert_eq!(error.code, LogicCode::Timeout);
+        InstallError::PageDeadline(p) => {
+            assert_eq!(p.model, model.id);
+            assert_eq!((p.module.as_str(), p.function.as_str()), ("m", "f"));
+            assert_eq!(
+                (p.rows, p.first, p.last),
+                (3, 4, 12),
+                "the rows the page held"
+            );
+            assert_eq!(p.error.code, LogicCode::Timeout);
         }
         other => panic!("{other}"),
     }

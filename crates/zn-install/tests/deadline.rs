@@ -214,7 +214,10 @@ async fn a_row_past_the_deadline_alone_holds_only_its_tenant_and_a_rerun_resumes
         decs(&["2.00", "4.00", "6.00", "8.00"])
     );
     assert_eq!(shop_version(t.db(), T1).await?, "1.1.0");
-    assert!(zn_install::held(t.db(), &[T1, T2]).await?.is_empty());
+    assert_eq!(
+        zn_install::held(t.db(), &[T1, T2]).await?,
+        Vec::<Hold>::new()
+    );
     Ok(())
 }
 
@@ -260,7 +263,10 @@ async fn a_later_run_with_the_compute_fixed_releases_the_held_tenant() -> Result
     assert_eq!(released.tenants[0].recomputed, 2);
     assert_eq!(totals(t.db(), T1).await?, decs(&["199.98", "4.00"]));
     assert_eq!(shop_version(t.db(), T1).await?, "1.1.0");
-    assert!(zn_install::held(t.db(), &[T1, T2]).await?.is_empty());
+    assert_eq!(
+        zn_install::held(t.db(), &[T1, T2]).await?,
+        Vec::<Hold>::new()
+    );
     Ok(())
 }
 

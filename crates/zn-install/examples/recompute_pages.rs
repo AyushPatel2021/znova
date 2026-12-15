@@ -269,17 +269,7 @@ async fn run(server: &Server, page: PageRows, mode: &str, writers: u64) -> Resul
     guard.await?;
     let outcome = outcome?;
     let recomputed: u64 = outcome.tenants.iter().map(|t| t.recomputed).sum();
-    let paging = outcome
-        .tenants
-        .iter()
-        .map(|t| t.paging)
-        .fold(Paging::default(), |all, t| Paging {
-            pages: all.pages + t.pages,
-            longest_page: all.longest_page.max(t.longest_page),
-            longest_compute: all.longest_compute.max(t.longest_compute),
-            lock_retries: all.lock_retries + t.lock_retries,
-            halvings: all.halvings + t.halvings,
-        });
+    let paging = all_pages(&outcome);
     edits.waits.sort();
     let pick = |q: usize| {
         edits
@@ -351,4 +341,19 @@ async fn main() -> Result {
                 .into(),
         ),
     }
+}
+
+/// Every tenant's recompute pages together: the counts added up, the longest kept.
+fn all_pages(outcome: &zn_install::Outcome) -> Paging {
+    outcome
+        .tenants
+        .iter()
+        .map(|t| t.paging)
+        .fold(Paging::default(), |all, t| Paging {
+            pages: all.pages + t.pages,
+            longest_page: all.longest_page.max(t.longest_page),
+            longest_compute: all.longest_compute.max(t.longest_compute),
+            lock_retries: all.lock_retries + t.lock_retries,
+            halvings: all.halvings + t.halvings,
+        })
 }

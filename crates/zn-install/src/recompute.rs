@@ -39,7 +39,7 @@ use zn_sql::query::{CmpOp, Col, Cond, Dir, OrderBy, Select, TableRef, Update, Va
 use zn_sql::{Db, Ident, Opening};
 
 use crate::apply::Retry;
-use crate::error::InstallError;
+use crate::error::{InstallError, PastDeadline};
 use crate::record;
 use crate::retrying::retrying_counted;
 
@@ -355,18 +355,18 @@ pub(crate) async fn run(job: &Job<'_>, due: Due, paging: &mut Paging) -> Result<
                 paging.longest_compute = paging.longest_compute.max(page.compute);
             }
             Ok(None) => return Ok(written),
-            Err(e @ InstallError::PageDeadline { rows: read, .. }) => {
+            Err(InstallError::PageDeadline(page)) => {
                 // Halved from the rows the page held: the last page may hold fewer than asked.
-                let held = NonZeroU32::new(read).map_or(rows, |r| r.min(rows));
+                let held = NonZeroU32::new(page.rows).map_or(rows, |r| r.min(rows));
                 let Some(half) = halve(held) else {
-                    return Err(e);
+                    return Err(InstallError::PageDeadline(page));
                 };
                 tracing::warn!(
                     tenant = job.tenant.0,
                     step,
                     rows = held.get(),
                     half = half.get(),
-                    error = %e,
+                    error = %page,
                     "a recompute page ran past the logic deadline; trying it at half the rows"
                 );
                 rows = half;
@@ -545,15 +545,17 @@ fn past_deadline(e: InstallError, model: &Model, page: &Page, rows: NonZeroU32) 
             module,
             function,
             error,
-        } if error.code == LogicCode::Timeout => InstallError::PageDeadline {
-            model: model.id.clone(),
-            module,
-            function,
-            rows: u32::try_from(page.ids.len()).unwrap_or(rows.get()),
-            first: page.ids.first().copied().unwrap_or_default(),
-            last: page.ids.last().copied().unwrap_or_default(),
-            error,
-        },
+        } if error.code == LogicCode::Timeout => {
+            InstallError::PageDeadline(Box::new(PastDeadline {
+                model: model.id.clone(),
+                module,
+                function,
+                rows: u32::try_from(page.ids.len()).unwrap_or(rows.get()),
+                first: page.ids.first().copied().unwrap_or_default(),
+                last: page.ids.last().copied().unwrap_or_default(),
+                error,
+            }))
+        }
         other => other,
     }
 }
