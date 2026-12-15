@@ -2882,21 +2882,60 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     drops them with the principals and refuses older puts the same way; a logout's forget drops its
     token's; a user forget leaves them (no change to one user revives a token nobody holds). The
     stamp moves only unknown puts, never a principal's. Another process issuing the same token
-    would need to draw the same 32 random bytes.
-  - **An allowance per client network.** A lookup that is not answered from memory takes one token
-    of its client network's bucket first (`ZN_AUTH_UNKNOWN_PER_MINUTE`, 60, 1 to 60,000; burst and
-    refill per minute), at every level of the sign-in limiter's hierarchy, which the server's
-    unknown-host allowance uses too: an IPv4 address and its /24 (16 times), an IPv6 /64, its /56
-    (4 times) and its /48 (16 times). It gives the token back when it finds a live session, when
-    the database fails, and when another request's read of the same token answered it (one read,
-    one token); only a lookup that ran a read and found nothing keeps it. A network with any level
-    empty is refused before the read: `429 ZN-A533` with `Retry-After`, the cookie kept, nothing
-    sent. A refusal takes nothing, a request without an address counts against one network of its
-    own, and the map holds at most `limiter_capacity` buckets, the least recently used evicted
-    first (refused networks keep theirs fresh). Not counted: hits, refusals from memory, malformed
-    tokens (never read), a touch of a cached session (read live moments ago), in-process callers
-    (`Auth::authenticate`, `signed`, `logout`), and the sign-in's own sign-out of the previous
-    cookie, which the sign-in limiter already bounds. N lookups in flight hold at most the burst.
+    would need to draw the same 32 random bytes. Forgets are per process: a user reactivated (or
+    given back a role) through another process stays refused from memory in this one for up to
+    `unknown_cache_ttl` (3 s by default), since that forget reaches only the process that made it;
+    the next lookup after the TTL reads again and finds the session.
+  - **An allowance per client network.** A lookup that is not answered from memory, of a token not
+    marked live (below), takes one token of its client network's bucket first
+    (`ZN_AUTH_UNKNOWN_PER_MINUTE`, 60, 1 to 60,000; burst and refill per minute), at every level of
+    the sign-in limiter's hierarchy, which the server's unknown-host allowance uses too: an IPv4
+    address and its /24 (16 times), an IPv6 /64, its /56 (4 times) and its /48 (16 times). Only the
+    request that runs the token's read takes it (inside the read's single flight), so requests that
+    join that read take nothing (k concurrent requests of one token spend at most one). The runner
+    gives the token back when the read finds a live session or fails in the database (`ZN-A512`
+    spends nothing); only a read that found no session keeps it. A network with any level empty is
+    refused before the read: `429 ZN-A533` with `Retry-After`, nothing sent, which every request
+    joined to that flight shares; a request keeps its cookie, a sign-out refused alike still
+    clears it (the browser asked to drop it; the session, unread, ends at its idle limit). A
+    refusal takes nothing. The map holds at most `unknown_networks` buckets
+    (`ZN_AUTH_UNKNOWN_NETWORKS`, 100,000, 4 to 1,000,000), the least recently used evicted first
+    (refused networks keep theirs fresh). Not counted: hits, refusals from memory, malformed tokens
+    (never read), a touch of a cached session (read live moments ago), a token marked live,
+    in-process callers (`Auth::authenticate`, `signed`, `logout`), and the sign-in's own sign-out
+    of the previous cookie, which the sign-in limiter already bounds. N lookups in flight hold at
+    most the burst.
+  - **The client address.** It is the address the server determined: a `ClientIp` extension, else
+    the socket's (`ConnectInfo`). zn-server sets `ClientIp` from the socket and trusts no forwarded
+    header, so every client behind one NAT, carrier-grade NAT, corporate proxy or reverse proxy
+    shares that address's buckets (and its /24 or /48 with the neighbours). One behaviour for a
+    missing address on every route that reads a session: a session cookie without a client address
+    is a wiring fault, `500 ZN-A511`, on `protect` and on sign-out, as a sign-in without one
+    always was, never a shared bucket; a sign-out without a cookie needs no address and answers as
+    before. A
+    trusted-proxy setting (take the client from a forwarded header only when the socket is a
+    listed proxy) is a follow-up in `docs/status.md`.
+  - **Live tokens skip the allowance** (review of #18). Without them an outsider on a shared address
+    could spend its allowance with random tokens and refuse the people behind it: a live session
+    whose principal entry expired or was evicted needs a read, and that read was counted like an
+    unknown token. A token a read just found live (and one a sign-in just issued) is marked in its
+    tenant's shard with its user for `live_cache_ttl` (`ZN_AUTH_LIVE_TTL_MS`, 28,800,000 ms, the
+    idle timeout; 0 to 604,800,000, seven days, the longest session; zero marks none), and each
+    read that finds it live marks it again; its lookups skip the allowance. A mark grants nothing:
+    every lookup still reads the session or finds its principal in the cache, as before. It is a
+    fixed-size entry like an unknown token's (`UNKNOWN_ENTRY_BYTES`), at most `ZN_AUTH_LIVE_BYTES`
+    (16 MiB, 64 KiB to 1 GiB) in all and `ZN_AUTH_LIVE_TENANT_ENTRIES` (16,384, or what the budget
+    holds if less) per tenant; a tenant at either bound drops its expired marks, then evicts its own
+    oldest, never another tenant's, and stores nothing when it holds none. A mark goes with a
+    refusal of its token (the read that finds it dead stores an unknown entry in its place), a
+    logout of it, a user forget (`set_password`, `revoke_sessions`) and a tenant forget; a tenant
+    forget after a read began refuses that read's mark (a sign-in's stamp does not: it only stops
+    unknown puts). Precisely what a shared address still risks while an outsider keeps its bucket
+    empty: on this process, a token with no mark answers `429` until a token refills. That is a
+    session never read by this process within `live_cache_ttl`: used only through another process,
+    or since this process started, or idle longer than the TTL (with the default its session has
+    ended anyway), or evicted by the tenant's bound. A marked session, its cached requests and its
+    touches are served; sign-in has its own limiter and is unaffected.
   Measured (`zn_testkit::measure`, `tests/unknown.rs`): 200 random tokens sent 200 statements and
   still do in process; from one network they send 60 (the allowance) and the other 140 answer
   `ZN-A533` with none; 50 requests of one dead token sent 50 and now send 1 (49 answered from
@@ -2907,17 +2946,21 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   the same token was presented in the last seconds and found unknown, which only a holder of the
   token can ask; it tells nothing about live sessions, since a live cached token is answered from
   memory too, so the gap between a live and an unknown token narrows. `ZN-A533` answers every token
-  not served from memory alike, live or not. Trade-off: while a network is refused, a live session
-  of that network whose entry expired gets `429` until a token refills (its cached requests and its
-  touches are still served); the refill rate is an operator setting. Observed: the
-  `zn_auth_unknown_held` and `zn_auth_unknown_total` (hit, stored, discarded, refused, evicted)
-  families and `zn_auth_lookup_total` (spent, refused, evicted) with `zn_auth_lookup_networks`.
+  without a live mark alike, live or not; a marked token skips the allowance, which tells only the
+  holder of that token that this process read it live lately, something the holder already knows.
+  Trade-off: while a network is refused, a session of that network with no live mark whose entry
+  expired gets `429` until a token refills (the cases are listed under "Live tokens skip the
+  allowance"); the refill rate is an operator setting. Observed: the `zn_auth_unknown_held` and
+  `zn_auth_unknown_total` (hit, stored, discarded, refused, evicted) families, the same two for
+  live marks (`zn_auth_live_held`, `zn_auth_live_total`; a hit is a lookup that skipped the
+  allowance), and `zn_auth_lookup_total` (spent, refused, evicted) with `zn_auth_lookup_networks`.
   Per process, like the sign-in limiter (Valkey or tenant-affine routing later, section 12). The
-  bucket type is the sign-in limiter's (`limiter::Buckets`, LRU); the server's unknown-host
-  allowance (`tenant/lookups.rs`) keeps its own CLOCK map, and one shared network-bucket type for
-  the three is a follow-up. Toolkit (section 12): caching (a negative cache, its staleness bound the
-  TTL and the issue stamp), rate limiting (token buckets per network level, refused before any
-  work, `Retry-After`), fair share (per-tenant entry counts, eviction only within the tenant),
+  bucket type is the sign-in limiter's (`limiter::Buckets`, LRU); the server's allowance for
+  unknown hosts keeps its own CLOCK map, and one shared network-bucket type for the three is a
+  follow-up. Toolkit (section 12): caching (a negative cache, its staleness bound the TTL and the
+  issue stamp; a positive mark that grants nothing, dropped by every forget), rate limiting (token
+  buckets per network level, taken only by a read's runner, refused before any work,
+  `Retry-After`), fair share (per-tenant entry counts, eviction only within the tenant),
   limits (every bound a named setting with a test at it), monitoring (the families above), a
   Bloom filter not needed (the exact bounded map is a few MiB); sharding, replication and queues do
   not apply (a per-process guard in front of one read).
