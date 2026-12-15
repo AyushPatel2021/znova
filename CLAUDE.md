@@ -244,6 +244,12 @@ Enforced now:
   and the operator listener's token, rate and single scrape; `observe::codes()` reads every `ZN-H`,
   `ZN-A` and `ZN-F` code from `docs/error-codes.md` (compiled in), and a test fails on a declared
   route missing from `observe::ROUTES`.
+- Tenants already up to date (CI, `cargo test -p zn-install`): every `.rs` file of `crates/zn-install/src`
+  (test modules aside) is either in `zn_install::sync::SOURCES`, whose text is in the run's key so a change
+  to it moves every tenant once, or in `sync/tests.rs` `OUTSIDE` with the reason it writes nothing a tenant
+  keeps; a new file, a listed file gone or a compiled text unlike the file fails. A change in another crate
+  that changes what the data half writes raises `SYNC_VERSION` (decisions 5 "Tenants already up to
+  date").
 
 Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
 audit (kept in the private research notes; status.md background item 6) and land in the PRs that fix them; rule 20's open-loop

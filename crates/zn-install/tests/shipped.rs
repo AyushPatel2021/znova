@@ -279,11 +279,16 @@ async fn a_unique_value_one_tenant_already_holds_holds_only_that_tenant() -> Res
             .is_some()
     );
     assert_eq!(zn_install::held(t.db(), &[T1, T2]).await?, outcome.held);
-    // Holding again replaces the hold; T2 has nothing left to do.
+    assert_eq!(outcome.holds, outcome.held);
+    // Holding again replaces the hold; T2 has nothing left to do, so it is skipped, never T1.
     let again = executor
         .run(&modules, &[T1, T2], &Options::default())
         .await?;
     assert_eq!(again.held.len(), 1);
+    assert_eq!(
+        (again.skipped, again.holds.clone()),
+        (1, again.held.clone())
+    );
     assert_eq!(zn_install::held(t.db(), &[T1, T2]).await?.len(), 1);
     // The operator removes T1's own franc: the next run moves T1 and releases it.
     let tx = t.db().begin(T1).await?;
@@ -302,6 +307,9 @@ async fn a_unique_value_one_tenant_already_holds_holds_only_that_tenant() -> Res
         .run(&modules, &[T1, T2], &Options::default())
         .await?;
     assert!(fixed.held.is_empty(), "{:?}", fixed.held);
+    assert!(fixed.holds.is_empty(), "{:?}", fixed.holds);
+    let moved: Vec<TenantId> = fixed.tenants.iter().map(|r| r.tenant).collect();
+    assert_eq!((moved, fixed.skipped), (vec![T1], 1));
     assert_eq!(fixed.tenants[0].data.created, 1);
     assert_eq!(zn_install::held(t.db(), &[T1, T2]).await?, []);
     assert!(
@@ -802,5 +810,59 @@ async fn a_held_tenant_holds_back_the_contract_of_its_release() -> Result {
     let next = executor.run(&v3, &both, &Options::default()).await?;
     assert_eq!(next.contracted, Some(pending));
     assert!(next.release.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_data_file_moves_every_tenant_and_demo_files_only_when_they_load() -> Result {
+    // Tenants already up to date are skipped (decisions 5 "Tenants already up to date"), but the
+    // shipped files are part of their target: a changed one moves every tenant, and so does a
+    // changed demo file in a run that loads demo data.
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let modules = atlas_path(&path, &currencies("Euro", "Dollar", None))?;
+    run(&executor, &modules).await?;
+    let same = run(&executor, &modules).await?;
+    assert_eq!((same.tenants.len(), same.skipped), (0, 2));
+    let modules = atlas_path(&path, &currencies("Euro", "US dollar", None))?;
+    let changed = run(&executor, &modules).await?;
+    assert_eq!(changed.skipped, 0);
+    for report in &changed.tenants {
+        assert_eq!(report.data.updated, 1, "{report:?}");
+    }
+    // Demo data: the first run that loads it moves the tenants, the next one skips them.
+    let demo = Options {
+        demo: true,
+        ..Options::default()
+    };
+    let with_demo = executor.run(&modules, &[T1, T2], &demo).await?;
+    assert_eq!((with_demo.tenants.len(), with_demo.skipped), (2, 0));
+    assert_eq!(executor.run(&modules, &[T1, T2], &demo).await?.skipped, 2);
+    // A changed demo file moves the tenants in a run that loads demo data (a run without it
+    // never reads one: the key's unit tests).
+    let dir = path.write(&atlas(), None, Some(&empty_lock()))?;
+    write(
+        &dir,
+        "demo",
+        "zone",
+        &json!([{"key": "north", "values": {"name": "North and more",
+                                            "countries": [{"$key": "atlas.be"}]}}]),
+    )?;
+    let modules = path.load()?;
+    let plain = run(&executor, &modules).await?;
+    assert_eq!(
+        plain.skipped, 0,
+        "a run without demo data after one with it"
+    );
+    assert_eq!(run(&executor, &modules).await?.skipped, 2);
+    let demo_changed = executor.run(&modules, &[T1, T2], &demo).await?;
+    assert_eq!((demo_changed.tenants.len(), demo_changed.skipped), (2, 0));
+    let zones = table(&demo_changed, "atlas:zone")?;
+    for tenant in [T1, T2] {
+        assert_eq!(
+            rows(t.db(), tenant, &zones, &["name"]).await?,
+            [vec![Some(txt("North and more"))]]
+        );
+    }
     Ok(())
 }
