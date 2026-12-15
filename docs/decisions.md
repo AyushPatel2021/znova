@@ -729,8 +729,8 @@ only wake a worker sooner.
   same count for 1 unit and for 100: 20 statements in 16 round trips (the visit 10 in 8 as an
   idle one, the effect lease in place of the plain one; the claim 5 in 4; the record 5 in 4). An
   idle visit of a worker with both plain and effect kinds holding effect slots is 11 in 8 (the two
-  leases pipelined). A caller-carrying job's reload adds 3 statements in 1 round trip (the user
-  row, its companies and its roles sent together; `zn-server` `tests/jobs.rs`).
+  leases pipelined). A caller-carrying job's reload adds 1 statement in 1 round trip (the user
+  row, its companies and its roles in one joined statement since SV-2; `zn-server` `tests/jobs.rs`).
   Waves are not used yet because the job's own finish is a fixed queue statement and wave items are query-model only: once
   `feat/idempotency` lands `Item::Fixed`, claim and record each become one wave (status.md).
   **Caller-carrying framework kinds:** a `zn.*` kind registered with `Handlers::with_caller` or
@@ -771,8 +771,8 @@ only wake a worker sooner.
     same definition become one job whose units are their records (one unit with `records: "one"`), so
     an action over 100 records pays one enqueue, one claim and one record, not 100 (rule 17). Each unit
     has its row in `zn_call` (below). Attempts and the next try belong to the job (`zn_job`), never
-    copied per unit. Mixed outcomes in one perform: units that ended (`done`, `failed`, `unknown`) are
-    recorded as ended; units told to wait (429, 503 with `Retry-After`, egress busy) go back to
+    copied per unit. Mixed outcomes in one perform: units that ended (`done`, `landed`, `failed`, `unknown`)
+    are recorded as ended; units told to wait (429, 503 with `Retry-After`, egress busy) go back to
     `queued`; units with a transient failure (below) go back to `queued` too. The job then finishes:
     every unit ended, `Finish::Done`; some unit had a transient failure, `Finish::Retry(floor)` with the
     longest wait a unit was told as its floor; only waits, `Finish::Later(the shortest wait)`, no
@@ -792,7 +792,10 @@ only wake a worker sooner.
     job insert, then the unit rows from arrays with their pinned values' hash, the same text for 1 unit
     and 1,000) in the action's own transaction, after its writes; a rolled-back action calls nothing.
     **Claim** (short transaction): reads the units' records, every value of `reads` and `to`, composed
-    into the handler's select, hashes them the same way, and in the update that marks the units
+    into the handler's select, hashes them the same way; the same select also returns, unhashed, the
+    fields `waiting` names and the `writes` fields, carried per unit in the handler's `Claim` type for
+    the write-back's check (rev14c: the columns ride in the one select, so the count is unchanged);
+    and in the update that marks the units
     `sending` (claim token, `claim_until`) ends every unit whose record is gone or whose hash differs
     (*Pinned values*); a record that no longer matches the call's `waiting` (released by hand or by the
     expiry schedule) ends `failed` "no longer waiting". **Perform** (no transaction, no connection, one
@@ -807,14 +810,41 @@ only wake a worker sooner.
     `OutcomeSink`. **Record** (fresh short transaction): applies the write sets (*Write-back*, below),
     writes each unit's state, adds the timeline lines, enqueues any compensating call a `reply` queued,
     and finishes the job.
+    **A compensating call** (rev14c) runs as the parent job's principal: its `zn_call` rows and job
+    inherit `queued_by` and `run_as`, so a compensation of a `runAs` call is a `zn.call_as` job of the
+    same role for the same user, and one of a caller call is a `zn.call` job reloading the same user.
+    `zn check` refuses a definition whose `calls` lists one with another `runAs`, another model, or
+    `reads` and `to` paths crossing a model its own paths do not cross (`ZN-E313`), and a compensation
+    is queued for the unit's own record only (the SDK and the host refuse another record). So the
+    inherited principal is always the one the compensation declares, and the check made when the parent
+    was queued (under `runAs`, the user's read of every model the paths cross) covers the compensation
+    too, even when the user is deactivated meanwhile. Its enqueue is the same fixed statement as an
+    action's, run inside the record transaction, with its pinned values read and hashed under the
+    parent principal's scope (the reloaded user, or the role with the user's company set), and section
+    4's host checks apply as for an action: the call is in the parent definition's `calls`, the record
+    is readable by that principal, and the principal holds one of the call's roles (under `runAs`, the
+    role itself). A refused compensation queues nothing; the parent unit keeps its outcome, records the
+    refusal's code as its last error and puts a "compensation refused" line on the timeline, so a
+    person sees it.
   - *Pinned values* (rev14, third review: one mechanism instead of rules around a freeze). The body may
     only ever carry what the caller could read when the call was queued, and the same receiver key must
     always mean the same body. So at enqueue, as the caller, the enqueue reads every value the body will
     be built from: each `reads` path and the `to` path, refs, `children` and `ref_many` rows (as lists
-    ordered by id, of the fields the path names) and computes included. It stores a SHA-256 of them in
-    the unit's `zn_call` row: each value in the record API's JSON form as `jsonb` text, length-prefixed,
+    ordered by id, of the fields the path names), stored computes and formulas included (a formula
+    inlined as every statement inlines it). A compute that logic runs on read (a `get` with no column)
+    has no SQL form, so it cannot be hashed in a statement: `zn check` refuses a `reads` or `to` path
+    that ends in or crosses one (`ZN-E311`, rev14c), as a formula may not read one (`ZN-E230`). It
+    stores a SHA-256 of them in the unit's `zn_call` row: each value as `jsonb` text, length-prefixed,
     in `reads` order then `to`. One expression, rendered by `zn-sql` from the call's paths, computes the
-    hash in SQL at enqueue and at claim, so both sides produce the same bytes by construction. At the
+    hash in SQL at enqueue and at claim, so both sides produce the same bytes by construction; it names
+    every rendering itself and depends on no session setting: `decimal` and `money` as their text at
+    the field's stored scale (`1.50` stays `1.50`), timestamps converted to UTC in the expression
+    (`AT TIME ZONE 'UTC'`, never the session's time zone) as ISO 8601 with microseconds, dates as ISO
+    dates, booleans `true` and `false`, enums their keys, ids integers, text a JSON string, a null and
+    any value reached through a null ref JSON `null`, and an empty `children` or `ref_many` list `[]`.
+    Tests: a `get` compute in a path is `ZN-E311` and a stored compute or a formula is accepted (a
+    `zn check` fixture); the hash is equal under two session time zones and two `DateStyle`s, and for
+    `1.5` and `1.50` in a scale-2 field. At the
     claim, as the job's principal (the caller reloaded, or the role with the caller's company set), the
     same read is hashed and compared before anything is sent: a different hash ends the unit `failed`
     "changed", a missing or deleted record `failed` "gone"; both are permanent, put a line on the
@@ -848,17 +878,29 @@ only wake a worker sooner.
     values the claim read, never the whole row's `version`. Reason: the claim's version may be minutes
     old, and an unrelated write meanwhile (a comment, the expiry schedule touching another field) would
     otherwise fail the record step, use up `RECORD_TRIES` on a busy row, give `ZN-J714` and push a call
-    that landed down the unknown path. `version` is still bumped. Values are checked like any write (a
-    text too long is refused, never cut; a refused write set becomes the unit's `failed` outcome with
-    that code). A row that no longer matches is a conflict: the units that wrote commit, the
-    conflicting ones are re-read (1 statement on a point reader, outside any transaction), `reply` runs
-    again for them (1 sandbox call), and a second record transaction writes them, within
-    `RECORD_TRIES` (3) rounds; then `ZN-J714`, the units stay `sending`, and the next claim treats them
-    as an unknown outcome. The write-back is the one writer a module's `immutable_when` lets through
-    (a posted invoice still receives its registration id), bound in the guard SQL, never a flag a
-    writer can pass: the exception holds only for that unit's record, only for the definition's
-    `writes` columns (the statement lists no other), and only while its `zn_call` row is `sending` with
-    this record transaction's claim token (an `EXISTS` on `zn_call` inside the same guard).
+    that landed down the unknown path. `version` is still bumped. A `reads` value edited after the
+    claim is not seen by the write-back, as intended: the body was built from the pinned values the
+    caller saw, so the answer belongs to them, and a later edit is the user's own next change, not a
+    conflict with `reply`. Values are checked like any write (a text too long is refused, never cut).
+    The principal's right to write is proven before anything runs (rev14c): `zn check` refuses a call
+    unless every one of its `roles` (with the roles they imply) may update the model and every
+    `writes` field, or under `runAs` the role may (`ZN-E312`), so a model or field refusal cannot
+    happen after the call landed. What is left at run time is a value refused by its checks, or a row
+    the principal's record rules no longer let it update (found by the conflict path's re-read below,
+    counted there). Such a refusal after a 2xx never runs `failed` (the call landed; `failed` is for
+    calls that did not, and running it would write a false outcome): the unit ends in the state
+    `landed`, never resent, with the refusal's code and a timeline line "answered, but the answer could
+    not be written"; the module's "try again" with the same `key` sends the same receiver key, so a
+    receiver that deduplicates answers again. No sandbox call more. A refused write set from `failed`
+    itself ends the unit `failed` with that code. A row that no longer matches is a conflict: the units that
+    wrote commit, the conflicting ones are re-read (1 statement on a point reader, outside any transaction),
+    `reply` runs again for them (1 sandbox call), and a second record transaction writes them, within
+    `RECORD_TRIES` (3) rounds; then `ZN-J714`, the units stay `sending`, and the next claim treats them as
+    an unknown outcome. The write-back is the one writer a module's `immutable_when` lets through (a posted
+    invoice still receives its registration id), bound in the guard SQL, never a flag a writer can pass: the
+    exception holds only for that unit's record, only for the definition's `writes` columns (the statement
+    lists no other), and only while its `zn_call` row is `sending` with this record transaction's claim
+    token (an `EXISTS` on `zn_call` inside the same guard).
   - *Who it runs as.* By default the caller who queued it: `zn.call` is a caller-carrying kind, the user
     reloaded when it runs (`ZN-J717` when they can no longer act), like mail. A definition may name a
     `runAs` role instead, for a flow that must finish even when the user is deactivated meanwhile (a
@@ -871,41 +913,59 @@ only wake a worker sooner.
     that kind without a role or with a role the registry does not hold (buried, the same range). It
     runs on `Ctx::role_run` with `Caller::role`, like a schedule page, with one difference: a schedule
     page passes every company of the tenant, while `zn.call_as` passes the **queuing caller's company
-    set**, carried on the job when it is enqueued, so the role never reaches a company the user could
-    not. No user, so no reload and no `ZN-J717`; `created_by` and `updated_by` stay null, and the role's
-    record rules still apply. Whose name the write-back carries: the `zn_call` row keeps `queued_by`
-    (the user whose action queued it) and `run_as` (the role, or null for the caller), the timeline line
-    says "<call label> by <role> for <user>" under `runAs`, "<call label> for <user>" otherwise, and the
-    change log, when it lands (section 3 "Change log and history"), records the role as the actor and
-    `queued_by` as the user it acted for. Reason: the deactivated-user case is the reason `runAs`
-    exists, so the reload must not apply, and a role run is already a reviewed principal with an audit
-    form. `runAs` is elevated access (the role may read and write what the caller cannot), so under rule
-    10 (AI acts as the calling user, never elevated) `zn check` refuses `runAs` on a call that is not
-    `ai: "never"` (`ZN-E310`), and every action listing such a call is then `ai: "never"` too (section
-    4; lead, 2026-12-15, under the rule, not an owner question): no AI path ever queues a role-run call.
-    What keeps a role run to what the caller could do: the caller's company set, the host check that the
-    caller may read every model the paths cross (section 4), and the pinned values, so the role can only
-    ever send what the caller could read when queueing. A held or suspended tenant runs no call of
-    either kind (admission, as for every effect kind).
+    set**, so the role never reaches a company the user could not. Where it is carried (rev14c): the
+    job row holds only the user's id, a `for_user` column beside `run_as_role` (set by the host, null
+    for every other kind), never the set itself, which has no size bound (section 7.1 "No cap on a
+    user's companies"; rule 18, data never capped). The role's context is a new
+    `Ctx::role_run_for(tenant, user, today)`: `$ctx user` stays null (no user acts), and `$ctx companies`
+    always compiles to the membership `EXISTS` on that user's company links, the form a caller above
+    `ZN_COMPANIES_INLINE` already gets, one primary-key probe per row, composed into the claim's select
+    (no statement more, the same text for 1 company and 100,000). So the set is the user's links as
+    they are at the claim: a company removed from the user since queueing is out at once (the safe
+    side), and the job row stays a fixed size. Deactivating a user removes no link; a user deleted
+    meanwhile has none, so the role reads nothing, the hash differs and the unit ends `failed` with
+    nothing sent. Tests: a user with 5,001 companies queues a `runAs` call and it is sent; a company
+    removed after queueing ends a unit on that company's record `failed` "gone". No user, so no reload and
+    no `ZN-J717`; `created_by` and `updated_by` stay null, and the role's record rules still apply. Whose
+    name the write-back carries: the `zn_call` row keeps `queued_by` (the user whose action queued it) and
+    `run_as` (the role, or null for the caller), the timeline line says "<call label> by <role> for <user>"
+    under `runAs`, "<call label> for <user>" otherwise, and the change log, when it lands (section 3 "Change
+    log and history"), records the role as the actor and `queued_by` as the user it acted for. Reason: the
+    deactivated-user case is the reason `runAs` exists, so the reload must not apply, and a role run is
+    already a reviewed principal with an audit form. `runAs` is elevated access (the role may read and write
+    what the caller cannot), so under rule 10 (AI acts as the calling user, never elevated) `zn check`
+    refuses `runAs` on a call that is not `ai: "never"` (`ZN-E310`), and every action listing such a call is
+    then `ai: "never"` too (section 4; lead, 2026-12-15, under the rule, not an owner question): no AI path
+    ever queues a role-run call. What keeps a role run to what the caller could do: the caller's company
+    set, the host check that the caller may read every model the paths cross (section 4), and the pinned
+    values, so the role can only ever send what the caller could read when queueing. A held or suspended
+    tenant runs no call of either kind (admission, as for every effect kind).
   - *Two keys.* The queue key (`(tenant_id, idempotency_key)` of `zn_job`, so one action never enqueues
-    twice) and the receiver key, what the other side deduplicates on: `SHA-256` of the tenant id, the
-    call id and the action's `key`, length-prefixed and hex-encoded, or `EffectKeys::key(unit)` without
-    a `key` (which already holds the tenant). The raw `key` is never sent. Reason: record ids repeat per
-    tenant, so `register:${inv.id}` alone collides across tenants at one receiver. The key is the same
-    on every re-run; a manual "try again" (an action the module offers) enqueues a new job, so a new
-    queue key, with the same `key`, so the same receiver key.
-  - *Outcomes.* 2xx: `reply`, unit done. A 3xx is followed by egress by hand under its redirect rules
-    (section 7.2), the credential never across origins; a redirect egress refuses (`ZN-G826`) is
-    permanent. 4xx other than 408, 409, 425 and 429: permanent, `failed`, no retry. 429, or 503 with
-    `Retry-After`: wait clamped to 1 s to 1 h, no attempt spent. Egress busy (`EgressError::is_busy`,
-    `ZN-G822`-`G825`, an open breaker included): wait, no attempt spent. Other 5xx (503 without
-    `Retry-After` included), 408, 409, 425, and a connect failure (nothing was sent): transient, the
-    unit retries with the queue's backoff (full jitter below 30 s doubling to 1 h, 5 attempts), the same
-    receiver key. A request refused because its secret is not bound to the destination's origin (a code
-    of `ZN-G870`-`G879`, nothing sent): permanent, `failed`. An answer body above `ZN_CALL_MAX_BODY`:
-    the receiver answered, so the call landed: `failed` with the code, never resent. Changed or gone
-    at the claim (*Pinned values*): permanent, `failed`, nothing sent. Attempts or `expires_s` used up:
-    `failed`. Every ended unit puts a line on the record's timeline.
+    twice) and the receiver key, what the other side deduplicates on: always `SHA-256` of the tenant
+    id, the call id and the action's `key`, or `EffectKeys::key(unit)` in its place when there is no
+    `key`, length-prefixed and hex-encoded (rev14c). Nothing raw is ever sent: neither the `key` nor
+    the fallback, whose text `zn-{tenant}-{job}-{unit}` would tell the receiver our tenant and job ids.
+    Reason: record ids repeat per tenant, so `register:${inv.id}` alone collides across tenants at one
+    receiver. The key is the same on every re-run; a manual "try again" (an action the module offers)
+    enqueues a new job, so a new queue key, with the same `key`, so the same receiver key. The fallback
+    holds the job id, so a "try again" without a `key` would make a new receiver key and could act
+    twice; therefore a call whose `dedupe` is `header` or `lookup` requires `key`:
+    `ctx.after.call` without one is refused by the SDK and by zn-runtime alike (`ZN-M130`), and the
+    server's host check refuses such an op the same way, whatever the SDK did. `zn check` cannot see
+    each call site, so the check is at run time, tested on all three. With `dedupe: "none"` the key
+    stays optional: nothing is resent, and the hashed fallback only names the unit in `zn_call`.
+  - *Outcomes.* 2xx: `reply`, unit done (`landed` when its write-back is refused, *Write-back*). A 3xx is
+    followed by egress by hand under its redirect rules (section 7.2), the credential never across origins;
+    a redirect egress refuses (`ZN-G826`) is permanent. 4xx other than 408, 409, 425 and 429: permanent,
+    `failed`, no retry. 429, or 503 with `Retry-After`: wait clamped to 1 s to 1 h, no attempt spent. Egress
+    busy (`EgressError::is_busy`, `ZN-G822`-`G825`, an open breaker included): wait, no attempt spent. Other
+    5xx (503 without `Retry-After` included), 408, 409, 425, and a connect failure (nothing was sent):
+    transient, the unit retries with the queue's backoff (full jitter below 30 s doubling to 1 h, 5
+    attempts), the same receiver key. A request refused because its secret is not bound to the destination's
+    origin (a code of `ZN-G870`-`G879`, nothing sent): permanent, `failed`. An answer body above
+    `ZN_CALL_MAX_BODY`: the receiver answered, so the call landed: `failed` with the code, never resent.
+    Changed or gone at the claim (*Pinned values*): permanent, `failed`, nothing sent. Attempts or
+    `expires_s` used up: `failed`. Every ended unit puts a line on the record's timeline.
   - *Unknown outcome.* A timeout or a lost connection after the body was sent, and **every unit a claim
     finds `sending`** (once its `claim_until` passed): a perform dropped at the hard deadline, a record
     that failed three rounds (`ZN-J714`), a crash between perform and record, or a lease lost. The unit
@@ -935,7 +995,7 @@ only wake a worker sooner.
   - *State the user sees.* The module owns the business state (`registration: pending`), so the record
     shows it in its own words. The framework keeps one row per unit in a tenant table, `zn_call`
     (tenant-led keys, composite foreign keys, FORCE RLS): the call id, the job id, the model and record
-    id, `state` (`queued | sending | done | failed | unknown`), the claim token and `claim_until`,
+    id, `state` (`queued | sending | done | landed | failed | unknown`), the claim token and `claim_until`,
     `queued_by` and `run_as`, the pinned values' hash, the last error code and the receiver key's hash;
     never a body, header, value or answer text, and no attempts or next try (the job's). Finished rows
     move out like `zn_job_log`. One line on the record's timeline when a unit ends.
@@ -974,17 +1034,28 @@ only wake a worker sooner.
       statement and 1 round trip more.
     - Claim: 5 statements in 4 round trips (BEGIN with the tenant and the opening, the handler's select
       of the units with their records' values and hash composed in, the update to `sending` that also
-      ends the changed and gone units, COMMIT), as built for effect jobs.
+      ends the changed and gone units, COMMIT), as built for effect jobs; the `waiting` and `writes`
+      columns ride in that select. Before it, `zn.call` reloads the caller (`Principals::load`, the
+      user row, its companies and its roles in one joined statement since SV-2): 1 statement in 1 round
+      trip more (`zn-server` `tests/jobs.rs`, `RELOAD`), so the claim step is 6 statements in 5 round
+      trips for `zn.call` and 5 in 4 for `zn.call_as` (no user to reload; its company set is the
+      membership `EXISTS` composed into the select).
     - Perform: 0 statements (G2); 2 sandbox calls per job (`request`, then `reply` or `failed`; `failed`
       a third only when a perform has both answers and permanent failures), 2 more on the unknown path
       of a lookup; one egress call per unit.
     - Record: BEGIN with the tenant (2 statements, 1 round trip), the write-back update, the `zn_call`
       state update, the timeline insert, the job's completion, COMMIT: 7 statements in 6 round trips, 8
-      in 7 with a compensating enqueue, plus the write path's own statements for those fields (its scope
+      in 7 with a compensating enqueue; with `writes: []` there is no write-back update, so 6 in 5 (7
+      in 6 with a compensating enqueue); plus the write path's own statements for those fields (its scope
       check and any recompute, as for any update of them; the budget test fixes them for the example
       models). On waves: one wave, 1 round trip. A conflict adds, per round, 1 read statement in 1 round
       trip, 1 sandbox call and one more record transaction of the same count.
-    - The `zn.call` budget test proves the same counts for 1 and 100 units, beside the G2 assertion.
+    - Per job, a visit that leases it (10 statements in 8 round trips, section 2.3 "Effect jobs"),
+      the claim step and the record, exactly: `zn.call` 23 statements in 19 round trips, `zn.call_as`
+      22 in 18; with `writes: []` 22 in 18 and 21 in 17; 1 statement and 1 round trip more with a
+      compensating enqueue; plus the write path's own statements above.
+    - The `zn.call` and `zn.call_as` budget tests prove these counts for 1 and 100 units, beside the
+      G2 assertion.
   - *Credentials.* `auth` names a tenant secret, and **a tenant secret is bound to the origins it may be
     sent to**, set with the secret by a person holding the right to manage secrets; storing a secret or
     changing its origins is an admin action and leaves an audit record (rule 19). Egress attaches it
@@ -1007,8 +1078,12 @@ only wake a worker sooner.
     values and the write-back guard, after C4d so the enqueue rides in the action's wave; (6) `auth`
     once secrets, with their origin binding, land.
   - *Codes reserved* (docs/error-codes.md): `ZN-G870`-`G879` for the G1 refusal, the origin binding and
-    calls in egress, `ZN-E310`-`E319` for `zn check` (`ZN-E310` assigned: `runAs` on a call that is not
-    `ai: "never"`), `ZN-M130`-`M139` for the SDK, `ZN-J722`-`J729` for `zn.call` and the role-carrying
+    calls in egress, `ZN-E310`-`E319` for `zn check` (assigned: `ZN-E310` `runAs` on a call that is not
+    `ai: "never"`; `ZN-E311` a `reads` or `to` path ending in or crossing a compute logic runs on read;
+    `ZN-E312` a `writes` field a role of the call, or its `runAs` role, may not update; `ZN-E313` a
+    compensation with another model or `runAs`, or paths crossing a model its parent's do not),
+    `ZN-M130`-`M139` for the SDK (assigned: `ZN-M130` no `key` on a call whose `dedupe` is `header` or
+    `lookup`), `ZN-J722`-`J729` for `zn.call` and the role-carrying
     kinds; each builder's brief assigns the rest from these.
   - *Section 12 concepts.* Message queue (two effect kinds on the existing queue), saga pattern (reserve
     then confirm, compensation by another call, each step idempotent, state in Postgres), idempotency key
@@ -2048,25 +2123,30 @@ only wake a worker sooner.
       }`, `{ lookup: { request, reply, method? } }` or `"none"`), optional `waiting` (a condition on the
       model, the state the call needs: `registration = pending`; a record that no longer matches it at
       the claim is not sent; it is a state, never an access control), `reads` (at most 64 paths,
-      resolved as the module sees them, at most 4 steps, never a secret, like mail), `request`, `reply`
-      and `failed` (exported functions), `writes` (sorted stored, non-computed, non-file fields of the
-      model; may be empty for a call whose answer changes nothing), optional `runAs` (a role of the
-      module that the call runs as instead of the caller; only with `ai: "never"`), `ai` (`confirm` or
-      `never`), `expires_s` (1 s to 72 hours) and optional `calls` (the calls its `reply` may queue, a
-      compensation).
+      resolved as the module sees them, at most 4 steps, never a secret, like mail, and never ending in
+      or crossing a compute logic runs on read, `ZN-E311`), `request`, `reply` and `failed` (exported
+      functions), `writes` (sorted stored, non-computed, non-file fields of the model, each of which
+      every role of the call, or its `runAs` role, may update, `ZN-E312`; may be empty for a call whose
+      answer changes nothing), optional `runAs` (a role of the module that the call runs as instead of
+      the caller; only with `ai: "never"`), `ai` (`confirm` or `never`), `expires_s` (1 s to 72 hours)
+      and optional `calls` (the calls its `reply` may queue, a compensation, each on the same model
+      with the same `runAs` and paths crossing only models its own cross, `ZN-E313`).
     - Actions: an action may declare `calls: [call ids]`, never empty, never with `ai: "auto"`, and never
       with an `ai` less strict than any call it lists (`confirm` beside a `never` call is refused), as
       for mail.
     - Queueing: `ctx.after.call("<id>", record, { key? })` records `{ op: "call", call, record: id |
       { tmp }, key? }` in the action's write set, so the call is queued in the action's transaction; a
       rolled-back action calls nothing. `key` follows mail's rule (1 to 200 visible characters, no
-      control, white space or format character), checked by the SDK and zn-runtime alike; the receiver
-      gets a hash of the tenant, the call and the key (section 2.3 "Two keys"), never the key itself.
+      control, white space or format character), checked by the SDK and zn-runtime alike, and required
+      when the call's `dedupe` is `header` or `lookup` (`ZN-M130` from the SDK and zn-runtime, the same
+      refusal from the server's host check); the receiver gets a hash of the tenant, the call and the
+      key (section 2.3 "Two keys"), never the key itself.
       The values the body will be built from are pinned at this moment (section 2.3 "Pinned values"): an
       edit before the send fails the call "changed", so a new attempt after a change takes a new key
       (the record's `version` in the key does it). The SDK refuses a call the action's `calls` leaves
       out; `reply` may queue another call the same way (the compensation of a late answer), limited to
-      the calls the definition lists in its own `calls`.
+      the calls the definition lists in its own `calls`, for the unit's own record only, run as the
+      parent's principal (section 2.3 "How it runs", a compensating call).
     - Host checks (the server, whatever the SDK did): the call is in the action's `calls`; the record (an
       id or a `tmp`) is of the call's model and readable by the caller (otherwise not found, like any
       unreadable record); the caller holds one of the call's roles. Under `runAs`, also: the caller may
@@ -2081,21 +2161,27 @@ only wake a worker sooner.
       read can; the pinned-value tests of section 2.3.
     - The functions: `request(record, ctx)` returns `{ body, query?, headers? }` (JSON; only the header
       names the definition lists; decimals as canonical strings, section 2.1) from the values the claim
-      read; `reply(record, answer)` gets `{ status, body }` and returns the field values to set (only
-      `writes`) and any compensating call; `failed(record, reason)` gets `{ code, status? }` and returns
-      the field values to set. Each is written per record, and one generated batch entry loops over the
-      job's units in one sandbox call. They run with no transaction open and read only what `reads`
+      read; `ctx` holds the call id and the receiver key (the hex hash, for a receiver that wants it in
+      the body) and nothing that changes between sends: no clock, no random value, no counter (rev14c),
+      so a resend under one receiver key builds the same body; a body that needs a time reads it from a
+      stored field in `reads`; `reply(record, answer)` gets `{ status, body }` and returns the field values
+      to set (only `writes`) and any compensating call; `failed(record, reason)` gets `{ code, status? }`
+      and returns the field values to set. Each is written per record, and one generated batch entry loops
+      over the job's units in one sandbox call. They run with no transaction open and read only what `reads`
       names.
     - Untrusted text: a text field in `writes` holds what a remote service sent, so once the AI
       contract's `untrusted` field flag lands (`ZN-E251`), a text field a call writes must be declared
       untrusted, like a mailbox's (`ZN-E307`); its code is reserved now in `ZN-E310`-`E319`.
-    - `zn check` (codes from `ZN-E310`-`E319`, assigned by the builder): the paths of `reads` and `to`,
-      the shape, the headers, the expiry, an unknown or invisible model or role, an action's `calls`,
+    - `zn check` (codes from `ZN-E310`-`E319`, the rest assigned by the builder): the paths of `reads`
+      and `to` (one ending in or crossing a compute logic runs on read, `ZN-E311`, assigned now), the
+      shape, the headers, the expiry, an unknown or invisible model or role, an action's `calls`,
       `calls` against the AI mode, `runAs` on a call that is not `ai: "never"` (rule 10; `ZN-E310`,
-      assigned now), `writes`, and a cycle in the graph of definitions' `calls` (A queues B and B queues
-      A, or A itself): refused, so compensations end; with the graph acyclic, a chain is as long as the
-      module's definitions at most, and no depth setting is needed. One warning: `dedupe: "none"` on a
-      call that is not a `GET`.
+      assigned now), `writes` (a field a role of the call, or its `runAs` role, may not update,
+      `ZN-E312`, assigned now), a compensation listed in `calls` with another model or `runAs` or paths
+      crossing a model the parent's do not (`ZN-E313`, assigned now), and a cycle in the graph of
+      definitions' `calls` (A queues B and B queues A, or A itself): refused, so compensations end; with the
+      graph acyclic, a chain is as long as the module's definitions at most, and no depth setting is needed.
+      One warning: `dedupe: "none"` on a call that is not a `GET`.
     - Recipe for module authors, "Calling another service". Your logic never talks to the network.
       Declare a call, list it in the action's `calls`, queue it with `ctx.after.call`. Give the record a
       state field for where the call is and name it in the call's `waiting`. The call sends the values
@@ -2103,8 +2189,11 @@ only wake a worker sooner.
       the user queues it again. `reply` and `failed` return the fields to set; the write-back lands even
       on a row your `immutable_when` locks, for those fields only. If the user must wait for the answer,
       reserve: a waiting state, `when` guards on the next actions, a schedule that releases old
-      reservations. Always pass a stable key, take a new one when the values changed, and choose
-      `dedupe` honestly. Two worked examples, in short form:
+      reservations. Always pass a stable key (required with `dedupe` `header` or `lookup`), take a new
+      one when the values changed, and choose `dedupe` honestly. Read stored fields, stored computes and
+      formulas only (a compute logic runs on read cannot be pinned, `ZN-E311`), and give the call's
+      roles, or its `runAs` role, the right to update every field it writes (`ZN-E312`). Two worked
+      examples, in short form:
       - *Registering an invoice on posting* (fire after commit). An `invoicing` module must register a
         posted invoice with a public registration service, which answers a registration id. Fields on
         `invoicing:invoice`: `state` (`draft | posted`), `registration` (`none | pending | registered |
@@ -2114,21 +2203,21 @@ only wake a worker sooner.
         secret `invoicing:registry_token` (bound to the service's origin when it is stored), `dedupe: {
         header: "idempotency-key" }`, `reads` the number, date, customer tax id, line amounts and total,
         `request: "buildRegistration"`, `reply: "onRegistered"`, `failed: "onRegistrationFailed"`,
-        `writes` the three registration fields, `runAs: Registrar`, `ai: "never"` (a role-run call is
-        never queued by AI, rule 10; posting stays a person's action), `expires_s` 86,400. The `post`
-        action (`ai: "never"`) lists it in `calls`, sets `state = "posted"` and `registration =
-        "pending"` and queues it with `` { key: `register:${inv.id}` } `` (the receiver sees the hash of
-        the tenant, the call and this key, so two tenants' invoice 42 never collide). The posting user
-        must be able to read the invoice, its customer, its lines and the company (the `runAs` host
-        check); the values are pinned as that user read them, so the registrar role sends exactly the
-        posted invoice, and an invoice changed before the send (a line edited, the customer repointed,
-        the company's URL changed) fails "changed" with nothing sent. A 2xx sets `registered` and the
-        id; a validation 4xx sets `rejected` with the service's message (the function shortens it to the
-        field's length itself, the write path never cuts; the note is an untrusted field); a 5xx, a
-        timeout, or a unit left `sending` retries with the same `idempotency-key`. A service without
-        such a header that can be searched by invoice number takes `dedupe: { lookup: { request:
-        "findRegistration", reply: "onFound" } }` instead. Attempts used up: `unknown`, and a "Register
-        again" action queues the call again with the same key.
+        `writes` the three registration fields (which `Registrar` may update), `runAs: Registrar`, `ai:
+        "never"` (a role-run call is never queued by AI, rule 10; posting stays a person's action),
+        `expires_s` 86,400. The `post` action (`ai: "never"`) lists it in `calls`, sets `state = "posted"`
+        and `registration = "pending"` and queues it with `` { key: `register:${inv.id}` } `` (the receiver
+        sees the hash of the tenant, the call and this key, so two tenants' invoice 42 never collide). The
+        posting user must be able to read the invoice, its customer, its lines and the company (the `runAs`
+        host check); the values are pinned as that user read them, so the registrar role sends exactly the
+        posted invoice, and an invoice changed before the send (a line edited, the customer repointed, the
+        company's URL changed) fails "changed" with nothing sent. A 2xx sets `registered` and the id; a
+        validation 4xx sets `rejected` with the service's message (the function shortens it to the field's
+        length itself, the write path never cuts; the note is an untrusted field); a 5xx, a timeout, or a
+        unit left `sending` retries with the same `idempotency-key`. A service without such a header that
+        can be searched by invoice number takes `dedupe: { lookup: { request: "findRegistration", reply:
+        "onFound" } }` instead. Attempts used up: `unknown`, and a "Register again" action queues the call
+        again with the same key.
       - *Authorising a payment, with expiry and void* (reserve then confirm). Card data never reaches
         znova: the provider's hosted form returns a single-use token, stored in `payment_token`, a plain
         text field, not `secret`: it is useless without the tenant's provider credential (the secret,
@@ -3051,9 +3140,10 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     deployments. `module` is one name of at most 64 bytes (the manifest's limit); a longer or malformed
     one, or any other parameter, is `400` with a code of `ZN-H474`-`H479`.
   - *One empty slice* (rev14). Before the cache lookup the slice is resolved against the role set's
-    surface (the models, fields and actions it may use, cached beside the documents and counted in the
-    same `ZN_OPENAPI_CACHE_BYTES`): a module that is
-    not installed and a module with nothing readable both map to one canonical empty-slice key, by the
+    surface (the models, fields and actions it may use, cached beside the documents, keyed by
+    (registry identity, role set) like them, so a new registry never meets an old surface, and counted
+    in the same `ZN_OPENAPI_CACHE_BYTES` and tenant share): a module that is not installed and a module
+    with nothing readable both map to one canonical empty-slice key, by the
     same single map lookup. So both answer the same bytes and ETag, take the same path in the same time,
     and invented module names add no cache entries.
   - *CLI.* `zn openapi [--roles <role>,<role>] [--module <name>]` (planned, docs/structure.md section 7)
@@ -3067,7 +3157,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     role set may read it (`Model::allows(roles, Read)`); its create, update and delete paths only with
     their own right; record rules change no shape, so they stay out (rows are still filtered at run time
     by `Compiler::scope`). Fields: never a secret field; a `ref` into an unreadable model stays (its id
-    belongs to the caller's model) without linking the target's schema; a `ref_many` or `children` into
+    belongs to the caller's model) as a bare id schema that never names the target model (no `$ref`,
+    no title, description or format naming it; rev14c), so the document does not confirm a model the
+    caller cannot read; a `ref_many` or `children` into
     an unreadable model is left out. Actions: only those whose roles the caller holds, on a model it may
     read, each with its `params` schema. The password route only on the principal model with the update
     right, mirroring the handler. Field-level read, when it lands, feeds the same function.
@@ -3107,27 +3199,34 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   - *Versioning.* The API version stays in the path; changes inside `/api/v1` are additive; a breaking
     change to the generic routes is `/api/v2` with its own document.
   - *Round trips* (rule 17). 0 statements of its own: the generator reads only the in-process registry,
-    so the route costs what sign-in costs (4 statements in 2 round trips for a cold principal, 0 when
-    cached, like `GET /auth/me`); `roundtrips.rs` proves it, cold and warm, and that a registry of 2
-    models and one of 50 send the same count.
+    so the route costs what sign-in costs (1 statement in 1 round trip for a cold principal, the one
+    joined read of SV-2, 0 when cached, like `GET /auth/me`); `roundtrips.rs` proves it, cold and warm, and
+    that a registry of 2 models and one of 50 send the same count.
   - *Limits and caching* (rule 18). A cache per process keyed as above holds the finished bytes,
     uncompressed, shared by `Arc`, bounded by `ZN_OPENAPI_CACHE_BYTES` (32 MiB, 1 MiB to 1 GiB), least
-    recently used out first. No gzip in the server (rev14): compression would need a dependency (rule
-    15) for one route; the edge may compress. A document larger than the cache bound is built and
-    served, never cached and never refused; its bytes count against the answer memory
-    (`ZN_ANSWER_MEMORY`, section 3 "Bytes and memory in flight") from the build until the last `Bytes`
-    is written, like any answer, so many slow clients holding large uncached documents get `503
-    ZN-H452` with `Retry-After` instead of growing memory; cached bytes count against the cache bound
-    only. Single flight: one build per key at a time, the other callers for that key wait for it at most
+    recently used out first, with a share per tenant (rev14c), like the principal cache's
+    `ZN_AUTH_CACHE_TENANT_BYTES`: `ZN_OPENAPI_CACHE_TENANT_BYTES` (4 MiB, 64 KiB to
+    `ZN_OPENAPI_CACHE_BYTES`). An entry, document or surface, is charged to the tenant whose request
+    built it, and stays charged to it while other tenants with the same registry identity hit it (a
+    hit charges nothing, so sharing costs no tenant more); a tenant at its share evicts its own least
+    recently used entries first, so one tenant inventing role sets or slices pushes out only its own
+    entries, never another tenant's. Tested: one tenant filling its share leaves another tenant's
+    entries cached; a shared entry counts once, against its builder. No gzip in the server (rev14):
+    compression would need a dependency (rule 15) for one route; the edge may compress. A document larger
+    than the cache bound is built and served, never cached and never refused; its bytes count against the
+    answer memory (`ZN_ANSWER_MEMORY`, section 3 "Bytes and memory in flight") from the build until the last
+    `Bytes` is written, like any answer, so many slow clients holding large uncached documents get `503
+    ZN-H452` with `Retry-After` instead of growing memory; cached bytes count against the cache bound only.
+    Single flight: one build per key at a time, the other callers for that key wait for it at most
     `ZN_OPENAPI_WAIT_MS` (2,000, 10 to 30,000), then `503` with `Retry-After` and a code of
     `ZN-H474`-`H479`. Build slots: at most `ZN_OPENAPI_BUILDS` (2, 1 to 64) builds in a process and
-    `ZN_OPENAPI_BUILDS_PER_TENANT` (1, 1 to `ZN_OPENAPI_BUILDS`) per tenant, through `zn-fair`, refused
-    the same way when full, so one tenant inventing role sets cannot burn the CPU. No cap on the document
-    itself (section 3 "No data caps"): it is bounded by the registry, which the build limits bound
+    `ZN_OPENAPI_BUILDS_PER_TENANT` (1, 1 to `ZN_OPENAPI_BUILDS`) per tenant, through `zn-fair`, refused the
+    same way when full, so one tenant inventing role sets cannot burn the CPU. No cap on the document itself
+    (section 3 "No data caps"): it is bounded by the registry, which the build limits bound
     (`ZN_BUILD_DEFINITION_NODES`), and `?module=` is its page. `ETag` from a hash of the bytes,
-    `If-None-Match` answers `304`, `Cache-Control: private, no-cache` and `Vary: Cookie, Authorization`
-    (it is per caller; a shared cache must never keep it or serve it to another caller). Settings out of
-    range refuse the start like every other setting.
+    `If-None-Match` answers `304`, `Cache-Control: private, no-cache` and `Vary: Cookie, Authorization` (it
+    is per caller; a shared cache must never keep it or serve it to another caller). Settings out of range
+    refuse the start like every other setting.
   - *Measured* (rule 20). Cache hits, misses, builds, build time and bytes through a `stats` method read
     by `metrics.rs`, and a bench binary for generation with a baseline in `tools/bench-baselines.json`;
     the cache's hit rate is a guess until measured (base plus the spec examples, then a generated
@@ -3910,7 +4009,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 
 | Concept | Use it when | In znova | Status |
 |---|---|---|---|
-| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES`, single flight, a new registry a new key. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b) |
+| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b) |
 | Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
 | CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links | planned (client, files) |
 | Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs); to come: an index for every declared filter, sort and rule path, and an unindexed path as a `zn check` finding (rule 18) | partly |
