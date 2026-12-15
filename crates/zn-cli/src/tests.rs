@@ -172,3 +172,28 @@ fn migrate_refuses_page_rows_out_of_range_before_connecting() {
         "{err}"
     );
 }
+
+#[test]
+fn migrate_refuses_a_compute_deadline_out_of_range_before_connecting() {
+    let dir = Scratch::new("computems");
+    // Nothing listens on these: a run that got past the refusal would fail to connect instead.
+    let unreachable = "host=/nonexistent-zn-socket user=zn_app dbname=none";
+    let mut vars = vec![
+        ("ZN_DATABASE_URL", unreachable),
+        ("ZN_ADMIN_DATABASE_URL", unreachable),
+        ("ZN_CONTROL_DATABASE_URL", unreachable),
+        ("ZN_MODULE_PATH", "modules"),
+    ];
+    for bad in ["0", "30001", "slow"] {
+        let (status, out, err) = zn(&["migrate", "--compute-ms", bad], dir.path(), &vars);
+        assert_eq!((status, out.as_str()), (1, ""), "{bad}: {err}");
+        assert!(err.starts_with("ZN-M131: "), "{bad}: {err}");
+    }
+    vars.push(("ZN_INSTALL_COMPUTE_MS", "0"));
+    let (status, _, err) = zn(&["migrate"], dir.path(), &vars);
+    assert_eq!(status, 1, "{err}");
+    assert!(
+        err.starts_with("ZN-H430: ZN_INSTALL_COMPUTE_MS: ZN-M131: "),
+        "{err}"
+    );
+}

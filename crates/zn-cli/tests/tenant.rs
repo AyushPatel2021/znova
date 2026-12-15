@@ -396,8 +396,8 @@ async fn refuses_a_held_tenant(env: &Env, tenant: TenantId) -> Result {
     assert_eq!((status, out.as_str()), (1, ""));
     assert!(
         err.starts_with(&format!(
-            "ZN-H426: tenant {} is held: the last install run could not load its shipped data \
-             (ZN-M090: refused)",
+            "ZN-H426: tenant {} is held: the last install run could not move its data to the \
+             target (ZN-M090: refused)",
             tenant.0
         )),
         "{err}"

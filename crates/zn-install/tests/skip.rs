@@ -154,7 +154,7 @@ async fn a_tenant_whose_finished_target_has_another_key_runs_again() -> Result {
 #[tokio::test]
 async fn a_run_that_stopped_part_way_leaves_no_tenant_to_skip() -> Result {
     // A run forgets the finished targets of the tenants it moves before it touches any of them, so
-    // a tenant it stopped in (here T2, on a compute past its deadline, with a step cursor left) or
+    // a tenant it stopped in (here T2, on a compute that throws, with a step cursor left) or
     // never reached (T3) has none, and the next run moves it whatever its target; a tenant it moved
     // in full before the stop (T1) is recorded and skipped next time.
     let (t, executor) = database().await?;
@@ -169,7 +169,7 @@ async fn a_run_that_stopped_part_way_leaves_no_tenant_to_skip() -> Result {
         T2,
         "shop_item",
         &["name", "price", "qty"],
-        vec![item("1.00"), item("99.99")],
+        vec![item("1.00"), item("13.00")],
     )
     .await?;
     let paged = Options {
