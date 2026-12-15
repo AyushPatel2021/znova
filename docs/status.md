@@ -203,13 +203,13 @@ Order of work:
     heavy set-based work such as stock reservation, waiting for the Inventory app. D3 and D4 are decided (owner,
     2026-12-15, recommended answers; contract PR #14) and move to items 14 and 15.
 14. **D3: external calls in a business flow** (decided; decisions 2.3 "External calls in a business flow" and 4
-    "Call definitions"; codes `ZN-G870`-`G879`, `ZN-E310`-`E319`, `ZN-M130`-`M139`, `ZN-J722`-`J729`). Build order:
+    "Call definitions"; codes `ZN-G870`-`G879`, `ZN-E310`-`E319`, `ZN-M130`-`M139`, `ZN-J722`-`J729`, `ZN-H480`-`H484`). Build order:
     (1) the contract, PR #14; (2) one `Egress` in the server from `ZN_EGRESS_*` settings, with the shares wired;
     (3) gates G1 (egress refuses a call inside an open transaction; jobs join a `zn_obs` scope first) and G3 (the
     check_repo allowlist of crates and files that may use `zn_egress`); (4) the `zn.call` and `zn.call_as` kinds
     (role-carrying framework kinds, `Handlers::with_role_effect`) and the `zn_call` table, with the budget test for
-    1 and 100 units, G2 and the unknown-outcome tests; (5) the server applies the `call` op with its host checks,
-    after C4d so the enqueue rides in the action's wave; (6) `auth` once tenant secrets, bound to their origins,
+    1 and 100 units, G2, the unknown-outcome tests and `Finish::Retry(floor)` in zn-jobs; (5) the server applies
+    the `call` op with its host checks and the freeze of `waiting` (`ZN-H480`) in the write path, after C4d so the enqueue rides in the action's wave; (6) `auth` once tenant secrets, bound to their origins,
     land.
 15. **D4: the OpenAPI document** (decided; decisions 7.1 "The OpenAPI document"; codes `ZN-H474`-`H479`). Build
     order: (1) the prerequisites: one `Compiler::readable_fields(model, roles)` used by every channel, and read
