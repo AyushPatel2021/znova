@@ -1163,8 +1163,11 @@ only wake a worker sooner.
   the cache folder is one warning per build (`ZN-M123`) and the modules are built. A stamp whose module
   folder is gone, or a temporary file over an hour old, is removed by the next build that uses the
   cache. `zn-build --rebuild` builds every module and still writes the stamps; the library default
-  (`buildMany` without `cache`) is no cache. Measured on the five examples (two compiling builders
-  beside): see the T2 pull request.
+  (`buildMany` without `cache`) is no cache. Measured on the 2-processor VM at load 5 to 7 (builders
+  compiling beside), medians of 7 interleaved runs from git archive copies: the five examples with no
+  change 7.5 s on `main`, 0.55 s reused; one leaf module changed 4.6 s, 1.7 s; `modules/` (one module)
+  unchanged 3.3 s, 0.38 s; parallel sandboxes alone, the five examples, 4.13 s with one sandbox, 3.61 s
+  with two (same CPU time, 6.1 to 6.4 s; four gain nothing on two processors).
 - **Filters** are one JSON AST (explicit and/or/not, placeholder values) used by views, record rules, the
   API, UI conditions and AI queries. There is no string expression language anywhere.
   In TypeScript, `cond(path, op, value)` takes its model from the type the filter is expected to have,
