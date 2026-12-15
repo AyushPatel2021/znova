@@ -129,7 +129,7 @@ pub struct Installed {
     pub registry: Registry,
     pub bundles: HashMap<String, String>,
     pub release: Option<i64>,
-    /// The tenants held after their shipped data failed ([`crate::admission`]).
+    /// The tenants held after their data could not be moved ([`crate::admission`]).
     pub holds: Holds,
 }
 
@@ -138,8 +138,8 @@ pub struct Installed {
 /// may still be serving), then loads the registry of what is installed. An older release starting
 /// while a newer one is installed (a rolling deploy) plans nothing and serves against the newer schema.
 ///
-/// A tenant whose shipped data failed is held (its requests refused, [`crate::admission`]) and the
-/// others serve; when there is at least one tenant and every one is held the start is refused
+/// A tenant whose data could not be moved (its shipped data failed, or a row alone ran a compute past
+/// the logic deadline) is held (its requests refused, [`crate::admission`]) and the others serve; when there is at least one tenant and every one is held the start is refused
 /// (`ZN-H439`), since nothing could be served: a bad release in a rolling deploy stops there.
 ///
 /// # Errors

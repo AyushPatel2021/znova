@@ -278,6 +278,7 @@ async fn run(server: &Server, page: PageRows, mode: &str, writers: u64) -> Resul
             longest_page: all.longest_page.max(t.longest_page),
             longest_compute: all.longest_compute.max(t.longest_compute),
             lock_retries: all.lock_retries + t.lock_retries,
+            halvings: all.halvings + t.halvings,
         });
     edits.waits.sort();
     let pick = |q: usize| {
@@ -288,7 +289,7 @@ async fn run(server: &Server, page: PageRows, mode: &str, writers: u64) -> Resul
     };
     println!(
         "page={} mode={mode} rows={rows} wall_ms={} recomputed={recomputed} pages={} \
-         longest_page_ms={} longest_compute_ms={} lock_retries={} \
+         longest_page_ms={} longest_compute_ms={} lock_retries={} halvings={} \
          peak_rss_kib={} edits={} edit_p50_us={} edit_p99_us={} edit_max_us={} \
          edit_lock_timeouts={} edit_errors={}",
         page.get(),
@@ -297,6 +298,7 @@ async fn run(server: &Server, page: PageRows, mode: &str, writers: u64) -> Resul
         paging.longest_page.as_millis(),
         paging.longest_compute.as_millis(),
         paging.lock_retries,
+        paging.halvings,
         status_kib("/proc/self/status", "VmHWM:"),
         edits.waits.len(),
         pick(50),

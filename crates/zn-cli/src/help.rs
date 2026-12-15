@@ -139,8 +139,10 @@ tenant through the install executor (the same library the server's start uses):
                       target is this one): after an older binary or a restore wrote install
                       state, or to repair records changed by hand
 Prints the release recorded, the steps run and what each tenant's data steps did (with its recompute
-pages: how many, the longest page and compute call, and the lock retries), and how many tenants were
-already up to date and skipped (their last finished target is this one).
+pages: how many, the longest page and compute call, the lock retries, and the halvings of a page whose
+compute ran past the logic deadline), each tenant held (its shipped data failed, ZN-M089/ZN-M090, or
+one row alone ran a compute past that deadline, ZN-M130) with the install error, and how many tenants
+were already up to date and skipped (their last finished target is this one).
 ";
 
 pub const SERVE: &str = "\

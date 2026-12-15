@@ -219,3 +219,88 @@ fn a_page_keeps_its_patience_with_a_shorter_lock_wait() {
         "no pauses: as many 1 ms waits as three 5 s ones"
     );
 }
+
+#[test]
+fn halving_strictly_shrinks_a_page_to_one_row_in_at_most_log2_steps() {
+    for start in [1, 2, 3, 7, 8, 2000, 9999, crate::PageRows::MAX] {
+        let mut rows = NonZeroU32::new(start).unwrap_or(NonZeroU32::MIN);
+        let mut halvings = 0;
+        while let Some(half) = halve(rows) {
+            assert!(half < rows, "{start}: {half} is below {rows}");
+            rows = half;
+            halvings += 1;
+        }
+        assert_eq!(rows.get(), 1, "{start}: it ends at one row");
+        assert_eq!(
+            halvings,
+            start.ilog2(),
+            "{start}: log2 halvings, then the hold"
+        );
+    }
+    assert_eq!(halve(NonZeroU32::MIN), None, "one row cannot shrink");
+    assert_eq!(
+        halve(NonZeroU32::new(2000).unwrap_or(NonZeroU32::MIN)).map(NonZeroU32::get),
+        Some(1000)
+    );
+}
+
+#[test]
+fn only_a_compute_past_the_deadline_becomes_a_page_deadline_naming_its_rows() {
+    let registry = examples();
+    let model = registry
+        .models()
+        .first()
+        .unwrap_or_else(|| panic!("the examples have models"));
+    let page = Page {
+        ids: vec![4, 9, 12],
+        current: vec![vec![], vec![], vec![]],
+    };
+    let rows = NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN);
+    let logic = |code| InstallError::Logic {
+        module: "m".into(),
+        function: "f".into(),
+        error: zn_runtime::LogicError::new(code, "x"),
+    };
+    match past_deadline(logic(LogicCode::Timeout), model, &page, rows) {
+        InstallError::PageDeadline {
+            model: id,
+            module,
+            function,
+            rows,
+            first,
+            last,
+            error,
+        } => {
+            assert_eq!(id, model.id);
+            assert_eq!((module.as_str(), function.as_str()), ("m", "f"));
+            assert_eq!((rows, first, last), (3, 4, 12), "the rows the page held");
+            assert_eq!(error.code, LogicCode::Timeout);
+        }
+        other => panic!("{other}"),
+    }
+    for code in [LogicCode::Memory, LogicCode::Error, LogicCode::Expired] {
+        let kept = past_deadline(logic(code), model, &page, rows);
+        assert_eq!(kept.code(), "ZN-M081", "{code:?} stops the run as before");
+    }
+    let other = past_deadline(InstallError::Record("x".into()), model, &page, rows);
+    assert_eq!(other.code(), "ZN-M079");
+    let one = Page {
+        ids: vec![7],
+        current: vec![vec![]],
+    };
+    let held = past_deadline(logic(LogicCode::Timeout), model, &one, rows);
+    assert!(crate::hold::holds(&held), "one row past the deadline holds");
+    assert!(
+        held.to_string()
+            .contains(" row 7: the call runs past the logic deadline even on a page of one row"),
+        "{held}"
+    );
+    let three = past_deadline(logic(LogicCode::Timeout), model, &page, rows);
+    assert!(!crate::hold::holds(&three));
+    assert!(
+        three
+            .to_string()
+            .contains(" ids 4 to 12: the call ran past the logic deadline on a page of 3 rows"),
+        "{three}"
+    );
+}

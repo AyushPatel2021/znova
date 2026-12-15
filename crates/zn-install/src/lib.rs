@@ -15,8 +15,10 @@
 //!    [`Options::demo`]; [`shipped`]), recomputes of stored computes whose logic or definition changed
 //!    (through [`zn_logic::Plan`] and the [`zn_logic::Runtime`] holder), and the tenant's `zn_module`
 //!    records ([`tenant`]). Each of these transactions is tried again after a lost deadlock or a busy
-//!    lock. A tenant whose shipped data fails (`ZN-M089`, `ZN-M090`) is held ([`hold`]) and the run
-//!    carries on with the others; a later run that moves it to the target releases it. A tenant whose
+//!    lock. A recompute page whose compute call runs past the logic deadline is tried again at half
+//!    its rows ([`recompute`]). A tenant whose shipped data fails (`ZN-M089`, `ZN-M090`), or whose
+//!    recompute page of one row still runs past that deadline (`ZN-M130`), is held ([`hold`]) and the
+//!    run carries on with the others; a later run that moves it to the target releases it. A tenant whose
 //!    last finished target has the run's key is skipped: found for every tenant in one statement, so
 //!    a start with nothing to do costs one statement, not one walk per tenant ([`sync`]).
 //!
@@ -142,7 +144,8 @@ pub struct Outcome {
     /// against the installed schema.
     pub older: bool,
     pub tenants: Vec<TenantReport>,
-    /// The tenants this run held: their shipped data failed, so they stay where they were.
+    /// The tenants this run held: their shipped data failed, or one of their rows alone ran a
+    /// compute past the logic deadline, so they stay where they were.
     pub held: Vec<Hold>,
     /// Every hold among the run's tenants when it ended, in their order: the ones it held and the
     /// ones still held from before, so a caller need not read them again (a tenant already up to
@@ -365,6 +368,7 @@ impl Executor {
                         longest_page_ms = p.longest_page.as_millis(),
                         longest_compute_ms = p.longest_compute.as_millis(),
                         lock_retries = p.lock_retries,
+                        halvings = p.halvings,
                         "tenant data steps done"
                     );
                     if hold::release(&self.db, tenant).await? {

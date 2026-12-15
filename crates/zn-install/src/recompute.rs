@@ -15,7 +15,10 @@
 //! the page computes from. Rows a page reads through a path (a
 //! `ref`, `children`) are not locked: an edit of one recomputes its dependents on the write path,
 //! whose write of a locked row waits for the page and lands after it (docs/decisions.md section 5
-//! "Recompute pages"). [`crate::PageRows`] sets the page size. Computes
+//! "Recompute pages"). [`crate::PageRows`] sets the page size. A page whose compute call runs past
+//! the logic deadline (`ZN-L601`) is rolled back and tried again at half its rows, which stay halved
+//! for the rest of that group's pass over the tenant; a page of one row past it holds the tenant
+//! (`ZN-M130`, [`crate::hold`]). Computes
 //! receive empty params, so a stored value never depends on who or when. Framework writes leave
 //! `version`, `updated_at` and `updated_by` alone: no user changed the record.
 //!
@@ -31,7 +34,7 @@ use zn_engine::manifest::{Field, Manifest};
 use zn_engine::registry::{Field as RegistryField, Model, ModelRef, Registry};
 use zn_logic::plan::{Group, Plan, Target};
 use zn_logic::{Runtime, load, values};
-use zn_runtime::{Batch, Call, ColumnSpec, Expect, Output};
+use zn_runtime::{Batch, Call, ColumnSpec, Expect, LogicCode, Output};
 use zn_sql::query::{CmpOp, Col, Cond, Dir, OrderBy, Select, TableRef, Update, Value};
 use zn_sql::{Db, Ident, Opening};
 
@@ -268,6 +271,10 @@ pub struct Paging {
     pub longest_compute: Duration,
     /// Page tries that lost a deadlock or waited past the page lock wait and were tried again.
     pub lock_retries: u64,
+    /// Page tries whose compute call ran past the logic deadline and were tried again at half the
+    /// rows (at most `log2` of the page rows per compute group, docs/decisions.md section 5
+    /// "Recompute pages").
+    pub halvings: u64,
 }
 
 /// Recomputes `due` for the job's tenant; returns how many rows changed and adds its pages to
@@ -328,20 +335,53 @@ pub(crate) async fn run(job: &Job<'_>, due: Due, paging: &mut Paging) -> Result<
     };
     let mut written = 0;
     let retry = page_retry(job.retry, job.page_lock);
+    let mut rows = job.rows;
     // Each page is one transaction, tried again from its cursor after a lost deadlock or a row held
-    // past the page lock wait (rolled back, so it holds nothing while it pauses).
-    while let Some(page) = retrying_counted(retry, &step, &mut paging.lock_retries, async || {
-        one_page(job, &pass, cursor).await
-    })
-    .await?
-    {
-        written += page.written;
-        cursor = page.last;
-        paging.pages += 1;
-        paging.longest_page = paging.longest_page.max(page.took);
-        paging.longest_compute = paging.longest_compute.max(page.compute);
+    // past the page lock wait (rolled back, so it holds nothing while it pauses), and at half its
+    // rows after a compute call past the deadline (rolled back too; the engine discarded that
+    // runtime, so the next call loads a fresh one). The rows only ever shrink in a pass, so it sees
+    // at most log2(rows) + 1 calls past the deadline before it ends or holds the tenant.
+    loop {
+        let tried = retrying_counted(retry, &step, &mut paging.lock_retries, async || {
+            one_page(job, &pass, cursor, rows).await
+        })
+        .await;
+        match tried {
+            Ok(Some(page)) => {
+                written += page.written;
+                cursor = page.last;
+                paging.pages += 1;
+                paging.longest_page = paging.longest_page.max(page.took);
+                paging.longest_compute = paging.longest_compute.max(page.compute);
+            }
+            Ok(None) => return Ok(written),
+            Err(e @ InstallError::PageDeadline { rows: read, .. }) => {
+                // Halved from the rows the page held: the last page may hold fewer than asked.
+                let held = NonZeroU32::new(read).map_or(rows, |r| r.min(rows));
+                let Some(half) = halve(held) else {
+                    return Err(e);
+                };
+                tracing::warn!(
+                    tenant = job.tenant.0,
+                    step,
+                    rows = held.get(),
+                    half = half.get(),
+                    error = %e,
+                    "a recompute page ran past the logic deadline; trying it at half the rows"
+                );
+                rows = half;
+                paging.halvings += 1;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    Ok(written)
+}
+
+/// The rows of a page tried again after its compute call ran past the deadline: half of `rows`,
+/// rounded down, or `None` for a page of one row, which cannot shrink.
+#[must_use]
+pub fn halve(rows: NonZeroU32) -> Option<NonZeroU32> {
+    NonZeroU32::new(rows.get() / 2)
 }
 
 /// Calls the group's function on one page in the tenant's runtime of its module.
@@ -415,7 +455,12 @@ struct Paged {
 
 /// Recomputes the page after `cursor` in one transaction, advancing the step's cursor with it;
 /// returns what the page did, or `None` past the last row.
-async fn one_page(job: &Job<'_>, p: &Pass<'_>, cursor: i64) -> Result<Option<Paged>, InstallError> {
+async fn one_page(
+    job: &Job<'_>,
+    p: &Pass<'_>,
+    cursor: i64,
+    rows: NonZeroU32,
+) -> Result<Option<Paged>, InstallError> {
     let model = p.model;
     let started = Instant::now();
     // The page lock wait rides in the BEGIN text: no statement more.
@@ -428,7 +473,7 @@ async fn one_page(job: &Job<'_>, p: &Pass<'_>, cursor: i64) -> Result<Option<Pag
         .begin_with(job.tenant, opening)
         .await
         .map_err(InstallError::db("opening a transaction"))?;
-    let page = page(&tx, model, p.columns, cursor, job.rows).await?;
+    let page = page(&tx, model, p.columns, cursor, rows).await?;
     let Some(&last) = page.ids.last() else {
         tx.rollback()
             .await
@@ -446,7 +491,16 @@ async fn one_page(job: &Job<'_>, p: &Pass<'_>, cursor: i64) -> Result<Option<Pag
     )
     .await?;
     let computing = Instant::now();
-    let result = compute(job, p.group, p.specs, batch).await?;
+    let result = match compute(job, p.group, p.specs, batch).await {
+        Ok(result) => result,
+        Err(e) => {
+            // Ended here rather than dropped, so the connection stays open for the next try.
+            if let Err(rolled) = tx.rollback().await {
+                tracing::warn!(error = %rolled, "ending a page whose compute failed");
+            }
+            return Err(past_deadline(e, model, &page, rows));
+        }
+    };
     let compute_took = computing.elapsed();
     let mut rows = changed(model, p.fields, p.specs, &result, &page)?;
     let written = rows.len() as u64;
@@ -481,6 +535,27 @@ async fn one_page(job: &Job<'_>, p: &Pass<'_>, cursor: i64) -> Result<Option<Pag
         took: started.elapsed(),
         compute: compute_took,
     }))
+}
+
+/// `e`, the error of a page's compute call, as `ZN-M130` when the call ran past the logic deadline,
+/// naming the page's rows; any other error unchanged.
+fn past_deadline(e: InstallError, model: &Model, page: &Page, rows: NonZeroU32) -> InstallError {
+    match e {
+        InstallError::Logic {
+            module,
+            function,
+            error,
+        } if error.code == LogicCode::Timeout => InstallError::PageDeadline {
+            model: model.id.clone(),
+            module,
+            function,
+            rows: u32::try_from(page.ids.len()).unwrap_or(rows.get()),
+            first: page.ids.first().copied().unwrap_or_default(),
+            last: page.ids.last().copied().unwrap_or_default(),
+            error,
+        },
+        other => other,
+    }
 }
 
 /// Rows one page write sends in one statement: each row binds its id and one value per output

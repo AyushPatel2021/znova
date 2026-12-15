@@ -141,7 +141,7 @@ pub enum StartError {
     Logic(String),
     /// A database error with its own `ZN-S` code (the pool or control connection).
     Db(DbError),
-    /// `ZN-H439`: every tenant (at least one) is held after its shipped data failed.
+    /// `ZN-H439`: every tenant (at least one) is held after its data could not be moved.
     AllHeld { tenants: usize, codes: Vec<String> },
     /// `ZN-H440`: the job worker cannot be built from the installed schedules.
     Jobs(String),

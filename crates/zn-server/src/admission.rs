@@ -2,9 +2,11 @@
 //! layer here; the job worker, the CLI and every later channel through [`tenant_admission`]), so a
 //! tenant refused on one channel is refused on all of them (CLAUDE.md rule 9).
 //!
-//! Today a tenant is refused while it is held (`docs/decisions.md` 5 "Shipped data"): the last install
-//! run could not load its shipped data (`zn_install::hold`), so it stays where it was and nothing may
-//! act on it until an operator fixes its data and an install run moves it to the target. Every other
+//! Today a tenant is refused while it is held (`docs/decisions.md` 5 "Shipped data", "Recompute
+//! pages"): the last install run could not move its data to the target (its shipped data did not
+//! load, or a row alone ran a compute past the logic deadline; `zn_install::hold`), so it stays where
+//! it was and nothing may act on it until an operator fixes the cause and an install run moves it to
+//! the target. Every other
 //! tenant is admitted. The holds are read at startup ([`crate::startup::install`]) and are a required
 //! part of [`AppState`]; they sit in a swappable cell ([`AppState::replace_holds`]) so a refresh while
 //! serving can swap them without a restart.
@@ -93,7 +95,7 @@ impl Refused {
                 StatusCode::SERVICE_UNAVAILABLE,
                 self.code(),
                 format!(
-                    "this site is held: the last upgrade could not load its data ({}); an \
+                    "this site is held: the last upgrade could not move its data ({}); an \
                      operator must fix it and run the install again",
                     h.code
                 ),
@@ -133,8 +135,8 @@ impl std::fmt::Display for Refused {
         match self {
             Self::Held(h) => write!(
                 f,
-                "{}: tenant {} is held: the last install run could not load its shipped data \
-                 ({}: {}); fix the data and run the install again",
+                "{}: tenant {} is held: the last install run could not move its data to the \
+                 target ({}: {}); fix what it names and run the install again",
                 self.code(),
                 h.tenant.0,
                 h.code,

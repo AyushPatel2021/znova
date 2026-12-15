@@ -345,14 +345,23 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
         if p.pages > 0 {
             writeln!(
                 out,
-                "tenant {} recompute: {} page(s), longest {} ms (compute {} ms), {} lock retry(s)",
+                "tenant {} recompute: {} page(s), longest {} ms (compute {} ms), {} lock retry(s), \
+                 {} halving(s)",
                 t.tenant.0,
                 p.pages,
                 p.longest_page.as_millis(),
                 p.longest_compute.as_millis(),
-                p.lock_retries
+                p.lock_retries,
+                p.halvings
             )?;
         }
+    }
+    for h in &o.holds {
+        writeln!(
+            out,
+            "tenant {} held, refused on every channel until a run moves it: {}",
+            h.tenant.0, h.message
+        )?;
     }
     if o.skipped > 0 {
         writeln!(out, "{} tenant(s) already up to date: skipped", o.skipped)?;
@@ -443,6 +452,71 @@ mod tests {
         assert_eq!(v["framework_pending"], json!(["x"]));
         assert_eq!(v["risk"], "R0");
         assert_eq!(v["disabled"], json!(["demo"]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_prints_each_tenants_halvings_and_each_hold() -> Result<(), CliError> {
+        use zn_sql::query::TenantId;
+        let paging = zn_install::Paging {
+            pages: 5,
+            longest_page: std::time::Duration::from_millis(40),
+            longest_compute: std::time::Duration::from_millis(30),
+            lock_retries: 1,
+            halvings: 2,
+        };
+        let report = zn_install::TenantReport {
+            tenant: TenantId(2),
+            roles: zn_install::roles::Roles::default(),
+            data: zn_install::shipped::Loaded::default(),
+            modules: vec!["shop".to_owned()],
+            removed: vec![],
+            recomputed: 9,
+            paging,
+        };
+        let hold = zn_install::Hold {
+            tenant: TenantId(1),
+            code: "ZN-M130".to_owned(),
+            message: "ZN-M130: recomputing shop f on shop:item row 3: slow".to_owned(),
+        };
+        let outcome = Outcome {
+            state: State::default(),
+            dev: false,
+            plan: Plan {
+                lock_timeout_ms: 2000,
+                steps: vec![],
+                catalog: vec![],
+                warnings: vec![],
+                disabled: vec![],
+            },
+            plan_sha256: "abc".to_owned(),
+            release: None,
+            contracted: None,
+            ran: 0,
+            older: false,
+            tenants: vec![report],
+            held: vec![hold.clone()],
+            holds: vec![hold],
+            skipped: 0,
+            registry: Registry::default(),
+        };
+        let mut out = Vec::new();
+        write_outcome(&mut out, &outcome)?;
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains(
+                "tenant 2 recompute: 5 page(s), longest 40 ms (compute 30 ms), 1 lock retry(s), \
+                 2 halving(s)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "tenant 1 held, refused on every channel until a run moves it: ZN-M130: \
+                 recomputing shop f on shop:item row 3: slow"
+            ),
+            "{text}"
+        );
         Ok(())
     }
 }
