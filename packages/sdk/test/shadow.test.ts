@@ -3,12 +3,12 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 
-import { checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, SHADOW_STDERR_BYTES } from "../src/shadow.ts";
+import { batchesOf, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_STDERR_BYTES } from "../src/shadow.ts";
 import { withScratch, writeModule } from "./helpers.ts";
 
 const SDK = 'import { always, f, model, never, today } from "@znova/sdk";\n';
@@ -202,4 +202,85 @@ test("the parser is bounded: stopped with what it started at the timeout, answer
   started = Date.now();
   await assert.rejects(() => findShadowedBuilders(one, { timeoutMs: 20_000, parser: fixture("crash") }), /ZN-M036: the check of today, always and never failed \(exit code 3\):\nparser crashed/);
   assert.ok(Date.now() - started < SLACK_MS, "answered when it died, not at the timeout");
+});
+
+test("one parser reads many folders and each gets what it gets alone, with the same file names apart", async () => {
+  const bound = `${SDK}const always = 1;\nvoid always;\n`;
+  const clean = `${SDK}export const m = model({ access: { rules: { all: { where: () => always() } } } });\n`;
+  const folders = [new Map([["models/a.ts", bound], ["models/b.ts", clean]]), new Map<string, string>(), new Map([["models/a.ts", clean]])];
+  const together = await readFolders(folders);
+  assert.equal(together.length, 3);
+  for (const [i, sources] of folders.entries()) {
+    const alone = await readSources(sources);
+    assert.deepEqual(together[i]?.found, alone.found, `folder ${String(i)}`);
+    assert.deepEqual(together[i]?.hints, alone.hints, `folder ${String(i)}`);
+  }
+  assert.match(together[0]?.found.get("models/a.ts")?.what ?? "", /binds or uses always/);
+  assert.equal(together[2]?.found.get("models/a.ts"), undefined);
+  // No files at all: no parser.
+  assert.deepEqual(await readFolders([new Map(), new Map()], { parser: "/nonexistent/parser.ts" }), [
+    { found: new Map(), hints: { hints: [], more: 0 } },
+    { found: new Map(), hints: { hints: [], more: 0 } },
+  ]);
+});
+
+test("a ZN-M092 found by the check of many folders names the folder; one folder alone is named as before", async () => {
+  await withScratch(async (dir) => {
+    const one = writeModule(join(dir, "one"), { "models/a.ts": `${SDK}export const x = 1;\n` });
+    const two = writeModule(join(dir, "two"), { "models/a.ts": `${SDK}const always = 1;\nvoid always;\n` });
+    await assert.rejects(() => checkFolders([one, two], {}, ["first", "second"]), /ZN-M092: second: models\/a\.ts:2 binds or uses always/);
+    await assert.rejects(() => checkModuleFiles(two), /ZN-M092: models\/a\.ts:2 binds or uses always/);
+    // Clean folders checked together get what each gets alone.
+    const three = writeModule(join(dir, "three"), { "models/a.ts": `${SDK}export const y = always();\n`, "models/b.ts": "enum E { A }\n" });
+    const together = await checkFolders([one, three]);
+    assert.deepEqual(together, [await checkModuleFiles(one), await checkModuleFiles(three)]);
+  });
+});
+
+test("one parser per batch of at most SHADOW_BATCH_FOLDERS folders and SHADOW_BATCH_BYTES source bytes (rule 18)", async () => {
+  assert.equal(SHADOW_BATCH_BYTES, 32 * 1024 * 1024);
+  assert.equal(SHADOW_BATCH_FOLDERS, 16);
+  await withScratch(async (dir) => {
+    const log = join(dir, "parser.log");
+    const parser = new URL("./fixtures/shadow/count.ts", import.meta.url).pathname;
+    const text = `// ${log}\n`;
+    const size = new TextEncoder().encode(text).length;
+    const folders = (n: number): Map<string, string>[] => Array.from({ length: n }, () => new Map([["parser-log.ts", text]]));
+    const starts = async (n: number, batch: { readonly batchBytes?: number; readonly batchFolders?: number }): Promise<number> => {
+      writeFileSync(log, "");
+      const reads = await readFolders(folders(n), { parser, ...batch });
+      assert.equal(reads.length, n);
+      for (const read of reads) assert.deepEqual([...read.found.keys()], ["parser-log.ts"]);
+      return readFileSync(log, "utf8").split("\n").filter((line) => line !== "").length;
+    };
+    // The folder limit: at it one batch, one over it two.
+    assert.equal(await starts(3, { batchFolders: 3 }), 1);
+    assert.equal(await starts(3, { batchFolders: 2 }), 2);
+    assert.equal(await starts(SHADOW_BATCH_FOLDERS, {}), 1);
+    assert.equal(await starts(SHADOW_BATCH_FOLDERS + 1, {}), 2);
+    // The byte limit: at it one batch, one byte under it two; a folder over it is a batch of its own.
+    assert.equal(await starts(3, { batchBytes: 3 * size }), 1);
+    assert.equal(await starts(3, { batchBytes: 3 * size - 1 }), 2);
+    assert.equal(await starts(3, { batchBytes: 1 }), 3);
+    // Folders without files take no place in a batch.
+    assert.deepEqual(batchesOf([new Map([["a.ts", "x"]]), new Map(), new Map([["b.ts", "y"]])], 2, 16), [[0, 2]]);
+  });
+});
+
+test("a parser failure on a batch names its folders", async () => {
+  const crash = new URL("./fixtures/shadow/crash.ts", import.meta.url).pathname;
+  const one = new Map([["a.ts", "export {};\n"]]);
+  await assert.rejects(() => readFolders([one, one], { parser: crash }, ["first", "second"]), /ZN-M036: the check of today, always and never of first, second failed \(exit code 3\)/);
+  await assert.rejects(() => readFolders([one], { parser: crash }, ["first"]), /ZN-M036: the check of today, always and never failed \(exit code 3\)/);
+});
+
+test("an aborted check stops its parser at once and starts no other", async () => {
+  const hang = new URL("./fixtures/shadow/hang.ts", import.meta.url).pathname;
+  const one = new Map([["a.ts", "export {};\n"]]);
+  const stopped = new AbortController();
+  const outcome = readFolders([one, one], { parser: hang, timeoutMs: 60_000, signal: stopped.signal }, ["first", "second"]);
+  setTimeout(() => stopped.abort(), 500);
+  // Killed by the abort (SIGKILL), long before its 120 s bound would say "did not finish".
+  await assert.rejects(() => outcome, /ZN-M036: the check of today, always and never of first, second failed \(SIGKILL\)/);
+  await assert.rejects(() => readFolders([one], { signal: stopped.signal }), /the check of today, always and never was not started: the build stopped/);
 });

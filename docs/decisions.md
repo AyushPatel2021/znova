@@ -1409,11 +1409,16 @@ only wake a worker sooner.
       default /'/` and `return` before a line break). The walk reads to `MAX_SHADOW_DEPTH` = 1000
       levels and refuses a deeper node (ZN-M092) before recursing further. The parse runs before the
       sandbox starts (it may not start a process), in a child process of the build
-      (`shadow-parse.ts`) in its own process group with the compiler it starts: stopped at
-      `SHADOW_TIMEOUT_MS` = 30 s, answered for as soon as it exits, its stderr kept to
-      `SHADOW_STDERR_BYTES` = 16 KB and its answer capped at `SHADOW_OUTPUT_BYTES` = 4 MB; it waits
-      at most `SHADOW_CLOSE_MS` = 2 s for the compiler to close, and the build kills the group anyway.
-      About 0.3 s per module folder. A file Node could not load as it is (not UTF-8, types Node does
+      (`shadow-parse.ts`) in its own process group with the compiler it starts. A build of many
+      folders sends them in batches (`readFolders`): at most `SHADOW_BATCH_FOLDERS` = 16 folders and
+      `SHADOW_BATCH_BYTES` = 32 MB of source (the copy limit of one folder, which alone is always a
+      batch), one parser per batch, so the compiler starts once per batch (six folders: 3.7 s one by
+      one, 0.7 s in one batch). A batch is stopped at `SHADOW_TIMEOUT_MS` = 30 s times its folders,
+      answered for as soon as it exits, its stderr kept to `SHADOW_STDERR_BYTES` = 16 KB, its answer
+      capped at `SHADOW_OUTPUT_BYTES` = 4 MB times its folders and each folder's part at 4 MB; time is
+      pooled within a batch. It waits at most `SHADOW_CLOSE_MS` = 2 s for the compiler to close, and
+      the build kills the group anyway. The startup probe (below) runs beside the copies and this
+      check, and both finish before any sandbox starts. A file Node could not load as it is (not UTF-8, types Node does
       not strip such as an `enum`, a syntax error) is not refused by the check, since a logic file the
       bundle reads, or a disabled one, may be such a file; it gets no hash, and the sandbox refuses to
       load it with the reason (ZN-M092). The parent hashes the exact bytes of every file it read
@@ -2947,6 +2952,27 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   readers connect to Postgres directly, or through PgBouncer 1.21 or later in transaction mode with
   `max_prepared_statements` above zero (it then keeps protocol-level prepared statements per client);
   any other pooler turns every hit into a `26000` and a re-prepare, which is correct but slower.
+- **Write budgets** (2026-12-15, SV-1 of the 2026-12-14 review, rule 17; `roundtrips.rs`,
+  `a_write_sends_the_same_for_one_child_or_a_hundred`). No statement per record or per field on the write
+  path of a create: its records of one model go in one insert (as before), their `ref_many` links in one
+  `zn_sql::query::InsertLinks` per field (`unnest` of a source and a target array, so the 65,535 bind
+  parameters never limit a write; one statement per `MAX_LINK_PAIRS`, 10,000 pairs, more go in further
+  statements, never cut); every record the parent and its new children name is checked readable in one
+  statement per target model (`links::check` over all of them; the first unreadable value in request order
+  still answers `ZN-H411` at its pointer, and an error reading a later child still comes after it); every
+  written record's scope is checked in one statement per model and scope (`Writer::check_scopes`,
+  `id = ANY(...)`; any record outside still answers `403 ZN-H403`, also on actions and schedule pages).
+  Measured with `zn_sql::meter`, before and after: an order created with 1 line 21 and 21 statements, with
+  100 lines 120 and 21; a contact created with 1 person (an owner and two tags each) 15 and 13, with 100
+  people 411 and 13; the order create of the record cases 22 and 21 (keyed 24 and 23, round trips 21 and
+  20); a confirm of one order 8 and 8, of 100 orders 305 and 206. Why an action still grows with its
+  records: each update op sends 2 statements (its version read under the guard, then its update), because
+  ops apply in order, each with its own version bump, guard and refusal (`ZN-H406`, `ZN-H415`, `ZN-H427`
+  per record), and an op's references are checked as it runs (one statement per op and `ref` field,
+  `ops::readable`), since an earlier op of the same set may change what the caller reads. The follow-up
+  batches consecutive update ops of one model and field set into one `UPDATE ... FROM (VALUES ...)` that
+  bumps the version in SQL and returns the ids it wrote, and checks a set's references once per target
+  model (the `writes` 2-round-trip plan, section 4 "Round trips").
 - **Limits per lane** (2026-12-02, contract C3; audit 1.4, 3.1-3.4, audit2 rank 3). Every connection
   carries server-side bounds set at connect as startup options (`-c statement_timeout=... -c
   lock_timeout=... -c idle_in_transaction_session_timeout=... -c transaction_timeout=... -c
@@ -3254,6 +3280,17 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   guess; measured reviews turn guesses into numbers but cost compile time and database space and miss design
   issues. So the two alternate, and a speed change needs numbers either way. The two numbers (two weeks, 15 PRs)
   are defaults the owner can change. How it runs: CLAUDE.md, "Agents work as one team".
+- **Autopilot mode: the lead decides, the owner is asked only for genuine preferences** (owner, 2026-12-15).
+  Reason: the owner is away while the lead works, and a question in the chat blocks it for hours. On 2026-12-15
+  a permission prompt for a builder was declined by the autopilot's own dialog handler; the harness read it as
+  an owner rejection and the lead sat idle until the window reset, using 34% of it. So: no questions in the
+  chat; the lead takes its own recommendation under the quality bar (no compromise on quality, no cap on data,
+  speed at the top) and notes only genuine owner decisions; the autopilot answers a prompt with its first option
+  and declines only unsafe ones, telling the lead; an idle lead below the soft limit is nudged; night mode runs
+  to 90% soft and 95% hard like weekends. Migrations and module version bumps no longer wait for the owner,
+  drops and contracts included: the owner's choice, taken against the lead's recommendation to keep drops and
+  version bumps with the owner; decisions section 5, tests and the reviewer's check still apply. Revisit before
+  the first real customer.
 - **Recurring routines beyond reviews** (owner, 2026-12-14): advisories, upgrades, security, housekeeping, usage
   and restore are checked on a timer, not when someone remembers, because a gate that runs only on pull requests
   never sees a dependency that became vulnerable after it merged or a backup that stopped restoring. The list and
@@ -3300,6 +3337,7 @@ Settled by this review:
 | `tracing`, `tracing-subscriber` | Logs to stderr now; the OpenTelemetry export (section 8) plugs into the same subscriber later |
 | Observability libraries (2026-12-13) | None: W3C trace context, the Prometheus text format and (PR 2) OTLP are small encoders in `zn-obs` (section 8 "Observability as built"); `opentelemetry*`, `tracing-opentelemetry`, `prometheus*` and `metrics*` are banned in `deny.toml`. Valgrind (cachegrind, DHAT) is a CI tool from the runner image's packages, never linked or shipped |
 | Outbound HTTP and TLS (batch D) | `hyper` 1.12 client connections (no pool, connector or proxy) plus `hyper-util` for the tokio adapter; `rustls` 0.23 with the `aws-lc-rs` provider (also rustls', object stores' and mail clients' default, post-quantum key exchange, and the AEAD and HMAC later crates need) through `tokio-rustls`; `rustls-platform-verifier` for the system roots. All only in `zn-egress` (section 7.2). Rejected: `reqwest` (banned: its DNS, pool, proxy and redirect handling would all be switched off), `webpki-roots` (licence not on the allowlist; the system roots are used), `hickory-resolver` (`lookup_host` plus our own checks suffice), `ring` (no release for 20 months). `rcgen` makes test certificates at test time, so no key is committed |
+| CI trust model (2026-12-15) | A skipped or failed `changes` job runs every code job (job-level `if` on `!cancelled()` and `!= 'false'`, never workflow-level `paths:`); only pushes to `main` save the cargo and pnpm caches, pull requests only restore; `docs/error-codes.md` always counts as code (compiled in). The daily scan (`scan.yml`) is read-only |
 
 ## 11. Open items
 

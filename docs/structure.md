@@ -41,7 +41,7 @@ znova/
   tools/base_data.py                                      ● regenerates modules/base/data/*.json
   tools/formula_vectors.py                                ● regenerates spec/vectors/formula.json (check_repo)
   tools/bench.py  tools/bench-baselines.json              ● instruction and allocation gates (valgrind, CI perf job)
-  .githooks/  .github/workflows/                          ● hooks; ci, nightly, release
+  .githooks/  .github/workflows/                          ● hooks; ci, scan (daily advisories), nightly, release
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
@@ -103,7 +103,9 @@ znova/
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
                                   `render/read.rs`, nested `record[]` decoded in `decode/records.rs`,
                                   the answer typed in `db/read.rs`; `render/adjust.rs`: `Adjust`, a
-                                  stored sum moved by its owners' deltas; point lookups prepared per reader
+                                  stored sum moved by its owners' deltas; `render/links.rs`:
+                                  `InsertLinks`, the links of many records of one `ref_many` field in
+                                  one statement (two arrays); point lookups prepared per reader
                                   in `db/prepared.rs`; three lanes, point readers, leased range
                                   scanners and writers, each with its server-side bounds as startup
                                   options in `db/limits.rs` (`Limits`, `Waits`, `Opening`,
@@ -457,7 +459,8 @@ capability, which then lands in the framework first, for every module.
 ```
 zn new module <name> [--depends a,b] [--dir P]  scaffold module.ts and models/
 zn new model <module>:<entity> [--dir M]        models/<entity>.ts (model()) and models/<entity>.test.ts
-zn build [dir] [zn-build options]               the SDK's zn-build: manifest, logic bundle, lockfile
+zn build [dir...] [zn-build options]            the SDK's zn-build: manifest, logic bundle, lockfile;
+                                                many folders build in dependency order
 zn check [dir...] [--json]                      engine checks plus the bundle loaded in QuickJS:
                                                 every finding with code, file, line, fix
 zn test [dir] [--json]                          model, lib and logic tests in QuickJS against the
@@ -476,7 +479,7 @@ zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
 zn tenant token <host> --admin LOGIN --reset-password [--role R]
                                                 a new sign-in token; replaces the password
 zn serve                                        the HTTP server (zn-server)
-zn-build <dir> [--rename A=B] [--retire K] [--frozen] [--module-path D]   @znova/sdk: manifest, logic bundle, lockfile
+zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--module-path D]   @znova/sdk: manifest, logic bundle, lockfile
 ```
 
 `zn` is `crates/zn-cli` (help text in `src/help.rs`, `zn help` and `zn <command> --help`; errors
@@ -505,11 +508,16 @@ token); it checks only that the installed users are the ones on `ZN_MODULE_PATH`
 held tenant (`ZN-H426`, its hold read from the database) through `zn_server::admission`.
 
 `zn-build` is the SDK's compiler (`packages/sdk/src/cli/build.ts`, help text there); `zn build` calls
-it. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:lead=crm:deal` a model's,
+it. Given several module folders (`pnpm build:modules` and `pnpm build:examples` pass them all), it
+evaluates every one first, then writes them in dependency order, each after the folders of the modules
+it depends on, so no module reads a stale `dist/manifest.json` or `schema.lock.json` of a dependency
+built in the same run; a folder given twice, one module twice or a cycle is `ZN-M120`, a dependency
+neither among the folders nor built on the module path `ZN-M121`, both before anything is written, and
+`--rename` / `--retire` take one folder. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:lead=crm:deal` a model's,
 `--retire` drops softly, `--frozen` fails instead of changing the lockfile (CI). Definitions run from a
 private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux): before it starts,
 every `.ts` file of the copy but tests is stripped by Node and read with TypeScript's own parser, in a
-bounded child process (`shadow-parse.ts`), for a `today`, `always` or `never` that is not the SDK's
+bounded child process (`shadow-parse.ts`, one per batch of at most 16 folders and 32 MB of source, so the compiler starts once per batch; 30 s and 4 MB of answer per folder in the batch), for a `today`, `always` or `never` that is not the SDK's
 (`packages/sdk/src/shadow.ts`, ZN-M092; the same parse also finds a `get` compute that is only decimal
 helpers on its `uses`, `arithmetic.ts`, at most 50 per folder; once the manifest is built, the build keeps
 those whose fields are `decimal` or `money` and whose printed formula records and fits the field's scale,

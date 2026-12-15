@@ -4,6 +4,26 @@ The living plan: where the work is, what comes next, and what the owner decided.
 every session and after every context compaction; update it in the same commit as the work it describes.
 `decisions.md` says what was chosen, `structure.md` says where things go, this file says where we are.
 
+## Autopilot mode (read first, also after every compaction)
+
+The owner is not present while the autopilot runs the lead. The rules (also in CLAUDE.md, "Autopilot mode"):
+
+1. The owner cannot answer. Never ask a question in the chat or with `AskUserQuestion`, never wait for an
+   answer and never stop other work for one.
+2. Decide yourself with your own recommendation, as long as quality is not compromised, no data is capped
+   (rule 18) and speed stays at the top. Record the choice and its reason in `docs/decisions.md` as usual.
+3. Only a genuine owner decision (a real preference, money, a risk to the owner, an action outside the
+   repository that cannot be undone) goes into the private owner-questions note under a dated "Open" heading,
+   with a recommendation. Then continue with the next unblocked item. Everything else you decide.
+4. Framework migrations and module version bumps never need the owner (owner, 2026-12-15, drops and contracts
+   included). Keep `docs/decisions.md` section 5, the tests and the reviewer's check, and write it in the notes.
+5. Use the whole usage window: idle below the soft limit is waste, so take the next unblocked item of the lead's
+   queue. The autopilot nudges an idle lead.
+6. A permission prompt that was declined was declined by the autopilot, never by the owner (it declines only
+   unsafe ones and says so). Never read a rejection as an owner decision: find a safer way, or note it and go on.
+7. The bar for every decision taken in the owner's place: no compromise on quality, no cap on data, speed at the
+   top. Never trade one of them away to avoid a decision.
+
 ## Owner preferences (standing)
 
 - **No compromise on code.** Strict types, every lint clean, tests for all logic, root-cause fixes only.
@@ -124,10 +144,21 @@ Order of work:
    cache for the `rust` and `perf` jobs, keyed on the lockfile and toolchain, saved on `main` only. CI-2: lighter
    debug info, no incremental builds and only the needed toolchain components in CI. CI-3: a changes job so
    docs-only changes skip the slow jobs (a job-level `if`, so the five required checks still report), a failing
-   cheap job stops the slow ones, a pnpm cache.
+   cheap job stops the slow ones, a pnpm cache. **In a pull request** (branch `ci/cache-skip-schedule`): the
+   `changes` job skips `rust`, `perf` and `cargo-deny` on a change of only markdown or `docs/` (not
+   `docs/error-codes.md`, which two crates compile in); caches are restored on every run and saved on `main`
+   only; the daily scan is `.github/workflows/scan.yml`.
+   Measured cold on the pull request: `rust` 7m35s (8m11s before), `perf` 5m41s (5m52s), warm numbers after the
+   first push to `main` saves the caches.
 5. **Server, first group** (SV-1, SV-2, SV-3, SEC-1, SEC-2, SEC-3):
    SV-1 removes the per-record and per-field loops on the write path (one statement per model and field, one scope
-   check per model) with 100-record and 100-child write cases in the round-trip test. SV-2 turns the principal
+   check per model) with 100-record and 100-child write cases in the round-trip test. **In a pull request**
+   (branch `feat/write-batch`; decisions 8 "Write budgets"): a create with 100 children sends what one with one
+   child sends (an order with 100 lines 21 statements, 120 before; a contact with 100 people, each with an owner
+   and two tags, 13, 411 before); a confirm of 100 orders 206, 305 before (2 per update op stay: follow-up, batch
+   consecutive update ops of one model and field set, and check an action's references once per target model).
+   Open: a schedule-page case for the scope refusal (the action path is tested, `hand_over` in `tests/actions.rs`;
+   both call the same `Writer::check_scopes`). SV-2 turns the principal
    refresh into one joined statement with one in-flight refresh per token. SV-3 stops cloning the principal on
    every request (shared pointers built once). SEC-1 stops a flood of random host names from reaching the control
    database (a per-address limit first, evict one entry, not clear the map). SEC-2 adds a short negative cache for
@@ -140,6 +171,17 @@ Order of work:
    index afterwards.
 8. **SDK, first group, beside the Rust work** (SDK-1, SDK-2, with T2): build many modules in one process (one
    probe, one parser) and in dependency order, so a module never reads a stale manifest of its dependency.
+   **SDK-2 merged** (#9): `zn-build` takes many folders, evaluates them all,
+   then writes them in dependency order (`buildMany`; `ZN-M120` a folder or module twice or a cycle, `ZN-M121` a
+   dependency neither given nor built on the module path, both before anything is written; `ZN-M121` also refuses
+   a single folder whose build would not read the dependency, deliberately); a dependency built in the run is read
+   from its own folder before the module path, and a differing copy on the dependent's module path is `ZN-M120`;
+   `pnpm build:modules` and `pnpm build:examples` are one process each, `zn build` takes many folders; no
+   committed `dist/` changed. **SDK-1 in a pull request** (#11, branch `perf/sdk-build-many`):
+   one parser process reads a batch of folders (`readFolders`: at most 16 folders and 32 MB of source per batch,
+   hints and answer size still per folder) and the startup probe runs beside the copies and their check; each
+   folder keeps a sandbox of its own. The 5 examples: 25 processes on
+   `main`, 17 with SDK-2, 9 with SDK-1; wall time 8.5 s, 6.2 s, 4.4 s (medians, numbers in the PR).
 9. **R4: the per-request compile of filters, order and access rules.** Measure it first with benches in the bench
    gate; only if it is a real share of a request, compile per model and role set into a cached template. No cache
    on a guess.
@@ -706,12 +748,12 @@ Rules: CLAUDE.md, "Routines". The lead updates the last done and next due column
 
 | Routine | How often | Last done | Next due |
 |---|---|---|---|
-| RO1 Dependency and advisory scan (CI schedule) | daily | not yet (queued with CI-3) | when the schedule lands |
+| RO1 Dependency and advisory scan (CI schedule) | daily | 2026-12-15 (started: `.github/workflows/scan.yml`, `cargo deny check` and `pnpm audit`; first scheduled run 2026-12-16 05:17 UTC) | daily; read a failed run the same day. GitHub disables a scheduled workflow after 60 days without repository activity: re-enable it if that happens |
 | RO8 Action and crate update pass (7-day cooldown) | weekly | not yet | first week after the CI cache pull request |
 | RO2 Upgrade test gate, previous release to current, with data; a second run changes nothing | every pull request touching manifests, migrations, install | not yet (queued) | when the gate lands |
 | RO3 VM housekeeping (disk, scratch databases, worktrees, branches) | weekly | not yet | by 2026-12-21 |
 | RO4 Autopilot usage report; owner questions open over 7 days and pull requests over 3 days | weekly | not yet | by 2026-12-21 |
 | RO5 Security review by the strongest model | monthly, and before the first customer | not yet | by 2027-01-14, or before the first customer |
-| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | not yet | start by listing the lessons a script could catch |
+| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-15 (first instance: `check_private_paths` in `tools/check_repo.py`, no tracked file names a path in the private notes folder) | next time a lesson repeats; start by listing the lessons a script could catch |
 | RO7 Restore drill | quarterly, and before the first customer | not yet | before the first customer |
 | GitHub vulnerability alerts | on | 2026-12-14 | n/a |

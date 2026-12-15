@@ -10,7 +10,8 @@
 //!   with two lines through `tmp` labels, `rename_role` writes a read-only field of another module,
 //!   `bad_op` returns the write set its `case` argument names (or throws), `set_zone` sets a user's
 //!   time zone (a manager's action writing the principal model), `mail_new_order` creates an order and
-//!   then returns a `send_mail` op (refused until the server sends mail);
+//!   then returns a `send_mail` op (refused until the server sends mail), `hand_over` (`handOver`)
+//!   gives the order its `order` argument names to salesperson `user` and sets the terms of the others;
 //! - authoring-contract actions: `confirm_draft` is `confirm` with `when: state = draft`, and
 //!   `set_terms` (`setTerms`) declares `writes: ["terms"]` and also sets the state when asked;
 //!   `note_draft` (`noteOrder`, `when: state = draft`) writes only another record (it creates order
@@ -110,6 +111,11 @@ export function mailNewOrder(batch, params) {
 export function setZone(batch, params) {
   return { ops: [{ op: "update", model: "base:user", id: params.args.user, values: { tz: params.args.tz } }] };
 }
+export function handOver(batch, params) {
+  const a = params.args;
+  return { ops: Array.from(batch.cols.id, (id) => ({ op: "update", model: "sales:order", id: String(id),
+    values: String(id) === String(a.order) ? { salesperson: String(a.user) } : { terms: "Handed over" } })) };
+}
 "#;
 
 fn example(module: &str) -> Result<Json> {
@@ -194,18 +200,10 @@ pub fn manifests() -> Result<(Vec<Manifest>, String)> {
         json!("purgePage"),
         json!("setZone"),
         json!("mailNewOrder"),
+        json!("handOver"),
     ]);
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-    sales["access"]
-        .as_array_mut()
-        .ok_or("no access")?
-        .extend([
-            json!({ "model": "base:currency", "role": "sales:user", "read": true }),
-            json!({ "model": "base:user", "role": "sales:user", "read": true }),
-            json!({ "model": "base:user", "role": "sales:manager", "read": true, "update": true, "delete": true }),
-            json!({ "model": "sales:order", "role": "sales:auditor", "read": true, "update": true }),
-            json!({ "model": "base:role", "role": "sales:manager", "read": true }),
-        ]);
+    test_access(&mut sales)?;
     test_schedules(&mut sales)?;
     shared_orders(&mut sales)?;
     let mut manifests = Vec::new();
@@ -363,7 +361,7 @@ fn test_schedules(sales: &mut Json) -> Result {
 
 /// The authoring-contract test actions of the module comment: `confirm_draft` (`confirm` again,
 /// applying only to quotations: an action `when`, ZN-H427) and `set_terms` (declares `writes`, then
-/// sets a field it does not list when asked to, ops.rs).
+/// sets a field it does not list when asked to, ops.rs), then `hand_over`.
 fn authoring_actions(order: &mut Json) -> Result {
     let mut confirm_draft = order["actions"]
         .as_array()
@@ -395,7 +393,7 @@ fn authoring_actions(order: &mut Json) -> Result {
                 "reads": ["state"], "when": ["state", "=", "draft"],
             }),
         ]);
-    Ok(())
+    hand_over_action(order)
 }
 
 /// The `shared_orders` rule of the module comment.
@@ -407,5 +405,40 @@ fn shared_orders(sales: &mut Json) -> Result {
             "name": "shared_orders", "model": "sales:order", "roles": ["sales:user"],
             "filter": ["number", "starts_with", "SH"], "ops": { "read": true },
         }));
+    Ok(())
+}
+
+/// The `hand_over` action of the module comment: one of its records leaves the caller's update
+/// scope (`own_orders`) when `order` names it, for the scope check after an action's write.
+fn hand_over_action(order: &mut Json) -> Result {
+    order["actions"]
+        .as_array_mut()
+        .ok_or("no actions")?
+        .push(json!({
+            "name": "hand_over", "label": "Hand over", "help": "Gives one order to another salesperson, notes the rest",
+            "function": "handOver", "ai": "never", "records": "many", "roles": ["sales:user"],
+            "params": [
+                { "name": "order", "label": "Order", "help": "The order handed over",
+                  "type": { "kind": "int" }, "required": true },
+                { "name": "user", "label": "User", "help": "Who gets it",
+                  "type": { "kind": "int" }, "required": true },
+            ],
+        }));
+    Ok(())
+}
+
+/// The access the module comment lists: `sales:user` reads currencies and users, `sales:manager`
+/// changes users and reads roles, `sales:auditor` reads and updates orders.
+fn test_access(sales: &mut Json) -> Result {
+    sales["access"]
+        .as_array_mut()
+        .ok_or("no access")?
+        .extend([
+            json!({ "model": "base:currency", "role": "sales:user", "read": true }),
+            json!({ "model": "base:user", "role": "sales:user", "read": true }),
+            json!({ "model": "base:user", "role": "sales:manager", "read": true, "update": true, "delete": true }),
+            json!({ "model": "sales:order", "role": "sales:auditor", "read": true, "update": true }),
+            json!({ "model": "base:role", "role": "sales:manager", "read": true }),
+        ]);
     Ok(())
 }

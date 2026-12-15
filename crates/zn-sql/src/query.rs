@@ -209,7 +209,8 @@ pub struct Statement {
 /// Removes rows of a `ref_many` link table, `(tenant_id, source, target)`: the links from one source
 /// record to the listed targets. Like every statement it carries its tenant, so it can only remove the
 /// tenant's own links. Access is the caller's job: the engine checks the source record's update scope
-/// before building one. Adding links is a plain [`Insert`] of `(source, target)` rows.
+/// before building one. Adding links is an [`InsertLinks`] (or a plain [`Insert`] of `(source, target)`
+/// rows).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteLinks {
     pub tenant: TenantId,
@@ -728,4 +729,21 @@ pub struct Adjust {
     /// One canonical decimal per owner, in the same order (`ZN-S303` otherwise, `ZN-S313` for a
     /// malformed one).
     pub deltas: Vec<String>,
+}
+
+/// Adds rows to a `ref_many` link table, `(tenant_id, source, target)`: every `(source, target)` of
+/// `pairs`, from any number of source records (all the new records of one create and one field), in
+/// one statement per [`crate::render::MAX_LINK_PAIRS`] pairs. The pairs are bound as two arrays
+/// (`unnest`), so the text and its two parameters stay the same whatever their number. Access is the
+/// caller's job, as for [`DeleteLinks`]: every target was checked readable and every source is a
+/// record of this write. A link already held raises the primary key's `23505`, like an [`Insert`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsertLinks {
+    pub tenant: TenantId,
+    /// The link table and its source and target columns.
+    pub table: Ident,
+    pub source: Ident,
+    pub target: Ident,
+    /// `(source, target)` ids; must not be empty.
+    pub pairs: Vec<(i64, i64)>,
 }

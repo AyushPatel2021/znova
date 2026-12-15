@@ -607,3 +607,60 @@ fn an_action_waits_for_a_held_record_only_up_to_the_lock_bound() -> Result {
         Ok(())
     })?
 }
+
+/// An action whose write set puts one of its records out of the caller's update scope is refused
+/// with `ZN-H403` and rolled back whole (the scope checks after the write are one statement per model
+/// and scope): Alice hands one of three orders to Bob, so it leaves `own_orders`. Without that one,
+/// the same action on the same orders is applied.
+#[test]
+fn an_action_moving_one_record_out_of_scope_changes_none() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let mut ids = Vec::new();
+        for number in ["H1", "H2", "H3"] {
+            ids.push(alice_order(&s, number).await?);
+        }
+        let before = held_by(&s, &ids).await?;
+        assert_eq!(before.len(), 3, "{before:?}");
+        let body = json!({ "ids": ids, "args": { "order": ids[1], "user": 2 } });
+        let answer = act(&s, ALICE, "hand_over", &body).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::FORBIDDEN, "ZN-H403", None),
+            "{answer:?}"
+        );
+        assert_eq!(held_by(&s, &ids).await?, before);
+        // The happy path: no order handed over, every one noted.
+        let body = json!({ "ids": ids, "args": { "order": 0, "user": 2 } });
+        let (status, done) = act(&s, ALICE, "hand_over", &body).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        let after = held_by(&s, &ids).await?;
+        assert!(
+            after.iter().all(|(_, terms, _)| terms == "Handed over"),
+            "{after:?}"
+        );
+        Ok(())
+    })?
+}
+
+/// Each order's salesperson, terms and version, as Mia (who reads every order) reads them.
+async fn held_by(s: &Server, ids: &[i64]) -> Result<Vec<(Json, Json, Json)>> {
+    let (_, read) = s
+        .post(
+            ACME,
+            MIA,
+            "sales:order",
+            "read",
+            &json!({ "ids": ids, "fields": ["salesperson", "terms", "version"] }),
+        )
+        .await?;
+    let rows = read["records"].as_array().ok_or("no records")?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            let who = &r["salesperson"];
+            let who = if who["id"].is_null() { who } else { &who["id"] };
+            (who.clone(), r["terms"].clone(), r["version"].clone())
+        })
+        .collect())
+}

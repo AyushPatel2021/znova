@@ -15,6 +15,17 @@ declare class TextEncoder {
   encode(text: string): Uint8Array;
 }
 
+declare class AbortSignal {
+  readonly aborted: boolean;
+  addEventListener(type: "abort", listener: () => void, options?: { readonly once?: boolean }): void;
+  removeEventListener(type: "abort", listener: () => void): void;
+}
+
+declare class AbortController {
+  readonly signal: AbortSignal;
+  abort(): void;
+}
+
 declare class TextDecoder {
   constructor(label?: "utf-8", options?: { readonly fatal?: boolean });
   decode(bytes: ArrayBuffer | Uint8Array): string;

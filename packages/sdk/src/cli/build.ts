@@ -1,18 +1,26 @@
-// zn-build: compile a module folder to dist/manifest.json and keep schema.lock.json current.
+// zn-build: compile module folders to dist/manifest.json and keep schema.lock.json current.
 
 import { relative } from "node:path";
 import process from "node:process";
 
-import { build } from "../build.ts";
+import { buildMany, type BuildResult } from "../build.ts";
 import { type BuildWarning, DefinitionError } from "../errors.ts";
 import type { Decisions } from "../lock.ts";
 
-export const HELP = `usage: zn-build <module-dir> [--rename OLD=NEW]... [--retire KEY]... [--frozen] [--module-path DIR]...
+export const HELP = `usage: zn-build <module-dir>... [--rename OLD=NEW]... [--retire KEY]... [--frozen] [--module-path DIR]...
 
 Compiles <module-dir>/module.ts, models/*.ts and security.ts to <module-dir>/dist/manifest.json and
-assigns stable ids in <module-dir>/schema.lock.json (commit it). Definitions are evaluated from a private
-copy of the module folder (links refused, ZN-M037) in a sandboxed Node process that can only read that
-copy: any I/O fails the build (ZN-M034). Needs prlimit (util-linux) to cap the sandbox's memory.
+assigns stable ids in <module-dir>/schema.lock.json (commit it).
+
+Several module folders build in one run: all are evaluated first, then written in dependency order
+(each after the folders of the modules its depends lists, otherwise in the order given), so a module
+never reads a stale dist/manifest.json or schema.lock.json of a dependency built in the same run. Before
+anything is written, a folder given twice, two folders of one module or a cycle among them is refused
+(ZN-M120), and so is a dependency that is neither among them nor built on the module path (ZN-M121).
+
+Definitions are evaluated from a private copy of the module folder (links refused, ZN-M037) in a
+sandboxed Node process that can only read that copy: any I/O fails the build (ZN-M034). Needs prlimit
+(util-linux) to cap the sandbox's memory.
 
 Bundles <module-dir>/logic/*.ts (not *.test.ts) into <module-dir>/dist/logic.js: types stripped in
 place, the named imports between logic files at the top of each file blanked, the files joined in import
@@ -20,14 +28,15 @@ order (ZN-M038 for other imports, ZN-M040 when the bundle does not load). Every 
 function default, logic constraint or action names must be exported (ZN-M039). The manifest records the
 bundle's SHA-256, its exports and the line each source file starts on.
 
-  --rename OLD=NEW  keep the id (and the data) of a renamed model or field:
+  --rename OLD=NEW  keep the id (and the data) of a renamed model or field (one module folder only):
                       --rename crm:lead=crm:deal       a model, or a model this module extends
                       --rename crm:lead.fee=amount     a field (use the current model id)
-  --retire KEY      drop a model or field softly although a new name appeared beside it
+  --retire KEY      drop a model or field softly although a new name appeared beside it (one
+                    module folder only)
   --frozen          fail instead of changing schema.lock.json (CI)
-  --module-path DIR a folder holding the modules this one extends (their schema.lock.json is
-                    read; every copy found must agree); relative to <module-dir>; default: the
-                    module's parent folder, then ZN_MODULE_PATH
+  --module-path DIR a folder holding the modules this one depends on and extends (their
+                    schema.lock.json is read; every copy found must agree); relative to each
+                    <module-dir>; default: the module's parent folder, then ZN_MODULE_PATH
   --help            show this text
 
 Each definition may nest at most ZN_BUILD_DEFINITION_DEPTH objects and arrays deep (default 64, at
@@ -45,7 +54,7 @@ model fails the build until --rename or --retire says which.
 `;
 
 export interface CliArgs {
-  readonly dir: string;
+  readonly dirs: readonly string[];
   readonly decisions: Decisions;
   readonly frozen: boolean;
   readonly modulePath: readonly string[] | undefined;
@@ -55,7 +64,7 @@ export interface CliArgs {
 export function parseArgs(argv: readonly string[]): CliArgs | undefined {
   const renames = new Map<string, string>();
   const retires = new Set<string>();
-  let dir: string | undefined;
+  const dirs: string[] = [];
   let frozen = false;
   const modulePath: string[] = [];
   for (let i = 0; i < argv.length; i += 1) {
@@ -75,11 +84,10 @@ export function parseArgs(argv: readonly string[]): CliArgs | undefined {
     } else if (arg === "--retire") retires.add(value());
     else if (arg === "--module-path") modulePath.push(value());
     else if (arg.startsWith("-")) throw new DefinitionError(`unknown option ${arg}`, "run zn-build --help");
-    else if (dir === undefined) dir = arg;
-    else throw new DefinitionError(`one module folder at a time; got ${dir} and ${arg}`);
+    else dirs.push(arg);
   }
-  if (dir === undefined) throw new DefinitionError("no module folder given", HELP.split("\n")[0]);
-  return { dir, decisions: { renames, retires }, frozen, modulePath: modulePath.length > 0 ? modulePath : undefined };
+  if (dirs.length === 0) throw new DefinitionError("no module folder given", HELP.split("\n")[0]);
+  return { dirs, decisions: { renames, retires }, frozen, modulePath: modulePath.length > 0 ? modulePath : undefined };
 }
 
 /** `crm:lead.fee=amount` becomes [`crm:lead.fee`, `crm:lead.amount`]. */
@@ -106,12 +114,15 @@ export async function main(argv: readonly string[], bounds: { readonly parser?: 
       process.stdout.write(HELP);
       return 0;
     }
-    const result = await build({ dir: args.dir, decisions: args.decisions, frozen: args.frozen, ...(args.modulePath === undefined ? {} : { modulePath: args.modulePath }), ...bounds });
-    for (const note of result.notes) process.stdout.write(`${note}\n`);
-    for (const warning of result.warnings) process.stderr.write(`zn-build: ${warningText(warning)}\n`);
-    const shown = (path: string): string => relative(process.cwd(), path);
-    const written = [result.manifestPath, ...(result.logicPath === undefined ? [] : [result.logicPath]), ...(result.lockChanged ? [result.lockPath] : [])];
-    process.stdout.write(`wrote ${written.map(shown).join(", ")}\n`);
+    // Each module is reported as soon as it is written, so a later failure still shows what was.
+    const report = (result: BuildResult): void => {
+      for (const note of result.notes) process.stdout.write(`${note}\n`);
+      for (const warning of result.warnings) process.stderr.write(`zn-build: ${warningText(warning)}\n`);
+      const shown = (path: string): string => relative(process.cwd(), path);
+      const written = [result.manifestPath, ...(result.logicPath === undefined ? [] : [result.logicPath]), ...(result.lockChanged ? [result.lockPath] : [])];
+      process.stdout.write(`wrote ${written.map(shown).join(", ")}\n`);
+    };
+    await buildMany({ dirs: args.dirs, decisions: args.decisions, frozen: args.frozen, ...(args.modulePath === undefined ? {} : { modulePath: args.modulePath }), ...bounds, onBuilt: report });
     return 0;
   } catch (error) {
     process.stderr.write(`zn-build: ${error instanceof Error ? error.message : String(error)}\n`);

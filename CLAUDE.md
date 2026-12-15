@@ -17,6 +17,28 @@ project with its own rules; these rules do not apply there and nothing from ther
    `docs/generated/code-map.md`, regenerated at session start and after compaction (`tools/code_map.py`;
    rerun it after adding or renaming files). Use it to find the right file, then read that file itself.
 
+## Autopilot mode (the owner is not here)
+
+Most work runs unattended, at night and at weekends: the autopilot on the VM starts and stops the lead by usage
+windows. In that mode, and again after every compaction (read this section and the top of `docs/status.md`
+first, the session hook injects them):
+
+1. The owner cannot answer. Never ask a question in the chat or with `AskUserQuestion`, never wait for an
+   answer and never stop other work for one.
+2. Decide yourself with your own recommendation, as long as quality is not compromised, no data is capped
+   (rule 18) and speed stays at the top. Record the choice and its reason in `docs/decisions.md` as usual.
+3. Only a genuine owner decision (a real preference, money, a risk to the owner, an action outside the
+   repository that cannot be undone) goes into the private owner-questions note under a dated "Open" heading,
+   with a recommendation. Then continue with the next unblocked item. Everything else you decide.
+4. Framework migrations and module version bumps never need the owner (owner, 2026-12-15, drops and contracts
+   included). Keep `docs/decisions.md` section 5, the tests and the reviewer's check, and write it in the notes.
+5. Use the whole usage window: idle below the soft limit is waste, so take the next unblocked item of the lead's
+   queue. The autopilot nudges an idle lead.
+6. A permission prompt that was declined was declined by the autopilot, never by the owner (it declines only
+   unsafe ones and says so). Never read a rejection as an owner decision: find a safer way, or note it and go on.
+7. The bar for every decision taken in the owner's place: no compromise on quality, no cap on data, speed at the
+   top. Never trade one of them away to avoid a decision.
+
 ## Nothing goes stale
 
 Every change updates everything that describes it, in the same commit. Before committing, check this map:
@@ -183,7 +205,18 @@ Enforced now:
   index; `packages/sdk/test/formula-vectors.test.ts` checks the same and runs every vector through
   `@znova/sdk/decimal` and the bundle's formula evaluator), and fair shares (every `Semaphore::new` or
   `Semaphore as` in a crate's `src/` goes through `zn-fair` or is listed in `SEMAPHORE_ALLOWED` with
-  its reason; today only zn-sql's `db/lane.rs` until it moves onto `zn-fair`; rule 18).
+  its reason; today only zn-sql's `db/lane.rs` until it moves onto `zn-fair`; rule 18), and private
+  paths (routine RO6: no tracked text file names a path into the private notes folder, `check_private_paths`;
+  a JSON pointer such as `/values/notes/0` is fine).
+- CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
+  that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
+  never workflow-level `paths:`, so the five required checks always report. `rust`, `perf` and `cargo-deny`
+  wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only. CI sets
+  `CARGO_INCREMENTAL=0` and `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and installs only rustfmt and clippy
+  (`RUSTUP_TOOLCHAIN` overrides the file for editor components). `.github/workflows/scan.yml` (RO1) runs
+  `cargo deny check` and `pnpm audit` daily and on demand, read-only, and fails loudly. `pnpm audit` keeps
+  its default level (any severity fails); an advisory that does not apply is tolerated only through
+  `audit.ignore` (a GHSA id) in `pnpm-workspace.yaml` with a reason beside it and a line in DEPENDENCIES.md.
 - Modules (CI): every module in `modules/` builds with `zn-build --frozen` and matches its committed
   `dist/`; `zn check` passes over all of them (`crates/zn-engine/tests/modules.rs`, and through the
   `zn` CLI in `crates/zn-cli/tests/modules.rs`), and so does `zn test` (every module's model, lib and logic tests in
@@ -228,8 +261,9 @@ docker compose -f dev/compose.yaml up -d --wait  Postgres 18 :54318, Valkey :637
 docker compose -f dev/compose.yaml down          stop (add -v to delete data)
 nvm use && pnpm install --frozen-lockfile        TypeScript workspace (Node from .nvmrc)
 pnpm typecheck && pnpm test                      SDK type checks and tests
-pnpm build:examples                              rebuild spec/examples manifests
-pnpm build:modules [--frozen]                    rebuild every module in modules/ (CI: --frozen,
+pnpm build:examples [--frozen]                   rebuild spec/examples manifests
+pnpm build:modules [--frozen]                    rebuild every module in modules/ in one zn-build
+                                                 run, in dependency order (CI: --frozen,
                                                  no diff allowed); zn-build (and zn build) env:
                                                  ZN_BUILD_DEFINITION_DEPTH 64 (max 1000),
                                                  ZN_BUILD_DEFINITION_NODES 100000 (limits on each

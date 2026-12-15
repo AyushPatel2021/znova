@@ -24,7 +24,7 @@ import { copyDefinitions, removeCopy } from "./copy.ts";
 import { disabledNames, disabledOf } from "./disabled.ts";
 import { type Code, CODES, DefinitionError } from "./errors.ts";
 import type { SandboxError } from "./evaluate.ts";
-import { type CheckedFiles, checkModuleFiles } from "./shadow.ts";
+import { type CheckedFiles, checkFolders } from "./shadow.ts";
 import { DEFINITION_LIMITS, type DefinitionLimits, MAX_DEFINITION_LIMITS } from "./snapshot.ts";
 
 const SDK_SRC = fileURLToPath(new URL(".", import.meta.url));
@@ -129,19 +129,12 @@ export async function evaluateInSandbox(
   limits: DefinitionLimits = buildLimits(),
   bounds: { readonly parser?: string } = {},
 ): Promise<Evaluated> {
-  const prlimit = prlimitPath();
-  await requireSandboxedNode();
-  const copy = copyDefinitions(dir);
+  const [reported] = await reportsOf([dir], limits, bounds);
+  if (reported === undefined) throw new DefinitionError(`evaluating ${dir} reported nothing`, undefined, CODES.evaluation);
   try {
-    // Every file the sandbox may load, read with TypeScript's parser before any module code runs
-    // (ZN-M092); the sandbox loads only these bytes (their hashes travel with the request).
-    const checked = await checkModuleFiles(copy, bounds);
-    const reported = await run(prlimit, copy, dir, checked, limits);
-    const disabled = disabledOf(reported.template);
-    const bundle = bundleLogic(copy, disabledNames(disabled, "logic"), { glue: glueOf(reported), disabledModels: disabledNames(disabled, "models") });
-    return { ...reported, bundle, hints: checked.hints };
+    return bundleOf(reported, glueOf);
   } finally {
-    removeCopy(copy);
+    removeCopy(reported.copy);
   }
 }
 
@@ -373,4 +366,65 @@ export function buildLimits(given: Partial<DefinitionLimits> = {}, env: Readonly
     return value;
   };
   return { depth: pick("depth"), nodes: pick("nodes") };
+}
+
+// ── The two halves of an evaluation, for a build of many folders in dependency order ──
+
+/**
+ * What the sandbox reported for each module folder of `dirs`, before anything is bundled: the first half
+ * of {@link evaluateInSandbox}, which needs nothing outside each folder, so a build of many folders can
+ * evaluate them all, then order them by their reported `depends` before any glue reads a dependency's
+ * manifest. One process does what is shared: the startup probe runs once (`requireSandboxedNode`, kept
+ * per process) while the copies are made and checked, and one parser reads each batch of copies
+ * (`shadow.ts` `checkFolders`); each folder still gets a sandbox of its own, granted only its copy.
+ * The private copies are kept for {@link bundleOf}; the caller removes them (`copy.ts` `removeCopy`)
+ * whatever happens. On a failure every copy is already removed.
+ */
+export async function reportsOf(
+  dirs: readonly string[],
+  limits: DefinitionLimits = buildLimits(),
+  bounds: { readonly parser?: string; readonly probe?: () => Promise<void> } = {},
+): Promise<Reported[]> {
+  const prlimit = prlimitPath();
+  // Started now, so it runs while the copies are made and checked, and awaited with the check: its
+  // refusal (a rejected promise) is handled by Promise.all, which also stops the parser (`stopped`).
+  // `bounds.probe` is a test seam standing in for the Node pin (a refusal while the check runs).
+  const pinned = (bounds.probe ?? requireSandboxedNode)();
+  const stopped = new AbortController();
+  const copies: string[] = [];
+  try {
+    for (const dir of dirs) copies.push(copyDefinitions(dir));
+    // Every file the sandbox may load, read with TypeScript's parser before any module code runs
+    // (ZN-M092); the sandbox loads only these bytes (their hashes travel with the request).
+    const [, checked] = await Promise.all([pinned, checkFolders(copies, { ...(bounds.parser === undefined ? {} : { parser: bounds.parser }), signal: stopped.signal }, dirs)]);
+    const reports: Reported[] = [];
+    for (const [i, dir] of dirs.entries()) {
+      const copy = copies[i];
+      const files = checked[i];
+      if (copy === undefined || files === undefined) throw new DefinitionError(`the check of ${dir} gave no result`, undefined, CODES.evaluation);
+      reports.push({ ...(await run(prlimit, copy, dir, files, limits)), copy, hints: files.hints });
+    }
+    return reports;
+  } catch (error) {
+    // The probe or the parser may still run: the parser is killed, and a failure of the probe is kept
+    // from becoming an unhandled rejection.
+    stopped.abort();
+    pinned.catch(() => undefined);
+    for (const copy of copies) removeCopy(copy);
+    throw error;
+  }
+}
+
+/** The sandbox's report of one folder and the private copy it evaluated, which {@link bundleOf} reads again. */
+export interface Reported extends SandboxResult {
+  readonly copy: string;
+  readonly hints: HintList;
+}
+
+/** The second half of {@link evaluateInSandbox}: the logic bundle rebuilt from the copy the sandbox evaluated, with the glue of what it reported. */
+export function bundleOf(reported: Reported, glueOf: (reported: SandboxResult) => string = () => ""): Evaluated {
+  const { copy, hints, ...result } = reported;
+  const disabled = disabledOf(result.template);
+  const bundle = bundleLogic(copy, disabledNames(disabled, "logic"), { glue: glueOf(result), disabledModels: disabledNames(disabled, "models") });
+  return { ...result, bundle, hints };
 }

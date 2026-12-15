@@ -10,7 +10,7 @@ Usage: zn <command> [arguments] [options]
 Modules
   new module <name> [--depends a,b]   scaffold a module folder (module.ts, models/)
   new model <module>:<entity>         a model file and its logic test stub
-  build [dir] [zn-build options]      build a module with the SDK's zn-build (manifest, logic, lockfile)
+  build [dir...] [zn-build options]   build modules with the SDK's zn-build (manifest, logic, lockfile)
   check [dir...] [--json]             zn check, plus the logic bundle loaded in the real engine
   test [dir] [--json]                 the module's logic tests, run in the real engine on its bundle
 
@@ -45,15 +45,17 @@ Nothing is overwritten: an existing file stops the command (ZN-C706).
 ";
 
 pub const BUILD: &str = "\
-zn build [dir] [zn-build options]
+zn build [dir...] [zn-build options]
 
 Builds the module in dir (the current folder by default) with the SDK's compiler, zn-build:
-dist/manifest.json, dist/logic.js and schema.lock.json. Every option after dir goes to zn-build
-unchanged:
+dist/manifest.json, dist/logic.js and schema.lock.json. Several folders build in one run, in
+dependency order (ZN-M120 for a folder or module twice or a cycle, ZN-M121 for a dependency neither
+given nor built on the module path). Every argument after the first dir goes to zn-build unchanged:
   --rename A=B      keep a field's or model's stable id under a new name (crm:lead.fee=amount)
   --retire K        retire a model or field softly
   --frozen          fail instead of changing schema.lock.json (CI)
-  --module-path D   where the owners of extended models are (relative to the module folder)
+  --module-path D   where the dependencies and owners of extended models are (relative to each
+                    module folder)
 
 The SDK is the one next to zn (above the zn binary, or the repository zn was built in:
 packages/sdk, or node_modules/@znova/sdk), never one in the module folder. Runs Node.js of the
