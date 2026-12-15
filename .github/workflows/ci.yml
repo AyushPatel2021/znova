@@ -16,6 +16,9 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_DENY_VERSION: 0.20.2
   CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+  # No build cache of zn-build in any step (decisions 4 "Build cache and parallel sandboxes"): CI always
+  # evaluates every module, so the frozen build and `git status` prove every committed byte.
+  ZN_BUILD_CACHE: "off"
 
 jobs:
   # CI-3: decides whether the slow jobs run. Job-level `if:` only, never workflow-level `paths:`: a skipped

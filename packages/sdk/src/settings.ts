@@ -21,8 +21,11 @@ export interface WholeSetting {
   readonly max: number;
 }
 
-/** Most sandboxes evaluating module folders at once; default: the processors Node may use, at most 8. */
-export const SANDBOXES: WholeSetting = { name: "ZN_BUILD_SANDBOXES", fallback: Math.min(availableParallelism(), 8), min: 1, max: 64 };
+/**
+ * Most sandboxes evaluating module folders at once; default: the processors Node may use, at most 4 (on
+ * two processors more than two gained nothing, decisions 4, and each sandbox holds a process in memory).
+ */
+export const SANDBOXES: WholeSetting = { name: "ZN_BUILD_SANDBOXES", fallback: Math.min(availableParallelism(), 4), min: 1, max: 64 };
 /**
  * Most source bytes one parser batch reads (`shadow.ts`); default the copy limit of one folder, 32 MB, at
  * most 256 MB (the request is one JSON string, and V8 strings stop near 512 M characters).

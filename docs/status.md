@@ -199,11 +199,12 @@ Order of work:
     `pnpm build:modules --frozen` exact (a skipped module is still proven equal to its committed `dist/`).
     **PR open** (branch `perf/sdk-build-skip`; decisions 4 "Build cache and parallel sandboxes"): up to
     `ZN_BUILD_SANDBOXES` sandboxes at once (`inTurn`, first failure in order wins); a module whose inputs (folder,
-    SDK, Node, limits, the manifests and lockfiles of what it reads) and outputs match its stamp is reused and
-    printed `unchanged`; stamps live in `ZN_BUILD_CACHE` outside the repository, so CI always builds and proves
-    the bytes; `--rebuild`; `ZN-M122` (settings), `ZN-M123` (cache warning). Follow-up for the lead: `zn build`
-    passes only a fixed list of variables to zn-build (`crates/zn-cli`), which does not include the new
-    `ZN_BUILD_*` settings or `XDG_CACHE_HOME` yet (the default cache under `HOME` works).
+    SDK and its `spec/` schemas, Node, TypeScript, limits, the manifests and lockfiles of what it reads) and
+    outputs match its stamp is reused and printed `unchanged`; stamps live in `ZN_BUILD_CACHE` outside the
+    repository, a folder per stamp format, pruned only where a `CACHEDIR.TAG` marks it as ours, and a folder
+    another user could write to is not used; CI sets the cache `off`, so it always builds and proves the bytes;
+    `--rebuild`; `ZN-M122` (settings), `ZN-M123` (cache warning); `zn build` passes the `ZN_BUILD_*` settings
+    and `XDG_CACHE_HOME` through; sandboxes default to the processors, at most 4. Review rev17 fixed in the PR.
 11. **C1: source file and line in the manifest**, so check, install and API errors say `models/order.ts:42`. A
     contract change, made alone, after R2 and T1.
 12. **Second and third groups by lane** (smaller or later findings from the 2026-12-14 review: formula evaluation

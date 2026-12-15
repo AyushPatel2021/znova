@@ -37,11 +37,15 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
 
+    /// The variables Node.js needs, with the build cache off: a test never writes into the real
+    /// `~/.cache`.
     fn vars() -> Vec<(&'static str, String)> {
-        ["PATH", "HOME", "NVM_DIR"]
+        let mut vars: Vec<(&'static str, String)> = ["PATH", "HOME", "NVM_DIR"]
             .into_iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| (k, v)))
-            .collect()
+            .collect();
+        vars.push(("ZN_BUILD_CACHE", "off".to_owned()));
+        vars
     }
 
     #[test]
@@ -99,5 +103,35 @@ mod tests {
             err.contains("ZN-M036: ZN_BUILD_DEFINITION_DEPTH is \"1001\""),
             "{err}"
         );
+        // zn-build's own settings reach it too: a cache folder in the scratch folder makes the
+        // second build reuse the module, and a setting out of range is refused (ZN-M122).
+        let cache = s.path().join("cache").display().to_string();
+        let mut cached: Vec<(&str, &str)> = vars
+            .iter()
+            .copied()
+            .filter(|&(k, _)| k != "ZN_BUILD_CACHE")
+            .collect();
+        cached.push(("ZN_BUILD_CACHE", cache.as_str()));
+        for expected in ["wrote", "unchanged"] {
+            let (status, out, err) = zn(&["build", "modules/base", "--frozen"], s.path(), &cached);
+            assert_eq!(status, 0, "{out}{err}");
+            assert!(out.starts_with(expected), "{out}");
+        }
+        for (name, value) in [
+            ("ZN_BUILD_SANDBOXES", "0"),
+            ("ZN_BUILD_CHECK_BATCH_FOLDERS", "65"),
+            ("ZN_BUILD_CHECK_BATCH_BYTES", "0"),
+            ("ZN_BUILD_CACHE", "relative"),
+        ] {
+            let mut refused: Vec<(&str, &str)> =
+                vars.iter().copied().filter(|&(k, _)| k != name).collect();
+            refused.push((name, value));
+            let (status, out, err) = zn(&["build", "modules/base", "--frozen"], s.path(), &refused);
+            assert_ne!(status, 0, "{out}");
+            assert!(
+                err.contains(&format!("ZN-M122: {name} is \"{value}\"")),
+                "{err}"
+            );
+        }
     }
 }

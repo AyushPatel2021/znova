@@ -33,7 +33,7 @@ import { removeCopy } from "./copy.ts";
 import { buildLimits, bundleOf, type ReportBounds, type Reported, reportsOf, type SandboxResult } from "./sandbox.ts";
 import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, SANDBOXES, wholeSetting } from "./settings.ts";
 import type { DefinitionLimits } from "./snapshot.ts";
-import { ownHash, pruneStamps, readStamp, removeStamp, type Stamp, STAMP_FORMAT, sha256Hex, toolsHash, treeHash, writeStamp } from "./stamp.ts";
+import { cacheUsable, ownHash, pruneStamps, readStamp, removeStamp, type Stamp, STAMP_FORMAT, sha256Hex, toolsHash, treeHash, writeStamp } from "./stamp.ts";
 import { checkManifest, currentOf, functionReferences, type LogicResult, numberTemplate, readLogic, readTemplate, type Template } from "./template.ts";
 
 export interface BuildOptions {
@@ -399,7 +399,8 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
     if (!warned) options.onWarning?.(warning);
     warned = true;
   };
-  const cache = options.cache;
+  // A cache folder another user could write to is not used (ZN-M123, `stamp.ts` `cacheUsable`).
+  const cache = options.cache !== undefined && cacheUsable(options.cache, warn) ? options.cache : undefined;
   // --rename and --retire decide what a build alone cannot: such a build is never reused, nor recorded.
   const tools = cache === undefined || decided ? undefined : toolsHash(limits, options.parser);
   const modulePathOf = (dir: string): readonly string[] => options.modulePath ?? defaultModulePath(dir);
@@ -604,8 +605,9 @@ function reusable(dirs: readonly string[], candidates: readonly (Candidate | und
 /**
  * SHA-256 of the dependency files a build of `dir` reads: for each module of `reads` in name order,
  * every copy of its `dist/manifest.json` and `schema.lock.json` the build finds (`copiesOf`: its folder
- * in the run first, then the module path), in that order, with their real paths; `undefined` when one
- * cannot be read.
+ * in the run first, then the module path), in that order, by how many copies there are and their bytes'
+ * SHA-256 (their real paths are returned beside the hash, to drop a reuse whose copy lies in a folder
+ * built in the run); `undefined` when one cannot be read.
  */
 function depsHash(dir: string, reads: readonly string[], modulePath: readonly string[], given: Given): { readonly hash: string; readonly paths: readonly string[] } | undefined {
   const folders = [...new Set(modulePath.map((p) => resolve(dir, p)))];

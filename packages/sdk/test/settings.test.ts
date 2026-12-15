@@ -10,7 +10,7 @@ import { cacheFolder, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, SANDBOXES, wholeSe
 import { SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS } from "../src/shadow.ts";
 
 test("each setting: the option, then its variable, then its default; its bounds are accepted, one past them is ZN-M122", () => {
-  assert.equal(SANDBOXES.fallback, Math.min(availableParallelism(), 8));
+  assert.equal(SANDBOXES.fallback, Math.min(availableParallelism(), 4));
   assert.equal(CHECK_BATCH_BYTES.fallback, 32 * 1024 * 1024);
   assert.equal(CHECK_BATCH_FOLDERS.fallback, 16);
   assert.equal(SHADOW_BATCH_BYTES, CHECK_BATCH_BYTES.fallback);

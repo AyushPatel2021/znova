@@ -1129,14 +1129,17 @@ only wake a worker sooner.
   sandboxed runner at run time (section 7).
 - **Build cache and parallel sandboxes** (2026-12-15, T2; `packages/sdk/src/stamp.ts`, `settings.ts`).
   A build of many folders evaluates up to `ZN_BUILD_SANDBOXES` sandboxes at once (default: the
-  processors Node may use, at most 8; 1 to 64, `ZN-M122`), each still one process granted only its own
+  processors Node may use, at most 4; 1 to 64, `ZN-M122`; more than two gained nothing on two processors
+  and each sandbox holds a process in memory), each still one process granted only its own
   copy; started in the order given, a failure starts no later folder, stops the later running ones and
   reports the first failing folder in order, so the error is the one a run one by one gives. Writing stays
   one by one in dependency order (it is cheap; the sandboxes were three quarters of the time).
   A module is reused instead of evaluated when every input of its build is as at its last build: its
   folder exactly as the copy takes it (every file and folder but `dist/`, `node_modules` and `.git`, its
-  lockfile included), the tools (the stamp format, Node's version, every file of the SDK package, the
-  `typescript` package's manifest, the definition limits, the parser), and every copy the build finds of
+  lockfile included), the tools (the stamp format, Node's version, every file of the SDK package, every
+  `spec/*.schema.json` the finished manifest is checked against (a reused module skips that check, so a
+  stricter schema builds everything), the `typescript` package's manifest and real path (pnpm's store
+  path names its version and patch), the definition limits, the parser), and every copy the build finds of
   the `dist/manifest.json` and `schema.lock.json` of each module it reads (its depends, the owners of the
   models it extends, the owners its lockfile's extensions name), in the order the build reads them.
   Its `dist/manifest.json`, `dist/logic.js` (or its absence) and `schema.lock.json` must also hash as that
@@ -1150,19 +1153,26 @@ only wake a worker sooner.
   a second round (rare: a module renamed).
   The record of the last build, the stamp, is one small JSON file per module folder in the cache folder
   `ZN_BUILD_CACHE` (default `$XDG_CACHE_HOME/znova/zn-build`, else `~/.cache/znova/zn-build`; `off`; an
-  absolute path, else `ZN-M122`), named by the SHA-256 of the folder's real path. Outside the
+  absolute path, else `ZN-M122`), in a folder per stamp format (`v1/`: checkouts on different SDK
+  versions keep each other's stamps), named by the SHA-256 of the folder's real path. Outside the
   repository, deliberately: a committed stamp could be forged in a pull request next to a hand-made
   `dist/`, and an SDK change would rewrite every committed stamp. CI starts with no cache, so it builds
-  every module and `git status` proves every byte, as before; locally `--frozen` with a reused module is
+  every module and `git status` proves every byte, as before (and sets `ZN_BUILD_CACHE: off` on every
+  step that builds, so a cache can never reach it); locally `--frozen` with a reused module is
   exact because the inputs are hashed fresh on every run and the outputs on disk are hashed against the
   stamp, which only names the last build. A stamp is written only for a build that changed no lockfile
   and took no `--rename`/`--retire`, so it always names a fixed point a second build repeats (a new
   module is therefore reused from its third build); otherwise it is removed. The dependency files are
   hashed before the build reads them and the folder from the private copy it evaluated, so a change
   while a build runs leaves a stamp that misses. A broken or misplaced stamp is a miss. A problem with
-  the cache folder is one warning per build (`ZN-M123`) and the modules are built. A stamp whose module
-  folder is gone, or a temporary file over an hour old, is removed by the next build that uses the
-  cache. `zn-build --rebuild` builds every module and still writes the stamps; the library default
+  the cache folder is one warning per build (`ZN-M123`) and the modules are built. A cache folder (or
+  its stamp folder) that is a link, owned by another user or writable by its group or others is not
+  used at all (`ZN-M123`, every module built): another user could plant a stamp naming a build that
+  never happened; a stamp file like that is a miss. A stamp whose module folder is gone, or one that
+  does not start like a stamp, and a temporary file of `writeStamp`'s own name pattern over an hour
+  old, are removed by the next build that uses the cache, only in a stamp folder this code made (it
+  writes a `CACHEDIR.TAG` when it creates it, which backup tools also skip); any other file is kept,
+  and pruning reads only the first 64 KB of a stamp, the start that names its folder. `zn-build --rebuild` builds every module and still writes the stamps; the library default
   (`buildMany` without `cache`) is no cache. Measured on the 2-processor VM at load 5 to 7 (builders
   compiling beside), medians of 7 interleaved runs from git archive copies: the five examples with no
   change 7.5 s on `main`, 0.55 s reused; one leaf module changed 4.6 s, 1.7 s; `modules/` (one module)

@@ -2,15 +2,16 @@
 // build and its files are what that build wrote; anything changed, stale or forged builds it again.
 
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 
 import { type BuildManyOptions, type BuildResult, buildMany } from "../src/build.ts";
 import { main } from "../src/cli/build.ts";
-import { pruneStamps, treeHash } from "../src/stamp.ts";
-import { copyExample, MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
+import type { BuildWarning } from "../src/errors.ts";
+import { pruneStamps, sha256Hex, stampFolder, toolsHash, treeHash } from "../src/stamp.ts";
+import { copyExample, MODEL_TS, MODULE_TS, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 /** A parser that finds every file clean and logs each start to the file a folder's `parser-log.ts` names. */
 const COUNTING = new URL("./fixtures/shadow/count.ts", import.meta.url).pathname;
@@ -155,16 +156,17 @@ test("a stale, broken or misplaced stamp never lets a changed module pass", asyn
     writeFileSync(join(contacts, "dist", "extra.txt"), "x\n");
     assert.deepEqual(await reused([base, contacts]), [true, true]);
     // Broken stamps are misses, and are replaced.
-    const entries = (): string[] => readdirSync(cache).filter((name) => name.endsWith(".json"));
+    const stamps = stampFolder(cache);
+    const entries = (): string[] => readdirSync(stamps).filter((name) => name.endsWith(".json"));
     assert.equal(entries().length, 2);
-    for (const name of entries()) writeFileSync(join(cache, name), "{ not json");
+    for (const name of entries()) writeFileSync(join(stamps, name), "{ not json");
     assert.deepEqual(await reused([base, contacts]), [false, false]);
     assert.deepEqual(await reused([base, contacts]), [true, true]);
     // A stamp copied to another folder's place names another folder: a miss.
     const stampOf = (folder: string): string => {
-      const found = entries().find((name) => (JSON.parse(readFileSync(join(cache, name), "utf8")) as { dir: string }).dir.endsWith(`/${folder}`));
+      const found = entries().find((name) => (JSON.parse(readFileSync(join(stamps, name), "utf8")) as { dir: string }).dir.endsWith(`/${folder}`));
       assert.ok(found !== undefined, folder);
-      return join(cache, found);
+      return join(stamps, found);
     };
     writeFileSync(stampOf("contacts"), readFileSync(stampOf("base"), "utf8"));
     assert.deepEqual(await reused([base, contacts]), [true, false]);
@@ -214,30 +216,209 @@ test("a new module is reused from its third build: the first writes its lockfile
   });
 });
 
-test("a stamp whose module folder is gone, or a leftover of a stopped build, is removed by the next build", async () => {
+test("a stamp whose module folder is gone, or a leftover of a stopped build, is removed by the next build; nothing else is", async () => {
   await withScratch(async (dir) => {
     const cache = join(dir, "cache");
+    const stamps = stampFolder(cache);
+    assert.equal(stamps, join(cache, "v1"), "a folder per stamp format");
     const one = writeModule(join(dir, "one"), { "module.ts": MODULE_TS("one") });
     const two = writeModule(join(dir, "two"), { "module.ts": MODULE_TS("two") });
     for (let i = 0; i < 2; i += 1) await buildMany({ dirs: [one, two], cache });
-    assert.equal(readdirSync(cache).length, 2);
-    const leftover = join(cache, `${"a".repeat(64)}.json.1.abcd.tmp`);
-    const fresh = join(cache, `${"b".repeat(64)}.json.1.abcd.tmp`);
-    writeFileSync(leftover, "{");
-    writeFileSync(fresh, "{");
+    const stampOne = `${sha256Hex(realpathSync(one))}.json`;
+    assert.deepEqual(readdirSync(stamps).sort(), ["CACHEDIR.TAG", stampOne, `${sha256Hex(realpathSync(two))}.json`].sort());
+    assert.match(readFileSync(join(stamps, "CACHEDIR.TAG"), "utf8"), /^Signature: 8a477f597d28d172789f06886806bc55\n/);
     const old = (Date.now() - 2 * 60 * 60 * 1000) / 1000;
-    utimesSync(leftover, old, old);
-    writeFileSync(join(cache, "unrelated.txt"), "kept\n");
+    const file = (name: string, text: string, aged = false): string => {
+      writeFileSync(join(stamps, name), text);
+      if (aged) utimesSync(join(stamps, name), old, old);
+      return name;
+    };
+    file(`${"a".repeat(64)}.json.1.abcd0123.tmp`, "{", true);
+    const fresh = file(`${"b".repeat(64)}.json.1.abcd0123.tmp`, "{");
+    // Not a name writeStamp writes: kept, however old.
+    const foreign = file("foreign.tmp", "{", true);
+    const unrelated = file("unrelated.txt", "kept\n");
+    // A stamp over the 64 KB pruning reads, whose folder is gone: found from its start and removed.
+    const gone = join(dir, "gone");
+    file(`${sha256Hex(gone)}.json`, `{"format":1,"dir":${JSON.stringify(gone)},"notes":["${"x".repeat(100_000)}"]}`);
+    file(`${"d".repeat(64)}.json`, "{ not a stamp");
+    // Another format's folder belongs to another SDK version: never touched.
+    const other = join(cache, "v2");
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(other, "CACHEDIR.TAG"), readFileSync(join(stamps, "CACHEDIR.TAG")));
+    writeFileSync(join(other, `${"c".repeat(64)}.json`), "{}");
     rmSync(two, { recursive: true, force: true });
     await buildMany({ dirs: [one], cache });
-    assert.deepEqual(readdirSync(cache).sort().length, 3, "one stamp, the fresh temporary file and the unrelated file");
-    assert.equal(existsSync(leftover), false);
-    assert.equal(existsSync(fresh), true, "a build may still be writing it");
-    assert.equal(existsSync(join(cache, "unrelated.txt")), true);
+    assert.deepEqual(readdirSync(stamps).sort(), ["CACHEDIR.TAG", stampOne, fresh, foreign, unrelated].sort(), "a build may still be writing the fresh temporary file");
+    assert.equal(readdirSync(other).length, 2);
+    // A stamp folder without the tag is not one this code made: nothing in it is removed.
+    rmSync(join(stamps, "CACHEDIR.TAG"), { force: true });
+    const dead = file(`${sha256Hex(gone)}.json`, "{}");
+    await buildMany({ dirs: [one], cache });
+    assert.equal(existsSync(join(stamps, dead)), true);
     // No cache folder yet: nothing to prune, no warning.
     const warnings: string[] = [];
     pruneStamps(join(dir, "none"), (w) => warnings.push(w.message));
     assert.deepEqual(warnings, []);
+  });
+});
+
+test("the tools include every JSON schema of spec/: a changed schema byte builds every module again", async () => {
+  await withScratch(async (dir) => {
+    const spec = join(dir, "spec");
+    mkdirSync(spec, { recursive: true });
+    for (const name of readdirSync(SPEC).filter((n) => n.endsWith(".schema.json"))) writeFileSync(join(spec, name), readFileSync(join(SPEC, name)));
+    writeFileSync(join(spec, "notes.md"), "x\n");
+    const limits = { depth: 64, nodes: 100_000 };
+    const before = toolsHash(limits, undefined, spec);
+    assert.equal(toolsHash(limits, undefined), before, "by default the repository's spec/, with the same schemas");
+    writeFileSync(join(spec, "notes.md"), "y\n");
+    assert.equal(toolsHash(limits, undefined, spec), before, "a file that is not a schema is not a tool");
+    const schema = join(spec, "filter-ast.schema.json");
+    writeFileSync(schema, `${readFileSync(schema, "utf8")} `);
+    const changed = toolsHash(limits, undefined, spec);
+    assert.notEqual(changed, before);
+    writeFileSync(join(spec, "extra.schema.json"), "{}");
+    assert.notEqual(toolsHash(limits, undefined, spec), changed, "a new schema too");
+  });
+});
+
+test("a cache folder or a stamp another user could write to is not used (ZN-M123), and a link is not followed", async () => {
+  await withScratch(async (dir) => {
+    const cache = join(dir, "cache");
+    const [base] = examples(join(dir, "m"), join(dir, "parser.log"), ["base"]);
+    assert.ok(base !== undefined);
+    const warnings: BuildWarning[] = [];
+    const reused = async (at: string = cache): Promise<boolean | undefined> => (await buildMany({ dirs: [base], cache: at, parser: COUNTING, frozen: true, onWarning: (w) => warnings.push(w) }))[0]?.reused;
+    assert.equal(await reused(), false);
+    assert.equal(await reused(), true);
+    const warned = (pattern: RegExp): void => {
+      assert.equal(warnings.length, 1, JSON.stringify(warnings));
+      assert.equal(warnings[0]?.code, "ZN-M123");
+      assert.match(warnings[0]?.message ?? "", pattern);
+      warnings.length = 0;
+    };
+    const stamp = join(stampFolder(cache), `${sha256Hex(realpathSync(base))}.json`);
+    const written = readFileSync(stamp, "utf8");
+    for (const [folder, mode] of [
+      [cache, 0o770],
+      [stampFolder(cache), 0o702],
+    ] as const) {
+      chmodSync(folder, mode);
+      assert.equal(await reused(), false);
+      warned(/is writable by its group or others \(mode 7[07][02]\); it is not used and every module is built/);
+      chmodSync(folder, 0o700);
+      assert.equal(readFileSync(stamp, "utf8"), written, "nothing was written there");
+      assert.equal(await reused(), true, "nor removed");
+      assert.deepEqual(warnings, []);
+    }
+    // A stamp writable by others is a miss; the build replaces it with its own.
+    chmodSync(stamp, 0o620);
+    assert.equal(await reused(), false);
+    warned(/the build cache entry .* is writable by its group or others \(mode 620\); the module is built/);
+    assert.equal(await reused(), true);
+    // A cache folder named through a link is not used.
+    const link = join(dir, "link");
+    symlinkSync(cache, link);
+    assert.equal(await reused(link), false);
+    warned(/is not a folder \(a link is not followed\)/);
+  });
+});
+
+test("a reused module repeats the check of a stale copy of a dependency on its module path (ZN-M120)", async () => {
+  await withScratch(async (dir) => {
+    const cache = join(dir, "cache");
+    const m = join(dir, "m");
+    const [base, contacts, sales] = examples(m, join(dir, "parser.log"), ["base", "contacts", "sales"]);
+    assert.ok(base !== undefined && contacts !== undefined && sales !== undefined);
+    // A copy of contacts elsewhere on the module path, its manifest no longer what contacts builds.
+    const stale = join(dir, "stale");
+    const copy = copyExample("contacts", stale);
+    const manifest = join(copy, "dist/manifest.json");
+    writeFileSync(manifest, readFileSync(manifest, "utf8").replace('"name": "contacts"', '"name": "contacts" '));
+    const modulePath = [m, stale];
+    const options = (dirs: readonly string[]): BuildManyOptions => ({ dirs, cache, parser: COUNTING, frozen: true, modulePath });
+    assert.deepEqual((await buildMany(options([base, contacts]))).map((r) => r.reused), [false, false]);
+    // Sales alone reads its dependencies' manifests (its logic is typed by them) from the module path:
+    // contacts is not built in that run, so the copies are not compared.
+    assert.deepEqual((await buildMany(options([sales]))).map((r) => r.reused), [false]);
+    assert.deepEqual((await buildMany(options([sales]))).map((r) => r.reused), [true]);
+    // With contacts in the run, every input of sales is as before, but the stale copy is refused as a
+    // build without the cache refuses it.
+    const refused = /ZN-M120: module contacts is built in this run at .*, but the module path of .*sales also holds .*stale\/contacts\/dist\/manifest\.json, which differs from it/;
+    await assert.rejects(() => buildMany(options([base, contacts, sales])), refused);
+    const { cache: _, ...uncached } = options([base, contacts, sales]);
+    await assert.rejects(() => buildMany(uncached), refused);
+  });
+});
+
+test("another copy of a dependency on the module path, named by --module-path or ZN_MODULE_PATH, builds the dependent again", async () => {
+  await withScratch(async (dir) => {
+    const cache = join(dir, "cache");
+    const m = join(dir, "m");
+    const [, , sales] = examples(m, join(dir, "parser.log"), ["base", "contacts", "sales"]);
+    assert.ok(sales !== undefined);
+    // The default module path reads ZN_MODULE_PATH from this process's environment.
+    const env = process.env as Record<string, string | undefined>;
+    const saved = env["ZN_MODULE_PATH"];
+    const reused = async (modulePath?: readonly string[]): Promise<boolean | undefined> =>
+      (await buildMany({ dirs: [sales], cache, parser: COUNTING, frozen: true, ...(modulePath === undefined ? {} : { modulePath }) }))[0]?.reused;
+    try {
+      delete env["ZN_MODULE_PATH"];
+      assert.equal(await reused(), false);
+      assert.equal(await reused(), true);
+      // A second, identical copy of contacts appears on ZN_MODULE_PATH: every copy is an input.
+      const second = join(dir, "second");
+      cpSync(join(m, "contacts"), join(second, "contacts"), { recursive: true });
+      env["ZN_MODULE_PATH"] = second;
+      assert.equal(await reused(), false);
+      assert.equal(await reused(), true);
+      delete env["ZN_MODULE_PATH"];
+      assert.equal(await reused(), false, "and gone again");
+      // --module-path to other copies of base and contacts, contacts' manifest different.
+      const other = join(dir, "other");
+      copyExample("base", other);
+      const manifest = join(copyExample("contacts", other), "dist/manifest.json");
+      writeFileSync(manifest, readFileSync(manifest, "utf8").replace('"name": "contacts"', '"name": "contacts" '));
+      assert.equal(await reused([other]), false);
+      assert.equal(await reused([other]), true);
+      assert.equal(await reused(), false, "back to the default module path");
+    } finally {
+      if (saved === undefined) delete env["ZN_MODULE_PATH"];
+      else env["ZN_MODULE_PATH"] = saved;
+    }
+  });
+});
+
+test("a module renamed in a changed folder drops the reuse of the modules reading the new name, in a second evaluation round", async () => {
+  await withScratch(async (dir) => {
+    const cache = join(dir, "cache");
+    const log = join(dir, "parser.log");
+    const run = join(dir, "run");
+    const ext = join(dir, "ext");
+    const z = writeModule(join(ext, "z"), { "module.ts": MODULE_TS("z") });
+    await buildMany({ dirs: [z] });
+    const marker = { "parser-log.ts": `// ${log}\n` };
+    const x = writeModule(join(run, "x"), { "module.ts": MODULE_TS("x"), ...marker });
+    const y = writeModule(join(run, "y"), { "module.ts": MODULE_TS("y", ["z"]), ...marker });
+    const w = writeModule(join(run, "w"), { "module.ts": MODULE_TS("w", ["y"]), ...marker });
+    const build = async (): Promise<(readonly [string, boolean])[]> => (await buildMany({ dirs: [x, y, w], cache, parser: COUNTING, modulePath: [run, ext] })).map((r) => [r.manifest.module.name, r.reused] as const);
+    for (let i = 0; i < 2; i += 1) await build();
+    assert.deepEqual(await build(), [
+      ["x", true],
+      ["y", true],
+      ["w", true],
+    ]);
+    const starts0 = starts(log);
+    // x becomes module z: its stamp still names x, so y (reading z from ext/) and w are guessed reusable
+    // and only x is evaluated first; its real name drops y, and so w, which are evaluated in a second round.
+    writeFileSync(join(x, "module.ts"), MODULE_TS("z"));
+    assert.deepEqual(await build(), [
+      ["z", false],
+      ["y", false],
+      ["w", false],
+    ]);
+    assert.equal(starts(log) - starts0, 2, "two evaluation rounds");
   });
 });
 
@@ -278,7 +459,7 @@ test("zn-build prints unchanged for a reused module, builds everything with --re
     const blocked = await cli([one], { ZN_BUILD_CACHE: join(file, "cache") });
     assert.equal(blocked.code, 0);
     assert.match(blocked.out, /wrote /);
-    assert.match(blocked.err, /zn-build: ZN-M123: warning: the build cache entry .* could not be read \(ENOTDIR/);
+    assert.match(blocked.err, /zn-build: ZN-M123: warning: the build cache folder .* could not be read \(ENOTDIR/);
     assert.equal(blocked.err.split("ZN-M123").length, 2, "one warning per build");
     // Settings out of range stop the build before anything runs.
     for (const [name, value] of [

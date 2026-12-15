@@ -42,17 +42,18 @@ bundle's SHA-256, its exports and the line each source file starts on.
   --help            show this text
 
 A module is reused, not built, when everything its build reads is as at its last build: its folder
-(but dist/), the SDK, Node, the limits below, and the dist/manifest.json and schema.lock.json of every
-module it depends on or extends; its dist/ and schema.lock.json must also be byte for byte what that
-build wrote, and every module of the run it reads must be reused too. It prints "unchanged" instead of
+(but dist/), the SDK and its spec/ schemas, Node, TypeScript, the limits below, and the
+dist/manifest.json and schema.lock.json of every module it depends on or extends; its dist/ and
+schema.lock.json must also be byte for byte what that build wrote, and every module of the run it
+reads must be reused too. It prints "unchanged" instead of
 "wrote", with the notes and warnings of that build. The build cache holds one small entry per module
 folder, never in the repository: ZN_BUILD_CACHE names its folder (default
-$XDG_CACHE_HOME/znova/zn-build, else ~/.cache/znova/zn-build), off turns it off; a problem with it is
-the warning ZN-M123, and the module is built. A changed module is always built: every input is hashed
+$XDG_CACHE_HOME/znova/zn-build, else ~/.cache/znova/zn-build), off turns it off; a problem with it,
+or a folder another user could write to, is the warning ZN-M123, and the module is built. A changed module is always built: every input is hashed
 again on every run, the cache only names the last build.
 
 Modules are evaluated in up to ZN_BUILD_SANDBOXES sandboxes at once (default: the processors Node may
-use, at most 8; 1 to 64). The check of today, always and never reads the folders in batches of at most
+use, at most 4; 1 to 64). The check of today, always and never reads the folders in batches of at most
 ZN_BUILD_CHECK_BATCH_FOLDERS folders (default 16, 1 to 64) and ZN_BUILD_CHECK_BATCH_BYTES bytes of
 source (default 33554432, 1 to 268435456), one parser process each. A value out of range is ZN-M122.
 
