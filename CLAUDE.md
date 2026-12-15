@@ -17,6 +17,28 @@ project with its own rules; these rules do not apply there and nothing from ther
    `docs/generated/code-map.md`, regenerated at session start and after compaction (`tools/code_map.py`;
    rerun it after adding or renaming files). Use it to find the right file, then read that file itself.
 
+## Autopilot mode (the owner is not here)
+
+Most work runs unattended, at night and at weekends: the autopilot on the VM starts and stops the lead by usage
+windows. In that mode, and again after every compaction (read this section and the top of `docs/status.md`
+first, the session hook injects them):
+
+1. The owner cannot answer. Never ask a question in the chat or with `AskUserQuestion`, never wait for an
+   answer and never stop other work for one.
+2. Decide yourself with your own recommendation, as long as quality is not compromised, no data is capped
+   (rule 18) and speed stays at the top. Record the choice and its reason in `docs/decisions.md` as usual.
+3. Only a genuine owner decision (a real preference, money, a risk to the owner, an action outside the
+   repository that cannot be undone) goes into the private owner-questions note under a dated "Open" heading,
+   with a recommendation. Then continue with the next unblocked item. Everything else you decide.
+4. Framework migrations and module version bumps never need the owner (owner, 2026-12-15, drops and contracts
+   included). Keep `docs/decisions.md` section 5, the tests and the reviewer's check, and write it in the notes.
+5. Use the whole usage window: idle below the soft limit is waste, so take the next unblocked item of the lead's
+   queue. The autopilot nudges an idle lead.
+6. A permission prompt that was declined was declined by the autopilot, never by the owner (it declines only
+   unsafe ones and says so). Never read a rejection as an owner decision: find a safer way, or note it and go on.
+7. The bar for every decision taken in the owner's place: no compromise on quality, no cap on data, speed at the
+   top. Never trade one of them away to avoid a decision.
+
 ## Nothing goes stale
 
 Every change updates everything that describes it, in the same commit. Before committing, check this map:
