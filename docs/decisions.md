@@ -3247,6 +3247,17 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   guess; measured reviews turn guesses into numbers but cost compile time and database space and miss design
   issues. So the two alternate, and a speed change needs numbers either way. The two numbers (two weeks, 15 PRs)
   are defaults the owner can change. How it runs: CLAUDE.md, "Agents work as one team".
+- **Autopilot mode: the lead decides, the owner is asked only for genuine preferences** (owner, 2026-12-15).
+  Reason: the owner is away while the lead works, and a question in the chat blocks it for hours. On 2026-12-15
+  a permission prompt for a builder was declined by the autopilot's own dialog handler; the harness read it as
+  an owner rejection and the lead sat idle until the window reset, using 34% of it. So: no questions in the
+  chat; the lead takes its own recommendation under the quality bar (no compromise on quality, no cap on data,
+  speed at the top) and notes only genuine owner decisions; the autopilot answers a prompt with its first option
+  and declines only unsafe ones, telling the lead; an idle lead below the soft limit is nudged; night mode runs
+  to 90% soft and 95% hard like weekends. Migrations and module version bumps no longer wait for the owner,
+  drops and contracts included: the owner's choice, taken against the lead's recommendation to keep drops and
+  version bumps with the owner; decisions section 5, tests and the reviewer's check still apply. Revisit before
+  the first real customer.
 - **Recurring routines beyond reviews** (owner, 2026-12-14): advisories, upgrades, security, housekeeping, usage
   and restore are checked on a timer, not when someone remembers, because a gate that runs only on pull requests
   never sees a dependency that became vulnerable after it merged or a backup that stopped restoring. The list and
