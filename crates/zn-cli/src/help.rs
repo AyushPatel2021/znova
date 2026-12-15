@@ -17,6 +17,7 @@ Modules
 Database
   plan [--json]                       what migrate would change, with risk levels and the plan SHA-256
   migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
+          [--all-tenants]
                                       framework migrations, then install or upgrade the modules
   tenant create <name> --host <host> --admin <login>
                                       a tenant, its host, its modules and its first administrator
@@ -127,6 +128,7 @@ installed release over ZN_DATABASE_URL. Writes nothing.
 
 pub const MIGRATE: &str = "\
 zn migrate [--confirm-risk <plan sha256>] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
+           [--all-tenants]
 
 Applies the framework migrations, then installs or upgrades the modules on ZN_MODULE_PATH for every
 tenant through the install executor (the same library the server's start uses):
@@ -144,8 +146,12 @@ tenant through the install executor (the same library the server's start uses):
                       a row another transaction holds; ZN-M112). A user's edit of a locked row
                       waits that plus the page's compute and write, so pages near 10000 rows
                       can make it answer 409 after ZN_DB_LOCK_TIMEOUT_MS (2000)
+  --all-tenants       move every tenant, also the ones already up to date (their last finished
+                      target is this one): after an older binary or a restore wrote install
+                      state, or to repair records changed by hand
 Prints the release recorded, the steps run and what each tenant's data steps did (with its recompute
-pages: how many, the longest page and compute call, and the lock retries).
+pages: how many, the longest page and compute call, and the lock retries), and how many tenants were
+already up to date and skipped (their last finished target is this one).
 ";
 
 pub const SERVE: &str = "\

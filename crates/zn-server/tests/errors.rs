@@ -261,19 +261,29 @@ fn an_application_role_that_reaches_a_control_table_stops_the_start() -> Result 
         let s = Server::new().await?;
         let control = zn_sql::control::Control::connect(&common::control_url(&s.db)?).await?;
         let app = common::app_role()?;
+        // The install executor's control table as well (`zn_tenant_sync`).
+        let install = vec![zn_install::schema::framework_migrations(&app)?];
+        zn_server::migrate::run(s.db.owner_url(), &install).await?;
         zn_server::check_isolation(&control, &app).await?;
-        for grant in [
-            "GRANT SELECT ON zn_tenant_host TO",
-            "GRANT SELECT (name) ON zn_tenant TO",
+        // Each grant alone, revoked before the next, so each one is what stops the start.
+        for (privilege, table) in [
+            ("SELECT", "zn_tenant_host"),
+            ("SELECT (name)", "zn_tenant"),
+            // Writing it would mark a tenant up to date and skip its upgrades.
+            ("INSERT", "zn_tenant_sync"),
         ] {
-            s.owner(&format!("{grant} \"{}\"", app.ident().as_str()))
+            let role = app.ident().as_str();
+            s.owner(&format!("GRANT {privilege} ON {table} TO \"{role}\""))
                 .await?;
             let e = zn_server::check_isolation(&control, &app).await.err();
+            s.owner(&format!("REVOKE {privilege} ON {table} FROM \"{role}\""))
+                .await?;
             assert!(
                 e.as_ref()
                     .is_some_and(|e| e.to_string().starts_with("ZN-H434")),
-                "{grant}: {e:?}"
+                "{privilege} ON {table}: {e:?}"
             );
+            zn_server::check_isolation(&control, &app).await?;
         }
         Ok(())
     })?

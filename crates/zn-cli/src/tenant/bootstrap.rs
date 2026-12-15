@@ -72,9 +72,9 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
         )
         .await?;
     let shape = shape(&outcome.registry, request)?;
-    let state = open
-        .serving(outcome.registry, holds(&open.db, tenant).await?)
-        .await?;
+    // The run's own holds: the executor read this tenant's already.
+    let holds = Holds::new(outcome.holds, 1);
+    let state = open.serving(outcome.registry, holds).await?;
     tenant_admission(&state, tenant)?;
     let host = request.host.as_str();
     let api = Local::as_principal(state.clone(), host, caller(tenant, &shape.role, 0));

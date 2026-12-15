@@ -14,6 +14,8 @@
 //! - `zn_module_data` (tenant-scoped): the shipped records each tenant has, see [`DATA_TABLE`].
 //! - `zn_tenant_hold` (tenant-scoped): a tenant held after its shipped data failed, see
 //!   [`HOLD_TABLE`].
+//! - `zn_tenant_sync` (control table, owner only; `zn_sql::control::sync_table`): the target each
+//!   tenant last finished, so a run skips the tenants already there ([`crate::sync`]).
 //!
 //! The tenant tables lead every key with `tenant_id`, force row-level security and grant DML to the
 //! application role, like module tables; they have an `id` identity column because the query model
@@ -21,7 +23,7 @@
 
 use zn_sql::Ident;
 use zn_sql::IdentError;
-use zn_sql::control::release_tables;
+use zn_sql::control::{release_tables, sync_table};
 use zn_sql::ddl::{
     AppRole, Column, ColumnType, CreateTable, DdlOp, DefaultExpr, FrameworkMigration, Identity,
     PrimaryKey, TENANT_COLUMN, TableColumn,
@@ -162,6 +164,10 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
         FrameworkMigration {
             id: "install-0004-hold",
             ops: vec![hold_table(app_role)?],
+        },
+        FrameworkMigration {
+            id: "install-0005-sync",
+            ops: vec![sync_table()?],
         },
     ])
 }
@@ -330,8 +336,16 @@ mod tests {
                 "install-0001-release",
                 "install-0002-module",
                 "install-0003-data",
-                "install-0004-hold"
+                "install-0004-hold",
+                "install-0005-sync"
             ]
+        );
+        let sync: Vec<String> = lists[4].ops.iter().flat_map(DdlOp::statements).collect();
+        let sync = sync.join("\n");
+        assert!(sync.contains("PRIMARY KEY (\"tenant_id\")"), "{sync}");
+        assert!(
+            !sync.contains("zn_app") && !sync.contains("ROW LEVEL SECURITY"),
+            "owner only: {sync}"
         );
         let hold: Vec<String> = lists[3].ops.iter().flat_map(DdlOp::statements).collect();
         let hold = hold.join("\n");

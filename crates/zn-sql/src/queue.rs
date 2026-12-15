@@ -599,3 +599,12 @@ pub async fn later(
     ]);
     release(tx, LATER, params).await
 }
+
+/// The texts of the statements the install executor's data half sends through this module
+/// ([`schedule_state`], [`wake_missed`]): part of the key of its tenants already up to date
+/// (`docs/decisions.md` section 5 "Tenants already up to date"), so a change to either moves every
+/// tenant once more after an upgrade.
+#[must_use]
+pub fn install_statements() -> [&'static str; 2] {
+    [SCHEDULE_STATE, WAKE_MISSED]
+}
