@@ -1,16 +1,24 @@
 //! Tenants held after their data could not be moved (`docs/decisions.md` 5 "Shipped data" and
 //! "Recompute pages"): a run records a tenant whose shipped records break a logic constraint
 //! (`ZN-M089`) or that the database refuses (`ZN-M090`), or whose recompute page of one row still
-//! runs past the logic deadline (`ZN-M130`), in `zn_tenant_hold` (see [`crate::schema`]) and carries
-//! on with the other tenants; the server refuses the held tenant's requests until a later run moves
-//! it to the target, which deletes the row. Every statement comes from the `zn-sql` query model, in a transaction for
-//! the one tenant (row-level security scopes it).
+//! runs past the logic deadline or out of its memory limit (`ZN-M130`), in `zn_tenant_hold` (see
+//! [`crate::schema`]) and carries on with the other tenants; the server refuses the held tenant's
+//! requests until a later run moves it to the target, which deletes the row.
+//!
+//! An operator may release a hold ([`crate::Executor::release_hold`], `zn tenant release`;
+//! decisions 5 "Releasing a hold"): the row stays, so every channel still refuses the tenant, but
+//! it is marked released, so it no longer holds back the contract (`ZN-M091`) and a new target can
+//! reach the tenant; the release writes an audit row (`zn_tenant_hold_release`) in the same
+//! transaction. Every statement comes from the `zn-sql` query model, in a transaction for the one
+//! tenant (row-level security scopes it).
 
-use zn_sql::query::{CmpOp, Col, Cond, Delete, Insert, Select, TableRef, TenantId, Update, Value};
+use zn_sql::query::{
+    CmpOp, Col, Cond, Delete, Dir, Insert, OrderBy, Select, TableRef, TenantId, Update, Value,
+};
 use zn_sql::{Db, Tx};
 
 use crate::error::InstallError;
-use crate::schema::HoldNames;
+use crate::schema::{HoldNames, ReleaseNames};
 
 /// A held tenant: the code and text of the install error that holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +36,7 @@ pub fn holds(e: &InstallError) -> bool {
     matches!(
         e,
         InstallError::DataBroken { .. } | InstallError::DataRefused { .. }
-    ) || matches!(e, InstallError::PageDeadline(page) if page.rows <= 1)
+    ) || matches!(e, InstallError::PageLimit(page) if page.rows <= 1)
 }
 
 fn names() -> Result<HoldNames, InstallError> {
@@ -49,24 +57,45 @@ fn col(n: &HoldNames, column: &zn_sql::Ident) -> Col {
     }
 }
 
-/// The transaction's tenant's hold row: its id, code and message.
-async fn read(tx: &Tx, n: &HoldNames) -> Result<Option<(i64, String, String)>, InstallError> {
-    let rows = tx
-        .select(&Select {
-            tenant: tx.tenant(),
-            from: from(n),
-            columns: vec![col(n, &n.id), col(n, &n.code), col(n, &n.message)],
-            filter: Cond::Cmp {
-                col: col(n, &n.tenant),
-                op: CmpOp::Eq,
-                value: Value::Int(tx.tenant().0),
-            },
-            order: vec![],
-            limit: Some(1),
-            offset: None,
-        })
-        .await
-        .map_err(InstallError::db("reading the tenant's hold"))?;
+/// A tenant's hold row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Row {
+    id: i64,
+    code: String,
+    message: String,
+    held_at: String,
+    /// When an operator released it; `None` while it holds back the contract.
+    released_at: Option<String>,
+}
+
+/// The transaction's tenant's hold row; with `lock`, locked until the transaction ends (`FOR NO
+/// KEY UPDATE`), so a release decides on the row it then writes.
+async fn read(tx: &Tx, n: &HoldNames, lock: bool) -> Result<Option<Row>, InstallError> {
+    let q = Select {
+        tenant: tx.tenant(),
+        from: from(n),
+        columns: vec![
+            col(n, &n.id),
+            col(n, &n.code),
+            col(n, &n.message),
+            col(n, &n.held_at),
+            col(n, &n.released_at),
+        ],
+        filter: Cond::Cmp {
+            col: col(n, &n.tenant),
+            op: CmpOp::Eq,
+            value: Value::Int(tx.tenant().0),
+        },
+        order: vec![],
+        limit: Some(1),
+        offset: None,
+    };
+    let read = if lock {
+        tx.select_for_update(&q).await
+    } else {
+        tx.select(&q).await
+    };
+    let rows = read.map_err(InstallError::db("reading the tenant's hold"))?;
     let Some(row) = rows.into_iter().next() else {
         return Ok(None);
     };
@@ -75,11 +104,25 @@ async fn read(tx: &Tx, n: &HoldNames) -> Result<Option<(i64, String, String)>, I
             Some(Value::Int(id)),
             Some(Value::Text(code)),
             Some(Value::Text(message)),
-        ] => Ok(Some((*id, code.clone(), message.clone()))),
-        _ => Err(InstallError::Record(
-            "a zn_tenant_hold row this crate did not write".into(),
-        )),
+            Some(Value::Timestamp(held_at)),
+            released_at,
+        ] => Ok(Some(Row {
+            id: *id,
+            code: code.clone(),
+            message: message.clone(),
+            held_at: held_at.clone(),
+            released_at: match released_at {
+                Some(Value::Timestamp(at)) => Some(at.clone()),
+                None => None,
+                Some(_) => return Err(unknown_row()),
+            },
+        })),
+        _ => Err(unknown_row()),
     }
+}
+
+fn unknown_row() -> InstallError {
+    InstallError::Record("a zn_tenant_hold row this crate did not write".into())
 }
 
 /// Holds `tenant` for `error`, replacing an earlier hold.
@@ -99,13 +142,20 @@ pub(crate) async fn hold(
         Some(Value::Text(code.clone())),
         Some(Value::Text(message.clone())),
     ];
-    if let Some((id, _, _)) = read(&tx, &n).await? {
+    if let Some(Row { id, .. }) = read(&tx, &n, false).await? {
+        // A hold again: a new cause, so an operator's earlier release no longer applies.
         let mut values = values;
         values.push(Some(Value::Timestamp(crate::record::now()?)));
+        values.push(None);
         tx.update(&Update {
             tenant,
             from: from(&n),
-            columns: vec![n.code.clone(), n.message.clone(), n.held_at.clone()],
+            columns: vec![
+                n.code.clone(),
+                n.message.clone(),
+                n.held_at.clone(),
+                n.released_at.clone(),
+            ],
             computed: Vec::new(),
             rows: vec![(id, values)],
             filter: Cond::True,
@@ -143,7 +193,7 @@ pub(crate) async fn release(db: &Db, tenant: TenantId) -> Result<bool, InstallEr
     let n = names()?;
     let step = format!("releasing the hold of tenant {}", tenant.0);
     let tx = db.begin(tenant).await.map_err(InstallError::db(&step))?;
-    let Some((id, _, _)) = read(&tx, &n).await? else {
+    let Some(Row { id, .. }) = read(&tx, &n, false).await? else {
         tx.rollback().await.map_err(InstallError::db(&step))?;
         return Ok(false);
     };
@@ -162,27 +212,223 @@ pub(crate) async fn release(db: &Db, tenant: TenantId) -> Result<bool, InstallEr
     Ok(true)
 }
 
-/// The holds among `tenants`, in their order.
+/// The holds among `tenants`, in their order; released ones too, since a released tenant is still
+/// refused until a run moves it.
 ///
 /// # Errors
 /// `ZN-M080` for a database error, `ZN-M079` for a row this crate did not write.
 pub async fn held(db: &Db, tenants: &[TenantId]) -> Result<Vec<Hold>, InstallError> {
+    Ok(holds_among(db, tenants)
+        .await?
+        .into_iter()
+        .map(|(hold, _)| hold)
+        .collect())
+}
+
+/// [`held`], each hold with whether an operator released it.
+pub(crate) async fn holds_among(
+    db: &Db,
+    tenants: &[TenantId],
+) -> Result<Vec<(Hold, bool)>, InstallError> {
     let n = names()?;
     let mut found = Vec::new();
     for &tenant in tenants {
         let step = "reading the tenant's hold";
         let tx = db.begin(tenant).await.map_err(InstallError::db(step))?;
-        let row = read(&tx, &n).await?;
+        let row = read(&tx, &n, false).await?;
         tx.rollback().await.map_err(InstallError::db(step))?;
-        if let Some((_, code, message)) = row {
-            found.push(Hold {
-                tenant,
-                code,
-                message,
-            });
+        if let Some(row) = row {
+            found.push((
+                Hold {
+                    tenant,
+                    code: row.code,
+                    message: row.message,
+                },
+                row.released_at.is_some(),
+            ));
         }
     }
     Ok(found)
+}
+
+// ── operator release (decisions 5 "Releasing a hold") ──
+
+/// The most characters the reason and the operator of a hold release take (`ZN-M133`). Not an
+/// operator setting: both are written by the operator on the command line for a human reader of
+/// the audit record, so this only keeps a pasted log out of it.
+pub const RELEASE_TEXT_MAX: usize = 2000;
+
+/// Who releases a hold and why (`zn tenant release`): both trimmed, 1 to [`RELEASE_TEXT_MAX`]
+/// characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    by: String,
+    reason: String,
+}
+
+impl Release {
+    /// # Errors
+    /// `ZN-M133` for an empty or too long `by` or `reason`.
+    pub fn new(by: &str, reason: &str) -> Result<Self, InstallError> {
+        let text = |what: &'static str, given: &str| {
+            let given = given.trim();
+            let chars = given.chars().count();
+            if chars == 0 || chars > RELEASE_TEXT_MAX {
+                return Err(InstallError::ReleaseText { what, chars });
+            }
+            Ok(given.to_owned())
+        };
+        Ok(Self {
+            by: text("operator", by)?,
+            reason: text("reason", reason)?,
+        })
+    }
+
+    #[must_use]
+    pub fn by(&self) -> &str {
+        &self.by
+    }
+
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+/// A hold an operator released: the hold as it was, when it was recorded, and the id of the audit
+/// record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Released {
+    pub hold: Hold,
+    pub held_at: String,
+    pub released_at: String,
+    /// The `zn_tenant_hold_release` row.
+    pub record: i64,
+}
+
+/// Releases `tenant`'s hold for `release`, in one transaction as the application role: the hold row
+/// read and locked, marked released, and the audit row written (5 statements, decisions 5
+/// "Releasing a hold"). The caller holds the migration lock.
+///
+/// # Errors
+/// `ZN-M132` for a tenant not held or already released, `ZN-M080` for a database error,
+/// `ZN-M079` for a row this crate did not write.
+pub(crate) async fn release_by_operator(
+    db: &Db,
+    tenant: TenantId,
+    release: &Release,
+) -> Result<Released, InstallError> {
+    let n = names()?;
+    let a = ReleaseNames::new().map_err(|e| InstallError::Record(e.to_string()))?;
+    let step = format!("releasing the hold of tenant {}", tenant.0);
+    let tx = db.begin(tenant).await.map_err(InstallError::db(&step))?;
+    let row = match read(&tx, &n, true).await? {
+        Some(row) if row.released_at.is_none() => row,
+        found => {
+            let released = match found.and_then(|row| row.released_at) {
+                Some(at) => Some((last_release_by(&tx, &a).await?, at)),
+                None => None,
+            };
+            tx.rollback().await.map_err(InstallError::db(&step))?;
+            return Err(InstallError::NotHeld {
+                tenant: tenant.0,
+                released,
+            });
+        }
+    };
+    let now = crate::record::now()?;
+    tx.update(&Update {
+        tenant,
+        from: from(&n),
+        columns: vec![n.released_at.clone()],
+        computed: Vec::new(),
+        rows: vec![(row.id, vec![Some(Value::Timestamp(now.clone()))])],
+        filter: Cond::True,
+    })
+    .await
+    .map_err(InstallError::db(&step))?;
+    let inserted = tx
+        .insert(&Insert {
+            tenant,
+            table: a.table.clone(),
+            alias: a.table.clone(),
+            columns: vec![
+                a.code.clone(),
+                a.message.clone(),
+                a.held_at.clone(),
+                a.reason.clone(),
+                a.released_by.clone(),
+                a.released_at.clone(),
+            ],
+            computed: Vec::new(),
+            rows: vec![vec![
+                Some(Value::Text(row.code.clone())),
+                Some(Value::Text(row.message.clone())),
+                Some(Value::Timestamp(row.held_at.clone())),
+                Some(Value::Text(release.reason.clone())),
+                Some(Value::Text(release.by.clone())),
+                Some(Value::Timestamp(now.clone())),
+            ]],
+            returning: vec![a.id.clone()],
+        })
+        .await
+        .map_err(InstallError::db(&step))?;
+    let Some(record) = inserted.first().and_then(|r| match r.first() {
+        Some(Some(Value::Int(id))) => Some(*id),
+        _ => None,
+    }) else {
+        return Err(InstallError::Record(
+            "the hold release's audit row returned no id".into(),
+        ));
+    };
+    tx.commit().await.map_err(InstallError::db(&step))?;
+    Ok(Released {
+        hold: Hold {
+            tenant,
+            code: row.code,
+            message: row.message,
+        },
+        held_at: row.held_at,
+        released_at: now,
+        record,
+    })
+}
+
+/// Who released the transaction's tenant's last hold, from its newest audit row (the refusal of a
+/// second release names them).
+async fn last_release_by(tx: &Tx, a: &ReleaseNames) -> Result<String, InstallError> {
+    let alias = a.table.clone();
+    let c = |column: &zn_sql::Ident| Col {
+        alias: alias.clone(),
+        column: column.clone(),
+    };
+    let rows = tx
+        .select(&Select {
+            tenant: tx.tenant(),
+            from: TableRef {
+                table: a.table.clone(),
+                alias: alias.clone(),
+            },
+            columns: vec![c(&a.released_by)],
+            filter: Cond::Cmp {
+                col: c(&a.tenant),
+                op: CmpOp::Eq,
+                value: Value::Int(tx.tenant().0),
+            },
+            order: vec![OrderBy {
+                col: c(&a.id),
+                dir: Dir::Desc,
+                nulls_first: false,
+            }],
+            limit: Some(1),
+            offset: None,
+        })
+        .await
+        .map_err(InstallError::db("reading the last hold release"))?;
+    Ok(match rows.first().and_then(|r| r.first()) {
+        Some(Some(Value::Text(by))) => by.clone(),
+        _ => "an unrecorded operator".to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -201,7 +447,7 @@ mod tests {
             error: zn_sql::DbError::Connect("x".into()),
         };
         let deadline = |rows| {
-            InstallError::PageDeadline(Box::new(crate::error::PastDeadline {
+            InstallError::PageLimit(Box::new(crate::error::PastLimit {
                 model: "atlas:currency".into(),
                 module: "atlas".into(),
                 function: "rate".into(),
@@ -227,5 +473,45 @@ mod tests {
             step: "s".into(),
             error: zn_sql::DbError::Connect("x".into()),
         }));
+    }
+
+    #[test]
+    fn a_release_needs_an_operator_and_a_reason_of_1_to_the_most_characters() {
+        let at_most = "é".repeat(RELEASE_TEXT_MAX);
+        let ok = Release::new("  ops on host  ", &at_most);
+        assert_eq!(
+            ok.as_ref().map(|r| (r.by(), r.reason().chars().count())),
+            Ok(("ops on host", RELEASE_TEXT_MAX)),
+            "trimmed, counted in characters, the most accepted"
+        );
+        let code = |r: Result<Release, InstallError>| r.err().map(|e| (e.code(), e.to_string()));
+        let over = format!("{at_most}x");
+        assert_eq!(
+            code(Release::new("ops", &over)),
+            Some((
+                "ZN-M133",
+                format!(
+                    "ZN-M133: the reason of a hold release has {} characters: give 1 to \
+                     {RELEASE_TEXT_MAX}",
+                    RELEASE_TEXT_MAX + 1
+                )
+            ))
+        );
+        assert_eq!(
+            code(Release::new("ops", " \t ")),
+            Some((
+                "ZN-M133",
+                format!(
+                    "ZN-M133: the reason of a hold release has 0 characters: give 1 to \
+                     {RELEASE_TEXT_MAX}"
+                )
+            ))
+        );
+        assert_eq!(
+            code(Release::new("", "fixed by the next release")).map(|(c, _)| c),
+            Some("ZN-M133"),
+            "an operator too"
+        );
+        assert!(Release::new(&over, "r").is_err());
     }
 }

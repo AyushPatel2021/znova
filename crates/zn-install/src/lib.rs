@@ -15,10 +15,12 @@
 //!    [`Options::demo`]; [`shipped`]), recomputes of stored computes whose logic or definition changed
 //!    (through [`zn_logic::Plan`] and the [`zn_logic::Runtime`] holder), and the tenant's `zn_module`
 //!    records ([`tenant`]). Each of these transactions is tried again after a lost deadlock or a busy
-//!    lock. A recompute page whose compute call runs past the logic deadline is tried again at half
-//!    its rows ([`recompute`]). A tenant whose shipped data fails (`ZN-M089`, `ZN-M090`), or whose
-//!    recompute page of one row still runs past that deadline (`ZN-M130`), is held ([`hold`]) and the
-//!    run carries on with the others; a later run that moves it to the target releases it. A tenant whose
+//!    lock. A recompute page whose compute call runs past the logic deadline or out of its memory
+//!    limit is tried again at half its rows ([`recompute`]). A tenant whose shipped data fails
+//!    (`ZN-M089`, `ZN-M090`), or whose recompute page of one row still runs past either limit
+//!    (`ZN-M130`), is held ([`hold`]) and the run carries on with the others; a later run that
+//!    moves it to the target releases it, and an operator may release the hold before that
+//!    ([`Executor::release_hold`]) so a new target can reach it. A tenant whose
 //!    last finished target has the run's key is skipped: found for every tenant in one statement, so
 //!    a start with nothing to do costs one statement, not one walk per tenant ([`sync`]).
 //!
@@ -56,7 +58,7 @@ use zn_sql::query::TenantId;
 
 pub use apply::{Retry, plan_sha256};
 pub use error::InstallError;
-pub use hold::{Hold, held};
+pub use hold::{Hold, Release, Released, held};
 pub use pages::{ComputeDeadline, PageLock, PageRows};
 pub use recompute::Paging;
 pub use release::State;
@@ -267,16 +269,22 @@ impl Executor {
             .copied()
             .filter(|t| !synced.contains(t))
             .collect();
-        // A held tenant never has a finished target, so the holds are among the others.
-        let holds = hold::held(&self.db, &stale).await?;
+        // A held tenant never has a finished target, so the holds are among the others. A hold an
+        // operator released still holds its tenant but no longer the contract.
+        let found = hold::holds_among(&self.db, &stale).await?;
         let gate = apply::Gate {
             allowed: options.allowed,
             approved: options.approved.clone(),
             contract: options.contract,
             downgrade: options.downgrade,
             retry: options.retry,
-            held: holds.iter().map(|h| h.tenant.0).collect(),
+            held: found
+                .iter()
+                .filter(|(_, released)| !released)
+                .map(|(h, _)| h.tenant.0)
+                .collect(),
         };
+        let holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
         let schema = apply::schema(m, target, retired, &self.app_role, &gate).await?;
         let registry =
             Registry::load(target, &schema.state.catalog()?).map_err(InstallError::Manifests)?;
@@ -466,6 +474,46 @@ impl Executor {
             None
         };
         problem.map_or(Ok(()), |p| Err(InstallError::DataRole(p)))
+    }
+
+    /// Releases `tenant`'s hold as an audited operator action (`zn tenant release`; decisions 5
+    /// "Releasing a hold"). The tenant stays refused on every channel until a run moves it, but its
+    /// hold no longer holds back the contract (`ZN-M091`), so a new target, such as a fixed module,
+    /// reaches it. Taken only between runs: the migration lock is tried once on the owner
+    /// connection (no DDL, no wait), and the hold is marked and the audit row written as the
+    /// application role in one transaction of that tenant.
+    ///
+    /// # Errors
+    /// `ZN-M134` while an install run holds the migration lock, `ZN-M132` for a tenant not held or
+    /// already released, `ZN-M087`, `ZN-M080`, `ZN-M079`.
+    pub async fn release_hold(
+        &self,
+        tenant: TenantId,
+        release: &Release,
+    ) -> Result<Released, InstallError> {
+        self.check_data_role().await?;
+        let m = self.migrator().await?;
+        let taken = m
+            .try_lock()
+            .await
+            .map_err(InstallError::db("trying the migration lock"))?;
+        if !taken {
+            return Err(InstallError::ReleaseBusy { tenant: tenant.0 });
+        }
+        let result = hold::release_by_operator(&self.db, tenant, release).await;
+        // Ending the connection releases the lock as well; unlocking first lets a run go sooner.
+        let unlocked = m.unlock().await;
+        let released = result?;
+        unlocked.map_err(InstallError::db("releasing the migration lock"))?;
+        tracing::warn!(
+            tenant = tenant.0,
+            code = released.hold.code,
+            record = released.record,
+            by = release.by(),
+            reason = release.reason(),
+            "tenant hold released by an operator; the next install run moves it"
+        );
+        Ok(released)
     }
 }
 

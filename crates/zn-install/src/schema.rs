@@ -14,6 +14,8 @@
 //! - `zn_module_data` (tenant-scoped): the shipped records each tenant has, see [`DATA_TABLE`].
 //! - `zn_tenant_hold` (tenant-scoped): a tenant held after its shipped data failed, see
 //!   [`HOLD_TABLE`].
+//! - `zn_tenant_hold_release` (tenant-scoped): the audit record of each hold an operator released
+//!   (`zn tenant release`), see [`RELEASE_TABLE`].
 //! - `zn_tenant_sync` (control table, owner only; `zn_sql::control::sync_table`): the target each
 //!   tenant last finished, so a run skips the tenants already there ([`crate::sync`]).
 //!
@@ -169,6 +171,10 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
             id: "install-0005-sync",
             ops: vec![sync_table()?],
         },
+        FrameworkMigration {
+            id: "install-0006-hold-release",
+            ops: hold_release(app_role)?,
+        },
     ])
 }
 
@@ -266,6 +272,9 @@ pub(crate) struct HoldNames {
     pub code: Ident,
     pub message: Ident,
     pub held_at: Ident,
+    /// Set when an operator released the hold (`zn tenant release`); cleared when a run holds the
+    /// tenant again.
+    pub released_at: Ident,
     /// The alias of every statement on the table.
     pub h: Ident,
 }
@@ -279,6 +288,7 @@ impl HoldNames {
             code: Ident::new("code")?,
             message: Ident::new("message")?,
             held_at: Ident::new("held_at")?,
+            released_at: Ident::new("released_at")?,
             h: Ident::new("h")?,
         })
     }
@@ -315,6 +325,87 @@ fn hold_table(app_role: &AppRole) -> Result<DdlOp, IdentError> {
     }))
 }
 
+// ── operator release of a hold (decisions 5 "Releasing a hold") ──
+
+/// `zn_tenant_hold_release`.
+pub const RELEASE_TABLE: &str = "zn_tenant_hold_release";
+
+/// The names of `zn_tenant_hold_release`, validated once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReleaseNames {
+    pub table: Ident,
+    pub id: Ident,
+    pub tenant: Ident,
+    pub code: Ident,
+    pub message: Ident,
+    pub held_at: Ident,
+    pub reason: Ident,
+    pub released_by: Ident,
+    pub released_at: Ident,
+}
+
+impl ReleaseNames {
+    pub(crate) fn new() -> Result<Self, IdentError> {
+        Ok(Self {
+            table: Ident::new(RELEASE_TABLE)?,
+            id: Ident::new("id")?,
+            tenant: Ident::new(TENANT_COLUMN)?,
+            code: Ident::new("code")?,
+            message: Ident::new("message")?,
+            held_at: Ident::new("held_at")?,
+            reason: Ident::new("reason")?,
+            released_by: Ident::new("released_by")?,
+            released_at: Ident::new("released_at")?,
+        })
+    }
+}
+
+/// `install-0006-hold-release` (risk R0: a nullable column without a default is metadata only, and
+/// a new table): `zn_tenant_hold.released_at`, then `zn_tenant_hold_release` (tenant-scoped,
+/// keyed `(tenant_id, id)`): one row per hold an operator released, never updated or deleted by
+/// the framework: the hold's `code`, `message` and `held_at` as they were, the operator's `reason`,
+/// who released it (`released_by`) and when (`released_at`).
+fn hold_release(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
+    let hold = HoldNames::new()?;
+    let n = ReleaseNames::new()?;
+    let t = &n.table;
+    let ids = Names::new()?;
+    let added = DdlOp::AddColumn {
+        table: hold.table.clone(),
+        column: Column {
+            name: hold.released_at.clone(),
+            ty: ColumnType::Timestamptz,
+            not_null: false,
+            default: None,
+        },
+    };
+    let audit = DdlOp::CreateTable(CreateTable {
+        table: t.clone(),
+        columns: vec![
+            identity(t, &ids)?,
+            plain(&n.tenant, ColumnType::Bigint, true),
+            plain(&n.code, ColumnType::Text, true),
+            plain(&n.message, ColumnType::Text, true),
+            plain(&n.held_at, ColumnType::Timestamptz, true),
+            plain(&n.reason, ColumnType::Text, true),
+            plain(&n.released_by, ColumnType::Text, true),
+            TableColumn::Plain(Column {
+                name: n.released_at.clone(),
+                ty: ColumnType::Timestamptz,
+                not_null: true,
+                default: Some(DefaultExpr::Now),
+            }),
+        ],
+        primary_key: PrimaryKey {
+            name: object(t, "id", "pk")?,
+            columns: vec![n.tenant.clone(), n.id.clone()],
+        },
+        checks: vec![],
+        app_role: app_role.clone(),
+    });
+    Ok(vec![added, audit])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,9 +428,27 @@ mod tests {
                 "install-0002-module",
                 "install-0003-data",
                 "install-0004-hold",
-                "install-0005-sync"
+                "install-0005-sync",
+                "install-0006-hold-release"
             ]
         );
+        assert_eq!(
+            lists[5].ops.first().map(DdlOp::statements),
+            Some(vec![
+                "ALTER TABLE \"zn_tenant_hold\" ADD COLUMN \"released_at\" timestamptz".to_owned()
+            ]),
+            "nullable, no default: metadata only"
+        );
+        let release: Vec<String> = lists[5].ops.iter().flat_map(DdlOp::statements).collect();
+        let release = release.join("\n");
+        assert!(
+            release.contains(
+                "CONSTRAINT \"zn_tenant_hold_release__id__pk\" PRIMARY KEY (\"tenant_id\", \"id\")"
+            ),
+            "{release}"
+        );
+        assert!(release.contains("FORCE ROW LEVEL SECURITY"), "{release}");
+        assert!(release.contains("TO \"zn_app\""), "{release}");
         let sync: Vec<String> = lists[4].ops.iter().flat_map(DdlOp::statements).collect();
         let sync = sync.join("\n");
         assert!(sync.contains("PRIMARY KEY (\"tenant_id\")"), "{sync}");

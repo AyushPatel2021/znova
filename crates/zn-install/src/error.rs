@@ -1,5 +1,5 @@
-//! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M110`, `ZN-M112`,
-//! `ZN-M130` or `ZN-M131` code (`docs/error-codes.md`).
+//! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M110`,
+//! `ZN-M112` or `ZN-M130`-`ZN-M134` code (`docs/error-codes.md`).
 
 use std::fmt;
 
@@ -92,21 +92,34 @@ pub enum InstallError {
     /// milliseconds from [`crate::PageLock::MIN_MS`] to [`crate::PageLock::MAX_MS`]; `given` is the
     /// value as written.
     PageLock { given: String },
-    /// `ZN-M130`: a recompute page's compute call ran past the engine's deadline (`ZN-L601`).
-    /// Above one row the executor halves the page and tries again; at one row the tenant is held
-    /// ([`crate::hold`]) and the run carries on. Boxed: the page's names would make every
-    /// install error larger.
-    PageDeadline(Box<PastDeadline>),
+    /// `ZN-M130`: a recompute page's compute call ran past the engine's deadline (`ZN-L601`) or
+    /// out of its memory limit (`ZN-L602`). Above one row the executor halves the page and tries
+    /// again; at one row the tenant is held ([`crate::hold`]) and the run carries on. Boxed: the
+    /// page's names would make every install error larger.
+    PageLimit(Box<PastLimit>),
     /// `ZN-M131`: a recompute page's compute deadline (`ZN_INSTALL_COMPUTE_MS`, `zn migrate
     /// --compute-ms`) is not a whole number of milliseconds from [`crate::ComputeDeadline::MIN_MS`]
     /// to [`crate::ComputeDeadline::MAX_MS`]; `given` is the value as written.
     ComputeMs { given: String },
+    /// `ZN-M132`: `zn tenant release` was given a tenant that is not held, or whose hold an
+    /// operator already released (`released`: by whom and when), which the next install run moves.
+    NotHeld {
+        tenant: i64,
+        released: Option<(String, String)>,
+    },
+    /// `ZN-M133`: the reason or the operator of a hold release is empty or longer than
+    /// [`crate::hold::RELEASE_TEXT_MAX`] characters (`what` says which).
+    ReleaseText { what: &'static str, chars: usize },
+    /// `ZN-M134`: an install run (a server's start or `zn migrate`) holds the migration lock, so a
+    /// hold cannot be released now.
+    ReleaseBusy { tenant: i64 },
 }
 
 /// The page of a `ZN-M130`: `rows` rows of `model`, ids `first` to `last`, whose call of `module`'s
-/// `function` ran past the deadline with `error`.
+/// `function` ran past the deadline (`error.code` is `Timeout`) or out of its memory limit
+/// (`Memory`) with `error`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PastDeadline {
+pub struct PastLimit {
     pub model: String,
     pub module: String,
     pub function: String,
@@ -145,8 +158,11 @@ impl InstallError {
             Self::ContractHeld { .. } => "ZN-M091",
             Self::PageRows { .. } => "ZN-M110",
             Self::PageLock { .. } => "ZN-M112",
-            Self::PageDeadline(_) => "ZN-M130",
+            Self::PageLimit(_) => "ZN-M130",
             Self::ComputeMs { .. } => "ZN-M131",
+            Self::NotHeld { .. } => "ZN-M132",
+            Self::ReleaseText { .. } => "ZN-M133",
+            Self::ReleaseBusy { .. } => "ZN-M134",
         }
     }
 
@@ -270,7 +286,9 @@ impl fmt::Display for InstallError {
             Self::ContractHeld { release, tenants } => write!(
                 f,
                 "release {release} cannot be contracted while tenant(s) {} are held; fix their \
-                 data and run the installed release again, then deploy the new one",
+                 data and run the installed release again, then deploy the new one; when only \
+                 the new one fixes them, release each hold first (zn tenant release <host> \
+                 --reason <text>)",
                 tenants
                     .iter()
                     .map(ToString::to_string)
@@ -280,7 +298,10 @@ impl fmt::Display for InstallError {
             Self::PageRows { .. } | Self::PageLock { .. } | Self::ComputeMs { .. } => {
                 self.fmt_setting(f)
             }
-            Self::PageDeadline(page) => page.fmt(f),
+            Self::PageLimit(page) => page.fmt(f),
+            Self::NotHeld { .. } | Self::ReleaseText { .. } | Self::ReleaseBusy { .. } => {
+                self.fmt_release(f)
+            }
         }
     }
 }
@@ -346,11 +367,43 @@ impl InstallError {
             _ => Ok(()),
         }
     }
+
+    /// The text of a refused hold release (`ZN-M132`-`ZN-M134`).
+    fn fmt_release(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotHeld {
+                tenant,
+                released: None,
+            } => write!(
+                f,
+                "tenant {tenant} is not held: there is no hold to release"
+            ),
+            Self::NotHeld {
+                tenant,
+                released: Some((by, at)),
+            } => write!(
+                f,
+                "the hold of tenant {tenant} was already released by {by} at {at}; the next \
+                 install run moves it (zn migrate, or the server's start)"
+            ),
+            Self::ReleaseText { what, chars } => write!(
+                f,
+                "the {what} of a hold release has {chars} characters: give 1 to {}",
+                crate::hold::RELEASE_TEXT_MAX
+            ),
+            Self::ReleaseBusy { tenant } => write!(
+                f,
+                "an install run (zn migrate, or a server's start) is under way, so the hold of \
+                 tenant {tenant} cannot be released now; release it once the run has ended"
+            ),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl std::error::Error for InstallError {}
 
-impl fmt::Display for PastDeadline {
+impl fmt::Display for PastLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
             model,
@@ -361,18 +414,28 @@ impl fmt::Display for PastDeadline {
             last,
             error,
         } = self;
+        let (runs, ran) = if error.code == zn_runtime::LogicCode::Memory {
+            (
+                "runs out of the logic memory limit",
+                "ran out of the logic memory limit",
+            )
+        } else {
+            (
+                "runs past the logic deadline",
+                "ran past the logic deadline",
+            )
+        };
         if *rows <= 1 {
             write!(
                 f,
-                "recomputing {module} {function} on {model} row {first}: the call runs past the \
-                 logic deadline even on a page of one row ({error}); make the compute lighter, \
-                 then run the install again"
+                "recomputing {module} {function} on {model} row {first}: the call {runs} even on \
+                 a page of one row ({error}); make the compute lighter, then run the install again"
             )
         } else {
             write!(
                 f,
-                "recomputing {module} {function} on {model} ids {first} to {last}: the call ran \
-                 past the logic deadline on a page of {rows} rows ({error})"
+                "recomputing {module} {function} on {model} ids {first} to {last}: the call {ran} \
+                 on a page of {rows} rows ({error})"
             )
         }
     }
@@ -458,7 +521,7 @@ mod tests {
             },
             InstallError::PageRows { given: "0".into() },
             InstallError::PageLock { given: "0".into() },
-            InstallError::PageDeadline(Box::new(PastDeadline {
+            InstallError::PageLimit(Box::new(PastLimit {
                 model: "m:x".into(),
                 module: "m".into(),
                 function: "f".into(),
@@ -468,6 +531,15 @@ mod tests {
                 error: LogicError::new(LogicCode::Timeout, "x"),
             })),
             InstallError::ComputeMs { given: "0".into() },
+            InstallError::NotHeld {
+                tenant: 3,
+                released: None,
+            },
+            InstallError::ReleaseText {
+                what: "reason",
+                chars: 0,
+            },
+            InstallError::ReleaseBusy { tenant: 3 },
         ];
         let mut codes: Vec<&str> = all.iter().map(InstallError::code).collect();
         for e in &all {
@@ -475,5 +547,37 @@ mod tests {
         }
         codes.dedup();
         assert_eq!(codes.len(), all.len(), "codes are distinct");
+    }
+
+    #[test]
+    fn a_refused_release_says_what_to_do() {
+        let text = |e: InstallError| e.to_string();
+        assert_eq!(
+            text(InstallError::NotHeld {
+                tenant: 4,
+                released: None
+            }),
+            "ZN-M132: tenant 4 is not held: there is no hold to release"
+        );
+        assert_eq!(
+            text(InstallError::NotHeld {
+                tenant: 4,
+                released: Some(("ops on box".into(), "2026-12-16 05:00:00+00".into())),
+            }),
+            "ZN-M132: the hold of tenant 4 was already released by ops on box at \
+             2026-12-16 05:00:00+00; the next install run moves it (zn migrate, or the server's \
+             start)"
+        );
+        assert!(
+            text(InstallError::ReleaseBusy { tenant: 4 })
+                .ends_with("release it once the run has ended")
+        );
+        assert!(
+            text(InstallError::ContractHeld {
+                release: 2,
+                tenants: vec![4],
+            })
+            .ends_with("release each hold first (zn tenant release <host> --reason <text>)")
+        );
     }
 }

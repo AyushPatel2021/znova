@@ -8,7 +8,9 @@
 //! and a page that fits costs what it always did.
 //!
 //! The fixture's compute loops forever on a price of `99.99` (on any page) and on `77.77` on a page
-//! of more than two rows (`common::LOGIC`).
+//! of more than two rows, and allocates until its memory limit (`logic.memory`, `ZN-L602`, which
+//! halves and holds alike) on `55.55` (on any page) and on `66.66` on a page of more than two rows
+//! (`common::LOGIC`).
 
 mod common;
 
@@ -384,5 +386,52 @@ async fn a_one_row_page_gets_the_same_two_tries_a_halved_page_gets_before_the_ho
     let one_row = held(&["99.99"], 1).await?;
     let halved = held(&["99.99", "1.00"], 2).await?;
     assert_eq!(one_row, halved, "{one_row} against {halved}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_out_of_memory_is_halved_like_one_past_the_deadline_and_one_row_holds() -> Result {
+    // logic.memory (ZN-L602) halves the page with the same bound and second try as logic.timeout:
+    // T1's first page of 8 holds a row that runs out of memory on a page of more than two rows,
+    // so 8 and 4 are halved and 2 fit; T2's row runs out of memory alone, so after its one more
+    // try T2 is held with ZN-M130 naming the memory limit.
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    common::run(&executor, &path.shop(Shop::V1)?).await?;
+    items(
+        t.db(),
+        T1,
+        &[
+            "66.66", "1.00", "2.00", "3.00", "4.00", "5.00", "6.00", "7.00",
+        ],
+    )
+    .await?;
+    let slow = items(t.db(), T2, &["55.55"]).await?;
+    let outcome = executor
+        .run(&path.shop(Shop::V2)?, &[T1, T2], &paged(8)?)
+        .await?;
+    let [one] = outcome.tenants.as_slice() else {
+        panic!("only T1 moved: {:?}", outcome.tenants);
+    };
+    assert_eq!(one.tenant, T1);
+    assert_eq!(one.recomputed, 8);
+    assert_eq!(one.paging.halvings, 2, "8 and 4 rows ran out of memory");
+    assert_eq!(one.paging.pages, 4, "then 2 rows per page for the pass");
+    assert_eq!(
+        totals(t.db(), T1).await?,
+        decs(&[
+            "133.32", "2.00", "4.00", "6.00", "8.00", "10.00", "12.00", "14.00"
+        ])
+    );
+    assert_eq!(codes(&outcome.held), [(T2, "ZN-M130")]);
+    let message = &outcome.held[0].message;
+    assert!(
+        message.starts_with(&format!(
+            "ZN-M130: recomputing shop itemDouble on shop:item row {}: the call runs out of the \
+             logic memory limit even on a page of one row (ZN-L602",
+            slow[0]
+        )),
+        "{message}"
+    );
     Ok(())
 }

@@ -23,6 +23,9 @@ Database
                                       a tenant, its host, its modules and its first administrator
   tenant token <host> --admin <login> --reset-password
                                       a new sign-in token for an administrator who lost theirs
+  tenant release <host> --reason <text>
+                                      release the tenant's install hold (audited), so a fixed
+                                      release can reach it
   serve                               run the HTTP server
 
 Run `zn <command> --help` for the options of one command.
@@ -153,12 +156,16 @@ tenant through the install executor (the same library the server's start uses):
                       ms (default ZN_INSTALL_COMPUTE_MS, else 1000; out of range is ZN-M131, and
                       the variable is checked even when this overrides it): a page past it is
                       tried again at half its rows, a page of one row gets one more try, and a
-                      row still past it holds its tenant (ZN-M130)
+                      row still past it holds its tenant (ZN-M130); a call out of its memory
+                      limit (ZN-L602) is treated the same way
 Prints the release recorded, the steps run and what each tenant's data steps did (with its recompute
 pages: how many, the longest page and compute call, the lock retries, the halvings of a page whose
-compute ran past the logic deadline and the second tries of a page of one row), each tenant held (its shipped data failed, ZN-M089/ZN-M090, or
-one row alone ran a compute past that deadline, ZN-M130) with the install error, and how many tenants
-were already up to date and skipped (their last finished target is this one).
+compute ran past the logic deadline or memory limit and the second tries of a page of one row), each
+tenant held (its shipped data failed, ZN-M089/ZN-M090, or one row alone ran a compute past that
+deadline or memory limit, ZN-M130) with the install error, and how many tenants were already up to
+date and skipped (their last finished target is this one). While a tenant is held, a new target that
+would first contract the pending release is refused (ZN-M091); when only that target fixes the
+tenant, release its hold first with zn tenant release.
 ";
 
 pub const SERVE: &str = "\
@@ -175,6 +182,7 @@ finish, giving running jobs ZN_JOBS_GRACE seconds.
 pub const TENANT: &str = "\
 zn tenant create <name> --host <host> --admin <login> [options]
 zn tenant token <host> --admin <login> --reset-password [--role <role id>]
+zn tenant release <host> --reason <text>
 
 create: a tenant and its first administrator, on the installed release only (run zn migrate first;
 an older release on ZN_MODULE_PATH is refused, ZN-C708):
@@ -201,6 +209,17 @@ the token as the session cookie, from stdin so the password is never on a comman
     -H 'Sec-Fetch-Site: same-origin' --data-binary @-
 There is no default password.
 
+release: an operator's release of the install hold of the tenant of that host (ZN-M089, ZN-M090 or
+ZN-M130: its data could not be moved to the target), for when only a new release fixes it and that
+release would be refused while the tenant is held (ZN-M091). The tenant STAYS REFUSED on every
+channel (ZN-H426) until the next install run moves it (zn migrate with the fix, or a server's
+start); the release only lets that run past ZN-M091. It writes an audit record (the hold's code,
+text and time, the reason, $USER on this machine, and when) in the same transaction, and logs a
+warning. It runs only between install runs (ZN-M134 while one holds the migration lock: try again
+once it ends) and refuses a tenant that is not held or whose hold is already released (ZN-M132)
+and a reason that is empty or over 2000 characters (ZN-M133). Needs ZN_DATABASE_URL,
+ZN_ADMIN_DATABASE_URL (the migration lock only) and ZN_CONTROL_DATABASE_URL.
+
 Options
   --host <host>             the host name the tenant is served on (lowercase ASCII, no port)
   --admin <login>           the administrator's login
@@ -211,6 +230,7 @@ Options
                             '{\"currency\": {\"$key\": \"base.eur\"}}'
   --role <role id>          the administrator role (default: <principal module>:admin)
   --reset-password          (token) consent to replacing the user's password
+  --reason <text>           (release) why the hold is released, kept in the audit record
 ";
 
 #[cfg(test)]
@@ -229,6 +249,7 @@ mod tests {
             "migrate",
             "tenant create",
             "tenant token",
+            "tenant release",
             "serve",
         ] {
             assert!(MAIN.contains(&format!("  {command}")), "{command}");

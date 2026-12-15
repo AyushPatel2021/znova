@@ -324,6 +324,22 @@ impl Migrator {
         }
         Ok(true)
     }
+
+    /// Takes [`MIGRATION_LOCK`] if no other runner holds it, without waiting: one
+    /// `pg_try_advisory_lock`. `true` when taken (held until [`Migrator::unlock`] or the connection
+    /// ends), `false` when another runner holds it. For an operator action that must not run
+    /// during an install run and must not wait an unbounded time for one to end (CLAUDE.md rule
+    /// 18): it refuses instead and the operator tries again (`zn tenant release`). It leaves the
+    /// session's `lock_timeout` alone, since such an action runs no DDL.
+    ///
+    /// # Errors
+    /// `ZN-S321`.
+    pub async fn try_lock(&self) -> Result<bool, DbError> {
+        Ok(self
+            .flag(TRY_LOCK, vec![Value::Int(MIGRATION_LOCK)])
+            .await?
+            == Some(true))
+    }
 }
 
 fn skip_if(found: Option<bool>) -> Step {

@@ -8,7 +8,9 @@
 //!   once through the record API and ends there, after which the password signs in;
 //! - a host whose tenant has users is refused, and `zn tenant token` signs its administrator in
 //!   again, ending their other sessions;
-//! - a held tenant (its shipped data failed) is refused in-process and by `zn tenant token`.
+//! - a held tenant (its shipped data failed) is refused in-process and by `zn tenant token`, before
+//!   and after `zn tenant release` (audited, `$USER` and the reason recorded), until `zn migrate`
+//!   moves it; then a second release finds nothing held.
 
 mod common;
 
@@ -139,7 +141,8 @@ fn create_resume_sign_in_and_reissue() -> Result {
         );
 
         reissues(&env, tenant, user, &secret).await?;
-        refuses_a_held_tenant(&env, tenant).await
+        refuses_a_held_tenant(&env, tenant).await?;
+        releases_a_held_tenant(&env, tenant).await
     })?
 }
 
@@ -401,6 +404,126 @@ async fn refuses_a_held_tenant(env: &Env, tenant: TenantId) -> Result {
             tenant.0
         )),
         "{err}"
+    );
+    Ok(())
+}
+
+/// `zn tenant release` on the tenant held above: it needs `--reason`; it writes the audit record
+/// with `$USER` and the reason; the tenant is still refused in-process and by `zn tenant token`
+/// until `zn migrate` moves it (here `--all-tenants`: the hold was written by hand, so the tenant
+/// was still marked up to date); then the hold is gone and a second release finds nothing held.
+async fn releases_a_held_tenant(env: &Env, tenant: TenantId) -> Result {
+    let (status, out, err) = zn(&["tenant", "release", HOST], env).await;
+    assert_eq!((status, out.as_str()), (2, ""));
+    assert!(
+        err.starts_with("ZN-C701: tenant release needs --reason"),
+        "{err}"
+    );
+
+    let mut vars: std::collections::BTreeMap<String, String> =
+        env.vars().map(|(k, v)| (k.clone(), v.clone())).collect();
+    vars.insert("USER".to_owned(), "ops".to_owned());
+    let ops = Env::new(env.cwd().to_path_buf(), vars);
+    let release = [
+        "tenant",
+        "release",
+        HOST,
+        "--reason",
+        "the next release fixes the currency",
+    ];
+    let (status, out, err) = zn(&release, &ops).await;
+    assert_eq!((status, err.as_str()), (0, ""), "{out}");
+    assert!(
+        out.starts_with(&format!("tenant {} ({HOST}): hold released at ", tenant.0)),
+        "{out}"
+    );
+    assert!(out.contains("it was held since "), "{out}");
+    assert!(out.contains(": refused\n"), "{out}");
+    assert!(
+        out.contains("the tenant stays refused until the next install run moves it"),
+        "{out}"
+    );
+    let (state, auth) = server(env).await?;
+    let audit = state
+        .db()
+        .select(&zn_sql::query::Select {
+            tenant,
+            from: zn_sql::query::TableRef {
+                table: Ident::new("zn_tenant_hold_release")?,
+                alias: Ident::new("r")?,
+            },
+            columns: ["code", "reason", "released_by"]
+                .iter()
+                .map(|c| {
+                    Ok(zn_sql::query::Col {
+                        alias: Ident::new("r")?,
+                        column: Ident::new(c)?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+            filter: zn_sql::query::Cond::True,
+            order: vec![],
+            limit: Some(10),
+            offset: None,
+        })
+        .await?;
+    let [row] = audit.as_slice() else {
+        panic!("one audit row: {audit:?}");
+    };
+    assert_eq!(row[0], Some(Value::Text("ZN-M090".into())));
+    assert_eq!(
+        row[1],
+        Some(Value::Text("the next release fixes the currency".into()))
+    );
+    assert!(
+        matches!(&row[2], Some(Value::Text(by)) if by.starts_with("ops on ")),
+        "{row:?}"
+    );
+
+    // Still held: refused in-process (the holds read as the server's start reads them) and by
+    // zn tenant token.
+    let db = state.db().clone();
+    state.replace_holds(Holds::new(zn_install::held(&db, &[tenant]).await?, 1));
+    let login = Local::with_auth(state, HOST, &auth)
+        .post("/api/v1/auth/login", &json!({}), None)
+        .await?;
+    assert_eq!(login.status, 503, "{}", login.text);
+    assert_eq!(login.json["code"], "ZN-H426", "{}", login.text);
+    let token = [
+        "tenant",
+        "token",
+        HOST,
+        "--admin",
+        ADMIN,
+        "--reset-password",
+    ];
+    let (status, _, err) = zn(&token, env).await;
+    assert_eq!(status, 1);
+    assert!(err.starts_with("ZN-H426: "), "{err}");
+
+    // A second release names the first.
+    let (status, _, err) = zn(&release, &ops).await;
+    assert_eq!(status, 1);
+    assert!(
+        err.starts_with(&format!(
+            "ZN-M132: the hold of tenant {} was already released by ops on ",
+            tenant.0
+        )),
+        "{err}"
+    );
+
+    // The run moves it and deletes the hold; nothing is left to release.
+    let (status, out, err) = zn(&["migrate", "--all-tenants"], env).await;
+    assert_eq!((status, err.as_str()), (0, ""), "{out}");
+    assert!(zn_install::held(&db, &[tenant]).await?.is_empty());
+    let (status, _, err) = zn(&release, &ops).await;
+    assert_eq!(status, 1);
+    assert_eq!(
+        err.trim_end(),
+        format!(
+            "ZN-M132: tenant {} is not held: there is no hold to release",
+            tenant.0
+        )
     );
     Ok(())
 }
