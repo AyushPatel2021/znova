@@ -25,8 +25,8 @@ use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Storage};
 use zn_logic::{Broken, Change, Create, Effects, LogicFault, NewRow, prepare};
 use zn_sql::query::{
-    CmpOp, Cond, Delete, DeleteLinks, Insert, InsertLinks, KeepLinks, Select, TableRef, Update,
-    Value,
+    Agg, Aggregate, CmpOp, Cond, Delete, DeleteLinks, Insert, InsertLinks, KeepLinks, Select,
+    TableRef, Update, Value,
 };
 use zn_sql::{Ident, Tx};
 
@@ -909,20 +909,21 @@ impl Writer<'_> {
     /// `ZN-H403`, database errors.
     pub async fn check_scopes(&self, checks: &[(&Model, &Scope, i64)]) -> Result<(), ApiError> {
         for ((model, scope), ids) in scope_groups(checks) {
-            let found = self
+            // The ids are distinct (`scope_groups`), so all are inside when the count matches: one
+            // row back whatever their number.
+            let rows = self
                 .tx
-                .select(&Select {
+                .aggregate(&Aggregate {
                     tenant: self.caller.tenant(),
                     from: root(model)?,
-                    columns: vec![sys("id")?],
+                    group_by: vec![],
+                    measures: vec![(Agg::Count, None)],
                     filter: Cond::And(vec![scope.rows.clone(), id_in(sys("id")?, &ids)]),
-                    order: vec![],
                     limit: None,
-                    offset: None,
                 })
                 .await?;
-            let inside: HashSet<i64> = found.iter().filter_map(|r| int(r.first())).collect();
-            if ids.iter().any(|id| !inside.contains(id)) {
+            let inside = int(rows.first().and_then(|r| r.first()));
+            if inside != i64::try_from(ids.len()).ok() {
                 return Err(out_of_scope());
             }
         }

@@ -170,3 +170,25 @@ async fn links_of_many_sources_are_added_in_one_statement() -> Result {
     assert_eq!(pairs(&t.db().select(&links(1)).await?).len(), 8);
     Ok(())
 }
+
+/// Past `MAX_LINK_PAIRS` the pairs go in one statement more of the same transaction, every one
+/// added, as `zn_app`.
+#[tokio::test]
+async fn links_past_the_bound_take_one_statement_more_and_none_is_cut() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let max = i64::try_from(zn_sql::render::MAX_LINK_PAIRS)?;
+    let new: Vec<(i64, i64)> = (1..=max + 1).map(|target| (100, target)).collect();
+    let tx = t.db().begin(TenantId(1)).await?;
+    let (added, counts) = zn_sql::meter::measure(tx.insert_links(&add(1, new))).await;
+    assert_eq!(added?, u64::try_from(max + 1)?);
+    assert_eq!(counts.statements, 2, "{counts}");
+    tx.commit().await?;
+    let all = pairs(&t.db().select(&links(1)).await?);
+    let of_100: Vec<i64> = all
+        .iter()
+        .filter(|(s, _)| *s == 100)
+        .map(|(_, t)| *t)
+        .collect();
+    assert_eq!(of_100, (1..=max + 1).collect::<Vec<_>>());
+    Ok(())
+}

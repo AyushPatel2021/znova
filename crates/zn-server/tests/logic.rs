@@ -456,6 +456,19 @@ fn children_outside_the_scope_roll_the_create_back() -> Result {
             )
             .await?;
         assert_eq!(count["count"], 0, "{count}");
+        // The same order for Bob without lines is hers to create: the refusal was the lines'.
+        let mut values = order("BOB1", RICH, &[]);
+        values["salesperson"] = json!(2);
+        let made = s
+            .post(
+                ACME,
+                ALICE,
+                "sales:order",
+                "records",
+                &json!({ "values": values }),
+            )
+            .await?;
+        assert_eq!(made.0, StatusCode::CREATED, "{made:?}");
         // Her own order with the same lines is created whole.
         let id = s
             .create(ACME, ALICE, "sales:order", &order("OWN2", RICH, &lines))

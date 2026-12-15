@@ -8,10 +8,11 @@
 //! ```
 //!
 //! Two array parameters whatever the number of pairs, so the wire protocol's 65,535 parameters never
-//! limit a write and the text is the same for every call. The pairs go in (source, target) order, so
-//! two writes adding overlapping links probe the primary key in the same order. Every pair is added,
-//! never cut: above [`MAX_LINK_PAIRS`] the pairs go in further statements of the same transaction (a
-//! bound per statement, no cap on data, rule 18).
+//! limit a write and the text is the same for every call. The pairs are bound in (source, target)
+//! order, so in practice two writes adding overlapping links probe the primary key in the same order
+//! (SQL promises no order for `unnest` rows; nothing relies on it for correctness). Every pair is
+//! added, never cut: above [`MAX_LINK_PAIRS`] the pairs go in further statements of the same
+//! transaction (a bound per statement, no cap on data, rule 18).
 
 use super::writer::{TENANT, Writer};
 use crate::db::Tx;
