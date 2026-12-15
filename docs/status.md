@@ -208,7 +208,7 @@ Order of work:
     2026-12-15, recommended answers; contract PR #14) and move to items 14 and 15.
 14. **D3: external calls in a business flow** (decided; decisions 2.3 "External calls in a business flow" and 4
     "Call definitions"; codes `ZN-G870`-`G879`, `ZN-E310`-`E319` (`E310`-`E313` assigned by the contract),
-    `ZN-M130`-`M139` (`M130` assigned), `ZN-J722`-`J729`). Build order:
+    `ZN-M140`-`M144` (`M140` assigned), `ZN-J722`-`J729`). Build order:
     (1) the contract, PR #14; (2) one `Egress` in the server from `ZN_EGRESS_*` settings, with the shares wired;
     (3) gates G1 (egress refuses a call inside an open transaction; jobs join a `zn_obs` scope first) and G3 (the
     check_repo allowlist of crates and files that may use `zn_egress`); (4) the `zn.call` and `zn.call_as` kinds

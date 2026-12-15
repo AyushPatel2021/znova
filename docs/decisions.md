@@ -950,7 +950,7 @@ only wake a worker sooner.
     enqueues a new job, so a new queue key, with the same `key`, so the same receiver key. The fallback
     holds the job id, so a "try again" without a `key` would make a new receiver key and could act
     twice; therefore a call whose `dedupe` is `header` or `lookup` requires `key`:
-    `ctx.after.call` without one is refused by the SDK and by zn-runtime alike (`ZN-M130`), and the
+    `ctx.after.call` without one is refused by the SDK and by zn-runtime alike (`ZN-M140`), and the
     server's host check refuses such an op the same way, whatever the SDK did. `zn check` cannot see
     each call site, so the check is at run time, tested on all three. With `dedupe: "none"` the key
     stays optional: nothing is resent, and the hashed fallback only names the unit in `zn_call`.
@@ -1082,7 +1082,7 @@ only wake a worker sooner.
     `ai: "never"`; `ZN-E311` a `reads` or `to` path ending in or crossing a compute logic runs on read;
     `ZN-E312` a `writes` field a role of the call, or its `runAs` role, may not update; `ZN-E313` a
     compensation with another model or `runAs`, or paths crossing a model its parent's do not),
-    `ZN-M130`-`M139` for the SDK (assigned: `ZN-M130` no `key` on a call whose `dedupe` is `header` or
+    `ZN-M140`-`M144` for the SDK (assigned: `ZN-M140` no `key` on a call whose `dedupe` is `header` or
     `lookup`), `ZN-J722`-`J729` for `zn.call` and the role-carrying
     kinds; each builder's brief assigns the rest from these.
   - *Section 12 concepts.* Message queue (two effect kinds on the existing queue), saga pattern (reserve
@@ -2104,7 +2104,7 @@ only wake a worker sooner.
       N4), campaign sends over a filter (N3), and typed paths through the generated registry.
   - Call definitions (D3, owner, 2026-12-15; the framework side, outcomes, pinned values, gates, limits
     and round trips are section 2.3 "External calls in a business flow"; codes `ZN-E310`-`E319` and
-    `ZN-M130`-`M139`, reserved). Modelled on mail definitions, so modules stay off the network and
+    `ZN-M140`-`M144`, reserved). Modelled on mail definitions, so modules stay off the network and
     `zn check` has something to check: a module declares what to call and what to write back, never
     how to reach the network.
     - Layout: `calls/<name>/<name>.ts` exports exactly one `call("<module>:<name>", {...})`, beside an
@@ -2138,7 +2138,7 @@ only wake a worker sooner.
       { tmp }, key? }` in the action's write set, so the call is queued in the action's transaction; a
       rolled-back action calls nothing. `key` follows mail's rule (1 to 200 visible characters, no
       control, white space or format character), checked by the SDK and zn-runtime alike, and required
-      when the call's `dedupe` is `header` or `lookup` (`ZN-M130` from the SDK and zn-runtime, the same
+      when the call's `dedupe` is `header` or `lookup` (`ZN-M140` from the SDK and zn-runtime, the same
       refusal from the server's host check); the receiver gets a hash of the tenant, the call and the
       key (section 2.3 "Two keys"), never the key itself.
       The values the body will be built from are pinned at this moment (section 2.3 "Pinned values"): an
