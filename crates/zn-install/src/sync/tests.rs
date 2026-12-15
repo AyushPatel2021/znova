@@ -122,17 +122,13 @@ fn parts_never_run_together() {
 
 /// The files of this crate's `src/` outside the data half, each with the reason it writes nothing a
 /// tenant keeps (or nothing a run of the same target could write differently).
-const OUTSIDE: [(&str, &str); 11] = [
+const OUTSIDE: [(&str, &str); 9] = [
     ("apply.rs", "the schema half: once per database, every run"),
     (
         "bundle.rs",
         "checks a bundle; its text is in the key through logic.sha256",
     ),
     ("error.rs", "the errors"),
-    (
-        "lib.rs",
-        "the executor's order; the writes it orders are in tenant.rs and hold.rs",
-    ),
     (
         "pages.rs",
         "how recompute pages are cut, not what they write",
@@ -142,10 +138,6 @@ const OUTSIDE: [(&str, &str); 11] = [
     (
         "schema.rs",
         "framework tables, applied once through the migration ledger",
-    ),
-    (
-        "shipped/check.rs",
-        "refuses shipped data before anything is applied",
     ),
     (
         "source.rs",

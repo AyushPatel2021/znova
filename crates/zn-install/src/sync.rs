@@ -38,12 +38,14 @@ pub const SYNC_VERSION: u32 = 1;
 /// a tenant's data half writes. A test fails on a file of this crate that is neither here nor in
 /// `tests::OUTSIDE` (with the reason it writes nothing a tenant keeps), so a new file is never
 /// forgotten.
-pub const SOURCES: [(&str, &str); 9] = [
+pub const SOURCES: [(&str, &str); 11] = [
     ("hold.rs", include_str!("hold.rs")),
+    ("lib.rs", include_str!("lib.rs")),
     ("recompute.rs", include_str!("recompute.rs")),
     ("record.rs", include_str!("record.rs")),
     ("roles.rs", include_str!("roles.rs")),
     ("shipped.rs", include_str!("shipped.rs")),
+    ("shipped/check.rs", include_str!("shipped/check.rs")),
     ("shipped/load.rs", include_str!("shipped/load.rs")),
     ("shipped/store.rs", include_str!("shipped/store.rs")),
     ("shipped/value.rs", include_str!("shipped/value.rs")),

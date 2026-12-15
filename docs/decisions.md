@@ -2104,8 +2104,9 @@ only wake a worker sooner.
     - *The code in the key* (2026-12-15, review of R2): before the skip every start brought role
       labels and records, schedule states, holds and shipped data back in step with the running code,
       so a change to that code must reach every tenant. A `SYNC_VERSION` raised by hand is forgotten,
-      so the key carries the SHA-256 of the nine files whose code decides what a tenant's data half
-      writes (role records, `zn_module` records, schedule states, holds, shipped data, recomputes)
+      so the key carries the SHA-256 of the eleven files whose code decides what a tenant's data half
+      writes (role records, `zn_module` records, schedule states, holds, shipped data and its load
+      order, recomputes, and the executor's walk with its data and demo file filter)
       and of the two `zn_sql::queue` statements it sends; a test fails on a file of the crate that
       is neither in `SOURCES` nor in its list of files outside the data half with the reason, and on
       a listed file that is gone. Cost: a deploy that changes one of those files, a comment
@@ -2123,14 +2124,17 @@ only wake a worker sooner.
       (a role record relabelled by hand, a schedule state deleted) is repaired at the next change of
       the key, or at once by `zn migrate --all-tenants` (`zn_install::Tenants::All`: the finished
       targets are not read and every tenant moves and is recorded again).
-    - *An older binary* (2026-12-15): a binary from before `zn_tenant_sync` (or before a change to
-      the data half) that runs against the database after it walks every tenant with its own code
+    - *An older binary* (2026-12-15): a binary from before `zn_tenant_sync` (or after a change in
+      another crate shipped without raising `SYNC_VERSION`) that runs against the database after it
+      walks every tenant with its own code
       (its schedule list may delete a newer schedule, say) and leaves the rows as they were, so the
       newer binary, back again, would skip tenants that older code moved. Nothing an older binary
       writes is visible database-wide without reading every tenant: it records no release when the
-      schema is unchanged and adds no ledger entry, so the key cannot see it. The rollback runbook
-      therefore ends with `zn migrate --all-tenants` once the newer binary is back (one full walk,
-      what every start cost before).
+      schema is unchanged and adds no ledger entry, so the key cannot see it. So whenever such a
+      binary started after the newer one (a rollback, or a rolling deploy where an old instance
+      restarted after a new one), the runbook ends with `zn migrate --all-tenants`, run from the CLI
+      with the newer binary once no older one is left (one full walk, what every start cost before);
+      a server start has no forced walk.
   - **The data half's engine pool** (2026-12-15, RT-8): one engine thread and runtimes for two
     tenants (`install_pool`), since the data half moves one tenant at a time and makes one compute
     call at a time, instead of the server's one thread per core; the bundles' checks (compile and
