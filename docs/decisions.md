@@ -771,20 +771,19 @@ only wake a worker sooner.
     same definition become one job whose units are their records (one unit with `records: "one"`), so
     an action over 100 records pays one enqueue, one claim and one record, not 100 (rule 17). Each unit
     has its row in `zn_call` (below). Attempts and the next try belong to the job (`zn_job`), never
-    copied per unit. Mixed outcomes in one perform: units that ended (`done`, `landed`, `failed`, `unknown`)
-    are recorded as ended; units told to wait (429, 503 with `Retry-After`, egress busy) go back to
-    `queued`; units with a transient failure (below) go back to `queued` too. The job then finishes:
+    copied per unit. Mixed outcomes in one perform: units that ended (`done`, `answered`, `failed`,
+    `unknown`) are recorded as ended; units told to wait (429, 503 with `Retry-After`, egress busy) go back
+    to `queued`; units with a transient failure (below) go back to `queued` too. The job then finishes:
     every unit ended, `Finish::Done`; some unit had a transient failure, `Finish::Retry(floor)` with the
-    longest wait a unit was told as its floor; only waits, `Finish::Later(the shortest wait)`, no
-    attempt spent. `Finish::Retry(floor)` is an addition to the effect-job contract (`Finish` has only
-    `Done` and `Later`, and `Failure::Retry` takes no floor): the attempt is spent and the job is
-    `ready` again after the queue's backoff or the floor, whichever is later, on the database clock; a
-    floor above a week (`MAX_LATER`) is a handler bug, `ZN-J713`, like a long `Later`; on the last
-    attempt the job is `dead` like any failure. Tested: a floor of 10 minutes over a 30 s backoff runs
-    no earlier than 10 minutes and spends one attempt; a floor above a week is `ZN-J713`. A later claim
-    takes only `queued` units and units left `sending` whose `claim_until` has passed (mail's rule, so
-    it never races a perform still running; the unknown rule below), never an ended one, so a unit that
-    succeeded is never sent again.
+    longest wait a unit was told as its floor; only waits, `Finish::Later(the shortest wait)`, no attempt
+    spent. `Finish::Retry(floor)` is an addition to the effect-job contract (`Finish` has only `Done` and
+    `Later`, and `Failure::Retry` takes no floor): the attempt is spent and the job is `ready` again after
+    the queue's backoff or the floor, whichever is later, on the database clock; a floor above a week
+    (`MAX_LATER`) is a handler bug, `ZN-J713`, like a long `Later`; on the last attempt the job is `dead`
+    like any failure. Tested: a floor of 10 minutes over a 30 s backoff runs no earlier than 10 minutes and
+    spends one attempt; a floor above a week is `ZN-J713`. A later claim takes only `queued` units and units
+    left `sending` whose `claim_until` has passed (mail's rule, so it never races a perform still running;
+    the unknown rule below), never an ended one, so a unit that succeeded is never sent again.
   - *How it runs.* The framework effect kind `zn.call`, caller-carrying (`with_caller_effect`), or
     `zn.call_as` for a definition with `runAs` (below). An action queues a declared call with
     `ctx.after.call`, an op `call` in its write set; the server re-checks it (the host checks of section
@@ -825,7 +824,15 @@ only wake a worker sooner.
     is readable by that principal, and the principal holds one of the call's roles (under `runAs`, the
     role itself). A refused compensation queues nothing; the parent unit keeps its outcome, records the
     refusal's code as its last error and puts a "compensation refused" line on the timeline, so a
-    person sees it.
+    person sees it. A compensation of a caller call reloads that user when it runs (rev14d): if they
+    were deactivated meanwhile, `ZN-J717` buries the job like any caller-carrying job, so the
+    compensation never runs (a void is never sent and the money stays reserved at the provider). The
+    bury is not silent: for the call kinds it also ends the job's `zn_call` units `failed` with
+    `ZN-J717` and puts "<call label> could not run: <user> can no longer act" on each record's
+    timeline, in the bury's own transaction (2 statements more, on that path only), so a person sees
+    the record still waiting and acts. A compensation that must finish whoever leaves (a void that
+    releases money) is therefore declared with `runAs`, which `ZN-E313` then requires of its parent
+    too; the recipe says so, and the payment example does it.
   - *Pinned values* (rev14, third review: one mechanism instead of rules around a freeze). The body may
     only ever carry what the caller could read when the call was queued, and the same receiver key must
     always mean the same body. So at enqueue, as the caller, the enqueue reads every value the body will
@@ -882,27 +889,54 @@ only wake a worker sooner.
     claim is not seen by the write-back, as intended: the body was built from the pinned values the
     caller saw, so the answer belongs to them, and a later edit is the user's own next change, not a
     conflict with `reply`. Values are checked like any write (a text too long is refused, never cut).
-    The principal's right to write is proven before anything runs (rev14c): `zn check` refuses a call
-    unless every one of its `roles` (with the roles they imply) may update the model and every
-    `writes` field, or under `runAs` the role may (`ZN-E312`), so a model or field refusal cannot
-    happen after the call landed. What is left at run time is a value refused by its checks, or a row
-    the principal's record rules no longer let it update (found by the conflict path's re-read below,
-    counted there). Such a refusal after a 2xx never runs `failed` (the call landed; `failed` is for
-    calls that did not, and running it would write a false outcome): the unit ends in the state
-    `landed`, never resent, with the refusal's code and a timeline line "answered, but the answer could
-    not be written"; the module's "try again" with the same `key` sends the same receiver key, so a
-    receiver that deduplicates answers again. No sandbox call more. A refused write set from `failed`
-    itself ends the unit `failed` with that code. A row that no longer matches is a conflict: the units that
-    wrote commit, the conflicting ones are re-read (1 statement on a point reader, outside any transaction),
-    `reply` runs again for them (1 sandbox call), and a second record transaction writes them, within
-    `RECORD_TRIES` (3) rounds; then `ZN-J714`, the units stay `sending`, and the next claim treats them as
-    an unknown outcome. The write-back is the one writer a module's `immutable_when` lets through (a posted
-    invoice still receives its registration id), bound in the guard SQL, never a flag a writer can pass: the
-    exception holds only for that unit's record, only for the definition's `writes` columns (the statement
-    lists no other), and only while its `zn_call` row is `sending` with this record transaction's claim
-    token (an `EXISTS` on `zn_call` inside the same guard).
+    The principal's right to write is proven twice (rev14c, rev14d): `zn check` refuses a call unless
+    every one of its `roles` (with the roles they imply) may update the model and every `writes` field,
+    or under `runAs` the role may (`ZN-E312`); and for `zn.call` the claim checks the reloaded user's
+    role set against the call's `roles` (*Who it runs as*), and the write-back runs with that checked
+    role set. So a model or field refusal cannot happen after the call landed. What is left at run
+    time has three sources: a value refused by its checks before any statement is sent (a text too
+    long); a row the principal's record rules no longer let it update (found by the conflict path's
+    re-read below, counted there); and a refusal by the database itself, a constraint violation of
+    SQLSTATE class 23 (a unique index on a `writes` field, `409 ZN-H416`; a check; a foreign key; not
+    null), which aborts the one update for every unit in it. The planner creates every constraint
+    immediate (none `DEFERRABLE`), so such a refusal comes from the statement, never from `COMMIT`.
+    It is isolated by halving (rev14d), so one unit's duplicate value never stalls the others: the
+    record transaction rolls back, and a second record transaction writes the units in groups, each
+    group under its own savepoint (`SAVEPOINT`, the same one update over the group's units, `RELEASE`:
+    3 statements pipelined in 1 round trip). A refused group is rolled back to its savepoint (1
+    statement, 1 round trip) and its two halves (in unit id order, the first half the larger) are tried
+    in turn, until a refused group is one unit: that unit is refused. A job of one unit needs no group
+    (its unit is the refused one). With r refused units among n, at most 2r times the ceiling of log2 n
+    groups, never a statement per unit (rule 17). The halving round does not count against
+    `RECORD_TRIES`, so a constraint refusal never reaches `ZN-J714`, the unknown path or a resend.
+    A refusal after a 2xx, of any of the three kinds, never runs `failed` (the call landed; `failed` is
+    for calls that did not, and running it would write a false outcome): the unit ends in the state
+    `answered`, never resent, with the refusal's code and a timeline line "answered, but the answer
+    could not be written". No sandbox call more. The recipe offers a "try again" on an `answered` unit
+    only for a call whose `dedupe` is `header` or `lookup`: the same `key` sends the same receiver key,
+    so a receiver that deduplicates answers again, or the lookup finds the landed call, instead of
+    acting twice; under `dedupe: "none"` a person checks with the receiver first. A refused write set
+    from `failed` itself ends the unit `failed` with that code, isolated by the same halving. Tests: two
+    units of one job whose answers set the same value of a unique `writes` field, and one whose answer
+    duplicates another record's value, after their 2xx: each refused unit ends `answered` with
+    `ZN-H416`, the others `done`, the receiver stub counts no request more, and no unit reaches
+    `ZN-J714`; the same with a check and a foreign key refusal. A row that no longer matches is a conflict:
+    the units that wrote commit, the conflicting ones are re-read (1 statement on a point reader, outside
+    any transaction), `reply` runs again for them (1 sandbox call), and a second record transaction writes
+    them, within `RECORD_TRIES` (3) rounds; then `ZN-J714`, the units stay `sending`, and the next claim
+    treats them as an unknown outcome. The write-back is the one writer a module's `immutable_when` lets
+    through (a posted invoice still receives its registration id), bound in the guard SQL, never a flag a
+    writer can pass: the exception holds only for that unit's record, only for the definition's `writes`
+    columns (the statement lists no other), and only while its `zn_call` row is `sending` with this record
+    transaction's claim token (an `EXISTS` on `zn_call` inside the same guard).
   - *Who it runs as.* By default the caller who queued it: `zn.call` is a caller-carrying kind, the user
-    reloaded when it runs (`ZN-J717` when they can no longer act), like mail. A definition may name a
+    reloaded when it runs (`ZN-J717` when they can no longer act), like mail. After the reload the
+    claim checks, in memory (0 statements), that the loaded role set, with the roles it implies, still
+    holds one of the call's `roles` (rev14d; the enqueue checked it, but a role may have been taken away
+    since): if not, every unit of the job ends `failed` with `ZN-J722`, nothing is sent and each record
+    gets a timeline line; the job is done, not buried, since nothing about it can change by retrying.
+    Tested (rule 19): a role removed from the user between queueing and the claim leaves the receiver
+    stub at 0 requests, for a call and for a compensation. A definition may name a
     `runAs` role instead, for a flow that must finish even when the user is deactivated meanwhile (a
     registration with a public authority). That needs a third shape of `zn.*` kind, because a framework
     kind runs as the framework only and a caller-carrying kind run as anything but a user is buried
@@ -911,21 +945,53 @@ only wake a worker sooner.
     host enqueues one (the module path refuses a role-carrying `zn.*` kind, as it refuses a
     caller-carrying one with `ZN-J716`; a code from `ZN-J722`-`J729`), and the worker refuses a row of
     that kind without a role or with a role the registry does not hold (buried, the same range). It
-    runs on `Ctx::role_run` with `Caller::role`, like a schedule page, with one difference: a schedule
+    runs as `Caller::role` on its own `Ctx` constructor (below), like a schedule page on `Ctx::role_run`,
+    with one difference: a schedule
     page passes every company of the tenant, while `zn.call_as` passes the **queuing caller's company
     set**, so the role never reaches a company the user could not. Where it is carried (rev14c): the
     job row holds only the user's id, a `for_user` column beside `run_as_role` (set by the host, null
     for every other kind), never the set itself, which has no size bound (section 7.1 "No cap on a
-    user's companies"; rule 18, data never capped). The role's context is a new
-    `Ctx::role_run_for(tenant, user, today)`: `$ctx user` stays null (no user acts), and `$ctx companies`
-    always compiles to the membership `EXISTS` on that user's company links, the form a caller above
-    `ZN_COMPANIES_INLINE` already gets, one primary-key probe per row, composed into the claim's select
-    (no statement more, the same text for 1 company and 100,000). So the set is the user's links as
-    they are at the claim: a company removed from the user since queueing is out at once (the safe
-    side), and the job row stays a fixed size. Deactivating a user removes no link; a user deleted
-    meanwhile has none, so the role reads nothing, the hash differs and the unit ends `failed` with
-    nothing sent. Tests: a user with 5,001 companies queues a `runAs` call and it is sent; a company
-    removed after queueing ends a unit on that company's record `failed` "gone". No user, so no reload and
+    user's companies"; rule 18, data never capped). The column comes with the framework migration
+    `jobs-0003-call-user` (zn-jobs, section 5; rev14d): `ADD COLUMN for_user bigint`, nullable with no
+    default (R0, metadata only), and `CHECK (for_user IS NULL OR run_as_role IS NOT NULL)` added `NOT
+    VALID` (R0) and then validated (R1, a scan that blocks no writer; every existing row is null), so
+    a `for_user` without a role can never be stored. No foreign key: the principal model is a module's
+    table (as for `zn_credential`), and a user gone meanwhile is the claim's case below. Tests: the
+    plan's ops and risk levels, a row with `for_user` and no `run_as_role` refused (`23514`), and the
+    upgrade test from the previous release with data (a second run changes nothing). The role's
+    context is a new third constructor,
+    `Ctx::role_run_for(tenant, for_user, today)` (section 7.1 "The caller"), and it is sealed like the
+    other two:
+    - `$ctx user` stays null (no user acts; a condition on it matches nothing, as in every role run).
+      The user's id sits in a separate private field, `for_user`, read by the compiler only for the
+      company links, so no rule can mistake the role run for that user. `Ctx::companies_linked` is
+      true whenever `for_user` is set, and the membership `EXISTS` keys on `for_user` then (on
+      `user` otherwise, as today), so the role run never needs `user` to be set.
+    - `$ctx companies` always compiles to that membership `EXISTS` on the user's company links, the
+      form a caller above `ZN_COMPANIES_INLINE` already gets, one primary-key probe per row, composed
+      into the claim's select (no statement more, the same text for 1 company and 100,000). The array
+      is empty for this constructor and nothing reads it: every compile of `$ctx companies` takes the
+      linked form (tested). A registry with no principal, so no company link table, fails closed: the
+      compiler refuses `$ctx companies` for such a context, never binds an empty array, and the units
+      end `failed` with `ZN-J723`, nothing sent.
+    - `$ctx company`: there is none. A role run works in no company of its own, and the user's current
+      company at queueing would need a second column and a membership check in every expression that
+      names it to keep the rule that the current company is one of the companies, or a read at the
+      claim that changes its budget. So a condition on `$ctx company` fails closed for this context:
+      `=` and `in` compile to false, and so do `!=` and `not_in` (never true, the two-valued shape of a
+      null user). A row a rule grants only through `$ctx company` is unreadable to the role, so the
+      unit ends `failed` "gone" or "changed" with nothing sent, never a wider read. `zn check` warns
+      when a `runAs` role's record rules on a model the call's paths cross name `$ctx company`
+      (`ZN-E314`), since such a call can only fail.
+    So the set is the user's links as they are at the claim: a company removed from the user since
+    queueing is out at once (the safe side), and the job row stays a fixed size. Deactivating a user
+    removes no link. A user deleted meanwhile has no links: where the model's record rules need a
+    company, the role reads no row and the unit ends `failed` "gone", nothing sent; on a model with no
+    company rule the role still reads the record, the pinned values match, and the call is sent, as
+    `runAs` intends for a user who left. Tests: a user with 5,001 companies queues a `runAs` call and
+    it is sent; a company removed after queueing ends a unit on that company's record `failed` "gone";
+    a rule naming `$ctx company` makes the role run read nothing; a registry without a principal
+    gives `ZN-J723`. No user, so no reload and
     no `ZN-J717`; `created_by` and `updated_by` stay null, and the role's record rules still apply. Whose
     name the write-back carries: the `zn_call` row keeps `queued_by` (the user whose action queued it) and
     `run_as` (the role, or null for the caller), the timeline line says "<call label> by <role> for <user>"
@@ -954,7 +1020,7 @@ only wake a worker sooner.
     server's host check refuses such an op the same way, whatever the SDK did. `zn check` cannot see
     each call site, so the check is at run time, tested on all three. With `dedupe: "none"` the key
     stays optional: nothing is resent, and the hashed fallback only names the unit in `zn_call`.
-  - *Outcomes.* 2xx: `reply`, unit done (`landed` when its write-back is refused, *Write-back*). A 3xx is
+  - *Outcomes.* 2xx: `reply`, unit done (`answered` when its write-back is refused, *Write-back*). A 3xx is
     followed by egress by hand under its redirect rules (section 7.2), the credential never across origins;
     a redirect egress refuses (`ZN-G826`) is permanent. 4xx other than 408, 409, 425 and 429: permanent,
     `failed`, no retry. 429, or 503 with `Retry-After`: wait clamped to 1 s to 1 h, no attempt spent. Egress
@@ -963,7 +1029,8 @@ only wake a worker sooner.
     transient, the unit retries with the queue's backoff (full jitter below 30 s doubling to 1 h, 5
     attempts), the same receiver key. A request refused because its secret is not bound to the destination's
     origin (a code of `ZN-G870`-`G879`, nothing sent): permanent, `failed`. An answer body above
-    `ZN_CALL_MAX_BODY`: the receiver answered, so the call landed: `failed` with the code, never resent.
+    `ZN_CALL_MAX_BODY`: the receiver answered, so the call landed: `answered` with the code (rev14d),
+    neither `reply` nor `failed` runs, never resent.
     Changed or gone at the claim (*Pinned values*): permanent, `failed`, nothing sent. Attempts or
     `expires_s` used up: `failed`. Every ended unit puts a line on the record's timeline.
   - *Unknown outcome.* A timeout or a lost connection after the body was sent, and **every unit a claim
@@ -995,10 +1062,10 @@ only wake a worker sooner.
   - *State the user sees.* The module owns the business state (`registration: pending`), so the record
     shows it in its own words. The framework keeps one row per unit in a tenant table, `zn_call`
     (tenant-led keys, composite foreign keys, FORCE RLS): the call id, the job id, the model and record
-    id, `state` (`queued | sending | done | landed | failed | unknown`), the claim token and `claim_until`,
-    `queued_by` and `run_as`, the pinned values' hash, the last error code and the receiver key's hash;
-    never a body, header, value or answer text, and no attempts or next try (the job's). Finished rows
-    move out like `zn_job_log`. One line on the record's timeline when a unit ends.
+    id, `state` (`queued | sending | done | answered | failed | unknown`), the claim token and
+    `claim_until`, `queued_by` and `run_as`, the pinned values' hash, the last error code and the receiver
+    key's hash; never a body, header, value or answer text, and no attempts or next try (the job's).
+    Finished rows move out like `zn_job_log`. One line on the record's timeline when a unit ends.
   - *Gates* (before the first caller). **G1**, a runtime guard, always on: `zn-obs` counts the open
     transactions in its task-local context, `zn-sql`'s `Tx` raises the count when it opens and lowers it
     on commit, rollback and drop, and `Egress::send` and `connect_checked_for` refuse before resolving
@@ -1049,13 +1116,26 @@ only wake a worker sooner.
       in 6 with a compensating enqueue); plus the write path's own statements for those fields (its scope
       check and any recompute, as for any update of them; the budget test fixes them for the example
       models). On waves: one wave, 1 round trip. A conflict adds, per round, 1 read statement in 1 round
-      trip, 1 sandbox call and one more record transaction of the same count.
+      trip, 1 sandbox call and one more record transaction of the same count. The happy path takes no
+      savepoint, so these counts are unchanged by the halving (rev14d). A constraint refusal
+      (*Write-back*) replaces the record with: the first transaction up to its refused update and its
+      ROLLBACK (BEGIN 2 statements in 1 round trip, the update 1 in 1, ROLLBACK 1 in 1: 4 in 3), then
+      the halving transaction: BEGIN (2 in 1), g groups of 3 statements in 1 round trip each, 1
+      statement in 1 round trip more for each of the f refused groups, then the `zn_call` state
+      update, the timeline insert, the job's completion and COMMIT (4 in 4): 6 + 3g + f statements in
+      5 + g + f round trips, plus the write path's own statements for each group's update. Exactly:
+      one unit refused in a job of 1 needs no group, so the record is 10 statements in 8 round trips;
+      the last unit by id refused in a job of 100 visits 12 groups of which 6 are refused (halves 50,
+      25, 12, 6, 3, then 1), so 4 in 3 plus 48 in 23, 52 statements in 26 round trips.
     - Per job, a visit that leases it (10 statements in 8 round trips, section 2.3 "Effect jobs"),
       the claim step and the record, exactly: `zn.call` 23 statements in 19 round trips, `zn.call_as`
       22 in 18; with `writes: []` 22 in 18 and 21 in 17; 1 statement and 1 round trip more with a
-      compensating enqueue; plus the write path's own statements above.
-    - The `zn.call` and `zn.call_as` budget tests prove these counts for 1 and 100 units, beside the
-      G2 assertion.
+      compensating enqueue; plus the write path's own statements above. With a constraint refusal:
+      one unit of 1, `zn.call` 26 statements in 21 round trips and `zn.call_as` 25 in 20; the last of
+      100, `zn.call` 68 in 39 and `zn.call_as` 67 in 38. The claim's role check (`ZN-J722`) is in
+      memory, 0 statements; a bury of a call job adds 2 statements on that path only.
+    - The `zn.call` and `zn.call_as` budget tests prove these counts for 1 and 100 units, the two
+      refusal cases above included, beside the G2 assertion.
   - *Credentials.* `auth` names a tenant secret, and **a tenant secret is bound to the origins it may be
     sent to**, set with the secret by a person holding the right to manage secrets; storing a secret or
     changing its origins is an admin action and leaves an audit record (rule 19). Egress attaches it
@@ -1073,7 +1153,9 @@ only wake a worker sooner.
     11). `ctx.after.job` (`ZN-M053`) stays separate; calls do not need it.
   - *Build order.* (1) this contract, alone; (2) one `Egress` in the server from `ZN_EGRESS_*` settings,
     with the shares wired; (3) gates G1 and G3; (4) the `zn.call` and `zn.call_as` kinds and the
-    `zn_call` table, with the budget test for 1 and 100 units, G2, the unknown-outcome tests and
+    `zn_call` table, the `for_user` column (framework migration `jobs-0003-call-user`, *Who it runs as*) and
+    `Ctx::role_run_for`, the claim's role check, the halving write-back and the call kinds' bury step,
+    with the budget test for 1 and 100 units, G2, the unknown-outcome tests and
     `Finish::Retry(floor)`; (5) the server applies the `call` op with its host checks, the pinned
     values and the write-back guard, after C4d so the enqueue rides in the action's wave; (6) `auth`
     once secrets, with their origin binding, land.
@@ -1081,10 +1163,13 @@ only wake a worker sooner.
     calls in egress, `ZN-E310`-`E319` for `zn check` (assigned: `ZN-E310` `runAs` on a call that is not
     `ai: "never"`; `ZN-E311` a `reads` or `to` path ending in or crossing a compute logic runs on read;
     `ZN-E312` a `writes` field a role of the call, or its `runAs` role, may not update; `ZN-E313` a
-    compensation with another model or `runAs`, or paths crossing a model its parent's do not),
+    compensation with another model or `runAs`, or paths crossing a model its parent's do not;
+    `ZN-E314`, a warning, a `runAs` role's record rules naming `$ctx company`),
     `ZN-M140`-`M144` for the SDK (assigned: `ZN-M140` no `key` on a call whose `dedupe` is `header` or
-    `lookup`), `ZN-J722`-`J729` for `zn.call` and the role-carrying
-    kinds; each builder's brief assigns the rest from these.
+    `lookup`), `ZN-J722`-`J729` for `zn.call` and the role-carrying kinds (assigned: `ZN-J722` the
+    reloaded user no longer holds one of the call's roles at the claim; `ZN-J723` a `zn.call_as` run
+    whose registry has no principal, so no company links); each builder's brief assigns the rest from
+    these.
   - *Section 12 concepts.* Message queue (two effect kinds on the existing queue), saga pattern (reserve
     then confirm, compensation by another call, each step idempotent, state in Postgres), idempotency key
     (queue key and receiver key, `dedupe`, one body per key through the pinned values), circuit breaker
@@ -2181,7 +2266,9 @@ only wake a worker sooner.
       crossing a model the parent's do not (`ZN-E313`, assigned now), and a cycle in the graph of
       definitions' `calls` (A queues B and B queues A, or A itself): refused, so compensations end; with the
       graph acyclic, a chain is as long as the module's definitions at most, and no depth setting is needed.
-      One warning: `dedupe: "none"` on a call that is not a `GET`.
+      Two warnings: `dedupe: "none"` on a call that is not a `GET`, and a `runAs` role whose record
+      rules on a model the call's paths cross name `$ctx company` (`ZN-E314`, assigned now: a role run
+      has no current company, so such rows are never readable and the call can only fail).
     - Recipe for module authors, "Calling another service". Your logic never talks to the network.
       Declare a call, list it in the action's `calls`, queue it with `ctx.after.call`. Give the record a
       state field for where the call is and name it in the call's `waiting`. The call sends the values
@@ -2192,7 +2279,11 @@ only wake a worker sooner.
       reservations. Always pass a stable key (required with `dedupe` `header` or `lookup`), take a new
       one when the values changed, and choose `dedupe` honestly. Read stored fields, stored computes and
       formulas only (a compute logic runs on read cannot be pinned, `ZN-E311`), and give the call's
-      roles, or its `runAs` role, the right to update every field it writes (`ZN-E312`). Two worked
+      roles, or its `runAs` role, the right to update every field it writes (`ZN-E312`). A compensation
+      that must finish even if the user leaves (a void that releases money) uses `runAs`, and so does
+      its parent (`ZN-E313`): a caller-run compensation is buried with `ZN-J717` once its user is
+      deactivated. Offer a "try again" on an `answered` unit (the answer could not be written) only
+      for a call whose `dedupe` is `header` or `lookup`, so a resend cannot act twice. Two worked
       examples, in short form:
       - *Registering an invoice on posting* (fire after commit). An `invoicing` module must register a
         posted invoice with a public registration service, which answers a registration id. Fields on
@@ -2239,7 +2330,13 @@ only wake a worker sooner.
         the click). Amounts cross as decimal strings, never floats. A schedule
         `release_stale_authorizations` every 5 minutes moves `authorizing` orders whose `reserved_until`
         passed to `expired`; a late approval sees `expired` in `reply` and queues `sales:void_payment`
-        (listed in the authorise call's `calls`; the void lists none, so the graph has no cycle). The
+        (listed in the authorise call's `calls`; the void lists none, so the graph has no cycle). Both
+        calls declare `runAs: PaymentAgent` (so `ai: "never"`, like the actions that queue them;
+        rev14d): the void must run even when the user who clicked is deactivated a minute later (a
+        caller-run void would be buried with `ZN-J717` and the money would stay reserved), and
+        `ZN-E313` makes the authorise call use the same role; `PaymentAgent` may update the payment
+        fields both calls write (`ZN-E312`), and the clicking user must be able to read the order (the
+        `runAs` host check). The
         action `ship` has `when: payment = authorized and amount_total = payment_amount`, so an order
         changed after the authorisation needs a new one; capturing later is a plain fire-after-commit
         call that reads `payment_amount`. No lock is held at any point between the click and the answer.
@@ -2875,14 +2972,19 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   Nothing else may construct a `Ctx` for a caller. A principal always has a user; `Ctx.user` is
   `Option<i64>` because a run as a role (a schedule) has none, and then `$ctx user` matches nothing
   (filter semantics in section 4). `Ctx` is sealed: its fields are private to zn-engine, read through
-  accessors, and it has exactly two constructors, both failing closed with `None`:
+  accessors, and it has exactly three constructors, each failing closed:
   `Ctx::for_user(tenant, user, company, companies, today, utc_offset_minutes)` (the server's caller,
-  from the principal; `None` when `company` is not in `companies`, which also refuses an empty list)
-  and `Ctx::role_run(tenant, companies, today)` (zn-jobs; no user, the companies sorted and
+  from the principal; `None` when `company` is not in `companies`, which also refuses an empty list),
+  `Ctx::role_run(tenant, companies, today)` (zn-jobs; no user, the companies sorted and
   deduplicated with the lowest as the current one, `today` and the offset in UTC; `None` for an empty
-  list). A server caller whose `Ctx` cannot be built is not signed in (`ZN-H401`, logged). Reason: a
-  stand-in or stray company would let `!=` and `not_in` on `$ctx company` reach other companies' rows,
-  as a stand-in user would on `$ctx user`; a struct literal could skip either check.
+  list), and, planned with D3 (section 2.3 "External calls in a business flow", *Who it runs as*),
+  `Ctx::role_run_for(tenant, for_user, today)` for `zn.call_as`: no user and no current company (a
+  condition on `$ctx user` or `$ctx company` matches nothing), `$ctx companies` always the membership
+  `EXISTS` on `for_user`'s company links, refused at compile time when the registry has no principal
+  (`ZN-J723`), never an empty array. A server caller whose `Ctx` cannot be built is not signed in
+  (`ZN-H401`, logged). Reason: a stand-in or stray company would let `!=` and `not_in` on `$ctx company`
+  reach other companies' rows, as a stand-in user would on `$ctx user`; a struct literal could skip either
+  check.
 - **Users and roles are business data in module `base`** (`base:user`, `base:role`, user-role links).
   `zn_auth::PrincipalSource` is the seam: given (tenant, user id) it returns the role ids, companies,
   current company and time zone. The server implements it from the principal declaration below, never from
