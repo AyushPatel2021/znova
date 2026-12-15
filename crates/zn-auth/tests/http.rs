@@ -389,7 +389,7 @@ async fn body_limits_and_missing_client_address() -> Result {
 /// Unknown session tokens (SEC-2): refused `401 ZN-A502` exactly as before, the body and the
 /// cleared cookie unchanged whether the refusal came from the database or from memory; once the
 /// network's allowance of lookups finding no session is spent, `429 ZN-A533` with `Retry-After`,
-/// the cookie kept (nothing says it is dead), and the same for a sign-out of an unknown token.
+/// the cookie kept on a request (nothing says it is dead) and cleared on a sign-out.
 #[tokio::test]
 async fn unknown_tokens_answer_as_before_then_say_when_to_retry() -> Result {
     let t = database().await?;
@@ -431,7 +431,7 @@ async fn unknown_tokens_answer_as_before_then_say_when_to_retry() -> Result {
             true
         )
     );
-    assert_eq!(a.cache_stats().unknown_hits, 1);
+    assert_eq!(a.cache_stats().unknown.hits, 1);
     // The second unknown token spends the allowance of two; the third is refused before any read.
     let (status, _, _) = call("GET", "/api/ping")
         .cookie(&"1".repeat(43))
@@ -453,7 +453,8 @@ async fn unknown_tokens_answer_as_before_then_say_when_to_retry() -> Result {
         .and_then(|v| v.parse::<u64>().ok());
     assert!(wait.is_some_and(|s| s >= 1), "{wait:?}");
     assert!(response.headers().get(SET_COOKIE).is_none(), "cookie kept");
-    let (status, _, body) = call("POST", "/auth/logout")
+    // A sign-out refused alike still drops the cookie the browser asked to drop.
+    let (status, response, body) = call("POST", "/auth/logout")
         .cookie(&"3".repeat(43))
         .send(&app)
         .await?;
@@ -461,6 +462,13 @@ async fn unknown_tokens_answer_as_before_then_say_when_to_retry() -> Result {
         (status, body["code"].as_str()),
         (StatusCode::TOO_MANY_REQUESTS, Some("ZN-A533"))
     );
+    let cleared = response
+        .headers()
+        .get(SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|c| c.contains("Max-Age=0"));
+    assert!(cleared, "the sign-out's cookie is cleared");
+    assert!(response.headers().get(RETRY_AFTER).is_some());
     // A token found unknown moments ago still answers 401 from memory, and a malformed one never
     // reaches the allowance.
     let (status, _, _) = call("GET", "/api/ping").cookie(&dead).send(&app).await?;
@@ -469,10 +477,21 @@ async fn unknown_tokens_answer_as_before_then_say_when_to_retry() -> Result {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let s = a.lookup_stats();
     assert_eq!((s.spent, s.refused), (2, 2));
-    // A request without a client address counts against its own network.
-    let mut no_ip = call("GET", "/api/ping").cookie(&"4".repeat(43));
-    no_ip.client_ip = false;
-    let (status, _, _) = no_ip.send(&app).await?;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // A session cookie without a client address is a wiring fault on every route, like a sign-in
+    // (never a shared bucket); without a cookie nothing needs the address.
+    for (method, uri) in [("GET", "/api/ping"), ("POST", "/auth/logout")] {
+        let mut no_ip = call(method, uri).cookie(&"4".repeat(43));
+        no_ip.client_ip = false;
+        let (status, _, body) = no_ip.send(&app).await?;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some("ZN-A511")),
+            "{uri}"
+        );
+        let mut bare = call(method, uri);
+        bare.client_ip = false;
+        let (status, _, _) = bare.send(&app).await?;
+        assert_ne!(status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
+    }
     Ok(())
 }

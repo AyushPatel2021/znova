@@ -623,6 +623,16 @@ const UNKNOWN_EVENTS: Family = Family {
     help: "Unknown session tokens, by event (hit: a request refused from memory; stored; discarded: \
            the tenant forgot something or issued a token meanwhile; refused: no room; evicted).",
 };
+const LIVE_HELD: Family = Family {
+    name: "zn_auth_live_held",
+    help: "Session tokens a read found live, which skip their client network's lookup allowance, \
+           held now, by unit (entries, bytes).",
+};
+const LIVE_EVENTS: Family = Family {
+    name: "zn_auth_live_total",
+    help: "Live session tokens, by event (hit: a lookup that skipped the allowance; stored; \
+           discarded: the tenant forgot something meanwhile; refused: no room; evicted).",
+};
 const LOOKUPS_HELD: Family = Family {
     name: "zn_auth_lookup_networks",
     help: "Client networks with a bucket of session lookups that find no session, now.",
@@ -663,18 +673,8 @@ impl<S: zn_auth::PrincipalSource> Source for Signin<S> {
             out.counter(CACHE_EVENTS, &[("event", event)], n as f64);
         }
         fair_samples(out, "password_hash", &self.0.hash_stats());
-        for (unit, n) in [("entries", c.unknown_entries), ("bytes", c.unknown_bytes)] {
-            out.gauge(UNKNOWN_HELD, &[("unit", unit)], n as f64);
-        }
-        for (event, n) in [
-            ("hit", c.unknown_hits),
-            ("stored", c.unknown_stored),
-            ("discarded", c.unknown_discarded),
-            ("refused", c.unknown_refused),
-            ("evicted", c.unknown_evicted),
-        ] {
-            out.counter(UNKNOWN_EVENTS, &[("event", event)], n as f64);
-        }
+        mark_samples(out, UNKNOWN_HELD, UNKNOWN_EVENTS, &c.unknown);
+        mark_samples(out, LIVE_HELD, LIVE_EVENTS, &c.live);
         let l: zn_auth::LookupStats = self.0.lookup_stats();
         out.gauge(LOOKUPS_HELD, &[], l.networks as f64);
         for (outcome, n) in [
@@ -860,6 +860,24 @@ impl Source for Undercounted {
     #[allow(clippy::cast_precision_loss)]
     fn collect(&self, out: &mut Collect<'_>) {
         out.counter(UNDERCOUNTED, &[], crate::records::undercounted() as f64);
+    }
+}
+
+/// One kind of token mark's samples (`zn_auth::CacheStats::unknown` or `live`).
+// Exact below 2^53.
+#[allow(clippy::cast_precision_loss)]
+fn mark_samples(out: &mut Collect<'_>, held: Family, events: Family, m: &zn_auth::MarkStats) {
+    for (unit, n) in [("entries", m.entries), ("bytes", m.bytes)] {
+        out.gauge(held, &[("unit", unit)], n as f64);
+    }
+    for (event, n) in [
+        ("hit", m.hits),
+        ("stored", m.stored),
+        ("discarded", m.discarded),
+        ("refused", m.refused),
+        ("evicted", m.evicted),
+    ] {
+        out.counter(events, &[("event", event)], n as f64);
     }
 }
 

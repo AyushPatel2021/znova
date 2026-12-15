@@ -148,7 +148,12 @@ pub struct Config {
     /// what the budget holds), their budget in all and their count per tenant;
     /// `ZN_AUTH_UNKNOWN_PER_MINUTE` (60, 1 to 60,000), the session lookups finding no session one
     /// client network may send per minute (an IPv4 /24 and an IPv6 /48 16 times that, an IPv6 /56
-    /// 4 times), then `429 ZN-A533`.
+    /// 4 times), then `429 ZN-A533`; `ZN_AUTH_UNKNOWN_NETWORKS` (100,000, 4 to 1,000,000), the
+    /// networks with a bucket. Live session tokens skip that allowance: `ZN_AUTH_LIVE_TTL_MS`
+    /// (28,800,000, the idle timeout; 0 to 604,800,000, seven days; zero marks none), how long a
+    /// token a read found live skips it; `ZN_AUTH_LIVE_BYTES` (16 MiB, 64 KiB to 1 GiB) and
+    /// `ZN_AUTH_LIVE_TENANT_ENTRIES` (16,384 or what the budget holds if smaller), their budget
+    /// in all and their count per tenant.
     pub auth: AuthConfig,
     /// Module logic (`zn_runtime::PoolConfig`, defaults elsewhere): `ZN_LOGIC_QUEUE_PER_TENANT`
     /// (256, 1 to the thread queue of 1,024), the calls of one tenant waiting per engine thread
@@ -683,10 +688,14 @@ fn auth_settings(
         hash_per_tenant,
         touch_percent,
         me_companies: reads.companies_inline,
-        unknown_cache_ttl: unknown.ttl,
-        unknown_cache_bytes: unknown.bytes,
-        unknown_cache_tenant_capacity: unknown.tenant_entries,
+        unknown_cache_ttl: unknown.unknown.ttl,
+        unknown_cache_bytes: unknown.unknown.bytes,
+        unknown_cache_tenant_capacity: unknown.unknown.tenant_entries,
         unknown_per_network: unknown.per_network,
+        unknown_networks: unknown.networks,
+        live_cache_ttl: unknown.live.ttl,
+        live_cache_bytes: unknown.live.bytes,
+        live_cache_tenant_capacity: unknown.live.tenant_entries,
         ..d
     })
 }
@@ -957,43 +966,89 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
     Ok(InstallPages { rows, lock })
 }
 
-/// The unknown-token settings of [`Config::auth`].
+/// The unknown- and live-token settings of [`Config::auth`].
 struct UnknownTokens {
+    unknown: Marks,
+    per_network: zn_auth::Rate,
+    networks: usize,
+    live: Marks,
+}
+
+/// One kind of token mark: its TTL, its byte budget and its count per tenant.
+struct Marks {
     ttl: Duration,
     bytes: usize,
     tenant_entries: usize,
-    per_network: zn_auth::Rate,
 }
 
-/// `ZN_AUTH_UNKNOWN_TTL_MS`, `ZN_AUTH_UNKNOWN_BYTES`, `ZN_AUTH_UNKNOWN_TENANT_ENTRIES` and
-/// `ZN_AUTH_UNKNOWN_PER_MINUTE` over the defaults `d` ([`Config::auth`]).
-fn unknown_tokens(
-    get: &impl Fn(&str) -> Option<String>,
-    d: &AuthConfig,
-) -> Result<UnknownTokens, ConfigError> {
-    let ttl_max = u64::try_from(zn_auth::UNKNOWN_CACHE_TTL_MAX.as_millis()).unwrap_or(u64::MAX);
-    let default_ttl = u64::try_from(d.unknown_cache_ttl.as_millis()).unwrap_or(u64::MAX);
-    let ttl = number(get, "ZN_AUTH_UNKNOWN_TTL_MS", default_ttl, 0, ttl_max)?;
+/// The names of one kind's settings and their defaults.
+struct MarkVars {
+    ttl: &'static str,
+    ttl_default: Duration,
+    ttl_max: Duration,
+    bytes: &'static str,
+    bytes_default: usize,
+    entries: &'static str,
+    entries_default: usize,
+}
+
+/// A TTL in milliseconds (0 to `max`), a byte budget (64 KiB to 1 GiB) and a count per tenant (1
+/// to what the budget holds, by default the smaller of `entries_default` and that).
+fn marks(get: &impl Fn(&str) -> Option<String>, v: &MarkVars) -> Result<Marks, ConfigError> {
+    let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let ttl = number(get, v.ttl, millis(v.ttl_default), 0, millis(v.ttl_max))?;
     let bytes = usize_of(
-        number(
-            get,
-            "ZN_AUTH_UNKNOWN_BYTES",
-            wide(d.unknown_cache_bytes),
-            1 << 16,
-            1 << 30,
-        )?,
-        "ZN_AUTH_UNKNOWN_BYTES",
+        number(get, v.bytes, wide(v.bytes_default), 1 << 16, 1 << 30)?,
+        v.bytes,
     )?;
     let held = bytes / zn_auth::UNKNOWN_ENTRY_BYTES;
     let tenant_entries = usize_of(
         number(
             get,
-            "ZN_AUTH_UNKNOWN_TENANT_ENTRIES",
-            wide(d.unknown_cache_tenant_capacity.min(held)),
+            v.entries,
+            wide(v.entries_default.min(held)),
             1,
             wide(held),
         )?,
-        "ZN_AUTH_UNKNOWN_TENANT_ENTRIES",
+        v.entries,
+    )?;
+    Ok(Marks {
+        ttl: Duration::from_millis(ttl),
+        bytes,
+        tenant_entries,
+    })
+}
+
+/// `ZN_AUTH_UNKNOWN_TTL_MS`, `ZN_AUTH_UNKNOWN_BYTES`, `ZN_AUTH_UNKNOWN_TENANT_ENTRIES`,
+/// `ZN_AUTH_UNKNOWN_PER_MINUTE`, `ZN_AUTH_UNKNOWN_NETWORKS`, `ZN_AUTH_LIVE_TTL_MS`,
+/// `ZN_AUTH_LIVE_BYTES` and `ZN_AUTH_LIVE_TENANT_ENTRIES` over the defaults `d` ([`Config::auth`]).
+fn unknown_tokens(
+    get: &impl Fn(&str) -> Option<String>,
+    d: &AuthConfig,
+) -> Result<UnknownTokens, ConfigError> {
+    let unknown = marks(
+        get,
+        &MarkVars {
+            ttl: "ZN_AUTH_UNKNOWN_TTL_MS",
+            ttl_default: d.unknown_cache_ttl,
+            ttl_max: zn_auth::UNKNOWN_CACHE_TTL_MAX,
+            bytes: "ZN_AUTH_UNKNOWN_BYTES",
+            bytes_default: d.unknown_cache_bytes,
+            entries: "ZN_AUTH_UNKNOWN_TENANT_ENTRIES",
+            entries_default: d.unknown_cache_tenant_capacity,
+        },
+    )?;
+    let live = marks(
+        get,
+        &MarkVars {
+            ttl: "ZN_AUTH_LIVE_TTL_MS",
+            ttl_default: d.live_cache_ttl,
+            ttl_max: zn_auth::LIVE_CACHE_TTL_MAX,
+            bytes: "ZN_AUTH_LIVE_BYTES",
+            bytes_default: d.live_cache_bytes,
+            entries: "ZN_AUTH_LIVE_TENANT_ENTRIES",
+            entries_default: d.live_cache_tenant_capacity,
+        },
     )?;
     let per_minute = u32::try_from(number(
         get,
@@ -1003,14 +1058,24 @@ fn unknown_tokens(
         60_000,
     )?)
     .map_err(|_| err("ZN_AUTH_UNKNOWN_PER_MINUTE", "too large"))?;
+    let networks = usize_of(
+        number(
+            get,
+            "ZN_AUTH_UNKNOWN_NETWORKS",
+            wide(d.unknown_networks),
+            4,
+            1_000_000,
+        )?,
+        "ZN_AUTH_UNKNOWN_NETWORKS",
+    )?;
     Ok(UnknownTokens {
-        ttl: Duration::from_millis(ttl),
-        bytes,
-        tenant_entries,
+        unknown,
         per_network: zn_auth::Rate {
             burst: per_minute,
             per: Duration::from_mins(1),
         },
+        networks,
+        live,
     })
 }
 
@@ -1975,6 +2040,70 @@ mod tests {
             ("ZN_AUTH_UNKNOWN_PER_MINUTE", "0"),
             ("ZN_AUTH_UNKNOWN_PER_MINUTE", "60001"),
             ("ZN_AUTH_UNKNOWN_TTL_MS", "x"),
+        ] {
+            let got = read(&[(var, value)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={value}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_token_and_network_settings_are_read_at_their_limits() {
+        let read = |vars: &[(&str, &str)]| {
+            with(vars).map_err(|e| e.to_string()).map(|c| {
+                assert_eq!(c.auth.validate(), Ok(()), "{vars:?}");
+                (
+                    c.auth.live_cache_ttl,
+                    c.auth.live_cache_bytes,
+                    c.auth.live_cache_tenant_capacity,
+                    c.auth.unknown_networks,
+                )
+            })
+        };
+        assert_eq!(
+            read(&[]),
+            Ok((Duration::from_hours(8), 16 << 20, 16_384, 100_000))
+        );
+        let least = (1 << 16) / zn_auth::UNKNOWN_ENTRY_BYTES;
+        assert_eq!(
+            read(&[
+                ("ZN_AUTH_LIVE_TTL_MS", "0"),
+                ("ZN_AUTH_LIVE_BYTES", "65536"),
+                ("ZN_AUTH_UNKNOWN_NETWORKS", "4"),
+            ]),
+            Ok((Duration::ZERO, 1 << 16, least, 4))
+        );
+        assert_eq!(
+            read(&[("ZN_AUTH_LIVE_TENANT_ENTRIES", "1")]).map(|r| r.2),
+            Ok(1)
+        );
+        let most = ((1 << 30) / zn_auth::UNKNOWN_ENTRY_BYTES).to_string();
+        assert_eq!(
+            read(&[
+                ("ZN_AUTH_LIVE_TTL_MS", "604800000"),
+                ("ZN_AUTH_LIVE_BYTES", "1073741824"),
+                ("ZN_AUTH_LIVE_TENANT_ENTRIES", most.as_str()),
+                ("ZN_AUTH_UNKNOWN_NETWORKS", "1000000"),
+            ]),
+            Ok((
+                Duration::from_hours(7 * 24),
+                1 << 30,
+                (1 << 30) / zn_auth::UNKNOWN_ENTRY_BYTES,
+                1_000_000
+            ))
+        );
+        let over = ((16 << 20) / zn_auth::UNKNOWN_ENTRY_BYTES + 1).to_string();
+        for (var, value) in [
+            ("ZN_AUTH_LIVE_TTL_MS", "604800001"),
+            ("ZN_AUTH_LIVE_BYTES", "65535"),
+            ("ZN_AUTH_LIVE_BYTES", "1073741825"),
+            ("ZN_AUTH_LIVE_TENANT_ENTRIES", "0"),
+            ("ZN_AUTH_LIVE_TENANT_ENTRIES", over.as_str()),
+            ("ZN_AUTH_UNKNOWN_NETWORKS", "3"),
+            ("ZN_AUTH_UNKNOWN_NETWORKS", "1000001"),
         ] {
             let got = read(&[(var, value)]);
             assert!(

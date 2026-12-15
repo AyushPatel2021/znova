@@ -5,11 +5,15 @@
 
 mod common;
 
-use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
-use common::{ADDRESS, ELSEWHERE, PASSWORD, Result, T1, T2, auth, config, database};
-use zn_auth::{AuthConfig, AuthError, LookupStats, Rate};
+use common::{ADDRESS, ELSEWHERE, Fixture, PASSWORD, Result, T1, T2, auth, config, database};
+use tokio::sync::Notify;
+use zn_auth::{Auth, AuthConfig, AuthError, LookupStats, Principal, PrincipalSource, Rate};
+use zn_sql::query::TenantId;
+use zn_sql::{Db, DbError};
 
 const LOGIN: &str = "ada@example.org";
 
@@ -59,11 +63,7 @@ async fn random_tokens_send_at_most_the_networks_allowance() -> Result {
     let (answers, after) = zn_testkit::measure(async {
         let mut answers = Vec::new();
         for n in N..2 * N {
-            answers.push(
-                a.signed_from_at(T1, &random(n), Some(ADDRESS), at)
-                    .await
-                    .err(),
-            );
+            answers.push(a.signed_from_at(T1, &random(n), ADDRESS, at).await.err());
         }
         answers
     })
@@ -91,9 +91,7 @@ async fn random_tokens_send_at_most_the_networks_allowance() -> Result {
     );
     // Another network, and another tenant's request from it, are untouched.
     assert_eq!(
-        a.signed_from_at(T2, &random(0), Some(ELSEWHERE), at)
-            .await
-            .err(),
+        a.signed_from_at(T2, &random(0), ELSEWHERE, at).await.err(),
         Some(AuthError::NotSignedIn)
     );
     Ok(())
@@ -110,7 +108,7 @@ async fn a_repeated_unknown_token_costs_one_read() -> Result {
     let (answers, sent) = zn_testkit::measure(async {
         let mut answers = Vec::new();
         for _ in 0..50 {
-            answers.push(a.signed_from_at(T1, &dead, Some(ADDRESS), at).await.err());
+            answers.push(a.signed_from_at(T1, &dead, ADDRESS, at).await.err());
         }
         answers
     })
@@ -119,7 +117,7 @@ async fn a_repeated_unknown_token_costs_one_read() -> Result {
     assert!(answers.iter().all(|e| *e == Some(AuthError::NotSignedIn)));
     assert_eq!(spent_and_refused(a.lookup_stats()), (1, 0));
     let s = a.cache_stats();
-    assert_eq!((s.unknown_stored, s.unknown_hits), (1, 49));
+    assert_eq!((s.unknown.stored, s.unknown.hits), (1, 49));
     // The other tenant never saw it.
     let (_, other) = zn_testkit::measure(a.authenticate(T2, &dead)).await;
     assert_eq!(other.statements, 1);
@@ -144,97 +142,201 @@ async fn a_repeated_unknown_token_costs_one_read() -> Result {
     Ok(())
 }
 
-/// Lookups that find a session give their token back: a network with live sessions is never
-/// limited by them, and cached sessions are served while the network is refused.
+/// Lookups that find a session give their token back, and a token found live lately skips the
+/// allowance: a network an outsider has refused still serves the live sessions read from it,
+/// whose principal entries expired, with no 429 (review MUST 1). Without the live marks such a
+/// session was refused like an unknown token.
 #[tokio::test]
-async fn live_sessions_never_spend_the_allowance() -> Result {
+async fn a_refused_network_still_serves_its_live_sessions() -> Result {
     let t = database().await?;
-    let at = SystemTime::now();
     // No principal cache: every request of the session reads the database.
-    let uncached = auth(
-        &t,
-        AuthConfig {
-            principal_cache_ttl: Duration::ZERO,
-            ..allowing(1)
-        },
-    )?;
-    uncached.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
-    let live = uncached.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
-    for _ in 0..20 {
-        let p = uncached
-            .signed_from_at(T1, &live.token, Some(ADDRESS), at)
-            .await?;
-        assert_eq!(p.principal.user, 7);
-    }
-    assert_eq!(spent_and_refused(uncached.lookup_stats()), (0, 0));
-    // One unknown token spends the allowance of one; the next lookup of any token not answered
-    // from memory is refused alike, live or not, so the refusal tells nothing about sessions.
+    let uncached = |live_ttl| AuthConfig {
+        principal_cache_ttl: Duration::ZERO,
+        live_cache_ttl: live_ttl,
+        ..allowing(1)
+    };
+    let a = auth(&t, uncached(AuthConfig::default().live_cache_ttl))?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let session = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    // After the sign-in: a mark serves from the instant it was made.
+    let at = SystemTime::now();
+    // The outsider behind the same address spends the allowance of one, then is refused.
     assert_eq!(
-        uncached
-            .signed_from_at(T1, &random(1), Some(ADDRESS), at)
-            .await
-            .err(),
+        a.signed_from_at(T1, &random(1), ADDRESS, at).await.err(),
         Some(AuthError::NotSignedIn)
     );
-    for token in [random(2), live.token.clone()] {
-        let refused = uncached.signed_from_at(T1, &token, Some(ADDRESS), at).await;
-        assert!(
-            refused.as_ref().is_err_and(|e| e.code() == "ZN-A533"),
-            "{refused:?}"
-        );
+    let refused = a.signed_from_at(T1, &random(2), ADDRESS, at).await;
+    assert!(refused.is_err_and(|e| e.code() == "ZN-A533"));
+    // The signed-in user, every request a cold read, is served: marked live at sign-in, then
+    // at each read.
+    for _ in 0..20 {
+        let (served, sent) =
+            zn_testkit::measure(a.signed_from_at(T1, &session.token, ADDRESS, at)).await;
+        assert_eq!((served?.principal.user, sent.statements), (7, 1));
     }
+    let s = a.lookup_stats();
+    assert_eq!((s.spent, s.refused), (1, 1), "the session spent nothing");
+    assert!(a.cache_stats().live.hits >= 20);
     // A token found unknown moments ago is still answered from memory, as before: 401.
     assert_eq!(
-        uncached
-            .signed_from_at(T1, &random(1), Some(ADDRESS), at)
-            .await
-            .err(),
+        a.signed_from_at(T1, &random(1), ADDRESS, at).await.err(),
         Some(AuthError::NotSignedIn)
     );
-    // In-process callers have no allowance to spend.
-    assert_eq!(uncached.authenticate(T1, &live.token).await?.user, 7);
-    // With the cache, a session read before the network was refused keeps being served.
-    let cached = auth(&t, allowing(1))?;
-    let session = cached.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
-    cached
-        .signed_from_at(T1, &session.token, Some(ADDRESS), at)
-        .await?;
-    let _ = cached
-        .signed_from_at(T1, &random(3), Some(ADDRESS), at)
-        .await;
-    assert_eq!(spent_and_refused(cached.lookup_stats()), (1, 0), "spent");
-    let (served, sent) =
-        zn_testkit::measure(cached.signed_from_at(T1, &session.token, Some(ADDRESS), at)).await;
+    // Revoked, the session stops skipping at once: its mark went with the user's forget, so on
+    // the refused network it now waits like any token never seen live.
+    assert!(a.revoke_sessions(T1, 7).await?);
+    let after = a.signed_from_at(T1, &session.token, ADDRESS, at).await;
+    assert!(after.is_err_and(|e| e.code() == "ZN-A533"));
     assert_eq!(
-        (served.map(|s| s.principal.user), sent.statements),
-        (Ok(7), 0)
+        a.authenticate(T1, &session.token).await.err(),
+        Some(AuthError::NotSignedIn)
     );
+    // With the live marks off, the same session is refused like an outsider (the old cost).
+    let off = auth(&t, uncached(Duration::ZERO))?;
+    let session = off.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    let _ = off.signed_from_at(T1, &random(3), ADDRESS, at).await;
+    let refused = off.signed_from_at(T1, &session.token, ADDRESS, at).await;
+    assert!(refused.is_err_and(|e| e.code() == "ZN-A533"));
+    // In-process callers have no allowance to spend.
+    assert_eq!(off.authenticate(T1, &session.token).await?.user, 7);
     Ok(())
 }
 
-/// Requests without a client address share one network of their own.
-#[tokio::test]
-async fn requests_without_an_address_share_one_allowance() -> Result {
-    let t = database().await?;
-    let at = SystemTime::now();
-    let a = auth(&t, allowing(2))?;
-    let none: Option<IpAddr> = None;
-    for n in 0..2 {
-        assert_eq!(
-            a.signed_from_at(T1, &random(n), none, at).await.err(),
-            Some(AuthError::NotSignedIn)
-        );
+/// The fixture's principals, except that after [`Gate::arm`] every load says it has started,
+/// waits to be released, and answers `None` (the user deactivated) or a database error.
+#[derive(Clone, Default)]
+struct Gate {
+    armed: Arc<AtomicBool>,
+    fail: Arc<AtomicBool>,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    loads: Arc<AtomicUsize>,
+}
+
+impl Gate {
+    fn arm(&self, fail: bool) {
+        self.fail.store(fail, Ordering::SeqCst);
+        self.armed.store(true, Ordering::SeqCst);
     }
-    let (refused, sent) = zn_testkit::measure(a.signed_from_at(T1, &random(9), none, at)).await;
-    assert!(refused.is_err_and(|e| e.code() == "ZN-A533"));
-    assert_eq!(sent.statements, 0);
-    // A client with an address is counted apart.
+}
+
+impl PrincipalSource for Gate {
+    type Grants = ();
+
+    fn grants(&self, _: &Principal) -> Self::Grants {}
+
+    fn load(
+        &self,
+        db: &Db,
+        tenant: TenantId,
+        user: i64,
+    ) -> impl Future<Output = std::result::Result<Option<Principal>, DbError>> + Send {
+        let gate = self.armed.load(Ordering::SeqCst).then(|| self.clone());
+        let loaded = Fixture.load(db, tenant, user);
+        async move {
+            let Some(gate) = gate else {
+                return loaded.await;
+            };
+            gate.loads.fetch_add(1, Ordering::SeqCst);
+            gate.entered.notify_one();
+            gate.release.notified().await;
+            if gate.fail.load(Ordering::SeqCst) {
+                Err(DbError::Connect("the fixture's outage".to_owned()))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Signs user 7 in on a gated source with an allowance of one and no live marks.
+async fn gated(t: &zn_testkit::TestDb) -> Result<(Auth<Gate>, Gate, String)> {
+    let gate = Gate::default();
+    let a = Auth::new(
+        t.db().clone(),
+        gate.clone(),
+        AuthConfig {
+            live_cache_ttl: Duration::ZERO,
+            ..allowing(1)
+        },
+    )?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let token = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?.token;
+    Ok((a, gate, token))
+}
+
+/// k concurrent requests of one token that turns out unknown spend exactly one of the allowance:
+/// only the request that runs the read takes it, so with an allowance of one nobody gets 429
+/// (review MUST 2 and SHOULD 3). Proven by counters only.
+#[tokio::test]
+async fn concurrent_requests_of_one_unknown_token_spend_one() -> Result {
+    const K: u64 = 8;
+    let t = database().await?;
+    let (a, gate, token) = gated(&t).await?;
+    let at = SystemTime::now();
+    gate.arm(false);
+    let first = tokio::spawn({
+        let (a, token) = (a.clone(), token.clone());
+        async move { a.signed_from_at(T1, &token, ADDRESS, at).await.err() }
+    });
+    gate.entered.notified().await;
+    let mut joined = Vec::new();
+    for _ in 1..K {
+        let (a, token) = (a.clone(), token.clone());
+        joined.push(tokio::spawn(async move {
+            a.signed_from_at(T1, &token, ADDRESS, at).await.err()
+        }));
+    }
+    // Every request has joined the one flight before the read is released.
+    let mut spins = 0_u32;
+    while a.cache_stats().misses < K {
+        spins += 1;
+        if spins > 1_000_000 {
+            return Err("the requests never joined".into());
+        }
+        tokio::task::yield_now().await;
+    }
+    gate.release.notify_one();
+    let mut answers = vec![first.await?];
+    for j in joined {
+        answers.push(j.await?);
+    }
+    assert!(
+        answers.iter().all(|e| *e == Some(AuthError::NotSignedIn)),
+        "{answers:?}"
+    );
+    let s = a.lookup_stats();
+    assert_eq!((s.spent, s.refused), (1, 0));
+    assert_eq!(gate.loads.load(Ordering::SeqCst), 1, "one read");
+    assert_eq!(a.cache_stats().shared, K - 1);
+    Ok(())
+}
+
+/// A read that fails in the database spends nothing: the next unknown token of the network still
+/// has the allowance of one (review MUST 2). Proven by counters only.
+#[tokio::test]
+async fn a_database_error_spends_nothing() -> Result {
+    let t = database().await?;
+    let (a, gate, token) = gated(&t).await?;
+    let at = SystemTime::now();
+    gate.arm(true);
+    let failing = tokio::spawn({
+        let (a, token) = (a.clone(), token.clone());
+        async move { a.signed_from_at(T1, &token, ADDRESS, at).await.err() }
+    });
+    gate.entered.notified().await;
+    gate.release.notify_one();
+    let failed = failing.await?;
+    assert_eq!(failed.as_ref().map(AuthError::code), Some("ZN-A512"));
+    let s = a.lookup_stats();
+    assert_eq!((s.spent, s.refused), (0, 0));
+    // The allowance of one is whole: an unknown token reads (401), the next is refused.
     assert_eq!(
-        a.signed_from_at(T1, &random(9), Some(ADDRESS), at)
-            .await
-            .err(),
+        a.signed_from_at(T1, &random(1), ADDRESS, at).await.err(),
         Some(AuthError::NotSignedIn)
     );
+    let refused = a.signed_from_at(T1, &random(2), ADDRESS, at).await;
+    assert!(refused.is_err_and(|e| e.code() == "ZN-A533"));
     Ok(())
 }
 
@@ -248,25 +350,22 @@ async fn sign_out_spends_only_when_it_ends_nothing() -> Result {
     a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
     for _ in 0..3 {
         let live = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
-        assert!(a.logout_from_at(T1, &live.token, Some(ADDRESS), at).await?);
+        assert!(a.logout_from_at(T1, &live.token, ADDRESS, at).await?);
     }
     assert_eq!(spent_and_refused(a.lookup_stats()), (0, 0));
     // The ended token is unknown now: one read, then remembered.
     let ended = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
     a.logout(T1, &ended.token).await?;
-    let (first, sent) =
-        zn_testkit::measure(a.logout_from_at(T1, &ended.token, Some(ADDRESS), at)).await;
+    let (first, sent) = zn_testkit::measure(a.logout_from_at(T1, &ended.token, ADDRESS, at)).await;
     assert_eq!((first?, sent.statements), (false, 1));
-    let (again, sent) =
-        zn_testkit::measure(a.logout_from_at(T1, &ended.token, Some(ADDRESS), at)).await;
+    let (again, sent) = zn_testkit::measure(a.logout_from_at(T1, &ended.token, ADDRESS, at)).await;
     assert_eq!((again?, sent.statements), (false, 0));
     assert_eq!(
         a.authenticate(T1, &ended.token).await,
         Err(AuthError::NotSignedIn)
     );
     // The allowance of one is spent: another unknown token's sign-out is refused, nothing sent.
-    let (refused, sent) =
-        zn_testkit::measure(a.logout_from_at(T1, &random(4), Some(ADDRESS), at)).await;
+    let (refused, sent) = zn_testkit::measure(a.logout_from_at(T1, &random(4), ADDRESS, at)).await;
     assert!(refused.is_err_and(|e| e.code() == "ZN-A533"));
     assert_eq!(sent.statements, 0);
     // A sign-in replacing an unknown previous cookie ends it without the allowance.
@@ -284,12 +383,12 @@ async fn an_issued_token_is_never_shadowed_by_an_unknown_one() -> Result {
     let a = auth(&t, config())?;
     a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
     for n in 0..20 {
-        let _ = a.signed_from_at(T1, &random(n), Some(ADDRESS), at).await;
+        let _ = a.signed_from_at(T1, &random(n), ADDRESS, at).await;
     }
     for _ in 0..5 {
         let fresh = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
         assert_eq!(
-            a.signed_from_at(T1, &fresh.token, Some(ADDRESS), at)
+            a.signed_from_at(T1, &fresh.token, ADDRESS, at)
                 .await?
                 .principal
                 .user,
@@ -297,9 +396,7 @@ async fn an_issued_token_is_never_shadowed_by_an_unknown_one() -> Result {
         );
         assert!(a.logout(T1, &fresh.token).await?);
         assert_eq!(
-            a.signed_from_at(T1, &fresh.token, Some(ADDRESS), at)
-                .await
-                .err(),
+            a.signed_from_at(T1, &fresh.token, ADDRESS, at).await.err(),
             Some(AuthError::NotSignedIn)
         );
     }

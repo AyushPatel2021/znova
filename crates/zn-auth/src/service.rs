@@ -12,7 +12,7 @@ use zn_sql::Db;
 use zn_sql::principal::{PrincipalRead, Start};
 use zn_sql::query::TenantId;
 
-use crate::cache::{Bounds, Cache, CacheStats, Flight, Look, Ran, Signed};
+use crate::cache::{Bounds, Cache, CacheStats, Flight, Kind, Look, MarkBounds, Ran, Signed};
 use crate::config::AuthConfig;
 use crate::error::{AuthError, LoginRule};
 use crate::limiter::Limiter;
@@ -105,8 +105,8 @@ struct Inner<S: PrincipalSource> {
 enum Count {
     /// Nobody's: an in-process caller, or a path another limit already bounds (sign-in).
     Inside,
-    /// The client network of an HTTP request (`None`: a request without an address).
-    Client(Option<IpAddr>),
+    /// The client network of an HTTP request.
+    Client(IpAddr),
 }
 
 impl<S: PrincipalSource> Auth<S> {
@@ -135,11 +135,18 @@ impl<S: PrincipalSource> Auth<S> {
             bytes: config.principal_cache_bytes,
             tenant_bytes: config.principal_cache_tenant_bytes,
             tenant_capacity: config.principal_cache_tenant_capacity,
-            unknown_ttl: time::span(config.unknown_cache_ttl),
-            unknown_capacity: config.unknown_cache_capacity(),
-            unknown_tenant_capacity: config.unknown_cache_tenant_capacity,
+            unknown: MarkBounds {
+                ttl: time::span(config.unknown_cache_ttl),
+                capacity: config.unknown_cache_capacity(),
+                tenant_capacity: config.unknown_cache_tenant_capacity,
+            },
+            live: MarkBounds {
+                ttl: time::span(config.live_cache_ttl),
+                capacity: config.live_cache_capacity(),
+                tenant_capacity: config.live_cache_tenant_capacity,
+            },
         });
-        let lookups = Lookups::new(config.unknown_per_network, config.limiter_capacity);
+        let lookups = Lookups::new(config.unknown_per_network, config.unknown_networks);
         Ok(Self {
             inner: Arc::new(Inner {
                 db,
@@ -386,6 +393,7 @@ impl<S: PrincipalSource> Auth<S> {
             session.last_seen = now;
             session.expires_at = expires;
         }
+        i.cache.put_live(tenant, sha, session.user, generation, now);
         let grants = i.source.grants(&principal);
         let signed = Signed::new(principal, grants);
         i.cache
@@ -429,9 +437,9 @@ impl<S: PrincipalSource> Auth<S> {
 
     // ── Unknown tokens: a short memory of refusals, an allowance per network (SEC-2) ──
 
-    /// [`Auth::signed`] for an HTTP request from `client` (`None`: no address): a lookup that is
-    /// not answered from memory takes one of the client network's allowance first and keeps it
-    /// only when it finds no session (`crate::lookups`).
+    /// [`Auth::signed`] for an HTTP request from `client`: a lookup that is not answered from
+    /// memory, of a token not found live lately, takes one of the client network's allowance and
+    /// keeps it only when it finds no session (`crate::lookups`).
     ///
     /// # Errors
     /// As [`Auth::authenticate`]; `ZN-A533` when the network's allowance is spent (nothing sent).
@@ -439,7 +447,7 @@ impl<S: PrincipalSource> Auth<S> {
         &self,
         tenant: TenantId,
         token: &str,
-        client: Option<IpAddr>,
+        client: IpAddr,
     ) -> Result<Signed<S::Grants>, AuthError> {
         self.signed_from_at(tenant, token, client, SystemTime::now())
             .await
@@ -453,7 +461,7 @@ impl<S: PrincipalSource> Auth<S> {
         &self,
         tenant: TenantId,
         token: &str,
-        client: Option<IpAddr>,
+        client: IpAddr,
         at: SystemTime,
     ) -> Result<Signed<S::Grants>, AuthError> {
         self.resolve(tenant, token, at, Count::Client(client)).await
@@ -468,7 +476,7 @@ impl<S: PrincipalSource> Auth<S> {
         &self,
         tenant: TenantId,
         token: &str,
-        client: Option<IpAddr>,
+        client: IpAddr,
     ) -> Result<bool, AuthError> {
         self.logout_from_at(tenant, token, client, SystemTime::now())
             .await
@@ -482,7 +490,7 @@ impl<S: PrincipalSource> Auth<S> {
         &self,
         tenant: TenantId,
         token: &str,
-        client: Option<IpAddr>,
+        client: IpAddr,
         at: SystemTime,
     ) -> Result<bool, AuthError> {
         self.end(tenant, token, Count::Client(client), at).await
@@ -509,28 +517,24 @@ impl<S: PrincipalSource> Auth<S> {
         let now = time::micros(at);
         let sha = token::presented(token).ok_or(AuthError::NotSignedIn)?;
         let touch_every = time::span(i.config.touch_every());
-        let (due, joined) = match i.cache.look(tenant, &sha, now, touch_every) {
+        let (due, live, joined) = match i.cache.look(tenant, &sha, now, touch_every) {
             Look::Hit(signed) => return Ok(signed),
             Look::Unknown => return Err(AuthError::NotSignedIn),
-            Look::Refresh { due, flight } => (due, flight),
+            Look::Refresh { due, live, flight } => (due, live, flight),
         };
         let Some(flight) = joined.flight() else {
             return Err(AuthError::Corrupt("a principal refresh without its flight"));
         };
-        // A touch is due only for a session read live moments ago: never counted.
-        let allowance = match from {
-            Count::Client(client) if due.is_none() => Some(
-                i.lookups
-                    .take(client, Instant::now())
-                    .map_err(|retry_after| AuthError::TooManyLookups { retry_after })?,
-            ),
+        // Not counted: a touch (its session was read live moments ago) and a token found live.
+        let counted = match from {
+            Count::Client(client) if due.is_none() && !live => Some(client),
             Count::Client(_) | Count::Inside => None,
         };
         let mut ran = false;
         let outcome = flight
             .get_or_init(|| {
                 ran = true;
-                self.refresh(tenant, &sha, now, due, flight)
+                self.run(tenant, &sha, now, due, counted, flight)
             })
             .await
             .clone();
@@ -538,11 +542,36 @@ impl<S: PrincipalSource> Auth<S> {
             i.cache.count(Ran::Shared);
         }
         drop(joined);
+        outcome
+    }
+
+    /// The runner of a token's flight: takes `counted`'s allowance (only the runner does, so
+    /// requests that join spend nothing), refreshes, and keeps the token only when the read found
+    /// no session. A refused network ends the flight with `ZN-A533`, which its joiners share.
+    async fn run(
+        &self,
+        tenant: TenantId,
+        sha: &str,
+        now: time::Micros,
+        due: Option<(store::Session, Signed<S::Grants>)>,
+        counted: Option<IpAddr>,
+        flight: &Arc<Flight<S::Grants>>,
+    ) -> Result<Signed<S::Grants>, AuthError> {
+        let i = &*self.inner;
+        let allowance = match counted.map(|c| i.lookups.take(c, Instant::now())) {
+            Some(Err(retry_after)) => {
+                i.cache.land(tenant, sha, flight);
+                return Err(AuthError::TooManyLookups { retry_after });
+            }
+            Some(Ok(taken)) => Some(taken),
+            None => None,
+        };
+        let outcome = self.refresh(tenant, sha, now, due, flight).await;
         if let Some(allowance) = allowance {
-            if ran && matches!(outcome, Err(AuthError::NotSignedIn)) {
-                i.lookups.spend(allowance);
+            if matches!(outcome, Err(AuthError::NotSignedIn)) {
+                allowance.spend(&i.lookups);
             } else {
-                i.lookups.give_back(allowance, Instant::now());
+                allowance.give_back(&i.lookups, Instant::now());
             }
         }
         outcome
@@ -562,10 +591,11 @@ impl<S: PrincipalSource> Auth<S> {
             return Ok(false);
         };
         let now = time::micros(at);
-        if i.cache.is_unknown(tenant, &sha, now) {
+        if i.cache.marked(Kind::Unknown, tenant, &sha, now) {
             return Ok(false);
         }
         let allowance = match from {
+            Count::Client(_) if i.cache.marked(Kind::Live, tenant, &sha, now) => None,
             Count::Client(client) => Some(
                 i.lookups
                     .take(client, Instant::now())
@@ -600,9 +630,9 @@ impl<S: PrincipalSource> Auth<S> {
         }
         if let Some(allowance) = allowance {
             if unknown {
-                i.lookups.spend(allowance);
+                allowance.spend(&i.lookups);
             } else {
-                i.lookups.give_back(allowance, Instant::now());
+                allowance.give_back(&i.lookups, Instant::now());
             }
         }
         ended

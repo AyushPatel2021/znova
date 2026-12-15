@@ -56,6 +56,13 @@
 //! read before the session was committed can never be stored after it: a token just issued is never
 //! shadowed. A tenant forget (a user reactivated, roles changed) drops them all with the principals.
 //!
+//! **Live tokens** (SEC-2). A token a read just found live (and one a sign-in just issued) is marked
+//! the same way for `live_ttl` (the idle timeout by default) with its user: its lookups skip the
+//! per-network allowance (`crate::lookups`), so an outsider spending a shared address's allowance
+//! cannot refuse the sessions read from it. A mark grants nothing: every lookup still reads the
+//! session (or finds the principal), and a refusal, a logout, a user or tenant forget drop it.
+//! Both kinds are [`marks`]: one fixed size, bounded in all and per tenant.
+//!
 //! An empty shard is removed by a prune once its last forget is [`RECLAIM_AFTER`] old and nobody
 //! holds it (a put or forget that found the shard before the prune keeps it, so its stamp and its
 //! counted entry never land on a shard the map no longer reaches); puts that began before that
@@ -93,49 +100,14 @@ const fn overhead<G>() -> usize {
         + 4 * size_of::<usize>()
 }
 
-/// A token's SHA-256 as the key of an unknown token.
-type Sha = [u8; 32];
+mod marks;
 
-/// What an unknown token costs: its key in the map and in the order of insertion, the span it is
-/// served in and its place in that order, and the slots of both.
-pub(crate) const UNKNOWN_ENTRY_BYTES: usize =
-    size_of::<(Sha, Refusal)>() + size_of::<(u64, Sha)>() + 2 * size_of::<usize>() + 16;
+pub(crate) use marks::MarkBounds;
+pub use marks::MarkStats;
+use marks::{Marks, Tally, sha_key};
 
-/// An unknown token: refused from memory at `since` and after, until `until`; the read that found
-/// it says nothing about earlier instants (a session past its expiry was live before it).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Refusal {
-    since: Micros,
-    until: Micros,
-    /// Its key in `Shard::unknown_order`.
-    tick: u64,
-}
-
-impl Refusal {
-    fn serves(self, now: Micros) -> bool {
-        self.since <= now && now < self.until
-    }
-}
-
-/// The key of the hex digest `token_sha256`; `None` for anything that is not 64 hex digits (never
-/// a digest this crate made).
-fn sha_key(token_sha256: &str) -> Option<Sha> {
-    let digits = token_sha256.as_bytes();
-    if digits.len() != 64 {
-        return None;
-    }
-    let nibble = |b: u8| {
-        char::from(b)
-            .to_digit(16)
-            .and_then(|d| u8::try_from(d).ok())
-    };
-    let (pairs, _) = digits.as_chunks::<2>();
-    let mut out = [0; 32];
-    for (byte, &[high, low]) in out.iter_mut().zip(pairs) {
-        *byte = (nibble(high)? << 4) | nibble(low)?;
-    }
-    Some(out)
-}
+/// What one mark (an unknown or a live token) costs against its kind's byte budget.
+pub(crate) const UNKNOWN_ENTRY_BYTES: usize = marks::MARK_BYTES;
 
 /// The bytes an entry for `token_sha256` and `principal` is counted as.
 pub(crate) fn entry_bytes<G>(token_sha256: &str, principal: &Principal) -> usize {
@@ -164,12 +136,10 @@ pub(crate) struct Bounds {
     pub tenant_bytes: usize,
     /// Most entries of one tenant.
     pub tenant_capacity: usize,
-    /// How long an unknown token is answered from memory; zero stores none.
-    pub unknown_ttl: Micros,
-    /// Most unknown tokens in all.
-    pub unknown_capacity: usize,
-    /// Most unknown tokens of one tenant.
-    pub unknown_tenant_capacity: usize,
+    /// Tokens the database did not know, refused from memory.
+    pub unknown: MarkBounds,
+    /// Tokens a read found live (or a sign-in issued), whose lookups skip the allowance.
+    pub live: MarkBounds,
 }
 
 /// What the cache holds and did (rule 20).
@@ -199,21 +169,10 @@ pub struct CacheStats {
     pub refused: u64,
     /// Entries evicted to make room for another of the same tenant.
     pub evicted: u64,
-    /// Unknown tokens held now.
-    pub unknown_entries: usize,
-    /// Their bytes ([`UNKNOWN_ENTRY_BYTES`] each).
-    pub unknown_bytes: usize,
-    /// Requests refused from memory because their token was found unknown moments before.
-    pub unknown_hits: u64,
-    /// Unknown tokens stored.
-    pub unknown_stored: u64,
-    /// Unknown tokens not stored because their tenant forgot something or issued a token after
-    /// the read began.
-    pub unknown_discarded: u64,
-    /// Unknown tokens not stored for want of room.
-    pub unknown_refused: u64,
-    /// Unknown tokens evicted to make room for another of the same tenant.
-    pub unknown_evicted: u64,
+    /// Unknown tokens, refused from memory.
+    pub unknown: MarkStats,
+    /// Live tokens, whose lookups skip the allowance.
+    pub live: MarkStats,
 }
 
 /// A session's principal and its source's grants, shared by every request of the session: a clone
@@ -262,9 +221,11 @@ pub(crate) enum Look<G> {
     /// Refused from memory: the token was found unknown less than `unknown_ttl` ago.
     Unknown,
     /// Not served from memory: the request joins the token's refresh. `due` holds the cached
-    /// session and principal when only a touch is due.
+    /// session and principal when only a touch is due; `live` says the token was found live (or
+    /// issued) less than `live_ttl` ago.
     Refresh {
         due: Option<(Session, Signed<G>)>,
+        live: bool,
         flight: Joined<G>,
     },
 }
@@ -296,11 +257,10 @@ struct Shard<G> {
     /// The touches in flight, by token hash: apart from the reads, so a request that found its
     /// entry expired never takes a touch's answer (the cached principal).
     touches: HashMap<Arc<str>, Arc<Flight<G>>>,
-    /// Unknown tokens by their digest.
-    unknown: HashMap<Sha, Refusal>,
-    /// The same keys by the tick they were stored at: the first is the oldest, which also expires
-    /// first (one TTL for all).
-    unknown_order: BTreeMap<u64, Sha>,
+    /// Tokens the database did not know.
+    unknown: Marks,
+    /// Tokens a read found live or a sign-in issued.
+    live: Marks,
     /// The clock value of the last token issued in the tenant; unknown tokens read before it are
     /// not stored.
     issued: u64,
@@ -317,8 +277,8 @@ impl<G> Shard<G> {
             tick: 0,
             flights: HashMap::new(),
             touches: HashMap::new(),
-            unknown: HashMap::new(),
-            unknown_order: BTreeMap::new(),
+            unknown: Marks::default(),
+            live: Marks::default(),
             issued: forgotten,
         }
     }
@@ -394,39 +354,12 @@ impl<G> Shard<G> {
         )
     }
 
-    // ── Unknown tokens (SEC-2) ──
-
-    /// Drops the unknown token `key`; answers how many went (0 or 1).
-    fn take_unknown(&mut self, key: &Sha) -> usize {
-        match self.unknown.remove(key) {
-            Some(gone) => {
-                self.unknown_order.remove(&gone.tick);
-                1
-            }
-            None => 0,
+    /// The marks of one kind.
+    fn marks(&mut self, kind: Kind) -> &mut Marks {
+        match kind {
+            Kind::Unknown => &mut self.unknown,
+            Kind::Live => &mut self.live,
         }
-    }
-
-    /// Drops the oldest unknown token; answers how many went (0 or 1).
-    fn evict_unknown(&mut self) -> usize {
-        match self.unknown_order.pop_first() {
-            Some((_, key)) => usize::from(self.unknown.remove(&key).is_some()),
-            None => 0,
-        }
-    }
-
-    /// Drops the unknown tokens no longer served at `now`, oldest first, stopping at the first
-    /// still served; answers how many went.
-    fn expire_unknown(&mut self, now: Micros) -> usize {
-        let mut gone = 0;
-        while let Some((_, key)) = self.unknown_order.first_key_value() {
-            let live = self.unknown.get(key).is_some_and(|r| now < r.until);
-            if live {
-                break;
-            }
-            gone += self.evict_unknown();
-        }
-        gone
     }
 }
 
@@ -441,11 +374,6 @@ struct Counters {
     refreshes: AtomicU64,
     touches: AtomicU64,
     shared: AtomicU64,
-    unknown_hits: AtomicU64,
-    unknown_stored: AtomicU64,
-    unknown_discarded: AtomicU64,
-    unknown_refused: AtomicU64,
-    unknown_evicted: AtomicU64,
 }
 
 fn bump(n: &AtomicU64) {
@@ -463,8 +391,10 @@ pub(crate) struct Cache<G> {
     reclaimed: AtomicU64,
     entries: AtomicUsize,
     bytes: AtomicUsize,
-    /// Unknown tokens held, in all shards.
-    unknown: AtomicUsize,
+    /// Unknown tokens held in all shards, and what they did.
+    unknown: Tally,
+    /// Live tokens held in all shards, and what they did.
+    live: Tally,
     /// When the whole cache was last pruned.
     pruned_at: Mutex<Option<Micros>>,
     counters: Counters,
@@ -484,7 +414,8 @@ impl<G> Cache<G> {
             reclaimed: AtomicU64::new(0),
             entries: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
-            unknown: AtomicUsize::new(0),
+            unknown: Tally::default(),
+            live: Tally::default(),
             pruned_at: Mutex::new(None),
             counters: Counters::default(),
         }
@@ -580,20 +511,26 @@ impl<G> Cache<G> {
             }
             None => {}
         }
+        let key = sha_key(token_sha256);
         if due.is_none()
-            && let Some(key) = sha_key(token_sha256)
-            && let Some(&refusal) = s.unknown.get(&key)
+            && let Some(key) = key
+            && let Some(mark) = s.unknown.get(&key)
         {
-            if refusal.serves(now) {
+            if mark.serves(now) {
                 drop(s);
-                bump(&self.counters.unknown_hits);
+                bump(&self.unknown.hits);
                 return Look::Unknown;
             }
             // Expired goes; one stored for a later instant stays for its own time.
-            if now >= refusal.until {
-                let gone = s.take_unknown(&key);
-                self.unknown.fetch_sub(gone, Ordering::SeqCst);
+            if mark.expired(now) {
+                self.unknown.release(s.unknown.take(&key));
             }
+        }
+        let live = key
+            .and_then(|k| s.live.get(&k))
+            .is_some_and(|m| m.serves(now));
+        if live {
+            bump(&self.live.hits);
         }
         let touch = due.is_some();
         let map = s.flights(touch);
@@ -609,6 +546,7 @@ impl<G> Cache<G> {
         bump(&self.counters.misses);
         Look::Refresh {
             due,
+            live,
             flight: Joined {
                 shard,
                 key,
@@ -656,8 +594,7 @@ impl<G> Cache<G> {
             self.release(1, old.bytes);
         }
         if let Some(key) = sha_key(token_sha256) {
-            let gone = s.take_unknown(&key);
-            self.unknown.fetch_sub(gone, Ordering::SeqCst);
+            self.unknown.release(s.unknown.take(&key));
         }
         let mut evicted = Vec::new();
         // The tenant's own budgets, then the global bounds: room is only ever made in this tenant.
@@ -711,10 +648,11 @@ impl<G> Cache<G> {
             let mut s = lock(&shard);
             let (entries, bytes) = s.retain(|e| now < e.until);
             self.release(entries, bytes);
-            let expired = s.expire_unknown(now);
-            self.unknown.fetch_sub(expired, Ordering::SeqCst);
+            self.unknown.release(s.unknown.expire(now));
+            self.live.release(s.live.expire(now));
             if s.entries.is_empty()
                 && s.unknown.is_empty()
+                && s.live.is_empty()
                 && s.grounded()
                 && now.saturating_sub(s.forgotten_at) >= RECLAIM_AFTER
             {
@@ -738,6 +676,7 @@ impl<G> Cache<G> {
             let s = lock(shard);
             if !s.entries.is_empty()
                 || !s.unknown.is_empty()
+                || !s.live.is_empty()
                 || !s.grounded()
                 || now.saturating_sub(s.forgotten_at) < RECLAIM_AFTER
             {
@@ -760,8 +699,8 @@ impl<G> Cache<G> {
             self.release(1, e.bytes);
         }
         if let Some(key) = sha_key(token_sha256) {
-            let gone = s.take_unknown(&key);
-            self.unknown.fetch_sub(gone, Ordering::SeqCst);
+            self.unknown.release(s.unknown.take(&key));
+            self.live.release(s.live.take(&key));
         }
         let flight = (
             s.flights.remove(token_sha256),
@@ -772,8 +711,8 @@ impl<G> Cache<G> {
         drop(flight);
     }
 
-    /// Drops the entry of a token the database refused (unknown, expired, an inactive principal),
-    /// leaving every other entry and the stamps alone.
+    /// Drops the entry and the live mark of a token the database refused (unknown, expired, an
+    /// inactive principal), leaving every other entry and the stamps alone.
     pub(crate) fn drop_token(&self, tenant: TenantId, token_sha256: &str) {
         let Some(shard) = self.shard(tenant) else {
             return;
@@ -781,6 +720,9 @@ impl<G> Cache<G> {
         let mut s = lock(&shard);
         if let Some(e) = s.take(token_sha256) {
             self.release(1, e.bytes);
+        }
+        if let Some(key) = sha_key(token_sha256) {
+            self.live.release(s.live.take(&key));
         }
     }
 
@@ -791,6 +733,7 @@ impl<G> Cache<G> {
         let mut s = lock(&shard);
         let (entries, bytes) = s.retain(|e| e.session.user != user);
         self.release(entries, bytes);
+        self.live.release(s.live.drop_user(user));
         let flights = (
             std::mem::take(&mut s.flights),
             std::mem::take(&mut s.touches),
@@ -812,15 +755,13 @@ impl<G> Cache<G> {
             std::mem::take(&mut s.flights),
             std::mem::take(&mut s.touches),
         );
-        let unknown = (
-            std::mem::take(&mut s.unknown),
-            std::mem::take(&mut s.unknown_order),
-        );
+        let marks = (std::mem::take(&mut s.unknown), std::mem::take(&mut s.live));
         self.stamp(&mut s, now);
         drop(s);
         self.release(entries.len(), bytes);
-        self.unknown.fetch_sub(unknown.0.len(), Ordering::SeqCst);
-        drop((entries, by_use, flights, unknown));
+        self.unknown.release(marks.0.len());
+        self.live.release(marks.1.len());
+        drop((entries, by_use, flights, marks));
     }
 
     /// What the cache holds and did.
@@ -844,16 +785,8 @@ impl<G> Cache<G> {
             refreshes: load(&c.refreshes),
             touches: load(&c.touches),
             shared: load(&c.shared),
-            unknown_entries: self.unknown.load(Ordering::SeqCst),
-            unknown_bytes: self
-                .unknown
-                .load(Ordering::SeqCst)
-                .saturating_mul(UNKNOWN_ENTRY_BYTES),
-            unknown_hits: load(&c.unknown_hits),
-            unknown_stored: load(&c.unknown_stored),
-            unknown_discarded: load(&c.unknown_discarded),
-            unknown_refused: load(&c.unknown_refused),
-            unknown_evicted: load(&c.unknown_evicted),
+            unknown: self.unknown.stats(),
+            live: self.live.stats(),
         }
     }
 
@@ -914,24 +847,30 @@ impl<G> Cache<G> {
         });
     }
 
-    // ── Unknown tokens (SEC-2) ──
+    // ── Unknown and live tokens (SEC-2) ──
 
-    /// Whether `token_sha256` was found unknown in `tenant` and is still answered from memory at
-    /// `now`, without counting a hit or making a shard (logout asks this).
-    pub(crate) fn is_unknown(&self, tenant: TenantId, token_sha256: &str, now: Micros) -> bool {
+    /// Whether `token_sha256` carries a mark of `kind` in `tenant` served at `now`, without
+    /// counting a hit or making a shard (logout asks this).
+    pub(crate) fn marked(
+        &self,
+        kind: Kind,
+        tenant: TenantId,
+        token_sha256: &str,
+        now: Micros,
+    ) -> bool {
         let Some(key) = sha_key(token_sha256) else {
             return false;
         };
         let Some(shard) = self.shard(tenant) else {
             return false;
         };
-        let s = lock(&shard);
-        s.unknown.get(&key).is_some_and(|r| r.serves(now))
+        let mut s = lock(&shard);
+        s.marks(kind).get(&key).is_some_and(|m| m.serves(now))
     }
 
     /// Stores that the database did not know `token_sha256` at `now`, unless the tenant forgot
-    /// something or issued a token since `generation` was taken; makes room by evicting the
-    /// tenant's own oldest unknown tokens, else stores nothing. Drops the token's principal too.
+    /// something or issued a token since `generation` was taken. Drops the token's principal and
+    /// live mark too.
     pub(crate) fn put_unknown(
         &self,
         tenant: TenantId,
@@ -939,75 +878,109 @@ impl<G> Cache<G> {
         generation: u64,
         now: Micros,
     ) {
-        if self.bounds.unknown_ttl <= 0 || self.bounds.unknown_tenant_capacity == 0 {
+        self.put_mark(Kind::Unknown, tenant, token_sha256, 0, generation, now);
+    }
+
+    /// Stores that a read at `now` found `token_sha256` live for `user`, unless the tenant forgot
+    /// something since `generation` was taken. Drops its unknown mark.
+    pub(crate) fn put_live(
+        &self,
+        tenant: TenantId,
+        token_sha256: &str,
+        user: i64,
+        generation: u64,
+        now: Micros,
+    ) {
+        self.put_mark(Kind::Live, tenant, token_sha256, user, generation, now);
+    }
+
+    /// The tally and bounds of `kind`.
+    fn kind(&self, kind: Kind) -> (&Tally, MarkBounds) {
+        match kind {
+            Kind::Unknown => (&self.unknown, self.bounds.unknown),
+            Kind::Live => (&self.live, self.bounds.live),
+        }
+    }
+
+    /// Stores a mark of `kind`, making room by evicting the tenant's own oldest marks of that
+    /// kind, else storing nothing; the other kind's mark of the token goes.
+    fn put_mark(
+        &self,
+        kind: Kind,
+        tenant: TenantId,
+        token_sha256: &str,
+        user: i64,
+        generation: u64,
+        now: Micros,
+    ) {
+        let (tally, bounds) = self.kind(kind);
+        if bounds.off() {
             return;
         }
         let Some(key) = sha_key(token_sha256) else {
             return;
         };
-        if self.unknown.load(Ordering::SeqCst) >= self.bounds.unknown_capacity {
+        if tally.held() >= bounds.capacity {
             self.prune(now);
         }
         let shard = self.shard_or_new(tenant);
         let mut s = lock(&shard);
-        if s.forgotten.max(s.issued) > generation {
-            bump(&self.counters.unknown_discarded);
+        // A sign-in's stamp refuses only refusals read before it; a forget refuses both kinds.
+        let stamp = match kind {
+            Kind::Unknown => s.forgotten.max(s.issued),
+            Kind::Live => s.forgotten,
+        };
+        if stamp > generation {
+            bump(&tally.discarded);
             return;
         }
-        if let Some(e) = s.take(token_sha256) {
-            self.release(1, e.bytes);
-        }
-        let mut gone = s.take_unknown(&key) + s.expire_unknown(now);
-        self.unknown.fetch_sub(gone, Ordering::SeqCst);
-        // The tenant's own bound, then the global one: room is only ever made in this tenant.
-        loop {
-            let own = s.unknown.len() < self.bounds.unknown_tenant_capacity;
-            if own && self.reserve_unknown() {
-                break;
+        match kind {
+            Kind::Unknown => {
+                if let Some(e) = s.take(token_sha256) {
+                    self.release(1, e.bytes);
+                }
+                self.live.release(s.live.take(&key));
             }
-            gone = s.evict_unknown();
+            Kind::Live => self.unknown.release(s.unknown.take(&key)),
+        }
+        let marks = s.marks(kind);
+        tally.release(marks.take(&key) + marks.expire(now));
+        // The tenant's own bound, then the global one: room is only ever made in this tenant.
+        while marks.len() >= bounds.tenant_capacity || !tally.reserve(bounds.capacity) {
+            let gone = marks.evict();
             if gone == 0 {
-                bump(&self.counters.unknown_refused);
+                bump(&tally.refused);
                 return;
             }
-            self.unknown.fetch_sub(gone, Ordering::SeqCst);
-            bump(&self.counters.unknown_evicted);
+            tally.release(gone);
+            bump(&tally.evicted);
         }
         let tick = s.next_tick();
-        let until = now.saturating_add(self.bounds.unknown_ttl);
-        s.unknown.insert(
-            key,
-            Refusal {
-                since: now,
-                until,
-                tick,
-            },
-        );
-        s.unknown_order.insert(tick, key);
+        s.marks(kind)
+            .insert(key, now, now.saturating_add(bounds.ttl), user, tick);
         drop(s);
-        bump(&self.counters.unknown_stored);
+        bump(&tally.stored);
     }
 
-    /// Counts one more unknown token, or `false` when the global bound would pass.
-    fn reserve_unknown(&self) -> bool {
-        let capacity = self.bounds.unknown_capacity;
-        self.unknown
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < capacity).then_some(n + 1)
-            })
-            .is_ok()
-    }
-
-    /// A sign-in issued `token_sha256` in `tenant` (its session committed): drops any unknown
-    /// entry of it and stamps the tenant, so a refusal read before the commit is never stored.
-    pub(crate) fn issued(&self, tenant: TenantId, token_sha256: &str) {
+    /// A sign-in issued `token_sha256` to `user` in `tenant` at `now` (its session committed):
+    /// drops any unknown mark of it and stamps the tenant, so a refusal read before the commit is
+    /// never stored, and marks it live, so its first requests skip the allowance.
+    pub(crate) fn issued(&self, tenant: TenantId, token_sha256: &str, user: i64, now: Micros) {
         let shard = self.shard_or_new(tenant);
         let mut s = lock(&shard);
         s.issued = self.clock.fetch_add(1, Ordering::SeqCst) + 1;
-        let gone = sha_key(token_sha256).map_or(0, |key| s.take_unknown(&key));
+        let gone = sha_key(token_sha256).map_or(0, |key| s.unknown.take(&key));
         drop(s);
-        self.unknown.fetch_sub(gone, Ordering::SeqCst);
+        self.unknown.release(gone);
+        self.put_live(tenant, token_sha256, user, self.generation(), now);
     }
+}
+
+/// The two kinds of mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Unknown,
+    Live,
 }
 
 /// What a miss did.

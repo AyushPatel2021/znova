@@ -289,6 +289,7 @@ impl Limiter {
         s.logins.expire(now, s.per_login.per, EXPIRE_PER_CHECK);
         let networks: Vec<Counted<Net>> = Net::levels(address)
             .into_iter()
+            .flatten()
             .map(|(net, factor)| {
                 let rate = s.per_network.times(factor);
                 Counted {

@@ -118,3 +118,7 @@ pub use config::{
     UNKNOWN_CACHE_BYTES, UNKNOWN_CACHE_TENANT_CAPACITY, UNKNOWN_CACHE_TTL_MAX, UNKNOWN_ENTRY_BYTES,
 };
 pub use lookups::LookupStats;
+
+// Appended: live tokens skip the allowance; marks' stats (SEC-2 review).
+pub use cache::MarkStats;
+pub use config::{LIVE_CACHE_TTL_MAX, UNKNOWN_NETWORKS};

@@ -87,6 +87,20 @@ pub struct AuthConfig {
     /// an IPv4 /24 and an IPv6 /48 16 times it, an IPv6 /56 4 times): beyond it a request whose
     /// token is not answered from memory gets `ZN-A533` (429, `Retry-After`) before any lookup.
     pub unknown_per_network: Rate,
+    /// Most client networks with a bucket of that allowance (at least
+    /// `crate::limiter::MIN_CAPACITY`, 4): a full map evicts the least recently used.
+    pub unknown_networks: usize,
+    /// How long a token a read found live (or a sign-in issued) skips the per-network allowance,
+    /// at most [`LIVE_CACHE_TTL_MAX`]; zero marks none. It grants nothing: every lookup still
+    /// reads the session or finds its principal, and a refusal, a logout, a user or tenant forget
+    /// drop the mark (docs/decisions.md 7.1 "Unknown tokens").
+    pub live_cache_ttl: Duration,
+    /// Most bytes the live tokens hold in all, each counted as [`UNKNOWN_ENTRY_BYTES`]; at least
+    /// one entry.
+    pub live_cache_bytes: usize,
+    /// Most live tokens of one tenant (1 to `live_cache_bytes / UNKNOWN_ENTRY_BYTES`): a tenant at
+    /// it evicts its own oldest, never another tenant's.
+    pub live_cache_tenant_capacity: usize,
 }
 
 /// The default [`AuthConfig::principal_cache_bytes`] (256 MiB).
@@ -112,7 +126,14 @@ pub const UNKNOWN_CACHE_BYTES: usize = 16 << 20;
 /// The default [`AuthConfig::unknown_cache_tenant_capacity`] (about 1.9 MiB of one tenant).
 pub const UNKNOWN_CACHE_TENANT_CAPACITY: usize = 16_384;
 
-/// What one unknown token costs against [`AuthConfig::unknown_cache_bytes`].
+/// The longest [`AuthConfig::live_cache_ttl`] accepted: the longest session (7 days).
+pub const LIVE_CACHE_TTL_MAX: Duration = Duration::from_hours(7 * 24);
+
+/// The default [`AuthConfig::unknown_networks`].
+pub const UNKNOWN_NETWORKS: usize = 100_000;
+
+/// What one unknown or live token costs against [`AuthConfig::unknown_cache_bytes`] or
+/// [`AuthConfig::live_cache_bytes`].
 pub const UNKNOWN_ENTRY_BYTES: usize = crate::cache::UNKNOWN_ENTRY_BYTES;
 
 impl Default for AuthConfig {
@@ -157,6 +178,12 @@ impl Default for AuthConfig {
                 burst: 60,
                 per: Duration::from_mins(1),
             },
+            unknown_networks: UNKNOWN_NETWORKS,
+            // The idle timeout: a token unused that long has ended, so a mark never outlives
+            // what it remembers by more than the session would.
+            live_cache_ttl: Duration::from_hours(8),
+            live_cache_bytes: UNKNOWN_CACHE_BYTES,
+            live_cache_tenant_capacity: UNKNOWN_CACHE_TENANT_CAPACITY,
         }
     }
 }
@@ -234,6 +261,20 @@ impl AuthConfig {
                 self.unknown_per_network.burst == 0 || self.unknown_per_network.per.is_zero(),
                 "unknown_per_network",
             ),
+            (
+                self.unknown_networks < crate::limiter::MIN_CAPACITY,
+                "unknown_networks",
+            ),
+            (self.live_cache_ttl > LIVE_CACHE_TTL_MAX, "live_cache_ttl"),
+            (
+                self.live_cache_bytes < UNKNOWN_ENTRY_BYTES,
+                "live_cache_bytes",
+            ),
+            (
+                self.live_cache_tenant_capacity == 0
+                    || self.live_cache_tenant_capacity > self.live_cache_capacity(),
+                "live_cache_tenant_capacity",
+            ),
         ];
         match checks.iter().find(|(bad, _)| *bad) {
             Some((_, what)) => Err(AuthError::Config(what)),
@@ -252,6 +293,12 @@ impl AuthConfig {
     #[must_use]
     pub fn unknown_cache_capacity(&self) -> usize {
         self.unknown_cache_bytes / UNKNOWN_ENTRY_BYTES
+    }
+
+    /// How many live tokens `live_cache_bytes` holds in all.
+    #[must_use]
+    pub fn live_cache_capacity(&self) -> usize {
+        self.live_cache_bytes / UNKNOWN_ENTRY_BYTES
     }
 }
 
@@ -316,6 +363,25 @@ mod tests {
         };
         assert_eq!(c.touch_every(), Duration::from_secs(288));
         assert!(c.unknown_cache_capacity() >= c.unknown_cache_tenant_capacity);
+        assert_eq!(ok(|c| c.unknown_networks = 4), Ok(()));
+        assert_eq!(ok(|c| c.live_cache_ttl = Duration::ZERO), Ok(()), "off");
+        assert_eq!(ok(|c| c.live_cache_ttl = LIVE_CACHE_TTL_MAX), Ok(()));
+        assert_eq!(
+            ok(|c| {
+                c.live_cache_bytes = UNKNOWN_ENTRY_BYTES;
+                c.live_cache_tenant_capacity = 1;
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            ok(|c| c.live_cache_tenant_capacity = c.live_cache_capacity()),
+            Ok(())
+        );
+        assert_eq!(
+            AuthConfig::default().live_cache_ttl,
+            AuthConfig::default().session_idle,
+            "the idle timeout"
+        );
     }
 
     #[test]
@@ -410,5 +476,35 @@ mod tests {
             ..AuthConfig::default()
         };
         assert_eq!(c.validate(), Ok(()));
+    }
+
+    #[test]
+    fn each_unknown_and_live_token_setting_is_checked() {
+        type Edit = fn(&mut AuthConfig);
+        let cases: [(Edit, &str); 6] = [
+            (|c| c.unknown_networks = 3, "unknown_networks"),
+            (|c| c.unknown_networks = 0, "unknown_networks"),
+            (
+                |c| c.live_cache_ttl = LIVE_CACHE_TTL_MAX + Duration::from_millis(1),
+                "live_cache_ttl",
+            ),
+            (
+                |c| c.live_cache_bytes = UNKNOWN_ENTRY_BYTES - 1,
+                "live_cache_bytes",
+            ),
+            (
+                |c| c.live_cache_tenant_capacity = 0,
+                "live_cache_tenant_capacity",
+            ),
+            (
+                |c| c.live_cache_tenant_capacity = c.live_cache_capacity() + 1,
+                "live_cache_tenant_capacity",
+            ),
+        ];
+        for (edit, what) in cases {
+            let mut c = AuthConfig::default();
+            edit(&mut c);
+            assert_eq!(c.validate(), Err(AuthError::Config(what)), "{what}");
+        }
     }
 }
