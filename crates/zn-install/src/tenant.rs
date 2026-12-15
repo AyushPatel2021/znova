@@ -67,6 +67,8 @@ pub(crate) struct Context<'a> {
     pub rows: NonZeroU32,
     /// The page transactions' `lock_timeout`.
     pub page_lock: std::time::Duration,
+    /// How long each page's compute call may run ([`crate::ComputeDeadline`]).
+    pub compute: std::time::Duration,
     /// The most rows per write statement of a page (`None`: as many as the bind parameters allow).
     pub write_rows: Option<std::num::NonZeroUsize>,
     /// How often a transaction that lost a deadlock or found its locks busy is tried again.
@@ -76,7 +78,13 @@ pub(crate) struct Context<'a> {
 /// Moves `tenant`'s data to the target. Every stored compute that is due (its module changed, or it
 /// reads a field another due compute writes) is recomputed in dependency order before any module is
 /// recorded, so a run that stopped part way recomputes the same set again, resuming each step.
-pub(crate) async fn sync(c: &Context<'_>, tenant: TenantId) -> Result<TenantReport, InstallError> {
+/// The recompute pages add to `paging` as they go, so a caller still reads them when the steps
+/// fail (the executor logs them with a hold); the report holds them too.
+pub(crate) async fn sync(
+    c: &Context<'_>,
+    tenant: TenantId,
+    paging: &mut recompute::Paging,
+) -> Result<TenantReport, InstallError> {
     let begin = || InstallError::db(format!("opening a transaction for tenant {}", tenant.0));
     let timetable = schedule_list(c.registry)?;
     let (before, roles) = retrying(c.retry, "the role records", async || {
@@ -143,12 +151,14 @@ pub(crate) async fn sync(c: &Context<'_>, tenant: TenantId) -> Result<TenantRepo
         target_sha256: &run_key,
         rows: c.rows,
         page_lock: c.page_lock,
+        compute: c.compute,
         write_rows: c.write_rows,
         retry: c.retry,
     };
     for &call in &scheduled {
-        report.recomputed += recompute::run(&job, call, &mut report.paging).await?;
+        report.recomputed += recompute::run(&job, call, paging).await?;
     }
+    report.paging = *paging;
     for (manifest, previous, sha, logic_sha) in changed {
         let name = &manifest.module.name;
         let kept: Vec<Manifest> = previous.map(|p| p.manifest.clone()).into_iter().collect();

@@ -1,5 +1,5 @@
-//! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M110` or `ZN-M112` code
-//! (`docs/error-codes.md`).
+//! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M110`, `ZN-M112`,
+//! `ZN-M130` or `ZN-M131` code (`docs/error-codes.md`).
 
 use std::fmt;
 
@@ -92,6 +92,28 @@ pub enum InstallError {
     /// milliseconds from [`crate::PageLock::MIN_MS`] to [`crate::PageLock::MAX_MS`]; `given` is the
     /// value as written.
     PageLock { given: String },
+    /// `ZN-M130`: a recompute page's compute call ran past the engine's deadline (`ZN-L601`).
+    /// Above one row the executor halves the page and tries again; at one row the tenant is held
+    /// ([`crate::hold`]) and the run carries on. Boxed: the page's names would make every
+    /// install error larger.
+    PageDeadline(Box<PastDeadline>),
+    /// `ZN-M131`: a recompute page's compute deadline (`ZN_INSTALL_COMPUTE_MS`, `zn migrate
+    /// --compute-ms`) is not a whole number of milliseconds from [`crate::ComputeDeadline::MIN_MS`]
+    /// to [`crate::ComputeDeadline::MAX_MS`]; `given` is the value as written.
+    ComputeMs { given: String },
+}
+
+/// The page of a `ZN-M130`: `rows` rows of `model`, ids `first` to `last`, whose call of `module`'s
+/// `function` ran past the deadline with `error`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PastDeadline {
+    pub model: String,
+    pub module: String,
+    pub function: String,
+    pub rows: u32,
+    pub first: i64,
+    pub last: i64,
+    pub error: LogicError,
 }
 
 impl InstallError {
@@ -123,6 +145,8 @@ impl InstallError {
             Self::ContractHeld { .. } => "ZN-M091",
             Self::PageRows { .. } => "ZN-M110",
             Self::PageLock { .. } => "ZN-M112",
+            Self::PageDeadline(_) => "ZN-M130",
+            Self::ComputeMs { .. } => "ZN-M131",
         }
     }
 
@@ -253,7 +277,10 @@ impl fmt::Display for InstallError {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            Self::PageRows { .. } | Self::PageLock { .. } => self.fmt_setting(f),
+            Self::PageRows { .. } | Self::PageLock { .. } | Self::ComputeMs { .. } => {
+                self.fmt_setting(f)
+            }
+            Self::PageDeadline(page) => page.fmt(f),
         }
     }
 }
@@ -290,7 +317,7 @@ impl InstallError {
         }
     }
 
-    /// The text of a refused setting (`ZN-M110`).
+    /// The text of a refused setting (`ZN-M110`, `ZN-M112`, `ZN-M131`).
     fn fmt_setting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PageRows { given } => write!(
@@ -308,12 +335,48 @@ impl InstallError {
                 crate::PageLock::MAX_MS,
                 crate::PageLock::VAR
             ),
+            Self::ComputeMs { given } => write!(
+                f,
+                "{given:?} ms for a recompute page's compute call: give a whole number from {} to \
+                 {} ({}, zn migrate --compute-ms)",
+                crate::ComputeDeadline::MIN_MS,
+                crate::ComputeDeadline::MAX_MS,
+                crate::ComputeDeadline::VAR
+            ),
             _ => Ok(()),
         }
     }
 }
 
 impl std::error::Error for InstallError {}
+
+impl fmt::Display for PastDeadline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            model,
+            module,
+            function,
+            rows,
+            first,
+            last,
+            error,
+        } = self;
+        if *rows <= 1 {
+            write!(
+                f,
+                "recomputing {module} {function} on {model} row {first}: the call runs past the \
+                 logic deadline even on a page of one row ({error}); make the compute lighter, \
+                 then run the install again"
+            )
+        } else {
+            write!(
+                f,
+                "recomputing {module} {function} on {model} ids {first} to {last}: the call ran \
+                 past the logic deadline on a page of {rows} rows ({error})"
+            )
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -395,6 +458,16 @@ mod tests {
             },
             InstallError::PageRows { given: "0".into() },
             InstallError::PageLock { given: "0".into() },
+            InstallError::PageDeadline(Box::new(PastDeadline {
+                model: "m:x".into(),
+                module: "m".into(),
+                function: "f".into(),
+                rows: 1,
+                first: 7,
+                last: 7,
+                error: LogicError::new(LogicCode::Timeout, "x"),
+            })),
+            InstallError::ComputeMs { given: "0".into() },
         ];
         let mut codes: Vec<&str> = all.iter().map(InstallError::code).collect();
         for e in &all {

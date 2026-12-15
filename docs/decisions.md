@@ -2764,23 +2764,83 @@ only wake a worker sooner.
     - **Why 2,000**: a quarter of the commits of 500 and the fastest wall time in both modes, at
       2 MB more memory; 10,000 was slower than 2,000 in every run that changed rows and only
       slightly faster when none changed, and its pages run near 1 s: that is the compute call's whole
-      deadline (`zn_runtime::Limits::cpu`, 1 s, which every compute call gets, the install's
-      included; `ZN_LOGIC_DEADLINE_MS` is the server's queue-to-answer bound and does not reach the
+      deadline (`zn_runtime::Limits::cpu`, 1 s, which every compute call gets; the install's is
+      `ZN_INSTALL_COMPUTE_MS` since PR #19, 1 s by default; `ZN_LOGIC_DEADLINE_MS` is the server's queue-to-answer bound and does not reach the
       install's own runtime) and half the request writers' 2 s `lock_timeout` an edit of a locked row
       waits before it answers `409`. Despite its name that deadline is wall time, not CPU time: the
       engine thread arms it with the clock when the call starts (`zn_runtime` `globals.rs`), and the
       batch's conversion into and out of the engine counts against it. A page of 2,000 holds its rows a quarter of a second here, well
       inside both.
-    - **A page past the deadline**: a compute call that runs past its 1 s fails the run with
-      `ZN-M081` (`ZN-L601` inside), is not tried again (only `40P01`/`55P03` are), holds no tenant,
-      and stops the run there, so later tenants are not moved this run; the pages committed before it
-      stay, and the next run resumes at it
-      (`a_page_past_the_logic_deadline_stops_the_run_and_a_rerun_resumes_there`). A heavy compute is
-      fixed with a smaller `ZN_INSTALL_PAGE_ROWS` or a lighter function. Since the deadline is wall
-      time, a load spike on the machine can give `ZN-L601` to a page that needs far less than 1 s of
-      CPU: the run stops just the same, and at the server's start, which moves every tenant before
-      it serves, the start is refused for every tenant. This is the behaviour today and is not
-      changed here (follow-ups in status: hold the tenant, or halve the page on `ZN-L601`).
+    - **Compute deadline** (review of PR #19, rule 18): each page's compute call asks for
+      `ZN_INSTALL_COMPUTE_MS` (`zn_install::ComputeDeadline`, through `zn_runtime::Call::cpu`),
+      **1,000 ms by default, 1 to 30,000**, the top being the engine's own ceiling on any call
+      (`zn_runtime::Limits::max_cpu`); out of range is refused with `ZN-M131` before anything
+      connects; `zn migrate --compute-ms` overrides it for one run, and the server's start and `zn
+      tenant create` read it too. The install pool awaits an answer at least that long plus the
+      engine's grace (`zn_runtime::ANSWER_GRACE`), so a long deadline is not cut by the wait (10 s
+      by default). Reason: it was the engine's fixed default, a limit in code; an operator with a
+      heavy compute and quiet tenants may let it run longer, and the tests run at 200 ms. The
+      default stays 1 s: a page keeps its rows locked while it computes, and a user's edit of one
+      of them waits that long (Page lock wait above).
+    - **A page past the deadline** (owner, 2026-12-15, option B; replaces stopping the run): a page
+      whose compute call runs past its deadline (`ZN-L601`) is rolled back (explicitly, so the connection
+      stays for the next try) and tried again from the same cursor at half its rows, rounded down
+      from the rows it held (`zn_install::recompute::halve`); the engine discarded the runtime that
+      met the deadline, so the next call loads a fresh one from the compiled bundle. The halved size
+      stays for the rest of that compute group's pass over that tenant, then the next group and the
+      next tenant start again at `ZN_INSTALL_PAGE_ROWS`. Reason for that scope: a call past the
+      deadline usually means the function is heavy for this model's rows (per-row work that grows
+      with the batch, a slow path), which every later page of the pass meets as well; growing back
+      would meet the deadline again about once per window, each costing a second and a page read,
+      and would make the failures grow with the data, while a size that only shrinks meets the
+      deadline at most log2(page rows) + 1 times per pass (14 at 10,000 rows), whatever the data or
+      the logic, and is never a loop. A single slow row among light ones costs more commits for the
+      rest of the pass, never correctness; `Paging::halvings` reports it per tenant (logged, printed
+      by `zn migrate`) so the operator can fix the function or lower the setting. Only `ZN-L601`
+      halves: `logic.memory` and every other logic error still stop the run with `ZN-M081`
+      (follow-up in status: halve on `logic.memory` too). A page that held one row on its first try
+      at its cursor (a last page of one row, or one row per page) was tried only once, so it gets
+      one more try on a fresh runtime (`Paging::second_tries`); a page halved down to one row does
+      not, since its row was already tried in every bigger page. A page of one row still past the
+      deadline then holds only that tenant (`ZN-M130`, naming the model, function and row id) through the shipped-data
+      hold (`zn_tenant_hold`, `zn_install::hold`; the server refuses it with `ZN-H426` on every
+      channel, `zn migrate` prints it, every tenant held refuses the start with `ZN-H439`), and the
+      run carries on with the next tenant. The held tenant keeps the pages committed before it and is
+      never marked up to date, so a later run moves it again: with the same target it resumes at the
+      row (after its data was fixed), with a fixed module (a new target) it recomputes from the start,
+      and the run that moves it releases the hold, as for `ZN-M089`/`ZN-M090`. The executor logs the
+      held tenant's pages up to the hold (pages, longest page and compute, lock retries, halvings,
+      second tries) in its `tenant held` line (rule 20). "A hold holds back the contract" applies as
+      for those holds: with a release still to contract, a new target waits for the held tenant
+      (`ZN-M091`). The recovery routes, in order: fix the row's data, or raise
+      `ZN_INSTALL_COMPUTE_MS`, and run the same target again (it resumes at the row, no new target,
+      so no contract runs); or deploy the fixed module with `zn migrate --contract` on the run that
+      first holds the tenant, so its release is already closed when the fix comes (nobody is held when
+      that run starts); or follow `ZN-M091`'s route: the owner deletes the tenant's `zn_tenant_hold`
+      row and deploys the fix. An explicit hold-drop command, an audited admin action (rule 19), is a
+      P1 follow-up in status, for `ZN-M130` as for the shipped-data holds. Since the deadline is wall time, a
+      load spike can still give `ZN-L601` to a page that needs far less than 1 s of CPU: now it costs
+      a halving, not the run, and at the server's start it no longer refuses every tenant. Tests
+      (`crates/zn-install/tests/deadline.rs`): a row too slow on a page of more than two rows halves
+      8 to 4 to 2 and the pass keeps 2 while the next tenant stays at 8; a row past the deadline
+      alone holds only its tenant while the next one is moved in the same run, a run with the same
+      target holds it again and skips the other, and after the row is fixed a run resumes at it and
+      releases the hold; a fixed module releases it; the halving bound and the error mapping are unit
+      tests in `recompute/tests.rs`, with the second try's decision (`next_try`). These tests run
+      with a 200 ms compute deadline.
+      - **Round trips** (rule 17): a page that fits sends exactly what it sent before (the code path
+        is unchanged; `a_page_costs_the_same_statements_at_any_size_plus_one_per_extra_write`). A try
+        past the deadline sends 5 statements in 4 round trips: its `BEGIN` (two statements with the
+        tenant's setting, one round trip), its locked read, the batch read (one per path the tree
+        follows, one for own columns) and its `ROLLBACK`; the retry is an ordinary page. So a halved
+        pass costs its pages plus 5 statements per halving, at most log2(page rows) halvings
+        (`a_try_past_the_deadline_costs_its_reads_and_a_rollback_and_a_fitting_page_what_it_did`,
+        `zn_sql::meter`, exact). A page of one row on its first try adds one more try (5 statements)
+        before its hold, so it sends what a page of two halved to its row sends
+        (`a_one_row_page_gets_the_same_two_tries_a_halved_page_gets_before_the_hold`). A hold adds
+        the hold's own transaction (read and insert or update, as for a shipped-data hold); the next
+        tenant's walk is unchanged. Sandbox calls: one per try, so at most log2(page rows) + 1 calls
+        past the deadline per group and tenant, and 2 at one row per page.
     - **Reported** (rule 20): each tenant's `TenantReport::paging` (`zn_install::Paging`) holds its
       pages committed, its longest page (open to commit), its longest compute call of one page and
       its page tries retried after a lock wait or a lost deadlock. The executor logs them in one
@@ -2870,7 +2930,7 @@ only wake a worker sooner.
     8 MiB stack, so a 64-core server saves 63 of them. The migration lock is still held through the
     data half: releasing it after the schema half would let two runs move the same tenant at once
     and race on its finished target, which nothing here provides for.
-  - Codes `ZN-M070`-`ZN-M091`, `ZN-M110`, `ZN-M112`.
+  - Codes `ZN-M070`-`ZN-M091`, `ZN-M110`, `ZN-M112`, `ZN-M130`, `ZN-M131`.
 - **Shipped data** (2026-11-22, agreed between module `base` and the install executor). A module ships
   records in `data/*.json` (and `demo/*.json`, installed only with `--demo`) in the format of
   structure.md section 3: one model per file, a `snake_case` `key` per record, values in the record

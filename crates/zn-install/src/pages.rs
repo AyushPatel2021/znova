@@ -1,7 +1,8 @@
 //! The recompute page settings (docs/decisions.md section 5 "Recompute pages"): how many rows one page
-//! takes ([`PageRows`], `ZN_INSTALL_PAGE_ROWS`) and how long a page waits for a row another
-//! transaction holds ([`PageLock`], `ZN_INSTALL_PAGE_LOCK_MS`). Each is made only through its
-//! checked constructors, so a value out of range never reaches the executor.
+//! takes ([`PageRows`], `ZN_INSTALL_PAGE_ROWS`), how long a page waits for a row another
+//! transaction holds ([`PageLock`], `ZN_INSTALL_PAGE_LOCK_MS`) and how long a page's compute call
+//! may run ([`ComputeDeadline`], `ZN_INSTALL_COMPUTE_MS`). Each is made only through its checked
+//! constructors, so a value out of range never reaches the executor.
 
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -12,8 +13,8 @@ use crate::error::InstallError;
 /// --page-rows` overrides for one run. A page is one transaction that reads and locks its rows,
 /// calls the compute once on all of them and writes what changed, so the page size trades commits
 /// (one per page) against how long each page holds its rows locked and how much one compute call
-/// must do within its deadline (`zn_runtime::Limits::cpu`, 1 s of wall time on the engine thread,
-/// the batch's conversion included).
+/// must do within its deadline ([`ComputeDeadline`], 1 s of wall time on the engine thread by
+/// default, the batch's conversion included).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PageRows(NonZeroU32);
 
@@ -175,6 +176,75 @@ fn quoted(text: &str) -> String {
     text.chars().take(32).collect()
 }
 
+/// How long one recompute page's compute call may run before the engine interrupts it (`ZN-L601`,
+/// wall time on the engine thread, the batch's conversion included): the operator setting
+/// `ZN_INSTALL_COMPUTE_MS`, which `zn migrate --compute-ms` overrides for one run, sent with each
+/// call (`zn_runtime::Call::cpu`). A page past it is halved and tried again; a page of one row past
+/// it holds its tenant (`ZN-M130`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ComputeDeadline(Duration);
+
+impl ComputeDeadline {
+    /// The environment variable that sets it, in milliseconds.
+    pub const VAR: &'static str = "ZN_INSTALL_COMPUTE_MS";
+    /// The shortest deadline, in milliseconds.
+    pub const MIN_MS: u64 = 1;
+    /// The longest deadline, in milliseconds: the engine's own ceiling on any call
+    /// (`zn_runtime::Limits::max_cpu`, 30 s; a unit test keeps the two equal).
+    pub const MAX_MS: u64 = 30_000;
+    /// The default: the engine's deadline for every other call (`zn_runtime::Limits::cpu`, 1 s).
+    pub const DEFAULT: Self = Self(Duration::from_millis(1000));
+
+    /// A deadline of `ms` milliseconds.
+    ///
+    /// # Errors
+    /// `ZN-M131` when `ms` is not from [`ComputeDeadline::MIN_MS`] to [`ComputeDeadline::MAX_MS`].
+    pub fn new(ms: u64) -> Result<Self, InstallError> {
+        if (Self::MIN_MS..=Self::MAX_MS).contains(&ms) {
+            Ok(Self(Duration::from_millis(ms)))
+        } else {
+            Err(InstallError::ComputeMs {
+                given: ms.to_string(),
+            })
+        }
+    }
+
+    /// The setting as written in the environment or on the command line: decimal digits only
+    /// (milliseconds), surrounding white space ignored.
+    ///
+    /// # Errors
+    /// `ZN-M131` when `text` is not a whole number from [`ComputeDeadline::MIN_MS`] to
+    /// [`ComputeDeadline::MAX_MS`]; the error quotes at most its first 32 characters.
+    pub fn parse(text: &str) -> Result<Self, InstallError> {
+        let refused = || InstallError::ComputeMs {
+            given: quoted(text),
+        };
+        number(text)
+            .ok_or_else(refused)
+            .and_then(|n| Self::new(n).map_err(|_| refused()))
+    }
+
+    /// The setting from the environment through `get` (unset: [`ComputeDeadline::DEFAULT`]).
+    ///
+    /// # Errors
+    /// `ZN-M131`, as [`ComputeDeadline::parse`].
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, InstallError> {
+        get(Self::VAR).map_or(Ok(Self::DEFAULT), |text| Self::parse(&text))
+    }
+
+    /// The deadline.
+    #[must_use]
+    pub const fn get(self) -> Duration {
+        self.0
+    }
+}
+
+impl Default for ComputeDeadline {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,7 +252,9 @@ mod tests {
     fn given(e: InstallError) -> (&'static str, String) {
         let code = e.code();
         match e {
-            InstallError::PageRows { given } | InstallError::PageLock { given } => (code, given),
+            InstallError::PageRows { given }
+            | InstallError::PageLock { given }
+            | InstallError::ComputeMs { given } => (code, given),
             other => panic!("{other}"),
         }
     }
@@ -299,5 +371,62 @@ mod tests {
         assert_eq!(under(1999), 499, "a shorter one gives a quarter");
         assert_eq!(under(3), 1, "never under one millisecond");
         assert_eq!(under(0), 1);
+    }
+
+    #[test]
+    fn the_compute_deadline_holds_from_one_millisecond_to_the_engines_ceiling() {
+        let limits = zn_runtime::Limits::default();
+        assert_eq!(
+            ComputeDeadline::DEFAULT.get(),
+            limits.cpu,
+            "the engine's default"
+        );
+        assert_eq!(
+            Duration::from_millis(ComputeDeadline::MAX_MS),
+            limits.max_cpu,
+            "the engine's ceiling"
+        );
+        assert_eq!(ComputeDeadline::default(), ComputeDeadline::DEFAULT);
+        assert_eq!(crate::Options::default().compute, ComputeDeadline::DEFAULT);
+        for at in [1, 1000, 30_000] {
+            assert_eq!(
+                ComputeDeadline::new(at).map(ComputeDeadline::get),
+                Ok(Duration::from_millis(at))
+            );
+        }
+        for past in [0, 30_001, u64::MAX] {
+            assert_eq!(
+                ComputeDeadline::new(past).map_err(given),
+                Err(("ZN-M131", past.to_string()))
+            );
+        }
+        let ms = |text: &str| ComputeDeadline::parse(text).map(ComputeDeadline::get);
+        assert_eq!(ms(" 100 "), Ok(Duration::from_millis(100)));
+        for bad in ["0", "30001", "", "0.5", "1s", "-1"] {
+            assert_eq!(
+                ms(bad).map_err(given),
+                Err(("ZN-M131", bad.to_owned())),
+                "{bad:?}"
+            );
+        }
+        let unset = ComputeDeadline::from_vars(|_| None);
+        assert_eq!(unset, Ok(ComputeDeadline::DEFAULT));
+        let var = |v: &'static str| {
+            ComputeDeadline::from_vars(move |k| (k == ComputeDeadline::VAR).then(|| v.to_owned()))
+        };
+        assert_eq!(
+            var("30000").map(ComputeDeadline::get),
+            Ok(Duration::from_secs(30))
+        );
+        assert_eq!(var("0").map_err(given), Err(("ZN-M131", "0".to_owned())));
+        let text = ComputeDeadline::parse("0").map_err(|e| e.to_string());
+        assert_eq!(
+            text,
+            Err(
+                "ZN-M131: \"0\" ms for a recompute page's compute call: give a whole number from 1 \
+                 to 30000 (ZN_INSTALL_COMPUTE_MS, zn migrate --compute-ms)"
+                    .to_owned()
+            )
+        );
     }
 }
