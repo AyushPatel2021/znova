@@ -223,9 +223,9 @@ Order of work:
     (3) gates G1 (egress refuses a call inside an open transaction; jobs join a `zn_obs` scope first) and G3 (the
     check_repo allowlist of crates and files that may use `zn_egress`); (4) the `zn.call` and `zn.call_as` kinds
     (role-carrying framework kinds, `Handlers::with_role_effect`), the `zn_call` table, the `for_user` column
-    (framework migration `jobs-0003-call-user`) with `Ctx::role_run_for`, the claim's role check, the halving
-    write-back and the call kinds' bury step, with the budget test for
-    1 and 100 units, G2, the unknown-outcome tests and `Finish::Retry(floor)` in zn-jobs; (5) the server applies
+    (framework migration `jobs-0003-call-user`, `Check::NullUnless`) with `Ctx::role_run_for`, the claim's role
+    check, the paged halving write-back (`Finish::Page`) and the `EffectHandler::buried` hook, with the budget
+    test for 1 and 100 units, G2, the unknown-outcome tests and `Finish::Retry(floor)` in zn-jobs; (5) the server applies
     the `call` op with its host checks, the pinned values and the write-back guard, after C4d so the enqueue
     rides in the action's wave; (6) `auth` once tenant secrets, bound to their origins, land.
 15. **D4: the OpenAPI document** (decided; decisions 7.1 "The OpenAPI document"; codes `ZN-H474`-`H479`). Build
