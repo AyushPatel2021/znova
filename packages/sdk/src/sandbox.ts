@@ -26,6 +26,7 @@ import { type Code, CODES, DefinitionError } from "./errors.ts";
 import type { SandboxError } from "./evaluate.ts";
 import { type CheckedFiles, checkFolders } from "./shadow.ts";
 import { DEFINITION_LIMITS, type DefinitionLimits, MAX_DEFINITION_LIMITS } from "./snapshot.ts";
+import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, SANDBOXES, wholeSetting } from "./settings.ts";
 
 const SDK_SRC = fileURLToPath(new URL(".", import.meta.url));
 const EVALUATE = fileURLToPath(new URL("./evaluate.ts", import.meta.url));
@@ -157,7 +158,7 @@ export function authenticated(result: string, key: string): string | undefined {
   return timingSafeEqual(encoder.encode(head[1] ?? ""), encoder.encode(expected)) ? text : undefined;
 }
 
-function run(prlimit: string, copy: string, original: string, checked: CheckedFiles, limits: DefinitionLimits): Promise<SandboxResult> {
+function run(prlimit: string, copy: string, original: string, checked: CheckedFiles, limits: DefinitionLimits, stopped?: AbortSignal): Promise<SandboxResult> {
   // A fresh key per run: only this process and the sandbox's result path know it.
   const key = randomBytes(32).toString("hex");
   const args = [`--as=${ADDRESS_SPACE_BYTES}`, "--", process.execPath, ...sandboxFlags(copy), EVALUATE];
@@ -183,6 +184,13 @@ function run(prlimit: string, copy: string, original: string, checked: CheckedFi
     const tail = stderr.trim() === "" ? "" : `:\n${shownPaths(stderr.trim().slice(-2000))}`;
     return new DefinitionError(`evaluating ${original} ${why}${tail}`, undefined, CODES.evaluation);
   };
+  // Another folder of the build failed: this sandbox is stopped at once (its result is never read).
+  const stop = (): void => {
+    overflow ??= "was not needed: another module folder of the build failed";
+    child.kill("SIGKILL");
+  };
+  if (stopped?.aborted === true) stop();
+  else stopped?.addEventListener("abort", stop, { once: true });
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       overflow ??= `ran over ${TIMEOUT_MS / 1000} s`;
@@ -190,10 +198,12 @@ function run(prlimit: string, copy: string, original: string, checked: CheckedFi
     }, TIMEOUT_MS);
     child.on("error", (error) => {
       clearTimeout(timer);
+      stopped?.removeEventListener("abort", stop);
       reject(failed(`could not start: ${error.message}`));
     });
     child.on("close", (code, signal) => {
       clearTimeout(timer);
+      stopped?.removeEventListener("abort", stop);
       const own = `${stdout}${stderr}`.trim();
       if (own !== "") {
         const shown = own.length > ECHO_BYTES ? `${own.slice(0, ECHO_BYTES)}\n... (${own.length - ECHO_BYTES} more characters not shown)` : own;
@@ -370,21 +380,33 @@ export function buildLimits(given: Partial<DefinitionLimits> = {}, env: Readonly
 
 // ── The two halves of an evaluation, for a build of many folders in dependency order ──
 
+/** Bounds of {@link reportsOf}: zn-build's settings (`settings.ts`) and test seams. */
+export interface ReportBounds {
+  /** Another parser script for the check of the module files (`shadow.ts`). */
+  readonly parser?: string;
+  /** Stands in for the Node pin (`requireSandboxedNode`). */
+  readonly probe?: () => Promise<void>;
+  /** Most sandboxes at once; default `ZN_BUILD_SANDBOXES` (`settings.ts`). */
+  readonly sandboxes?: number;
+  /** The parser batches; default `ZN_BUILD_CHECK_BATCH_BYTES` and `_FOLDERS`. */
+  readonly batchBytes?: number;
+  readonly batchFolders?: number;
+}
+
 /**
  * What the sandbox reported for each module folder of `dirs`, before anything is bundled: the first half
  * of {@link evaluateInSandbox}, which needs nothing outside each folder, so a build of many folders can
  * evaluate them all, then order them by their reported `depends` before any glue reads a dependency's
  * manifest. One process does what is shared: the startup probe runs once (`requireSandboxedNode`, kept
  * per process) while the copies are made and checked, and one parser reads each batch of copies
- * (`shadow.ts` `checkFolders`); each folder still gets a sandbox of its own, granted only its copy.
- * The private copies are kept for {@link bundleOf}; the caller removes them (`copy.ts` `removeCopy`)
- * whatever happens. On a failure every copy is already removed.
+ * (`shadow.ts` `checkFolders`); each folder still gets a sandbox of its own, granted only its copy, and
+ * up to `ZN_BUILD_SANDBOXES` of them run at once (`inTurn`). The private copies are kept for
+ * {@link bundleOf}; the caller removes them (`copy.ts` `removeCopy`) whatever happens. On a failure every
+ * copy is already removed.
  */
-export async function reportsOf(
-  dirs: readonly string[],
-  limits: DefinitionLimits = buildLimits(),
-  bounds: { readonly parser?: string; readonly probe?: () => Promise<void> } = {},
-): Promise<Reported[]> {
+export async function reportsOf(dirs: readonly string[], limits: DefinitionLimits = buildLimits(), bounds: ReportBounds = {}): Promise<Reported[]> {
+  const sandboxes = wholeSetting(SANDBOXES, bounds.sandboxes);
+  const batches = { batchBytes: wholeSetting(CHECK_BATCH_BYTES, bounds.batchBytes), batchFolders: wholeSetting(CHECK_BATCH_FOLDERS, bounds.batchFolders) };
   const prlimit = prlimitPath();
   // Started now, so it runs while the copies are made and checked, and awaited with the check: its
   // refusal (a rejected promise) is handled by Promise.all, which also stops the parser (`stopped`).
@@ -396,15 +418,14 @@ export async function reportsOf(
     for (const dir of dirs) copies.push(copyDefinitions(dir));
     // Every file the sandbox may load, read with TypeScript's parser before any module code runs
     // (ZN-M092); the sandbox loads only these bytes (their hashes travel with the request).
-    const [, checked] = await Promise.all([pinned, checkFolders(copies, { ...(bounds.parser === undefined ? {} : { parser: bounds.parser }), signal: stopped.signal }, dirs)]);
-    const reports: Reported[] = [];
-    for (const [i, dir] of dirs.entries()) {
+    const [, checked] = await Promise.all([pinned, checkFolders(copies, { ...(bounds.parser === undefined ? {} : { parser: bounds.parser }), ...batches, signal: stopped.signal }, dirs)]);
+    return await inTurn(dirs.length, sandboxes, async (i, signal) => {
+      const dir = dirs[i] ?? "";
       const copy = copies[i];
       const files = checked[i];
       if (copy === undefined || files === undefined) throw new DefinitionError(`the check of ${dir} gave no result`, undefined, CODES.evaluation);
-      reports.push({ ...(await run(prlimit, copy, dir, files, limits)), copy, hints: files.hints });
-    }
-    return reports;
+      return { ...(await run(prlimit, copy, dir, files, limits, signal)), copy, hints: files.hints };
+    });
   } catch (error) {
     // The probe or the parser may still run: the parser is killed, and a failure of the probe is kept
     // from becoming an unhandled rejection.
@@ -413,6 +434,43 @@ export async function reportsOf(
     for (const copy of copies) removeCopy(copy);
     throw error;
   }
+}
+
+/**
+ * `task(0)` to `task(count - 1)`, started in order with at most `limit` running at once (rule 18), and
+ * their results in that order. A failure lets no later task start and stops the running later ones
+ * (their signal aborts), waits for the earlier ones, and then throws the failure of the first task in
+ * order that failed by itself: the error a run one by one would give.
+ */
+export async function inTurn<T>(count: number, limit: number, task: (index: number, signal: AbortSignal) => Promise<T>): Promise<T[]> {
+  const results: T[] = [];
+  const stops: (AbortController | undefined)[] = [];
+  const failures = new Map<number, unknown>();
+  let first = count;
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < count && next < first) {
+      const index = next;
+      next += 1;
+      const stop = new AbortController();
+      stops[index] = stop;
+      try {
+        results[index] = await task(index, stop.signal);
+      } catch (error) {
+        if (stop.signal.aborted) continue;
+        failures.set(index, error);
+        if (index < first) {
+          first = index;
+          stops.forEach((other, at) => {
+            if (at > index) other?.abort();
+          });
+        }
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, count) }, worker));
+  if (first < count) throw failures.get(first);
+  return results;
 }
 
 /** The sandbox's report of one folder and the private copy it evaluated, which {@link bundleOf} reads again. */
