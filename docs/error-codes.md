@@ -15,7 +15,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-L6xx` | module logic (`zn-runtime`); each code also has an engine-neutral `logic.*` name |
 | `ZN-C7xx` | the `zn` command line (`zn-cli`) |
 | `ZN-J7xx` | background jobs and schedules (`zn-jobs`) |
-| `ZN-G8xx` | outbound network (`zn-egress`, `G801`-`G839`); `G840`-`G869` are kept for tenant secrets |
+| `ZN-G8xx` | outbound network (`zn-egress`, `G801`-`G839`); `G840`-`G869` are kept for tenant secrets; `G870`-`G879` for external calls |
 | `ZN-V9xx` | observability (`zn-obs`, the operator listener): `V901`-`V909`, `V910`-`V919` kept |
 
 | Code | Meaning | Fix |
@@ -401,3 +401,5 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-G827` | Egress: an operator blocked range given to `Egress::with_blocked` is invalid: not `address/prefix`, a prefix longer than the address, bits set past the prefix, or more than 1,024 ranges. The message names the range's position. | Fix the deployment configuration (`203.0.113.0/24`, `2001:db8:5::/48`). |
 
 `ZN-G828`-`ZN-G835` are reserved for egress streaming and the connection pool (AI's egress work, ai-design 7.2); `ZN-G836`-`ZN-G839` for mail.
+
+Reserved for external calls (decisions 2.3 "External calls in a business flow", D3): `ZN-G870`-`ZN-G879` for the refusal of a call inside an open transaction and calls in egress, `ZN-E310`-`ZN-E319` for `zn check` of call definitions, `ZN-M130`-`ZN-M139` for the SDK, `ZN-J722`-`ZN-J729` for the `zn.call` effect kind. Reserved for the OpenAPI document (decisions 7.1 "The OpenAPI document", D4): `ZN-H474`-`ZN-H479`. Each builder's brief assigns its codes from these ranges.
