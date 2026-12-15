@@ -1,6 +1,8 @@
-//! `zn build [dir] [zn-build options]`: the SDK's compiler, `zn-build`, on the pinned Node.js
-//! ([`crate::node`]). Every argument after the module folder goes to zn-build unchanged (its options
-//! and help text live in `packages/sdk/src/cli/build.ts`); its output and exit status are passed on.
+//! `zn build [dir...] [zn-build options]`: the SDK's compiler, `zn-build`, on the pinned Node.js
+//! ([`crate::node`]). Every argument after the first module folder goes to zn-build unchanged, more
+//! folders included, which zn-build builds in dependency order (relative to the working folder, which
+//! Node.js runs in); its options and help text live in `packages/sdk/src/cli/build.ts`; its output and
+//! exit status are passed on.
 
 use crate::error::CliError;
 use crate::{Env, Io, node};
