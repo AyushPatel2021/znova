@@ -1,9 +1,9 @@
 //! Session rows: start, look up, touch and end.
 
 use zn_sql::query::{
-    CmpOp, Cond, Delete, Exists, Insert, Select, TableRef, TenantId, Update, Value,
+    CmpOp, Col, Cond, Delete, Exists, Insert, Select, TableRef, TenantId, Update, Value,
 };
-use zn_sql::{Db, Ident};
+use zn_sql::{Answer, Db, End, Ident, Item, Opening, Row, Wave};
 
 use super::{Credential, NetworkFailures, cmp, col, credentials, eq, finish, instant, int, ts};
 use crate::error::AuthError;
@@ -150,47 +150,15 @@ pub(crate) async fn session_by_token(
     token_sha256: &str,
     now: Micros,
 ) -> Result<Option<Session>, AuthError> {
-    let (s, c) = (&n.s, &n.c);
-    let current_epoch = Cond::Exists(Box::new(Exists {
-        from: credentials(n),
-        join: vec![
-            (col(c, &n.user), col(s, &n.user)),
-            (col(c, &n.auth_epoch), col(s, &n.auth_epoch)),
-        ],
-        filter: Cond::True,
-    }));
     let rows = db
-        .select(&Select {
-            tenant,
-            from: sessions(n),
-            columns: [&n.id, &n.user, &n.created_at, &n.last_seen, &n.expires_at]
-                .into_iter()
-                .map(|column| col(s, column))
-                .collect(),
-            filter: Cond::And(vec![
-                eq(s, &n.token_sha256, Value::Text(token_sha256.to_owned())),
-                cmp(s, &n.expires_at, CmpOp::Gt, ts(now)),
-                current_epoch,
-            ]),
-            order: vec![],
-            limit: Some(1),
-            offset: None,
-        })
+        .select(&session_select(n, tenant, token_sha256, now))
         .await?;
-    let Some(row) = rows.first() else {
-        return Ok(None);
-    };
-    let required = |i, what| instant(row, i, what)?.ok_or(AuthError::Corrupt(what));
-    Ok(Some(Session {
-        id: int(row, 0, "zn_session.id")?,
-        user: int(row, 1, "zn_session.user")?,
-        created_at: required(2, "zn_session.created_at")?,
-        last_seen: required(3, "zn_session.last_seen")?,
-        expires_at: required(4, "zn_session.expires_at")?,
-    }))
+    rows.first().map(session_row).transpose()
 }
 
-/// Records activity on a session and moves its expiry.
+/// Records activity on a session and moves its expiry, in one round trip (`BEGIN`, the update and
+/// `COMMIT` in one wave); `false` when the session is no longer live (ended, expired, or its epoch
+/// no longer the credential's), so a touch never revives one.
 pub(crate) async fn touch_session(
     db: &Db,
     n: &Names,
@@ -199,19 +167,24 @@ pub(crate) async fn touch_session(
     token_sha256: &str,
     now: Micros,
     expires_at: Micros,
-) -> Result<(), AuthError> {
-    let tx = db.begin(tenant).await?;
-    let touched = tx
-        .update(&Update {
-            tenant,
-            from: sessions(n),
-            columns: vec![n.last_seen.clone(), n.expires_at.clone()],
-            computed: Vec::new(),
-            rows: vec![(session.id, vec![Some(ts(now)), Some(ts(expires_at))])],
-            filter: eq(&n.s, &n.token_sha256, Value::Text(token_sha256.to_owned())),
-        })
-        .await;
-    finish(tx, touched).await.map(drop)
+) -> Result<bool, AuthError> {
+    let mut wave = Wave::new();
+    let at = wave.push(Item::Update(Update {
+        tenant,
+        from: sessions(n),
+        columns: vec![n.last_seen.clone(), n.expires_at.clone()],
+        computed: Vec::new(),
+        rows: vec![(session.id, vec![Some(ts(now)), Some(ts(expires_at))])],
+        filter: live(n, token_sha256, now),
+    }));
+    let answers = db
+        .write(tenant, Opening::default(), wave, End::Commit)
+        .await
+        .map_err(|e| AuthError::Database(e.error))?;
+    match answers.get(at) {
+        Some(Answer::Count(changed)) => Ok(*changed == 1),
+        _ => Err(AuthError::Corrupt("the answer of a session touch")),
+    }
 }
 
 /// Deletes a session; `true` when it existed.
@@ -232,4 +205,65 @@ pub(crate) async fn end_session(
         })
         .await;
     Ok(finish(tx, deleted).await? == 1)
+}
+
+// ── The session read joined with its principal (SV-2) ──
+
+/// The conditions of a live session with this token hash: not expired at `now`, and its epoch
+/// still the credential's in the same tenant.
+fn live(n: &Names, token_sha256: &str, now: Micros) -> Cond {
+    let (s, c) = (&n.s, &n.c);
+    let current_epoch = Cond::Exists(Box::new(Exists {
+        from: credentials(n),
+        join: vec![
+            (col(c, &n.user), col(s, &n.user)),
+            (col(c, &n.auth_epoch), col(s, &n.auth_epoch)),
+        ],
+        filter: Cond::True,
+    }));
+    Cond::And(vec![
+        eq(s, &n.token_sha256, Value::Text(token_sha256.to_owned())),
+        cmp(s, &n.expires_at, CmpOp::Gt, ts(now)),
+        current_epoch,
+    ])
+}
+
+/// The select of the live session with this token hash ([`live`]): its id, user, creation, last
+/// activity and expiry, as [`session_row`] reads them.
+pub(crate) fn session_select(
+    n: &Names,
+    tenant: TenantId,
+    token_sha256: &str,
+    now: Micros,
+) -> Select {
+    let s = &n.s;
+    Select {
+        tenant,
+        from: sessions(n),
+        columns: [&n.id, &n.user, &n.created_at, &n.last_seen, &n.expires_at]
+            .into_iter()
+            .map(|column| col(s, column))
+            .collect(),
+        filter: live(n, token_sha256, now),
+        order: vec![],
+        limit: Some(1),
+        offset: None,
+    }
+}
+
+/// The session column naming its user, for the joined read.
+pub(crate) fn session_user(n: &Names) -> Col {
+    col(&n.s, &n.user)
+}
+
+/// A session from the first columns of a row of [`session_select`].
+pub(crate) fn session_row(row: &Row) -> Result<Session, AuthError> {
+    let required = |i, what| instant(row, i, what)?.ok_or(AuthError::Corrupt(what));
+    Ok(Session {
+        id: int(row, 0, "zn_session.id")?,
+        user: int(row, 1, "zn_session.user")?,
+        created_at: required(2, "zn_session.created_at")?,
+        last_seen: required(3, "zn_session.last_seen")?,
+        expires_at: required(4, "zn_session.expires_at")?,
+    })
 }

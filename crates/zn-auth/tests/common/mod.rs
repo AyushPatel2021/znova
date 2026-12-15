@@ -36,6 +36,10 @@ const SETUP: &str = "-- zn-auth: tables come from zn_auth::framework_migrations"
 pub struct Fixture;
 
 impl PrincipalSource for Fixture {
+    type Grants = ();
+
+    fn grants(&self, _: &Principal) -> Self::Grants {}
+
     fn load(
         &self,
         _db: &Db,

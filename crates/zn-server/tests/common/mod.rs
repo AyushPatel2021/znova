@@ -79,6 +79,10 @@ pub fn control_url(db: &TestDb) -> Result<String> {
 pub struct DemoUsers;
 
 impl PrincipalSource for DemoUsers {
+    type Grants = ();
+
+    fn grants(&self, _: &Principal) -> Self::Grants {}
+
     fn load(
         &self,
         _db: &zn_sql::Db,
@@ -111,14 +115,14 @@ pub async fn test_principal(mut req: Request, next: Next) -> Response {
         .and_then(|v| v.split_once(';'))
         .and_then(|(id, roles)| Some((id.parse::<i64>().ok()?, roles.to_owned())));
     if let (Some(tenant), Some((user, roles))) = (tenant, user) {
-        req.extensions_mut().insert(Principal {
+        req.extensions_mut().insert(std::sync::Arc::new(Principal {
             tenant,
             user,
             roles: roles.split(',').map(str::to_owned).collect(),
             company: 1,
             companies: vec![1],
             tz: zn_auth::UTC.to_owned(),
-        });
+        }));
     }
     next.run(req).await
 }

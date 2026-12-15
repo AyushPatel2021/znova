@@ -65,7 +65,7 @@ pub enum Start {
     User { tenant: TenantId, id: i64 },
     /// The one row `select` finds (its limit is one whatever it says; its order is kept), whose
     /// column `user` names the user: a session with its own conditions.
-    Row { select: Select, user: Col },
+    Row { select: Box<Select>, user: Col },
 }
 
 impl Start {

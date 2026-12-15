@@ -408,6 +408,10 @@ impl Gated {
 }
 
 impl PrincipalSource for Gated {
+    type Grants = ();
+
+    fn grants(&self, _: &Principal) -> Self::Grants {}
+
     fn load(
         &self,
         db: &Db,

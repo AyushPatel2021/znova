@@ -35,7 +35,7 @@ fn shape(tz: bool) -> UserShape {
 /// A session select: its token and a live credential epoch.
 fn session() -> Start {
     Start::Row {
-        select: Select {
+        select: Box::new(Select {
             tenant: TenantId(7),
             from: TableRef {
                 table: id("zn_session"),
@@ -60,7 +60,7 @@ fn session() -> Start {
             order: vec![],
             limit: Some(1),
             offset: None,
-        },
+        }),
         user: col("s", "user"),
     }
 }

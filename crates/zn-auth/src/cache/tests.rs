@@ -16,7 +16,7 @@ fn session(user: i64, expires_at: Micros) -> Session {
     }
 }
 
-fn principal(tenant: i64, user: i64) -> Principal {
+fn plain(tenant: i64, user: i64) -> Principal {
     Principal {
         tenant: TenantId(tenant),
         user,
@@ -27,9 +27,13 @@ fn principal(tenant: i64, user: i64) -> Principal {
     }
 }
 
+fn principal(tenant: i64, user: i64) -> Signed<()> {
+    Signed::new(plain(tenant, user), ())
+}
+
 /// Every token in these tests has one length, so every plain entry costs the same.
 fn one() -> usize {
-    entry_bytes("a", &principal(1, 1))
+    entry_bytes::<()>("a", &plain(1, 1))
 }
 
 fn bounds(ttl: Micros, capacity: usize) -> Bounds {
@@ -42,17 +46,30 @@ fn bounds(ttl: Micros, capacity: usize) -> Bounds {
     }
 }
 
-fn cache(ttl: Micros, capacity: usize) -> Cache {
+fn cache(ttl: Micros, capacity: usize) -> Cache<()> {
     Cache::new(bounds(ttl, capacity))
 }
 
-fn hit(c: &Cache, tenant: i64, sha: &str, now: Micros) -> Option<i64> {
-    c.get(TenantId(tenant), sha, now, NO_TOUCH)
-        .map(|(_, p)| p.user)
+/// What a lookup serves from memory at `now`, with touches due every `touch_every`.
+fn served(
+    c: &Cache<()>,
+    tenant: i64,
+    sha: &str,
+    now: Micros,
+    touch_every: Micros,
+) -> Option<Signed<()>> {
+    match c.look(TenantId(tenant), sha, now, touch_every) {
+        Look::Hit(s) => Some(s),
+        Look::Refresh { .. } => None,
+    }
+}
+
+fn hit(c: &Cache<()>, tenant: i64, sha: &str, now: Micros) -> Option<i64> {
+    served(c, tenant, sha, now, NO_TOUCH).map(|s| s.principal.user)
 }
 
 /// Stores a plain entry for `user` of `tenant` under `sha` at `now`, with a fresh generation.
-fn put(c: &Cache, tenant: i64, sha: &str, user: i64, now: Micros) {
+fn put(c: &Cache<()>, tenant: i64, sha: &str, user: i64, now: Micros) {
     c.put(
         TenantId(tenant),
         sha,
@@ -99,7 +116,7 @@ fn an_entry_lives_until_the_ttl_or_the_session_expiry() {
 fn a_session_due_a_touch_is_not_served() {
     let c = cache(1_000, 8);
     put(&c, 1, "a", 7, 0);
-    let get = |now| c.get(TenantId(1), "a", now, 50).map(|(_, p)| p.user);
+    let get = |now| served(&c, 1, "a", now, 50).map(|s| s.principal.user);
     assert_eq!(get(49), Some(7));
     assert_eq!(get(50), None, "due a touch: read again");
     assert_eq!(
@@ -335,9 +352,10 @@ fn many_companies_are_counted_and_never_refuse_the_principal() {
         tenant_bytes: 32 * 1024,
         tenant_capacity: usize::MAX,
     });
-    let mut big = principal(1, 7);
+    let mut big = plain(1, 7);
     big.companies = (1..=5_001).collect();
-    let size = entry_bytes("a", &big);
+    let size = entry_bytes::<()>("a", &big);
+    let big = Signed::new(big, ());
     assert!(size > 5_001 * 8, "{size}");
     // Above the tenant's budget on its own: not stored, counted as refused, nothing evicted.
     put(&c, 1, "small", 8, 0);
@@ -362,9 +380,7 @@ fn many_companies_are_counted_and_never_refuse_the_principal() {
     );
     assert_eq!(roomy.stats().bytes, size);
     assert_eq!(
-        roomy
-            .get(TenantId(1), "a", 0, NO_TOUCH)
-            .map(|(_, p)| p.companies.len()),
+        served(&roomy, 1, "a", 0, NO_TOUCH).map(|s| s.principal.companies.len()),
         Some(5_001)
     );
 }
@@ -421,6 +437,9 @@ fn stats_count_hits_misses_and_puts() {
             discarded: 1,
             refused: 0,
             evicted: 0,
+            refreshes: 0,
+            touches: 0,
+            shared: 0,
         }
     );
 }
