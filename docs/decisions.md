@@ -761,9 +761,9 @@ only wake a worker sooner.
       the call commits to, a `reserved_until`) and queues the call; the job's record transaction
       confirms or releases it. The committed state field is the lock, a logical lock in a row, never a
       database lock: the next actions are guarded by `when` on it, the fields the call reads are frozen
-      while it holds (the call's `waiting`, section 4), a schedule releases reservations whose time passed, and an answer that
-      arrives after the release is compensated by another call (`reply` sees the state is no longer
-      waiting and queues the undo; section 12 "Saga pattern"). Nothing holds a lock across the call:
+      while it holds (the call's `waiting`, section 4), a schedule releases reservations whose time
+      passed, and an answer that arrives after the release is compensated by another call (`reply` sees
+      the state is no longer waiting and queues the undo; section 12 "Saga pattern"). Nothing holds a lock across the call:
       the reserve transaction commits before the job can be leased, the claim commits before perform
       starts, perform holds only an effect slot, and record takes its row locks inside its own short
       transaction, in id order, with the version check.
