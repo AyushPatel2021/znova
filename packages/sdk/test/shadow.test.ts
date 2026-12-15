@@ -3,12 +3,12 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 
-import { checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, readFolders, readSources, SHADOW_STDERR_BYTES } from "../src/shadow.ts";
+import { batchesOf, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_STDERR_BYTES } from "../src/shadow.ts";
 import { withScratch, writeModule } from "./helpers.ts";
 
 const SDK = 'import { always, f, model, never, today } from "@znova/sdk";\n';
@@ -233,4 +233,41 @@ test("a ZN-M092 found by the check of many folders names the folder; one folder 
     const [first] = await checkFolders([one]);
     assert.deepEqual(first, await checkModuleFiles(one));
   });
+});
+
+test("one parser per batch of at most SHADOW_BATCH_FOLDERS folders and SHADOW_BATCH_BYTES source bytes (rule 18)", async () => {
+  assert.equal(SHADOW_BATCH_BYTES, 32 * 1024 * 1024);
+  assert.equal(SHADOW_BATCH_FOLDERS, 16);
+  await withScratch(async (dir) => {
+    const log = join(dir, "parser.log");
+    const parser = new URL("./fixtures/shadow/count.ts", import.meta.url).pathname;
+    const text = `// ${log}\n`;
+    const size = new TextEncoder().encode(text).length;
+    const folders = (n: number): Map<string, string>[] => Array.from({ length: n }, () => new Map([["parser-log.ts", text]]));
+    const starts = async (n: number, batch: { readonly batchBytes?: number; readonly batchFolders?: number }): Promise<number> => {
+      writeFileSync(log, "");
+      const reads = await readFolders(folders(n), { parser, ...batch });
+      assert.equal(reads.length, n);
+      for (const read of reads) assert.deepEqual([...read.found.keys()], ["parser-log.ts"]);
+      return readFileSync(log, "utf8").split("\n").filter((line) => line !== "").length;
+    };
+    // The folder limit: at it one batch, one over it two.
+    assert.equal(await starts(3, { batchFolders: 3 }), 1);
+    assert.equal(await starts(3, { batchFolders: 2 }), 2);
+    assert.equal(await starts(SHADOW_BATCH_FOLDERS, {}), 1);
+    assert.equal(await starts(SHADOW_BATCH_FOLDERS + 1, {}), 2);
+    // The byte limit: at it one batch, one byte under it two; a folder over it is a batch of its own.
+    assert.equal(await starts(3, { batchBytes: 3 * size }), 1);
+    assert.equal(await starts(3, { batchBytes: 3 * size - 1 }), 2);
+    assert.equal(await starts(3, { batchBytes: 1 }), 3);
+    // Folders without files take no place in a batch.
+    assert.deepEqual(batchesOf([new Map([["a.ts", "x"]]), new Map(), new Map([["b.ts", "y"]])], 2, 16), [[0, 2]]);
+  });
+});
+
+test("a parser failure on a batch names its folders", async () => {
+  const crash = new URL("./fixtures/shadow/crash.ts", import.meta.url).pathname;
+  const one = new Map([["a.ts", "export {};\n"]]);
+  await assert.rejects(() => readFolders([one, one], { parser: crash }, ["first", "second"]), /ZN-M036: the check of today, always and never of first, second failed \(exit code 3\)/);
+  await assert.rejects(() => readFolders([one], { parser: crash }, ["first"]), /ZN-M036: the check of today, always and never failed \(exit code 3\)/);
 });

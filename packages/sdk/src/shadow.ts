@@ -24,16 +24,27 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { type FileHint, type HintList, MAX_HINTS, readHint } from "./arithmetic.ts";
+import { COPY_LIMIT_BYTES } from "./copy.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 
-/** Most time the parser may take over one module folder (it is capped at 32 MB by `copy.ts`); a check of many folders gets it once per folder with files. */
+/** Most time the parser may take over one module folder (it is capped at 32 MB by `copy.ts`); a batch of folders gets it once per folder in the batch. */
 export const SHADOW_TIMEOUT_MS = 30_000;
 /** Most time the parser waits for the compiler to close once it has the answer. */
 export const SHADOW_CLOSE_MS = 2_000;
 /** How much of the parser's stderr is kept for the error message; the rest is dropped. */
 export const SHADOW_STDERR_BYTES = 16 * 1024;
-/** Most the parser may answer on stdout per module folder; more stops it. */
+/** Most the parser may answer on stdout per module folder (a batch: per folder in it, and each folder's answer on its own); more stops it. */
 export const SHADOW_OUTPUT_BYTES = 4 * 1024 * 1024;
+/**
+ * Most source bytes one parser process reads for a batch of module folders (rule 18): a build of many
+ * folders sends them in batches of at most this many bytes and `SHADOW_BATCH_FOLDERS` folders, so the
+ * request the parent holds, the compiler's snapshot and the batch's time and output bounds (those of one
+ * folder times its folder count) never grow with the number of folders. A folder larger than this (up to
+ * the copy limit) is a batch of its own. Default: the copy limit of one folder, 32 MB.
+ */
+export const SHADOW_BATCH_BYTES = COPY_LIMIT_BYTES;
+/** Most module folders in one parser batch (see `SHADOW_BATCH_BYTES`): at most 16 x 30 s and 16 x 4 MB per parser. */
+export const SHADOW_BATCH_FOLDERS = 16;
 /** Deepest syntax tree node the check reads (the file is 0, a statement 1); deeper is ZN-M092. */
 export const MAX_SHADOW_DEPTH = 1_000;
 
@@ -49,9 +60,10 @@ export interface Shadow {
   readonly unreadable?: true;
 }
 
-function parserFailed(why: string, stderr: string): DefinitionError {
+/** `where` names the module folders of a batch (`" of a, b"`), empty for one folder alone. */
+function parserFailed(why: string, stderr: string, where = ""): DefinitionError {
   const tail = stderr.trim() === "" ? "" : `:\n${stderr.trim()}`;
-  return new DefinitionError(`the check of today, always and never ${why}${tail}`, "retry; split very large files", CODES.evaluation);
+  return new DefinitionError(`the check of today, always and never${where} ${why}${tail}`, "retry; split very large files", CODES.evaluation);
 }
 
 /**
@@ -90,7 +102,7 @@ export async function readSources(sources: ReadonlyMap<string, string>, bounds: 
  * @throws {DefinitionError} ZN-M036 when the parser fails, answers too much or something not JSON, or
  * does not answer in time.
  */
-async function ask(request: unknown, bounds: { readonly timeoutMs?: number; readonly parser?: string }, folders: number): Promise<{ readonly parsed: unknown; readonly stderr: string }> {
+async function ask(request: unknown, bounds: { readonly timeoutMs?: number; readonly parser?: string }, folders: number, where = ""): Promise<{ readonly parsed: unknown; readonly stderr: string }> {
   const timeoutMs = (bounds.timeoutMs ?? SHADOW_TIMEOUT_MS) * folders;
   const outputBytes = SHADOW_OUTPUT_BYTES * folders;
   const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", bounds.parser ?? PARSER], { env: {}, stdio: ["pipe", "pipe", "pipe"], detached: true });
@@ -121,16 +133,16 @@ async function ask(request: unknown, bounds: { readonly timeoutMs?: number; read
     const answer = await new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {
         stop();
-        reject(parserFailed(`did not finish within ${timeoutMs / 1000} s`, stderr));
+        reject(parserFailed(`did not finish within ${timeoutMs / 1000} s`, stderr, where));
       }, timeoutMs);
       child.on("error", (error) => {
         clearTimeout(timer);
-        reject(parserFailed(`could not start: ${error.message}`, stderr));
+        reject(parserFailed(`could not start: ${error.message}`, stderr, where));
       });
       child.on("close", (code, signal) => {
         clearTimeout(timer);
-        if (overflow) return reject(parserFailed(`answered more than ${outputBytes / 1024 / 1024} MB`, stderr));
-        if (code !== 0) return reject(parserFailed(`failed (${signal ?? `exit code ${String(code)}`})`, stderr));
+        if (overflow) return reject(parserFailed(`answered more than ${outputBytes / 1024 / 1024} MB`, stderr, where));
+        if (code !== 0) return reject(parserFailed(`failed (${signal ?? `exit code ${String(code)}`})`, stderr, where));
         resolve(stdout);
       });
       child.stdin.end(JSON.stringify(request));
@@ -138,20 +150,20 @@ async function ask(request: unknown, bounds: { readonly timeoutMs?: number; read
     try {
       return { parsed: JSON.parse(answer) as unknown, stderr };
     } catch {
-      throw parserFailed("answered something that is not JSON", stderr);
+      throw parserFailed("answered something that is not JSON", stderr, where);
     }
   } finally {
     stop();
   }
 }
 
-/** One folder's answer: a finding (or none) for each of `sources`, and the hints of the clean files. */
-function readAnswer(raw: unknown, sources: ReadonlyMap<string, string>, stderr: string): Read {
+/** One folder's answer: a finding (or none) for each of `sources`, and the hints of the clean files; `where` names the folder in a batch. */
+function readAnswer(raw: unknown, sources: ReadonlyMap<string, string>, stderr: string, where = ""): Read {
   const parsed = (typeof raw === "object" && raw !== null ? raw : {}) as { readonly found?: unknown; readonly hints?: unknown; readonly more?: unknown };
-  if (!Array.isArray(parsed.found)) throw parserFailed("answered without findings", stderr);
+  if (!Array.isArray(parsed.found)) throw parserFailed("answered without findings", stderr, where);
   const found = new Map<string, Shadow | undefined>();
   for (const entry of parsed.found as readonly (readonly [string, Shadow | null])[]) found.set(entry[0], entry[1] ?? undefined);
-  for (const name of sources.keys()) if (!found.has(name)) throw parserFailed(`did not read ${name}`, stderr);
+  for (const name of sources.keys()) if (!found.has(name)) throw parserFailed(`did not read ${name}`, stderr, where);
   return { found, hints: hintsOf(parsed.hints, parsed.more, found) };
 }
 
@@ -209,34 +221,77 @@ function hintsOf(raw: unknown, rawMore: unknown, found: ReadonlyMap<string, Shad
 
 // ── Many module folders, one parser process ──
 
-/**
- * {@link readSources} of many module folders' files at once (one map per folder), read by one parser
- * process, so the compiler starts once; each folder's answer is read and capped as if it came alone.
- * The time and output bounds are those of one folder times the number of folders with files.
- */
-export async function readFolders(folders: readonly ReadonlyMap<string, string>[], bounds: { readonly timeoutMs?: number; readonly parser?: string } = {}): Promise<Read[]> {
-  const busy = folders.filter((sources) => sources.size > 0).length;
-  if (busy === 0) return folders.map(() => ({ found: new Map(), hints: { hints: [], more: 0 } }));
-  const { parsed, stderr } = await ask({ groups: folders.map((sources) => [...sources]) }, bounds, busy);
-  const groups = typeof parsed === "object" && parsed !== null ? (parsed as { readonly groups?: unknown }).groups : undefined;
-  if (!Array.isArray(groups) || groups.length !== folders.length) throw parserFailed("answered without one result per module folder", stderr);
-  return folders.map((sources, i) => readAnswer((groups as readonly unknown[])[i], sources, stderr));
+/** Test seams of {@link readFolders}: a shorter timeout, another parser script, smaller batches. */
+export interface FolderBounds {
+  readonly timeoutMs?: number;
+  readonly parser?: string;
+  /** Default `SHADOW_BATCH_BYTES`. */
+  readonly batchBytes?: number;
+  /** Default `SHADOW_BATCH_FOLDERS`. */
+  readonly batchFolders?: number;
 }
 
 /**
- * {@link checkModuleFiles} of many module folders (private copies), all read by one parser process; the
- * result of each folder is the one it would get alone. A ZN-M092 names its folder as `shown` gives it
+ * {@link readSources} of many module folders' files (one map per folder, `shown` names them in errors),
+ * read in batches of at most `SHADOW_BATCH_FOLDERS` folders and `SHADOW_BATCH_BYTES` source bytes, one
+ * parser process per batch, so the compiler starts once per batch. Each folder's answer is read, its
+ * hints capped and its size checked against the one-folder output cap as if it came alone; time is
+ * pooled within a batch (one folder's time bound times the batch's folders). A folder with no files
+ * gets an empty answer without a parser.
+ */
+export async function readFolders(folders: readonly ReadonlyMap<string, string>[], bounds: FolderBounds = {}, shown: readonly string[] = folders.map((_, i) => `folder ${String(i + 1)}`)): Promise<Read[]> {
+  const reads: Read[] = folders.map(() => ({ found: new Map(), hints: { hints: [], more: 0 } }));
+  for (const batch of batchesOf(folders, bounds.batchBytes ?? SHADOW_BATCH_BYTES, bounds.batchFolders ?? SHADOW_BATCH_FOLDERS)) {
+    const where = folders.length > 1 ? ` of ${batch.map((i) => shown[i] ?? "").join(", ")}` : "";
+    const { parsed, stderr } = await ask({ groups: batch.map((i) => [...(folders[i] ?? new Map<string, string>())]) }, bounds, batch.length, where);
+    const groups = typeof parsed === "object" && parsed !== null ? (parsed as { readonly groups?: unknown }).groups : undefined;
+    if (!Array.isArray(groups) || groups.length !== batch.length) throw parserFailed("answered without one result per module folder", stderr, where);
+    batch.forEach((index, at) => {
+      const group: unknown = (groups as readonly unknown[])[at];
+      const named = folders.length > 1 ? ` of ${shown[index] ?? ""}` : "";
+      if (JSON.stringify(group).length > SHADOW_OUTPUT_BYTES) throw parserFailed(`answered more than ${SHADOW_OUTPUT_BYTES / 1024 / 1024} MB for one module folder`, stderr, named);
+      reads[index] = readAnswer(group, folders[index] ?? new Map(), stderr, named);
+    });
+  }
+  return reads;
+}
+
+/**
+ * The indexes of the folders with files, in order, cut into batches of at most `maxFolders` folders and
+ * `maxBytes` UTF-8 source bytes; a folder over `maxBytes` alone is a batch of its own.
+ */
+export function batchesOf(folders: readonly ReadonlyMap<string, string>[], maxBytes: number, maxFolders: number): number[][] {
+  const batches: number[][] = [];
+  let current: number[] = [];
+  let bytes = 0;
+  const encoder = new TextEncoder();
+  folders.forEach((sources, i) => {
+    if (sources.size === 0) return;
+    let size = 0;
+    for (const text of sources.values()) size += encoder.encode(text).length;
+    if (current.length > 0 && (current.length >= maxFolders || bytes + size > maxBytes)) {
+      batches.push(current);
+      current = [];
+      bytes = 0;
+    }
+    current.push(i);
+    bytes += size;
+  });
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
+/**
+ * {@link checkModuleFiles} of many module folders (private copies), read in batches by one parser process
+ * each ({@link readFolders}); the result of each folder is the one it would get alone. A ZN-M092 names its folder as `shown` gives it
  * (the original folder, not the copy) when there is more than one.
  */
-export async function checkFolders(
-  dirs: readonly string[],
-  bounds: { readonly timeoutMs?: number; readonly parser?: string } = {},
-  shown: readonly string[] = dirs,
-): Promise<ModuleFiles[]> {
+export async function checkFolders(dirs: readonly string[], bounds: FolderBounds = {}, shown: readonly string[] = dirs): Promise<ModuleFiles[]> {
   const walked = dirs.map((dir) => walkFolder(dir));
   const reads = await readFolders(
     walked.map((w) => w.sources),
     bounds,
+    shown,
   );
   return walked.map(({ bytesOf, unreadable }, i) => {
     const read = reads[i];
