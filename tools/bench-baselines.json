@@ -10,7 +10,9 @@
     "ir": 2459.6
   },
   "zn-server/host": {
-    "iterations": 10000
+    "blocks": 0.0,
+    "iterations": 10000,
+    "ir": 1397.3
   },
   "zn-server/layer": {
     "blocks": 34.02,
