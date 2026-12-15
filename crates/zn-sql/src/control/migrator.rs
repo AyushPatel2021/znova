@@ -19,8 +19,10 @@ use crate::ident::Ident;
 use crate::query::Value;
 
 mod release;
+mod sync;
 
 pub use release::{DEV, FLAG_TABLE, RELEASE_TABLE, Release, ReleasePhase, release_tables};
+pub use sync::{SYNC_PAGE, SYNC_TABLE, sync_table};
 
 /// The advisory lock that serialises framework migrations across server processes.
 pub const MIGRATION_LOCK: i64 = 0x7a6e_5f6d_6967_7261;

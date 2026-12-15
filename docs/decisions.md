@@ -2071,6 +2071,79 @@ only wake a worker sooner.
       learns its ids from that keyset read, so using it adds a statement; merging the two needs
       zn-logic to build a batch from rows already read, a change to its public surface left for
       later (one statement less per page).
+  - **Tenants already up to date** (2026-12-15, R2): a run skips a tenant whose row in the control
+    table `zn_tenant_sync` (`zn_sql::control::sync_table`) holds the run's key: the SHA-256
+    (`zn_install::sync::key`) of the code (`zn_install::sync::code`: zn-install's version, the
+    SHA-256 of the data half's own sources, `zn_install::sync::SOURCES`, compiled in, with the
+    statement texts it sends through `zn_sql::queue`, and `zn_install::sync::SYNC_VERSION`, raised by
+    hand only for a change in another crate that changes what the data half writes), whether demo
+    files load, the framework's sweep schedule, every target module's manifest SHA-256 (its logic SHA-256
+    inside) and the text of every shipped file the run loads. Under the migration lock it finds those
+    tenants in one statement (`Migrator::synced_among`, 10,000 tenant ids per statement), reads holds
+    only for the others (a held tenant never has a row), deletes the others' rows in one statement
+    before it touches any of them (`forget_synced`), and records the tenants it moved in full in one
+    statement at the end, also when a later tenant stops the run (`mark_synced`). So a run that
+    stopped part way (step cursors left), a held tenant, a new tenant, a module added or removed, and
+    a changed manifest, bundle, shipped file or code never match; a record lost to a crash only moves
+    that tenant again. The run's holds (`Outcome::holds`) replace the server's start and `zn tenant
+    create` reading them again, and the logic runtime is built only when a tenant moves, so a run
+    with nothing to do sends 7 statements up to 10,000 tenants and one more per further 10,000 (the
+    finished targets are read 10,000 ids per statement; measured with
+    `crates/zn-install/examples/start_tenants.rs`, 1,000 tenants: 22,006 statements and about 5 s
+    before, 7 statements and 21 ms after). A run that moves n tenants sends those 7, one forget and
+    one record (one more of each per 10,000 tenants moved) and 22 statements in 17 round trips per
+    tenant with nothing to change in it (its hold read, data steps and release check), 3 more than
+    before for a run that moves every tenant; `skip.rs` pins both budgets.
+    Reason: the table is owner only (no row-level security, no grant to the application role, tenant
+    ids and keys only, like `zn_schema_release`) and read and written on the executor's owner
+    connection, which rule 19 allows. The other option, a cross-tenant definer over `zn_module`,
+    `zn_module_step` and `zn_tenant_hold` (7.1), would add a function to the reviewed set and still
+    could not tell a changed shipped file, which no tenant row records. An unchanged shipped file
+    writes nothing (a key loaded before changes only where its shipped value changed), so skipping a
+    tenant changes no data. Tests: `crates/zn-install/tests/skip.rs` and the shipped-data tests.
+    - *The code in the key* (2026-12-15, review of R2): before the skip every start brought role
+      labels and records, schedule states, holds and shipped data back in step with the running code,
+      so a change to that code must reach every tenant. A `SYNC_VERSION` raised by hand is forgotten,
+      so the key carries the SHA-256 of the eleven files whose code decides what a tenant's data half
+      writes (role records, `zn_module` records, schedule states, holds, shipped data and its load
+      order, recomputes, and the executor's walk with its data and demo file filter)
+      and of the two `zn_sql::queue` statements it sends; a test fails on a file of the crate that
+      is neither in `SOURCES` nor in its list of files outside the data half with the reason, and on
+      a listed file that is gone. Cost: a deploy that changes one of those files, a comment
+      included, walks every tenant once (what every start cost before); a restart never does. A
+      build id was rejected: every deploy would walk every tenant. A change in another crate that
+      changes what the data half writes (zn-logic's record preparation, zn-sql's statement builders)
+      still raises `SYNC_VERSION` by hand; the reviewer checks it.
+    - *Writers outside the executor* (2026-12-15): the invariant holds only while the executor is
+      the one writer of a tenant's install state. Anything else that writes it deletes the tenant's
+      `zn_tenant_sync` row in the same transaction or before: the planned tenant move tool (it also
+      serves per-tenant restore, so a tenant restored from an older copy is never skipped under a row
+      of its newer state), a repair by hand of `zn_module`, role records or schedule states, and
+      deleting a tenant (its row goes with it). A whole-cluster point-in-time restore needs nothing:
+      the table is restored to the same moment as the tenant rows. Drift made outside the executor
+      (a role record relabelled by hand, a schedule state deleted) is repaired at the next change of
+      the key, or at once by `zn migrate --all-tenants` (`zn_install::Tenants::All`: the finished
+      targets are not read and every tenant moves and is recorded again).
+    - *An older binary* (2026-12-15): a binary from before `zn_tenant_sync` (or after a change in
+      another crate shipped without raising `SYNC_VERSION`) that runs against the database after it
+      walks every tenant with its own code
+      (its schedule list may delete a newer schedule, say) and leaves the rows as they were, so the
+      newer binary, back again, would skip tenants that older code moved. Nothing an older binary
+      writes is visible database-wide without reading every tenant: it records no release when the
+      schema is unchanged and adds no ledger entry, so the key cannot see it. So whenever such a
+      binary started after the newer one (a rollback, or a rolling deploy where an old instance
+      restarted after a new one), the runbook ends with `zn migrate --all-tenants`, run from the CLI
+      with the newer binary once no older one is left (one full walk, what every start cost before);
+      a server start has no forced walk.
+  - **The data half's engine pool** (2026-12-15, RT-8): one engine thread and runtimes for two
+    tenants (`install_pool`), since the data half moves one tenant at a time and makes one compute
+    call at a time, instead of the server's one thread per core; the bundles' checks (compile and
+    trial load) run on a blocking thread, off the async one. Measured at 1,000 tenants on a 2-core
+    VM: at most 6 threads before, 5 for a run that moves every tenant, 4 for one with nothing to do
+    (peak memory 9.1 MB and 8.4 MB with the fixture's small bundle); each engine thread reserves an
+    8 MiB stack, so a 64-core server saves 63 of them. The migration lock is still held through the
+    data half: releasing it after the schema half would let two runs move the same tenant at once
+    and race on its finished target, which nothing here provides for.
   - Codes `ZN-M070`-`ZN-M091`, `ZN-M110`, `ZN-M112`.
 - **Shipped data** (2026-11-22, agreed between module `base` and the install executor). A module ships
   records in `data/*.json` (and `demo/*.json`, installed only with `--demo`) in the format of
@@ -2562,15 +2635,18 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   nothing). The key is readonly (`ZN-E183`), so nobody can rename a role record into a more powerful
   role. It is a
   trusted framework write per tenant. `created_by` and `updated_by` hold principal record ids.
-  As built (2026-11-22, `zn_install::roles`): every run brings each tenant's records in step; a record
+  As built (2026-11-22, `zn_install::roles`): every run that moves a tenant brings its records in step
+  (since 2026-12-15 a tenant already up to date is skipped, section 5 "Tenants already up to date", so
+  a record changed outside the executor is put back at the next change of the run's key, or at once
+  by `zn migrate --all-tenants`); a record
   whose display differs from the declared label gets the label (the label is the module's, like the
   key; translations come with i18n); a record whose key no installed module declares any more is
   soft-retired: kept untouched and reported, never deleted. The principal contract has no field to
   mark a record retired, so the record itself does not show it; it simply grants nothing. The writes
   leave `version` and the `created_*`/`updated_*` columns to their defaults.
 - **Install tables** (`crates/zn-install`, framework migrations `install-0001-release`,
-  `install-0002-module`, `install-0003-data`, `install-0004-hold`, applied after the server's and zn-auth's lists): the control tables
-  `zn_schema_release` and `zn_flag` (section 5), and the tenant tables `zn_module (tenant_id, module)`
+  `install-0002-module`, `install-0003-data`, `install-0004-hold`, `install-0005-sync`, applied after the server's and zn-auth's lists): the control tables
+  `zn_schema_release`, `zn_flag` and `zn_tenant_sync` (section 5), and the tenant tables `zn_module (tenant_id, module)`
   (`version`, `manifest_sha256` of the manifest as installed, `installed`: the tenant's record of the
   manifest, `logic_sha256`, `installed_at`) and `zn_module_step (tenant_id, module, step)` (`cursor`:
   the last id a running data step finished), and `zn_module_data (tenant_id, module, model, key)`
@@ -3120,7 +3196,8 @@ owner and control passwords' SCRAM exchange and every row in clear text.
     every tenant on the balancer's address and locks everyone or no one.
   - *Restore* (audit 3 C3, R2): point-in-time restore of a cluster bumps the restore epoch (section 3
     "Change log and history"), so every external projection and client cache rebuilds; per-tenant restore
-    uses the tenant move tool fed from a restored copy; a restore drill runs in CI on a small fixture
+    uses the tenant move tool fed from a restored copy (which deletes the tenant's `zn_tenant_sync`
+    row, section 5 "Tenants already up to date"); a restore drill runs in CI on a small fixture
     (restore, start, read, write, consumers resume); file bytes are restored before metadata and the key
     file is backed up apart.
 - **Waves** (2026-12-11, contract C4a; built in zn-sql, the server

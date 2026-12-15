@@ -111,7 +111,8 @@ znova/
                                   options in `db/limits.rs` (`Limits`, `Waits`, `Opening`,
                                   `DbConfig::requests|jobs|install|check`), the per-tenant share,
                                   reconnect backoff and lane metrics in `db/lane.rs`), `control`
-                                  (tenants, hosts; `control::migrator`: ledger, lock), `admin`, `queue`
+                                  (tenants, hosts; `control::migrator`: ledger, lock, the schema release, the tenants'
+                                  finished targets in `migrator/sync.rs`), `admin`, `queue`
                                   (the job queue's fixed statements and tables: leases with `SKIP
                                   LOCKED`, idempotent enqueue, the tick lock, purge), `meter`
                                   (statements, syncs and round trips per task; feature `meter`, tests only),
@@ -163,7 +164,8 @@ znova/
                                   tenant whose shipped data fails held in `zn_tenant_hold` (`hold.rs`);
                                   each tenant's job schedule states written where they are born
                                   (`tenant.rs`, `zn_sql::queue::schedule_state`); the recompute page
-                                  settings, rows and lock wait (`pages.rs`)
+                                  settings, rows and lock wait (`pages.rs`); the key of a run's target,
+                                  so tenants already up to date are skipped (`sync.rs`)
     zn-logic/                   ● module logic against stored records, shared by the server's write path
                                   and `zn-install`: batch loading (trusted, or cut to the caller's
                                   reads), values between the database, columns and logic JSON, the
@@ -469,11 +471,14 @@ zn test [dir] [--json]                          model, lib and logic tests in Qu
                                                 built bundle
 zn plan [--json]                                schema plan of ZN_MODULE_PATH, risk levels, SHA-256
 zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
-                                                framework migrations, then install or upgrade;
+           [--all-tenants]                      framework migrations, then install or upgrade;
                                                 --page-rows: rows per recompute page, 1 to
                                                 10000 (ZN_INSTALL_PAGE_ROWS, 2000; ZN-M110);
+                                                --all-tenants: move the tenants already up to
+                                                date too (after an older binary or a restore);
                                                 prints each tenant's recompute pages, longest
-                                                page and compute call, and lock retries
+                                                page and compute call, and lock retries, and
+                                                how many tenants were already up to date
 zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
          [--company-values JSON] [--role R]     tenant, host, modules, company, first administrator
                                                 and a sign-in token (installed release only)

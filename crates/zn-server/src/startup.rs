@@ -168,12 +168,13 @@ pub async fn install(config: &Config, control: &Control, db: &Db) -> Result<Inst
     if outcome.older {
         tracing::warn!("a newer release of the modules is installed; serving without installing");
     }
-    let held = zn_install::held(db, &tenants)
-        .await
-        .map_err(StartError::Install)?;
+    // The run's own holds: read once for the tenants it had to move (one already up to date is never
+    // held), so a start with nothing to do reads none.
+    let held = outcome.holds.clone();
     tracing::info!(
         modules = modules.len(),
         tenants = tenants.len(),
+        skipped = outcome.skipped,
         held = held.len(),
         release = ?outcome.release,
         ran = outcome.ran,
