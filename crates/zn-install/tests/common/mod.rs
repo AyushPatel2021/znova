@@ -52,6 +52,7 @@ function times(batch, factor) {
     if (p === null || !present(valid, i)) { total.push(null); continue; }
     if (price[i] === "13.00") throw new Error("unlucky price");
     if (price[i] === "99.99") for (;;) {} // runs into the call's deadline
+    if (price[i] === "77.77" && batch.length > 2) for (;;) {} // only on a page of over 2 rows
     total.push(text(p * qty[i] * factor));
   }
   return { cols: { total } };
