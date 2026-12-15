@@ -444,29 +444,7 @@ async fn releases_a_held_tenant(env: &Env, tenant: TenantId) -> Result {
         "{out}"
     );
     let (state, auth) = server(env).await?;
-    let audit = state
-        .db()
-        .select(&zn_sql::query::Select {
-            tenant,
-            from: zn_sql::query::TableRef {
-                table: Ident::new("zn_tenant_hold_release")?,
-                alias: Ident::new("r")?,
-            },
-            columns: ["code", "reason", "released_by"]
-                .iter()
-                .map(|c| {
-                    Ok(zn_sql::query::Col {
-                        alias: Ident::new("r")?,
-                        column: Ident::new(c)?,
-                    })
-                })
-                .collect::<Result<_>>()?,
-            filter: zn_sql::query::Cond::True,
-            order: vec![],
-            limit: Some(10),
-            offset: None,
-        })
-        .await?;
+    let audit = audit(state.db(), tenant).await?;
     let [row] = audit.as_slice() else {
         panic!("one audit row: {audit:?}");
     };
@@ -515,7 +493,10 @@ async fn releases_a_held_tenant(env: &Env, tenant: TenantId) -> Result {
     // The run moves it and deletes the hold; nothing is left to release.
     let (status, out, err) = zn(&["migrate", "--all-tenants"], env).await;
     assert_eq!((status, err.as_str()), (0, ""), "{out}");
-    assert!(zn_install::held(&db, &[tenant]).await?.is_empty());
+    assert_eq!(
+        zn_install::held(&db, &[tenant]).await?,
+        Vec::<zn_install::Hold>::new()
+    );
     let (status, _, err) = zn(&release, &ops).await;
     assert_eq!(status, 1);
     assert_eq!(
@@ -526,4 +507,28 @@ async fn releases_a_held_tenant(env: &Env, tenant: TenantId) -> Result {
         )
     );
     Ok(())
+}
+
+/// The code, reason and operator of every hold release audit row of `tenant`, as `zn_app`.
+async fn audit(db: &zn_sql::Db, tenant: TenantId) -> Result<Vec<Vec<Option<Value>>>> {
+    let col = |c: &str| -> Result<zn_sql::query::Col> {
+        Ok(zn_sql::query::Col {
+            alias: Ident::new("r")?,
+            column: Ident::new(c)?,
+        })
+    };
+    Ok(db
+        .select(&zn_sql::query::Select {
+            tenant,
+            from: zn_sql::query::TableRef {
+                table: Ident::new("zn_tenant_hold_release")?,
+                alias: Ident::new("r")?,
+            },
+            columns: vec![col("code")?, col("reason")?, col("released_by")?],
+            filter: zn_sql::query::Cond::True,
+            order: vec![],
+            limit: Some(10),
+            offset: None,
+        })
+        .await?)
 }

@@ -72,7 +72,8 @@ async fn held_with_a_release_pending(
         .run(&path.shop(Shop::V2)?, &[T1, T2], &paged()?)
         .await?;
     assert_eq!(codes(&outcome.held), [(T1, "ZN-M130")]);
-    assert!(outcome.release.is_some() && outcome.contracted.is_none());
+    // V1's release was contracted first; V2's stays to contract.
+    assert!(outcome.release.is_some() && outcome.contracted != outcome.release);
     Ok((path, ids))
 }
 
@@ -95,7 +96,7 @@ async fn a_released_tenant_stays_refused_until_the_fixed_target_moves_it() -> Re
         panic!("expected ZN-M091: {refused:?}");
     };
     assert_eq!(tenants, &[T1.0]);
-    let text = refused.err().map(|e| e.to_string()).unwrap_or_default();
+    let text = refused.err().map_or_default(|e| e.to_string());
     assert!(
         text.contains("release each hold first (zn tenant release <host> --reason <text>)"),
         "{text}"
@@ -129,32 +130,7 @@ async fn a_released_tenant_stays_refused_until_the_fixed_target_moves_it() -> Re
         released.hold.message
     );
 
-    // The audit record, in the same transaction; T2 sees none of it (row-level security).
-    let columns = [
-        "id",
-        "code",
-        "message",
-        "held_at",
-        "reason",
-        "released_by",
-        "released_at",
-    ];
-    let audit = rows(t.db(), T1, "zn_tenant_hold_release", &columns).await?;
-    let [row] = audit.as_slice() else {
-        panic!("one audit row: {audit:?}");
-    };
-    assert_eq!(row[0], Some(int(released.record)));
-    assert_eq!(row[1], Some(txt("ZN-M130")));
-    assert_eq!(row[2], Some(txt(&released.hold.message)));
-    assert_eq!(row[3], Some(Value::Timestamp(released.held_at.clone())));
-    assert_eq!(row[4], Some(txt("only the fixed module moves it")));
-    assert_eq!(row[5], Some(txt("ops on test-host")));
-    assert_eq!(row[6], Some(Value::Timestamp(released.released_at.clone())));
-    assert!(
-        rows(t.db(), T2, "zn_tenant_hold_release", &["id"])
-            .await?
-            .is_empty()
-    );
+    audited(t.db(), &released).await?;
 
     // Still held, so still refused on every channel until a run moves it.
     assert_eq!(
@@ -163,7 +139,7 @@ async fn a_released_tenant_stays_refused_until_the_fixed_target_moves_it() -> Re
     );
     // A second release is refused, naming the first.
     let again = executor.release_hold(T1, &release()?).await.err();
-    let again = again.map(|e| e.to_string()).unwrap_or_default();
+    let again = again.map_or_default(|e| e.to_string());
     assert!(
         again.starts_with(&format!(
             "ZN-M132: the hold of tenant 1 was already released by ops on test-host at {}",
@@ -221,10 +197,9 @@ async fn a_release_refuses_to_wait_for_a_run_and_a_new_hold_clears_it() -> Resul
              of tenant 1 cannot be released now; release it once the run has ended"
         )
     );
-    assert!(
-        rows(t.db(), T1, "zn_tenant_hold_release", &["id"])
-            .await?
-            .is_empty()
+    assert_eq!(
+        rows(t.db(), T1, "zn_tenant_hold_release", &["id"]).await?,
+        Vec::<Vec<Option<Value>>>::new()
     );
     run.unlock().await?;
     executor.release_hold(T1, &release()?).await?;
@@ -247,17 +222,48 @@ async fn a_release_refuses_to_wait_for_a_run_and_a_new_hold_clears_it() -> Resul
     );
     assert_eq!(second.hold.code, "ZN-M130");
     let moved = executor.run(&fixed(&path)?, &[T1, T2], &paged()?).await?;
-    assert!(moved.holds.is_empty());
+    assert_eq!(moved.holds, Vec::<Hold>::new());
     Ok(())
 }
 
 /// What a release sends (docs/decisions.md section 5 "Releasing a hold"): the data role's check,
 /// the owner connection's lock tried and released, and the tenant's transaction: its `BEGIN` (two
 /// statements with the tenant's setting, one round trip), the hold read and locked, its update, the
-/// audit insert and the `COMMIT`.
+/// audit insert and the `COMMIT`: 9 statements in 8 round trips. Opening the owner connection
+/// (its session settings) is connection setup, which the meter does not count, as for a run.
 const RELEASE: zn_testkit::Counts = zn_testkit::Counts {
-    statements: 0,
-    syncs: 0,
+    statements: 9,
+    syncs: 8,
     prepares: 0,
-    round_trips: 0,
+    round_trips: 8,
 };
+
+/// The audit record of `released`, written in the same transaction; T2 sees none of it (row-level
+/// security).
+async fn audited(db: &zn_sql::Db, released: &zn_install::Released) -> Result {
+    let columns = [
+        "id",
+        "code",
+        "message",
+        "held_at",
+        "reason",
+        "released_by",
+        "released_at",
+    ];
+    let audit = rows(db, T1, "zn_tenant_hold_release", &columns).await?;
+    let [row] = audit.as_slice() else {
+        panic!("one audit row: {audit:?}");
+    };
+    assert_eq!(row[0], Some(int(released.record)));
+    assert_eq!(row[1], Some(txt("ZN-M130")));
+    assert_eq!(row[2], Some(txt(&released.hold.message)));
+    assert_eq!(row[3], Some(Value::Timestamp(released.held_at.clone())));
+    assert_eq!(row[4], Some(txt("only the fixed module moves it")));
+    assert_eq!(row[5], Some(txt("ops on test-host")));
+    assert_eq!(row[6], Some(Value::Timestamp(released.released_at.clone())));
+    assert_eq!(
+        rows(db, T2, "zn_tenant_hold_release", &["id"]).await?,
+        Vec::<Vec<Option<Value>>>::new()
+    );
+    Ok(())
+}

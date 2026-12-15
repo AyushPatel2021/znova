@@ -375,8 +375,7 @@ pub(crate) async fn run(job: &Job<'_>, due: Due, paging: &mut Paging) -> Result<
                         rows = page.rows,
                         half = half.get(),
                         error = %page,
-                        "a recompute page ran past the logic deadline or memory limit; trying it \
-                         at half the rows"
+                        "a recompute page ran past a logic limit; trying it at half the rows"
                     );
                     rows = half;
                     here.halved = true;
@@ -387,8 +386,7 @@ pub(crate) async fn run(job: &Job<'_>, due: Due, paging: &mut Paging) -> Result<
                         tenant = job.tenant.0,
                         step,
                         error = %page,
-                        "a recompute page of one row ran past the logic deadline or memory limit; \
-                         one more try"
+                        "a recompute page of one row ran past a logic limit; one more try"
                     );
                     here.again = true;
                     paging.second_tries += 1;

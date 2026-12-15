@@ -2370,7 +2370,8 @@ only wake a worker sooner.
         `crates/zn-install/tests/release.rs` (`zn_sql::meter`): the data role's check (1), the lock
         tried and released on the owner connection (2), and the tenant's transaction: `BEGIN` with the
         tenant's setting (2 statements, one round trip), the hold read `FOR NO KEY UPDATE`, the mark,
-        the audit insert and `COMMIT`; the CLI adds the host lookup and the isolation and pool checks
+        the audit insert and `COMMIT`: 9 statements in 8 round trips, plus opening the owner
+        connection (connection setup, which the meter does not count, as for a run); the CLI adds the host lookup and the isolation and pool checks
         any database command makes. A refusal for a released hold adds one read of the newest audit
         row (to name who released it).
       - **Tests** (`crates/zn-install/tests/release.rs`, `crates/zn-cli/tests/tenant.rs`): a tenant

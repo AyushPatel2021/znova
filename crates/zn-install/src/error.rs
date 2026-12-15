@@ -283,25 +283,14 @@ impl fmt::Display for InstallError {
                 "the data steps must run as a role row-level security filters: {m}"
             ),
             Self::Data(_) | Self::DataBroken { .. } | Self::DataRefused { .. } => self.fmt_data(f),
-            Self::ContractHeld { release, tenants } => write!(
-                f,
-                "release {release} cannot be contracted while tenant(s) {} are held; fix their \
-                 data and run the installed release again, then deploy the new one; when only \
-                 the new one fixes them, release each hold first (zn tenant release <host> \
-                 --reason <text>)",
-                tenants
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
             Self::PageRows { .. } | Self::PageLock { .. } | Self::ComputeMs { .. } => {
                 self.fmt_setting(f)
             }
             Self::PageLimit(page) => page.fmt(f),
-            Self::NotHeld { .. } | Self::ReleaseText { .. } | Self::ReleaseBusy { .. } => {
-                self.fmt_release(f)
-            }
+            Self::ContractHeld { .. }
+            | Self::NotHeld { .. }
+            | Self::ReleaseText { .. }
+            | Self::ReleaseBusy { .. } => self.fmt_hold(f),
         }
     }
 }
@@ -368,9 +357,22 @@ impl InstallError {
         }
     }
 
-    /// The text of a refused hold release (`ZN-M132`-`ZN-M134`).
-    fn fmt_release(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    /// The text of a contract a hold holds back (`ZN-M091`) and of a refused hold release
+    /// (`ZN-M132`-`ZN-M134`).
+    fn fmt_hold(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ContractHeld { release, tenants } => write!(
+                f,
+                "release {release} cannot be contracted while tenant(s) {} are held; fix their \
+                 data and run the installed release again, then deploy the new one; when only \
+                 the new one fixes them, release each hold first (zn tenant release <host> \
+                 --reason <text>)",
+                tenants
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Self::NotHeld {
                 tenant,
                 released: None,
