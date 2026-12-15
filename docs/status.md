@@ -212,6 +212,12 @@ Order of work:
     speed, smaller logic bundles, prepared statements for fixed write statements, one date grammar, purity checks
     on a real syntax tree, job and input loading statements, redacting `Debug` on lease types, the docs pointer
     cleanup, gates for SQL built outside `zn-sql` and for secret-shaped strings, and the P3 list).
+    **SDK-3, formula evaluation speed: PR open** (branch `perf/formula-compile-once`; decisions 2.1 "Formulas
+    compiled once"): the bundle compiles each formula once into closures that keep values parsed between nodes
+    and format only the result (`@znova/sdk/decimal` gains `parseDecimal`, `formatDecimal` and the `*Parsed`
+    twins); results unchanged on every vector. 10,000 rows in Node: a product about 13.7 to 9.3 ms, a 5-line
+    sum 31.5 to 28.3 ms, a nested formula 62.4 to 26.2 ms. Not measured in QuickJS: no bench of the bench gate
+    covers formulas yet (a follow-up: a zn-runtime bench over a built formula bundle under `tools/bench.py`).
 13. **Design notes the owner reads before anything is built:** D1 native column-wise decimal functions for the
     sandbox (decide after T1 shows what authors still write as `get`); D2 built-in Rust features for heavy
     set-based work such as stock reservation (when the Inventory app starts); D3 the recipe for an external call

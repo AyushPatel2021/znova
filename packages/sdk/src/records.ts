@@ -13,7 +13,7 @@
 
 import type { Batch, Column, ColumnsResult, Nested, Params, TextColumn, Violation, WriteOp, WriteSet } from "./logic-types.ts";
 import type { FormulaJson } from "./formula.ts";
-import type { Rounding } from "./decimal.ts";
+import type { Parsed, Rounding } from "./decimal.ts";
 
 /** The kinds of decisions 2.1; `file` never reaches logic. */
 export type Kind =
@@ -43,19 +43,34 @@ export interface Shape {
   readonly [field: string]: Col;
 }
 
-/** The decimal library, passed in by the glue (`@znova/sdk/decimal`). */
+/** What formulas use of the decimal library, passed in by the glue (`@znova/sdk/decimal`). */
 export interface Decimal {
-  add(a: string, b: string): string;
-  sub(a: string, b: string): string;
-  mul(a: string, b: string, scale: number, mode?: Rounding): string;
-  div(a: string, b: string, scale: number, mode?: Rounding): string;
-  round(a: string, scale: number, mode?: Rounding): string;
-  sum(values: readonly string[]): string;
+  isDecimal(text: string): boolean;
+  parseDecimal(text: string): Parsed;
+  formatDecimal(value: Parsed): string;
+  addParsed(x: Parsed, y: Parsed): Parsed;
+  subParsed(x: Parsed, y: Parsed): Parsed;
+  mulParsed(x: Parsed, y: Parsed, scale: number, mode?: Rounding): Parsed;
+  divParsed(x: Parsed, y: Parsed, scale: number, mode?: Rounding): Parsed;
+  roundParsed(x: Parsed, scale: number, mode?: Rounding): Parsed;
+  sumParsed(values: readonly Parsed[]): Parsed;
 }
+
+/**
+ * A formula operand: a field's text, unparsed until an operation takes it (so text no operation reaches
+ * is never checked: an operation with an operand without a value has none, whatever the other holds), a
+ * parsed value, or null for none.
+ */
+type Operand = string | Parsed | null;
+
+type Node = (row: Record<string, unknown>) => Operand;
 
 const CODE_WRITE = "ZN-M055";
 const CODE_MAIL = "ZN-M108";
 const CODE_READ = "ZN-M052";
+
+/** A zero divisor's text: the division has no value. */
+const ZERO = /^-?0(?:\.0*)?$/;
 
 /** One batch level as rows see it: columns and validity. */
 interface Frame {
@@ -85,6 +100,9 @@ type RowClass = new (frame: Frame, i: number) => Base;
 const classes = new WeakMap<Shape, WeakMap<readonly string[], RowClass>>();
 const idOnly: Shape = Object.freeze({});
 const NONE: readonly string[] = Object.freeze([]);
+
+/** Compiled formulas, by formula and decimal library. */
+const formulas = new WeakMap<FormulaJson, WeakMap<Decimal, (row: Record<string, unknown>) => string | null>>();
 
 /** The getter of one field, specialised by kind. */
 function getter(name: string, col: Col): (this: Base) => unknown {
@@ -305,76 +323,30 @@ export function defaults(get: (ctx: unknown) => unknown, name: string, out: Col,
   return columnOf(name, out, values);
 }
 
-/** A formula over the batch, with no module code (`formula.ts`). */
+/**
+ * A formula over the batch, with no module code (`formula.ts`): compiled once (`compileFormula`, kept per
+ * formula like the record class per shape), never for a batch without rows.
+ */
 export function formula(ast: FormulaJson, name: string, out: Col, shape: Shape, batch: Batch, dec: Decimal): ColumnsResult {
-  const Row = rowClass(shape);
   const values: (string | null)[] = new Array<string | null>(batch.length);
-  for (let i = 0; i < batch.length; i += 1) values[i] = evaluate(ast, new Row(batch, i) as unknown as Record<string, unknown>, dec);
+  if (batch.length > 0) {
+    const Row = rowClass(shape);
+    const run = compiled(ast, dec);
+    for (let i = 0; i < batch.length; i += 1) values[i] = run(new Row(batch, i) as unknown as Record<string, unknown>);
+  }
   return columnOf(name, out, values);
 }
 
-function scaleOf(text: string): number {
-  const dot = text.indexOf(".");
-  return dot < 0 ? 0 : text.length - dot - 1;
+/** The value of `ast` for one record (`compileFormula` for a single use). */
+export function evaluate(ast: FormulaJson, row: Record<string, unknown>, dec: Decimal): string | null {
+  return compileFormula(ast, dec)(row);
 }
 
-function decimalOf(v: unknown): string | null {
+function decimalOf(v: unknown): Operand {
   if (v === null || v === undefined) return null;
   if (typeof v === "string") return v;
-  if (typeof v === "bigint") return v.toString();
+  if (typeof v === "bigint") return { units: v, scale: 0 };
   throw new TypeError(`a formula operand is ${typeof v}, not a number`);
-}
-
-/** Formula paths split once. */
-const steps = new Map<string, readonly string[]>();
-
-function read(row: Record<string, unknown>, path: string): unknown {
-  let parts = steps.get(path);
-  if (parts === undefined) {
-    parts = path.split(".");
-    steps.set(path, parts);
-  }
-  let at: unknown = row;
-  for (const step of parts) {
-    if (at === null || at === undefined) return null;
-    at = (at as Record<string, unknown>)[step];
-  }
-  return at;
-}
-
-/** The value of `ast` for one record; null when an operand has none or a division is by zero. */
-export function evaluate(ast: FormulaJson, row: Record<string, unknown>, dec: Decimal): string | null {
-  if ("field" in ast) return decimalOf(read(row, ast.field));
-  if ("value" in ast) return ast.value;
-  if (ast.op === "sum") {
-    const items = read(row, ast.path);
-    if (!Array.isArray(items)) throw new TypeError(`${ast.path} is not a list of records`);
-    const present: string[] = [];
-    for (const item of items as Record<string, unknown>[]) {
-      const v = evaluate(ast.of, item, dec);
-      if (v !== null) present.push(v);
-    }
-    return dec.sum(present);
-  }
-  if (ast.op === "round") {
-    const [x] = ast.args;
-    const v = evaluate(x, row, dec);
-    return v === null ? null : dec.round(v, ast.scale, ast.mode ?? "half_up");
-  }
-  const [x, y] = ast.args;
-  const a = evaluate(x, row, dec);
-  const b = evaluate(y, row, dec);
-  if (a === null || b === null) return null;
-  switch (ast.op) {
-    case "add":
-      return dec.add(a, b);
-    case "sub":
-      return dec.sub(a, b);
-    case "mul":
-      return "scale" in ast ? dec.mul(a, b, ast.scale, ast.mode ?? "half_up") : dec.mul(a, b, scaleOf(a) + scaleOf(b));
-    default:
-      return /^-?0(?:\.0*)?$/.test(b) ? null : dec.div(a, b, ast.scale, ast.mode ?? "half_up");
-  }
 }
 
 // ── Checks ──
@@ -838,4 +810,136 @@ function unloaded(list: readonly unknown[], name: string): readonly unknown[] {
  */
 function isCreated(v: { readonly id: bigint } | CreatedHandle): v is CreatedHandle {
   return Object.hasOwn(v, "tmp");
+}
+
+// ── Formulas compiled once ──
+
+function compiled(ast: FormulaJson, dec: Decimal): (row: Record<string, unknown>) => string | null {
+  let byDec = formulas.get(ast);
+  if (byDec === undefined) {
+    byDec = new WeakMap();
+    formulas.set(ast, byDec);
+  }
+  let run = byDec.get(dec);
+  if (run === undefined) {
+    run = compileFormula(ast, dec);
+    byDec.set(dec, run);
+  }
+  return run;
+}
+
+/**
+ * `ast` as one function of a record: each node a closure made once, paths split once, literals parsed
+ * once; values between nodes stay parsed (`Parsed`) and only the result is formatted. A field or literal
+ * alone is its text as read; null when an operand has none or a division is by zero.
+ */
+export function compileFormula(ast: FormulaJson, dec: Decimal): (row: Record<string, unknown>) => string | null {
+  if ("value" in ast) {
+    const text = ast.value;
+    return () => text;
+  }
+  const run = compileNode(ast, dec);
+  return (row) => {
+    const v = run(row);
+    return v === null || typeof v === "string" ? v : dec.formatDecimal(v);
+  };
+}
+
+/**
+ * An operand with a value, parsed: the one place an operand's text is parsed. Anything but a parsed value
+ * goes to the parser, so a malformed literal (a number, say) throws its error.
+ */
+function parsed(v: string | Parsed, dec: Decimal): Parsed {
+  return typeof v === "object" ? v : dec.parseDecimal(v);
+}
+
+function walk(row: Record<string, unknown>, steps: readonly string[]): unknown {
+  let at: unknown = row;
+  for (const step of steps) {
+    if (at === null || at === undefined) return null;
+    at = (at as Record<string, unknown>)[step];
+  }
+  return at;
+}
+
+function compileNode(ast: FormulaJson, dec: Decimal): Node {
+  if ("field" in ast) {
+    const steps = ast.field.split(".");
+    return (row) => decimalOf(walk(row, steps));
+  }
+  if ("value" in ast) {
+    // A malformed literal stays text and throws only where an operation takes it.
+    const value: Operand = dec.isDecimal(ast.value) ? parsed(ast.value, dec) : ast.value;
+    return () => value;
+  }
+  if (ast.op === "sum") {
+    const steps = ast.path.split(".");
+    const path = ast.path;
+    const term = compileNode(ast.of, dec);
+    return (row) => {
+      const items = walk(row, steps);
+      if (!Array.isArray(items)) throw new TypeError(`${path} is not a list of records`);
+      const present: Parsed[] = [];
+      for (const item of items as Record<string, unknown>[]) {
+        const v = term(item);
+        if (v !== null) present.push(parsed(v, dec));
+      }
+      return dec.sumParsed(present);
+    };
+  }
+  if (ast.op === "round") {
+    const x = compileNode(ast.args[0], dec);
+    const { scale } = ast;
+    const mode = ast.mode ?? "half_up";
+    return (row) => {
+      const a = x(row);
+      return a === null ? null : dec.roundParsed(parsed(a, dec), scale, mode);
+    };
+  }
+  const x = compileNode(ast.args[0], dec);
+  const y = compileNode(ast.args[1], dec);
+  switch (ast.op) {
+    case "add":
+      return (row) => {
+        const a = x(row);
+        const b = y(row);
+        return a === null || b === null ? null : dec.addParsed(parsed(a, dec), parsed(b, dec));
+      };
+    case "sub":
+      return (row) => {
+        const a = x(row);
+        const b = y(row);
+        return a === null || b === null ? null : dec.subParsed(parsed(a, dec), parsed(b, dec));
+      };
+    case "mul": {
+      if (!("scale" in ast)) {
+        return (row) => {
+          const a = x(row);
+          const b = y(row);
+          if (a === null || b === null) return null;
+          const l = parsed(a, dec);
+          const r = parsed(b, dec);
+          return dec.mulParsed(l, r, l.scale + r.scale);
+        };
+      }
+      const { scale } = ast;
+      const mode = ast.mode ?? "half_up";
+      return (row) => {
+        const a = x(row);
+        const b = y(row);
+        return a === null || b === null ? null : dec.mulParsed(parsed(a, dec), parsed(b, dec), scale, mode);
+      };
+    }
+    default: {
+      const { scale } = ast;
+      const mode = ast.mode ?? "half_up";
+      return (row) => {
+        const a = x(row);
+        const b = y(row);
+        if (a === null || b === null) return null;
+        if (typeof b === "string" ? ZERO.test(b) : b.units === 0n) return null;
+        return dec.divParsed(parsed(a, dec), parsed(b, dec), scale, mode);
+      };
+    }
+  }
 }
