@@ -175,6 +175,11 @@ pub struct InstallPages {
     /// would answer `409`, while the page's compute and write stay under about 1.5 s (pages near
     /// 10,000 rows weaken this).
     pub lock: zn_install::PageLock,
+    /// `ZN_INSTALL_COMPUTE_MS` (1,000, 1 to 30,000; [`zn_install::ComputeDeadline`]): how long one
+    /// page's compute call may run; `zn migrate --compute-ms` overrides it; out of range is
+    /// `ZN-M131`. A page past it is halved and tried again, a page of one row past it holds its
+    /// tenant (`ZN-M130`).
+    pub compute: zn_install::ComputeDeadline,
 }
 
 /// The answer budget of the request pool (docs/decisions.md section 3 "Bytes and memory in
@@ -924,16 +929,22 @@ fn log_level(get: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigErro
     Ok(log)
 }
 
-/// `ZN_INSTALL_PAGE_ROWS` and `ZN_INSTALL_PAGE_LOCK_MS` ([`InstallPages`]); their `ZN-M110` and
-/// `ZN-M112` inside `ZN-H430`. The page lock wait must stay below `ZN_DB_LOCK_TIMEOUT_MS`, read
+/// `ZN_INSTALL_PAGE_ROWS`, `ZN_INSTALL_PAGE_LOCK_MS` and `ZN_INSTALL_COMPUTE_MS` ([`InstallPages`]);
+/// their `ZN-M110`, `ZN-M112` and `ZN-M131` inside `ZN-H430`. The page lock wait must stay below `ZN_DB_LOCK_TIMEOUT_MS`, read
 /// here as the request writers read it.
 fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, ConfigError> {
-    use zn_install::{PageLock, PageRows};
+    use zn_install::{ComputeDeadline, PageLock, PageRows};
     let rows = PageRows::from_vars(get).map_err(|e| err(PageRows::VAR, e.to_string()))?;
+    let compute =
+        ComputeDeadline::from_vars(get).map_err(|e| err(ComputeDeadline::VAR, e.to_string()))?;
     let write_lock = number(get, "ZN_DB_LOCK_TIMEOUT_MS", 2000, 1, MAX_TIMEOUT_MS)?;
     let Some(text) = get(PageLock::VAR) else {
         let lock = PageLock::under(Duration::from_millis(write_lock));
-        return Ok(InstallPages { rows, lock });
+        return Ok(InstallPages {
+            rows,
+            lock,
+            compute,
+        });
     };
     let lock = PageLock::parse(&text).map_err(|e| err(PageLock::VAR, e.to_string()))?;
     if lock.get() >= Duration::from_millis(write_lock) {
@@ -942,7 +953,11 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
             format!("must be below ZN_DB_LOCK_TIMEOUT_MS ({write_lock} ms)"),
         ));
     }
-    Ok(InstallPages { rows, lock })
+    Ok(InstallPages {
+        rows,
+        lock,
+        compute,
+    })
 }
 
 #[cfg(test)]
@@ -1781,6 +1796,26 @@ mod tests {
             assert!(
                 got.as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_INSTALL_PAGE_ROWS: ZN-M110")),
+                "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn install_compute_deadline_is_read_and_bounded() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.install.compute.get().as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(1000), "the default");
+        assert_eq!(ms(&[("ZN_INSTALL_COMPUTE_MS", "1")]), Ok(1));
+        assert_eq!(ms(&[("ZN_INSTALL_COMPUTE_MS", "30000")]), Ok(30_000));
+        for bad in ["0", "30001", "x", "1s"] {
+            let got = ms(&[("ZN_INSTALL_COMPUTE_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_INSTALL_COMPUTE_MS: ZN-M131")),
                 "{bad:?}: {got:?}"
             );
         }

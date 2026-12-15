@@ -13,7 +13,7 @@
 mod common;
 
 use common::{Result, Shop, T1, T2, database, dec, insert, int, rows, txt};
-use zn_install::{Hold, Options, PageRows, record};
+use zn_install::{ComputeDeadline, Hold, Options, PageRows, record};
 use zn_sql::query::{Cond, TableRef, TenantId, Update, Value};
 use zn_sql::{Db, Ident};
 
@@ -66,9 +66,12 @@ async fn shop_version(db: &Db, tenant: TenantId) -> Result<String> {
     Ok(version)
 }
 
+/// `rows` per page, and a compute deadline of 200 ms instead of 1 s, so each call past it costs
+/// a fifth (still far above what these pages of a few rows need, also on a busy CI runner).
 fn paged(rows: u64) -> Result<Options> {
     Ok(Options {
         page_rows: PageRows::new(rows)?,
+        compute: ComputeDeadline::new(200)?,
         ..Options::default()
     })
 }
@@ -244,7 +247,7 @@ async fn a_later_run_with_the_compute_fixed_releases_the_held_tenant() -> Result
     assert_eq!(
         codes(&outcome.held),
         [(T1, "ZN-M130")],
-        "one row: no halving"
+        "one row: no halving, one more try"
     );
     assert!(
         outcome.held[0]
@@ -358,5 +361,28 @@ async fn clear_totals(db: &Db, ids: &[i64]) -> Result {
     })
     .await?;
     tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_one_row_page_gets_the_same_two_tries_a_halved_page_gets_before_the_hold() -> Result {
+    // A page that held one row on its first try (here one row per page) gets one more try on a
+    // fresh runtime before its tenant is held: two tries past the deadline, as many as a page of 2
+    // halved to its slow row. The two runs, each on its own database, send the same statements.
+    let held = async |prices: &[&str], rows: u64| -> Result<zn_testkit::Counts> {
+        let (t, executor) = database().await?;
+        let path = common::ModulePath::new()?;
+        common::run(&executor, &path.shop(Shop::V1)?).await?;
+        items(t.db(), T1, prices).await?;
+        let v2 = path.shop(Shop::V2)?;
+        let options = paged(rows)?;
+        let (outcome, counts) =
+            zn_testkit::measure(Box::pin(executor.run(&v2, &[T1], &options))).await;
+        assert_eq!(codes(&outcome?.held), [(T1, "ZN-M130")]);
+        Ok(counts)
+    };
+    let one_row = held(&["99.99"], 1).await?;
+    let halved = held(&["99.99", "1.00"], 2).await?;
+    assert_eq!(one_row, halved, "{one_row} against {halved}");
     Ok(())
 }

@@ -300,3 +300,57 @@ fn only_a_compute_past_the_deadline_becomes_a_page_deadline_naming_its_rows() {
         "{three}"
     );
 }
+
+#[test]
+fn a_one_row_page_on_its_first_try_gets_one_more_before_the_hold() {
+    let rows = |n| NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN);
+    let fresh = Tried::default();
+    let halved = Tried {
+        halved: true,
+        again: false,
+    };
+    let again = Tried {
+        halved: false,
+        again: true,
+    };
+    assert_eq!(next_try(8, rows(8), fresh), Next::Halve(rows(4)));
+    assert_eq!(
+        next_try(3, rows(8), fresh),
+        Next::Halve(rows(1)),
+        "halved from the rows held"
+    );
+    assert_eq!(
+        next_try(1, rows(8), fresh),
+        Next::Again,
+        "a last page of one row"
+    );
+    assert_eq!(next_try(1, rows(1), fresh), Next::Again, "one row per page");
+    assert_eq!(next_try(1, rows(1), again), Next::Hold, "only one more");
+    assert_eq!(
+        next_try(1, rows(2), halved),
+        Next::Hold,
+        "its row was tried in bigger pages"
+    );
+    assert_eq!(
+        next_try(0, rows(4), fresh),
+        Next::Halve(rows(2)),
+        "never zero"
+    );
+    // Bounded: from any size, the tries past the deadline at one cursor end in a hold.
+    for start in [1, 2, 5, 10_000] {
+        let (mut asked, mut here, mut tries) = (rows(start), Tried::default(), 1);
+        loop {
+            match next_try(asked.get(), asked, here) {
+                Next::Halve(half) => {
+                    asked = half;
+                    here.halved = true;
+                }
+                Next::Again => here.again = true,
+                Next::Hold => break,
+            }
+            tries += 1;
+        }
+        let most = if start == 1 { 2 } else { start.ilog2() + 1 };
+        assert_eq!(tries, most, "{start}");
+    }
+}

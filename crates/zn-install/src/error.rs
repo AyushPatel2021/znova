@@ -1,5 +1,5 @@
-//! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M110`, `ZN-M112`
-//! or `ZN-M130` code (`docs/error-codes.md`).
+//! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M110`, `ZN-M112`,
+//! `ZN-M130` or `ZN-M131` code (`docs/error-codes.md`).
 
 use std::fmt;
 
@@ -97,6 +97,10 @@ pub enum InstallError {
     /// ([`crate::hold`]) and the run carries on. Boxed: the page's names would make every
     /// install error larger.
     PageDeadline(Box<PastDeadline>),
+    /// `ZN-M131`: a recompute page's compute deadline (`ZN_INSTALL_COMPUTE_MS`, `zn migrate
+    /// --compute-ms`) is not a whole number of milliseconds from [`crate::ComputeDeadline::MIN_MS`]
+    /// to [`crate::ComputeDeadline::MAX_MS`]; `given` is the value as written.
+    ComputeMs { given: String },
 }
 
 /// The page of a `ZN-M130`: `rows` rows of `model`, ids `first` to `last`, whose call of `module`'s
@@ -142,6 +146,7 @@ impl InstallError {
             Self::PageRows { .. } => "ZN-M110",
             Self::PageLock { .. } => "ZN-M112",
             Self::PageDeadline(_) => "ZN-M130",
+            Self::ComputeMs { .. } => "ZN-M131",
         }
     }
 
@@ -272,7 +277,9 @@ impl fmt::Display for InstallError {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            Self::PageRows { .. } | Self::PageLock { .. } => self.fmt_setting(f),
+            Self::PageRows { .. } | Self::PageLock { .. } | Self::ComputeMs { .. } => {
+                self.fmt_setting(f)
+            }
             Self::PageDeadline(page) => page.fmt(f),
         }
     }
@@ -310,7 +317,7 @@ impl InstallError {
         }
     }
 
-    /// The text of a refused setting (`ZN-M110`).
+    /// The text of a refused setting (`ZN-M110`, `ZN-M112`, `ZN-M131`).
     fn fmt_setting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PageRows { given } => write!(
@@ -327,6 +334,14 @@ impl InstallError {
                 crate::PageLock::MIN_MS,
                 crate::PageLock::MAX_MS,
                 crate::PageLock::VAR
+            ),
+            Self::ComputeMs { given } => write!(
+                f,
+                "{given:?} ms for a recompute page's compute call: give a whole number from {} to \
+                 {} ({}, zn migrate --compute-ms)",
+                crate::ComputeDeadline::MIN_MS,
+                crate::ComputeDeadline::MAX_MS,
+                crate::ComputeDeadline::VAR
             ),
             _ => Ok(()),
         }
@@ -452,6 +467,7 @@ mod tests {
                 last: 7,
                 error: LogicError::new(LogicCode::Timeout, "x"),
             })),
+            InstallError::ComputeMs { given: "0".into() },
         ];
         let mut codes: Vec<&str> = all.iter().map(InstallError::code).collect();
         for e in &all {

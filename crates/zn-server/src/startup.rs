@@ -160,6 +160,7 @@ pub async fn install(config: &Config, control: &Control, db: &Db) -> Result<Inst
             &Options {
                 page_rows: config.install.rows,
                 page_lock: config.install.lock,
+                compute: config.install.compute,
                 ..Options::default()
             },
         )
