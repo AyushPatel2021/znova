@@ -13,9 +13,11 @@
 //!   breakers). `Fair::new`: `crates/zn-egress/src/budget.rs` -> pools `egress_*` and `resolver`. The
 //!   server holds no `Egress` yet; the change that gives it one pushes this source beside
 //!   [`sources`].
-//! - [`Signin`]: `zn_auth::Auth::cache_stats` (the principal cache) and `Auth::hash_stats` (the
-//!   password-hashing slots: the `Hasher` of `crates/zn-auth/src/password.rs`, whose `Fair::new` is
-//!   pool `password_hash`). Pushed by `listen`, which holds the `Auth`.
+//! - [`Signin`]: `zn_auth::Auth::cache_stats` (the principal cache, with its unknown tokens),
+//!   `Auth::hash_stats` (the password-hashing slots: the `Hasher` of
+//!   `crates/zn-auth/src/password.rs`, whose `Fair::new` is pool `password_hash`) and
+//!   `Auth::lookup_stats` (the allowance of session lookups that find no session, per client
+//!   network). Pushed by `listen`, which holds the `Auth`.
 //! - [`Logic`]: `zn_logic::Runtime::stats`, the logic pool's `zn_runtime::Pool::stats` (its queues
 //!   are the `Fair::new` of `crates/zn-runtime/src/pool.rs`; their refusals are `tenant_busy` and
 //!   `busy` here).
@@ -611,7 +613,28 @@ const CACHE_EVENTS: Family = Family {
            another request's refresh of the same token).",
 };
 
-/// The sign-in service's principal cache and password-hashing slots.
+const UNKNOWN_HELD: Family = Family {
+    name: "zn_auth_unknown_held",
+    help: "Session tokens found unknown moments ago and refused from memory, held now, by unit \
+           (entries, bytes).",
+};
+const UNKNOWN_EVENTS: Family = Family {
+    name: "zn_auth_unknown_total",
+    help: "Unknown session tokens, by event (hit: a request refused from memory; stored; discarded: \
+           the tenant forgot something or issued a token meanwhile; refused: no room; evicted).",
+};
+const LOOKUPS_HELD: Family = Family {
+    name: "zn_auth_lookup_networks",
+    help: "Client networks with a bucket of session lookups that find no session, now.",
+};
+const LOOKUPS_EVENTS: Family = Family {
+    name: "zn_auth_lookup_total",
+    help: "Session lookups counted against their client network's allowance, by outcome (spent: \
+           found no session; refused: 429 ZN-A533 before any lookup; evicted: a bucket dropped \
+           from the full map).",
+};
+
+/// The sign-in service's principal cache, password-hashing slots and lookup allowance.
 pub struct Signin<S: zn_auth::PrincipalSource>(pub zn_auth::Auth<S>);
 
 impl<S: zn_auth::PrincipalSource> Source for Signin<S> {
@@ -640,6 +663,27 @@ impl<S: zn_auth::PrincipalSource> Source for Signin<S> {
             out.counter(CACHE_EVENTS, &[("event", event)], n as f64);
         }
         fair_samples(out, "password_hash", &self.0.hash_stats());
+        for (unit, n) in [("entries", c.unknown_entries), ("bytes", c.unknown_bytes)] {
+            out.gauge(UNKNOWN_HELD, &[("unit", unit)], n as f64);
+        }
+        for (event, n) in [
+            ("hit", c.unknown_hits),
+            ("stored", c.unknown_stored),
+            ("discarded", c.unknown_discarded),
+            ("refused", c.unknown_refused),
+            ("evicted", c.unknown_evicted),
+        ] {
+            out.counter(UNKNOWN_EVENTS, &[("event", event)], n as f64);
+        }
+        let l: zn_auth::LookupStats = self.0.lookup_stats();
+        out.gauge(LOOKUPS_HELD, &[], l.networks as f64);
+        for (outcome, n) in [
+            ("spent", l.spent),
+            ("refused", l.refused),
+            ("evicted", l.evicted),
+        ] {
+            out.counter(LOOKUPS_EVENTS, &[("outcome", outcome)], n as f64);
+        }
     }
 }
 

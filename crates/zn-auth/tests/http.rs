@@ -385,3 +385,94 @@ async fn body_limits_and_missing_client_address() -> Result {
     );
     Ok(())
 }
+
+/// Unknown session tokens (SEC-2): refused `401 ZN-A502` exactly as before, the body and the
+/// cleared cookie unchanged whether the refusal came from the database or from memory; once the
+/// network's allowance of lookups finding no session is spent, `429 ZN-A533` with `Retry-After`,
+/// the cookie kept (nothing says it is dead), and the same for a sign-out of an unknown token.
+#[tokio::test]
+async fn unknown_tokens_answer_as_before_then_say_when_to_retry() -> Result {
+    let t = database().await?;
+    let a = auth(
+        &t,
+        AuthConfig {
+            unknown_per_network: Rate {
+                burst: 2,
+                per: Duration::from_hours(24 * 365),
+            },
+            // The longest memory: these few requests take far less, so no answer depends on time.
+            unknown_cache_ttl: zn_auth::UNKNOWN_CACHE_TTL_MAX,
+            ..config()
+        },
+    )?;
+    let app = app(&a);
+    let dead = "0".repeat(43);
+    let mut answers = Vec::new();
+    // The first answer reads the database, the second comes from memory.
+    for _ in 0..2 {
+        let (status, response, body) = call("GET", "/api/ping").cookie(&dead).send(&app).await?;
+        let cleared = response
+            .headers()
+            .get(SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| c.contains("Max-Age=0"));
+        answers.push((status, body, cleared));
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(
+        answers[0],
+        (
+            StatusCode::UNAUTHORIZED,
+            json!({
+                "code": "ZN-A502",
+                "message": "not signed in, or the session has ended",
+                "fix": "sign in again",
+            }),
+            true
+        )
+    );
+    assert_eq!(a.cache_stats().unknown_hits, 1);
+    // The second unknown token spends the allowance of two; the third is refused before any read.
+    let (status, _, _) = call("GET", "/api/ping")
+        .cookie(&"1".repeat(43))
+        .send(&app)
+        .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, response, body) = call("GET", "/api/ping")
+        .cookie(&"2".repeat(43))
+        .send(&app)
+        .await?;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("ZN-A533"))
+    );
+    let wait = response
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    assert!(wait.is_some_and(|s| s >= 1), "{wait:?}");
+    assert!(response.headers().get(SET_COOKIE).is_none(), "cookie kept");
+    let (status, _, body) = call("POST", "/auth/logout")
+        .cookie(&"3".repeat(43))
+        .send(&app)
+        .await?;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("ZN-A533"))
+    );
+    // A token found unknown moments ago still answers 401 from memory, and a malformed one never
+    // reaches the allowance.
+    let (status, _, _) = call("GET", "/api/ping").cookie(&dead).send(&app).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call("GET", "/api/ping").cookie("short").send(&app).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let s = a.lookup_stats();
+    assert_eq!((s.spent, s.refused), (2, 2));
+    // A request without a client address counts against its own network.
+    let mut no_ip = call("GET", "/api/ping").cookie(&"4".repeat(43));
+    no_ip.client_ip = false;
+    let (status, _, _) = no_ip.send(&app).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    Ok(())
+}

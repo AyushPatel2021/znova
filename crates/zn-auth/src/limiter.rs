@@ -37,7 +37,7 @@ use crate::prefix::{Net, Prefix};
 pub const MIN_CAPACITY: usize = 4;
 
 /// The most refilled buckets each map drops per attempt (more than an attempt adds, so it keeps up).
-const EXPIRE_PER_CHECK: usize = 4;
+pub(crate) const EXPIRE_PER_CHECK: usize = 4;
 
 /// A login as its bucket key: the first 16 bytes of SHA-256 over the limiter's random key and the
 /// login, so every bucket has the same size and nobody can choose logins that collide.
@@ -52,14 +52,14 @@ pub struct Rate {
 
 impl Rate {
     /// `factor` times this rate: `factor` times the burst over the same period.
-    fn times(self, factor: u32) -> Self {
+    pub(crate) fn times(self, factor: u32) -> Self {
         Self {
             burst: self.burst.saturating_mul(factor),
             per: self.per,
         }
     }
 
-    fn burst(self) -> f64 {
+    pub(crate) fn burst(self) -> f64 {
         f64::from(self.burst)
     }
 
@@ -74,7 +74,7 @@ impl Rate {
     }
 
     /// The tokens of `bucket` at `now`; a key with no bucket is full.
-    fn level(self, bucket: Option<Bucket>, now: Instant) -> f64 {
+    pub(crate) fn level(self, bucket: Option<Bucket>, now: Instant) -> f64 {
         match bucket {
             None => self.burst(),
             Some(b) => {
@@ -85,7 +85,7 @@ impl Rate {
     }
 
     /// How long until a bucket at `level` (below one token) has one.
-    fn wait(self, level: f64) -> Duration {
+    pub(crate) fn wait(self, level: f64) -> Duration {
         if self.burst == 0 {
             return self.per.max(Duration::from_secs(1));
         }
@@ -94,9 +94,9 @@ impl Rate {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Bucket {
-    tokens: f64,
-    at: Instant,
+pub(crate) struct Bucket {
+    pub(crate) tokens: f64,
+    pub(crate) at: Instant,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -107,7 +107,7 @@ struct Slot {
 }
 
 /// Token buckets by key, at most `capacity` of them, the least recently used evicted first.
-struct Buckets<K> {
+pub(crate) struct Buckets<K> {
     capacity: usize,
     map: HashMap<K, Slot>,
     /// Every key by its `used` tick, oldest first.
@@ -116,7 +116,7 @@ struct Buckets<K> {
 }
 
 impl<K: Hash + Eq + Clone> Buckets<K> {
-    fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         Self {
             // A map that holds nothing would limit nothing.
             capacity: capacity.max(1),
@@ -126,12 +126,11 @@ impl<K: Hash + Eq + Clone> Buckets<K> {
         }
     }
 
-    #[cfg(test)]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.map.len()
     }
 
-    fn get(&self, key: &K) -> Option<Bucket> {
+    pub(crate) fn get(&self, key: &K) -> Option<Bucket> {
         self.map.get(key).map(|s| s.bucket)
     }
 
@@ -141,7 +140,7 @@ impl<K: Hash + Eq + Clone> Buckets<K> {
     }
 
     /// Marks `key` used now, if it has a bucket.
-    fn touch(&mut self, key: &K) {
+    pub(crate) fn touch(&mut self, key: &K) {
         let now = self.tick();
         if let Some(slot) = self.map.get_mut(key) {
             self.order.remove(&slot.used);
@@ -151,8 +150,10 @@ impl<K: Hash + Eq + Clone> Buckets<K> {
     }
 
     /// Stores `bucket` for `key`, used now; a new key in a full map evicts the least recently used.
-    fn put(&mut self, key: &K, bucket: Bucket) {
+    /// Answers how many buckets that evicted.
+    pub(crate) fn put(&mut self, key: &K, bucket: Bucket) -> usize {
         let now = self.tick();
+        let mut evicted = 0;
         if let Some(slot) = self.map.get_mut(key) {
             self.order.remove(&slot.used);
             *slot = Slot { bucket, used: now };
@@ -162,15 +163,17 @@ impl<K: Hash + Eq + Clone> Buckets<K> {
                     break;
                 };
                 self.map.remove(&oldest);
+                evicted += 1;
             }
             self.map.insert(key.clone(), Slot { bucket, used: now });
         }
         self.order.insert(now, key.clone());
+        evicted
     }
 
     /// Drops up to `max` of the least recently used buckets that are full again at `now` (nothing
     /// taken from them for `per`, which refills any bucket), stopping at the first that is not.
-    fn expire(&mut self, now: Instant, per: Duration, max: usize) {
+    pub(crate) fn expire(&mut self, now: Instant, per: Duration, max: usize) {
         for _ in 0..max {
             let Some(oldest) = self.order.first_entry() else {
                 return;

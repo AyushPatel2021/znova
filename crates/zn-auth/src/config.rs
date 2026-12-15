@@ -73,6 +73,20 @@ pub struct AuthConfig {
     /// `principal_cache_capacity`): a tenant at it evicts its own least recently used session, so
     /// one tenant cannot take every entry slot.
     pub principal_cache_tenant_capacity: usize,
+    /// How long a token the database did not know is answered from memory (`ZN-A502` without a
+    /// round trip), at most [`UNKNOWN_CACHE_TTL_MAX`]; zero stores none (docs/decisions.md 7.1
+    /// "Unknown tokens"). A token sign-in issues is never shadowed by such an entry.
+    pub unknown_cache_ttl: Duration,
+    /// Most bytes the unknown tokens hold in all, each counted as [`UNKNOWN_ENTRY_BYTES`]; at least
+    /// one entry.
+    pub unknown_cache_bytes: usize,
+    /// Most unknown tokens of one tenant held (1 to `unknown_cache_bytes /
+    /// UNKNOWN_ENTRY_BYTES`): a tenant at it evicts its own oldest, never another tenant's.
+    pub unknown_cache_tenant_capacity: usize,
+    /// Session lookups that find no live session, per client network (an IPv4 address, an IPv6 /64;
+    /// an IPv4 /24 and an IPv6 /48 16 times it, an IPv6 /56 4 times): beyond it a request whose
+    /// token is not answered from memory gets `ZN-A533` (429, `Retry-After`) before any lookup.
+    pub unknown_per_network: Rate,
 }
 
 /// The default [`AuthConfig::principal_cache_bytes`] (256 MiB).
@@ -87,6 +101,19 @@ pub const PRINCIPAL_CACHE_TENANT_CAPACITY: usize = 12_500;
 
 /// The longest [`AuthConfig::principal_cache_ttl`] accepted.
 pub const PRINCIPAL_CACHE_TTL_MAX: Duration = Duration::from_mins(1);
+
+/// The longest [`AuthConfig::unknown_cache_ttl`] accepted: a refusal kept longer would only save
+/// round trips the per-network limit already bounds.
+pub const UNKNOWN_CACHE_TTL_MAX: Duration = Duration::from_secs(5);
+
+/// The default [`AuthConfig::unknown_cache_bytes`] (16 MiB, about 140,000 tokens).
+pub const UNKNOWN_CACHE_BYTES: usize = 16 << 20;
+
+/// The default [`AuthConfig::unknown_cache_tenant_capacity`] (about 1.9 MiB of one tenant).
+pub const UNKNOWN_CACHE_TENANT_CAPACITY: usize = 16_384;
+
+/// What one unknown token costs against [`AuthConfig::unknown_cache_bytes`].
+pub const UNKNOWN_ENTRY_BYTES: usize = crate::cache::UNKNOWN_ENTRY_BYTES;
 
 impl Default for AuthConfig {
     fn default() -> Self {
@@ -123,6 +150,13 @@ impl Default for AuthConfig {
             hash_per_tenant: (hash_concurrency / 2).max(1),
             me_companies: 1_000,
             principal_cache_tenant_capacity: PRINCIPAL_CACHE_TENANT_CAPACITY,
+            unknown_cache_ttl: Duration::from_secs(3),
+            unknown_cache_bytes: UNKNOWN_CACHE_BYTES,
+            unknown_cache_tenant_capacity: UNKNOWN_CACHE_TENANT_CAPACITY,
+            unknown_per_network: Rate {
+                burst: 60,
+                per: Duration::from_mins(1),
+            },
         }
     }
 }
@@ -183,6 +217,23 @@ impl AuthConfig {
                     || self.principal_cache_tenant_capacity > self.principal_cache_capacity,
                 "principal_cache_tenant_capacity",
             ),
+            (
+                self.unknown_cache_ttl > UNKNOWN_CACHE_TTL_MAX,
+                "unknown_cache_ttl",
+            ),
+            (
+                self.unknown_cache_bytes < UNKNOWN_ENTRY_BYTES,
+                "unknown_cache_bytes",
+            ),
+            (
+                self.unknown_cache_tenant_capacity == 0
+                    || self.unknown_cache_tenant_capacity > self.unknown_cache_capacity(),
+                "unknown_cache_tenant_capacity",
+            ),
+            (
+                self.unknown_per_network.burst == 0 || self.unknown_per_network.per.is_zero(),
+                "unknown_per_network",
+            ),
         ];
         match checks.iter().find(|(bad, _)| *bad) {
             Some((_, what)) => Err(AuthError::Config(what)),
@@ -195,6 +246,12 @@ impl AuthConfig {
     #[must_use]
     pub fn touch_every(&self) -> Duration {
         self.session_idle * self.touch_percent / 100
+    }
+
+    /// How many unknown tokens `unknown_cache_bytes` holds in all.
+    #[must_use]
+    pub fn unknown_cache_capacity(&self) -> usize {
+        self.unknown_cache_bytes / UNKNOWN_ENTRY_BYTES
     }
 }
 
@@ -239,17 +296,32 @@ mod tests {
             ok(|c| c.principal_cache_tenant_capacity = c.principal_cache_capacity),
             Ok(())
         );
+        assert_eq!(ok(|c| c.unknown_cache_ttl = Duration::ZERO), Ok(()), "off");
+        assert_eq!(ok(|c| c.unknown_cache_ttl = UNKNOWN_CACHE_TTL_MAX), Ok(()));
+        assert_eq!(
+            ok(|c| {
+                c.unknown_cache_bytes = UNKNOWN_ENTRY_BYTES;
+                c.unknown_cache_tenant_capacity = 1;
+            }),
+            Ok(()),
+            "one entry"
+        );
+        assert_eq!(
+            ok(|c| c.unknown_cache_tenant_capacity = c.unknown_cache_capacity()),
+            Ok(())
+        );
         let c = AuthConfig {
             touch_percent: 1,
             ..AuthConfig::default()
         };
         assert_eq!(c.touch_every(), Duration::from_secs(288));
+        assert!(c.unknown_cache_capacity() >= c.unknown_cache_tenant_capacity);
     }
 
     #[test]
     fn each_setting_is_checked() {
         type Edit = fn(&mut AuthConfig);
-        let cases: [(Edit, &str); 25] = [
+        let cases: [(Edit, &str); 31] = [
             (|c| c.hash.iterations = 1, "hash iterations"),
             (|c| c.hash_concurrency = 0, "hash_concurrency"),
             (
@@ -304,6 +376,27 @@ mod tests {
             (
                 |c| c.principal_cache_tenant_capacity = c.principal_cache_capacity + 1,
                 "principal_cache_tenant_capacity",
+            ),
+            (
+                |c| c.unknown_cache_ttl = Duration::from_millis(5001),
+                "unknown_cache_ttl",
+            ),
+            (
+                |c| c.unknown_cache_bytes = UNKNOWN_ENTRY_BYTES - 1,
+                "unknown_cache_bytes",
+            ),
+            (
+                |c| c.unknown_cache_tenant_capacity = 0,
+                "unknown_cache_tenant_capacity",
+            ),
+            (
+                |c| c.unknown_cache_tenant_capacity = c.unknown_cache_capacity() + 1,
+                "unknown_cache_tenant_capacity",
+            ),
+            (|c| c.unknown_per_network.burst = 0, "unknown_per_network"),
+            (
+                |c| c.unknown_per_network.per = Duration::ZERO,
+                "unknown_per_network",
             ),
         ];
         for (edit, what) in cases {

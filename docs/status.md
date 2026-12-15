@@ -170,7 +170,13 @@ Order of work:
    session send one refresh; the principal and its role set are shared `Arc`s built once per read. SEC-1 stops a
    flood of random host names from reaching the control database (a per-address limit first, evict one entry,
    not clear the map). SEC-2 adds a short negative cache for unknown session tokens and a per-address limit on
-   401s. SEC-3 gives the listeners a header-read timeout, a connection cap and a per-tenant in-flight cap (this absorbs the earlier listener caps item, rule 18).
+   401s. **SEC-2 in a pull request** (branch `fix/unknown-token-limit`; decisions 7.1 "Unknown tokens"): a
+   token the database did not know is refused from memory for `ZN_AUTH_UNKNOWN_TTL_MS` (3 s), bounded in
+   bytes and per tenant; session lookups that find no session spend a per-network allowance
+   (`ZN_AUTH_UNKNOWN_PER_MINUTE`, 60; the sign-in limiter's network levels), then `429 ZN-A533`. 200 random
+   tokens from one network: 200 statements before, 60 now (140 refused with none); 50 requests of one dead
+   token: 50 before, 1 now. Follow-up: one shared network-bucket type for the sign-in limiter, this
+   allowance and the unknown-host allowance. SEC-3 gives the listeners a header-read timeout, a connection cap and a per-tenant in-flight cap (this absorbs the earlier listener caps item, rule 18).
 6. **Runtime, first group** (RT-1, RT-3, RT-2): RT-1 sizes the runtime cache from measured memory, not the worst
    case limit, with eviction counters; RT-3 builds a module runtime once per module version and not twice per
    first call; RT-2 makes the logic queue fair in run time, not only in queue places.
