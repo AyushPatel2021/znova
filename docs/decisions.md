@@ -1409,11 +1409,16 @@ only wake a worker sooner.
       default /'/` and `return` before a line break). The walk reads to `MAX_SHADOW_DEPTH` = 1000
       levels and refuses a deeper node (ZN-M092) before recursing further. The parse runs before the
       sandbox starts (it may not start a process), in a child process of the build
-      (`shadow-parse.ts`) in its own process group with the compiler it starts: stopped at
-      `SHADOW_TIMEOUT_MS` = 30 s, answered for as soon as it exits, its stderr kept to
-      `SHADOW_STDERR_BYTES` = 16 KB and its answer capped at `SHADOW_OUTPUT_BYTES` = 4 MB; it waits
-      at most `SHADOW_CLOSE_MS` = 2 s for the compiler to close, and the build kills the group anyway.
-      About 0.3 s per module folder. A file Node could not load as it is (not UTF-8, types Node does
+      (`shadow-parse.ts`) in its own process group with the compiler it starts. A build of many
+      folders sends them in batches (`readFolders`): at most `SHADOW_BATCH_FOLDERS` = 16 folders and
+      `SHADOW_BATCH_BYTES` = 32 MB of source (the copy limit of one folder, which alone is always a
+      batch), one parser per batch, so the compiler starts once per batch (six folders: 3.7 s one by
+      one, 0.7 s in one batch). A batch is stopped at `SHADOW_TIMEOUT_MS` = 30 s times its folders,
+      answered for as soon as it exits, its stderr kept to `SHADOW_STDERR_BYTES` = 16 KB, its answer
+      capped at `SHADOW_OUTPUT_BYTES` = 4 MB times its folders and each folder's part at 4 MB; time is
+      pooled within a batch. It waits at most `SHADOW_CLOSE_MS` = 2 s for the compiler to close, and
+      the build kills the group anyway. The startup probe (below) runs beside the copies and this
+      check, and both finish before any sandbox starts. A file Node could not load as it is (not UTF-8, types Node does
       not strip such as an `enum`, a syntax error) is not refused by the check, since a logic file the
       bundle reads, or a disabled one, may be such a file; it gets no hash, and the sandbox refuses to
       load it with the reason (ZN-M092). The parent hashes the exact bytes of every file it read
