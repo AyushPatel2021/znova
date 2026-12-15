@@ -5,10 +5,13 @@
 //! target it finished (a SHA-256 the install executor computes and this crate never looks into) and
 //! when. The executor finds the tenants whose row holds the current key in one statement for up to
 //! [`SYNC_PAGE`] tenants, deletes the others' rows before it touches any of them, and writes a row
-//! only after a tenant's data half finished (for all of a run's finished tenants at once), so a tenant a run stopped part way, held or never
-//! reached has no row and runs again. A control table like `zn_schema_release`: no row-level
-//! security, `REVOKE ALL FROM PUBLIC`, read and written by the owner only, never by the
-//! application role; it holds tenant ids and keys, never row data.
+//! only after a tenant's data half finished (for all of a run's finished tenants at once), so a
+//! tenant a run stopped part way, held or never reached has no row and runs again. Anything else
+//! that writes a tenant's install state (a restore or move of the tenant, a repair by hand, the
+//! tenant's deletion) deletes its row with [`Migrator::forget_synced`]. A control table like
+//! `zn_schema_release`: no row-level security, `REVOKE ALL FROM PUBLIC`, read and written by the
+//! owner only, never by the application role (the server's start refuses an application role that
+//! reaches it, `ZN-H434`); it holds tenant ids and keys, never row data.
 
 use super::{Migrator, stmt};
 use crate::db::{execute, run};
