@@ -31,6 +31,10 @@ pub use read::{read, scoped_read};
 pub use writer::MAX_PARAMS;
 use writer::{TENANT, Writer, one_kind, unique};
 
+// Appended: the principal read (SV-2).
+mod principal;
+pub use principal::scoped_principal;
+
 use crate::db::{Row, Tx};
 use crate::error::{DbError, RenderError};
 use crate::ident::Ident;

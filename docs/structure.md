@@ -144,7 +144,10 @@ znova/
                                   `sql-0003-request-keys`: claim, guarded finish, look-up, sweep;
                                   wave item `Item::Fixed`) and `collisions` (unique conflicts per
                                   row in one statement, `render/collisions.rs`), live in
-                                  `tests/request_key.rs`
+                                  `tests/request_key.rs`; `principal` (the principal read: a
+                                  session or a user with its companies and roles in one
+                                  statement, `Db::principal`, text in `render/principal.rs`,
+                                  unit tests in `principal/tests.rs`; decisions 7.1)
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
     zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`; the pool's caller deadline, abandoned-call skip and per-tenant queue share (`pool.rs` on `zn-fair`, scripted-engine tests in `pool/tests.rs`)
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the
@@ -221,8 +224,9 @@ znova/
                                   plus backstop, sign-in limiter, `zn_credential`/`zn_session`/
                                   `zn_login_failure` migrations, `http` (the only module with
                                   axum: login/logout/me routes, `protect`, Fetch Metadata check), the
-                                  principal cache (`cache.rs`: a shard per tenant, byte budgets; unit
-                                  tests in `cache/tests.rs`), the hash pool's per-tenant share on
+                                  principal cache (`cache.rs`: a shard per tenant, byte budgets, the
+                                  shared `Signed` principal and grants, one refresh in flight per
+                                  token; unit tests in `cache/tests.rs`), the hash pool's per-tenant share on
                                   `zn-fair` (`password.rs`; `tests/fairness.rs`); later passkeys,
                                   OAuth 2.1 server, API keys
     zn-mail/  zn-files/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/  zn-ai/   ○
