@@ -8,9 +8,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use zn_sql::Db;
+use zn_sql::principal::{PrincipalRead, Start};
 use zn_sql::query::TenantId;
 
-use crate::cache::{Bounds, Cache, CacheStats};
+use crate::cache::{Bounds, Cache, CacheStats, Flight, Look, Ran, Signed};
 use crate::config::AuthConfig;
 use crate::error::{AuthError, LoginRule};
 use crate::limiter::Limiter;
@@ -64,11 +65,11 @@ impl std::fmt::Debug for SignedIn {
 }
 
 /// The sign-in and session service; cheap to clone.
-pub struct Auth<S> {
+pub struct Auth<S: PrincipalSource> {
     inner: Arc<Inner<S>>,
 }
 
-impl<S> Clone for Auth<S> {
+impl<S: PrincipalSource> Clone for Auth<S> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -76,7 +77,7 @@ impl<S> Clone for Auth<S> {
     }
 }
 
-impl<S> std::fmt::Debug for Auth<S> {
+impl<S: PrincipalSource> std::fmt::Debug for Auth<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Auth")
             .field("config", &self.inner.config)
@@ -84,7 +85,7 @@ impl<S> std::fmt::Debug for Auth<S> {
     }
 }
 
-struct Inner<S> {
+struct Inner<S: PrincipalSource> {
     db: Db,
     source: S,
     hasher: Hasher,
@@ -92,7 +93,7 @@ struct Inner<S> {
     names: Names,
     config: AuthConfig,
     /// Principals per session ([`crate::cache`]).
-    cache: Cache,
+    cache: Cache<S::Grants>,
 }
 
 impl<S: PrincipalSource> Auth<S> {
@@ -161,19 +162,15 @@ impl<S: PrincipalSource> Auth<S> {
     /// The principal of `user`, checked to belong to `tenant`.
     async fn principal(&self, tenant: TenantId, user: i64) -> Result<Option<Principal>, AuthError> {
         let i = &*self.inner;
-        let Some(principal) = i.source.load(&i.db, tenant, user).await? else {
-            return Ok(None);
-        };
-        if principal.tenant != tenant || principal.user != user {
-            return Err(AuthError::Corrupt("principal of another tenant or user"));
-        }
-        Ok(Some(principal))
+        let principal = i.source.load(&i.db, tenant, user).await?;
+        checked(principal, tenant, user)
     }
 
     /// The caller behind a session token, moving the session's expiry when it was last written more
     /// than [`AuthConfig::touch_every`] ago (`touch_percent` of the idle window). A session read
-    /// less than `principal_cache_ttl` ago is answered from memory without a database round trip,
-    /// unless it is due a touch ([`crate::cache`]); between touches nothing is written.
+    /// less than `principal_cache_ttl` ago is answered from memory without a database round trip;
+    /// one due a touch sends only the touch and keeps its principal ([`crate::cache`]); between
+    /// touches nothing is written. Concurrent requests of one token share one refresh.
     ///
     /// # Errors
     /// `ZN-A502` when the token is malformed, unknown, expired or revoked, or its user no longer
@@ -182,7 +179,7 @@ impl<S: PrincipalSource> Auth<S> {
         &self,
         tenant: TenantId,
         token: &str,
-    ) -> Result<Principal, AuthError> {
+    ) -> Result<Arc<Principal>, AuthError> {
         self.authenticate_at(tenant, token, SystemTime::now()).await
     }
 
@@ -195,33 +192,59 @@ impl<S: PrincipalSource> Auth<S> {
         tenant: TenantId,
         token: &str,
         at: SystemTime,
-    ) -> Result<Principal, AuthError> {
+    ) -> Result<Arc<Principal>, AuthError> {
+        self.signed_at(tenant, token, at)
+            .await
+            .map(|signed| signed.principal)
+    }
+
+    /// [`Auth::authenticate`] with the grants the source derived: what the `protect` middleware
+    /// hands to the handlers.
+    ///
+    /// # Errors
+    /// As [`Auth::authenticate`].
+    pub async fn signed(
+        &self,
+        tenant: TenantId,
+        token: &str,
+    ) -> Result<Signed<S::Grants>, AuthError> {
+        self.signed_at(tenant, token, SystemTime::now()).await
+    }
+
+    /// [`Auth::signed`] at a given time.
+    ///
+    /// # Errors
+    /// As [`Auth::authenticate`].
+    pub async fn signed_at(
+        &self,
+        tenant: TenantId,
+        token: &str,
+        at: SystemTime,
+    ) -> Result<Signed<S::Grants>, AuthError> {
         let i = &*self.inner;
         let now = time::micros(at);
         let sha = token::presented(token).ok_or(AuthError::NotSignedIn)?;
         let touch_every = time::span(i.config.touch_every());
-        if let Some((_, principal)) = i.cache.get(tenant, &sha, now, touch_every) {
-            return Ok(principal);
-        }
-        let generation = i.cache.generation();
-        let Some(mut session) = store::session_by_token(&i.db, &i.names, tenant, &sha, now).await?
-        else {
-            i.cache.drop_token(tenant, &sha);
-            return Err(AuthError::NotSignedIn);
+        let (due, joined) = match i.cache.look(tenant, &sha, now, touch_every) {
+            Look::Hit(signed) => return Ok(signed),
+            Look::Refresh { due, flight } => (due, flight),
         };
-        let Some(principal) = self.principal(tenant, session.user).await? else {
-            i.cache.drop_token(tenant, &sha);
-            return Err(AuthError::NotSignedIn);
+        let Some(flight) = joined.flight() else {
+            return Err(AuthError::Corrupt("a principal refresh without its flight"));
         };
-        if now.saturating_sub(session.last_seen) >= touch_every {
-            let expires = self.expiry(session.created_at, now);
-            store::touch_session(&i.db, &i.names, tenant, &session, &sha, now, expires).await?;
-            session.last_seen = now;
-            session.expires_at = expires;
+        let mut ran = false;
+        let outcome = flight
+            .get_or_init(|| {
+                ran = true;
+                self.refresh(tenant, &sha, now, due, flight)
+            })
+            .await
+            .clone();
+        if !ran {
+            i.cache.count(Ran::Shared);
         }
-        i.cache
-            .put(tenant, &sha, (session, principal.clone()), generation, now);
-        Ok(principal)
+        drop(joined);
+        outcome
     }
 
     /// Ends the session of `token`; `false` when there was none (already ended, or garbage).
@@ -311,6 +334,135 @@ impl<S: PrincipalSource> Auth<S> {
     #[must_use]
     pub fn hash_stats(&self) -> zn_fair::FairStats {
         self.inner.hasher.stats()
+    }
+
+    // ── One refresh per token: the joined read, or a touch alone (SV-2) ──
+
+    /// The work of one token's flight: a touch when only that is due (`due`, the cached session
+    /// and principal), else the joined read; the flight ends for later requests once its outcome
+    /// is stored.
+    async fn refresh(
+        &self,
+        tenant: TenantId,
+        sha: &str,
+        now: time::Micros,
+        due: Option<(store::Session, Signed<S::Grants>)>,
+        flight: &Arc<Flight<S::Grants>>,
+    ) -> Result<Signed<S::Grants>, AuthError> {
+        let i = &*self.inner;
+        let generation = i.cache.generation();
+        let outcome = if let Some((session, signed)) = due {
+            i.cache.count(Ran::Touch);
+            self.touch(tenant, sha, session, now, generation)
+                .await
+                .map(|()| signed)
+        } else {
+            i.cache.count(Ran::Refresh);
+            self.read(tenant, sha, now, generation).await
+        };
+        i.cache.land(tenant, sha, flight);
+        outcome
+    }
+
+    /// Touches a cached session due one and keeps its principal; a session no longer live is
+    /// refused (`ZN-A502`) and its entry dropped.
+    async fn touch(
+        &self,
+        tenant: TenantId,
+        sha: &str,
+        mut session: store::Session,
+        now: time::Micros,
+        generation: u64,
+    ) -> Result<(), AuthError> {
+        let i = &*self.inner;
+        let expires = self.expiry(session.created_at, now);
+        if !store::touch_session(&i.db, &i.names, tenant, &session, sha, now, expires).await? {
+            i.cache.drop_token(tenant, sha);
+            return Err(AuthError::NotSignedIn);
+        }
+        session.last_seen = now;
+        session.expires_at = expires;
+        i.cache.touched(tenant, sha, session, generation);
+        Ok(())
+    }
+
+    /// The session of `sha` and its principal from the database: one joined statement when the
+    /// source has a shape, else the session and then [`PrincipalSource::load`]; touched when due,
+    /// stored unless the tenant forgot something since `generation`.
+    async fn read(
+        &self,
+        tenant: TenantId,
+        sha: &str,
+        now: time::Micros,
+        generation: u64,
+    ) -> Result<Signed<S::Grants>, AuthError> {
+        let i = &*self.inner;
+        let Some((mut session, principal)) = self.load_session(tenant, sha, now).await? else {
+            i.cache.drop_token(tenant, sha);
+            return Err(AuthError::NotSignedIn);
+        };
+        if now.saturating_sub(session.last_seen) >= time::span(i.config.touch_every()) {
+            let expires = self.expiry(session.created_at, now);
+            if !store::touch_session(&i.db, &i.names, tenant, &session, sha, now, expires).await? {
+                i.cache.drop_token(tenant, sha);
+                return Err(AuthError::NotSignedIn);
+            }
+            session.last_seen = now;
+            session.expires_at = expires;
+        }
+        let grants = i.source.grants(&principal);
+        let signed = Signed::new(principal, grants);
+        i.cache
+            .put(tenant, sha, (session, signed.clone()), generation, now);
+        Ok(signed)
+    }
+
+    /// The live session of `sha` and the principal of its user; `None` when either is missing.
+    async fn load_session(
+        &self,
+        tenant: TenantId,
+        sha: &str,
+        now: time::Micros,
+    ) -> Result<Option<(store::Session, Principal)>, AuthError> {
+        let i = &*self.inner;
+        let Some(shape) = i.source.shape()? else {
+            let Some(session) = store::session_by_token(&i.db, &i.names, tenant, sha, now).await?
+            else {
+                return Ok(None);
+            };
+            let principal = self.principal(tenant, session.user).await?;
+            return Ok(principal.map(|p| (session, p)));
+        };
+        let read = PrincipalRead {
+            shape,
+            start: Start::Row {
+                select: Box::new(store::session_select(&i.names, tenant, sha, now)),
+                user: store::session_user(&i.names),
+            },
+        };
+        let Some(found) = i.db.principal(&read).await? else {
+            return Ok(None);
+        };
+        let session = store::session_row(&found.row)?;
+        let Some(user) = found.user else {
+            return Ok(None);
+        };
+        let principal = i.source.finish(&i.db, tenant, session.user, user).await?;
+        Ok(checked(principal, tenant, session.user)?.map(|p| (session, p)))
+    }
+}
+
+/// `principal` when it belongs to `tenant` and `user`: `ZN-A514` otherwise.
+fn checked(
+    principal: Option<Principal>,
+    tenant: TenantId,
+    user: i64,
+) -> Result<Option<Principal>, AuthError> {
+    match principal {
+        Some(p) if p.tenant != tenant || p.user != user => {
+            Err(AuthError::Corrupt("principal of another tenant or user"))
+        }
+        p => Ok(p),
     }
 }
 

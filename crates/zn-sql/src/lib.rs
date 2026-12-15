@@ -32,6 +32,8 @@ pub mod wave;
 pub mod collisions;
 pub mod request_key;
 
+pub mod principal;
+
 pub use db::{
     CommitWatch, Db, DbConfig, Lane, LaneStat, LaneStats, Limits, Opening, PoolRole, Row, Tx,
     Waits, block_on,
