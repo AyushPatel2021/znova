@@ -13,7 +13,8 @@
 //! ([`Signed`]): a hit clones two reference counts under the shard lock, never the principal.
 //!
 //! **One refresh per token** (SV-2). A lookup that cannot be served joins the token's flight: the
-//! first request runs the refresh (a touch when only that is due, else the joined read), every
+//! first request runs the refresh (a touch when only that is due, else the joined read; the two
+//! kinds fly apart, so a request whose entry expired never takes a touch's answer), every
 //! request that joins meanwhile gets its outcome, and whoever lands it drops the flight in the same
 //! lock as its put, so a later request finds the entry, or a new flight. A forget drops the flights
 //! it covers (the token's, or all of the tenant's) with the entries, so a request that arrives
@@ -213,8 +214,11 @@ struct Shard<G> {
     /// When that forget happened.
     forgotten_at: Micros,
     tick: u64,
-    /// The refreshes in flight, by token hash.
+    /// The joined reads in flight, by token hash.
     flights: HashMap<Arc<str>, Arc<Flight<G>>>,
+    /// The touches in flight, by token hash: apart from the reads, so a request that found its
+    /// entry expired never takes a touch's answer (the cached principal).
+    touches: HashMap<Arc<str>, Arc<Flight<G>>>,
 }
 
 impl<G> Shard<G> {
@@ -227,7 +231,22 @@ impl<G> Shard<G> {
             forgotten_at: 0,
             tick: 0,
             flights: HashMap::new(),
+            touches: HashMap::new(),
         }
+    }
+
+    /// The flights of one kind: touches, or joined reads.
+    fn flights(&mut self, touch: bool) -> &mut HashMap<Arc<str>, Arc<Flight<G>>> {
+        if touch {
+            &mut self.touches
+        } else {
+            &mut self.flights
+        }
+    }
+
+    /// Whether no flight of either kind is in the shard.
+    fn grounded(&self) -> bool {
+        self.flights.is_empty() && self.touches.is_empty()
     }
 
     fn take(&mut self, key: &str) -> Option<Entry<G>> {
@@ -430,12 +449,14 @@ impl<G> Cache<G> {
             }
             None => {}
         }
-        let (key, flight) = if let Some((k, f)) = s.flights.get_key_value(token_sha256) {
+        let touch = due.is_some();
+        let map = s.flights(touch);
+        let (key, flight) = if let Some((k, f)) = map.get_key_value(token_sha256) {
             (Arc::clone(k), Arc::clone(f))
         } else {
             let key: Arc<str> = Arc::from(token_sha256);
             let flight = Arc::new(Flight::new());
-            s.flights.insert(Arc::clone(&key), Arc::clone(&flight));
+            map.insert(Arc::clone(&key), Arc::clone(&flight));
             (key, flight)
         };
         drop(s);
@@ -445,6 +466,7 @@ impl<G> Cache<G> {
             flight: Joined {
                 shard,
                 key,
+                touch,
                 flight: Some(flight),
             },
         }
@@ -540,7 +562,7 @@ impl<G> Cache<G> {
             let (entries, bytes) = s.retain(|e| now < e.until);
             self.release(entries, bytes);
             if s.entries.is_empty()
-                && s.flights.is_empty()
+                && s.grounded()
                 && now.saturating_sub(s.forgotten_at) >= RECLAIM_AFTER
             {
                 empty.push(tenant);
@@ -562,7 +584,7 @@ impl<G> Cache<G> {
             }
             let s = lock(shard);
             if !s.entries.is_empty()
-                || !s.flights.is_empty()
+                || !s.grounded()
                 || now.saturating_sub(s.forgotten_at) < RECLAIM_AFTER
             {
                 continue;
@@ -581,7 +603,10 @@ impl<G> Cache<G> {
         if let Some(e) = s.take(token_sha256) {
             self.release(1, e.bytes);
         }
-        let flight = s.flights.remove(token_sha256);
+        let flight = (
+            s.flights.remove(token_sha256),
+            s.touches.remove(token_sha256),
+        );
         self.stamp(&mut s, now);
         drop(s);
         drop(flight);
@@ -606,7 +631,10 @@ impl<G> Cache<G> {
         let mut s = lock(&shard);
         let (entries, bytes) = s.retain(|e| e.session.user != user);
         self.release(entries, bytes);
-        let flights = std::mem::take(&mut s.flights);
+        let flights = (
+            std::mem::take(&mut s.flights),
+            std::mem::take(&mut s.touches),
+        );
         self.stamp(&mut s, now);
         drop(s);
         drop(flights);
@@ -620,7 +648,10 @@ impl<G> Cache<G> {
         let entries = std::mem::take(&mut s.entries);
         let by_use = std::mem::take(&mut s.by_use);
         let bytes = std::mem::take(&mut s.bytes);
-        let flights = std::mem::take(&mut s.flights);
+        let flights = (
+            std::mem::take(&mut s.flights),
+            std::mem::take(&mut s.touches),
+        );
         self.stamp(&mut s, now);
         drop(s);
         self.release(entries.len(), bytes);
@@ -685,15 +716,16 @@ impl<G> Cache<G> {
             return;
         };
         let mut s = lock(&shard);
-        let ours = s
-            .flights
-            .get(token_sha256)
-            .is_some_and(|f| Arc::ptr_eq(f, flight));
-        let gone = if ours {
-            s.flights.remove(token_sha256)
-        } else {
-            None
-        };
+        let mut gone = None;
+        for touch in [false, true] {
+            let map = s.flights(touch);
+            if map
+                .get(token_sha256)
+                .is_some_and(|f| Arc::ptr_eq(f, flight))
+            {
+                gone = map.remove(token_sha256);
+            }
+        }
         drop(s);
         drop(gone);
     }
@@ -722,6 +754,8 @@ pub(crate) enum Ran {
 pub(crate) struct Joined<G> {
     shard: ShardRef<G>,
     key: Arc<str>,
+    /// A touch's flight, not a joined read's.
+    touch: bool,
     /// `None` only while dropping.
     flight: Option<Arc<Flight<G>>>,
 }
@@ -741,17 +775,13 @@ impl<G> Drop for Joined<G> {
         let Some(mine) = self.flight.take() else {
             return;
         };
-        let last = s
-            .flights
+        let map = s.flights(self.touch);
+        let last = map
             .get(&*self.key)
             .is_some_and(|f| Arc::ptr_eq(f, &mine) && Arc::strong_count(f) == 2);
         // Released under the lock, so a share dropping at the same time counts it gone.
         drop(mine);
-        let gone = if last {
-            s.flights.remove(&*self.key)
-        } else {
-            None
-        };
+        let gone = if last { map.remove(&*self.key) } else { None };
         drop(s);
         drop(gone);
     }

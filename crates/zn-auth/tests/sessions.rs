@@ -618,7 +618,7 @@ async fn concurrent_requests_of_one_token_share_one_refresh() -> Result {
 /// A refresh whose requests all went away leaves nothing behind: the next request of the token
 /// runs its own and is answered.
 #[tokio::test]
-async fn a_refresh_nobody_waits_for_is_taken_over() -> Result {
+async fn a_refresh_nobody_waits_for_leaves_nothing_behind() -> Result {
     let t = database().await?;
     let gate = Gated::default();
     let a = Auth::new(t.db().clone(), gate.clone(), config())?;
@@ -714,5 +714,38 @@ async fn a_due_touch_refuses_a_session_revoked_elsewhere() -> Result {
             .await,
         Err(AuthError::NotSignedIn)
     );
+    Ok(())
+}
+
+/// A refresh cancelled while another request waits for it is taken over by that request, which
+/// runs the read itself and is answered.
+#[tokio::test]
+async fn a_cancelled_refresh_is_taken_over_by_its_waiter() -> Result {
+    let t = database().await?;
+    let gate = Gated::default();
+    let a = Auth::new(t.db().clone(), gate.clone(), config())?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let s = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    let start = |a: &Auth<Gated>| {
+        let a = a.clone();
+        let token = s.token.clone();
+        tokio::spawn(async move { a.authenticate(T1, &token).await.map(|p| p.user) })
+    };
+    gate.arm();
+    let first = start(&a);
+    tokio::time::timeout(HUNG, gate.entered.notified()).await?;
+    let second = start(&a);
+    // The second has missed, and so joined the first one's flight.
+    tokio::time::timeout(HUNG, async {
+        while a.cache_stats().misses < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    first.abort();
+    assert!(first.await.is_err_and(|e| e.is_cancelled()));
+    assert_eq!(tokio::time::timeout(HUNG, second).await??, Ok(7));
+    let stats = a.cache_stats();
+    assert_eq!((stats.refreshes, stats.shared), (2, 0), "{stats:?}");
     Ok(())
 }

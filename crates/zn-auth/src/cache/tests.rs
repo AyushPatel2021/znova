@@ -663,8 +663,10 @@ fn same(a: &Joined<()>, b: &Joined<()>) -> bool {
 
 /// Flights in tenant `tenant`'s shard.
 fn flights(c: &Cache<()>, tenant: i64) -> usize {
-    c.shard(TenantId(tenant))
-        .map_or(0, |s| lock(&s).flights.len())
+    c.shard(TenantId(tenant)).map_or(0, |s| {
+        let s = lock(&s);
+        s.flights.len() + s.touches.len()
+    })
 }
 
 #[test]
@@ -823,4 +825,29 @@ fn signed_debug_shows_the_principal_and_clones_share_it() {
         shown.starts_with("Signed { principal: Principal {"),
         "{shown}"
     );
+}
+
+#[test]
+fn a_request_whose_entry_expired_never_joins_a_touch() {
+    let c = cache(100, 8);
+    put(&c, 1, "a", 7, 0);
+    // Due a touch while still served: the touch's flight, with the cached principal.
+    let (due, touch) = refresh(&c, 1, "a", 60, 50);
+    assert!(due.is_some());
+    // Past the entry's end, the next request reads again, on a flight of its own.
+    let (expired, read) = refresh(&c, 1, "a", 100, 50);
+    assert!(expired.is_none());
+    assert!(
+        !same(&touch, &read),
+        "a read never takes the touch's answer"
+    );
+    assert_eq!(flights(&c, 1), 2);
+    // Landing one kind leaves the other.
+    let Some(flight) = touch.flight().cloned() else {
+        panic!("a flight");
+    };
+    c.land(TenantId(1), "a", &flight);
+    assert_eq!(flights(&c, 1), 1);
+    drop((touch, read));
+    assert_eq!(flights(&c, 1), 0);
 }

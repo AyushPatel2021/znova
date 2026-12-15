@@ -547,3 +547,75 @@ fn a_replayed_write_to_the_principal_model_drops_the_cached_principal_again() ->
         Ok(())
     })?
 }
+
+/// Rule 19 on the joined read (`Principals` has a shape, so a refresh is the one statement of
+/// `zn_sql::principal`): a session whose credential epoch moved, a session past its expiry and a
+/// token presented on another tenant are each refused like an unknown token, and the last sends
+/// exactly what an unknown token sends.
+#[test]
+fn the_joined_read_refuses_ended_expired_and_foreign_sessions() -> Result {
+    zn_sql::block_on(async {
+        let (s, auth) = shop(true).await?;
+        let auth = auth.ok_or("no auth")?;
+        auth.set_password(s.acme, 3, "mia@example.org", &secret("mia"), false)
+            .await?;
+        let me = async |cookie: &str| -> Result<(StatusCode, Json)> {
+            let (status, _, body) = call(&s, Method::GET, ME, Some(cookie), None).await?;
+            Ok((status, body))
+        };
+        let refused = (StatusCode::UNAUTHORIZED, json!("ZN-A502"));
+        // (a) The epoch moves: sessions revoked, then a password set.
+        let mia = sign_in(&s, "mia@example.org", "mia")
+            .await?
+            .map_err(|e| e.to_string())?;
+        assert_eq!(me(&mia).await?.0, StatusCode::OK);
+        assert!(auth.revoke_sessions(s.acme, 3).await?);
+        let (status, body) = me(&mia).await?;
+        assert_eq!((status, body["code"].clone()), refused, "revoked: {body}");
+        let mia = sign_in(&s, "mia@example.org", "mia")
+            .await?
+            .map_err(|e| e.to_string())?;
+        assert_eq!(me(&mia).await?.0, StatusCode::OK);
+        auth.set_password(s.acme, 3, "mia@example.org", &secret("mia"), false)
+            .await?;
+        let (status, body) = me(&mia).await?;
+        assert_eq!(
+            (status, body["code"].clone()),
+            refused,
+            "password set: {body}"
+        );
+        // (b) Past its expiry, also while cached.
+        let mia = sign_in(&s, "mia@example.org", "mia")
+            .await?
+            .map_err(|e| e.to_string())?;
+        let token = zn_auth::token::from_cookie_header(&mia)
+            .ok_or("no session cookie")?
+            .to_owned();
+        assert_eq!(auth.authenticate(s.acme, &token).await?.user, 3);
+        let late = std::time::SystemTime::now()
+            + auth.config().session_absolute
+            + std::time::Duration::from_secs(1);
+        assert_eq!(
+            auth.authenticate_at(s.acme, &token, late).await,
+            Err(zn_auth::AuthError::NotSignedIn)
+        );
+        // (c) The same token on another tenant: refused, sending what an unknown token sends.
+        let unknown = "u".repeat(token.len());
+        let (foreign, sent) = zn_testkit::measure(auth.authenticate(s.beta, &token)).await;
+        let (nobody, unknown_sent) = zn_testkit::measure(auth.authenticate(s.acme, &unknown)).await;
+        assert_eq!(foreign, Err(zn_auth::AuthError::NotSignedIn));
+        assert_eq!(nobody, Err(zn_auth::AuthError::NotSignedIn));
+        assert_eq!(
+            (sent.statements, sent.round_trips),
+            (1, 1),
+            "another tenant: {sent}"
+        );
+        assert_eq!(
+            (sent.statements, sent.round_trips),
+            (unknown_sent.statements, unknown_sent.round_trips)
+        );
+        // The session still works on its own tenant.
+        assert_eq!(auth.authenticate(s.acme, &token).await?.user, 3);
+        Ok(())
+    })?
+}

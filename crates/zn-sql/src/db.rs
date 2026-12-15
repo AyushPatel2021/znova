@@ -721,8 +721,7 @@ impl Db {
     /// Render errors (`ZN-S301`...), `ZN-S320` connection lost twice, `ZN-S321`, `ZN-S322`.
     pub async fn select(&self, q: &Select) -> Result<Vec<Row>, DbError> {
         let st = render::scoped_select(q)?;
-        let rows = self.raw_read(&st, is_point(q)).await?;
-        rows.iter().map(decode_row).collect()
+        self.rows(&st, is_point(q)).await
     }
 
     /// Groups and measures for the aggregate's tenant in one statement.
@@ -731,11 +730,7 @@ impl Db {
     /// As [`Db::select`].
     pub async fn aggregate(&self, q: &Aggregate) -> Result<Vec<Row>, DbError> {
         let st = render::scoped_aggregate(q)?;
-        self.raw_read(&st, Shape::Range(q.tenant))
-            .await?
-            .iter()
-            .map(decode_row)
-            .collect()
+        self.rows(&st, Shape::Range(q.tenant)).await
     }
 
     /// How many write transactions may be open at once (the writer connections).
@@ -1100,14 +1095,24 @@ impl Db {
         }
     }
 
-    /// Runs a framework point read ([`crate::principal`]) on the next reader, prepared, and decodes
-    /// every row.
-    pub(crate) async fn point_rows(&self, st: &Statement) -> Result<Vec<Row>, DbError> {
-        self.on_reader(st, true)
+    /// Runs a scoped read on its lane ([`Db::raw_read`]) and decodes every row.
+    async fn rows(&self, st: &Statement, shape: Shape) -> Result<Vec<Row>, DbError> {
+        self.raw_read(st, shape)
             .await?
             .iter()
             .map(decode_row)
             .collect()
+    }
+
+    /// A scoped range read of `tenant` ([`crate::principal`]: its answer carries uncapped lists,
+    /// so it runs on the scanners under the tenant's share, never on a point reader), every row
+    /// decoded.
+    pub(crate) async fn range_rows(
+        &self,
+        st: &Statement,
+        tenant: TenantId,
+    ) -> Result<Vec<Row>, DbError> {
+        self.rows(st, Shape::Range(tenant)).await
     }
 }
 

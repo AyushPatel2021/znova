@@ -314,3 +314,33 @@ fn the_tenant_is_the_starts() {
         TenantId(2)
     );
 }
+
+#[test]
+fn debug_never_shows_the_start_filter() {
+    let Start::Row { mut select, user } = session() else {
+        panic!("a row start");
+    };
+    select.filter = Cond::Cmp {
+        col: col("s", "token_sha256"),
+        op: CmpOp::Eq,
+        value: Value::Text("canary-token-hash".into()),
+    };
+    let s = shape(true);
+    let q = PrincipalRead {
+        shape: &s,
+        start: Start::Row { select, user },
+    };
+    let shown = format!("{q:?}");
+    assert!(
+        !shown.contains("canary-token-hash") && shown.contains("zn_session"),
+        "{shown}"
+    );
+    let by_user = format!(
+        "{:?}",
+        Start::User {
+            tenant: TenantId(2),
+            id: 5
+        }
+    );
+    assert_eq!(by_user, "User { tenant: TenantId(2), id: 5 }");
+}

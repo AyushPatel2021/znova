@@ -1,7 +1,8 @@
 //! The HTTP face of [`Auth`]: the only module of this crate that uses axum types.
 //!
 //! The server's tenant layer runs first and puts a [`TenantId`] (and optionally a [`ClientIp`]) into
-//! the request extensions; this module reads them and puts the session's shared [`Principal`] there for the handlers.
+//! the request extensions; this module reads them and puts the session's shared [`Principal`]
+//! there for the handlers.
 //!
 //! - [`Auth::routes`]: `POST /login` (`{"login", "password"}` as JSON, sets the session cookie),
 //!   `POST /logout` (ends the session, clears the cookie, always `204`), `GET /me` (the principal,

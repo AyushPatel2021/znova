@@ -2437,8 +2437,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   token hash), the session row and the principal it read, and answers a request from memory (no round
   trip) until the earlier of `AuthConfig::principal_cache_ttl` (10 s by default, at most 60 s, zero
   turns it off) after that read and the session's own expiry; a session due a touch of `last_seen`
-  sends the touch alone and keeps its entry (SV-2, below). A session is touched once `touch_percent` (`ZN_AUTH_TOUCH_PERCENT`, 10 by default, 1 to 50)
-  of its idle window has passed since the last write (owner question 20; 48 minutes at the 8-hour
+  sends the touch alone and keeps its entry (SV-2, below). A session is touched once `touch_percent`
+  (`ZN_AUTH_TOUCH_PERCENT`, 10 by default, 1 to 50) of its idle window has passed since the last write (owner question 20; 48 minutes at the 8-hour
   default, audit 4.8 and audit2 C4): a read inside it writes nothing, cached or not, and idle expiry is
   exact to within that share. **Shards and bounds** (2026-12-12, audit2 C1 and C3): one shard per
   tenant behind its own lock, so a forget, prune or eviction of one tenant never holds up another's
@@ -2449,7 +2449,10 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   a prune never removes a shard a put or forget is holding (its reference count is checked under the
   map's write lock, where no new reference can be taken), so that caller's stamp and counted entry never
   land on a shard the map no longer reaches (rev61). Each shard orders its keys by last use, so the
-  least recently used entry is found in logarithmic time under the tenant's lock. At most
+  least recently used entry is found in logarithmic time under the tenant's lock. A lookup that misses
+  makes its tenant's shard when there is none (one per tenant with traffic), and keeps the token's
+  flight there (SV-2, below); flights are bounded by the requests in flight, which the listener caps
+  bound (SEC-3), and a shard holding one is never reclaimed. At most
   `principal_cache_tenant_capacity` (`ZN_AUTH_CACHE_TENANT_ENTRIES`, 12,500, an eighth of the 100,000
   entries) sessions of one tenant are held, so one tenant cannot take every entry slot. Bytes are
   counted per entry (token, roles, companies, zone): at most `principal_cache_bytes`
@@ -2459,12 +2462,12 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   an entry above a budget on its own is not cached (its requests read the database), never refused, so
   a user in any number of companies signs in (decisions 3, no data caps; NQ 2's caps were dropped).
   `Auth::cache_stats` reports entries, bytes, shards, hits, misses, discarded and refused puts,
-  evictions, and the refreshes, touches and shared outcomes of misses; `Auth::hash_stats` the hash slots. `/auth/me` lists at most `ZN_COMPANIES_INLINE`
-  companies, lowest id first, with `companies_count`, `companies_more` and `companies_after` (the last
+  evictions, and the refreshes, touches and shared outcomes of misses; `Auth::hash_stats` the hash
+  slots. `/auth/me` lists at most `ZN_COMPANIES_INLINE` companies, lowest id first, with `companies_count`, `companies_more` and `companies_after` (the last
   id listed when more follow, else `null`); the client reads the rest by keyset through a search of the
   company model with `id > companies_after` and `id in $ctx companies`, sorted by `id`, so the pages
-  join without a gap or an overlap. The bound: a revoked or ended session, a changed password, a deactivated user or changed
-  roles or companies are never served from the cache longer than `principal_cache_ttl` after the
+  join without a gap or an overlap. The bound: a revoked or ended session, a changed password, a
+  deactivated user or changed roles or companies are never served from the cache longer than `principal_cache_ttl` after the
   change. In the process that makes the change they are dropped at once: logout drops the session,
   `set_password` and `revoke_sessions` drop the user, and a committed record-API update, delete or
   action write on the principal or role model drops the tenant (`AppState::principals_changed`); a
@@ -2496,7 +2499,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   then the user row, companies and roles (4, 2); it now sends one statement (1, 1): the session select
   with its own conditions (token, expiry, the credential's epoch) `LEFT JOIN`s the user (active only)
   and carries the companies and role keys as arrays (`zn_sql::principal`, `Start::Row`; every table
-  reference tenant-filtered, the tenant set in the statement, prepared on a point reader). Sign-in's
+  reference tenant-filtered, the tenant set in the statement, run on a range scanner because its
+  answer holds uncapped lists, section 8 "Lanes"). Sign-in's
   user check is the same statement started from the user (`Start::User`): `POST /auth/login` 9 to 7
   statements, round trips unchanged at 6. A session due a touch whose entry is still cached sends the
   touch alone in one wave (`BEGIN`, the tenant, the update, `COMMIT`: 4, 1; it was the full read and a
@@ -2993,7 +2997,10 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   scanners, 4 leased writers. A read the root filter picks by id (`t0.id = $n`, `= ANY($n)`) is a point
   read on the readers, pipelined and prepared; every other read (searches, lists, counts, groups,
   exact counts) runs on a scanner, one statement per lease, never pipelined, so one heavy list read
-  never sits in front of form reads (head of line). With `scanners = 0` range reads share the readers
+  never sits in front of form reads (head of line). The principal read (`zn_sql::principal`,
+  2026-12-15) runs on a scanner too: it finds its session or user by key, but its answer carries one
+  user's whole company and role lists, which are never capped, so it stays off the point readers;
+  it is the same one round trip, unprepared, under the tenant's scanner share. With `scanners = 0` range reads share the readers
   as before. **Shared readers are never cancelled**: a `CancelRequest` cancels whatever the backend runs
   at that moment, which on a pipelined connection may be another request's read; their bound is
   `statement_timeout` (2 s) and their statements are primary-key probes, so a wait behind one is

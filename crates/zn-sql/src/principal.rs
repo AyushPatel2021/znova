@@ -58,14 +58,34 @@ pub struct UserShape {
     pub target: Ident,
 }
 
-/// What the read starts from.
-#[derive(Debug, Clone, PartialEq)]
+/// What the read starts from. Its `Debug` never shows the start select's filter, which holds a
+/// session token's hash.
+#[derive(Clone, PartialEq)]
 pub enum Start {
     /// The user with this id (sign-in, once the password is checked).
     User { tenant: TenantId, id: i64 },
     /// The one row `select` finds (its limit is one whatever it says; its order is kept), whose
     /// column `user` names the user: a session with its own conditions.
     Row { select: Box<Select>, user: Col },
+}
+
+impl std::fmt::Debug for Start {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::User { tenant, id } => f
+                .debug_struct("User")
+                .field("tenant", tenant)
+                .field("id", id)
+                .finish(),
+            Self::Row { select, user } => f
+                .debug_struct("Row")
+                .field("tenant", &select.tenant)
+                .field("from", &select.from)
+                .field("columns", &select.columns)
+                .field("user", user)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 impl Start {
@@ -180,14 +200,16 @@ fn decode(q: &PrincipalRead<'_>, mut row: Row) -> Result<Found, DbError> {
 }
 
 impl Db {
-    /// The principal read `q` in one statement on a point reader, prepared: `None` when its start
-    /// row (or its user, started from one) is not there.
+    /// The principal read `q` in one statement on the range lane (a leased scanner under the
+    /// tenant's share, or the next reader unprepared without scanners): its answer holds one user's
+    /// whole company and role lists, which are never capped, so it stays off the point readers.
+    /// `None` when its start row (or its user, started from one) is not there.
     ///
     /// # Errors
     /// As [`Db::select`]; `ZN-S322` when the answer does not have the read's shape.
     pub async fn principal(&self, q: &PrincipalRead<'_>) -> Result<Option<Found>, DbError> {
         let st = render::scoped_principal(q)?;
-        let rows = self.point_rows(&st).await?;
+        let rows = self.range_rows(&st, q.start.tenant()).await?;
         let Some(row) = rows.into_iter().next() else {
             return Ok(None);
         };
