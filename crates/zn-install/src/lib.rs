@@ -100,6 +100,9 @@ pub struct Options {
     /// Load each module's `demo/` records as well as its `data/` ones (`--demo`). Demo records once
     /// loaded stay; a run without the flag neither updates nor retires them.
     pub demo: bool,
+    /// Which tenants the run moves ([`Tenants`]): the ones not already up to date, or every one
+    /// (`zn migrate --all-tenants`).
+    pub tenants: Tenants,
 }
 
 impl Default for Options {
@@ -114,6 +117,7 @@ impl Default for Options {
             page_write_rows: None,
             retry: Retry::DEFAULT,
             demo: false,
+            tenants: Tenants::Stale,
         }
     }
 }
@@ -237,13 +241,17 @@ impl Executor {
             .into_iter()
             .filter(|f| options.demo || f.kind == shipped::Kind::Data)
             .collect();
-        // One statement for every tenant (a page of 10,000 at a time): the ones already up to date.
-        let synced: std::collections::HashSet<TenantId> = m
-            .synced_among(input.key, tenants)
-            .await
-            .map_err(InstallError::db("reading the tenants already up to date"))?
-            .into_iter()
-            .collect();
+        // One statement for every tenant (a page of 10,000 at a time): the ones already up to date;
+        // none when every tenant moves.
+        let synced: std::collections::HashSet<TenantId> = if options.tenants == Tenants::All {
+            std::collections::HashSet::new()
+        } else {
+            m.synced_among(input.key, tenants)
+                .await
+                .map_err(InstallError::db("reading the tenants already up to date"))?
+                .into_iter()
+                .collect()
+        };
         let stale: Vec<TenantId> = tenants
             .iter()
             .copied()
@@ -496,4 +504,35 @@ fn check_bundles(modules: &[Module]) -> Result<HashMap<String, String>, InstallE
         }
     }
     Ok(bundles)
+}
+
+/// Which tenants a run moves (docs/decisions.md section 5 "Tenants already up to date").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tenants {
+    /// The ones whose last finished target has another key than the run's (the default).
+    Stale,
+    /// Every one, the ones already up to date too: their finished targets are not read and are
+    /// forgotten before the walk, as for any tenant moved. The operator's way to bring every tenant
+    /// in step after something outside the executor wrote install state (an older binary that
+    /// predates `zn_tenant_sync`, a restore) or to repair records changed by hand.
+    All,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_install_pool_is_one_thread_keeping_two_runtimes_within_their_memory() {
+        let pool = install_pool();
+        let one = PoolConfig::for_cores(1);
+        assert_eq!(pool.threads, 1);
+        assert_eq!(pool.max_per_thread, 2);
+        assert_eq!(pool.memory_budget, 2 * pool.limits.memory_bytes);
+        assert_eq!(pool.limits, one.limits, "the server's limits per call");
+        assert!(
+            pool.threads * pool.max_per_thread * pool.limits.memory_bytes <= pool.memory_budget,
+            "the pool's own rule: every runtime fits in the budget"
+        );
+    }
 }

@@ -10,7 +10,7 @@ use std::io::Write;
 
 use serde_json::{Value, json};
 use zn_engine::registry::Registry;
-use zn_install::{Executor, Module, Options, Outcome, State};
+use zn_install::{Executor, Module, Options, Outcome, State, Tenants};
 use zn_schema::{Phase, Plan, PlanInput};
 use zn_server::config::Config;
 use zn_server::migrate;
@@ -32,6 +32,7 @@ const MIGRATE_OPTS: &[Opt] = &[
     Opt::switch("downgrade"),
     Opt::switch("mark-dev"),
     Opt::value("page-rows"),
+    Opt::switch("all-tenants"),
 ];
 
 /// The server's configuration from `env`.
@@ -285,6 +286,11 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
         downgrade: a.switch("downgrade"),
         page_rows,
         page_lock: config.install.lock,
+        tenants: if a.switch("all-tenants") {
+            Tenants::All
+        } else {
+            Tenants::Stale
+        },
         ..Options::default()
     };
     let outcome = executor.run(&modules, &tenants, &options).await?;

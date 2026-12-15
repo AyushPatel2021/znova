@@ -245,3 +245,71 @@ async fn finished_targets_go_10000_tenants_per_statement_and_any_number_works() 
     );
     Ok(())
 }
+
+/// What one tenant moved again sends with nothing to change in it, 22 statements in 17 round trips
+/// (its hold read, its data steps and its release check): the same for every tenant, whatever their
+/// number (CLAUDE.md rule 17). A run moving n tenants sends its constant part (7, the finished
+/// targets read included), one forget, one record (one more of each per 10,000 tenants) and n times
+/// this.
+const PER_TENANT: (u32, u32) = (22, 17);
+
+#[tokio::test]
+async fn a_run_that_moves_n_tenants_costs_one_forget_one_record_and_a_fixed_walk_each() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let v1 = path.shop(Shop::V1)?;
+    let all = [T1, T2, T3, T4];
+    again(&executor, &v1, &all).await?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    let measured = |options: Options| {
+        let executor = &executor;
+        let v1 = &v1;
+        async move {
+            let (outcome, sent) =
+                zn_testkit::measure(Box::pin(executor.run(v1, &all, &options))).await;
+            Result::<_>::Ok((outcome?, sent))
+        }
+    };
+    let (none, base) = measured(Options::default()).await?;
+    assert_eq!((moved(&none), none.skipped), (vec![], 4));
+    let budget = |n: u32, read: u32| {
+        (
+            base.statements - 1 + read + 2 + n * PER_TENANT.0,
+            base.round_trips - 1 + read + 2 + n * PER_TENANT.1,
+        )
+    };
+    // n stale tenants: the run's constant part, one forget and one record for all of them, and a
+    // fixed walk each.
+    for stale in [&[T1][..], &[T1, T2, T3][..]] {
+        m.forget_synced(stale).await?;
+        let (outcome, sent) = measured(Options::default()).await?;
+        assert_eq!(
+            (moved(&outcome), outcome.skipped),
+            (stale.to_vec(), 4 - stale.len())
+        );
+        let n = u32::try_from(stale.len())?;
+        assert_eq!(
+            (sent.statements, sent.round_trips),
+            budget(n, 1),
+            "{n}: {sent:?}"
+        );
+    }
+    // Every tenant forced: no read of the finished targets, the same forget, record and walks.
+    let forced = Options {
+        tenants: zn_install::Tenants::All,
+        ..Options::default()
+    };
+    let (outcome, sent) = measured(forced).await?;
+    assert_eq!((moved(&outcome), outcome.skipped), (all.to_vec(), 0));
+    assert_eq!(
+        (sent.statements, sent.round_trips),
+        budget(4, 0),
+        "{sent:?}"
+    );
+    assert_eq!(
+        synced(&t, &key(&v1)?, &all).await?,
+        all,
+        "each recorded again"
+    );
+    Ok(())
+}

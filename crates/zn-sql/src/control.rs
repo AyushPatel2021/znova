@@ -64,7 +64,8 @@ const ROLE_REACHES_CONTROL: &str = "SELECT EXISTS (SELECT 1 FROM pg_roles AS r, 
      WHERE (r.rolname = $1::text OR pg_has_role($1::text, r.oid, 'SET')) \
      AND c.oid IN (to_regclass('\"zn_tenant\"'), to_regclass('\"zn_tenant_host\"'), \
      to_regclass('\"zn_migration\"'), to_regclass('\"zn_schema_release\"'), \
-     to_regclass('\"zn_flag\"'), to_regclass('\"zn_tenant__id__seq\"'), \
+     to_regclass('\"zn_flag\"'), to_regclass('\"zn_tenant_sync\"'), \
+     to_regclass('\"zn_tenant__id__seq\"'), \
      to_regclass('\"zn_schema_release__id__seq\"')) \
      AND CASE WHEN c.relkind = 'S' \
      THEN has_sequence_privilege(r.oid, c.oid, 'USAGE, SELECT, UPDATE') \
@@ -199,10 +200,11 @@ impl Control {
     }
 
     /// Whether `role` can reach any control table (`zn_tenant`, `zn_tenant_host`, `zn_migration`,
-    /// `zn_schema_release`, `zn_flag`; a role that could set `dev` could get a dev build applied) or
-    /// their id sequences in any way: itself, through a column grant, or through a role it may
-    /// switch to. The server refuses to start when the application role can: it would let a request
-    /// list other tenants.
+    /// `zn_schema_release`, `zn_flag`, `zn_tenant_sync`; a role that could set `dev` could get a dev
+    /// build applied, one that could write `zn_tenant_sync` could mark a tenant up to date and skip
+    /// its upgrades) or their id sequences in any way: itself, through a column grant, or through a
+    /// role it may switch to. The server refuses to start when the application role can: it would
+    /// let a request list other tenants.
     ///
     /// # Errors
     /// `ZN-S320`, `ZN-S321` (SQLSTATE `42704` when the role does not exist).

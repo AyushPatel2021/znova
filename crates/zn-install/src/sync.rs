@@ -4,9 +4,12 @@
 //!
 //! The key is the SHA-256 of, each part length-prefixed so no two inputs run together:
 //!
-//! - the code: this crate's version and [`SYNC_VERSION`], which is raised whenever the data half
-//!   changes what it writes for the same target (role records, schedule states, shipped data,
-//!   recomputes, `zn_module` records);
+//! - the code ([`code`]): this crate's version, the SHA-256 of the data half's own sources
+//!   ([`SOURCES`], compiled in, and the statement texts it sends through `zn_sql::queue`), so any
+//!   change to the code that writes role records, schedule states, shipped data, recomputes, holds or
+//!   `zn_module` records moves every tenant once more without anyone remembering to, and
+//!   [`SYNC_VERSION`], raised by hand only for a change elsewhere (another crate) that changes what
+//!   the data half writes for the same target;
 //! - whether `demo/` files load;
 //! - the framework's own schedule (the sweep), which every tenant's schedule states hold;
 //! - every target module, by name: the SHA-256 of its manifest as installed (its version, models,
@@ -26,14 +29,63 @@ use crate::error::InstallError;
 use crate::shipped::{Kind, RawFile};
 use crate::tenant::manifest_sha256;
 
-/// Raised with every change to what the data half writes for the same target, so every tenant runs
-/// it once more after an upgrade of the framework.
+/// Raised by hand with a change outside [`SOURCES`] (another crate's code the data half calls) that
+/// changes what it writes for the same target, so every tenant runs it once more after an upgrade of
+/// the framework. A change inside [`SOURCES`] needs nothing: it changes the key by itself.
 pub const SYNC_VERSION: u32 = 1;
 
-/// The code part of the key: this crate's version and [`SYNC_VERSION`].
+/// The data half's own sources, by path under `src/`, compiled in: every file whose code decides what
+/// a tenant's data half writes. A test fails on a file of this crate that is neither here nor in
+/// `tests::OUTSIDE` (with the reason it writes nothing a tenant keeps), so a new file is never
+/// forgotten.
+pub const SOURCES: [(&str, &str); 9] = [
+    ("hold.rs", include_str!("hold.rs")),
+    ("recompute.rs", include_str!("recompute.rs")),
+    ("record.rs", include_str!("record.rs")),
+    ("roles.rs", include_str!("roles.rs")),
+    ("shipped.rs", include_str!("shipped.rs")),
+    ("shipped/load.rs", include_str!("shipped/load.rs")),
+    ("shipped/store.rs", include_str!("shipped/store.rs")),
+    ("shipped/value.rs", include_str!("shipped/value.rs")),
+    ("tenant.rs", include_str!("tenant.rs")),
+];
+
+/// The code part of the key: this crate's version, [`SYNC_VERSION`] and the SHA-256 of [`SOURCES`]
+/// and of the statements the data half sends through `zn_sql::queue`.
 #[must_use]
 pub fn code() -> String {
-    format!("{}+{SYNC_VERSION}", env!("CARGO_PKG_VERSION"))
+    let mut h = Sha256::new();
+    let statements = zn_sql::queue::install_statements();
+    for (path, text) in SOURCES
+        .iter()
+        .copied()
+        .chain(statements.iter().map(|s| ("zn_sql::queue", *s)))
+    {
+        length_prefixed(&mut h, path.as_bytes());
+        length_prefixed(&mut h, text.as_bytes());
+    }
+    format!(
+        "{}+{SYNC_VERSION}+{}",
+        env!("CARGO_PKG_VERSION"),
+        hex(&h.finalize())
+    )
+}
+
+/// Feeds `bytes` to `h` after their length, so no two inputs run together.
+fn length_prefixed(h: &mut Sha256, bytes: &[u8]) {
+    h.update((bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
+}
+
+/// `bytes` in lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(2 * bytes.len()), |mut out, b| {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{b:02x}");
+            out
+        })
 }
 
 /// The key of a run's target for the data half; `code` is [`code`] outside tests.
@@ -47,10 +99,7 @@ pub fn key(
     demo: bool,
 ) -> Result<String, InstallError> {
     let mut h = Sha256::new();
-    let mut part = |bytes: &[u8]| {
-        h.update((bytes.len() as u64).to_le_bytes());
-        h.update(bytes);
-    };
+    let mut part = |bytes: &[u8]| length_prefixed(&mut h, bytes);
     part(b"zn_tenant_sync 1");
     part(code.as_bytes());
     part(if demo { b"demo" } else { b"data" });
@@ -78,13 +127,7 @@ pub fn key(
         part(path.as_bytes());
         part(text.as_bytes());
     }
-    Ok(h.finalize()
-        .iter()
-        .fold(String::with_capacity(64), |mut out, b| {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{b:02x}");
-            out
-        }))
+    Ok(hex(&h.finalize()))
 }
 
 #[cfg(test)]

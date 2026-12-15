@@ -467,9 +467,11 @@ zn test [dir] [--json]                          model, lib and logic tests in Qu
                                                 built bundle
 zn plan [--json]                                schema plan of ZN_MODULE_PATH, risk levels, SHA-256
 zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
-                                                framework migrations, then install or upgrade;
+           [--all-tenants]                      framework migrations, then install or upgrade;
                                                 --page-rows: rows per recompute page, 1 to
                                                 10000 (ZN_INSTALL_PAGE_ROWS, 2000; ZN-M110);
+                                                --all-tenants: move the tenants already up to
+                                                date too (after an older binary or a restore);
                                                 prints each tenant's recompute pages, longest
                                                 page and compute call, and lock retries, and
                                                 how many tenants were already up to date

@@ -114,6 +114,17 @@ fn create_resume_sign_in_and_reissue() -> Result {
             out.contains("1 tenant(s) already up to date: skipped"),
             "{out}"
         );
+        // --all-tenants moves it all the same, and the next run skips it again.
+        let (status, out, err) = zn(&["migrate", "--all-tenants"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        assert!(out.contains(&format!("tenant {}: ", tenant.0)), "{out}");
+        assert!(!out.contains("already up to date: skipped"), "{out}");
+        let (status, out, err) = zn(&["migrate"], &env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{out}");
+        assert!(
+            out.contains("1 tenant(s) already up to date: skipped"),
+            "{out}"
+        );
 
         // The tenant has a user now: create refuses and points at zn tenant token.
         let (status, out, err) = zn(&create(EUR), &env).await;
