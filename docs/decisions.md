@@ -2373,6 +2373,32 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   internationalised name is served in its A-label (`xn--`) form, and a Unicode host is **404**.
   An unknown host is **404** and never falls back to a default tenant. Self-host installs have one
   tenant and one host. Reason: one canonical spelling per host, so the cache and the table agree.
+- **Host lookups** (SEC-1, SV-11; 2026-12-15): the host cache (`zn-server` `tenant/cache.rs`) is 64
+  shards, each one lock over a CLOCK map of known hosts (100,000 in all, the configured TTL) and one of
+  unknown hosts (10,000 in all, at most 5 s), keyed by a per-process SipHash so nobody aims hosts at one
+  shard. A hit is one uncontended lock and no allocation (the host is borrowed from the request when it
+  is already lowercase). A full kind evicts one entry, an expired one first, else the first the CLOCK
+  hand finds unused; never the whole map, and a flood of unknown hosts never evicts a known one. A host
+  in neither kind is looked up once for all concurrent requests (single flight), and only after the
+  client's network took a token from its bucket (`tenant/lookups.rs`): `ZN_UNKNOWN_HOSTS_PER_MINUTE`
+  (60, 1 to 60,000) refilled evenly over a minute, per IPv4 address and IPv6 /64, 16 times that per
+  /24 and /48, 4 times per /56 (the sign-in limiter's levels), one shared network for requests without
+  an address (in-process callers). A lookup that finds a tenant gives its token back, so only unknown
+  hosts spend the allowance and a proxy refreshing many known hosts is never limited; a refusal takes
+  no token. Without a token the answer is `429 ZN-H428` with `Retry-After`, before any statement: N
+  random hosts send at most the allowance of control statements (`tests/hosts.rs` counts them with
+  the meter). The buckets are bounded (65,536 networks, CLOCK, a refilled bucket first). Chosen over
+  answering `404` when limited: a `404` would tell a real client that its existing site is not
+  served, while `429` is the same for every uncached host, known or unknown, so it reveals nothing
+  about which hosts exist (the limited answer is faster than a lookup, but it is given whatever the
+  host). Trade-off: behind a proxy that does not pass the client address every client shares the
+  proxy's buckets, so one client spending them makes cold lookups of others wait for the refill (cached
+  hosts still serve); the trusted-proxy client address (section 8) removes it. Not covered: a flood of
+  unknown hosts from many networks at once still reaches the one control connection at up to the
+  allowance per network; its own bounds (`Limits::CONTROL`) and the listener caps (SEC-3) bound it.
+  Std only: a lock-free snapshot (`arc-swap`) would be a new dependency for a hit that is already one
+  uncontended lock (rule 15). Counters: `HostStats` (`zn_tenants_host_lookups_total` by result,
+  `zn_tenants_host_evictions_total` by kind, `zn_tenants_host_networks`).
 - **Tenant-scoped framework tables** (`zn_credential`, `zn_session`, later `zn_audit` and others) follow
   the module rules: `tenant_id` leads every key, composite foreign keys, FORCE RLS, app-role grants.
 - **The caller** is a `zn_auth::Principal { tenant, user, roles, company, companies, tz }`, `tz` a
@@ -2557,7 +2583,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   share one flat JSON body with `zn-auth`: `{"code", "message", "pointer"?, "fix"?}`, the pointer into
   the request body. Bodies must be `application/json` (also a CSRF barrier); unknown keys are refused.
   The host cache keeps hits 30 s and misses at most 5 s, each kind with its own bound (a flood of
-  unknown hosts can never evict a known one), and concurrent lookups of one host share one query.
+  unknown hosts can never evict a known one), and concurrent lookups of one host share one query;
+  sharding, eviction and the per-network lookup allowance are in section 7.1 "Host lookups".
   The tenant layer runs before the auth layer. Nested creates of `children` in one create body, and
   `args` in the body of the action endpoint, are specified in section 2.2 (write sets, action
   arguments). As built (2026-11-22): the body may carry one more member when an error is many at

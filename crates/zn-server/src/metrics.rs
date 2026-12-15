@@ -61,6 +61,7 @@ use zn_sql::{Db, LaneStat, LaneStats, WaveStats};
 
 use crate::config::ConfigError;
 use crate::state::AppState;
+use crate::tenant::{HostStats, TenantCache};
 
 /// The code of every refused scrape.
 pub const REFUSED: &str = "ZN-V905";
@@ -678,6 +679,18 @@ const TENANTS_KNOWN: Family = Family {
     name: "zn_tenants_known",
     help: "Hosts in the tenant cache, known and unknown.",
 };
+const HOST_LOOKUPS: Family = Family {
+    name: "zn_tenants_host_lookups_total",
+    help: "Host lookups on the control connection by result (found, missing, failed) and lookups refused before they were sent (limited, ZN-H428).",
+};
+const HOST_EVICTIONS: Family = Family {
+    name: "zn_tenants_host_evictions_total",
+    help: "Entries of the host cache evicted to make room, by kind (known, unknown hosts; networks: lookup buckets).",
+};
+const HOST_NETWORKS: Family = Family {
+    name: "zn_tenants_host_networks",
+    help: "Client networks with a bucket of lookups of unknown hosts.",
+};
 const TENANTS_HELD: Family = Family {
     name: "zn_tenants_held",
     help: "Tenants held because the shipped data of this release failed for them.",
@@ -690,7 +703,25 @@ impl Source for Tenants {
     // Exact below 2^53.
     #[allow(clippy::cast_precision_loss)]
     fn collect(&self, out: &mut Collect<'_>) {
-        out.gauge(TENANTS_KNOWN, &[], self.0.tenants().len() as f64);
+        let cache: &TenantCache = self.0.tenants();
+        let h: HostStats = cache.stats();
+        out.gauge(TENANTS_KNOWN, &[], (h.known + h.unknown) as f64);
+        for (result, n) in [
+            ("found", h.found),
+            ("missing", h.missing),
+            ("failed", h.failed),
+            ("limited", h.limited),
+        ] {
+            out.counter(HOST_LOOKUPS, &[("result", result)], n as f64);
+        }
+        for (kind, n) in [
+            ("known", h.evicted_known),
+            ("unknown", h.evicted_unknown),
+            ("networks", h.evicted_networks),
+        ] {
+            out.counter(HOST_EVICTIONS, &[("kind", kind)], n as f64);
+        }
+        out.gauge(HOST_NETWORKS, &[], h.networks as f64);
         out.gauge(TENANTS_HELD, &[], self.0.holds().len() as f64);
     }
 }

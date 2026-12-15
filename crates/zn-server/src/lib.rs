@@ -333,6 +333,7 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     // Before anything reads it: the defaults would be fixed by the first request otherwise.
     state.set_reads(config.reads);
     state.set_idempotency(config.idempotency);
+    state.tenants().set_unknown_hosts(config.unknown_hosts);
     let auth_config = config.auth.clone();
     // Built before the listener binds, so a worker that cannot start (`ZN-H440`) refuses to serve.
     let worker = if config.jobs {

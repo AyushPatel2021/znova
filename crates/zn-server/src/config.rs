@@ -15,6 +15,7 @@ use zn_sql::render::MAX_LIMIT;
 use zn_sql::{DbConfig, Ident, Waits};
 
 use crate::records::{CURSOR_MAX_BYTES, Idempotency, PAGE_MAX, RELATED_PAGE_MAX, Reads, key};
+use crate::tenant::{DEFAULT_PER_MINUTE, HostRate, MAX_PER_MINUTE};
 
 /// `ZN-H430`: a setting is missing or malformed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +161,11 @@ pub struct Config {
     /// The install executor's recompute pages at start, in `zn migrate` and `zn tenant create`
     /// ([`InstallPages`]).
     pub install: InstallPages,
+    /// `ZN_UNKNOWN_HOSTS_PER_MINUTE` (60, 1 to 60,000): lookups of hosts that turn out unknown one
+    /// client network may send per minute, all at once or spread (an IPv4 /24 and an IPv6 /48 16
+    /// times that, an IPv6 /56 4 times); beyond it a host the cache does not hold answers `429
+    /// ZN-H428` without a lookup (docs/decisions.md 7.1 "Host lookups").
+    pub unknown_hosts: HostRate,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -240,6 +246,7 @@ impl fmt::Debug for Config {
             .field("idempotency", &self.idempotency)
             .field("observe", &self.observe)
             .field("install", &self.install)
+            .field("unknown_hosts", &self.unknown_hosts)
             .finish()
     }
 }
@@ -377,17 +384,12 @@ impl Config {
                 number(&get, "ZN_BODY_LIMIT_BYTES", 1 << 20, 1024, 64 << 20)?,
                 "ZN_BODY_LIMIT_BYTES",
             )?,
-            tenant_cache: Duration::from_secs(number(
-                &get,
-                "ZN_TENANT_CACHE_SECONDS",
-                30,
-                0,
-                3600,
-            )?),
+            tenant_cache: tenant_cache(&get)?,
             log,
             answers: answer_budget(&get)?,
             observe: observe(&get, listen)?,
             install: install_pages(&get)?,
+            unknown_hosts: unknown_hosts(&get)?,
         })
     }
 
@@ -943,6 +945,24 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
         ));
     }
     Ok(InstallPages { rows, lock })
+}
+
+/// `ZN_TENANT_CACHE_SECONDS` ([`Config::tenant_cache`]).
+fn tenant_cache(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_TENANT_CACHE_SECONDS", 30, 0, 3600).map(Duration::from_secs)
+}
+
+/// `ZN_UNKNOWN_HOSTS_PER_MINUTE` ([`Config::unknown_hosts`]).
+fn unknown_hosts(get: &impl Fn(&str) -> Option<String>) -> Result<HostRate, ConfigError> {
+    let n = number(
+        get,
+        "ZN_UNKNOWN_HOSTS_PER_MINUTE",
+        u64::from(DEFAULT_PER_MINUTE),
+        1,
+        u64::from(MAX_PER_MINUTE),
+    )?;
+    let n = u32::try_from(n).map_err(|_| err("ZN_UNKNOWN_HOSTS_PER_MINUTE", "too large"))?;
+    Ok(HostRate::per_minute(n))
 }
 
 #[cfg(test)]
@@ -1837,6 +1857,34 @@ mod tests {
                      ({writers} ms)"
                 )),
                 "{page} against {writers}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_hosts_per_minute_has_a_default_and_bounds() {
+        let rate = |v: &str| {
+            with(&[("ZN_UNKNOWN_HOSTS_PER_MINUTE", v)])
+                .map(|c| c.unknown_hosts)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            with(&[])
+                .map(|c| c.unknown_hosts)
+                .map_err(|e| e.to_string()),
+            Ok(HostRate::DEFAULT)
+        );
+        assert_eq!(HostRate::DEFAULT, HostRate::per_minute(60));
+        assert_eq!(rate("1"), Ok(HostRate::per_minute(1)));
+        assert_eq!(rate("60000"), Ok(HostRate::per_minute(60_000)));
+        for bad in ["0", "60001", "x", "-1"] {
+            assert_eq!(
+                rate(bad),
+                Err(
+                    "ZN-H430: ZN_UNKNOWN_HOSTS_PER_MINUTE: expected a whole number from 1 to 60000"
+                        .to_owned()
+                ),
+                "{bad:?}"
             );
         }
     }
