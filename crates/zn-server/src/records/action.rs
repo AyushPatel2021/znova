@@ -43,7 +43,7 @@ use zn_runtime::{Call, Expect, Output};
 use zn_sql::query::{Cond, Select};
 use zn_sql::request_key::Stored;
 
-use super::apply::{Refused, Writer, fault, int, out_of_scope};
+use super::apply::{Refused, Writer, fault, int};
 use super::args::args;
 use super::changes;
 use super::key::{self, Keyed, Opened, Route};
@@ -298,11 +298,9 @@ async fn execute(
     };
     let applied = ops::apply(w, &origin, &set, &mut checks).await?;
     w.settle(None).await?;
-    for (m, scope, id) in &checks {
-        if !w.in_scope(m, scope, *id).await? {
-            return Err(out_of_scope());
-        }
-    }
+    // Every written record's scope, one statement per model and scope (rule 17).
+    let checks: Vec<(&Model, &Scope, i64)> = checks.iter().map(|(m, s, id)| (*m, s, *id)).collect();
+    w.check_scopes(&checks).await?;
     let mut answer = applied.json();
     answer["action"] = json!(action.name);
     answer["ai"] = json!(ai_name(action.ai));

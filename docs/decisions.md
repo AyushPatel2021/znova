@@ -2919,6 +2919,27 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   readers connect to Postgres directly, or through PgBouncer 1.21 or later in transaction mode with
   `max_prepared_statements` above zero (it then keeps protocol-level prepared statements per client);
   any other pooler turns every hit into a `26000` and a re-prepare, which is correct but slower.
+- **Write budgets** (2026-12-15, SV-1 of the 2026-12-14 review, rule 17; `roundtrips.rs`,
+  `a_write_sends_the_same_for_one_child_or_a_hundred`). No statement per record or per field on the write
+  path of a create: its records of one model go in one insert (as before), their `ref_many` links in one
+  `zn_sql::query::InsertLinks` per field (`unnest` of a source and a target array, so the 65,535 bind
+  parameters never limit a write; one statement per `MAX_LINK_PAIRS`, 10,000 pairs, more go in further
+  statements, never cut); every record the parent and its new children name is checked readable in one
+  statement per target model (`links::check` over all of them; the first unreadable value in request order
+  still answers `ZN-H411` at its pointer, and an error reading a later child still comes after it); every
+  written record's scope is checked in one statement per model and scope (`Writer::check_scopes`,
+  `id = ANY(...)`; any record outside still answers `403 ZN-H403`, also on actions and schedule pages).
+  Measured with `zn_sql::meter`, before and after: an order created with 1 line 21 and 21 statements, with
+  100 lines 120 and 21; a contact created with 1 person (an owner and two tags each) 15 and 13, with 100
+  people 411 and 13; the order create of the record cases 22 and 21 (keyed 24 and 23, round trips 21 and
+  20); a confirm of one order 8 and 8, of 100 orders 305 and 206. Why an action still grows with its
+  records: each update op sends 2 statements (its version read under the guard, then its update), because
+  ops apply in order, each with its own version bump, guard and refusal (`ZN-H406`, `ZN-H415`, `ZN-H427`
+  per record), and an op's references are checked as it runs (one statement per op and `ref` field,
+  `ops::readable`), since an earlier op of the same set may change what the caller reads. The follow-up
+  batches consecutive update ops of one model and field set into one `UPDATE ... FROM (VALUES ...)` that
+  bumps the version in SQL and returns the ids it wrote, and checks a set's references once per target
+  model (the `writes` 2-round-trip plan, section 4 "Round trips").
 - **Limits per lane** (2026-12-02, contract C3; audit 1.4, 3.1-3.4, audit2 rank 3). Every connection
   carries server-side bounds set at connect as startup options (`-c statement_timeout=... -c
   lock_timeout=... -c idle_in_transaction_session_timeout=... -c transaction_timeout=... -c
