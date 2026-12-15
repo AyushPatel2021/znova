@@ -263,7 +263,50 @@ test("one parser per batch of at most SHADOW_BATCH_FOLDERS folders and SHADOW_BA
     assert.equal(await starts(3, { batchBytes: 3 * size - 1 }), 2);
     assert.equal(await starts(3, { batchBytes: 1 }), 3);
     // Folders without files take no place in a batch.
-    assert.deepEqual(batchesOf([new Map([["a.ts", "x"]]), new Map(), new Map([["b.ts", "y"]])], 2, 16), [[0, 2]]);
+    assert.deepEqual(
+      batchesOf(
+        [
+          { files: 1, bytes: 1 },
+          { files: 0, bytes: 0 },
+          { files: 1, bytes: 1 },
+        ],
+        2,
+        16,
+      ),
+      [[0, 2]],
+    );
+    // A folder whose files are empty still takes its place in a batch.
+    assert.deepEqual(
+      batchesOf(
+        [
+          { files: 1, bytes: 0 },
+          { files: 1, bytes: 5 },
+        ],
+        4,
+        16,
+      ),
+      [[0], [1]],
+    );
+  });
+});
+
+test("the check reads a batch's folders only when it sends that batch, so the parent holds one batch of sources at a time", async () => {
+  await withScratch(async (dir) => {
+    const log = join(dir, "parser.log");
+    const parser = new URL("./fixtures/shadow/touch.ts", import.meta.url).pathname;
+    const later = join(dir, "two", "b.ts");
+    const one = writeModule(join(dir, "one"), { "touch.ts": `// touch ${later}\n`, "parser-log.ts": `// ${log}\n` });
+    const two = writeModule(join(dir, "two"), { "b.ts": "// original\n", "parser-log.ts": `// ${log}\n` });
+    // The parser of the first batch changes a file of the second: read up front, the second batch would
+    // still hold the old text.
+    const [, second] = await checkFolders([one, two], { parser, batchFolders: 1 });
+    const batches = readFileSync(log, "utf8")
+      .split("\n")
+      .filter((line) => line !== "")
+      .map((line) => JSON.parse(line) as string[][]);
+    assert.equal(batches.length, 2);
+    assert.deepEqual(batches[1], [["// touched\n", `// ${log}\n`]]);
+    assert.equal(second?.hashes.get("b.ts"), createHash("sha256").update("// touched\n", "utf8").digest("hex"), "the hash is of the bytes sent");
   });
 });
 

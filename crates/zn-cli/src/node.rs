@@ -17,7 +17,9 @@ use crate::Env;
 use crate::error::CliError;
 
 /// The variables Node.js sees: where it and nvm are, the log level, the module path (zn-build
-/// reads extended models' owners from it) and zn-build's limits on each definition.
+/// reads extended models' owners from it), zn-build's limits on each definition, its own bounds
+/// (sandboxes at once, parser batches) and its build cache folder (`ZN_BUILD_CACHE`, by default
+/// under `XDG_CACHE_HOME`, else `HOME`).
 pub const NODE_VARS: &[&str] = &[
     "PATH",
     "HOME",
@@ -28,6 +30,11 @@ pub const NODE_VARS: &[&str] = &[
     "TMPDIR",
     "ZN_BUILD_DEFINITION_DEPTH",
     "ZN_BUILD_DEFINITION_NODES",
+    "ZN_BUILD_SANDBOXES",
+    "ZN_BUILD_CHECK_BATCH_FOLDERS",
+    "ZN_BUILD_CHECK_BATCH_BYTES",
+    "ZN_BUILD_CACHE",
+    "XDG_CACHE_HOME",
 ];
 
 /// Where the SDK is looked for: the folder of the running `zn`, then, in a debug build only, the

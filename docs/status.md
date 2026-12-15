@@ -190,14 +190,23 @@ Order of work:
    one parser process reads a batch of folders (`readFolders`: at most 16 folders and 32 MB of source per batch,
    hints and answer size still per folder) and the startup probe runs beside the copies and their check; each
    folder keeps a sandbox of its own. The 5 examples: 25 processes on
-   `main`, 17 with SDK-2, 9 with SDK-1; wall time 8.5 s, 6.2 s, 4.4 s (medians, numbers in the PR). Follow-ups: read a
-   batch's folders lazily so the parent holds one batch at a time; `SHADOW_BATCH_*` as environment settings like
-   `ZN_BUILD_DEFINITION_*`.
+   `main`, 17 with SDK-2, 9 with SDK-1; wall time 8.5 s, 6.2 s, 4.4 s (medians, numbers in the PR). Both follow-ups
+   done in the T2 PR (branch `perf/sdk-build-skip`): a batch's folders are read only when the batch is sent (the
+   parent holds one batch of sources at a time), and the batch bounds are the settings
+   `ZN_BUILD_CHECK_BATCH_FOLDERS` / `ZN_BUILD_CHECK_BATCH_BYTES` (`ZN-M122`).
 9. **R4: the per-request compile of filters, order and access rules.** Measure it first with benches in the bench
    gate; only if it is a real share of a request, compile per model and role set into a cached template. No cache
    on a guess.
 10. **T2: skip modules whose sources are unchanged and build independent modules in parallel**, keeping
     `pnpm build:modules --frozen` exact (a skipped module is still proven equal to its committed `dist/`).
+    **PR open** (branch `perf/sdk-build-skip`; decisions 4 "Build cache and parallel sandboxes"): up to
+    `ZN_BUILD_SANDBOXES` sandboxes at once (`inTurn`, first failure in order wins); a module whose inputs (folder,
+    SDK and its `spec/` schemas, Node, TypeScript, limits, the manifests and lockfiles of what it reads) and
+    outputs match its stamp is reused and printed `unchanged`; stamps live in `ZN_BUILD_CACHE` outside the
+    repository, a folder per stamp format, pruned only where a `CACHEDIR.TAG` marks it as ours, and a folder
+    another user could write to is not used; CI sets the cache `off`, so it always builds and proves the bytes;
+    `--rebuild`; `ZN-M122` (settings), `ZN-M123` (cache warning); `zn build` passes the `ZN_BUILD_*` settings
+    and `XDG_CACHE_HOME` through; sandboxes default to the processors, at most 4. Review rev17 fixed in the PR.
 11. **C1: source file and line in the manifest**, so check, install and API errors say `models/order.ts:42`. A
     contract change, made alone, after R2 and T1.
 12. **Second and third groups by lane** (smaller or later findings from the 2026-12-14 review: formula evaluation

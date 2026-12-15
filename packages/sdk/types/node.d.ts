@@ -53,6 +53,9 @@ declare module "node:fs" {
   export interface Stats {
     readonly size: number;
     readonly nlink: number;
+    readonly uid: number;
+    readonly mode: number;
+    readonly mtimeMs: number;
     isFile(): boolean;
     isDirectory(): boolean;
     isSymbolicLink(): boolean;
@@ -66,6 +69,15 @@ declare module "node:fs" {
   export function writeFileSync(path: string, data: Uint8Array): void;
   export function writeSync(fd: number, data: Uint8Array, offset: number, length: number): number;
   export const constants: { readonly O_RDONLY: number; readonly O_NOFOLLOW: number };
+  /** The first folder it made, `undefined` when every folder existed. */
+  export function mkdirSync(path: string, options: { recursive: true; mode: number }): string | undefined;
+  export function writeFileSync(path: string, data: string, options: { mode: number }): void;
+  export function rmSync(path: string, options: { force: true }): void;
+  export function renameSync(from: string, to: string): void;
+  export function statSync(path: string): Stats & { readonly mtimeMs: number };
+  export function utimesSync(path: string, atime: number, mtime: number): void;
+  export function readSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number): number;
+  export function chmodSync(path: string, mode: number): void;
 }
 
 declare module "node:crypto" {
@@ -133,6 +145,8 @@ declare module "node:url" {
 
 declare module "node:os" {
   export function tmpdir(): string;
+  export function homedir(): string;
+  export function availableParallelism(): number;
 }
 
 declare module "node:module" {
@@ -174,7 +188,10 @@ declare module "node:process" {
     readonly env: Readonly<Record<string, string | undefined>>;
     readonly execPath: string;
     readonly versions: { readonly node: string };
+    readonly version: string;
     readonly pid: number;
+    /** The user id of the process; absent on Windows. */
+    readonly getuid?: () => number;
     exitCode: number | undefined;
     emitWarning: (warning: string | Error, ...rest: unknown[]) => void;
     cwd(): string;

@@ -6,8 +6,9 @@ import process from "node:process";
 import { buildMany, type BuildResult } from "../build.ts";
 import { type BuildWarning, DefinitionError } from "../errors.ts";
 import type { Decisions } from "../lock.ts";
+import { cacheFolder, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, type Env, SANDBOXES, wholeSetting } from "../settings.ts";
 
-export const HELP = `usage: zn-build <module-dir>... [--rename OLD=NEW]... [--retire KEY]... [--frozen] [--module-path DIR]...
+export const HELP = `usage: zn-build <module-dir>... [--rename OLD=NEW]... [--retire KEY]... [--frozen] [--rebuild] [--module-path DIR]...
 
 Compiles <module-dir>/module.ts, models/*.ts and security.ts to <module-dir>/dist/manifest.json and
 assigns stable ids in <module-dir>/schema.lock.json (commit it).
@@ -34,10 +35,27 @@ bundle's SHA-256, its exports and the line each source file starts on.
   --retire KEY      drop a model or field softly although a new name appeared beside it (one
                     module folder only)
   --frozen          fail instead of changing schema.lock.json (CI)
+  --rebuild         build every module, also those the build cache would reuse
   --module-path DIR a folder holding the modules this one depends on and extends (their
                     schema.lock.json is read; every copy found must agree); relative to each
                     <module-dir>; default: the module's parent folder, then ZN_MODULE_PATH
   --help            show this text
+
+A module is reused, not built, when everything its build reads is as at its last build: its folder
+(but dist/), the SDK and its spec/ schemas, Node, TypeScript, the limits below, and the
+dist/manifest.json and schema.lock.json of every module it depends on or extends; its dist/ and
+schema.lock.json must also be byte for byte what that build wrote, and every module of the run it
+reads must be reused too. It prints "unchanged" instead of
+"wrote", with the notes and warnings of that build. The build cache holds one small entry per module
+folder, never in the repository: ZN_BUILD_CACHE names its folder (default
+$XDG_CACHE_HOME/znova/zn-build, else ~/.cache/znova/zn-build), off turns it off; a problem with it,
+or a folder another user could write to, is the warning ZN-M123, and the module is built. A changed module is always built: every input is hashed
+again on every run, the cache only names the last build.
+
+Modules are evaluated in up to ZN_BUILD_SANDBOXES sandboxes at once (default: the processors Node may
+use, at most 4; 1 to 64). The check of today, always and never reads the folders in batches of at most
+ZN_BUILD_CHECK_BATCH_FOLDERS folders (default 16, 1 to 64) and ZN_BUILD_CHECK_BATCH_BYTES bytes of
+source (default 33554432, 1 to 268435456), one parser process each. A value out of range is ZN-M122.
 
 Each definition may nest at most ZN_BUILD_DEFINITION_DEPTH objects and arrays deep (default 64, at
 most 1000) and hold at most ZN_BUILD_DEFINITION_NODES values (default 100000, a shared object counted
@@ -57,6 +75,7 @@ export interface CliArgs {
   readonly dirs: readonly string[];
   readonly decisions: Decisions;
   readonly frozen: boolean;
+  readonly rebuild: boolean;
   readonly modulePath: readonly string[] | undefined;
 }
 
@@ -66,6 +85,7 @@ export function parseArgs(argv: readonly string[]): CliArgs | undefined {
   const retires = new Set<string>();
   const dirs: string[] = [];
   let frozen = false;
+  let rebuild = false;
   const modulePath: string[] = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i] ?? "";
@@ -77,6 +97,7 @@ export function parseArgs(argv: readonly string[]): CliArgs | undefined {
     };
     if (arg === "--help" || arg === "-h") return undefined;
     if (arg === "--frozen") frozen = true;
+    else if (arg === "--rebuild") rebuild = true;
     else if (arg === "--rename") {
       const [oldKey, newKey] = renameKeys(value());
       if (renames.has(oldKey)) throw new DefinitionError(`${oldKey} is renamed twice`);
@@ -87,7 +108,7 @@ export function parseArgs(argv: readonly string[]): CliArgs | undefined {
     else dirs.push(arg);
   }
   if (dirs.length === 0) throw new DefinitionError("no module folder given", HELP.split("\n")[0]);
-  return { dirs, decisions: { renames, retires }, frozen, modulePath: modulePath.length > 0 ? modulePath : undefined };
+  return { dirs, decisions: { renames, retires }, frozen, rebuild, modulePath: modulePath.length > 0 ? modulePath : undefined };
 }
 
 /** `crm:lead.fee=amount` becomes [`crm:lead.fee`, `crm:lead.amount`]. */
@@ -106,8 +127,11 @@ function renameKeys(spec: string): [string, string] {
   return [oldKey, newKey];
 }
 
-/** The CLI; `bounds` is for tests (another parser script for the check of the module files, `shadow.ts`). */
-export async function main(argv: readonly string[], bounds: { readonly parser?: string } = {}): Promise<number> {
+/**
+ * The CLI; `bounds` is for tests: another parser script for the check of the module files (`shadow.ts`),
+ * and the environment the settings are read from (`settings.ts`).
+ */
+export async function main(argv: readonly string[], bounds: { readonly parser?: string; readonly env?: Env } = {}): Promise<number> {
   try {
     const args = parseArgs(argv);
     if (args === undefined) {
@@ -120,9 +144,27 @@ export async function main(argv: readonly string[], bounds: { readonly parser?: 
       for (const warning of result.warnings) process.stderr.write(`zn-build: ${warningText(warning)}\n`);
       const shown = (path: string): string => relative(process.cwd(), path);
       const written = [result.manifestPath, ...(result.logicPath === undefined ? [] : [result.logicPath]), ...(result.lockChanged ? [result.lockPath] : [])];
-      process.stdout.write(`wrote ${written.map(shown).join(", ")}\n`);
+      process.stdout.write(`${result.reused ? "unchanged" : "wrote"} ${written.map(shown).join(", ")}\n`);
     };
-    await buildMany({ dirs: args.dirs, decisions: args.decisions, frozen: args.frozen, ...(args.modulePath === undefined ? {} : { modulePath: args.modulePath }), ...bounds, onBuilt: report });
+    const warn = (warning: BuildWarning): void => {
+      process.stderr.write(`zn-build: ${warningText(warning)}\n`);
+    };
+    const env = bounds.env ?? process.env;
+    const cache = cacheFolder(env);
+    await buildMany({
+      dirs: args.dirs,
+      decisions: args.decisions,
+      frozen: args.frozen,
+      rebuild: args.rebuild,
+      ...(args.modulePath === undefined ? {} : { modulePath: args.modulePath }),
+      ...(bounds.parser === undefined ? {} : { parser: bounds.parser }),
+      ...(cache === undefined ? {} : { cache }),
+      sandboxes: wholeSetting(SANDBOXES, undefined, env),
+      checkBatchBytes: wholeSetting(CHECK_BATCH_BYTES, undefined, env),
+      checkBatchFolders: wholeSetting(CHECK_BATCH_FOLDERS, undefined, env),
+      onBuilt: report,
+      onWarning: warn,
+    });
     return 0;
   } catch (error) {
     process.stderr.write(`zn-build: ${error instanceof Error ? error.message : String(error)}\n`);
