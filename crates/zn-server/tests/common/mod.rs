@@ -199,11 +199,12 @@ impl Server {
             .map(|(s, _)| s)
     }
 
-    async fn build(
+    async fn build_cached(
         deadline: Duration,
         signed: bool,
         tune: Option<&(dyn Fn(&mut zn_sql::DbConfig) + Sync)>,
         renames: &[Rename<'_>],
+        tenant_cache: Duration,
     ) -> Result<(Self, Option<Auth<DemoUsers>>)> {
         let db = TestDb::new("server", "SELECT 1").await?;
         let owner = Admin::connect(db.owner_url()).await?;
@@ -246,9 +247,7 @@ impl Server {
             pool,
             control,
             registry,
-            // An hour, not the default 30 s: a long test (the answer budget walks 100 MiB) must not
-            // cross an expiry, whose host read would be one more statement in a measured request.
-            Duration::from_secs(3600),
+            tenant_cache,
             demo_logic(&manifests)?,
             zn_server::admission::Holds::none(),
         );
@@ -502,6 +501,26 @@ impl Server {
         renames: &[Rename<'_>],
     ) -> Result<Self> {
         Self::build(Duration::from_secs(10), false, Some(tune), renames)
+            .await
+            .map(|(s, _)| s)
+    }
+}
+
+impl Server {
+    async fn build(
+        deadline: Duration,
+        signed: bool,
+        tune: Option<&(dyn Fn(&mut zn_sql::DbConfig) + Sync)>,
+        renames: &[Rename<'_>],
+    ) -> Result<(Self, Option<Auth<DemoUsers>>)> {
+        // An hour, not the default 30 s: a long test (the answer budget walks 100 MiB) must not
+        // cross an expiry, whose host read would be one more statement in a measured request.
+        Self::build_cached(deadline, signed, tune, renames, Duration::from_secs(3600)).await
+    }
+
+    /// [`Server::new`] whose host cache trusts a resolved host for `ttl` only.
+    pub async fn with_tenant_cache(ttl: Duration) -> Result<Self> {
+        Self::build_cached(Duration::from_secs(10), false, None, &[], ttl)
             .await
             .map(|(s, _)| s)
     }

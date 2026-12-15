@@ -5,7 +5,8 @@
 //! cache ([`TenantCache`]). An unknown, malformed or inactive host is `404 ZN-H404`, never a default
 //! tenant. A host the cache does not hold is looked up only while the client's network has lookups
 //! of unknown hosts left (`ZN_UNKNOWN_HOSTS_PER_MINUTE`); without one the answer is `429 ZN-H428`
-//! with `Retry-After`, whatever the host, and nothing is sent.
+//! with `Retry-After`, whatever the host, and nothing is sent. A known host past the cache's TTL is
+//! refreshed without spending that allowance.
 
 mod cache;
 mod clock;
@@ -21,8 +22,13 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use zn_auth::http::ClientIp;
 
-pub use cache::{HostStats, MAX_HITS, MAX_MISSES, MISS_TTL, Refused, SHARDS, TenantCache};
-pub use lookups::{DEFAULT_PER_MINUTE, HostRate, MAX_NETWORKS, MAX_PER_MINUTE};
+pub use cache::{
+    DEFAULT_KNOWN, DEFAULT_UNKNOWN, HostBounds, HostStats, MAX_KNOWN, MAX_UNKNOWN, MIN_KNOWN,
+    MIN_UNKNOWN, MISS_TTL, Refused, SHARDS, TenantCache,
+};
+pub use lookups::{
+    DEFAULT_NETWORKS, DEFAULT_PER_MINUTE, HostRate, MAX_NETWORKS, MAX_PER_MINUTE, MIN_NETWORKS,
+};
 
 use crate::error::{ApiError, code};
 use crate::state::AppState;
@@ -85,7 +91,8 @@ fn unknown_host() -> Response {
     .into_response()
 }
 
-/// `429 ZN-H428` with the `Retry-After` delay rounded up to whole seconds.
+/// `429 ZN-H428` with the `Retry-After` delay rounded up to whole seconds, at least one (a zero
+/// would invite an immediate retry).
 fn limited(wait: Duration) -> Response {
     let mut e = ApiError::new(
         StatusCode::TOO_MANY_REQUESTS,
@@ -94,7 +101,8 @@ fn limited(wait: Duration) -> Response {
     )
     .fix("retry after the Retry-After delay");
     let up = u64::from(wait.subsec_nanos() > 0);
-    e.retry_after = Some(Duration::from_secs(wait.as_secs().saturating_add(up)));
+    let secs = wait.as_secs().saturating_add(up).max(1);
+    e.retry_after = Some(Duration::from_secs(secs));
     e.into_response()
 }
 
@@ -196,6 +204,7 @@ mod tests {
     #[test]
     fn a_limited_client_gets_429_with_the_wait_rounded_up() {
         for (wait, header) in [
+            (Duration::ZERO, "1"),
             (Duration::from_millis(1), "1"),
             (Duration::from_secs(20), "20"),
             (Duration::from_millis(20_001), "21"),

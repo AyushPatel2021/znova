@@ -4,9 +4,11 @@
 //! Known hosts (hits) and unknown ones (misses) are kept apart, each with its own bound, so a flood
 //! of unknown hosts can only ever evict other misses, never a known host. A full kind evicts one
 //! entry by the CLOCK rule (an expired one first), never the whole map. Misses live a short time
-//! ([`MISS_TTL`]): a repeat of an unknown host costs nothing. A host in neither kind is looked up
-//! once for all concurrent requests that ask for it, and only after the client's network got a
-//! token for it ([`super::lookups`]).
+//! ([`MISS_TTL`]): a repeat of an unknown host costs nothing. A known host past the TTL stays as a
+//! stale entry until it is refreshed or evicted. A host is looked up once for all concurrent
+//! requests that ask for it; one never known (or evicted since) only after the client's network got
+//! a token for it ([`super::lookups`]), while the refresh of a stale known host takes none, so a
+//! client draining its network's allowance never stops the tenants already served.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
@@ -18,16 +20,51 @@ use std::time::{Duration, Instant};
 use zn_sql::query::TenantId;
 
 use super::clock::{Clock, Put};
-use super::lookups::{HostRate, Lookups, MAX_NETWORKS};
+use super::lookups::{DEFAULT_NETWORKS, HostRate, Lookups};
 
-/// Most known hosts kept.
-pub const MAX_HITS: usize = 100_000;
-/// Most unknown hosts kept.
-pub const MAX_MISSES: usize = 10_000;
+/// `ZN_TENANT_CACHE_KNOWN`: most known hosts kept, by default and its bounds.
+pub const DEFAULT_KNOWN: usize = 100_000;
+pub const MIN_KNOWN: usize = 1_000;
+pub const MAX_KNOWN: usize = 10_000_000;
+/// `ZN_TENANT_CACHE_UNKNOWN`: most unknown hosts kept, by default and its bounds.
+pub const DEFAULT_UNKNOWN: usize = 10_000;
+pub const MIN_UNKNOWN: usize = 1_000;
+pub const MAX_UNKNOWN: usize = 1_000_000;
 /// How long an unknown host is remembered, at most.
 pub const MISS_TTL: Duration = Duration::from_secs(5);
 /// Shards of the cache: enough that request threads rarely meet on one lock.
 pub const SHARDS: usize = 64;
+
+/// The operator's bounds of the host cache (docs/decisions.md 7.1 "Host lookups"); each map holds
+/// its share per shard, rounded up, so a bound is reached to within one entry per shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostBounds {
+    /// `ZN_TENANT_CACHE_KNOWN` (100,000, 1,000 to 10,000,000): known hosts kept.
+    pub known: usize,
+    /// `ZN_TENANT_CACHE_UNKNOWN` (10,000, 1,000 to 1,000,000): unknown hosts kept.
+    pub unknown: usize,
+    /// `ZN_UNKNOWN_HOSTS_NETWORKS` (65,536, 1,024 to 4,194,304): client networks with a bucket.
+    pub networks: usize,
+}
+
+impl HostBounds {
+    pub const DEFAULT: Self = Self {
+        known: DEFAULT_KNOWN,
+        unknown: DEFAULT_UNKNOWN,
+        networks: DEFAULT_NETWORKS,
+    };
+}
+
+/// What the cache holds for a host at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Peek {
+    /// A fresh answer: the tenant, or `None` for an unknown host.
+    Fresh(Option<TenantId>),
+    /// A known host past the TTL: refreshed without a token.
+    Stale,
+    /// Nothing, or an expired unknown host.
+    Absent,
+}
 
 /// Why [`TenantCache::resolve`] gave no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +88,8 @@ pub struct HostStats {
     pub missing: u64,
     /// Lookups that failed.
     pub failed: u64,
+    /// Lookups that refreshed a known host past the TTL, taking no token (also counted by result).
+    pub refreshed: u64,
     /// Lookups refused before they were sent (`ZN-H428`).
     pub limited: u64,
     /// Known hosts evicted to make room for others.
@@ -75,6 +114,7 @@ struct Counters {
     found: AtomicU64,
     missing: AtomicU64,
     failed: AtomicU64,
+    refreshed: AtomicU64,
     evicted_known: AtomicU64,
     evicted_unknown: AtomicU64,
 }
@@ -105,12 +145,15 @@ pub struct TenantCache {
     pending: Pending,
     lookups: Lookups,
     counters: Counters,
+    /// The operator's bounds, once set ([`TenantCache::set_bounds`]).
+    bounds: std::sync::OnceLock<HostBounds>,
 }
 
 impl TenantCache {
     #[must_use]
     pub fn new(ttl: Duration) -> Self {
-        Self::bounded(ttl, MAX_HITS, MAX_MISSES, SHARDS, MAX_NETWORKS)
+        let b = HostBounds::DEFAULT;
+        Self::bounded(ttl, b.known, b.unknown, SHARDS, b.networks)
     }
 
     /// At most `hits` known and `misses` unknown hosts over `shards` shards (each holds its share,
@@ -138,6 +181,7 @@ impl TenantCache {
             pending: Mutex::new(HashMap::new()),
             lookups: Lookups::new(networks),
             counters: Counters::default(),
+            bounds: std::sync::OnceLock::new(),
         }
     }
 
@@ -164,22 +208,32 @@ impl TenantCache {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The cached answer for `host` at `now`: `Some(answer)` while fresh. An expired entry is
-    /// dropped on the way.
+    /// The cached answer for `host` at `now`: `Some(answer)` while fresh. A known host past the TTL
+    /// stays (stale, refreshed without a token); an expired unknown host is dropped on the way.
     pub fn get(&self, host: &str, now: Instant) -> Option<Option<TenantId>> {
+        match self.peek(host, now) {
+            Peek::Fresh(found) => Some(found),
+            Peek::Stale | Peek::Absent => None,
+        }
+    }
+
+    fn peek(&self, host: &str, now: Instant) -> Peek {
         let mut shard = self.shard(host);
         if let Some(&mut (tenant, at)) = shard.hits.get_mut(host) {
-            if fresh(at, now, self.ttl) {
-                return Some(Some(tenant));
-            }
-            shard.hits.remove(host);
+            return if fresh(at, now, self.ttl) {
+                Peek::Fresh(Some(tenant))
+            } else {
+                Peek::Stale
+            };
         }
-        let &mut at = shard.misses.get_mut(host)?;
+        let Some(&mut at) = shard.misses.get_mut(host) else {
+            return Peek::Absent;
+        };
         if fresh(at, now, self.miss_ttl()) {
-            return Some(None);
+            return Peek::Fresh(None);
         }
         shard.misses.remove(host);
-        None
+        Peek::Absent
     }
 
     /// Caches the answer for `host` looked up at `now`; a zero TTL keeps nothing.
@@ -241,6 +295,7 @@ impl TenantCache {
             found: load(&self.counters.found),
             missing: load(&self.counters.missing),
             failed: load(&self.counters.failed),
+            refreshed: load(&self.counters.refreshed),
             limited,
             evicted_known: load(&self.counters.evicted_known),
             evicted_unknown: load(&self.counters.evicted_unknown),
@@ -250,12 +305,15 @@ impl TenantCache {
     }
 
     /// The tenant of `host` asked for by `client`: from the cache, else from `lookup`, run once for
-    /// all requests that ask for the same host at the same time, and only when `client`'s network
-    /// has a lookup of an unknown host left (given back when the host is known).
+    /// all requests that ask for the same host at the same time. A host never known (or evicted)
+    /// is looked up only when `client`'s network has a lookup of an unknown host left (given back
+    /// when the host is known); a known host past the TTL is refreshed without one.
     ///
     /// # Errors
     /// [`Refused::Limited`] when the network has none left (nothing is sent);
-    /// [`Refused::Lookup`] with whatever `lookup` fails with (failures are not cached).
+    /// [`Refused::Lookup`] with whatever `lookup` fails with (failures are not cached, and a stale
+    /// known host stays stale: it is not served past its TTL, and its next refresh takes no token
+    /// either).
     pub async fn resolve<E, F>(
         &self,
         host: &str,
@@ -265,24 +323,33 @@ impl TenantCache {
     where
         F: AsyncFnOnce() -> Result<Option<TenantId>, E>,
     {
-        if let Some(found) = self.get(host, Instant::now()) {
+        if let Peek::Fresh(found) = self.peek(host, Instant::now()) {
             return Ok(found);
         }
         let slot = Slot::take(&self.pending, host);
         let _turn = slot.lock().lock().await;
-        // Whoever held the lock before may have answered already.
-        if let Some(found) = self.get(host, Instant::now()) {
-            return Ok(found);
-        }
-        let taken = self
-            .lookups
-            .take(client, Instant::now())
-            .map_err(Refused::Limited)?;
+        // Whoever held the lock before may have answered already, or the entry was evicted.
+        let taken = match self.peek(host, Instant::now()) {
+            Peek::Fresh(found) => return Ok(found),
+            // Bounded without a token: one lookup per host at a time (the lock), one per TTL when it
+            // succeeds, and at most the known hosts kept.
+            Peek::Stale => {
+                bump(&self.counters.refreshed);
+                None
+            }
+            Peek::Absent => Some(
+                self.lookups
+                    .take(client, Instant::now())
+                    .map_err(Refused::Limited)?,
+            ),
+        };
         let found = lookup().await;
         let now = Instant::now();
         match found {
             Ok(Some(_)) => {
-                self.lookups.give_back(taken, now);
+                if let Some(taken) = taken {
+                    self.lookups.give_back(taken, now);
+                }
                 bump(&self.counters.found);
             }
             // The token stays spent: an unknown host, or a lookup that cost a statement anyway.
@@ -292,6 +359,24 @@ impl TenantCache {
         let found = found.map_err(Refused::Lookup)?;
         self.put(host, found, now);
         Ok(found)
+    }
+
+    /// Sets the operator's bounds (`ZN_TENANT_CACHE_KNOWN`, `ZN_TENANT_CACHE_UNKNOWN`,
+    /// `ZN_UNKNOWN_HOSTS_NETWORKS`); as [`TenantCache::set_unknown_hosts`], only the first call
+    /// counts (a later one is logged and ignored). Meant for the start, before the first request;
+    /// a smaller bound than what is held evicts the excess at once.
+    pub fn set_bounds(&self, bounds: HostBounds) {
+        if self.bounds.set(bounds).is_err() {
+            tracing::warn!("the host cache bounds were already fixed; the later ones are ignored");
+            return;
+        }
+        let shards = self.shards.len().max(1);
+        for shard in &self.shards {
+            let mut shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            shard.hits.set_max(bounds.known.div_ceil(shards));
+            shard.misses.set_max(bounds.unknown.div_ceil(shards));
+        }
+        self.lookups.set_max(bounds.networks);
     }
 }
 

@@ -22,9 +22,11 @@ fn the_cache_expires_hits_and_misses_separately() {
     let later = t0 + Duration::from_secs(6);
     assert_eq!(cache.get("a", later), Some(Some(TenantId(1))));
     assert_eq!(cache.get("b", later), None, "misses live five seconds");
-    assert_eq!(cache.len(), 1, "an expired entry found is dropped");
-    assert_eq!(cache.get("a", t0 + Duration::from_secs(30)), None);
-    assert!(cache.is_empty());
+    assert_eq!(cache.len(), 1, "an expired unknown host found is dropped");
+    let expired = t0 + Duration::from_secs(30);
+    assert_eq!(cache.get("a", expired), None);
+    assert_eq!(cache.peek("a", expired), Peek::Stale);
+    assert_eq!(cache.len(), 1, "an expired known host stays, stale");
     let off = TenantCache::new(Duration::ZERO);
     off.put("a", Some(TenantId(1)), t0);
     assert_eq!(off.get("a", t0), None, "a zero TTL turns the cache off");
@@ -38,7 +40,7 @@ fn the_cache_expires_hits_and_misses_separately() {
 #[test]
 fn a_full_cache_evicts_one_entry_of_its_own_kind() {
     // One shard, so the bounds are exact: three known hosts and four unknown ones.
-    let cache = TenantCache::bounded(Duration::from_secs(30), 3, 4, 1, MAX_NETWORKS);
+    let cache = TenantCache::bounded(Duration::from_secs(30), 3, 4, 1, DEFAULT_NETWORKS);
     let t0 = Instant::now();
     for i in 0..3 {
         cache.put(&format!("k{i}"), Some(TenantId(i)), t0);
@@ -86,7 +88,7 @@ fn a_full_cache_evicts_one_entry_of_its_own_kind() {
 
 #[test]
 fn expired_entries_make_room_first() {
-    let cache = TenantCache::bounded(Duration::from_secs(30), 2, 2, 1, MAX_NETWORKS);
+    let cache = TenantCache::bounded(Duration::from_secs(30), 2, 2, 1, DEFAULT_NETWORKS);
     let t0 = Instant::now();
     let later = t0 + Duration::from_secs(20);
     cache.put("new", Some(TenantId(2)), later);
@@ -105,7 +107,7 @@ fn expired_entries_make_room_first() {
 
 #[test]
 fn hosts_spread_over_every_shard_and_each_keeps_its_share() {
-    let cache = TenantCache::bounded(Duration::from_secs(30), 640, 64, SHARDS, MAX_NETWORKS);
+    let cache = TenantCache::bounded(Duration::from_secs(30), 640, 64, SHARDS, DEFAULT_NETWORKS);
     let t0 = Instant::now();
     for i in 0..10_000 {
         cache.put(&format!("h{i}.example"), Some(TenantId(i)), t0);
@@ -234,4 +236,183 @@ fn a_zero_ttl_keeps_nothing_but_still_limits() {
     assert_eq!(answers[..2], [Ok(None), Ok(None)]);
     assert!(matches!(answers[2], Err(Refused::Limited(_))));
     assert!(cache.is_empty());
+}
+
+/// A cache whose entries are stale a millisecond after they are put.
+fn stale_soon() -> TenantCache {
+    let cache = TenantCache::new(Duration::from_millis(1));
+    // One a day: nothing refills while the test runs.
+    cache.set_unknown_hosts(HostRate::new(1, Duration::from_hours(24)));
+    cache
+}
+
+/// Waits until everything put before is past a millisecond's TTL (a lower bound only).
+fn let_expire() {
+    std::thread::sleep(Duration::from_millis(5));
+}
+
+#[test]
+fn a_known_host_past_its_ttl_is_refreshed_without_a_token() {
+    let rt = runtime();
+    let cache = stale_soon();
+    let client = Some(IpAddr::from([192, 0, 2, 9]));
+    let calls = AtomicUsize::new(0);
+    let known = async || -> Result<Option<TenantId>, ()> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(TenantId(4)))
+    };
+    let unknown = async || -> Result<Option<TenantId>, ()> { Ok(None) };
+    let acme = || rt.block_on(cache.resolve("acme.example", client, known));
+    assert_eq!(acme(), Ok(Some(TenantId(4))));
+    // The network spends its one lookup of an unknown host; the next host never seen is refused.
+    assert_eq!(
+        rt.block_on(cache.resolve("nobody.example", client, unknown)),
+        Ok(None)
+    );
+    assert!(matches!(
+        rt.block_on(cache.resolve("nobody-else.example", client, unknown)),
+        Err(Refused::Limited(_))
+    ));
+    // The known host, now stale, is still looked up and served, again and again.
+    for round in 0..3 {
+        let_expire();
+        assert_eq!(cache.peek("acme.example", Instant::now()), Peek::Stale);
+        assert_eq!(acme(), Ok(Some(TenantId(4))), "round {round}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    let stats = cache.stats();
+    assert_eq!((stats.found, stats.refreshed, stats.limited), (4, 3, 1));
+}
+
+#[test]
+fn a_failed_refresh_answers_the_error_and_keeps_the_host_stale() {
+    let rt = runtime();
+    let cache = stale_soon();
+    let client = Some(IpAddr::from([192, 0, 2, 10]));
+    let known = async || -> Result<Option<TenantId>, ()> { Ok(Some(TenantId(4))) };
+    let failing = async || -> Result<Option<TenantId>, ()> { Err(()) };
+    let gone = async || -> Result<Option<TenantId>, ()> { Ok(None) };
+    let unknown = async || -> Result<Option<TenantId>, ()> { Ok(None) };
+    assert_eq!(
+        rt.block_on(cache.resolve("acme.example", client, known)),
+        Ok(Some(TenantId(4)))
+    );
+    // Drain the network so any lookup that took a token would be refused.
+    assert_eq!(
+        rt.block_on(cache.resolve("nobody.example", client, unknown)),
+        Ok(None)
+    );
+    let_expire();
+    // Not served past its TTL: the failure is the answer, and the host stays stale.
+    assert_eq!(
+        rt.block_on(cache.resolve("acme.example", client, failing)),
+        Err(Refused::Lookup(()))
+    );
+    assert_eq!(cache.peek("acme.example", Instant::now()), Peek::Stale);
+    // A host no longer served moves to the unknown hosts, and then needs a token like any other.
+    assert_eq!(
+        rt.block_on(cache.resolve("acme.example", client, gone)),
+        Ok(None)
+    );
+    let_expire();
+    assert_eq!(cache.peek("acme.example", Instant::now()), Peek::Absent);
+    assert!(matches!(
+        rt.block_on(cache.resolve("acme.example", client, known)),
+        Err(Refused::Limited(_))
+    ));
+    let stats = cache.stats();
+    assert_eq!(
+        (stats.found, stats.missing, stats.failed, stats.refreshed),
+        (1, 2, 1, 2)
+    );
+}
+
+#[test]
+fn a_leader_refused_for_its_network_lets_a_waiter_from_another_look_up() {
+    let rt = runtime();
+    let cache = TenantCache::new(Duration::from_secs(30));
+    cache.set_unknown_hosts(HostRate::new(1, Duration::from_hours(24)));
+    let drained = Some(IpAddr::from([192, 0, 2, 11]));
+    let other = Some(IpAddr::from([198, 51, 100, 11]));
+    let holder = Some(IpAddr::from([203, 0, 113, 11]));
+    let unknown = async || -> Result<Option<TenantId>, ()> { Ok(None) };
+    assert_eq!(
+        rt.block_on(cache.resolve("spent.example", drained, unknown)),
+        Ok(None)
+    );
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let calls = AtomicUsize::new(0);
+    // Holds the host's lock until released, then fails (not cached), so the waiters look again.
+    let held = async || -> Result<Option<TenantId>, ()> {
+        let _ = released.await;
+        Err(())
+    };
+    let found = async || -> Result<Option<TenantId>, ()> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(TenantId(6)))
+    };
+    let host = "shared.example";
+    let (first, refused, served, ()) = rt.block_on(async {
+        tokio::join!(
+            cache.resolve(host, holder, held),
+            // Queued behind the holder in this order (the lock is fair).
+            cache.resolve(host, drained, found),
+            cache.resolve(host, other, found),
+            async {
+                tokio::task::yield_now().await;
+                let _ = release.send(());
+            },
+        )
+    });
+    assert_eq!(first, Err(Refused::Lookup(())));
+    assert!(matches!(refused, Err(Refused::Limited(_))), "{refused:?}");
+    assert_eq!(served, Ok(Some(TenantId(6))));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "only the other network looked up"
+    );
+    assert!(cache.pending.lock().is_ok_and(|p| p.is_empty()));
+    let stats = cache.stats();
+    assert_eq!((stats.found, stats.failed, stats.limited), (1, 1, 1));
+}
+
+#[test]
+fn the_operator_bounds_hold_at_their_limit() {
+    let cache = TenantCache::new(Duration::from_secs(30));
+    let t0 = Instant::now();
+    for i in 0..2_000 {
+        cache.put(&format!("k{i}.example"), Some(TenantId(i)), t0);
+        cache.put(&format!("m{i}.example"), None, t0);
+    }
+    assert_eq!((cache.stats().known, cache.stats().unknown), (2_000, 2_000));
+    // The smallest bounds: 1,000 hosts of each kind over 64 shards, 16 per shard (rounded up).
+    cache.set_bounds(HostBounds {
+        known: MIN_KNOWN,
+        unknown: MIN_UNKNOWN,
+        networks: 1_024,
+    });
+    let per_shard = MIN_KNOWN.div_ceil(SHARDS);
+    let most = u64::try_from(per_shard * SHARDS).unwrap_or(u64::MAX);
+    let held = |cache: &TenantCache| {
+        let s = cache.stats();
+        (s.known, s.unknown)
+    };
+    let (known, unknown) = held(&cache);
+    assert!(known <= most && unknown <= most, "{known} {unknown}");
+    for i in 2_000..20_000 {
+        cache.put(&format!("k{i}.example"), Some(TenantId(i)), t0);
+        cache.put(&format!("m{i}.example"), None, t0);
+    }
+    for shard in &cache.shards {
+        let shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            (shard.hits.len(), shard.misses.len()),
+            (per_shard, per_shard)
+        );
+    }
+    // Only the first bounds count.
+    cache.set_bounds(HostBounds::DEFAULT);
+    cache.put("late.example", Some(TenantId(1)), t0);
+    assert_eq!(held(&cache), (most, most));
 }

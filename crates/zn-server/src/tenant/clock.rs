@@ -151,6 +151,19 @@ impl<K: Hash + Eq + Clone, V> Clock<K, V> {
     pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
         self.slots.iter().map(|s| &s.value)
     }
+
+    /// Holds at most `max` entries (at least one) from now on: a smaller bound than the entries
+    /// held evicts the excess by the CLOCK rule at once.
+    pub(crate) fn set_max(&mut self, max: usize) {
+        self.max = max.max(1);
+        while self.slots.len() > self.max {
+            let at = self.victim(|_| false);
+            let Some(key) = self.slots.get(at).map(|s| s.key.clone()) else {
+                break;
+            };
+            self.remove::<K>(&key);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -220,5 +233,25 @@ mod tests {
         one.put("x", 1, arc, never);
         assert_eq!(one.put("y", 2, arc, never), Put::Evicted);
         assert_eq!(one.values().copied().collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn a_smaller_bound_evicts_the_excess_at_once_and_a_larger_one_makes_room() {
+        let mut m: Clock<Arc<str>, u32> = Clock::new(4);
+        let never = |_: &u32| false;
+        for (k, v) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)] {
+            m.put(k, v, arc, never);
+        }
+        // The same bound evicts nothing; a bound of nothing still holds one entry.
+        m.set_max(4);
+        assert_eq!(m.len(), 4);
+        m.set_max(0);
+        assert_eq!((m.len(), m.index.len()), (1, 1));
+        m.set_max(2);
+        assert_eq!(m.put("e", 5, arc, never), Put::Added);
+        assert_eq!(m.put("f", 6, arc, never), Put::Evicted);
+        assert_eq!((m.len(), m.index.len()), (2, 2));
+        // The index stays true after the evictions: every value is found under its key.
+        assert_eq!(m.get_mut("f").copied(), Some(6));
     }
 }
