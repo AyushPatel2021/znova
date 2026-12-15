@@ -1099,6 +1099,16 @@ impl Db {
             write: self.inner.write.stat(),
         }
     }
+
+    /// Runs a framework point read ([`crate::principal`]) on the next reader, prepared, and decodes
+    /// every row.
+    pub(crate) async fn point_rows(&self, st: &Statement) -> Result<Vec<Row>, DbError> {
+        self.on_reader(st, true)
+            .await?
+            .iter()
+            .map(decode_row)
+            .collect()
+    }
 }
 
 /// A range read on a leased scanner, one statement per lease, never pipelined; a scanner the server

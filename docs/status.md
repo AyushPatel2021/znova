@@ -159,7 +159,7 @@ Order of work:
    Open: a schedule-page case for the scope refusal (the action path is tested, `hand_over` in `tests/actions.rs`;
    both call the same `Writer::check_scopes`). SV-2 turns the principal
    refresh into one joined statement with one in-flight refresh per token. SV-3 stops cloning the principal on
-   every request (shared pointers built once). SEC-1 stops a flood of random host names from reaching the control
+   every request (shared pointers built once). **SV-2 and SV-3 in progress** (branch `perf/principal-refresh`). SEC-1 stops a flood of random host names from reaching the control
    database (a per-address limit first, evict one entry, not clear the map). SEC-2 adds a short negative cache for
    unknown session tokens and a per-address limit on 401s. SEC-3 gives the listeners a header-read timeout, a
    connection cap and a per-tenant in-flight cap (this absorbs the earlier listener caps item, rule 18).
