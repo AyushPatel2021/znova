@@ -483,6 +483,9 @@ zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
 zn tenant token <host> --admin LOGIN --reset-password [--role R]
                                                 a new sign-in token; replaces the password
 zn serve                                        the HTTP server (zn-server)
+zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document for a role set from
+                                                ZN_MODULE_PATH, as the route serves it (decisions
+                                                7.1 "The OpenAPI document")
 zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--module-path D]   @znova/sdk: manifest, logic bundle, lockfile
 ```
 
