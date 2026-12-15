@@ -212,7 +212,8 @@ Enforced now:
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
   never workflow-level `paths:`, so the five required checks always report. `rust`, `perf` and `cargo-deny`
   wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only. CI sets
-  `CARGO_INCREMENTAL=0` and `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and installs only rustfmt and clippy
+  `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and `ZN_BUILD_CACHE=off` (every module
+  evaluated, never reused) and installs only rustfmt and clippy
   (`RUSTUP_TOOLCHAIN` overrides the file for editor components). `.github/workflows/scan.yml` (RO1) runs
   `cargo deny check` and `pnpm audit` daily and on demand, read-only, and fails loudly. `pnpm audit` keeps
   its default level (any severity fails); an advisory that does not apply is tolerated only through
@@ -244,6 +245,12 @@ Enforced now:
   and the operator listener's token, rate and single scrape; `observe::codes()` reads every `ZN-H`,
   `ZN-A` and `ZN-F` code from `docs/error-codes.md` (compiled in), and a test fails on a declared
   route missing from `observe::ROUTES`.
+- Tenants already up to date (CI, `cargo test -p zn-install`): every `.rs` file of `crates/zn-install/src`
+  (test modules aside) is either in `zn_install::sync::SOURCES`, whose text is in the run's key so a change
+  to it moves every tenant once, or in `sync/tests.rs` `OUTSIDE` with the reason it writes nothing a tenant
+  keeps; a new file, a listed file gone or a compiled text unlike the file fails. A change in another crate
+  that changes what the data half writes raises `SYNC_VERSION` (decisions 5 "Tenants already up to
+  date").
 
 Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
 audit (kept in the private research notes; status.md background item 6) and land in the PRs that fix them; rule 20's open-loop
@@ -267,7 +274,15 @@ pnpm build:modules [--frozen]                    rebuild every module in modules
                                                  no diff allowed); zn-build (and zn build) env:
                                                  ZN_BUILD_DEFINITION_DEPTH 64 (max 1000),
                                                  ZN_BUILD_DEFINITION_NODES 100000 (limits on each
-                                                 definition, ZN-M036)
+                                                 definition, ZN-M036), ZN_BUILD_SANDBOXES
+                                                 (processors, at most 4; 1..64),
+                                                 ZN_BUILD_CHECK_BATCH_FOLDERS 16 (1..64),
+                                                 ZN_BUILD_CHECK_BATCH_BYTES 33554432
+                                                 (1..268435456), ZN_BUILD_CACHE
+                                                 ($XDG_CACHE_HOME/znova/zn-build, else
+                                                 ~/.cache/znova/zn-build; off, or an
+                                                 absolute path; ZN-M122; CI: off);
+                                                 --rebuild ignores the cache
 cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL,
                                                  ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH,
                                                  ZN_ACROSS_ROLE zn_across (the NOLOGIN owner of

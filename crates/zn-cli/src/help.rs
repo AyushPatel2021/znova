@@ -17,6 +17,7 @@ Modules
 Database
   plan [--json]                       what migrate would change, with risk levels and the plan SHA-256
   migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
+          [--all-tenants]
                                       framework migrations, then install or upgrade the modules
   tenant create <name> --host <host> --admin <login>
                                       a tenant, its host, its modules and its first administrator
@@ -54,16 +55,27 @@ given nor built on the module path). Every argument after the first dir goes to 
   --rename A=B      keep a field's or model's stable id under a new name (crm:lead.fee=amount)
   --retire K        retire a model or field softly
   --frozen          fail instead of changing schema.lock.json (CI)
+  --rebuild         build every module, also those the build cache would reuse
   --module-path D   where the dependencies and owners of extended models are (relative to each
                     module folder)
+
+A module whose inputs are all as at its last build (its folder but dist/, the SDK, Node, the limits,
+and the built files of the modules it reads), and whose files are what that build wrote, is not
+evaluated again and prints \"unchanged\" instead of \"wrote\". The record of the last build lives
+outside the repository in ZN_BUILD_CACHE (default $XDG_CACHE_HOME/znova/zn-build, else
+~/.cache/znova/zn-build; off for none; an absolute path); a problem with it is the warning ZN-M123
+and the module is built.
 
 The SDK is the one next to zn (above the zn binary, or the repository zn was built in:
 packages/sdk, or node_modules/@znova/sdk), never one in the module folder. Runs Node.js of the
 version pinned in the .nvmrc above the SDK: ZN_NODE when set, else `node` on PATH when it is that
 version, else $NVM_DIR/versions/node/v<version>/bin/node ($NVM_DIR defaults to ~/.nvm). Node.js
-sees only PATH, HOME, NVM_DIR, ZN_NODE, ZN_LOG, ZN_MODULE_PATH, TMPDIR and zn-build's limits on each
-definition, ZN_BUILD_DEFINITION_DEPTH (default 64 levels, at most 1000) and
-ZN_BUILD_DEFINITION_NODES (default 100000 values). Exits with zn-build's status.
+sees only PATH, HOME, NVM_DIR, ZN_NODE, ZN_LOG, ZN_MODULE_PATH, TMPDIR, XDG_CACHE_HOME, zn-build's
+limits on each definition, ZN_BUILD_DEFINITION_DEPTH (default 64 levels, at most 1000) and
+ZN_BUILD_DEFINITION_NODES (default 100000 values), and its own settings: ZN_BUILD_SANDBOXES
+(sandboxes at once, default the processors, at most 4; 1 to 64), ZN_BUILD_CHECK_BATCH_FOLDERS
+(default 16, 1 to 64), ZN_BUILD_CHECK_BATCH_BYTES (default 33554432, 1 to 268435456) and
+ZN_BUILD_CACHE (a value out of range is ZN-M122). Exits with zn-build's status.
 
 zn-build's output passes through: its warnings (ZN-M111, a get compute that is only decimal
 arithmetic and could be a formula that runs in SQL) on stderr; they change neither the manifest
@@ -116,6 +128,7 @@ installed release over ZN_DATABASE_URL. Writes nothing.
 
 pub const MIGRATE: &str = "\
 zn migrate [--confirm-risk <plan sha256>] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
+           [--all-tenants]
 
 Applies the framework migrations, then installs or upgrades the modules on ZN_MODULE_PATH for every
 tenant through the install executor (the same library the server's start uses):
@@ -133,8 +146,12 @@ tenant through the install executor (the same library the server's start uses):
                       a row another transaction holds; ZN-M112). A user's edit of a locked row
                       waits that plus the page's compute and write, so pages near 10000 rows
                       can make it answer 409 after ZN_DB_LOCK_TIMEOUT_MS (2000)
+  --all-tenants       move every tenant, also the ones already up to date (their last finished
+                      target is this one): after an older binary or a restore wrote install
+                      state, or to repair records changed by hand
 Prints the release recorded, the steps run and what each tenant's data steps did (with its recompute
-pages: how many, the longest page and compute call, and the lock retries).
+pages: how many, the longest page and compute call, and the lock retries), and how many tenants were
+already up to date and skipped (their last finished target is this one).
 ";
 
 pub const SERVE: &str = "\

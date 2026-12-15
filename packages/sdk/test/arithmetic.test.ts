@@ -354,8 +354,9 @@ test("a file with a ZN-M092 finding gets no hint, and the hint does not change w
   });
 });
 
-/** `main(argv, bounds)` with stdout and stderr captured. */
-async function run(argv: readonly string[], bounds: { readonly parser?: string } = {}): Promise<{ code: number; out: string; err: string }> {
+/** `main(argv, bounds)` with stdout and stderr captured, without the build cache (every module is built). */
+async function run(argv: readonly string[], given: { readonly parser?: string } = {}): Promise<{ code: number; out: string; err: string }> {
+  const bounds = { ...given, env: { ...process.env, ZN_BUILD_CACHE: "off" } };
   const err: string[] = [];
   const out: string[] = [];
   const realErr = process.stderr.write;

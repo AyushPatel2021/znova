@@ -1562,6 +1562,57 @@ only wake a worker sooner.
   within the module or its `depends`, then the numbered manifest against `spec/manifest.schema.json`. The permission model
   is Node's; a flaw in it is the residual risk, which is why third-party modules also run in their own
   sandboxed runner at run time (section 7).
+- **Build cache and parallel sandboxes** (2026-12-15, T2; `packages/sdk/src/stamp.ts`, `settings.ts`).
+  A build of many folders evaluates up to `ZN_BUILD_SANDBOXES` sandboxes at once (default: the
+  processors Node may use, at most 4; 1 to 64, `ZN-M122`; more than two gained nothing on two processors
+  and each sandbox holds a process in memory), each still one process granted only its own
+  copy; started in the order given, a failure starts no later folder, stops the later running ones and
+  reports the first failing folder in order, so the error is the one a run one by one gives. Writing stays
+  one by one in dependency order (it is cheap; the sandboxes were three quarters of the time).
+  A module is reused instead of evaluated when every input of its build is as at its last build: its
+  folder exactly as the copy takes it (every file and folder but `dist/`, `node_modules` and `.git`, its
+  lockfile included), the tools (the stamp format, Node's version, every file of the SDK package, every
+  `spec/*.schema.json` the finished manifest is checked against (a reused module skips that check, so a
+  stricter schema builds everything), the `typescript` package's manifest and real path (pnpm's store
+  path names its version and patch), the definition limits, the parser), and every copy the build finds of
+  the `dist/manifest.json` and `schema.lock.json` of each module it reads (its depends, the owners of the
+  models it extends, the owners its lockfile's extensions name), in the order the build reads them.
+  Its `dist/manifest.json`, `dist/logic.js` (or its absence) and `schema.lock.json` must also hash as that
+  build wrote them, and every module of the run it reads must be reused too: a module built in the run
+  makes every module that reads it built as well (conservative: a dependency rebuilt to identical bytes
+  still rebuilds its dependents; real changes almost always change the manifest its dependents read).
+  The only check that depends on which folders are built together, a dependency built in the run against
+  its copies on the module path (`ZN-M120`), is repeated for a reused module. Names of folders not yet
+  evaluated are guessed from their stamps, so one evaluation round covers every folder that needs one;
+  the guess is confirmed with the evaluated names, and a folder found not reusable then is evaluated in
+  a second round (rare: a module renamed).
+  The record of the last build, the stamp, is one small JSON file per module folder in the cache folder
+  `ZN_BUILD_CACHE` (default `$XDG_CACHE_HOME/znova/zn-build`, else `~/.cache/znova/zn-build`; `off`; an
+  absolute path, else `ZN-M122`), in a folder per stamp format (`v1/`: checkouts on different SDK
+  versions keep each other's stamps), named by the SHA-256 of the folder's real path. Outside the
+  repository, deliberately: a committed stamp could be forged in a pull request next to a hand-made
+  `dist/`, and an SDK change would rewrite every committed stamp. CI starts with no cache, so it builds
+  every module and `git status` proves every byte, as before (and sets `ZN_BUILD_CACHE: off` on every
+  step that builds, so a cache can never reach it); locally `--frozen` with a reused module is
+  exact because the inputs are hashed fresh on every run and the outputs on disk are hashed against the
+  stamp, which only names the last build. A stamp is written only for a build that changed no lockfile
+  and took no `--rename`/`--retire`, so it always names a fixed point a second build repeats (a new
+  module is therefore reused from its third build); otherwise it is removed. The dependency files are
+  hashed before the build reads them and the folder from the private copy it evaluated, so a change
+  while a build runs leaves a stamp that misses. A broken or misplaced stamp is a miss. A problem with
+  the cache folder is one warning per build (`ZN-M123`) and the modules are built. A cache folder (or
+  its stamp folder) that is a link, owned by another user or writable by its group or others is not
+  used at all (`ZN-M123`, every module built): another user could plant a stamp naming a build that
+  never happened; a stamp file like that is a miss. A stamp whose module folder is gone, or one that
+  does not start like a stamp, and a temporary file of `writeStamp`'s own name pattern over an hour
+  old, are removed by the next build that uses the cache, only in a stamp folder this code made (it
+  writes a `CACHEDIR.TAG` when it creates it, which backup tools also skip); any other file is kept,
+  and pruning reads only the first 64 KB of a stamp, the start that names its folder. `zn-build --rebuild` builds every module and still writes the stamps; the library default
+  (`buildMany` without `cache`) is no cache. Measured on the 2-processor VM at load 5 to 7 (builders
+  compiling beside), medians of 7 interleaved runs from git archive copies: the five examples with no
+  change 7.5 s on `main`, 0.55 s reused; one leaf module changed 4.6 s, 1.7 s; `modules/` (one module)
+  unchanged 3.3 s, 0.38 s; parallel sandboxes alone, the five examples, 4.13 s with one sandbox, 3.61 s
+  with two (same CPU time, 6.1 to 6.4 s; four gain nothing on two processors).
 - **Filters** are one JSON AST (explicit and/or/not, placeholder values) used by views, record rules, the
   API, UI conditions and AI queries. There is no string expression language anywhere.
   In TypeScript, `cond(path, op, value)` takes its model from the type the filter is expected to have,
@@ -1848,7 +1899,12 @@ only wake a worker sooner.
       folders sends them in batches (`readFolders`): at most `SHADOW_BATCH_FOLDERS` = 16 folders and
       `SHADOW_BATCH_BYTES` = 32 MB of source (the copy limit of one folder, which alone is always a
       batch), one parser per batch, so the compiler starts once per batch (six folders: 3.7 s one by
-      one, 0.7 s in one batch). A batch is stopped at `SHADOW_TIMEOUT_MS` = 30 s times its folders,
+      one, 0.7 s in one batch). Both are operator settings since T2 (rule 18: protection limits are
+      settings): `ZN_BUILD_CHECK_BATCH_FOLDERS` (1 to 64) and `ZN_BUILD_CHECK_BATCH_BYTES` (1 byte to
+      256 MB, below V8's longest string, since a batch is one JSON request), `ZN-M122` out of range.
+      Only the names and sizes of every folder's files are listed up front; a batch's files are read,
+      hashed and sent when the batch starts and dropped once it is answered, so the parent holds one
+      batch of sources at a time, never every folder's. A batch is stopped at `SHADOW_TIMEOUT_MS` = 30 s times its folders,
       answered for as soon as it exits, its stderr kept to `SHADOW_STDERR_BYTES` = 16 KB, its answer
       capped at `SHADOW_OUTPUT_BYTES` = 4 MB times its folders and each folder's part at 4 MB; time is
       pooled within a batch. It waits at most `SHADOW_CLOSE_MS` = 2 s for the compiler to close, and
@@ -2659,6 +2715,79 @@ only wake a worker sooner.
       learns its ids from that keyset read, so using it adds a statement; merging the two needs
       zn-logic to build a batch from rows already read, a change to its public surface left for
       later (one statement less per page).
+  - **Tenants already up to date** (2026-12-15, R2): a run skips a tenant whose row in the control
+    table `zn_tenant_sync` (`zn_sql::control::sync_table`) holds the run's key: the SHA-256
+    (`zn_install::sync::key`) of the code (`zn_install::sync::code`: zn-install's version, the
+    SHA-256 of the data half's own sources, `zn_install::sync::SOURCES`, compiled in, with the
+    statement texts it sends through `zn_sql::queue`, and `zn_install::sync::SYNC_VERSION`, raised by
+    hand only for a change in another crate that changes what the data half writes), whether demo
+    files load, the framework's sweep schedule, every target module's manifest SHA-256 (its logic SHA-256
+    inside) and the text of every shipped file the run loads. Under the migration lock it finds those
+    tenants in one statement (`Migrator::synced_among`, 10,000 tenant ids per statement), reads holds
+    only for the others (a held tenant never has a row), deletes the others' rows in one statement
+    before it touches any of them (`forget_synced`), and records the tenants it moved in full in one
+    statement at the end, also when a later tenant stops the run (`mark_synced`). So a run that
+    stopped part way (step cursors left), a held tenant, a new tenant, a module added or removed, and
+    a changed manifest, bundle, shipped file or code never match; a record lost to a crash only moves
+    that tenant again. The run's holds (`Outcome::holds`) replace the server's start and `zn tenant
+    create` reading them again, and the logic runtime is built only when a tenant moves, so a run
+    with nothing to do sends 7 statements up to 10,000 tenants and one more per further 10,000 (the
+    finished targets are read 10,000 ids per statement; measured with
+    `crates/zn-install/examples/start_tenants.rs`, 1,000 tenants: 22,006 statements and about 5 s
+    before, 7 statements and 21 ms after). A run that moves n tenants sends those 7, one forget and
+    one record (one more of each per 10,000 tenants moved) and 22 statements in 17 round trips per
+    tenant with nothing to change in it (its hold read, data steps and release check), 3 more than
+    before for a run that moves every tenant; `skip.rs` pins both budgets.
+    Reason: the table is owner only (no row-level security, no grant to the application role, tenant
+    ids and keys only, like `zn_schema_release`) and read and written on the executor's owner
+    connection, which rule 19 allows. The other option, a cross-tenant definer over `zn_module`,
+    `zn_module_step` and `zn_tenant_hold` (7.1), would add a function to the reviewed set and still
+    could not tell a changed shipped file, which no tenant row records. An unchanged shipped file
+    writes nothing (a key loaded before changes only where its shipped value changed), so skipping a
+    tenant changes no data. Tests: `crates/zn-install/tests/skip.rs` and the shipped-data tests.
+    - *The code in the key* (2026-12-15, review of R2): before the skip every start brought role
+      labels and records, schedule states, holds and shipped data back in step with the running code,
+      so a change to that code must reach every tenant. A `SYNC_VERSION` raised by hand is forgotten,
+      so the key carries the SHA-256 of the eleven files whose code decides what a tenant's data half
+      writes (role records, `zn_module` records, schedule states, holds, shipped data and its load
+      order, recomputes, and the executor's walk with its data and demo file filter)
+      and of the two `zn_sql::queue` statements it sends; a test fails on a file of the crate that
+      is neither in `SOURCES` nor in its list of files outside the data half with the reason, and on
+      a listed file that is gone. Cost: a deploy that changes one of those files, a comment
+      included, walks every tenant once (what every start cost before); a restart never does. A
+      build id was rejected: every deploy would walk every tenant. A change in another crate that
+      changes what the data half writes (zn-logic's record preparation, zn-sql's statement builders)
+      still raises `SYNC_VERSION` by hand; the reviewer checks it.
+    - *Writers outside the executor* (2026-12-15): the invariant holds only while the executor is
+      the one writer of a tenant's install state. Anything else that writes it deletes the tenant's
+      `zn_tenant_sync` row in the same transaction or before: the planned tenant move tool (it also
+      serves per-tenant restore, so a tenant restored from an older copy is never skipped under a row
+      of its newer state), a repair by hand of `zn_module`, role records or schedule states, and
+      deleting a tenant (its row goes with it). A whole-cluster point-in-time restore needs nothing:
+      the table is restored to the same moment as the tenant rows. Drift made outside the executor
+      (a role record relabelled by hand, a schedule state deleted) is repaired at the next change of
+      the key, or at once by `zn migrate --all-tenants` (`zn_install::Tenants::All`: the finished
+      targets are not read and every tenant moves and is recorded again).
+    - *An older binary* (2026-12-15): a binary from before `zn_tenant_sync` (or after a change in
+      another crate shipped without raising `SYNC_VERSION`) that runs against the database after it
+      walks every tenant with its own code
+      (its schedule list may delete a newer schedule, say) and leaves the rows as they were, so the
+      newer binary, back again, would skip tenants that older code moved. Nothing an older binary
+      writes is visible database-wide without reading every tenant: it records no release when the
+      schema is unchanged and adds no ledger entry, so the key cannot see it. So whenever such a
+      binary started after the newer one (a rollback, or a rolling deploy where an old instance
+      restarted after a new one), the runbook ends with `zn migrate --all-tenants`, run from the CLI
+      with the newer binary once no older one is left (one full walk, what every start cost before);
+      a server start has no forced walk.
+  - **The data half's engine pool** (2026-12-15, RT-8): one engine thread and runtimes for two
+    tenants (`install_pool`), since the data half moves one tenant at a time and makes one compute
+    call at a time, instead of the server's one thread per core; the bundles' checks (compile and
+    trial load) run on a blocking thread, off the async one. Measured at 1,000 tenants on a 2-core
+    VM: at most 6 threads before, 5 for a run that moves every tenant, 4 for one with nothing to do
+    (peak memory 9.1 MB and 8.4 MB with the fixture's small bundle); each engine thread reserves an
+    8 MiB stack, so a 64-core server saves 63 of them. The migration lock is still held through the
+    data half: releasing it after the schema half would let two runs move the same tenant at once
+    and race on its finished target, which nothing here provides for.
   - Codes `ZN-M070`-`ZN-M091`, `ZN-M110`, `ZN-M112`.
 - **Shipped data** (2026-11-22, agreed between module `base` and the install executor). A module ships
   records in `data/*.json` (and `demo/*.json`, installed only with `--demo`) in the format of
@@ -3155,15 +3284,18 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   nothing). The key is readonly (`ZN-E183`), so nobody can rename a role record into a more powerful
   role. It is a
   trusted framework write per tenant. `created_by` and `updated_by` hold principal record ids.
-  As built (2026-11-22, `zn_install::roles`): every run brings each tenant's records in step; a record
+  As built (2026-11-22, `zn_install::roles`): every run that moves a tenant brings its records in step
+  (since 2026-12-15 a tenant already up to date is skipped, section 5 "Tenants already up to date", so
+  a record changed outside the executor is put back at the next change of the run's key, or at once
+  by `zn migrate --all-tenants`); a record
   whose display differs from the declared label gets the label (the label is the module's, like the
   key; translations come with i18n); a record whose key no installed module declares any more is
   soft-retired: kept untouched and reported, never deleted. The principal contract has no field to
   mark a record retired, so the record itself does not show it; it simply grants nothing. The writes
   leave `version` and the `created_*`/`updated_*` columns to their defaults.
 - **Install tables** (`crates/zn-install`, framework migrations `install-0001-release`,
-  `install-0002-module`, `install-0003-data`, `install-0004-hold`, applied after the server's and zn-auth's lists): the control tables
-  `zn_schema_release` and `zn_flag` (section 5), and the tenant tables `zn_module (tenant_id, module)`
+  `install-0002-module`, `install-0003-data`, `install-0004-hold`, `install-0005-sync`, applied after the server's and zn-auth's lists): the control tables
+  `zn_schema_release`, `zn_flag` and `zn_tenant_sync` (section 5), and the tenant tables `zn_module (tenant_id, module)`
   (`version`, `manifest_sha256` of the manifest as installed, `installed`: the tenant's record of the
   manifest, `logic_sha256`, `installed_at`) and `zn_module_step (tenant_id, module, step)` (`cursor`:
   the last id a running data step finished), and `zn_module_data (tenant_id, module, model, key)`
@@ -3855,7 +3987,8 @@ owner and control passwords' SCRAM exchange and every row in clear text.
     every tenant on the balancer's address and locks everyone or no one.
   - *Restore* (audit 3 C3, R2): point-in-time restore of a cluster bumps the restore epoch (section 3
     "Change log and history"), so every external projection and client cache rebuilds; per-tenant restore
-    uses the tenant move tool fed from a restored copy; a restore drill runs in CI on a small fixture
+    uses the tenant move tool fed from a restored copy (which deletes the tenant's `zn_tenant_sync`
+    row, section 5 "Tenants already up to date"); a restore drill runs in CI on a small fixture
     (restore, start, read, write, consumers resume); file bytes are restored before metadata and the key
     file is backed up apart.
 - **Waves** (2026-12-11, contract C4a; built in zn-sql, the server
