@@ -192,7 +192,8 @@ function forbiddenKey(value: unknown, at: string): string | undefined {
   return undefined;
 }
 
-const SPEC = fileURLToPath(new URL("../../../spec/", import.meta.url));
+/** The `spec/` folder of the repository: the JSON schemas the finished manifest is checked against (`stamp.ts` hashes them). */
+export const SPEC = fileURLToPath(new URL("../../../spec/", import.meta.url));
 const schemas = new SchemaSet(SPEC);
 
 /** The finished manifest must match `spec/manifest.schema.json` exactly: no unknown keys, right types. */

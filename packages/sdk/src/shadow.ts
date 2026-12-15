@@ -14,7 +14,9 @@
 // Its stderr is kept up to SHADOW_STDERR_BYTES for the error message; its answer is capped at
 // SHADOW_OUTPUT_BYTES. A build of many module folders sends them all to one parser (`checkFolders`), with
 // both bounds multiplied by the number of folders, since starting the compiler costs more than reading a
-// folder (measured: six folders 3.7 s one by one, 0.7 s together).
+// folder (measured: six folders 3.7 s one by one, 0.7 s together). Only the names and sizes of every
+// folder's files are listed up front; a folder's files are read when its batch is sent, so the parent holds
+// one batch of sources at a time.
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -24,8 +26,8 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { type FileHint, type HintList, MAX_HINTS, readHint } from "./arithmetic.ts";
-import { COPY_LIMIT_BYTES } from "./copy.ts";
 import { CODES, DefinitionError } from "./errors.ts";
+import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS } from "./settings.ts";
 
 /** Most time the parser may take over one module folder (it is capped at 32 MB by `copy.ts`); a batch of folders gets it once per folder in the batch. */
 export const SHADOW_TIMEOUT_MS = 30_000;
@@ -40,11 +42,15 @@ export const SHADOW_OUTPUT_BYTES = 4 * 1024 * 1024;
  * folders sends them in batches of at most this many bytes and `SHADOW_BATCH_FOLDERS` folders, so the
  * request the parent holds, the compiler's snapshot and the batch's time and output bounds (those of one
  * folder times its folder count) never grow with the number of folders. A folder larger than this (up to
- * the copy limit) is a batch of its own. Default: the copy limit of one folder, 32 MB.
+ * the copy limit) is a batch of its own. The default of `ZN_BUILD_CHECK_BATCH_BYTES` (`settings.ts`, 1 byte
+ * to 256 MB), which zn-build reads: the copy limit of one folder, 32 MB.
  */
-export const SHADOW_BATCH_BYTES = COPY_LIMIT_BYTES;
-/** Most module folders in one parser batch (see `SHADOW_BATCH_BYTES`): at most 16 x 30 s and 16 x 4 MB per parser. */
-export const SHADOW_BATCH_FOLDERS = 16;
+export const SHADOW_BATCH_BYTES = CHECK_BATCH_BYTES.fallback;
+/**
+ * Most module folders in one parser batch (see `SHADOW_BATCH_BYTES`): at most 16 x 30 s and 16 x 4 MB per
+ * parser. The default of `ZN_BUILD_CHECK_BATCH_FOLDERS` (1 to 64).
+ */
+export const SHADOW_BATCH_FOLDERS = CHECK_BATCH_FOLDERS.fallback;
 /** Deepest syntax tree node the check reads (the file is 0, a statement 1); deeper is ZN-M092. */
 export const MAX_SHADOW_DEPTH = 1_000;
 
@@ -229,12 +235,18 @@ function hintsOf(raw: unknown, rawMore: unknown, found: ReadonlyMap<string, Shad
 export interface FolderBounds {
   readonly timeoutMs?: number;
   readonly parser?: string;
-  /** Default `SHADOW_BATCH_BYTES`. */
+  /** Default `SHADOW_BATCH_BYTES` (zn-build: `ZN_BUILD_CHECK_BATCH_BYTES`). */
   readonly batchBytes?: number;
-  /** Default `SHADOW_BATCH_FOLDERS`. */
+  /** Default `SHADOW_BATCH_FOLDERS` (zn-build: `ZN_BUILD_CHECK_BATCH_FOLDERS`). */
   readonly batchFolders?: number;
   /** Aborted when the build stops: the running parser is killed and no further batch starts. */
   readonly signal?: AbortSignal;
+}
+
+/** How much a folder puts in a parser batch: its files and their source bytes. */
+export interface FolderSize {
+  readonly files: number;
+  readonly bytes: number;
 }
 
 /**
@@ -246,35 +258,61 @@ export interface FolderBounds {
  * gets an empty answer without a parser.
  */
 export async function readFolders(folders: readonly ReadonlyMap<string, string>[], bounds: FolderBounds = {}, shown: readonly string[] = folders.map((_, i) => `folder ${String(i + 1)}`)): Promise<Read[]> {
+  const encoder = new TextEncoder();
+  const sizes = folders.map((sources): FolderSize => {
+    let bytes = 0;
+    for (const text of sources.values()) bytes += encoder.encode(text).length;
+    return { files: sources.size, bytes };
+  });
   const reads: Read[] = folders.map(() => ({ found: new Map(), hints: { hints: [], more: 0 } }));
-  for (const batch of batchesOf(folders, bounds.batchBytes ?? SHADOW_BATCH_BYTES, bounds.batchFolders ?? SHADOW_BATCH_FOLDERS)) {
-    const where = folders.length > 1 ? ` of ${batch.map((i) => shown[i] ?? "").join(", ")}` : "";
-    const { parsed, stderr } = await ask({ groups: batch.map((i) => [...(folders[i] ?? new Map<string, string>())]) }, bounds, batch.length, where);
-    const groups = typeof parsed === "object" && parsed !== null ? (parsed as { readonly groups?: unknown }).groups : undefined;
-    if (!Array.isArray(groups) || groups.length !== batch.length) throw parserFailed("answered without one result per module folder", stderr, where);
-    batch.forEach((index, at) => {
-      const group: unknown = (groups as readonly unknown[])[at];
-      const named = folders.length > 1 ? ` of ${shown[index] ?? ""}` : "";
-      if (JSON.stringify(group).length > SHADOW_OUTPUT_BYTES) throw parserFailed(`answered more than ${SHADOW_OUTPUT_BYTES / 1024 / 1024} MB for one module folder`, stderr, named);
-      reads[index] = readAnswer(group, folders[index] ?? new Map(), stderr, named);
-    });
-  }
+  await readBatches(sizes, (i) => folders[i] ?? new Map(), bounds, shown, (i, read) => {
+    reads[i] = read;
+  });
   return reads;
 }
 
 /**
- * The indexes of the folders with files, in order, cut into batches of at most `maxFolders` folders and
- * `maxBytes` UTF-8 source bytes; a folder over `maxBytes` alone is a batch of its own.
+ * The batches of {@link batchesOf} over `sizes`, each read by one parser process: a batch's sources are
+ * loaded (`load`) only when it is sent and dropped once its answers are read (`done`), so the parent holds
+ * one batch of sources at a time, never every folder's.
  */
-export function batchesOf(folders: readonly ReadonlyMap<string, string>[], maxBytes: number, maxFolders: number): number[][] {
+async function readBatches(
+  sizes: readonly FolderSize[],
+  load: (index: number) => ReadonlyMap<string, string>,
+  bounds: FolderBounds,
+  shown: readonly string[],
+  done: (index: number, read: Read) => void,
+): Promise<void> {
+  const many = sizes.length > 1;
+  for (const batch of batchesOf(sizes, bounds.batchBytes ?? SHADOW_BATCH_BYTES, bounds.batchFolders ?? SHADOW_BATCH_FOLDERS)) {
+    const sources = batch.map((i) => load(i));
+    const where = many ? ` of ${batch.map((i) => shown[i] ?? "").join(", ")}` : "";
+    if (sources.every((files) => files.size === 0)) {
+      for (const i of batch) done(i, { found: new Map(), hints: { hints: [], more: 0 } });
+      continue;
+    }
+    const { parsed, stderr } = await ask({ groups: sources.map((files) => [...files]) }, bounds, batch.length, where);
+    const groups = typeof parsed === "object" && parsed !== null ? (parsed as { readonly groups?: unknown }).groups : undefined;
+    if (!Array.isArray(groups) || groups.length !== batch.length) throw parserFailed("answered without one result per module folder", stderr, where);
+    batch.forEach((index, at) => {
+      const group: unknown = (groups as readonly unknown[])[at];
+      const named = many ? ` of ${shown[index] ?? ""}` : "";
+      if (JSON.stringify(group).length > SHADOW_OUTPUT_BYTES) throw parserFailed(`answered more than ${SHADOW_OUTPUT_BYTES / 1024 / 1024} MB for one module folder`, stderr, named);
+      done(index, readAnswer(group, sources[at] ?? new Map(), stderr, named));
+    });
+  }
+}
+
+/**
+ * The indexes of the folders with files, in order, cut into batches of at most `maxFolders` folders and
+ * `maxBytes` source bytes; a folder over `maxBytes` alone is a batch of its own.
+ */
+export function batchesOf(sizes: readonly FolderSize[], maxBytes: number, maxFolders: number): number[][] {
   const batches: number[][] = [];
   let current: number[] = [];
   let bytes = 0;
-  const encoder = new TextEncoder();
-  folders.forEach((sources, i) => {
-    if (sources.size === 0) return;
-    let size = 0;
-    for (const text of sources.values()) size += encoder.encode(text).length;
+  sizes.forEach(({ files, bytes: size }, i) => {
+    if (files === 0) return;
     if (current.length > 0 && (current.length >= maxFolders || bytes + size > maxBytes)) {
       batches.push(current);
       current = [];
@@ -289,40 +327,54 @@ export function batchesOf(folders: readonly ReadonlyMap<string, string>[], maxBy
 
 /**
  * {@link checkModuleFiles} of many module folders (private copies), read in batches by one parser process
- * each ({@link readFolders}); the result of each folder is the one it would get alone. A ZN-M092 names its folder as `shown` gives it
- * (the original folder, not the copy) when there is more than one.
+ * each ({@link readBatches}); the result of each folder is the one it would get alone. A ZN-M092 names its
+ * folder as `shown` gives it (the original folder, not the copy) when there is more than one. Only the
+ * file names and sizes of every folder are listed first; a folder's files are read when its batch is
+ * sent, hashed at once, and their text dropped once the batch is answered.
  */
 export async function checkFolders(dirs: readonly string[], bounds: FolderBounds = {}, shown: readonly string[] = dirs): Promise<ModuleFiles[]> {
-  const walked = dirs.map((dir) => walkFolder(dir));
-  const reads = await readFolders(
-    walked.map((w) => w.sources),
+  const listed = dirs.map((dir) => listFolder(dir));
+  const results: (ModuleFiles | undefined)[] = dirs.map(() => undefined);
+  const loaded = new Map<number, Loaded>();
+  await readBatches(
+    listed.map(({ files, bytes }) => ({ files: files.length, bytes })),
+    (i) => {
+      const files = loadFolder(dirs[i] ?? "", listed[i]?.files ?? []);
+      loaded.set(i, files);
+      return files.sources;
+    },
     bounds,
     shown,
+    (i, read) => {
+      const files = loaded.get(i);
+      loaded.delete(i);
+      if (files === undefined) throw parserFailed(`gave no result for ${shown[i] ?? ""}`, "");
+      const where = dirs.length > 1 ? `${shown[i] ?? ""}: ` : "";
+      const { hashes, unreadable } = files;
+      for (const [name, shadow] of read.found) {
+        if (shadow?.unreadable === true) {
+          hashes.delete(name);
+          unreadable.set(name, { reason: `${name}:${shadow.line} ${shadow.what}`, fix: shadow.fix });
+        } else if (shadow !== undefined) throw new DefinitionError(`${where}${name}:${shadow.line} ${shadow.what}`, shadow.fix, CODES.recordedCall);
+      }
+      results[i] = { hashes, unreadable, hints: read.hints };
+    },
   );
-  return walked.map(({ bytesOf, unreadable }, i) => {
-    const read = reads[i];
-    if (read === undefined) throw parserFailed(`gave no result for ${shown[i] ?? ""}`, "");
-    const where = dirs.length > 1 ? `${shown[i] ?? ""}: ` : "";
-    const hashes = new Map<string, string>();
-    for (const [name, shadow] of read.found) {
-      if (shadow?.unreadable === true) unreadable.set(name, { reason: `${name}:${shadow.line} ${shadow.what}`, fix: shadow.fix });
-      else if (shadow !== undefined) throw new DefinitionError(`${where}${name}:${shadow.line} ${shadow.what}`, shadow.fix, CODES.recordedCall);
-      else hashes.set(name, createHash("sha256").update(bytesOf.get(name) ?? new Uint8Array()).digest("hex"));
-    }
-    return { hashes, unreadable, hints: read.hints };
-  });
+  // A folder without files is in no batch: nothing to hash, nothing unreadable.
+  return results.map((result) => result ?? { hashes: new Map(), unreadable: new Map(), hints: { hints: [], more: 0 } });
 }
 
-/** Every `.ts` file but tests of `dir`: its text, or why it is not UTF-8, and its exact bytes. */
-function walkFolder(dir: string): {
+/** A folder's files as its batch reads them: the text sent to the parser and, per file, its hash or why it is not UTF-8. */
+interface Loaded {
   readonly sources: Map<string, string>;
-  readonly bytesOf: Map<string, Uint8Array>;
+  readonly hashes: Map<string, string>;
   readonly unreadable: Map<string, { readonly reason: string; readonly fix: string }>;
-} {
-  const sources = new Map<string, string>();
-  const bytesOf = new Map<string, Uint8Array>();
-  const unreadable = new Map<string, { readonly reason: string; readonly fix: string }>();
-  const utf8 = new TextDecoder("utf-8", { fatal: true });
+}
+
+/** Every `.ts` file but tests of `dir`, by name in walk order, with their total size in bytes; nothing is read. */
+function listFolder(dir: string): { readonly files: string[]; readonly bytes: number } {
+  const files: string[] = [];
+  let bytes = 0;
   const walk = (at: string): void => {
     for (const entry of readdirSync(join(dir, at)).sort()) {
       const name = at === "" ? entry : `${at}/${entry}`;
@@ -330,16 +382,29 @@ function walkFolder(dir: string): {
       if (stat.isDirectory()) {
         walk(name);
       } else if (stat.isFile() && entry.endsWith(".ts") && !entry.endsWith(".test.ts")) {
-        const bytes = readFileSync(join(dir, name));
-        try {
-          sources.set(name, utf8.decode(bytes));
-          bytesOf.set(name, bytes);
-        } catch {
-          unreadable.set(name, { reason: `${name} is not UTF-8 text, so the check of today, always and never cannot read it`, fix: "save the file as UTF-8" });
-        }
+        files.push(name);
+        bytes += stat.size;
       }
     }
   };
   walk("");
-  return { sources, bytesOf, unreadable };
+  return { files, bytes };
+}
+
+/** The listed `files` of `dir`: each one's text and the SHA-256 of its exact bytes, or why it is not UTF-8. */
+function loadFolder(dir: string, files: readonly string[]): Loaded {
+  const sources = new Map<string, string>();
+  const hashes = new Map<string, string>();
+  const unreadable = new Map<string, { readonly reason: string; readonly fix: string }>();
+  const utf8 = new TextDecoder("utf-8", { fatal: true });
+  for (const name of files) {
+    const bytes = readFileSync(join(dir, name));
+    try {
+      sources.set(name, utf8.decode(bytes));
+      hashes.set(name, createHash("sha256").update(bytes).digest("hex"));
+    } catch {
+      unreadable.set(name, { reason: `${name} is not UTF-8 text, so the check of today, always and never cannot read it`, fix: "save the file as UTF-8" });
+    }
+  }
+  return { sources, hashes, unreadable };
 }
