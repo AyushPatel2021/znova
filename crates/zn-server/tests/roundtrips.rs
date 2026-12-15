@@ -483,7 +483,8 @@ fn signed_cases(cookie: &str) -> Vec<Case> {
         want: StatusCode::OK,
     };
     vec![
-        get("me, first request", ME, budget(4, 2), "/auth/me"),
+        // The session, its user, companies and roles: one joined statement (SV-2; 4 and 2 before).
+        get("me, first request", ME, budget(1, 1), "/auth/me"),
         get(
             "me, again (the principal cached)",
             ME,
@@ -510,8 +511,9 @@ fn signed_cases(cookie: &str) -> Vec<Case> {
         Case {
             what: "sign in again",
             route: LOGIN,
-            // Rate limits, credential, session: part 2 of the round-trip work.
-            budget: budget(9, 6),
+            // Rate limits, credential, the user in one statement (SV-2; 9 before), session: part 2
+            // of the round-trip work.
+            budget: budget(7, 6),
             method: Method::POST,
             path: api("/auth/login"),
             user: String::new(),
@@ -1110,5 +1112,52 @@ fn a_write_sends_the_same_for_one_child_or_a_hundred() -> Result {
         } else {
             Err(off.join("\n").into())
         }
+    })?
+}
+
+/// Concurrent first requests of one session share one refresh (SV-2): eight cold `me` calls at
+/// once send the one joined statement a single cold call sends, and every one is answered. Those
+/// that arrive while it runs share its outcome; any that arrive after it landed hit the cache.
+#[test]
+fn concurrent_first_requests_of_a_session_share_one_refresh() -> Result {
+    zn_sql::block_on(async {
+        let (server, auth) = shop(true).await?;
+        let auth = auth.ok_or("no auth")?;
+        let cookie = sign_in(&server, &auth).await?;
+        let me = || async {
+            let mut req = Request::builder()
+                .method(Method::GET)
+                .uri(api("/auth/me"))
+                .header(header::HOST, ACME)
+                .header("sec-fetch-site", "same-origin")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?;
+            let addr: SocketAddr = "192.0.2.10:50000".parse()?;
+            req.extensions_mut().insert(ConnectInfo(addr));
+            let (status, _, body) = server.send(req).await?;
+            Result::<(StatusCode, Option<i64>)>::Ok((status, body["user"].as_i64()))
+        };
+        let before = auth.cache_stats();
+        let me = || Box::pin(me());
+        let (answers, sent) = measure(Box::pin(async {
+            let (one, two, three, four, five, six, seven, eight) =
+                tokio::join!(me(), me(), me(), me(), me(), me(), me(), me());
+            [one, two, three, four, five, six, seven, eight]
+        }))
+        .await;
+        for answer in answers {
+            let answer = answer?;
+            if answer != (StatusCode::OK, Some(1)) {
+                return Err(format!("a concurrent first request: {answer:?}").into());
+            }
+        }
+        budget(1, 1).check("eight concurrent first requests of one session", sent)?;
+        let after = auth.cache_stats();
+        let refreshes = after.refreshes - before.refreshes;
+        let others = (after.shared - before.shared) + (after.hits - before.hits);
+        if (refreshes, others) != (1, 7) {
+            return Err(format!("{refreshes} refreshes, {others} shared or cached").into());
+        }
+        Ok(())
     })?
 }

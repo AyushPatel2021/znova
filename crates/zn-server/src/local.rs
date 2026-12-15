@@ -67,7 +67,7 @@ impl Local {
     #[must_use]
     pub fn as_principal(state: AppState, host: &str, principal: Principal) -> Self {
         let app = crate::app(state, DEADLINE, BODY_LIMIT, move |records| {
-            records.layer(from_fn_with_state(principal, insert))
+            records.layer(from_fn_with_state(std::sync::Arc::new(principal), insert))
         });
         Self {
             app,
@@ -129,8 +129,13 @@ impl Local {
     }
 }
 
-/// Puts the fixed principal into every request.
-async fn insert(State(principal): State<Principal>, mut req: Request, next: Next) -> Response {
+/// Puts the fixed principal into every request, shared like a session's (the role set is built
+/// per request by the caller: no source derived one).
+async fn insert(
+    State(principal): State<std::sync::Arc<Principal>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     req.extensions_mut().insert(principal);
     next.run(req).await
 }

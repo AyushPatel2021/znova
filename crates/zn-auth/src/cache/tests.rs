@@ -16,7 +16,7 @@ fn session(user: i64, expires_at: Micros) -> Session {
     }
 }
 
-fn principal(tenant: i64, user: i64) -> Principal {
+fn plain(tenant: i64, user: i64) -> Principal {
     Principal {
         tenant: TenantId(tenant),
         user,
@@ -27,9 +27,13 @@ fn principal(tenant: i64, user: i64) -> Principal {
     }
 }
 
+fn principal(tenant: i64, user: i64) -> Signed<()> {
+    Signed::new(plain(tenant, user), ())
+}
+
 /// Every token in these tests has one length, so every plain entry costs the same.
 fn one() -> usize {
-    entry_bytes("a", &principal(1, 1))
+    entry_bytes::<()>("a", &plain(1, 1))
 }
 
 fn bounds(ttl: Micros, capacity: usize) -> Bounds {
@@ -42,17 +46,30 @@ fn bounds(ttl: Micros, capacity: usize) -> Bounds {
     }
 }
 
-fn cache(ttl: Micros, capacity: usize) -> Cache {
+fn cache(ttl: Micros, capacity: usize) -> Cache<()> {
     Cache::new(bounds(ttl, capacity))
 }
 
-fn hit(c: &Cache, tenant: i64, sha: &str, now: Micros) -> Option<i64> {
-    c.get(TenantId(tenant), sha, now, NO_TOUCH)
-        .map(|(_, p)| p.user)
+/// What a lookup serves from memory at `now`, with touches due every `touch_every`.
+fn served(
+    c: &Cache<()>,
+    tenant: i64,
+    sha: &str,
+    now: Micros,
+    touch_every: Micros,
+) -> Option<Signed<()>> {
+    match c.look(TenantId(tenant), sha, now, touch_every) {
+        Look::Hit(s) => Some(s),
+        Look::Refresh { .. } => None,
+    }
+}
+
+fn hit(c: &Cache<()>, tenant: i64, sha: &str, now: Micros) -> Option<i64> {
+    served(c, tenant, sha, now, NO_TOUCH).map(|s| s.principal.user)
 }
 
 /// Stores a plain entry for `user` of `tenant` under `sha` at `now`, with a fresh generation.
-fn put(c: &Cache, tenant: i64, sha: &str, user: i64, now: Micros) {
+fn put(c: &Cache<()>, tenant: i64, sha: &str, user: i64, now: Micros) {
     c.put(
         TenantId(tenant),
         sha,
@@ -99,7 +116,7 @@ fn an_entry_lives_until_the_ttl_or_the_session_expiry() {
 fn a_session_due_a_touch_is_not_served() {
     let c = cache(1_000, 8);
     put(&c, 1, "a", 7, 0);
-    let get = |now| c.get(TenantId(1), "a", now, 50).map(|(_, p)| p.user);
+    let get = |now| served(&c, 1, "a", now, 50).map(|s| s.principal.user);
     assert_eq!(get(49), Some(7));
     assert_eq!(get(50), None, "due a touch: read again");
     assert_eq!(
@@ -335,9 +352,10 @@ fn many_companies_are_counted_and_never_refuse_the_principal() {
         tenant_bytes: 32 * 1024,
         tenant_capacity: usize::MAX,
     });
-    let mut big = principal(1, 7);
+    let mut big = plain(1, 7);
     big.companies = (1..=5_001).collect();
-    let size = entry_bytes("a", &big);
+    let size = entry_bytes::<()>("a", &big);
+    let big = Signed::new(big, ());
     assert!(size > 5_001 * 8, "{size}");
     // Above the tenant's budget on its own: not stored, counted as refused, nothing evicted.
     put(&c, 1, "small", 8, 0);
@@ -362,9 +380,7 @@ fn many_companies_are_counted_and_never_refuse_the_principal() {
     );
     assert_eq!(roomy.stats().bytes, size);
     assert_eq!(
-        roomy
-            .get(TenantId(1), "a", 0, NO_TOUCH)
-            .map(|(_, p)| p.companies.len()),
+        served(&roomy, 1, "a", 0, NO_TOUCH).map(|s| s.principal.companies.len()),
         Some(5_001)
     );
 }
@@ -421,6 +437,9 @@ fn stats_count_hits_misses_and_puts() {
             discarded: 1,
             refused: 0,
             evicted: 0,
+            refreshes: 0,
+            touches: 0,
+            shared: 0,
         }
     );
 }
@@ -620,4 +639,215 @@ fn a_shard_held_by_a_put_or_forget_survives_a_prune() {
         (1, 1, one()),
         "{stats:?}"
     );
+}
+
+// ── One refresh per token, touches that keep the principal (SV-2) ──
+
+/// The flight a miss joins, and the cached session and principal when only a touch is due.
+fn refresh(
+    c: &Cache<()>,
+    tenant: i64,
+    sha: &str,
+    now: Micros,
+    touch_every: Micros,
+) -> (Option<(Session, Signed<()>)>, Joined<()>) {
+    match c.look(TenantId(tenant), sha, now, touch_every) {
+        Look::Refresh { due, flight } => (due, flight),
+        Look::Hit(_) => panic!("{sha}: served from memory"),
+    }
+}
+
+fn same(a: &Joined<()>, b: &Joined<()>) -> bool {
+    matches!((a.flight(), b.flight()), (Some(x), Some(y)) if Arc::ptr_eq(x, y))
+}
+
+/// Flights in tenant `tenant`'s shard.
+fn flights(c: &Cache<()>, tenant: i64) -> usize {
+    c.shard(TenantId(tenant)).map_or(0, |s| {
+        let s = lock(&s);
+        s.flights.len() + s.touches.len()
+    })
+}
+
+#[test]
+fn misses_of_one_token_join_one_flight_and_the_last_one_out_removes_it() {
+    let c = cache(1_000, 8);
+    let (_, a) = refresh(&c, 1, "a", 0, NO_TOUCH);
+    let (_, b) = refresh(&c, 1, "a", 0, NO_TOUCH);
+    let (_, other) = refresh(&c, 1, "b", 0, NO_TOUCH);
+    assert!(same(&a, &b), "one flight per token");
+    assert!(!same(&a, &other), "another token flies alone");
+    assert_eq!(flights(&c, 1), 2);
+    drop(a);
+    assert_eq!(flights(&c, 1), 2, "b still waits");
+    drop((b, other));
+    assert_eq!(flights(&c, 1), 0, "the last one out removed them");
+    assert_eq!(c.stats().misses, 3);
+}
+
+#[test]
+fn a_landed_flight_is_left_for_a_new_one() {
+    let c = cache(1_000, 8);
+    let (_, a) = refresh(&c, 1, "a", 0, NO_TOUCH);
+    let Some(flight) = a.flight().cloned() else {
+        panic!("a flight");
+    };
+    c.land(TenantId(1), "a", &flight);
+    assert_eq!(flights(&c, 1), 0);
+    let (_, b) = refresh(&c, 1, "a", 0, NO_TOUCH);
+    assert!(!same(&a, &b), "a request after the landing starts its own");
+    // Landing the old one again, or dropping its share, leaves the new one in place.
+    c.land(TenantId(1), "a", &flight);
+    drop(a);
+    assert_eq!(flights(&c, 1), 1);
+    // Landing in a tenant without a shard is nothing.
+    c.land(TenantId(9), "a", &flight);
+    drop(b);
+    assert_eq!(flights(&c, 1), 0);
+}
+
+#[test]
+fn a_forget_drops_the_flights_it_covers() {
+    let c = cache(1_000, 8);
+    let (_, a) = refresh(&c, 1, "a", 0, NO_TOUCH);
+    let (_, b) = refresh(&c, 1, "b", 0, NO_TOUCH);
+    c.forget_token(TenantId(1), "a", 0);
+    assert_eq!(flights(&c, 1), 1, "only the ended token's");
+    let (_, a2) = refresh(&c, 1, "a", 0, NO_TOUCH);
+    assert!(
+        !same(&a, &a2),
+        "a request after the logout never joins the read before it"
+    );
+    c.forget_user(TenantId(1), 7, 0);
+    assert_eq!(flights(&c, 1), 0, "every flight of the tenant");
+    let (_, b2) = refresh(&c, 1, "b", 0, NO_TOUCH);
+    c.forget_tenant(TenantId(1), 0);
+    assert_eq!(flights(&c, 1), 0);
+    let (_, b3) = refresh(&c, 1, "b", 0, NO_TOUCH);
+    assert!(!same(&b, &b2) && !same(&b2, &b3));
+    drop((a, b, a2, b2, b3));
+    assert_eq!(flights(&c, 1), 0);
+}
+
+#[test]
+fn a_due_session_comes_with_its_cached_principal_and_touched_keeps_it() {
+    let c = cache(1_000, 8);
+    let gen0 = c.generation();
+    c.put(
+        TenantId(1),
+        "a",
+        (session(7, 500), principal(1, 7)),
+        gen0,
+        0,
+    );
+    let (due, joined) = refresh(&c, 1, "a", 60, 50);
+    let Some((seen, signed)) = due else {
+        panic!("due a touch");
+    };
+    assert_eq!((seen.user, signed.principal.user), (7, 7));
+    drop(joined);
+    // The touch moves the session: served again, the same principal, until the earlier end.
+    let touched = Session {
+        last_seen: 60,
+        expires_at: 400,
+        ..seen
+    };
+    c.touched(TenantId(1), "a", touched, c.generation());
+    let Some(again) = served(&c, 1, "a", 61, 50) else {
+        panic!("served after the touch");
+    };
+    assert!(Arc::ptr_eq(&signed.principal, &again.principal));
+    assert!(served(&c, 1, "a", 399, 1_000).is_some());
+    assert!(
+        served(&c, 1, "a", 400, 1_000).is_none(),
+        "the new expiry ends it"
+    );
+}
+
+#[test]
+fn a_touch_racing_a_forget_or_another_session_changes_nothing() {
+    let c = cache(1_000, 8);
+    put(&c, 1, "a", 7, 0);
+    let generation = c.generation();
+    let moved = Session {
+        last_seen: 90,
+        ..session(7, 1_000_000_000)
+    };
+    // Another session id under the token: left alone.
+    c.touched(TenantId(1), "a", Session { id: 99, ..moved }, generation);
+    assert!(served(&c, 1, "a", 60, 50).is_none(), "still due");
+    // A forget after the touch began: discarded.
+    c.forget_user(TenantId(1), 8, 0);
+    c.touched(TenantId(1), "a", moved, generation);
+    assert_eq!(c.stats().discarded, 1);
+    // A tenant without a shard: nothing.
+    c.touched(TenantId(9), "a", moved, generation);
+    assert_eq!(c.stats().shards, 1);
+}
+
+#[test]
+fn a_shard_with_a_flight_survives_a_prune() {
+    let c = Cache::new(Bounds {
+        capacity: 1,
+        ..bounds(10, 1)
+    });
+    let (_, waiting) = refresh(&c, 1, "a", 0, NO_TOUCH);
+    put(&c, 2, "b", 2, 0);
+    put(&c, 3, "c", 3, RECLAIM_AFTER);
+    assert_eq!(flights(&c, 1), 1, "tenant 1 kept for its flight");
+    drop(waiting);
+    put(&c, 4, "d", 4, 3 * RECLAIM_AFTER);
+    assert_eq!(
+        c.shard(TenantId(1)).map(|_| ()),
+        None,
+        "reclaimed once landed"
+    );
+}
+
+#[test]
+fn misses_are_counted_by_what_they_ran() {
+    let c = cache(1_000, 8);
+    c.count(Ran::Refresh);
+    c.count(Ran::Touch);
+    c.count(Ran::Touch);
+    c.count(Ran::Shared);
+    let s = c.stats();
+    assert_eq!((s.refreshes, s.touches, s.shared), (1, 2, 1));
+}
+
+#[test]
+fn signed_debug_shows_the_principal_and_clones_share_it() {
+    let s = principal(1, 7);
+    let t = s.clone();
+    assert!(Arc::ptr_eq(&s.principal, &t.principal) && Arc::ptr_eq(&s.grants, &t.grants));
+    let shown = format!("{s:?}");
+    assert!(
+        shown.starts_with("Signed { principal: Principal {"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_request_whose_entry_expired_never_joins_a_touch() {
+    let c = cache(100, 8);
+    put(&c, 1, "a", 7, 0);
+    // Due a touch while still served: the touch's flight, with the cached principal.
+    let (due, touch) = refresh(&c, 1, "a", 60, 50);
+    assert!(due.is_some());
+    // Past the entry's end, the next request reads again, on a flight of its own.
+    let (expired, read) = refresh(&c, 1, "a", 100, 50);
+    assert!(expired.is_none());
+    assert!(
+        !same(&touch, &read),
+        "a read never takes the touch's answer"
+    );
+    assert_eq!(flights(&c, 1), 2);
+    // Landing one kind leaves the other.
+    let Some(flight) = touch.flight().cloned() else {
+        panic!("a flight");
+    };
+    c.land(TenantId(1), "a", &flight);
+    assert_eq!(flights(&c, 1), 1);
+    drop((touch, read));
+    assert_eq!(flights(&c, 1), 0);
 }

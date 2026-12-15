@@ -28,6 +28,7 @@ pub mod token;
 use std::future::Future;
 
 use zn_sql::Db;
+use zn_sql::principal::{UserRow, UserShape};
 use zn_sql::query::TenantId;
 
 /// Who is calling: the tenant, the user, and what the user may do.
@@ -51,7 +52,15 @@ pub const UTC: &str = "UTC";
 
 /// Loads a user's roles, companies and time zone. The server implements it from the installed
 /// principal declaration (docs/decisions.md 7.1); tests use fixtures.
+///
+/// A source with a [`PrincipalSource::shape`] is read together with the session, in one statement
+/// ([`zn_sql::principal`]), and turned into a principal by [`PrincipalSource::finish`]; one without
+/// is read by [`PrincipalSource::load`] after the session.
 pub trait PrincipalSource: Send + Sync + 'static {
+    /// What the source derives from a principal once, when it is read, and every request of the
+    /// session then shares (the server: the expanded role set).
+    type Grants: Send + Sync + 'static;
+
     /// The principal for `user` in `tenant`, or `None` when the user does not exist or is inactive.
     fn load(
         &self,
@@ -59,6 +68,34 @@ pub trait PrincipalSource: Send + Sync + 'static {
         tenant: TenantId,
         user: i64,
     ) -> impl Future<Output = Result<Option<Principal>, zn_sql::DbError>> + Send;
+
+    /// The grants of `principal`; built once per read, never per request.
+    fn grants(&self, principal: &Principal) -> Self::Grants;
+
+    /// Where users live, for the read that joins the session and its user in one statement;
+    /// `None` reads the session alone and then [`PrincipalSource::load`].
+    ///
+    /// # Errors
+    /// A declaration that does not resolve; the request is refused with it (`ZN-A512`).
+    fn shape(&self) -> Result<Option<&UserShape>, zn_sql::DbError> {
+        Ok(None)
+    }
+
+    /// The principal of `user` in `tenant` from the active user a joined read found; `None` when
+    /// it may not sign in. Called only for a source with a [`PrincipalSource::shape`]: the default
+    /// fails closed.
+    fn finish(
+        &self,
+        db: &Db,
+        tenant: TenantId,
+        user: i64,
+        found: UserRow,
+    ) -> impl Future<Output = Result<Option<Principal>, zn_sql::DbError>> + Send {
+        let _ = (db, tenant, user, found);
+        std::future::ready(Err(zn_sql::DbError::Decode(
+            "a principal source with a shape must finish what it read".to_owned(),
+        )))
+    }
 }
 
 pub use cache::CacheStats;
@@ -70,4 +107,7 @@ pub use error::{AuthError, LoginRule, PasswordRule};
 pub use limiter::{Limiter, Rate};
 pub use schema::{LOGIN_MAX_CHARS, framework_migrations};
 pub use service::{Auth, SignedIn, normalize_login};
+
+// Appended: the shared principal of a session (SV-3).
+pub use cache::Signed;
 pub use store::{SWEEP_PAGE, Swept, sweep};
