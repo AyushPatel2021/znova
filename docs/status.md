@@ -131,7 +131,13 @@ Order of work:
    first push to `main` saves the caches.
 5. **Server, first group** (SV-1, SV-2, SV-3, SEC-1, SEC-2, SEC-3):
    SV-1 removes the per-record and per-field loops on the write path (one statement per model and field, one scope
-   check per model) with 100-record and 100-child write cases in the round-trip test. SV-2 turns the principal
+   check per model) with 100-record and 100-child write cases in the round-trip test. **In a pull request**
+   (branch `feat/write-batch`; decisions 8 "Write budgets"): a create with 100 children sends what one with one
+   child sends (an order with 100 lines 21 statements, 120 before; a contact with 100 people, each with an owner
+   and two tags, 13, 411 before); a confirm of 100 orders 206, 305 before (2 per update op stay: follow-up, batch
+   consecutive update ops of one model and field set, and check an action's references once per target model).
+   Open: a schedule-page case for the scope refusal (the action path is tested, `hand_over` in `tests/actions.rs`;
+   both call the same `Writer::check_scopes`). SV-2 turns the principal
    refresh into one joined statement with one in-flight refresh per token. SV-3 stops cloning the principal on
    every request (shared pointers built once). SEC-1 stops a flood of random host names from reaching the control
    database (a per-address limit first, evict one entry, not clear the map). SEC-2 adds a short negative cache for
