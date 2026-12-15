@@ -162,6 +162,10 @@ mod tests {
     struct Everyone;
 
     impl PrincipalSource for Everyone {
+        type Grants = ();
+
+        fn grants(&self, _: &Principal) -> Self::Grants {}
+
         fn load(
             &self,
             _db: &Db,

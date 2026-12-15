@@ -607,11 +607,13 @@ const CACHE_HELD: Family = Family {
 const CACHE_EVENTS: Family = Family {
     name: "zn_auth_cache_total",
     help: "Principal cache lookups and puts, by event (hit, miss, stored; discarded: the tenant forgot \
-           something meanwhile; refused: no room or above a budget; evicted).",
+           something meanwhile; refused: no room or above a budget; evicted; refresh: a joined read a \
+           miss ran; touch: a touch alone a miss ran, keeping the principal; shared: a miss answered by \
+           another request's refresh of the same token).",
 };
 
 /// The sign-in service's principal cache and password-hashing slots.
-pub struct Signin<S>(pub zn_auth::Auth<S>);
+pub struct Signin<S: zn_auth::PrincipalSource>(pub zn_auth::Auth<S>);
 
 impl<S: zn_auth::PrincipalSource> Source for Signin<S> {
     // Exact below 2^53.
@@ -632,6 +634,9 @@ impl<S: zn_auth::PrincipalSource> Source for Signin<S> {
             ("discarded", c.discarded),
             ("refused", c.refused),
             ("evicted", c.evicted),
+            ("refresh", c.refreshes),
+            ("touch", c.touches),
+            ("shared", c.shared),
         ] {
             out.counter(CACHE_EVENTS, &[("event", event)], n as f64);
         }

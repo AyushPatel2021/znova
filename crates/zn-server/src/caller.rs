@@ -1,6 +1,11 @@
 //! The caller of a request: the [`Principal`] the auth layer inserted, its expanded role set and the
 //! `Ctx` filters resolve against (`docs/decisions.md` section 7.1: nothing else builds a `Ctx`).
+//!
+//! The principal and its role set are the session's shared ones (an `Arc` each, built when the
+//! session was read, SV-3): a request takes two reference counts, never a copy; only a principal
+//! inserted without one (the in-process API, test fixtures) has its role set built here.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use axum::extract::FromRequestParts;
@@ -19,8 +24,8 @@ use crate::state::AppState;
 #[derive(Debug, Clone)]
 pub struct Caller {
     tenant: TenantId,
-    tz: String,
-    pub roles: RoleSet,
+    tz: Tz,
+    pub roles: Arc<RoleSet>,
     /// Company and companies are read from here (`Ctx::company`, `Ctx::companies`).
     pub ctx: Ctx,
     /// The signed-in user, the only source of it; `None` for a schedule run as its role
@@ -40,7 +45,18 @@ impl Caller {
         now: SystemTime,
         offset: i32,
     ) -> Option<Self> {
-        let roles = registry.role_set(principal.roles.iter().map(String::as_str));
+        let roles = Arc::new(registry.role_set(principal.roles.iter().map(String::as_str)));
+        Self::shared(Arc::new(principal), roles, now, offset)
+    }
+
+    /// [`Caller::new`] for a shared principal and the role set built with it.
+    #[must_use]
+    pub fn shared(
+        principal: Arc<Principal>,
+        roles: Arc<RoleSet>,
+        now: SystemTime,
+        offset: i32,
+    ) -> Option<Self> {
         let shift = Duration::from_secs(u64::from(offset.unsigned_abs()));
         let local = if offset >= 0 {
             now.checked_add(shift)
@@ -57,8 +73,8 @@ impl Caller {
         )?;
         Some(Self {
             tenant: principal.tenant,
-            tz: principal.tz,
             user: Some(principal.user),
+            tz: Tz::Principal(principal),
             roles,
             ctx,
         })
@@ -82,7 +98,10 @@ impl Caller {
     /// The caller's IANA time zone (`UTC` for a role run).
     #[must_use]
     pub fn tz(&self) -> &str {
-        &self.tz
+        match &self.tz {
+            Tz::Principal(p) => &p.tz,
+            Tz::Utc => zn_auth::UTC,
+        }
     }
 }
 
@@ -104,6 +123,7 @@ impl FromRequestParts<AppState> for Caller {
         state: &AppState,
     ) -> impl Future<Output = Result<Self, ApiError>> + Send {
         let principal = Self::principal(parts);
+        let roles = parts.extensions.get::<Arc<RoleSet>>().cloned();
         let state = state.clone();
         async move {
             let principal = principal?;
@@ -113,8 +133,15 @@ impl FromRequestParts<AppState> for Caller {
                 .await?
                 .unwrap_or(0);
             let (tenant, user) = (principal.tenant.0, principal.user);
-            let caller = Self::new(state.registry(), principal, SystemTime::now(), offset)
-                .ok_or_else(|| {
+            let roles = roles.unwrap_or_else(|| {
+                Arc::new(
+                    state
+                        .registry()
+                        .role_set(principal.roles.iter().map(String::as_str)),
+                )
+            });
+            let caller =
+                Self::shared(principal, roles, SystemTime::now(), offset).ok_or_else(|| {
                     tracing::warn!(
                         tenant,
                         user,
@@ -131,9 +158,9 @@ impl FromRequestParts<AppState> for Caller {
 
 impl Caller {
     /// The principal of the request when it belongs to the host's tenant.
-    fn principal(parts: &Parts) -> Result<Principal, ApiError> {
+    fn principal(parts: &Parts) -> Result<Arc<Principal>, ApiError> {
         let tenant = parts.extensions.get::<TenantId>().copied();
-        let Some(principal) = parts.extensions.get::<Principal>().cloned() else {
+        let Some(principal) = parts.extensions.get::<Arc<Principal>>().cloned() else {
             return Err(not_signed_in());
         };
         if tenant != Some(principal.tenant) {
@@ -162,12 +189,19 @@ impl Caller {
         let ctx = Ctx::role_run(tenant.0, companies, clock::date(now))?;
         Some(Self {
             tenant,
-            tz: zn_auth::UTC.to_owned(),
+            tz: Tz::Utc,
             user: None,
-            roles: registry.role_set([role]),
+            roles: Arc::new(registry.role_set([role])),
             ctx,
         })
     }
+}
+
+/// Where a caller's time zone comes from: the shared principal, or UTC for a role run.
+#[derive(Debug, Clone)]
+enum Tz {
+    Principal(Arc<Principal>),
+    Utc,
 }
 
 #[cfg(test)]
@@ -196,7 +230,7 @@ mod tests {
             parts.extensions.insert(t);
         }
         if let Some(p) = principal {
-            parts.extensions.insert(p);
+            parts.extensions.insert(Arc::new(p));
         }
         parts
     }
@@ -246,7 +280,7 @@ mod tests {
         assert_eq!(c.ctx.today().to_string(), "1970-01-04");
         assert_eq!(c.ctx.utc_offset_minutes(), 0);
         assert_eq!(c.tenant(), TenantId(9));
-        assert_eq!(c.roles, RoleSet::default());
+        assert_eq!(*c.roles, RoleSet::default());
         assert_eq!(c.user, Some(4));
         // Five seconds into day 3 UTC is still day 2 an hour west, and the offset is in minutes.
         let west = caller(principal.clone(), now, -3600);

@@ -163,13 +163,17 @@ Order of work:
    Open: a schedule-page case for the scope refusal (the action path is tested, `hand_over` in `tests/actions.rs`;
    both call the same `Writer::check_scopes`). SV-2 turns the principal
    refresh into one joined statement with one in-flight refresh per token. SV-3 stops cloning the principal on
-   every request (shared pointers built once). SEC-1 stops a flood of random host names from reaching the control
-   database, with SV-11 (the host cache's one lock): **in review** (branch `fix/tenant-host-cache`; decisions
-   7.1 "Host lookups"): 64 shards of CLOCK maps (one entry evicted, never the map cleared; a hit is one
-   uncontended lock, no allocation), a per-network bucket of lookups of unknown hosts before any control
-   statement (`ZN_UNKNOWN_HOSTS_PER_MINUTE` 60, `429 ZN-H428`; a found tenant gives its token back), and a
-   `host` bench in the bench gate. SEC-2 adds a short negative cache for
-   unknown session tokens and a per-address limit on 401s. SEC-3 gives the listeners a header-read timeout, a
+   every request (shared pointers built once). **SV-2 and SV-3 in a pull request** (branch
+   `perf/principal-refresh`; decisions 7.1 "One refresh per token"): a cold signed-in request 1 statement and 1
+   round trip (4 and 2 before), sign-in 7 statements (9), a due touch of a cached session the touch alone (4
+   statements, 1 round trip; 8 and 5 before) keeping the cached principal; N concurrent cold requests of one
+   session send one refresh; the principal and its role set are shared `Arc`s built once per read. SEC-1 stops a
+   flood of random host names from reaching the control database, with SV-11 (the host cache's one lock):
+   **in review** (branch `fix/tenant-host-cache`; decisions 7.1 "Host lookups"): 64 shards of CLOCK maps (one
+   entry evicted, never the map cleared; a hit is one uncontended lock, no allocation), a per-network bucket of
+   lookups of unknown hosts before any control statement (`ZN_UNKNOWN_HOSTS_PER_MINUTE` 60, `429 ZN-H428`; a
+   found tenant gives its token back), and a `host` bench in the bench gate. SEC-2 adds a short negative cache
+   for unknown session tokens and a per-address limit on 401s. SEC-3 gives the listeners a header-read timeout, a
    connection cap and a per-tenant in-flight cap (this absorbs the earlier listener caps item, rule 18).
 6. **Runtime, first group** (RT-1, RT-3, RT-2): RT-1 sizes the runtime cache from measured memory, not the worst
    case limit, with eviction counters; RT-3 builds a module runtime once per module version and not twice per
