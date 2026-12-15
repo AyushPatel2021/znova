@@ -947,7 +947,7 @@
   },
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "8527ef0bbc73608280671286a9dc36cde44494eb9dfc0982629c224a7043318d",
+    "sha256": "b01bad844b1d0773fc64df239877aa27f8a393de1e04f91897abcf4db887cd8f",
     "exports": [
       "base$country$check$code_format",
       "base$currency$check$code_format",
@@ -966,55 +966,55 @@
       },
       {
         "path": "@znova/sdk/runtime",
-        "line": 218
+        "line": 226
       },
       {
         "path": "@znova/sdk/records",
-        "line": 275
+        "line": 283
       },
       {
         "path": "lib/checks.ts",
-        "line": 1222
-      },
-      {
-        "path": "models/company.ts",
         "line": 1231
       },
       {
+        "path": "models/company.ts",
+        "line": 1240
+      },
+      {
         "path": "models/country.ts",
-        "line": 1260
+        "line": 1269
       },
       {
         "path": "models/currency.ts",
-        "line": 1293
+        "line": 1302
       },
       {
         "path": "models/language.ts",
-        "line": 1332
+        "line": 1341
       },
       {
         "path": "models/role.ts",
-        "line": 1371
+        "line": 1380
       },
       {
         "path": "models/unit.ts",
-        "line": 1394
+        "line": 1403
       },
       {
         "path": "models/unit_category.ts",
-        "line": 1437
+        "line": 1446
       },
       {
         "path": "models/user.ts",
-        "line": 1457
+        "line": 1466
       },
       {
         "path": "models/user_preference.ts",
-        "line": 1507
+        "line": 1516
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 1546
+        "line": 1555
       }
     ]
   }

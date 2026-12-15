@@ -157,9 +157,17 @@ function rescale(units        , from        , to        , mode          )       
   return parse(text);
 }
 
-/** `value` as canonical text with exactly its scale's decimals; zero is never negative. */
+/**
+ * `value` as canonical text with exactly its scale's decimals; zero is never negative. A value that is not
+ * `Parsed` (units not a BigInt, a scale that is not a whole number from 0 up) throws instead of printing
+ * text that means nothing.
+ */
        function formatDecimal(value        )         {
-  return format(value.units, value.scale);
+  const { units, scale } = value;
+  if (typeof units !== "bigint" || !Number.isSafeInteger(scale) || scale < 0) {
+    throw new RangeError(`not a Parsed decimal: units must be a BigInt and scale a whole number from 0 up, got ${typeof units} and ${String(scale)}`);
+  }
+  return format(units, scale);
 }
 
 /** `x + y`, exact, with the larger of their two scales (`add`). */
@@ -1212,7 +1220,8 @@ function compileNode(ast             , dec         )       {
         const a = x(row);
         const b = y(row);
         if (a === null || b === null) return null;
-        if (typeof b === "string" ? ZERO.test(b) : b.units === 0n) return null;
+        // A literal that is not text (a number 0, say) tests as its text, as the text evaluator did.
+        if (typeof b === "object" ? b.units === 0n : ZERO.test(b)) return null;
         return dec.divParsed(parsed(a, dec), parsed(b, dec), scale, mode);
       };
     }

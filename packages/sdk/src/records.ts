@@ -937,7 +937,8 @@ function compileNode(ast: FormulaJson, dec: Decimal): Node {
         const a = x(row);
         const b = y(row);
         if (a === null || b === null) return null;
-        if (typeof b === "string" ? ZERO.test(b) : b.units === 0n) return null;
+        // A literal that is not text (a number 0, say) tests as its text, as the text evaluator did.
+        if (typeof b === "object" ? b.units === 0n : ZERO.test(b)) return null;
         return dec.divParsed(parsed(a, dec), parsed(b, dec), scale, mode);
       };
     }

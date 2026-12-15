@@ -216,8 +216,9 @@ Order of work:
     compiled once"): the bundle compiles each formula once into closures that keep values parsed between nodes
     and format only the result (`@znova/sdk/decimal` gains `parseDecimal`, `formatDecimal` and the `*Parsed`
     twins); results unchanged on every vector. 10,000 rows in Node: a product about 13.7 to 9.3 ms, a 5-line
-    sum 31.5 to 28.3 ms, a nested formula 62.4 to 26.2 ms. Not measured in QuickJS: no bench of the bench gate
-    covers formulas yet (a follow-up: a zn-runtime bench over a built formula bundle under `tools/bench.py`).
+    sum 31.5 to 28.3 ms, a nested formula 62.4 to 26.2 ms (`packages/sdk/test/formula.bench.ts`). Checked
+    against an oracle copy of the old text library (`packages/sdk/test/fixtures/decimal-text-oracle.ts`). Not
+    measured in QuickJS yet: item 14.
 13. **Design notes the owner reads before anything is built:** D1 native column-wise decimal functions for the
     sandbox (decide after T1 shows what authors still write as `get`); D2 built-in Rust features for heavy
     set-based work such as stock reservation (when the Inventory app starts); D3 the recipe for an external call
@@ -225,6 +226,12 @@ Order of work:
     the OpenAPI document derived from the manifests (check first whether it exists). D3 and D4 are answered by the
     owner (recommended answers), being recorded in decisions and then built; D1 is still open; D2 waits for
     Inventory.
+14. **Formula bench in QuickJS** (follow-up of SDK-3, decisions 2.1 "Formulas compiled once"): the Node numbers
+    do not cover the sandbox, where bundles run, and no bench of the gate covers formulas. Add a zn-runtime
+    `[[bench]]` (`harness = false`, iterations as its argument) that loads a built bundle with formula computes
+    (`spec/examples/sales/dist`, or a small bench module with the three formulas of `formula.bench.ts`) and per
+    iteration runs one formula compute over a fixed batch of rows through the runtime; its baseline goes into
+    `tools/bench-baselines.json` so `tools/bench.py check` (the CI perf job) gates instructions and heap blocks.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`

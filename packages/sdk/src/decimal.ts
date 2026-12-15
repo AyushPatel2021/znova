@@ -157,9 +157,17 @@ export function parseDecimal(text: string): Parsed {
   return parse(text);
 }
 
-/** `value` as canonical text with exactly its scale's decimals; zero is never negative. */
+/**
+ * `value` as canonical text with exactly its scale's decimals; zero is never negative. A value that is not
+ * `Parsed` (units not a BigInt, a scale that is not a whole number from 0 up) throws instead of printing
+ * text that means nothing.
+ */
 export function formatDecimal(value: Parsed): string {
-  return format(value.units, value.scale);
+  const { units, scale } = value;
+  if (typeof units !== "bigint" || !Number.isSafeInteger(scale) || scale < 0) {
+    throw new RangeError(`not a Parsed decimal: units must be a BigInt and scale a whole number from 0 up, got ${typeof units} and ${String(scale)}`);
+  }
+  return format(units, scale);
 }
 
 /** `x + y`, exact, with the larger of their two scales (`add`). */

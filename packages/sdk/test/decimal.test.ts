@@ -189,3 +189,21 @@ test("Parsed arithmetic is exact on very long digit strings", () => {
   assert.equal(formatDecimal(divParsed(x, y, 4000, "half_even")), div(a, b, 4000, "half_even"));
   assert.equal(formatDecimal(sumParsed([x, y, x])), sum([a, b, a]));
 });
+
+test("formatDecimal refuses a value that is not Parsed instead of printing meaningless text", () => {
+  const bad: readonly unknown[] = [
+    { units: 5, scale: 0 },
+    { units: "5", scale: 0 },
+    { units: 5n, scale: -1 },
+    { units: 5n, scale: 1.5 },
+    { units: 5n, scale: Number.NaN },
+    { units: 5n, scale: 2 ** 53 },
+    { units: 5n, scale: "2" },
+    { scale: 0 },
+  ];
+  for (const value of bad) assert.throws(() => formatDecimal(value as Parsed), /not a Parsed decimal/, String((value as Parsed).scale));
+  assert.equal(formatDecimal({ units: 5n, scale: 0 }), "5");
+  // Parsed values stay plain objects: nothing is frozen, so a caller may build one by hand.
+  const p = parseDecimal("1.5");
+  assert.equal(Object.isFrozen(p), false);
+});
