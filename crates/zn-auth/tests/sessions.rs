@@ -505,7 +505,12 @@ async fn a_read_inside_the_touch_window_writes_nothing() -> Result {
     // At the window's end: the read and a touch.
     let (who, touched) = read(t0 + Duration::from_mins(48)).await;
     assert_eq!(who.map(|p| p.user), Ok(7));
-    assert!(touched.statements > 1, "{touched}");
+    // The read, then the touch in one round trip (`BEGIN`, the tenant, the update, `COMMIT`).
+    assert_eq!(
+        (touched.statements, touched.round_trips),
+        (5, 2),
+        "{touched}"
+    );
     // The touch moved the expiry: alive past the first idle window.
     let late = t0 + idle + Duration::from_mins(30);
     assert_eq!(
@@ -548,5 +553,166 @@ async fn forgetting_one_tenants_principals_leaves_another_tenants_cached() -> Re
     let (who, sent) = zn_testkit::measure(a.authenticate(T2, &s.token)).await;
     assert_eq!(who.map(|p| p.user), Ok(7));
     assert!(sent.statements > 0, "read again");
+    Ok(())
+}
+
+// ── One refresh per token, touches that keep the principal (SV-2) ──
+
+/// Only stops a hung test; nothing is bounded by it.
+const HUNG: Duration = Duration::from_mins(1);
+
+/// Concurrent requests of one token share one refresh: while the first one's read is held, every
+/// other request of the token joins it, and all get its answer.
+#[tokio::test]
+async fn concurrent_requests_of_one_token_share_one_refresh() -> Result {
+    const N: u64 = 16;
+    let t = database().await?;
+    let gate = Gated::default();
+    let a = Auth::new(t.db().clone(), gate.clone(), config())?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let s = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    let before = a.cache_stats();
+    gate.arm();
+    let tasks: Vec<_> = (0..N)
+        .map(|_| {
+            let a = a.clone();
+            let token = s.token.clone();
+            tokio::spawn(async move { a.authenticate(T1, &token).await.map(|p| p.user) })
+        })
+        .collect();
+    tokio::time::timeout(HUNG, gate.entered.notified()).await?;
+    // Every request has missed, and so joined the flight, before the read goes on.
+    tokio::time::timeout(HUNG, async {
+        while a.cache_stats().misses - before.misses < N {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    gate.release.notify_one();
+    for task in tasks {
+        assert_eq!(task.await?, Ok(7));
+    }
+    let after = a.cache_stats();
+    assert_eq!(
+        (
+            after.refreshes - before.refreshes,
+            after.shared - before.shared
+        ),
+        (1, N - 1)
+    );
+    // Concurrent first requests on one task send what one sends: the session read, once.
+    let s = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    let one = || Box::pin(a.authenticate(T1, &s.token));
+    let (answers, sent) = zn_testkit::measure(Box::pin(async {
+        let (first, second, third, fourth) = tokio::join!(one(), one(), one(), one());
+        [first, second, third, fourth]
+    }))
+    .await;
+    for answer in answers {
+        assert_eq!(answer.map(|p| p.user), Ok(7));
+    }
+    assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
+    Ok(())
+}
+
+/// A refresh whose requests all went away leaves nothing behind: the next request of the token
+/// runs its own and is answered.
+#[tokio::test]
+async fn a_refresh_nobody_waits_for_is_taken_over() -> Result {
+    let t = database().await?;
+    let gate = Gated::default();
+    let a = Auth::new(t.db().clone(), gate.clone(), config())?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let s = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    gate.arm();
+    let held = tokio::spawn({
+        let a = a.clone();
+        let token = s.token.clone();
+        async move { a.authenticate(T1, &token).await.map(|p| p.user) }
+    });
+    tokio::time::timeout(HUNG, gate.entered.notified()).await?;
+    held.abort();
+    assert!(held.await.is_err_and(|e| e.is_cancelled()));
+    let (who, sent) = zn_testkit::measure(a.authenticate(T1, &s.token)).await;
+    assert_eq!((who.map(|p| p.user), sent.statements), (Ok(7), 1));
+    let stats = a.cache_stats();
+    assert_eq!((stats.refreshes, stats.shared), (2, 0), "{stats:?}");
+    Ok(())
+}
+
+/// The settings of the touch tests: touches due every 48 minutes, entries served for a minute.
+fn touching() -> AuthConfig {
+    AuthConfig {
+        session_idle: Duration::from_hours(8),
+        touch_percent: 10,
+        principal_cache_ttl: Duration::from_mins(1),
+        ..config()
+    }
+}
+
+/// A cached session due a touch sends the touch alone, in one round trip, and keeps the cached
+/// principal; the touch never lengthens how long that principal is served.
+#[tokio::test]
+async fn a_due_touch_sends_only_the_touch_and_keeps_the_principal() -> Result {
+    let t = database().await?;
+    let a = auth(&t, touching())?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let t0 = SystemTime::now();
+    let s = a.login_at(T1, LOGIN, PASSWORD, ADDRESS, t0).await?;
+    let due = t0 + Duration::from_mins(48);
+    let at = |offset: i64| {
+        let shift = Duration::from_secs(offset.unsigned_abs());
+        if offset < 0 { due - shift } else { due + shift }
+    };
+    let read = |when| zn_testkit::measure(a.authenticate_at(T1, &s.token, when));
+    // Ten seconds before a touch is due: the session read, stored.
+    let (first, sent) = read(at(-10)).await;
+    let first = first?;
+    assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
+    // Served from memory ten seconds after: the touch alone, the principal kept.
+    let (again, sent) = read(at(10)).await;
+    assert!(Arc::ptr_eq(&first, &again?), "the cached principal is kept");
+    assert_eq!((sent.statements, sent.round_trips), (4, 1), "{sent}");
+    // The touch moved the session's last activity: the next request is answered from memory.
+    let (hit, sent) = read(at(20)).await;
+    assert!(Arc::ptr_eq(&first, &hit?));
+    assert_eq!(sent.statements, 0);
+    // A minute after the read the entry ends as before the touch: read again.
+    let (late, sent) = read(at(50)).await;
+    assert_eq!(late.map(|p| p.user), Ok(7));
+    assert_eq!(sent.statements, 1, "{sent}");
+    let stats = a.cache_stats();
+    assert_eq!((stats.touches, stats.refreshes), (1, 2), "{stats:?}");
+    Ok(())
+}
+
+/// A touch refuses a session another process revoked meanwhile, and drops its entry: a cached
+/// principal is never kept past a revocation its touch finds.
+#[tokio::test]
+async fn a_due_touch_refuses_a_session_revoked_elsewhere() -> Result {
+    let t = database().await?;
+    let a = auth(&t, touching())?;
+    let elsewhere = auth(&t, touching())?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let t0 = SystemTime::now();
+    let s = a.login_at(T1, LOGIN, PASSWORD, ADDRESS, t0).await?;
+    let due = t0 + Duration::from_mins(48);
+    a.authenticate_at(T1, &s.token, due - Duration::from_secs(10))
+        .await?;
+    assert!(elsewhere.revoke_sessions(T1, 7).await?);
+    let (refused, sent) =
+        zn_testkit::measure(a.authenticate_at(T1, &s.token, due + Duration::from_secs(10))).await;
+    assert_eq!(refused, Err(AuthError::NotSignedIn));
+    assert_eq!(
+        (sent.statements, sent.round_trips),
+        (4, 1),
+        "the touch alone"
+    );
+    assert_eq!(a.cache_stats().entries, 0, "its entry is dropped");
+    assert_eq!(
+        a.authenticate_at(T1, &s.token, due + Duration::from_secs(11))
+            .await,
+        Err(AuthError::NotSignedIn)
+    );
     Ok(())
 }

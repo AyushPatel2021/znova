@@ -2436,8 +2436,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
 - **Principal cache** (2026-11-25, CLAUDE.md rule 17): `zn_auth::Auth` keeps, per (tenant, session
   token hash), the session row and the principal it read, and answers a request from memory (no round
   trip) until the earlier of `AuthConfig::principal_cache_ttl` (10 s by default, at most 60 s, zero
-  turns it off) after that read and the session's own expiry, and only while no touch of `last_seen`
-  is due. A session is touched once `touch_percent` (`ZN_AUTH_TOUCH_PERCENT`, 10 by default, 1 to 50)
+  turns it off) after that read and the session's own expiry; a session due a touch of `last_seen`
+  sends the touch alone and keeps its entry (SV-2, below). A session is touched once `touch_percent` (`ZN_AUTH_TOUCH_PERCENT`, 10 by default, 1 to 50)
   of its idle window has passed since the last write (owner question 20; 48 minutes at the 8-hour
   default, audit 4.8 and audit2 C4): a read inside it writes nothing, cached or not, and idle expiry is
   exact to within that share. **Shards and bounds** (2026-12-12, audit2 C1 and C3): one shard per
@@ -2458,8 +2458,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   expired entries and then evicts that tenant's least recently used sessions, never another tenant's;
   an entry above a budget on its own is not cached (its requests read the database), never refused, so
   a user in any number of companies signs in (decisions 3, no data caps; NQ 2's caps were dropped).
-  `Auth::cache_stats` reports entries, bytes, shards, hits, misses, discarded and refused puts and
-  evictions; `Auth::hash_stats` the hash slots. `/auth/me` lists at most `ZN_COMPANIES_INLINE`
+  `Auth::cache_stats` reports entries, bytes, shards, hits, misses, discarded and refused puts,
+  evictions, and the refreshes, touches and shared outcomes of misses; `Auth::hash_stats` the hash slots. `/auth/me` lists at most `ZN_COMPANIES_INLINE`
   companies, lowest id first, with `companies_count`, `companies_more` and `companies_after` (the last
   id listed when more follow, else `null`); the client reads the rest by keyset through a search of the
   company model with `id > companies_after` and `id in $ctx companies`, sorted by `id`, so the pages
@@ -2482,13 +2482,50 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   `principal_cache_capacity` (100,000) entries; a full cache prunes expired entries at most once a
   second and otherwise evicts within the tenant or stores nothing new. Reason: two round trips before every handler
   were the largest fixed cost of a request.
-- **The principal reader as built** (2026-11-22, `zn-server` `principal.rs`): the user row, the
-  company links and the role keys are three concurrent scoped reads; the role keys come in one
-  statement (role records with an `Exists` on the user's links). The time zone is checked against the
+- **The principal reader as built** (2026-11-22, `zn-server` `principal.rs`; one statement since
+  2026-12-15, SV-2 below): the user row (only when `active` is true), the company links and the role
+  keys are one scoped statement (`zn_sql::principal`), the links as `to_jsonb(ARRAY(...))` columns;
+  the role keys are role records with an `Exists` on the user's links. The time zone is checked against the
   database's own time-zone data (`pg_timezone_names` through `zn_sql::Db::zone_offset`, real zone
   names only, never abbreviations or POSIX rules), cached per name until the next quarter hour of
   UTC (offsets change only at transitions); the caller's `Ctx` takes its `today` and UTC offset from
   it. Reason: no time-zone dependency, and Postgres already ships the data the server would need.
+- **One refresh per token, a joined read, a touch alone; the principal shared** (2026-12-15, SV-2
+  and SV-3 of the 2026-12-14 system review; CLAUDE.md rules 17 and 20). Measured with
+  `zn_testkit::measure` (statements, round trips): a cold signed-in request sent the session lookup,
+  then the user row, companies and roles (4, 2); it now sends one statement (1, 1): the session select
+  with its own conditions (token, expiry, the credential's epoch) `LEFT JOIN`s the user (active only)
+  and carries the companies and role keys as arrays (`zn_sql::principal`, `Start::Row`; every table
+  reference tenant-filtered, the tenant set in the statement, prepared on a point reader). Sign-in's
+  user check is the same statement started from the user (`Start::User`): `POST /auth/login` 9 to 7
+  statements, round trips unchanged at 6. A session due a touch whose entry is still cached sends the
+  touch alone in one wave (`BEGIN`, the tenant, the update, `COMMIT`: 4, 1; it was the full read and a
+  three-round-trip touch, 8 and 5, with the server's source) and keeps the cached principal and the
+  time it is served until, so the TTL bound above is unchanged; the touch updates only a live session
+  (its filter repeats the expiry and epoch conditions), so a session revoked by another process is
+  refused at its touch (`ZN-A502`) and its entry dropped. A cold read that finds a touch due sends the
+  read and then the touch (5, 2). **Single flight:** requests that miss join the token's flight, kept
+  in the tenant's shard (`tokio::sync::OnceCell`, under the shard's lock); the first runs the refresh,
+  the others wait for it and share its outcome, a refusal or a database error included, so a burst of
+  N cold requests of one session sends one refresh (test: N concurrent first requests send 1
+  statement, `roundtrips.rs` and `zn-auth/tests/sessions.rs`). The refresh drops its flight once its
+  outcome is stored, so a later request finds the entry or starts a new flight; a forget drops the
+  flights it covers with the entries (logout the token's, a user or tenant forget all of the tenant's),
+  so a request that arrives after a logout never takes the answer of a read that began before it. A
+  cancelled refresh is taken over by a waiting request (the cell's own semantics), and the last share
+  dropped removes a flight nobody runs. Errors are shared rather than retried by each waiter, because
+  under a database limit a stampede of retries is what the flight exists to stop. **Shared, built
+  once:** an entry holds `Arc<Principal>` and `Arc<S::Grants>` (`PrincipalSource::Grants`, the server's
+  `RoleSet`, built once per read by `PrincipalSource::grants`); a hit clones two reference counts under
+  the shard lock, the `protect` middleware inserts both `Arc`s, and `Caller` keeps the role set and
+  reads the time zone from the shared principal. A principal inserted without grants (the in-process
+  API, test fixtures) has its role set built per request as before. Left per request: `Ctx::for_user`
+  takes the companies as a `Vec` (a zn-engine contract), one copy of the ids. Observed: the
+  `zn_auth_cache_total` events `refresh`, `touch` and `shared`. Toolkit (section 12): caching (the
+  staleness bound and the byte budgets unchanged; the grants are counted inline, the role set's
+  registry-bounded bits are not), request coalescing under the cache (the single flight), SQL
+  transactions (the touch is one transaction in one wave); not applicable: queues, pub/sub, replicas
+  and sharding (in-process work on one connection lane), idempotency keys (a touch repeats safely).
 - **No cap on a user's companies** (owner, 2026-12-05, question 19 answered "no cap"): a user may
   belong to any number of companies; nothing refuses or cuts the set (the 1,000-company cap and
   `ZN-A530`/`A531` once proposed for `shares` are dropped). The reader still loads the user's
