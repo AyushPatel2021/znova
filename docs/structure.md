@@ -485,7 +485,9 @@ zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
 zn tenant token <host> --admin LOGIN --reset-password [--role R]
                                                 a new sign-in token; replaces the password
 zn serve                                        the HTTP server (zn-server)
-zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--module-path D]   @znova/sdk: manifest, logic bundle, lockfile
+zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--rebuild] [--module-path D]
+                                                @znova/sdk: manifest, logic bundle, lockfile;
+                                                an unchanged module is reused ("unchanged")
 ```
 
 `zn` is `crates/zn-cli` (help text in `src/help.rs`, `zn help` and `zn <command> --help`; errors
@@ -519,11 +521,21 @@ evaluates every one first, then writes them in dependency order, each after the 
 it depends on, so no module reads a stale `dist/manifest.json` or `schema.lock.json` of a dependency
 built in the same run; a folder given twice, one module twice or a cycle is `ZN-M120`, a dependency
 neither among the folders nor built on the module path `ZN-M121`, both before anything is written, and
-`--rename` / `--retire` take one folder. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:lead=crm:deal` a model's,
+`--rename` / `--retire` take one folder. Up to `ZN_BUILD_SANDBOXES` folders are evaluated at once
+(default: the processors Node may use, at most 4). A module whose inputs are all as at its last build
+(its folder but `dist/`, the SDK, the `spec/` schemas, Node, TypeScript, the definition limits, and the
+manifests and lockfiles of the modules it reads) and whose files are what that build wrote is reused and printed as `unchanged`
+(`packages/sdk/src/stamp.ts`, decisions 4 "Build cache and parallel sandboxes"); the record of the last
+build lives in `ZN_BUILD_CACHE` (default `$XDG_CACHE_HOME/znova/zn-build`, else
+`~/.cache/znova/zn-build`; `off` for none; a stamp folder per format, `v1/`), never in the
+repository, and CI sets it `off`, so CI always builds; a cache folder another user could write to is not
+used; `zn build` passes `ZN_BUILD_CACHE`, `ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`,
+`ZN_BUILD_CHECK_BATCH_BYTES` and `XDG_CACHE_HOME` through to it; `--rebuild` builds everything; a cache problem is the warning
+`ZN-M123`, a setting out of range `ZN-M122`. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:lead=crm:deal` a model's,
 `--retire` drops softly, `--frozen` fails instead of changing the lockfile (CI). Definitions run from a
 private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux): before it starts,
 every `.ts` file of the copy but tests is stripped by Node and read with TypeScript's own parser, in a
-bounded child process (`shadow-parse.ts`, one per batch of at most 16 folders and 32 MB of source, so the compiler starts once per batch; 30 s and 4 MB of answer per folder in the batch), for a `today`, `always` or `never` that is not the SDK's
+bounded child process (`shadow-parse.ts`, one per batch of at most 16 folders and 32 MB of source, `ZN_BUILD_CHECK_BATCH_FOLDERS` and `ZN_BUILD_CHECK_BATCH_BYTES`, so the compiler starts once per batch; 30 s and 4 MB of answer per folder in the batch; a batch's files are read only when it is sent), for a `today`, `always` or `never` that is not the SDK's
 (`packages/sdk/src/shadow.ts`, ZN-M092; the same parse also finds a `get` compute that is only decimal
 helpers on its `uses`, `arithmetic.ts`, at most 50 per folder; once the manifest is built, the build keeps
 those whose fields are `decimal` or `money` and whose printed formula records and fits the field's scale,

@@ -215,6 +215,8 @@ test("zn-build arguments", () => {
   assert.deepEqual(args?.decisions.renames, new Map([["crm:lead", "crm:deal"], ["crm:deal.fee", "crm:deal.amount"]]));
   assert.deepEqual(args?.decisions.retires, new Set(["crm:deal.notes"]));
   assert.equal(args?.frozen, true);
+  assert.equal(args?.rebuild, false);
+  assert.equal(parseArgs(["a", "--rebuild"])?.rebuild, true);
   assert.throws(() => parseArgs([]), /no module folder given/);
   assert.deepEqual(parseArgs(["a", "--frozen", "b"])?.dirs, ["a", "b"]);
   assert.throws(() => parseArgs(["a", "--rename"]), /--rename needs a value/);
