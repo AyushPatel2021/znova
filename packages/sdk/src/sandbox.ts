@@ -375,21 +375,23 @@ export function buildLimits(given: Partial<DefinitionLimits> = {}, env: Readonly
  * of {@link evaluateInSandbox}, which needs nothing outside each folder, so a build of many folders can
  * evaluate them all, then order them by their reported `depends` before any glue reads a dependency's
  * manifest. One process does what is shared: the startup probe runs once (`requireSandboxedNode`, kept
- * per process) and beside the copies and their check, and one parser reads every copy
+ * per process) while the copies are made and checked, and one parser reads each batch of copies
  * (`shadow.ts` `checkFolders`); each folder still gets a sandbox of its own, granted only its copy.
  * The private copies are kept for {@link bundleOf}; the caller removes them (`copy.ts` `removeCopy`)
  * whatever happens. On a failure every copy is already removed.
  */
 export async function reportsOf(dirs: readonly string[], limits: DefinitionLimits = buildLimits(), bounds: { readonly parser?: string } = {}): Promise<Reported[]> {
   const prlimit = prlimitPath();
-  // Started now, awaited with the check: its refusal (a rejected promise) is handled by Promise.all.
+  // Started now, so it runs while the copies are made and checked, and awaited with the check: its
+  // refusal (a rejected promise) is handled by Promise.all, which also stops the parser (`stopped`).
   const pinned = requireSandboxedNode();
+  const stopped = new AbortController();
   const copies: string[] = [];
   try {
     for (const dir of dirs) copies.push(copyDefinitions(dir));
     // Every file the sandbox may load, read with TypeScript's parser before any module code runs
     // (ZN-M092); the sandbox loads only these bytes (their hashes travel with the request).
-    const [, checked] = await Promise.all([pinned, checkFolders(copies, bounds, dirs)]);
+    const [, checked] = await Promise.all([pinned, checkFolders(copies, { ...bounds, signal: stopped.signal }, dirs)]);
     const reports: Reported[] = [];
     for (const [i, dir] of dirs.entries()) {
       const copy = copies[i];
@@ -399,8 +401,9 @@ export async function reportsOf(dirs: readonly string[], limits: DefinitionLimit
     }
     return reports;
   } catch (error) {
-    // The probe may still run; its outcome is not needed any more, and a failure of it is kept from
-    // becoming an unhandled rejection.
+    // The probe or the parser may still run: the parser is killed, and a failure of the probe is kept
+    // from becoming an unhandled rejection.
+    stopped.abort();
     pinned.catch(() => undefined);
     for (const copy of copies) removeCopy(copy);
     throw error;

@@ -230,8 +230,10 @@ test("a ZN-M092 found by the check of many folders names the folder; one folder 
     const two = writeModule(join(dir, "two"), { "models/a.ts": `${SDK}const always = 1;\nvoid always;\n` });
     await assert.rejects(() => checkFolders([one, two], {}, ["first", "second"]), /ZN-M092: second: models\/a\.ts:2 binds or uses always/);
     await assert.rejects(() => checkModuleFiles(two), /ZN-M092: models\/a\.ts:2 binds or uses always/);
-    const [first] = await checkFolders([one]);
-    assert.deepEqual(first, await checkModuleFiles(one));
+    // Clean folders checked together get what each gets alone.
+    const three = writeModule(join(dir, "three"), { "models/a.ts": `${SDK}export const y = always();\n`, "models/b.ts": "enum E { A }\n" });
+    const together = await checkFolders([one, three]);
+    assert.deepEqual(together, [await checkModuleFiles(one), await checkModuleFiles(three)]);
   });
 });
 
@@ -270,4 +272,15 @@ test("a parser failure on a batch names its folders", async () => {
   const one = new Map([["a.ts", "export {};\n"]]);
   await assert.rejects(() => readFolders([one, one], { parser: crash }, ["first", "second"]), /ZN-M036: the check of today, always and never of first, second failed \(exit code 3\)/);
   await assert.rejects(() => readFolders([one], { parser: crash }, ["first"]), /ZN-M036: the check of today, always and never failed \(exit code 3\)/);
+});
+
+test("an aborted check stops its parser at once and starts no other", async () => {
+  const hang = new URL("./fixtures/shadow/hang.ts", import.meta.url).pathname;
+  const one = new Map([["a.ts", "export {};\n"]]);
+  const stopped = new AbortController();
+  const outcome = readFolders([one, one], { parser: hang, timeoutMs: 60_000, signal: stopped.signal }, ["first", "second"]);
+  setTimeout(() => stopped.abort(), 500);
+  // Killed by the abort (SIGKILL), long before its 120 s bound would say "did not finish".
+  await assert.rejects(() => outcome, /ZN-M036: the check of today, always and never of first, second failed \(SIGKILL\)/);
+  await assert.rejects(() => readFolders([one], { signal: stopped.signal }), /the check of today, always and never was not started: the build stopped/);
 });

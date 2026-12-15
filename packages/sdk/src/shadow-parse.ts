@@ -106,6 +106,7 @@ async function check(groups: readonly (readonly (readonly [string, string])[])[]
     const snapshot = await api.updateSnapshot({ openFiles: [...virtual.keys()] });
     for (const [path, { group, name }] of virtual) {
       const answer = answers[group];
+      // Never: every group index has an answer; the check only satisfies noUncheckedIndexedAccess.
       if (answer === undefined) throw new Error(`no answer for folder ${String(group)}`);
       const text = texts.get(path) ?? "";
       const program = (await snapshot.getDefaultProjectForFile(path))?.program;

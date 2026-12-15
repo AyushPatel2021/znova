@@ -102,7 +102,8 @@ export async function readSources(sources: ReadonlyMap<string, string>, bounds: 
  * @throws {DefinitionError} ZN-M036 when the parser fails, answers too much or something not JSON, or
  * does not answer in time.
  */
-async function ask(request: unknown, bounds: { readonly timeoutMs?: number; readonly parser?: string }, folders: number, where = ""): Promise<{ readonly parsed: unknown; readonly stderr: string }> {
+async function ask(request: unknown, bounds: { readonly timeoutMs?: number; readonly parser?: string; readonly signal?: AbortSignal }, folders: number, where = ""): Promise<{ readonly parsed: unknown; readonly stderr: string }> {
+  if (bounds.signal?.aborted === true) throw parserFailed("was not started: the build stopped", "", where);
   const timeoutMs = (bounds.timeoutMs ?? SHADOW_TIMEOUT_MS) * folders;
   const outputBytes = SHADOW_OUTPUT_BYTES * folders;
   const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", bounds.parser ?? PARSER], { env: {}, stdio: ["pipe", "pipe", "pipe"], detached: true });
@@ -129,6 +130,8 @@ async function ask(request: unknown, bounds: { readonly timeoutMs?: number; read
   child.stderr.on("data", (chunk) => {
     if (stderr.length < SHADOW_STDERR_BYTES) stderr += chunk.slice(0, SHADOW_STDERR_BYTES - stderr.length);
   });
+  // The build stops (the startup probe refused, say): the parser and its compiler go at once.
+  bounds.signal?.addEventListener("abort", stop, { once: true });
   try {
     const answer = await new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -153,6 +156,7 @@ async function ask(request: unknown, bounds: { readonly timeoutMs?: number; read
       throw parserFailed("answered something that is not JSON", stderr, where);
     }
   } finally {
+    bounds.signal?.removeEventListener("abort", stop);
     stop();
   }
 }
@@ -229,6 +233,8 @@ export interface FolderBounds {
   readonly batchBytes?: number;
   /** Default `SHADOW_BATCH_FOLDERS`. */
   readonly batchFolders?: number;
+  /** Aborted when the build stops: the running parser is killed and no further batch starts. */
+  readonly signal?: AbortSignal;
 }
 
 /**

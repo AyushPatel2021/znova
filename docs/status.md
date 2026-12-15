@@ -144,15 +144,16 @@ Order of work:
    index afterwards.
 8. **SDK, first group, beside the Rust work** (SDK-1, SDK-2, with T2): build many modules in one process (one
    probe, one parser) and in dependency order, so a module never reads a stale manifest of its dependency.
-   **SDK-2 in a pull request** (branch `fix/sdk-build-order`): `zn-build` takes many folders, evaluates them all,
+   **SDK-2 merged** (#9): `zn-build` takes many folders, evaluates them all,
    then writes them in dependency order (`buildMany`; `ZN-M120` a folder or module twice or a cycle, `ZN-M121` a
    dependency neither given nor built on the module path, both before anything is written; `ZN-M121` also refuses
    a single folder whose build would not read the dependency, deliberately); a dependency built in the run is read
    from its own folder before the module path, and a differing copy on the dependent's module path is `ZN-M120`;
    `pnpm build:modules` and `pnpm build:examples` are one process each, `zn build` takes many folders; no
-   committed `dist/` changed. **SDK-1 in a pull request stacked on it** (branch `perf/sdk-build-many`): one parser
-   process reads every folder of a build (`readFolders`, hints still capped per folder) and the startup probe runs
-   beside the copies and their check; each folder keeps a sandbox of its own. The 5 examples: 25 processes on
+   committed `dist/` changed. **SDK-1 in a pull request** (#11, branch `perf/sdk-build-many`):
+   one parser process reads a batch of folders (`readFolders`: at most 16 folders and 32 MB of source per batch,
+   hints and answer size still per folder) and the startup probe runs beside the copies and their check; each
+   folder keeps a sandbox of its own. The 5 examples: 25 processes on
    `main`, 17 with SDK-2, 9 with SDK-1; wall time 8.5 s, 6.2 s, 4.4 s (medians, numbers in the PR).
 9. **R4: the per-request compile of filters, order and access rules.** Measure it first with benches in the bench
    gate; only if it is a real share of a request, compile per model and role set into a cached template. No cache
