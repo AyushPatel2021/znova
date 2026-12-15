@@ -152,6 +152,11 @@ impl<K: Hash + Eq + Clone, V> Clock<K, V> {
         self.slots.iter().map(|s| &s.value)
     }
 
+    /// Whether a new key would be added without evicting another.
+    pub(crate) fn has_room(&self) -> bool {
+        self.slots.len() < self.max
+    }
+
     /// Holds at most `max` entries (at least one) from now on: a smaller bound than the entries
     /// held evicts the excess by the CLOCK rule at once.
     pub(crate) fn set_max(&mut self, max: usize) {

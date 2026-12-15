@@ -336,7 +336,7 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     state.tenants().set_unknown_hosts(config.unknown_hosts);
     state.tenants().set_bounds(config.host_bounds);
     // Before the listener: a restart under a flood of unknown hosts still serves every tenant.
-    tenant::warm(&state).await;
+    tenant::warm(&state, config.tenant_cache_warm).await;
     let auth_config = config.auth.clone();
     // Built before the listener binds, so a worker that cannot start (`ZN-H440`) refuses to serve.
     let worker = if config.jobs {

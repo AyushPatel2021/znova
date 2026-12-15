@@ -3,13 +3,16 @@
 //!
 //! Known hosts (hits) and unknown ones (misses) are kept apart, each with its own bound, so a flood
 //! of unknown hosts can only ever evict other misses, never a known host. A full kind evicts one
-//! entry by the CLOCK rule (an expired one first), never the whole map. Misses live a short time
-//! ([`MISS_TTL`]): a repeat of an unknown host costs nothing. A known host past the TTL stays as a
-//! stale entry until it is refreshed or evicted. A host is looked up once for all concurrent
-//! requests that ask for it; one never known (or evicted since) only after the client's network got
-//! a token for it ([`super::lookups`]), while the refresh of a stale known host takes none, so a
-//! client draining its network's allowance never stops the tenants already served.
+//! entry by the CLOCK rule: the first the hand finds expired or unused since it last passed (not
+//! strictly an expired one first, which would scan the whole map), never the whole map. Misses live
+//! a short time ([`MISS_TTL`]): a repeat of an unknown host costs nothing. A known host past the TTL
+//! stays as a stale entry until it is refreshed or evicted. A host is looked up once for all
+//! concurrent requests that ask for it: the requests queued behind a lookup take its answer, success
+//! or failure, and send nothing. One never known (or evicted since) is looked up only after the
+//! client's network got a token for it ([`super::lookups`]), while the refresh of a stale known host
+//! takes none, so a client draining its network's allowance never stops the tenants already served.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
@@ -104,9 +107,46 @@ pub struct HostStats {
     pub evicted_networks: u64,
 }
 
+/// A known host's entry.
+#[derive(Debug, Clone, Copy)]
+struct Hit {
+    tenant: TenantId,
+    /// When it was looked up.
+    at: Instant,
+    /// Marked stale before its TTL ([`TenantCache::expire`]).
+    expired: bool,
+}
+
+impl Hit {
+    fn fresh(&self, now: Instant, ttl: Duration) -> bool {
+        !self.expired && fresh(self.at, now, ttl)
+    }
+}
+
+/// How warming the cache ended ([`TenantCache::warm`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WarmEnd<E> {
+    /// Every served host was read, or the room for known hosts filled.
+    Done,
+    /// `ZN_TENANT_CACHE_WARM_MS` ran out first; the other hosts resolve on first use.
+    Deadline,
+    /// A page failed; the other hosts resolve on first use.
+    Failed(E),
+    /// Nothing was read: a zero TTL or a zero warm-up time.
+    Off,
+}
+
+/// What warming the cache did: the hosts it added and the pages it read, and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warmed<E> {
+    pub hosts: usize,
+    pub pages: usize,
+    pub end: WarmEnd<E>,
+}
+
 struct Shard {
     /// Each known host with its tenant and when it was looked up.
-    hits: Clock<Arc<str>, (TenantId, Instant)>,
+    hits: Clock<Arc<str>, Hit>,
     /// Each unknown host with when it was looked up.
     misses: Clock<Arc<str>, Instant>,
 }
@@ -133,7 +173,14 @@ fn arc(host: &str) -> Arc<str> {
     Arc::from(host)
 }
 
-type Pending = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
+/// A lookup's answer, kept in the host's slot for the requests queued behind it; the error is the
+/// lookup's own type, cloned, behind `Any` because the cache is not generic over it.
+type Answer = Result<Option<TenantId>, Box<dyn Any + Send + Sync>>;
+
+/// A host's lookup lock, holding the answer of the last lookup made under it.
+type Turn = tokio::sync::Mutex<Option<Answer>>;
+
+type Pending = Mutex<HashMap<String, Arc<Turn>>>;
 
 /// Resolved hosts: known ones for the configured TTL, unknown ones for at most [`MISS_TTL`].
 pub struct TenantCache {
@@ -221,9 +268,9 @@ impl TenantCache {
 
     fn peek(&self, host: &str, now: Instant) -> Peek {
         let mut shard = self.shard(host);
-        if let Some(&mut (tenant, at)) = shard.hits.get_mut(host) {
-            return if fresh(at, now, self.ttl) {
-                Peek::Fresh(Some(tenant))
+        if let Some(&mut hit) = shard.hits.get_mut(host) {
+            return if hit.fresh(now, self.ttl) {
+                Peek::Fresh(Some(hit.tenant))
             } else {
                 Peek::Stale
             };
@@ -240,15 +287,25 @@ impl TenantCache {
 
     /// Caches the answer for `host` looked up at `now`; a zero TTL keeps nothing.
     pub fn put(&self, host: &str, found: Option<TenantId>, now: Instant) {
+        self.store(host, found, now);
+    }
+
+    /// [`TenantCache::put`], answering what the map did (`None`: nothing kept).
+    fn store(&self, host: &str, found: Option<TenantId>, now: Instant) -> Option<Put> {
         if self.ttl.is_zero() {
-            return;
+            return None;
         }
         let (ttl, miss_ttl) = (self.ttl, self.miss_ttl());
         let mut shard = self.shard(host);
         let (put, evicted) = if let Some(tenant) = found {
             shard.misses.remove(host);
-            let stale = |&(_, at): &(TenantId, Instant)| !fresh(at, now, ttl);
-            let put = shard.hits.put(host, (tenant, now), arc, stale);
+            let stale = |hit: &Hit| !hit.fresh(now, ttl);
+            let hit = Hit {
+                tenant,
+                at: now,
+                expired: false,
+            };
+            let put = shard.hits.put(host, hit, arc, stale);
             (put, &self.counters.evicted_known)
         } else {
             shard.hits.remove(host);
@@ -260,6 +317,7 @@ impl TenantCache {
         if put == Put::Evicted {
             bump(evicted);
         }
+        Some(put)
     }
 
     /// Hosts cached, known and unknown.
@@ -313,9 +371,9 @@ impl TenantCache {
     ///
     /// # Errors
     /// [`Refused::Limited`] when the network has none left (nothing is sent);
-    /// [`Refused::Lookup`] with whatever `lookup` fails with (failures are not cached, and a stale
-    /// known host stays stale: it is not served past its TTL, and its next refresh takes no token
-    /// either).
+    /// [`Refused::Lookup`] with whatever `lookup` fails with, for every request queued behind it
+    /// too (failures are not cached once the queue is gone, and a stale known host stays stale: it
+    /// is not served past its TTL, and its next refresh takes no token either).
     pub async fn resolve<E, F>(
         &self,
         host: &str,
@@ -323,14 +381,28 @@ impl TenantCache {
         lookup: F,
     ) -> Result<Option<TenantId>, Refused<E>>
     where
+        E: Clone + Send + Sync + 'static,
         F: AsyncFnOnce() -> Result<Option<TenantId>, E>,
     {
         if let Peek::Fresh(found) = self.peek(host, Instant::now()) {
             return Ok(found);
         }
         let slot = Slot::take(&self.pending, host);
-        let _turn = slot.lock().lock().await;
-        // Whoever held the lock before may have answered already, or the entry was evicted.
+        let mut turn = slot.lock().lock().await;
+        // The lookup of a request ahead in the queue answers this one too, success or failure, so
+        // N requests for one host send one statement even while the lookups fail (a cancelled or
+        // refused one left no answer). An error of another type cannot happen (one lookup per
+        // host and process); it would only mean a lookup of its own.
+        match turn.as_ref() {
+            Some(Ok(found)) => return Ok(*found),
+            Some(Err(e)) => {
+                if let Some(e) = e.downcast_ref::<E>() {
+                    return Err(Refused::Lookup(e.clone()));
+                }
+            }
+            None => {}
+        }
+        // Or the entry was evicted, or answered from outside the queue.
         let taken = match self.peek(host, Instant::now()) {
             Peek::Fresh(found) => return Ok(found),
             // Bounded without a token: one lookup per host at a time (the lock), one per TTL when it
@@ -358,6 +430,11 @@ impl TenantCache {
             Ok(None) => bump(&self.counters.missing),
             Err(_) => bump(&self.counters.failed),
         }
+        *turn = Some(match &found {
+            Ok(found) => Ok(*found),
+            Err(e) => Err(Box::new(e.clone())),
+        });
+        drop(turn);
         let found = found.map_err(Refused::Lookup)?;
         self.put(host, found, now);
         Ok(found)
@@ -383,19 +460,25 @@ impl TenantCache {
 
     /// Fills the known hosts at start from `page` (the hosts of active tenants after a host, at most
     /// so many, by host), page after page until the hosts or the room for known hosts
-    /// (`ZN_TENANT_CACHE_KNOWN`) run out, so a restart does not make every tenant spend its
-    /// network's allowance again. Each page is fresh from just before its read. A zero TTL reads
-    /// nothing. Answers the hosts put.
-    ///
-    /// # Errors
-    /// Whatever `page` fails with; the hosts of the pages before stay.
-    pub async fn warm<E, F>(&self, mut page: F) -> Result<usize, E>
+    /// (`ZN_TENANT_CACHE_KNOWN`, counting the hosts added) run out, or `deadline`
+    /// (`ZN_TENANT_CACHE_WARM_MS`) passes, so a restart does not make every tenant spend its
+    /// network's allowance again. A host whose shard is full is skipped, never evicting another, so
+    /// the hosts counted are exactly those added. Each page is fresh from just before its read; the
+    /// pages read stay whatever the end. A zero TTL or a zero `deadline` reads nothing.
+    pub async fn warm<E, F>(&self, deadline: Duration, mut page: F) -> Warmed<E>
     where
         F: AsyncFnMut(&str, u32) -> Result<Vec<(String, TenantId)>, E>,
     {
-        if self.ttl.is_zero() {
-            return Ok(0);
+        let mut warmed = Warmed {
+            hosts: 0,
+            pages: 0,
+            end: WarmEnd::Done,
+        };
+        if self.ttl.is_zero() || deadline.is_zero() {
+            warmed.end = WarmEnd::Off;
+            return warmed;
         }
+        let until = tokio::time::Instant::now() + deadline;
         let room = self
             .bounds
             .get()
@@ -403,22 +486,58 @@ impl TenantCache {
             .unwrap_or(HostBounds::DEFAULT)
             .known;
         let mut after = String::new();
-        let mut put = 0;
-        while put < room {
-            let want = u32::try_from(room - put).map_or(WARM_PAGE, |left| left.min(WARM_PAGE));
+        while warmed.hosts < room {
             let at = Instant::now();
-            let hosts = page(&after, want).await?;
-            let last = hosts.len() < usize::try_from(want).unwrap_or(usize::MAX);
+            let hosts = match tokio::time::timeout_at(until, page(&after, WARM_PAGE)).await {
+                Ok(Ok(hosts)) => hosts,
+                Ok(Err(e)) => {
+                    warmed.end = WarmEnd::Failed(e);
+                    return warmed;
+                }
+                Err(_) => {
+                    warmed.end = WarmEnd::Deadline;
+                    return warmed;
+                }
+            };
+            warmed.pages += 1;
+            let last = hosts.len() < usize::try_from(WARM_PAGE).unwrap_or(usize::MAX);
             for (host, tenant) in hosts {
-                self.put(&host, Some(tenant), at);
+                if warmed.hosts >= room {
+                    break;
+                }
+                if self.warm_one(&host, tenant, at) {
+                    warmed.hosts += 1;
+                }
                 after = host;
-                put += 1;
             }
             if last {
                 break;
             }
         }
-        Ok(put)
+        warmed
+    }
+
+    /// Adds `host` as known when its shard has room or holds it already (refreshed in place);
+    /// answers whether it was added.
+    fn warm_one(&self, host: &str, tenant: TenantId, at: Instant) -> bool {
+        let mut shard = self.shard(host);
+        if !shard.hits.has_room() && shard.hits.get_mut(host).is_none() {
+            return false;
+        }
+        drop(shard);
+        self.store(host, Some(tenant), at) == Some(Put::Added)
+    }
+
+    /// Marks the cached known `host` stale, as if past the TTL: its next request refreshes it,
+    /// without spending the network's allowance (after a host is removed, say). Answers whether
+    /// `host` was a cached known host.
+    pub fn expire(&self, host: &str) -> bool {
+        let mut shard = self.shard(host);
+        shard
+            .hits
+            .get_mut(host)
+            .map(|hit| hit.expired = true)
+            .is_some()
     }
 }
 
@@ -428,7 +547,7 @@ struct Slot<'a> {
     pending: &'a Pending,
     host: &'a str,
     /// `None` only while dropping.
-    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    lock: Option<Arc<Turn>>,
 }
 
 impl<'a> Slot<'a> {
@@ -447,14 +566,14 @@ impl<'a> Slot<'a> {
         }
     }
 
-    fn lock(&self) -> &tokio::sync::Mutex<()> {
+    fn lock(&self) -> &Turn {
         // Set from `take` until `drop`.
         self.lock.as_deref().unwrap_or(&NEVER_HELD)
     }
 }
 
 /// Stands in for a slot's lock after it was released; never reached.
-static NEVER_HELD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static NEVER_HELD: Turn = tokio::sync::Mutex::const_new(None);
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {

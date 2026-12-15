@@ -682,7 +682,11 @@ impl Source for Logic {
 
 const TENANTS_KNOWN: Family = Family {
     name: "zn_tenants_known",
-    help: "Hosts in the tenant cache, by kind (known: a tenant's host, fresh or stale; unknown: no tenant).",
+    help: "Hosts in the tenant cache, known and unknown.",
+};
+const TENANTS_UNKNOWN: Family = Family {
+    name: "zn_tenants_unknown",
+    help: "Hosts in the tenant cache that serve no tenant (kept at most 5 s).",
 };
 const HOST_LOOKUPS: Family = Family {
     name: "zn_tenants_host_lookups_total",
@@ -714,8 +718,8 @@ impl Source for Tenants {
     fn collect(&self, out: &mut Collect<'_>) {
         let cache: &TenantCache = self.0.tenants();
         let h: HostStats = cache.stats();
-        out.gauge(TENANTS_KNOWN, &[("kind", "known")], h.known as f64);
-        out.gauge(TENANTS_KNOWN, &[("kind", "unknown")], h.unknown as f64);
+        out.gauge(TENANTS_KNOWN, &[], (h.known + h.unknown) as f64);
+        out.gauge(TENANTS_UNKNOWN, &[], h.unknown as f64);
         out.counter(HOST_REFRESHES, &[], h.refreshed as f64);
         for (result, n) in [
             ("found", h.found),

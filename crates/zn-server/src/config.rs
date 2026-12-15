@@ -173,6 +173,10 @@ pub struct Config {
     /// 10,000,000), `ZN_TENANT_CACHE_UNKNOWN` (10,000, 1,000 to 1,000,000) and
     /// `ZN_UNKNOWN_HOSTS_NETWORKS` (65,536, 1,024 to 4,194,304).
     pub host_bounds: HostBounds,
+    /// `ZN_TENANT_CACHE_WARM_MS` (5,000, 0 to 600,000; 0: no warm-up): how long the start may read
+    /// the hosts of active tenants into the host cache before the listener binds; the hosts read by
+    /// then stay, the others are looked up on first use (docs/decisions.md 7.1 "Host lookups").
+    pub tenant_cache_warm: Duration,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -255,6 +259,7 @@ impl fmt::Debug for Config {
             .field("install", &self.install)
             .field("unknown_hosts", &self.unknown_hosts)
             .field("host_bounds", &self.host_bounds)
+            .field("tenant_cache_warm", &self.tenant_cache_warm)
             .finish()
     }
 }
@@ -399,6 +404,7 @@ impl Config {
             install: install_pages(&get)?,
             unknown_hosts: unknown_hosts(&get)?,
             host_bounds: host_bounds(&get)?,
+            tenant_cache_warm: tenant_cache_warm(&get)?,
         })
     }
 
@@ -972,6 +978,11 @@ fn unknown_hosts(get: &impl Fn(&str) -> Option<String>) -> Result<HostRate, Conf
     )?;
     let n = u32::try_from(n).map_err(|_| err("ZN_UNKNOWN_HOSTS_PER_MINUTE", "too large"))?;
     Ok(HostRate::per_minute(n))
+}
+
+/// `ZN_TENANT_CACHE_WARM_MS` ([`Config::tenant_cache_warm`]).
+fn tenant_cache_warm(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_TENANT_CACHE_WARM_MS", 5_000, 0, 600_000).map(Duration::from_millis)
 }
 
 /// `ZN_TENANT_CACHE_KNOWN`, `ZN_TENANT_CACHE_UNKNOWN`, `ZN_UNKNOWN_HOSTS_NETWORKS`
@@ -1992,6 +2003,34 @@ mod tests {
                     "{var}={v:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_warm_up_time_has_a_default_and_bounds() {
+        let warm = |v: &str| {
+            with(&[("ZN_TENANT_CACHE_WARM_MS", v)])
+                .map(|c| c.tenant_cache_warm)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            with(&[])
+                .map(|c| c.tenant_cache_warm)
+                .map_err(|e| e.to_string()),
+            Ok(Duration::from_secs(5))
+        );
+        // Exactly at both ends: 0 turns the warm-up off.
+        assert_eq!(warm("0"), Ok(Duration::ZERO));
+        assert_eq!(warm("600000"), Ok(Duration::from_secs(600)));
+        for bad in ["600001", "-1", "x"] {
+            assert_eq!(
+                warm(bad),
+                Err(
+                    "ZN-H430: ZN_TENANT_CACHE_WARM_MS: expected a whole number from 0 to 600000"
+                        .to_owned()
+                ),
+                "{bad:?}"
+            );
         }
     }
 }

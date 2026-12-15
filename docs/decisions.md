@@ -2508,9 +2508,13 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   hosts (`ZN_TENANT_CACHE_UNKNOWN`, 10,000, 1,000 to 1,000,000, at most 5 s), each shard holding its
   share rounded up, keyed by a per-process SipHash so nobody aims hosts at one shard. A hit is one
   uncontended lock and no allocation (the host is borrowed from the request when it is already
-  lowercase). A full kind evicts one entry, an expired one first, else the first the CLOCK hand finds
-  unused; never the whole map, and a flood of unknown hosts never evicts a known one. A host is looked
-  up once for all concurrent requests (single flight). A host never known, or evicted since, is looked
+  lowercase). A full kind evicts one entry by the CLOCK rule: the first the hand finds expired or
+  unused since it last passed, not strictly an expired one first (that would scan the whole map under
+  the lock); never the whole map, and a flood of unknown hosts never evicts a known one. A host is
+  looked up once for all concurrent requests (single flight): the requests queued behind a lookup take
+  its answer, success or failure (kept in the host's slot while anyone holds it), so N requests send
+  one statement even while the control connection fails, with or without a token (review rev16b; a
+  cancelled or refused lookup leaves no answer, and the next in line looks up itself). A host never known, or evicted since, is looked
   up only after the client's network took a token from its bucket (`tenant/lookups.rs`):
   `ZN_UNKNOWN_HOSTS_PER_MINUTE` (60, 1 to 60,000) refilled evenly over a minute, per IPv4 address and
   IPv6 /64, 16 times that per /24 and /48, 4 times per /56 (the sign-in limiter's levels), one shared
@@ -2518,12 +2522,12 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   token back, so only unknown hosts spend the allowance; a refusal takes no token. Without a token the
   answer is `429 ZN-H428` with `Retry-After` (at least 1 s), before any statement: N random hosts send
   at most the allowance of control statements (`tests/hosts.rs` counts them with the meter).
-  Known hosts past the TTL stay as stale entries (they count against `ZN_TENANT_CACHE_KNOWN` and are
-  evicted first) and are refreshed without a token: the review found that behind a proxy, or on a
+  Known hosts past the TTL stay as stale entries (they count against `ZN_TENANT_CACHE_KNOWN` and the
+  CLOCK hand takes them as soon as it reaches them) and are refreshed without a token: the review found that behind a proxy, or on a
   shared /24 or /48, one client sending one random host a second empties the shared bucket, and every
   tenant would then get `429` within one TTL of its last refresh. A stale refresh is bounded by the
-  single flight (one lookup per host at a time, one per TTL when it succeeds) and by the known hosts
-  kept, so it needs no allowance; `tests/hosts.rs` proves a drained network still gets `200` for a
+  single flight (one lookup per host at a time whatever its outcome, one per TTL when it succeeds)
+  and by the known hosts kept, so it needs no allowance; `tests/hosts.rs` proves a drained network still gets `200` for a
   stale known host with one control statement. A refresh that fails answers the database error (`ApiError::db`,
   not cached) and the host stays stale, never served from the stale entry: the TTL is the documented
   bound on how long a removed host or a suspended tenant keeps resolving, and serving stale on error
@@ -2532,11 +2536,15 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   the requests anyway. The next refresh of that host takes no token either. A refresh that finds no
   tenant moves the host to the unknown ones, after which it needs a token like any other.
   The start warms the known hosts (`tenant::warm`, before the listener binds): keyset pages of 1,000
-  (`Control::active_hosts`, by host, the primary key) until the hosts or `ZN_TENANT_CACHE_KNOWN` run
-  out, so a restart under a flood does not make every tenant's first request spend a shared
-  allowance; a failure is logged and leaves hosts to their first use. Budget: ceil(hosts / 1,000)
-  statements at start, one more when the last page is full; 100 at the default bound. Past the bound
-  the first hosts by name are warmed, the rest resolve on first use as before.
+  (`Control::active_hosts`, by host, the primary key) until the hosts run out, the hosts added reach
+  `ZN_TENANT_CACHE_KNOWN` (a host whose shard is full is skipped, never evicting one, so the count is
+  exact) or `ZN_TENANT_CACHE_WARM_MS` passes (5,000, 0 to 600,000, 0: no warm-up; `tokio::time::
+  timeout_at` over each page, so the bound holds even for a page in flight). Then the listener binds:
+  the pages read stay, the stop (deadline or failure) is logged with the pages and hosts loaded, and
+  the other hosts resolve on first use; nothing continues in the background. So a restart under a
+  flood does not make every tenant's first request spend a shared allowance. Start budget: at most
+  `ZN_TENANT_CACHE_WARM_MS` and ceil(hosts / 1,000) statements (one more when the last page is full;
+  about 100 at the default bound). Past the bound the first hosts by name are warmed.
   The buckets are bounded (`ZN_UNKNOWN_HOSTS_NETWORKS`, 65,536, 1,024 to 4,194,304); a new network in
   a full map evicts one bucket by the CLOCK rule: the first the hand finds either full again (nobody
   took from it for a whole period) or unused since the hand last passed it, so a bucket in use, an
@@ -2554,7 +2562,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   many networks at once still reaches the one control connection at up to the allowance per network;
   its own bounds (`Limits::CONTROL`) and the listener caps (SEC-3) bound it. Std only: a lock-free
   snapshot (`arc-swap`) would be a new dependency for a hit that is already one uncontended lock (rule
-  15). Counters: `HostStats` (`zn_tenants_known` by kind, `zn_tenants_host_lookups_total` by result,
+  15). Counters: `HostStats` (`zn_tenants_known`, all hosts cached as before, `zn_tenants_unknown`,
+  `zn_tenants_host_lookups_total` by result,
   `zn_tenants_host_refreshes_total`, `zn_tenants_host_evictions_total` by kind,
   `zn_tenants_host_networks`).
 - **Tenant-scoped framework tables** (`zn_credential`, `zn_session`, later `zn_audit` and others) follow

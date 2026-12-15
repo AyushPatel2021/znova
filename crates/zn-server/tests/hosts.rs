@@ -159,9 +159,8 @@ fn a_known_host_never_spends_the_allowance() -> Result {
 #[test]
 fn a_known_host_past_its_ttl_is_served_while_its_network_is_drained() -> Result {
     zn_sql::block_on(async {
-        // A second: the cached host turns stale within the test.
-        let ttl = Duration::from_secs(1);
-        let s = Server::with_tenant_cache(ttl).await?;
+        // The hour-long TTL of the test server: nothing turns stale unless made stale.
+        let s = Server::new().await?;
         s.state
             .tenants()
             .set_unknown_hosts(HostRate::new(1, Duration::from_hours(24)));
@@ -175,6 +174,7 @@ fn a_known_host_past_its_ttl_is_served_while_its_network_is_drained() -> Result 
             (StatusCode::OK, cold),
             "one host lookup"
         );
+        assert_eq!(s.state.tenants().stats().refreshed, 0, "a cached hit");
         // One client spends the proxy's allowance on hosts nobody serves.
         assert_eq!(search(&s, "r0.test", proxy).await?.0, StatusCode::NOT_FOUND);
         let answer = search(&s, "r1.test", proxy).await?;
@@ -182,18 +182,19 @@ fn a_known_host_past_its_ttl_is_served_while_its_network_is_drained() -> Result 
             (answer.0, answer.1.as_str()),
             (StatusCode::TOO_MANY_REQUESTS, "ZN-H428")
         );
-        // Past the TTL the tenant is still served: one control statement refreshes it, no token.
-        for round in 0..2 {
-            tokio::time::sleep(ttl + Duration::from_millis(50)).await;
-            let (status, code, _, statements) = search(&s, ACME, proxy).await?;
-            assert_eq!(
-                (status, code.as_str(), statements),
-                (StatusCode::OK, "", cached + 1),
-                "round {round}"
-            );
-        }
+        // Past its TTL (made stale) the tenant is still served: one control statement refreshes
+        // it, no token; the refreshed entry is fresh again.
+        assert!(s.state.tenants().expire(ACME));
+        let (status, code, _, statements) = search(&s, ACME, proxy).await?;
+        assert_eq!(
+            (status, code.as_str(), statements),
+            (StatusCode::OK, "", cached + 1)
+        );
+        let (status, _, _, statements) = search(&s, ACME, proxy).await?;
+        assert_eq!((status, statements), (StatusCode::OK, cached));
+        assert!(!s.state.tenants().expire("r0.test"), "not a known host");
         let counted = s.state.tenants().stats();
-        assert_eq!((counted.refreshed, counted.limited), (2, 1));
+        assert_eq!((counted.refreshed, counted.limited), (1, 1));
         Ok(())
     })?
 }

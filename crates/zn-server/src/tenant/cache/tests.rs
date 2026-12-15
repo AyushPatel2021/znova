@@ -3,7 +3,10 @@ use std::sync::atomic::AtomicUsize;
 use super::*;
 
 fn runtime() -> tokio::runtime::Runtime {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    else {
         panic!("runtime");
     };
     rt
@@ -342,11 +345,8 @@ fn a_leader_refused_for_its_network_lets_a_waiter_from_another_look_up() {
     );
     let (release, released) = tokio::sync::oneshot::channel::<()>();
     let calls = AtomicUsize::new(0);
-    // Holds the host's lock until released, then fails (not cached), so the waiters look again.
-    let held = async || -> Result<Option<TenantId>, ()> {
-        let _ = released.await;
-        Err(())
-    };
+    // Holds the host's lock until it is cancelled, leaving no answer, so the waiters look again.
+    let held = async || -> Result<Option<TenantId>, ()> { std::future::pending().await };
     let found = async || -> Result<Option<TenantId>, ()> {
         calls.fetch_add(1, Ordering::SeqCst);
         Ok(Some(TenantId(6)))
@@ -354,7 +354,12 @@ fn a_leader_refused_for_its_network_lets_a_waiter_from_another_look_up() {
     let host = "shared.example";
     let (first, refused, served, ()) = rt.block_on(async {
         tokio::join!(
-            cache.resolve(host, holder, held),
+            async {
+                tokio::select! {
+                    answer = cache.resolve(host, holder, held) => Some(answer),
+                    _ = released => None,
+                }
+            },
             // Queued behind the holder in this order (the lock is fair).
             cache.resolve(host, drained, found),
             cache.resolve(host, other, found),
@@ -364,7 +369,7 @@ fn a_leader_refused_for_its_network_lets_a_waiter_from_another_look_up() {
             },
         )
     });
-    assert_eq!(first, Err(Refused::Lookup(())));
+    assert_eq!(first, None, "cancelled");
     assert!(matches!(refused, Err(Refused::Limited(_))), "{refused:?}");
     assert_eq!(served, Ok(Some(TenantId(6))));
     assert_eq!(
@@ -374,7 +379,7 @@ fn a_leader_refused_for_its_network_lets_a_waiter_from_another_look_up() {
     );
     assert!(cache.pending.lock().is_ok_and(|p| p.is_empty()));
     let stats = cache.stats();
-    assert_eq!((stats.found, stats.failed, stats.limited), (1, 1, 1));
+    assert_eq!((stats.found, stats.failed, stats.limited), (1, 0, 1));
 }
 
 #[test]
@@ -443,7 +448,14 @@ fn warming_reads_the_served_hosts_page_by_page_up_to_the_room() {
     };
     // Room for every host: three pages of a thousand, the last one short.
     let cache = TenantCache::new(Duration::from_secs(30));
-    assert_eq!(rt.block_on(cache.warm(page)), Ok(2_500));
+    assert_eq!(
+        rt.block_on(cache.warm(Duration::from_secs(60), page)),
+        Warmed {
+            hosts: 2_500,
+            pages: 3,
+            end: WarmEnd::Done
+        }
+    );
     assert_eq!(reads.swap(0, Ordering::SeqCst), 3);
     assert_eq!(cache.stats().known, 2_500);
     assert_eq!(
@@ -463,19 +475,57 @@ fn warming_reads_the_served_hosts_page_by_page_up_to_the_room() {
             .collect())
     };
     let cache = TenantCache::new(Duration::from_secs(30));
-    assert_eq!(rt.block_on(cache.warm(exact_page)), Ok(2_000));
+    assert_eq!(
+        rt.block_on(cache.warm(Duration::from_secs(60), exact_page)),
+        Warmed {
+            hosts: 2_000,
+            pages: 3,
+            end: WarmEnd::Done
+        }
+    );
     assert_eq!(reads.swap(0, Ordering::SeqCst), 3);
-    // The room for known hosts bounds the reading: the smallest room, exactly, in one page.
-    let cache = TenantCache::new(Duration::from_secs(30));
+    // The room for known hosts bounds the reading: the smallest room, exactly, in one page (one
+    // shard, so the room is not split).
+    let cache = TenantCache::bounded(
+        Duration::from_secs(30),
+        DEFAULT_KNOWN,
+        DEFAULT_UNKNOWN,
+        1,
+        DEFAULT_NETWORKS,
+    );
     cache.set_bounds(HostBounds {
         known: MIN_KNOWN,
         ..HostBounds::DEFAULT
     });
-    assert_eq!(rt.block_on(cache.warm(page)), Ok(MIN_KNOWN));
+    assert_eq!(
+        rt.block_on(cache.warm(Duration::from_secs(60), page)),
+        Warmed {
+            hosts: MIN_KNOWN,
+            pages: 1,
+            end: WarmEnd::Done
+        }
+    );
     assert_eq!(reads.swap(0, Ordering::SeqCst), 1);
     // A zero TTL keeps nothing, so nothing is read.
     let off = TenantCache::new(Duration::ZERO);
-    assert_eq!(rt.block_on(off.warm(page)), Ok(0));
+    assert_eq!(
+        rt.block_on(off.warm(Duration::from_secs(60), page)),
+        Warmed {
+            hosts: 0,
+            pages: 0,
+            end: WarmEnd::Off
+        }
+    );
+    // So does a zero warm-up time (`ZN_TENANT_CACHE_WARM_MS=0`).
+    let cache = TenantCache::new(Duration::from_secs(30));
+    assert_eq!(
+        rt.block_on(cache.warm(Duration::ZERO, page)),
+        Warmed {
+            hosts: 0,
+            pages: 0,
+            end: WarmEnd::Off
+        }
+    );
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 }
 
@@ -491,6 +541,147 @@ fn a_failed_page_keeps_the_hosts_before_it() {
         Ok(hosts.iter().take(limit).cloned().collect())
     };
     let cache = TenantCache::new(Duration::from_secs(30));
-    assert_eq!(rt.block_on(cache.warm(page)), Err("connection lost"));
+    let added = usize::try_from(WARM_PAGE).unwrap_or(usize::MAX);
+    assert_eq!(
+        rt.block_on(cache.warm(Duration::from_secs(60), page)),
+        Warmed {
+            hosts: added,
+            pages: 1,
+            end: WarmEnd::Failed("connection lost")
+        }
+    );
     assert_eq!(cache.stats().known, u64::from(WARM_PAGE));
+}
+
+#[test]
+fn warming_stops_at_its_deadline_and_keeps_the_pages_read() {
+    let rt = runtime();
+    let hosts = served(1_500);
+    // The second page never answers: only the deadline ends the warm-up.
+    let page = async |after: &str, limit: u32| -> Result<Vec<(String, TenantId)>, ()> {
+        if !after.is_empty() {
+            return std::future::pending().await;
+        }
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(hosts.iter().take(limit).cloned().collect())
+    };
+    let cache = TenantCache::new(Duration::from_secs(30));
+    let added = usize::try_from(WARM_PAGE).unwrap_or(usize::MAX);
+    assert_eq!(
+        rt.block_on(cache.warm(Duration::from_millis(1), page)),
+        Warmed {
+            hosts: added,
+            pages: 1,
+            end: WarmEnd::Deadline
+        }
+    );
+    assert_eq!(cache.stats().known, u64::from(WARM_PAGE));
+}
+
+#[test]
+fn warming_counts_only_the_hosts_it_adds() {
+    let rt = runtime();
+    // One shard of three: the room is the bound set, while the shard holds three at most.
+    let cache = TenantCache::bounded(Duration::from_secs(30), 3, 3, 1, DEFAULT_NETWORKS);
+    cache.set_bounds(HostBounds {
+        known: 5,
+        ..HostBounds::DEFAULT
+    });
+    let hosts = served(10);
+    let reads = AtomicUsize::new(0);
+    let page = async |after: &str, limit: u32| -> Result<Vec<(String, TenantId)>, ()> {
+        reads.fetch_add(1, Ordering::SeqCst);
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(hosts
+            .iter()
+            .filter(|(h, _)| h.as_str() > after)
+            .take(limit)
+            .cloned()
+            .collect())
+    };
+    // The bound set makes one shard of five: five of the page's ten are added, then the room is
+    // full and the rest are left, never evicting a host already warmed.
+    let warmed = rt.block_on(cache.warm(Duration::from_secs(60), page));
+    assert_eq!((warmed.hosts, warmed.end), (5, WarmEnd::Done));
+    assert_eq!(cache.stats().known, 5);
+    assert_eq!(cache.stats().evicted_known, 0);
+}
+
+/// N requests for `host` at once from `client`, each with its own copy of `lookup`.
+fn at_once<F>(
+    rt: &tokio::runtime::Runtime,
+    cache: &TenantCache,
+    host: &str,
+    lookup: F,
+) -> [Result<Option<TenantId>, Refused<&'static str>>; 5]
+where
+    F: AsyncFnOnce() -> Result<Option<TenantId>, &'static str> + Copy,
+{
+    let client = Some(IpAddr::from([192, 0, 2, 12]));
+    rt.block_on(async {
+        let (one, two, three, four, five) = tokio::join!(
+            cache.resolve(host, client, lookup),
+            cache.resolve(host, client, lookup),
+            cache.resolve(host, client, lookup),
+            cache.resolve(host, client, lookup),
+            cache.resolve(host, client, lookup),
+        );
+        [one, two, three, four, five]
+    })
+}
+
+#[test]
+fn requests_queued_behind_a_refresh_take_its_answer_success_or_failure() {
+    let rt = runtime();
+    let cache = TenantCache::new(Duration::from_secs(3600));
+    cache.set_unknown_hosts(HostRate::new(1, Duration::from_hours(24)));
+    cache.put("acme.example", Some(TenantId(4)), Instant::now());
+    assert!(cache.expire("acme.example"));
+    let calls = AtomicUsize::new(0);
+    // Each lookup yields once, so every other request queues behind it.
+    let failing = async || -> Result<Option<TenantId>, &'static str> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        tokio::task::yield_now().await;
+        Err("control down")
+    };
+    let answers = at_once(&rt, &cache, "acme.example", failing);
+    assert!(
+        answers
+            .iter()
+            .all(|a| *a == Err(Refused::Lookup("control down"))),
+        "{answers:?}"
+    );
+    assert_eq!(
+        calls.swap(0, Ordering::SeqCst),
+        1,
+        "one statement for five requests"
+    );
+    assert_eq!(cache.peek("acme.example", Instant::now()), Peek::Stale);
+    assert!(cache.pending.lock().is_ok_and(|p| p.is_empty()));
+    let found = async || -> Result<Option<TenantId>, &'static str> {
+        calls.fetch_add(1, Ordering::SeqCst);
+        tokio::task::yield_now().await;
+        Ok(Some(TenantId(4)))
+    };
+    let answers = at_once(&rt, &cache, "acme.example", found);
+    assert!(
+        answers.iter().all(|a| *a == Ok(Some(TenantId(4)))),
+        "{answers:?}"
+    );
+    assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+    // The same for a host never seen, also with a zero TTL that keeps nothing: one token, one
+    // lookup for all five.
+    let off = TenantCache::new(Duration::ZERO);
+    off.set_unknown_hosts(HostRate::new(1, Duration::from_hours(24)));
+    let answers = at_once(&rt, &off, "new.example", found);
+    assert!(
+        answers.iter().all(|a| *a == Ok(Some(TenantId(4)))),
+        "{answers:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let stats = cache.stats();
+    assert_eq!(
+        (stats.found, stats.failed, stats.refreshed, stats.limited),
+        (1, 1, 2, 0)
+    );
 }

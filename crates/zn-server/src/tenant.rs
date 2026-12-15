@@ -24,7 +24,7 @@ use zn_auth::http::ClientIp;
 
 pub use cache::{
     DEFAULT_KNOWN, DEFAULT_UNKNOWN, HostBounds, HostStats, MAX_KNOWN, MAX_UNKNOWN, MIN_KNOWN,
-    MIN_UNKNOWN, MISS_TTL, Refused, SHARDS, TenantCache, WARM_PAGE,
+    MIN_UNKNOWN, MISS_TTL, Refused, SHARDS, TenantCache, WARM_PAGE, WarmEnd, Warmed,
 };
 pub use lookups::{
     DEFAULT_NETWORKS, DEFAULT_PER_MINUTE, HostRate, MAX_NETWORKS, MAX_PER_MINUTE, MIN_NETWORKS,
@@ -140,25 +140,36 @@ pub async fn layer(State(state): State<AppState>, mut req: Request, next: Next) 
     }
 }
 
-/// Warms the host cache from the control connection at start ([`TenantCache::warm`]); a failure is
-/// logged and leaves the hosts to be looked up on first use, as without warming.
-pub async fn warm(state: &AppState) {
+/// Warms the host cache from the control connection at start ([`TenantCache::warm`]) for at most
+/// `deadline` (`ZN_TENANT_CACHE_WARM_MS`); the pages read stay, and a stop (the deadline or a
+/// failure) is logged and leaves the other hosts to be looked up on first use, as without warming.
+pub async fn warm(state: &AppState, deadline: Duration) {
     let control = state.control();
     let started = std::time::Instant::now();
     let warmed = state
         .tenants()
-        .warm(async |after: &str, limit| control.active_hosts(after, limit).await)
+        .warm(deadline, async |after: &str, limit| {
+            control.active_hosts(after, limit).await
+        })
         .await;
-    match warmed {
-        Ok(hosts) => tracing::info!(
+    let (hosts, pages, ms) = (warmed.hosts, warmed.pages, started.elapsed().as_millis());
+    match warmed.end {
+        WarmEnd::Done => tracing::info!(hosts, pages, ms, "host cache warmed"),
+        WarmEnd::Deadline => tracing::warn!(
             hosts,
-            ms = started.elapsed().as_millis(),
-            "host cache warmed"
+            pages,
+            ms,
+            "warming the host cache stopped at ZN_TENANT_CACHE_WARM_MS: the other hosts are looked up on first use"
         ),
-        Err(e) => tracing::warn!(
+        WarmEnd::Failed(e) => tracing::warn!(
             code = e.code(),
-            "warming the host cache failed: hosts are looked up on first use"
+            hosts,
+            pages,
+            "warming the host cache failed: the other hosts are looked up on first use"
         ),
+        WarmEnd::Off => {
+            tracing::info!("host cache not warmed (ZN_TENANT_CACHE_WARM_MS or the TTL is 0)");
+        }
     }
 }
 

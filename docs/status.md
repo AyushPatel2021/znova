@@ -173,8 +173,8 @@ Order of work:
    **in review** (branch `fix/tenant-host-cache`; decisions 7.1 "Host lookups"): 64 shards of CLOCK maps (one
    entry evicted, never the map cleared; a hit is one uncontended lock, no allocation), a per-network bucket of
    lookups of unknown hosts before any control statement (`ZN_UNKNOWN_HOSTS_PER_MINUTE` 60, `429 ZN-H428`; a
-   found tenant gives its token back, a stale known host refreshes without one, the start warms the known
-   hosts; bounds `ZN_TENANT_CACHE_KNOWN`, `ZN_TENANT_CACHE_UNKNOWN`, `ZN_UNKNOWN_HOSTS_NETWORKS`), and a `host`
+   found tenant gives its token back, a stale known host refreshes without one, queued requests share one
+   lookup's answer, the start warms the known hosts within `ZN_TENANT_CACHE_WARM_MS`; bounds `ZN_TENANT_CACHE_KNOWN`, `ZN_TENANT_CACHE_UNKNOWN`, `ZN_UNKNOWN_HOSTS_NETWORKS`), and a `host`
    bench in the bench gate. SEC-2 adds a short negative cache
    for unknown session tokens and a per-address limit on 401s. SEC-3 gives the listeners a header-read timeout, a
    connection cap and a per-tenant in-flight cap (this absorbs the earlier listener caps item, rule 18).

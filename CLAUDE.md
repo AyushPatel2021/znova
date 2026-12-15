@@ -362,7 +362,9 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_TENANT_CACHE_KNOWN 100000
                                                  (1000..10000000),
                                                  ZN_TENANT_CACHE_UNKNOWN 10000
-                                                 (1000..1000000))
+                                                 (1000..1000000),
+                                                 ZN_TENANT_CACHE_WARM_MS 5000 (0..600000,
+                                                 0: no warm-up before the listener))
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
 python3 tools/formula_vectors.py                 regenerate spec/vectors/formula.json (--stdout: print)
 python3 tools/bench.py check|update|measure      instructions and heap blocks per bench iteration under
