@@ -763,7 +763,8 @@ only wake a worker sooner.
       database lock: the next actions are guarded by `when` on it, the fields the call reads are frozen
       while it holds (the call's `waiting`, section 4), a schedule releases reservations whose time
       passed, and an answer that arrives after the release is compensated by another call (`reply` sees
-      the state is no longer waiting and queues the undo; section 12 "Saga pattern"). Nothing holds a lock across the call:
+      the state is no longer waiting and queues the undo; section 12 "Saga pattern"). Nothing holds a
+      lock across the call:
       the reserve transaction commits before the job can be leased, the claim commits before perform
       starts, perform holds only an effect slot, and record takes its row locks inside its own short
       transaction, in id order, with the version check.
@@ -797,11 +798,13 @@ only wake a worker sooner.
     transaction, no connection, one effect slot): the definition's `request` function builds the bodies
     in the sandbox from the records as they are now (at send time, never a snapshot taken by the action:
     the freeze of section 4 "Call definitions" keeps every field a `reads` or `to` path starts with
-    unchanged while the record is `waiting`, so a body equals what the action saw), egress sends them, and `reply` (an answer) or `failed` (a permanent refusal,
+    unchanged while the record is `waiting`, so a body equals what the action saw), egress sends them,
+    and `reply` (an answer) or `failed` (a permanent refusal,
     or attempts or `expires_s` used up) turns each outcome into a write set limited to the definition's
     `writes`. Sandbox calls are batched per job: each function is written per record, and the generated
     glue's batch entry loops over the units in one sandbox call (as for every section): `request` once
-    for the claimed units, `reply` and `failed` once each over the answers gathered when sending ends (all units sent, or the soft
+    for the claimed units, `reply` and `failed` once each over the answers gathered when sending ends
+    (all units sent, or the soft
     deadline); units not yet sent at the soft deadline are reported "not sent" and go back to `queued`;
     the outcomes then go into the `OutcomeSink`. **Record** (fresh short transaction): applies the write
     sets through the normal write path (version checked, the definition's `writes` re-checked, values
@@ -854,7 +857,8 @@ only wake a worker sooner.
     `Retry-After` included), 408, 409, 425, and a connect failure (nothing was sent): transient, the
     unit retries with the queue's backoff (full jitter below 30 s doubling to 1 h, 5 attempts), the same
     receiver key. A request refused because its secret is not bound to the destination's origin (a code
-    of `ZN-G870`-`G879`, nothing sent): permanent, `failed`. An answer body above `ZN_CALL_MAX_BODY`: the receiver answered, so the call landed:
+    of `ZN-G870`-`G879`, nothing sent): permanent, `failed`. An answer body above `ZN_CALL_MAX_BODY`: the
+    receiver answered, so the call landed:
     `failed` with the code, never resent. Attempts or `expires_s` used up: `failed`, state `failed`, a
     line on the record's timeline.
   - *Unknown outcome.* A timeout or a lost connection after the body was sent, and **every unit a claim
@@ -1996,7 +2000,8 @@ only wake a worker sooner.
       `authorization`, `cookie`, `host`, `content-length`, `transfer-encoding`, `connection`, a `proxy-`
       header, the `auth` header or the `dedupe` header), `dedupe` (`{ header }`, `{ lookup: { request,
       reply, method? } }` or `"none"`), `waiting` (a condition on the model, the state that says the
-      call is on its way: `registration = pending`; required with `runAs`), `reads` (at most 64 paths, resolved as the module sees them, at
+      call is on its way: `registration = pending`; required with `runAs`), `reads` (at most 64 paths,
+      resolved as the module sees them, at
       most 4 steps, never a secret, like mail), `request`, `reply` and `failed` (exported functions),
       `writes` (sorted stored, non-computed, non-file fields of the model; may be empty for a call whose
       answer changes nothing), optional `runAs` (a role of the module that the call runs as instead of
@@ -2049,8 +2054,10 @@ only wake a worker sooner.
       untrusted, like a mailbox's (`ZN-E307`); its code is reserved now in `ZN-E310`-`E319`.
     - `zn check` (codes from `ZN-E310`-`E319`, assigned by the builder): the paths of `reads` and `to`,
       the shape, the headers, the expiry, an unknown or invisible model or role, an action's `calls`,
-      `calls` against the AI mode, `runAs` on a call that is not `ai: "never"` (rule 10; `ZN-E310`, assigned now), `runAs` without
-      `waiting` or with a `to` path of more than one step, `writes`, and a cycle in the graph of definitions' `calls` (A queues B
+      `calls` against the AI mode, `runAs` on a call that is not `ai: "never"` (rule 10; `ZN-E310`,
+      assigned now), `runAs` without
+      `waiting` or with a `to` path of more than one step, `writes`, and a cycle in the graph of
+      definitions' `calls` (A queues B
       and B queues A, or A itself): refused, so compensations end; with the graph acyclic, a chain is as
       long as the module's definitions at most, and no depth setting is needed. Two warnings:
       `dedupe: "none"` on a call that is not a `GET`, and a call without `waiting` (nothing is frozen and
@@ -2069,7 +2076,8 @@ only wake a worker sooner.
         rejected | unknown`), `registration_id`, `registration_note`. The call
         `invoicing:register_invoice`: model `Invoice`, records `one`, roles `[Accountant]`, `to: { path:
         "registration_url" }` (a `url` field on the invoice that `post` copies from the company's
-        setting, so it is frozen with the rest), `waiting: registration = pending`, method `POST`, `auth` by the secret `invoicing:registry_token`
+        setting, so it is frozen with the rest), `waiting: registration = pending`, method `POST`, `auth`
+        by the secret `invoicing:registry_token`
         (bound to the service's origin when it is stored), `dedupe: { header: "idempotency-key" }`,
         `reads` the number, date, customer tax id, line amounts and total, `request:
         "buildRegistration"`, `reply: "onRegistered"`, `failed: "onRegistrationFailed"`, `writes` the
@@ -2107,7 +2115,8 @@ only wake a worker sooner.
         the reason, and in the same write clears `payment_token` (rev14: the token is frozen while the
         order is `authorizing`, and the call's own record step is the one writer the freeze lets change
         it, in the write that also moves the order out of `authorizing`; a model `immutable_when` would
-        have refused that write and ended the happy path `failed`); amounts cross as decimal strings, never floats. A schedule
+        have refused that write and ended the happy path `failed`); amounts cross as decimal strings,
+        never floats. A schedule
         `release_stale_authorizations` every 5 minutes moves `authorizing` orders whose `reserved_until`
         passed to `expired`; a late approval sees `expired` in `reply` and queues `sales:void_payment`
         (listed in the authorise call's `calls`; the void lists none, so the graph has no cycle). The
