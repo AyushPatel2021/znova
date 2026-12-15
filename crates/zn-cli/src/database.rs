@@ -33,6 +33,7 @@ const MIGRATE_OPTS: &[Opt] = &[
     Opt::switch("mark-dev"),
     Opt::value("page-rows"),
     Opt::switch("all-tenants"),
+    Opt::value("compute-ms"),
 ];
 
 /// The server's configuration from `env`.
@@ -248,13 +249,15 @@ fn write_plan(
 /// `zn migrate`.
 ///
 /// # Errors
-/// `ZN-H430`, `ZN-H431`, `ZN-H434`, `ZN-M110`, database errors and the executor's `ZN-M` errors.
+/// `ZN-H430`, `ZN-H431`, `ZN-H434`, `ZN-M110`, `ZN-M131`, database errors and the executor's `ZN-M`
+/// errors.
 pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, CliError> {
     let a = args::parse(rest, MIGRATE_OPTS, "migrate")?;
     a.at_most(0, "migrate")?;
     let config = config(env)?;
     // Refused before anything connects.
     let page_rows = page_rows(&a, &config)?;
+    let compute = compute_ms(&a, &config)?;
     let modules = zn_install::load_path(&config.module_path)?;
     let applied = migrate::run(&config.admin_database_url, &lists(&config)?).await?;
     if applied.is_empty() {
@@ -286,6 +289,7 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
         downgrade: a.switch("downgrade"),
         page_rows,
         page_lock: config.install.lock,
+        compute,
         tenants: if a.switch("all-tenants") {
             Tenants::All
         } else {
@@ -345,14 +349,24 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
         if p.pages > 0 {
             writeln!(
                 out,
-                "tenant {} recompute: {} page(s), longest {} ms (compute {} ms), {} lock retry(s)",
+                "tenant {} recompute: {} page(s), longest {} ms (compute {} ms), {} lock retry(s), \
+                 {} halving(s), {} second try(s)",
                 t.tenant.0,
                 p.pages,
                 p.longest_page.as_millis(),
                 p.longest_compute.as_millis(),
-                p.lock_retries
+                p.lock_retries,
+                p.halvings,
+                p.second_tries
             )?;
         }
+    }
+    for h in &o.holds {
+        writeln!(
+            out,
+            "tenant {} held, refused on every channel until a run moves it: {}",
+            h.tenant.0, h.message
+        )?;
     }
     if o.skipped > 0 {
         writeln!(out, "{} tenant(s) already up to date: skipped", o.skipped)?;
@@ -382,6 +396,19 @@ fn page_rows(a: &args::Args, config: &Config) -> Result<zn_install::PageRows, Cl
     a.value("page-rows")
         .map_or(Ok(config.install.rows), |text| {
             Ok(zn_install::PageRows::parse(text)?)
+        })
+}
+
+/// The compute deadline of each recompute page of one `zn migrate`: `--compute-ms`, else
+/// `ZN_INSTALL_COMPUTE_MS` (`config`, 1,000 by default). The variable is checked even when the flag
+/// overrides it: `config` read it first.
+///
+/// # Errors
+/// `ZN-M131` when `--compute-ms` is not a whole number from 1 to 30,000.
+fn compute_ms(a: &args::Args, config: &Config) -> Result<zn_install::ComputeDeadline, CliError> {
+    a.value("compute-ms")
+        .map_or(Ok(config.install.compute), |text| {
+            Ok(zn_install::ComputeDeadline::parse(text)?)
         })
 }
 
@@ -443,6 +470,72 @@ mod tests {
         assert_eq!(v["framework_pending"], json!(["x"]));
         assert_eq!(v["risk"], "R0");
         assert_eq!(v["disabled"], json!(["demo"]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_prints_each_tenants_halvings_and_each_hold() -> Result<(), CliError> {
+        use zn_sql::query::TenantId;
+        let paging = zn_install::Paging {
+            pages: 5,
+            longest_page: std::time::Duration::from_millis(40),
+            longest_compute: std::time::Duration::from_millis(30),
+            lock_retries: 1,
+            halvings: 2,
+            second_tries: 1,
+        };
+        let report = zn_install::TenantReport {
+            tenant: TenantId(2),
+            roles: zn_install::roles::Roles::default(),
+            data: zn_install::shipped::Loaded::default(),
+            modules: vec!["shop".to_owned()],
+            removed: vec![],
+            recomputed: 9,
+            paging,
+        };
+        let hold = zn_install::Hold {
+            tenant: TenantId(1),
+            code: "ZN-M130".to_owned(),
+            message: "ZN-M130: recomputing shop f on shop:item row 3: slow".to_owned(),
+        };
+        let outcome = Outcome {
+            state: State::default(),
+            dev: false,
+            plan: Plan {
+                lock_timeout_ms: 2000,
+                steps: vec![],
+                catalog: vec![],
+                warnings: vec![],
+                disabled: vec![],
+            },
+            plan_sha256: "abc".to_owned(),
+            release: None,
+            contracted: None,
+            ran: 0,
+            older: false,
+            tenants: vec![report],
+            held: vec![hold.clone()],
+            holds: vec![hold],
+            skipped: 0,
+            registry: Registry::default(),
+        };
+        let mut out = Vec::new();
+        write_outcome(&mut out, &outcome)?;
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains(
+                "tenant 2 recompute: 5 page(s), longest 40 ms (compute 30 ms), 1 lock retry(s), \
+                 2 halving(s), 1 second try(s)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "tenant 1 held, refused on every channel until a run moves it: ZN-M130: \
+                 recomputing shop f on shop:item row 3: slow"
+            ),
+            "{text}"
+        );
         Ok(())
     }
 }

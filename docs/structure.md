@@ -161,10 +161,12 @@ znova/
                                   shipped data (`src/shipped/`: read, check, load, store, value; the
                                   `zn_module_data` table), recomputes and `zn_module` records; each of
                                   these transactions retried after a lost deadlock (`retrying.rs`); a
-                                  tenant whose shipped data fails held in `zn_tenant_hold` (`hold.rs`);
+                                  tenant whose shipped data fails, or whose recompute page of one row
+                                  runs past the logic deadline (a bigger page is halved first,
+                                  `recompute.rs`), held in `zn_tenant_hold` (`hold.rs`);
                                   each tenant's job schedule states written where they are born
                                   (`tenant.rs`, `zn_sql::queue::schedule_state`); the recompute page
-                                  settings, rows and lock wait (`pages.rs`); the key of a run's target,
+                                  settings, rows, lock wait and compute deadline (`pages.rs`); the key of a run's target,
                                   so tenants already up to date are skipped (`sync.rs`)
     zn-logic/                   ● module logic against stored records, shared by the server's write path
                                   and `zn-install`: batch loading (trusted, or cut to the caller's
@@ -471,13 +473,18 @@ zn test [dir] [--json]                          model, lib and logic tests in Qu
                                                 built bundle
 zn plan [--json]                                schema plan of ZN_MODULE_PATH, risk levels, SHA-256
 zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
-           [--all-tenants]                      framework migrations, then install or upgrade;
+           [--all-tenants] [--compute-ms N]     framework migrations, then install or upgrade;
                                                 --page-rows: rows per recompute page, 1 to
                                                 10000 (ZN_INSTALL_PAGE_ROWS, 2000; ZN-M110);
+                                                --compute-ms: a page's compute deadline, 1 to
+                                                30000 (ZN_INSTALL_COMPUTE_MS, 1000; ZN-M131);
                                                 --all-tenants: move the tenants already up to
                                                 date too (after an older binary or a restore);
                                                 prints each tenant's recompute pages, longest
-                                                page and compute call, and lock retries, and
+                                                page and compute call, lock retries,
+                                                halvings (a page past the logic deadline) and
+                                                second tries (a page of one row),
+                                                each tenant held with its install error, and
                                                 how many tenants were already up to date
 zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
          [--company-values JSON] [--role R]     tenant, host, modules, company, first administrator

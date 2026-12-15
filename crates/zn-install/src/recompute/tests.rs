@@ -219,3 +219,138 @@ fn a_page_keeps_its_patience_with_a_shorter_lock_wait() {
         "no pauses: as many 1 ms waits as three 5 s ones"
     );
 }
+
+#[test]
+fn halving_strictly_shrinks_a_page_to_one_row_in_at_most_log2_steps() {
+    for start in [1, 2, 3, 7, 8, 2000, 9999, crate::PageRows::MAX] {
+        let mut rows = NonZeroU32::new(start).unwrap_or(NonZeroU32::MIN);
+        let mut halvings = 0;
+        while let Some(half) = halve(rows) {
+            assert!(half < rows, "{start}: {half} is below {rows}");
+            rows = half;
+            halvings += 1;
+        }
+        assert_eq!(rows.get(), 1, "{start}: it ends at one row");
+        assert_eq!(
+            halvings,
+            start.ilog2(),
+            "{start}: log2 halvings, then the hold"
+        );
+    }
+    assert_eq!(halve(NonZeroU32::MIN), None, "one row cannot shrink");
+    assert_eq!(
+        halve(NonZeroU32::new(2000).unwrap_or(NonZeroU32::MIN)).map(NonZeroU32::get),
+        Some(1000)
+    );
+}
+
+#[test]
+fn only_a_compute_past_the_deadline_becomes_a_page_deadline_naming_its_rows() {
+    let registry = examples();
+    let model = registry
+        .models()
+        .first()
+        .unwrap_or_else(|| panic!("the examples have models"));
+    let page = Page {
+        ids: vec![4, 9, 12],
+        current: vec![vec![], vec![], vec![]],
+    };
+    let rows = NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN);
+    let logic = |code| InstallError::Logic {
+        module: "m".into(),
+        function: "f".into(),
+        error: zn_runtime::LogicError::new(code, "x"),
+    };
+    match past_deadline(logic(LogicCode::Timeout), model, &page, rows) {
+        InstallError::PageDeadline(p) => {
+            assert_eq!(p.model, model.id);
+            assert_eq!((p.module.as_str(), p.function.as_str()), ("m", "f"));
+            assert_eq!(
+                (p.rows, p.first, p.last),
+                (3, 4, 12),
+                "the rows the page held"
+            );
+            assert_eq!(p.error.code, LogicCode::Timeout);
+        }
+        other => panic!("{other}"),
+    }
+    for code in [LogicCode::Memory, LogicCode::Error, LogicCode::Expired] {
+        let kept = past_deadline(logic(code), model, &page, rows);
+        assert_eq!(kept.code(), "ZN-M081", "{code:?} stops the run as before");
+    }
+    let other = past_deadline(InstallError::Record("x".into()), model, &page, rows);
+    assert_eq!(other.code(), "ZN-M079");
+    let one = Page {
+        ids: vec![7],
+        current: vec![vec![]],
+    };
+    let held = past_deadline(logic(LogicCode::Timeout), model, &one, rows);
+    assert!(crate::hold::holds(&held), "one row past the deadline holds");
+    assert!(
+        held.to_string()
+            .contains(" row 7: the call runs past the logic deadline even on a page of one row"),
+        "{held}"
+    );
+    let three = past_deadline(logic(LogicCode::Timeout), model, &page, rows);
+    assert!(!crate::hold::holds(&three));
+    assert!(
+        three
+            .to_string()
+            .contains(" ids 4 to 12: the call ran past the logic deadline on a page of 3 rows"),
+        "{three}"
+    );
+}
+
+#[test]
+fn a_one_row_page_on_its_first_try_gets_one_more_before_the_hold() {
+    let rows = |n| NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN);
+    let fresh = Tried::default();
+    let halved = Tried {
+        halved: true,
+        again: false,
+    };
+    let again = Tried {
+        halved: false,
+        again: true,
+    };
+    assert_eq!(next_try(8, rows(8), fresh), Next::Halve(rows(4)));
+    assert_eq!(
+        next_try(3, rows(8), fresh),
+        Next::Halve(rows(1)),
+        "halved from the rows held"
+    );
+    assert_eq!(
+        next_try(1, rows(8), fresh),
+        Next::Again,
+        "a last page of one row"
+    );
+    assert_eq!(next_try(1, rows(1), fresh), Next::Again, "one row per page");
+    assert_eq!(next_try(1, rows(1), again), Next::Hold, "only one more");
+    assert_eq!(
+        next_try(1, rows(2), halved),
+        Next::Hold,
+        "its row was tried in bigger pages"
+    );
+    assert_eq!(
+        next_try(0, rows(4), fresh),
+        Next::Halve(rows(2)),
+        "never zero"
+    );
+    // Bounded: from any size, the tries past the deadline at one cursor end in a hold.
+    for start in [1, 2, 5, 10_000] {
+        let (mut asked, mut here, mut tries) = (rows(start), Tried::default(), 1);
+        loop {
+            match next_try(asked.get(), asked, here) {
+                Next::Halve(half) => {
+                    asked = half;
+                    here.halved = true;
+                }
+                Next::Again => here.again = true,
+                Next::Hold => break,
+            }
+            tries += 1;
+        }
+        let most = if start == 1 { 2 } else { start.ilog2() + 1 };
+        assert_eq!(tries, most, "{start}");
+    }
+}
