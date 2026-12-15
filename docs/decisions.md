@@ -1127,6 +1127,44 @@ only wake a worker sooner.
   within the module or its `depends`, then the numbered manifest against `spec/manifest.schema.json`. The permission model
   is Node's; a flaw in it is the residual risk, which is why third-party modules also run in their own
   sandboxed runner at run time (section 7).
+- **Build cache and parallel sandboxes** (2026-12-15, T2; `packages/sdk/src/stamp.ts`, `settings.ts`).
+  A build of many folders evaluates up to `ZN_BUILD_SANDBOXES` sandboxes at once (default: the
+  processors Node may use, at most 8; 1 to 64, `ZN-M122`), each still one process granted only its own
+  copy; started in the order given, a failure starts no later folder, stops the later running ones and
+  reports the first failing folder in order, so the error is the one a run one by one gives. Writing stays
+  one by one in dependency order (it is cheap; the sandboxes were three quarters of the time).
+  A module is reused instead of evaluated when every input of its build is as at its last build: its
+  folder exactly as the copy takes it (every file and folder but `dist/`, `node_modules` and `.git`, its
+  lockfile included), the tools (the stamp format, Node's version, every file of the SDK package, the
+  `typescript` package's manifest, the definition limits, the parser), and every copy the build finds of
+  the `dist/manifest.json` and `schema.lock.json` of each module it reads (its depends, the owners of the
+  models it extends, the owners its lockfile's extensions name), in the order the build reads them.
+  Its `dist/manifest.json`, `dist/logic.js` (or its absence) and `schema.lock.json` must also hash as that
+  build wrote them, and every module of the run it reads must be reused too: a module built in the run
+  makes every module that reads it built as well (conservative: a dependency rebuilt to identical bytes
+  still rebuilds its dependents; real changes almost always change the manifest its dependents read).
+  The only check that depends on which folders are built together, a dependency built in the run against
+  its copies on the module path (`ZN-M120`), is repeated for a reused module. Names of folders not yet
+  evaluated are guessed from their stamps, so one evaluation round covers every folder that needs one;
+  the guess is confirmed with the evaluated names, and a folder found not reusable then is evaluated in
+  a second round (rare: a module renamed).
+  The record of the last build, the stamp, is one small JSON file per module folder in the cache folder
+  `ZN_BUILD_CACHE` (default `$XDG_CACHE_HOME/znova/zn-build`, else `~/.cache/znova/zn-build`; `off`; an
+  absolute path, else `ZN-M122`), named by the SHA-256 of the folder's real path. Outside the
+  repository, deliberately: a committed stamp could be forged in a pull request next to a hand-made
+  `dist/`, and an SDK change would rewrite every committed stamp. CI starts with no cache, so it builds
+  every module and `git status` proves every byte, as before; locally `--frozen` with a reused module is
+  exact because the inputs are hashed fresh on every run and the outputs on disk are hashed against the
+  stamp, which only names the last build. A stamp is written only for a build that changed no lockfile
+  and took no `--rename`/`--retire`, so it always names a fixed point a second build repeats (a new
+  module is therefore reused from its third build); otherwise it is removed. The dependency files are
+  hashed before the build reads them and the folder from the private copy it evaluated, so a change
+  while a build runs leaves a stamp that misses. A broken or misplaced stamp is a miss. A problem with
+  the cache folder is one warning per build (`ZN-M123`) and the modules are built. A stamp whose module
+  folder is gone, or a temporary file over an hour old, is removed by the next build that uses the
+  cache. `zn-build --rebuild` builds every module and still writes the stamps; the library default
+  (`buildMany` without `cache`) is no cache. Measured on the five examples (two compiling builders
+  beside): see the T2 pull request.
 - **Filters** are one JSON AST (explicit and/or/not, placeholder values) used by views, record rules, the
   API, UI conditions and AI queries. There is no string expression language anywhere.
   In TypeScript, `cond(path, op, value)` takes its model from the type the filter is expected to have,
@@ -1413,7 +1451,12 @@ only wake a worker sooner.
       folders sends them in batches (`readFolders`): at most `SHADOW_BATCH_FOLDERS` = 16 folders and
       `SHADOW_BATCH_BYTES` = 32 MB of source (the copy limit of one folder, which alone is always a
       batch), one parser per batch, so the compiler starts once per batch (six folders: 3.7 s one by
-      one, 0.7 s in one batch). A batch is stopped at `SHADOW_TIMEOUT_MS` = 30 s times its folders,
+      one, 0.7 s in one batch). Both are operator settings since T2 (rule 18: protection limits are
+      settings): `ZN_BUILD_CHECK_BATCH_FOLDERS` (1 to 64) and `ZN_BUILD_CHECK_BATCH_BYTES` (1 byte to
+      256 MB, below V8's longest string, since a batch is one JSON request), `ZN-M122` out of range.
+      Only the names and sizes of every folder's files are listed up front; a batch's files are read,
+      hashed and sent when the batch starts and dropped once it is answered, so the parent holds one
+      batch of sources at a time, never every folder's. A batch is stopped at `SHADOW_TIMEOUT_MS` = 30 s times its folders,
       answered for as soon as it exits, its stderr kept to `SHADOW_STDERR_BYTES` = 16 KB, its answer
       capped at `SHADOW_OUTPUT_BYTES` = 4 MB times its folders and each folder's part at 4 MB; time is
       pooled within a batch. It waits at most `SHADOW_CLOSE_MS` = 2 s for the compiler to close, and

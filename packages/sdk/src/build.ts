@@ -16,7 +16,7 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import process from "node:process";
 
 import { arithmeticWarnings } from "./arithmetic.ts";
@@ -30,8 +30,10 @@ import { requireMailFiles } from "./mail-files.ts";
 import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
 import { glue, visibleFields } from "./glue.ts";
 import { removeCopy } from "./copy.ts";
-import { buildLimits, bundleOf, type Reported, reportsOf, type SandboxResult } from "./sandbox.ts";
+import { buildLimits, bundleOf, type ReportBounds, type Reported, reportsOf, type SandboxResult } from "./sandbox.ts";
+import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, SANDBOXES, wholeSetting } from "./settings.ts";
 import type { DefinitionLimits } from "./snapshot.ts";
+import { ownHash, pruneStamps, readStamp, removeStamp, type Stamp, STAMP_FORMAT, sha256Hex, toolsHash, treeHash, writeStamp } from "./stamp.ts";
 import { checkManifest, currentOf, functionReferences, type LogicResult, numberTemplate, readLogic, readTemplate, type Template } from "./template.ts";
 
 export interface BuildOptions {
@@ -46,6 +48,21 @@ export interface BuildOptions {
   readonly definitionLimits?: Partial<DefinitionLimits>;
   /** For tests: another parser script for the check of the module files (`shadow.ts`). */
   readonly parser?: string;
+  /**
+   * The build cache folder (`stamp.ts`): a module whose inputs are all as at its last build there, and
+   * whose files are what that build wrote, is not built again. Default: none, every module is built
+   * (zn-build passes `ZN_BUILD_CACHE`, `settings.ts`).
+   */
+  readonly cache?: string;
+  /** Build every module even when the cache holds its inputs; the cache is still written. */
+  readonly rebuild?: boolean;
+  /** Most sandboxes at once; default `ZN_BUILD_SANDBOXES`. */
+  readonly sandboxes?: number;
+  /** The parser batches; default `ZN_BUILD_CHECK_BATCH_BYTES` and `ZN_BUILD_CHECK_BATCH_FOLDERS`. */
+  readonly checkBatchBytes?: number;
+  readonly checkBatchFolders?: number;
+  /** Called with each problem of the cache (ZN-M123, a warning): the build goes on and builds the module. */
+  readonly onWarning?: (warning: BuildWarning) => void;
 }
 
 export interface BuildResult {
@@ -59,6 +76,11 @@ export interface BuildResult {
   readonly lockChanged: boolean;
   /** `dist/logic.js`, when the module has logic. */
   readonly logicPath: string | undefined;
+  /**
+   * The module was not built: its inputs were those of its last build and its files are what that build
+   * wrote (`stamp.ts`); `notes` and `warnings` are that build's.
+   */
+  readonly reused: boolean;
 }
 
 type OwnerKey = { readonly module: string; readonly model: number };
@@ -88,10 +110,25 @@ interface Pending {
   readonly template: Template;
 }
 
+/** What {@link finish} wrote, for the build cache: the texts of the files and whether it read its dependencies' manifests. */
+interface Finished {
+  readonly result: BuildResult;
+  readonly manifestText: string;
+  readonly logicText: string | undefined;
+  readonly lockText: string;
+  /** Whether `dependencyManifests` ran, whose check of copies on the module path a reused module repeats. */
+  readonly readManifests: boolean;
+}
+
 /** Writes one evaluated folder, whose dependencies in the same run are written already. */
-function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: Given): BuildResult {
+function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: Given): Finished {
   const { dir, modulePath, template } = pending;
-  const evaluated = bundleOf(pending.reported, (reported) => glueOf(dir, reported, modulePath, given));
+  let readManifests = false;
+  const manifestsOf: typeof dependencyManifests = (...args) => {
+    readManifests = true;
+    return dependencyManifests(...args);
+  };
+  const evaluated = bundleOf(pending.reported, (reported) => glueOf(dir, reported, modulePath, given, manifestsOf));
   const logic = sameBundle(readLogic(evaluated.logic), evaluated.bundle);
   // The parent is the trust boundary: the files must exist in the real folder, not only in the copy.
   requireDisabledFiles(dir, template.name, template.disabled);
@@ -123,7 +160,7 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
   }
   const numbered = numberTemplate(template, lock, owners);
   // Paths through a dependency's relations reach a disabled extension's field too: read their manifests.
-  const dependencies = template.disabled.length === 0 ? [] : dependencyManifests(dir, template.depends, modulePath, given);
+  const dependencies = template.disabled.length === 0 ? [] : manifestsOf(dir, template.depends, modulePath, given);
   requireNoDisabledReferences(numbered, template.disabled, kept, dependencies);
   requireExports(numbered, logic);
   const manifest: ManifestJson =
@@ -136,12 +173,24 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
   checkManifest(manifest);
   const manifestPath = join(dir, "dist", "manifest.json");
   const logicPath = join(dir, LOGIC_FILE);
+  const manifestText = toJson(manifest);
   mkdirSync(join(dir, "dist"), { recursive: true });
-  writeFileSync(manifestPath, toJson(manifest));
+  writeFileSync(manifestPath, manifestText);
   if (logic === undefined) rmSync(logicPath, { recursive: true, force: true });
   else writeFileSync(logicPath, logic.text);
   if (lockChanged) writeFileSync(lockPath, lockText);
-  return { manifest, lock, notes, warnings: arithmeticWarnings(manifest, evaluated.hints), manifestPath, lockPath, lockChanged, logicPath: logic === undefined ? undefined : logicPath };
+  const result: BuildResult = {
+    manifest,
+    lock,
+    notes,
+    warnings: arithmeticWarnings(manifest, evaluated.hints),
+    manifestPath,
+    lockPath,
+    lockChanged,
+    logicPath: logic === undefined ? undefined : logicPath,
+    reused: false,
+  };
+  return { result, manifestText, logicText: logic?.text, lockText, readManifests };
 }
 
 function defaultModulePath(dir: string): string[] {
@@ -201,11 +250,11 @@ export function toJson(value: unknown): string {
  * The generated glue of what the sandbox reported (checked here: template and behaviour are untrusted),
  * its shapes resolved against the module's own template and its dependencies' built manifests.
  */
-function glueOf(dir: string, reported: SandboxResult, modulePath: readonly string[], given: Given): string {
+function glueOf(dir: string, reported: SandboxResult, modulePath: readonly string[], given: Given, manifests: typeof dependencyManifests): string {
   const behaviour = readBehaviour(reported.behaviour);
   if (behaviour.entries.length === 0) return "";
   const template = readTemplate(reported.template);
-  return glue(template.json, behaviour, visibleFields(template.json, dependencyManifests(dir, template.depends, modulePath, given)));
+  return glue(template.json, behaviour, visibleFields(template.json, manifests(dir, template.depends, modulePath, given)));
 }
 
 /**
@@ -318,6 +367,12 @@ function ownerIds(dir: string, lock: Lockfile, modulePath: readonly string[], gi
  * owner ids come from what this run wrote. Refused before anything is written: a folder given twice or
  * two folders of one module, a cycle among them (ZN-M120), a dependency neither among them nor on the
  * module path (ZN-M121). `--rename` and `--retire` name one module's keys, so they take one folder.
+ *
+ * With a cache (`options.cache`, `stamp.ts`), a folder is reused instead of evaluated when its inputs are
+ * those of its last build (its folder, the tools, and the manifests and lockfiles of the modules it reads)
+ * and its files are what that build wrote, and every module of the run it reads is reused too; a module
+ * built in the run makes every module that reads it built as well. Reused modules are ordered by their
+ * last build's depends and reported like built ones (`BuildResult.reused`).
  */
 export async function buildMany(options: BuildManyOptions): Promise<BuildResult[]> {
   const decisions = options.decisions ?? { renames: new Map(), retires: new Set() };
@@ -332,24 +387,73 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
   const twice = dirs.find((d, i) => dirs.indexOf(d) !== i);
   if (twice !== undefined) throw new DefinitionError(`the module folder ${twice} is given twice`, "give each module folder once", CODES.buildOrder);
   const limits = buildLimits(options.definitionLimits);
-  const bounds = options.parser === undefined ? {} : { parser: options.parser };
-  const reports = await reportsOf(dirs, limits, bounds);
+  const bounds: ReportBounds = {
+    ...(options.parser === undefined ? {} : { parser: options.parser }),
+    sandboxes: wholeSetting(SANDBOXES, options.sandboxes),
+    batchBytes: wholeSetting(CHECK_BATCH_BYTES, options.checkBatchBytes),
+    batchFolders: wholeSetting(CHECK_BATCH_FOLDERS, options.checkBatchFolders),
+  };
+  // One warning per build: a cache that cannot be used fails the same way for every module.
+  let warned = false;
+  const warn = (warning: BuildWarning): void => {
+    if (!warned) options.onWarning?.(warning);
+    warned = true;
+  };
+  const cache = options.cache;
+  // --rename and --retire decide what a build alone cannot: such a build is never reused, nor recorded.
+  const tools = cache === undefined || decided ? undefined : toolsHash(limits, options.parser);
+  const modulePathOf = (dir: string): readonly string[] => options.modulePath ?? defaultModulePath(dir);
+  const stamps = dirs.map((dir) => (cache === undefined || tools === undefined ? undefined : readStamp(cache, dir, warn)));
+  const candidates = dirs.map((dir, i) => (tools === undefined || options.rebuild === true ? undefined : candidateOf(dir, stamps[i], tools)));
+  // Which folders can be reused, guessed from the names their stamps give (a folder whose sources
+  // changed most likely keeps its module's name), so that, as a rule, one evaluation covers every
+  // folder that needs one; confirmed below with the names the evaluations report.
+  const hinted: Given = new Map(stamps.flatMap((stamp, i) => (stamp === undefined ? [] : [[stamp.name, dirs[i] ?? ""] as const])));
+  let reused = reusable(dirs, candidates, hinted, modulePathOf);
+  const reports = new Map<number, Reported>();
+  const templates = new Map<number, Template>();
+  const evaluate = async (indexes: readonly number[]): Promise<void> => {
+    if (indexes.length === 0) return;
+    const got = await reportsOf(
+      indexes.map((i) => dirs[i] ?? ""),
+      limits,
+      bounds,
+    );
+    got.forEach((reported, k) => reports.set(indexes[k] ?? -1, reported));
+    for (const [k, reported] of got.entries()) templates.set(indexes[k] ?? -1, readTemplate(reported.template));
+  };
   try {
-    const pending = dirs.map((dir, i): Pending => {
-      const reported = reports[i];
-      if (reported === undefined) throw new DefinitionError(`evaluating ${dir} reported nothing`, undefined, CODES.evaluation);
-      return { dir, modulePath: options.modulePath ?? defaultModulePath(dir), reported, template: readTemplate(reported.template) };
+    await evaluate(dirs.flatMap((_, i) => (reused.has(i) ? [] : [i])));
+    const given: Given = new Map(dirs.map((dir, i) => [templates.get(i)?.name ?? candidates[i]?.stamp.name ?? "", dir]));
+    // The guess, checked with the real names: a folder no longer reusable is evaluated now.
+    const confirmed = reusable(
+      dirs,
+      candidates.map((c, i) => (reused.has(i) ? c : undefined)),
+      given,
+      modulePathOf,
+    );
+    await evaluate([...reused].filter((i) => !confirmed.has(i)));
+    reused = confirmed;
+    const nodes = dirs.map((dir, i): Node => {
+      const candidate = candidates[i];
+      const modulePath = modulePathOf(dir);
+      if (reused.has(i) && candidate !== undefined) return { kind: "reused", dir, modulePath, name: candidate.stamp.name, depends: candidate.stamp.depends, candidate };
+      const reported = reports.get(i);
+      const template = templates.get(i);
+      if (reported === undefined || template === undefined) throw new DefinitionError(`evaluating ${dir} reported nothing`, undefined, CODES.evaluation);
+      const tree = tools === undefined ? undefined : treeHash(reported.copy);
+      return { kind: "built", dir, modulePath, name: template.name, depends: template.depends, reported, template, own: tools === undefined || tree === undefined ? undefined : ownHash(tools, tree) };
     });
-    const given: Given = new Map(pending.map((p) => [p.template.name, p.dir]));
     const results: BuildResult[] = [];
-    for (const next of buildOrder(pending)) {
-      const result = finish(next, decisions, options.frozen === true, given);
+    for (const next of buildOrder(nodes)) {
+      const result = next.kind === "reused" ? reuse(next, given) : finishAndStamp(next, { decisions, frozen: options.frozen === true, given, cache, decided, warn });
       options.onBuilt?.(result);
       results.push(result);
     }
+    if (cache !== undefined) pruneStamps(cache, warn);
     return results;
   } finally {
-    for (const reported of reports) removeCopy(reported.copy);
+    for (const reported of reports.values()) removeCopy(reported.copy);
   }
 }
 
@@ -358,40 +462,40 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
  * walk of each module's `depends` in declared order. Refuses two folders of one module and a cycle
  * (ZN-M120, naming the cycle), and a dependency neither among them nor on the module path (ZN-M121).
  */
-function buildOrder(pending: readonly Pending[]): Pending[] {
-  const byName = new Map<string, Pending>();
+function buildOrder<T extends Ordered>(pending: readonly T[]): T[] {
+  const byName = new Map<string, T>();
   for (const p of pending) {
-    const other = byName.get(p.template.name);
+    const other = byName.get(p.name);
     if (other !== undefined) {
-      throw new DefinitionError(`${other.dir} and ${p.dir} are both module ${p.template.name}`, "give one folder of each module", CODES.buildOrder);
+      throw new DefinitionError(`${other.dir} and ${p.dir} are both module ${p.name}`, "give one folder of each module", CODES.buildOrder);
     }
-    byName.set(p.template.name, p);
+    byName.set(p.name, p);
   }
   for (const p of pending) {
-    for (const name of p.template.depends) {
+    for (const name of p.depends) {
       if (byName.has(name) || onModulePath(p.dir, name, p.modulePath)) continue;
       const folders = [...new Set(p.modulePath.map((f) => resolve(p.dir, f)))];
       throw new DefinitionError(
-        `module ${p.template.name} depends on ${name}, which is neither among the folders being built nor built on the module path (looked for ${name}/dist/manifest.json and ${name}/schema.lock.json in ${folders.join(", ")})`,
-        `build ${name} in the same run (zn-build <${name}-dir> <${p.template.name}-dir>), or name the folder that holds it with --module-path`,
+        `module ${p.name} depends on ${name}, which is neither among the folders being built nor built on the module path (looked for ${name}/dist/manifest.json and ${name}/schema.lock.json in ${folders.join(", ")})`,
+        `build ${name} in the same run (zn-build <${name}-dir> <${p.name}-dir>), or name the folder that holds it with --module-path`,
         CODES.dependencyMissing,
       );
     }
   }
-  const order: Pending[] = [];
+  const order: T[] = [];
   const done = new Set<string>();
   // The path of the walk, in order for the message and as a set for the test.
   const walking: string[] = [];
   const onWalk = new Set<string>();
-  const visit = (p: Pending): void => {
-    const name = p.template.name;
+  const visit = (p: T): void => {
+    const name = p.name;
     if (done.has(name)) return;
     if (onWalk.has(name)) {
       throw new DefinitionError(`the modules being built depend on each other in a cycle: ${[...walking.slice(walking.indexOf(name)), name].join(" -> ")}`, "remove one of these depends", CODES.buildOrder);
     }
     walking.push(name);
     onWalk.add(name);
-    for (const dep of p.template.depends) {
+    for (const dep of p.depends) {
       const next = byName.get(dep);
       if (next !== undefined) visit(next);
     }
@@ -420,4 +524,190 @@ function copiesOf(name: string, file: string, folders: readonly string[], given:
   const own = given.get(name);
   const candidates = [...(own === undefined ? [] : [join(own, file)]), ...folders.map((f) => join(f, name, file))];
   return [...new Set(candidates.filter((p) => existsSync(p)).map((p) => realpathSync(p)))];
+}
+
+// ── The build cache: reuse a module whose inputs are those of its last build (`stamp.ts`) ──
+
+/** What `buildOrder` needs of a folder. */
+interface Ordered {
+  readonly dir: string;
+  readonly modulePath: readonly string[];
+  readonly name: string;
+  readonly depends: readonly string[];
+}
+
+/** A folder of the run whose stamp names its inputs as they are now, and whose files are what that build wrote. */
+interface Candidate {
+  readonly stamp: Stamp;
+  readonly manifestText: string;
+  readonly lockText: string;
+}
+
+/** A folder evaluated in this run, with the hash of the tools and its private copy (`ownHash`) when a cache is used. */
+type Built = Pending & Ordered & { readonly kind: "built"; readonly own: string | undefined };
+type Reused = Ordered & { readonly kind: "reused"; readonly candidate: Candidate };
+type Node = Built | Reused;
+
+/**
+ * `dir` as a {@link Candidate}: its stamp's tools and folder hash are those of now, and `dist/manifest.json`,
+ * `dist/logic.js` (or its absence) and `schema.lock.json` hash as that build wrote them; else `undefined`.
+ */
+function candidateOf(dir: string, stamp: Stamp | undefined, tools: string): Candidate | undefined {
+  if (stamp === undefined) return undefined;
+  const tree = treeHash(dir);
+  if (tree === undefined || ownHash(tools, tree) !== stamp.own) return undefined;
+  try {
+    const manifest = readFileSync(join(dir, "dist", "manifest.json"));
+    const lock = readFileSync(join(dir, "schema.lock.json"));
+    const logicPath = join(dir, LOGIC_FILE);
+    const logic = stamp.outputs.logic === null ? !existsSync(logicPath) : sha256Hex(readFileSync(logicPath)) === stamp.outputs.logic;
+    if (!logic || sha256Hex(manifest) !== stamp.outputs.manifest || sha256Hex(lock) !== stamp.outputs.lock) return undefined;
+    const utf8 = new TextDecoder("utf-8", { fatal: true });
+    return { stamp, manifestText: utf8.decode(manifest), lockText: utf8.decode(lock) };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The indexes of `candidates` that are reused: the dependency files each reads hash as at its last build
+ * (`depsHash`, with `given` naming the folders of the run), none of them lies in a folder that is built,
+ * and no module it reads is built in the run; a module dropped makes every one that reads it dropped too.
+ */
+function reusable(dirs: readonly string[], candidates: readonly (Candidate | undefined)[], given: Given, modulePathOf: (dir: string) => readonly string[]): Set<number> {
+  const kept = new Set<number>();
+  const paths = new Map<number, readonly string[]>();
+  candidates.forEach((candidate, i) => {
+    const dir = dirs[i];
+    if (candidate === undefined || dir === undefined) return;
+    const deps = depsHash(dir, candidate.stamp.reads, modulePathOf(dir), given);
+    if (deps?.hash !== candidate.stamp.deps) return;
+    kept.add(i);
+    paths.set(i, deps.paths);
+  });
+  for (let changed = true; changed; ) {
+    changed = false;
+    const built = new Set(dirs.filter((_, i) => !kept.has(i)));
+    const names = new Set([...given].filter(([, dir]) => built.has(dir)).map(([name]) => name));
+    for (const i of kept) {
+      const reads = candidates[i]?.stamp.reads ?? [];
+      const inBuilt = (paths.get(i) ?? []).some((path) => [...built].some((dir) => path.startsWith(`${dir}${sep}`)));
+      if (inBuilt || reads.some((name) => names.has(name))) {
+        kept.delete(i);
+        changed = true;
+      }
+    }
+  }
+  return kept;
+}
+
+/**
+ * SHA-256 of the dependency files a build of `dir` reads: for each module of `reads` in name order,
+ * every copy of its `dist/manifest.json` and `schema.lock.json` the build finds (`copiesOf`: its folder
+ * in the run first, then the module path), in that order, with their real paths; `undefined` when one
+ * cannot be read.
+ */
+function depsHash(dir: string, reads: readonly string[], modulePath: readonly string[], given: Given): { readonly hash: string; readonly paths: readonly string[] } | undefined {
+  const folders = [...new Set(modulePath.map((p) => resolve(dir, p)))];
+  const parts: string[] = [];
+  const paths: string[] = [];
+  try {
+    for (const name of [...new Set(reads)].sort()) {
+      for (const file of [join("dist", "manifest.json"), "schema.lock.json"]) {
+        const copies = copiesOf(name, file, folders, given);
+        parts.push(`${name}\0${file}\0${String(copies.length)}`);
+        for (const copy of copies) {
+          paths.push(copy);
+          parts.push(sha256Hex(readFileSync(copy)));
+        }
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return { hash: sha256Hex(parts.join("\n")), paths };
+}
+
+/** Every module whose files a build of `template` reads: its depends, the owners of the models it extends, the owners its lockfile's extensions name. */
+function readsOf(template: Template, lock: Lockfile): string[] {
+  const names = new Set<string>(template.depends);
+  for (const ext of template.extensions) names.add(ext.target.slice(0, ext.target.indexOf(":")));
+  for (const ext of lock.extensions) names.add(ext.module);
+  return [...names].sort();
+}
+
+/** What {@link finishAndStamp} needs besides the folder. */
+interface Run {
+  readonly decisions: Decisions;
+  readonly frozen: boolean;
+  readonly given: Given;
+  readonly cache: string | undefined;
+  readonly decided: boolean;
+  readonly warn: (warning: BuildWarning) => void;
+}
+
+/**
+ * {@link finish}, then its stamp: written when the build changed no lockfile and took no decision, so a
+ * stamp only ever names a build that a second build of the same inputs repeats exactly; removed
+ * otherwise. The dependency files are hashed before the build reads them, so a change while it runs
+ * leaves a stamp that misses.
+ */
+function finishAndStamp(node: Built, run: Run): BuildResult {
+  const { cache, warn } = run;
+  let before: { readonly reads: readonly string[]; readonly deps: string } | undefined;
+  if (cache !== undefined && !run.decided && node.own !== undefined) {
+    const lockPath = join(node.dir, "schema.lock.json");
+    try {
+      const reads = readsOf(node.template, existsSync(lockPath) ? parseLock(readFileSync(lockPath, "utf8"), lockPath) : EMPTY_LOCK);
+      const deps = depsHash(node.dir, reads, node.modulePath, run.given);
+      if (deps !== undefined) before = { reads, deps: deps.hash };
+    } catch {
+      // A lockfile that does not read: the build refuses it with the reason.
+    }
+  }
+  const finished = finish(node, run.decisions, run.frozen, run.given);
+  if (cache === undefined) return finished.result;
+  const { result } = finished;
+  if (before === undefined || node.own === undefined || result.lockChanged) {
+    removeStamp(cache, node.dir, warn);
+    return result;
+  }
+  const stamp: Stamp = {
+    format: STAMP_FORMAT,
+    dir: node.dir,
+    own: node.own,
+    deps: before.deps,
+    name: node.name,
+    depends: [...node.depends],
+    reads: [...before.reads],
+    readManifests: finished.readManifests,
+    outputs: { manifest: sha256Hex(finished.manifestText), logic: finished.logicText === undefined ? null : sha256Hex(finished.logicText), lock: sha256Hex(finished.lockText) },
+    notes: [...result.notes],
+    warnings: [...result.warnings],
+  };
+  writeStamp(cache, stamp, warn);
+  return result;
+}
+
+/**
+ * The result of a reused module, from the files its last build wrote and what it reported. The one check
+ * that depends on which folders are built together runs again: a dependency built in this run must
+ * equal its copies on the module path (ZN-M120), when the last build read the dependencies' manifests.
+ */
+function reuse(node: Reused, given: Given): BuildResult {
+  const { dir, modulePath, candidate } = node;
+  const { stamp } = candidate;
+  if (stamp.readManifests) dependencyManifests(dir, stamp.depends, modulePath, given);
+  const lockPath = join(dir, "schema.lock.json");
+  return {
+    manifest: JSON.parse(candidate.manifestText) as ManifestJson,
+    lock: parseLock(candidate.lockText, lockPath),
+    notes: stamp.notes,
+    warnings: stamp.warnings,
+    manifestPath: join(dir, "dist", "manifest.json"),
+    lockPath,
+    lockChanged: false,
+    logicPath: stamp.outputs.logic === null ? undefined : join(dir, LOGIC_FILE),
+    reused: true,
+  };
 }

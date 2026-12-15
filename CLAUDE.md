@@ -267,7 +267,14 @@ pnpm build:modules [--frozen]                    rebuild every module in modules
                                                  no diff allowed); zn-build (and zn build) env:
                                                  ZN_BUILD_DEFINITION_DEPTH 64 (max 1000),
                                                  ZN_BUILD_DEFINITION_NODES 100000 (limits on each
-                                                 definition, ZN-M036)
+                                                 definition, ZN-M036); zn-build only: ZN_BUILD_SANDBOXES
+                                                 (processors, at most 8; 1..64),
+                                                 ZN_BUILD_CHECK_BATCH_FOLDERS 16 (1..64),
+                                                 ZN_BUILD_CHECK_BATCH_BYTES 33554432
+                                                 (1..268435456), ZN_BUILD_CACHE
+                                                 (~/.cache/znova/zn-build, off, or an
+                                                 absolute path; ZN-M122); --rebuild
+                                                 ignores the cache
 cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL,
                                                  ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH,
                                                  ZN_ACROSS_ROLE zn_across (the NOLOGIN owner of

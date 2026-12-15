@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { CODES, DefinitionError } from "./errors.ts";
 
 /** Folders that are never definitions: dependencies and build output. */
-const SKIPPED = new Set(["node_modules", "dist", ".git"]);
+export const SKIPPED = new Set(["node_modules", "dist", ".git"]);
 /** Definitions are text; anything near this size is a mistake or an attack. */
 export const COPY_LIMIT_BYTES = 32 * 1024 * 1024;
 
