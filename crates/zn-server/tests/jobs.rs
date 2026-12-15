@@ -387,9 +387,10 @@ fn a_caller_carrying_job_runs_as_its_reloaded_user_and_an_inactive_one_is_buried
 }
 
 /// Rule 17: reloading a caller-carrying job's user (`Principals::load`, the sign-in path's reader)
-/// adds this to the job's own statements: the user row, its companies and its roles sent together.
+/// adds this to the job's own statements: the user row, its companies and its roles in one
+/// statement (SV-2; three sent together before).
 const RELOAD: Budget = Budget {
-    statements: 3,
+    statements: 1,
     round_trips: 1,
 };
 

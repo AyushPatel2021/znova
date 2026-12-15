@@ -495,6 +495,10 @@ async fn route_span(req: Request, next: Next) -> Response {
 pub struct NoUsers;
 
 impl PrincipalSource for NoUsers {
+    type Grants = ();
+
+    fn grants(&self, _: &Principal) -> Self::Grants {}
+
     fn load(
         &self,
         _db: &Db,

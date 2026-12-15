@@ -17,7 +17,8 @@ pub(crate) use failure::{
     Failure, NetworkFailures, Throttle, locked, network_failures, record_failure,
 };
 pub(crate) use session::{
-    NewSession, Session, end_session, session_by_token, start_session, touch_session,
+    NewSession, Session, end_session, session_by_token, session_row, session_select, session_user,
+    start_session, touch_session,
 };
 pub use sweep::{SWEEP_PAGE, Swept, sweep};
 

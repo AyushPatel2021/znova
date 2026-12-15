@@ -8,6 +8,19 @@
 //! sessions revoked) or the record API writes the principal or role model ([`Cache::forget_tenant`]).
 //! Another process changing the same rows is bounded by `ttl`.
 //!
+//! **Shared, built once** (SV-3). An entry holds the principal and what its source derived from it
+//! (the server: the expanded role set, [`crate::PrincipalSource::Grants`]) behind shared pointers
+//! ([`Signed`]): a hit clones two reference counts under the shard lock, never the principal.
+//!
+//! **One refresh per token** (SV-2). A lookup that cannot be served joins the token's flight: the
+//! first request runs the refresh (a touch when only that is due, else the joined read; the two
+//! kinds fly apart, so a request whose entry expired never takes a touch's answer), every
+//! request that joins meanwhile gets its outcome, and whoever lands it drops the flight in the same
+//! lock as its put, so a later request finds the entry, or a new flight. A forget drops the flights
+//! it covers (the token's, or all of the tenant's) with the entries, so a request that arrives
+//! after a forget never takes the answer of a read that began before it. A refresh whose requests
+//! all went away leaves its flight to the next request, and the last one out removes it.
+//!
 //! **Shards.** Entries live in one shard per tenant, each behind its own lock: a forget, a prune or
 //! an eviction of one tenant never holds up another tenant's reads (audit2 C1). `forget_tenant`
 //! empties one shard (the entries are freed after its lock is released), `forget_user` scans one.
@@ -45,6 +58,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use zn_sql::query::TenantId;
 
 use crate::Principal;
+use crate::error::AuthError;
 use crate::store::Session;
 use crate::time::Micros;
 
@@ -57,18 +71,26 @@ pub(crate) const PRUNE_EVERY: Micros = 1_000_000;
 pub(crate) const RECLAIM_AFTER: Micros = 60_000_000;
 
 /// The bytes an entry costs besides its variable parts: the key's shared allocation header, the
-/// entry in the map by token, its key in the order by use, and the slots of both.
-const ENTRY_OVERHEAD: usize =
-    size_of::<(Arc<str>, Entry)>() + size_of::<(u64, Arc<str>)>() + 2 * size_of::<usize>() + 32;
+/// entry in the map by token, its key in the order by use, the slots of both, and the shared
+/// principal and grants with their reference counts.
+const fn overhead<G>() -> usize {
+    size_of::<(Arc<str>, Entry<G>)>()
+        + size_of::<(u64, Arc<str>)>()
+        + 2 * size_of::<usize>()
+        + 32
+        + size_of::<Principal>()
+        + size_of::<G>()
+        + 4 * size_of::<usize>()
+}
 
 /// The bytes an entry for `token_sha256` and `principal` is counted as.
-pub(crate) fn entry_bytes(token_sha256: &str, principal: &Principal) -> usize {
+pub(crate) fn entry_bytes<G>(token_sha256: &str, principal: &Principal) -> usize {
     let roles: usize = principal
         .roles
         .iter()
         .map(|r| size_of::<String>().saturating_add(r.len()))
         .sum();
-    ENTRY_OVERHEAD
+    overhead::<G>()
         .saturating_add(token_sha256.len())
         .saturating_add(principal.companies.len().saturating_mul(size_of::<i64>()))
         .saturating_add(roles)
@@ -101,8 +123,14 @@ pub struct CacheStats {
     pub shards: usize,
     /// Requests answered from memory.
     pub hits: u64,
-    /// Requests that read the database (absent, expired or due a touch).
+    /// Requests not answered from memory (absent, expired or due a touch).
     pub misses: u64,
+    /// Joined reads of a session and its principal that misses ran.
+    pub refreshes: u64,
+    /// Touches that misses ran instead, for a cached session due one; the principal is kept.
+    pub touches: u64,
+    /// Misses answered by another request's refresh or touch of the same token.
+    pub shared: u64,
     /// Entries stored.
     pub stored: u64,
     /// Puts discarded because their tenant forgot something after the read began.
@@ -113,8 +141,59 @@ pub struct CacheStats {
     pub evicted: u64,
 }
 
-struct Entry {
-    principal: Principal,
+/// A session's principal and its source's grants, shared by every request of the session: a clone
+/// is two reference counts.
+pub struct Signed<G> {
+    pub principal: Arc<Principal>,
+    pub grants: Arc<G>,
+}
+
+impl<G> Signed<G> {
+    pub(crate) fn new(principal: Principal, grants: G) -> Self {
+        Self {
+            principal: Arc::new(principal),
+            grants: Arc::new(grants),
+        }
+    }
+}
+
+impl<G> Clone for Signed<G> {
+    fn clone(&self) -> Self {
+        Self {
+            principal: Arc::clone(&self.principal),
+            grants: Arc::clone(&self.grants),
+        }
+    }
+}
+
+impl<G> std::fmt::Debug for Signed<G> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Signed")
+            .field("principal", &self.principal)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The outcome of one refresh, shared by every request that joined it.
+pub(crate) type Outcome<G> = Result<Signed<G>, AuthError>;
+
+/// One token's refresh in flight.
+pub(crate) type Flight<G> = tokio::sync::OnceCell<Outcome<G>>;
+
+/// What a lookup found.
+pub(crate) enum Look<G> {
+    /// Served from memory.
+    Hit(Signed<G>),
+    /// Not served from memory: the request joins the token's refresh. `due` holds the cached
+    /// session and principal when only a touch is due.
+    Refresh {
+        due: Option<(Session, Signed<G>)>,
+        flight: Joined<G>,
+    },
+}
+
+struct Entry<G> {
+    signed: Signed<G>,
     session: Session,
     /// Served while `now` is before this.
     until: Micros,
@@ -124,10 +203,9 @@ struct Entry {
     used: u64,
 }
 
-#[derive(Default)]
-struct Shard {
+struct Shard<G> {
     /// By token hash.
-    entries: HashMap<Arc<str>, Entry>,
+    entries: HashMap<Arc<str>, Entry<G>>,
     /// The same keys by [`Entry::used`]: the first is the least recently used.
     by_use: BTreeMap<u64, Arc<str>>,
     bytes: usize,
@@ -136,10 +214,42 @@ struct Shard {
     /// When that forget happened.
     forgotten_at: Micros,
     tick: u64,
+    /// The joined reads in flight, by token hash.
+    flights: HashMap<Arc<str>, Arc<Flight<G>>>,
+    /// The touches in flight, by token hash: apart from the reads, so a request that found its
+    /// entry expired never takes a touch's answer (the cached principal).
+    touches: HashMap<Arc<str>, Arc<Flight<G>>>,
 }
 
-impl Shard {
-    fn take(&mut self, key: &str) -> Option<Entry> {
+impl<G> Shard<G> {
+    fn new(forgotten: u64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            by_use: BTreeMap::new(),
+            bytes: 0,
+            forgotten,
+            forgotten_at: 0,
+            tick: 0,
+            flights: HashMap::new(),
+            touches: HashMap::new(),
+        }
+    }
+
+    /// The flights of one kind: touches, or joined reads.
+    fn flights(&mut self, touch: bool) -> &mut HashMap<Arc<str>, Arc<Flight<G>>> {
+        if touch {
+            &mut self.touches
+        } else {
+            &mut self.flights
+        }
+    }
+
+    /// Whether no flight of either kind is in the shard.
+    fn grounded(&self) -> bool {
+        self.flights.is_empty() && self.touches.is_empty()
+    }
+
+    fn take(&mut self, key: &str) -> Option<Entry<G>> {
         let e = self.entries.remove(key)?;
         self.by_use.remove(&e.used);
         self.bytes = self.bytes.saturating_sub(e.bytes);
@@ -169,7 +279,7 @@ impl Shard {
     }
 
     /// Stores `entry` under `key`, which must not be held, as used now.
-    fn insert(&mut self, key: &str, mut entry: Entry) {
+    fn insert(&mut self, key: &str, mut entry: Entry<G>) {
         let tick = self.next_tick();
         entry.used = tick;
         let key: Arc<str> = Arc::from(key);
@@ -179,7 +289,7 @@ impl Shard {
     }
 
     /// Keeps the entries `keep` accepts; answers how many entries and bytes went.
-    fn retain(&mut self, mut keep: impl FnMut(&Entry) -> bool) -> (usize, usize) {
+    fn retain(&mut self, mut keep: impl FnMut(&Entry<G>) -> bool) -> (usize, usize) {
         let before = (self.entries.len(), self.bytes);
         let by_use = &mut self.by_use;
         self.entries.retain(|_, e| {
@@ -205,17 +315,20 @@ struct Counters {
     discarded: AtomicU64,
     refused: AtomicU64,
     evicted: AtomicU64,
+    refreshes: AtomicU64,
+    touches: AtomicU64,
+    shared: AtomicU64,
 }
 
 fn bump(n: &AtomicU64) {
     n.fetch_add(1, Ordering::Relaxed);
 }
 
-type ShardRef = Arc<Mutex<Shard>>;
+type ShardRef<G> = Arc<Mutex<Shard<G>>>;
 
-pub(crate) struct Cache {
+pub(crate) struct Cache<G> {
     bounds: Bounds,
-    shards: RwLock<HashMap<i64, ShardRef>>,
+    shards: RwLock<HashMap<i64, ShardRef<G>>>,
     /// Moves on every forget of a live session, in any tenant.
     clock: AtomicU64,
     /// The highest `forgotten` of a removed shard: a new shard starts there.
@@ -232,7 +345,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Cache {
+impl<G> Cache<G> {
     pub(crate) fn new(bounds: Bounds) -> Self {
         Self {
             bounds,
@@ -246,13 +359,13 @@ impl Cache {
         }
     }
 
-    fn shard(&self, tenant: TenantId) -> Option<ShardRef> {
+    fn shard(&self, tenant: TenantId) -> Option<ShardRef<G>> {
         let shards = self.shards.read().unwrap_or_else(PoisonError::into_inner);
         shards.get(&tenant.0).cloned()
     }
 
     /// The tenant's shard, made if missing; a new shard refuses the puts a removed one would have.
-    fn shard_or_new(&self, tenant: TenantId) -> ShardRef {
+    fn shard_or_new(&self, tenant: TenantId) -> ShardRef<G> {
         if let Some(s) = self.shard(tenant) {
             return s;
         }
@@ -260,10 +373,9 @@ impl Cache {
         shards
             .entry(tenant.0)
             .or_insert_with(|| {
-                Arc::new(Mutex::new(Shard {
-                    forgotten: self.reclaimed.load(Ordering::SeqCst),
-                    ..Shard::default()
-                }))
+                Arc::new(Mutex::new(Shard::new(
+                    self.reclaimed.load(Ordering::SeqCst),
+                )))
             })
             .clone()
     }
@@ -300,48 +412,64 @@ impl Cache {
     }
 
     /// Stamps a shard with a new clock value: puts that began before now are refused.
-    fn stamp(&self, shard: &mut Shard, now: Micros) {
+    fn stamp(&self, shard: &mut Shard<G>, now: Micros) {
         shard.forgotten = self.clock.fetch_add(1, Ordering::SeqCst) + 1;
         shard.forgotten_at = now;
     }
 
-    /// The cached session and principal of `token_sha256`, while still served at `now` and its
-    /// session was seen less than `touch_every` ago (a session due a touch is read again, its entry
-    /// left for the put that follows).
-    pub(crate) fn get(
+    /// The cached principal of `token_sha256` while still served at `now` and its session was seen
+    /// less than `touch_every` ago; else the token's refresh to join, with the cached session and
+    /// principal when only a touch is due (an expired entry goes).
+    pub(crate) fn look(
         &self,
         tenant: TenantId,
         token_sha256: &str,
         now: Micros,
         touch_every: Micros,
-    ) -> Option<(Session, Principal)> {
-        let found = self.shard(tenant).and_then(|shard| {
-            let mut s = lock(&shard);
-            let tick = s.next_tick();
-            match s.entries.get(token_sha256) {
-                Some(e) if now < e.until => {
-                    if now.saturating_sub(e.session.last_seen) >= touch_every {
-                        return None;
-                    }
-                    let found = (e.session, e.principal.clone());
+    ) -> Look<G> {
+        let shard = self.shard_or_new(tenant);
+        let mut s = lock(&shard);
+        let tick = s.next_tick();
+        let mut due = None;
+        match s.entries.get(token_sha256) {
+            Some(e) if now < e.until => {
+                if now.saturating_sub(e.session.last_seen) < touch_every {
+                    let hit = e.signed.clone();
                     s.used(token_sha256, tick);
-                    Some(found)
+                    drop(s);
+                    bump(&self.counters.hits);
+                    return Look::Hit(hit);
                 }
-                Some(_) => {
-                    if let Some(e) = s.take(token_sha256) {
-                        self.release(1, e.bytes);
-                    }
-                    None
-                }
-                None => None,
+                due = Some((e.session, e.signed.clone()));
             }
-        });
-        bump(if found.is_some() {
-            &self.counters.hits
+            Some(_) => {
+                if let Some(e) = s.take(token_sha256) {
+                    self.release(1, e.bytes);
+                }
+            }
+            None => {}
+        }
+        let touch = due.is_some();
+        let map = s.flights(touch);
+        let (key, flight) = if let Some((k, f)) = map.get_key_value(token_sha256) {
+            (Arc::clone(k), Arc::clone(f))
         } else {
-            &self.counters.misses
-        });
-        found
+            let key: Arc<str> = Arc::from(token_sha256);
+            let flight = Arc::new(Flight::new());
+            map.insert(Arc::clone(&key), Arc::clone(&flight));
+            (key, flight)
+        };
+        drop(s);
+        bump(&self.counters.misses);
+        Look::Refresh {
+            due,
+            flight: Joined {
+                shard,
+                key,
+                touch,
+                flight: Some(flight),
+            },
+        }
     }
 
     /// The generation to hand to [`Cache::put`]; take it before reading the database.
@@ -355,14 +483,14 @@ impl Cache {
         &self,
         tenant: TenantId,
         token_sha256: &str,
-        (session, principal): (Session, Principal),
+        (session, signed): (Session, Signed<G>),
         generation: u64,
         now: Micros,
     ) {
         if self.bounds.ttl <= 0 {
             return;
         }
-        let size = entry_bytes(token_sha256, &principal);
+        let size = entry_bytes::<G>(token_sha256, &signed.principal);
         if size > self.bounds.tenant_bytes || size > self.bounds.bytes {
             bump(&self.counters.refused);
             return;
@@ -402,7 +530,7 @@ impl Cache {
         s.insert(
             token_sha256,
             Entry {
-                principal,
+                signed,
                 session,
                 until: now.saturating_add(self.bounds.ttl).min(session.expires_at),
                 bytes: size,
@@ -424,7 +552,7 @@ impl Cache {
             }
             *at = Some(now);
         }
-        let all: Vec<(i64, ShardRef)> = {
+        let all: Vec<(i64, ShardRef<G>)> = {
             let shards = self.shards.read().unwrap_or_else(PoisonError::into_inner);
             shards.iter().map(|(t, s)| (*t, s.clone())).collect()
         };
@@ -433,7 +561,10 @@ impl Cache {
             let mut s = lock(&shard);
             let (entries, bytes) = s.retain(|e| now < e.until);
             self.release(entries, bytes);
-            if s.entries.is_empty() && now.saturating_sub(s.forgotten_at) >= RECLAIM_AFTER {
+            if s.entries.is_empty()
+                && s.grounded()
+                && now.saturating_sub(s.forgotten_at) >= RECLAIM_AFTER
+            {
                 empty.push(tenant);
             }
         }
@@ -452,7 +583,10 @@ impl Cache {
                 continue;
             }
             let s = lock(shard);
-            if !s.entries.is_empty() || now.saturating_sub(s.forgotten_at) < RECLAIM_AFTER {
+            if !s.entries.is_empty()
+                || !s.grounded()
+                || now.saturating_sub(s.forgotten_at) < RECLAIM_AFTER
+            {
                 continue;
             }
             self.reclaimed.fetch_max(s.forgotten, Ordering::SeqCst);
@@ -461,15 +595,21 @@ impl Cache {
         }
     }
 
-    /// Drops the entry of one session that ends (logout) and stamps its tenant, so a read racing
-    /// the end cannot store the session again.
+    /// Drops the entry and the flight of one session that ends (logout) and stamps its tenant, so
+    /// a read racing the end can neither store the session again nor answer a later request.
     pub(crate) fn forget_token(&self, tenant: TenantId, token_sha256: &str, now: Micros) {
         let shard = self.shard_or_new(tenant);
         let mut s = lock(&shard);
         if let Some(e) = s.take(token_sha256) {
             self.release(1, e.bytes);
         }
+        let flight = (
+            s.flights.remove(token_sha256),
+            s.touches.remove(token_sha256),
+        );
         self.stamp(&mut s, now);
+        drop(s);
+        drop(flight);
     }
 
     /// Drops the entry of a token the database refused (unknown, expired, an inactive principal),
@@ -484,13 +624,20 @@ impl Cache {
         }
     }
 
-    /// Drops every entry of `user` in `tenant`: a scan of that tenant's shard only.
+    /// Drops every entry of `user` in `tenant`, a scan of that tenant's shard only, and every
+    /// flight of the tenant (whose users are not known before their reads land).
     pub(crate) fn forget_user(&self, tenant: TenantId, user: i64, now: Micros) {
         let shard = self.shard_or_new(tenant);
         let mut s = lock(&shard);
         let (entries, bytes) = s.retain(|e| e.session.user != user);
         self.release(entries, bytes);
+        let flights = (
+            std::mem::take(&mut s.flights),
+            std::mem::take(&mut s.touches),
+        );
         self.stamp(&mut s, now);
+        drop(s);
+        drop(flights);
     }
 
     /// Drops every entry of `tenant`: its shard is emptied under its lock and the entries freed
@@ -501,10 +648,14 @@ impl Cache {
         let entries = std::mem::take(&mut s.entries);
         let by_use = std::mem::take(&mut s.by_use);
         let bytes = std::mem::take(&mut s.bytes);
+        let flights = (
+            std::mem::take(&mut s.flights),
+            std::mem::take(&mut s.touches),
+        );
         self.stamp(&mut s, now);
         drop(s);
         self.release(entries.len(), bytes);
-        drop((entries, by_use));
+        drop((entries, by_use, flights));
     }
 
     /// What the cache holds and did.
@@ -525,7 +676,114 @@ impl Cache {
             discarded: load(&c.discarded),
             refused: load(&c.refused),
             evicted: load(&c.evicted),
+            refreshes: load(&c.refreshes),
+            touches: load(&c.touches),
+            shared: load(&c.shared),
         }
+    }
+
+    // ── One refresh per token, and touches that keep the principal (SV-2) ──
+
+    /// Updates the cached session of `token_sha256` after a touch, unless its tenant forgot
+    /// something since `generation` was taken; the principal and the time it is served until stay
+    /// as they were read (the touch reads no principal).
+    pub(crate) fn touched(
+        &self,
+        tenant: TenantId,
+        token_sha256: &str,
+        session: Session,
+        generation: u64,
+    ) {
+        let Some(shard) = self.shard(tenant) else {
+            return;
+        };
+        let mut s = lock(&shard);
+        if s.forgotten > generation {
+            bump(&self.counters.discarded);
+            return;
+        }
+        if let Some(e) = s.entries.get_mut(token_sha256)
+            && e.session.id == session.id
+        {
+            e.session = session;
+            e.until = e.until.min(session.expires_at);
+        }
+    }
+
+    /// Ends `flight` for later requests: it leaves the map if it is still the token's.
+    pub(crate) fn land(&self, tenant: TenantId, token_sha256: &str, flight: &Arc<Flight<G>>) {
+        let Some(shard) = self.shard(tenant) else {
+            return;
+        };
+        let mut s = lock(&shard);
+        let mut gone = None;
+        for touch in [false, true] {
+            let map = s.flights(touch);
+            if map
+                .get(token_sha256)
+                .is_some_and(|f| Arc::ptr_eq(f, flight))
+            {
+                gone = map.remove(token_sha256);
+            }
+        }
+        drop(s);
+        drop(gone);
+    }
+
+    /// Counts a joined read, a touch, or a miss another request answered.
+    pub(crate) fn count(&self, ran: Ran) {
+        bump(match ran {
+            Ran::Refresh => &self.counters.refreshes,
+            Ran::Touch => &self.counters.touches,
+            Ran::Shared => &self.counters.shared,
+        });
+    }
+}
+
+/// What a miss did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ran {
+    Refresh,
+    Touch,
+    Shared,
+}
+
+/// One request's share of a token's flight. Dropping it (also when the request is cancelled
+/// mid-refresh) releases the share, and the last one out removes a flight still in the map, so a
+/// refresh nobody waits for any more never stays behind.
+pub(crate) struct Joined<G> {
+    shard: ShardRef<G>,
+    key: Arc<str>,
+    /// A touch's flight, not a joined read's.
+    touch: bool,
+    /// `None` only while dropping.
+    flight: Option<Arc<Flight<G>>>,
+}
+
+impl<G> Joined<G> {
+    /// The flight; set from [`Cache::look`] until drop.
+    pub(crate) fn flight(&self) -> Option<&Arc<Flight<G>>> {
+        self.flight.as_ref()
+    }
+}
+
+impl<G> Drop for Joined<G> {
+    fn drop(&mut self) {
+        // Handles are cloned only under the shard's lock (in `look`), so with the lock held the
+        // last one out sees the map's handle and its own alone.
+        let mut s = lock(&self.shard);
+        let Some(mine) = self.flight.take() else {
+            return;
+        };
+        let map = s.flights(self.touch);
+        let last = map
+            .get(&*self.key)
+            .is_some_and(|f| Arc::ptr_eq(f, &mine) && Arc::strong_count(f) == 2);
+        // Released under the lock, so a share dropping at the same time counts it gone.
+        drop(mine);
+        let gone = if last { map.remove(&*self.key) } else { None };
+        drop(s);
+        drop(gone);
     }
 }
 

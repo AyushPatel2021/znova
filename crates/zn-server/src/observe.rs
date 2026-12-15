@@ -516,7 +516,7 @@ pub async fn tenant(req: Request, next: Next) -> Response {
 
 /// Route middleware behind the auth layer: names the signed-in user, their company and tenant.
 pub async fn principal(req: Request, next: Next) -> Response {
-    if let Some(p) = req.extensions().get::<Principal>() {
+    if let Some(p) = req.extensions().get::<std::sync::Arc<Principal>>() {
         zn_obs::set_tenant(p.tenant.0);
         zn_obs::set_user(p.user);
         zn_obs::set_company(p.company);

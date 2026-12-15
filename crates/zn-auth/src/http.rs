@@ -1,7 +1,8 @@
 //! The HTTP face of [`Auth`]: the only module of this crate that uses axum types.
 //!
 //! The server's tenant layer runs first and puts a [`TenantId`] (and optionally a [`ClientIp`]) into
-//! the request extensions; this module reads them and puts a [`Principal`] there for the handlers.
+//! the request extensions; this module reads them and puts the session's shared [`Principal`]
+//! there for the handlers.
 //!
 //! - [`Auth::routes`]: `POST /login` (`{"login", "password"}` as JSON, sets the session cookie),
 //!   `POST /logout` (ends the session, clears the cookie, always `204`), `GET /me` (the principal,
@@ -22,6 +23,7 @@
 mod guard;
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -39,7 +41,7 @@ use zn_sql::query::TenantId;
 use crate::error::AuthError;
 use crate::service::Auth;
 use crate::token;
-use crate::{Principal, PrincipalSource};
+use crate::{Principal, PrincipalSource, Signed};
 
 pub use guard::cross_site;
 
@@ -67,7 +69,9 @@ impl<S: PrincipalSource> Auth<S> {
     }
 
     /// Wraps every route `router` has now (add routes first) with the Fetch Metadata check and
-    /// session authentication; handlers find the caller as an `Extension<Principal>`.
+    /// session authentication; handlers find the caller as an `Extension<Arc<Principal>>` and what
+    /// its source derived as an `Extension<Arc<S::Grants>>`, both shared with the cached session
+    /// (never a copy per request).
     pub fn protect(&self, router: Router) -> Router {
         router.layer(from_fn_with_state(self.clone(), protect::<S>))
     }
@@ -179,13 +183,15 @@ async fn protect<S: PrincipalSource>(
         let token = session_cookie(req.headers()).ok_or(AuthError::NotSignedIn)?;
         Ok((tenant, token.to_owned()))
     });
-    let principal = match prepared {
-        Ok((tenant, token)) => auth.authenticate(tenant, &token).await,
+    let signed = match prepared {
+        Ok((tenant, token)) => auth.signed(tenant, &token).await,
         Err(e) => Err(e),
     };
-    match principal {
-        Ok(p) => {
-            req.extensions_mut().insert(p);
+    match signed {
+        Ok(Signed { principal, grants }) => {
+            let extensions = req.extensions_mut();
+            extensions.insert(principal);
+            extensions.insert(grants);
             next.run(req).await
         }
         Err(e) => error_response(&e),
@@ -309,7 +315,7 @@ pub fn principal_json(p: &Principal, inline: usize) -> Value {
 }
 
 fn me(req: &Request, inline: usize) -> Response {
-    match req.extensions().get::<Principal>() {
+    match req.extensions().get::<Arc<Principal>>() {
         Some(p) => json_response(StatusCode::OK, &principal_json(p, inline)),
         None => error_response(&AuthError::NotSignedIn),
     }
