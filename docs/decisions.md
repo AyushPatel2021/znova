@@ -829,17 +829,50 @@ only wake a worker sooner.
     person sees it. A compensation of a caller call reloads that user when it runs (rev14d): if they
     were deactivated meanwhile, `ZN-J717` buries the job like any caller-carrying job, so the
     compensation never runs (a void is never sent and the money stays reserved at the provider). The
-    bury is not silent: for the call kinds it also ends the job's `zn_call` units `failed` with
-    `ZN-J717` and puts "<call label> could not run: <user> can no longer act" on each record's
-    timeline, in the bury's own transaction (2 statements more, on that path only), so a person sees
-    the record still waiting and acts. The hook is an addition to the effect-job contract, like
-    `Finish::Retry(floor)` (rev14e): a new `EffectHandler::buried(jobs, tx)` with a default that
-    does nothing, which the worker calls inside every transaction that buries effect jobs (`ZN-J717`,
-    `ZN-J707`, expired last attempts), once per effect kind with all the jobs of that kind it buried
-    and each one's code, before that transaction commits; the call kinds implement it with those 2
-    set-based statements whatever the number of jobs (no statement per job, rule 17), and a failure
-    in it rolls the bury back, to be tried again on the next visit like any failed bury. Tested: a buried
-    call job's units are `failed` with the bury's code and each record has its line. A compensation that
+    bury is not silent, and it never states an outcome it does not know (rev14g). For the call kinds
+    it ends `failed`, with the bury's code (`ZN-J717` here), only the job's units still `queued`,
+    which no run has sent, and puts "<call label> could not run: <user> can no longer act" (for
+    `ZN-J717`; "<call label> could not run" with the code otherwise) on each one's record timeline, so
+    a person sees the record still waiting and acts. A unit left `sending` (by an earlier attempt
+    whose record failed, or a perform the last attempt's hard deadline dropped) may already have
+    reached the receiver, so it never ends `failed`, which would invite a person to do the work
+    twice: it stays `sending` under its claim token, with the handler (section 2.3 "Effect jobs",
+    as after `ZN-J704`), for its `claim_until` and the unknown path (*Unknown outcome*). A buried job has no later claim to run
+    that path, so the hook also enqueues, only when such a unit exists, one job of the framework kind
+    `zn.call_settle` (plain, run as the framework, so neither `ZN-J717` nor `ZN-J707` can bury it; its
+    payload the buried job's id, its queue key derived from it, `ON CONFLICT DO NOTHING`), due at the
+    latest `claim_until` among those units. It ends every unit of that job still `sending` whose
+    `claim_until` has passed `unknown`, with the bury's code and the line "<call label> may have been
+    sent: check with the receiver before trying again", in one plain job's transaction (the update
+    with the timeline insert composed into it: 1 statement beyond the plain job's own). That is the
+    state *Unknown outcome* gives a `dedupe: "none"` unit, since no run of the job is left to send a
+    lookup or a resend, and the module's "try again" queues it again under the same receiver key. It
+    cannot race a record step: a call unit's `claim_until` is its job's lease end plus
+    `(RECORD_TRIES + 1)` visit bounds, the worker's own cut of a record step, and only a page that
+    still holds the lease moves it (*Pages*, fenced by the lease token), so once the job is buried no
+    run can still write a unit whose `claim_until` has passed. The hook is an addition to the
+    effect-job contract, like `Finish::Retry(floor)` (rev14e): a new `EffectHandler::buried(jobs, tx)`
+    with a default that does nothing, which the worker calls inside every transaction that buries
+    effect jobs (`ZN-J717`, `ZN-J707`, expired last attempts), once per effect kind with all the jobs
+    of that kind it buried and each one's code, before that transaction commits; the call kinds
+    implement it with 2 set-based statements whatever the number of jobs (no statement per job, rule
+    17): the update of the `queued` units with the settle jobs' enqueue composed in (a CTE), and the
+    timeline insert. Both are written so that no data can refuse them (rev14g): the update sets only
+    the state and a code of the registry's, the enqueue skips a key already taken, and the timeline
+    insert is an `INSERT ... SELECT` from the units the update ended, joined to the records that still
+    exist (a deleted record gets no line, never a foreign key error), each line holding the call id,
+    the code and the user id, rendered when read, never a text a length or check constraint could
+    refuse. A transient error in the hook (SQLSTATE classes 08, 40, 53 and 57, and `55P03`) rolls the
+    bury back, to be tried again on the next visit like any failed bury. Any other SQLSTATE is a
+    framework bug and never blocks the bury: the worker rolls back, buries the same jobs again
+    without the hook in a fresh transaction, and logs `ZN-J724` with the kind, the SQLSTATE and the
+    jobs' ids (counted per kind for rule 20); their units keep their states. Tests: an expired last
+    attempt with one `sending` unit and one `queued` unit ends the `queued` one `failed` with its line
+    and leaves the `sending` one `sending`; the settle job, run once its `claim_until` passed, ends it
+    `unknown` with its line, and the receiver stub counts no request more; a buried call job whose
+    record was deleted meanwhile buries with no line for it; a hook forced to fail with `23514` still
+    buries the job, once, and logs `ZN-J724`; a `40P01` in the hook leaves the job unburied until the
+    next visit. A compensation that
     must finish when its user is deactivated (a void that releases money) is therefore declared with
     `runAs`, which `ZN-E313` then requires of its parent too; the recipe says so, and the payment example
     does it.
@@ -922,26 +955,60 @@ only wake a worker sooner.
     2n - 2 groups of at most 4 statements each, about 8n statements.
     - *Pages.* So that this bound never becomes one long transaction (at n = `ZN_LOCK_CAP`, 10,000,
       the full tree is some 40,000 round trips, past `ZN_DB_TRANSACTION_TIMEOUT_MS`), the halving runs
-      in committed pages: a page is one record transaction that opens no new group once a quarter of
-      the visit bound (`ZN_JOBS_VISIT_MS`, 2.5 s at the default 10 s, so far below the transaction
-      timeout and the idle-in-transaction backstop) has passed since its BEGIN. Each page writes the
-      write-backs of the groups that passed, their units' `zn_call` rows (`done`) and the refused
-      singletons' (`answered`), and their timeline lines, then commits; a later page, or a rerun of
-      record after a failure, finds those rows no longer `sending` under this claim token and skips
-      them, so nothing is written twice and nothing landed is lost to a later abort. The units not yet
-      resolved stay `sending` with their answers in the record step's memory; the page's commit also
-      extends the job's lease and those units' `claim_until` by one visit bound (1 statement, in place
-      of the job's completion), so the worker never cuts a record step that is making progress, and
-      the cut after `(RECORD_TRIES + 1)` visit bounds counts from the last page. Paging is an addition
-      to the effect-job contract, beside `Finish::Retry(floor)`: `record` may return
-      `Finish::Page`, and the worker then commits that transaction with the lease extension and calls
-      `record` again in a fresh one with the same outcomes (what it already does after a failed
-      transaction, which `record` is written to survive). A crash between pages leaves only the
-      unresolved units `sending`, the unknown path as for a crash between perform and record today.
-    - *Only class 23 is a refusal* (rev14e). Any other error in a group (a deadlock `40P01`, a lock
-      not available `55P03`, a statement cancelled or timed out `57014`, a lost connection) aborts the
-      current page as a failed record try: it counts against `RECORD_TRIES` with the queue's backoff,
-      the pages already committed stay, and no unit ends `answered` for it.
+      in committed pages, and the tree is walked once across them (rev14g). The groups still to try
+      are one list in unit id order (at first the whole set as one group; a refused group is replaced
+      by its two halves, a passed one leaves the list), and the record step carries it from page to
+      page: `record` may return `Finish::Page(pages)`, where `pages` is the handler's own type (`type
+      Pages`, beside `type Claim` and `type Outcome`) holding that list, and the worker commits that
+      transaction with the lease extension and calls `record` again in a fresh one with the same claim
+      and outcomes and that `pages` (`None` on the first call). So the groups over all pages are
+      exactly the ones the bound above counts, at most 2n - 2, and since every page tries at least one
+      group (its first is opened whatever the clock says, so a BEGIN and a first statement already past
+      the window still take one group to its end), the pages are at most that many groups. A page
+      opens no further group once a quarter of the visit bound (`ZN_JOBS_VISIT_MS`, 2.5 s at the
+      default 10 s) has passed since its BEGIN, and every statement in it runs under a statement bound
+      of a sixteenth of the visit bound (625 ms at the default, at least 1 ms), set by the page's
+      `Opening` in the BEGIN text (section 8 "Limits per lane": no statement more). After the window a
+      page sends at most 6 statements that can take time (its last group's update and the rollback to
+      its savepoint, then the `zn_call` state update, the timeline insert, the lease extension and
+      COMMIT; SAVEPOINT and RELEASE do no work), so it ends within a quarter plus six sixteenths of the
+      visit bound (6.25 s at the default), for every visit bound since both parts scale with it, and
+      the rest of the bound covers round-trip latency. Chosen over a start-time refusal (a quarter of
+      the visit bound plus the job writers' statement bound kept under the visit bound), which the
+      defaults themselves fail (2.5 s plus 30 s) and which would let one group run as long as the lane
+      allows. A group of more than one unit cancelled by that bound (`57014`) is rolled back to its
+      savepoint and replaced by its halves like a refused one: no unit is refused for it, and the tree,
+      so the bound, is the same; a one-unit group cancelled by it fails the page (below). Each page
+      writes the write-backs of the groups that passed, their units' `zn_call` rows (`done`) and the
+      refused singletons' (`answered`), and their timeline lines, then commits; each write is fenced
+      by the claim token and `sending`, so a row already written is skipped, nothing is written twice
+      and nothing landed is lost to a later abort. The units not yet resolved stay `sending` with
+      their answers in the record step's memory. The lease extension, in place of the job's
+      completion, is one statement fenced by the lease token as the completion is (`HELD` in
+      `zn_sql::queue`: same token, still running): it moves the job's `lease_until` to the later of
+      itself and one visit bound past now and, in a CTE only when that row matched, the unresolved
+      units' `claim_until` to the new lease end plus `(RECORD_TRIES + 1)` visit bounds (a call unit's
+      `claim_until` is always set so, at the claim too). Since a page lasts under a visit bound, a
+      lease that one page extended never lapses before the next page commits, so no visit re-leases
+      or buries a job whose record step is making progress, and the worker's cut after
+      `(RECORD_TRIES + 1)` visit bounds counts from the last page. An extension that matches no row
+      means the lease was lost before this page (another run leased the job, or it was buried): the
+      page still commits the groups it wrote, guarded by the claim token as every record write after a
+      lost lease is (section 2.3 "Effect jobs"), extends nothing, and the record step ends; the units
+      left stay `sending` for their `claim_until` and the unknown path (the settle job, when the job
+      was buried). Not a rollback, as rev14g suggested: the groups that passed hold answers whose 2xx
+      landed, which the claim token already fences, and rolling them back would send those calls down
+      the unknown path for nothing. A crash between pages leaves only the unresolved units `sending`,
+      the unknown path as for a crash between perform and record today.
+    - *Only class 23 is a refusal* (rev14e). Any other error in a page (a deadlock `40P01`, a lock
+      not available `55P03`, a `57014` other than a group of more than one unit cut by the page's own
+      bound, a lost connection) aborts the current page as a failed record try: it counts against
+      `RECORD_TRIES` with the queue's backoff, the pages already committed stay, and no unit ends
+      `answered` for it. `record` is then called again with the `pages` of the last committed page
+      (or `None` before the first), since the failed page's groups rolled back with it, so it resumes
+      from the unresolved set exactly as the last commit left it, never from one whole group again
+      (rev14g): the groups stay within the bound plus those of at most `RECORD_TRIES` failed pages,
+      then `ZN-J714`.
     - *A group that updates fewer rows than it has units* (their `waiting` or `writes` values changed
       between the first transaction and this page; the update returns the ids it wrote) is no refusal:
       the missing units take the conflict path below (re-read, `reply` again, written by the next
@@ -963,11 +1030,17 @@ only wake a worker sooner.
     `ZN-H416`, the others `done`, the receiver stub counts no request more, and no unit reaches
     `ZN-J714`; the same with a check and a foreign key refusal. At the limit (rev14e): a job of
     `ZN_LOCK_CAP` units whose answers all set the unique value an existing record already holds, so
-    every unit is refused: every unit ends `answered`, the groups are exactly 2n - 2 (19,998) with 4
-    statements each, no page's transaction runs past a quarter of the visit bound by more than one
-    group, the job's lease never lapses, the receiver stub counts no request more and no unit reaches
-    `ZN-J714`; and a page aborted by an injected `40P01` keeps the pages already committed, counts one
-    record try and ends no unit `answered`. A row that no longer matches is a conflict:
+    every unit is refused: every unit ends `answered`, the groups over all pages are exactly 2n - 2
+    (19,998) with 4 statements each and the pages at most that many, every page tries at least one
+    group, no page lasts past a quarter plus six sixteenths of the visit bound, every lease extension
+    matches its row (the lease never lapses), the receiver stub counts no request more and no unit
+    reaches `ZN-J714` (rev14g). And: a page whose BEGIN and first statement are held past the window
+    (an injected delay) still takes one group to its end, so the step finishes; a group of two
+    cancelled by the page's bound is split and no unit ends `answered` for it; a page aborted by an
+    injected `40P01` keeps the pages already committed, counts one record try, ends no unit
+    `answered`, and the next page resumes from the carried list (the groups stay 2n - 2 plus the
+    aborted page's); a page whose lease token was changed underneath commits its groups, extends
+    neither the lease nor any `claim_until`, and ends the step with the rest `sending`. A row that no longer matches is a conflict:
     the units that wrote commit, the conflicting ones are re-read (1 statement on a point reader, outside
     any transaction), `reply` runs again for them (1 sandbox call), and a second record transaction writes
     them, within `RECORD_TRIES` (3) rounds; then `ZN-J714`, the units stay `sending`, and the next claim
@@ -1001,11 +1074,11 @@ only wake a worker sooner.
     user's companies"; rule 18, data never capped). The column comes with the framework migration
     `jobs-0003-call-user` (zn-jobs, section 5; rev14d): `ADD COLUMN for_user bigint`, nullable with no
     default (R0, metadata only), and `CHECK (for_user IS NULL OR run_as_role IS NOT NULL)` added `NOT
-    VALID` (R0) and then validated, built from a new typed variant of `zn_sql::ddl::Check` (which has
-    only `MaxChars`, `OneOf` and `Octets` today; rule 14, no hand-written DDL; rev14e):
-    `Check::NullUnless { column, requires }`, rendering `column IS NULL OR requires IS NOT NULL`, with
-    its rendering test, (R1, a scan that blocks no writer; every existing row is null), so
-    a `for_user` without a role can never be stored. No foreign key: the principal model is a module's
+    VALID` (R0) and then validated (R1, a scan that blocks no writer; every existing row is null),
+    built from a new typed variant of `zn_sql::ddl::Check` (which has only `MaxChars`, `OneOf` and
+    `Octets` today; rule 14, no hand-written DDL; rev14e): `Check::NullUnless { column, requires }`,
+    rendering `column IS NULL OR requires IS NOT NULL`, with its rendering test, so a `for_user`
+    without a role can never be stored. No foreign key: the principal model is a module's
     table (as for `zn_credential`), and a user gone meanwhile is the claim's case below. Tests: the
     plan's ops and risk levels, a row with `for_user` and no `run_as_role` refused (`23514`), and the
     upgrade test from the previous release with data (a second run changes nothing). The role's
@@ -1045,6 +1118,15 @@ only wake a worker sooner.
       wider read. `zn check` warns
       when a `runAs` role's record rules on a model the call's paths cross name `$ctx company`
       (`ZN-E314`), since such a call can only fail.
+    - The logic params follow the same shape (rev14g). When the write-back runs function defaults
+      or logic constraints (section 2.1), the params the server builds for them (`records/apply.rs`
+      `params`, which renders `company` from `Ctx::company()` today) carry `user: null`, `company:
+      null` and `companies: []` under `role_run_for`: `company` renders `null` for `None`, never a
+      stand-in id, and the empty array is the context's own (the user's set is read only through the
+      membership `EXISTS`, never loaded, so it has no size to cap). A default or constraint written
+      for a user therefore sees no company, as a rule on `$ctx company` does. Tested: a constraint
+      that reads `company` under `role_run_for` gets `null`, and one that reads `companies` gets
+      `[]`.
     So the set is the user's links as they are at the claim: a company removed from the user since
     queueing is out at once (the safe side), and the job row stays a fixed size. Deactivating a user
     removes no link. A user deleted meanwhile has no links: where the model's record rules need a
@@ -1100,7 +1182,9 @@ only wake a worker sooner.
     `expires_s` used up: `failed`. Every ended unit puts a line on the record's timeline.
   - *Unknown outcome.* A timeout or a lost connection after the body was sent, and **every unit a claim
     finds `sending`** (once its `claim_until` passed): a perform dropped at the hard deadline, a record
-    that failed three rounds (`ZN-J714`), a crash between perform and record, or a lease lost. The unit
+    that failed three rounds (`ZN-J714`), a crash between perform and record, or a lease lost; and,
+    for a buried job, which no claim takes again, the `zn.call_settle` job ends them `unknown` once
+    their `claim_until` passed (*A compensating call*, the bury hook). The unit
     may have reached the receiver, so it is never resent blind (these are exactly the re-runs that
     could act twice; a unit that was in fact never sent is treated the same, the safe side). Delivery
     is at least once, so the definition says how a resend stays safe, `dedupe`:
@@ -1188,10 +1272,10 @@ only wake a worker sooner.
       the halving pages: each page BEGIN (2 in 1), its groups, then the `zn_call` state update, the
       timeline insert, the lease extension (the job's completion on the last page) and COMMIT (4 in
       4); over all pages g groups of 3 statements in 1 round trip each and 1 statement in 1 round
-      trip more for each of the f refused groups: with p pages, 6p + 3g + f statements in 5p + g + f
-      round trips, plus the write path's own statements for each group's update. g is at most
-      min(2r times the ceiling of log2 n, 2n - 2) (*Write-back*); p is 1 unless a page reaches a
-      quarter of the visit bound, so the exact budgets below are one page. Exactly:
+      trip more for each of the f refused groups (or groups split after the page's bound cut them):
+      with p pages, 6p + 3g + f statements in 5p + g + f round trips, plus the write path's own
+      statements for each group's update. g is at most min(2r times the ceiling of log2 n, 2n - 2)
+      (*Write-back*); p is 1 unless a page reaches a quarter of the visit bound, so the exact budgets below are one page. Exactly:
       one unit refused in a job of 1 needs no group, so the record is 10 statements in 8 round trips;
       the last unit by id refused in a job of 100 visits 12 groups of which 6 are refused (halves 50,
       25, 12, 6, 3, then 1), so 4 in 3 plus 48 in 23, 52 statements in 26 round trips.
@@ -1207,7 +1291,9 @@ only wake a worker sooner.
       perform (0 statements, 0 sandbox and 0 egress calls: neither `request`, `reply` nor `failed`
       runs), and a record without write-back or `zn_call` update (BEGIN 2 in 1, the timeline insert,
       the job's completion, COMMIT: 5 in 4): 20 statements in 16 round trips, for 1 unit and 100. A
-      bury of a call job adds 2 statements on that path only.
+      bury of a call job adds 2 statements on that path only (the hook, set-based for any number of
+      jobs), and a unit left `sending` adds one `zn.call_settle` job later: a plain job's visit and
+      transaction with 1 statement of its own (rev14g).
     - The `zn.call` and `zn.call_as` budget tests prove these counts for 1 and 100 units, the two
       refusal cases above included, beside the G2 assertion.
   - *Credentials.* `auth` names a tenant secret, and **a tenant secret is bound to the origins it may be
@@ -1229,8 +1315,9 @@ only wake a worker sooner.
     with the shares wired; (3) gates G1 and G3; (4) the `zn.call` and `zn.call_as` kinds and the
     `zn_call` table, the `for_user` column (framework migration `jobs-0003-call-user`, *Who it runs as*) and
     `Ctx::role_run_for` (with `Ctx::company()` as `Option<i64>`), `Check::NullUnless`, the claim's
-    role check, the paged halving write-back with `Finish::Page`, and the call kinds'
-    `EffectHandler::buried` hook, with the budget test for 1 and 100 units, the limit test at
+    role check, the paged halving write-back with `Finish::Page(pages)` and the page's statement
+    bound, and the call kinds' `EffectHandler::buried` hook with the `zn.call_settle` framework kind
+    and `ZN-J724`, with the budget test for 1 and 100 units, the limit test at
     `ZN_LOCK_CAP`, G2, the unknown-outcome tests and `Finish::Retry(floor)`; (5) the server applies the
     `call` op with its host checks, the pinned values and the write-back guard, after C4d so the enqueue
     rides in the action's wave; (6) `auth` once secrets, with their origin binding, land.
@@ -1243,8 +1330,9 @@ only wake a worker sooner.
     `ZN-M140`-`M144` for the SDK (assigned: `ZN-M140` no `key` on a call whose `dedupe` is `header` or
     `lookup`), `ZN-J722`-`J729` for `zn.call` and the role-carrying kinds (assigned: `ZN-J722` the
     reloaded user no longer holds one of the call's roles at the claim; `ZN-J723` a `zn.call_as` run
-    whose registry has no principal, so no company links); each builder's brief assigns the rest from
-    these.
+    whose registry has no principal, so no company links; `ZN-J724` the bury hook failed on a
+    SQLSTATE that is not transient, so the jobs were buried without it); each builder's brief assigns
+    the rest from these.
   - *Section 12 concepts.* Message queue (two effect kinds on the existing queue), saga pattern (reserve
     then confirm, compensation by another call, each step idempotent, state in Postgres), idempotency key
     (queue key and receiver key, `dedupe`, one body per key through the pinned values), circuit breaker
