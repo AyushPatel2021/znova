@@ -60,9 +60,8 @@ Boundary:
   prefetched by Rust in one round trip. Batch reads from logic are allowed only in actions and schedules.
 - Rust owns the transaction. Actions return write sets, and every call runs in a savepoint, which also
   gives AI dry runs.
-- Errors carry stable codes (`logic.timeout`, `logic.memory`, ...). A deadline is set per call (wall time on the engine thread, though
-  the limit is named `cpu`), a
-  memory and a stack limit per runtime, and a killable worker process is the backstop, because engine
+- Errors carry stable codes (`logic.timeout`, `logic.memory`, ...). A deadline is set per call (wall time on the engine thread,
+  though the limit is named `cpu`), a memory and a stack limit per runtime, and a killable worker process is the backstop, because engine
   limits have known gaps. Evaluating a module as it loads has its own, longer deadline
   (`Limits::load_cpu`, 10 s): deadlines run on the monotonic clock, so a busy or swapping host counts
   against them, and a load that takes milliseconds when idle must never fail on a loaded host (2026-11-28,
