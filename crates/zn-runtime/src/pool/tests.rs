@@ -1,10 +1,11 @@
 //! Pool behaviour that needs a scripted engine: a panic inside a call, calls held on their thread
-//! behind a gate (deadlines, abandoned callers, the tenant's share of the queue), and the CPU
-//! deadline a call is given.
+//! behind a gate (deadlines, abandoned callers, the tenant's share of the queue), the CPU
+//! deadline a call is given, and trial loads held behind a gate (one trial per module bytecode,
+//! shared by installs at the same time; runtimes counted per tenant).
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Barrier, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -39,12 +40,16 @@ impl Gate {
     }
 }
 
-/// What the scripted runtimes saw: calls started, and the CPU deadline of each.
+/// What the scripted runtimes saw: calls started, and the CPU deadline of each; and what the
+/// engine saw: runtimes it started to build, trial loads included.
 #[derive(Default)]
 struct Seen {
     calls: AtomicUsize,
     cpu: Mutex<Vec<Option<Duration>>>,
     gate: Gate,
+    built: AtomicUsize,
+    /// Holds the build of bytecode compiled from a file whose name holds `slow`.
+    build_gate: Gate,
 }
 
 impl Seen {
@@ -70,7 +75,9 @@ impl Seen {
 }
 
 /// An engine whose `panic` function panics, whose `wait` function blocks until the gate opens, and
-/// whose other functions return 1. Every call it starts is counted.
+/// whose other functions return 1. Every call it starts is counted, and so is every runtime it
+/// builds. Building from a file named with `slow` waits for the build gate first; one named with
+/// `throws` then fails as `logic.load`, one named with `panics` panics.
 #[derive(Default)]
 struct Scripted {
     seen: Arc<Seen>,
@@ -97,9 +104,18 @@ impl LogicEngine for Scripted {
 
     fn instantiate(
         &self,
-        _code: &Bytecode,
+        code: &Bytecode,
         _limits: &Limits,
     ) -> Result<ScriptedInstance, LogicError> {
+        self.seen.built.fetch_add(1, Ordering::SeqCst);
+        let file = code.file();
+        if file.contains("slow") {
+            self.seen.build_gate.pass();
+        }
+        assert!(!file.contains("panics"), "scripted panic in a build");
+        if file.contains("throws") {
+            return Err(LogicError::new(LogicCode::Load, "scripted top-level throw"));
+        }
         Ok(ScriptedInstance {
             seen: Arc::clone(&self.seen),
         })
@@ -148,15 +164,13 @@ fn call(function: &str) -> Call {
     Call::new(function, Batch::new(0), Expect::Json)
 }
 
-/// A pool of one thread with `config`, and modules installed for tenants 1 and 2.
+/// A pool of one thread with `config`, and module `m` installed (for every tenant).
 fn pool(config: PoolConfig) -> (Pool<Scripted>, Arc<Seen>) {
     let engine = Scripted::default();
     let seen = Arc::clone(&engine.seen);
     let pool = Pool::new(engine, config).expect("pool");
-    for tenant in [1, 2] {
-        pool.install(ModuleKey::new(tenant, "m"), "1", &Source::new("m.js", ""))
-            .expect("install");
-    }
+    pool.install("m", "1", &Source::new("m.js", ""))
+        .expect("install");
     (pool, seen)
 }
 
@@ -236,7 +250,7 @@ fn bytecode_of_another_engine_is_refused() {
     let pool = Pool::new(Scripted::default(), config()).expect("pool");
     let foreign = Bytecode::new("other", "m.js", vec![]);
     let err = pool
-        .install_bytecode(ModuleKey::new(1, "m"), "1", foreign)
+        .install_bytecode("m", "1", foreign)
         .err()
         .map(|e| e.code);
     assert_eq!(err, Some(LogicCode::Load));
@@ -335,6 +349,8 @@ fn a_tenant_queues_at_most_its_share_and_others_still_queue() {
             queued: 0,
             ran: 4,
             tenant_busy: 1,
+            builds: 2,
+            trials: 1,
             ..PoolStats::default()
         }
     );
@@ -437,4 +453,236 @@ fn a_blocking_call_stops_waiting_at_its_deadline_plus_the_grace() {
         "answered before the gate opened"
     );
     assert_eq!(code(&held), None);
+}
+
+// ── One trial per module bytecode, one runtime per tenant (RT-3) ──
+
+/// A pool of one thread with nothing installed.
+fn bare(config: PoolConfig) -> (Arc<Pool<Scripted>>, Arc<Seen>) {
+    let engine = Scripted::default();
+    let seen = Arc::clone(&engine.seen);
+    (Arc::new(Pool::new(engine, config).expect("pool")), seen)
+}
+
+fn compiled(pool: &Pool<Scripted>, file: &str) -> Bytecode {
+    pool.shared
+        .engine
+        .compile(&Source::new(file, ""))
+        .expect("compile")
+}
+
+/// Waits until the engine has started `n` builds.
+fn builds_started(seen: &Seen, n: usize) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while seen.built.load(Ordering::SeqCst) < n {
+        assert!(Instant::now() < until, "{n} builds never started");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// `n` threads install `code` as version 1 of `m` at once while its trial is held, then the trial
+/// gate opens; every outcome.
+fn install_at_once(
+    pool: &Arc<Pool<Scripted>>,
+    seen: &Seen,
+    code: &Bytecode,
+    n: usize,
+) -> Vec<Option<LogicCode>> {
+    let start = Arc::new(Barrier::new(n));
+    let installs: Vec<_> = (0..n)
+        .map(|_| {
+            let (pool, code, start) = (Arc::clone(pool), code.clone(), Arc::clone(&start));
+            std::thread::spawn(move || {
+                start.wait();
+                pool.install_bytecode("m", "1", code).err().map(|e| e.code)
+            })
+        })
+        .collect();
+    // The first install leads the trial and holds it; each other one waits for it, or, arriving
+    // after it ended, finds the version loaded. Either way none runs a trial of its own.
+    builds_started(seen, 1);
+    seen.build_gate.open();
+    installs
+        .into_iter()
+        .map(|t| t.join().expect("no panic"))
+        .collect()
+}
+
+#[test]
+fn installs_at_the_same_time_share_one_trial_and_tenants_share_no_runtime() {
+    let (pool, seen) = bare(config());
+    let code = compiled(&pool, "slow.js");
+    let outcomes = install_at_once(&pool, &seen, &code, 8);
+    assert_eq!(outcomes, vec![None; 8]);
+    let stats = pool.stats();
+    assert_eq!((stats.trials, stats.trials_shared), (1, 7), "{stats:?}");
+    assert_eq!(pool.shared.flights.len(), 0, "the flight ended");
+    // Five tenants call: a runtime each, built on their thread, and no trial more.
+    for tenant in 1..=5 {
+        assert_eq!(code_of(&pool, tenant), None);
+    }
+    let stats = pool.stats();
+    assert_eq!((stats.trials, stats.builds), (1, 5), "{stats:?}");
+    assert_eq!(
+        seen.built.load(Ordering::SeqCst),
+        6,
+        "one trial, five runtimes"
+    );
+    assert_eq!(
+        pool.loaded(),
+        Ok(4),
+        "a full thread drops its oldest runtime"
+    );
+}
+
+fn code_of(pool: &Pool<Scripted>, tenant: i64) -> Option<LogicCode> {
+    code(&submit(pool, tenant, "ok", later()))
+}
+
+#[test]
+fn a_failed_trial_is_every_waiters_outcome_and_installs_nothing() {
+    let (pool, seen) = bare(config());
+    let code = compiled(&pool, "slow-throws.js");
+    let outcomes = install_at_once(&pool, &seen, &code, 4);
+    assert_eq!(outcomes, vec![Some(LogicCode::Load); 4]);
+    let stats = pool.stats();
+    assert_eq!((stats.trials, stats.trials_shared), (1, 3), "{stats:?}");
+    assert_eq!(pool.version("m"), Ok(None));
+    // A failure is not kept: the next install tries again.
+    let again = pool.install_bytecode("m", "1", code).err().map(|e| e.code);
+    assert_eq!(again, Some(LogicCode::Load));
+    assert_eq!(pool.stats().trials, 2);
+}
+
+#[test]
+fn installing_the_loaded_version_again_runs_no_trial_and_keeps_every_runtime() {
+    let (pool, seen) = bare(config());
+    let code = compiled(&pool, "m.js");
+    pool.install_bytecode("m", "1", code.clone())
+        .expect("install");
+    assert_eq!(code_of(&pool, 1), None);
+    pool.install_bytecode("m", "1", code).expect("again");
+    assert_eq!(code_of(&pool, 1), None);
+    let stats = pool.stats();
+    assert_eq!(
+        (stats.trials, stats.trials_shared, stats.builds),
+        (1, 1, 1),
+        "{stats:?}"
+    );
+    // Other bytecode under the same version is a reload: a trial, then a fresh runtime.
+    let other = compiled(&pool, "other.js");
+    pool.install_bytecode("m", "1", other).expect("reload");
+    assert_eq!(code_of(&pool, 1), None);
+    let stats = pool.stats();
+    assert_eq!((stats.trials, stats.builds), (2, 2), "{stats:?}");
+    assert_eq!(seen.built.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn a_tenants_concurrent_first_calls_build_one_runtime() {
+    let (pool, seen) = pool(config());
+    // Tenant 2 holds the one thread while tenant 1's first calls queue behind it.
+    let before = seen.calls();
+    let held = submit(&pool, 2, "wait", later());
+    seen.started(before + 1);
+    let first: Vec<_> = (0..16).map(|_| submit(&pool, 1, "ok", later())).collect();
+    seen.gate.open();
+    assert_eq!(code(&held), None);
+    for rx in &first {
+        assert_eq!(code(rx), None);
+    }
+    let stats = pool.stats();
+    assert_eq!(
+        (stats.ran, stats.builds, stats.trials),
+        (17, 2, 1),
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn the_registry_holds_one_entry_per_module_whatever_the_tenants() {
+    let (pool, _) = pool(PoolConfig {
+        max_per_thread: 2,
+        ..config()
+    });
+    pool.install("n", "1", &Source::new("n.js", ""))
+        .expect("install");
+    for tenant in 1..=1000 {
+        assert_eq!(code_of(&pool, tenant), None);
+    }
+    let modules = pool.shared.modules.read().expect("registry").len();
+    assert_eq!(modules, 2, "m and n, for 1,000 tenants");
+    // The runtimes stay within their bound: at most `max_per_thread` on the one thread.
+    assert_eq!(pool.loaded(), Ok(2));
+    let stats = pool.stats();
+    assert_eq!((stats.trials, stats.builds), (2, 1000), "{stats:?}");
+}
+
+#[test]
+fn a_waiter_stops_waiting_when_the_trial_outlasts_the_load_deadline() {
+    let (pool, seen) = bare(PoolConfig {
+        limits: Limits {
+            load_cpu: Duration::from_millis(10),
+            ..config().limits
+        },
+        ..config()
+    });
+    let code = compiled(&pool, "slow.js");
+    let leader = {
+        let (pool, code) = (Arc::clone(&pool), code.clone());
+        std::thread::spawn(move || pool.install_bytecode("m", "1", code).err())
+    };
+    builds_started(&seen, 1);
+    // The trial is held until this install gave up: `load_cpu` plus the answer grace.
+    let err = pool.install_bytecode("m", "1", code).expect_err("gave up");
+    assert_eq!(err.code, LogicCode::Unavailable);
+    assert!(
+        err.message.contains("did not end in time"),
+        "{}",
+        err.message
+    );
+    seen.build_gate.open();
+    assert_eq!(leader.join().expect("no panic"), None);
+    let stats = pool.stats();
+    assert_eq!((stats.trials, stats.trials_shared), (1, 0), "{stats:?}");
+    assert_eq!(pool.version("m"), Ok(Some("1".to_owned())));
+}
+
+#[test]
+fn a_trial_that_panics_ends_its_flight_for_every_waiter() {
+    let (pool, seen) = bare(config());
+    let code = compiled(&pool, "slow-panics.js");
+    let leader = {
+        let (pool, code) = (Arc::clone(&pool), code.clone());
+        std::thread::spawn(move || pool.install_bytecode("m", "1", code).err())
+    };
+    builds_started(&seen, 1);
+    let waiter = {
+        let (pool, code) = (Arc::clone(&pool), code.clone());
+        std::thread::spawn(move || pool.install_bytecode("m", "1", code).err())
+    };
+    // Only once the waiter waits on the held flight does the trial go on, and panic.
+    let until = Instant::now() + Duration::from_secs(10);
+    while pool.shared.flights.waiters("m") < 1 {
+        assert!(Instant::now() < until, "the waiter never joined the flight");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    seen.build_gate.open();
+    assert!(
+        leader.join().is_err(),
+        "the leader's panic reaches its caller"
+    );
+    let err = waiter
+        .join()
+        .expect("the waiter did not panic")
+        .expect("an error");
+    assert_eq!(err.code, LogicCode::Unavailable);
+    assert!(
+        err.message.contains("stopped before it ended"),
+        "{}",
+        err.message
+    );
+    assert_eq!(pool.stats().trials, 1, "the waiter ran no trial");
+    assert_eq!(pool.shared.flights.len(), 0, "no flight left running");
+    assert_eq!(pool.version("m"), Ok(None));
 }

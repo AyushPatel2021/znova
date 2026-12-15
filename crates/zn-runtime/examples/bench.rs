@@ -158,7 +158,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
     )?;
     let key = ModuleKey::new(1, "bench");
-    pool.install(key.clone(), "1.0.0", &source)?;
+    pool.install("bench", "1.0.0", &source)?;
     pool.call(key.clone(), noop.clone())?;
     let pool_calls = 20_000_u32;
     let started = Instant::now();
@@ -166,6 +166,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         pool.call(key.clone(), noop.clone())?;
     }
     let pool_each = started.elapsed() / pool_calls;
+
+    // First calls of new tenants: each builds its own runtime from the one installed bytecode, and
+    // none repeats the module's trial load.
+    let tenants = 200_i64;
+    let started = Instant::now();
+    for tenant in 2..2 + tenants {
+        pool.call(ModuleKey::new(tenant, "bench"), noop.clone())?;
+    }
+    let first_each = started.elapsed() / u32::try_from(tenants)?;
+    let loads = pool.stats();
 
     println!("QuickJS-ng via zn-runtime (medians; release build)");
     println!(
@@ -180,6 +190,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     println!("  no-op call, direct             {noop_each:>10.2?}");
     println!("  no-op call, through the pool   {pool_each:>10.2?}");
+    println!(
+        "  first call of a new tenant     {first_each:>10.2?}  ({} tenants: {} builds, {} trial)",
+        tenants + 1,
+        loads.builds,
+        loads.trials
+    );
     println!("  10k rows qty * price           {flat_time:>10.2?}");
     println!("  10k orders x 5 lines (offsets) {order_time:>10.2?}");
     authoring(engine, &limits)?;
@@ -205,6 +221,7 @@ fn params() -> serde_json::Value {
 /// the field shapes, exact decimals.
 fn authoring(engine: QuickJs, limits: &Limits) -> Result<(), Box<dyn Error>> {
     let code = engine.compile(&Source::new("dist/logic.js", SALES))?;
+    let build = time(50, || Ok(engine.instantiate(&code, limits)?))?;
     let mut logic = engine.instantiate(&code, limits)?;
     let n = usize::try_from(ROWS)?;
     let str_spec = |name: &str| ColumnSpec {
@@ -304,6 +321,10 @@ fn authoring(engine: QuickJs, limits: &Limits) -> Result<(), Box<dyn Error>> {
     })?;
 
     println!("Authored sales example (model files + generated glue, 10k records each)");
+    println!(
+        "  runtime from bytecode           {build:>10.2?}  ({} bytes)",
+        code.len()
+    );
     println!("  compute: formula q * p          {formula:>10.2?}");
     println!("  compute: sum over 5 lines       {sum:>10.2?}");
     println!("  check per record, through a ref {check_time:>10.2?}");

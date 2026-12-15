@@ -18,7 +18,7 @@
 //!   pool `password_hash`). Pushed by `listen`, which holds the `Auth`.
 //! - [`Logic`]: `zn_logic::Runtime::stats`, the logic pool's `zn_runtime::Pool::stats` (its queues
 //!   are the `Fair::new` of `crates/zn-runtime/src/pool.rs`; their refusals are `tenant_busy` and
-//!   `busy` here).
+//!   `busy` here; its runtimes built and trial loads are `zn_logic_loads_total`).
 //! - [`Answers`]: `Db::answers` of each pool, its answer memory (`Fair::new`:
 //!   `crates/zn-sql/src/db/memory.rs` -> pools `answers_requests` and `answers_jobs`, in 64 KiB
 //!   permits).
@@ -653,6 +653,12 @@ const LOGIC_CALLS: Family = Family {
            passed in the queue; late: past it at submission; tenant_busy: the tenant's queue share \
            was full; busy: the queue was full).",
 };
+const LOGIC_LOADS: Family = Family {
+    name: "zn_logic_loads_total",
+    help: "Module logic loads by kind (build: a tenant's runtime built on an engine thread; trial: \
+           an install's trial load, one per module version; trial_shared: an install that reused \
+           a trial of the same bytecode, run or running).",
+};
 
 /// The module logic pool (`zn_logic::Runtime::stats`); nothing when no module has logic.
 pub struct Logic(pub AppState);
@@ -675,6 +681,13 @@ impl Source for Logic {
             ("busy", p.busy),
         ] {
             out.counter(LOGIC_CALLS, &[("outcome", outcome)], n as f64);
+        }
+        for (kind, n) in [
+            ("build", p.builds),
+            ("trial", p.trials),
+            ("trial_shared", p.trials_shared),
+        ] {
+            out.counter(LOGIC_LOADS, &[("kind", kind)], n as f64);
         }
     }
 }
