@@ -144,6 +144,14 @@ Order of work:
    index afterwards.
 8. **SDK, first group, beside the Rust work** (SDK-1, SDK-2, with T2): build many modules in one process (one
    probe, one parser) and in dependency order, so a module never reads a stale manifest of its dependency.
+   **SDK-2 in a pull request** (branch `fix/sdk-build-order`): `zn-build` takes many folders, evaluates them all,
+   then writes them in dependency order (`buildMany`; `ZN-M120` a folder or module twice or a cycle, `ZN-M121` a
+   dependency neither given nor built on the module path, both before anything is written; `ZN-M121` also refuses
+   a single folder whose build would not read the dependency, deliberately); a dependency built in the run is read
+   from its own folder before the module path, and a differing copy on the dependent's module path is `ZN-M120`;
+   `pnpm build:modules` and `pnpm build:examples` are one process each, `zn build` takes many folders; no
+   committed `dist/` changed. SDK-1 (one parser for all
+   folders, the probe beside the first copy and check) follows, measured before and after.
 9. **R4: the per-request compile of filters, order and access rules.** Measure it first with benches in the bench
    gate; only if it is a real share of a request, compile per model and role set into a cached template. No cache
    on a guess.

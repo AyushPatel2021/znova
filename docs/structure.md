@@ -455,7 +455,8 @@ capability, which then lands in the framework first, for every module.
 ```
 zn new module <name> [--depends a,b] [--dir P]  scaffold module.ts and models/
 zn new model <module>:<entity> [--dir M]        models/<entity>.ts (model()) and models/<entity>.test.ts
-zn build [dir] [zn-build options]               the SDK's zn-build: manifest, logic bundle, lockfile
+zn build [dir...] [zn-build options]            the SDK's zn-build: manifest, logic bundle, lockfile;
+                                                many folders build in dependency order
 zn check [dir...] [--json]                      engine checks plus the bundle loaded in QuickJS:
                                                 every finding with code, file, line, fix
 zn test [dir] [--json]                          model, lib and logic tests in QuickJS against the
@@ -473,7 +474,7 @@ zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
 zn tenant token <host> --admin LOGIN --reset-password [--role R]
                                                 a new sign-in token; replaces the password
 zn serve                                        the HTTP server (zn-server)
-zn-build <dir> [--rename A=B] [--retire K] [--frozen] [--module-path D]   @znova/sdk: manifest, logic bundle, lockfile
+zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--module-path D]   @znova/sdk: manifest, logic bundle, lockfile
 ```
 
 `zn` is `crates/zn-cli` (help text in `src/help.rs`, `zn help` and `zn <command> --help`; errors
@@ -502,7 +503,12 @@ token); it checks only that the installed users are the ones on `ZN_MODULE_PATH`
 held tenant (`ZN-H426`, its hold read from the database) through `zn_server::admission`.
 
 `zn-build` is the SDK's compiler (`packages/sdk/src/cli/build.ts`, help text there); `zn build` calls
-it. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:lead=crm:deal` a model's,
+it. Given several module folders (`pnpm build:modules` and `pnpm build:examples` pass them all), it
+evaluates every one first, then writes them in dependency order, each after the folders of the modules
+it depends on, so no module reads a stale `dist/manifest.json` or `schema.lock.json` of a dependency
+built in the same run; a folder given twice, one module twice or a cycle is `ZN-M120`, a dependency
+neither among the folders nor built on the module path `ZN-M121`, both before anything is written, and
+`--rename` / `--retire` take one folder. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:lead=crm:deal` a model's,
 `--retire` drops softly, `--frozen` fails instead of changing the lockfile (CI). Definitions run from a
 private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux): before it starts,
 every `.ts` file of the copy but tests is stripped by Node and read with TypeScript's own parser, in a
