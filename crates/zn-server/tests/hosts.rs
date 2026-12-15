@@ -1,8 +1,8 @@
 //! Host lookups on the control connection are bounded per client network (docs/decisions.md 7.1
 //! "Host lookups"; CLAUDE.md rules 18 and 19): N random hosts send at most the network's allowance of
 //! statements, counted by `zn_sql::meter`; past it a host the cache does not hold answers `429
-//! ZN-H428` and sends nothing, while a cached host, another network and the start's
-//! `ZN_UNKNOWN_HOSTS_PER_MINUTE` behave as documented.
+//! ZN-H428` and sends nothing, while a cached host, a known host past its TTL, another network, the
+//! start's `ZN_UNKNOWN_HOSTS_PER_MINUTE` and the hosts it warms behave as documented.
 
 mod common;
 
@@ -252,6 +252,16 @@ fn the_start_applies_unknown_hosts_per_minute() -> Result {
                  ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM \"{app}\""
             ))
             .await?;
+        // A tenant served before the start: warmed, so never looked up with a token.
+        zn_server::migrate::run(
+            db.owner_url(),
+            &[zn_server::migrate::control(&control_role()?)?],
+        )
+        .await?;
+        zn_sql::control::Control::connect(&control_url(&db)?)
+            .await?
+            .create_tenant_with_host("Warm", "warm.test")
+            .await?;
         let modules =
             Scratch(std::env::temp_dir().join(format!("zn-server-hosts-{}", std::process::id())));
         std::fs::create_dir_all(&modules.0)?;
@@ -293,6 +303,7 @@ fn the_start_applies_unknown_hosts_per_minute() -> Result {
                 first,
                 status_over_tcp(&egress, port, "u1.test").await.ok(),
                 status_over_tcp(&egress, port, "u2.test").await.ok(),
+                status_over_tcp(&egress, port, "warm.test").await.ok(),
             ]
         };
         // Serving ends (and closes its pools) once the client is done.
@@ -302,8 +313,9 @@ fn the_start_applies_unknown_hosts_per_minute() -> Result {
             }
             statuses = client => statuses,
         };
-        // Two a minute from this address, not the default sixty.
-        assert_eq!(statuses, [Some(404), Some(404), Some(429)]);
+        // Two a minute from this address, not the default sixty; the warmed host still resolves
+        // (to the auth layer's answer, nobody being signed in) with the allowance spent.
+        assert_eq!(statuses, [Some(404), Some(404), Some(429), Some(401)]);
         Ok(())
     })?
 }

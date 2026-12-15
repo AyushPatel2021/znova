@@ -24,7 +24,7 @@ use zn_auth::http::ClientIp;
 
 pub use cache::{
     DEFAULT_KNOWN, DEFAULT_UNKNOWN, HostBounds, HostStats, MAX_KNOWN, MAX_UNKNOWN, MIN_KNOWN,
-    MIN_UNKNOWN, MISS_TTL, Refused, SHARDS, TenantCache,
+    MIN_UNKNOWN, MISS_TTL, Refused, SHARDS, TenantCache, WARM_PAGE,
 };
 pub use lookups::{
     DEFAULT_NETWORKS, DEFAULT_PER_MINUTE, HostRate, MAX_NETWORKS, MAX_PER_MINUTE, MIN_NETWORKS,
@@ -137,6 +137,28 @@ pub async fn layer(State(state): State<AppState>, mut req: Request, next: Next) 
         Ok(None) => unknown_host(),
         Err(Refused::Limited(wait)) => limited(wait),
         Err(Refused::Lookup(e)) => ApiError::db(&e).into_response(),
+    }
+}
+
+/// Warms the host cache from the control connection at start ([`TenantCache::warm`]); a failure is
+/// logged and leaves the hosts to be looked up on first use, as without warming.
+pub async fn warm(state: &AppState) {
+    let control = state.control();
+    let started = std::time::Instant::now();
+    let warmed = state
+        .tenants()
+        .warm(async |after: &str, limit| control.active_hosts(after, limit).await)
+        .await;
+    match warmed {
+        Ok(hosts) => tracing::info!(
+            hosts,
+            ms = started.elapsed().as_millis(),
+            "host cache warmed"
+        ),
+        Err(e) => tracing::warn!(
+            code = e.code(),
+            "warming the host cache failed: hosts are looked up on first use"
+        ),
     }
 }
 

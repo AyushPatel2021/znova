@@ -1980,7 +1980,7 @@ mod tests {
             (
                 "ZN_UNKNOWN_HOSTS_NETWORKS",
                 "1024 to 4194304",
-                ["1023", "4194305", ""],
+                ["1023", "4194305", "1e6"],
             ),
         ] {
             for v in bad {

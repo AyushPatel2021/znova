@@ -416,3 +416,81 @@ fn the_operator_bounds_hold_at_their_limit() {
     cache.put("late.example", Some(TenantId(1)), t0);
     assert_eq!(held(&cache), (most, most));
 }
+
+/// `n` hosts of active tenants, sorted as the control table pages them.
+fn served(n: i64) -> Vec<(String, TenantId)> {
+    let mut hosts: Vec<_> = (0..n)
+        .map(|i| (format!("h{i:06}.example"), TenantId(i)))
+        .collect();
+    hosts.sort_by(|a, b| a.0.cmp(&b.0));
+    hosts
+}
+
+#[test]
+fn warming_reads_the_served_hosts_page_by_page_up_to_the_room() {
+    let rt = runtime();
+    let hosts = served(2_500);
+    let reads = AtomicUsize::new(0);
+    let page = async |after: &str, limit: u32| -> Result<Vec<(String, TenantId)>, ()> {
+        reads.fetch_add(1, Ordering::SeqCst);
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(hosts
+            .iter()
+            .filter(|(h, _)| h.as_str() > after)
+            .take(limit)
+            .cloned()
+            .collect())
+    };
+    // Room for every host: three pages of a thousand, the last one short.
+    let cache = TenantCache::new(Duration::from_secs(30));
+    assert_eq!(rt.block_on(cache.warm(page)), Ok(2_500));
+    assert_eq!(reads.swap(0, Ordering::SeqCst), 3);
+    assert_eq!(cache.stats().known, 2_500);
+    assert_eq!(
+        cache.get("h002499.example", Instant::now()),
+        Some(Some(TenantId(2_499)))
+    );
+    // A full last page costs one more read to see that nothing follows.
+    let exact = served(2_000);
+    let exact_page = async |after: &str, limit: u32| -> Result<Vec<(String, TenantId)>, ()> {
+        reads.fetch_add(1, Ordering::SeqCst);
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(exact
+            .iter()
+            .filter(|(h, _)| h.as_str() > after)
+            .take(limit)
+            .cloned()
+            .collect())
+    };
+    let cache = TenantCache::new(Duration::from_secs(30));
+    assert_eq!(rt.block_on(cache.warm(exact_page)), Ok(2_000));
+    assert_eq!(reads.swap(0, Ordering::SeqCst), 3);
+    // The room for known hosts bounds the reading: the smallest room, exactly, in one page.
+    let cache = TenantCache::new(Duration::from_secs(30));
+    cache.set_bounds(HostBounds {
+        known: MIN_KNOWN,
+        ..HostBounds::DEFAULT
+    });
+    assert_eq!(rt.block_on(cache.warm(page)), Ok(MIN_KNOWN));
+    assert_eq!(reads.swap(0, Ordering::SeqCst), 1);
+    // A zero TTL keeps nothing, so nothing is read.
+    let off = TenantCache::new(Duration::ZERO);
+    assert_eq!(rt.block_on(off.warm(page)), Ok(0));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_failed_page_keeps_the_hosts_before_it() {
+    let rt = runtime();
+    let hosts = served(1_500);
+    let page = async |after: &str, limit: u32| -> Result<Vec<(String, TenantId)>, &'static str> {
+        if !after.is_empty() {
+            return Err("connection lost");
+        }
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(hosts.iter().take(limit).cloned().collect())
+    };
+    let cache = TenantCache::new(Duration::from_secs(30));
+    assert_eq!(rt.block_on(cache.warm(page)), Err("connection lost"));
+    assert_eq!(cache.stats().known, u64::from(WARM_PAGE));
+}

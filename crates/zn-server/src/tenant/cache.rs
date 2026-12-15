@@ -34,6 +34,8 @@ pub const MAX_UNKNOWN: usize = 1_000_000;
 pub const MISS_TTL: Duration = Duration::from_secs(5);
 /// Shards of the cache: enough that request threads rarely meet on one lock.
 pub const SHARDS: usize = 64;
+/// Hosts read per statement when the cache is warmed at start.
+pub const WARM_PAGE: u32 = 1_000;
 
 /// The operator's bounds of the host cache (docs/decisions.md 7.1 "Host lookups"); each map holds
 /// its share per shard, rounded up, so a bound is reached to within one entry per shard.
@@ -377,6 +379,46 @@ impl TenantCache {
             shard.misses.set_max(bounds.unknown.div_ceil(shards));
         }
         self.lookups.set_max(bounds.networks);
+    }
+
+    /// Fills the known hosts at start from `page` (the hosts of active tenants after a host, at most
+    /// so many, by host), page after page until the hosts or the room for known hosts
+    /// (`ZN_TENANT_CACHE_KNOWN`) run out, so a restart does not make every tenant spend its
+    /// network's allowance again. Each page is fresh from just before its read. A zero TTL reads
+    /// nothing. Answers the hosts put.
+    ///
+    /// # Errors
+    /// Whatever `page` fails with; the hosts of the pages before stay.
+    pub async fn warm<E, F>(&self, mut page: F) -> Result<usize, E>
+    where
+        F: AsyncFnMut(&str, u32) -> Result<Vec<(String, TenantId)>, E>,
+    {
+        if self.ttl.is_zero() {
+            return Ok(0);
+        }
+        let room = self
+            .bounds
+            .get()
+            .copied()
+            .unwrap_or(HostBounds::DEFAULT)
+            .known;
+        let mut after = String::new();
+        let mut put = 0;
+        while put < room {
+            let want = u32::try_from(room - put).map_or(WARM_PAGE, |left| left.min(WARM_PAGE));
+            let at = Instant::now();
+            let hosts = page(&after, want).await?;
+            let last = hosts.len() < usize::try_from(want).unwrap_or(usize::MAX);
+            for (host, tenant) in hosts {
+                self.put(&host, Some(tenant), at);
+                after = host;
+                put += 1;
+            }
+            if last {
+                break;
+            }
+        }
+        Ok(put)
     }
 }
 
