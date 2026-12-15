@@ -1119,3 +1119,14 @@ fn an_unknown_token_is_refused_only_from_the_instant_it_was_read() {
     assert!(refused(&c, 1, &a, 100));
     assert_eq!(c.stats().unknown_entries, 1);
 }
+
+#[test]
+fn a_refusal_not_remembered_still_leaves_the_principal_to_its_caller() {
+    // Off: put_unknown stores nothing and touches nothing; the service drops the principal itself.
+    let off = Cache::new(unknown_bounds(0, 100, 100));
+    put(&off, 1, &sha(1), 7, 0);
+    unknown(&off, 1, &sha(1), 0);
+    assert_eq!(hit(&off, 1, &sha(1), 0), Some(7));
+    off.drop_token(TenantId(1), &sha(1));
+    assert_eq!(hit(&off, 1, &sha(1), 0), None);
+}

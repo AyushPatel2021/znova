@@ -372,6 +372,8 @@ impl<S: PrincipalSource> Auth<S> {
     ) -> Result<Signed<S::Grants>, AuthError> {
         let i = &*self.inner;
         let Some((mut session, principal)) = self.load_session(tenant, sha, now).await? else {
+            // Dropped whether or not the refusal is remembered (it may be off, full or stale).
+            i.cache.drop_token(tenant, sha);
             i.cache.put_unknown(tenant, sha, generation, now);
             return Err(AuthError::NotSignedIn);
         };
@@ -589,7 +591,10 @@ impl<S: PrincipalSource> Auth<S> {
             // A session ended, or may have: a request that read it meanwhile cannot store it back.
             Ok(true) | Err(_) => i.cache.forget_token(tenant, &sha, now),
             // No live session: remembered for a moment, so a repeat costs nothing.
-            Ok(false) if unknown => i.cache.put_unknown(tenant, &sha, generation, now),
+            Ok(false) if unknown => {
+                i.cache.drop_token(tenant, &sha);
+                i.cache.put_unknown(tenant, &sha, generation, now);
+            }
             // Ended by someone else meanwhile, who forgot it.
             Ok(false) => i.cache.drop_token(tenant, &sha),
         }
