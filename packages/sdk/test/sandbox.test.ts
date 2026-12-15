@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHmac, createSecretKey } from "node:crypto";
-import { linkSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { build } from "../src/build.ts";
-import { authenticated, MIN_NODE, PROBE_OUTPUT_BYTES, PROBE_TIMEOUT_MS, probeSandbox, requireNode, sandboxFlags } from "../src/sandbox.ts";
+import { authenticated, MIN_NODE, PROBE_OUTPUT_BYTES, PROBE_TIMEOUT_MS, probeSandbox, reportsOf, requireNode, sandboxFlags } from "../src/sandbox.ts";
 import { type CheckedFiles, checkModuleFiles } from "../src/shadow.ts";
 import { MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
@@ -402,6 +402,40 @@ test("a model file that only ends the process is refused: process.exit and proce
     for (const name of ["exit", "reallyExit"]) {
       const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), "models/lead.ts": `${lead}${any}.process.${name}(0);\n` });
       await assert.rejects(() => build({ dir: root }), new RegExp(`ZN-M034: process\\.${name} is not allowed while module definitions are evaluated`), name);
+    }
+  });
+});
+
+test("every failure of an evaluation of many folders removes every private copy", async () => {
+  await withScratch(async (dir) => {
+    // A private temporary folder: the copies are made under it, so a leftover shows.
+    const tmp = join(dir, "tmp");
+    mkdirSync(tmp, { recursive: true });
+    // The local Node types declare the environment read-only; os.tmpdir() reads TMPDIR on each call.
+    const env = process.env as Record<string, string | undefined>;
+    const before = env["TMPDIR"];
+    env["TMPDIR"] = tmp;
+    const leftovers = (): string[] => readdirSync(tmp).filter((name) => name.startsWith("zn-build-"));
+    try {
+      const good = writeModule(join(dir, "good"), { "module.ts": MODULE_TS("good"), "models/item.ts": MODEL_TS("good:item", ["name"]) });
+      // The copy of the second folder fails (a link): the first folder's copy is removed.
+      const linked = writeModule(join(dir, "linked"), { "module.ts": MODULE_TS("linked") });
+      writeFileSync(join(dir, "outside.ts"), "export {};\n");
+      symlinkSync(join(dir, "outside.ts"), join(linked, "link.ts"));
+      await assert.rejects(() => reportsOf([good, linked]), /ZN-M037: link\.ts is a symbolic link/);
+      assert.deepEqual(leftovers(), []);
+      // The probe refuses while the check runs: the copies are removed and the parser is stopped.
+      const hang = fileURLToPath(new URL("./fixtures/shadow/hang.ts", import.meta.url));
+      const refused = (): Promise<void> => new Promise((_, reject) => setTimeout(() => reject(new Error("probe refused")), 300));
+      await assert.rejects(() => reportsOf([good], undefined, { parser: hang, probe: refused }), /probe refused/);
+      assert.deepEqual(leftovers(), []);
+      // The sandbox of the second folder fails: every copy is removed.
+      const throws = writeModule(join(dir, "throws"), { "module.ts": `${MODULE_TS("throws")}throw new Error("definition failed");\n` });
+      await assert.rejects(() => reportsOf([good, throws]), /definition failed/);
+      assert.deepEqual(leftovers(), []);
+    } finally {
+      if (before === undefined) delete env["TMPDIR"];
+      else env["TMPDIR"] = before;
     }
   });
 });

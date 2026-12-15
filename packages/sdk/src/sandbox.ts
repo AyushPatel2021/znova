@@ -380,18 +380,23 @@ export function buildLimits(given: Partial<DefinitionLimits> = {}, env: Readonly
  * The private copies are kept for {@link bundleOf}; the caller removes them (`copy.ts` `removeCopy`)
  * whatever happens. On a failure every copy is already removed.
  */
-export async function reportsOf(dirs: readonly string[], limits: DefinitionLimits = buildLimits(), bounds: { readonly parser?: string } = {}): Promise<Reported[]> {
+export async function reportsOf(
+  dirs: readonly string[],
+  limits: DefinitionLimits = buildLimits(),
+  bounds: { readonly parser?: string; readonly probe?: () => Promise<void> } = {},
+): Promise<Reported[]> {
   const prlimit = prlimitPath();
   // Started now, so it runs while the copies are made and checked, and awaited with the check: its
   // refusal (a rejected promise) is handled by Promise.all, which also stops the parser (`stopped`).
-  const pinned = requireSandboxedNode();
+  // `bounds.probe` is a test seam standing in for the Node pin (a refusal while the check runs).
+  const pinned = (bounds.probe ?? requireSandboxedNode)();
   const stopped = new AbortController();
   const copies: string[] = [];
   try {
     for (const dir of dirs) copies.push(copyDefinitions(dir));
     // Every file the sandbox may load, read with TypeScript's parser before any module code runs
     // (ZN-M092); the sandbox loads only these bytes (their hashes travel with the request).
-    const [, checked] = await Promise.all([pinned, checkFolders(copies, { ...bounds, signal: stopped.signal }, dirs)]);
+    const [, checked] = await Promise.all([pinned, checkFolders(copies, { ...(bounds.parser === undefined ? {} : { parser: bounds.parser }), signal: stopped.signal }, dirs)]);
     const reports: Reported[] = [];
     for (const [i, dir] of dirs.entries()) {
       const copy = copies[i];
