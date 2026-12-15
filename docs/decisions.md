@@ -2734,7 +2734,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     its user no longer loads) stores the token's SHA-256 in its tenant's shard for
     `unknown_cache_ttl` (`ZN_AUTH_UNKNOWN_TTL_MS`, 3 s, 0 to 5 s, zero keeps none), and the same
     token is refused from memory meanwhile (`ZN-A502`, the same body and cleared cookie), by
-    `protect` and by sign-out. Entries have one fixed size (`UNKNOWN_ENTRY_BYTES`, the digest, its
+    `protect` and by sign-out; only from the instant of that read on, since a session past its
+    expiry was live before it (a lookup for an earlier instant reads again). Entries have one fixed size (`UNKNOWN_ENTRY_BYTES`, the digest, its
     deadline and its place in the order of insertion): at most `ZN_AUTH_UNKNOWN_BYTES` (16 MiB, 64
     KiB to 1 GiB) in all and `ZN_AUTH_UNKNOWN_TENANT_ENTRIES` (16,384, or what the budget holds if
     less) per tenant, so a tenant's bytes are its count times the entry size; a tenant at either

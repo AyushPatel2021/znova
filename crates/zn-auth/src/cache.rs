@@ -96,10 +96,26 @@ const fn overhead<G>() -> usize {
 /// A token's SHA-256 as the key of an unknown token.
 type Sha = [u8; 32];
 
-/// What an unknown token costs: its key in the map and in the order of insertion, when it stops
-/// being served and its place in that order, and the slots of both.
+/// What an unknown token costs: its key in the map and in the order of insertion, the span it is
+/// served in and its place in that order, and the slots of both.
 pub(crate) const UNKNOWN_ENTRY_BYTES: usize =
-    size_of::<(Sha, (Micros, u64))>() + size_of::<(u64, Sha)>() + 2 * size_of::<usize>() + 16;
+    size_of::<(Sha, Refusal)>() + size_of::<(u64, Sha)>() + 2 * size_of::<usize>() + 16;
+
+/// An unknown token: refused from memory at `since` and after, until `until`; the read that found
+/// it says nothing about earlier instants (a session past its expiry was live before it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Refusal {
+    since: Micros,
+    until: Micros,
+    /// Its key in `Shard::unknown_order`.
+    tick: u64,
+}
+
+impl Refusal {
+    fn serves(self, now: Micros) -> bool {
+        self.since <= now && now < self.until
+    }
+}
 
 /// The key of the hex digest `token_sha256`; `None` for anything that is not 64 hex digits (never
 /// a digest this crate made).
@@ -280,8 +296,8 @@ struct Shard<G> {
     /// The touches in flight, by token hash: apart from the reads, so a request that found its
     /// entry expired never takes a touch's answer (the cached principal).
     touches: HashMap<Arc<str>, Arc<Flight<G>>>,
-    /// Unknown tokens: when each stops being served and its tick in `unknown_order`.
-    unknown: HashMap<Sha, (Micros, u64)>,
+    /// Unknown tokens by their digest.
+    unknown: HashMap<Sha, Refusal>,
     /// The same keys by the tick they were stored at: the first is the oldest, which also expires
     /// first (one TTL for all).
     unknown_order: BTreeMap<u64, Sha>,
@@ -383,8 +399,8 @@ impl<G> Shard<G> {
     /// Drops the unknown token `key`; answers how many went (0 or 1).
     fn take_unknown(&mut self, key: &Sha) -> usize {
         match self.unknown.remove(key) {
-            Some((_, tick)) => {
-                self.unknown_order.remove(&tick);
+            Some(gone) => {
+                self.unknown_order.remove(&gone.tick);
                 1
             }
             None => 0,
@@ -404,7 +420,7 @@ impl<G> Shard<G> {
     fn expire_unknown(&mut self, now: Micros) -> usize {
         let mut gone = 0;
         while let Some((_, key)) = self.unknown_order.first_key_value() {
-            let live = self.unknown.get(key).is_some_and(|&(until, _)| now < until);
+            let live = self.unknown.get(key).is_some_and(|r| now < r.until);
             if live {
                 break;
             }
@@ -566,15 +582,18 @@ impl<G> Cache<G> {
         }
         if due.is_none()
             && let Some(key) = sha_key(token_sha256)
-            && let Some(&(until, _)) = s.unknown.get(&key)
+            && let Some(&refusal) = s.unknown.get(&key)
         {
-            if now < until {
+            if refusal.serves(now) {
                 drop(s);
                 bump(&self.counters.unknown_hits);
                 return Look::Unknown;
             }
-            let gone = s.take_unknown(&key);
-            self.unknown.fetch_sub(gone, Ordering::SeqCst);
+            // Expired goes; one stored for a later instant stays for its own time.
+            if now >= refusal.until {
+                let gone = s.take_unknown(&key);
+                self.unknown.fetch_sub(gone, Ordering::SeqCst);
+            }
         }
         let touch = due.is_some();
         let map = s.flights(touch);
@@ -907,7 +926,7 @@ impl<G> Cache<G> {
             return false;
         };
         let s = lock(&shard);
-        s.unknown.get(&key).is_some_and(|&(until, _)| now < until)
+        s.unknown.get(&key).is_some_and(|r| r.serves(now))
     }
 
     /// Stores that the database did not know `token_sha256` at `now`, unless the tenant forgot
@@ -956,7 +975,14 @@ impl<G> Cache<G> {
         }
         let tick = s.next_tick();
         let until = now.saturating_add(self.bounds.unknown_ttl);
-        s.unknown.insert(key, (until, tick));
+        s.unknown.insert(
+            key,
+            Refusal {
+                since: now,
+                until,
+                tick,
+            },
+        );
         s.unknown_order.insert(tick, key);
         drop(s);
         bump(&self.counters.unknown_stored);

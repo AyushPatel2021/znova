@@ -1106,3 +1106,16 @@ fn a_put_drops_its_tenants_expired_unknown_tokens_and_a_prune_reclaims_their_sha
     assert!(!refused(&stamped, 1, &sha(1), 2 * RECLAIM_AFTER));
     assert_eq!(stamped.stats().unknown_discarded, 1);
 }
+
+#[test]
+fn an_unknown_token_is_refused_only_from_the_instant_it_was_read() {
+    let c = Cache::new(unknown_bounds(10, 100, 100));
+    let a = sha(1);
+    // Found unknown at 100 (a session past its expiry, read then): live before, as far as anyone
+    // knows, so an earlier lookup reads again and the entry stays for its own span.
+    unknown(&c, 1, &a, 100);
+    assert!(!refused(&c, 1, &a, 99));
+    assert!(!c.is_unknown(TenantId(1), &a, 99));
+    assert!(refused(&c, 1, &a, 100));
+    assert_eq!(c.stats().unknown_entries, 1);
+}
