@@ -602,6 +602,22 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
                 "{text}"
             );
         }
+        // The kept runtimes (RT-1): their count, their memory and every eviction reason.
+        let mut kept = vec![
+            "\nzn_logic_runtimes ".to_owned(),
+            "\nzn_logic_runtime_bytes ".to_owned(),
+            "\nzn_logic_runtime_bytes_unfreed ".to_owned(),
+        ];
+        for reason in ["memory", "share", "idle", "version", "limit", "panic"] {
+            kept.push(format!("zn_logic_evictions_total{{reason=\"{reason}\"}}"));
+        }
+        for series in &kept {
+            assert_eq!(
+                text.contains(series.as_str()),
+                s.state.runtime().stats().is_some(),
+                "{series}: {text}"
+            );
+        }
         // The refused scrapes took nothing from the scraper's budget of 2; above it in one
         // window (60 s, so no wall-clock bound): 429 with Retry-After.
         let second = send(&router, get(Some(format!("Bearer {token}")))?).await?;

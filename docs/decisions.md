@@ -135,12 +135,13 @@ As built in `zn-runtime` (2026-11-21):
   and clippy `undocumented_unsafe_blocks = "deny"`).
 - **Pool:** a fixed set of engine threads; each (tenant, module) always runs on the same thread, one
   runtime per (tenant, module version), rebuilt from bytecode on a new version (hot reload), dropped
-  after an idle time or least recently used when a thread is full. Installing trial-loads the module
+  after an idle time or least recently used when the kept runtimes' measured memory passes the pool's
+  budget ("Runtime cache by memory" below). Installing trial-loads the module
   first, so a version whose top-level code throws or loops never replaces the installed one. Each thread
   queues a bounded number of calls and answers more with `logic.unavailable` (busy); a panic fails only
-  its call. The config is checked: `threads x max_per_thread x memory_bytes` must fit
-  `memory_budget` (4 GiB by default), and the thread stack must be twice the engine's stack limit. Async
-  callers use `Pool::submit` with a reply callback.
+  its call. The config is checked: `threads x memory_bytes` must fit `memory_budget` (4 GiB by
+  default), the tenant share lies between one runtime's limit and the budget, and the thread stack must
+  be twice the engine's stack limit. Async callers use `Pool::submit` with a reply callback.
 - **One install per module version, one runtime per tenant** (2026-12-16, RT-3 of the 2026-12-14 review).
   Before, the first call of each (tenant, module) trial-loaded the bundle on the blocking pool and then
   built the runtime again on its engine thread (two builds per tenant and module), concurrent first calls
@@ -172,7 +173,8 @@ As built in `zn-runtime` (2026-11-21):
   never run outside a tenant's own runtime) and its trial's verdict (the trial evaluates top-level code
   with no tenant input, and logic has no clock or randomness). What stays per tenant: the runtime (its
   heap, module-scope variables, prototype changes, memory and limits), its engine thread (by hash of
-  tenant and module), its slot under `max_per_thread` and `idle`, and its queue share. A runtime that hit
+  tenant and module), its account in the runtime cache (its memory against the budget and its tenant's
+  share, and `idle`), and its queue share. A runtime that hit
   a limit is still discarded and the tenant's next call builds a fresh one from the same bytecode, with no
   new trial (`ZN-L601`, which the install's recompute pages rely on). `PoolStats` counts `builds`
   (runtimes built for calls), `trials` and `trials_shared`; the server exports them as
@@ -205,7 +207,66 @@ As built in `zn-runtime` (2026-11-21):
   them, at most the queue's length; order across tenants (least-loaded dispatch, a weighted pick) is
   the later design below. `Pool::stats` counts ran,
   abandoned, expired, late, tenant-busy and busy calls and the calls queued. Not here: least-loaded
-  dispatch and a runtime budget by use (audit 5.1), which need a measured design.
+  dispatch (audit 5.1, RT-2), which needs a measured design; the runtime budget by measured memory is
+  "Runtime cache by memory" below.
+- **Runtime cache by memory** (2026-12-17, RT-1 of the 2026-12-16 measured review). Before, the cache
+  was sized from the worst case: `max_per_thread = memory_budget / (threads x memory_bytes)`, 64 MiB a
+  runtime, so two cores kept 32 runtimes a thread (64 in all) in a 4 GiB budget while a runtime really
+  holds 105 KiB empty and 378 KB with the sales bundle; and the cap was per thread, so the hash split
+  left one thread over its 32 while the other had room. Now every kept runtime is accounted by its
+  measured memory against one budget for the whole pool (`PoolConfig::memory_budget`,
+  `ZN_LOGIC_MEMORY`, 4 GiB) in `pool/cache.rs`, shared by every thread under one mutex: its bytes,
+  whether a call runs on it, and its last use. The engine measures a runtime once as built and then
+  after a slow or failed call and every 16th call (measuring walks the heap); the pool reads that
+  number after every call (`LogicInstance::memory_held`, a field read), so a runtime that grows is
+  accounted again. A growth on calls too fast to measure (under 250 us and not the 16th) is caught by
+  the thread's tick: once a tick it re-measures every runtime called since its last measure
+  (`LogicInstance::remeasure`, off the call path) and the cache evicts what no longer fits, so such a
+  growth is under-counted for at most a tick (a re-measure that panics drops its runtime as a panic,
+  and the thread lives on); the per-runtime limit (`Limits::memory_bytes`, 64 MiB)
+  stays the cap of one runtime (review rev30). A runtime counts at least 64 KiB, so an
+  engine that reports nothing still keeps a bounded number. When a new or grown runtime passes the
+  budget, the least recently used idle runtimes go, whichever thread holds them: the cache drops the
+  account at once and hands the runtime to its thread's inbox, which the thread empties before its
+  next call and at least every tick (a quarter of the idle time, 5 ms to 1 s). So the memory itself is
+  freed within the longer of a tick and the call that thread is running (up to `ZN_LOGIC_DEADLINE_MS`,
+  10 s): until then real memory passes the budget by those bytes, at worst every other thread's
+  evictions held behind long calls, about twice the budget; the gauge `zn_logic_runtime_bytes_unfreed`
+  (`PoolStats::runtime_bytes_unfreed`) shows them. Every account carries an id, so a late inbox entry never drops a newer
+  runtime of the same key. A runtime running a call is never evicted; one thread runs one call at a
+  time and the config makes `threads x memory_bytes` fit the budget, so evicting every idle runtime
+  always makes room (the review's note that `max_per_thread`'s `.max(1)` could pass the budget is gone
+  with it; `PoolConfig::most_threads` and validate refuse a budget under one runtime per thread, with a
+  test at odd core counts). Fair share (rule 18): one tenant's kept runtimes hold at most
+  `tenant_memory` (`ZN_LOGIC_MEMORY_PER_TENANT`, an eighth of the budget, at least 64 MiB); past it,
+  that tenant's own least recently used idle runtimes go first, so it never pushes out others' beyond
+  its share. Not `zn-fair`: a share there refuses when full, while a cache must evict, and the share
+  is a byte count that changes after the acquire (a runtime that grows); the counters prove it
+  (`evicted_share` against `evicted_memory`). A tenant whose runtimes on several threads all run at
+  once may pass its share by those running runtimes only. Settings: `ZN_LOGIC_THREADS` (one per core
+  up to what the budget holds, `PoolConfig::threads_for`, so a larger budget allows more than the 64 of
+  4 GiB; 1 to 1,024 and at most the budget over 64 MiB), `ZN_LOGIC_MEMORY` (64 MiB to 1 TiB),
+  `ZN_LOGIC_MEMORY_PER_TENANT` (64 MiB to the budget), `ZN_LOGIC_IDLE_MS` (600,000, 1 s to a day),
+  refused out of range at start with `ZN-H430` naming the variable; the pool itself refuses them as
+  `ZN-L607`. Counted (rule 20): `PoolStats::runtimes` and `runtime_bytes` (gauges
+  `zn_logic_runtimes`, `zn_logic_runtime_bytes`), the unfreed bytes above, and evictions by reason
+  (`memory`, `share`, `idle`, `version`, `limit`, `panic`; `zn_logic_evictions_total{reason}`). Each
+  call takes the cache's lock twice (take and give back); the idle sweep now scans a thread's runtimes
+  once a tick, not after every call. The lock's contention across many threads is not measured yet (two
+  cores here): the next measured system review runs a many-threads case. Also unmeasured: the tick's
+  re-measure of a hot runtime of 20 to 60 MiB walks its heap on its engine thread with no deadline, so
+  that thread's queue waits for the walk; the same review measures it. A tenant's order of idle
+  runtimes with one entry keeps its tree node: a remove then an insert allocates nothing (measured with a
+  counting allocator, 0 allocations in 10,000 turns, for one entry and for eight). Measured (`cargo run -p zn-runtime --release --example cache <tenants> <rounds>`, the sales
+  bundle's formula compute on one row, default settings on two cores, the laptop at load 1 to 3;
+  before from a `main` archive): 100 tenants round robin, 3 rounds: 300 builds for 300 calls (1.00 a
+  call), p50 0.89 ms before; 100 builds (0.33, the first round only), p50 82 us after; 10 rounds: 1.00
+  a call and p50 0.88 ms before, 0.10 and p50 77 us after. 1,000 tenants, 10 rounds: 1.00 a call, p50
+  0.91 ms before; 0.10 a call, p50 78 us after, 1,000 runtimes holding 378 MB together (378 KB each).
+  64 tenants, 3 rounds: 136 builds for 192 calls before (the per-thread cap), 64 after. A warm call of
+  one tenant: p50 30.4 us before, 30.7 us after (the two locks; three runs each). The CI perf job
+  gates a cached call through the pool (`crates/zn-runtime/benches/pool_call.rs`, eight tenants in
+  turn, a build inside the loop fails the bench).
 - Measured on the development laptop under load (`cargo run -p zn-runtime --release --example bench`,
   ranges over runs at load average 3 to 6): runtime from bytecode 0.18-0.47 ms, idle runtime 103 KiB,
   first 10k-row batch on a cold runtime 1.2-2.6 ms, a no-op call through the bridge 1.4-3.7 us (the bare
@@ -5030,7 +5091,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 
 | Concept | Use it when | In znova | Status |
 |---|---|---|---|
-| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b) |
+| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
 | Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
 | CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links | planned (client, files) |
 | Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs); to come: an index for every declared filter, sort and rule path, and an unindexed path as a `zn check` finding (rule 18) | partly |

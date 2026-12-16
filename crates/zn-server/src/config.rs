@@ -165,6 +165,13 @@ pub struct Config {
     /// call takes from submission to answer, queue included (then `ZN-L609`);
     /// `ZN_LOGIC_LOAD_BACKOFF_MS` (30,000, 1 to 3,600,000), the cap of the window a module's
     /// failed load is the answer for before a call tries it again (1 s, doubling per failure).
+    /// The kept runtimes (docs/decisions.md 2.1 "Runtime cache by memory"): `ZN_LOGIC_MEMORY`
+    /// (4 GiB, 64 MiB to 1 TiB), the bytes all kept runtimes may hold together as measured;
+    /// `ZN_LOGIC_THREADS` (one per core, 1 to 1,024 and at most what the budget holds at 64 MiB
+    /// a running runtime), the engine threads; `ZN_LOGIC_MEMORY_PER_TENANT` (an eighth of the
+    /// budget, at least 64 MiB; 64 MiB to the budget), one tenant's share, past which its own
+    /// least recently used runtimes go first; `ZN_LOGIC_IDLE_MS` (600,000, 1,000 to
+    /// 86,400,000), how long an unused runtime is kept.
     pub logic: PoolConfig,
     /// `Idempotency-Key` (docs/decisions.md 3 "Request keys"): `ZN_IDEMPOTENCY_TTL_S` (86,400, 60
     /// to 604,800: how long a key replays), `ZN_IDEMPOTENCY_KEY_MAX` (128, 16 to 255 bytes),
@@ -724,10 +731,11 @@ fn auth_settings(
     })
 }
 
-/// `ZN_LOGIC_QUEUE_PER_TENANT`, `ZN_LOGIC_DEADLINE_MS` and `ZN_LOGIC_LOAD_BACKOFF_MS` over the
-/// defaults of [`PoolConfig`].
+/// `ZN_LOGIC_QUEUE_PER_TENANT`, `ZN_LOGIC_DEADLINE_MS`, `ZN_LOGIC_LOAD_BACKOFF_MS` and the kept
+/// runtimes' `ZN_LOGIC_MEMORY`, `ZN_LOGIC_THREADS`, `ZN_LOGIC_MEMORY_PER_TENANT` and
+/// `ZN_LOGIC_IDLE_MS` over the defaults of [`PoolConfig`].
 fn logic_settings(get: &impl Fn(&str) -> Option<String>) -> Result<PoolConfig, ConfigError> {
-    let d = PoolConfig::default();
+    let d = runtime_cache(get)?;
     let queue_per_tenant = usize_of(
         number(
             get,
@@ -1163,6 +1171,65 @@ fn unknown_tokens(
         },
         networks,
         live,
+    })
+}
+
+// ── Runtime cache by memory | RT-1 ──
+
+/// The most `ZN_LOGIC_MEMORY` may be: 1 TiB.
+const MAX_LOGIC_MEMORY: u64 = 1 << 40;
+/// The most `ZN_LOGIC_THREADS` may be, whatever the budget holds.
+const MAX_LOGIC_THREADS: u64 = 1024;
+/// `ZN_LOGIC_IDLE_MS`: 1 s to one day.
+const LOGIC_IDLE_MS: (u64, u64) = (1_000, 86_400_000);
+
+/// `ZN_LOGIC_MEMORY`, `ZN_LOGIC_THREADS`, `ZN_LOGIC_MEMORY_PER_TENANT` and `ZN_LOGIC_IDLE_MS`
+/// over the defaults of [`PoolConfig`] (docs/decisions.md 2.1 "Runtime cache by memory"). The
+/// threads are at most what the budget holds with one runtime at its limit running on each, and
+/// the tenant share between one runtime's limit and the budget, so the result passes
+/// [`PoolConfig::validate`].
+fn runtime_cache(get: &impl Fn(&str) -> Option<String>) -> Result<PoolConfig, ConfigError> {
+    let d = PoolConfig::default();
+    let one = wide(d.limits.memory_bytes);
+    let memory = usize_of(
+        number(
+            get,
+            "ZN_LOGIC_MEMORY",
+            wide(d.memory_budget),
+            one,
+            MAX_LOGIC_MEMORY,
+        )?,
+        "ZN_LOGIC_MEMORY",
+    )?;
+    let most = wide(PoolConfig::most_threads(memory, &d.limits)).min(MAX_LOGIC_THREADS);
+    let cores = PoolConfig::threads_for(PoolConfig::cores(), memory, &d.limits);
+    let threads = usize_of(
+        number(get, "ZN_LOGIC_THREADS", wide(cores).min(most), 1, most)?,
+        "ZN_LOGIC_THREADS",
+    )?;
+    let tenant_memory = usize_of(
+        number(
+            get,
+            "ZN_LOGIC_MEMORY_PER_TENANT",
+            wide(PoolConfig::tenant_share(memory, &d.limits)),
+            one,
+            wide(memory),
+        )?,
+        "ZN_LOGIC_MEMORY_PER_TENANT",
+    )?;
+    let idle = number(
+        get,
+        "ZN_LOGIC_IDLE_MS",
+        u64::try_from(d.idle.as_millis()).unwrap_or(LOGIC_IDLE_MS.1),
+        LOGIC_IDLE_MS.0,
+        LOGIC_IDLE_MS.1,
+    )?;
+    Ok(PoolConfig {
+        threads,
+        memory_budget: memory,
+        tenant_memory,
+        idle: Duration::from_millis(idle),
+        ..d
     })
 }
 
@@ -2363,6 +2430,80 @@ mod tests {
         for value in ["0", "3600001"] {
             let got = backoff(&[("ZN_LOGIC_LOAD_BACKOFF_MS", value)]);
             assert_eq!(got, Err("ZN_LOGIC_LOAD_BACKOFF_MS"), "{value}");
+        }
+    }
+
+    // ── Runtime cache by memory | RT-1 ──
+
+    #[test]
+    fn runtime_cache_settings_are_read_at_their_limits() {
+        let read = |vars: &[(&'static str, &'static str)]| {
+            with(vars).map_err(|e| e.var).map(|c| {
+                assert_eq!(c.logic.validate(), Ok(()), "{vars:?}");
+                (
+                    c.logic.memory_budget,
+                    c.logic.threads,
+                    c.logic.tenant_memory,
+                    c.logic.idle,
+                )
+            })
+        };
+        let d = PoolConfig::default();
+        assert_eq!(
+            read(&[]),
+            Ok((4 << 30, d.threads, 512 << 20, Duration::from_secs(600)))
+        );
+        // The lowest: one runtime's limit, one thread, the share all of it, 1 s.
+        let low = read(&[
+            ("ZN_LOGIC_MEMORY", "67108864"),
+            ("ZN_LOGIC_THREADS", "1"),
+            ("ZN_LOGIC_MEMORY_PER_TENANT", "67108864"),
+            ("ZN_LOGIC_IDLE_MS", "1000"),
+        ]);
+        assert_eq!(low, Ok((64 << 20, 1, 64 << 20, Duration::from_secs(1))));
+        // A budget of one runtime takes the threads and the share down with it by default.
+        let small = read(&[("ZN_LOGIC_MEMORY", "67108864")]);
+        assert_eq!(small.map(|r| (r.1, r.2)), Ok((1, 64 << 20)));
+        // The highest: 1 TiB, 1,024 threads, the share all of it, one day.
+        let high = read(&[
+            ("ZN_LOGIC_MEMORY", "1099511627776"),
+            ("ZN_LOGIC_THREADS", "1024"),
+            ("ZN_LOGIC_MEMORY_PER_TENANT", "1099511627776"),
+            ("ZN_LOGIC_IDLE_MS", "86400000"),
+        ]);
+        assert_eq!(high, Ok((1 << 40, 1024, 1 << 40, Duration::from_hours(24))));
+        // Threads at the most a budget holds (two runtimes at their limit), and one past it.
+        let two = [("ZN_LOGIC_MEMORY", "134217728"), ("ZN_LOGIC_THREADS", "2")];
+        assert_eq!(read(&two).map(|r| r.1), Ok(2));
+        let three = [("ZN_LOGIC_MEMORY", "134217728"), ("ZN_LOGIC_THREADS", "3")];
+        assert_eq!(read(&three), Err("ZN_LOGIC_THREADS"));
+        let past = [
+            ("ZN_LOGIC_MEMORY", "1099511627776"),
+            ("ZN_LOGIC_THREADS", "1025"),
+        ];
+        assert_eq!(read(&past), Err("ZN_LOGIC_THREADS"));
+        // A larger budget raises the default threads to the cores, past the 64 of 4 GiB.
+        let cores = PoolConfig::cores().min(1024);
+        let large = read(&[("ZN_LOGIC_MEMORY", "1099511627776")]);
+        assert_eq!(large.map(|r| r.1), Ok(cores));
+        // One past each limit, refused as ZN-H430 naming the variable.
+        for (var, value) in [
+            ("ZN_LOGIC_MEMORY", "67108863"),
+            ("ZN_LOGIC_MEMORY", "1099511627777"),
+            ("ZN_LOGIC_THREADS", "0"),
+            ("ZN_LOGIC_THREADS", "65"),
+            ("ZN_LOGIC_MEMORY_PER_TENANT", "67108863"),
+            ("ZN_LOGIC_MEMORY_PER_TENANT", "4294967297"),
+            ("ZN_LOGIC_IDLE_MS", "999"),
+            ("ZN_LOGIC_IDLE_MS", "86400001"),
+            ("ZN_LOGIC_IDLE_MS", "soon"),
+        ] {
+            let got = with(&[(var, value)]).map(|_| ());
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.var == var && e.to_string().starts_with("ZN-H430")),
+                "{var}={value}: {got:?}"
+            );
         }
     }
 }
