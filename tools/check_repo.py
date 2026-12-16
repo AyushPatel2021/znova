@@ -79,6 +79,12 @@ def read(path: str, cwd: Path) -> str | None:
         return None
 
 
+# A container image in a compose file or a workflow: an `image:` key, or a step's `*_IMAGE:` variable that a
+# `docker pull` reads (the rust job starts Postgres in a step, so it can retry and try a second registry). Each is
+# pinned by digest, and one image name carries one digest everywhere, so CI tests the Postgres developers run.
+IMAGE_LINE = re.compile(r"^\s*(?:image|[A-Z][A-Z0-9_]*_IMAGE):\s*[\"']?(?P<ref>[^\s\"'#]+)")
+
+
 def check_config(files: list[str], cwd: Path) -> list[str]:
     errors = []
     cargo = read(".cargo/config.toml", cwd) or ""
@@ -99,21 +105,31 @@ def check_config(files: list[str], cwd: Path) -> list[str]:
     npmrc = read(".npmrc", cwd)
     if npmrc is not None and not re.search(r"^ignore-scripts=true$", npmrc, re.M):
         errors.append(".npmrc must contain ignore-scripts=true")
+    digests: dict[str, set[str]] = {}
     for f in files:
         text = read(f, cwd) or ""
-        if f.startswith(".github/workflows/"):
+        workflow = f.startswith(".github/workflows/")
+        if workflow:
             for n, line in enumerate(text.splitlines(), 1):
                 if USES.match(line) and not SHA_PIN.match(line):
                     errors.append(f"{f}:{n}: actions must be pinned to a full commit SHA")
-        if re.search(r"(^|/)compose[^/]*\.ya?ml$", f):
+        if workflow or re.search(r"(^|/)compose[^/]*\.ya?ml$", f):
             for n, line in enumerate(text.splitlines(), 1):
-                if re.match(r"^\s*image:", line) and "@sha256:" not in line:
+                image = IMAGE_LINE.match(line)
+                if not image:
+                    continue
+                name, _, digest = image["ref"].partition("@sha256:")
+                if not digest:
                     errors.append(f"{f}:{n}: images must be pinned by digest (@sha256:)")
+                    continue
+                digests.setdefault(re.sub(r":[^/]*$", "", name), set()).add(digest)
         if f.endswith("package.json"):
             scripts = json.loads(text).get("scripts", {})
             for name, cmd in scripts.items():
                 if re.search(r"\b(npx|pnpm dlx)\b", cmd):
                     errors.append(f"{f}: script {name!r} uses npx or pnpm dlx")
+    errors += [f"image {name} is pinned to {len(found)} digests (CI and dev/compose.yaml run one image)"
+               for name, found in sorted(digests.items()) if len(found) > 1]
     return errors
 
 
@@ -274,7 +290,9 @@ def self_test() -> None:
                       'sql = { path = "crates/zn-sql", package = "zn-sql", features = ["meter"] }\n',
         "tools/zn-t/Cargo.toml": '[package]\nname = "zn-t"\n',
         "tools/zn-t/src/main.rs": "#![allow(\n    clippy::all,\n    unsafe_code,\n)]\nfn main() {}\n",
-        ".github/workflows/ci.yml": "steps:\n  - uses: actions/checkout@v5\n",
+        ".github/workflows/ci.yml": "steps:\n  - uses: actions/checkout@v5\n    env:\n"
+                                    "      PG_IMAGE: pgvector/pgvector:0.8.7-pg18\n"
+                                    "      DB_IMAGE: redis@sha256:aa\n      CACHE_IMAGE: redis:8@sha256:bb\n",
         "dev/compose.yaml": "services:\n  db:\n    image: postgres:18\n",
         "crates/zn-b/src/lib.rs": "",
         "crates/zn-b/Cargo.toml": '[package]\nname = "zn-b"\n',
@@ -338,7 +356,7 @@ def self_test() -> None:
         stage(bad)
         found = "\n".join(run(root, staged=False))
         for expected in ("global-min-publish-age", "exact version", "ZN-E999", "'rand'", "full commit SHA",
-                         "pinned by digest", "crates/zn-b", "sneaky.rs:1: unsafe", "sneaky.rs:2: unsafe",
+                         "pinned by digest", "ci.yml:4: images must be pinned", "image redis is pinned to 2 digests", "crates/zn-b", "sneaky.rs:1: unsafe", "sneaky.rs:2: unsafe",
                          "sneaky.rs:5: unsafe", "sneaky.rs:10: unsafe", "sneaky.rs:14: unsafe",
                          "sneaky.rs:15: unsafe", "sneaky.rs:16: unsafe", "sneaky.rs:17: unsafe",
                          "sneaky.rs:18: unsafe",

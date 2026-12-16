@@ -183,7 +183,7 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 Enforced now:
 - `tools/guard.sh` (pre-commit, commit-msg, CI): rules 1, 3 (file types), no embedded repositories.
 - `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
-  SHAs, image digests, no npx), and docs sync (error codes registered, dependencies registered, crates and
+  SHAs, image digests in compose files and workflows with one digest per image, no npx), and docs sync (error codes registered, dependencies registered, crates and
   packages in `docs/structure.md`, `docs/status.md` touched when files are added or removed), and rule 13
   (`unsafe` only in `crates/zn-runtime/src/quickjs/raw.rs`, scanned across lines in every workspace member
   read from `Cargo.toml`; every other crate uses the workspace lints;
@@ -214,7 +214,9 @@ Enforced now:
   wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only. CI sets
   `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and `ZN_BUILD_CACHE=off` (every module
   evaluated, never reused) and installs only rustfmt and clippy
-  (`RUSTUP_TOOLCHAIN` overrides the file for editor components). `.github/workflows/scan.yml` (RO1) runs
+  (`RUSTUP_TOOLCHAIN` overrides the file for editor components). The rust job starts Postgres in a step, not a
+  service container: the image of `dev/compose.yaml` by the same digest, from Google's Docker Hub mirror first
+  and Docker Hub second, three rounds with backoff, so one registry refusing pulls does not fail every PR. `.github/workflows/scan.yml` (RO1) runs
   `cargo deny check` and `pnpm audit` daily and on demand, read-only, and fails loudly. `pnpm audit` keeps
   its default level (any severity fails); an advisory that does not apply is tolerated only through
   `audit.ignore` (a GHSA id) in `pnpm-workspace.yaml` with a reason beside it and a line in DEPENDENCIES.md.
