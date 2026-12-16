@@ -11,9 +11,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
 use zn_engine::manifest::Manifest;
-use zn_engine::paths::{Cover, Leaf, needs};
+use zn_engine::paths::{Cover, Leaf, needs, orders};
 use zn_engine::physical::{Catalog, ModelKey};
-use zn_schema::{CatalogChange, PathIndex, Phase, Plan, Retired, Risk, Stage};
+use zn_schema::{CatalogChange, PathColumn, PathIndex, Phase, Plan, Retired, Risk, Stage};
 use zn_sql::Ident;
 use zn_sql::ddl::DdlOp;
 
@@ -126,20 +126,36 @@ fn ident(s: &str) -> Ident {
     Ident::new(s).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// The path indexes of `demo:item` on `columns`; `"column desc"` is a descending one.
-fn held(columns: &[&str]) -> BTreeSet<PathIndex> {
-    columns
+/// The path indexes of `demo:item`: a filter's on `"column"` (then `id`), or one on the columns
+/// listed, `"a desc, b, id"`.
+fn held(indexes: &[&str]) -> BTreeSet<PathIndex> {
+    indexes
         .iter()
-        .map(|c| {
-            let (column, desc) = c.strip_suffix(" desc").map_or((*c, false), |c| (c, true));
+        .map(|index| {
+            if !index.contains(", ") && !index.ends_with(" desc") {
+                return PathIndex::filter(model_key("demo", 1), ident(index))
+                    .unwrap_or_else(|e| panic!("{e}"));
+            }
+            let columns = index
+                .split(", ")
+                .map(|c| {
+                    let (column, desc) = c.strip_suffix(" desc").map_or((c, false), |c| (c, true));
+                    PathColumn {
+                        column: ident(column),
+                        desc,
+                    }
+                })
+                .collect();
             PathIndex {
                 model: model_key("demo", 1),
-                column: ident(column),
-                desc,
+                columns,
             }
         })
         .collect()
 }
+
+/// The index of `full()`'s default order.
+const FULL_ORDER: &str = "ordered_at desc, number, id";
 
 /// Every index the plan creates for a declared path: its name and columns, `"column desc"` for a
 /// `DESC NULLS LAST` one.
@@ -174,14 +190,20 @@ fn a_fresh_plan_indexes_each_uncovered_path_once() {
         created(&fresh),
         [
             (
-                "demo_item__ordered_at__desc__px".to_owned(),
-                cols("ordered_at desc")
+                "demo_item__ordered_at__desc__number__px".to_owned(),
+                vec![
+                    "tenant_id".to_owned(),
+                    "ordered_at desc".to_owned(),
+                    "number".to_owned(),
+                    "id".to_owned()
+                ]
             ),
             ("demo_item__quoted_on__px".to_owned(), cols("quoted_on")),
             ("demo_item__region__px".to_owned(), cols("region")),
             ("demo_item__state__px".to_owned(), cols("state")),
         ],
-        "number (unique), code (index), owner (ref) and notes (a negation) need none"
+        "one index for the whole order; number (unique), code (index), owner (ref) and notes (a \
+         negation) need none of their own"
     );
     let px: Vec<_> = fresh
         .steps
@@ -195,17 +217,17 @@ fn a_fresh_plan_indexes_each_uncovered_path_once() {
     let notes: Vec<String> = px.iter().map(|s| s.note()).collect();
     assert_eq!(
         notes.first().map(String::as_str),
-        Some("expand R0 demo:item.ordered_at: declared path: the default order")
+        Some("expand R0 demo:item: declared path: the default order ordered_at desc, number, id")
     );
     assert!(notes.contains(&"expand R0 demo:item.state: declared path: record rule drafts".into()));
     assert!(notes.contains(&"expand R0 demo:item.region: declared path: schedule sweep".into()));
     assert!(sql(&fresh).iter().any(|s| s
         == "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"demo_item__state__px\" ON \"demo_item\" (\"tenant_id\", \"state\", \"id\")"));
     assert!(sql(&fresh).iter().any(|s| s
-        == "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"demo_item__ordered_at__desc__px\" ON \"demo_item\" (\"tenant_id\", \"ordered_at\" DESC NULLS LAST, \"id\")"));
+        == "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"demo_item__ordered_at__desc__number__px\" ON \"demo_item\" (\"tenant_id\", \"ordered_at\" DESC NULLS LAST, \"number\", \"id\")"));
     assert_eq!(
         paths_after(&fresh, &none),
-        held(&["ordered_at desc", "quoted_on", "region", "state"])
+        held(&[FULL_ORDER, "quoted_on", "region", "state"])
     );
 }
 
@@ -247,8 +269,9 @@ fn without_the_installed_set_nothing_is_planned() {
 
 #[test]
 fn a_path_that_goes_is_dropped_in_the_contract_phase() {
-    let target = demo(&json!([{"field": "number"}]), &json!([]));
-    let before = held(&["ordered_at desc", "quoted_on", "region", "state"]);
+    // The order goes too: an empty one reads the primary key.
+    let target = demo(&json!([]), &json!([]));
+    let before = held(&[FULL_ORDER, "quoted_on", "region", "state"]);
     let (shrunk, _) = plan(&full(), &target, Some(&before));
     let drops: Vec<String> = shrunk
         .steps
@@ -264,7 +287,7 @@ fn a_path_that_goes_is_dropped_in_the_contract_phase() {
     assert_eq!(
         drops,
         [
-            "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__ordered_at__desc__px\"",
+            "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__ordered_at__desc__number__px\"",
             "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__state__px\"",
         ]
     );
@@ -285,7 +308,7 @@ fn an_index_turned_on_replaces_the_path_index() {
     {
         f.index = true;
     }
-    let before = held(&["ordered_at desc", "quoted_on", "region", "state"]);
+    let before = held(&[FULL_ORDER, "quoted_on", "region", "state"]);
     let (turned, _) = plan(&full(), &target, Some(&before));
     let statements = sql(&turned);
     assert!(
@@ -315,7 +338,7 @@ fn a_retired_field_and_model_keep_theirs() {
     retired
         .fields
         .insert(common::field_key("demo", 1, "demo", 7));
-    let before = held(&["ordered_at desc", "quoted_on", "region", "state"]);
+    let before = held(&[FULL_ORDER, "quoted_on", "region", "state"]);
     let catalog = {
         let none = BTreeSet::new();
         let first = run_with(
@@ -384,6 +407,8 @@ struct Provided {
     columns: HashMap<zn_engine::physical::FieldKey, Ident>,
     /// `(table, column, descending)` of the second column of every tenant-led index and key.
     leading: HashSet<(Ident, Ident, bool)>,
+    /// `(table, columns after tenant_id with their direction)` of every tenant-led index.
+    exact: HashSet<(Ident, Vec<(Ident, bool)>)>,
     links: HashSet<Ident>,
 }
 
@@ -392,6 +417,7 @@ fn provided(plan: &Plan) -> Provided {
         tables: HashMap::new(),
         columns: HashMap::new(),
         leading: HashSet::new(),
+        exact: HashSet::new(),
         links: HashSet::new(),
     };
     for change in &plan.catalog {
@@ -417,6 +443,9 @@ fn provided(plan: &Plan) -> Provided {
                     let desc = i.desc_nulls_last.contains(c);
                     p.leading.insert((i.table.clone(), c.clone(), desc));
                 }
+                let rest = i.columns.iter().skip(1);
+                let rest = rest.map(|c| (c.clone(), i.desc_nulls_last.contains(c)));
+                p.exact.insert((i.table.clone(), rest.collect()));
             }
             DdlOp::CreateLinkTable { table, .. } => {
                 p.links.insert(table.clone());
@@ -425,6 +454,13 @@ fn provided(plan: &Plan) -> Provided {
         }
     }
     p
+}
+
+fn leaf_column(p: &Provided, leaf: &Leaf) -> Option<Ident> {
+    match leaf {
+        Leaf::System(s) => Some(ident(s)),
+        Leaf::Field(key) => p.columns.get(key).cloned(),
+    }
 }
 
 fn shipped() -> Vec<(String, Vec<Manifest>)> {
@@ -477,14 +513,10 @@ fn every_covered_path_of_the_shipped_modules_has_its_index() {
                 .tables
                 .get(&need.model)
                 .unwrap_or_else(|| panic!("{at}: no table"));
-            let column = match &need.leaf {
-                Leaf::System(s) => ident(s),
-                Leaf::Field(key) => match p.columns.get(key) {
-                    Some(c) => c.clone(),
-                    // A `children` relation stores nothing: its inverse reference is a need of
-                    // its own, checked here too.
-                    None => continue,
-                },
+            let Some(column) = leaf_column(&p, &need.leaf) else {
+                // A `children` relation stores nothing: its inverse reference is a need of its
+                // own, checked here too.
+                continue;
             };
             assert!(
                 (!need.desc && p.links.contains(&column))
@@ -492,6 +524,26 @@ fn every_covered_path_of_the_shipped_modules_has_its_index() {
                         .contains(&(table.clone(), column.clone(), need.desc)),
                 "{at}: no index of {table} leads with {column} (descending: {})",
                 need.desc
+            );
+        }
+        // Every default order is one index, exactly its terms then `id`.
+        for order in orders(&manifests) {
+            let at = format!("{name} {} {}", order.module, order.pointer);
+            let table = p
+                .tables
+                .get(&order.model)
+                .unwrap_or_else(|| panic!("{at}: no table"));
+            let columns: Vec<(Ident, bool)> = order
+                .terms
+                .iter()
+                .map(|(leaf, desc)| {
+                    let column = leaf_column(&p, leaf).unwrap_or_else(|| panic!("{at}: {leaf:?}"));
+                    (column, *desc)
+                })
+                .collect();
+            assert!(
+                p.exact.contains(&(table.clone(), columns.clone())),
+                "{at}: no index of {table} on {columns:?}"
             );
         }
         assert!(
@@ -503,7 +555,7 @@ fn every_covered_path_of_the_shipped_modules_has_its_index() {
 
 #[test]
 fn a_direction_change_builds_the_new_index_and_drops_the_old() {
-    let before = held(&["ordered_at desc", "quoted_on", "region", "state"]);
+    let before = held(&[FULL_ORDER, "quoted_on", "region", "state"]);
     let mut target = full();
     if let Some(model) = target.first_mut().and_then(|m| m.models.first_mut())
         && let Some(first) = model.order.first_mut()
@@ -511,10 +563,12 @@ fn a_direction_change_builds_the_new_index_and_drops_the_old() {
         first.desc = false;
     }
     let (turned, _) = plan(&full(), &target, Some(&before));
-    let cols = |c: &str| vec!["tenant_id".to_owned(), c.to_owned(), "id".to_owned()];
+    let cols = ["tenant_id", "ordered_at", "number", "id"]
+        .map(str::to_owned)
+        .to_vec();
     assert_eq!(
         created(&turned),
-        [("demo_item__ordered_at__px".to_owned(), cols("ordered_at"))]
+        [("demo_item__ordered_at__number__px".to_owned(), cols)]
     );
     let drops: Vec<_> = turned
         .steps
@@ -526,13 +580,14 @@ fn a_direction_change_builds_the_new_index_and_drops_the_old() {
         drops,
         [(
             Phase::Contract,
-            "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__ordered_at__desc__px\"".to_owned()
+            "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__ordered_at__desc__number__px\""
+                .to_owned()
         )],
         "the old direction serves until the contract"
     );
     assert_eq!(
         paths_after(&turned, &before),
-        held(&["ordered_at", "quoted_on", "region", "state"])
+        held(&["ordered_at, number, id", "quoted_on", "region", "state"])
     );
 }
 
@@ -580,7 +635,7 @@ fn region_as(kind: &Value) -> Vec<Manifest> {
 
 #[test]
 fn a_field_that_loses_its_bound_loses_its_index_first_in_expand() {
-    let before = held(&["ordered_at desc", "quoted_on", "region", "state"]);
+    let before = held(&[FULL_ORDER, "quoted_on", "region", "state"]);
     for kind in [
         json!({"kind": "string", "max": 601}),
         json!({"kind": "string"}),
@@ -600,7 +655,7 @@ fn a_field_that_loses_its_bound_loses_its_index_first_in_expand() {
         );
         assert_eq!(
             step.note(),
-            "expand R1 demo:item.region: its field lost its bound: dropped before long values are \
+            "expand R1 demo:item (region, id): its field lost its bound: dropped before long values are \
              allowed"
         );
         let relax = position(|s| matches!(s.stage, Stage::AlterColumn | Stage::Check))
@@ -611,7 +666,7 @@ fn a_field_that_loses_its_bound_loses_its_index_first_in_expand() {
         );
         assert_eq!(
             paths_after(&widened, &before),
-            held(&["ordered_at desc", "quoted_on", "state"]),
+            held(&[FULL_ORDER, "quoted_on", "state"]),
             "{kind}"
         );
     }
@@ -630,4 +685,37 @@ fn a_field_that_loses_its_bound_loses_its_index_first_in_expand() {
         raised.steps
     );
     assert_eq!(paths_after(&raised, &before), before);
+}
+
+#[test]
+fn an_order_and_a_filter_on_its_one_column_share_an_index() {
+    let target = demo(
+        &json!([{"field": "state"}]),
+        &json!([{"name": "drafts", "model": "demo:item", "ops": {"read": true},
+                 "filter": ["state", "=", "draft"]}]),
+    );
+    let none = BTreeSet::new();
+    let (fresh, _) = plan(&[], &target, Some(&none));
+    let names: Vec<String> = created(&fresh).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(
+        names,
+        [
+            "demo_item__quoted_on__px",
+            "demo_item__region__px",
+            "demo_item__state__px"
+        ]
+    );
+    // A reference leads its own foreign key index, but that holds no `id` order: the order gets one.
+    let (by_owner, _) = plan(
+        &[],
+        &demo(&json!([{"field": "owner"}]), &json!([])),
+        Some(&none),
+    );
+    assert!(
+        created(&by_owner)
+            .iter()
+            .any(|(n, c)| n == "demo_item__owner__px" && c == &["tenant_id", "owner", "id"]),
+        "{:?}",
+        created(&by_owner)
+    );
 }

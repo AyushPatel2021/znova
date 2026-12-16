@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use zn_engine::manifest::Manifest;
 use zn_engine::physical::{Catalog, FieldKey, ModelKey};
-use zn_schema::{CatalogChange, PathIndex, Retired};
+use zn_schema::{CatalogChange, PathColumn, PathIndex, Retired};
 use zn_sql::Ident;
 
 use crate::error::InstallError;
@@ -67,8 +67,15 @@ pub struct ColumnName {
 pub struct PathIndexName {
     #[serde(flatten)]
     pub model: ModelId,
+    /// After `tenant_id`, in order (`zn_schema::PathIndex`).
+    pub columns: Vec<PathColumnName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathColumnName {
     pub column: String,
-    /// The column is kept `DESC NULLS LAST` (a descending default order).
+    /// The column is kept `DESC NULLS LAST` (a descending term of a default order).
     #[serde(default, skip_serializing_if = "is_false")]
     pub desc: bool,
 }
@@ -85,8 +92,14 @@ impl From<&PathIndex> for PathIndexName {
     fn from(p: &PathIndex) -> Self {
         Self {
             model: (&p.model).into(),
-            column: p.column.as_str().to_owned(),
-            desc: p.desc,
+            columns: p
+                .columns
+                .iter()
+                .map(|c| PathColumnName {
+                    column: c.column.as_str().to_owned(),
+                    desc: c.desc,
+                })
+                .collect(),
         }
     }
 }
@@ -155,19 +168,34 @@ impl State {
     /// existed (see [`State::path_indexes`]).
     ///
     /// # Errors
-    /// `ZN-M079` when a recorded column is not a valid identifier.
+    /// `ZN-M079` when a recorded column is not a valid identifier, or an index has none.
     pub fn held_path_indexes(&self) -> Result<BTreeSet<PathIndex>, InstallError> {
         self.path_indexes
             .iter()
             .flatten()
             .map(|p| {
-                Ident::new(&p.column)
-                    .map(|column| PathIndex {
-                        model: (&p.model).into(),
-                        column,
-                        desc: p.desc,
+                if p.columns.is_empty() {
+                    return Err(InstallError::Record(format!(
+                        "a path index of {}:{} without columns",
+                        p.model.module, p.model.model
+                    )));
+                }
+                let columns = p
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        Ident::new(&c.column)
+                            .map(|column| PathColumn {
+                                column,
+                                desc: c.desc,
+                            })
+                            .map_err(|e| InstallError::Record(format!("{:?}: {e}", c.column)))
                     })
-                    .map_err(|e| InstallError::Record(format!("{:?}: {e}", p.column)))
+                    .collect::<Result<_, _>>()?;
+                Ok(PathIndex {
+                    model: (&p.model).into(),
+                    columns,
+                })
             })
             .collect()
     }
@@ -316,14 +344,14 @@ mod tests {
     // ── Indexes for declared paths (SQL-5) ──
 
     fn path_index(column: &str) -> PathIndex {
-        PathIndex {
-            model: ModelKey {
+        PathIndex::filter(
+            ModelKey {
                 module: "demo".into(),
                 stable_id: 1,
             },
-            column: ident(column),
-            desc: false,
-        }
+            ident(column),
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
     }
 
     #[test]
@@ -365,20 +393,63 @@ mod tests {
         let json = dropped.to_json().map_err(|e| e.to_string());
         let back = json.and_then(|j| State::from_json(j).map_err(|e| e.to_string()));
         assert_eq!(back, Ok(dropped));
-        let bad = State {
+        let held = |columns: Vec<PathColumnName>| State {
             path_indexes: Some(vec![PathIndexName {
                 model: ModelId {
                     module: "demo".into(),
                     model: 1,
                 },
-                column: "Bad Name".into(),
-                desc: false,
+                columns,
             }]),
             ..State::default()
         };
+        let bad = held(vec![PathColumnName {
+            column: "Bad Name".into(),
+            desc: false,
+        }]);
         assert_eq!(
             bad.held_path_indexes().err().map(|e| e.code()),
             Some("ZN-M079")
+        );
+        assert_eq!(
+            held(vec![]).held_path_indexes().err().map(|e| e.code()),
+            Some("ZN-M079")
+        );
+    }
+
+    #[test]
+    fn an_order_index_keeps_its_columns_and_directions() {
+        let order = PathIndex {
+            model: ModelKey {
+                module: "demo".into(),
+                stable_id: 1,
+            },
+            columns: [("ordered_at", true), ("number", false), ("id", false)]
+                .into_iter()
+                .map(|(c, desc)| PathColumn {
+                    column: ident(c),
+                    desc,
+                })
+                .collect(),
+        };
+        let state = State::default().next(
+            &[],
+            &Retired::default(),
+            &[CatalogChange::AddPathIndex(order.clone())],
+        );
+        let json = state.to_json().map_err(|e| e.to_string());
+        assert_eq!(
+            json.as_ref().map(|j| j["path_indexes"].clone()),
+            Ok(
+                serde_json::json!([{"module": "demo", "model": 1, "columns": [
+                    {"column": "ordered_at", "desc": true}, {"column": "number"}, {"column": "id"}
+                ]}])
+            )
+        );
+        let back = json.and_then(|j| State::from_json(j).map_err(|e| e.to_string()));
+        assert_eq!(
+            back.and_then(|s| s.held_path_indexes().map_err(|e| e.to_string())),
+            Ok([order].into_iter().collect())
         );
     }
 }

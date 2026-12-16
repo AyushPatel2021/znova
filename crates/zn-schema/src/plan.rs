@@ -33,30 +33,91 @@ pub struct PlanInput<'a> {
     pub path_indexes: Option<&'a BTreeSet<PathIndex>>,
 }
 
-/// The planner's `(tenant_id, column, id)` index for a declared filter or sort path no other index
-/// covers (`zn_engine::paths`, docs/decisions.md section 5 "Indexes for declared paths"), named
-/// `physical::ObjectKind::PathIndex`. Keyed by the column, which keeps its name across renames, and
-/// the direction: `desc` keeps the column `DESC NULLS LAST` for a descending default order.
+/// The planner's index for a declared path or a default order no other index covers
+/// (`zn_engine::paths`, docs/decisions.md section 5 "Indexes for declared paths"), named
+/// `physical::ObjectKind::PathIndex`: `(tenant_id, columns...)`, a filter's `(column, id)` or an
+/// order's terms then `id`. Keyed by its columns, which keep their names across renames, each with
+/// its direction (`desc`: `DESC NULLS LAST`, as the compiler orders a descending term).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PathIndex {
     pub model: ModelKey,
+    pub columns: Vec<PathColumn>,
+}
+
+/// One column of a [`PathIndex`] and whether it is descending.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PathColumn {
     pub column: Ident,
     pub desc: bool,
 }
 
 impl PathIndex {
-    /// `<table>__<column>__px`, or `<table>__<column>__desc__px` for a descending one (a field name
-    /// never holds `__`, so neither can be another column's name).
+    /// The index of a filter on `column`: `(column, id)`, or `(id)` for `id` itself.
+    ///
+    /// # Errors
+    /// Never in practice: `id` is a valid identifier.
+    pub fn filter(model: ModelKey, column: Ident) -> Result<Self, zn_sql::IdentError> {
+        let id = Ident::new("id")?;
+        let mut columns = Vec::with_capacity(2);
+        let is_id = column == id;
+        columns.push(PathColumn {
+            column,
+            desc: false,
+        });
+        if !is_id {
+            columns.push(PathColumn {
+                column: id,
+                desc: false,
+            });
+        }
+        Ok(Self { model, columns })
+    }
+
+    /// `<table>__<columns>__px`: the columns joined by `__`, a descending one followed by `desc`,
+    /// a trailing ascending `id` left out (`demo_item__state__px`,
+    /// `demo_item__ordered_at__desc__number__px`). A field name never holds `__`; one named `desc`
+    /// right after an ascending term would name the term descending, and the planner refuses the
+    /// second name taken (`ZN-M007`) rather than build the wrong index.
     ///
     /// # Errors
     /// The name is not a valid identifier.
     pub fn name(&self, table: &Ident) -> Result<Ident, zn_sql::IdentError> {
-        let subject = if self.desc {
-            format!("{}__desc", self.column.as_str())
-        } else {
-            self.column.as_str().to_owned()
+        let shown = match self.columns.split_last() {
+            Some((last, rest))
+                if last.column.as_str() == "id" && !last.desc && !rest.is_empty() =>
+            {
+                rest
+            }
+            _ => self.columns.as_slice(),
         };
-        object_name(table, &subject, ObjectKind::PathIndex)
+        let subject: Vec<String> = shown
+            .iter()
+            .map(|c| {
+                if c.desc {
+                    format!("{}__desc", c.column.as_str())
+                } else {
+                    c.column.as_str().to_owned()
+                }
+            })
+            .collect();
+        object_name(table, &subject.join("__"), ObjectKind::PathIndex)
+    }
+
+    /// The columns as a reader sees them: `ordered_at desc, number, id`.
+    #[must_use]
+    pub fn shown(&self) -> String {
+        let terms: Vec<String> = self
+            .columns
+            .iter()
+            .map(|c| {
+                if c.desc {
+                    format!("{} desc", c.column.as_str())
+                } else {
+                    c.column.as_str().to_owned()
+                }
+            })
+            .collect();
+        terms.join(", ")
     }
 }
 

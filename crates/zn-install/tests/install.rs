@@ -6,7 +6,7 @@
 mod common;
 
 use common::{Result, Shop, T1, T2, database, dec, insert, int, rows, run, txt};
-use zn_install::release::{ModelId, PathIndexName};
+use zn_install::release::{ModelId, PathColumnName, PathIndexName};
 use zn_install::{Module, record};
 use zn_sql::admin::Admin;
 use zn_sql::control::{Migrator, ReleasePhase};
@@ -201,13 +201,16 @@ fn shop_sorted(path: &common::ModulePath, version: Shop, sorted: bool) -> Result
 }
 
 fn price_index() -> Vec<PathIndexName> {
+    let column = |c: &str| PathColumnName {
+        column: c.into(),
+        desc: false,
+    };
     vec![PathIndexName {
         model: ModelId {
             module: "shop".into(),
             model: 1,
         },
-        column: "price".into(),
-        desc: false,
+        columns: vec![column("price"), column("id")],
     }]
 }
 

@@ -1,10 +1,11 @@
 //! Declared paths and the indexes they need (CLAUDE.md rule 18; docs/decisions.md section 5
 //! "Indexes for declared paths"). `zn check` warns on a path no planned index covers, and the schema
 //! planner creates a `(tenant_id, column, id)` index for every path it can cover that nothing else
-//! covers. Both read [`needs`], so the warning and the plan can never disagree.
+//! covers, and one index per default order ([`orders`]). Both read [`needs`], so the warning and the
+//! plan can never disagree.
 //!
 //! A path is declared when a manifest names it in a place the framework reads rows by it:
-//! - the first term of a model's default `order` (later terms only break ties);
+//! - every term of a model's default `order` (one index covers them all, [`orders`]);
 //! - every condition of a record rule's filter or a schedule's filter that a B-tree serves: `=`,
 //!   `<`, `<=`, `>`, `>=`, `in` (and `= null`), outside any `not`; a negation (`!=`, `not_in`, a
 //!   `not`) selects most rows and renders `IS NOT TRUE`, which no index serves, so it needs none; a
@@ -19,7 +20,7 @@
 //! action `when`, check constraints and compute `depends` declare none: text search brings its own
 //! index, and the others read rows by id.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 
 use crate::filter::{Filter, Op};
@@ -42,7 +43,7 @@ pub enum Leaf {
 /// Where the manifest declares the path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Use {
-    /// The first term of the model's default order.
+    /// A term of the model's default order.
     Sort,
     /// A condition of the named record rule.
     Rule(String),
@@ -105,14 +106,17 @@ pub fn needs(manifests: &[Manifest]) -> Vec<Need> {
             }
         };
         for (i, model) in manifest.models.iter().enumerate() {
-            if let Some(first) = model.order.first().filter(|t| !t.field.contains('.')) {
-                let pointer = format!("/models/{i}/order/0/field");
+            for (k, term) in model.order.iter().enumerate() {
+                if term.field.contains('.') {
+                    continue;
+                }
+                let pointer = format!("/models/{i}/order/{k}/field");
                 at(
                     &model.id,
                     pointer,
-                    &first.field,
+                    &term.field,
                     Use::Sort,
-                    Read::sorted(first.desc),
+                    Read::sorted(term.desc),
                 );
             }
             for (k, field) in model.fields.iter().enumerate() {
@@ -173,15 +177,70 @@ pub fn needs(manifests: &[Manifest]) -> Vec<Need> {
     out
 }
 
-/// The leaves the planner indexes with `(tenant_id, column, id)`, and whether descending: every
-/// [`Cover::Derived`] need.
+/// A model's default order and the index that serves it: `(tenant_id, t1, t2, ..., id)`, each term
+/// in its direction with nulls last as the compiler orders it (zn-engine compile/order.rs), so a page
+/// in the default order, the first or one after a keyset cursor, is one index range with no sort.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Order {
+    /// The module that owns the model, and the pointer of its `order`.
+    pub module: String,
+    pub pointer: String,
+    pub model: ModelKey,
+    pub model_id: String,
+    /// The terms the index holds, in order, with whether each is descending: the order's terms up
+    /// to the first one no index may hold (a [`Cover::Unindexable`] term, which `zn check` warns
+    /// about), then `id` unless a term is `id`.
+    pub terms: Vec<(Leaf, bool)>,
+}
+
+/// Every default order of `manifests` an index must serve: a model's order whose index is not the
+/// primary key (an empty order, or `id` ascending alone, reads the key), and not empty (its first
+/// term cannot be indexed).
 #[must_use]
-pub fn derived(manifests: &[Manifest]) -> BTreeSet<(ModelKey, Leaf, bool)> {
-    needs(manifests)
-        .into_iter()
-        .filter(|n| n.cover == Cover::Derived)
-        .map(|n| (n.model, n.leaf, n.desc))
-        .collect()
+pub fn orders(manifests: &[Manifest]) -> Vec<Order> {
+    let index = Index::build(manifests);
+    let mut out = Vec::new();
+    for manifest in manifests {
+        let module = manifest.module.name.as_str();
+        for (i, model) in manifest.models.iter().enumerate() {
+            let Some(key) = index.models.get(model.id.as_str()).map(|e| e.key.clone()) else {
+                continue;
+            };
+            let mut terms = Vec::with_capacity(model.order.len() + 1);
+            for (k, term) in model.order.iter().enumerate() {
+                // A related path is refused (`ZN-F212`) and never reaches the index.
+                if term.field.contains('.') {
+                    break;
+                }
+                let pointer = format!("/models/{i}/order/{k}/field");
+                let read = Read::sorted(term.desc);
+                let Some(need) = index
+                    .need(module, &model.id, pointer, &term.field, Use::Sort, read)
+                    .filter(|n| matches!(n.cover, Cover::Planned | Cover::Derived))
+                else {
+                    break;
+                };
+                terms.push((need.leaf, term.desc));
+            }
+            if terms.is_empty() && !model.order.is_empty() {
+                continue;
+            }
+            if !terms.iter().any(|(leaf, _)| *leaf == Leaf::System("id")) {
+                terms.push((Leaf::System("id"), false));
+            }
+            if terms == [(Leaf::System("id"), false)] {
+                continue;
+            }
+            out.push(Order {
+                module: module.to_owned(),
+                pointer: format!("/models/{i}/order"),
+                model: key,
+                model_id: model.id.clone(),
+                terms,
+            });
+        }
+    }
+    out
 }
 
 impl fmt::Display for Use {

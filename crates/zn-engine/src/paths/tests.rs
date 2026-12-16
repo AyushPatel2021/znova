@@ -321,25 +321,112 @@ fn a_long_string_is_covered_only_by_a_leading_unique() {
     );
 }
 
+/// `(model id, pointer, terms)` of an [`Order`].
+type OrderAt = (String, String, Vec<(Leaf, bool)>);
+
 #[test]
-fn derived_lists_each_leaf_once() {
-    let derived = derived(&manifests());
-    assert!(derived.contains(&(key("contacts", 1), contact_field("contacts", 1), false)));
-    assert!(derived.contains(&(key("contacts", 1), contact_field("demo", 1), false)));
-    assert!(derived.contains(&(key("demo", 1), Leaf::System("created_at"), true)));
-    assert!(!derived.contains(&(key("demo", 1), Leaf::System("created_at"), false)));
-    assert!(!derived.contains(&(key("demo", 1), Leaf::System("id"), false)));
-    assert!(
-        derived
-            .iter()
-            .all(|(_, leaf, _)| *leaf != contact_field("contacts", 18)),
-        "a reference has its own index"
-    );
-    let twice = needs(&manifests())
+fn every_order_but_the_primary_key_s_gets_its_index() {
+    let got: Vec<OrderAt> = orders(&manifests())
         .into_iter()
-        .filter(|n| n.cover == Cover::Derived)
-        .count();
-    assert!(twice > derived.len(), "the same leaf from two declarations");
+        .map(|o| (o.model_id, o.pointer, o.terms))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                "contacts:contact".to_owned(),
+                "/models/0/order".to_owned(),
+                vec![
+                    (contact_field("contacts", 1), false),
+                    (Leaf::System("id"), false)
+                ]
+            ),
+            (
+                "demo:item".to_owned(),
+                "/models/0/order".to_owned(),
+                vec![
+                    (Leaf::System("created_at"), true),
+                    (Leaf::System("id"), false)
+                ]
+            ),
+        ],
+        "contacts:tag sorts on a related path, demo:empty on the primary key"
+    );
+}
+
+/// The order index terms of `contacts:contact` ordered by `terms`.
+fn order_terms(terms: &Json) -> Option<Vec<(Leaf, bool)>> {
+    let mut contacts = contacts();
+    contacts["models"][0]["order"] = terms.clone();
+    let all: Vec<Manifest> = [contacts, demo()]
+        .into_iter()
+        .map(|j| serde_json::from_value(j).unwrap_or_else(|e| panic!("{e}")))
+        .collect();
+    orders(&all)
+        .into_iter()
+        .find(|o| o.model_id == "contacts:contact")
+        .map(|o| o.terms)
+}
+
+#[test]
+fn an_order_index_holds_every_term_up_to_one_it_cannot() {
+    let rank = contact_field("contacts", 12);
+    let name = contact_field("contacts", 1);
+    let id = Leaf::System("id");
+    // Every term in its direction, then `id`.
+    assert_eq!(
+        order_terms(&json!([{"field": "rank", "desc": true}, {"field": "name"}])),
+        Some(vec![
+            (rank.clone(), true),
+            (name.clone(), false),
+            (id.clone(), false)
+        ])
+    );
+    // `id` named: no second `id`, in its direction.
+    assert_eq!(
+        order_terms(&json!([{"field": "name"}, {"field": "id", "desc": true}])),
+        Some(vec![(name, false), (id.clone(), true)])
+    );
+    // A text term ends the index (a warning of its own); the order still has one.
+    assert_eq!(
+        order_terms(
+            &json!([{"field": "rank", "desc": true}, {"field": "body"}, {"field": "name"}])
+        ),
+        Some(vec![(rank, true), (id.clone(), false)])
+    );
+    // Nothing to hold, or the primary key holds it.
+    assert_eq!(order_terms(&json!([{"field": "body"}])), None);
+    assert_eq!(order_terms(&json!([{"field": "id"}])), None);
+    assert_eq!(order_terms(&json!([])), None);
+    assert_eq!(
+        order_terms(&json!([{"field": "id", "desc": true}])),
+        Some(vec![(id, true)])
+    );
+}
+
+#[test]
+fn every_term_of_an_order_is_a_declared_path() {
+    let mut contacts = contacts();
+    contacts["models"][0]["order"] = json!([{"field": "name"}, {"field": "body"}]);
+    let all: Vec<Manifest> = [contacts, demo()]
+        .into_iter()
+        .map(|j| serde_json::from_value(j).unwrap_or_else(|e| panic!("{e}")))
+        .collect();
+    let sorts: Vec<(String, Cover)> = needs(&all)
+        .into_iter()
+        .filter(|n| n.module == "contacts" && n.used == Use::Sort)
+        .map(|n| (n.pointer, n.cover))
+        .collect();
+    assert_eq!(
+        sorts,
+        [
+            ("/models/0/order/0/field".to_owned(), Cover::Derived),
+            (
+                "/models/0/order/1/field".to_owned(),
+                Cover::Unindexable("a text field")
+            ),
+        ]
+    );
 }
 
 /// The cover and direction of `contacts:contact` sorted first by `name`.

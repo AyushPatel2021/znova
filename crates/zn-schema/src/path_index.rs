@@ -1,10 +1,13 @@
 //! Indexes for declared paths (CLAUDE.md rule 18; docs/decisions.md section 5 "Indexes for declared
-//! paths"): every path `zn_engine::paths` marks [`Cover::Derived`] gets `(tenant_id, column, id)`
-//! (the column `DESC NULLS LAST` for a descending default order), built `CONCURRENTLY` (R1 on a
-//! table that may hold rows), so a filter on the column, or a sort on it, reads a range of the index
-//! and pages by id without a sort. One whose path is gone is dropped in the contract phase, or in
-//! expand before anything else when its field lost its bound (a long value would make an insert
-//! fail while the old release serves). What the database holds comes from the installed state
+//! paths"): every filter path `zn_engine::paths` marks [`Cover::Derived`] gets `(tenant_id, column,
+//! id)`, and every default order the primary key does not serve gets `(tenant_id, t1, t2, ..., id)`
+//! with each term in its direction (`DESC NULLS LAST` for a descending one,
+//! `zn_engine::paths::orders`), built `CONCURRENTLY` (R1 on a table that may hold rows), so a
+//! filtered page reads one range in id order and a page in the default order, first or deep, one
+//! range in that order, neither with a sort. A filter on an order's single column and the order
+//! share one index. One whose path is gone is dropped in the contract phase, or in expand before
+//! anything else when a field of it lost its bound (a long value would make an insert fail while
+//! the old release serves). What the database holds comes from the installed state
 //! (`PlanInput::path_indexes`), never from the installed manifests, so a database installed before
 //! these indexes existed gets them on its next plan.
 //!
@@ -13,11 +16,11 @@
 
 use std::collections::BTreeMap;
 
-use zn_engine::paths::{Cover, Leaf, Need, needs, unbounded};
+use zn_engine::paths::{Cover, Leaf, Use, needs, orders, unbounded};
 use zn_sql::Ident;
 use zn_sql::ddl::{DdlOp, Index, TENANT_COLUMN};
 
-use crate::plan::{CatalogChange, PathIndex, Stage};
+use crate::plan::{CatalogChange, PathColumn, PathIndex, Stage};
 use crate::planner::Planner;
 
 /// Why an index is planned, from the first path that needs it.
@@ -39,11 +42,7 @@ impl Planner<'_> {
                 continue;
             };
             if let Ok(name) = index.name(&table) {
-                let what = format!(
-                    "the path index of {}.{}",
-                    table.as_str(),
-                    index.column.as_str()
-                );
+                let what = format!("the path index of {} ({})", table.as_str(), index.shown());
                 self.reserve_relation(name, what);
             }
         }
@@ -56,18 +55,50 @@ impl Planner<'_> {
             return;
         };
         let mut wanted: BTreeMap<PathIndex, Wanted> = BTreeMap::new();
+        // Orders first, so an index an order and a filter share is planned for the order.
+        for order in orders(self.target) {
+            let columns: Option<Vec<PathColumn>> = order
+                .terms
+                .iter()
+                .map(|(leaf, desc)| {
+                    self.leaf_column(leaf).map(|column| PathColumn {
+                        column,
+                        desc: *desc,
+                    })
+                })
+                .collect();
+            let Some(columns) = columns else {
+                continue;
+            };
+            let key = PathIndex {
+                model: order.model,
+                columns,
+            };
+            let reason = format!("declared path: the default order {}", key.shown());
+            wanted.entry(key).or_insert(Wanted {
+                subject: order.model_id,
+                reason,
+                module: order.module,
+                pointer: order.pointer,
+            });
+        }
         for need in needs(self.target) {
-            if need.cover != Cover::Derived {
+            // A sort is served by its order's index above.
+            if need.cover != Cover::Derived || need.used == Use::Sort {
                 continue;
             }
-            if let Some(key) = self.path_index(&need) {
-                wanted.entry(key).or_insert_with(|| Wanted {
-                    subject: format!("{}.{}", need.model_id, need.leaf_name()),
-                    reason: format!("declared path: {}", need.used),
-                    module: need.module.clone(),
-                    pointer: need.pointer.clone(),
-                });
-            }
+            let Some(column) = self.leaf_column(&need.leaf) else {
+                continue;
+            };
+            let Ok(key) = PathIndex::filter(need.model.clone(), column) else {
+                continue;
+            };
+            wanted.entry(key).or_insert_with(|| Wanted {
+                subject: format!("{}.{}", need.model_id, need.leaf_name()),
+                reason: format!("declared path: {}", need.used),
+                module: need.module.clone(),
+                pointer: need.pointer.clone(),
+            });
         }
         for (key, why) in &wanted {
             if !installed.contains(key) {
@@ -83,18 +114,12 @@ impl Planner<'_> {
         }
     }
 
-    /// The model and column a derived need is on; `None` when its field has no column (a finding
-    /// was reported for it).
-    fn path_index(&self, need: &Need) -> Option<PathIndex> {
-        let column = match &need.leaf {
-            Leaf::System(name) => Ident::new(name).ok()?,
-            Leaf::Field(key) => self.columns.get(key)?.clone(),
-        };
-        Some(PathIndex {
-            model: need.model.clone(),
-            column,
-            desc: need.desc,
-        })
+    /// The column a leaf is; `None` when its field has no column (a finding was reported for it).
+    fn leaf_column(&self, leaf: &Leaf) -> Option<Ident> {
+        match leaf {
+            Leaf::System(name) => Ident::new(name).ok(),
+            Leaf::Field(key) => self.columns.get(key).cloned(),
+        }
     }
 
     fn create_path_index(&mut self, key: &PathIndex, why: &Wanted) {
@@ -102,10 +127,9 @@ impl Planner<'_> {
             return;
         };
         let (module, pointer) = (why.module.as_str(), why.pointer.as_str());
-        let (Some(name), Some(tenant), Some(id)) = (
+        let (Some(name), Some(tenant)) = (
             self.ident(key.name(&table), module, pointer, "index"),
             self.ident(Ident::new(TENANT_COLUMN), module, pointer, "tenant column"),
-            self.ident(Ident::new("id"), module, pointer, "id column"),
         ) else {
             return;
         };
@@ -113,40 +137,45 @@ impl Planner<'_> {
         if !self.take_relation(&name, what, module, pointer) {
             return;
         }
-        // `id` breaks ties, unless the path is `id` itself (sorted descending).
-        let mut columns = vec![tenant, key.column.clone()];
-        if key.column != id {
-            columns.push(id);
-        }
+        let mut columns = Vec::with_capacity(key.columns.len() + 1);
+        columns.push(tenant);
+        columns.extend(key.columns.iter().map(|c| c.column.clone()));
         let op = DdlOp::CreateIndex(Index {
             name,
             table: table.clone(),
             columns,
             unique: false,
-            desc_nulls_last: if key.desc {
-                vec![key.column.clone()]
-            } else {
-                Vec::new()
-            },
+            desc_nulls_last: key
+                .columns
+                .iter()
+                .filter(|c| c.desc)
+                .map(|c| c.column.clone())
+                .collect(),
         });
         self.step(Stage::Index, &table, op, &why.subject, &why.reason);
         self.changes.push(CatalogChange::AddPathIndex(key.clone()));
     }
 
-    /// Whether the installed index's model is still declared and its column is a system column or
-    /// a declared field's, with whether that column is still bounded (`zn_engine::paths::unbounded`);
-    /// `None` when its model or field is retired or switched off: then it stays.
+    /// Whether the installed index's model is still declared and each of its columns is a system
+    /// column or a declared field's, with whether every one is still bounded
+    /// (`zn_engine::paths::unbounded`); `None` when its model or a field is retired or switched
+    /// off: then it stays.
     fn still_declared(&self, key: &PathIndex) -> Option<bool> {
         if !self.new.models.contains_key(&key.model) {
             return None;
         }
-        if zn_engine::physical::SYSTEM_COLUMNS.contains(&key.column.as_str()) {
-            return Some(true);
+        let mut bounded = true;
+        for c in &key.columns {
+            if zn_engine::physical::SYSTEM_COLUMNS.contains(&c.column.as_str()) {
+                continue;
+            }
+            let (_, entry) = self
+                .new
+                .fields_of(&key.model)
+                .find(|(field, _)| self.columns.get(field) == Some(&c.column))?;
+            bounded &= unbounded(&entry.field.kind).is_none();
         }
-        self.new
-            .fields_of(&key.model)
-            .find(|(field, _)| self.columns.get(field) == Some(&key.column))
-            .map(|(_, entry)| unbounded(&entry.field.kind).is_none())
+        Some(bounded)
     }
 
     /// In the contract phase, or first in expand when the column lost its bound (`bounded` false).
@@ -161,9 +190,7 @@ impl Planner<'_> {
             .new
             .models
             .get(&key.model)
-            .map_or_else(String::new, |m| {
-                format!("{}.{}", m.model.id, key.column.as_str())
-            });
+            .map_or_else(String::new, |m| format!("{} ({})", m.model.id, key.shown()));
         let (stage, reason) = if bounded {
             (Stage::DropIndex, "no declared path needs it")
         } else {
