@@ -74,6 +74,8 @@ export const CODES = {
   setting: "ZN-M122",
   /** A warning, never an error: the build cache could not be read or written, so modules are built instead of skipped. */
   cache: "ZN-M123",
+  /** A module file names an identifier starting with `__zn`, which the logic bundle keeps for its own bindings. */
+  reservedName: "ZN-M135",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

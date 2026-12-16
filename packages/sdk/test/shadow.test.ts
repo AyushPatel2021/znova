@@ -8,6 +8,7 @@ import { join } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 
+import { DefinitionError } from "../src/errors.ts";
 import { batchesOf, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_STDERR_BYTES } from "../src/shadow.ts";
 import { withScratch, writeModule } from "./helpers.ts";
 
@@ -326,4 +327,51 @@ test("an aborted check stops its parser at once and starts no other", async () =
   // Killed by the abort (SIGKILL), long before its 120 s bound would say "did not finish".
   await assert.rejects(() => outcome, /ZN-M036: the check of today, always and never of first, second failed \(SIGKILL\)/);
   await assert.rejects(() => readFolders([one], { signal: stopped.signal }), /the check of today, always and never was not started: the build stopped/);
+});
+
+test("a module file names nothing starting with __zn, which the logic bundle keeps for its own bindings (ZN-M135)", async () => {
+  const cases: readonly (readonly [string, string, string])[] = [
+    ["a const of the glue's name", "const __znS = [];\n", "__znS"],
+    ["a read of the glue's data", "export function peek() { return __znS[0]; }\n", "__znS"],
+    ["a write into the glue's data", "export function poke() { __znS[0].k = \"string\"; }\n", "__znS"],
+    ["a library holder", "export function swap() { return __znRecords.formula; }\n", "__znRecords"],
+    ["the decimal holder", "export const d = () => __znDecimal;\n", "__znDecimal"],
+    ["a function declaration", "function __znRuntime() {}\n", "__znRuntime"],
+    ["a parameter", "export const f = (__znH: unknown) => __znH;\n", "__znH"],
+    ["a destructured binding", "const { __znS: s } = globalThis as any;\n", "__znS"],
+    ["an import", 'import { __znFile0 } from "../lib/x.ts";\n', "__znFile0"],
+    ["a property name", "export const o = { __znCase: 1 };\n", "__znCase"],
+    ["a property read", "export const g = (x: any) => x.__znLoad;\n", "__znLoad"],
+    ["a class method", "export class A { __znX() {} }\n", "__znX"],
+    ["the prefix alone", "let __zn = 1;\n", "__zn"],
+    ["an escaped name", "const \\u005f\\u005fznS = 1;\n", "__znS"],
+    ["an escape inside the name", "export const r = () => __\\u007anS;\n", "__znS"],
+    ["deep in a model's section", `${SDK}export const m = model({ computes: { t: { get: (o: any) => { const x = () => __znS; return x; } } } });\n`, "__znS"],
+  ];
+  const found = await findShadowedBuilders(new Map(cases.map(([, source], i) => [`f${i}.ts`, source])));
+  cases.forEach(([name, , ident], i) => {
+    const shadow = found.get(`f${i}.ts`);
+    assert.equal(shadow?.reserved, true, name);
+    assert.equal(shadow?.what, `names ${ident}: names starting with __zn belong to the logic bundle the build writes`, name);
+  });
+  // Text, comments, types (Node strips them) and names that only contain the prefix are fine.
+  const clean = [
+    'const s = "__znS"; // __znS\n/* __znRecords */\n',
+    "type __znT = string;\ninterface I { __znS: string }\nexport const v = 1 as unknown as __znT;\n",
+    "const _znS = 1;\nconst zn__S = 2;\nconst a__znS = 3;\nconst __Zn = 4;\nconst o = { \"__znS\": 1 };\nconst k = o[\"__znS\"];\nclass B { #__znS = 1; }\n",
+  ];
+  assert.deepEqual(await check(clean), clean.map(() => undefined));
+  await withScratch(async (dir) => {
+    const glued = writeModule(join(dir, "glued"), { "module.ts": `${SDK}export {};\n`, "lib/peek.ts": "// Reads the glue's data.\nexport const peek = (): unknown => __znS;\n" });
+    await assert.rejects(() => checkModuleFiles(glued), (error: unknown) => {
+      assert.ok(error instanceof DefinitionError);
+      assert.equal(error.code, "ZN-M135");
+      assert.match(error.message, /^ZN-M135: lib\/peek\.ts:2 names __znS: names starting with __zn belong to the logic bundle the build writes/);
+      return true;
+    });
+    // The first finding in source order wins, whichever check it belongs to.
+    const both = writeModule(join(dir, "both"), { "models/a.ts": "const always = 1;\nconst __znS = always;\n" });
+    await assert.rejects(() => checkModuleFiles(both), /ZN-M092: models\/a\.ts:1 binds or uses always/);
+    await assert.rejects(() => checkFolders([both, glued], {}, ["first", "second"]), /ZN-M092: first: models\/a\.ts:1/);
+  });
 });

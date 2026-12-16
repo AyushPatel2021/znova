@@ -1226,7 +1226,30 @@ function compileNode(ast             , dec         )       {
     }
   }
 }
-return { MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, isAddress, isMailKey, rowClass, suggest };
+
+// ── The glue's data, frozen ──
+
+/**
+ * `Object.freeze` and `Object.keys` as they were when the bundle opened: the SDK libraries open it, so
+ * these run before any module code, which shares the realm and could replace either before the glue runs.
+ */
+const freezeOne = Object.freeze;
+const ownKeys = Object.keys;
+
+/**
+ * `data` frozen all the way down and returned: the glue's `__znS` (JSON: plain objects, arrays and
+ * primitives), so neither a shape nor a formula's syntax tree changes after a record class or a compiled
+ * formula was made from it (both are kept per object, `rowClass`, `compiled`).
+ */
+       function frozen   (data   )    {
+  if (typeof data === "object" && data !== null) {
+    const names = ownKeys(data);
+    for (let i = 0; i < names.length; i += 1) frozen((data                           )[names[i] ?? ""]);
+    freezeOne(data);
+  }
+  return data;
+}
+return { MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, isAddress, isMailKey, rowClass, suggest };
 })();
 // Checks the reference data models share. Plain functions: model files import them, tests call them.
 
@@ -1552,7 +1575,7 @@ export const UserPreference = model("base:user_preference", {
     },
   },
 });
-const __znS = [{"code":{"k":"string"}},["currency","name"],{"code":{"k":"string"}},["active","decimals","name","symbol"],{"decimals":{"k":"int"}},["active","code","name","symbol"],{"code":{"k":"string"}},["active","direction","name"],{"factor":{"k":"decimal"}},["active","category","decimals","name","symbol"],{"decimals":{"k":"int"}},["active","category","factor","name","symbol"],{"company":{"k":"ref","a":["country","currency","name","parent"]},"companies":{"k":"ref_many","a":["country","currency","name","parent"]}},["active","login","name","roles","tz"],{"k":"ref"}];
+const __znS = __znRecords.frozen([{"code":{"k":"string"}},["currency","name"],{"code":{"k":"string"}},["active","decimals","name","symbol"],{"decimals":{"k":"int"}},["active","code","name","symbol"],{"code":{"k":"string"}},["active","direction","name"],{"factor":{"k":"decimal"}},["active","category","decimals","name","symbol"],{"decimals":{"k":"int"}},["active","category","factor","name","symbol"],{"company":{"k":"ref","a":["country","currency","name","parent"]},"companies":{"k":"ref_many","a":["country","currency","name","parent"]}},["active","login","name","roles","tz"],{"k":"ref"}]);
 export function base$country$check$code_format(batch, params) {
   const e = __znRuntime.definition("base:country")["checks"]["code_format"];
   return __znRecords.check((r, c) => e.test(r, c), "The ISO code is two capital letters", "code", __znS[0], batch, params, __znS[1]);

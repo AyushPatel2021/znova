@@ -3,14 +3,16 @@
 // `functionName`), each a call into `@znova/sdk/records` with the entry's function and the shape of
 // what it reads, resolved against the compiled manifests the module can see.
 //
-//   const __znS = [{"lines":{"k":"children","s":{"amount":{"k":"decimal"}}}}, {"k":"money"}];
+//   const __znS = __znRecords.frozen([{"lines":{"k":"children","s":{"amount":{"k":"decimal"}}}}, {"k":"money"}]);
 //   export function sales$order$compute$total(batch, params) {
 //     const e = __znRuntime.definition("sales:order").computes.total;
 //     return __znRecords.compute((r) => e.get(r), "total", __znS[1], __znS[0], batch);
 //   }
 //
 // The text is built here from checked data only (names matched against the grammars, everything else
-// through JSON.stringify), so module code never shapes what the glue does.
+// through JSON.stringify), so module code never shapes what the glue does. Module code shares the
+// bundle's scope but may name nothing starting with `__zn` (ZN-M135, `shadow-parse.ts`), and `__znS` is
+// frozen all the way down as it is made (`records.ts` `frozen`), so neither can it change it later.
 
 import { type BehaviourJson, type EntryJson, functionName } from "./behaviour.ts";
 import { CODES, DefinitionError } from "./errors.ts";
@@ -175,7 +177,7 @@ export function glue(manifest: ManifestJson, behaviour: BehaviourJson, visible: 
       }
     }
   }
-  return `const __znS = ${JSON.stringify(data)};\n${fns.join("\n")}\n`;
+  return `const __znS = __znRecords.frozen(${JSON.stringify(data)});\n${fns.join("\n")}\n`;
 }
 
 

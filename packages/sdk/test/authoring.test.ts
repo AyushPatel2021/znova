@@ -10,6 +10,7 @@ import { test } from "node:test";
 
 import { functionName, readBehaviour } from "../src/behaviour.ts";
 import * as decimal from "../src/decimal.ts";
+import { DefinitionError } from "../src/errors.ts";
 import { formulaPaths } from "../src/formula.ts";
 import { glue, visibleFields } from "../src/glue.ts";
 import { always, extend, f, me, model, never, today } from "../src/index.ts";
@@ -19,7 +20,7 @@ import { registryText } from "../src/registry.ts";
 import type { Batch, Nested, Params } from "../src/logic-types.ts";
 import { build } from "../src/build.ts";
 import { bundleTests } from "../src/tests.ts";
-import { EXAMPLES, MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
+import { copyExample, EXAMPLES, MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 const HEAD = { label: "Order", help: "An order", display: "number" } as const;
 const NUMBER = f.string("Number").help("Reference").pii(false);
@@ -506,4 +507,100 @@ test("an action reading a children or ref_many list its uses does not declare th
   assert.throws(() => run((o) => [...(o["lines"] as unknown[])]), /ZN-M052: lines is read/);
   const set = run((o) => (o["lines"] as { add(v: object): unknown }).add({ description: "Extra" }));
   assert.deepEqual(set, { ops: [{ op: "create", model: "t:line", tmp: "new1", values: { description: "Extra", order: 1 } }] });
+});
+
+// ── The glue's data cannot be named or changed by module code ──
+
+test("records.frozen freezes the glue's data all the way down, with the Object.freeze of when it loaded", () => {
+  const data = [{ op: "round", args: [{ op: "sum", path: "lines", of: { field: "amount" } }], scale: 2 }, ["a", "b"], { k: "money" }, 1, "x", null];
+  const original = Object.freeze;
+  // Module code may replace Object.freeze before the glue runs; nothing else runs inside this block.
+  Object.freeze = (<T>(o: T): T => o) as typeof Object.freeze;
+  let out: typeof data;
+  try {
+    out = records.frozen(data);
+  } finally {
+    Object.freeze = original;
+  }
+  assert.equal(out, data, "the same value, frozen in place");
+  const open: string[] = [];
+  const walk = (v: unknown, at: string): void => {
+    if (typeof v !== "object" || v === null) return;
+    if (!Object.isFrozen(v)) open.push(at);
+    for (const [k, x] of Object.entries(v)) walk(x, `${at}.${k}`);
+  };
+  walk(out, "data");
+  assert.deepEqual(open, []);
+  assert.equal(records.frozen(7), 7);
+});
+
+test("logic cannot change the glue's data: __znS is frozen in the built bundle, and its formulas still compute", async () => {
+  await withScratch(async (dir) => {
+    const root = copyExample("sales", dir);
+    // A test file shares the bundle's scope (`tests.ts`), so it reaches __znS as module code would.
+    writeFileSync(
+      join(root, "models/order_line.test.ts"),
+      `import assert from "node:assert/strict";
+import { test } from "node:test";
+
+const amount = () => sales$order_line$compute$amount({ length: 1, cols: { id: BigInt64Array.from([1n]), quantity: ["3"], price: ["2.50"] }, valid: {} });
+
+test("frozen all the way down", () => {
+  const open = [];
+  const walk = (v, at) => {
+    if (typeof v !== "object" || v === null) return;
+    if (!Object.isFrozen(v)) open.push(at);
+    for (const [k, x] of Object.entries(v)) walk(x, at + "." + k);
+  };
+  walk(__znS, "__znS");
+  assert.deepEqual(open, []);
+});
+
+test("no change reaches a compiled formula", () => {
+  const before = amount();
+  const ast = __znS.find((x) => x !== null && typeof x === "object" && x.op === "mul");
+  assert.ok(ast !== undefined);
+  assert.throws(() => { ast.scale = 0; }, TypeError);
+  assert.throws(() => { ast.args[1] = { value: "100" }; }, TypeError);
+  assert.throws(() => { ast.args.push({ value: "1" }); }, TypeError);
+  assert.throws(() => { delete ast.op; }, TypeError);
+  assert.throws(() => { __znS[0] = {}; }, TypeError);
+  assert.throws(() => { Object.defineProperty(ast, "scale", { value: 0 }); }, TypeError);
+  assert.deepEqual(amount(), before);
+});
+`,
+    );
+    const built = bundleTests(root);
+    const m = (await import(`data:text/javascript,${encodeURIComponent(built.text)}`)) as {
+      __znLoad(): { name: string }[];
+      __znCase(batch: unknown, params: { index: number }): { ok: boolean; message?: string };
+    };
+    const cases = m.__znLoad();
+    assert.deepEqual(cases.map((c) => c.name), ["frozen all the way down", "no change reaches a compiled formula"]);
+    cases.forEach((c, index) => {
+      const result = m.__znCase(null, { index });
+      assert.equal(result.ok, true, `${c.name}: ${(result.message ?? "").split("\n")[0] ?? ""}`);
+    });
+  });
+});
+
+test("a module file naming __znS, or any __zn name, is refused by the build (ZN-M135)", async () => {
+  await withScratch(async (dir) => {
+    for (const [file, text, name] of [
+      ["lib/peek.ts", "export const peek = (): unknown => __znS;\n", "__znS"],
+      ["models/item.ts", ITEM("const lookup = (v: string | null) => v;\nconst __znRecords = 1;", "i.price"), "__znRecords"],
+      ["logic/swap.ts", "export function swap(): unknown {\n  return __znDecimal;\n}\n", "__znDecimal"],
+    ] as const) {
+      const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), [file]: text });
+      await assert.rejects(
+        () => build({ dir: root }),
+        (error: unknown) => {
+          assert.ok(error instanceof DefinitionError);
+          assert.equal(error.code, "ZN-M135", error.message);
+          assert.match(error.message, new RegExp(`${file.replace(".", "\\.")}:\\d+ names ${name}: names starting with __zn belong to the logic bundle`));
+          return true;
+        },
+      );
+    }
+  });
 });

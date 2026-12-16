@@ -944,3 +944,26 @@ function compileNode(ast: FormulaJson, dec: Decimal): Node {
     }
   }
 }
+
+// ── The glue's data, frozen ──
+
+/**
+ * `Object.freeze` and `Object.keys` as they were when the bundle opened: the SDK libraries open it, so
+ * these run before any module code, which shares the realm and could replace either before the glue runs.
+ */
+const freezeOne = Object.freeze;
+const ownKeys = Object.keys;
+
+/**
+ * `data` frozen all the way down and returned: the glue's `__znS` (JSON: plain objects, arrays and
+ * primitives), so neither a shape nor a formula's syntax tree changes after a record class or a compiled
+ * formula was made from it (both are kept per object, `rowClass`, `compiled`).
+ */
+export function frozen<T>(data: T): T {
+  if (typeof data === "object" && data !== null) {
+    const names = ownKeys(data);
+    for (let i = 0; i < names.length; i += 1) frozen((data as Record<string, unknown>)[names[i] ?? ""]);
+    freezeOne(data);
+  }
+  return data;
+}

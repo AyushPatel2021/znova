@@ -1227,7 +1227,30 @@ function compileNode(ast             , dec         )       {
     }
   }
 }
-return { MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, isAddress, isMailKey, rowClass, suggest };
+
+// ── The glue's data, frozen ──
+
+/**
+ * `Object.freeze` and `Object.keys` as they were when the bundle opened: the SDK libraries open it, so
+ * these run before any module code, which shares the realm and could replace either before the glue runs.
+ */
+const freezeOne = Object.freeze;
+const ownKeys = Object.keys;
+
+/**
+ * `data` frozen all the way down and returned: the glue's `__znS` (JSON: plain objects, arrays and
+ * primitives), so neither a shape nor a formula's syntax tree changes after a record class or a compiled
+ * formula was made from it (both are kept per object, `rowClass`, `compiled`).
+ */
+       function frozen   (data   )    {
+  if (typeof data === "object" && data !== null) {
+    const names = ownKeys(data);
+    for (let i = 0; i < names.length; i += 1) frozen((data                           )[names[i] ?? ""]);
+    freezeOne(data);
+  }
+  return data;
+}
+return { MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, isAddress, isMailKey, rowClass, suggest };
 })();
                                        
 
@@ -1422,7 +1445,7 @@ export const OrderLine = model("sales:order_line", {
     follow: "order",
   },
 });
-const __znS = [{"k":"money"},{"lines":{"k":"children","s":{"amount":{"k":"decimal"}},"a":["description","order","price","quantity"]}},{"op":"round","args":[{"op":"sum","path":"lines","of":{"field":"amount"}}],"scale":2},{"k":"date"},{"total":{"k":"money"},"customer":{"k":"ref","s":{"credit_limit":{"k":"decimal"}},"a":["birthday","company","email","extra","kind","name","notes","orders","owner","parent","people","phone","photo","tags","website"]}},["cancel_reason","currency","lines","number","ordered_at","quoted_on","salesperson","state","terms"],{"state":{"k":"enum"},"number":{"k":"string"}},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["ordered_at","state"],{"state":{"k":"enum"},"number":{"k":"string"}},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["cancel_reason","state"],{"quoted_on":{"k":"date"},"total":{"k":"money"}},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["sales:quote_sent"],{},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["cancel_reason","state"],{"k":"decimal"},{"quantity":{"k":"decimal"},"price":{"k":"decimal"}},{"op":"mul","args":[{"field":"quantity"},{"field":"price"}],"scale":2}];
+const __znS = __znRecords.frozen([{"k":"money"},{"lines":{"k":"children","s":{"amount":{"k":"decimal"}},"a":["description","order","price","quantity"]}},{"op":"round","args":[{"op":"sum","path":"lines","of":{"field":"amount"}}],"scale":2},{"k":"date"},{"total":{"k":"money"},"customer":{"k":"ref","s":{"credit_limit":{"k":"decimal"}},"a":["birthday","company","email","extra","kind","name","notes","orders","owner","parent","people","phone","photo","tags","website"]}},["cancel_reason","currency","lines","number","ordered_at","quoted_on","salesperson","state","terms"],{"state":{"k":"enum"},"number":{"k":"string"}},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["ordered_at","state"],{"state":{"k":"enum"},"number":{"k":"string"}},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["cancel_reason","state"],{"quoted_on":{"k":"date"},"total":{"k":"money"}},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["sales:quote_sent"],{},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["cancel_reason","state"],{"k":"decimal"},{"quantity":{"k":"decimal"},"price":{"k":"decimal"}},{"op":"mul","args":[{"field":"quantity"},{"field":"price"}],"scale":2}]);
 export function sales$order$compute$total(batch) {
   return __znRecords.formula(__znS[2], "total", __znS[0], __znS[1], batch, __znDecimal);
 }

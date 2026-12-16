@@ -2059,6 +2059,20 @@ only wake a worker sooner.
       that runs the per-record function over the batch (`records.ts`, row classes from the field shapes,
       no Proxy). The glue is typed by the module's own template and its dependencies' built manifests,
       so a module builds after the modules it depends on.
+    - The glue's names are the bundle's own (2026-12-16, after the #20 review): the model, lib and logic
+      files share one module scope with the glue and the SDK libraries it inlines, whose bindings start
+      with `__zn` (`__znS`, the shapes and formula trees; the holders `__znRecords`, `__znRuntime`,
+      `__znDecimal`; the test module's `__znH`, `__znFile0`, `__znLoad`, `__znCase`). So a module file
+      may name no identifier that starts with `__zn` (a binding, a use or a property name; `shadow.ts`
+      walk, ZN-M135), and `__znS` is frozen all the way down as it is made (`records.ts` `frozen`, with
+      `Object.freeze` and `Object.keys` captured when the library opens the bundle, before module code
+      could replace them). A record class and a compiled formula are kept per shape and per tree
+      object, so a tree changed after compiling would have run stale; neither guard alone is enough
+      (a test file shares the scope and is not checked; module code could reach the data through a
+      path we did not foresee), so both hold. Test files keep the right to read `__znS`: they run only
+      under `zn test`. Rejected: renaming the bindings to something unguessable (a secret name is no
+      boundary), and wrapping the glue in its own function scope (the libraries' holders and the
+      exports would still share the module scope with module code).
     - Typed registry: `zn-types <folder>` writes `<folder>/.gen/models.d.ts` (ignored by git) from the
       built manifests, so `f.ref("contacts:contact", ...)` and paths through it are typed without
       importing another module's file. Hidden folders are never modules.

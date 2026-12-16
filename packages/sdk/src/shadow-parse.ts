@@ -23,6 +23,12 @@
 // declaration, a parameter, a destructured binding, an alias, an import from elsewhere, an export, a
 // property assignment (`globalThis.always = ...`), a method or key named so, a use as a value, or a call
 // without the import (which would reach a global).
+//
+// The same walk refuses every identifier that starts with `__zn` (ZN-M135): a binding, a use or a
+// property name. The logic bundle joins every logic, model and lib file in one module scope with the glue
+// and the SDK libraries it inlines, whose names start so; a module file that named one could read or
+// change what the glue hands the engine (the formulas' syntax trees, `__znS`). Types are stripped first, so
+// only names that reach the JavaScript count.
 
 import { stripTypeScriptTypes } from "node:module";
 import process from "node:process";
@@ -62,6 +68,12 @@ import { MAX_SHADOW_DEPTH, SHADOW_CLOSE_MS, type Shadow } from "./shadow.ts";
 
 /** The SDK functions a recorded lambda may call by name; the recorder always takes them as the SDK's own. */
 const BUILDERS: ReadonlySet<string> = new Set(["today", "always", "never"]);
+/**
+ * The prefix of the names the logic bundle binds in the scope module code shares (`glue.ts` `__znS`, the
+ * library holders `__znRecords`, `__znRuntime`, `__znDecimal`; the test module's `__znH`, `__znFile0`):
+ * no module file may name one (ZN-M135), so module code never reads or changes what the glue runs.
+ */
+const RESERVED_PREFIX = "__zn";
 /** Where the sources sit in the parser's virtual file system; nothing else is in it. */
 const VIRTUAL_ROOT = "/zn-shadow";
 
@@ -161,10 +173,10 @@ function unreadable(lineOf: (at: number) => number, at: number, message: string)
 }
 
 /**
- * The first refused use of a builder name in `file` (`lineOf` gives the line of an offset in its
- * stripped text), walking in source order; a node deeper than {@link MAX_SHADOW_DEPTH} (the source file
- * is depth 0, its statements 1) is refused before the walk goes further, so no source can overflow the
- * stack.
+ * The first refused use of a builder name, or the first reserved name, in `file` (`lineOf` gives the
+ * line of an offset in its stripped text), walking in source order; a node deeper than
+ * {@link MAX_SHADOW_DEPTH} (the source file is depth 0, its statements 1) is refused before the walk goes
+ * further, so no source can overflow the stack.
  */
 function shadowIn(file: SourceFile, lineOf: (at: number) => number): Shadow | undefined {
   const imported = plainImports(file);
@@ -178,6 +190,17 @@ function shadowIn(file: SourceFile, lineOf: (at: number) => number): Shadow | un
         line: lineOf(at),
         what: `nests deeper than ${MAX_SHADOW_DEPTH} levels, which the check of today, always and never does not read`,
         fix: "split the expression or the statement into named parts",
+      };
+      return;
+    }
+    if (isIdentifier(node) && node.text.startsWith(RESERVED_PREFIX)) {
+      const at = node.getStart(file);
+      found = {
+        at,
+        line: lineOf(at),
+        what: `names ${node.text}: names starting with ${RESERVED_PREFIX} belong to the logic bundle the build writes`,
+        fix: `rename it so it does not start with ${RESERVED_PREFIX}`,
+        reserved: true,
       };
       return;
     }

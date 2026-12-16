@@ -1,10 +1,11 @@
 // The recorder reads a recorded lambda's `today()`, `always()` and `never()` as the SDK's own without
 // looking at the module's scope (`interpret.ts`), so no module file may give the three names another
-// meaning (ZN-M092). This check runs in the build, on the private copy the sandbox is then granted
-// (`sandbox.ts`), before any module code runs: it reads every `.ts` file of the copy but tests, as Node
-// would load it (stripped of types by Node's own stripper, then parsed by TypeScript's own parser as an
-// ES module, `shadow-parse.ts`), so a regular expression, a string, a comment or a line break is read
-// exactly as V8 reads it, and there is no lexer guess left to fool. It also takes the SHA-256 of the
+// meaning (ZN-M092); nor may one name anything starting with `__zn`, which the logic bundle keeps for the
+// bindings of its glue and libraries (ZN-M135). This check runs in the build, on the private copy the
+// sandbox is then granted (`sandbox.ts`), before any module code runs: it reads every `.ts` file of the
+// copy but tests, as Node would load it (stripped of types by Node's own stripper, then parsed by
+// TypeScript's own parser as an ES module, `shadow-parse.ts`), so a regular expression, a string, a
+// comment or a line break is read exactly as V8 reads it, and there is no lexer guess left to fool. It also takes the SHA-256 of the
 // bytes it read: the sandbox loads only `.ts` files of the copy that are not tests and whose bytes hash
 // the same (`hooks.ts`), so what runs is what was checked; a file Node could not load as it is
 // (`unreadable`) gets no hash, and the sandbox refuses it with the reason.
@@ -64,6 +65,8 @@ export interface Shadow {
   readonly fix: string;
   /** Node could not load the file as it is (types it does not strip, a syntax error): not a refusal by itself. */
   readonly unreadable?: true;
+  /** A name starting with `__zn`, which the logic bundle keeps for itself: ZN-M135 instead of ZN-M092. */
+  readonly reserved?: true;
 }
 
 /** `where` names the module folders of a batch (`" of a, b"`), empty for one folder alone. */
@@ -74,8 +77,9 @@ function parserFailed(why: string, stderr: string, where = ""): DefinitionError 
 
 /**
  * The first place in each of `sources` (file name relative to the module folder, to its text) where
- * `today`, `always` or `never` is anything the allowlist (`shadow-parse.ts`) does not admit, or where
- * the file does not strip or parse; `undefined` for a file that is clean. One parser process reads
+ * `today`, `always` or `never` is anything the allowlist (`shadow-parse.ts`) does not admit, where a
+ * name starts with `__zn` (`reserved`), or where the file does not strip or parse; `undefined` for a
+ * file that is clean. One parser process reads
  * them all. `bounds` is for tests: a shorter timeout and another parser script.
  *
  * @throws {DefinitionError} ZN-M036 when the parser fails, answers more than SHADOW_OUTPUT_BYTES, or
@@ -193,7 +197,7 @@ export interface ModuleFiles extends CheckedFiles {
 /**
  * Every `.ts` file but tests of the module folder `dir` (a private copy: real files and folders only),
  * read with {@link findShadowedBuilders}; the first refused use of `today`, `always` or `never`, in file
- * order, is a ZN-M092 naming the file and line. Returns the SHA-256 (hex) of the exact bytes of each
+ * order, is a ZN-M092 naming the file and line, and the first name starting with `__zn` a ZN-M135. Returns the SHA-256 (hex) of the exact bytes of each
  * clean file, and why each file Node could not load as it is (not UTF-8, types Node does not strip, a
  * syntax error) is unreadable: the sandbox loads a file only when its bytes hash the same, and refuses an
  * unreadable one with that reason (`hooks.ts`), so nothing it loads differs from what was checked here.
@@ -355,7 +359,7 @@ export async function checkFolders(dirs: readonly string[], bounds: FolderBounds
         if (shadow?.unreadable === true) {
           hashes.delete(name);
           unreadable.set(name, { reason: `${name}:${shadow.line} ${shadow.what}`, fix: shadow.fix });
-        } else if (shadow !== undefined) throw new DefinitionError(`${where}${name}:${shadow.line} ${shadow.what}`, shadow.fix, CODES.recordedCall);
+        } else if (shadow !== undefined) throw new DefinitionError(`${where}${name}:${shadow.line} ${shadow.what}`, shadow.fix, shadow.reserved === true ? CODES.reservedName : CODES.recordedCall);
       }
       results[i] = { hashes, unreadable, hints: read.hints };
     },
