@@ -34,7 +34,8 @@ CREATE VIEW demo_settings WITH (security_invoker = true) AS
     (SELECT setting FROM pg_settings WHERE name = 'lock_timeout') AS lock_ms,
     (SELECT setting FROM pg_settings WHERE name = 'idle_in_transaction_session_timeout') AS idle_ms,
     (SELECT setting FROM pg_settings WHERE name = 'transaction_timeout') AS transaction_ms,
-    (SELECT setting FROM pg_settings WHERE name = 'client_connection_check_interval') AS check_ms
+    (SELECT setting FROM pg_settings WHERE name = 'client_connection_check_interval') AS check_ms,
+    current_setting('jit') AS jit
   FROM demo_item AS i;
 CREATE FUNCTION refuse_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -78,12 +79,13 @@ fn for_tenant(mut q: Select, tenant: i64) -> Select {
     q
 }
 
-const SETTINGS: [&str; 5] = [
+const SETTINGS: [&str; 6] = [
     "statement_ms",
     "lock_ms",
     "idle_ms",
     "transaction_ms",
     "check_ms",
+    "jit",
 ];
 
 fn texts(rows: &[Vec<Option<Value>>]) -> Vec<String> {
@@ -147,24 +149,30 @@ async fn each_lane_runs_on_its_own_bounds() -> Result {
     let url = format!("{} options='-c statement_timeout=1'", t.app_url());
     let db = Db::connect(&DbConfig::requests(url)).await?;
     let point = db.select(&read("demo_settings", &SETTINGS, true)).await?;
-    assert_eq!(texts(&point), ["2000", "1000", "15000", "0", "1000"]);
+    assert_eq!(texts(&point), ["2000", "1000", "15000", "0", "1000", "off"]);
     let range = db.select(&read("demo_settings", &SETTINGS, false)).await?;
-    assert_eq!(texts(&range), ["8000", "1000", "15000", "0", "1000"]);
+    assert_eq!(texts(&range), ["8000", "1000", "15000", "0", "1000", "off"]);
     let tx = db.begin(TenantId(1)).await?;
     let write = tx.select(&read("demo_settings", &SETTINGS, true)).await?;
     tx.rollback().await?;
-    assert_eq!(texts(&write), ["5000", "2000", "15000", "12000", "1000"]);
+    assert_eq!(
+        texts(&write),
+        ["5000", "2000", "15000", "12000", "1000", "off"]
+    );
     // The job and install pools carry theirs.
     let jobs = Db::connect(&DbConfig::jobs(t.app_url(), 2)).await?;
     let tx = jobs.begin(TenantId(1)).await?;
     let job = tx.select(&read("demo_settings", &SETTINGS, true)).await?;
     tx.rollback().await?;
-    assert_eq!(texts(&job), ["30000", "5000", "60000", "295000", "1000"]);
+    assert_eq!(
+        texts(&job),
+        ["30000", "5000", "60000", "295000", "1000", "off"]
+    );
     let install = Db::connect(&DbConfig::install(t.app_url())).await?;
     let all = install
         .select(&read("demo_settings", &SETTINGS, false))
         .await?;
-    assert_eq!(texts(&all), ["600000", "5000", "60000", "0", "5000"]);
+    assert_eq!(texts(&all), ["600000", "5000", "60000", "0", "5000", "off"]);
     // The control and owner connections read theirs back when they open.
     zn_sql::control::Control::connect_with(t.owner_url(), Limits::CONTROL).await?;
     zn_sql::admin::Admin::connect_with(t.owner_url(), Limits::ADMIN).await?;

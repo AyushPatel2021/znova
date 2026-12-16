@@ -4,7 +4,7 @@
 //! writers) and the control and owner connections carry [`Limits`]: `statement_timeout`,
 //! `lock_timeout`, `idle_in_transaction_session_timeout`, `transaction_timeout` and
 //! `client_connection_check_interval`, sent as startup options so they cost no round trip. Every new
-//! connection reads the five back once, before its first use, and is refused (`ZN-S326`) when the
+//! connection reads them back once, before its first use, and is refused (`ZN-S326`) when the
 //! server applies something else: a pooler that drops startup options would otherwise leave the lane
 //! unbounded. Every connection also sends `jit=off` and reads it back in the same statement (see
 //! [`JIT`]). A transaction may raise its own statement and lock bounds with an [`Opening`], which
