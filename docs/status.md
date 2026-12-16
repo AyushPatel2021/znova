@@ -240,6 +240,9 @@ Order of work:
     build cache nits: the stamp folder is tagged whenever its `CACHEDIR.TAG` is missing (`wx`), both cache
     folders are looked at again after `mkdir`, stamps are opened with `O_NOFOLLOW | O_NONBLOCK` and checked on
     the open file (pruning too, so a FIFO never blocks a build), and a missing `spec/` is a clear error.
+    Review rev23 in progress: module files may not bind a global of the logic runtime (`ZN-M136`, the list in
+    `packages/sdk/src/runtime-globals.json`, checked against `zn_runtime::GLOBALS`), and `records.ts` and
+    `decimal.ts` call only built-ins captured when they load.
 13. **Design notes the owner reads before anything is built:** D1 native column-wise decimal functions for the
     sandbox (decide after T1 shows what authors still write as `get`), still open; D2 built-in Rust features for
     heavy set-based work such as stock reservation, waiting for the Inventory app. D3 and D4 are decided (owner,

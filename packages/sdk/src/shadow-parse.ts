@@ -29,27 +29,42 @@
 // and the SDK libraries it inlines, whose names start so; a module file that named one could read or
 // change what the glue hands the engine (the formulas' syntax trees, `__znS`). Types are stripped first, so
 // only names that reach the JavaScript count.
+//
+// It also refuses every binding or assignment of a name the logic runtime has as a global (ZN-M136), at
+// any depth: a variable, parameter, destructured name, function, class or import named `WeakMap`,
+// `Object` or `BigInt`, or `Object = ...`. Only a binding at module scope (or an assignment to the global
+// there) would change what the inlined libraries see, but refusing it at every depth needs no scope
+// analysis (a `var` in a block or a `for` head binds at module scope too), and a nested binding named like
+// a global gains nothing. A property (`ctx.Map`, `{ Error: 1 }`) or a use (`new Map()`) is fine.
 
+import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 
 import type { ImportDeclaration, Node, SourceFile } from "typescript/unstable/ast";
 import { SyntaxKind } from "typescript/unstable/ast";
 import {
   isArrayLiteralExpression,
   isBinaryExpression,
+  isBindingElement,
   isCallExpression,
+  isClassDeclaration,
+  isClassExpression,
   isForInStatement,
   isForOfStatement,
   isFunctionDeclaration,
   isFunctionExpression,
   isGetAccessorDeclaration,
   isIdentifier,
+  isImportClause,
   isImportDeclaration,
   isImportSpecifier,
   isMethodDeclaration,
   isNamedImports,
+  isNamespaceImport,
   isObjectLiteralExpression,
+  isParameterDeclaration,
   isPostfixUnaryExpression,
   isPrefixUnaryExpression,
   isPropertyAccessExpression,
@@ -59,6 +74,7 @@ import {
   isSpreadAssignment,
   isSpreadElement,
   isStringLiteral,
+  isVariableDeclaration,
 } from "typescript/unstable/ast/is";
 import { API } from "typescript/unstable/async";
 import { createVirtualFileSystem } from "typescript/unstable/fs";
@@ -74,6 +90,14 @@ const BUILDERS: ReadonlySet<string> = new Set(["today", "always", "never"]);
  * no module file may name one (ZN-M135), so module code never reads or changes what the glue runs.
  */
 const RESERVED_PREFIX = "__zn";
+/**
+ * The globals of the logic runtime (`runtime-globals.json`, exactly `zn_runtime::GLOBALS`, which a
+ * zn-runtime test checks): no module file may bind or assign one of these names (ZN-M136). The SDK
+ * libraries the bundle inlines resolve them through the module scope module code shares, and a function
+ * declaration there is hoisted above the libraries, so `function WeakMap() {...}` would run inside
+ * `records.ts` before it captured anything.
+ */
+const GLOBALS: ReadonlySet<string> = new Set(JSON.parse(readFileSync(fileURLToPath(new URL("./runtime-globals.json", import.meta.url)), "utf8")) as string[]);
 /** Where the sources sit in the parser's virtual file system; nothing else is in it. */
 const VIRTUAL_ROOT = "/zn-shadow";
 
@@ -204,6 +228,14 @@ function shadowIn(file: SourceFile, lineOf: (at: number) => number): Shadow | un
       };
       return;
     }
+    if (isIdentifier(node) && GLOBALS.has(node.text)) {
+      const what = globalBinding(node, node.text);
+      if (what !== undefined) {
+        const at = node.getStart(file);
+        found = { at, line: lineOf(at), what, fix: `rename it: ${node.text} is a global of the logic runtime, which the bundle's own code relies on`, global: true };
+        return;
+      }
+    }
     if (isIdentifier(node) && BUILDERS.has(node.text)) {
       const what = refusal(node, node.text, imported);
       if (what !== undefined) {
@@ -259,6 +291,25 @@ function refusal(id: Node, name: string, imported: ReadonlySet<string>): string 
     return `declares a function or method named ${name}`;
   }
   return `binds or uses ${name} other than by calling the SDK's ${name}()`;
+}
+
+/** How the identifier `id` (named `name`, a runtime global) is bound or assigned, or `undefined` for a use or a property. */
+function globalBinding(id: Node, name: string): string | undefined {
+  const parent = id.parent;
+  const binds =
+    (isVariableDeclaration(parent) ||
+      isBindingElement(parent) ||
+      isParameterDeclaration(parent) ||
+      isFunctionDeclaration(parent) ||
+      isFunctionExpression(parent) ||
+      isClassDeclaration(parent) ||
+      isClassExpression(parent) ||
+      isImportClause(parent) ||
+      isImportSpecifier(parent) ||
+      isNamespaceImport(parent)) &&
+    parent.name === id;
+  if (binds) return `binds ${name}, a global of the logic runtime`;
+  return isAssigned(id) ? `assigns ${name}, a global of the logic runtime` : undefined;
 }
 
 /** Whether `node` is written to: the target of an assignment, `++`/`--`, a destructuring target or a for-in/of head. */
