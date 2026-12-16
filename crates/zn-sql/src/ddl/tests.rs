@@ -505,6 +505,37 @@ fn bytes_columns_and_their_length_checks() {
     assert!(one(&add).contains("\"extra\" bytea"), "{}", one(&add));
 }
 
+#[test]
+fn an_append_only_table_keeps_reads_and_inserts_for_the_application_role() {
+    let op = DdlOp::AppendOnly {
+        table: id("zn_trail"),
+        app_role: AppRole::new(id("zn_app")).expect("an application role"),
+    };
+    assert_eq!(
+        one(&op),
+        "REVOKE UPDATE, DELETE ON \"zn_trail\" FROM \"zn_app\""
+    );
+    assert!(op.in_transaction());
+    assert_eq!(
+        op.lock(),
+        Lock::ShareUpdateExclusive,
+        "reads and writes go on"
+    );
+    let by = DdlOp::AddColumn {
+        table: id("zn_trail"),
+        column: col(
+            "written_as",
+            ColumnType::Text,
+            true,
+            Some(DefaultExpr::SessionUser),
+        ),
+    };
+    assert_eq!(
+        one(&by),
+        "ALTER TABLE \"zn_trail\" ADD COLUMN \"written_as\" text NOT NULL DEFAULT session_user"
+    );
+}
+
 mod control;
 
 mod function;

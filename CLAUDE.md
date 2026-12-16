@@ -376,7 +376,7 @@ python3 tools/bench.py check|update|measure      instructions and heap blocks pe
                                                  valgrind vs tools/bench-baselines.json (CI perf job;
                                                  valgrind is not needed locally)
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
-                                                 tenant create|token, serve (zn help;
+                                                 tenant create|token|release, serve (zn help;
                                                  docs/structure.md section 7)
 ```
 
