@@ -1168,10 +1168,13 @@ fn a_live_token_is_marked_for_its_span_and_counted() {
     assert!(c.marked(Kind::Live, TenantId(1), &a, 109));
     assert!(!live(&c, 2, &a, 100), "another tenant's key");
     assert!(!live(&c, 1, &a, 110), "the ttl ended");
+    // A hit is counted by the caller, only where the lookup would have spent the allowance.
+    assert_eq!(c.stats().live.hits, 0);
+    c.live_skipped();
     let s = c.stats().live;
     assert_eq!(
         (s.entries, s.bytes, s.hits, s.stored),
-        (1, UNKNOWN_ENTRY_BYTES, 2, 1)
+        (1, UNKNOWN_ENTRY_BYTES, 1, 1)
     );
     // Off: nothing marked.
     let off = Cache::new(live_bounds(0, 100, 100));
@@ -1237,10 +1240,62 @@ fn live_marks_are_bounded_per_tenant_and_in_all() {
     }
     assert!(!c.marked(Kind::Live, TenantId(1), &sha(0), 0));
     assert!(c.marked(Kind::Live, TenantId(1), &sha(2), 0));
-    // Full in all (3): tenant 2 stores one, tenant 3 none (it holds nothing to evict).
+    // Full in all (3): tenant 2 stores one; tenant 3, below its fair share of one, takes the
+    // oldest mark of tenant 1, the one holder above it.
     found(&c, 2, &sha(5), 7, 0);
     found(&c, 3, &sha(6), 7, 0);
-    assert!(!c.marked(Kind::Live, TenantId(3), &sha(6), 0));
+    assert!(c.marked(Kind::Live, TenantId(3), &sha(6), 0));
+    assert!(!c.marked(Kind::Live, TenantId(1), &sha(1), 0));
+    assert!(c.marked(Kind::Live, TenantId(1), &sha(2), 0));
+    // Everyone at the share of one: a fourth tenant takes from nobody and stores nothing.
+    found(&c, 4, &sha(7), 7, 0);
+    assert!(!c.marked(Kind::Live, TenantId(4), &sha(7), 0));
     let s = c.stats().live;
-    assert_eq!((s.entries, s.evicted, s.refused), (3, 1, 1));
+    assert_eq!((s.entries, s.evicted, s.refused), (3, 2, 1));
+}
+
+/// One tenant filling the global bound of a kind of mark cannot starve another (review MUST 2):
+/// a newcomer still stores, taking only marks above the first tenant's fair share (the global
+/// bound over the tenants holding marks, at most the per-tenant cap), never one at or below it.
+#[test]
+fn a_tenant_filling_the_global_bound_yields_only_what_is_above_its_share() {
+    type Put = fn(&Cache<()>, i64, &str, Micros);
+    let kinds: [(Kind, Bounds, Put); 2] = [
+        (Kind::Live, live_bounds(1_000, 8, 8), |c, t, k, now| {
+            found(c, t, k, 7, now);
+        }),
+        (Kind::Unknown, unknown_bounds(1_000, 8, 8), unknown),
+    ];
+    for (kind, bounds, put) in kinds {
+        let c = Cache::new(bounds);
+        let marked = |t: i64, n: u32| c.marked(kind, TenantId(t), &sha(n), 0);
+        // Tenant 1 fills the whole bound of 8 (its own cap is 8 too).
+        for n in 0..8 {
+            put(&c, 1, &sha(n), 0);
+        }
+        // Tenant 2 stores its share of 4 (8 over two tenants), each taking tenant 1's oldest.
+        for n in 100..104 {
+            put(&c, 2, &sha(n), 0);
+        }
+        assert!((100..104).all(|n| marked(2, n)), "{kind:?}");
+        assert!((0..4).all(|n| !marked(1, n)) && (4..8).all(|n| marked(1, n)));
+        // At its share, tenant 2 evicts its own oldest; tenant 1 keeps its share of 4.
+        put(&c, 2, &sha(104), 0);
+        assert!(marked(2, 104) && !marked(2, 100), "{kind:?}");
+        assert!((4..8).all(|n| marked(1, n)), "{kind:?}");
+        // Tenant 1, at its share, evicts its own too, never tenant 2's.
+        put(&c, 1, &sha(8), 0);
+        assert!(marked(1, 8) && !marked(1, 4), "{kind:?}");
+        assert!((101..105).all(|n| marked(2, n)), "{kind:?}");
+        let (tally, _) = c.kind(kind);
+        let s = tally.stats();
+        assert_eq!((s.entries, s.stored, s.evicted, s.refused), (8, 14, 6, 0));
+        // Forgets keep the counts per tenant true: tenant 1 gone, tenant 2 alone may grow to 8.
+        c.forget_tenant(TenantId(1), 0);
+        assert_eq!(tally.share(2, bounds_of(&c, kind)), 8);
+    }
+}
+
+fn bounds_of(c: &Cache<()>, kind: Kind) -> MarkBounds {
+    c.kind(kind).1
 }

@@ -525,13 +525,18 @@ impl<S: PrincipalSource> Auth<S> {
         let Some(flight) = joined.flight() else {
             return Err(AuthError::Corrupt("a principal refresh without its flight"));
         };
-        // Not counted: a touch (its session was read live moments ago) and a token found live.
+        // Not counted: a touch (its session was read live moments ago) and a token found live
+        // (counted as a live hit only where it would have been counted).
         let counted = match from {
             Count::Client(client) if due.is_none() && !live => Some(client),
+            Count::Client(_) if due.is_none() => {
+                i.cache.live_skipped();
+                None
+            }
             Count::Client(_) | Count::Inside => None,
         };
         let mut ran = false;
-        let outcome = flight
+        let mut outcome = flight
             .get_or_init(|| {
                 ran = true;
                 self.run(tenant, &sha, now, due, counted, flight)
@@ -540,6 +545,12 @@ impl<S: PrincipalSource> Auth<S> {
             .clone();
         if !ran {
             i.cache.count(Ran::Shared);
+            // The runner's network was refused before its read, and this request is not counted
+            // (an in-process caller, a live token): it reads once itself rather than share a 429
+            // that was never its own. A touch's flight never counts, so this one was a read.
+            if counted.is_none() && matches!(outcome, Err(AuthError::TooManyLookups { .. })) {
+                outcome = self.refresh(tenant, &sha, now, None, flight).await;
+            }
         }
         drop(joined);
         outcome
@@ -547,7 +558,8 @@ impl<S: PrincipalSource> Auth<S> {
 
     /// The runner of a token's flight: takes `counted`'s allowance (only the runner does, so
     /// requests that join spend nothing), refreshes, and keeps the token only when the read found
-    /// no session. A refused network ends the flight with `ZN-A533`, which its joiners share.
+    /// no session; a runner dropped mid-read (the client went away) gives it back. A refused
+    /// network ends the flight with `ZN-A533`, which its counted joiners share; the others read.
     async fn run(
         &self,
         tenant: TenantId,
@@ -569,9 +581,9 @@ impl<S: PrincipalSource> Auth<S> {
         let outcome = self.refresh(tenant, sha, now, due, flight).await;
         if let Some(allowance) = allowance {
             if matches!(outcome, Err(AuthError::NotSignedIn)) {
-                allowance.spend(&i.lookups);
+                allowance.spend();
             } else {
-                allowance.give_back(&i.lookups, Instant::now());
+                allowance.give_back(Instant::now());
             }
         }
         outcome
@@ -595,7 +607,10 @@ impl<S: PrincipalSource> Auth<S> {
             return Ok(false);
         }
         let allowance = match from {
-            Count::Client(_) if i.cache.marked(Kind::Live, tenant, &sha, now) => None,
+            Count::Client(_) if i.cache.marked(Kind::Live, tenant, &sha, now) => {
+                i.cache.live_skipped();
+                None
+            }
             Count::Client(client) => Some(
                 i.lookups
                     .take(client, Instant::now())
@@ -630,9 +645,9 @@ impl<S: PrincipalSource> Auth<S> {
         }
         if let Some(allowance) = allowance {
             if unknown {
-                allowance.spend(&i.lookups);
+                allowance.spend();
             } else {
-                allowance.give_back(&i.lookups, Instant::now());
+                allowance.give_back(Instant::now());
             }
         }
         ended

@@ -3,8 +3,9 @@
 //! lookups skip the per-network allowance). Both kinds live per tenant shard, have one fixed size
 //! ([`MARK_BYTES`]) and one TTL per kind, so the oldest mark also expires first.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::time::Micros;
 
@@ -58,8 +59,9 @@ impl Mark {
     }
 }
 
-/// The marks of one kind in one tenant's shard.
-#[derive(Debug, Default)]
+/// The marks of one kind in one tenant's shard. Its `Debug` shows the count only, never a digest
+/// (rule 19).
+#[derive(Default)]
 pub(crate) struct Marks {
     map: HashMap<Sha, Mark>,
     /// The same keys by the tick they were stored at: the first is the oldest.
@@ -140,6 +142,14 @@ impl Marks {
     }
 }
 
+impl std::fmt::Debug for Marks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Marks")
+            .field("len", &self.map.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// The bounds of one kind of mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MarkBounds {
@@ -186,10 +196,11 @@ pub struct MarkStats {
     pub evicted: u64,
 }
 
-/// The marks of one kind held in all shards, and what they did.
+/// The marks of one kind held in all shards, who holds them, and what they did.
 #[derive(Debug, Default)]
 pub(crate) struct Tally {
     held: AtomicUsize,
+    holders: Mutex<Holders>,
     pub(crate) hits: AtomicU64,
     pub(crate) stored: AtomicU64,
     pub(crate) discarded: AtomicU64,
@@ -211,11 +222,43 @@ impl Tally {
             .is_ok()
     }
 
-    /// Gives back `n` dropped marks.
-    pub(crate) fn release(&self, n: usize) {
-        if n > 0 {
-            self.held.fetch_sub(n, Ordering::SeqCst);
+    /// Gives back `gone` marks dropped from `tenant`, which holds `left` now (called under that
+    /// tenant's shard lock, so the counts per tenant follow the shard).
+    pub(crate) fn settle(&self, tenant: i64, gone: usize, left: usize) {
+        if gone > 0 {
+            self.held.fetch_sub(gone, Ordering::SeqCst);
+            self.holders().set(tenant, left);
         }
+    }
+
+    /// `tenant` holds `len` marks after a store (under its shard lock).
+    pub(crate) fn stored_by(&self, tenant: i64, len: usize) {
+        self.holders().set(tenant, len);
+    }
+
+    /// The fair share of one tenant with `tenant` counted active: the global capacity split over
+    /// the tenants holding marks, at least one, at most the per-tenant capacity.
+    pub(crate) fn share(&self, tenant: i64, bounds: MarkBounds) -> usize {
+        self.holders().share(tenant, bounds)
+    }
+
+    /// The tenant to evict one mark from so `tenant`, below its fair share, can store one while
+    /// the global bound is full: the largest holder, only if it is above its share. Never a
+    /// tenant at or below its share, never `tenant` itself.
+    pub(crate) fn victim(&self, tenant: i64, bounds: MarkBounds) -> Option<i64> {
+        let h = self.holders();
+        let share = h.share(tenant, bounds);
+        if h.by_tenant.get(&tenant).copied().unwrap_or(0) >= share {
+            return None;
+        }
+        h.by_size
+            .last()
+            .filter(|&&(len, holder)| len > share && holder != tenant)
+            .map(|&(_, holder)| holder)
+    }
+
+    fn holders(&self) -> MutexGuard<'_, Holders> {
+        self.holders.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn stats(&self) -> MarkStats {
@@ -230,6 +273,37 @@ impl Tally {
             refused: load(&self.refused),
             evicted: load(&self.evicted),
         }
+    }
+}
+
+/// How many marks of one kind each tenant holds, also by count, so the largest holder is found
+/// in `O(log tenants)` (no scan of the shards).
+#[derive(Debug, Default)]
+struct Holders {
+    by_tenant: HashMap<i64, usize>,
+    by_size: BTreeSet<(usize, i64)>,
+}
+
+impl Holders {
+    fn set(&mut self, tenant: i64, len: usize) {
+        let old = if len == 0 {
+            self.by_tenant.remove(&tenant)
+        } else {
+            self.by_tenant.insert(tenant, len)
+        };
+        if let Some(old) = old {
+            self.by_size.remove(&(old, tenant));
+        }
+        if len > 0 {
+            self.by_size.insert((len, tenant));
+        }
+    }
+
+    fn share(&self, tenant: i64, bounds: MarkBounds) -> usize {
+        let active = self.by_tenant.len() + usize::from(!self.by_tenant.contains_key(&tenant));
+        (bounds.capacity / active.max(1))
+            .max(1)
+            .min(bounds.tenant_capacity)
     }
 }
 
@@ -264,8 +338,43 @@ mod tests {
         assert_eq!(m.evict(), 0);
         let t = Tally::default();
         assert!(t.reserve(1) && !t.reserve(1));
-        t.release(1);
+        t.settle(9, 1, 0);
         assert_eq!(t.stats().entries, 0);
         assert!(MarkBounds::OFF.off());
+        assert_eq!(format!("{m:?}"), "Marks { len: 0, .. }");
+    }
+
+    #[test]
+    fn the_victim_is_only_a_tenant_above_its_fair_share() {
+        let bounds = MarkBounds {
+            ttl: 1,
+            capacity: 10,
+            tenant_capacity: 8,
+        };
+        let t = Tally::default();
+        // Alone, a tenant's share is the per-tenant capacity; a newcomer halves it.
+        assert_eq!(t.share(1, bounds), 8);
+        t.stored_by(1, 8);
+        assert_eq!((t.share(1, bounds), t.share(2, bounds)), (8, 5));
+        assert_eq!(t.victim(2, bounds), Some(1), "8 is above the share of 5");
+        assert_eq!(t.victim(1, bounds), None, "never itself");
+        // At the share, nobody is evicted for another.
+        t.stored_by(1, 5);
+        t.stored_by(2, 4);
+        assert_eq!(t.victim(2, bounds), None);
+        assert_eq!(t.victim(3, bounds), Some(1), "three share 3 each");
+        // A tenant at or above its own share never takes from another.
+        t.stored_by(2, 5);
+        assert_eq!((t.victim(2, bounds), t.victim(1, bounds)), (None, None));
+        // The share is at least one, and dropping to zero forgets the tenant.
+        let tiny = MarkBounds {
+            capacity: 1,
+            ..bounds
+        };
+        assert_eq!(t.share(3, tiny), 1);
+        t.stored_by(1, 0);
+        t.stored_by(2, 0);
+        assert_eq!(t.share(3, bounds), 8);
+        assert!(t.holders().by_size.is_empty());
     }
 }

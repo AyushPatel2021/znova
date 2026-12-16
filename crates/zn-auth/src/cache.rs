@@ -61,7 +61,9 @@
 //! per-network allowance (`crate::lookups`), so an outsider spending a shared address's allowance
 //! cannot refuse the sessions read from it. A mark grants nothing: every lookup still reads the
 //! session (or finds the principal), and a refusal, a logout, a user or tenant forget drop it.
-//! Both kinds are [`marks`]: one fixed size, bounded in all and per tenant.
+//! Both kinds are [`marks`]: one fixed size, bounded in all and per tenant; when the global bound
+//! blocks a put, a tenant below its fair share takes the oldest mark of the largest holder above
+//! it (`Cache::yield_mark`), so one tenant never starves the others.
 //!
 //! An empty shard is removed by a prune once its last forget is [`RECLAIM_AFTER`] old and nobody
 //! holds it (a put or forget that found the shard before the prune keeps it, so its stamp and its
@@ -104,7 +106,7 @@ mod marks;
 
 pub(crate) use marks::MarkBounds;
 pub use marks::MarkStats;
-use marks::{Marks, Tally, sha_key};
+use marks::{Marks, Sha, Tally, sha_key};
 
 /// What one mark (an unknown or a live token) costs against its kind's byte budget.
 pub(crate) const UNKNOWN_ENTRY_BYTES: usize = marks::MARK_BYTES;
@@ -523,15 +525,12 @@ impl<G> Cache<G> {
             }
             // Expired goes; one stored for a later instant stays for its own time.
             if mark.expired(now) {
-                self.unknown.release(s.unknown.take(&key));
+                self.take_mark(&mut s, Kind::Unknown, tenant.0, &key);
             }
         }
         let live = key
             .and_then(|k| s.live.get(&k))
             .is_some_and(|m| m.serves(now));
-        if live {
-            bump(&self.live.hits);
-        }
         let touch = due.is_some();
         let map = s.flights(touch);
         let (key, flight) = if let Some((k, f)) = map.get_key_value(token_sha256) {
@@ -594,7 +593,7 @@ impl<G> Cache<G> {
             self.release(1, old.bytes);
         }
         if let Some(key) = sha_key(token_sha256) {
-            self.unknown.release(s.unknown.take(&key));
+            self.take_mark(&mut s, Kind::Unknown, tenant.0, &key);
         }
         let mut evicted = Vec::new();
         // The tenant's own budgets, then the global bounds: room is only ever made in this tenant.
@@ -648,8 +647,10 @@ impl<G> Cache<G> {
             let mut s = lock(&shard);
             let (entries, bytes) = s.retain(|e| now < e.until);
             self.release(entries, bytes);
-            self.unknown.release(s.unknown.expire(now));
-            self.live.release(s.live.expire(now));
+            let gone = s.unknown.expire(now);
+            self.unknown.settle(tenant, gone, s.unknown.len());
+            let gone = s.live.expire(now);
+            self.live.settle(tenant, gone, s.live.len());
             if s.entries.is_empty()
                 && s.unknown.is_empty()
                 && s.live.is_empty()
@@ -699,8 +700,8 @@ impl<G> Cache<G> {
             self.release(1, e.bytes);
         }
         if let Some(key) = sha_key(token_sha256) {
-            self.unknown.release(s.unknown.take(&key));
-            self.live.release(s.live.take(&key));
+            self.take_mark(&mut s, Kind::Unknown, tenant.0, &key);
+            self.take_mark(&mut s, Kind::Live, tenant.0, &key);
         }
         let flight = (
             s.flights.remove(token_sha256),
@@ -722,7 +723,7 @@ impl<G> Cache<G> {
             self.release(1, e.bytes);
         }
         if let Some(key) = sha_key(token_sha256) {
-            self.live.release(s.live.take(&key));
+            self.take_mark(&mut s, Kind::Live, tenant.0, &key);
         }
     }
 
@@ -733,7 +734,8 @@ impl<G> Cache<G> {
         let mut s = lock(&shard);
         let (entries, bytes) = s.retain(|e| e.session.user != user);
         self.release(entries, bytes);
-        self.live.release(s.live.drop_user(user));
+        let gone = s.live.drop_user(user);
+        self.live.settle(tenant.0, gone, s.live.len());
         let flights = (
             std::mem::take(&mut s.flights),
             std::mem::take(&mut s.touches),
@@ -756,11 +758,11 @@ impl<G> Cache<G> {
             std::mem::take(&mut s.touches),
         );
         let marks = (std::mem::take(&mut s.unknown), std::mem::take(&mut s.live));
+        self.unknown.settle(tenant.0, marks.0.len(), 0);
+        self.live.settle(tenant.0, marks.1.len(), 0);
         self.stamp(&mut s, now);
         drop(s);
         self.release(entries.len(), bytes);
-        self.unknown.release(marks.0.len());
-        self.live.release(marks.1.len());
         drop((entries, by_use, flights, marks));
     }
 
@@ -923,6 +925,11 @@ impl<G> Cache<G> {
         if tally.held() >= bounds.capacity {
             self.prune(now);
         }
+        // The global bound blocks the put: a tenant below its fair share takes one mark from the
+        // largest holder above its own share (never from a tenant at or below it).
+        if tally.held() >= bounds.capacity {
+            self.yield_mark(kind, tenant.0);
+        }
         let shard = self.shard_or_new(tenant);
         let mut s = lock(&shard);
         // A sign-in's stamp refuses only refusals read before it; a forget refuses both kinds.
@@ -939,25 +946,28 @@ impl<G> Cache<G> {
                 if let Some(e) = s.take(token_sha256) {
                     self.release(1, e.bytes);
                 }
-                self.live.release(s.live.take(&key));
+                self.take_mark(&mut s, Kind::Live, tenant.0, &key);
             }
-            Kind::Live => self.unknown.release(s.unknown.take(&key)),
+            Kind::Live => self.take_mark(&mut s, Kind::Unknown, tenant.0, &key),
         }
         let marks = s.marks(kind);
-        tally.release(marks.take(&key) + marks.expire(now));
-        // The tenant's own bound, then the global one: room is only ever made in this tenant.
+        let gone = marks.take(&key) + marks.expire(now);
+        tally.settle(tenant.0, gone, marks.len());
+        // The tenant's own bound, then the global one: past `yield_mark`, room is only made in
+        // this tenant.
         while marks.len() >= bounds.tenant_capacity || !tally.reserve(bounds.capacity) {
             let gone = marks.evict();
             if gone == 0 {
                 bump(&tally.refused);
                 return;
             }
-            tally.release(gone);
+            tally.settle(tenant.0, gone, marks.len());
             bump(&tally.evicted);
         }
         let tick = s.next_tick();
-        s.marks(kind)
-            .insert(key, now, now.saturating_add(bounds.ttl), user, tick);
+        let marks = s.marks(kind);
+        marks.insert(key, now, now.saturating_add(bounds.ttl), user, tick);
+        tally.stored_by(tenant.0, marks.len());
         drop(s);
         bump(&tally.stored);
     }
@@ -969,10 +979,50 @@ impl<G> Cache<G> {
         let shard = self.shard_or_new(tenant);
         let mut s = lock(&shard);
         s.issued = self.clock.fetch_add(1, Ordering::SeqCst) + 1;
-        let gone = sha_key(token_sha256).map_or(0, |key| s.unknown.take(&key));
+        if let Some(key) = sha_key(token_sha256) {
+            self.take_mark(&mut s, Kind::Unknown, tenant.0, &key);
+        }
         drop(s);
-        self.unknown.release(gone);
         self.put_live(tenant, token_sha256, user, self.generation(), now);
+    }
+
+    // ── Fair shares of marks and the live hits counted by the caller (SEC-2 review) ──
+
+    /// Drops `key`'s mark of `kind` from `s`, the locked shard of `tenant`.
+    fn take_mark(&self, s: &mut Shard<G>, kind: Kind, tenant: i64, key: &Sha) {
+        let (tally, _) = self.kind(kind);
+        let marks = s.marks(kind);
+        let gone = marks.take(key);
+        tally.settle(tenant, gone, marks.len());
+    }
+
+    /// Evicts the oldest mark of `kind` of the largest holder when `tenant` is below its fair
+    /// share and that holder is above it ([`Tally::victim`]); rechecked under the holder's lock.
+    /// Called with no shard locked.
+    fn yield_mark(&self, kind: Kind, tenant: i64) {
+        let (tally, bounds) = self.kind(kind);
+        let Some(victim) = tally.victim(tenant, bounds) else {
+            return;
+        };
+        let Some(shard) = self.shard(TenantId(victim)) else {
+            return;
+        };
+        let mut s = lock(&shard);
+        let marks = s.marks(kind);
+        if marks.len() <= tally.share(tenant, bounds) {
+            return;
+        }
+        let gone = marks.evict();
+        tally.settle(victim, gone, marks.len());
+        if gone > 0 {
+            bump(&tally.evicted);
+        }
+    }
+
+    /// Counts a lookup that skipped its client network's allowance thanks to a live mark (only
+    /// where it would have been counted).
+    pub(crate) fn live_skipped(&self) {
+        bump(&self.live.hits);
     }
 }
 

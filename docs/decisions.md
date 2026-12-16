@@ -3960,8 +3960,16 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     KiB to 1 GiB) in all and `ZN_AUTH_UNKNOWN_TENANT_ENTRIES` (16,384, or what the budget holds if
     less) per tenant, so a tenant's bytes are its count times the entry size; a tenant at either
     bound drops its expired entries, then evicts its own oldest (one TTL for all, so the oldest
-    expires first), never another tenant's, and stores nothing when it holds none (a full cache
-    prunes expired entries everywhere at most once a second, like the principals). A token stays
+    expires first), and stores nothing when it holds none (a full cache prunes expired entries
+    everywhere at most once a second, like the principals). **Fair share** (review of #18): when
+    the global bound is what blocks a put, a tenant below its fair share first takes the oldest
+    entry of the largest holder, if that holder is above the share; the share is the global bound
+    divided by the tenants holding entries (the storing tenant counted), at least one, at most the
+    per-tenant cap. A tenant at or below its share is never evicted for another, and one at or
+    above it makes room only in itself. The largest holder comes from a count per tenant kept
+    beside the global one (`O(log tenants)`, no scan of the shards). The same rule serves both
+    kinds of mark: the 3 s TTL alone would heal the unknown tokens' memory quickly, the live marks'
+    8 h would not (8 busy tenants at 16,384 each fill the default 16 MiB). A token stays
     unknown only while nothing could have revived it: a sign-in drops its token's entry and stamps
     the tenant once the session is committed (`Cache::issued`), and an unknown entry whose read
     began before the stamp is not stored, so a token just issued is never shadowed (the read
@@ -3982,9 +3990,13 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     request that runs the token's read takes it (inside the read's single flight), so requests that
     join that read take nothing (k concurrent requests of one token spend at most one). The runner
     gives the token back when the read finds a live session or fails in the database (`ZN-A512`
-    spends nothing); only a read that found no session keeps it. A network with any level empty is
-    refused before the read: `429 ZN-A533` with `Retry-After`, nothing sent, which every request
-    joined to that flight shares; a request keeps its cookie, a sign-out refused alike still
+    spends nothing), and so does a runner dropped mid-read (its client went away: the taken token
+    gives itself back when dropped unsettled); only a read that found no session keeps it. A network with any level empty is
+    refused before the read: `429 ZN-A533` with `Retry-After`, nothing sent, and the flight is
+    landed so the next request starts a new read. The counted requests joined to that flight share
+    the `429`; a joined request that is not counted (an in-process caller, a live token) reads once
+    itself instead, so a refusal never reaches a caller the allowance does not cover. A request
+    keeps its cookie, a sign-out refused alike still
     clears it (the browser asked to drop it; the session, unread, ends at its idle limit). A
     refusal takes nothing. The map holds at most `unknown_networks` buckets
     (`ZN_AUTH_UNKNOWN_NETWORKS`, 100,000, 4 to 1,000,000), the least recently used evicted first
@@ -4014,7 +4026,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     fixed-size entry like an unknown token's (`UNKNOWN_ENTRY_BYTES`), at most `ZN_AUTH_LIVE_BYTES`
     (16 MiB, 64 KiB to 1 GiB) in all and `ZN_AUTH_LIVE_TENANT_ENTRIES` (16,384, or what the budget
     holds if less) per tenant; a tenant at either bound drops its expired marks, then evicts its own
-    oldest, never another tenant's, and stores nothing when it holds none. A mark goes with a
+    oldest, and stores nothing when it holds none; the fair share above keeps one tenant from
+    holding the whole budget. A mark goes with a
     refusal of its token (the read that finds it dead stores an unknown entry in its place), a
     logout of it, a user forget (`set_password`, `revoke_sessions`) and a tenant forget; a tenant
     forget after a read began refuses that read's mark (a sign-in's stamp does not: it only stops
@@ -4041,14 +4054,17 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   allowance"); the refill rate is an operator setting. Observed: the `zn_auth_unknown_held` and
   `zn_auth_unknown_total` (hit, stored, discarded, refused, evicted) families, the same two for
   live marks (`zn_auth_live_held`, `zn_auth_live_total`; a hit is a lookup that skipped the
-  allowance), and `zn_auth_lookup_total` (spent, refused, evicted) with `zn_auth_lookup_networks`.
+  allowance, counted only where it would otherwise have been counted), and `zn_auth_lookup_total` (spent, refused, evicted) with `zn_auth_lookup_networks`.
   Per process, like the sign-in limiter (Valkey or tenant-affine routing later, section 12). The
   bucket type is the sign-in limiter's (`limiter::Buckets`, LRU); the server's allowance for
-  unknown hosts keeps its own CLOCK map, and one shared network-bucket type for the three is a
-  follow-up. Toolkit (section 12): caching (a negative cache, its staleness bound the TTL and the
+  unknown hosts (`crates/zn-server/src/tenant/lookups.rs`) keeps its own CLOCK map, and still
+  counts a request without an address against one `Local` network of its own, where zn-auth
+  answers `ZN-A511`; one shared network-bucket type for the three, with one behaviour for a
+  missing address, is a follow-up. Toolkit (section 12): caching (a negative cache, its staleness bound the TTL and the
   issue stamp; a positive mark that grants nothing, dropped by every forget), rate limiting (token
-  buckets per network level, taken only by a read's runner, refused before any work,
-  `Retry-After`), fair share (per-tenant entry counts, eviction only within the tenant),
+  buckets per network level, taken only by a read's runner and given back when it is dropped,
+  refused before any work, `Retry-After`), fair share (per-tenant caps, and a full global bound
+  makes room only from a tenant above its share),
   limits (every bound a named setting with a test at it), monitoring (the families above), a
   Bloom filter not needed (the exact bounded map is a few MiB); sharding, replication and queues do
   not apply (a per-process guard in front of one read).

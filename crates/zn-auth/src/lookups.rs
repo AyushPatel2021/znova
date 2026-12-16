@@ -52,10 +52,12 @@ pub struct LookupStats {
 }
 
 /// A token taken from every level of one client's networks, for one lookup: given back when the
-/// lookup finds a session ([`Taken::give_back`]), kept otherwise ([`Taken::spend`]).
-#[derive(Debug)]
+/// lookup finds a session ([`Taken::give_back`]) or is dropped unsettled (the request went away
+/// mid-read), kept only by [`Taken::spend`].
 #[must_use]
-pub(crate) struct Taken {
+pub(crate) struct Taken<'a> {
+    lookups: &'a Lookups,
+    /// The levels still to give back; emptied once settled.
     levels: Levels,
 }
 
@@ -93,7 +95,7 @@ impl Lookups {
     ///
     /// # Errors
     /// The `Retry-After` delay (the longest of the empty levels) when any level has no token.
-    pub(crate) fn take(&self, client: IpAddr, now: Instant) -> Result<Taken, Duration> {
+    pub(crate) fn take(&self, client: IpAddr, now: Instant) -> Result<Taken<'_>, Duration> {
         let levels = Net::levels(client);
         let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
         buckets.expire(now, self.rate.per, EXPIRE_PER_CHECK);
@@ -133,7 +135,10 @@ impl Lookups {
                 Ordering::Relaxed,
             );
         }
-        Ok(Taken { levels })
+        Ok(Taken {
+            lookups: self,
+            levels,
+        })
     }
 
     /// What the allowance did and holds.
@@ -152,15 +157,30 @@ impl Lookups {
     }
 }
 
-impl Taken {
-    /// Gives the tokens back to `lookups`: the lookup found a session (a bucket evicted meanwhile
-    /// is full).
-    pub(crate) fn give_back(self, lookups: &Lookups, now: Instant) {
+impl Taken<'_> {
+    /// Gives the tokens back: the lookup found a session.
+    pub(crate) fn give_back(mut self, now: Instant) {
+        self.restore(now);
+    }
+
+    /// Keeps the tokens: the lookup found no session.
+    pub(crate) fn spend(mut self) {
+        self.levels = [None; 3];
+        self.lookups.spent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Gives back what is still held (a bucket evicted meanwhile is full), once.
+    fn restore(&mut self, now: Instant) {
+        let levels = std::mem::take(&mut self.levels);
+        if levels.iter().all(Option::is_none) {
+            return;
+        }
+        let lookups = self.lookups;
         let mut buckets = lookups
             .buckets
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for (net, factor) in self.levels.into_iter().flatten() {
+        for (net, factor) in levels.into_iter().flatten() {
             let rate = lookups.rate.times(factor);
             if let Some(bucket) = buckets.get(&net) {
                 let level = rate.level(Some(bucket), now);
@@ -172,11 +192,20 @@ impl Taken {
             }
         }
     }
+}
 
-    /// Keeps the tokens: the lookup found no session.
-    pub(crate) fn spend(self, lookups: &Lookups) {
-        drop(self);
-        lookups.spent.fetch_add(1, Ordering::Relaxed);
+impl Drop for Taken<'_> {
+    /// An unsettled lookup (its request dropped mid-read) found nothing out: its tokens go back.
+    fn drop(&mut self) {
+        self.restore(Instant::now());
+    }
+}
+
+impl std::fmt::Debug for Taken<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Taken")
+            .field("levels", &self.levels)
+            .finish_non_exhaustive()
     }
 }
 
@@ -208,7 +237,7 @@ mod tests {
             let Ok(taken) = lookups.take(client, t0) else {
                 panic!("a lookup inside the burst was refused");
             };
-            taken.spend(&lookups);
+            taken.spend();
         }
         // Exactly at the limit: the fourth is refused, with the time until one token is back.
         assert_eq!(
@@ -225,12 +254,17 @@ mod tests {
             }
         );
         // Another address of the same /24 has its own bucket; another network is untouched.
-        assert!(lookups.take(v4(192, 0, 2, 2), t0).is_ok());
-        assert!(lookups.take(v4(198, 51, 100, 1), t0).is_ok());
+        assert!(lookups.take(v4(192, 0, 2, 2), t0).map(Taken::spend).is_ok());
+        assert!(
+            lookups
+                .take(v4(198, 51, 100, 1), t0)
+                .map(Taken::spend)
+                .is_ok()
+        );
         // A refusal took nothing: one token is back after 20 s, not later.
         let later = |s| t0 + Duration::from_secs(s);
         assert!(lookups.take(client, later(19)).is_err());
-        assert!(lookups.take(client, later(20)).is_ok());
+        assert!(lookups.take(client, later(20)).map(Taken::spend).is_ok());
         assert!(lookups.take(client, later(20)).is_err());
     }
 
@@ -243,14 +277,14 @@ mod tests {
             let Ok(taken) = lookups.take(client, t0) else {
                 panic!("a live session spent the allowance");
             };
-            taken.give_back(&lookups, t0);
+            taken.give_back(t0);
         }
         let Ok(unknown) = lookups.take(client, t0) else {
             panic!("the allowance was spent");
         };
         // While one lookup is in flight the burst of one is held: no second lookup.
         assert!(lookups.take(client, t0).is_err());
-        unknown.spend(&lookups);
+        unknown.spend();
         assert!(
             lookups.take(client, t0).is_err(),
             "one unknown token spent it"
@@ -259,7 +293,7 @@ mod tests {
         let Ok(mapped) = lookups.take(v6("::ffff:192.0.2.7"), t0) else {
             panic!("a fresh network was refused");
         };
-        mapped.spend(&lookups);
+        mapped.spend();
         assert!(lookups.take(v4(192, 0, 2, 7), t0).is_err());
     }
 
@@ -272,7 +306,7 @@ mod tests {
                 .into_iter()
                 .filter_map(|h| lookups.take(h, t0).ok())
                 .fold(0, |n, t| {
-                    t.spend(&lookups);
+                    t.spend();
                     n + 1
                 })
         };
@@ -301,22 +335,61 @@ mod tests {
     fn a_full_map_evicts_the_least_recently_used_and_counts_it() {
         let lookups = Lookups::new(rate(1, Duration::from_mins(1)), 4);
         let t0 = Instant::now();
-        assert!(lookups.take(v4(192, 0, 2, 1), t0).is_ok());
-        assert!(lookups.take(v4(198, 51, 100, 1), t0).is_ok());
+        assert!(lookups.take(v4(192, 0, 2, 1), t0).map(Taken::spend).is_ok());
+        assert!(
+            lookups
+                .take(v4(198, 51, 100, 1), t0)
+                .map(Taken::spend)
+                .is_ok()
+        );
         assert_eq!(lookups.stats().networks, 4);
         // A new address: its /32 and /24 evict the two oldest buckets.
-        assert!(lookups.take(v4(203, 0, 113, 1), t0).is_ok());
+        assert!(
+            lookups
+                .take(v4(203, 0, 113, 1), t0)
+                .map(Taken::spend)
+                .is_ok()
+        );
         let s = lookups.stats();
         assert_eq!((s.evicted, s.networks), (2, 4));
-        // A minute later every bucket is full again and expires as new networks come.
+        // A minute later every bucket is full again and expires as new networks come (an IPv6
+        // address: its /64, /56 and /48 take three of the four slots).
         let later = t0 + Duration::from_mins(1);
-        assert!(lookups.take(v4(203, 0, 114, 1), later).is_ok());
+        assert!(
+            lookups
+                .take(v6("2001:db8:1::1"), later)
+                .map(Taken::spend)
+                .is_ok()
+        );
         assert!(lookups.stats().networks <= 4);
         // The newest network's bucket is drained and kept: its next lookup is refused.
-        assert!(lookups.take(v4(203, 0, 114, 1), later).is_err());
+        assert!(lookups.take(v6("2001:db8:1::1"), later).is_err());
         // The smallest map still holds one attempt's levels.
         let tiny = Lookups::new(rate(1, Duration::from_mins(1)), 0);
-        assert!(tiny.take(v6("2001:db8::1"), t0).is_ok());
+        assert!(tiny.take(v6("2001:db8::1"), t0).map(Taken::spend).is_ok());
         assert!(tiny.take(v6("2001:db8::1"), t0).is_err());
+    }
+
+    #[test]
+    fn an_unsettled_lookup_gives_its_tokens_back_once() {
+        let lookups = Lookups::new(rate(1, Duration::from_hours(1)), 1000);
+        let client = v4(192, 0, 2, 9);
+        let t0 = Instant::now();
+        let Ok(taken) = lookups.take(client, t0) else {
+            panic!("a fresh network was refused");
+        };
+        assert!(lookups.take(client, t0).is_err(), "held while in flight");
+        // Its request went away mid-read: nothing was found out, nothing is spent.
+        drop(taken);
+        assert_eq!(lookups.stats().spent, 0);
+        let Ok(again) = lookups.take(client, t0) else {
+            panic!("a dropped lookup kept its token");
+        };
+        // A settled lookup gives nothing back when it goes.
+        again.spend();
+        assert!(lookups.take(client, t0).is_err(), "spent stays spent");
+        assert_eq!(lookups.stats().spent, 1);
+        let shown = format!("{:?}", lookups.take(v4(198, 51, 100, 9), t0));
+        assert!(shown.starts_with("Ok(Taken { levels: [Some("), "{shown}");
     }
 }

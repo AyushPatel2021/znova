@@ -5,6 +5,7 @@
 
 mod common;
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
@@ -218,6 +219,11 @@ impl Gate {
         self.fail.store(fail, Ordering::SeqCst);
         self.armed.store(true, Ordering::SeqCst);
     }
+
+    /// Later loads answer the fixture's principals again.
+    fn disarm(&self) {
+        self.armed.store(false, Ordering::SeqCst);
+    }
 }
 
 impl PrincipalSource for Gate {
@@ -400,5 +406,120 @@ async fn an_issued_token_is_never_shadowed_by_an_unknown_one() -> Result {
             Some(AuthError::NotSignedIn)
         );
     }
+    Ok(())
+}
+
+/// A third client network, never used by the fixture.
+const THIRD: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+
+/// Waits, by yielding, until the cache has counted `n` misses: every spawned request has joined
+/// its token's flight. Bounded by a spin count, never by time.
+async fn misses_reach<S: PrincipalSource>(a: &Auth<S>, n: u64) -> Result {
+    let mut spins = 0_u32;
+    while a.cache_stats().misses < n {
+        spins += 1;
+        if spins > 1_000_000 {
+            return Err("the requests never joined".into());
+        }
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
+/// A runner dropped mid-read (its client went away) spends nothing: its tokens go back with it,
+/// so the network's allowance of one is whole afterwards (review SHOULD 3). Counters only.
+#[tokio::test]
+async fn a_runner_dropped_mid_read_spends_nothing() -> Result {
+    let t = database().await?;
+    let (a, gate, token) = gated(&t).await?;
+    let at = SystemTime::now();
+    gate.arm(false);
+    let runner = tokio::spawn({
+        let (a, token) = (a.clone(), token.clone());
+        async move { a.signed_from_at(T1, &token, ADDRESS, at).await.err() }
+    });
+    gate.entered.notified().await;
+    // In flight it holds the allowance of one: another unknown token is refused, nothing read.
+    let held = a.signed_from_at(T1, &random(9), ADDRESS, at).await;
+    assert!(held.is_err_and(|e| e.code() == "ZN-A533"));
+    runner.abort();
+    assert!(runner.await.is_err_and(|e| e.is_cancelled()));
+    assert_eq!(spent_and_refused(a.lookup_stats()), (0, 1));
+    // Whole again: an unknown token reads (401), and only then is the next one refused.
+    assert_eq!(
+        a.signed_from_at(T1, &random(1), ADDRESS, at).await.err(),
+        Some(AuthError::NotSignedIn)
+    );
+    let refused = a.signed_from_at(T1, &random(2), ADDRESS, at).await;
+    assert!(refused.is_err_and(|e| e.code() == "ZN-A533"));
+    assert_eq!(spent_and_refused(a.lookup_stats()), (1, 2));
+    Ok(())
+}
+
+/// A runner refused before its read ends the flight with `ZN-A533` for the counted requests that
+/// joined it, but an in-process caller that joined (never counted) reads once itself and is
+/// served (review SHOULD 4). The runner is a joiner that took over a dropped read, so the order
+/// is fixed: the waiting requests take over first come, first served.
+#[tokio::test]
+async fn a_refused_runner_never_refuses_an_uncounted_joiner() -> Result {
+    let t = database().await?;
+    let (a, gate, token) = gated(&t).await?;
+    let at = SystemTime::now();
+    // ELSEWHERE spends its allowance of one on an unknown token.
+    assert_eq!(
+        a.signed_from_at(T1, &random(1), ELSEWHERE, at).await.err(),
+        Some(AuthError::NotSignedIn)
+    );
+    let base = a.cache_stats().misses;
+    gate.arm(false);
+    let first = tokio::spawn({
+        let (a, token) = (a.clone(), token.clone());
+        async move { a.signed_from_at(T1, &token, ADDRESS, at).await.err() }
+    });
+    gate.entered.notified().await;
+    let counted = tokio::spawn({
+        let (a, token) = (a.clone(), token.clone());
+        async move { a.signed_from_at(T1, &token, ELSEWHERE, at).await.err() }
+    });
+    misses_reach(&a, base + 2).await?;
+    let inside = tokio::spawn({
+        let (a, token) = (a.clone(), token.clone());
+        async move { a.authenticate(T1, &token).await.map(|p| p.user) }
+    });
+    misses_reach(&a, base + 3).await?;
+    // The first runner goes away; the counted joiner takes over and is refused before any read.
+    gate.disarm();
+    first.abort();
+    assert!(first.await.is_err_and(|e| e.is_cancelled()));
+    let refused = counted.await?;
+    assert_eq!(refused.as_ref().map(AuthError::code), Some("ZN-A533"));
+    // The in-process caller shared that answer, then read itself: served.
+    assert_eq!(inside.await?, Ok(7));
+    assert_eq!(spent_and_refused(a.lookup_stats()), (1, 1));
+    Ok(())
+}
+
+/// A refused runner lands its flight: the next request of the same token from a network with
+/// allowance left starts a new read instead of sharing the old `ZN-A533` (review SHOULD 4). A
+/// fresh network stands in for a refill, so nothing waits for time.
+#[tokio::test]
+async fn a_refused_flight_is_landed_for_the_next_request() -> Result {
+    let t = database().await?;
+    let at = SystemTime::now();
+    let a = auth(
+        &t,
+        AuthConfig {
+            principal_cache_ttl: Duration::ZERO,
+            live_cache_ttl: Duration::ZERO,
+            ..allowing(1)
+        },
+    )?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false).await?;
+    let session = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    let _ = a.signed_from_at(T1, &random(1), ELSEWHERE, at).await;
+    let refused = a.signed_from_at(T1, &session.token, ELSEWHERE, at).await;
+    assert!(refused.is_err_and(|e| e.code() == "ZN-A533"));
+    let (served, sent) = zn_testkit::measure(a.signed_from_at(T1, &session.token, THIRD, at)).await;
+    assert_eq!((served?.principal.user, sent.statements), (7, 1));
     Ok(())
 }
