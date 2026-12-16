@@ -170,9 +170,19 @@ Order of work:
    round trip (4 and 2 before), sign-in 7 statements (9), a due touch of a cached session the touch alone (4
    statements, 1 round trip; 8 and 5 before) keeping the cached principal; N concurrent cold requests of one
    session send one refresh; the principal and its role set are shared `Arc`s built once per read. SEC-1 stops a
-   flood of random host names from reaching the control database (a per-address limit first, evict one entry,
-   not clear the map). SEC-2 adds a short negative cache for unknown session tokens and a per-address limit on
-   401s. SEC-3 gives the listeners a header-read timeout, a connection cap and a per-tenant in-flight cap (this absorbs the earlier listener caps item, rule 18).
+   flood of random host names from reaching the control database, with SV-11 (the host cache's one lock):
+   **in review** (branch `fix/tenant-host-cache`; decisions 7.1 "Host lookups"): 64 shards of CLOCK maps (one
+   entry evicted, never the map cleared; a hit is one uncontended lock, no allocation), a per-network bucket of
+   lookups of unknown hosts before any control statement (`ZN_UNKNOWN_HOSTS_PER_MINUTE` 60, `429 ZN-H428`; a
+   found tenant gives its token back, a stale known host refreshes without one, the requests queued behind
+   a lookup, and only those, share its answer, the start warms the known hosts within
+   `ZN_TENANT_CACHE_WARM_MS`; bounds `ZN_TENANT_CACHE_KNOWN`, `ZN_TENANT_CACHE_UNKNOWN`,
+   `ZN_UNKNOWN_HOSTS_NETWORKS`), and a `host` bench in the bench gate. Next after it: call
+   `TenantCache::expire` (public, hidden from the docs until it has a caller) when a host is removed and
+   when a tenant is held or suspended, so neither waits out the TTL (invalidation, decisions 12 "Caching").
+   SEC-2 adds a short negative cache
+   for unknown session tokens and a per-address limit on 401s. SEC-3 gives the listeners a header-read timeout, a
+   connection cap and a per-tenant in-flight cap (this absorbs the earlier listener caps item, rule 18).
 6. **Runtime, first group** (RT-1, RT-3, RT-2): RT-1 sizes the runtime cache from measured memory, not the worst
    case limit, with eviction counters; RT-3 builds a module runtime once per module version and not twice per
    first call; RT-2 makes the logic queue fair in run time, not only in queue places.

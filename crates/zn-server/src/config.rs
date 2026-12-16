@@ -15,6 +15,10 @@ use zn_sql::render::MAX_LIMIT;
 use zn_sql::{DbConfig, Ident, Waits};
 
 use crate::records::{CURSOR_MAX_BYTES, Idempotency, PAGE_MAX, RELATED_PAGE_MAX, Reads, key};
+use crate::tenant::{
+    DEFAULT_PER_MINUTE, HostBounds, HostRate, MAX_KNOWN, MAX_NETWORKS, MAX_PER_MINUTE, MAX_UNKNOWN,
+    MIN_KNOWN, MIN_NETWORKS, MIN_UNKNOWN,
+};
 
 /// `ZN-H430`: a setting is missing or malformed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +164,19 @@ pub struct Config {
     /// The install executor's recompute pages at start, in `zn migrate` and `zn tenant create`
     /// ([`InstallPages`]).
     pub install: InstallPages,
+    /// `ZN_UNKNOWN_HOSTS_PER_MINUTE` (60, 1 to 60,000): lookups of hosts that turn out unknown one
+    /// client network may send per minute, all at once or spread (an IPv4 /24 and an IPv6 /48 16
+    /// times that, an IPv6 /56 4 times); beyond it a host the cache does not hold answers `429
+    /// ZN-H428` without a lookup (docs/decisions.md 7.1 "Host lookups").
+    pub unknown_hosts: HostRate,
+    /// The host cache's bounds ([`HostBounds`]): `ZN_TENANT_CACHE_KNOWN` (100,000, 1,000 to
+    /// 10,000,000), `ZN_TENANT_CACHE_UNKNOWN` (10,000, 1,000 to 1,000,000) and
+    /// `ZN_UNKNOWN_HOSTS_NETWORKS` (65,536, 1,024 to 4,194,304).
+    pub host_bounds: HostBounds,
+    /// `ZN_TENANT_CACHE_WARM_MS` (5,000, 0 to 600,000; 0: no warm-up): how long the start may read
+    /// the hosts of active tenants into the host cache before the listener binds; the hosts read by
+    /// then stay, the others are looked up on first use (docs/decisions.md 7.1 "Host lookups").
+    pub tenant_cache_warm: Duration,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -245,6 +262,9 @@ impl fmt::Debug for Config {
             .field("idempotency", &self.idempotency)
             .field("observe", &self.observe)
             .field("install", &self.install)
+            .field("unknown_hosts", &self.unknown_hosts)
+            .field("host_bounds", &self.host_bounds)
+            .field("tenant_cache_warm", &self.tenant_cache_warm)
             .finish()
     }
 }
@@ -382,17 +402,14 @@ impl Config {
                 number(&get, "ZN_BODY_LIMIT_BYTES", 1 << 20, 1024, 64 << 20)?,
                 "ZN_BODY_LIMIT_BYTES",
             )?,
-            tenant_cache: Duration::from_secs(number(
-                &get,
-                "ZN_TENANT_CACHE_SECONDS",
-                30,
-                0,
-                3600,
-            )?),
+            tenant_cache: tenant_cache(&get)?,
             log,
             answers: answer_budget(&get)?,
             observe: observe(&get, listen)?,
             install: install_pages(&get)?,
+            unknown_hosts: unknown_hosts(&get)?,
+            host_bounds: host_bounds(&get)?,
+            tenant_cache_warm: tenant_cache_warm(&get)?,
         })
     }
 
@@ -957,6 +974,54 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
         rows,
         lock,
         compute,
+    })
+}
+
+/// `ZN_TENANT_CACHE_SECONDS` ([`Config::tenant_cache`]).
+fn tenant_cache(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_TENANT_CACHE_SECONDS", 30, 0, 3600).map(Duration::from_secs)
+}
+
+/// `ZN_UNKNOWN_HOSTS_PER_MINUTE` ([`Config::unknown_hosts`]).
+fn unknown_hosts(get: &impl Fn(&str) -> Option<String>) -> Result<HostRate, ConfigError> {
+    let n = number(
+        get,
+        "ZN_UNKNOWN_HOSTS_PER_MINUTE",
+        u64::from(DEFAULT_PER_MINUTE),
+        1,
+        u64::from(MAX_PER_MINUTE),
+    )?;
+    let n = u32::try_from(n).map_err(|_| err("ZN_UNKNOWN_HOSTS_PER_MINUTE", "too large"))?;
+    Ok(HostRate::per_minute(n))
+}
+
+/// `ZN_TENANT_CACHE_WARM_MS` ([`Config::tenant_cache_warm`]).
+fn tenant_cache_warm(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_TENANT_CACHE_WARM_MS", 5_000, 0, 600_000).map(Duration::from_millis)
+}
+
+/// `ZN_TENANT_CACHE_KNOWN`, `ZN_TENANT_CACHE_UNKNOWN`, `ZN_UNKNOWN_HOSTS_NETWORKS`
+/// ([`Config::host_bounds`]).
+fn host_bounds(get: &impl Fn(&str) -> Option<String>) -> Result<HostBounds, ConfigError> {
+    let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let bound = |var: &'static str, default: usize, min: usize, max: usize| {
+        usize_of(number(get, var, wide(default), wide(min), wide(max))?, var)
+    };
+    let d = HostBounds::DEFAULT;
+    Ok(HostBounds {
+        known: bound("ZN_TENANT_CACHE_KNOWN", d.known, MIN_KNOWN, MAX_KNOWN)?,
+        unknown: bound(
+            "ZN_TENANT_CACHE_UNKNOWN",
+            d.unknown,
+            MIN_UNKNOWN,
+            MAX_UNKNOWN,
+        )?,
+        networks: bound(
+            "ZN_UNKNOWN_HOSTS_NETWORKS",
+            d.networks,
+            MIN_NETWORKS,
+            MAX_NETWORKS,
+        )?,
     })
 }
 
@@ -1872,6 +1937,134 @@ mod tests {
                      ({writers} ms)"
                 )),
                 "{page} against {writers}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_hosts_per_minute_has_a_default_and_bounds() {
+        let rate = |v: &str| {
+            with(&[("ZN_UNKNOWN_HOSTS_PER_MINUTE", v)])
+                .map(|c| c.unknown_hosts)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            with(&[])
+                .map(|c| c.unknown_hosts)
+                .map_err(|e| e.to_string()),
+            Ok(HostRate::DEFAULT)
+        );
+        assert_eq!(HostRate::DEFAULT, HostRate::per_minute(60));
+        assert_eq!(rate("1"), Ok(HostRate::per_minute(1)));
+        assert_eq!(rate("60000"), Ok(HostRate::per_minute(60_000)));
+        for bad in ["0", "60001", "x", "-1"] {
+            assert_eq!(
+                rate(bad),
+                Err(
+                    "ZN-H430: ZN_UNKNOWN_HOSTS_PER_MINUTE: expected a whole number from 1 to 60000"
+                        .to_owned()
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_cache_bounds_have_defaults_and_bounds() {
+        let bounds = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.host_bounds)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(bounds(&[]), Ok(HostBounds::DEFAULT));
+        assert_eq!(
+            HostBounds::DEFAULT,
+            HostBounds {
+                known: 100_000,
+                unknown: 10_000,
+                networks: 65_536
+            }
+        );
+        // Exactly at each limit, both ends.
+        let low = [
+            ("ZN_TENANT_CACHE_KNOWN", "1000"),
+            ("ZN_TENANT_CACHE_UNKNOWN", "1000"),
+            ("ZN_UNKNOWN_HOSTS_NETWORKS", "1024"),
+        ];
+        let high = [
+            ("ZN_TENANT_CACHE_KNOWN", "10000000"),
+            ("ZN_TENANT_CACHE_UNKNOWN", "1000000"),
+            ("ZN_UNKNOWN_HOSTS_NETWORKS", "4194304"),
+        ];
+        assert_eq!(
+            bounds(&low),
+            Ok(HostBounds {
+                known: 1_000,
+                unknown: 1_000,
+                networks: 1_024
+            })
+        );
+        assert_eq!(
+            bounds(&high),
+            Ok(HostBounds {
+                known: 10_000_000,
+                unknown: 1_000_000,
+                networks: 4_194_304
+            })
+        );
+        for (var, range, bad) in [
+            (
+                "ZN_TENANT_CACHE_KNOWN",
+                "1000 to 10000000",
+                ["999", "10000001", "x"],
+            ),
+            (
+                "ZN_TENANT_CACHE_UNKNOWN",
+                "1000 to 1000000",
+                ["999", "1000001", "-1"],
+            ),
+            (
+                "ZN_UNKNOWN_HOSTS_NETWORKS",
+                "1024 to 4194304",
+                ["1023", "4194305", "1e6"],
+            ),
+        ] {
+            for v in bad {
+                assert_eq!(
+                    bounds(&[(var, v)]),
+                    Err(format!(
+                        "ZN-H430: {var}: expected a whole number from {range}"
+                    )),
+                    "{var}={v:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_warm_up_time_has_a_default_and_bounds() {
+        let warm = |v: &str| {
+            with(&[("ZN_TENANT_CACHE_WARM_MS", v)])
+                .map(|c| c.tenant_cache_warm)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            with(&[])
+                .map(|c| c.tenant_cache_warm)
+                .map_err(|e| e.to_string()),
+            Ok(Duration::from_secs(5))
+        );
+        // Exactly at both ends: 0 turns the warm-up off.
+        assert_eq!(warm("0"), Ok(Duration::ZERO));
+        assert_eq!(warm("600000"), Ok(Duration::from_secs(600)));
+        for bad in ["600001", "-1", "x"] {
+            assert_eq!(
+                warm(bad),
+                Err(
+                    "ZN-H430: ZN_TENANT_CACHE_WARM_MS: expected a whole number from 0 to 600000"
+                        .to_owned()
+                ),
+                "{bad:?}"
             );
         }
     }
