@@ -32,8 +32,8 @@ const MAX_SCALE = 16383;
 // A logic bundle opens with the SDK libraries, so these lines run before any module code, which shares
 // the realm and could replace a static (`Number.isSafeInteger`), a global (`globalThis.BigInt`) or a
 // prototype method (`String.prototype.padStart`, `RegExp.prototype.exec`) before a formula runs. Every
-// call this file makes at call time goes through one of these (error messages aside, though their
-// constructor and `String` are captured too), and lists are walked by index, never iterated (decisions 4
+// call this file makes at call time goes through one of these (error texts included: the list of modes is
+// joined here), and lists are walked by index, never iterated (decisions 4
 // "Module code cannot replace what the bundle's libraries call").
 const BigIntOf = BigInt;
 const RangeErrorOf = RangeError;
@@ -50,6 +50,8 @@ const slice = uncurry(String.prototype.slice)                                   
 const indexOf = uncurry(String.prototype.indexOf)                                            ;
 const padStart = uncurry(String.prototype.padStart)                                                          ;
 const push = uncurry(Array.prototype.push)                                     ;
+/** The modes for an error text, joined when the library loads (`MODES.join` could be replaced later). */
+const MODE_LIST = MODES.join(", ");
 
 /**
  * A decimal as `units` x 10^-`scale`: what `parseDecimal` and the `*Parsed` functions return. `scale` is a
@@ -78,7 +80,7 @@ function checkCut(scale        , mode          )       {
   if (!isSafeInteger(scale) || scale < 0 || scale > MAX_SCALE) {
     throw new RangeErrorOf(`scale must be a whole number from 0 to ${MAX_SCALE}, got ${StringOf(scale)}`);
   }
-  if (!isMode(mode)) throw new RangeErrorOf(`${stringify(mode)} is not a rounding mode: use ${MODES.join(", ")}`);
+  if (!isMode(mode)) throw new RangeErrorOf(`${stringify(mode)} is not a rounding mode: use ${MODE_LIST}`);
 }
 
 /** `units` 10^-scale as canonical text with exactly `scale` decimals; zero is never negative. */
@@ -292,49 +294,66 @@ const __znRuntime = (() => {// `@znova/sdk` inside a logic bundle (decisions 4 "
 /** The value bound in the bundle for each name a model file may import from `@znova/sdk`. */
        const BUNDLED = ["always", "extend", "f", "me", "model", "never", "today"]         ;
 
+// ── Built-ins captured when the library loads ──
+// The bundle opens with the SDK libraries, so these lines run before any module code. A model file's top
+// level runs before the next file's `model()` and before every glue call, and could replace
+// `Map.prototype.get` or `Object.freeze` by then; `model()`, `extend()` and `definition()` call only these
+// (decisions 4 "Module code cannot replace what the bundle's libraries call", as in `records.ts`).
+const { freeze } = Object;
+const ErrorOf = Error;
+const callOf = Function.prototype.call;
+const bindOf = Function.prototype.bind;
+/** `method` as a function of its receiver, which looks nothing up when called (`records.ts` `uncurry`). */
+function uncurry                           (method                            )                             {
+  return bindOf.call(callOf, method)                              ;
+}
+const mapGet = uncurry(Map.prototype.get)                                                   ;
+const mapSet = uncurry(Map.prototype.set)                                                         ;
+const mapHas = uncurry(Map.prototype.has)                                             ;
+
 const sections = new Map                 ();
 
 function keep(id        , def         )       {
-  if (sections.has(id)) throw new Error(`${id} is defined twice in the bundle`);
-  sections.set(id, def);
+  if (mapHas(sections, id)) throw new ErrorOf(`${id} is defined twice in the bundle`);
+  mapSet(sections, id, def);
 }
 
        function model(id        , def         )                                                                         {
   keep(id, def);
-  return Object.freeze({ kind: "model", id, def });
+  return freeze({ kind: "model", id, def });
 }
 
        function extend(target        , def         )                                                                                 {
   keep(target, def);
-  return Object.freeze({ kind: "extension", target, def });
+  return freeze({ kind: "extension", target, def });
 }
 
 /** The sections of the model file of `id` (a model or an extension of this module). */
        function definition(id        )                                                                                        {
-  const def = sections.get(id);
-  if (def === undefined) throw new Error(`the bundle has no model file for ${id}`);
+  const def = mapGet(sections, id);
+  if (def === undefined) throw new ErrorOf(`the bundle has no model file for ${id}`);
   return def                                                                                         ;
 }
 
 /** Every field chain method returns the chain again. */
-const chain         = new Proxy(Object.freeze({}), { get: () => () => chain });
+const chain         = new Proxy(freeze({}), { get: () => () => chain });
 
-       const f         = new Proxy(Object.freeze({}), { get: () => () => chain });
+       const f         = new Proxy(freeze({}), { get: () => () => chain });
 
-       const me = Object.freeze({ user: { $ctx: "user" }, company: { $ctx: "company" }, companies: { $ctx: "companies" }, tenant: { $ctx: "tenant" } });
+       const me = freeze({ user: { $ctx: "user" }, company: { $ctx: "company" }, companies: { $ctx: "companies" }, tenant: { $ctx: "tenant" } });
 
-const day = Object.freeze({ $date: "today", plus: () => day, minus: () => day });
+const day = freeze({ $date: "today", plus: () => day, minus: () => day });
 
        function today()             {
   return day;
 }
 
        function always()                                     {
-  return Object.freeze({ and: [] });
+  return freeze({ and: [] });
 }
 
        function never()                                    {
-  return Object.freeze({ or: [] });
+  return freeze({ or: [] });
 }
 return { BUNDLED, always, definition, extend, f, me, model, never, today };
 })();
@@ -419,12 +438,13 @@ const ZERO = /^-?0(?:\.0*)?$/;
 // The bundle opens with the SDK libraries, so these lines run before any module code, which shares the
 // realm and could replace a static (`Object.hasOwn`), a constructor (`globalThis.WeakMap`) or a prototype
 // method (`WeakMap.prototype.get`) before a formula runs. Every static and constructor this file calls is
-// one of these (the error constructors, `String`, `Number` and `Proxy` too); on the formula path (row
-// classes, related records, compiling and running a formula, the column it returns, `frozen`) every method
-// call is too, uncurried, lists and the glue's data are walked by index, never iterated or destructured
-// (that calls the realm's array iterator), and property descriptors have no prototype (`Bare`). Decisions
-// 4 "Module code cannot replace what the bundle's libraries call" says what stays open until the realm's
-// intrinsics are frozen.
+// one of these (the error constructors, `String`, `Number` and `Proxy` too); on every path (row classes,
+// related records, formulas, the columns returned, checks, actions and their write sets, mail options,
+// `frozen`) every method call is too, uncurried, lists, sets and the glue's data are walked by index, never
+// iterated, spread or destructured (that calls the realm's array iterator), keys a glue-made object may not
+// own are read with `hasOwn`, and property descriptors have no prototype (`Bare`). Decisions 4 "Module code
+// cannot replace what the bundle's libraries call" says what stays open until the realm's intrinsics are
+// frozen.
 const { freeze, hasOwn, entries, keys } = Object;
 /**
  * A property descriptor without a prototype (`{ __proto__: null, get }`): defining a property reads its
@@ -438,7 +458,7 @@ const defineProperty = Object.defineProperty                                    
 const { isArray } = Array;
 const { isSafeInteger, isInteger } = Number;
 const { stringify, parse: parseJson } = JSON;
-const { get: reflectGet } = Reflect;
+const { get: reflectGet, apply: reflectApply } = Reflect;
 const BigIntOf = BigInt;
 const WeakMapOf = WeakMap;
 const MapOf = Map;
@@ -463,6 +483,10 @@ const indexOf = uncurry(String.prototype.indexOf)                               
 const slice = uncurry(String.prototype.slice)                                                         ;
 const exec = uncurry(RegExp.prototype.exec)                                                        ;
 const setAdd = uncurry(Set.prototype.add)                                       ;
+const setHas = uncurry(Set.prototype.has)                                                ;
+const mapHas = uncurry(Map.prototype.has)                                                     ;
+const splice = uncurry(Array.prototype.splice)                                                       ;
+const charCodeAt = uncurry(String.prototype.charCodeAt)                                        ;
 const ErrorOf = Error;
 const TypeErrorOf = TypeError;
 const StringOf = String;
@@ -778,7 +802,7 @@ function decimalOf(v         )          {
     if (result === true) continue;
     const text = typeof result === "string" ? result : message;
     if (result !== false && typeof result !== "string") throw new TypeErrorOf(`a check returned ${typeof result}: return true, false or a message`);
-    out.push(field === undefined ? { row: i, message: text } : { row: i, field, message: text });
+    push(out, field === undefined ? { row: i, message: text } : { row: i, field, message: text });
   }
   return out;
 }
@@ -787,16 +811,20 @@ function decimalOf(v         )          {
        function checkBatch(run                                                     , message        , field                    , shape       , batch       , params        , absent                    )              {
   const Row = rowClass(shape, absent);
   const rows         = [];
-  for (let i = 0; i < batch.length; i += 1) rows.push(new Row(batch, i));
+  for (let i = 0; i < batch.length; i += 1) push(rows, new Row(batch, i));
   const failures = run(freeze(rows), freeze(callCtx(params)));
   if (!isArray(failures)) throw new TypeErrorOf("a batch check returns a list of failures");
-  return (failures                                                           ).map((f) => {
-    const row = typeof f.row === "number" ? f.row : rows.indexOf(f.row        );
+  const list = failures                                                           ;
+  const out              = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const f = list[i] ?? {};
+    const row = typeof f.row === "number" ? f.row : positionOf(rows, f.row);
     if (!isInteger(row) || row < 0 || row >= batch.length) throw new TypeErrorOf("a batch check failure names a row outside the batch");
     const text = typeof f.message === "string" ? f.message : message;
     const at = typeof f.field === "string" ? f.field : field;
-    return at === undefined ? { row, message: text } : { row, field: at, message: text };
-  });
+    push(out, at === undefined ? { row, message: text } : { row, field: at, message: text });
+  }
+  return out;
 }
 
 // ── Actions ──
@@ -821,48 +849,53 @@ class Recorder {
                    writes                                 ;
   /** The action's `sends`: the only mails `ctx.after.mail` may send. */
                    sends                                 ;
+  /** The glue's lists of `writes` and `sends` as given, for the error texts. */
+                   writesList                   ;
+                   sendsList                   ;
 
   constructor(model        , writes                    , sends                    ) {
     this.model = model;
     this.writes = writes === undefined ? undefined : setOf(writes);
     this.sends = sends === undefined ? undefined : setOf(sends);
+    this.writesList = writes ?? NONE;
+    this.sendsList = sends ?? NONE;
   }
 
   /** Refuses a change to field `name` of the batch's records that the action's `writes` leaves out. */
   allow(name        )       {
-    if (this.writes !== undefined && !this.writes.has(name)) {
-      throw fail(CODE_WRITE, `${name} is changed but not declared in the action's writes (${[...this.writes].join(", ") || "none"})`);
+    if (this.writes !== undefined && !setHas(this.writes, name)) {
+      throw fail(CODE_WRITE, `${name} is changed but not declared in the action's writes (${listText(this.writesList)})`);
     }
   }
 
   update(id        , name        , value         )       {
     this.allow(name);
-    const key = id.toString();
-    let at = this.updates.get(key);
+    const key = StringOf(id);
+    let at = mapGet(this.updates, key);
     if (at === undefined) {
       at = this.ops.length;
-      this.ops.push({ op: "update", model: this.model, id: key, values: {} });
-      this.updates.set(key, at);
+      push(this.ops, { op: "update", model: this.model, id: key, values: {} });
+      mapSet(this.updates, key, at);
     }
-    (this.ops[at]                                       ).values[name] = value;
+    put((this.ops[at]                                       ).values, name, value);
   }
 
   create(model        , values                         )                {
     this.labels += 1;
-    const tmp = `new${this.labels}`;
-    this.creates.set(tmp, this.ops.length);
-    this.ops.push({ op: "create", model, tmp, values });
+    const tmp = `new${StringOf(this.labels)}`;
+    mapSet(this.creates, tmp, this.ops.length);
+    push(this.ops, { op: "create", model, tmp, values });
     return freeze({ model, tmp });
   }
 
   remove(model        , target                                         )       {
     if (isCreated(target)) {
-      const at = this.creates.get(target.tmp);
+      const at = mapGet(this.creates, target.tmp);
       if (at === undefined) throw fail(CODE_WRITE, `the created record ${target.tmp} is not part of this run`);
-      this.ops.push({ op: "delete", model: target.model, id: { tmp: target.tmp } });
+      push(this.ops, { op: "delete", model: target.model, id: { tmp: target.tmp } });
       return;
     }
-    this.ops.push({ op: "delete", model, id: target.id.toString() });
+    push(this.ops, { op: "delete", model, id: StringOf(target.id) });
   }
 
   /** `ctx.after.mail(id, record, options)`: a `send_mail` op, checked as the server checks it (ZN-M108). */
@@ -871,13 +904,13 @@ class Recorder {
       throw fail(CODE_MAIL, `ctx.after.mail: ${why}`);
     };
     if (typeof id !== "string") return bad("give the mail id as a string, e.g. \"sales:quote_sent\"");
-    if (this.sends === undefined || !this.sends.has(id)) return bad(`${id} is not in the action's sends (${[...(this.sends ?? [])].join(", ") || "none"})`);
+    if (this.sends === undefined || !setHas(this.sends, id)) return bad(`${id} is not in the action's sends (${listText(this.sendsList)})`);
     let target         ;
     if (typeof record === "bigint") target = encode(record, undefined, "record");
     else if (typeof record === "object" && record !== null) {
       if (hasOwn(record, "tmp") && hasOwn(record, "model")) {
         const tmp = (record                 ).tmp;
-        if (!this.creates.has(tmp)) return bad(`the created record ${tmp} is not part of this run`);
+        if (!mapHas(this.creates, tmp)) return bad(`the created record ${tmp} is not part of this run`);
         target = { tmp };
       } else if ("id" in record && typeof (record                   ).id === "bigint") target = encode((record                  ).id, undefined, "record");
     }
@@ -886,11 +919,22 @@ class Recorder {
     if (options !== undefined) {
       if (typeof options !== "object" || options === null || isArray(options)) return bad("options is an object: { to?, cc?, bcc?, key?, at? }");
       let extra = 0;
-      for (const [key, value] of entries(options)) {
+      const given = entries(options);
+      for (let i = 0; i < given.length; i += 1) {
+        // By index, never destructured or iterated (`rowClass`).
+        const pair = given[i];
+        const key = pair?.[0] ?? "";
+        const value = pair?.[1];
         if (key === "to" || key === "cc" || key === "bcc") {
-          if (!isArray(value) || !value.every((a) => typeof a === "string" && isAddress(a))) return bad(`${key} is a list of mail addresses`);
-          extra += value.length;
-          op[key] = [...(value            )];
+          if (!isArray(value)) return bad(`${key} is a list of mail addresses`);
+          const list           = [];
+          for (let j = 0; j < value.length; j += 1) {
+            const a          = value[j];
+            if (typeof a !== "string" || !isAddress(a)) return bad(`${key} is a list of mail addresses`);
+            push(list, a);
+          }
+          extra += list.length;
+          op[key] = list;
         } else if (key === "key") {
           if (typeof value !== "string" || !isMailKey(value)) return bad(`key must be 1 to ${MAX_MAIL_KEY} visible characters, with no space or control character`);
           op.key = value;
@@ -903,7 +947,7 @@ class Recorder {
       }
       if (extra > MAX_MAIL_EXTRA) return bad(`${extra} extra addresses, over the ${MAX_MAIL_EXTRA} one send may add`);
     }
-    this.ops.push(op           );
+    push(this.ops, op           );
   }
 
   result()           {
@@ -920,25 +964,35 @@ class Recorder {
 
 /** A `send_mail` key as zn-runtime accepts it: visible characters only (no control, format or white space character). */
        function isMailKey(s        )          {
-  return s !== "" && [...s].length <= MAX_MAIL_KEY && !/[\p{Cc}\p{Cf}\s]/u.test(s);
+  return s !== "" && codePoints(s) <= MAX_MAIL_KEY && exec(NOT_IN_KEY, s) === null;
 }
 
 /** A plausible mail address, as zn-runtime's `is_address` accepts it. */
        function isAddress(s        )          {
-  const at = s.indexOf("@");
+  const at = indexOf(s, "@");
   if (at < 0) return false;
-  const [local, domain] = [s.slice(0, at), s.slice(at + 1)];
-  // Every char but control, format, whitespace, a lone surrogate and the specials a header would need quoted.
-  const plain = (part        )          => part !== "" && !/[\p{Cc}\p{Cf}\p{Cs}\s<>"@,;:()[\]\\]/u.test(part);
-  return utf8Length(s) <= MAX_ADDRESS && plain(local) && plain(domain) && domain.includes(".") && !domain.startsWith(".") && !domain.endsWith(".") && !domain.includes("..");
+  const local = slice(s, 0, at);
+  const domain = slice(s, at + 1);
+  const plain = (part        )          => part !== "" && exec(NOT_IN_ADDRESS, part) === null;
+  return utf8Length(s) <= MAX_ADDRESS && plain(local) && plain(domain) && indexOf(domain, ".") >= 0 && domain[0] !== "." && domain[domain.length - 1] !== "." && indexOf(domain, "..") < 0;
 }
 
-/** UTF-8 length of `s` in bytes (the logic engine has no TextEncoder). */
+/** Not in a mail key: a control, format or white space character. */
+const NOT_IN_KEY = /[\p{Cc}\p{Cf}\s]/u;
+/** Not in either part of an address: a control, format or white space character, a lone surrogate, or a special a header would need quoted. */
+const NOT_IN_ADDRESS = /[\p{Cc}\p{Cf}\p{Cs}\s<>"@,;:()[\]\\]/u;
+
+/** UTF-8 length of `s` in bytes (the logic engine has no TextEncoder), read by index: a lone surrogate counts 3, as its code point. */
 function utf8Length(s        )         {
   let n = 0;
-  for (const ch of s) {
-    const c = ch.codePointAt(0) ?? 0;
-    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = charCodeAt(s, i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && charCodeAt(s, i + 1) >= 0xdc00 && charCodeAt(s, i + 1) <= 0xdfff) {
+      n += 4;
+      i += 1;
+    } else {
+      n += c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+    }
   }
   return n;
 }
@@ -947,11 +1001,14 @@ function utf8Length(s        )         {
 function encode(v         , col                 , name        )          {
   if (v === undefined) throw fail(CODE_WRITE, `${name} was given undefined; write null to clear it`);
   if (v === null) return null;
-  if (typeof v === "bigint") return isSafeInteger(NumberOf(v)) ? NumberOf(v) : v.toString();
+  if (typeof v === "bigint") return isSafeInteger(NumberOf(v)) ? NumberOf(v) : StringOf(v);
   if (col?.k === "json") return v;
   if (col?.k === "ref_many") {
     if (!isArray(v)) throw fail(CODE_WRITE, `${name} is a list of records`);
-    return (v             ).map((item) => encode(item, { k: "ref" }, name));
+    const list = v             ;
+    const out            = [];
+    for (let i = 0; i < list.length; i += 1) push(out, encode(list[i], REF, name));
+    return out;
   }
   if (typeof v === "object") {
     // Own properties: a handle of a model with fields named tmp or model has getters for them.
@@ -965,10 +1022,14 @@ function encode(v         , col                 , name        )          {
 function values(input         , shape                   , what        )                          {
   if (typeof input !== "object" || input === null) throw fail(CODE_WRITE, `${what} takes an object of field values`);
   const out                          = {};
-  for (const [name, v] of entries(input)) {
-    const col = shape?.[name];
+  const given = entries(input);
+  for (let i = 0; i < given.length; i += 1) {
+    const pair = given[i];
+    const name = pair?.[0] ?? "";
+    const col = shape !== undefined && hasOwn(shape, name) ? shape[name] : undefined;
     if (shape !== undefined && (col === undefined || col.w !== true)) throw fail(CODE_WRITE, `${what}: ${name} is not a writable field`);
-    out[name] = encode(v, col, name);
+    // Defined, never assigned: a key named `__proto__` stays a key, and no setter on Object.prototype runs.
+    put(out, name, encode(pair?.[1], col, name));
   }
   return out;
 }
@@ -981,12 +1042,12 @@ const drafts = new WeakMapOf                                   ();
  * field of `fields` (the model's own), recording into the run's write set.
  */
 function draftClass(reads       , fields       )             {
-  let byFields = drafts.get(reads);
+  let byFields = weakGet(drafts, reads);
   if (byFields === undefined) {
     byFields = new WeakMapOf();
-    drafts.set(reads, byFields);
+    weakSet(drafts, reads, byFields);
   }
-  const found = byFields.get(fields);
+  const found = weakGet(byFields, fields);
   if (found !== undefined) return found;
   const Draft = function (                                                                        frame       , i        , rec          ) {
     this.f = frame;
@@ -1002,13 +1063,13 @@ function draftClass(reads       , fields       )             {
     const field = own[at];
     const name = field?.[0] ?? "";
     const col      = field?.[1] ?? { k: "string" };
-    const loaded = reads[name];
+    const loaded = hasOwn(reads, name) ? reads[name] : undefined;
     const base = loaded === undefined ? undefined : getter(name, loaded);
     if (col.k === "children" || col.k === "ref_many") {
       defineProperty(proto, name, {
         __proto__: null,
         get(                                                        ) {
-          const rows = base === undefined ? [] : (base.call(this)                      );
+          const rows = base === undefined ? [] : (reflectApply(base, this, [])                      );
           const list = col.k === "children" ? childList(this, name, col, rows) : refList(this, name, col, rows, base !== undefined);
           return base === undefined ? unloaded(list, name) : list;
         },
@@ -1023,12 +1084,12 @@ function draftClass(reads       , fields       )             {
       get(                                           ) {
         if (hasOwn(this.o, name)) return this.o[name];
         if (base === undefined) throw fail(CODE_READ, `${name} is read but not declared in uses`);
-        return base.call(this);
+        return reflectApply(base, this, []);
       },
       set(                                                                                    value         ) {
         if (col.w !== true) throw fail(CODE_WRITE, `${name} is computed`);
         const json = encode(value, col, name);
-        this.o[name] = value;
+        put(this.o, name, value);
         this.r.update(this.id, name, json);
       },
     });
@@ -1043,13 +1104,16 @@ function draftClass(reads       , fields       )             {
     __proto__: null,
     value(                               input         ) {
       if (typeof input !== "object" || input === null) throw fail(CODE_WRITE, "set() takes an object of field values");
-      for (const [name, v] of entries(input)) {
+      const given = entries(input);
+      for (let i = 0; i < given.length; i += 1) {
+        const pair = given[i];
+        const name = pair?.[0] ?? "";
         if (!hasOwn(fields, name)) throw fail(CODE_WRITE, `set(): ${name} is not a field of the model`);
-        this[name] = v;
+        this[name] = pair?.[1];
       }
     },
   });
-  byFields.set(fields, Draft);
+  weakSet(byFields, fields, Draft);
   return Draft;
 }
 
@@ -1065,9 +1129,14 @@ function draftClass(reads       , fields       )             {
  */
 function childList(parent                                                                          , name        , col     , rows                    )                     {
   const key = `\u0000${name}`;
-  const changes = (parent.o[key]                            ) ?? { added: [], removed: new SetOf        () };
-  parent.o[key] = changes;
-  const list = [...rows.filter((r) => !changes.removed.has((r                           ).id)), ...changes.added];
+  const changes = (hasOwn(parent.o, key) ? (parent.o[key]                ) : undefined) ?? { added: [], removed: new SetOf        () };
+  put(parent.o, key, changes);
+  const list            = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (!setHas(changes.removed, (row                           ).id)) push(list, row);
+  }
+  for (let i = 0; i < changes.added.length; i += 1) push(list, changes.added[i]);
   const target = col.t ?? "";
   const inverse = col.inv ?? "";
   defineProperty(list, "add", {
@@ -1078,7 +1147,7 @@ function childList(parent                                                       
       parent.r.allow(name);
       const created = parent.r.create(target, { ...own, [inverse]: encode((parent                           ).id, undefined, inverse) });
       const row = freeze({ ...(input          ), ...created });
-      changes.added.push(row);
+      push(changes.added, row);
       return row;
     },
   });
@@ -1088,10 +1157,11 @@ function childList(parent                                                       
       parent.r.allow(name);
       parent.r.remove(target, row);
       if (isCreated(row)) {
-        const at = changes.added.findIndex((r) => (r                 ).tmp === row.tmp);
-        if (at >= 0) changes.added.splice(at, 1);
+        let at = -1;
+        for (let i = 0; i < changes.added.length && at < 0; i += 1) if ((changes.added[i]                 ).tmp === row.tmp) at = i;
+        if (at >= 0) splice(changes.added, at, 1);
       } else {
-        changes.removed.add(row.id);
+        setAdd(changes.removed, row.id);
       }
     },
   });
@@ -1099,35 +1169,44 @@ function childList(parent                                                       
 }
 
 function refList(parent                                              , name        , col     , rows                    , loaded         )                     {
-  const list = [...rows];
+  const list = copyOf(rows);
   const owner = parent                                                                           ;
   const current = ()            => {
     if (hasOwn(owner.o, name)) return owner.o[name]             ;
     if (!loaded) throw fail(CODE_READ, `${name} is changed by add/remove but not declared in uses`);
-    return [...rows];
+    return copyOf(rows);
   };
   const write = (next           )       => {
-    owner.o[name] = next;
+    put(owner.o, name, next);
     owner.r.update(owner.id, name, encode(next, col, name));
   };
-  const key = (v         )         => idOf(v, name).toString();
+  const key = (v         )         => StringOf(idOf(v, name));
   defineProperty(list, "add", {
     __proto__: null,
     value(row         ) {
       const now = current();
-      if (!now.some((r) => key(r) === key(row))) write([...now, row]);
+      const wanted = key(row);
+      for (let i = 0; i < now.length; i += 1) if (key(now[i]) === wanted) return;
+      const next = copyOf(now);
+      push(next, row);
+      write(next);
     },
   });
   defineProperty(list, "remove", {
     __proto__: null,
     value(row         ) {
-      write(current().filter((r) => key(r) !== key(row)));
+      const now = current();
+      const gone = key(row);
+      const next            = [];
+      for (let i = 0; i < now.length; i += 1) if (key(now[i]) !== gone) push(next, now[i]);
+      write(next);
     },
   });
   defineProperty(list, "set", {
     __proto__: null,
     value(rows2                    ) {
-      write([...rows2]);
+      if (!isArray(rows2)) throw fail(CODE_WRITE, `${name} is a list of records`);
+      write(copyOf(rows2));
     },
   });
   return freeze(list);
@@ -1146,7 +1225,7 @@ function actionCtx(params        , rec          )                          {
     },
     message(text         ) {
       if (typeof text !== "string") throw fail(CODE_WRITE, "ctx.message takes text");
-      rec.messages.push(text);
+      push(rec.messages, text);
     },
     after: freeze({
       mail(id         , record         , options          ) {
@@ -1176,7 +1255,7 @@ function actionCtx(params        , rec          )                          {
   const ctx = actionCtx(params, rec);
   if (batchForm) {
     const rows         = [];
-    for (let i = 0; i < batch.length; i += 1) rows.push(new Draft(batch, i, rec));
+    for (let i = 0; i < batch.length; i += 1) push(rows, new Draft(batch, i, rec));
     run(freeze(rows), ctx);
   } else {
     for (let i = 0; i < batch.length; i += 1) run(new Draft(batch, i, rec), ctx);
@@ -1188,7 +1267,7 @@ function actionCtx(params        , rec          )                          {
        function suggest(get                           , shape       , batch       , absent                    )            {
   const Row = rowClass(shape, absent);
   const out            = [];
-  for (let i = 0; i < batch.length; i += 1) out.push(get(new Row(batch, i)));
+  for (let i = 0; i < batch.length; i += 1) push(out, get(new Row(batch, i)));
   return out;
 }
 
@@ -1433,6 +1512,47 @@ function setOf(list                   )              {
   const set = new SetOf        ();
   for (let i = 0; i < list.length; i += 1) setAdd(set, list[i] ?? "");
   return set;
+}
+
+// ── Lists without the realm's methods ──
+
+/** The kind `encode` gives each item of a `ref_many` value. */
+const REF      = freeze({ k: "ref" });
+
+/** A copy of `list`, read by index (`[...list]` calls the array iterator). */
+function copyOf   (list              )      {
+  const out      = [];
+  for (let i = 0; i < list.length; i += 1) push(out, list[i]     );
+  return out;
+}
+
+/** The position of `item` in `list`, or -1, compared with `===` (`list.indexOf` could be replaced). */
+function positionOf(list                    , item         )         {
+  for (let i = 0; i < list.length; i += 1) if (list[i] === item) return i;
+  return -1;
+}
+
+/** `list` as `a, b, c` for an error text, or `none` (`list.join` could be replaced). */
+function listText(list                   )         {
+  let text = "";
+  for (let i = 0; i < list.length; i += 1) text = i === 0 ? (list[i] ?? "") : `${text}, ${list[i] ?? ""}`;
+  return text === "" ? "none" : text;
+}
+
+/** `target[key] = value` as an own data property: never a setter on the prototype chain, never `__proto__`. */
+function put(target                         , key        , value         )       {
+  defineProperty(target, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+}
+
+/** The number of code points in `s`, read by index (`[...s]` calls the string iterator). */
+function codePoints(s        )         {
+  let n = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = charCodeAt(s, i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && charCodeAt(s, i + 1) >= 0xdc00 && charCodeAt(s, i + 1) <= 0xdfff) i += 1;
+    n += 1;
+  }
+  return n;
 }
 return { MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest };
 })();
