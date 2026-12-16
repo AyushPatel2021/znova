@@ -73,6 +73,10 @@ pub(crate) struct Context<'a> {
     pub write_rows: Option<std::num::NonZeroUsize>,
     /// How often a transaction that lost a deadlock or found its locks busy is tried again.
     pub retry: Retry,
+    /// How long a page may hold its rows before the next is halved ([`crate::PageBudget`]).
+    pub page_budget: std::time::Duration,
+    /// What times a page's hold ([`crate::PageClock`]).
+    pub page_clock: crate::PageClock,
 }
 
 /// Moves `tenant`'s data to the target. Every stored compute that is due (its module changed, or it
@@ -154,6 +158,8 @@ pub(crate) async fn sync(
         compute: c.compute,
         write_rows: c.write_rows,
         retry: c.retry,
+        page_budget: c.page_budget,
+        page_clock: c.page_clock,
     };
     for &call in &scheduled {
         report.recomputed += recompute::run(&job, call, paging).await?;

@@ -68,6 +68,7 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
                 page_rows: config.install.rows,
                 page_lock: config.install.lock,
                 compute: config.install.compute,
+                page_budget: config.install.budget,
                 ..Options::default()
             },
         )

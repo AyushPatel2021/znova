@@ -20,7 +20,10 @@
 //! again at half its rows, which stay halved for the rest of that group's pass over the tenant; a
 //! page of one row past either holds the tenant (`ZN-M130`, [`crate::hold`]) after one more try
 //! when it held one row on its first try. The deadline is [`crate::ComputeDeadline`]. Computes
-//! receive empty params, so a stored value never depends on who or when. Framework writes leave
+//! receive empty params, so a stored value never depends on who or when. A page that commits after
+//! holding its rows longer than [`crate::PageBudget`] (from its locking read to its commit) keeps
+//! what it did, and the next page asks for half the rows it held, which stay halved for the rest
+//! of the pass as well; a page of one row past it changes nothing. Framework writes leave
 //! `version`, `updated_at` and `updated_by` alone: no user changed the record.
 //!
 //! A new logic constraint does not check existing rows; it holds from the next write of each.
@@ -28,6 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -41,6 +45,7 @@ use zn_sql::{Db, Ident, Opening};
 
 use crate::apply::Retry;
 use crate::error::{InstallError, PastLimit};
+use crate::pages::PageClock;
 use crate::record;
 use crate::retrying::retrying_counted;
 
@@ -260,6 +265,10 @@ pub(crate) struct Job<'a> {
     /// How often a page that lost a deadlock or found its locks busy is tried again, before
     /// [`page_retry`] stretches it to the page lock wait.
     pub retry: Retry,
+    /// How long a page may hold its rows before the next is halved ([`crate::PageBudget`]).
+    pub page_budget: Duration,
+    /// What times a page's hold against `page_budget` ([`crate::PageClock`]).
+    pub page_clock: PageClock,
 }
 
 /// What the recompute pages of one tenant's run did (rule 20), for picking `ZN_INSTALL_PAGE_ROWS`
@@ -282,6 +291,10 @@ pub struct Paging {
     /// that were given
     /// their one more try on a fresh runtime before the tenant would be held.
     pub second_tries: u64,
+    /// Pages committed after holding their rows past the page budget ([`crate::PageBudget`]),
+    /// each halving the next page unless it held one row (docs/decisions.md section 5 "Recompute
+    /// pages").
+    pub overruns: u64,
 }
 
 /// Recomputes `due` for the job's tenant; returns how many rows changed and adds its pages to
@@ -343,6 +356,8 @@ pub(crate) async fn run(job: &Job<'_>, due: Due, paging: &mut Paging) -> Result<
     let mut written = 0;
     let retry = page_retry(job.retry, job.page_lock);
     let mut rows = job.rows;
+    // Times each page's hold against the page budget, for the whole pass.
+    let meter = Meter::new(job.page_clock);
     // What the page at the cursor met past the deadline or the memory limit so far: reset when
     // the cursor moves.
     let mut here = Tried::default();
@@ -354,7 +369,7 @@ pub(crate) async fn run(job: &Job<'_>, due: Due, paging: &mut Paging) -> Result<
     // tenant, and a page of one row on its first try at the cursor gets one more (`next_try`).
     loop {
         let tried = retrying_counted(retry, &step, &mut paging.lock_retries, async || {
-            one_page(job, &pass, cursor, rows).await
+            one_page(job, &pass, &meter, cursor, rows).await
         })
         .await;
         match tried {
@@ -362,9 +377,7 @@ pub(crate) async fn run(job: &Job<'_>, due: Due, paging: &mut Paging) -> Result<
                 written += page.written;
                 cursor = page.last;
                 here = Tried::default();
-                paging.pages += 1;
-                paging.longest_page = paging.longest_page.max(page.took);
-                paging.longest_compute = paging.longest_compute.max(page.compute);
+                rows = committed(job, &step, &page, rows, paging);
             }
             Ok(None) => return Ok(written),
             Err(InstallError::PageLimit(page)) => match next_try(page.rows, rows, here) {
@@ -502,12 +515,14 @@ struct Pass<'a> {
 }
 
 /// One committed page: its last id, the rows it changed, how long it took and how long its compute
-/// call took.
+/// call took, how many rows it read and how long it held them (by the pass's [`Meter`]).
 struct Paged {
     last: i64,
     written: u64,
     took: Duration,
     compute: Duration,
+    rows: u32,
+    held: Duration,
 }
 
 /// Recomputes the page after `cursor` in one transaction, advancing the step's cursor with it;
@@ -515,6 +530,7 @@ struct Paged {
 async fn one_page(
     job: &Job<'_>,
     p: &Pass<'_>,
+    meter: &Meter,
     cursor: i64,
     rows: NonZeroU32,
 ) -> Result<Option<Paged>, InstallError> {
@@ -530,6 +546,8 @@ async fn one_page(
         .begin_with(job.tenant, opening)
         .await
         .map_err(InstallError::db("opening a transaction"))?;
+    // The page holds its first row from this read on: its hold is timed from here to the commit.
+    let locking = meter.now();
     let page = page(&tx, model, p.columns, cursor, rows).await?;
     let Some(&last) = page.ids.last() else {
         tx.rollback()
@@ -586,11 +604,14 @@ async fn one_page(
         "committing a page of {}",
         model.id
     )))?;
+    let held = meter.now().saturating_sub(locking);
     Ok(Some(Paged {
         last,
         written,
         took: started.elapsed(),
         compute: compute_took,
+        rows: u32::try_from(page.ids.len()).unwrap_or(rows.get()),
+        held,
     }))
 }
 
@@ -658,6 +679,95 @@ pub fn page_retry(retry: Retry, lock: Duration) -> Retry {
 
 /// The most tries [`page_retry`] gives a page.
 const MAX_PAGE_TRIES: u32 = 100_000;
+
+// ── Page budget (docs/decisions.md section 5 "Recompute pages") ──
+
+/// After a page committed: whether the pages after it keep their rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    /// It held its rows within the budget: the rows stay.
+    Within,
+    /// It held them past the budget: the next pages ask for these rows.
+    Halve(NonZeroU32),
+    /// It held them past the budget with one row, which cannot shrink: the rows stay.
+    Smallest,
+}
+
+/// What follows a page that held `read` rows (of `asked`) for `held` against `budget`: within it
+/// (at the budget included) nothing changes; past it the next pages ask for half the rows it held
+/// (the last page may hold fewer than asked), rounded down, unless it held one. The rows only ever
+/// shrink in a pass, so a pass halves at most log2(rows) times, overruns and compute limits
+/// together, and every row is still recomputed.
+fn pace(held: Duration, budget: Duration, read: u32, asked: NonZeroU32) -> Pace {
+    if held <= budget {
+        return Pace::Within;
+    }
+    let rows = NonZeroU32::new(read).map_or(asked, |r| r.min(asked));
+    halve(rows).map_or(Pace::Smallest, Pace::Halve)
+}
+
+/// Counts `page`, which committed when `rows` were asked for, in `paging`, and returns the rows of
+/// the pages after it: halved when it held its rows past the job's page budget ([`pace`]; logged).
+fn committed(
+    job: &Job<'_>,
+    step: &str,
+    page: &Paged,
+    rows: NonZeroU32,
+    paging: &mut Paging,
+) -> NonZeroU32 {
+    paging.pages += 1;
+    paging.longest_page = paging.longest_page.max(page.took);
+    paging.longest_compute = paging.longest_compute.max(page.compute);
+    match pace(page.held, job.page_budget, page.rows, rows) {
+        Pace::Within => rows,
+        Pace::Halve(half) => {
+            tracing::warn!(
+                tenant = job.tenant.0,
+                step,
+                rows = page.rows,
+                half = half.get(),
+                held_ms = page.held.as_millis(),
+                budget_ms = job.page_budget.as_millis(),
+                "a recompute page held its rows past the page budget; halving the next pages"
+            );
+            paging.overruns += 1;
+            half
+        }
+        Pace::Smallest => {
+            paging.overruns += 1;
+            rows
+        }
+    }
+}
+
+/// The clock of one pass's page holds ([`PageClock`]): readings as the time since the pass began.
+struct Meter {
+    clock: PageClock,
+    origin: Instant,
+    /// How many readings a [`PageClock::Steps`] clock has given.
+    readings: AtomicU64,
+}
+
+impl Meter {
+    fn new(clock: PageClock) -> Self {
+        Self {
+            clock,
+            origin: Instant::now(),
+            readings: AtomicU64::new(0),
+        }
+    }
+
+    /// The time since the pass began: by the wall clock, or one step more than the last reading.
+    fn now(&self) -> Duration {
+        match self.clock {
+            PageClock::Wall => self.origin.elapsed(),
+            PageClock::Steps(step) => {
+                let n = self.readings.fetch_add(1, Ordering::Relaxed);
+                step.saturating_mul(u32::try_from(n).unwrap_or(u32::MAX))
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;

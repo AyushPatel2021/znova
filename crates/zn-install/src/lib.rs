@@ -59,7 +59,7 @@ use zn_sql::query::TenantId;
 pub use apply::{Retry, plan_sha256};
 pub use error::InstallError;
 pub use hold::{Hold, Release, Released, held};
-pub use pages::{ComputeDeadline, PageLock, PageRows};
+pub use pages::{ComputeDeadline, PageBudget, PageClock, PageLock, PageRows};
 pub use recompute::Paging;
 pub use release::State;
 pub use schema::framework_migrations;
@@ -112,6 +112,16 @@ pub struct Options {
     /// Which tenants the run moves ([`Tenants`]): the ones not already up to date, or every one
     /// (`zn migrate --all-tenants`).
     pub tenants: Tenants,
+    /// How long a recompute page may hold its rows, from its locking read to its commit, before
+    /// the next page is halved ([`PageBudget`]: `ZN_INSTALL_PAGE_BUDGET_MS`, `zn migrate
+    /// --page-budget-ms`; docs/decisions.md section 5 "Recompute pages").
+    pub page_budget: PageBudget,
+    /// For tests only, not a tuning knob: what times a page's hold against `page_budget`
+    /// ([`PageClock::Wall`], the default and the only value outside tests). It lets the
+    /// integration tests decide which pages overrun with no assertion on elapsed time; public
+    /// because those tests are another crate, hidden from the documentation.
+    #[doc(hidden)]
+    pub page_clock: PageClock,
 }
 
 impl Default for Options {
@@ -128,6 +138,8 @@ impl Default for Options {
             retry: Retry::DEFAULT,
             demo: false,
             tenants: Tenants::Stale,
+            page_budget: PageBudget::DEFAULT,
+            page_clock: PageClock::Wall,
         }
     }
 }
@@ -312,6 +324,8 @@ impl Executor {
                 compute,
                 write_rows: options.page_write_rows,
                 retry: options.retry,
+                page_budget: options.page_budget.get(),
+                page_clock: options.page_clock,
             };
             self.move_tenants(m, input.key, &context, todo, holds)
                 .await?
@@ -388,6 +402,7 @@ impl Executor {
                         lock_retries = p.lock_retries,
                         halvings = p.halvings,
                         second_tries = p.second_tries,
+                        overruns = p.overruns,
                         "tenant data steps done"
                     );
                     if hold::release(&self.db, tenant).await? {
@@ -407,6 +422,7 @@ impl Executor {
                         lock_retries = paging.lock_retries,
                         halvings = paging.halvings,
                         second_tries = paging.second_tries,
+                        overruns = paging.overruns,
                         "tenant held"
                     );
                     let h = hold::hold(&self.db, tenant, &e).await?;

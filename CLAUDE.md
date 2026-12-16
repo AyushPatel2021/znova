@@ -346,7 +346,12 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  60000, below ZN_DB_LOCK_TIMEOUT_MS,
                                                  ZN-M112), ZN_INSTALL_COMPUTE_MS 1000 (1
                                                  to 30000, ZN-M131; zn migrate
-                                                 --compute-ms; a page past it is halved);
+                                                 --compute-ms; a page past it is halved),
+                                                 ZN_INSTALL_PAGE_BUDGET_MS 500 or a quarter
+                                                 of ZN_DB_LOCK_TIMEOUT_MS if shorter (1 to
+                                                 60000, ZN-M145; zn migrate
+                                                 --page-budget-ms; a page holding its rows
+                                                 past it halves the next pages);
                                                  answers, decisions 3 "Bytes and memory in
                                                  flight": ZN_ANSWER_BYTES 16777216 (65536 to
                                                  1073741824), ZN_ANSWER_MEMORY 268435456 or

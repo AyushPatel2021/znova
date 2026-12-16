@@ -3227,6 +3227,52 @@ only wake a worker sooner.
       learns its ids from that keyset read, so using it adds a statement; merging the two needs
       zn-logic to build a batch from rows already read, a change to its public surface left for
       later (one statement less per page).
+    - **Page budget** (measured review 2026-12-16, MR-7; rule 18): only the compute call had a
+      deadline, while a page's locked read, batch read, write and commit were unbounded, and the
+      review measured a page holding 2,000 row locks for up to 1.55 s against the request writers'
+      2 s lock wait. Every page now has a time budget for how long it holds its rows, timed from
+      just before its locking read (its first row lock) to its commit: the operator setting
+      `ZN_INSTALL_PAGE_BUDGET_MS` (`zn_install::PageBudget`), **500 ms by default, or a quarter of
+      `ZN_DB_LOCK_TIMEOUT_MS` when that is shorter, never under 1 ms (`PageBudget::under`, as the
+      page lock wait); 1 to 60,000**, out of range refused with `ZN-M145` before anything connects
+      (wrapped in `ZN-H430` from the environment); `zn migrate --page-budget-ms` overrides it for
+      one run, and the server's start and `zn tenant create` read it too. **A page past it commits
+      what it did, and the next page asks for half the rows it held** (rounded down), which stay
+      halved for the rest of that compute group's pass over the tenant exactly as after a compute
+      call past its deadline (the two share the size, so a pass halves at most log2(page rows)
+      times for both together); the next group and the next tenant start again at
+      `ZN_INSTALL_PAGE_ROWS`. A page of one row past it changes nothing and never holds the
+      tenant: the budget paces pages, it refuses no data, and every row is still recomputed.
+      `Paging::overruns` counts the pages past it (logged per tenant, printed by `zn migrate`, and
+      by the page-size example); a halving logs a warning, a page of one row past it only counts,
+      so a slow tenant cannot flood the log. Reason for commit over retrying smaller: when the
+      overrun is known (at the commit) the rows were already held that long and the work is done;
+      rolling it back would give no user their row sooner, would throw the compute away, and would
+      lock the same rows a second time for the retry, so users would wait twice. A check before the
+      write (roll back and halve when the read and the compute already passed the budget) was
+      rejected too: it saves only one page's write per halving (at most log2 times per pass),
+      wastes that page's compute, and needs a second rollback path beside the compute limit's.
+      **Computing before locking** and re-checking versions under the lock was rejected: the
+      re-check needs a per-row condition in `Update` or a second locking read comparing versions
+      plus a loop recomputing the rows that moved (a query model change, rejected above for the
+      same reason), framework writes leave `version` alone, and rows read through a path still
+      could not be checked. Not range-checked against `ZN_DB_LOCK_TIMEOUT_MS` (unlike the page
+      lock wait, which is a hard wait): the budget is a pacing target, and a larger one only lets
+      bigger pages through, as `--page-rows 10000` does, for an operator who runs without users.
+      Tests: `crates/zn-install/tests/budget.rs` drives the executor with a counter clock
+      (`Options::page_clock`, `PageClock::Steps`, hidden and for tests only: each page holds its
+      rows exactly one step, so no assertion depends on elapsed time, which flakes on CI): pages
+      one step past the budget go 8, 4, 2, 1 rows over 15 rows, all committed and all recomputed,
+      while the next tenant starts again at 8; pages at the budget keep 8. Unit tests: the
+      decision (`recompute::pace`: within, at, past, halved from the rows held, one row stays, at
+      most log2 halvings from any size), the counter clock, and each setting at both limits and one
+      past each (zn-install, zn-server config, `zn migrate`). Round trips (rule 17): unchanged; the
+      budget reads the clock twice per page and sends nothing. Section 12: SQL transactions (one
+      per page, committed whole, its size now follows how long it holds its rows), rate limiting
+      in its fair-share sense (the window in which install work holds rows the tenant's users edit
+      is bounded once the pages fit), monitoring (`Paging::overruns` beside the page numbers);
+      caching, indexes, queues, replicas, sharding and the rest do not apply (no new read, store
+      or service: the same statements on the tenant's own rows).
   - **Tenants already up to date** (2026-12-15, R2): a run skips a tenant whose row in the control
     table `zn_tenant_sync` (`zn_sql::control::sync_table`) holds the run's key: the SHA-256
     (`zn_install::sync::key`) of the code (`zn_install::sync::code`: zn-install's version, the

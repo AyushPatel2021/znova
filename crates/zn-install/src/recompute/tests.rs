@@ -384,3 +384,66 @@ fn one_row() -> Page {
         current: vec![vec![]],
     }
 }
+
+#[test]
+fn a_page_past_the_budget_halves_the_next_from_the_rows_it_held() {
+    let rows = |n| NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN);
+    let ms = Duration::from_millis;
+    let budget = ms(500);
+    assert_eq!(pace(ms(499), budget, 8, rows(8)), Pace::Within);
+    assert_eq!(pace(ms(500), budget, 8, rows(8)), Pace::Within, "at it");
+    assert_eq!(pace(ms(501), budget, 8, rows(8)), Pace::Halve(rows(4)));
+    assert_eq!(
+        pace(ms(501), budget, 3, rows(8)),
+        Pace::Halve(rows(1)),
+        "halved from the rows held"
+    );
+    assert_eq!(
+        pace(ms(501), budget, 9, rows(8)),
+        Pace::Halve(rows(4)),
+        "never above asked"
+    );
+    assert_eq!(
+        pace(ms(501), budget, 0, rows(4)),
+        Pace::Halve(rows(2)),
+        "never zero"
+    );
+    assert_eq!(pace(Duration::MAX, budget, 1, rows(8)), Pace::Smallest);
+    assert_eq!(
+        pace(ms(501), budget, 1, rows(1)),
+        Pace::Smallest,
+        "one row stays"
+    );
+    // Bounded: from any size, pages that all overrun reach one row in log2 halvings and stay.
+    for start in [1, 2, 5, 2000, 10_000] {
+        let (mut asked, mut halvings) = (rows(start), 0);
+        while let Pace::Halve(half) = pace(Duration::MAX, budget, asked.get(), asked) {
+            assert!(half < asked, "{start}: strictly smaller");
+            asked = half;
+            halvings += 1;
+        }
+        assert_eq!((asked, halvings), (rows(1), start.ilog2()), "{start}");
+    }
+}
+
+#[test]
+fn the_page_meter_steps_by_its_counter_or_follows_the_wall_clock() {
+    let step = Duration::from_secs(3);
+    let steps = Meter::new(PageClock::Steps(step));
+    let readings: Vec<Duration> = (0..4).map(|_| steps.now()).collect();
+    assert_eq!(
+        readings,
+        [Duration::ZERO, step, step * 2, step * 3],
+        "one step per reading, whatever the time"
+    );
+    let still = Meter::new(PageClock::Steps(Duration::ZERO));
+    assert_eq!((still.now(), still.now()), (Duration::ZERO, Duration::ZERO));
+    let top = Meter::new(PageClock::Steps(Duration::MAX));
+    let _ = top.now();
+    assert_eq!(top.now(), Duration::MAX, "saturates");
+    let wall = Meter::new(PageClock::Wall);
+    let (a, b) = (wall.now(), wall.now());
+    assert!(b >= a, "monotonic");
+    assert_eq!(PageClock::default(), PageClock::Wall);
+    assert_eq!(crate::Options::default().page_clock, PageClock::Wall);
+}
