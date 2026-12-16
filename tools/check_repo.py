@@ -54,7 +54,7 @@ EGRESS_CODE = re.compile(r"\bTcpStream\s*::\s*connect\w*|\blookup_host\b|\bto_so
 # may carry a path prefix and a trait (`<zn_sql::DbConfig as Default>::`). Out of scope: paths built by a macro,
 # and `Self::new` inside an `impl ... for DbConfig` (an extension trait on the foreign type).
 UNBOUNDED_TYPES = {"Control": "connect", "Admin": "connect", "DbConfig": "new"}
-CFG_TEST_MOD = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*([;{])")
+CFG_TEST_MOD = re.compile(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*([;{])")
 ALIAS_AS = re.compile(r"\b(?:r#)?(\w+)\s+as\s+(?:r#)?(\w+)")
 ALIAS_TYPE = re.compile(r"\btype\s+(?:r#)?(\w+)\s*(?:<[^;{}]*?>)?\s*(?:where\b[^=;{}]*)?=\s*([^;{}]*);")
 LAST_SEGMENT = re.compile(r"(?:^|::)\s*(?:r#)?(\w+)\s*$")
@@ -581,30 +581,10 @@ def blank_rust(code: str) -> str:
     each replaced by one space plus the newlines they held, so line numbers stay true. An unterminated one
     runs to the end of the file (the compiler refuses that file anyway)."""
     out, i = [], 0
-    while (m := RUST_NOISE.search(code, i)) is not None:
-        out.append(code[i:m.start()])
-        token, j = m.group(0), m.end()
-        if token == "//":
-            j = code.find("\n", j)
-            j = len(code) if j < 0 else j
-        elif token == "/*":
-            depth = 1
-            while j < len(code) and depth:
-                if code.startswith("/*", j):
-                    depth, j = depth + 1, j + 2
-                elif code.startswith("*/", j):
-                    depth, j = depth - 1, j + 2
-                else:
-                    j += 1
-        elif m.group(1) is not None:
-            close = code.find('"' + m.group(1), j)
-            j = len(code) if close < 0 else close + 1 + len(m.group(1))
-        elif token.endswith('"'):
-            while j < len(code) and code[j] != '"':
-                j += 2 if code[j] == "\\" else 1
-            j = min(j + 1, len(code))
-        out.append(" " + "\n" * code.count("\n", m.start(), j))
-        i = j
+    for start, end, _, _ in rust_tokens(code):
+        out.append(code[i:start])
+        out.append(" " + "\n" * code.count("\n", start, end))
+        i = end
     out.append(code[i:])
     return "".join(out)
 
@@ -886,10 +866,13 @@ def private_paths_self_test() -> None:
 # leading keyword (after blanks, `(`, SQL comments or a `{placeholder}`) followed by the shape of that statement
 # (SQL_SHAPES: `SELECT .. FROM`, `INSERT INTO`, `UPDATE x SET`, `CREATE TABLE`, `GRANT .. ON`, `SET x TO`, a `$1`
 # placeholder, ...). Keywords match in any case, but a match not written in upper case also needs a mark of code
-# (SQL_MARK: `$1`, `;`, `=`, `::`, `*` or a snake_case name), so a message such as "select one from the list" or
-# "grant {role} create on {} in its access section" passes. Out of scope: SQL assembled from pieces outside
-# `concat!` (`push_str`, `+`). No member but zn-sql names a Postgres driver or client crate in any of its
-# dependency tables (deny.toml's wrappers rule covers only tokio-postgres and the crates built on it, and only in CI).
+# (SQL_MARK: `$1`, `;`, `=`, `::`, `*`), so a message such as "select the record_id from the menu" or "grant {role}
+# create on {} in its access section" passes. A piece of a statement built at run time (`push_str`, `+`) is caught by
+# SQL_FRAGMENT: an upper-case clause keyword followed by more text. No `.sql` file lives in a member outside zn-sql
+# and test directories, and no `include_str!` or `include_bytes!` outside test code names one. No member but zn-sql
+# names a Postgres driver or client crate in any of its dependency tables; an entry `x = { workspace = true }` is
+# read through `[workspace.dependencies]`, so a renamed tokio-postgres is found too (deny.toml's wrappers rule
+# covers tokio-postgres and the crates built on it as well, but only in CI).
 SQL_DIR = "crates/zn-sql/"
 SQL_TEST_DIRS = ("tests", "benches", "examples")
 SQL_ID = r"(?:[\w.\"$]|\{[^{}\s]*\})+"
@@ -930,24 +913,31 @@ SQL_SHAPES = (
 SQL_LEAD = r"^\s*(?:--[^\n]*(?:\n|$)\s*|/\*.*?\*/\s*|\(\s*|\{[^{}]*\}\s*)*"
 SQL_UPPER = re.compile(SQL_LEAD + "(?:" + "|".join(SQL_SHAPES) + ")", re.S)
 SQL_ANY_CASE = re.compile(SQL_LEAD + "(?:" + "|".join(SQL_SHAPES) + ")", re.S | re.I)
-SQL_MARK = re.compile(r"\$\d|;|=|::|\*|\b[a-z][a-z0-9]*_[a-z0-9_]*[a-z0-9]\b")
+SQL_MARK = re.compile(r"\$\d|;|=|::|\*")
+# A piece of a statement put together at run time (`push_str`, `+`, `format!` of parts): an upper-case clause
+# keyword followed by more text. A bare word ("SELECT ", "SET") and an HTTP method with a path ("DELETE /api/..")
+# pass.
+SQL_FRAGMENT = re.compile(r"^\s*\(?\s*(?:SELECT|INSERT|UPDATE|DELETE|WHERE|FROM|JOIN|ORDER BY|GROUP BY|HAVING|LIMIT"
+                          r"|OFFSET|RETURNING|VALUES|ON CONFLICT|AND|OR|SET)\s+(?!/)\S")
+SQL_INCLUDE = re.compile(r"\binclude_(?:str|bytes)\s*!\s*[(\[{]")
 SQL_CONCAT = re.compile(r"\bconcat\s*!\s*[(\[{]")
 POSTGRES_CLIENT = re.compile(r"postgres|^(?:sqlx|diesel|sea-orm|pq-sys|libpq)(?:[-_]|$)")
 SQL = "SQL text outside zn-sql"
 
 
-def rust_literals(code: str) -> tuple[str, list[tuple[int, str]]]:
-    """`code` with comments and literals turned to spaces (newlines kept, so offsets and lines stay true) and the
-    first character of every string literal left as a quote, plus each string literal's offset and body (as
-    written, escapes not decoded). Char literals are blanked and not returned."""
-    out, found, i = list(code), [], 0
+def rust_tokens(code: str) -> list[tuple[int, int, str, str | None]]:
+    """Every comment (block comments nest, as in Rust) and string, raw-string, byte-string, C-string and char
+    literal of `code`, in order, as (start, end, kind, body): kind is "comment", "string" or "char", body the
+    text between a string's quotes as written (escapes not decoded), else None. An unterminated one runs to the
+    end of the file (the compiler refuses that file anyway). `blank_rust` and `rust_literals` both read this."""
+    tokens, i = [], 0
     while (m := RUST_NOISE.search(code, i)) is not None:
-        token, j, body = m.group(0), m.end(), None
+        token, j, kind, body = m.group(0), m.end(), "char", None
         if token == "//":
-            j = code.find("\n", j)
+            kind, j = "comment", code.find("\n", j)
             j = len(code) if j < 0 else j
         elif token == "/*":
-            depth = 1
+            kind, depth = "comment", 1
             while j < len(code) and depth:
                 if code.startswith("/*", j):
                     depth, j = depth + 1, j + 2
@@ -957,20 +947,30 @@ def rust_literals(code: str) -> tuple[str, list[tuple[int, str]]]:
                     j += 1
         elif m.group(1) is not None:
             close = code.find('"' + m.group(1), j)
-            body = code[j:len(code) if close < 0 else close]
+            kind, body = "string", code[j:len(code) if close < 0 else close]
             j = len(code) if close < 0 else close + 1 + len(m.group(1))
         elif token.endswith('"'):
             start = j
             while j < len(code) and code[j] != '"':
                 j += 2 if code[j] == "\\" else 1
-            body, j = code[start:j], min(j + 1, len(code))
-        for k in range(m.start(), j):
+            kind, body, j = "string", code[start:j], min(j + 1, len(code))
+        tokens.append((m.start(), j, kind, body))
+        i = j
+    return tokens
+
+
+def rust_literals(code: str) -> tuple[str, list[tuple[int, str]]]:
+    """`code` with comments and literals turned to spaces (newlines kept, so offsets and lines stay true) and the
+    first character of every string literal left as a quote, plus each string literal's offset and body (as
+    written, escapes not decoded). Char literals are blanked and not returned."""
+    out, found = list(code), []
+    for start, end, kind, body in rust_tokens(code):
+        for k in range(start, end):
             if out[k] != "\n":
                 out[k] = " "
-        if body is not None:
-            out[m.start()] = '"'
-            found.append((m.start(), body))
-        i = j
+        if kind == "string" and body is not None:
+            out[start] = '"'
+            found.append((start, body))
     return "".join(out), found
 
 
@@ -978,10 +978,8 @@ def sql_statement(body: str) -> str | None:
     """The statement a literal's body reads as (one line, at most 60 characters), or None."""
     text = re.sub(r"\\\n\s*", " ", body).replace("\\n", "\n").replace("\\t", " ").replace("\\r", " ")
     text = text.replace('\\"', '"')
-    m = SQL_UPPER.match(text)
-    if m is None:
-        m = SQL_ANY_CASE.match(text)
-        if m is None or not SQL_MARK.search(text):
+    if SQL_UPPER.match(text) is None and SQL_FRAGMENT.match(text) is None:
+        if SQL_ANY_CASE.match(text) is None or not SQL_MARK.search(text):
             return None
     return " ".join(text.split())[:60]
 
@@ -1005,6 +1003,18 @@ def read_many(paths: list[str], cwd: Path) -> dict[str, str]:
             texts[p] = ""
     return texts
 
+
+def closing(code: str, open_at: int) -> int:
+    """The offset of the bracket that closes the one at `open_at` (literals and comments blanked first, so every
+    bracket counts true), or the end of `code`."""
+    depth = 0
+    for k in range(open_at, len(code)):
+        depth += code[k] in "([{"
+        depth -= code[k] in ")]}"
+        if depth == 0:
+            return k
+    return len(code)
+
 def check_sql_text(files: list[str], cwd: Path) -> list[str]:
     crates, _ = rust_crates(files, cwd)
     sources = [f for f in files if f.endswith(".rs") and not f.startswith(SQL_DIR)
@@ -1027,16 +1037,15 @@ def check_sql_text(files: list[str], cwd: Path) -> list[str]:
         # The pieces of one `concat!` are read joined; each piece is then read on its own too, once.
         groups = []
         for m in SQL_CONCAT.finditer(outside):
-            depth, end = 0, len(outside)
-            for k in range(m.end() - 1, len(outside)):
-                depth += outside[k] in "([{"
-                depth -= outside[k] in ")]}"
-                if depth == 0:
-                    end = k
-                    break
+            end = closing(outside, m.end() - 1)
             inside = [(at, body) for at, body in literals if m.end() <= at < end]
             if inside:
                 groups.append((inside[0][0], "".join(body for _, body in inside)))
+        for m in SQL_INCLUDE.finditer(outside):
+            end = closing(outside, m.end() - 1)
+            if any(body.endswith(".sql") for at, body in literals if m.end() <= at < end):
+                n = masked.count("\n", 0, m.start()) + 1
+                errors.append(f"{f}:{n}: {SQL} (an included .sql file): build it in zn-sql (CLAUDE.md rule 7)")
         reported = set()
         for at, body in sorted(groups + literals, key=lambda piece: piece[0]):
             statement = sql_statement(body)
@@ -1045,6 +1054,10 @@ def check_sql_text(files: list[str], cwd: Path) -> list[str]:
             reported.add(at)
             n = masked.count("\n", 0, at) + 1
             errors.append(f"{f}:{n}: {SQL} ({statement}): build it in zn-sql (CLAUDE.md rule 7)")
+    for f in files:
+        if f.endswith(".sql") and not f.startswith((SQL_DIR, *test_dirs)) and any(f.startswith(f"{d}/") for d in crates):
+            errors.append(f"{f}: {SQL} (a .sql file): SQL files live in crates/zn-sql (CLAUDE.md rule 7)")
+    shared = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("dependencies", {})
     for d in sorted(crates):
         if f"{d}/" == SQL_DIR:
             continue
@@ -1055,6 +1068,8 @@ def check_sql_text(files: list[str], cwd: Path) -> list[str]:
             tables += [target.get(k, {}) for k in kinds]
         for table in tables:
             for key, spec in table.items():
+                if isinstance(spec, dict) and spec.get("workspace") and isinstance(shared.get(key), dict):
+                    spec = {**shared[key], **spec}
                 name = spec.get("package", key) if isinstance(spec, dict) else key
                 if POSTGRES_CLIENT.search(name):
                     errors.append(f"{d}/Cargo.toml: {name} is a Postgres client: only zn-sql holds one "
@@ -1093,9 +1108,9 @@ fn b() { let m = ["select one from the list", "grant {role} create on {} in its 
     "set the password with it", "DELETE /api/v1/models/{model}/records/{id}", "create", "listen", "BEGIN with x",
     "insert returned no id", "drop null from the list and add [path, \"=\", null] in an or", "delete an order",
     "set pii: true if it can hold personal data", "with an offset", "show more", "release it once the run has ended",
-    "grant rights to a role of this module", "SET NULL clears only the reference column", "do not load",
+    "grant rights to a role of this module", "select the record_id from the menu", "do not load",
     "update rows", "Lock waits ended by lock_timeout (55P03).", "select 2 items", "COMMIT the change later",
-    "set the price to $5 for each order", "DELETE costs $1 per record"]; }
+    "set the price to $5 for each order", "DELETE /models/{model}/records/{id}", "SELECT ", "SET"]; }
 fn c() { let q = '"'; let s = "a \" SELECT 1 FROM t"; }
 #[cfg(test)]
 mod probe;
@@ -1132,7 +1147,7 @@ mod tests {
         found = check_sql_text(git("ls-files", cwd=root).splitlines(), root)
         joined = "\n".join(found)
         lib = "crates/zn-b/src/lib.rs"
-        lines = {1: 1, 2: 1, 4: 1, 5: 1, 6: 1, 7: 1, 9: 2, 10: 1, 11: 1, 12: 3, 13: 3, 14: 3, 15: 3, 16: 2, 17: 4, 19: 1}
+        lines = {1: 1, 2: 1, 4: 1, 5: 1, 6: 2, 7: 1, 9: 2, 10: 1, 11: 1, 12: 3, 13: 3, 14: 3, 15: 3, 16: 2, 17: 4, 19: 1}
         for n, count in lines.items():
             got = sum(e.startswith(f"{lib}:{n}: {SQL}") for e in found)
             assert got == count, f"self-test: {count} SQL errors expected at {lib}:{n}, got {got} in:\n{joined}"
