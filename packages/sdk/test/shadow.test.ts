@@ -133,8 +133,11 @@ test("a file with no import or export is read as the ES module Node loads it as:
 });
 
 test("the syntax tree is read to MAX_SHADOW_DEPTH levels; one more is refused before the walk goes on", async () => {
-  // `((...(x)...));`: the statement is depth 1, each parenthesis one more, `x` at parens + 2.
-  const nested = (parens: number): string => `${"(".repeat(parens)}x${")".repeat(parens)};\nexport {};\n`;
+  // `{{...{x;}...}}`: the outer block is depth 1, each block one more, `x;` below the last, `x` at blocks + 2.
+  // Blocks, not parentheses: Node's type stripper spends a few stack frames per block but many per
+  // parenthesis, so a thousand parentheses can overflow its stack (a refusal of its own, "cannot be
+  // stripped") before the walk this test is about ever runs, depending on how far its code has been compiled.
+  const nested = (blocks: number): string => `${"{".repeat(blocks)}x;${"}".repeat(blocks)}\nexport {};\n`;
   const [atLimit, above] = await check([nested(MAX_SHADOW_DEPTH - 2), nested(MAX_SHADOW_DEPTH - 1)]);
   assert.equal(atLimit, undefined);
   assert.match(above ?? "accepted", new RegExp(`nests deeper than ${MAX_SHADOW_DEPTH} levels`));
