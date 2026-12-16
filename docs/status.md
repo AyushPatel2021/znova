@@ -237,6 +237,11 @@ Order of work:
     speed, smaller logic bundles, prepared statements for fixed write statements, one date grammar, purity checks
     on a real syntax tree, job and input loading statements, redacting `Debug` on lease types, the docs pointer
     cleanup, gates for SQL built outside `zn-sql` and for secret-shaped strings, and the P3 list).
+    **CI-5, gates for rules 7 and 11: PR open** (#27, branch `ci/rule7-rule11-gates`; decisions 9 "Gates for rules 7
+    and 11"): `check_sql_text` in `tools/check_repo.py` and a secret scan in `tools/guard.sh` (CLAUDE.md
+    "Gates"). `main` is clean for both: every SQL literal outside `zn-sql` is test code, every credential URL
+    a placeholder. The first review's should-fix items are in (SQL pieces built at run time, `.sql` files and
+    `include_str!` of one, one Rust tokenizer, Anthropic and OpenAI keys), each with a self-test.
     **SDK-3, formula evaluation speed: PR open** (branch `perf/formula-compile-once`; decisions 2.1 "Formulas
     compiled once"): the bundle compiles each formula once into closures that keep values parsed between nodes
     and format only the result (`@znova/sdk/decimal` gains `parseDecimal`, `formatDecimal` and the `*Parsed`
@@ -878,6 +883,6 @@ Rules: CLAUDE.md, "Routines". The lead updates the last done and next due column
 | RO3 VM housekeeping (disk, scratch databases, worktrees, branches) | weekly | not yet | by 2026-12-21 |
 | RO4 Autopilot usage report; owner questions open over 7 days and pull requests over 3 days | weekly | not yet | by 2026-12-21 |
 | RO5 Security review by the strongest model | monthly, and before the first customer | not yet | by 2027-01-14, or before the first customer |
-| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-15 (first instance: `check_private_paths` in `tools/check_repo.py`, no tracked file names a path in the private notes folder) | next time a lesson repeats; start by listing the lessons a script could catch |
+| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-15 (first instance: `check_private_paths` in `tools/check_repo.py`, no tracked file names a path in the private notes folder); 2026-12-16 (CI-5, pull request #27, branch `ci/rule7-rule11-gates`: `check_sql_text` in `tools/check_repo.py` for rule 7, no SQL text outside `zn-sql` and no Postgres client crate in another member; a secret scan in `tools/guard.sh` for rule 11; none found on `main`) | next time a lesson repeats; start by listing the lessons a script could catch |
 | RO7 Restore drill | quarterly, and before the first customer | not yet | before the first customer |
 | GitHub vulnerability alerts | on | 2026-12-14 | n/a |
