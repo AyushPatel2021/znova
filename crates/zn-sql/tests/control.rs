@@ -1,6 +1,7 @@
 //! The control connection and the migration ledger against Postgres: tenants and hosts resolve only
 //! for the owner, never for `zn_app`; a failed framework migration leaves nothing behind, or is
-//! retried from where it stopped; a second runner waits for the first.
+//! retried from where it stopped; a second runner waits for the first, and a try takes the lock
+//! only when it is free.
 mod common;
 
 use std::error::Error;
@@ -425,5 +426,19 @@ async fn the_hosts_of_active_tenants_page_by_host() -> Result {
     let app = Control::connect(t.app_url()).await?;
     let denied = app.active_hosts("", 2).await.err();
     assert_eq!(denied.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn trying_the_lock_takes_it_only_when_no_runner_holds_it_and_never_waits() -> Result {
+    let (t, first) = migrated().await?;
+    let second = Migrator::connect(t.owner_url(), 50).await?;
+    assert!(!second.try_lock().await?, "the first runner holds it");
+    first.unlock().await?;
+    assert!(second.try_lock().await?, "free now");
+    assert!(!first.try_lock().await?, "the second runner holds it");
+    second.unlock().await?;
+    assert!(first.try_lock().await?);
+    first.unlock().await?;
     Ok(())
 }

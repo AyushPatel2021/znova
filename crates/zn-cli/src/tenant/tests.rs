@@ -86,7 +86,7 @@ fn the_subcommand_is_required_and_known() {
     let (status, _, err) = zn(&["tenant"], dir.path(), &[]);
     assert_eq!(status, 2);
     assert!(
-        err.contains("ZN-C701") && err.contains("create or token"),
+        err.contains("ZN-C701") && err.contains("create, token or release"),
         "{err}"
     );
     let (status, _, err) = zn(&["tenant", "remove"], dir.path(), &[]);
@@ -232,4 +232,29 @@ fn the_report_prints_the_token_what_it_is_and_how_to_use_it() {
         "{text}"
     );
     assert!(text.contains("--data-binary @-"), "{text}");
+}
+
+#[test]
+fn release_needs_a_host_and_a_reason() {
+    let args = |a: &[&str]| a.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        parse_release(&args(&[
+            "Example.Test.",
+            "--reason",
+            "fixed by the next release"
+        ]))
+        .ok(),
+        Some(ReleaseRequest {
+            host: "example.test".to_owned(),
+            reason: "fixed by the next release".to_owned(),
+        })
+    );
+    let code = |a: &[&str]| parse_release(&args(a)).err().map(|e| e.code());
+    assert_eq!(code(&["example.test"]), Some("ZN-C701"), "no --reason");
+    assert_eq!(code(&["--reason", "r"]), Some("ZN-C701"), "no host");
+    assert_eq!(
+        code(&["a.test", "b.test", "--reason", "r"]),
+        Some("ZN-C701")
+    );
+    assert_eq!(code(&["bad host", "--reason", "r"]), Some("ZN-C707"));
 }

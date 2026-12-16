@@ -3011,7 +3011,8 @@ only wake a worker sooner.
       **1,000 ms by default, 1 to 30,000**, the top being the engine's own ceiling on any call
       (`zn_runtime::Limits::max_cpu`); out of range is refused with `ZN-M131` before anything
       connects; `zn migrate --compute-ms` overrides it for one run, and the server's start and `zn
-      tenant create` read it too. The install pool awaits an answer at least that long plus the
+      tenant create` read it too; a value raised in the environment takes effect on the next server
+      start or `zn migrate` run (each reads it once when it starts). The install pool awaits an answer at least that long plus the
       engine's grace (`zn_runtime::ANSWER_GRACE`), so a long deadline is not cut by the wait (10 s
       by default). Reason: it was the engine's fixed default, a limit in code; an operator with a
       heavy compute and quiet tenants may let it run longer, and the tests run at 200 ms. The
@@ -3029,11 +3030,22 @@ only wake a worker sooner.
       would meet the deadline again about once per window, each costing a second and a page read,
       and would make the failures grow with the data, while a size that only shrinks meets the
       deadline at most log2(page rows) + 1 times per pass (14 at 10,000 rows), whatever the data or
-      the logic, and is never a loop. A single slow row among light ones costs more commits for the
+      the logic, and is never a loop. Within one pass a deterministically slow row costs at most
+      two tries at its own cursor once the size has shrunk to fit it: what a cursor met (`here`:
+      halved, second try used) is reset after each committed page, so the halvings are bounded per
+      pass, and the tries at one row per cursor at 2. A single slow row among light ones costs more commits for the
       rest of the pass, never correctness; `Paging::halvings` reports it per tenant (logged, printed
-      by `zn migrate`) so the operator can fix the function or lower the setting. Only `ZN-L601`
-      halves: `logic.memory` and every other logic error still stop the run with `ZN-M081`
-      (follow-up in status: halve on `logic.memory` too). A page that held one row on its first try
+      by `zn migrate`) so the operator can fix the function or lower the setting. **A page out of
+      memory** (lead, 2026-12-16): a compute call that runs out of the engine's memory limit
+      (`logic.memory`, `ZN-L602`) is treated exactly like one past the deadline: rolled back,
+      halved from the rows it held, the same bound (log2(page rows) + 1 calls past either limit per
+      group and tenant, the two counted together, since `here` and the halved size are shared),
+      the same second try for a page of one row and the same hold (`ZN-M130`, whose message then
+      says "runs out of the logic memory limit"). Reason: the engine discards the runtime on both,
+      and both usually mean the batch is too big for the function (memory that grows with the rows
+      of a page), which a smaller page fixes; a row that needs the whole memory alone holds only
+      its tenant instead of stopping the run for every tenant after it. Every other logic error
+      still stops the run with `ZN-M081`. A page that held one row on its first try
       at its cursor (a last page of one row, or one row per page) was tried only once, so it gets
       one more try on a fresh runtime (`Paging::second_tries`); a page halved down to one row does
       not, since its row was already tried in every bigger page. A page of one row still past the
@@ -3051,9 +3063,8 @@ only wake a worker sooner.
       `ZN_INSTALL_COMPUTE_MS`, and run the same target again (it resumes at the row, no new target,
       so no contract runs); or deploy the fixed module with `zn migrate --contract` on the run that
       first holds the tenant, so its release is already closed when the fix comes (nobody is held when
-      that run starts); or follow `ZN-M091`'s route: the owner deletes the tenant's `zn_tenant_hold`
-      row and deploys the fix. An explicit hold-drop command, an audited admin action (rule 19), is a
-      P1 follow-up in status, for `ZN-M130` as for the shipped-data holds. Since the deadline is wall time, a
+      that run starts); or release the hold (`zn tenant release <host> --reason <text>`, "Releasing a
+      hold" below) and deploy the fix. Since the deadline is wall time, a
       load spike can still give `ZN-L601` to a page that needs far less than 1 s of CPU: now it costs
       a halving, not the run, and at the server's start it no longer refuses every tenant. Tests
       (`crates/zn-install/tests/deadline.rs`): a row too slow on a page of more than two rows halves
@@ -3165,7 +3176,7 @@ only wake a worker sooner.
     8 MiB stack, so a 64-core server saves 63 of them. The migration lock is still held through the
     data half: releasing it after the schema half would let two runs move the same tenant at once
     and race on its finished target, which nothing here provides for.
-  - Codes `ZN-M070`-`ZN-M091`, `ZN-M110`, `ZN-M112`, `ZN-M130`, `ZN-M131`.
+  - Codes `ZN-M070`-`ZN-M091`, `ZN-M110`, `ZN-M112`, `ZN-M130`-`ZN-M134`.
 - **Shipped data** (2026-11-22, agreed between module `base` and the install executor). A module ships
   records in `data/*.json` (and `demo/*.json`, installed only with `--demo`) in the format of
   structure.md section 3: one model per file, a `snake_case` `key` per record, values in the record
@@ -3221,9 +3232,82 @@ only wake a worker sooner.
       starts, no contract step runs (`Options::contract` waits), and a new target, which would first
       contract the pending release, is refused (`ZN-M091`). Reason: a held tenant has not finished
       the data steps of the release that contract would close (its recomputes and records still read
-      what the contract retires). When only a new release can fix the held tenants' data, the owner
-      deletes their `zn_tenant_hold` rows by hand and deploys it; the run then retries them against
-      it (follow-up: an explicit command).
+      what the contract retires). When only a new release can fix the held tenants' data, an
+      operator releases their holds (below) and deploys it; the run then retries them against it.
+      A released hold is not counted here.
+    - **Releasing a hold** (lead, 2026-12-16; replaces deleting the `zn_tenant_hold` row by hand):
+      `zn tenant release <host> --reason <text>` (`zn_install::Executor::release_hold`,
+      `zn_install::Release`). Name: it acts on one tenant addressed by its host like `zn tenant
+      token`, and "release" is the word the executor and its log already use for ending a hold
+      ("tenant released"); it is not a flag of `zn migrate`, since it moves no tenant and applies no
+      schema, and must work exactly when `zn migrate` refuses (`ZN-M091`).
+      - **What it does** (the safe choice): the hold row stays and is marked released
+        (`zn_tenant_hold.released_at`), so the tenant **stays refused on every channel** (the server's
+        start, the CLI and the jobs all read the holds through `zn_install::held`, released or not;
+        `ZN-H426`) **until the next install run moves it**; the release only stops the hold holding
+        back the contract, so that run may pass `ZN-M091` (and `Options::contract`) and the fixed
+        module reaches the tenant. The run that moves it deletes the row as for any hold; a run that
+        holds it again (a new cause) clears `released_at`, so the contract waits again until another
+        release. The other choice, deleting the row and admitting the tenant at its current state,
+        was rejected: its data half is unfinished (a module's shipped data rolled back, recomputes
+        part way), and a server already running, or an older binary starting during a rolling
+        deploy (which moves no tenant), would serve it so.
+      - **The contract then runs first** (review of #21): with the hold released, the next run with
+        a new target contracts the pending release before the released tenant has finished that
+        release's data steps, and so does `zn migrate --contract` (`Options::contract`) after a
+        release. Acceptable because a contract only ever holds what the old release would trip
+        over (removing defaults, dropping indexes and the foreign keys of retired fields; section 5
+        "Planner phases") and drops are soft (retired columns keep their data, section 5): the
+        tenant's rows, shipped data and recompute progress stay, and the same run then moves the
+        tenant on the new target, which recomputes from what is there. The operator's reason in
+        the audit record says why this tenant was let past.
+      - **Path** (rule 19): the install executor. It tries the migration lock once on the owner
+        connection (`Migrator::try_lock`, no wait and no DDL: the release never interleaves with a
+        run, which could be moving or holding that tenant, and never waits hours for one; refused
+        with `ZN-M134` instead), reads the migration ledger under it (before
+        `install-0006-hold-release` is applied, `ZN-M134` says to run `zn migrate` first, instead
+        of a raw database error), and writes as the application role in one transaction of the
+        tenant, so row-level security scopes every statement; the data role is checked first as
+        for a run (`ZN-M087`).
+      - **Audit record** (rule 19): `zn_tenant_hold_release` (tenant-scoped, `(tenant_id, id)`,
+        FORCE RLS, framework migration `install-0006-hold-release` with the column above; risk R0:
+        a nullable column without a default is metadata only, and a new table): the hold's code,
+        message and `held_at` as they were, the operator's reason, who (`released_by`: `$USER` on
+        the machine's name, as `zn tenant token` logs; an unset or empty `USER` is refused), the
+        database role it logged in as (`released_as`, the column's default `session_user`, no
+        statement more) and when (`released_at`, the database's `now()`, the same time the hold is
+        marked with), written in the same transaction as the mark, so there is no release without
+        its record. Append-only for the application role: the migration revokes `UPDATE` and
+        `DELETE` from it (`DdlOp::AppendOnly`, new in zn-sql; tested: both answer `42501`), so the
+        request path cannot rewrite or remove the record. One row per release, an operator action,
+        so it needs no partitions or retention until the general audit log absorbs it. The executor
+        also logs a warning with the same fields.
+      - **Refusals**: a tenant not held, or whose hold is already released, `ZN-M132` (the second
+        names who released it and when); a reason or operator empty or over
+        `zn_install::hold::RELEASE_TEXT_MAX` (2,000 characters) `ZN-M133`, checked before anything
+        connects (a fixed bound, not an operator setting: both are typed by the operator for a
+        human reader); a host without an active tenant `ZN-C707`.
+      - **Round trips** (rule 17): a release sends exactly `RELEASE` in
+        `crates/zn-install/tests/release.rs` (`zn_sql::meter`): the data role's check (1), on the
+        owner connection the lock tried, the ledger read and the lock released (3), and the tenant's
+        transaction: `BEGIN` with the tenant's setting (2 statements, one round trip), the hold read
+        `FOR NO KEY UPDATE`, the audit insert (returning its id, role and time), the mark and
+        `COMMIT`: 10 statements in 9 round trips, plus opening the owner connection (connection
+        setup, which the meter does not count, as for a run); the CLI adds the host lookup and the
+        isolation and pool checks any database command makes. A refusal for a released hold adds one read of the newest audit
+        row (to name who released it).
+      - **Tests** (`crates/zn-install/tests/release.rs`, `crates/zn-cli/tests/tenant.rs`): a tenant
+        held with a release pending refuses the fixed module (`ZN-M091`); a tenant not held is
+        refused; the release writes its audit record (row-level security hides it from another
+        tenant) and the tenant is still held (`held` lists it, so the in-process router and `zn
+        tenant token` still answer `ZN-H426`); a second release is refused naming the first; the
+        fixed module's run then contracts the pending release, moves the tenant and deletes the
+        hold; a run holding the migration lock refuses the release with nothing written; a run
+        that holds the tenant again clears the release, so the fixed module is refused again until
+        a second release; the application role cannot update or delete an audit row (`42501`); a
+        database at `install-0005` with a hold refuses the release until the migration is applied
+        (`ZN-M134`), then the hold reads as not released, the release works and a second migrate
+        applies nothing; without `USER` the CLI refuses (`ZN-M133`).
 - **`sql-0002-guard`** (owner approved, 2026-12-05, NQ 1; built 2026-12-11): zn-sql's second framework
   migration (`zn_sql::wave::framework_migrations`, after `sql-0001-across` in the server's and the
   CLI's lists) creates `zn_guard(int8[], text, int4, int4)`, the function a wave's verdicts and locks
@@ -4346,6 +4430,26 @@ owner and control passwords' SCRAM exchange and every row in clear text.
 - **Follow-ups:** channel binding (`SCRAM-SHA-256-PLUS`, needs the certificate's signature hash);
   client certificates (`sslcert`, `sslkey`) when a deployment needs them; a CI job against a Postgres
   with TLS turned on once the image config allows it.
+
+### 7.4 Post-quantum readiness (owner, 2026-12-16)
+
+A quantum computer large enough would break today's public-key algorithms (RSA, elliptic curves) used for
+key exchange and signatures; traffic recorded now could be decrypted later. Hashes and symmetric
+ciphers only need their key sizes, which we already use. Where znova stands and what it must keep:
+
+- **Key exchange we make:** every TLS connection znova opens (egress, Postgres) uses rustls with the
+  `prefer-post-quantum` feature (section 7.2, 7.3): the hybrid classic plus ML-KEM exchange is offered
+  first. Keep that feature on in every TLS client we add; a new TLS stack needs a decision that keeps it.
+- **Unaffected:** Argon2id password hashes, session tokens stored as SHA-256, the planned per-tenant
+  envelope encryption with AES-256 (section 7). Nothing to change.
+- **Incoming HTTPS:** znova serves plain HTTP behind whatever terminates TLS in a deployment. When that
+  front server is chosen (and in any deployment guide we write), it must offer the hybrid post-quantum
+  key exchange (X25519 with ML-KEM-768, which current browsers already send); a front without it is not
+  a supported setup.
+- **Signatures, when we add any:** znova signs nothing today (no signed tokens, packages or updates). Any
+  future signed format (module packages, update files, tokens, exports) names its algorithm in the
+  format and verifies by that name, so we can move to a post-quantum signature (ML-DSA) or a hybrid
+  without a migration. No algorithm is hard-coded as the only one.
 
 ## 8. Operations
 
