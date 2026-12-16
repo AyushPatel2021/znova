@@ -4537,7 +4537,12 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   `42704`, answered as `ZN-S328` too). **PgBouncer**: a pooler in transaction mode does not forward
   startup options per client, so the readback refuses it; with PgBouncer 1.21 or later set the five in
   its `connect_query` (beside the prepared-statement requirement above). `transaction_timeout=0` is
-  sent explicitly where it is off, so a role or database default cannot switch it on.
+  sent explicitly where it is off, so a role or database default cannot switch it on. **`jit=off`**
+  (2026-12-17, measured review MR-3) rides with them and is read back in the same statement (refused
+  as `ZN-S326` too): our statements are keyset pages, point probes and bounded writes, and on a
+  2-million-row tenant the planner's cost passed `jit_above_cost` and spent 0.7 to 0.9 s of a 3 s list
+  read compiling the plan; no statement of ours runs long enough to repay a compile. With PgBouncer
+  set it in `connect_query` beside the five.
   **Lanes** of the request pool (`DbConfig::requests`): 2 shared point readers, 4 leased range
   scanners, 4 leased writers. A read the root filter picks by id (`t0.id = $n`, `= ANY($n)`) is a point
   read on the readers, pipelined and prepared; every other read (searches, lists, counts, groups,
