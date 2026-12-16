@@ -290,7 +290,6 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
         contract: a.switch("contract"),
         downgrade: a.switch("downgrade"),
         page_rows,
-        page_lock: config.install.lock,
         compute,
         page_budget,
         tenants: if a.switch("all-tenants") {
@@ -298,7 +297,7 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
         } else {
             Tenants::Stale
         },
-        ..Options::default()
+        ..config.install_options()
     };
     let outcome = executor.run(&modules, &tenants, &options).await?;
     write_outcome(io.out, &outcome)?;
@@ -353,7 +352,8 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
             writeln!(
                 out,
                 "tenant {} recompute: {} page(s), longest {} ms (compute {} ms), {} lock retry(s), \
-                 {} halving(s), {} second try(s), {} over the page budget",
+                 {} halving(s), {} second try(s), {} over the page budget, {} regrown, {} \
+                 cancelled",
                 t.tenant.0,
                 p.pages,
                 p.longest_page.as_millis(),
@@ -361,7 +361,9 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
                 p.lock_retries,
                 p.halvings,
                 p.second_tries,
-                p.overruns
+                p.overruns,
+                p.growths,
+                p.cancels
             )?;
         }
     }
@@ -501,6 +503,8 @@ mod tests {
             halvings: 2,
             second_tries: 1,
             overruns: 3,
+            growths: 4,
+            cancels: 5,
         };
         let report = zn_install::TenantReport {
             tenant: TenantId(2),
@@ -543,7 +547,7 @@ mod tests {
         assert!(
             text.contains(
                 "tenant 2 recompute: 5 page(s), longest 40 ms (compute 30 ms), 1 lock retry(s), \
-                 2 halving(s), 1 second try(s), 3 over the page budget"
+                 2 halving(s), 1 second try(s), 3 over the page budget, 4 regrown, 5 cancelled"
             ),
             "{text}"
         );

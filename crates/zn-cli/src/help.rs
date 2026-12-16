@@ -162,12 +162,17 @@ tenant through the install executor (the same library the server's start uses):
                       commit, for this run, 1 to 60000 ms (default ZN_INSTALL_PAGE_BUDGET_MS,
                       else 500 or a quarter of ZN_DB_LOCK_TIMEOUT_MS if shorter; out of range is
                       ZN-M145, and the variable is checked even when this overrides it): a page
-                      past it keeps what it did and the pages after it take half its rows, so
-                      a user's edit of a row a page holds stays inside ZN_DB_LOCK_TIMEOUT_MS
+                      past it keeps what it did and the pages after it take half its rows,
+                      doubling back after four pages within half of it, so once the pages fit
+                      the budget a user's edit of a row a page holds stays inside
+                      ZN_DB_LOCK_TIMEOUT_MS; each statement of a page of more than one row
+                      stops at the page lock wait plus this (below ZN_DB_LOCK_TIMEOUT_MS), and
+                      the page is then tried at half its rows
 Prints the release recorded, the steps run and what each tenant's data steps did (with its recompute
 pages: how many, the longest page and compute call, the lock retries, the halvings of a page whose
-compute ran past the logic deadline or memory limit, the second tries of a page of one row and the
-pages over the page budget), each
+compute ran past the logic deadline or memory limit, the second tries of a page of one row, the
+pages over the page budget, the times the rows grew back and the pages cancelled by their statement
+bound), each
 tenant held (its shipped data failed, ZN-M089/ZN-M090, or one row alone ran a compute past that
 deadline or memory limit, ZN-M130) with the install error, and how many tenants were already up to
 date and skipped (their last finished target is this one). While a tenant is held, a new target that

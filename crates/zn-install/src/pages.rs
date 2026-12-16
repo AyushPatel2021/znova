@@ -332,17 +332,18 @@ impl Default for PageBudget {
     }
 }
 
-/// What times a recompute page's hold against its [`PageBudget`]: the wall clock, or, for tests,
-/// a counter that moves by a fixed step at each reading, so a test decides which pages overrun
-/// without asserting anything about elapsed time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+/// What times a recompute page's hold against its [`PageBudget`], for tests only (the feature
+/// `test-clock`, which only this crate's own dev-dependency enables): the wall clock, or a script
+/// of holds, so a test decides which pages overrun without asserting anything about elapsed time.
+#[cfg(feature = "test-clock")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum PageClock {
-    /// The monotonic wall clock (the only value outside tests).
+    /// The monotonic wall clock, as every build without the feature.
     #[default]
     Wall,
-    /// Each reading is this much later than the one before: every page holds its rows exactly
-    /// this long.
-    Steps(Duration),
+    /// The committed pages of each compute group's pass over a tenant hold their rows for these
+    /// durations in turn, the last one for every page after it (none: zero).
+    Holds(Vec<Duration>),
 }
 
 #[cfg(test)]

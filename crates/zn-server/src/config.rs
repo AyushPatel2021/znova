@@ -481,6 +481,23 @@ impl Config {
         db.answer_memory = self.answers.memory;
         db
     }
+
+    /// The install executor's options these settings give (docs/decisions.md section 5 "Recompute
+    /// pages"): the recompute page rows, lock wait, compute deadline and budget, and the request
+    /// writers' lock wait the page statements stay under; every other option at its default. The
+    /// server's start and `zn tenant create` run with exactly these, and `zn migrate` starts from
+    /// them.
+    #[must_use]
+    pub fn install_options(&self) -> zn_install::Options {
+        zn_install::Options {
+            page_rows: self.install.rows,
+            page_lock: self.install.lock,
+            compute: self.install.compute,
+            page_budget: self.install.budget,
+            writers_lock: self.write_lock,
+            ..zn_install::Options::default()
+        }
+    }
 }
 
 /// Largest value of a `ZN_DB_*_MS` setting: one hour.
@@ -2544,5 +2561,38 @@ mod tests {
                 "{bad:?}: {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_install_options_carry_every_install_setting() {
+        let options = with(&[
+            ("ZN_INSTALL_PAGE_ROWS", "300"),
+            ("ZN_INSTALL_PAGE_LOCK_MS", "40"),
+            ("ZN_INSTALL_COMPUTE_MS", "700"),
+            ("ZN_INSTALL_PAGE_BUDGET_MS", "90"),
+            ("ZN_DB_LOCK_TIMEOUT_MS", "1500"),
+        ])
+        .map(|c| c.install_options())
+        .map_err(|e| e.to_string());
+        let expected = (|| {
+            Ok::<_, zn_install::InstallError>(zn_install::Options {
+                page_rows: zn_install::PageRows::new(300)?,
+                page_lock: zn_install::PageLock::new(40)?,
+                compute: zn_install::ComputeDeadline::new(700)?,
+                page_budget: zn_install::PageBudget::new(90)?,
+                writers_lock: Duration::from_millis(1500),
+                ..zn_install::Options::default()
+            })
+        })()
+        .map_err(|e| e.to_string());
+        assert_eq!(options, expected);
+        let defaults = with(&[])
+            .map(|c| c.install_options())
+            .map_err(|e| e.to_string());
+        assert_eq!(
+            defaults,
+            Ok(zn_install::Options::default()),
+            "the defaults agree"
+        );
     }
 }

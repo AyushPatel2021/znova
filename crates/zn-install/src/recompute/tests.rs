@@ -390,60 +390,189 @@ fn a_page_past_the_budget_halves_the_next_from_the_rows_it_held() {
     let rows = |n| NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN);
     let ms = Duration::from_millis;
     let budget = ms(500);
-    assert_eq!(pace(ms(499), budget, 8, rows(8)), Pace::Within);
-    assert_eq!(pace(ms(500), budget, 8, rows(8)), Pace::Within, "at it");
-    assert_eq!(pace(ms(501), budget, 8, rows(8)), Pace::Halve(rows(4)));
+    let at = |held, read, asked| {
+        let mut p = Pacer::new(rows(8));
+        p.rows = rows(asked);
+        (p.committed(held, budget, read), p.rows)
+    };
+    assert_eq!(at(ms(499), 8, 8), (Pace::Within, rows(8)));
+    assert_eq!(at(ms(500), 8, 8), (Pace::Within, rows(8)), "at it");
+    assert_eq!(at(ms(501), 8, 8), (Pace::Halve(rows(4)), rows(4)));
     assert_eq!(
-        pace(ms(501), budget, 3, rows(8)),
-        Pace::Halve(rows(1)),
+        at(ms(501), 3, 8),
+        (Pace::Halve(rows(1)), rows(1)),
         "halved from the rows held"
     );
     assert_eq!(
-        pace(ms(501), budget, 9, rows(8)),
-        Pace::Halve(rows(4)),
+        at(ms(501), 9, 8),
+        (Pace::Halve(rows(4)), rows(4)),
         "never above asked"
     );
     assert_eq!(
-        pace(ms(501), budget, 0, rows(4)),
-        Pace::Halve(rows(2)),
+        at(ms(501), 0, 4),
+        (Pace::Halve(rows(2)), rows(2)),
         "never zero"
     );
-    assert_eq!(pace(Duration::MAX, budget, 1, rows(8)), Pace::Smallest);
+    assert_eq!(at(Duration::MAX, 1, 8), (Pace::Smallest, rows(8)));
     assert_eq!(
-        pace(ms(501), budget, 1, rows(1)),
-        Pace::Smallest,
+        at(ms(501), 1, 1),
+        (Pace::Smallest, rows(1)),
         "one row stays"
     );
     // Bounded: from any size, pages that all overrun reach one row in log2 halvings and stay.
     for start in [1, 2, 5, 2000, 10_000] {
-        let (mut asked, mut halvings) = (rows(start), 0);
-        while let Pace::Halve(half) = pace(Duration::MAX, budget, asked.get(), asked) {
-            assert!(half < asked, "{start}: strictly smaller");
-            asked = half;
+        let mut p = Pacer::new(rows(start));
+        let mut halvings = 0;
+        while let Pace::Halve(half) = p.committed(Duration::MAX, budget, p.rows.get()) {
+            assert_eq!(p.rows, half);
             halvings += 1;
         }
-        assert_eq!((asked, halvings), (rows(1), start.ilog2()), "{start}");
+        assert_eq!((p.rows, halvings), (rows(1), start.ilog2()), "{start}");
     }
 }
 
 #[test]
-fn the_page_meter_steps_by_its_counter_or_follows_the_wall_clock() {
-    let step = Duration::from_secs(3);
-    let steps = Meter::new(PageClock::Steps(step));
-    let readings: Vec<Duration> = (0..4).map(|_| steps.now()).collect();
+fn calm_pages_grow_the_rows_back_to_the_ceiling_and_no_further() {
+    let rows = |n| NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN);
+    let ms = Duration::from_millis;
+    let budget = ms(500);
+    let mut p = Pacer::new(rows(8));
+    assert_eq!(p.committed(ms(900), budget, 8), Pace::Halve(rows(4)));
+    assert_eq!(p.committed(ms(900), budget, 4), Pace::Halve(rows(2)));
+    for _ in 1..CALM_PAGES {
+        assert_eq!(
+            p.committed(ms(250), budget, 2),
+            Pace::Within,
+            "half the budget is calm"
+        );
+    }
+    assert_eq!(p.committed(ms(0), budget, 2), Pace::Grow(rows(4)));
+    // A page between half the budget and the budget breaks the run of calm pages.
+    for _ in 1..CALM_PAGES {
+        assert_eq!(p.committed(ms(0), budget, 4), Pace::Within);
+    }
+    assert_eq!(p.committed(ms(251), budget, 4), Pace::Within);
+    for _ in 1..CALM_PAGES {
+        assert_eq!(p.committed(ms(0), budget, 4), Pace::Within);
+    }
+    assert_eq!(p.committed(ms(0), budget, 4), Pace::Grow(rows(8)));
+    for _ in 0..3 * CALM_PAGES {
+        assert_eq!(
+            p.committed(ms(0), budget, 8),
+            Pace::Within,
+            "never above the ceiling"
+        );
+    }
+    assert_eq!(p.rows, rows(8));
+    // A doubling stops at the ceiling: 5 halves to 2, grows to 4, then to 5.
+    let mut odd = Pacer::new(rows(5));
+    assert_eq!(odd.committed(ms(900), budget, 5), Pace::Halve(rows(2)));
+    for _ in 1..CALM_PAGES {
+        odd.committed(ms(0), budget, 2);
+    }
+    assert_eq!(odd.committed(ms(0), budget, 2), Pace::Grow(rows(4)));
+    for _ in 1..CALM_PAGES {
+        odd.committed(ms(0), budget, 4);
+    }
+    assert_eq!(odd.committed(ms(0), budget, 4), Pace::Grow(rows(5)));
+}
+
+#[test]
+fn a_compute_limit_sets_a_ceiling_the_budget_never_grows_past() {
+    let rows = |n| NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN);
+    let ms = Duration::from_millis;
+    let mut p = Pacer::new(rows(8));
+    assert_eq!(p.committed(ms(900), ms(500), 8), Pace::Halve(rows(4)));
+    p.limited(rows(2));
+    assert_eq!((p.ceiling, p.rows), (rows(2), rows(2)));
+    for _ in 0..4 * CALM_PAGES {
+        assert_eq!(p.committed(ms(0), ms(500), 2), Pace::Within);
+    }
+    assert_eq!(p.rows, rows(2), "the ceiling stays for the pass");
+    assert_eq!(p.cancelled(), Some(rows(1)));
+    assert_eq!(p.cancelled(), None, "one row cannot shrink");
+    for _ in 1..CALM_PAGES {
+        p.committed(ms(0), ms(500), 1);
+    }
     assert_eq!(
-        readings,
-        [Duration::ZERO, step, step * 2, step * 3],
-        "one step per reading, whatever the time"
+        p.committed(ms(0), ms(500), 1),
+        Pace::Grow(rows(2)),
+        "a cancel grows back"
     );
-    let still = Meter::new(PageClock::Steps(Duration::ZERO));
-    assert_eq!((still.now(), still.now()), (Duration::ZERO, Duration::ZERO));
-    let top = Meter::new(PageClock::Steps(Duration::MAX));
-    let _ = top.now();
-    assert_eq!(top.now(), Duration::MAX, "saturates");
-    let wall = Meter::new(PageClock::Wall);
-    let (a, b) = (wall.now(), wall.now());
-    assert!(b >= a, "monotonic");
-    assert_eq!(PageClock::default(), PageClock::Wall);
-    assert_eq!(crate::Options::default().page_clock, PageClock::Wall);
+}
+
+#[test]
+fn a_page_statement_stays_under_the_writers_lock_wait() {
+    let ms = Duration::from_millis;
+    assert_eq!(
+        statement_ceiling(ms(500), ms(500), ms(2000)),
+        ms(1000),
+        "the defaults"
+    );
+    assert_eq!(
+        statement_ceiling(ms(1500), ms(500), ms(2000)),
+        ms(1999),
+        "under the writers"
+    );
+    assert_eq!(statement_ceiling(ms(1), ms(1), ms(2000)), ms(2));
+    assert_eq!(
+        statement_ceiling(ms(1), ms(1), ms(1)),
+        ms(1),
+        "never under 1 ms"
+    );
+    assert_eq!(statement_ceiling(ms(1), ms(1), ms(0)), ms(1));
+    assert_eq!(
+        statement_ceiling(Duration::MAX, Duration::MAX, ms(2000)),
+        ms(1999),
+        "no overflow"
+    );
+    let db = |sqlstate: &str| InstallError::Db {
+        step: "s".into(),
+        error: zn_sql::DbError::Query {
+            sqlstate: Some(sqlstate.to_owned()),
+            constraint: None,
+            message: "x".into(),
+        },
+    };
+    assert!(cancelled(&db("57014")));
+    assert!(
+        !cancelled(&db("55P03")),
+        "a lock wait is retried, not halved"
+    );
+    assert!(!cancelled(&InstallError::Record("57014".into())));
+}
+
+#[test]
+fn the_wall_clock_times_a_page_from_its_own_locking_read() {
+    let wall = Clock::Wall;
+    let meter = Meter::new(&wall);
+    let early = Instant::now();
+    let late = Instant::now();
+    assert!(
+        meter.held(late) <= meter.held(early),
+        "a later try is timed from its own start"
+    );
+    assert_eq!(Clock::of(&crate::Options::default()), Clock::Wall);
+}
+
+#[cfg(feature = "test-clock")]
+#[test]
+fn a_scripted_clock_gives_its_holds_in_turn_then_the_last() {
+    let ms = Duration::from_millis;
+    let options = crate::Options {
+        page_clock: crate::PageClock::Holds(vec![ms(3), ms(1)]),
+        ..crate::Options::default()
+    };
+    let clock = Clock::of(&options);
+    let meter = Meter::new(&clock);
+    let now = Instant::now();
+    let holds: Vec<Duration> = (0..4).map(|_| meter.held(now)).collect();
+    assert_eq!(holds, [ms(3), ms(1), ms(1), ms(1)]);
+    let none = Clock::of(&crate::Options {
+        page_clock: crate::PageClock::Holds(vec![]),
+        ..crate::Options::default()
+    });
+    assert_eq!(Meter::new(&none).held(now), Duration::ZERO);
+    assert_eq!(crate::PageClock::default(), crate::PageClock::Wall);
+    assert_eq!(crate::Options::default().page_clock, crate::PageClock::Wall);
 }

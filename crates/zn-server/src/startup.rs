@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use tokio::task::JoinHandle;
 use zn_engine::registry::Registry;
-use zn_install::{Executor, Options};
+use zn_install::Executor;
 use zn_sql::across::AcrossRole;
 use zn_sql::control::Control;
 use zn_sql::ddl::AppRole;
@@ -154,17 +154,7 @@ pub async fn install(config: &Config, control: &Control, db: &Db) -> Result<Inst
         db.clone(),
     );
     let outcome = executor
-        .run(
-            &modules,
-            &tenants,
-            &Options {
-                page_rows: config.install.rows,
-                page_lock: config.install.lock,
-                compute: config.install.compute,
-                page_budget: config.install.budget,
-                ..Options::default()
-            },
-        )
+        .run(&modules, &tenants, &config.install_options())
         .await
         .map_err(StartError::Install)?;
     if outcome.older {

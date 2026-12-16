@@ -23,7 +23,9 @@
 //! The run reports the executor's own page numbers (`zn_install::Paging`): pages committed, the
 //! longest page transaction (open to commit), the longest compute call of one page, and the page
 //! tries retried after a lock wait, and the pages that held their rows past the page budget
-//! (`ZN_INSTALL_PAGE_BUDGET_MS` from the environment, else 500 ms; each halves the pages after it).
+//! (`ZN_INSTALL_PAGE_BUDGET_MS` from the environment, else 500 ms; each halves the pages after it),
+//! the times calm pages doubled the rows back, and the page tries cancelled by the page's statement
+//! bound.
 //! Commits and WAL are read around a run from outside, since
 //! zn-sql's admin connection returns no rows (the benchmark's numbers in decisions came this way):
 //!
@@ -284,7 +286,7 @@ async fn run(server: &Server, page: PageRows, mode: &str, writers: u64) -> Resul
     println!(
         "page={} budget_ms={} mode={mode} rows={rows} wall_ms={} recomputed={recomputed} pages={} \
          longest_page_ms={} longest_compute_ms={} lock_retries={} halvings={} second_tries={} \
-         overruns={} peak_rss_kib={} edits={} edit_p50_us={} edit_p99_us={} edit_max_us={} \
+         overruns={} growths={} cancels={} peak_rss_kib={} edits={} edit_p50_us={} edit_p99_us={} edit_max_us={} \
          edit_lock_timeouts={} edit_errors={}",
         page.get(),
         budget.get().as_millis(),
@@ -296,6 +298,8 @@ async fn run(server: &Server, page: PageRows, mode: &str, writers: u64) -> Resul
         paging.halvings,
         paging.second_tries,
         paging.overruns,
+        paging.growths,
+        paging.cancels,
         status_kib("/proc/self/status", "VmHWM:"),
         edits.waits.len(),
         pick(50),
@@ -364,5 +368,7 @@ fn all_pages(outcome: &zn_install::Outcome) -> Paging {
             halvings: all.halvings + t.halvings,
             second_tries: all.second_tries + t.second_tries,
             overruns: all.overruns + t.overruns,
+            growths: all.growths + t.growths,
+            cancels: all.cancels + t.cancels,
         })
 }
