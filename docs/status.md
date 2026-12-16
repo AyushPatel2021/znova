@@ -123,6 +123,7 @@ green in CI. Batch C has merged (#12, #14, #18 to #24); what is left of it is in
 | Recompute deadline: halve the page, then hold only the tenant (option B) | merged (#19, fc2c35f; branch `feat/recompute-halve-hold`; decisions 5 "Recompute pages", "A page past the deadline"): a recompute page whose compute call runs past the logic deadline (`ZN-L601`) is rolled back and tried again at half its rows on a fresh runtime (`zn_install::recompute::halve`), the size staying halved for the rest of that compute group's pass over the tenant, so a pass meets the deadline at most log2(page rows) + 1 times; a page that held one row on its first try gets one more try on a fresh runtime (`Paging::second_tries`); a page of one row still past it holds only that tenant (`ZN-M130`, through `zn_tenant_hold`: refused with `ZN-H426` on every channel) and the run moves the others; a later run that moves it releases it (same target: resumes at the row; fixed module: recomputes from the start). `Paging::halvings` per tenant (logged, printed by `zn migrate` with each hold; a held tenant's pages are logged with its hold); the deadline is the operator setting `ZN_INSTALL_COMPUTE_MS` (`zn_install::ComputeDeadline`, 1,000 ms, 1 to 30,000, `ZN-M131`; `zn migrate --compute-ms`, the server's start, `zn tenant create`); the held-tenant messages of zn-server now say "could not move its data". Round trips: a page that fits unchanged, a try past the deadline 5 statements in 4 round trips (BEGIN, locked read, batch read, ROLLBACK), counted exactly with `zn_sql::meter`. Tests: `crates/zn-install/tests/deadline.rs` (halving 8 to 4 to 2 kept for the pass and not for the next tenant; one row held while the next tenant moves in the same run, held again by the same target, resumed and released after the row is fixed; released by a fixed module; the budget; a one-row page's second try sends what a halved page sends; all at a 200 ms deadline), unit tests of the halving bound, the error mapping, the hold decision and the `zn migrate` lines. Follow-ups: the P1 hold-drop command, halve on `logic.memory` (both in the next row). |
 | Releasing a hold; a page out of memory halves | pull request open (#21, branch `feat/install-hold-drop`; decisions 5 "Releasing a hold", "A page past the deadline"): `zn tenant release <host> --reason <text>` (`zn_install::Executor::release_hold`, `crates/zn-cli/src/tenant/release.rs`) marks the tenant's hold released (`zn_tenant_hold.released_at`) and writes the audit record (`zn_tenant_hold_release`, append-only for the application role through the new `DdlOp::AppendOnly`: code, message, held at, reason, `$USER` on the machine, the `session_user` role through the new `DefaultExpr::SessionUser`, the database's time) in one transaction as the application role, taking the migration lock with one try (`Migrator::try_lock`, new) and refusing before the migration is applied; the tenant stays refused on every channel until the next run moves it, but its hold no longer holds back the contract (`ZN-M091`), so a fixed module reaches it; a run that holds it again clears the release. Framework migration `install-0006-hold-release` (R0). Refusals `ZN-M132` (not held, or already released), `ZN-M133` (reason or operator empty or over 2,000 characters), `ZN-M134` (an install run holds the lock, or the migration is not applied yet). `logic.memory` (`ZN-L602`) on a recompute page now halves, second-tries and holds like `ZN-L601` (`InstallError::PageLimit`, `PastLimit`). Round trips counted exactly (`RELEASE` in `crates/zn-install/tests/release.rs`). Tests: `tests/release.rs` (with the upgrade from `install-0005` and the append-only grants), a memory case in `tests/deadline.rs`, the CLI round in `crates/zn-cli/tests/tenant.rs`, `Migrator::try_lock` in `crates/zn-sql/tests/control.rs`, unit tests of the text bounds, messages and the migration. |
 | RT-3: one install per module version, one runtime per tenant | merged (#22, b17decc; branch `perf/runtime-build-once`; decisions 2.1 "One install per module version, one runtime per tenant"): `zn_runtime::Pool` installs a module for every tenant (the registry holds one version per module: it grows with modules, never with tenants), an install of the loaded version and bytecode runs no trial and installs at the same time share one trial (`crates/zn-runtime/src/pool/flight.rs`); `zn_logic::Runtime` installs a bundle at the first call into its module from any tenant, one load at a time and each caller only until its own deadline, answers a failed load from memory for a window of 1 s doubling up to `ZN_LOGIC_LOAD_BACKOFF_MS` (30 s; `loads_expired` counts loads a caller stopped waiting for; only `logic.load` for good, never `logic.memory`; a runtime the host cannot allocate is `logic.unavailable`), and no longer reads the registry per call; each tenant still gets its own runtime, built from the shared bytecode on its thread; a runtime that hit a limit is still discarded and rebuilt (`ZN-L601`). `PoolStats::builds`, `trials`, `trials_shared`, exported as `zn_logic_loads_total{kind}`. Builds for N tenants of M modules: 2·N·M plus a trial per concurrent first call before, N·M + M after; tests count 1 trial and 1 runtime for 16 concurrent first calls, and one registry entry per module for 1,000 tenants. |
+| RT-1: runtime cache by memory | pull request open (#30, branch `perf/runtime-cache-by-memory`; decisions 2.1 "Runtime cache by memory", 12): kept runtimes accounted by measured memory (`LogicInstance::memory_held`) against one budget for the whole pool (`crates/zn-runtime/src/pool/cache.rs`; `ZN_LOGIC_MEMORY`, 4 GiB), least recently used idle runtimes of any thread evicted (other threads' through an inbox), a share per tenant (`ZN_LOGIC_MEMORY_PER_TENANT`, an eighth) whose own runtimes go first, growth too fast to measure caught by a re-measure once a tick, `ZN_LOGIC_THREADS` (cores up to what the budget holds) and `ZN_LOGIC_IDLE_MS`; `PoolConfig::max_per_thread` removed; gauges `zn_logic_runtimes`, `zn_logic_runtime_bytes`, `zn_logic_runtime_bytes_unfreed` and `zn_logic_evictions_total{reason}`; bench `zn-runtime/pool_call` (baseline seeded from the PR's first CI perf run: 24,298 instructions and 10 heap blocks a call). 100 tenants round robin: 1.00 builds a call and p50 0.89 ms before, 0.10 a call (10 rounds) and p50 77 us after; 1,000 tenants the same |
 
 
 ## Next, in order (resume here)
@@ -156,7 +157,11 @@ Order of work:
    Measured cold on the pull request: `rust` 7m35s (8m11s before), `perf` 5m41s (5m52s). Warm, on the `main` run
    after #9 against the cold run after #7: `perf` 357 s to 293 s; `rust` 481 s to 524 s, no gain: its time is a
    114 s step that frees runner disk plus a 315 s test step. Follow-up (CI-7): measure whether the disk step is
-   still needed and what the test step rebuilds.
+   still needed and what the test step rebuilds. Measured 2026-12-17: the runner now starts with about 85 GB free
+   of 145 GB, so the removal runs only below 30 GB free (MR-16, #31; the rust job measured 369 s against
+   423 to 453 s before); what the test step rebuilds stays open.
+   The rust job's Postgres comes from a step with two registries (Google's Docker Hub mirror, then Docker Hub)
+   since Docker Hub refused GitHub's runners on 2026-12-16 (branch `ci/postgres-two-registries`).
 5. **Server, first group** (SV-1, SV-2, SV-3, SEC-1, SEC-2, SEC-3):
    SV-1 removes the per-record and per-field loops on the write path (one statement per model and field, one scope
    check per model) with 100-record and 100-child write cases in the round-trip test. **Merged** (#10,
@@ -194,7 +199,7 @@ Order of work:
    runner dropped mid-read spends nothing. Follow-ups: one shared network-bucket type for the sign-in limiter, this allowance and the
    unknown-host allowance; a trusted-proxy setting, so clients behind a proxy stop sharing its buckets. SEC-3 gives the listeners a header-read timeout, a connection cap and a per-tenant in-flight cap (this absorbs the earlier listener caps item, rule 18). **SEC-3 in a pull request** (branch `fix/listener-limits`; decisions 8 "Listener limits"): both listeners run zn-server's own accept loop on hyper's HTTP/1 server connection (`listener.rs`) instead of `axum::serve`: connection slots (`ZN_MAX_CONNECTIONS` 4,096, `ZN_METRICS_MAX_CONNECTIONS` 16; at the cap accepting waits, the backlog holds the rest), a head timeout (`ZN_HEADER_READ_TIMEOUT_MS` 10 s from a connection's start or the first byte of its next head) and an idle keep-alive timeout (`ZN_IDLE_TIMEOUT_MS` 75 s) on hyper's header timer with a clock of our own; record requests in flight per tenant behind the auth layer (`ZN_IN_FLIGHT_PER_TENANT`, a quarter of the slots; above it `503 ZN-H441` with `Retry-After: 1`, `ZN-H442` when every slot is in use); metrics `zn_http_connections*` and pool `requests_in_flight`. Follow-ups: a write timeout for a client that stops reading its answer; a connection share per client network once the trusted-proxy setting exists.
 6. **Runtime, first group** (RT-1, RT-3, RT-2): RT-1 sizes the runtime cache from measured memory, not the worst
-   case limit, with eviction counters; RT-3 builds a module runtime once per module version and not twice per
+   case limit, with eviction counters (pull request open, branch `perf/runtime-cache-by-memory`; row above); RT-3 builds a module runtime once per module version and not twice per
    first call (pull request open, branch `perf/runtime-build-once`; row above); RT-2 makes the logic queue fair
    in run time, not only in queue places.
 7. **SQL-5**: a `zn check` finding for a filter, sort or rule path with no index (rule 18); the planner adds the
@@ -234,6 +239,11 @@ Order of work:
     speed, smaller logic bundles, prepared statements for fixed write statements, one date grammar, purity checks
     on a real syntax tree, job and input loading statements, redacting `Debug` on lease types, the docs pointer
     cleanup, gates for SQL built outside `zn-sql` and for secret-shaped strings, and the P3 list).
+    **CI-5, gates for rules 7 and 11: PR open** (#27, branch `ci/rule7-rule11-gates`; decisions 9 "Gates for rules 7
+    and 11"): `check_sql_text` in `tools/check_repo.py` and a secret scan in `tools/guard.sh` (CLAUDE.md
+    "Gates"). `main` is clean for both: every SQL literal outside `zn-sql` is test code, every credential URL
+    a placeholder. The first review's should-fix items are in (SQL pieces built at run time, `.sql` files and
+    `include_str!` of one, one Rust tokenizer, Anthropic and OpenAI keys), each with a self-test.
     **SDK-3, formula evaluation speed: PR open** (branch `perf/formula-compile-once`; decisions 2.1 "Formulas
     compiled once"): the bundle compiles each formula once into closures that keep values parsed between nodes
     and format only the result (`@znova/sdk/decimal` gains `parseDecimal`, `formatDecimal` and the `*Parsed`
@@ -241,6 +251,25 @@ Order of work:
     sum 31.5 to 28.3 ms, a nested formula 62.4 to 26.2 ms (`packages/sdk/test/formula.bench.ts`). Checked
     against an oracle copy of the old text library (`packages/sdk/test/fixtures/decimal-text-oracle.ts`). Not
     measured in QuickJS yet: item 16.
+    **Glue guard (found in the #20 review): PR open** (branch `fix/sdk-glue-guard`; decisions 4 "The glue's names
+    are the bundle's own"): module files may name nothing starting with `__zn` (`ZN-M135`, the syntax-tree walk of
+    `shadow-parse.ts`), and the glue's `__znS` is frozen all the way down as it is made (`records.ts` `frozen`,
+    with `Object.freeze` captured before module code runs); bundles rebuilt. The same PR takes the #17 review's
+    build cache nits: the stamp folder is tagged whenever its `CACHEDIR.TAG` is missing (`wx`), both cache
+    folders are looked at again after `mkdir`, stamps are opened with `O_NOFOLLOW | O_NONBLOCK` and checked on
+    the open file (pruning too, so a FIFO never blocks a build), and a missing `spec/` is a clear error.
+    Review rev23 taken (decisions 4 "Module code cannot replace what the bundle's libraries call"): module files
+    may not bind a global of the logic runtime, or assign one by name (`ZN-M136`, the list in
+    `packages/sdk/src/runtime-globals.json`, held equal to `zn_runtime::GLOBALS` by a zn-runtime test);
+    `records.ts` and `decimal.ts` call only built-ins captured when they load (a module patching
+    `WeakMap.prototype.get` or `Object.hasOwn` changes no formula result); the glue's data is JSON text parsed by
+    `frozenJson`; the cache tag is read like a stamp, only its signature, and a bad tag prunes nothing with one
+    warning; temporary stamps are created with `wx`. Review rev23c taken: the record classes walk shapes by
+    index (array destructuring called the realm's iterator, which could rename a field of a cached row class),
+    descriptors have no prototype, and the error constructors, `String`, `Number` and `Proxy` are captured too;
+    a module patching the array iterator changes no formula result. Follow-up (Next item 18, P1): freeze the
+    realm's built-ins in zn-runtime before module code is evaluated, which closes what the captures leave open
+    (values and index setters placed on `Object.prototype` or `Array.prototype`).
 13. **Design notes the owner reads before anything is built:** D1 native column-wise decimal functions for the
     sandbox (decide after T1 shows what authors still write as `get`), still open; D2 built-in Rust features for
     heavy set-based work such as stock reservation, waiting for the Inventory app. D3 and D4 are decided (owner,
@@ -277,12 +306,13 @@ Order of work:
       read reached the 8 s range timeout (503). One index per declared order, every term with its direction and
       nulls position, then `id`, measured 806 to 6 ms: folded into SQL-5 (#25). Then: cut the page of ids before
       joining display names and children (`zn-sql` render read; the lines subquery ran 80k times for 50 rows), and
-      `jit = off` in the lanes' startup options (JIT took 0.7 to 0.9 s of a 3 s read).
+      `jit = off` in the lanes' startup options (JIT took 0.7 to 0.9 s of a 3 s read; pull request open, branch
+      `perf/sql-jit-off`, read back with the five bounds).
     - Actions per record (rule 17): an action over 100 records sends 205 to 406 statements (`zn-server` records
       ops, update and delete one by one); batch updates and deletes to a fixed count and add delete budgets to
       decisions "Write budgets".
     - Runtime: RT-1 measured (a runtime uses 105 to 378 KB but the cache reserves 64 MiB each, so 100 tenants in
-      turn rebuild on every call) and RT-2 measured (a queued call of a quiet tenant expired behind a busy one).
+      turn rebuild on every call; fixed by the RT-1 pull request: 0.10 builds a call over 10 rounds) and RT-2 measured (a queued call of a quiet tenant expired behind a busy one).
     - Jobs: one lease statement for plain and effect kinds (the two pipelined leases cost an extra round trip
       under load; the flaky `budget` test), and find due tenants from the oldest due jobs instead of walking
       tenants with only future jobs (100k such tenants: about 10 polls before a due job is found).
@@ -290,6 +320,14 @@ Order of work:
       request lock wait).
     - Listeners: SEC-3 (header-read timeout, connection caps, per-tenant in-flight share), in progress on the
       branch `fix/listener-limits` (item 5).
+18. **P1: freeze the logic realm's intrinsics** (#23, reviews rev23 and rev23c; decisions 4 "Module code cannot
+    replace what the bundle's libraries call"). Until zn-runtime freezes the realm's built-ins (the prototypes
+    of `Object`, `Array`, `Function`, the iterators, the error and collection constructors, every global) after
+    the SDK libraries load and before a bundle's module code is evaluated, as the build sandbox's `sealGlobals`
+    does, a module can forge its own formula results: a value on `Object.prototype` answers a read of a column
+    the batch's `cols` or `valid` leaves out, and an `Array.prototype` index setter runs for every push and
+    `values[i] =` of a result column (rev23c made a total `999.00`). The lead builds it as its own PR; then the
+    SDK's captures become a second line, and a test patches each residue above and expects the formula unchanged.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
@@ -847,6 +885,6 @@ Rules: CLAUDE.md, "Routines". The lead updates the last done and next due column
 | RO3 VM housekeeping (disk, scratch databases, worktrees, branches) | weekly | not yet | by 2026-12-21 |
 | RO4 Autopilot usage report; owner questions open over 7 days and pull requests over 3 days | weekly | not yet | by 2026-12-21 |
 | RO5 Security review by the strongest model | monthly, and before the first customer | not yet | by 2027-01-14, or before the first customer |
-| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-15 (first instance: `check_private_paths` in `tools/check_repo.py`, no tracked file names a path in the private notes folder) | next time a lesson repeats; start by listing the lessons a script could catch |
+| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-15 (first instance: `check_private_paths` in `tools/check_repo.py`, no tracked file names a path in the private notes folder); 2026-12-16 (CI-5, pull request #27, branch `ci/rule7-rule11-gates`: `check_sql_text` in `tools/check_repo.py` for rule 7, no SQL text outside `zn-sql` and no Postgres client crate in another member; a secret scan in `tools/guard.sh` for rule 11; none found on `main`) | next time a lesson repeats; start by listing the lessons a script could catch |
 | RO7 Restore drill | quarterly, and before the first customer | not yet | before the first customer |
 | GitHub vulnerability alerts | on | 2026-12-14 | n/a |

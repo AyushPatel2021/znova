@@ -2,6 +2,7 @@
 // build and its files are what that build wrote; anything changed, stale or forged builds it again.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import process from "node:process";
@@ -10,7 +11,7 @@ import { test } from "node:test";
 import { type BuildManyOptions, type BuildResult, buildMany } from "../src/build.ts";
 import { main } from "../src/cli/build.ts";
 import type { BuildWarning } from "../src/errors.ts";
-import { pruneStamps, sha256Hex, stampFolder, toolsHash, treeHash } from "../src/stamp.ts";
+import { pruneStamps, readStamp, type Stamp, sha256Hex, stampFolder, toolsHash, treeHash, writeStamp } from "../src/stamp.ts";
 import { copyExample, MODEL_TS, MODULE_TS, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 /** A parser that finds every file clean and logs each start to the file a folder's `parser-log.ts` names. */
@@ -91,7 +92,8 @@ test("unchanged folders are reused without a parser or a sandbox; a change build
         ["sales", false],
       ],
     );
-    assert.match(readFileSync(join(sales, "dist/logic.js"), "utf8"), /"rank"/);
+    // The glue holds its data as JSON text in a string literal (`frozenJson`).
+    assert.match(readFileSync(join(sales, "dist/logic.js"), "utf8"), /\\"rank\\"/);
     // A lockfile that changed (the new field's id) records no stamp: the next build builds contacts once
     // more (a build that repeats itself), and from then on reuses it.
     assert.equal(changed[1]?.lockChanged, true);
@@ -472,5 +474,159 @@ test("zn-build prints unchanged for a reused module, builds everything with --re
       assert.equal(refused.code, 1, name);
       assert.match(refused.err, new RegExp(`zn-build: ZN-M122: ${name} is "${value}"`), name);
     }
+  });
+});
+
+test("the typescript package is a tool by its manifest and its real path; a missing spec/ is a clear error", async () => {
+  await withScratch(async (dir) => {
+    const limits = { depth: 64, nodes: 100_000 };
+    const manifest = '{"name":"typescript","version":"7.0.2"}\n';
+    const [a, b] = [join(dir, "a", "typescript"), join(dir, "b", "typescript")];
+    for (const at of [a, b]) {
+      mkdirSync(at, { recursive: true });
+      writeFileSync(join(at, "package.json"), manifest);
+    }
+    const before = toolsHash(limits, undefined, SPEC, a);
+    assert.notEqual(toolsHash(limits, undefined, SPEC, b), before, "the same manifest bytes at another real path (another store entry)");
+    const link = join(dir, "link");
+    symlinkSync(a, link);
+    assert.equal(toolsHash(limits, undefined, SPEC, link), before, "a link to the same folder is the same package");
+    writeFileSync(join(a, "package.json"), manifest.replace("7.0.2", "7.0.3"));
+    assert.notEqual(toolsHash(limits, undefined, SPEC, a), before, "and a changed manifest");
+    assert.throws(
+      () => toolsHash(limits, undefined, join(dir, "nowhere"), a),
+      (error: unknown) => error instanceof Error && /^the JSON schemas the build checks every manifest against are missing: .*nowhere could not be read \(ENOENT/.test(error.message),
+    );
+  });
+});
+
+/** A stamp of `dir` that reads back (`readStamp`), with made-up hashes. */
+function stampOf(dir: string): Stamp {
+  const hex = "a".repeat(64);
+  return { format: 1, dir, own: hex, deps: hex, name: "one", depends: [], reads: [], readManifests: false, outputs: { manifest: hex, logic: null, lock: hex }, notes: [], warnings: [] };
+}
+
+test("a stamp folder without CACHEDIR.TAG is not pruned; writing a stamp tags it whenever the tag is missing", async () => {
+  await withScratch(async (dir) => {
+    const cache = join(dir, "cache");
+    const stamps = stampFolder(cache);
+    // Made, but not tagged: a build stopped between the two.
+    mkdirSync(stamps, { recursive: true, mode: 0o700 });
+    const warnings: string[] = [];
+    const warn = (w: BuildWarning): void => {
+      warnings.push(w.message);
+    };
+    const gone = join(dir, "gone");
+    const dead = join(stamps, `${sha256Hex(gone)}.json`);
+    writeFileSync(dead, `${JSON.stringify(stampOf(gone))}\n`);
+    pruneStamps(cache, warn);
+    assert.equal(existsSync(dead), true, "an untagged folder is not pruned");
+    assert.deepEqual(warnings, []);
+    const one = realpathSync(writeModule(join(dir, "one"), { "module.ts": MODULE_TS("one") }));
+    writeStamp(cache, stampOf(one), warn);
+    assert.deepEqual(warnings, []);
+    assert.match(readFileSync(join(stamps, "CACHEDIR.TAG"), "utf8"), /^Signature: 8a477f597d28d172789f06886806bc55\n/);
+    pruneStamps(cache, warn);
+    assert.deepEqual(readdirSync(stamps).sort(), ["CACHEDIR.TAG", `${sha256Hex(one)}.json`].sort(), "tagged now: the stamp of a gone folder goes");
+    // A tag that is there is never written over, nor one a link names.
+    const mine = "Signature: 8a477f597d28d172789f06886806bc55\n# kept as written\n";
+    writeFileSync(join(stamps, "CACHEDIR.TAG"), mine);
+    writeStamp(cache, stampOf(one), warn);
+    assert.equal(readFileSync(join(stamps, "CACHEDIR.TAG"), "utf8"), mine);
+    rmSync(join(stamps, "CACHEDIR.TAG"), { force: true });
+    const target = join(dir, "target");
+    symlinkSync(target, join(stamps, "CACHEDIR.TAG"));
+    writeStamp(cache, stampOf(one), warn);
+    assert.equal(existsSync(target), false, "nothing written through the link");
+    assert.deepEqual(warnings, [`the build cache tag ${join(stamps, "CACHEDIR.TAG")} is a link, which is not followed; the stamp is written, but the stamps there are not pruned`]);
+    warnings.length = 0;
+    assert.deepEqual(readStamp(cache, one, warn), stampOf(one), "the stamp is written all the same");
+  });
+});
+
+test("a stamp folder replaced by a link after the cache was checked gets no stamp; a stamp that is a link or a FIFO is a miss", async () => {
+  await withScratch(async (dir) => {
+    const cache = join(dir, "cache");
+    mkdirSync(cache, { recursive: true, mode: 0o700 });
+    const elsewhere = join(dir, "elsewhere");
+    mkdirSync(elsewhere, { recursive: true, mode: 0o700 });
+    symlinkSync(elsewhere, stampFolder(cache));
+    const warnings: string[] = [];
+    const warn = (w: BuildWarning): void => {
+      warnings.push(w.message);
+    };
+    const one = realpathSync(writeModule(join(dir, "one"), { "module.ts": MODULE_TS("one") }));
+    writeStamp(cache, stampOf(one), warn);
+    assert.deepEqual(readdirSync(elsewhere), [], "nothing written through the link, not even the tag");
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0] ?? "", /the build cache folder .*v1 is not a folder \(a link is not followed\); no stamp is written there/);
+    warnings.length = 0;
+    rmSync(stampFolder(cache), { force: true });
+    // A stamp file named through a link: a miss, never read through it.
+    writeStamp(cache, stampOf(one), warn);
+    const stamp = join(stampFolder(cache), `${sha256Hex(one)}.json`);
+    assert.deepEqual(readStamp(cache, one, warn), stampOf(one));
+    const real = join(elsewhere, "stamp.json");
+    writeFileSync(real, readFileSync(stamp, "utf8"), { mode: 0o600 });
+    rmSync(stamp, { force: true });
+    symlinkSync(real, stamp);
+    assert.equal(readStamp(cache, one, warn), undefined);
+    assert.deepEqual(warnings.length, 1);
+    assert.match(warnings[0] ?? "", /the build cache entry .* is a link, which is not followed; the module is built/);
+    warnings.length = 0;
+    // A FIFO is refused at once, never waited on for a writer.
+    rmSync(stamp, { force: true });
+    execFileSync("mkfifo", ["-m", "600", stamp], { encoding: "utf8" });
+    assert.equal(readStamp(cache, one, warn), undefined);
+    assert.match(warnings[0] ?? "", /the build cache entry .* is not a regular file; the module is built/);
+    // Pruning reads it without waiting either; with no writer it reads as no stamp and goes.
+    writeFileSync(join(stampFolder(cache), "CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n");
+    pruneStamps(cache, warn);
+    assert.equal(existsSync(stamp), false);
+  });
+});
+
+test("pruning reads only the tag's signature, from a regular file it opened without following a link or waiting on a FIFO", async () => {
+  await withScratch(async (dir) => {
+    const cache = join(dir, "cache");
+    const stamps = stampFolder(cache);
+    mkdirSync(stamps, { recursive: true, mode: 0o700 });
+    const tagPath = join(stamps, "CACHEDIR.TAG");
+    const gone = join(dir, "gone");
+    const dead = join(stamps, `${sha256Hex(gone)}.json`);
+    const warnings: string[] = [];
+    const warn = (w: BuildWarning): void => {
+      warnings.push(w.message);
+    };
+    /** Prunes with the tag `make` leaves and returns the warnings; the dead stamp must survive. */
+    const pruned = (make: () => void): string[] => {
+      rmSync(tagPath, { force: true });
+      make();
+      writeFileSync(dead, `${JSON.stringify(stampOf(gone))}\n`);
+      warnings.length = 0;
+      pruneStamps(cache, warn);
+      assert.equal(existsSync(dead), true, "nothing pruned under a tag that is not one");
+      return [...warnings];
+    };
+    const notPruned = (why: string): string => `the build cache tag ${tagPath} ${why}; the stamps there are not pruned`;
+    // A FIFO: refused at once, never waited on for a writer.
+    assert.deepEqual(pruned(() => execFileSync("mkfifo", ["-m", "600", tagPath], { encoding: "utf8" })), [notPruned("is not a regular file")]);
+    // A link, dangling or not, is never followed.
+    assert.deepEqual(pruned(() => symlinkSync(join(dir, "nowhere"), tagPath)), [notPruned("is a link, which is not followed")]);
+    const big = join(dir, "big");
+    writeFileSync(big, `Signature: 8a477f597d28d172789f06886806bc55\n${"x".repeat(1 << 20)}`);
+    assert.deepEqual(pruned(() => symlinkSync(big, tagPath)), [notPruned("is a link, which is not followed")]);
+    // A file without the signature.
+    assert.deepEqual(pruned(() => writeFileSync(tagPath, "Signature: 0000\n")), [notPruned("does not start with the cache folder signature")]);
+    assert.deepEqual(pruned(() => writeFileSync(tagPath, "")), [notPruned("does not start with the cache folder signature")]);
+    // A big tag is read only as far as the signature, and prunes.
+    rmSync(tagPath, { force: true });
+    writeFileSync(tagPath, readFileSync(big, "utf8"));
+    warnings.length = 0;
+    pruneStamps(cache, warn);
+    assert.deepEqual(warnings, []);
+    assert.equal(existsSync(dead), false);
+    // A temporary stamp is a new file: one planted at its name is never written through.
+    assert.ok(readFileSync(new URL("../src/stamp.ts", import.meta.url).pathname, "utf8").includes('writeFileSync(temporary, `${JSON.stringify(stamp)}\\n`, { mode: 0o600, flag: "wx" })'));
   });
 });

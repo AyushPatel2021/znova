@@ -181,10 +181,18 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 ## Gates
 
 Enforced now:
-- `tools/guard.sh` (pre-commit, commit-msg, CI): rules 1, 3 (file types), no embedded repositories.
+- `tools/guard.sh` (pre-commit, commit-msg, CI): rules 1, 3 (file types), no embedded repositories, and rule 11
+  (secret-shaped strings in every file in the index and in commit messages: a PEM private key block, a GitHub
+  token `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_` or `github_pat_`, an AWS key id `AKIA` or `ASIA`, a Slack token
+  `xoxb-` and kin, an Anthropic key `sk-ant-` or an OpenAI key `sk-` or `sk-proj-`, a URL with an inline password
+  unless the password is a placeholder (`p`, `pw`, `pass`, `secret`,
+  `x...`, `*...`, `{...}`, `$VAR`, `%s`) or the host is reserved (`example`, `example.com`, `.net`, `.org`,
+  `*.example`, `*.test`, `*.invalid`, the documentation address ranges); reported as file and line only, never
+  the text; the self-test builds every trigger at run time).
 - `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
-  SHAs, image digests, no npx), and docs sync (error codes registered, dependencies registered, crates and
-  packages in `docs/structure.md`, `docs/status.md` touched when files are added or removed), and rule 13
+  SHAs, image digests in compose files and workflows with one digest per image, no npx), and docs sync
+  (error codes registered, dependencies registered, crates and packages in `docs/structure.md`,
+  `docs/status.md` touched when files are added or removed), and rule 13
   (`unsafe` only in `crates/zn-runtime/src/quickjs/raw.rs`, scanned across lines in every workspace member
   read from `Cargo.toml`; every other crate uses the workspace lints;
   zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`), and rule
@@ -207,15 +215,30 @@ Enforced now:
   `Semaphore as` in a crate's `src/` goes through `zn-fair` or is listed in `SEMAPHORE_ALLOWED` with
   its reason; today only zn-sql's `db/lane.rs` until it moves onto `zn-fair`; rule 18), and private
   paths (routine RO6: no tracked text file names a path into the private notes folder, `check_private_paths`;
-  a JSON pointer such as `/values/notes/0` is fine).
+  a JSON pointer such as `/values/notes/0` is fine), and rule 7 (`check_sql_text`: outside `crates/zn-sql` and
+  test code (tests/, benches/ and examples/ of a member, an inline `#[cfg(test)] mod` or a file of one), no Rust
+  string literal (plain, raw, byte or C, and the pieces of one `concat!` joined) reads as a SQL statement: a
+  leading keyword with that statement's shape (`SELECT .. FROM`, `INSERT INTO`, `UPDATE x SET`, `DELETE FROM`,
+  `CREATE`, `ALTER` or `DROP` of an object, `GRANT .. ON|TO`, `SET x TO|=`, `BEGIN`, `COMMIT`, `DO $`, a `$1`
+  placeholder and the rest of `SQL_SHAPES`), in any case, but a match not in upper case also needs a mark of code
+  (`$1`, `;`, `=`, `::` or `*`), so a message such as "select one from the list" passes; nor a piece of one built
+  at run time (`SQL_FRAGMENT`: an upper-case clause keyword such as `WHERE`, `ORDER BY` or `RETURNING` followed by
+  more text; a bare keyword and an HTTP method with a path such as `DELETE /api/..` pass); no `.sql` file sits in
+  a member outside zn-sql and test directories and no `include_str!` or `include_bytes!` outside test code names
+  one; and no member but zn-sql names a Postgres driver or client crate (`*postgres*`, sqlx, diesel, sea-orm, pq-sys,
+  libpq) in any dependency table, dev and build and per target included, an entry `{ workspace = true }` read
+  through `[workspace.dependencies]`).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
   never workflow-level `paths:`, so the five required checks always report. `rust`, `perf` and `cargo-deny`
   wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only. CI sets
   `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and `ZN_BUILD_CACHE=off` (every module
   evaluated, never reused) and installs only rustfmt and clippy
-  (`RUSTUP_TOOLCHAIN` overrides the file for editor components). `.github/workflows/scan.yml` (RO1) runs
-  `cargo deny check` and `pnpm audit` daily and on demand, read-only, and fails loudly. `pnpm audit` keeps
+  (`RUSTUP_TOOLCHAIN` overrides the file for editor components). The rust job starts Postgres in a step, not a
+  service container: the image of `dev/compose.yaml` by the same digest, from Google's Docker Hub mirror first
+  and Docker Hub second, three rounds with backoff, so one registry refusing pulls does not fail every PR.
+  `.github/workflows/scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and on demand, read-only,
+  and fails loudly. `pnpm audit` keeps
   its default level (any severity fails); an advisory that does not apply is tolerated only through
   `audit.ignore` (a GHSA id) in `pnpm-workspace.yaml` with a reason beside it and a line in DEPENDENCIES.md.
 - Modules (CI): every module in `modules/` builds with `zn-build --frozen` and matches its committed
@@ -372,6 +395,16 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_LOGIC_LOAD_BACKOFF_MS 30000
                                                  (1..3600000; the cap of a failed
                                                  load's window, 1 s doubling);
+                                                 kept runtimes, decisions 2.1 "Runtime
+                                                 cache by memory": ZN_LOGIC_MEMORY 4 GiB
+                                                 (64 MiB..1 TiB, measured bytes of every
+                                                 kept runtime), ZN_LOGIC_THREADS (cores up
+                                                 to what the budget holds;
+                                                 1..1024, at most ZN_LOGIC_MEMORY / 64 MiB),
+                                                 ZN_LOGIC_MEMORY_PER_TENANT (an eighth of
+                                                 ZN_LOGIC_MEMORY, at least 64 MiB; 64 MiB
+                                                 to ZN_LOGIC_MEMORY), ZN_LOGIC_IDLE_MS
+                                                 600000 (1000..86400000);
                                                  hosts, decisions 7.1 "Host lookups":
                                                  ZN_UNKNOWN_HOSTS_PER_MINUTE 60 (1..60000,
                                                  per client network; then 429 ZN-H428),

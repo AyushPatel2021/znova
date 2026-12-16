@@ -123,16 +123,20 @@ impl LogicEngine for QuickJs {
             loaded
         })?;
 
-        Ok(Instance {
+        let mut instance = Instance {
             exports,
             guard,
             host,
             limits: *limits,
             poisoned: false,
             unmeasured: 0,
+            measured: 0,
             context,
             runtime,
-        })
+        };
+        // Measured once as built, so the pool accounts what the runtime holds from the start.
+        instance.measured = instance.memory_used();
+        Ok(instance)
     }
 }
 
@@ -171,13 +175,15 @@ pub struct Instance {
     poisoned: bool,
     /// Calls since memory was last measured.
     unmeasured: u32,
+    /// Bytes the runtime held when last measured: as built, then after each call that measured.
+    measured: usize,
     context: Context,
     runtime: Runtime,
 }
 
 impl Instance {
     fn near_limit(&self) -> bool {
-        self.memory_used() >= self.limits.memory_bytes / 100 * NEAR_LIMIT_PERCENT
+        self.measured >= self.limits.memory_bytes / 100 * NEAR_LIMIT_PERCENT
     }
 }
 
@@ -238,6 +244,7 @@ impl LogicInstance for Instance {
             || self.unmeasured >= MEMORY_CHECK_EVERY;
         if measure {
             self.unmeasured = 0;
+            self.measured = self.memory_used();
         }
         if hit_limit || (measure && self.near_limit()) {
             self.poisoned = true;
@@ -255,6 +262,22 @@ impl LogicInstance for Instance {
 
     fn poisoned(&self) -> bool {
         self.poisoned
+    }
+
+    fn memory_held(&self) -> usize {
+        self.measured
+    }
+
+    fn remeasure(&mut self) -> Option<usize> {
+        if self.unmeasured == 0 {
+            return None;
+        }
+        self.unmeasured = 0;
+        self.measured = self.memory_used();
+        if self.near_limit() {
+            self.poisoned = true;
+        }
+        Some(self.measured)
     }
 }
 

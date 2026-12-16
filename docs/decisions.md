@@ -135,12 +135,13 @@ As built in `zn-runtime` (2026-11-21):
   and clippy `undocumented_unsafe_blocks = "deny"`).
 - **Pool:** a fixed set of engine threads; each (tenant, module) always runs on the same thread, one
   runtime per (tenant, module version), rebuilt from bytecode on a new version (hot reload), dropped
-  after an idle time or least recently used when a thread is full. Installing trial-loads the module
+  after an idle time or least recently used when the kept runtimes' measured memory passes the pool's
+  budget ("Runtime cache by memory" below). Installing trial-loads the module
   first, so a version whose top-level code throws or loops never replaces the installed one. Each thread
   queues a bounded number of calls and answers more with `logic.unavailable` (busy); a panic fails only
-  its call. The config is checked: `threads x max_per_thread x memory_bytes` must fit
-  `memory_budget` (4 GiB by default), and the thread stack must be twice the engine's stack limit. Async
-  callers use `Pool::submit` with a reply callback.
+  its call. The config is checked: `threads x memory_bytes` must fit `memory_budget` (4 GiB by
+  default), the tenant share lies between one runtime's limit and the budget, and the thread stack must
+  be twice the engine's stack limit. Async callers use `Pool::submit` with a reply callback.
 - **One install per module version, one runtime per tenant** (2026-12-16, RT-3 of the 2026-12-14 review).
   Before, the first call of each (tenant, module) trial-loaded the bundle on the blocking pool and then
   built the runtime again on its engine thread (two builds per tenant and module), concurrent first calls
@@ -172,7 +173,8 @@ As built in `zn-runtime` (2026-11-21):
   never run outside a tenant's own runtime) and its trial's verdict (the trial evaluates top-level code
   with no tenant input, and logic has no clock or randomness). What stays per tenant: the runtime (its
   heap, module-scope variables, prototype changes, memory and limits), its engine thread (by hash of
-  tenant and module), its slot under `max_per_thread` and `idle`, and its queue share. A runtime that hit
+  tenant and module), its account in the runtime cache (its memory against the budget and its tenant's
+  share, and `idle`), and its queue share. A runtime that hit
   a limit is still discarded and the tenant's next call builds a fresh one from the same bytecode, with no
   new trial (`ZN-L601`, which the install's recompute pages rely on). `PoolStats` counts `builds`
   (runtimes built for calls), `trials` and `trials_shared`; the server exports them as
@@ -205,7 +207,66 @@ As built in `zn-runtime` (2026-11-21):
   them, at most the queue's length; order across tenants (least-loaded dispatch, a weighted pick) is
   the later design below. `Pool::stats` counts ran,
   abandoned, expired, late, tenant-busy and busy calls and the calls queued. Not here: least-loaded
-  dispatch and a runtime budget by use (audit 5.1), which need a measured design.
+  dispatch (audit 5.1, RT-2), which needs a measured design; the runtime budget by measured memory is
+  "Runtime cache by memory" below.
+- **Runtime cache by memory** (2026-12-17, RT-1 of the 2026-12-16 measured review). Before, the cache
+  was sized from the worst case: `max_per_thread = memory_budget / (threads x memory_bytes)`, 64 MiB a
+  runtime, so two cores kept 32 runtimes a thread (64 in all) in a 4 GiB budget while a runtime really
+  holds 105 KiB empty and 378 KB with the sales bundle; and the cap was per thread, so the hash split
+  left one thread over its 32 while the other had room. Now every kept runtime is accounted by its
+  measured memory against one budget for the whole pool (`PoolConfig::memory_budget`,
+  `ZN_LOGIC_MEMORY`, 4 GiB) in `pool/cache.rs`, shared by every thread under one mutex: its bytes,
+  whether a call runs on it, and its last use. The engine measures a runtime once as built and then
+  after a slow or failed call and every 16th call (measuring walks the heap); the pool reads that
+  number after every call (`LogicInstance::memory_held`, a field read), so a runtime that grows is
+  accounted again. A growth on calls too fast to measure (under 250 us and not the 16th) is caught by
+  the thread's tick: once a tick it re-measures every runtime called since its last measure
+  (`LogicInstance::remeasure`, off the call path) and the cache evicts what no longer fits, so such a
+  growth is under-counted for at most a tick (a re-measure that panics drops its runtime as a panic,
+  and the thread lives on); the per-runtime limit (`Limits::memory_bytes`, 64 MiB)
+  stays the cap of one runtime (review rev30). A runtime counts at least 64 KiB, so an
+  engine that reports nothing still keeps a bounded number. When a new or grown runtime passes the
+  budget, the least recently used idle runtimes go, whichever thread holds them: the cache drops the
+  account at once and hands the runtime to its thread's inbox, which the thread empties before its
+  next call and at least every tick (a quarter of the idle time, 5 ms to 1 s). So the memory itself is
+  freed within the longer of a tick and the call that thread is running (up to `ZN_LOGIC_DEADLINE_MS`,
+  10 s): until then real memory passes the budget by those bytes, at worst every other thread's
+  evictions held behind long calls, about twice the budget; the gauge `zn_logic_runtime_bytes_unfreed`
+  (`PoolStats::runtime_bytes_unfreed`) shows them. Every account carries an id, so a late inbox entry never drops a newer
+  runtime of the same key. A runtime running a call is never evicted; one thread runs one call at a
+  time and the config makes `threads x memory_bytes` fit the budget, so evicting every idle runtime
+  always makes room (the review's note that `max_per_thread`'s `.max(1)` could pass the budget is gone
+  with it; `PoolConfig::most_threads` and validate refuse a budget under one runtime per thread, with a
+  test at odd core counts). Fair share (rule 18): one tenant's kept runtimes hold at most
+  `tenant_memory` (`ZN_LOGIC_MEMORY_PER_TENANT`, an eighth of the budget, at least 64 MiB); past it,
+  that tenant's own least recently used idle runtimes go first, so it never pushes out others' beyond
+  its share. Not `zn-fair`: a share there refuses when full, while a cache must evict, and the share
+  is a byte count that changes after the acquire (a runtime that grows); the counters prove it
+  (`evicted_share` against `evicted_memory`). A tenant whose runtimes on several threads all run at
+  once may pass its share by those running runtimes only. Settings: `ZN_LOGIC_THREADS` (one per core
+  up to what the budget holds, `PoolConfig::threads_for`, so a larger budget allows more than the 64 of
+  4 GiB; 1 to 1,024 and at most the budget over 64 MiB), `ZN_LOGIC_MEMORY` (64 MiB to 1 TiB),
+  `ZN_LOGIC_MEMORY_PER_TENANT` (64 MiB to the budget), `ZN_LOGIC_IDLE_MS` (600,000, 1 s to a day),
+  refused out of range at start with `ZN-H430` naming the variable; the pool itself refuses them as
+  `ZN-L607`. Counted (rule 20): `PoolStats::runtimes` and `runtime_bytes` (gauges
+  `zn_logic_runtimes`, `zn_logic_runtime_bytes`), the unfreed bytes above, and evictions by reason
+  (`memory`, `share`, `idle`, `version`, `limit`, `panic`; `zn_logic_evictions_total{reason}`). Each
+  call takes the cache's lock twice (take and give back); the idle sweep now scans a thread's runtimes
+  once a tick, not after every call. The lock's contention across many threads is not measured yet (two
+  cores here): the next measured system review runs a many-threads case. Also unmeasured: the tick's
+  re-measure of a hot runtime of 20 to 60 MiB walks its heap on its engine thread with no deadline, so
+  that thread's queue waits for the walk; the same review measures it. A tenant's order of idle
+  runtimes with one entry keeps its tree node: a remove then an insert allocates nothing (measured with a
+  counting allocator, 0 allocations in 10,000 turns, for one entry and for eight). Measured (`cargo run -p zn-runtime --release --example cache <tenants> <rounds>`, the sales
+  bundle's formula compute on one row, default settings on two cores, the laptop at load 1 to 3;
+  before from a `main` archive): 100 tenants round robin, 3 rounds: 300 builds for 300 calls (1.00 a
+  call), p50 0.89 ms before; 100 builds (0.33, the first round only), p50 82 us after; 10 rounds: 1.00
+  a call and p50 0.88 ms before, 0.10 and p50 77 us after. 1,000 tenants, 10 rounds: 1.00 a call, p50
+  0.91 ms before; 0.10 a call, p50 78 us after, 1,000 runtimes holding 378 MB together (378 KB each).
+  64 tenants, 3 rounds: 136 builds for 192 calls before (the per-thread cap), 64 after. A warm call of
+  one tenant: p50 30.4 us before, 30.7 us after (the two locks; three runs each). The CI perf job
+  gates a cached call through the pool (`crates/zn-runtime/benches/pool_call.rs`, eight tenants in
+  turn, a build inside the loop fails the bench).
 - Measured on the development laptop under load (`cargo run -p zn-runtime --release --example bench`,
   ranges over runs at load average 3 to 6): runtime from bytecode 0.18-0.47 ms, idle runtime 103 KiB,
   first 10k-row batch on a cold runtime 1.2-2.6 ms, a no-op call through the bridge 1.4-3.7 us (the bare
@@ -1915,10 +1976,19 @@ only wake a worker sooner.
   the cache folder is one warning per build (`ZN-M123`) and the modules are built. A cache folder (or
   its stamp folder) that is a link, owned by another user or writable by its group or others is not
   used at all (`ZN-M123`, every module built): another user could plant a stamp naming a build that
-  never happened; a stamp file like that is a miss. A stamp whose module folder is gone, or one that
-  does not start like a stamp, and a temporary file of `writeStamp`'s own name pattern over an hour
-  old, are removed by the next build that uses the cache, only in a stamp folder this code made (it
-  writes a `CACHEDIR.TAG` when it creates it, which backup tools also skip); any other file is kept,
+  never happened; a stamp file like that is a miss. Both folders are looked at again after `writeStamp`
+  makes them, and a stamp is opened with `O_NOFOLLOW | O_NONBLOCK` and checked on the open file, so a
+  folder or stamp swapped for a link after the first look is not used, and a FIFO never blocks a build
+  (#17 review). A stamp whose module folder is gone, or one that does not start like a stamp or is not a
+  regular file, and a temporary file of `writeStamp`'s own name pattern over an hour old, are removed by
+  the next build that uses the cache, only in a stamp folder this code writes stamps to (it writes a
+  `CACHEDIR.TAG`, which backup tools also skip, with a stamp whenever the tag is missing, never over a
+  file or through a link: a build stopped between making the folder and tagging it would otherwise
+  leave stamps never pruned); any other file is kept. The tag is opened like a stamp (`O_NOFOLLOW |
+  O_NONBLOCK`, a regular file on the open descriptor) and only its signature's bytes are read; a tag
+  that is a link, a FIFO, another kind of file or a file without the signature prunes nothing, with
+  one warning naming it (`ZN-M123`, rev23 review). A temporary stamp is created with `wx`, so a file
+  planted at its name is never written through,
   and pruning reads only the first 64 KB of a stamp, the start that names its folder. `zn-build --rebuild` builds every module and still writes the stamps; the library default
   (`buildMany` without `cache`) is no cache. Measured on the 2-processor VM at load 5 to 7 (builders
   compiling beside), medians of 7 interleaved runs from git archive copies: the five examples with no
@@ -2103,6 +2173,60 @@ only wake a worker sooner.
       that runs the per-record function over the batch (`records.ts`, row classes from the field shapes,
       no Proxy). The glue is typed by the module's own template and its dependencies' built manifests,
       so a module builds after the modules it depends on.
+    - The glue's names are the bundle's own (2026-12-16, after the #20 review): the model, lib and logic
+      files share one module scope with the glue and the SDK libraries it inlines, whose bindings start
+      with `__zn` (`__znS`, the shapes and formula trees; the holders `__znRecords`, `__znRuntime`,
+      `__znDecimal`; the test module's `__znH`, `__znFile0`, `__znLoad`, `__znCase`). So a module file
+      may name no identifier that starts with `__zn` (a binding, a use or a property name; `shadow.ts`
+      walk, ZN-M135), and `__znS` is frozen all the way down as it is made (`records.ts` `frozenJson`:
+      the glue holds the data as JSON text in a string literal, parsed with the captured `JSON.parse`, so
+      a `"__proto__"` key in it is an own key, never a prototype). A record class and a compiled formula
+      are kept per shape and per tree object, so a tree changed after compiling would have run stale;
+      neither guard alone is enough (a test file shares the scope and is not checked; module code could
+      reach the data through a path we did not foresee), so both hold. Test files keep the right to read
+      `__znS`: they run only under `zn test`. Rejected: renaming the bindings to something unguessable
+      (a secret name is no boundary), and wrapping the glue in its own function scope (the libraries'
+      holders and the exports would still share the module scope with module code).
+    - Module code cannot replace what the bundle's libraries call (2026-12-16, rev23 review of #23). The
+      same module scope resolves the libraries' global names (`WeakMap`, `Object`, `BigInt`, ...), and a
+      function declaration in a module file is hoisted above them. So a module file may not bind a name
+      the logic runtime has as a global, or assign one by name, at any depth (ZN-M136; the list is
+      `packages/sdk/src/runtime-globals.json`, which a zn-runtime conformance test holds equal to
+      `zn_runtime::GLOBALS`, itself proven equal to the engine's globals). An assignment through the
+      global object (`globalThis.TypeError = ...`, `Object.defineProperty(globalThis, ...)`,
+      `Reflect.set`) is not refused: a module's top level still runs before any formula and may replace
+      a global or patch the built-ins' properties (QuickJS freezes the global object only after the
+      module is evaluated). So `records.ts` and `decimal.ts` take what they call when the library opens
+      the bundle, before module code runs: every static and constructor they use, file-wide
+      (`Object.freeze`, `hasOwn`, `defineProperty`, `entries`, `keys`, `Array.isArray`, `Number.*`,
+      `JSON.*`, `Reflect.get`, `BigInt`, `WeakMap`, `Map`, `Set`, `Proxy`, `String`, `Number`, `Error`,
+      `TypeError`, `RangeError`, the typed arrays); on the formula and record-class path also the
+      instance methods, uncurried (`WeakMap` get and set, `Map` get and set, `Set` add, `push`,
+      `indexOf`, `slice`, `RegExp` exec, `padStart`), with index loops instead of iterators, no array
+      destructuring or spread of the glue's data (both call `Array.prototype[Symbol.iterator]`, which a
+      module could replace to rename a field of a row class cached for every later formula: rev23c),
+      property descriptors without a prototype (`{ __proto__: null, get }`, so defining a getter reads
+      no `value` or `set` from `Object.prototype`), and own-key reads (`hasOwn`) of the formula trees and
+      field shapes instead of `in` or a missing optional field. A module that patches
+      `WeakMap.prototype.get`, `Object.hasOwn`, `Object.freeze`, `Array.prototype[Symbol.iterator]` or
+      the array iterator's `next` at its top level changes neither a formula's result nor the frozenness
+      of `__znS` (tested).
+      What stays open, plainly: until zn-runtime freezes the realm's intrinsics before module code is
+      evaluated (status Next, P1), a module can still forge its own formula results, and only its own
+      (each module runs in its own runtime per tenant, zn-runtime `pool.rs`). The residue: a value or accessor placed on
+      `Object.prototype` answers a read of a key an object does not own (the batch's `cols` and `valid`
+      objects, which leave out a column with no nulls, so a bitmap there turns a value into null); an
+      index setter on `Array.prototype` runs for every push into a fresh list and every `values[i] =` of
+      a result column (a setter made a total `999.00`); and `runtime.ts` captures nothing
+      (`definition()` reads through `Map.prototype.get`, `model()` calls `Object.freeze`), which only the
+      module's own `get` computes, checks and actions reach, never a formula. Capturing more cannot close
+      this (the engine itself writes through those setters), so the realm freeze is the answer, which
+      the build sandbox already does (`sealGlobals`); until it lands a logic author who means harm
+      changes only their own bundle's answers, which the one access path checks like any other write
+      (rule 10 and 19). Rejected: a scope analysis to allow a global name in an inner scope (a `var`
+      hoists out of a block, and the rule is simpler to state as "never"), and capturing every
+      prototype method the libraries touch outside the formula path (it buys nothing while the residue
+      above stays open).
     - Typed registry: `zn-types <folder>` writes `<folder>/.gen/models.d.ts` (ignored by git) from the
       built manifests, so `f.ref("contacts:contact", ...)` and paths through it are typed without
       importing another module's file. Hidden folders are never modules.
@@ -4537,7 +4661,12 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   `42704`, answered as `ZN-S328` too). **PgBouncer**: a pooler in transaction mode does not forward
   startup options per client, so the readback refuses it; with PgBouncer 1.21 or later set the five in
   its `connect_query` (beside the prepared-statement requirement above). `transaction_timeout=0` is
-  sent explicitly where it is off, so a role or database default cannot switch it on.
+  sent explicitly where it is off, so a role or database default cannot switch it on. **`jit=off`**
+  (2026-12-17, measured review MR-3) rides with them and is read back in the same statement (refused
+  as `ZN-S326` too): our statements are keyset pages, point probes and bounded writes, and on a
+  2-million-row tenant the planner's cost passed `jit_above_cost` and spent 0.7 to 0.9 s of a 3 s list
+  read compiling the plan; no statement of ours runs long enough to repay a compile. With PgBouncer
+  set it in `connect_query` beside the five.
   **Lanes** of the request pool (`DbConfig::requests`): 2 shared point readers, 4 leased range
   scanners, 4 leased writers. A read the root filter picks by id (`t0.id = $n`, `= ANY($n)`) is a point
   read on the readers, pipelined and prepared; every other read (searches, lists, counts, groups,
@@ -4885,6 +5014,16 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   branches, is kept as `znova-private` (its pull request refs cannot be deleted and still held an old work
   email address, so the public repository is a new repository with the same `main`, not the old one made
   public). Outside contributors need approval before any workflow runs on their pull request.
+  The rust job's Postgres (2026-12-17) is started in a step rather than as a service container: Docker Hub
+  refused GitHub's runners for over half an hour on 2026-12-16 (`toomanyrequests: too many failed login
+  attempts`), and a service pull has one registry and no retry, so every pull request failed before a line
+  ran. The image is pinned by digest, so its content is the same from any registry: the step tries Google's
+  Docker Hub mirror (`mirror.gcr.io`) first and Docker Hub second, three rounds with backoff and jitter, each
+  pull under a timeout. Rejected: Docker Hub credentials (an outside account and a secret for a public
+  repository's CI), a copy on ghcr.io (one more image to keep in step with the digest), and Postgres from
+  apt (a second way of installing it, unlike what developers run). `tools/check_repo.py` keeps every image
+  in compose files and workflows pinned by digest, one digest per image name, so CI tests the Postgres
+  developers run.
 - **Scheduled whole-system reviews, read-only and measured in turns** (owner, 2026-12-14). Agents building
   one feature at a time each see only their part, so problems between parts and slow drift from these rules
   go unseen. A review of the whole system runs at least every two weeks and after every 15 merged PRs. Read-only
@@ -4907,6 +5046,35 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   and restore are checked on a timer, not when someone remembers, because a gate that runs only on pull requests
   never sees a dependency that became vulnerable after it merged or a backup that stopped restoring. The list and
   the cadence are in CLAUDE.md "Routines"; the log is `docs/status.md` "Routines".
+- **Gates for rules 7 and 11** (CI-5, 2026-12-16). Rule 7 (all SQL from `zn-sql`) and rule 11 (no secrets in the
+  repository) had no gate. `tools/check_repo.py` `check_sql_text` reads every Rust string literal outside
+  `crates/zn-sql` and test code and refuses one that reads as a SQL statement; `tools/guard.sh` refuses
+  secret-shaped strings in every file in the index and in commit messages. Choices and reasons:
+  - **Shape, not keywords.** A leading keyword alone matches hundreds of messages and labels ("create",
+    "update the field", `DELETE /api/...`); a keyword followed by its statement's shape (`UPDATE x SET`,
+    `GRANT .. ON`) matched every SQL literal in the repository (663, all in `zn-sql` or test code) and no
+    message. Keywords match in any case, but prose shapes ("select one from the list", "grant {role} create
+    on {}") pass unless the text is upper case or carries a mark of code (`$1`, `;`, `=`, `::`, `*`; a
+    snake_case name is no mark, since messages name fields too). SQL put together at run time (`push_str`,
+    `+`, `format!` of parts) is caught piece by piece: an upper-case clause keyword followed by more text
+    (`" WHERE id = "`, `"ORDER BY a"`), while a bare keyword and an HTTP method with a path pass. A `.sql`
+    file outside zn-sql and test directories, and an `include_str!` or `include_bytes!` of one outside test
+    code, are refused too. Out of scope: lower-case pieces, SQL whose keyword comes from a variable, and an
+    included file under another extension or named through a constant; the gate catches the common slip, the
+    review the rest.
+  - **Test code is outside the rule**, as for the limits gate: tests, benches and examples drive the
+    database as its owner to set up and inspect, and none of it is shipped.
+  - **No allowlist.** There is nothing to allow: SQL outside `zn-sql` is always moved, and a false
+    positive refines `SQL_SHAPES`. A Postgres client crate outside `zn-sql` is refused by name
+    (`*postgres*`, sqlx, diesel, sea-orm, pq-sys, libpq) in every dependency table, dev included; deny.toml's
+    wrappers rule covers tokio-postgres and the crates built on it too, but only in CI, and not drivers
+    beside it (diesel's libpq) or the protocol crates alone.
+  - **Secrets: few patterns, high signal.** PEM private keys, GitHub, AWS key id, Slack, Anthropic and
+    OpenAI keys and URLs with an inline password, the forms that leak and that GitHub push protection and GitGuardian also
+    look for, caught before the push. Placeholders are named narrowly (a short list of fake passwords,
+    templates, the reserved example hosts and documentation address ranges), so a real host with any real
+    password fails. Hits print as file and line only, so the guard never copies a secret into a CI log,
+    and the self-test builds every trigger at run time, so this public repository never holds one.
 
 ## 10. Dependencies and supply chain
 
@@ -4977,7 +5145,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 
 | Concept | Use it when | In znova | Status |
 |---|---|---|---|
-| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b) |
+| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
 | Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
 | CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links | planned (client, files) |
 | Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs); to come: an index for every declared filter, sort and rule path, and an unindexed path as a `zn check` finding (rule 18) | partly |
