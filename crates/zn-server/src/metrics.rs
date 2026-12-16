@@ -658,7 +658,8 @@ const LOGIC_LOADS: Family = Family {
     name: "zn_logic_loads_total",
     help: "Module logic loads by kind (build: a tenant's runtime built on an engine thread; trial: \
            an install's trial load, one per module version; trial_shared: an install that reused \
-           a trial of the same bytecode, run or running).",
+           a trial of the same bytecode, run or running; expired: a load a caller stopped waiting \
+           for at its deadline).",
 };
 
 /// The module logic pool (`zn_logic::Runtime::stats`); nothing when no module has logic.
@@ -687,6 +688,7 @@ impl Source for Logic {
             ("build", p.builds),
             ("trial", p.trials),
             ("trial_shared", p.trials_shared),
+            ("expired", p.loads_expired),
         ] {
             out.counter(LOGIC_LOADS, &[("kind", kind)], n as f64);
         }

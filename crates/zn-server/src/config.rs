@@ -151,8 +151,8 @@ pub struct Config {
     /// (256, 1 to the thread queue of 1,024), the calls of one tenant waiting per engine thread
     /// (one more is `ZN-L610`); `ZN_LOGIC_DEADLINE_MS` (10,000, 1 to 3,600,000), the longest a
     /// call takes from submission to answer, queue included (then `ZN-L609`);
-    /// `ZN_LOGIC_LOAD_BACKOFF_MS` (30,000, 1 to 3,600,000), how long a module's failed load is
-    /// the answer before a call tries it again.
+    /// `ZN_LOGIC_LOAD_BACKOFF_MS` (30,000, 1 to 3,600,000), the cap of the window a module's
+    /// failed load is the answer for before a call tries it again (1 s, doubling per failure).
     pub logic: PoolConfig,
     /// `Idempotency-Key` (docs/decisions.md 3 "Request keys"): `ZN_IDEMPOTENCY_TTL_S` (86,400, 60
     /// to 604,800: how long a key replays), `ZN_IDEMPOTENCY_KEY_MAX` (128, 16 to 255 bytes),

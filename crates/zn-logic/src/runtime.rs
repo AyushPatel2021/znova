@@ -5,9 +5,10 @@
 //! module, from any tenant, installs that bytecode in the pool for every tenant: one trial load on
 //! the blocking pool, never on the async reactor, which calls into the module at the same time wait
 //! for instead of repeating (single flight, RT-3), each at most until its own deadline. A load that
-//! failed is answered from memory for [`PoolConfig::load_backoff`] before the next call tries
-//! again (only a bundle that does not load at all, `logic.load`, is remembered for good), so a
-//! module whose top level never ends costs one trial per window. Each tenant's runtime is then
+//! failed is answered from memory for a window that starts at 1 s and doubles with each failure
+//! in a row up to [`PoolConfig::load_backoff`] (only a bundle that does not load at all,
+//! `logic.load`, is remembered for good), so a host fault clears in about a second and a module
+//! whose top level never ends soon costs one trial per window. Each tenant's runtime is then
 //! built from the bytecode on its engine thread at the tenant's first call; no tenant's runtime is
 //! ever shared.
 //! Every error's frames are mapped back to the module's sources through `logic.files` before anyone
@@ -42,16 +43,29 @@ struct Bundle {
     /// Whether the bytecode is installed in the pool; once set, never cleared.
     installed: AtomicBool,
     /// One load at a time: calls that find the bundle not installed queue here, on the async side,
-    /// so none parks a blocking thread.
-    loading: tokio::sync::Mutex<()>,
+    /// so none parks a blocking thread. The trial itself holds the turn until it ends, also after
+    /// the call that started it stopped waiting.
+    loading: Arc<tokio::sync::Mutex<()>>,
     /// The last failed load, answered instead of a new trial until its window ends.
     failed: Mutex<Option<Failed>>,
 }
 
-/// A failed load and until when it is the answer (`None`: for good).
+/// A failed load, until when it is the answer (`None`: for good), and the window it was given.
 struct Failed {
     error: LogicError,
     until: Option<Instant>,
+    window: Duration,
+}
+
+/// The window of a load's first failure in a row; each failure after doubles it, up to the cap.
+const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+
+/// The window after a failure whose previous failure in a row got `previous` (`None`: the first),
+/// at most `cap` ([`PoolConfig::load_backoff`]).
+fn next_window(previous: Option<Duration>, cap: Duration) -> Duration {
+    previous
+        .map_or(FIRST_BACKOFF, |p| p.saturating_mul(2))
+        .min(cap)
 }
 
 impl Bundle {
@@ -64,9 +78,9 @@ impl Bundle {
             .map(|f| f.error.clone())
     }
 
-    /// Records a load's outcome: installed for good, or a failure answered for `backoff` (for good
-    /// when [`kept`]).
-    fn record(&self, outcome: &Result<(), LogicError>, backoff: Duration) {
+    /// Records a load's outcome: installed for good (the backoff starts over), or a failure
+    /// answered for the next window up to `cap` (for good when [`kept`]).
+    fn record(&self, outcome: &Result<(), LogicError>, cap: Duration) {
         let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
         match outcome {
             Ok(()) => {
@@ -74,13 +88,15 @@ impl Bundle {
                 self.installed.store(true, Ordering::Release);
             }
             Err(error) => {
+                let window = next_window(failed.as_ref().map(|f| f.window), cap);
                 let until = (!kept(error.code)).then(|| {
                     let now = Instant::now();
-                    now.checked_add(backoff).unwrap_or(now)
+                    now.checked_add(window).unwrap_or(now)
                 });
                 *failed = Some(Failed {
                     error: error.clone(),
                     until,
+                    window,
                 });
             }
         }
@@ -144,7 +160,7 @@ impl Runtime {
                     code,
                     map,
                     installed: AtomicBool::new(false),
-                    loading: tokio::sync::Mutex::new(()),
+                    loading: Arc::new(tokio::sync::Mutex::new(())),
                     failed: Mutex::new(None),
                 },
             );
@@ -198,6 +214,7 @@ impl Runtime {
             let loaded = tokio::time::timeout_at(deadline.into(), self.load(module, bundle))
                 .await
                 .unwrap_or_else(|_| {
+                    pool.load_expired();
                     Err(LogicError::new(
                         LogicCode::Expired,
                         "the module's load did not end before the call's deadline",
@@ -221,10 +238,11 @@ impl Runtime {
 
     /// Installs `module`'s bundle once: one load at a time, a failed load answered from memory
     /// inside its window, otherwise a trial on the blocking pool (it runs the bundle's top-level
-    /// code). The blocking task records the outcome itself, so a caller that stops waiting (its
-    /// deadline) loses nothing and the next caller never starts a second trial of it.
+    /// code). The blocking task holds the turn and records the outcome itself, so a caller that
+    /// stops waiting (its deadline) loses nothing, and the next caller waits for the turn on the
+    /// async side instead of starting another install.
     async fn load(self: &Arc<Self>, module: &str, bundle: &Bundle) -> Result<(), LogicError> {
-        let _turn = bundle.loading.lock().await;
+        let turn = Arc::clone(&bundle.loading).lock_owned().await;
         if bundle.installed.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -232,11 +250,12 @@ impl Runtime {
             return Err(error);
         }
         let (this, name) = (Arc::clone(self), module.to_owned());
-        tokio::task::spawn_blocking(move || this.install(&name))
-            .await
-            .map_err(|e| {
-                LogicError::new(LogicCode::Unavailable, format!("loading the module: {e}"))
-            })?
+        tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            this.install(&name)
+        })
+        .await
+        .map_err(|e| LogicError::new(LogicCode::Unavailable, format!("loading the module: {e}")))?
     }
 
     /// Installs `module`'s bytecode in the pool for every tenant and records the outcome. Blocking.
@@ -506,19 +525,6 @@ mod tests {
         }
     }
 
-    /// Waits until the pool's counters satisfy `done` (the blocking loads finished).
-    async fn settled(runtime: &Runtime, done: impl Fn(&PoolStats) -> bool) -> PoolStats {
-        let until = Instant::now() + Duration::from_secs(30);
-        loop {
-            let stats = runtime.stats().unwrap_or_default();
-            if done(&stats) {
-                return stats;
-            }
-            assert!(Instant::now() < until, "never settled: {stats:?}");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_first_call_waits_for_the_load_only_until_its_deadline() {
         // The trial spins for 2 s; each call gives up at its own 100 ms deadline.
@@ -529,10 +535,20 @@ mod tests {
             window,
         ));
         assert_eq!(code_of(&runtime, 1).await, Some(LogicCode::Expired));
-        // A second call meanwhile joins the running trial in the pool instead of starting one.
+        // A second call meanwhile waits for the trial's turn on the async side, no install of its own.
         assert_eq!(code_of(&runtime, 2).await, Some(LogicCode::Expired));
-        let stats = settled(&runtime, |s| s.trials_shared == 1).await;
-        assert_eq!(stats.trials, 1, "{stats:?}");
+        let sales = runtime.bundles.get("sales").expect("the sales bundle");
+        let until = Instant::now() + Duration::from_secs(30);
+        while sales.remembered().is_none() {
+            assert!(Instant::now() < until, "the trial never ended");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let stats = runtime.stats().unwrap_or_default();
+        assert_eq!(
+            (stats.trials, stats.trials_shared, stats.loads_expired),
+            (1, 0, 2),
+            "{stats:?}"
+        );
         // The trial ended past `load_cpu`; inside the window that is the answer, with no trial.
         assert_eq!(code_of(&runtime, 3).await, Some(LogicCode::Timeout));
         assert_eq!(runtime.stats().map(|s| s.trials), Some(1));
@@ -590,5 +606,64 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(code_of(&runtime, 1).await, Some(LogicCode::Memory));
         assert_eq!(runtime.stats().map(|s| s.trials), Some(2));
+    }
+
+    #[test]
+    fn the_window_starts_at_a_second_and_doubles_up_to_the_cap() {
+        let cap = Duration::from_secs(5);
+        let mut windows = Vec::new();
+        let mut previous = None;
+        for _ in 0..5 {
+            let window = next_window(previous, cap);
+            windows.push(window.as_secs());
+            previous = Some(window);
+        }
+        assert_eq!(windows, [1, 2, 4, 5, 5]);
+        // A cap under a second is the window from the first failure on.
+        let shortest = Duration::from_millis(1);
+        assert_eq!(next_window(None, shortest), shortest);
+        assert_eq!(next_window(Some(shortest), shortest), shortest);
+        let most = zn_runtime::MAX_LOAD_BACKOFF;
+        assert_eq!(next_window(Some(most), most), most);
+    }
+
+    #[tokio::test]
+    async fn failures_in_a_row_widen_the_window_and_a_load_starts_it_over() {
+        let runtime = sales();
+        let sales = runtime.bundles.get("sales").expect("the sales bundle");
+        let window = || {
+            let failed = sales.failed.lock().unwrap_or_else(PoisonError::into_inner);
+            failed.as_ref().map(|f| f.window.as_secs())
+        };
+        let cap = Duration::from_secs(4);
+        let timeout = Err(LogicError::new(LogicCode::Timeout, "x"));
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            sales.record(&timeout, cap);
+            seen.push(window());
+        }
+        assert_eq!(seen, [Some(1), Some(2), Some(4), Some(4)]);
+        assert!(sales.remembered().is_some(), "inside its window");
+        sales.record(&Ok(()), cap);
+        assert_eq!(window(), None, "a load clears the failures");
+        sales.record(&timeout, cap);
+        assert_eq!(window(), Some(1), "and the next failure starts at a second");
+        // A bundle that does not load is the answer for good, whatever the window.
+        sales.record(&Err(LogicError::new(LogicCode::Load, "x")), cap);
+        let kept = sales.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(kept.as_ref().is_some_and(|f| f.until.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_call_past_its_deadline_is_late_and_loads_nothing() {
+        let runtime = sales();
+        let late = within(Instant::now(), code_of(&runtime, 1)).await;
+        assert_eq!(late, Some(LogicCode::Late));
+        let stats = runtime.stats().unwrap_or_default();
+        assert_eq!(
+            (stats.trials, stats.builds, stats.late),
+            (0, 0, 1),
+            "{stats:?}"
+        );
     }
 }

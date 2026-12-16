@@ -8,7 +8,7 @@ use crate::error::LogicError;
 /// Calls waiting per thread by default.
 const QUEUE: usize = 1024;
 
-/// How long a module's failed load is answered from memory by default (`ZN_LOGIC_LOAD_BACKOFF_MS`).
+/// The default cap of a failed load's window (`ZN_LOGIC_LOAD_BACKOFF_MS`).
 pub const LOAD_BACKOFF: Duration = Duration::from_secs(30);
 
 /// The longest [`PoolConfig::load_backoff`] may be: one hour.
@@ -39,10 +39,11 @@ pub struct PoolConfig {
     /// The longest a call may take from its submission to its answer, its wait in the queue
     /// included, when the caller names no tighter deadline (`Pool::call`, `zn_logic::Runtime`).
     pub call_deadline: Duration,
-    /// How long `zn_logic::Runtime` answers a module's failed load (a trial past `load_cpu`, out of
-    /// memory, or the pool unable to take it) with that failure before it tries the load again (1 ms
-    /// to [`MAX_LOAD_BACKOFF`], [`LOAD_BACKOFF`] by default; `ZN_LOGIC_LOAD_BACKOFF_MS`), so a module
-    /// whose top level never ends costs one trial per window, not one per call.
+    /// The cap of the window `zn_logic::Runtime` answers a module's failed load (a trial past
+    /// `load_cpu`, out of memory, or the pool unable to take it) with before it tries the load again:
+    /// 1 s, doubling with each failure in a row up to this (1 ms to [`MAX_LOAD_BACKOFF`],
+    /// [`LOAD_BACKOFF`] by default; `ZN_LOGIC_LOAD_BACKOFF_MS`), so a module whose top level never
+    /// ends soon costs one trial per window, not one per call.
     pub load_backoff: Duration,
 }
 

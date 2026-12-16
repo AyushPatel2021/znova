@@ -139,6 +139,9 @@ pub struct PoolStats {
     /// Installs that ran no trial of their own: the same version and bytecode was already loaded,
     /// or another install's trial of it was running and its outcome was theirs.
     pub trials_shared: u64,
+    /// Loads a caller stopped waiting for at its deadline (`logic.expired`), counted by the caller
+    /// through [`Pool::load_expired`]: the wait is the caller's, the pool never sees it.
+    pub loads_expired: u64,
 }
 
 #[derive(Default)]
@@ -152,6 +155,7 @@ struct Counters {
     builds: AtomicU64,
     trials: AtomicU64,
     trials_shared: AtomicU64,
+    loads_expired: AtomicU64,
 }
 
 fn bump(counter: &AtomicU64) {
@@ -426,6 +430,7 @@ impl<E: LogicEngine> Pool<E> {
             builds: load(&c.builds),
             trials: load(&c.trials),
             trials_shared: load(&c.trials_shared),
+            loads_expired: load(&c.loads_expired),
         }
     }
 
@@ -434,6 +439,11 @@ impl<E: LogicEngine> Pool<E> {
         key.hash(&mut hasher);
         let threads = u64::try_from(self.senders.len().max(1)).unwrap_or(1);
         usize::try_from(hasher.finish() % threads).unwrap_or(0)
+    }
+
+    /// Counts a load whose caller stopped waiting for it at its deadline ([`PoolStats::loads_expired`]).
+    pub fn load_expired(&self) {
+        bump(&self.shared.counters.loads_expired);
     }
 }
 

@@ -357,7 +357,8 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_LOGIC_QUEUE_PER_TENANT 256,
                                                  ZN_LOGIC_DEADLINE_MS 10000,
                                                  ZN_LOGIC_LOAD_BACKOFF_MS 30000
-                                                 (1..3600000);
+                                                 (1..3600000; the cap of a failed
+                                                 load's window, 1 s doubling);
                                                  hosts, decisions 7.1 "Host lookups":
                                                  ZN_UNKNOWN_HOSTS_PER_MINUTE 60 (1..60000,
                                                  per client network; then 429 ZN-H428),
