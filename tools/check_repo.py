@@ -80,9 +80,10 @@ def read(path: str, cwd: Path) -> str | None:
 
 
 # A container image in a compose file or a workflow: an `image:` key, or a step's `*_IMAGE:` variable that a
-# `docker pull` reads (the rust job starts Postgres in a step, so it can retry and try a second registry). Each is
-# pinned by digest, and one image name carries one digest everywhere, so CI tests the Postgres developers run.
-IMAGE_LINE = re.compile(r"^\s*(?:image|[A-Z][A-Z0-9_]*_IMAGE):\s*[\"']?(?P<ref>[^\s\"'#]+)")
+# `docker pull` reads (the rust job starts Postgres in a step, so it can retry and try a second registry), also as
+# a list item (`- image:`) and quoted. Each is pinned by digest, and one image name (its tag cut after the last
+# `/`, so a registry's port stays) carries one digest everywhere, so CI tests the Postgres developers run.
+IMAGE_LINE = re.compile(r"^\s*(?:-\s+)?(?:image|[A-Z][A-Z0-9_]*_IMAGE):\s*[\"']?(?P<ref>[^\s\"'#]+)")
 
 
 def check_config(files: list[str], cwd: Path) -> list[str]:
@@ -258,7 +259,9 @@ def self_test() -> None:
                                         '\n[lints.clippy]\npedantic = { level = "warn", priority = -1 }\n'
                                         'undocumented_unsafe_blocks = "deny"\n',
         UNSAFE_FILE: "#![allow(unsafe_code)]\nfn f() { unsafe { g() } }\n",
-        ".github/workflows/ci.yml": "steps:\n  - uses: actions/checkout@" + "a" * 40 + "\n",
+        ".github/workflows/ci.yml": "steps:\n  - uses: actions/checkout@" + "a" * 40 + "\n    env:\n"
+                                    "      A_IMAGE: \"localhost:5000/x:1@sha256:cc\"\n"
+                                    "      B_IMAGE: 'localhost:5000/y:1@sha256:dd'\n",
         "crates/zn-egress/Cargo.toml": '[package]\nname = "zn-egress"\n\n[lints]\nworkspace = true\n',
         "crates/zn-egress/src/lib.rs": "use tokio::net::lookup_host;\nfn c() { TcpStream::connect(a); }\n",
         "crates/zn-a/src/serve.rs": "// TcpStream::connect in a comment\nfn s() { let l = TcpListener::bind(a); "
@@ -292,7 +295,8 @@ def self_test() -> None:
         "tools/zn-t/src/main.rs": "#![allow(\n    clippy::all,\n    unsafe_code,\n)]\nfn main() {}\n",
         ".github/workflows/ci.yml": "steps:\n  - uses: actions/checkout@v5\n    env:\n"
                                     "      PG_IMAGE: pgvector/pgvector:0.8.7-pg18\n"
-                                    "      DB_IMAGE: redis@sha256:aa\n      CACHE_IMAGE: redis:8@sha256:bb\n",
+                                    "      DB_IMAGE: redis@sha256:aa\n      CACHE_IMAGE: redis:8@sha256:bb\n"
+                                    "      Q_IMAGE: \"alpine:3\"\n  - image: busybox:1\n",
         "dev/compose.yaml": "services:\n  db:\n    image: postgres:18\n",
         "crates/zn-b/src/lib.rs": "",
         "crates/zn-b/Cargo.toml": '[package]\nname = "zn-b"\n',
@@ -356,7 +360,9 @@ def self_test() -> None:
         stage(bad)
         found = "\n".join(run(root, staged=False))
         for expected in ("global-min-publish-age", "exact version", "ZN-E999", "'rand'", "full commit SHA",
-                         "pinned by digest", "ci.yml:4: images must be pinned", "image redis is pinned to 2 digests", "crates/zn-b", "sneaky.rs:1: unsafe", "sneaky.rs:2: unsafe",
+                         "pinned by digest", "ci.yml:4: images must be pinned", "ci.yml:7: images must be pinned",
+                         "ci.yml:8: images must be pinned", "image redis is pinned to 2 digests", "crates/zn-b",
+                         "sneaky.rs:1: unsafe", "sneaky.rs:2: unsafe",
                          "sneaky.rs:5: unsafe", "sneaky.rs:10: unsafe", "sneaky.rs:14: unsafe",
                          "sneaky.rs:15: unsafe", "sneaky.rs:16: unsafe", "sneaky.rs:17: unsafe",
                          "sneaky.rs:18: unsafe",

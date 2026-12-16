@@ -118,7 +118,7 @@ jobs:
             done
             [ "$round" = 3 ] || sleep $((round * 15 + RANDOM % 10))
           done
-          [ -n "$pulled" ] || { echo "no registry served $ref"; exit 1; }
+          [ -n "$pulled" ] || { echo "neither mirror.gcr.io nor docker.io served $ref in 3 rounds"; exit 1; }
           echo "pulled $pulled"
           docker run -d --name zn-postgres -p 54318:5432 -e POSTGRES_USER=znova -e POSTGRES_DB=znova \
             -e POSTGRES_HOST_AUTH_METHOD=trust "$pulled"
