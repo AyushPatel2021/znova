@@ -299,4 +299,71 @@ mod tests {
         };
         assert_eq!(bad.catalog().err().map(|e| e.code()), Some("ZN-M079"));
     }
+
+    // ── Indexes for declared paths (SQL-5) ──
+
+    fn path_index(column: &str) -> PathIndex {
+        PathIndex {
+            model: ModelKey {
+                module: "demo".into(),
+                stable_id: 1,
+            },
+            column: ident(column),
+        }
+    }
+
+    #[test]
+    fn path_indexes_are_recorded_added_and_dropped() {
+        let old = State::default();
+        assert_eq!(old.path_indexes, None, "a state from before them");
+        assert_eq!(old.held_path_indexes().ok(), Some(BTreeSet::new()));
+        let json = old.to_json().map_err(|e| e.to_string());
+        assert_eq!(
+            json.as_ref().map(|j| j.get("path_indexes").is_none()),
+            Ok(true),
+            "not written while unknown, so the state reads as it did"
+        );
+        let none = old.next(&[], &Retired::default(), &[]);
+        assert_eq!(
+            none.path_indexes,
+            Some(vec![]),
+            "recorded from now on, even empty"
+        );
+        let add = [
+            CatalogChange::AddPathIndex(path_index("state")),
+            CatalogChange::AddPathIndex(path_index("rank")),
+            CatalogChange::AddPathIndex(path_index("state")),
+        ];
+        let added = none.next(&[], &Retired::default(), &add);
+        let held = added.held_path_indexes().map_err(|e| e.to_string());
+        assert_eq!(
+            held,
+            Ok([path_index("rank"), path_index("state")]
+                .into_iter()
+                .collect())
+        );
+        let drop = [CatalogChange::DropPathIndex(path_index("state"))];
+        let dropped = added.next(&[], &Retired::default(), &drop);
+        assert_eq!(
+            dropped.held_path_indexes().ok(),
+            Some([path_index("rank")].into_iter().collect())
+        );
+        let json = dropped.to_json().map_err(|e| e.to_string());
+        let back = json.and_then(|j| State::from_json(j).map_err(|e| e.to_string()));
+        assert_eq!(back, Ok(dropped));
+        let bad = State {
+            path_indexes: Some(vec![PathIndexName {
+                model: ModelId {
+                    module: "demo".into(),
+                    model: 1,
+                },
+                column: "Bad Name".into(),
+            }]),
+            ..State::default()
+        };
+        assert_eq!(
+            bad.held_path_indexes().err().map(|e| e.code()),
+            Some("ZN-M079")
+        );
+    }
 }

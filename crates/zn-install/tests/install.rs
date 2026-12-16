@@ -6,7 +6,8 @@
 mod common;
 
 use common::{Result, Shop, T1, T2, database, dec, insert, int, rows, run, txt};
-use zn_install::record;
+use zn_install::release::{ModelId, PathIndexName};
+use zn_install::{Module, record};
 use zn_sql::admin::Admin;
 use zn_sql::control::{Migrator, ReleasePhase};
 
@@ -178,5 +179,121 @@ async fn a_vanished_field_is_retired_and_keeps_its_values() -> Result {
     // A soft drop keeps the column, its values and its index until an approved purge.
     assert!(column_exists(&owner, "shop_item", "note").await?);
     assert!(exists(&owner, "shop_item__note__ix").await?);
+    Ok(())
+}
+
+// ── Indexes for declared paths (SQL-5) ──
+
+/// `people` and `shop` at `version`, its items sorted by `price` when `sorted` (a declared path no
+/// other index covers), loaded.
+fn shop_sorted(path: &common::ModulePath, version: Shop, sorted: bool) -> Result<Vec<Module>> {
+    let mut shop = common::shop(version);
+    if sorted {
+        shop["models"][0]["order"] = serde_json::json!([{"field": "price"}]);
+    }
+    path.write(&common::people(), None, Some(&common::empty_lock()))?;
+    path.write(
+        &shop,
+        Some(common::LOGIC),
+        Some(&common::shop_lock(version)),
+    )?;
+    path.load()
+}
+
+fn price_index() -> Vec<PathIndexName> {
+    vec![PathIndexName {
+        model: ModelId {
+            module: "shop".into(),
+            model: 1,
+        },
+        column: "price".into(),
+    }]
+}
+
+#[tokio::test]
+async fn a_declared_sort_gets_its_index_once_and_loses_it_when_it_goes() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let first = run(&executor, &shop_sorted(&path, Shop::V1, true)?).await?;
+    assert!(exists(&owner, "shop_item__price__px").await?);
+    assert_eq!(first.state.path_indexes, Some(price_index()));
+    // Another target that keeps the sort plans nothing for it.
+    let second = run(&executor, &shop_sorted(&path, Shop::V2, true)?).await?;
+    assert!(second.release.is_some());
+    assert!(
+        !second
+            .plan
+            .steps
+            .iter()
+            .any(|s| s.reason.starts_with("declared path")),
+        "{:?}",
+        second.plan.steps
+    );
+    assert_eq!(second.state.path_indexes, Some(price_index()));
+    // The sort goes: dropped by the contract, which runs when asked for.
+    let modules = shop_sorted(&path, Shop::V3, false)?;
+    let third = run(&executor, &modules).await?;
+    assert_eq!(third.state.path_indexes, Some(vec![]));
+    assert!(
+        exists(&owner, "shop_item__price__px").await?,
+        "until contract"
+    );
+    let options = zn_install::Options {
+        contract: true,
+        ..zn_install::Options::default()
+    };
+    executor.run(&modules, &[T1, T2], &options).await?;
+    assert!(!exists(&owner, "shop_item__price__px").await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_release_recorded_before_path_indexes_contracts_and_then_gets_them() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let modules = shop_sorted(&path, Shop::V1, true)?;
+    run(&executor, &modules).await?;
+    // Make release 1 look recorded by a planner without path indexes: its state has no
+    // `path_indexes`, its hash is that of a plan without them, and the index was never built.
+    let target: Vec<_> = modules.iter().map(|m| m.manifest.clone()).collect();
+    let before = zn_schema::plan(&zn_schema::PlanInput {
+        installed: &[],
+        catalog: &zn_engine::physical::Catalog::default(),
+        target: &target,
+        retired: &zn_install::source::retired(&modules),
+        app_role: &common::app_role()?,
+        path_indexes: None,
+    })?;
+    assert!(
+        !before
+            .steps
+            .iter()
+            .any(|s| s.reason.starts_with("declared path"))
+    );
+    let sha = zn_install::plan_sha256(&before);
+    owner_script(
+        &t,
+        &format!(
+            "DROP INDEX \"shop_item__price__px\"; UPDATE \"zn_schema_release\" SET \
+             \"state\" = \"state\" - 'path_indexes', \"plan_sha256\" = '{sha}' WHERE \"id\" = 1"
+        ),
+    )
+    .await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    assert!(!exists(&owner, "shop_item__price__px").await?);
+    let next = run(&executor, &shop_sorted(&path, Shop::V2, true)?).await?;
+    assert_eq!(
+        next.contracted,
+        Some(1),
+        "planned again without them, same hash"
+    );
+    assert!(exists(&owner, "shop_item__price__px").await?, "built now");
+    assert_eq!(next.state.path_indexes, Some(price_index()));
+    Ok(())
+}
+
+async fn owner_script(t: &zn_testkit::TestDb, sql: &str) -> Result {
+    Admin::connect(t.owner_url()).await?.script(sql).await?;
     Ok(())
 }

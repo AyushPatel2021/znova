@@ -238,13 +238,7 @@ pub(crate) async fn schema(
         out.older = true;
         return Ok(out);
     }
-    let plan = plan_for(
-        &state,
-        target,
-        retired,
-        app_role,
-        Some(&state.held_path_indexes()?),
-    )?;
+    let plan = plan_next(&state, target, retired, app_role)?;
     let sha = plan_sha256(&plan);
     if let Some((release, recorded, _)) = &r.expanding
         && *recorded != sha
@@ -288,16 +282,7 @@ pub(crate) async fn schema(
         && (changed || gate.contract)
         && gate.held.is_empty()
     {
-        // Planned as it was recorded: with path indexes only when the release recorded them.
-        let held = r.before.held_path_indexes()?;
-        let path_indexes = state.path_indexes.is_some().then_some(&held);
-        let previous = plan_for(
-            &r.before,
-            &state.target,
-            &state.retired(),
-            app_role,
-            path_indexes,
-        )?;
+        let previous = plan_recorded(&r.before, &state, app_role)?;
         if plan_sha256(&previous) != release.plan_sha256 {
             return Err(InstallError::Record(format!(
                 "the contract of release {} planned again differs from the plan it recorded",
@@ -340,6 +325,31 @@ fn empty_plan() -> Plan {
         warnings: vec![],
         disabled: vec![],
     }
+}
+
+/// The plan from `state` to `target`, with the path indexes the database holds.
+fn plan_next(
+    state: &State,
+    target: &[Manifest],
+    retired: &Retired,
+    app_role: &AppRole,
+) -> Result<Plan, InstallError> {
+    let held = state.held_path_indexes()?;
+    plan_for(state, target, retired, app_role, Some(&held))
+}
+
+/// The plan the release that recorded `state` made from `before`, planned again as it was recorded:
+/// with path indexes only when that release recorded them (docs/decisions.md section 5).
+fn plan_recorded(before: &State, state: &State, app_role: &AppRole) -> Result<Plan, InstallError> {
+    let held = before.held_path_indexes()?;
+    let path_indexes = state.path_indexes.is_some().then_some(&held);
+    plan_for(
+        before,
+        &state.target,
+        &state.retired(),
+        app_role,
+        path_indexes,
+    )
 }
 
 fn plan_for(
