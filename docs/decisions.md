@@ -4307,6 +4307,26 @@ owner and control passwords' SCRAM exchange and every row in clear text.
   client certificates (`sslcert`, `sslkey`) when a deployment needs them; a CI job against a Postgres
   with TLS turned on once the image config allows it.
 
+### 7.4 Post-quantum readiness (owner, 2026-12-16)
+
+A quantum computer large enough would break today's public-key algorithms (RSA, elliptic curves) used for
+key exchange and signatures; traffic recorded now could be decrypted later. Hashes and symmetric
+ciphers only need their key sizes, which we already use. Where znova stands and what it must keep:
+
+- **Key exchange we make:** every TLS connection znova opens (egress, Postgres) uses rustls with the
+  `prefer-post-quantum` feature (section 7.2, 7.3): the hybrid classic plus ML-KEM exchange is offered
+  first. Keep that feature on in every TLS client we add; a new TLS stack needs a decision that keeps it.
+- **Unaffected:** Argon2id password hashes, session tokens stored as SHA-256, the planned per-tenant
+  envelope encryption with AES-256 (section 7). Nothing to change.
+- **Incoming HTTPS:** znova serves plain HTTP behind whatever terminates TLS in a deployment. When that
+  front server is chosen (and in any deployment guide we write), it must offer the hybrid post-quantum
+  key exchange (X25519 with ML-KEM-768, which current browsers already send); a front without it is not
+  a supported setup.
+- **Signatures, when we add any:** znova signs nothing today (no signed tokens, packages or updates). Any
+  future signed format (module packages, update files, tokens, exports) names its algorithm in the
+  format and verifies by that name, so we can move to a post-quantum signature (ML-DSA) or a hybrid
+  without a migration. No algorithm is hard-coded as the only one.
+
 ## 8. Operations
 
 - Packaging: one glibc binary (x86_64, aarch64) with the client embedded; hardened minimal container base.
