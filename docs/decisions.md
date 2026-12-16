@@ -1976,10 +1976,19 @@ only wake a worker sooner.
   the cache folder is one warning per build (`ZN-M123`) and the modules are built. A cache folder (or
   its stamp folder) that is a link, owned by another user or writable by its group or others is not
   used at all (`ZN-M123`, every module built): another user could plant a stamp naming a build that
-  never happened; a stamp file like that is a miss. A stamp whose module folder is gone, or one that
-  does not start like a stamp, and a temporary file of `writeStamp`'s own name pattern over an hour
-  old, are removed by the next build that uses the cache, only in a stamp folder this code made (it
-  writes a `CACHEDIR.TAG` when it creates it, which backup tools also skip); any other file is kept,
+  never happened; a stamp file like that is a miss. Both folders are looked at again after `writeStamp`
+  makes them, and a stamp is opened with `O_NOFOLLOW | O_NONBLOCK` and checked on the open file, so a
+  folder or stamp swapped for a link after the first look is not used, and a FIFO never blocks a build
+  (#17 review). A stamp whose module folder is gone, or one that does not start like a stamp or is not a
+  regular file, and a temporary file of `writeStamp`'s own name pattern over an hour old, are removed by
+  the next build that uses the cache, only in a stamp folder this code writes stamps to (it writes a
+  `CACHEDIR.TAG`, which backup tools also skip, with a stamp whenever the tag is missing, never over a
+  file or through a link: a build stopped between making the folder and tagging it would otherwise
+  leave stamps never pruned); any other file is kept. The tag is opened like a stamp (`O_NOFOLLOW |
+  O_NONBLOCK`, a regular file on the open descriptor) and only its signature's bytes are read; a tag
+  that is a link, a FIFO, another kind of file or a file without the signature prunes nothing, with
+  one warning naming it (`ZN-M123`, rev23 review). A temporary stamp is created with `wx`, so a file
+  planted at its name is never written through,
   and pruning reads only the first 64 KB of a stamp, the start that names its folder. `zn-build --rebuild` builds every module and still writes the stamps; the library default
   (`buildMany` without `cache`) is no cache. Measured on the 2-processor VM at load 5 to 7 (builders
   compiling beside), medians of 7 interleaved runs from git archive copies: the five examples with no
@@ -2164,6 +2173,60 @@ only wake a worker sooner.
       that runs the per-record function over the batch (`records.ts`, row classes from the field shapes,
       no Proxy). The glue is typed by the module's own template and its dependencies' built manifests,
       so a module builds after the modules it depends on.
+    - The glue's names are the bundle's own (2026-12-16, after the #20 review): the model, lib and logic
+      files share one module scope with the glue and the SDK libraries it inlines, whose bindings start
+      with `__zn` (`__znS`, the shapes and formula trees; the holders `__znRecords`, `__znRuntime`,
+      `__znDecimal`; the test module's `__znH`, `__znFile0`, `__znLoad`, `__znCase`). So a module file
+      may name no identifier that starts with `__zn` (a binding, a use or a property name; `shadow.ts`
+      walk, ZN-M135), and `__znS` is frozen all the way down as it is made (`records.ts` `frozenJson`:
+      the glue holds the data as JSON text in a string literal, parsed with the captured `JSON.parse`, so
+      a `"__proto__"` key in it is an own key, never a prototype). A record class and a compiled formula
+      are kept per shape and per tree object, so a tree changed after compiling would have run stale;
+      neither guard alone is enough (a test file shares the scope and is not checked; module code could
+      reach the data through a path we did not foresee), so both hold. Test files keep the right to read
+      `__znS`: they run only under `zn test`. Rejected: renaming the bindings to something unguessable
+      (a secret name is no boundary), and wrapping the glue in its own function scope (the libraries'
+      holders and the exports would still share the module scope with module code).
+    - Module code cannot replace what the bundle's libraries call (2026-12-16, rev23 review of #23). The
+      same module scope resolves the libraries' global names (`WeakMap`, `Object`, `BigInt`, ...), and a
+      function declaration in a module file is hoisted above them. So a module file may not bind a name
+      the logic runtime has as a global, or assign one by name, at any depth (ZN-M136; the list is
+      `packages/sdk/src/runtime-globals.json`, which a zn-runtime conformance test holds equal to
+      `zn_runtime::GLOBALS`, itself proven equal to the engine's globals). An assignment through the
+      global object (`globalThis.TypeError = ...`, `Object.defineProperty(globalThis, ...)`,
+      `Reflect.set`) is not refused: a module's top level still runs before any formula and may replace
+      a global or patch the built-ins' properties (QuickJS freezes the global object only after the
+      module is evaluated). So `records.ts` and `decimal.ts` take what they call when the library opens
+      the bundle, before module code runs: every static and constructor they use, file-wide
+      (`Object.freeze`, `hasOwn`, `defineProperty`, `entries`, `keys`, `Array.isArray`, `Number.*`,
+      `JSON.*`, `Reflect.get`, `BigInt`, `WeakMap`, `Map`, `Set`, `Proxy`, `String`, `Number`, `Error`,
+      `TypeError`, `RangeError`, the typed arrays); on the formula and record-class path also the
+      instance methods, uncurried (`WeakMap` get and set, `Map` get and set, `Set` add, `push`,
+      `indexOf`, `slice`, `RegExp` exec, `padStart`), with index loops instead of iterators, no array
+      destructuring or spread of the glue's data (both call `Array.prototype[Symbol.iterator]`, which a
+      module could replace to rename a field of a row class cached for every later formula: rev23c),
+      property descriptors without a prototype (`{ __proto__: null, get }`, so defining a getter reads
+      no `value` or `set` from `Object.prototype`), and own-key reads (`hasOwn`) of the formula trees and
+      field shapes instead of `in` or a missing optional field. A module that patches
+      `WeakMap.prototype.get`, `Object.hasOwn`, `Object.freeze`, `Array.prototype[Symbol.iterator]` or
+      the array iterator's `next` at its top level changes neither a formula's result nor the frozenness
+      of `__znS` (tested).
+      What stays open, plainly: until zn-runtime freezes the realm's intrinsics before module code is
+      evaluated (status Next, P1), a module can still forge its own formula results, and only its own
+      (each module runs in its own runtime per tenant, zn-runtime `pool.rs`). The residue: a value or accessor placed on
+      `Object.prototype` answers a read of a key an object does not own (the batch's `cols` and `valid`
+      objects, which leave out a column with no nulls, so a bitmap there turns a value into null); an
+      index setter on `Array.prototype` runs for every push into a fresh list and every `values[i] =` of
+      a result column (a setter made a total `999.00`); and `runtime.ts` captures nothing
+      (`definition()` reads through `Map.prototype.get`, `model()` calls `Object.freeze`), which only the
+      module's own `get` computes, checks and actions reach, never a formula. Capturing more cannot close
+      this (the engine itself writes through those setters), so the realm freeze is the answer, which
+      the build sandbox already does (`sealGlobals`); until it lands a logic author who means harm
+      changes only their own bundle's answers, which the one access path checks like any other write
+      (rule 10 and 19). Rejected: a scope analysis to allow a global name in an inner scope (a `var`
+      hoists out of a block, and the rule is simpler to state as "never"), and capturing every
+      prototype method the libraries touch outside the formula path (it buys nothing while the residue
+      above stays open).
     - Typed registry: `zn-types <folder>` writes `<folder>/.gen/models.d.ts` (ignored by git) from the
       built manifests, so `f.ref("contacts:contact", ...)` and paths through it are typed without
       importing another module's file. Hidden folders are never modules.
@@ -4897,6 +4960,16 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   branches, is kept as `znova-private` (its pull request refs cannot be deleted and still held an old work
   email address, so the public repository is a new repository with the same `main`, not the old one made
   public). Outside contributors need approval before any workflow runs on their pull request.
+  The rust job's Postgres (2026-12-17) is started in a step rather than as a service container: Docker Hub
+  refused GitHub's runners for over half an hour on 2026-12-16 (`toomanyrequests: too many failed login
+  attempts`), and a service pull has one registry and no retry, so every pull request failed before a line
+  ran. The image is pinned by digest, so its content is the same from any registry: the step tries Google's
+  Docker Hub mirror (`mirror.gcr.io`) first and Docker Hub second, three rounds with backoff and jitter, each
+  pull under a timeout. Rejected: Docker Hub credentials (an outside account and a secret for a public
+  repository's CI), a copy on ghcr.io (one more image to keep in step with the digest), and Postgres from
+  apt (a second way of installing it, unlike what developers run). `tools/check_repo.py` keeps every image
+  in compose files and workflows pinned by digest, one digest per image name, so CI tests the Postgres
+  developers run.
 - **Scheduled whole-system reviews, read-only and measured in turns** (owner, 2026-12-14). Agents building
   one feature at a time each see only their part, so problems between parts and slow drift from these rules
   go unseen. A review of the whole system runs at least every two weeks and after every 15 merged PRs. Read-only
