@@ -245,7 +245,7 @@ fn halving_strictly_shrinks_a_page_to_one_row_in_at_most_log2_steps() {
 }
 
 #[test]
-fn only_a_compute_past_the_deadline_becomes_a_page_deadline_naming_its_rows() {
+fn only_a_compute_past_the_deadline_or_the_memory_limit_becomes_a_page_limit_naming_its_rows() {
     let registry = examples();
     let model = registry
         .models()
@@ -261,8 +261,8 @@ fn only_a_compute_past_the_deadline_becomes_a_page_deadline_naming_its_rows() {
         function: "f".into(),
         error: zn_runtime::LogicError::new(code, "x"),
     };
-    match past_deadline(logic(LogicCode::Timeout), model, &page, rows) {
-        InstallError::PageDeadline(p) => {
+    match past_limit(logic(LogicCode::Timeout), model, &page, rows) {
+        InstallError::PageLimit(p) => {
             assert_eq!(p.model, model.id);
             assert_eq!((p.module.as_str(), p.function.as_str()), ("m", "f"));
             assert_eq!(
@@ -274,24 +274,46 @@ fn only_a_compute_past_the_deadline_becomes_a_page_deadline_naming_its_rows() {
         }
         other => panic!("{other}"),
     }
-    for code in [LogicCode::Memory, LogicCode::Error, LogicCode::Expired] {
-        let kept = past_deadline(logic(code), model, &page, rows);
+    for code in [LogicCode::Error, LogicCode::Expired, LogicCode::Load] {
+        let kept = past_limit(logic(code), model, &page, rows);
         assert_eq!(kept.code(), "ZN-M081", "{code:?} stops the run as before");
     }
-    let other = past_deadline(InstallError::Record("x".into()), model, &page, rows);
+    // logic.memory halves like logic.timeout (decisions 5 "A page past the deadline").
+    match past_limit(logic(LogicCode::Memory), model, &page, rows) {
+        InstallError::PageLimit(p) => {
+            assert_eq!((p.rows, p.first, p.last), (3, 4, 12));
+            assert_eq!(p.error.code, LogicCode::Memory);
+        }
+        other => panic!("{other}"),
+    }
+    let memory_one = past_limit(logic(LogicCode::Memory), model, &one_row(), rows);
+    assert!(
+        crate::hold::holds(&memory_one),
+        "one row out of memory holds"
+    );
+    assert!(
+        memory_one.to_string().contains(
+            " row 7: the call runs out of the logic memory limit even on a page of one row"
+        ),
+        "{memory_one}"
+    );
+    let memory_three = past_limit(logic(LogicCode::Memory), model, &page, rows);
+    assert!(
+        memory_three.to_string().contains(
+            " ids 4 to 12: the call ran out of the logic memory limit on a page of 3 rows"
+        ),
+        "{memory_three}"
+    );
+    let other = past_limit(InstallError::Record("x".into()), model, &page, rows);
     assert_eq!(other.code(), "ZN-M079");
-    let one = Page {
-        ids: vec![7],
-        current: vec![vec![]],
-    };
-    let held = past_deadline(logic(LogicCode::Timeout), model, &one, rows);
+    let held = past_limit(logic(LogicCode::Timeout), model, &one_row(), rows);
     assert!(crate::hold::holds(&held), "one row past the deadline holds");
     assert!(
         held.to_string()
             .contains(" row 7: the call runs past the logic deadline even on a page of one row"),
         "{held}"
     );
-    let three = past_deadline(logic(LogicCode::Timeout), model, &page, rows);
+    let three = past_limit(logic(LogicCode::Timeout), model, &page, rows);
     assert!(!crate::hold::holds(&three));
     assert!(
         three
@@ -352,5 +374,13 @@ fn a_one_row_page_on_its_first_try_gets_one_more_before_the_hold() {
         }
         let most = if start == 1 { 2 } else { start.ilog2() + 1 };
         assert_eq!(tries, most, "{start}");
+    }
+}
+
+/// A page that read one row, id 7.
+fn one_row() -> Page {
+    Page {
+        ids: vec![7],
+        current: vec![vec![]],
     }
 }

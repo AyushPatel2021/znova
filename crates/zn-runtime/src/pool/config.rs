@@ -8,6 +8,12 @@ use crate::error::LogicError;
 /// Calls waiting per thread by default.
 const QUEUE: usize = 1024;
 
+/// The default cap of a failed load's window (`ZN_LOGIC_LOAD_BACKOFF_MS`).
+pub const LOAD_BACKOFF: Duration = Duration::from_secs(30);
+
+/// The longest [`PoolConfig::load_backoff`] may be: one hour.
+pub const MAX_LOAD_BACKOFF: Duration = Duration::from_secs(3600);
+
 /// Pool sizing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolConfig {
@@ -33,6 +39,12 @@ pub struct PoolConfig {
     /// The longest a call may take from its submission to its answer, its wait in the queue
     /// included, when the caller names no tighter deadline (`Pool::call`, `zn_logic::Runtime`).
     pub call_deadline: Duration,
+    /// The cap of the window `zn_logic::Runtime` answers a module's failed load (a trial past
+    /// `load_cpu`, out of memory, or the pool unable to take it) with before it tries the load again:
+    /// 1 s, doubling with each failure in a row up to this (1 ms to [`MAX_LOAD_BACKOFF`],
+    /// [`LOAD_BACKOFF`] by default; `ZN_LOGIC_LOAD_BACKOFF_MS`), so a module whose top level never
+    /// ends soon costs one trial per window, not one per call.
+    pub load_backoff: Duration,
 }
 
 impl Default for PoolConfig {
@@ -60,6 +72,9 @@ impl PoolConfig {
         }
         if self.call_deadline.is_zero() {
             return bad("call_deadline must be positive");
+        }
+        if self.load_backoff < Duration::from_millis(1) || self.load_backoff > MAX_LOAD_BACKOFF {
+            return bad("load_backoff must be between 1 ms and one hour");
         }
         if self.limits.cpu > self.limits.max_cpu {
             return bad("limits.cpu must not exceed limits.max_cpu");
@@ -96,6 +111,7 @@ impl PoolConfig {
             memory_budget,
             queue_per_tenant: QUEUE / 4,
             call_deadline: Duration::from_secs(10),
+            load_backoff: LOAD_BACKOFF,
         }
     }
 }
@@ -118,12 +134,17 @@ mod tests {
             };
             assert_eq!(at.validate(), Ok(()), "{queue_per_tenant}");
         }
+        assert_eq!(c.load_backoff, Duration::from_secs(30));
+        for load_backoff in [Duration::from_millis(1), MAX_LOAD_BACKOFF] {
+            let at = PoolConfig { load_backoff, ..c };
+            assert_eq!(at.validate(), Ok(()), "{load_backoff:?}");
+        }
     }
 
     #[test]
     fn every_bad_setting_is_named() {
         type Break = fn(&mut PoolConfig);
-        let cases: [(Break, &str); 12] = [
+        let cases: [(Break, &str); 14] = [
             (|c| c.threads = 0, "at least 1"),
             (|c| c.max_per_thread = 0, "at least 1"),
             (|c| c.queue = 0, "at least 1"),
@@ -148,6 +169,14 @@ mod tests {
                 "32 bits",
             ),
             (|c| c.call_deadline = Duration::ZERO, "call_deadline"),
+            (
+                |c| c.load_backoff = Duration::from_micros(999),
+                "load_backoff",
+            ),
+            (
+                |c| c.load_backoff = MAX_LOAD_BACKOFF + Duration::from_millis(1),
+                "load_backoff",
+            ),
         ];
         for (breaks, needle) in cases {
             let mut config = PoolConfig::default();

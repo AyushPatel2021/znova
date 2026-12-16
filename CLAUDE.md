@@ -355,7 +355,10 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  hash slots), ZN_AUTH_TOUCH_PERCENT 10;
                                                  logic, decisions 2.1:
                                                  ZN_LOGIC_QUEUE_PER_TENANT 256,
-                                                 ZN_LOGIC_DEADLINE_MS 10000;
+                                                 ZN_LOGIC_DEADLINE_MS 10000,
+                                                 ZN_LOGIC_LOAD_BACKOFF_MS 30000
+                                                 (1..3600000; the cap of a failed
+                                                 load's window, 1 s doubling);
                                                  hosts, decisions 7.1 "Host lookups":
                                                  ZN_UNKNOWN_HOSTS_PER_MINUTE 60 (1..60000,
                                                  per client network; then 429 ZN-H428),
@@ -373,7 +376,7 @@ python3 tools/bench.py check|update|measure      instructions and heap blocks pe
                                                  valgrind vs tools/bench-baselines.json (CI perf job;
                                                  valgrind is not needed locally)
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
-                                                 tenant create|token, serve (zn help;
+                                                 tenant create|token|release, serve (zn help;
                                                  docs/structure.md section 7)
 ```
 

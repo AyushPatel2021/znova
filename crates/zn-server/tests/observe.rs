@@ -590,6 +590,13 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
             s.state.runtime().stats().is_some(),
             "{text}"
         );
+        for kind in ["trial", "expired"] {
+            assert_eq!(
+                text.contains(&format!("zn_logic_loads_total{{kind=\"{kind}\"}}")),
+                s.state.runtime().stats().is_some(),
+                "{text}"
+            );
+        }
         // The refused scrapes took nothing from the scraper's budget of 2; above it in one
         // window (60 s, so no wall-clock bound): 429 with Retry-After.
         let second = send(&router, get(Some(format!("Bearer {token}")))?).await?;

@@ -81,6 +81,9 @@ pub enum DefaultExpr {
     Value(Literal),
     /// `now()`: the transaction's start time.
     Now,
+    /// `session_user`: the database role the connection logged in as, so a row records which
+    /// role wrote it without a statement more (an audit record). Stable within a session.
+    SessionUser,
 }
 
 /// A column with at most a constant default. The only kind an existing table can gain, so an
@@ -243,6 +246,13 @@ pub enum DdlOp {
     /// `CREATE INDEX CONCURRENTLY IF NOT EXISTS ... WHERE <filter>`: an [`Index`] over the rows the
     /// filter keeps, run and retried like [`DdlOp::CreateIndex`].
     CreatePartialIndex(PartialIndex),
+    /// `REVOKE UPDATE, DELETE ON table FROM app_role`: the application role keeps reading and
+    /// adding rows of a table created with [`CreateTable`]'s grants but can never change or remove
+    /// one (an append-only record such as an audit trail; CLAUDE.md rule 19). Idempotent.
+    AppendOnly {
+        table: Ident,
+        app_role: AppRole,
+    },
 }
 
 impl DdlOp {
@@ -289,7 +299,8 @@ impl DdlOp {
             | Self::DropIndex { .. }
             | Self::ValidateConstraint { .. }
             | Self::Comment { .. }
-            | Self::CreatePartialIndex(_) => Lock::ShareUpdateExclusive,
+            | Self::CreatePartialIndex(_)
+            | Self::AppendOnly { .. } => Lock::ShareUpdateExclusive,
             // A definer's policies lock each table it reads; an invoker creates only itself.
             Self::Function(f) if f.is_definer() => Lock::AccessExclusive,
             Self::Function(_) => Lock::NewObject,

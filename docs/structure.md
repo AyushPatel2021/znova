@@ -150,7 +150,7 @@ znova/
                                   statement, `Db::principal`, text in `render/principal.rs`,
                                   unit tests in `principal/tests.rs`; decisions 7.1)
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
-    zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`; the pool's caller deadline, abandoned-call skip and per-tenant queue share (`pool.rs` on `zn-fair`, scripted-engine tests in `pool/tests.rs`)
+    zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`; the pool's caller deadline, abandoned-call skip and per-tenant queue share (`pool.rs` on `zn-fair`, scripted-engine tests in `pool/tests.rs`); one trial load per module bytecode, shared by installs at the same time (`pool/flight.rs`)
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the
                                   round-trip budget tests, `fairness` (probes that assert their own
                                   admission while another tenant floods a shared resource; times
@@ -162,12 +162,14 @@ znova/
                                   `zn_module_data` table), recomputes and `zn_module` records; each of
                                   these transactions retried after a lost deadlock (`retrying.rs`); a
                                   tenant whose shipped data fails, or whose recompute page of one row
-                                  runs past the logic deadline (a bigger page is halved first,
-                                  `recompute.rs`), held in `zn_tenant_hold` (`hold.rs`);
-                                  each tenant's job schedule states written where they are born
-                                  (`tenant.rs`, `zn_sql::queue::schedule_state`); the recompute page
-                                  settings, rows, lock wait and compute deadline (`pages.rs`); the key of a run's target,
-                                  so tenants already up to date are skipped (`sync.rs`)
+                                  runs past the logic deadline or memory limit (a bigger page is
+                                  halved first, `recompute.rs`), held in `zn_tenant_hold`, and an
+                                  operator's audited release of a hold (`zn_tenant_hold_release`;
+                                  `hold.rs`); each tenant's job schedule states written where they
+                                  are born (`tenant.rs`, `zn_sql::queue::schedule_state`); the
+                                  recompute page settings, rows, lock wait and compute deadline
+                                  (`pages.rs`); the key of a run's target, so tenants already up to
+                                  date are skipped (`sync.rs`)
     zn-logic/                   ● module logic against stored records, shared by the server's write path
                                   and `zn-install`: batch loading (trusted, or cut to the caller's
                                   reads), values between the database, columns and logic JSON, the
@@ -489,7 +491,8 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
                                                 date too (after an older binary or a restore);
                                                 prints each tenant's recompute pages, longest
                                                 page and compute call, lock retries,
-                                                halvings (a page past the logic deadline) and
+                                                halvings (a page past the logic deadline or
+                                                memory limit) and
                                                 second tries (a page of one row),
                                                 each tenant held with its install error, and
                                                 how many tenants were already up to date
@@ -498,6 +501,14 @@ zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
                                                 and a sign-in token (installed release only)
 zn tenant token <host> --admin LOGIN --reset-password [--role R]
                                                 a new sign-in token; replaces the password
+zn tenant release <host> --reason TEXT          release the tenant's install hold (audited:
+                                                zn_tenant_hold_release); the tenant stays
+                                                refused until the next install run moves it,
+                                                which may then pass ZN-M091; ZN-M132 not held
+                                                or already released, ZN-M133 reason or $USER
+                                                empty or over 2000 characters, ZN-M134 a run
+                                                is under way (never waits) or zn migrate has
+                                                not applied install-0006-hold-release
 zn serve                                        the HTTP server (zn-server)
 zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document for a role set from
                                                 ZN_MODULE_PATH, as the route serves it (decisions
@@ -530,7 +541,14 @@ session (8 h idle, 7 days at most), so the output says to set the password first
 replaces a lost token the same way: it replaces the user's password and ends every session of
 theirs, so it needs `--reset-password` and logs a warning (user, tenant, `$USER`, machine; never the
 token); it checks only that the installed users are the ones on `ZN_MODULE_PATH`. Both refuse a
-held tenant (`ZN-H426`, its hold read from the database) through `zn_server::admission`.
+held tenant (`ZN-H426`, its hold read from the database) through `zn_server::admission`. `zn
+tenant release` (`tenant/release.rs`, decisions 5 "Releasing a hold") is the operator's way out of
+`ZN-M091` when only a new release fixes a held tenant: through the install executor it tries the
+migration lock once on `ZN_ADMIN_DATABASE_URL` and reads the ledger there (`ZN-M134` before `zn
+migrate` applied `install-0006-hold-release`), then, as the application role in one transaction of
+the tenant, writes the audit record (the hold's code, text and time, `--reason`, `$USER` on the
+machine, the database role, when; append-only for the application role) and marks its hold
+released; it needs no `ZN_MODULE_PATH` modules.
 
 `zn-build` is the SDK's compiler (`packages/sdk/src/cli/build.ts`, help text there); `zn build` calls
 it. Given several module folders (`pnpm build:modules` and `pnpm build:examples` pass them all), it
