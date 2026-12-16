@@ -1,0 +1,225 @@
+//! The fair share of requests in flight (CLAUDE.md rule 18; docs/decisions.md 8 "Listener limits"):
+//! the record routes of one tenant hold at most `ZN_IN_FLIGHT_PER_TENANT` of the process's request
+//! slots at once (`ZN_MAX_CONNECTIONS` in all), so one tenant's load never takes every slot from the
+//! others.
+//!
+//! A request takes its slot after the tenant layer resolved its tenant, the admission layer admitted
+//! it (a held tenant is refused as before and takes none) and the auth layer found its principal,
+//! and before its handler starts; it gives it back when the handler has answered (answers are written
+//! whole, never streamed from the handler). The slot is taken behind the auth layer on purpose: a
+//! client that is not signed in to a tenant cannot spend that tenant's share, so an outsider cannot
+//! shut a tenant's users out by holding its share; unsigned requests are bounded by the connection
+//! slots and the header read timeout instead. The sign-in routes are bounded by their own slots
+//! (`ZN_AUTH_HASH_PER_TENANT`) and allowances.
+//!
+//! Above its share a request answers `503 ZN-H441` with `Retry-After: 1` at once, never waiting,
+//! while other tenants are still admitted; `503 ZN-H442` when every slot is in use (only in-process
+//! callers can reach it: an HTTP/1.1 connection carries one request at a time and each holds a
+//! connection slot). Both are the usual JSON error answer. [`InFlight::stats`] reports the slots
+//! and the refusals per bound (`metrics::InFlightShares`, pool `requests_in_flight`).
+
+use std::time::Duration;
+
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use zn_fair::{Busy, Fair, FairError, FairStats, Share};
+use zn_sql::query::TenantId;
+
+use crate::error::{ApiError, code};
+use crate::state::AppState;
+
+/// How long a refused request is told to wait.
+const RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// The request slots: `total` in the process, `per_tenant` for one tenant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InFlightLimits {
+    pub total: u32,
+    pub per_tenant: u32,
+}
+
+impl InFlightLimits {
+    /// `total` slots, a tenant a quarter of them (at least 1): `ZN_IN_FLIGHT_PER_TENANT`'s default.
+    #[must_use]
+    pub fn quarter(total: u32) -> Self {
+        Self {
+            total,
+            per_tenant: (total / 4).max(1),
+        }
+    }
+}
+
+/// The request slots, shared by every request of the process. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct InFlight {
+    slots: Fair<TenantId>,
+}
+
+impl InFlight {
+    /// The slots of `limits`.
+    ///
+    /// # Errors
+    /// [`FairError`] for a `total` of 0 or a `per_tenant` of 0 or above `total`.
+    pub fn new(limits: InFlightLimits) -> Result<Self, FairError> {
+        Ok(Self {
+            slots: Fair::new(limits.total, limits.per_tenant)?,
+        })
+    }
+
+    /// A slot for a request of `tenant`, given back when dropped.
+    ///
+    /// # Errors
+    /// `503 ZN-H441` when the tenant holds its share, `503 ZN-H442` when every slot is in use; both
+    /// with `Retry-After: 1`.
+    pub fn admit(&self, tenant: TenantId) -> Result<Share<TenantId>, ApiError> {
+        self.slots.try_acquire(&tenant, 1).map_err(refused)
+    }
+
+    /// Slots in use, tenants holding some, and refusals per bound.
+    #[must_use]
+    pub fn stats(&self) -> FairStats {
+        self.slots.stats()
+    }
+}
+
+/// The answer for a refused slot.
+fn refused(busy: Busy) -> ApiError {
+    let mut e = match busy {
+        Busy::Key => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            code::TENANT_IN_FLIGHT,
+            "this site has as many requests in flight as it may; retry shortly",
+        ),
+        Busy::Total => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            code::ALL_IN_FLIGHT,
+            "the server has as many requests in flight as it may; retry shortly",
+        ),
+    }
+    .fix("retry after the time Retry-After gives");
+    e.retry_after = Some(RETRY_AFTER);
+    e
+}
+
+/// Middleware, behind the auth layer on the record routes: a slot of the request's tenant for the
+/// time its handler runs, or [`InFlight::admit`]'s refusal. Without slots set
+/// ([`AppState::set_in_flight`]; in-process tools, tests) or without a tenant it lets the request
+/// through.
+pub async fn layer(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let tenant = req.extensions().get::<TenantId>().copied();
+    let (Some(slots), Some(tenant)) = (state.in_flight(), tenant) else {
+        return next.run(req).await;
+    };
+    match slots.admit(tenant) {
+        Ok(slot) => {
+            let answer = next.run(req).await;
+            drop(slot);
+            answer
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::header::RETRY_AFTER as RETRY;
+
+    use super::*;
+
+    #[test]
+    fn a_quarter_of_the_slots_is_the_default_share() {
+        assert_eq!(
+            InFlightLimits::quarter(4096),
+            InFlightLimits {
+                total: 4096,
+                per_tenant: 1024
+            }
+        );
+        assert_eq!(InFlightLimits::quarter(3).per_tenant, 1, "at least one");
+        assert_eq!(InFlightLimits::quarter(1).per_tenant, 1);
+    }
+
+    #[test]
+    fn slots_must_fit() {
+        let zero = InFlight::new(InFlightLimits {
+            total: 0,
+            per_tenant: 0,
+        });
+        assert_eq!(zero.err(), Some(FairError::NoPermits));
+        let above = InFlight::new(InFlightLimits {
+            total: 2,
+            per_tenant: 3,
+        });
+        assert_eq!(
+            above.err(),
+            Some(FairError::PerKey {
+                per_key: 3,
+                total: 2
+            })
+        );
+    }
+
+    #[test]
+    fn a_tenant_at_its_share_is_refused_while_others_are_admitted() {
+        let slots = InFlight::new(InFlightLimits {
+            total: 3,
+            per_tenant: 2,
+        });
+        let Ok(slots) = slots else {
+            panic!("{slots:?}");
+        };
+        let (a, b, c) = (TenantId(1), TenantId(2), TenantId(3));
+        let first = slots.admit(a);
+        let second = slots.admit(a);
+        assert!(first.is_ok() && second.is_ok());
+        let third = slots.admit(a).err();
+        assert_eq!(
+            third.as_ref().map(|e| (e.status, e.code, e.retry_after)),
+            Some((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ZN-H441",
+                Some(Duration::from_secs(1))
+            ))
+        );
+        // Another tenant still gets the last slot; then every slot is in use.
+        let other = slots.admit(b);
+        assert!(other.is_ok());
+        let full = slots.admit(c).err();
+        assert_eq!(full.as_ref().map(|e| e.code), Some("ZN-H442"));
+        let s = slots.stats();
+        assert_eq!((s.in_use, s.keys, s.busy_key, s.busy_total), (3, 2, 1, 1));
+        // A slot given back is taken again by its tenant.
+        drop(first);
+        assert!(slots.admit(a).is_ok());
+        let s = slots.stats();
+        assert_eq!(
+            (s.in_use, s.busy_key),
+            (2, 1),
+            "the dropped admission gave its slot back"
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_the_usual_error_answer_with_retry_after() {
+        let answer = refused(Busy::Key).into_response();
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            answer
+                .headers()
+                .get(RETRY)
+                .map(axum::http::HeaderValue::as_bytes),
+            Some(&b"1"[..])
+        );
+        assert_eq!(
+            answer
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .map(axum::http::HeaderValue::as_bytes),
+            Some(&b"application/json"[..])
+        );
+        let total = refused(Busy::Total);
+        assert_eq!((total.code, total.status.as_u16()), ("ZN-H442", 503));
+    }
+}

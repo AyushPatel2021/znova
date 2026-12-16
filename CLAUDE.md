@@ -382,7 +382,15 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_TENANT_CACHE_UNKNOWN 10000
                                                  (1000..1000000),
                                                  ZN_TENANT_CACHE_WARM_MS 5000 (0..600000,
-                                                 0: no warm-up before the listener))
+                                                 0: no warm-up before the listener);
+                                                 listeners, decisions 8 "Listener limits":
+                                                 ZN_HEADER_READ_TIMEOUT_MS 10000 (100..600000),
+                                                 ZN_IDLE_TIMEOUT_MS 75000 (100..3600000; both
+                                                 listeners), ZN_MAX_CONNECTIONS 4096
+                                                 (1..1000000), ZN_METRICS_MAX_CONNECTIONS 16
+                                                 (1..1024), ZN_IN_FLIGHT_PER_TENANT (a quarter
+                                                 of ZN_MAX_CONNECTIONS; 1..ZN_MAX_CONNECTIONS;
+                                                 then 503 ZN-H441))
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
 python3 tools/formula_vectors.py                 regenerate spec/vectors/formula.json (--stdout: print)
 python3 tools/bench.py check|update|measure      instructions and heap blocks per bench iteration under

@@ -25,6 +25,10 @@ zn-jobs = { path = "../zn-jobs" }
 zn-obs = { path = "../zn-obs" }
 zn-fair = { path = "../zn-fair" }
 zn-egress = { path = "../zn-egress" }
+# The listeners' own accept loop (docs/decisions.md 8 "Listener limits"): hyper's HTTP/1 server
+# connection with a header read timeout, and hyper-util's tokio adapter. Server side only (rule 12).
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 
 [dev-dependencies]
 zn-schema = { path = "../zn-schema" }

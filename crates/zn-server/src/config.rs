@@ -191,6 +191,8 @@ pub struct Config {
     /// the hosts of active tenants into the host cache before the listener binds; the hosts read by
     /// then stay, the others are looked up on first use (docs/decisions.md 7.1 "Host lookups").
     pub tenant_cache_warm: Duration,
+    /// The listeners' connections and the request slots per tenant ([`Listeners`]).
+    pub listeners: Listeners,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -279,6 +281,7 @@ impl fmt::Debug for Config {
             .field("unknown_hosts", &self.unknown_hosts)
             .field("host_bounds", &self.host_bounds)
             .field("tenant_cache_warm", &self.tenant_cache_warm)
+            .field("listeners", &self.listeners)
             .finish()
     }
 }
@@ -424,6 +427,7 @@ impl Config {
             unknown_hosts: unknown_hosts(&get)?,
             host_bounds: host_bounds(&get)?,
             tenant_cache_warm: tenant_cache_warm(&get)?,
+            listeners: listeners(&get)?,
         })
     }
 
@@ -1164,6 +1168,102 @@ fn unknown_tokens(
         networks,
         live,
     })
+}
+
+/// The bounds of both listeners and the request slots (docs/decisions.md 8 "Listener limits"): protection
+/// settings, never caps on data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Listeners {
+    /// `ZN_HEADER_READ_TIMEOUT_MS` (10,000, 100 to 600,000): how long a request head may take to
+    /// arrive, from a connection's start or from the first byte of a kept-alive connection's next
+    /// head; then the connection is closed without an answer. Both listeners.
+    pub header_read: Duration,
+    /// `ZN_IDLE_TIMEOUT_MS` (75,000, 100 to 3,600,000): how long a kept-alive connection may wait
+    /// for its next request to begin. Both listeners; keep it above the idle timeout of a proxy in
+    /// front.
+    pub idle: Duration,
+    /// `ZN_MAX_CONNECTIONS` (4,096, 1 to 1,000,000): connections the API listener keeps open at
+    /// once; beyond them new ones wait in the listen backlog. Also the request slots in all (an
+    /// HTTP/1.1 connection carries one request at a time). Keep the open-file limit above it plus
+    /// the database connections.
+    pub connections: u32,
+    /// `ZN_METRICS_MAX_CONNECTIONS` (16, 1 to 1,024): connections the operator listener keeps open.
+    pub metrics_connections: u32,
+    /// `ZN_IN_FLIGHT_PER_TENANT` (a quarter of `ZN_MAX_CONNECTIONS`, at least 1; 1 to
+    /// `ZN_MAX_CONNECTIONS`): record requests of one tenant in flight at once; one more answers
+    /// `503 ZN-H441` (`crate::inflight`).
+    pub in_flight_per_tenant: u32,
+}
+
+impl Default for Listeners {
+    fn default() -> Self {
+        let api = crate::listener::Limits::api();
+        Self {
+            header_read: api.header_read,
+            idle: api.idle,
+            connections: api.connections,
+            metrics_connections: crate::listener::OPERATOR_CONNECTIONS,
+            in_flight_per_tenant: crate::inflight::InFlightLimits::quarter(api.connections)
+                .per_tenant,
+        }
+    }
+}
+
+impl Listeners {
+    /// The API listener's limits.
+    #[must_use]
+    pub fn api(&self) -> crate::listener::Limits {
+        crate::listener::Limits {
+            header_read: self.header_read,
+            idle: self.idle,
+            connections: self.connections,
+        }
+    }
+
+    /// The operator listener's limits.
+    #[must_use]
+    pub fn operator(&self) -> crate::listener::Limits {
+        crate::listener::Limits {
+            connections: self.metrics_connections,
+            ..self.api()
+        }
+    }
+
+    /// The request slots.
+    #[must_use]
+    pub fn in_flight(&self) -> crate::inflight::InFlightLimits {
+        crate::inflight::InFlightLimits {
+            total: self.connections,
+            per_tenant: self.in_flight_per_tenant,
+        }
+    }
+}
+
+/// `ZN_HEADER_READ_TIMEOUT_MS`, `ZN_IDLE_TIMEOUT_MS`, `ZN_MAX_CONNECTIONS`,
+/// `ZN_METRICS_MAX_CONNECTIONS` and `ZN_IN_FLIGHT_PER_TENANT` ([`Config::listeners`]).
+fn listeners(get: &impl Fn(&str) -> Option<String>) -> Result<Listeners, ConfigError> {
+    let d = Listeners::default();
+    let millis = |var: &'static str, default: Duration, max: u64| {
+        number(get, var, wide_ms(default), 100, max).map(Duration::from_millis)
+    };
+    let count = |var: &'static str, default: u32, min: u32, max: u32| {
+        number(get, var, u64::from(default), u64::from(min), u64::from(max))
+            .and_then(|n| u32::try_from(n).map_err(|_| err(var, "too large")))
+    };
+    let connections = count("ZN_MAX_CONNECTIONS", d.connections, 1, 1_000_000)?;
+    let share = crate::inflight::InFlightLimits::quarter(connections).per_tenant;
+    Ok(Listeners {
+        header_read: millis("ZN_HEADER_READ_TIMEOUT_MS", d.header_read, 600_000)?,
+        idle: millis("ZN_IDLE_TIMEOUT_MS", d.idle, MAX_TIMEOUT_MS)?,
+        connections,
+        metrics_connections: count("ZN_METRICS_MAX_CONNECTIONS", d.metrics_connections, 1, 1024)?,
+        in_flight_per_tenant: count("ZN_IN_FLIGHT_PER_TENANT", share, 1, connections)?,
+    })
+}
+
+/// `d` in whole milliseconds (the defaults are far below `u64::MAX` of them).
+fn wide_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -2364,5 +2464,109 @@ mod tests {
             let got = backoff(&[("ZN_LOGIC_LOAD_BACKOFF_MS", value)]);
             assert_eq!(got, Err("ZN_LOGIC_LOAD_BACKOFF_MS"), "{value}");
         }
+    }
+
+    #[test]
+    fn listener_settings_have_defaults_and_are_checked_at_their_limits() {
+        let l = |vars: &[(&'static str, &'static str)]| {
+            with(vars).map(|c| c.listeners).map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            l(&[]),
+            Ok(Listeners {
+                header_read: Duration::from_secs(10),
+                idle: Duration::from_secs(75),
+                connections: 4096,
+                metrics_connections: 16,
+                in_flight_per_tenant: 1024,
+            })
+        );
+        let at_low = l(&[
+            ("ZN_HEADER_READ_TIMEOUT_MS", "100"),
+            ("ZN_IDLE_TIMEOUT_MS", "100"),
+            ("ZN_MAX_CONNECTIONS", "1"),
+            ("ZN_METRICS_MAX_CONNECTIONS", "1"),
+        ]);
+        assert_eq!(
+            at_low,
+            Ok(Listeners {
+                header_read: Duration::from_millis(100),
+                idle: Duration::from_millis(100),
+                connections: 1,
+                metrics_connections: 1,
+                in_flight_per_tenant: 1,
+            })
+        );
+        let at_high = l(&[
+            ("ZN_HEADER_READ_TIMEOUT_MS", "600000"),
+            ("ZN_IDLE_TIMEOUT_MS", "3600000"),
+            ("ZN_MAX_CONNECTIONS", "1000000"),
+            ("ZN_METRICS_MAX_CONNECTIONS", "1024"),
+            ("ZN_IN_FLIGHT_PER_TENANT", "1000000"),
+        ]);
+        assert_eq!(
+            at_high,
+            Ok(Listeners {
+                header_read: Duration::from_mins(10),
+                idle: Duration::from_hours(1),
+                connections: 1_000_000,
+                metrics_connections: 1024,
+                in_flight_per_tenant: 1_000_000,
+            })
+        );
+        // The share follows the connections by default.
+        assert_eq!(
+            l(&[("ZN_MAX_CONNECTIONS", "10")]).map(|l| l.in_flight_per_tenant),
+            Ok(2)
+        );
+        for (var, bad, range) in [
+            ("ZN_HEADER_READ_TIMEOUT_MS", "99", "100 to 600000"),
+            ("ZN_HEADER_READ_TIMEOUT_MS", "600001", "100 to 600000"),
+            ("ZN_IDLE_TIMEOUT_MS", "99", "100 to 3600000"),
+            ("ZN_IDLE_TIMEOUT_MS", "3600001", "100 to 3600000"),
+            ("ZN_MAX_CONNECTIONS", "0", "1 to 1000000"),
+            ("ZN_MAX_CONNECTIONS", "1000001", "1 to 1000000"),
+            ("ZN_METRICS_MAX_CONNECTIONS", "0", "1 to 1024"),
+            ("ZN_METRICS_MAX_CONNECTIONS", "1025", "1 to 1024"),
+            ("ZN_IN_FLIGHT_PER_TENANT", "0", "1 to 4096"),
+            ("ZN_IN_FLIGHT_PER_TENANT", "4097", "1 to 4096"),
+            ("ZN_IN_FLIGHT_PER_TENANT", "x", "1 to 4096"),
+        ] {
+            assert_eq!(
+                l(&[(var, bad)]),
+                Err(format!(
+                    "ZN-H430: {var}: expected a whole number from {range}"
+                )),
+                "{var}={bad}"
+            );
+        }
+        // A share above the connections is refused against them.
+        assert_eq!(
+            l(&[
+                ("ZN_MAX_CONNECTIONS", "8"),
+                ("ZN_IN_FLIGHT_PER_TENANT", "9")
+            ]),
+            Err("ZN-H430: ZN_IN_FLIGHT_PER_TENANT: expected a whole number from 1 to 8".to_owned())
+        );
+        // What the listeners and the slots are built from.
+        let Ok(c) = with(&[
+            ("ZN_MAX_CONNECTIONS", "8"),
+            ("ZN_METRICS_MAX_CONNECTIONS", "3"),
+            ("ZN_IN_FLIGHT_PER_TENANT", "5"),
+        ]) else {
+            panic!("the settings are valid");
+        };
+        assert_eq!(c.listeners.api().connections, 8);
+        assert_eq!(c.listeners.operator().connections, 3);
+        assert_eq!(c.listeners.operator().header_read, c.listeners.header_read);
+        assert_eq!(c.listeners.operator().idle, c.listeners.idle);
+        assert_eq!(
+            c.listeners.in_flight(),
+            crate::inflight::InFlightLimits {
+                total: 8,
+                per_tenant: 5
+            }
+        );
+        assert!(format!("{c:?}").contains("in_flight_per_tenant: 5"));
     }
 }

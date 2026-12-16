@@ -82,7 +82,11 @@ znova/
                                   at a time) and every `stats()` read at scrape; `logging` also
                                   `start` (JSON or text through the log queue) and `request`; benches
                                   `line` (the request line) and `layer` (observation around a stub
-                                  router) for `tools/bench.py`
+                                  router) for `tools/bench.py`; `listener`: both listeners' accept
+                                  loop on hyper's HTTP/1 server connection (connection slots, the
+                                  head and idle timeouts, shutdown; decisions 8 "Listener limits");
+                                  `inflight`: the record requests in flight per tenant behind the
+                                  auth layer (`503 ZN-H441`); `tests/listener.rs`
     zn-cli/                     ● `zn`: new, build, check, test, plan, migrate, tenant, serve (planned:
                                   docs, import, mcp; migration tests in `zn test`)
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities,

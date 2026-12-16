@@ -74,6 +74,10 @@ pub mod code {
     pub const KEY_IN_FLIGHT: &str = "ZN-H472";
     /// `422`: the answer is larger than a key keeps; nothing was saved.
     pub const KEY_ANSWER_TOO_LARGE: &str = "ZN-H473";
+    /// `503` with `Retry-After`: the tenant holds its share of the request slots (`inflight.rs`).
+    pub const TENANT_IN_FLIGHT: &str = "ZN-H441";
+    /// `503` with `Retry-After`: every request slot of the process is in use (`inflight.rs`).
+    pub const ALL_IN_FLIGHT: &str = "ZN-H442";
 }
 
 impl ApiError {
