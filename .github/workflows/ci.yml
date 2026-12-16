@@ -282,7 +282,7 @@ jobs:
     name: instruction and allocation gates
     # Rule 20 (docs/decisions.md section 8 "Observability"): every bench binary under valgrind, its
     # instructions and heap blocks per iteration compared with tools/bench-baselines.json (above by 2 %
-    # or below by 5 % fails; blocks exact). Valgrind comes from the pinned runner image's packages.
+    # or below by 5 % fails; blocks exact). Valgrind comes from Ubuntu's archive on the pinned runner image.
     needs: [changes, repo]
     # Fails safe: a failed or cancelled `changes` leaves the output empty and everything runs.
     if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
@@ -314,12 +314,15 @@ jobs:
           restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-perf-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
       - name: valgrind (Ubuntu package, a CI tool never linked or shipped)
         # Valgrind comes from Ubuntu's own archive, so the update reads only Ubuntu's sources: the hosted
-        # image also lists a third-party apt source whose index stopped verifying (403, 2026-12-16), and
-        # one failing source fails the whole update.
+        # image also lists a third-party apt source whose index stopped verifying, and one failing source
+        # fails the whole update. A list file naming that host is removed whole (any other host in it
+        # goes too, harmless on a throwaway runner); a line in sources.list itself is cut. Remove this
+        # once the image drops that source.
         run: |
           # grep exits 1 when nothing matches; the step shell runs with -e and pipefail, so test the list instead.
           stale=$(grep -l -r --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d || true)
           if [ -n "$stale" ]; then echo "dropping: $stale"; echo "$stale" | xargs sudo rm -f; fi
+          if [ -f /etc/apt/sources.list ]; then sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list; fi
           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends valgrind
       - run: python3 tools/bench.py --self-test
       - run: cargo fetch --locked
