@@ -1871,10 +1871,15 @@ only wake a worker sooner.
   the cache folder is one warning per build (`ZN-M123`) and the modules are built. A cache folder (or
   its stamp folder) that is a link, owned by another user or writable by its group or others is not
   used at all (`ZN-M123`, every module built): another user could plant a stamp naming a build that
-  never happened; a stamp file like that is a miss. A stamp whose module folder is gone, or one that
-  does not start like a stamp, and a temporary file of `writeStamp`'s own name pattern over an hour
-  old, are removed by the next build that uses the cache, only in a stamp folder this code made (it
-  writes a `CACHEDIR.TAG` when it creates it, which backup tools also skip); any other file is kept,
+  never happened; a stamp file like that is a miss. Both folders are looked at again after `writeStamp`
+  makes them, and a stamp is opened with `O_NOFOLLOW | O_NONBLOCK` and checked on the open file, so a
+  folder or stamp swapped for a link after the first look is not used, and a FIFO never blocks a build
+  (#17 review). A stamp whose module folder is gone, or one that does not start like a stamp or is not a
+  regular file, and a temporary file of `writeStamp`'s own name pattern over an hour old, are removed by
+  the next build that uses the cache, only in a stamp folder this code writes stamps to (it writes a
+  `CACHEDIR.TAG`, which backup tools also skip, with a stamp whenever the tag is missing, never over a
+  file or through a link: a build stopped between making the folder and tagging it would otherwise
+  leave stamps never pruned); any other file is kept,
   and pruning reads only the first 64 KB of a stamp, the start that names its folder. `zn-build --rebuild` builds every module and still writes the stamps; the library default
   (`buildMany` without `cache`) is no cache. Measured on the 2-processor VM at load 5 to 7 (builders
   compiling beside), medians of 7 interleaved runs from git archive copies: the five examples with no

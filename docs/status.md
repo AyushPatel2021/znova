@@ -230,6 +230,13 @@ Order of work:
     sum 31.5 to 28.3 ms, a nested formula 62.4 to 26.2 ms (`packages/sdk/test/formula.bench.ts`). Checked
     against an oracle copy of the old text library (`packages/sdk/test/fixtures/decimal-text-oracle.ts`). Not
     measured in QuickJS yet: item 16.
+    **Glue guard (found in the #20 review): PR open** (branch `fix/sdk-glue-guard`; decisions 4 "The glue's names
+    are the bundle's own"): module files may name nothing starting with `__zn` (`ZN-M135`, the syntax-tree walk of
+    `shadow-parse.ts`), and the glue's `__znS` is frozen all the way down as it is made (`records.ts` `frozen`,
+    with `Object.freeze` captured before module code runs); bundles rebuilt. The same PR takes the #17 review's
+    build cache nits: the stamp folder is tagged whenever its `CACHEDIR.TAG` is missing (`wx`), both cache
+    folders are looked at again after `mkdir`, stamps are opened with `O_NOFOLLOW | O_NONBLOCK` and checked on
+    the open file (pruning too, so a FIFO never blocks a build), and a missing `spec/` is a clear error.
 13. **Design notes the owner reads before anything is built:** D1 native column-wise decimal functions for the
     sandbox (decide after T1 shows what authors still write as `get`), still open; D2 built-in Rust features for
     heavy set-based work such as stock reservation, waiting for the Inventory app. D3 and D4 are decided (owner,
