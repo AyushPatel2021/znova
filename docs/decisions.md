@@ -4899,6 +4899,16 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   branches, is kept as `znova-private` (its pull request refs cannot be deleted and still held an old work
   email address, so the public repository is a new repository with the same `main`, not the old one made
   public). Outside contributors need approval before any workflow runs on their pull request.
+  The rust job's Postgres (2026-12-17) is started in a step rather than as a service container: Docker Hub
+  refused GitHub's runners for over half an hour on 2026-12-16 (`toomanyrequests: too many failed login
+  attempts`), and a service pull has one registry and no retry, so every pull request failed before a line
+  ran. The image is pinned by digest, so its content is the same from any registry: the step tries Google's
+  Docker Hub mirror (`mirror.gcr.io`) first and Docker Hub second, three rounds with backoff and jitter, each
+  pull under a timeout. Rejected: Docker Hub credentials (an outside account and a secret for a public
+  repository's CI), a copy on ghcr.io (one more image to keep in step with the digest), and Postgres from
+  apt (a second way of installing it, unlike what developers run). `tools/check_repo.py` keeps every image
+  in compose files and workflows pinned by digest, one digest per image name, so CI tests the Postgres
+  developers run.
 - **Scheduled whole-system reviews, read-only and measured in turns** (owner, 2026-12-14). Agents building
   one feature at a time each see only their part, so problems between parts and slow drift from these rules
   go unseen. A review of the whole system runs at least every two weeks and after every 15 merged PRs. Read-only
