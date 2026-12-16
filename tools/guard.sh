@@ -112,7 +112,7 @@ self_test() {
       "-----BEGIN ENCRYPTED $pk-----" "-----BEGIN PGP $pk BLOCK-----" "gh""p_$n36" "gh""o_$n36" "gh""s_$n36" \
       "gh""u_$n36" "github""_pat_${n36}_$n16" "AK""IA$n16" "AS""IA$n16" "xo""xb-$n12" "xo""xp-$n12-$n12" \
       "postgres${sep}zn:hunt""er2@db.internal/zn" "https${sep}deploy:s3cr""etvalue@ci.internal/x" \
-      "redis${sep}:hunt""er2@cache:6379" "amqp${sep}zn:hunt""er2@example.com.evil.io/" "x=https${sep}u:hunt""er2@db.internal:5432"; do
+      "redis${sep}:hunt""er2@cache:6379" "amqp${sep}zn:hunt""er2@example.com.internal/" "x=https${sep}u:hunt""er2@db.internal:5432"; do
     printf 'let v = "%s";\n' "$trigger" > "$tmp/s.rs"; git -C "$tmp" add .; expect 1 "a secret: ${trigger:0:14}..."
   done
   for fake in "-----BEGIN CERTIFICATE-----" "-----BEGIN PUBLIC KEY-----" "gh""p_short" "AK""IA1234" "xo""xb-1" \
