@@ -4,17 +4,19 @@
 
 mod login;
 
+use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use zn_sql::Db;
 use zn_sql::principal::{PrincipalRead, Start};
 use zn_sql::query::TenantId;
 
-use crate::cache::{Bounds, Cache, CacheStats, Flight, Look, Ran, Signed};
+use crate::cache::{Bounds, Cache, CacheStats, Flight, Kind, Look, MarkBounds, Ran, Signed};
 use crate::config::AuthConfig;
 use crate::error::{AuthError, LoginRule};
 use crate::limiter::Limiter;
+use crate::lookups::{LookupStats, Lookups};
 use crate::password::{self, Hasher};
 use crate::schema::{LOGIN_MAX_CHARS, Names};
 use crate::store::{self, Throttle};
@@ -94,6 +96,17 @@ struct Inner<S: PrincipalSource> {
     config: AuthConfig,
     /// Principals per session ([`crate::cache`]).
     cache: Cache<S::Grants>,
+    /// The allowance of lookups that find no session, per client network ([`crate::lookups`]).
+    lookups: Lookups,
+}
+
+/// Whose allowance a session lookup spends when it finds no session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Count {
+    /// Nobody's: an in-process caller, or a path another limit already bounds (sign-in).
+    Inside,
+    /// The client network of an HTTP request.
+    Client(IpAddr),
 }
 
 impl<S: PrincipalSource> Auth<S> {
@@ -122,7 +135,18 @@ impl<S: PrincipalSource> Auth<S> {
             bytes: config.principal_cache_bytes,
             tenant_bytes: config.principal_cache_tenant_bytes,
             tenant_capacity: config.principal_cache_tenant_capacity,
+            unknown: MarkBounds {
+                ttl: time::span(config.unknown_cache_ttl),
+                capacity: config.unknown_cache_capacity(),
+                tenant_capacity: config.unknown_cache_tenant_capacity,
+            },
+            live: MarkBounds {
+                ttl: time::span(config.live_cache_ttl),
+                capacity: config.live_cache_capacity(),
+                tenant_capacity: config.live_cache_tenant_capacity,
+            },
         });
+        let lookups = Lookups::new(config.unknown_per_network, config.unknown_networks);
         Ok(Self {
             inner: Arc::new(Inner {
                 db,
@@ -132,6 +156,7 @@ impl<S: PrincipalSource> Auth<S> {
                 names,
                 config,
                 cache,
+                lookups,
             }),
         })
     }
@@ -221,30 +246,7 @@ impl<S: PrincipalSource> Auth<S> {
         token: &str,
         at: SystemTime,
     ) -> Result<Signed<S::Grants>, AuthError> {
-        let i = &*self.inner;
-        let now = time::micros(at);
-        let sha = token::presented(token).ok_or(AuthError::NotSignedIn)?;
-        let touch_every = time::span(i.config.touch_every());
-        let (due, joined) = match i.cache.look(tenant, &sha, now, touch_every) {
-            Look::Hit(signed) => return Ok(signed),
-            Look::Refresh { due, flight } => (due, flight),
-        };
-        let Some(flight) = joined.flight() else {
-            return Err(AuthError::Corrupt("a principal refresh without its flight"));
-        };
-        let mut ran = false;
-        let outcome = flight
-            .get_or_init(|| {
-                ran = true;
-                self.refresh(tenant, &sha, now, due, flight)
-            })
-            .await
-            .clone();
-        if !ran {
-            i.cache.count(Ran::Shared);
-        }
-        drop(joined);
-        outcome
+        self.resolve(tenant, token, at, Count::Inside).await
     }
 
     /// Ends the session of `token`; `false` when there was none (already ended, or garbage).
@@ -252,29 +254,8 @@ impl<S: PrincipalSource> Auth<S> {
     /// # Errors
     /// `ZN-A512`, `ZN-A514`.
     pub async fn logout(&self, tenant: TenantId, token: &str) -> Result<bool, AuthError> {
-        let i = &*self.inner;
-        let Some(sha) = token::presented(token) else {
-            return Ok(false);
-        };
-        let now = time::micros(SystemTime::now());
-        // First, so a database error below cannot leave the session served from memory. Only its
-        // own key: the route needs no session, so a token nobody holds must not move the generation
-        // (docs/decisions.md 7.1 "Principal cache").
-        i.cache.drop_token(tenant, &sha);
-        let ended = match store::session_by_token(&i.db, &i.names, tenant, &sha, now).await {
-            Ok(Some(session)) => {
-                store::end_session(&i.db, &i.names, tenant, session.id, &sha).await
-            }
-            Ok(None) => Ok(false),
-            Err(e) => Err(e),
-        };
-        match ended {
-            // A session ended, or may have: a request that read it meanwhile cannot store it back.
-            Ok(true) | Err(_) => i.cache.forget_token(tenant, &sha, now),
-            // Nothing ended here: unknown, expired, or ended by someone else, who forgot it.
-            Ok(false) => i.cache.drop_token(tenant, &sha),
-        }
-        ended
+        self.end(tenant, token, Count::Inside, SystemTime::now())
+            .await
     }
 
     /// Sets `user`'s login and password, creating the credential if needed. Changing it ends every
@@ -398,7 +379,9 @@ impl<S: PrincipalSource> Auth<S> {
     ) -> Result<Signed<S::Grants>, AuthError> {
         let i = &*self.inner;
         let Some((mut session, principal)) = self.load_session(tenant, sha, now).await? else {
+            // Dropped whether or not the refusal is remembered (it may be off, full or stale).
             i.cache.drop_token(tenant, sha);
+            i.cache.put_unknown(tenant, sha, generation, now);
             return Err(AuthError::NotSignedIn);
         };
         if now.saturating_sub(session.last_seen) >= time::span(i.config.touch_every()) {
@@ -410,6 +393,7 @@ impl<S: PrincipalSource> Auth<S> {
             session.last_seen = now;
             session.expires_at = expires;
         }
+        i.cache.put_live(tenant, sha, session.user, generation, now);
         let grants = i.source.grants(&principal);
         let signed = Signed::new(principal, grants);
         i.cache
@@ -449,6 +433,224 @@ impl<S: PrincipalSource> Auth<S> {
         };
         let principal = i.source.finish(&i.db, tenant, session.user, user).await?;
         Ok(checked(principal, tenant, session.user)?.map(|p| (session, p)))
+    }
+
+    // ── Unknown tokens: a short memory of refusals, an allowance per network (SEC-2) ──
+
+    /// [`Auth::signed`] for an HTTP request from `client`: a lookup that is not answered from
+    /// memory, of a token not found live lately, takes one of the client network's allowance and
+    /// keeps it only when it finds no session (`crate::lookups`).
+    ///
+    /// # Errors
+    /// As [`Auth::authenticate`]; `ZN-A533` when the network's allowance is spent (nothing sent).
+    pub async fn signed_from(
+        &self,
+        tenant: TenantId,
+        token: &str,
+        client: IpAddr,
+    ) -> Result<Signed<S::Grants>, AuthError> {
+        self.signed_from_at(tenant, token, client, SystemTime::now())
+            .await
+    }
+
+    /// [`Auth::signed_from`] at a given time (tests, replays).
+    ///
+    /// # Errors
+    /// As [`Auth::signed_from`].
+    pub async fn signed_from_at(
+        &self,
+        tenant: TenantId,
+        token: &str,
+        client: IpAddr,
+        at: SystemTime,
+    ) -> Result<Signed<S::Grants>, AuthError> {
+        self.resolve(tenant, token, at, Count::Client(client)).await
+    }
+
+    /// [`Auth::logout`] for an HTTP request from `client`: a lookup that ends no session spends
+    /// the client network's allowance like [`Auth::signed_from`].
+    ///
+    /// # Errors
+    /// As [`Auth::logout`]; `ZN-A533` when the network's allowance is spent (nothing sent).
+    pub async fn logout_from(
+        &self,
+        tenant: TenantId,
+        token: &str,
+        client: IpAddr,
+    ) -> Result<bool, AuthError> {
+        self.logout_from_at(tenant, token, client, SystemTime::now())
+            .await
+    }
+
+    /// [`Auth::logout_from`] at a given time (tests, replays).
+    ///
+    /// # Errors
+    /// As [`Auth::logout_from`].
+    pub async fn logout_from_at(
+        &self,
+        tenant: TenantId,
+        token: &str,
+        client: IpAddr,
+        at: SystemTime,
+    ) -> Result<bool, AuthError> {
+        self.end(tenant, token, Count::Client(client), at).await
+    }
+
+    /// The allowance of lookups that find no session: refused, spent, evicted, networks held
+    /// (rule 20).
+    #[must_use]
+    pub fn lookup_stats(&self) -> LookupStats {
+        self.inner.lookups.stats()
+    }
+
+    /// The caller behind `token` at `at`: from memory (a principal, or a refusal of a token found
+    /// unknown moments ago), else through the token's flight, spending `from`'s allowance when
+    /// the read it runs finds no session.
+    async fn resolve(
+        &self,
+        tenant: TenantId,
+        token: &str,
+        at: SystemTime,
+        from: Count,
+    ) -> Result<Signed<S::Grants>, AuthError> {
+        let i = &*self.inner;
+        let now = time::micros(at);
+        let sha = token::presented(token).ok_or(AuthError::NotSignedIn)?;
+        let touch_every = time::span(i.config.touch_every());
+        let (due, live, joined) = match i.cache.look(tenant, &sha, now, touch_every) {
+            Look::Hit(signed) => return Ok(signed),
+            Look::Unknown => return Err(AuthError::NotSignedIn),
+            Look::Refresh { due, live, flight } => (due, live, flight),
+        };
+        let Some(flight) = joined.flight() else {
+            return Err(AuthError::Corrupt("a principal refresh without its flight"));
+        };
+        // Not counted: a touch (its session was read live moments ago) and a token found live
+        // (counted as a live hit only where it would have been counted).
+        let counted = match from {
+            Count::Client(client) if due.is_none() && !live => Some(client),
+            Count::Client(_) if due.is_none() => {
+                i.cache.live_skipped();
+                None
+            }
+            Count::Client(_) | Count::Inside => None,
+        };
+        let mut ran = false;
+        let mut outcome = flight
+            .get_or_init(|| {
+                ran = true;
+                self.run(tenant, &sha, now, due, counted, flight)
+            })
+            .await
+            .clone();
+        if !ran {
+            i.cache.count(Ran::Shared);
+            // The runner's network was refused before its read, and this request is not counted
+            // (an in-process caller, a live token): it reads once itself rather than share a 429
+            // that was never its own. A touch's flight never counts, so this one was a read.
+            if counted.is_none() && matches!(outcome, Err(AuthError::TooManyLookups { .. })) {
+                outcome = self.refresh(tenant, &sha, now, None, flight).await;
+            }
+        }
+        drop(joined);
+        outcome
+    }
+
+    /// The runner of a token's flight: takes `counted`'s allowance (only the runner does, so
+    /// requests that join spend nothing), refreshes, and keeps the token only when the read found
+    /// no session; a runner dropped mid-read (the client went away) gives it back. A refused
+    /// network ends the flight with `ZN-A533`, which its counted joiners share; the others read.
+    async fn run(
+        &self,
+        tenant: TenantId,
+        sha: &str,
+        now: time::Micros,
+        due: Option<(store::Session, Signed<S::Grants>)>,
+        counted: Option<IpAddr>,
+        flight: &Arc<Flight<S::Grants>>,
+    ) -> Result<Signed<S::Grants>, AuthError> {
+        let i = &*self.inner;
+        let allowance = match counted.map(|c| i.lookups.take(c, Instant::now())) {
+            Some(Err(retry_after)) => {
+                i.cache.land(tenant, sha, flight);
+                return Err(AuthError::TooManyLookups { retry_after });
+            }
+            Some(Ok(taken)) => Some(taken),
+            None => None,
+        };
+        let outcome = self.refresh(tenant, sha, now, due, flight).await;
+        if let Some(allowance) = allowance {
+            if matches!(outcome, Err(AuthError::NotSignedIn)) {
+                allowance.spend();
+            } else {
+                allowance.give_back(Instant::now());
+            }
+        }
+        outcome
+    }
+
+    /// Ends the session of `token`, spending `from`'s allowance when the lookup ends nothing; a
+    /// token found unknown moments ago ends nothing without a lookup.
+    async fn end(
+        &self,
+        tenant: TenantId,
+        token: &str,
+        from: Count,
+        at: SystemTime,
+    ) -> Result<bool, AuthError> {
+        let i = &*self.inner;
+        let Some(sha) = token::presented(token) else {
+            return Ok(false);
+        };
+        let now = time::micros(at);
+        if i.cache.marked(Kind::Unknown, tenant, &sha, now) {
+            return Ok(false);
+        }
+        let allowance = match from {
+            Count::Client(_) if i.cache.marked(Kind::Live, tenant, &sha, now) => {
+                i.cache.live_skipped();
+                None
+            }
+            Count::Client(client) => Some(
+                i.lookups
+                    .take(client, Instant::now())
+                    .map_err(|retry_after| AuthError::TooManyLookups { retry_after })?,
+            ),
+            Count::Inside => None,
+        };
+        // First, so a database error below cannot leave the session served from memory. Only its
+        // own key: the route needs no session, so a token nobody holds must not move the generation
+        // (docs/decisions.md 7.1 "Principal cache").
+        i.cache.drop_token(tenant, &sha);
+        let generation = i.cache.generation();
+        let found = store::session_by_token(&i.db, &i.names, tenant, &sha, now).await;
+        let unknown = matches!(found, Ok(None));
+        let ended = match found {
+            Ok(Some(session)) => {
+                store::end_session(&i.db, &i.names, tenant, session.id, &sha).await
+            }
+            Ok(None) => Ok(false),
+            Err(e) => Err(e),
+        };
+        match ended {
+            // A session ended, or may have: a request that read it meanwhile cannot store it back.
+            Ok(true) | Err(_) => i.cache.forget_token(tenant, &sha, now),
+            // No live session: remembered for a moment, so a repeat costs nothing.
+            Ok(false) if unknown => {
+                i.cache.drop_token(tenant, &sha);
+                i.cache.put_unknown(tenant, &sha, generation, now);
+            }
+            // Ended by someone else meanwhile, who forgot it.
+            Ok(false) => i.cache.drop_token(tenant, &sha),
+        }
+        if let Some(allowance) = allowance {
+            if unknown {
+                allowance.spend();
+            } else {
+                allowance.give_back(Instant::now());
+            }
+        }
+        ended
     }
 }
 

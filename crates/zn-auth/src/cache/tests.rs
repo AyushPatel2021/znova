@@ -6,6 +6,18 @@ use super::*;
 /// Never due a touch in these tests unless one asks.
 const NO_TOUCH: Micros = Micros::MAX;
 
+/// Bounds with no unknown tokens stored, for the tests of principals; [`Bounds`] fields of the
+/// principals are set by each test.
+const NO_UNKNOWN: Bounds = Bounds {
+    ttl: 0,
+    capacity: 0,
+    bytes: 0,
+    tenant_bytes: 0,
+    tenant_capacity: 0,
+    unknown: MarkBounds::OFF,
+    live: MarkBounds::OFF,
+};
+
 fn session(user: i64, expires_at: Micros) -> Session {
     Session {
         id: user,
@@ -43,6 +55,7 @@ fn bounds(ttl: Micros, capacity: usize) -> Bounds {
         bytes: usize::MAX,
         tenant_bytes: usize::MAX,
         tenant_capacity: usize::MAX,
+        ..NO_UNKNOWN
     }
 }
 
@@ -60,7 +73,7 @@ fn served(
 ) -> Option<Signed<()>> {
     match c.look(TenantId(tenant), sha, now, touch_every) {
         Look::Hit(s) => Some(s),
-        Look::Refresh { .. } => None,
+        Look::Refresh { .. } | Look::Unknown => None,
     }
 }
 
@@ -220,6 +233,7 @@ fn an_empty_shard_is_reclaimed_and_old_puts_stay_refused() {
         bytes: usize::MAX,
         tenant_bytes: usize::MAX,
         tenant_capacity: usize::MAX,
+        ..NO_UNKNOWN
     });
     let seen = c.generation();
     c.forget_tenant(TenantId(1), 0);
@@ -297,6 +311,7 @@ fn a_tenant_at_its_byte_budget_evicts_its_own_least_recently_used() {
         bytes: usize::MAX,
         tenant_bytes: 3 * one(),
         tenant_capacity: usize::MAX,
+        ..NO_UNKNOWN
     });
     // At the limit: three entries fit.
     for (sha, user) in [("a", 1), ("b", 2), ("c", 3)] {
@@ -331,6 +346,7 @@ fn insertion_stops_at_the_global_byte_budget() {
         bytes: 2 * one(),
         tenant_bytes: usize::MAX,
         tenant_capacity: usize::MAX,
+        ..NO_UNKNOWN
     });
     // At the limit: two entries of two tenants.
     put(&c, 1, "a", 1, 0);
@@ -351,6 +367,7 @@ fn many_companies_are_counted_and_never_refuse_the_principal() {
         bytes: usize::MAX,
         tenant_bytes: 32 * 1024,
         tenant_capacity: usize::MAX,
+        ..NO_UNKNOWN
     });
     let mut big = plain(1, 7);
     big.companies = (1..=5_001).collect();
@@ -440,6 +457,7 @@ fn stats_count_hits_misses_and_puts() {
             refreshes: 0,
             touches: 0,
             shared: 0,
+            ..CacheStats::default()
         }
     );
 }
@@ -652,8 +670,8 @@ fn refresh(
     touch_every: Micros,
 ) -> (Option<(Session, Signed<()>)>, Joined<()>) {
     match c.look(TenantId(tenant), sha, now, touch_every) {
-        Look::Refresh { due, flight } => (due, flight),
-        Look::Hit(_) => panic!("{sha}: served from memory"),
+        Look::Refresh { due, flight, .. } => (due, flight),
+        Look::Hit(_) | Look::Unknown => panic!("{sha}: served from memory"),
     }
 }
 
@@ -850,4 +868,434 @@ fn a_request_whose_entry_expired_never_joins_a_touch() {
     assert_eq!(flights(&c, 1), 1);
     drop((touch, read));
     assert_eq!(flights(&c, 1), 0);
+}
+
+// ── Unknown tokens (SEC-2) ──
+
+/// A token hash as the server makes them.
+fn sha(n: u32) -> String {
+    crate::token::sha256_hex(&format!("token {n}"))
+}
+
+/// Bounds that keep unknown tokens for `ttl`, at most `capacity` in all and `tenant` per tenant.
+fn unknown_bounds(ttl: Micros, capacity: usize, tenant: usize) -> Bounds {
+    Bounds {
+        unknown: MarkBounds {
+            ttl,
+            capacity,
+            tenant_capacity: tenant,
+        },
+        ..bounds(1_000, 100)
+    }
+}
+
+/// Whether a lookup at `now` is refused from memory.
+fn refused(c: &Cache<()>, tenant: i64, sha: &str, now: Micros) -> bool {
+    matches!(c.look(TenantId(tenant), sha, now, NO_TOUCH), Look::Unknown)
+}
+
+fn unknown(c: &Cache<()>, tenant: i64, sha: &str, now: Micros) {
+    c.put_unknown(TenantId(tenant), sha, c.generation(), now);
+}
+
+#[test]
+fn an_unknown_token_is_refused_from_memory_until_its_ttl() {
+    let c = Cache::new(unknown_bounds(10, 100, 100));
+    let a = sha(1);
+    assert!(!refused(&c, 1, &a, 0), "nothing known yet: a refresh");
+    unknown(&c, 1, &a, 100);
+    assert!(refused(&c, 1, &a, 100));
+    assert!(refused(&c, 1, &a, 109));
+    assert!(c.marked(Kind::Unknown, TenantId(1), &a, 109));
+    // Another tenant's token of the same hash is another key.
+    assert!(!refused(&c, 2, &a, 100));
+    assert!(!c.marked(Kind::Unknown, TenantId(2), &a, 100));
+    assert_eq!(c.stats().unknown.entries, 1);
+    // At the ttl the entry goes when found, and the lookup reads again.
+    assert!(!c.marked(Kind::Unknown, TenantId(1), &a, 110));
+    assert!(!refused(&c, 1, &a, 110));
+    let s = c.stats();
+    assert_eq!(
+        (
+            s.unknown.entries,
+            s.unknown.bytes,
+            s.unknown.hits,
+            s.unknown.stored
+        ),
+        (0, 0, 2, 1)
+    );
+    // A second put of a held token replaces it, never counts it twice.
+    unknown(&c, 1, &a, 200);
+    unknown(&c, 1, &a, 205);
+    assert!(refused(&c, 1, &a, 214), "the later put's ttl");
+    let s = c.stats();
+    assert_eq!(
+        (s.unknown.entries, s.unknown.bytes),
+        (1, UNKNOWN_ENTRY_BYTES)
+    );
+}
+
+#[test]
+fn unknown_tokens_off_or_not_a_digest_store_nothing() {
+    let off = Cache::new(unknown_bounds(0, 100, 100));
+    unknown(&off, 1, &sha(1), 0);
+    assert!(!refused(&off, 1, &sha(1), 0));
+    let none = Cache::new(unknown_bounds(10, 100, 0));
+    unknown(&none, 1, &sha(1), 0);
+    let c = Cache::new(unknown_bounds(10, 100, 100));
+    for odd in ["a", &"g".repeat(64), &"a".repeat(63)] {
+        unknown(&c, 1, odd, 0);
+        assert!(!refused(&c, 1, odd, 0) && !c.marked(Kind::Unknown, TenantId(1), odd, 0));
+    }
+    for c in [off, none, c] {
+        assert_eq!(c.stats().unknown.stored, 0);
+    }
+}
+
+#[test]
+fn a_principal_and_an_unknown_entry_of_one_token_replace_each_other() {
+    let c = Cache::new(unknown_bounds(10, 100, 100));
+    let a = sha(1);
+    unknown(&c, 1, &a, 0);
+    // A read that found the session (another process revived nothing; a forget let it through).
+    put(&c, 1, &a, 7, 0);
+    assert_eq!(hit(&c, 1, &a, 0), Some(7));
+    assert_eq!(c.stats().unknown.entries, 0);
+    // The database refused it later: the principal goes with the new unknown entry.
+    unknown(&c, 1, &a, 1);
+    assert!(refused(&c, 1, &a, 1));
+    let s = c.stats();
+    assert_eq!((s.entries, s.unknown.entries), (0, 1));
+}
+
+#[test]
+fn a_token_just_issued_is_never_shadowed() {
+    let c = Cache::new(unknown_bounds(1_000, 100, 100));
+    let a = sha(1);
+    // A refusal read before the session was committed lands after the sign-in: not stored.
+    let before = c.generation();
+    c.issued(TenantId(1), &a, 7, 0);
+    c.put_unknown(TenantId(1), &a, before, 0);
+    assert!(
+        !refused(&c, 1, &a, 0),
+        "the issued token reads the database"
+    );
+    assert_eq!(c.stats().unknown.discarded, 1);
+    // A refusal stored before the sign-in goes at it.
+    let b = sha(2);
+    unknown(&c, 1, &b, 0);
+    c.issued(TenantId(1), &b, 7, 0);
+    assert!(!refused(&c, 1, &b, 0));
+    // A read begun after the sign-in stores again (it saw the commit), and other tenants never
+    // saw the stamp.
+    unknown(&c, 1, &sha(3), 0);
+    c.put_unknown(TenantId(2), &sha(3), before, 0);
+    assert!(refused(&c, 1, &sha(3), 0) && refused(&c, 2, &sha(3), 0));
+    // The stamp moves no principal put: principals compare only forgets.
+    c.put(
+        TenantId(1),
+        &a,
+        (session(7, 1_000), principal(1, 7)),
+        before,
+        0,
+    );
+    assert_eq!(hit(&c, 1, &a, 0), Some(7));
+}
+
+#[test]
+fn forgets_drop_unknown_tokens_as_they_drop_principals() {
+    let c = Cache::new(unknown_bounds(1_000, 100, 100));
+    for n in 0..3 {
+        unknown(&c, 1, &sha(n), 0);
+    }
+    unknown(&c, 2, &sha(0), 0);
+    // A user forget keeps them: no user's change revives a token nobody holds.
+    c.forget_user(TenantId(1), 7, 0);
+    assert!(refused(&c, 1, &sha(0), 0));
+    // A logout's forget drops its own token's entry.
+    c.forget_token(TenantId(1), &sha(1), 0);
+    assert!(!refused(&c, 1, &sha(1), 0));
+    // A tenant forget (a user reactivated) drops all of the tenant's, never another's.
+    let before = c.generation();
+    c.forget_tenant(TenantId(1), 0);
+    assert!(!refused(&c, 1, &sha(0), 0) && !refused(&c, 1, &sha(2), 0));
+    assert!(refused(&c, 2, &sha(0), 0));
+    assert_eq!(c.stats().unknown.entries, 1);
+    // A refusal read before the forget (the user still inactive) is not stored after it.
+    c.put_unknown(TenantId(1), &sha(5), before, 0);
+    assert!(!refused(&c, 1, &sha(5), 0));
+    assert_eq!(c.stats().unknown.discarded, 1);
+}
+
+#[test]
+fn a_tenant_at_its_unknown_share_evicts_its_own_oldest() {
+    let c = Cache::new(unknown_bounds(1_000, 100, 3));
+    // At the limit: three of tenant 1.
+    for n in 0..3 {
+        unknown(&c, 1, &sha(n), 0);
+    }
+    assert_eq!(c.stats().unknown.entries, 3);
+    // One above: the oldest goes, the rest stay; tenant 2 stores beside the full share.
+    unknown(&c, 1, &sha(3), 1);
+    unknown(&c, 2, &sha(9), 1);
+    assert!(!refused(&c, 1, &sha(0), 1));
+    for n in 1..4 {
+        assert!(refused(&c, 1, &sha(n), 1), "{n}");
+    }
+    assert!(refused(&c, 2, &sha(9), 1));
+    let s = c.stats();
+    assert_eq!(
+        (s.unknown.entries, s.unknown.evicted, s.unknown.stored),
+        (4, 1, 5)
+    );
+}
+
+#[test]
+fn a_full_cache_evicts_within_the_tenant_or_stores_nothing() {
+    let c = Cache::new(unknown_bounds(1_000, 2, 100));
+    // At the limit: two of two tenants.
+    unknown(&c, 1, &sha(1), 0);
+    unknown(&c, 2, &sha(2), 0);
+    // Tenant 3 holds none to evict: nothing stored, nobody else's entry touched.
+    unknown(&c, 3, &sha(3), 0);
+    assert!(!refused(&c, 3, &sha(3), 0));
+    assert!(refused(&c, 1, &sha(1), 0) && refused(&c, 2, &sha(2), 0));
+    // Tenant 1 evicts its own for a new one.
+    unknown(&c, 1, &sha(4), 0);
+    assert!(refused(&c, 1, &sha(4), 0) && !refused(&c, 1, &sha(1), 0));
+    let s = c.stats();
+    assert_eq!(
+        (s.unknown.entries, s.unknown.refused, s.unknown.evicted),
+        (2, 1, 1)
+    );
+    // Once they expired a prune (at most one per second) frees room for tenant 3: the full cache
+    // prunes before its put.
+    unknown(&c, 3, &sha(3), PRUNE_EVERY);
+    assert!(refused(&c, 3, &sha(3), PRUNE_EVERY));
+    assert_eq!(c.stats().unknown.entries, 1);
+}
+
+#[test]
+fn a_put_drops_its_tenants_expired_unknown_tokens_and_a_prune_reclaims_their_shard() {
+    let c = Cache::new(Bounds {
+        capacity: 1,
+        ..unknown_bounds(10, 100, 100)
+    });
+    for n in 0..5 {
+        unknown(&c, 1, &sha(n), 0);
+    }
+    unknown(&c, 1, &sha(9), 10);
+    assert_eq!(c.stats().unknown.entries, 1, "the five expired went");
+    // A shard holding a live unknown token is kept by a prune; once it expired it is reclaimed.
+    put(&c, 2, "b", 2, RECLAIM_AFTER);
+    put(&c, 3, "c", 3, 2 * RECLAIM_AFTER);
+    let s = c.stats();
+    assert_eq!((s.unknown.entries, s.shards), (0, 1), "{s:?}");
+    // A put begun before the issue stamp of a reclaimed shard is still refused.
+    let stamped = Cache::new(Bounds {
+        capacity: 1,
+        ..unknown_bounds(10, 100, 100)
+    });
+    let before = stamped.generation();
+    stamped.issued(TenantId(1), &sha(1), 7, 0);
+    put(&stamped, 2, "b", 2, RECLAIM_AFTER);
+    put(&stamped, 3, "c", 3, 2 * RECLAIM_AFTER);
+    assert!(stamped.shard(TenantId(1)).is_none(), "reclaimed");
+    stamped.put_unknown(TenantId(1), &sha(1), before, 2 * RECLAIM_AFTER);
+    assert!(!refused(&stamped, 1, &sha(1), 2 * RECLAIM_AFTER));
+    assert_eq!(stamped.stats().unknown.discarded, 1);
+}
+
+#[test]
+fn an_unknown_token_is_refused_only_from_the_instant_it_was_read() {
+    let c = Cache::new(unknown_bounds(10, 100, 100));
+    let a = sha(1);
+    // Found unknown at 100 (a session past its expiry, read then): live before, as far as anyone
+    // knows, so an earlier lookup reads again and the entry stays for its own span.
+    unknown(&c, 1, &a, 100);
+    assert!(!refused(&c, 1, &a, 99));
+    assert!(!c.marked(Kind::Unknown, TenantId(1), &a, 99));
+    assert!(refused(&c, 1, &a, 100));
+    assert_eq!(c.stats().unknown.entries, 1);
+}
+
+#[test]
+fn a_refusal_not_remembered_still_leaves_the_principal_to_its_caller() {
+    // Off: put_unknown stores nothing and touches nothing; the service drops the principal itself.
+    let off = Cache::new(unknown_bounds(0, 100, 100));
+    put(&off, 1, &sha(1), 7, 0);
+    unknown(&off, 1, &sha(1), 0);
+    assert_eq!(hit(&off, 1, &sha(1), 0), Some(7));
+    off.drop_token(TenantId(1), &sha(1));
+    assert_eq!(hit(&off, 1, &sha(1), 0), None);
+}
+
+// ── Live tokens: their lookups skip the allowance (SEC-2 review) ──
+
+/// Bounds that mark live tokens for `ttl`, at most `capacity` in all and `tenant` per tenant, and
+/// unknown tokens for 1,000.
+fn live_bounds(ttl: Micros, capacity: usize, tenant: usize) -> Bounds {
+    Bounds {
+        live: MarkBounds {
+            ttl,
+            capacity,
+            tenant_capacity: tenant,
+        },
+        ..unknown_bounds(1_000, 100, 100)
+    }
+}
+
+/// Whether a lookup at `now` that is not served from memory says the token was found live.
+fn live(c: &Cache<()>, tenant: i64, sha: &str, now: Micros) -> bool {
+    matches!(
+        c.look(TenantId(tenant), sha, now, NO_TOUCH),
+        Look::Refresh { live: true, .. }
+    )
+}
+
+fn found(c: &Cache<()>, tenant: i64, sha: &str, user: i64, now: Micros) {
+    c.put_live(TenantId(tenant), sha, user, c.generation(), now);
+}
+
+#[test]
+fn a_live_token_is_marked_for_its_span_and_counted() {
+    let c = Cache::new(live_bounds(10, 100, 100));
+    let a = sha(1);
+    assert!(!live(&c, 1, &a, 0));
+    found(&c, 1, &a, 7, 100);
+    assert!(!live(&c, 1, &a, 99), "not before the read");
+    assert!(live(&c, 1, &a, 100) && live(&c, 1, &a, 109));
+    assert!(c.marked(Kind::Live, TenantId(1), &a, 109));
+    assert!(!live(&c, 2, &a, 100), "another tenant's key");
+    assert!(!live(&c, 1, &a, 110), "the ttl ended");
+    // A hit is counted by the caller, only where the lookup would have spent the allowance.
+    assert_eq!(c.stats().live.hits, 0);
+    c.live_skipped();
+    let s = c.stats().live;
+    assert_eq!(
+        (s.entries, s.bytes, s.hits, s.stored),
+        (1, UNKNOWN_ENTRY_BYTES, 1, 1)
+    );
+    // Off: nothing marked.
+    let off = Cache::new(live_bounds(0, 100, 100));
+    found(&off, 1, &a, 7, 0);
+    assert!(!live(&off, 1, &a, 0));
+    assert_eq!(off.stats().live.stored, 0);
+}
+
+#[test]
+fn a_live_mark_goes_with_a_refusal_a_logout_and_every_forget() {
+    let c = Cache::new(live_bounds(1_000, 100, 100));
+    let (k1, k2, k3, k4) = (sha(1), sha(2), sha(3), sha(4));
+    for (key, user) in [(&k1, 7), (&k2, 7), (&k3, 8), (&k4, 9)] {
+        found(&c, 1, key, user, 0);
+    }
+    found(&c, 2, &k1, 7, 0);
+    // A refusal (the database no longer knows it) drops it, also when nothing is remembered.
+    c.drop_token(TenantId(1), &k4);
+    assert!(!live(&c, 1, &k4, 0));
+    unknown(&c, 1, &k3, 0);
+    assert!(refused(&c, 1, &k3, 0) && !c.marked(Kind::Live, TenantId(1), &k3, 0));
+    // A logout drops its own; a user forget drops that user's, in that tenant only.
+    c.forget_token(TenantId(1), &k1, 0);
+    assert!(!c.marked(Kind::Live, TenantId(1), &k1, 0));
+    found(&c, 1, &k1, 7, 0);
+    c.forget_user(TenantId(1), 7, 0);
+    assert!(
+        !c.marked(Kind::Live, TenantId(1), &k1, 0) && !c.marked(Kind::Live, TenantId(1), &k2, 0)
+    );
+    assert!(c.marked(Kind::Live, TenantId(2), &k1, 0));
+    // A tenant forget drops them all; a read begun before it marks nothing after it.
+    found(&c, 1, &k2, 8, 0);
+    let before = c.generation();
+    c.forget_tenant(TenantId(1), 0);
+    assert!(!c.marked(Kind::Live, TenantId(1), &k2, 0));
+    c.put_live(TenantId(1), &k2, 8, before, 0);
+    assert!(!c.marked(Kind::Live, TenantId(1), &k2, 0));
+    let s = c.stats().live;
+    assert_eq!((s.entries, s.discarded), (1, 1));
+    // A live read replaces an unknown mark of its token.
+    unknown(&c, 1, &k4, 0);
+    found(&c, 1, &k4, 9, 0);
+    assert!(!refused(&c, 1, &k4, 0) && c.marked(Kind::Live, TenantId(1), &k4, 0));
+}
+
+#[test]
+fn a_sign_in_marks_its_token_live_and_its_stamp_spares_live_reads() {
+    let c: Cache<()> = Cache::new(live_bounds(1_000, 100, 100));
+    let before = c.generation();
+    c.issued(TenantId(1), &sha(1), 7, 5);
+    assert!(c.marked(Kind::Live, TenantId(1), &sha(1), 5));
+    // The issue stamp refuses only refusals read before it, never a live read.
+    c.put_live(TenantId(1), &sha(2), 8, before, 5);
+    assert!(c.marked(Kind::Live, TenantId(1), &sha(2), 5));
+}
+
+#[test]
+fn live_marks_are_bounded_per_tenant_and_in_all() {
+    let c = Cache::new(live_bounds(1_000, 3, 2));
+    // At the tenant's limit: two; one above evicts its own oldest.
+    for n in 0..3 {
+        found(&c, 1, &sha(n), 7, 0);
+    }
+    assert!(!c.marked(Kind::Live, TenantId(1), &sha(0), 0));
+    assert!(c.marked(Kind::Live, TenantId(1), &sha(2), 0));
+    // Full in all (3): tenant 2 stores one; tenant 3, below its fair share of one, takes the
+    // oldest mark of tenant 1, the one holder above it.
+    found(&c, 2, &sha(5), 7, 0);
+    found(&c, 3, &sha(6), 7, 0);
+    assert!(c.marked(Kind::Live, TenantId(3), &sha(6), 0));
+    assert!(!c.marked(Kind::Live, TenantId(1), &sha(1), 0));
+    assert!(c.marked(Kind::Live, TenantId(1), &sha(2), 0));
+    // Everyone at the share of one: a fourth tenant takes from nobody and stores nothing.
+    found(&c, 4, &sha(7), 7, 0);
+    assert!(!c.marked(Kind::Live, TenantId(4), &sha(7), 0));
+    let s = c.stats().live;
+    assert_eq!((s.entries, s.evicted, s.refused), (3, 2, 1));
+}
+
+/// One tenant filling the global bound of a kind of mark cannot starve another (review MUST 2):
+/// a newcomer still stores, taking only marks above the first tenant's fair share (the global
+/// bound over the tenants holding marks, at most the per-tenant cap), never one at or below it.
+#[test]
+fn a_tenant_filling_the_global_bound_yields_only_what_is_above_its_share() {
+    type Put = fn(&Cache<()>, i64, &str, Micros);
+    let kinds: [(Kind, Bounds, Put); 2] = [
+        (Kind::Live, live_bounds(1_000, 8, 8), |c, t, k, now| {
+            found(c, t, k, 7, now);
+        }),
+        (Kind::Unknown, unknown_bounds(1_000, 8, 8), unknown),
+    ];
+    for (kind, bounds, put) in kinds {
+        let c = Cache::new(bounds);
+        let marked = |t: i64, n: u32| c.marked(kind, TenantId(t), &sha(n), 0);
+        // Tenant 1 fills the whole bound of 8 (its own cap is 8 too).
+        for n in 0..8 {
+            put(&c, 1, &sha(n), 0);
+        }
+        // Tenant 2 stores its share of 4 (8 over two tenants), each taking tenant 1's oldest.
+        for n in 100..104 {
+            put(&c, 2, &sha(n), 0);
+        }
+        assert!((100..104).all(|n| marked(2, n)), "{kind:?}");
+        assert!((0..4).all(|n| !marked(1, n)) && (4..8).all(|n| marked(1, n)));
+        // At its share, tenant 2 evicts its own oldest; tenant 1 keeps its share of 4.
+        put(&c, 2, &sha(104), 0);
+        assert!(marked(2, 104) && !marked(2, 100), "{kind:?}");
+        assert!((4..8).all(|n| marked(1, n)), "{kind:?}");
+        // Tenant 1, at its share, evicts its own too, never tenant 2's.
+        put(&c, 1, &sha(8), 0);
+        assert!(marked(1, 8) && !marked(1, 4), "{kind:?}");
+        assert!((101..105).all(|n| marked(2, n)), "{kind:?}");
+        let (tally, _) = c.kind(kind);
+        let s = tally.stats();
+        assert_eq!((s.entries, s.stored, s.evicted, s.refused), (8, 14, 6, 0));
+        // Forgets keep the counts per tenant true: tenant 1 gone, tenant 2 alone may grow to 8.
+        c.forget_tenant(TenantId(1), 0);
+        assert_eq!(tally.share(2, bounds_of(&c, kind)), 8);
+    }
+}
+
+fn bounds_of(c: &Cache<()>, kind: Kind) -> MarkBounds {
+    c.kind(kind).1
 }

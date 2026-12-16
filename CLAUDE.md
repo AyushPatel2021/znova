@@ -353,6 +353,19 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_AUTH_CACHE_TENANT_ENTRIES 12500,
                                                  ZN_AUTH_HASH_PER_TENANT (half the
                                                  hash slots), ZN_AUTH_TOUCH_PERCENT 10;
+                                                 unknown tokens, decisions 7.1 "Unknown tokens":
+                                                 ZN_AUTH_UNKNOWN_TTL_MS 3000 (0..5000),
+                                                 ZN_AUTH_UNKNOWN_BYTES 16 MiB (64 KiB..1 GiB),
+                                                 ZN_AUTH_UNKNOWN_TENANT_ENTRIES 16384 (1 to
+                                                 what the bytes hold),
+                                                 ZN_AUTH_UNKNOWN_PER_MINUTE 60 (1..60000, per
+                                                 client network; then 429 ZN-A533),
+                                                 ZN_AUTH_UNKNOWN_NETWORKS 100000 (4..1000000),
+                                                 ZN_AUTH_LIVE_TTL_MS 28800000 (0..604800000;
+                                                 live tokens skip the allowance),
+                                                 ZN_AUTH_LIVE_BYTES 16 MiB (64 KiB..1 GiB),
+                                                 ZN_AUTH_LIVE_TENANT_ENTRIES 16384 (1 to
+                                                 what the bytes hold);
                                                  logic, decisions 2.1:
                                                  ZN_LOGIC_QUEUE_PER_TENANT 256,
                                                  ZN_LOGIC_DEADLINE_MS 10000,
