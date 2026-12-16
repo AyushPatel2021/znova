@@ -23,7 +23,7 @@ const dec: Decimal = decimal;
 
 // ── The calls, each with fresh glue data (a record class or formula cached under one patch never serves another run) ──
 
-const READS = '{"amount":{"k":"decimal"},"tags":{"k":"ref_many"},"lines":{"k":"children","s":{"label":{"k":"string"}}}}';
+const READS = '{"amount":{"k":"decimal"},"parent":{"k":"ref"},"tags":{"k":"ref_many"},"lines":{"k":"children","s":{"label":{"k":"string"}}}}';
 const FIELDS = '{"amount":{"k":"decimal","w":true},"note":{"k":"string","w":true},"total":{"k":"decimal"},"tags":{"k":"ref_many","w":true,"t":"crm:tag"},"lines":{"k":"children","w":true,"t":"crm:line","inv":"item"}}';
 
 function shape(text: string): Shape {
@@ -36,6 +36,7 @@ function batch(): Batch {
     cols: {
       id: BigInt64Array.of(1n, 2n),
       amount: ["2.50", "3.00"],
+      parent: BigInt64Array.of(5n, 6n),
       tags: { length: 3, offsets: Uint32Array.of(0, 2, 3), cols: { id: BigInt64Array.of(10n, 11n, 12n) }, valid: {} },
       lines: { length: 3, offsets: Uint32Array.of(0, 2, 3), cols: { id: BigInt64Array.of(20n, 21n, 22n), label: ["a", "b", "c"] }, valid: {} },
     },
@@ -48,6 +49,7 @@ const PARAMS: Params = { now: 0, today: 0, tz: "UTC", user: "7", company: "1", c
 interface Draft {
   amount: unknown;
   note: unknown;
+  readonly parent: { readonly id: bigint };
   readonly lines: readonly unknown[] & { add(values: unknown): unknown; remove(row: unknown): void };
   readonly tags: readonly unknown[] & { add(row: unknown): void; remove(row: unknown): void; set(rows: unknown): void };
 }
@@ -82,12 +84,12 @@ const CALLS: Readonly<Record<string, () => unknown>> = {
       r.note = `${String(r.amount)}:${String(r.lines.length)}`;
       r.lines.remove(r.lines[0]);
       const made = r.lines.add({ label: "new" });
-      r.note = `${String(r.note)}:${String(r.lines.length)}:${String(r.tags.length)}`;
+      r.note = `${String(r.note)}:${String(r.lines.length)}:${String(r.tags.length)}:${String(r.parent.id)}`;
       r.tags.add(99n);
       r.tags.remove(10n);
       ctx.create("crm:tag", { name: "t", item: r });
       ctx.message("hi");
-      ctx.after.mail("crm:sent", r, { to: ["a@b.example"], cc: ["é@c.example"], key: "k1", at: 5 });
+      ctx.after.mail("crm:sent", r, { to: ["a@b.example"], cc: ["é@c.example"], bcc: ["z@d.example"], key: "k1", at: 5 });
       ctx.after.mail("crm:sent", made);
     }),
   "action: a child added, then removed": () =>
@@ -98,6 +100,35 @@ const CALLS: Readonly<Record<string, () => unknown>> = {
       r.note = String(r.lines.length);
     }),
   "action: ref_many set": () => act((r) => r.tags.set([3n, 4n])),
+  "action: ref_many set takes an array (ZN-M055)": () => act((r) => r.tags.set(new Set([3n]))),
+  // A record keeps its frame, row, recorder and writes in private fields: nothing module code can reach.
+  "records and drafts own no property": () => ({
+    row: compute((r) => String(Object.getOwnPropertyNames(r).length), "label", { k: "string" }, shape(READS), batch()),
+    draft: act((r) => {
+      const slot = (r as unknown as { r?: { ops?: unknown[] } }).r;
+      if (slot?.ops !== undefined) slot.ops.push({ op: "send_mail", mail: "crm:other", record: 1 });
+      r.note = String(Object.getOwnPropertyNames(r).length);
+    }),
+  }),
+  // Fields named like a record's former slots: they are fields like any other.
+  "fields named f and i": () => {
+    const named = shape('{"f":{"k":"string"},"i":{"k":"decimal"}}');
+    const rows: Batch = { length: 2, cols: { id: BigInt64Array.of(1n, 2n), f: ["x", "y"], i: ["1.50", "2"] }, valid: {} };
+    return {
+      compute: compute((r) => `${String((r as { f: unknown }).f)}:${String((r as { i: unknown }).i)}`, "label", { k: "string" }, named, rows),
+      formula: formula(frozenJson('{"op":"mul","args":[{"field":"i"},{"value":"2"}],"scale":2}') as never, "total", { k: "decimal" }, named, rows, dec),
+    };
+  },
+  "action fields named r and o": () => {
+    const named = shape('{"r":{"k":"string"},"o":{"k":"string"}}');
+    const writable = shape('{"r":{"k":"string","w":true},"o":{"k":"string","w":true}}');
+    const rows: Batch = { length: 1, cols: { id: BigInt64Array.of(1n), r: ["x"], o: ["y"] }, valid: {} };
+    return action((row) => {
+      const d = row as { r: unknown; o: unknown };
+      d.o = `${String(d.r)}!`;
+      d.r = `${String(d.o)}?`;
+    }, false, "crm:item", named, writable, rows, PARAMS);
+  },
   "action: a batch run": () => action((rows) => {
     const list = rows as readonly Draft[];
     for (let i = 0; i < list.length; i += 1) (list[i] as Draft).note = `row ${String(i)} of ${String(list.length)}`;
@@ -196,6 +227,19 @@ const PATCHES: Readonly<Record<string, () => () => void>> = {
   "Object.freeze": () => method(Object, "freeze", <T>(o: T): T => o),
   "Object.hasOwn": () => method(Object, "hasOwn", () => true),
   "Object.prototype setter of a field name": () => swap(Object.prototype, "note", { set() {}, enumerable: false }),
+  "Object.prototype setter to": () => swap(Object.prototype, "to", { set() {}, enumerable: false }),
+  "Object.prototype setter cc": () => swap(Object.prototype, "cc", { set() {}, enumerable: false }),
+  "Object.prototype setter bcc": () => swap(Object.prototype, "bcc", { set() {}, enumerable: false }),
+  "Object.prototype setter key": () => swap(Object.prototype, "key", { set() {}, enumerable: false }),
+  "Object.prototype setter at": () => swap(Object.prototype, "at", { set() {}, enumerable: false }),
+  "Object.prototype setter id": () => swap(Object.prototype, "id", { set() {}, enumerable: false }),
+  "Object.prototype setter f": () => swap(Object.prototype, "f", { set() {}, enumerable: false }),
+  "Object.prototype setter i": () => swap(Object.prototype, "i", { set() {}, enumerable: false }),
+  "Object.prototype setter r": () => swap(Object.prototype, "r", { set() {}, enumerable: false }),
+  "Object.prototype setter o": () => swap(Object.prototype, "o", { set() {}, enumerable: false }),
+  "Object.prototype accessor f giving a forged frame": () =>
+    swap(Object.prototype, "f", { set() {}, get: () => ({ length: 2, cols: { id: BigInt64Array.of(1n, 2n), amount: ["999", "999"] }, valid: {} }), enumerable: false }),
+  "Object.prototype value w": () => swap(Object.prototype, "w", { value: true, writable: true, enumerable: false }),
   "Object.prototype value of a draft's list changes": () =>
     swap(Object.prototype, "\u0000lines", { value: { added: [{ forged: true }], removed: new Set() }, writable: true, enumerable: false }),
   "Set.prototype.has": () => method(Set.prototype, "has", () => true),

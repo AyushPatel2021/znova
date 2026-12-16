@@ -50,9 +50,10 @@ export function definition(id: string): Readonly<Record<string, Readonly<Record<
 }
 
 /** Every field chain method returns the chain again. */
-const chain: object = new Proxy(freeze({}), { get: () => () => chain });
+// Handlers without a prototype: every trap they leave out would be read from Object.prototype.
+const chain: object = new Proxy(freeze({}), { __proto__: null, get: () => () => chain } as ProxyHandler<object>);
 
-export const f: object = new Proxy(freeze({}), { get: () => () => chain });
+export const f: object = new Proxy(freeze({}), { __proto__: null, get: () => () => chain } as ProxyHandler<object>);
 
 export const me = freeze({ user: { $ctx: "user" }, company: { $ctx: "company" }, companies: { $ctx: "companies" }, tenant: { $ctx: "tenant" } });
 

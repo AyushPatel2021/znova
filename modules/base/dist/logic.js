@@ -336,9 +336,10 @@ function keep(id        , def         )       {
 }
 
 /** Every field chain method returns the chain again. */
-const chain         = new Proxy(freeze({}), { get: () => () => chain });
+// Handlers without a prototype: every trap they leave out would be read from Object.prototype.
+const chain         = new Proxy(freeze({}), { __proto__: null, get: () => () => chain }                        );
 
-       const f         = new Proxy(freeze({}), { get: () => () => chain });
+       const f         = new Proxy(freeze({}), { __proto__: null, get: () => () => chain }                        );
 
        const me = freeze({ user: { $ctx: "user" }, company: { $ctx: "company" }, companies: { $ctx: "companies" }, tenant: { $ctx: "tenant" } });
 
@@ -510,12 +511,46 @@ function fail(code        , message        )        {
 
 // ── Rows ──
 
-/** What every record instance holds. */
-                
-                    
-                     
- 
+// A record's frame and row, and a draft's recorder and own writes, are private fields of these two classes,
+// never properties: a property would be readable by module code (`row.r.ops` is the write set), assigning
+// it would run a setter module code put on `Object.prototype` (a forged frame), and a field named `f`,
+// `i`, `r` or `o` would collide with it. The readers are taken in the static blocks and live only here.
+let frameOf                                ;
+let rowOf                                 ;
+let recorderOf                                 ;
+let writtenOf                                                ;
 
+/** What every record instance holds: the batch level it reads and its row there. */
+class RecordBase {
+           #f       ;
+           #i        ;
+  constructor(frame       , i        ) {
+    this.#f = frame;
+    this.#i = i;
+  }
+  static {
+    frameOf = (record) => record.#f;
+    rowOf = (record) => record.#i;
+  }
+}
+
+/** What every action draft holds besides: the run's recorder and what the action wrote (read your writes). */
+class DraftBase extends RecordBase {
+           #r          ;
+           #o                          = {};
+  constructor(frame       , i        , rec          ) {
+    super(frame, i);
+    this.#r = rec;
+  }
+  static {
+    recorderOf = (draft) => draft.#r;
+    writtenOf = (draft) => draft.#o;
+  }
+}
+freeze(RecordBase.prototype);
+freeze(DraftBase.prototype);
+
+                       
                                                       
 /** Row classes by shape, then by the model's fields the shape leaves out (`NONE` when not given). */
 const classes = new WeakMapOf                                             ();
@@ -533,27 +568,33 @@ function getter(name        , col     )                          {
   switch (col.k) {
     case "bool":
       return function (          ) {
-        const c = this.f.cols[name]              ;
-        return valid(this.f.valid[name], this.i) ? c[this.i] === 1 : null;
+        const f = frameOf(this);
+        const i = rowOf(this);
+        const c = f.cols[name]              ;
+        return valid(f.valid[name], i) ? c[i] === 1 : null;
       };
     case "int":
     case "date":
     case "datetime":
       return function (          ) {
-        const c = this.f.cols[name]                                             ;
-        return valid(this.f.valid[name], this.i) ? (c[this.i] ?? null) : null;
+        const f = frameOf(this);
+        const i = rowOf(this);
+        const c = f.cols[name]                                             ;
+        return valid(f.valid[name], i) ? (c[i] ?? null) : null;
       };
     case "json":
       return function (          ) {
-        const text = (this.f.cols[name]              )[this.i];
+        const text = (frameOf(this).cols[name]              )[rowOf(this)];
         return text == null ? null : (parseJson(text)           );
       };
     case "ref":
       if (sub === undefined) {
         const Handle = handleClass(absent);
         return function (          ) {
-          const c = this.f.cols[name]                 ;
-          return valid(this.f.valid[name], this.i) ? handle(c, c[this.i] ?? 0n, Handle) : null;
+          const f = frameOf(this);
+          const i = rowOf(this);
+          const c = f.cols[name]                 ;
+          return valid(f.valid[name], i) ? handle(c, c[i] ?? 0n, Handle) : null;
         };
       }
       return relation(name, sub, true, true, absent);
@@ -563,7 +604,7 @@ function getter(name        , col     )                          {
       return relation(name, sub ?? idOnly, false, col.k === "ref_many", absent);
     default:
       return function (          ) {
-        const v = (this.f.cols[name]              )[this.i];
+        const v = (frameOf(this).cols[name]              )[rowOf(this)];
         return v ?? null;
       };
   }
@@ -597,9 +638,10 @@ function relation(name        , shape       , single         , shared         , 
   const Row = rowClass(shape, absent);
   return function (          ) {
     if (hasOwn(this, key)) return (this                                      )[key];
-    const nested = this.f.cols[name]          ;
-    const from = nested.offsets[this.i] ?? 0;
-    const to = nested.offsets[this.i + 1] ?? 0;
+    const i = rowOf(this);
+    const nested = frameOf(this).cols[name]          ;
+    const from = nested.offsets[i] ?? 0;
+    const to = nested.offsets[i + 1] ?? 0;
     const ids = shared ? (nested.cols["id"]                             ) : undefined;
     const rows         = [];
     // A record reached through a ref or ref_many is the same object for every row of the batch.
@@ -623,10 +665,12 @@ function relation(name        , shape       , single         , shared         , 
   }
   const found = weakGet(byAbsent, absent);
   if (found !== undefined) return found;
-  const Row = function (                               frame       , i        ) {
-    this.f = frame;
-    this.i = i;
-  }                       ;
+  const Row           = class extends RecordBase {
+    // Written out: a default derived constructor may spread its arguments through the array iterator.
+    constructor(frame       , i        ) {
+      super(frame, i);
+    }
+  };
   const proto = Row.prototype          ;
   defineProperty(proto, "id", { __proto__: null, get: idGetter });
   const fields = entries(shape);
@@ -648,14 +692,20 @@ function relation(name        , shape       , single         , shared         , 
       },
     });
   }
+  freeze(proto);
   weakSet(byAbsent, absent, Row);
   return Row;
 }
 
 function idGetter(          )         {
-  const ids = this.f.cols["id"]                             ;
+  return recordId(this);
+}
+
+/** The id of `record`, from its frame (never from a property module code could shadow). */
+function recordId(record      )         {
+  const ids = frameOf(record).cols["id"]                             ;
   if (ids === undefined) throw fail(CODE_READ, "this record has no id yet (it is being created)");
-  return ids[this.i] ?? 0n;
+  return ids[rowOf(record)] ?? 0n;
 }
 
 /** The context of defaults, checks and actions; computes get none (decisions 2.1). */
@@ -934,13 +984,14 @@ class Recorder {
             push(list, a);
           }
           extra += list.length;
-          op[key] = list;
+          // Defined, never assigned: a setter module code put on Object.prototype would take the list.
+          put(op                           , key, list);
         } else if (key === "key") {
           if (typeof value !== "string" || !isMailKey(value)) return bad(`key must be 1 to ${MAX_MAIL_KEY} visible characters, with no space or control character`);
-          op.key = value;
+          put(op                           , "key", value);
         } else if (key === "at") {
           if (typeof value !== "number" || !isSafeInteger(value) || value < 0) return bad("at is epoch milliseconds, a non-negative safe integer");
-          op.at = value;
+          put(op                           , "at", value);
         } else {
           return bad(`unknown option ${stringify(key)}: use to, cc, bcc, key or at`);
         }
@@ -1027,14 +1078,14 @@ function values(input         , shape                   , what        )         
     const pair = given[i];
     const name = pair?.[0] ?? "";
     const col = shape !== undefined && hasOwn(shape, name) ? shape[name] : undefined;
-    if (shape !== undefined && (col === undefined || col.w !== true)) throw fail(CODE_WRITE, `${what}: ${name} is not a writable field`);
+    if (shape !== undefined && (col === undefined || !writable(col))) throw fail(CODE_WRITE, `${what}: ${name} is not a writable field`);
     // Defined, never assigned: a key named `__proto__` stays a key, and no setter on Object.prototype runs.
     put(out, name, encode(pair?.[1], col, name));
   }
   return out;
 }
 
-                                                                       
+                                                                            
 const drafts = new WeakMapOf                                   ();
 
 /**
@@ -1049,12 +1100,12 @@ function draftClass(reads       , fields       )             {
   }
   const found = weakGet(byFields, fields);
   if (found !== undefined) return found;
-  const Draft = function (                                                                        frame       , i        , rec          ) {
-    this.f = frame;
-    this.i = i;
-    this.r = rec;
-    this.o = {};
-  }                         ;
+  const Draft             = class extends DraftBase {
+    // Written out, as in `rowClass`.
+    constructor(frame       , i        , rec          ) {
+      super(frame, i, rec);
+    }
+  };
   const proto = Draft.prototype          ;
   defineProperty(proto, "id", { __proto__: null, get: idGetter });
   // Shapes are walked by index, never iterated (`rowClass`).
@@ -1068,7 +1119,7 @@ function draftClass(reads       , fields       )             {
     if (col.k === "children" || col.k === "ref_many") {
       defineProperty(proto, name, {
         __proto__: null,
-        get(                                                        ) {
+        get(               ) {
           const rows = base === undefined ? [] : (reflectApply(base, this, [])                      );
           const list = col.k === "children" ? childList(this, name, col, rows) : refList(this, name, col, rows, base !== undefined);
           return base === undefined ? unloaded(list, name) : list;
@@ -1081,16 +1132,17 @@ function draftClass(reads       , fields       )             {
     }
     defineProperty(proto, name, {
       __proto__: null,
-      get(                                           ) {
-        if (hasOwn(this.o, name)) return this.o[name];
+      get(               ) {
+        const own = writtenOf(this);
+        if (hasOwn(own, name)) return own[name];
         if (base === undefined) throw fail(CODE_READ, `${name} is read but not declared in uses`);
         return reflectApply(base, this, []);
       },
-      set(                                                                                    value         ) {
-        if (col.w !== true) throw fail(CODE_WRITE, `${name} is computed`);
+      set(                 value         ) {
+        if (!writable(col)) throw fail(CODE_WRITE, `${name} is computed`);
         const json = encode(value, col, name);
-        put(this.o, name, value);
-        this.r.update(this.id, name, json);
+        put(writtenOf(this), name, value);
+        recorderOf(this).update(recordId(this), name, json);
       },
     });
   }
@@ -1113,6 +1165,7 @@ function draftClass(reads       , fields       )             {
       }
     },
   });
+  freeze(proto);
   weakSet(byFields, fields, Draft);
   return Draft;
 }
@@ -1127,25 +1180,28 @@ function draftClass(reads       , fields       )             {
  * A draft's `children` list: the loaded rows less those `remove` took, then those `add` gave (each the
  * created handle with the values it was given). Each read is a fresh frozen list.
  */
-function childList(parent                                                                          , name        , col     , rows                    )                     {
+function childList(parent           , name        , col     , rows                    )                     {
   const key = `\u0000${name}`;
-  const changes = (hasOwn(parent.o, key) ? (parent.o[key]                ) : undefined) ?? { added: [], removed: new SetOf        () };
-  put(parent.o, key, changes);
+  const own = writtenOf(parent);
+  const rec = recorderOf(parent);
+  const changes = (hasOwn(own, key) ? (own[key]                ) : undefined) ?? { added: [], removed: new SetOf        () };
+  put(own, key, changes);
   const list            = [];
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
     if (!setHas(changes.removed, (row                           ).id)) push(list, row);
   }
   for (let i = 0; i < changes.added.length; i += 1) push(list, changes.added[i]);
-  const target = col.t ?? "";
-  const inverse = col.inv ?? "";
+  const target = hasOwn(col, "t") ? (col.t ?? "") : "";
+  const inverse = hasOwn(col, "inv") ? (col.inv ?? "") : "";
   defineProperty(list, "add", {
     __proto__: null,
     value(input         ) {
-      const own = values(input, undefined, `${name}.add()`);
-      if (hasOwn(own, inverse)) throw fail(CODE_WRITE, `${name}.add(): ${inverse} is set by the parent`);
-      parent.r.allow(name);
-      const created = parent.r.create(target, { ...own, [inverse]: encode((parent                           ).id, undefined, inverse) });
+      const given = values(input, undefined, `${name}.add()`);
+      if (hasOwn(given, inverse)) throw fail(CODE_WRITE, `${name}.add(): ${inverse} is set by the parent`);
+      rec.allow(name);
+      put(given, inverse, encode(recordId(parent), undefined, inverse));
+      const created = rec.create(target, given);
       const row = freeze({ ...(input          ), ...created });
       push(changes.added, row);
       return row;
@@ -1154,8 +1210,8 @@ function childList(parent                                                       
   defineProperty(list, "remove", {
     __proto__: null,
     value(row                                         ) {
-      parent.r.allow(name);
-      parent.r.remove(target, row);
+      rec.allow(name);
+      rec.remove(target, row);
       if (isCreated(row)) {
         let at = -1;
         for (let i = 0; i < changes.added.length && at < 0; i += 1) if ((changes.added[i]                 ).tmp === row.tmp) at = i;
@@ -1168,17 +1224,17 @@ function childList(parent                                                       
   return freeze(list);
 }
 
-function refList(parent                                              , name        , col     , rows                    , loaded         )                     {
+function refList(parent           , name        , col     , rows                    , loaded         )                     {
   const list = copyOf(rows);
-  const owner = parent                                                                           ;
+  const own = writtenOf(parent);
   const current = ()            => {
-    if (hasOwn(owner.o, name)) return owner.o[name]             ;
+    if (hasOwn(own, name)) return own[name]             ;
     if (!loaded) throw fail(CODE_READ, `${name} is changed by add/remove but not declared in uses`);
     return copyOf(rows);
   };
   const write = (next           )       => {
-    put(owner.o, name, next);
-    owner.r.update(owner.id, name, encode(next, col, name));
+    put(own, name, next);
+    recorderOf(parent).update(recordId(parent), name, encode(next, col, name));
   };
   const key = (v         )         => StringOf(idOf(v, name));
   defineProperty(list, "add", {
@@ -1284,8 +1340,9 @@ const handleClasses = new WeakMapOf                                ();
 function handleClass(absent                   )              {
   const found = weakGet(handleClasses, absent);
   if (found !== undefined) return found;
-  const Handle = function (                      id        ) {
-    this.id = id;
+  const Handle = function (              id        ) {
+    // Defined, never assigned: a setter on Object.prototype named `id` would take it.
+    defineProperty(this, "id", { __proto__: null, value: id, enumerable: true });
     freeze(this);
   }                          ;
   const proto = Handle.prototype          ;
@@ -1299,6 +1356,7 @@ function handleClass(absent                   )              {
       },
     });
   }
+  freeze(proto);
   weakSet(handleClasses, absent, Handle);
   return Handle;
 }
@@ -1310,12 +1368,15 @@ function handleClass(absent                   )              {
  * so they throw unless `set` ran first (`refList`).
  */
 function unloaded(list                    , name        )                     {
-  return new ProxyOf(list, {
-    get(target, key) {
+  // A handler without a prototype: every trap it leaves out would be read from Object.prototype.
+  const handler = {
+    __proto__: null,
+    get(target                    , key             )          {
       if (key === "add" || key === "remove" || key === "set") return reflectGet(target, key)           ;
       throw fail(CODE_READ, `${name} is read but not declared in uses`);
     },
-  });
+  }                                    ;
+  return new ProxyOf(list, handler);
 }
 
 /**
@@ -1553,6 +1614,11 @@ function codePoints(s        )         {
     n += 1;
   }
   return n;
+}
+
+/** Whether an action may write the field of `col`: its own `w` (a `w` on Object.prototype counts for nothing). */
+function writable(col     )          {
+  return hasOwn(col, "w") && col.w === true;
 }
 return { MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest };
 })();

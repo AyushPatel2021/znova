@@ -20,7 +20,7 @@ interface Report {
 
 type Result = { readonly ok: unknown } | { readonly error: string };
 
-const report = JSON.parse(execFileSync(process.execPath, [FIXTURE], { encoding: "utf8" })) as Report;
+const report = JSON.parse(execFileSync(process.execPath, [FIXTURE], { encoding: "utf8", timeout: 60_000 })) as Report;
 const baseline = JSON.parse(report.baseline) as Readonly<Record<string, Result>>;
 
 function ok(name: string): unknown {
@@ -39,12 +39,21 @@ test("without a patch, every glue path gives its result: the write set, the refu
   const ws = ok("action: writes, read-your-writes, children, ref_many, create, message, mail") as { ops: { op: string; values?: Record<string, unknown> }[]; messages: string[] };
   assert.deepEqual(ws.ops.map((o) => o.op), ["update", "delete", "create", "create", "send_mail", "send_mail", "update", "delete", "create", "create", "send_mail", "send_mail"]);
   // Two writes to one record merge into one update; reads see the writes and the list changes.
-  assert.deepEqual(ws.ops[0]?.values, { note: "1.00:2:2:2", amount: "1.00", tags: [11, 99] });
+  assert.deepEqual(ws.ops[0]?.values, { note: "1.00:2:2:2:5", amount: "1.00", tags: [11, 99] });
+  assert.deepEqual(ws.ops[4], { op: "send_mail", mail: "crm:sent", record: 1, to: ["a@b.example"], cc: ["é@c.example"], bcc: ["z@d.example"], key: "k1", at: 5 });
   assert.deepEqual(ws.messages, ["hi", "hi"]);
   assert.deepEqual((ok("action: a child added, then removed") as { ops: { values?: unknown }[] }).ops[3]?.values, { note: "3" });
   assert.deepEqual((ok("action: ref_many set") as { ops: { values?: unknown }[] }).ops[0]?.values, { tags: [3, 4] });
   assert.deepEqual((ok("action: a batch run") as { ops: { values?: unknown }[] }).ops[1]?.values, { note: "row 1 of 2" });
   refused("action: a field writes leaves out (ZN-M055)", "ZN-M055");
+  refused("action: ref_many set takes an array (ZN-M055)", "ZN-M055");
+  // No slot on the instance: the draft's `r` is not the recorder, so nothing reaches the write set through it.
+  assert.deepEqual(ok("records and drafts own no property"), {
+    row: { cols: { label: ["0", "0"] } },
+    draft: { ops: [{ op: "update", model: "crm:item", id: "1", values: { note: "0" } }, { op: "update", model: "crm:item", id: "2", values: { note: "0" } }] },
+  });
+  assert.deepEqual(ok("fields named f and i"), { compute: { cols: { label: ["x:1.50", "y:2"] } }, formula: { cols: { total: ["3.00", "4.00"] } } });
+  assert.deepEqual(ok("action fields named r and o"), { ops: [{ op: "update", model: "crm:item", id: "1", values: { o: "x!", r: "x!?" } }] });
   refused("action: a computed field (ZN-M055)", "ZN-M055");
   for (const name of Object.keys(baseline).filter((n) => n.startsWith("mail: "))) refused(name, "ZN-M108");
   assert.deepEqual(ok("check: one row fails"), [{ row: 0, field: "amount", message: "too low" }]);
@@ -74,6 +83,18 @@ test("each patch module code could make before a glue call changes no result", (
     "Object.freeze",
     "Object.hasOwn",
     "Object.prototype setter of a field name",
+    "Object.prototype setter to",
+    "Object.prototype setter cc",
+    "Object.prototype setter bcc",
+    "Object.prototype setter key",
+    "Object.prototype setter at",
+    "Object.prototype setter id",
+    "Object.prototype setter f",
+    "Object.prototype setter i",
+    "Object.prototype setter r",
+    "Object.prototype setter o",
+    "Object.prototype accessor f giving a forged frame",
+    "Object.prototype value w",
     "Object.prototype value of a draft's list changes",
     "Set.prototype.has",
     "Set.prototype.add",

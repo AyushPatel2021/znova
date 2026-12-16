@@ -2214,37 +2214,49 @@ only wake a worker sooner.
       or `set` from `Object.prototype`), own-key reads (`hasOwn`) of the formula trees, field shapes and
       a draft's own state instead of `in` or a missing optional field, and a write set's values defined
       as own properties (never assigned, so a setter on `Object.prototype` cannot drop a field and a
-      key named `__proto__` stays a key). A module that patches any of 35 built-ins at its top level
-      (the array, string, `Set`, `Map` and `WeakMap` methods above, both iterators, `Object.keys`,
-      `entries`, `freeze`, `hasOwn`, `JSON.stringify`, `Function.prototype.call`,
-      `BigInt.prototype.toString`, `RegExp.prototype.test`, a setter or value on `Object.prototype`)
-      changes neither a formula's result nor the frozenness of `__znS`, nor any compute, check or
-      write set, nor lets an action past its `writes` (ZN-M055) or `sends` and mail checks (ZN-M108):
-      `packages/sdk/test/intrinsics.test.ts` runs every glue path under each patch alone. The glue's
-      refusals are checks it makes for the module, so a replaced `Set.prototype.has` that let an action
-      write what its `writes` leaves out was a hole, not only the module's own answer.
+      key named `__proto__` stays a key), each `Col` flag (`w`, `t`, `inv`) read only when the shape
+      owns it, and Proxy handlers without a prototype. A record's frame and row, and a draft's recorder and own
+      writes, are private class fields (`RecordBase`, `DraftBase` in `records.ts`), never properties: a
+      property was readable (`row.r.ops` was the write set, so module code pushed any op past `writes`
+      and `sends` with no patch at all), assigning it ran an `Object.prototype` setter (an accessor `f`
+      handed the record a forged frame and changed a formula), and a model field named `f`, `i`, `r` or
+      `o` collided with it (every record class of that model threw). The record classes' prototypes are
+      frozen. A module that patches any of 47 built-ins at its top level (the array, string, `Set`,
+      `Map` and `WeakMap` methods above, both iterators, `Object.keys`, `entries`, `freeze`, `hasOwn`,
+      `JSON.stringify`, `Function.prototype.call`, `BigInt.prototype.toString`,
+      `RegExp.prototype.test`, setters on `Object.prototype` for a field name, `to`, `cc`, `bcc`, `key`,
+      `at`, `id`, `f`, `i`, `r` and `o`, an accessor `f`, a value `w` or a draft's list changes) changes
+      neither a formula's result nor the frozenness of `__znS`, nor any compute, check or write set, nor
+      lets an action past the glue's `writes` (ZN-M055) or `sends` and mail checks (ZN-M108):
+      `packages/sdk/test/intrinsics.test.ts` runs every glue path under each patch alone, and a record
+      owns no property at all.
+      Who checks what: the glue's ZN-M055 and ZN-M108 are the early answer, with the module's own line.
+      The host checks again what it applies: zn-server refuses an update of the action's own model that
+      sets a field its `writes` leaves out (`records/ops.rs`), zn-runtime checks each `send_mail` op's
+      addresses, key and `at` (`call/write_set.rs`), and the server refuses `send_mail` for now (no mail
+      host yet). A `children` `add` or `remove` is held to `writes` by the glue alone (the host sees a
+      create or delete of the child model, which `writes` does not cover), and `ctx.create` gets around
+      that anyway (creates of other models are not covered by `writes` yet, below).
       What stays open, plainly: until zn-runtime freezes the realm's intrinsics before module code is
-      evaluated (status Next, P1), a module can still forge its own formula results, and only its own
-      (each module runs in its own runtime per tenant, zn-runtime `pool.rs`). The residue: a value or accessor placed on
-      `Object.prototype` answers a read of a key an object does not own (the batch's `cols` and `valid`
-      objects, which leave out a column with no nulls, so a bitmap there turns a value into null); an
-      index setter on `Array.prototype` runs for every push into a fresh list and every `values[i] =` of
-      a result column (a setter made a total `999.00`); and the host reads a write set or a check's
-      violations with the engine's `JSON.stringify` (zn-runtime `from_js.rs`), which calls a `toJSON`
-      found on a prototype (`Object.prototype.toJSON`, `BigInt.prototype.toJSON`), so a module can still
-      rewrite its own write set after the glue checked it; the host then checks its shape and applies it
-      as the calling user (rule 10), as it would an action that declares no `writes`. The values
-      `Params` and the batch hand the glue (`params.args`, a column a batch leaves out) are host-made
-      objects with `Object.prototype` and stay in the first item above. Capturing more cannot close
-      this (the engine itself writes through those setters), so the realm freeze is the answer, which
-      the build sandbox already does (`sealGlobals`); until it lands a logic author who means harm
-      changes only their own bundle's answers, which the one access path checks like any other write
-      (rule 10 and 19). Rejected: a scope analysis to allow a global name in an inner scope (a `var`
-      hoists out of a block, and the rule is simpler to state as "never"). Reversed (2026-12-17): an
-      earlier "capture only the formula path" left the glue's own refusals (`writes`, `sends`, mail
-      addresses and keys) and the runtime's registry behind built-ins any module could replace, so
-      every path now captures. `testing.ts` is left as it is: it runs only in `zn test` bundles, where
-      module test code is meant to do anything.
+      evaluated (status Next, P1), a module can still forge its own answers, and only its own (each
+      module runs in its own runtime per tenant, zn-runtime `pool.rs`). The residue: a value or accessor
+      placed on `Object.prototype` answers a read of a key a host-made object does not own (the batch's
+      `cols` and `valid` objects, which leave out a column with no nulls, so a bitmap there turns a value
+      into null; `params.args`); an index setter on `Array.prototype` runs for every push into a fresh
+      list and every `values[i] =` of a result column (a setter made a total `999.00`); and the host
+      reads a write set or a check's violations with the engine's `JSON.stringify` (zn-runtime
+      `from_js.rs`), which calls a `toJSON` found on a prototype (`Object.prototype.toJSON`,
+      `BigInt.prototype.toJSON`), so a module can still rewrite its own write set after the glue checked
+      it. The host's own checks above still hold for what it then applies, as the calling user (rule
+      10). Capturing more cannot close this (the engine itself writes through those setters), so the
+      realm freeze is the answer, which the build sandbox already does (`sealGlobals`); until it lands a
+      logic author who means harm changes only their own bundle's answers, which the one access path
+      checks like any other write (rule 10 and 19). Rejected: a scope analysis to allow a global name in
+      an inner scope (a `var` hoists out of a block, and the rule is simpler to state as "never").
+      Reversed (2026-12-17): an earlier "capture only the formula path" left the glue's own refusals
+      (`writes`, `sends`, mail addresses and keys) and the runtime's registry behind built-ins any module
+      could replace, so every path now captures. `testing.ts` is left as it is: it runs only in
+      `zn test` bundles, where module test code is meant to do anything.
     - Typed registry: `zn-types <folder>` writes `<folder>/.gen/models.d.ts` (ignored by git) from the
       built manifests, so `f.ref("contacts:contact", ...)` and paths through it are typed without
       importing another module's file. Hidden folders are never modules.
@@ -2503,8 +2515,8 @@ only wake a worker sooner.
       shape the target's fields it leaves out (`Col.a`), a related record loaded by id only is a handle
       whose other fields throw, and an action's `children` or `ref_many` list its `uses` leaves out
       throws on any read. A `children` list still takes `add` and `remove` (they need no read); a
-      `ref_many` list takes `set`, and `add` and `remove` throw unless `set` ran first (they start from
-      the current list, which was not loaded). Reason: `undefined` from an undeclared
+      `ref_many` list takes `set` (of an array: anything else is ZN-M055), and `add` and `remove` throw
+      unless `set` ran first (they start from the current list, which was not loaded). Reason: `undefined` from an undeclared
       read passes a check and gives a compute a wrong value.
     - What one entry prefetches is bounded (rule 18, ZN-E236): a `depends` or `reads` list of a compute,
       logic check, action or schedule names at most 64 paths (`MAX_LOGIC_PATHS`), each at most 4 fields
