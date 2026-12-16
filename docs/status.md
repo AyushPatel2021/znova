@@ -277,7 +277,8 @@ Order of work:
       read reached the 8 s range timeout (503). One index per declared order, every term with its direction and
       nulls position, then `id`, measured 806 to 6 ms: folded into SQL-5 (#25). Then: cut the page of ids before
       joining display names and children (`zn-sql` render read; the lines subquery ran 80k times for 50 rows), and
-      `jit = off` in the lanes' startup options (JIT took 0.7 to 0.9 s of a 3 s read).
+      `jit = off` in the lanes' startup options (JIT took 0.7 to 0.9 s of a 3 s read; pull request open, branch
+      `perf/sql-jit-off`, read back with the five bounds).
     - Actions per record (rule 17): an action over 100 records sends 205 to 406 statements (`zn-server` records
       ops, update and delete one by one); batch updates and deletes to a fixed count and add delete budgets to
       decisions "Write budgets".
