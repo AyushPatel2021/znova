@@ -158,7 +158,9 @@ Order of work:
    Measured cold on the pull request: `rust` 7m35s (8m11s before), `perf` 5m41s (5m52s). Warm, on the `main` run
    after #9 against the cold run after #7: `perf` 357 s to 293 s; `rust` 481 s to 524 s, no gain: its time is a
    114 s step that frees runner disk plus a 315 s test step. Follow-up (CI-7): measure whether the disk step is
-   still needed and what the test step rebuilds.
+   still needed and what the test step rebuilds. Measured 2026-12-17: the runner now starts with about 85 GB free
+   of 145 GB, so the removal runs only below 30 GB free (MR-16, #31; the rust job measured 369 s against
+   423 to 453 s before); what the test step rebuilds stays open.
    The rust job's Postgres comes from a step with two registries (Google's Docker Hub mirror, then Docker Hub)
    since Docker Hub refused GitHub's runners on 2026-12-16 (branch `ci/postgres-two-registries`).
 5. **Server, first group** (SV-1, SV-2, SV-3, SEC-1, SEC-2, SEC-3):
