@@ -4856,14 +4856,18 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
 - **Gates for rules 7 and 11** (CI-5, 2026-12-16). Rule 7 (all SQL from `zn-sql`) and rule 11 (no secrets in the
   repository) had no gate. `tools/check_repo.py` `check_sql_text` reads every Rust string literal outside
   `crates/zn-sql` and test code and refuses one that reads as a SQL statement; `tools/guard.sh` refuses
-  secret-shaped strings in staged files and commit messages. Choices and reasons:
+  secret-shaped strings in every file in the index and in commit messages. Choices and reasons:
   - **Shape, not keywords.** A leading keyword alone matches hundreds of messages and labels ("create",
     "update the field", `DELETE /api/...`); a keyword followed by its statement's shape (`UPDATE x SET`,
     `GRANT .. ON`) matched every SQL literal in the repository (663, all in `zn-sql` or test code) and no
     message. Keywords match in any case, but prose shapes ("select one from the list", "grant {role} create
-    on {}") pass unless the text is upper case or carries a mark of code (`$1`, `;`, `=`, `::`, `*`, a
-    snake_case name). Out of scope: SQL put together outside one literal or `concat!` (`push_str`, `+`);
-    the gate catches the common slip, the review the rest.
+    on {}") pass unless the text is upper case or carries a mark of code (`$1`, `;`, `=`, `::`, `*`; a
+    snake_case name is no mark, since messages name fields too). SQL put together at run time (`push_str`,
+    `+`, `format!` of parts) is caught piece by piece: an upper-case clause keyword followed by more text
+    (`" WHERE id = "`, `"ORDER BY a"`), while a bare keyword and an HTTP method with a path pass. A `.sql`
+    file outside zn-sql and test directories, and an `include_str!` or `include_bytes!` of one outside test
+    code, are refused too. Out of scope: lower-case pieces and SQL whose keyword comes from a variable; the
+    gate catches the common slip, the review the rest.
   - **Test code is outside the rule**, as for the limits gate: tests, benches and examples drive the
     database as its owner to set up and inspect, and none of it is shipped.
   - **No allowlist.** There is nothing to allow: SQL outside `zn-sql` is always moved, and a false
@@ -4871,8 +4875,8 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
     (`*postgres*`, sqlx, diesel, sea-orm, pq-sys, libpq) in every dependency table, dev included; deny.toml's
     wrappers rule covers tokio-postgres and the crates built on it too, but only in CI, and not drivers
     beside it (diesel's libpq) or the protocol crates alone.
-  - **Secrets: few patterns, high signal.** PEM private keys, GitHub, AWS key id and Slack tokens and URLs
-    with an inline password, the forms that leak and that GitHub push protection and GitGuardian also
+  - **Secrets: few patterns, high signal.** PEM private keys, GitHub, AWS key id, Slack, Anthropic and
+    OpenAI keys and URLs with an inline password, the forms that leak and that GitHub push protection and GitGuardian also
     look for, caught before the push. Placeholders are named narrowly (a short list of fake passwords,
     templates, the reserved example hosts and documentation address ranges), so a real host with any real
     password fails. Hits print as file and line only, so the guard never copies a secret into a CI log,

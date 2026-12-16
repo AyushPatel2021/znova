@@ -1110,17 +1110,40 @@ fn b() { let m = ["select one from the list", "grant {role} create on {} in its 
     "set pii: true if it can hold personal data", "with an offset", "show more", "release it once the run has ended",
     "grant rights to a role of this module", "select the record_id from the menu", "do not load",
     "update rows", "Lock waits ended by lock_timeout (55P03).", "select 2 items", "COMMIT the change later",
-    "set the price to $5 for each order", "DELETE /models/{model}/records/{id}", "SELECT ", "SET"]; }
+    "set the price to $5 for each order", "DELETE /models/{model}/records/{id}", "SELECT ", "SET", "AND", "OR ",
+    "UPDATE /api/v1/models/{model}", "SET /flags", "POST /api/v1/records", "And then it ends", "Order by name"]; }
 fn c() { let q = '"'; let s = "a \" SELECT 1 FROM t"; }
+const README: &str = include_str!("readme.md");
 #[cfg(test)]
 mod probe;
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod probe2;
 #[cfg(test)]
 mod tests {
     fn t() { db.run("SELECT 1 FROM zn_job"); }
 }
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+#[expect(dead_code, reason = "x")]
+mod more {
+    const Q: &str = include_str!("q.sql");
+    fn t() { db.run("SELECT 1 FROM zn_job"); }
+}
+'''
+    # Fragments put together at run time, a raw string holding its own `"#`, and SQL reached through includes.
+    frag_rs = '''fn a(q: &mut String) { q.push_str(" WHERE id = "); q.push_str("ORDER BY a"); *q += "AND b > 1"; }
+fn b() { let q = r##"SELECT "#a FROM t"##; }
+fn c(q: &mut String) { q.push_str("(SELECT a"); q.push_str(" RETURNING id"); q.push_str("ON CONFLICT DO NOTHING"); }
+'''
+    inc_rs = '''const A: &str = include_str!("q.sql");
+const B: &[u8] = include_bytes! ( "../sql/b.sql" );
+const C: &str = include_str!("readme.md");
+const D: &str = include_str!(concat!(env!("OUT_DIR"), "/c.sql"));
 '''
     tree = {
-        "Cargo.toml": folder,
+        "Cargo.toml": folder + '\n[workspace.dependencies]\npg = { package = "tokio-postgres", version = "0.7" }\n'
+                               'zn-sql = { path = "crates/zn-sql" }\nserde = "1"\n',
         "crates/zn-sql/Cargo.toml": '[package]\nname = "zn-sql"\n\n[dependencies]\ntokio-postgres = "0.7"\n',
         "crates/zn-sql/src/lib.rs": 'fn q() { "SELECT 1 FROM zn_job" }\n',
         "crates/zn-a/Cargo.toml": '[package]\nname = "zn-a"\n\n[dependencies]\nzn-sql = { path = "../zn-sql" }\n'
@@ -1136,6 +1159,19 @@ mod tests {
                                   "[target.'cfg(unix)'.dependencies]\npostgres-types = \"0.2\"\n",
         "crates/zn-b/src/lib.rs": bad_rs,
         "crates/zn-b/src/open.rs": '#[cfg(test)]\nmod t {\n    fn t() { "SELECT 1 FROM zn_job" }\n',
+        "crates/zn-sql/src/q.sql": "SELECT 1;\n",
+        "crates/zn-a/src/probe2.rs": 'fn p() { "DELETE FROM zn_job" }\n',
+        "crates/zn-a/src/foo/mod.rs": "#[cfg(test)]\nmod x;\n",
+        "crates/zn-a/src/foo/x.rs": 'fn p() { "DELETE FROM zn_job" }\n',
+        "crates/zn-a/tests/fixture.sql": "SELECT 1;\n",
+        "crates/zn-b/src/frag.rs": frag_rs,
+        "crates/zn-b/src/inc.rs": inc_rs,
+        "crates/zn-b/src/tests.rs": 'fn t() { db.run("SELECT 1 FROM zn_job"); }\n',
+        "crates/zn-b/src/q.sql": "SELECT 1;\n",
+        "crates/zn-b/schema.sql": "CREATE TABLE t (a int);\n",
+        "crates/zn-c/Cargo.toml": '[package]\nname = "zn-c"\n\n[dependencies]\npg = { workspace = true }\n'
+                                  'zn-sql = { workspace = true }\nserde = { workspace = true }\n',
+        "crates/zn-c/src/lib.rs": "",
     }
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1148,19 +1184,27 @@ mod tests {
         joined = "\n".join(found)
         lib = "crates/zn-b/src/lib.rs"
         lines = {1: 1, 2: 1, 4: 1, 5: 1, 6: 2, 7: 1, 9: 2, 10: 1, 11: 1, 12: 3, 13: 3, 14: 3, 15: 3, 16: 2, 17: 4, 19: 1}
-        for n, count in lines.items():
-            got = sum(e.startswith(f"{lib}:{n}: {SQL}") for e in found)
-            assert got == count, f"self-test: {count} SQL errors expected at {lib}:{n}, got {got} in:\n{joined}"
+        per_file = {lib: lines, "crates/zn-b/src/frag.rs": {1: 3, 2: 1, 3: 3},
+                    "crates/zn-b/src/inc.rs": {1: 1, 2: 1, 4: 1}, "crates/zn-b/src/tests.rs": {1: 1}}
+        for path, counts in per_file.items():
+            for n, count in counts.items():
+                got = sum(e.startswith(f"{path}:{n}: {SQL}") for e in found)
+                assert got == count, f"self-test: {count} SQL errors expected at {path}:{n}, got {got} in:\n{joined}"
         for expected in ("open.rs:1: a #[cfg(test)] mod whose braces never close", "open.rs:3: SQL text",
                          "zn-b/Cargo.toml: tokio-postgres is a Postgres client",
                          "zn-b/Cargo.toml: postgres is a Postgres client",
                          "zn-b/Cargo.toml: deadpool-postgres is a Postgres client",
                          "zn-b/Cargo.toml: sqlx is a Postgres client",
-                         "zn-b/Cargo.toml: postgres-types is a Postgres client"):
+                         "zn-b/Cargo.toml: postgres-types is a Postgres client",
+                         "zn-c/Cargo.toml: tokio-postgres is a Postgres client",
+                         "crates/zn-b/src/q.sql: SQL text outside zn-sql (a .sql file)",
+                         "crates/zn-b/schema.sql: SQL text outside zn-sql (a .sql file)",
+                         "inc.rs:1: SQL text outside zn-sql (an included .sql file)"):
             assert expected in joined, f"self-test: no error mentioning {expected!r} in:\n{joined}"
-        for unexpected in ("zn-a/", "zn-sql/"):
+        for unexpected in ("zn-a/", "zn-sql/", "zn-sql is a", "serde"):
             assert unexpected not in joined, f"self-test: an error mentioning {unexpected!r} in:\n{joined}"
-        assert len(found) == sum(lines.values()) + 7, f"self-test: unexpected SQL errors:\n{joined}"
+        total = sum(sum(counts.values()) for counts in per_file.values()) + 10
+        assert len(found) == total, f"self-test: unexpected SQL errors:\n{joined}"
 
 
 if __name__ == "__main__":

@@ -237,7 +237,8 @@ Order of work:
     **CI-5, gates for rules 7 and 11: PR open** (#27, branch `ci/rule7-rule11-gates`; decisions 9 "Gates for rules 7
     and 11"): `check_sql_text` in `tools/check_repo.py` and a secret scan in `tools/guard.sh` (CLAUDE.md
     "Gates"). `main` is clean for both: every SQL literal outside `zn-sql` is test code, every credential URL
-    a placeholder.
+    a placeholder. The first review's should-fix items are in (SQL pieces built at run time, `.sql` files and
+    `include_str!` of one, one Rust tokenizer, Anthropic and OpenAI keys), each with a self-test.
     **SDK-3, formula evaluation speed: PR open** (branch `perf/formula-compile-once`; decisions 2.1 "Formulas
     compiled once"): the bundle compiles each formula once into closures that keep values parsed between nodes
     and format only the result (`@znova/sdk/decimal` gains `parseDecimal`, `formatDecimal` and the `*Parsed`

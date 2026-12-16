@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Repository guard: runs in the pre-commit hook, the commit-msg hook and CI.
 #
-#   tools/guard.sh              check everything staged in the index
+#   tools/guard.sh              check every file in the index (what the next commit holds)
 #   tools/guard.sh --msg FILE   check one commit message
 #   tools/guard.sh --history    check every commit message on HEAD
 #   tools/guard.sh --self-test  prove each rule fails when it should
@@ -12,11 +12,12 @@
 #   2. No .tsx, .jsx or .svelte files. Views and components are Vue single files (.vue,
 #      owner 2026-11-25); large scripts and styles move to sibling .ts/.css files.
 #   3. No embedded repositories or submodules (an accidental `git add` of a nested checkout).
-#   4. No secret-shaped text in files or commit messages (CLAUDE.md rule 11): a PEM private key block, a GitHub,
-#      AWS access key or Slack token, a URL with an inline password. A credential URL passes only with a
-#      placeholder password (p, pw, pass, secret, x..., *..., {...}, $VAR, %s) or a reserved host (example,
-#      example.com/.net/.org, *.example, *.test, *.invalid, the documentation ranges 192.0.2.0/24,
-#      198.51.100.0/24, 203.0.113.0/24). Hits are reported as file:line only, never the text.
+#   4. No secret-shaped text in any file in the index or in a commit message (CLAUDE.md rule 11): a PEM private
+#      key block, a GitHub, AWS access key, Slack, Anthropic or OpenAI key or token, a URL with an inline
+#      password. A credential URL passes only with a placeholder password (p, pw, pass, secret, x..., *...,
+#      {...}, $VAR, %s) or a reserved host (example, example.com/.net/.org, *.example, *.test, *.invalid, the
+#      documentation ranges 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24). Hits are reported as file:line
+#      only, never the text.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,6 +31,9 @@ SECRETS='-----BEGIN[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----'
 SECRETS+='|\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b'
 SECRETS+='|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'
 SECRETS+='|\bxox[baprs]-[0-9A-Za-z-]{10,}'
+SECRETS+='|\bsk-ant-[A-Za-z0-9_-]{20,}|\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}'
+# User info stops at the first `/`: RFC 3986 allows no raw `/` there (a password holding one is written %2F,
+# which the password class matches), so `scheme://host/a:b@c` is a path, not a password.
 SECRETS+="|\\b[a-z][a-z0-9+.-]*://[^\\s/:@\"'\`<>]*:(?!$SECRET_FAKE)[^\\s/@\"'\`<>]+@(?!$SECRET_HOST)"
 
 fail=0
@@ -112,7 +116,9 @@ self_test() {
       "-----BEGIN ENCRYPTED $pk-----" "-----BEGIN PGP $pk BLOCK-----" "gh""p_$n36" "gh""o_$n36" "gh""s_$n36" \
       "gh""u_$n36" "github""_pat_${n36}_$n16" "AK""IA$n16" "AS""IA$n16" "xo""xb-$n12" "xo""xp-$n12-$n12" \
       "postgres${sep}zn:hunt""er2@db.internal/zn" "https${sep}deploy:s3cr""etvalue@ci.internal/x" \
-      "redis${sep}:hunt""er2@cache:6379" "amqp${sep}zn:hunt""er2@example.com.internal/" "x=https${sep}u:hunt""er2@db.internal:5432"; do
+      "redis${sep}:hunt""er2@cache:6379" "amqp${sep}zn:hunt""er2@example.com.internal/" "x=https${sep}u:hunt""er2@db.internal:5432" \
+      "postgres${sep}zn:a%2Fb@db.internal/zn" "s""k-ant-api03-$n36" "s""k-ant-${n16}_-ab" "s""k-proj-$n36" "s""k-$n36" \
+      "key=s""k-proj-${n16}-${n16}"; do
     printf 'let v = "%s";\n' "$trigger" > "$tmp/s.rs"; git -C "$tmp" add .; expect 1 "a secret: ${trigger:0:14}..."
   done
   for fake in "-----BEGIN CERTIFICATE-----" "-----BEGIN PUBLIC KEY-----" "gh""p_short" "AK""IA1234" "xo""xb-1" \
@@ -120,7 +126,8 @@ self_test() {
       "postgres${sep}u:***@h:5/db" "https${sep}{}:{}@example.com/" 'postgres'"$sep"'u:${PG_PASS}@db/zn' \
       'postgres'"$sep"'u:$PG_PASS@db/zn' "https${sep}u:hunt""er2@example.org/x" "https${sep}u:hunt""er2@192.0.2.10/" \
       "https${sep}u:hunt""er2@api.example/" "https${sep}u:hunt""er2@svc.invalid/" "https${sep}user@host:8080/a@b" \
-      "https${sep}host:8080/path" "ssh${sep}git@host:22/repo" "203.0.113.7 and 198.51.100.1"; do
+      "https${sep}host:8080/path" "ssh${sep}git@host:22/repo" "203.0.113.7 and 198.51.100.1" \
+      "https${sep}host/a:hunt""er2@b" "s""k-ant-short" "s""k-$n16" "s""k-proj-$n16" "task-$n36" "dis""k-ant-$n36"; do
     printf 'let v = "%s";\n' "$fake" > "$tmp/s.rs"; git -C "$tmp" add .; expect 0 "not a secret: $fake"
   done
   printf 'let v = "gh''p_%s";\n' "$n36" > "$tmp/s.rs"; git -C "$tmp" add .
