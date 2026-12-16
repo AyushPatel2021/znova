@@ -163,6 +163,10 @@ pub struct PoolStats {
     pub evicted_limit: u64,
     /// Runtimes dropped when their thread recovered from a panic.
     pub evicted_panic: u64,
+    /// Bytes of runtimes evicted from the budget whose engine thread has not dropped them yet: it
+    /// does before its next call or within a tick, so they live at most as long as the call it is
+    /// running. Real memory may pass the budget by these.
+    pub runtime_bytes_unfreed: u64,
 }
 
 #[derive(Default)]
@@ -464,6 +468,7 @@ impl<E: LogicEngine> Pool<E> {
             evicted_version: kept.version,
             evicted_limit: kept.limit,
             evicted_panic: kept.panic,
+            runtime_bytes_unfreed: kept.unfreed,
         }
     }
 
@@ -563,16 +568,36 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, rx: &Receiver<Job>)
         }
         if swept.elapsed() >= tick {
             swept = Instant::now();
-            let idle = shared.config.idle;
-            slots.retain(|key, slot| {
-                let keep = slot.last_used.elapsed() < idle;
-                if !keep {
-                    shared.cache.forget(key, slot.id, Reason::Idle);
-                }
-                keep
-            });
+            sweep(shared, thread, &mut slots);
         }
     }
+}
+
+/// Once a tick: drops the runtimes idle too long, and re-measures the ones called since their last
+/// measure (off the call path), so a runtime that grew on calls too fast to measure is accounted
+/// within a tick and what no longer fits is evicted.
+fn sweep<E: LogicEngine>(shared: &Shared<E>, thread: usize, slots: &mut Slots<E::Instance>) {
+    let (cache, idle) = (&shared.cache, shared.config.idle);
+    let mut evicted = Vec::new();
+    slots.retain(|key, slot| {
+        if slot.last_used.elapsed() >= idle {
+            cache.forget(key, slot.id, Reason::Idle);
+            return false;
+        }
+        let Some(bytes) = slot.instance.remeasure() else {
+            return true;
+        };
+        if slot.instance.poisoned() {
+            cache.forget(key, slot.id, Reason::Limit);
+            return false;
+        }
+        // No account left: drop it, so no runtime is kept outside the budget.
+        cache
+            .resize(thread, key, slot.id, bytes)
+            .map(|own| evicted.extend(own))
+            .is_some()
+    });
+    drop_evicted(slots, evicted);
 }
 
 /// Drops the runtimes the cache evicted, unless the slot already holds a newer one.
@@ -654,8 +679,11 @@ fn run<E: LogicEngine>(
         cache.forget(key, id, Reason::Limit);
     } else {
         let (id, bytes) = (slot.id, slot.instance.memory_held());
-        let own = cache.release(thread, key, id, bytes);
-        drop_evicted(slots, own);
+        match cache.release(thread, key, id, bytes) {
+            Some(own) => drop_evicted(slots, own),
+            // No account (never expected): drop it, so no runtime is kept outside the budget.
+            None => drop(slots.remove(key)),
+        }
     }
     result
 }

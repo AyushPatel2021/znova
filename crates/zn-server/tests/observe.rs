@@ -606,6 +606,7 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
         let mut kept = vec![
             "\nzn_logic_runtimes ".to_owned(),
             "\nzn_logic_runtime_bytes ".to_owned(),
+            "\nzn_logic_runtime_bytes_unfreed ".to_owned(),
         ];
         for reason in ["memory", "share", "idle", "version", "limit", "panic"] {
             kept.push(format!("zn_logic_evictions_total{{reason=\"{reason}\"}}"));

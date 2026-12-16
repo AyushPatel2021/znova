@@ -1202,8 +1202,9 @@ fn runtime_cache(get: &impl Fn(&str) -> Option<String>) -> Result<PoolConfig, Co
         "ZN_LOGIC_MEMORY",
     )?;
     let most = wide(PoolConfig::most_threads(memory, &d.limits)).min(MAX_LOGIC_THREADS);
+    let cores = PoolConfig::threads_for(PoolConfig::cores(), memory, &d.limits);
     let threads = usize_of(
-        number(get, "ZN_LOGIC_THREADS", wide(d.threads).min(most), 1, most)?,
+        number(get, "ZN_LOGIC_THREADS", wide(cores).min(most), 1, most)?,
         "ZN_LOGIC_THREADS",
     )?;
     let tenant_memory = usize_of(
@@ -2481,6 +2482,10 @@ mod tests {
             ("ZN_LOGIC_THREADS", "1025"),
         ];
         assert_eq!(read(&past), Err("ZN_LOGIC_THREADS"));
+        // A larger budget raises the default threads to the cores, past the 64 of 4 GiB.
+        let cores = PoolConfig::cores().min(1024);
+        let large = read(&[("ZN_LOGIC_MEMORY", "1099511627776")]);
+        assert_eq!(large.map(|r| r.1), Ok(cores));
         // One past each limit, refused as ZN-H430 naming the variable.
         for (var, value) in [
             ("ZN_LOGIC_MEMORY", "67108863"),

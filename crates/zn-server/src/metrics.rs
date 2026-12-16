@@ -22,7 +22,8 @@
 //!   are the `Fair::new` of `crates/zn-runtime/src/pool.rs`; their refusals are `tenant_busy` and
 //!   `busy` here; its runtimes built and trial loads are `zn_logic_loads_total`; the runtimes it
 //!   keeps between calls and their measured memory are `zn_logic_runtimes` and
-//!   `zn_logic_runtime_bytes`, and the ones it dropped `zn_logic_evictions_total`).
+//!   `zn_logic_runtime_bytes`, the evicted ones a thread has not dropped yet
+//!   `zn_logic_runtime_bytes_unfreed`, and the ones it dropped `zn_logic_evictions_total`).
 //! - [`Answers`]: `Db::answers` of each pool, its answer memory (`Fair::new`:
 //!   `crates/zn-sql/src/db/memory.rs` -> pools `answers_requests` and `answers_jobs`, in 64 KiB
 //!   permits).
@@ -717,6 +718,11 @@ const LOGIC_RUNTIME_BYTES: Family = Family {
     help: "Bytes the kept module logic runtimes held when last measured, together (within \
            ZN_LOGIC_MEMORY).",
 };
+const LOGIC_RUNTIME_UNFREED: Family = Family {
+    name: "zn_logic_runtime_bytes_unfreed",
+    help: "Bytes of module logic runtimes evicted from the budget that their engine thread has not \
+           dropped yet (it is running a call); real memory may pass ZN_LOGIC_MEMORY by these.",
+};
 const LOGIC_EVICTIONS: Family = Family {
     name: "zn_logic_evictions_total",
     help: "Module logic runtimes dropped, by reason (memory: the pool's budget needed the room; \
@@ -757,6 +763,7 @@ impl Source for Logic {
         }
         out.gauge(LOGIC_RUNTIMES, &[], p.runtimes as f64);
         out.gauge(LOGIC_RUNTIME_BYTES, &[], p.runtime_bytes as f64);
+        out.gauge(LOGIC_RUNTIME_UNFREED, &[], p.runtime_bytes_unfreed as f64);
         for (reason, n) in [
             ("memory", p.evicted_memory),
             ("share", p.evicted_share),

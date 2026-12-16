@@ -3,8 +3,9 @@
 //!
 //! A runtime lives on its engine thread (it is not `Send`), but its account lives here, shared by
 //! every thread: its bytes as last measured ([`crate::LogicInstance::memory_held`], read after its
-//! build and after each call, a field read), whether a call is running on it, and when it was last
-//! used. When the runtimes kept would pass [`PoolConfig::memory_budget`], the least recently used
+//! build and after each call, a field read; the thread re-measures each runtime called since its
+//! last measure once a tick, [`Cache::resize`]), whether a call is running on it, and when it was
+//! last used. When the runtimes kept would pass [`PoolConfig::memory_budget`], the least recently used
 //! idle ones go, whichever thread holds them; when one tenant's would pass its share
 //! ([`PoolConfig::tenant_memory`]), that tenant's own least recently used idle ones go first, so a
 //! tenant never pushes out others' runtimes beyond its share (CLAUDE.md rule 18).
@@ -17,7 +18,9 @@
 //!
 //! A runtime of another thread is evicted here at once (its bytes leave the account) and handed to
 //! its thread through an inbox, which the thread empties before its next call and at least every
-//! tick, so the memory itself is freed within one tick. Every account carries an id, so a thread
+//! tick. So the memory itself is freed within the longer of one tick and the call that thread is
+//! running (up to the call's deadline): until then it counts as unfreed ([`CacheStats::unfreed`]),
+//! and real memory may pass the budget by those bytes. Every account carries an id, so a thread
 //! never drops a newer runtime for an older eviction of the same key.
 
 use std::collections::{BTreeMap, HashMap};
@@ -62,6 +65,8 @@ pub(super) struct CacheStats {
     pub version: u64,
     pub limit: u64,
     pub panic: u64,
+    /// Bytes of runtimes evicted from the account whose thread has not dropped them yet.
+    pub unfreed: u64,
 }
 
 struct Entry {
@@ -86,8 +91,9 @@ struct Index {
     /// Every idle runtime, least recently used first.
     idle: BTreeMap<u64, Arc<ModuleKey>>,
     tenants: HashMap<i64, Tenant>,
-    /// Per thread: its runtimes evicted by another thread, still to drop.
+    /// Per thread: its runtimes evicted by another thread, still to drop, and their bytes.
     inbox: Vec<Vec<Evicted>>,
+    unfreed: Vec<usize>,
     bytes: usize,
     /// A logical clock: ids and use times, never repeated.
     clock: u64,
@@ -112,6 +118,7 @@ impl Cache {
                 idle: BTreeMap::new(),
                 tenants: HashMap::new(),
                 inbox: (0..config.threads).map(|_| Vec::new()).collect(),
+                unfreed: vec![0; config.threads],
                 bytes: 0,
                 clock: 0,
                 dropped: CacheStats::default(),
@@ -178,21 +185,20 @@ impl Cache {
     }
 
     /// Gives back the runtime `id` of `key` after its call, holding `bytes` now, and evicts what no
-    /// longer fits; returns `thread`'s own runtimes evicted (possibly this one).
+    /// longer fits; returns `thread`'s own runtimes evicted (possibly this one), or `None` when the
+    /// runtime has no account (the caller drops it: an untracked runtime would escape the budget).
     pub(super) fn release(
         &self,
         thread: usize,
         key: &ModuleKey,
         id: u64,
         bytes: usize,
-    ) -> Vec<Evicted> {
+    ) -> Option<Vec<Evicted>> {
         let bytes = bytes.max(FLOOR);
         let mut index = self.lock();
         index.clock += 1;
         let now = index.clock;
-        let Some(entry) = index.entries.get_mut(key).filter(|e| e.id == id) else {
-            return Vec::new();
-        };
+        let entry = index.entries.get_mut(key).filter(|e| e.id == id)?;
         let (was, shared) = (entry.bytes, Arc::clone(&entry.key));
         entry.bytes = bytes;
         if let Some(since) = entry.idle_since.replace(now) {
@@ -207,7 +213,7 @@ impl Cache {
         tenant.bytes = tenant.bytes.saturating_sub(was).saturating_add(bytes);
         tenant.idle.insert(now, Arc::clone(&shared));
         index.idle.insert(now, Arc::clone(&shared));
-        self.fit(&mut index, shared.tenant, thread)
+        Some(self.fit(&mut index, shared.tenant, thread))
     }
 
     /// Drops the account of the runtime `id` of `key`, which its own thread let go for `reason`.
@@ -216,6 +222,28 @@ impl Cache {
         if index.remove(key, id) {
             index.count(reason);
         }
+    }
+
+    /// Accounts the idle runtime `id` of `key` at `bytes`, as its thread re-measured it, without
+    /// moving it in the order, and evicts what no longer fits; returns `thread`'s own runtimes
+    /// evicted (possibly this one), or `None` when it has no account (the caller drops it).
+    pub(super) fn resize(
+        &self,
+        thread: usize,
+        key: &ModuleKey,
+        id: u64,
+        bytes: usize,
+    ) -> Option<Vec<Evicted>> {
+        let bytes = bytes.max(FLOOR);
+        let mut index = self.lock();
+        let entry = index.entries.get_mut(key).filter(|e| e.id == id)?;
+        let (was, tenant) = (entry.bytes, entry.key.tenant);
+        entry.bytes = bytes;
+        index.bytes = index.bytes.saturating_sub(was).saturating_add(bytes);
+        if let Some(t) = index.tenants.get_mut(&tenant) {
+            t.bytes = t.bytes.saturating_sub(was).saturating_add(bytes);
+        }
+        Some(self.fit(&mut index, tenant, thread))
     }
 
     /// `thread`'s runtimes evicted by other threads since it last looked; cheap when there are none.
@@ -228,6 +256,9 @@ impl Cache {
             return Vec::new();
         }
         let mut index = self.lock();
+        if let Some(bytes) = index.unfreed.get_mut(thread) {
+            *bytes = 0;
+        }
         index
             .inbox
             .get_mut(thread)
@@ -239,6 +270,7 @@ impl Cache {
         CacheStats {
             runtimes: u64::try_from(index.entries.len()).unwrap_or(u64::MAX),
             bytes: u64::try_from(index.bytes).unwrap_or(u64::MAX),
+            unfreed: u64::try_from(index.unfreed.iter().sum::<usize>()).unwrap_or(u64::MAX),
             ..index.dropped
         }
     }
@@ -282,7 +314,8 @@ impl Cache {
         thread: usize,
         own: &mut Vec<Evicted>,
     ) {
-        let Some((owner, id)) = index.entries.get(&**key).map(|e| (e.thread, e.id)) else {
+        let Some((owner, id, bytes)) = index.entries.get(&**key).map(|e| (e.thread, e.id, e.bytes))
+        else {
             return;
         };
         index.remove(key, id);
@@ -293,6 +326,9 @@ impl Cache {
             (index.inbox.get_mut(owner), self.pending.get(owner))
         {
             inbox.push((Arc::clone(key), id));
+            if let Some(unfreed) = index.unfreed.get_mut(owner) {
+                *unfreed = unfreed.saturating_add(bytes);
+            }
             pending.store(true, Ordering::Release);
         }
     }
@@ -364,10 +400,15 @@ mod tests {
         let (id, own) = c.admit(thread, k, mib * MIB);
         assert_eq!(keys(&own), Vec::<(i64, &str)>::new());
         assert_eq!(
-            keys(&c.release(thread, k, id, mib * MIB)),
+            keys(&got(c.release(thread, k, id, mib * MIB))),
             Vec::<(i64, &str)>::new()
         );
         id
+    }
+
+    /// The evicted runtimes of a release or resize that found its account.
+    fn got(evicted: Option<Vec<Evicted>>) -> Vec<Evicted> {
+        evicted.expect("the runtime is accounted")
     }
 
     fn keys(evicted: &[Evicted]) -> Vec<(i64, &str)> {
@@ -386,15 +427,15 @@ mod tests {
         assert!(!c.take(&k, id + 1), "another id");
         assert!(c.take(&k, id));
         assert!(c.take(&k, id), "taken twice: still accounted");
-        assert_eq!(
-            keys(&c.release(0, &k, id + 1, MIB)),
-            Vec::<(i64, &str)>::new(),
-            "another id"
-        );
+        assert_eq!(c.release(0, &k, id + 1, MIB), None, "another id");
+        assert_eq!(c.resize(0, &k, id + 1, MIB), None, "another id");
         // Released twice without a take: the second moves it in the order, nothing more.
-        assert_eq!(keys(&c.release(0, &k, id, MIB)), Vec::<(i64, &str)>::new());
         assert_eq!(
-            keys(&c.release(0, &k, id, 2 * MIB)),
+            keys(&got(c.release(0, &k, id, MIB))),
+            Vec::<(i64, &str)>::new()
+        );
+        assert_eq!(
+            keys(&got(c.release(0, &k, id, 2 * MIB))),
             Vec::<(i64, &str)>::new()
         );
         let s = c.stats();
@@ -414,7 +455,7 @@ mod tests {
         let k = key(1, "m");
         let (id, _) = c.admit(0, &k, 0);
         assert_eq!(c.stats().bytes, 64 << 10);
-        c.release(0, &k, id, 1);
+        got(c.release(0, &k, id, 1));
         assert_eq!(c.stats().bytes, 64 << 10);
     }
 
@@ -471,7 +512,7 @@ mod tests {
         let (_, own) = c.admit(0, &k5, MIB);
         assert_eq!(keys(&own), Vec::<(i64, &str)>::new());
         // a's call ends: it is the oldest idle one now and goes, back within the budget.
-        let own = c.release(0, &k1, a_id, 60 * MIB);
+        let own = got(c.release(0, &k1, a_id, 60 * MIB));
         assert_eq!(keys(&own), vec![(1, "m")]);
         assert_eq!(c.stats().bytes, 121 << 20);
     }
@@ -492,7 +533,7 @@ mod tests {
         assert_eq!((s.share, s.memory, s.runtimes), (1, 0, 5));
         // A runtime that grows past the share alone on its release: the tenant's others go.
         let id = c.lock().entries.get(&key(1, "m4")).map(|e| e.id);
-        let own = c.release(0, &key(1, "m4"), id.unwrap_or_default(), 64 * MIB);
+        let own = got(c.release(0, &key(1, "m4"), id.unwrap_or_default(), 64 * MIB));
         assert_eq!(keys(&own), vec![(1, "m1"), (1, "m2"), (1, "m3")]);
         let s = c.stats();
         assert_eq!((s.share, s.runtimes, s.bytes), (4, 2, 94 << 20));
@@ -520,5 +561,40 @@ mod tests {
             (1, 1, 1, 1, 1, 1)
         );
         assert_eq!((s.runtimes, s.bytes), (0, 0));
+    }
+
+    #[test]
+    fn a_resize_accounts_a_runtime_again_in_place_and_evicts_what_no_longer_fits() {
+        let c = cache(1, 64, 64);
+        let (k1, k2) = (key(1, "m"), key(2, "m"));
+        let first = kept(&c, 0, &k1, 10);
+        kept(&c, 0, &k2, 10);
+        // k1 grew between measures: it keeps its place (still the oldest) and fits.
+        assert_eq!(
+            keys(&got(c.resize(0, &k1, first, 30 * MIB))),
+            Vec::<(i64, &str)>::new()
+        );
+        assert_eq!(c.stats().bytes, 40 << 20);
+        // k1 grows past the budget: the oldest idle runtime goes, here k1 itself.
+        assert_eq!(
+            keys(&got(c.resize(0, &k1, first, 60 * MIB))),
+            vec![(1, "m")]
+        );
+        let s = c.stats();
+        assert_eq!((s.runtimes, s.bytes, s.memory), (1, 10 << 20, 1));
+    }
+
+    #[test]
+    fn bytes_evicted_for_another_thread_count_as_unfreed_until_it_looks() {
+        let c = cache(2, 128, 128);
+        kept(&c, 0, &key(1, "m"), 60);
+        kept(&c, 1, &key(2, "m"), 60);
+        let (_, own) = c.admit(1, &key(3, "m"), 60 * MIB);
+        assert_eq!(keys(&own), Vec::<(i64, &str)>::new());
+        assert_eq!(c.stats().unfreed, 60 << 20, "thread 0 has not looked yet");
+        assert_eq!(keys(&c.inbox(1)), Vec::<(i64, &str)>::new());
+        assert_eq!(c.stats().unfreed, 60 << 20, "only its own thread frees it");
+        assert_eq!(keys(&c.inbox(0)), vec![(1, "m")]);
+        assert_eq!(c.stats().unfreed, 0);
     }
 }

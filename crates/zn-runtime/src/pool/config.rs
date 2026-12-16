@@ -61,7 +61,7 @@ impl Default for PoolConfig {
     /// One thread per core, default limits, and as many runtimes per thread as a 4 GiB budget allows.
     /// See [`PoolConfig::for_cores`].
     fn default() -> Self {
-        Self::for_cores(std::thread::available_parallelism().map_or(2, usize::from))
+        Self::for_cores(Self::cores())
     }
 }
 
@@ -116,7 +116,7 @@ impl PoolConfig {
         let limits = Limits::default();
         let memory_budget = MEMORY_BUDGET;
         Self {
-            threads: cores.clamp(1, Self::most_threads(memory_budget, &limits)),
+            threads: Self::threads_for(cores, memory_budget, &limits),
             limits,
             idle: Duration::from_secs(600),
             queue: QUEUE,
@@ -134,6 +134,19 @@ impl PoolConfig {
     #[must_use]
     pub fn most_threads(memory_budget: usize, limits: &Limits) -> usize {
         (memory_budget / limits.memory_bytes.max(1)).max(1)
+    }
+
+    /// The cores this machine offers (2 when it cannot tell): the default engine threads.
+    #[must_use]
+    pub fn cores() -> usize {
+        std::thread::available_parallelism().map_or(2, usize::from)
+    }
+
+    /// The default engine threads for `cores` cores and a budget: one per core, at most
+    /// [`PoolConfig::most_threads`] (so a larger budget allows more, up to the cores).
+    #[must_use]
+    pub fn threads_for(cores: usize, memory_budget: usize, limits: &Limits) -> usize {
+        cores.clamp(1, Self::most_threads(memory_budget, limits))
     }
 
     /// The default share of one tenant in a budget: an eighth of it, at least one runtime's limit,
@@ -295,5 +308,24 @@ mod tests {
             PoolConfig::tenant_share(3 * limits.memory_bytes, &limits),
             limits.memory_bytes
         );
+    }
+
+    #[test]
+    fn the_default_threads_follow_the_cores_up_to_what_the_budget_holds() {
+        let limits = Limits::default();
+        // 128 cores and 16 GiB (256 runtimes at their limit): one thread per core.
+        assert_eq!(PoolConfig::threads_for(128, 16 << 30, &limits), 128);
+        // The default 4 GiB holds 64; a small budget holds fewer; never zero.
+        assert_eq!(PoolConfig::threads_for(128, 4 << 30, &limits), 64);
+        assert_eq!(PoolConfig::threads_for(8, 128 << 20, &limits), 2);
+        assert_eq!(PoolConfig::threads_for(0, 4 << 30, &limits), 1);
+        assert!(PoolConfig::cores() >= 1);
+        let big = PoolConfig {
+            threads: PoolConfig::threads_for(128, 16 << 30, &limits),
+            memory_budget: 16 << 30,
+            tenant_memory: PoolConfig::tenant_share(16 << 30, &limits),
+            ..PoolConfig::default()
+        };
+        assert_eq!(big.validate(), Ok(()));
     }
 }

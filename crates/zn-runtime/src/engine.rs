@@ -150,6 +150,12 @@ pub trait LogicInstance {
     /// every call to account the runtime against its memory budget; [`LogicInstance::memory_used`]
     /// measures now and may walk the heap.
     fn memory_held(&self) -> usize;
+
+    /// Measures now when a call ran since the last measure, and returns the bytes held then
+    /// (`None` when nothing ran since). A runtime then holding 90 % of its limit is
+    /// [poisoned](LogicInstance::poisoned), as after a call. The pool calls it off the call path,
+    /// once a tick, so a runtime that grew on calls too fast to measure is accounted within a tick.
+    fn remeasure(&mut self) -> Option<usize>;
 }
 
 #[cfg(test)]

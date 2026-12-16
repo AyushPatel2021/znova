@@ -207,7 +207,8 @@ As built in `zn-runtime` (2026-11-21):
   them, at most the queue's length; order across tenants (least-loaded dispatch, a weighted pick) is
   the later design below. `Pool::stats` counts ran,
   abandoned, expired, late, tenant-busy and busy calls and the calls queued. Not here: least-loaded
-  dispatch (audit 5.1, RT-2), which needs a measured design; the runtime budget by use is the next item.
+  dispatch (audit 5.1, RT-2), which needs a measured design; the runtime budget by measured memory is
+  "Runtime cache by memory" below.
 - **Runtime cache by memory** (2026-12-17, RT-1 of the 2026-12-16 measured review). Before, the cache
   was sized from the worst case: `max_per_thread = memory_budget / (threads x memory_bytes)`, 64 MiB a
   runtime, so two cores kept 32 runtimes a thread (64 in all) in a 4 GiB budget while a runtime really
@@ -218,13 +219,19 @@ As built in `zn-runtime` (2026-11-21):
   whether a call runs on it, and its last use. The engine measures a runtime once as built and then
   after a slow or failed call and every 16th call (measuring walks the heap); the pool reads that
   number after every call (`LogicInstance::memory_held`, a field read), so a runtime that grows is
-  accounted again, and the per-runtime limit (`Limits::memory_bytes`, 64 MiB) stays the cap of one
-  runtime and of what a growth not yet measured can reach. A runtime counts at least 64 KiB, so an
+  accounted again. A growth on calls too fast to measure (under 250 us and not the 16th) is caught by
+  the thread's tick: once a tick it re-measures every runtime called since its last measure
+  (`LogicInstance::remeasure`, off the call path) and the cache evicts what no longer fits, so such a
+  growth is under-counted for at most a tick; the per-runtime limit (`Limits::memory_bytes`, 64 MiB)
+  stays the cap of one runtime (review rev30). A runtime counts at least 64 KiB, so an
   engine that reports nothing still keeps a bounded number. When a new or grown runtime passes the
   budget, the least recently used idle runtimes go, whichever thread holds them: the cache drops the
   account at once and hands the runtime to its thread's inbox, which the thread empties before its
-  next call and at least every tick (a quarter of the idle time, 5 ms to 1 s), so the memory itself is
-  freed within a second; every account carries an id, so a late inbox entry never drops a newer
+  next call and at least every tick (a quarter of the idle time, 5 ms to 1 s). So the memory itself is
+  freed within the longer of a tick and the call that thread is running (up to `ZN_LOGIC_DEADLINE_MS`,
+  10 s): until then real memory passes the budget by those bytes, at worst every other thread's
+  evictions held behind long calls, about twice the budget; the gauge `zn_logic_runtime_bytes_unfreed`
+  (`PoolStats::runtime_bytes_unfreed`) shows them. Every account carries an id, so a late inbox entry never drops a newer
   runtime of the same key. A runtime running a call is never evicted; one thread runs one call at a
   time and the config makes `threads x memory_bytes` fit the budget, so evicting every idle runtime
   always makes room (the review's note that `max_per_thread`'s `.max(1)` could pass the budget is gone
@@ -235,15 +242,19 @@ As built in `zn-runtime` (2026-11-21):
   its share. Not `zn-fair`: a share there refuses when full, while a cache must evict, and the share
   is a byte count that changes after the acquire (a runtime that grows); the counters prove it
   (`evicted_share` against `evicted_memory`). A tenant whose runtimes on several threads all run at
-  once may pass its share by those running runtimes only. Settings: `ZN_LOGIC_THREADS` (one per core,
-  1 to 1,024 and at most the budget over 64 MiB), `ZN_LOGIC_MEMORY` (64 MiB to 1 TiB),
+  once may pass its share by those running runtimes only. Settings: `ZN_LOGIC_THREADS` (one per core
+  up to what the budget holds, `PoolConfig::threads_for`, so a larger budget allows more than the 64 of
+  4 GiB; 1 to 1,024 and at most the budget over 64 MiB), `ZN_LOGIC_MEMORY` (64 MiB to 1 TiB),
   `ZN_LOGIC_MEMORY_PER_TENANT` (64 MiB to the budget), `ZN_LOGIC_IDLE_MS` (600,000, 1 s to a day),
   refused out of range at start with `ZN-H430` naming the variable; the pool itself refuses them as
   `ZN-L607`. Counted (rule 20): `PoolStats::runtimes` and `runtime_bytes` (gauges
-  `zn_logic_runtimes`, `zn_logic_runtime_bytes`) and evictions by reason (`memory`, `share`, `idle`,
-  `version`, `limit`, `panic`; `zn_logic_evictions_total{reason}`). Each call takes the cache's lock
-  twice (take and give back); the idle sweep now scans a thread's runtimes once a tick, not after every
-  call. Measured (`cargo run -p zn-runtime --release --example cache <tenants> <rounds>`, the sales
+  `zn_logic_runtimes`, `zn_logic_runtime_bytes`), the unfreed bytes above, and evictions by reason
+  (`memory`, `share`, `idle`, `version`, `limit`, `panic`; `zn_logic_evictions_total{reason}`). Each
+  call takes the cache's lock twice (take and give back); the idle sweep now scans a thread's runtimes
+  once a tick, not after every call. The lock's contention across many threads is not measured yet (two
+  cores here): the next measured system review runs a many-threads case. A tenant's order of idle
+  runtimes with one entry keeps its tree node: a remove then an insert allocates nothing (measured with a
+  counting allocator, 0 allocations in 10,000 turns, for one entry and for eight). Measured (`cargo run -p zn-runtime --release --example cache <tenants> <rounds>`, the sales
   bundle's formula compute on one row, default settings on two cores, the laptop at load 1 to 3;
   before from a `main` archive): 100 tenants round robin, 3 rounds: 300 builds for 300 calls (1.00 a
   call), p50 0.89 ms before; 100 builds (0.33, the first round only), p50 82 us after; 10 rounds: 1.00

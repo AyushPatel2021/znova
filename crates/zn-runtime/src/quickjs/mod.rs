@@ -267,6 +267,18 @@ impl LogicInstance for Instance {
     fn memory_held(&self) -> usize {
         self.measured
     }
+
+    fn remeasure(&mut self) -> Option<usize> {
+        if self.unmeasured == 0 {
+            return None;
+        }
+        self.unmeasured = 0;
+        self.measured = self.memory_used();
+        if self.near_limit() {
+            self.poisoned = true;
+        }
+        Some(self.measured)
+    }
 }
 
 /// Builds the input, calls the function and reads the result, all under the caller's deadline.
