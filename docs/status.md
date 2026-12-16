@@ -288,7 +288,8 @@ Order of work:
       tenants with only future jobs (100k such tenants: about 10 polls before a due job is found).
     - Install: a time budget for the whole recompute page (a page held 2000 row locks 1.55 s against the 2 s
       request lock wait).
-    - Listeners: SEC-3 (header-read timeout, connection caps, per-tenant in-flight share), in progress.
+    - Listeners: SEC-3 (header-read timeout, connection caps, per-tenant in-flight share), in progress on the
+      branch `fix/listener-limits` (item 5).
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
