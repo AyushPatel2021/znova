@@ -223,7 +223,8 @@ impl Cache {
         let Some(pending) = self.pending.get(thread) else {
             return Vec::new();
         };
-        if !pending.swap(false, Ordering::AcqRel) {
+        // A plain load first: the common case writes nothing to a line other threads may write.
+        if !pending.load(Ordering::Acquire) || !pending.swap(false, Ordering::AcqRel) {
             return Vec::new();
         }
         let mut index = self.lock();
@@ -361,8 +362,11 @@ mod tests {
     /// Admits and releases at once: an idle runtime of `mib` MiB on `thread`.
     fn kept(c: &Cache, thread: usize, k: &ModuleKey, mib: usize) -> u64 {
         let (id, own) = c.admit(thread, k, mib * MIB);
-        assert!(own.is_empty());
-        assert!(c.release(thread, k, id, mib * MIB).is_empty());
+        assert_eq!(keys(&own), Vec::<(i64, &str)>::new());
+        assert_eq!(
+            keys(&c.release(thread, k, id, mib * MIB)),
+            Vec::<(i64, &str)>::new()
+        );
         id
     }
 
@@ -382,10 +386,17 @@ mod tests {
         assert!(!c.take(&k, id + 1), "another id");
         assert!(c.take(&k, id));
         assert!(c.take(&k, id), "taken twice: still accounted");
-        assert!(c.release(0, &k, id + 1, MIB).is_empty(), "another id");
+        assert_eq!(
+            keys(&c.release(0, &k, id + 1, MIB)),
+            Vec::<(i64, &str)>::new(),
+            "another id"
+        );
         // Released twice without a take: the second moves it in the order, nothing more.
-        assert!(c.release(0, &k, id, MIB).is_empty());
-        assert!(c.release(0, &k, id, 2 * MIB).is_empty());
+        assert_eq!(keys(&c.release(0, &k, id, MIB)), Vec::<(i64, &str)>::new());
+        assert_eq!(
+            keys(&c.release(0, &k, id, 2 * MIB)),
+            Vec::<(i64, &str)>::new()
+        );
         let s = c.stats();
         assert_eq!((s.runtimes, s.bytes), (1, 2 << 20));
         c.forget(&k, id + 1, Reason::Idle);
@@ -393,11 +404,8 @@ mod tests {
         c.forget(&k, id, Reason::Idle);
         let s = c.stats();
         assert_eq!((s.runtimes, s.bytes, s.idle), (0, 0, 1));
-        assert!(
-            c.lock().tenants.is_empty(),
-            "no tenant left without runtimes"
-        );
-        assert!(c.lock().idle.is_empty());
+        assert_eq!(c.lock().tenants.len(), 0, "no tenant left without runtimes");
+        assert_eq!(c.lock().idle.len(), 0);
     }
 
     #[test]
@@ -425,18 +433,22 @@ mod tests {
     #[test]
     fn the_budget_evicts_the_least_recently_used_idle_runtime_of_any_thread() {
         let c = cache(2, 128, 128);
-        let (a, b, d) = (key(1, "m"), key(2, "m"), key(3, "m"));
-        let a_id = kept(&c, 0, &a, 60);
-        kept(&c, 1, &b, 60);
+        let (k1, k2, k3) = (key(1, "m"), key(2, "m"), key(3, "m"));
+        let a_id = kept(&c, 0, &k1, 60);
+        kept(&c, 1, &k2, 60);
         // A third on thread 1 passes the budget: the oldest (thread 0's) goes to thread 0's inbox.
-        let (_, own) = c.admit(1, &d, 60 * MIB);
-        assert!(own.is_empty(), "not thread 1's own");
-        assert!(c.inbox(1).is_empty());
+        let (_, own) = c.admit(1, &k3, 60 * MIB);
+        assert_eq!(keys(&own), Vec::<(i64, &str)>::new(), "not thread 1's own");
+        assert_eq!(keys(&c.inbox(1)), Vec::<(i64, &str)>::new());
         let inbox = c.inbox(0);
         assert_eq!(keys(&inbox), vec![(1, "m")]);
         assert_eq!(inbox.first().map(|e| e.1), Some(a_id));
-        assert!(c.inbox(0).is_empty(), "emptied");
-        assert!(c.inbox(7).is_empty(), "no such thread");
+        assert_eq!(keys(&c.inbox(0)), Vec::<(i64, &str)>::new(), "emptied");
+        assert_eq!(
+            keys(&c.inbox(7)),
+            Vec::<(i64, &str)>::new(),
+            "no such thread"
+        );
         let s = c.stats();
         assert_eq!((s.runtimes, s.bytes, s.memory), (2, 120 << 20, 1));
     }
@@ -444,22 +456,22 @@ mod tests {
     #[test]
     fn a_runtime_running_a_call_is_never_evicted() {
         let c = cache(2, 128, 128);
-        let (a, b, d) = (key(1, "m"), key(2, "m"), key(3, "m"));
-        let a_id = kept(&c, 0, &a, 60);
-        assert!(c.take(&a, a_id), "a call runs on it");
-        kept(&c, 1, &b, 60);
+        let (k1, k2, k3) = (key(1, "m"), key(2, "m"), key(3, "m"));
+        let a_id = kept(&c, 0, &k1, 60);
+        assert!(c.take(&k1, a_id), "a call runs on it");
+        kept(&c, 1, &k2, 60);
         // Past the budget: b goes (idle), never a (running), and d stays (being admitted).
-        let (_, own) = c.admit(1, &d, 60 * MIB);
+        let (_, own) = c.admit(1, &k3, 60 * MIB);
         assert_eq!(keys(&own), vec![(2, "m")], "thread 1's own");
         // Every one running: past the budget, nothing to evict, nothing breaks.
-        let (e, f) = (key(4, "m"), key(5, "m"));
-        let (_, own) = c.admit(1, &e, 60 * MIB);
+        let (k4, k5) = (key(4, "m"), key(5, "m"));
+        let (_, own) = c.admit(1, &k4, 60 * MIB);
         assert_eq!(keys(&own), Vec::<(i64, &str)>::new());
         assert_eq!(c.stats().bytes, 180 << 20, "over while every runtime runs");
-        let (_, own) = c.admit(0, &f, MIB);
-        assert!(own.is_empty());
+        let (_, own) = c.admit(0, &k5, MIB);
+        assert_eq!(keys(&own), Vec::<(i64, &str)>::new());
         // a's call ends: it is the oldest idle one now and goes, back within the budget.
-        let own = c.release(0, &a, a_id, 60 * MIB);
+        let own = c.release(0, &k1, a_id, 60 * MIB);
         assert_eq!(keys(&own), vec![(1, "m")]);
         assert_eq!(c.stats().bytes, 121 << 20);
     }
