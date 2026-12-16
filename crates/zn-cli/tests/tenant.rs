@@ -431,8 +431,16 @@ async fn releases_a_held_tenant(env: &Env, tenant: TenantId) -> Result {
         "--reason",
         "the next release fixes the currency",
     ];
+    // Without $USER nobody would be named in the audit record.
+    let (status, _, err) = zn(&release, env).await;
+    assert_eq!(status, 1);
+    assert!(
+        err.starts_with("ZN-M133: the operator ($USER) of a hold release has 0 characters"),
+        "{err}"
+    );
     let (status, out, err) = zn(&release, &ops).await;
     assert_eq!((status, err.as_str()), (0, ""), "{out}");
+    assert!(out.contains(" as database role "), "{out}");
     assert!(
         out.starts_with(&format!("tenant {} ({HOST}): hold released at ", tenant.0)),
         "{out}"

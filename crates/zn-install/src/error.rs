@@ -110,9 +110,19 @@ pub enum InstallError {
     /// `ZN-M133`: the reason or the operator of a hold release is empty or longer than
     /// [`crate::hold::RELEASE_TEXT_MAX`] characters (`what` says which).
     ReleaseText { what: &'static str, chars: usize },
-    /// `ZN-M134`: an install run (a server's start or `zn migrate`) holds the migration lock, so a
-    /// hold cannot be released now.
-    ReleaseBusy { tenant: i64 },
+    /// `ZN-M134`: a hold cannot be released now: an install run (a server's start or `zn
+    /// migrate`) holds the migration lock, or the framework migration that adds the release is not
+    /// applied yet (`why` says which).
+    ReleaseNotNow { tenant: i64, why: NotNow },
+}
+
+/// Why a hold cannot be released now (`ZN-M134`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotNow {
+    /// An install run holds the migration lock.
+    RunUnderWay,
+    /// The ledger lacks [`crate::schema::HOLD_RELEASE_MIGRATION`].
+    NotMigrated,
 }
 
 /// The page of a `ZN-M130`: `rows` rows of `model`, ids `first` to `last`, whose call of `module`'s
@@ -162,7 +172,7 @@ impl InstallError {
             Self::ComputeMs { .. } => "ZN-M131",
             Self::NotHeld { .. } => "ZN-M132",
             Self::ReleaseText { .. } => "ZN-M133",
-            Self::ReleaseBusy { .. } => "ZN-M134",
+            Self::ReleaseNotNow { .. } => "ZN-M134",
         }
     }
 
@@ -290,7 +300,7 @@ impl fmt::Display for InstallError {
             Self::ContractHeld { .. }
             | Self::NotHeld { .. }
             | Self::ReleaseText { .. }
-            | Self::ReleaseBusy { .. } => self.fmt_hold(f),
+            | Self::ReleaseNotNow { .. } => self.fmt_hold(f),
         }
     }
 }
@@ -393,10 +403,22 @@ impl InstallError {
                 "the {what} of a hold release has {chars} characters: give 1 to {}",
                 crate::hold::RELEASE_TEXT_MAX
             ),
-            Self::ReleaseBusy { tenant } => write!(
+            Self::ReleaseNotNow {
+                tenant,
+                why: NotNow::RunUnderWay,
+            } => write!(
                 f,
                 "an install run (zn migrate, or a server's start) is under way, so the hold of \
                  tenant {tenant} cannot be released now; release it once the run has ended"
+            ),
+            Self::ReleaseNotNow {
+                tenant,
+                why: NotNow::NotMigrated,
+            } => write!(
+                f,
+                "the hold of tenant {tenant} cannot be released yet: this database lacks the \
+                 framework migration {} that records releases; run zn migrate first",
+                crate::schema::HOLD_RELEASE_MIGRATION
             ),
             _ => Ok(()),
         }
@@ -533,16 +555,10 @@ mod tests {
                 error: LogicError::new(LogicCode::Timeout, "x"),
             })),
             InstallError::ComputeMs { given: "0".into() },
-            InstallError::NotHeld {
-                tenant: 3,
-                released: None,
-            },
-            InstallError::ReleaseText {
-                what: "reason",
-                chars: 0,
-            },
-            InstallError::ReleaseBusy { tenant: 3 },
-        ];
+        ]
+        .into_iter()
+        .chain(release_errors())
+        .collect::<Vec<_>>();
         let mut codes: Vec<&str> = all.iter().map(InstallError::code).collect();
         for e in &all {
             assert!(e.to_string().starts_with(e.code()), "{e}");
@@ -571,8 +587,11 @@ mod tests {
              start)"
         );
         assert!(
-            text(InstallError::ReleaseBusy { tenant: 4 })
-                .ends_with("release it once the run has ended")
+            text(InstallError::ReleaseNotNow {
+                tenant: 4,
+                why: NotNow::RunUnderWay
+            })
+            .ends_with("release it once the run has ended")
         );
         assert!(
             text(InstallError::ContractHeld {
@@ -581,5 +600,32 @@ mod tests {
             })
             .ends_with("release each hold first (zn tenant release <host> --reason <text>)")
         );
+        assert_eq!(
+            text(InstallError::ReleaseNotNow {
+                tenant: 4,
+                why: NotNow::NotMigrated
+            }),
+            "ZN-M134: the hold of tenant 4 cannot be released yet: this database lacks the \
+             framework migration install-0006-hold-release that records releases; run zn migrate \
+             first"
+        );
+    }
+
+    /// One of each refusal of a hold release.
+    fn release_errors() -> [InstallError; 3] {
+        [
+            InstallError::NotHeld {
+                tenant: 3,
+                released: None,
+            },
+            InstallError::ReleaseText {
+                what: "reason",
+                chars: 0,
+            },
+            InstallError::ReleaseNotNow {
+                tenant: 3,
+                why: NotNow::RunUnderWay,
+            },
+        ]
     }
 }

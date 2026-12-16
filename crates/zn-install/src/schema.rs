@@ -172,7 +172,7 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
             ops: vec![sync_table()?],
         },
         FrameworkMigration {
-            id: "install-0006-hold-release",
+            id: HOLD_RELEASE_MIGRATION,
             ops: hold_release(app_role)?,
         },
     ])
@@ -330,6 +330,10 @@ fn hold_table(app_role: &AppRole) -> Result<DdlOp, IdentError> {
 /// `zn_tenant_hold_release`.
 pub const RELEASE_TABLE: &str = "zn_tenant_hold_release";
 
+/// The framework migration that adds the hold release ([`hold_release`]); `zn tenant release`
+/// refuses until the ledger has it.
+pub const HOLD_RELEASE_MIGRATION: &str = "install-0006-hold-release";
+
 /// The names of `zn_tenant_hold_release`, validated once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReleaseNames {
@@ -341,6 +345,8 @@ pub(crate) struct ReleaseNames {
     pub held_at: Ident,
     pub reason: Ident,
     pub released_by: Ident,
+    /// The database role the release logged in as (`session_user`, the column's default).
+    pub released_as: Ident,
     pub released_at: Ident,
 }
 
@@ -355,6 +361,7 @@ impl ReleaseNames {
             held_at: Ident::new("held_at")?,
             reason: Ident::new("reason")?,
             released_by: Ident::new("released_by")?,
+            released_as: Ident::new("released_as")?,
             released_at: Ident::new("released_at")?,
         })
     }
@@ -362,9 +369,11 @@ impl ReleaseNames {
 
 /// `install-0006-hold-release` (risk R0: a nullable column without a default is metadata only, and
 /// a new table): `zn_tenant_hold.released_at`, then `zn_tenant_hold_release` (tenant-scoped,
-/// keyed `(tenant_id, id)`): one row per hold an operator released, never updated or deleted by
-/// the framework: the hold's `code`, `message` and `held_at` as they were, the operator's `reason`,
-/// who released it (`released_by`) and when (`released_at`).
+/// keyed `(tenant_id, id)`), one row per hold an operator released, append-only for the
+/// application role (`UPDATE` and `DELETE` revoked): the hold's `code`, `message` and `held_at`
+/// as they were, the operator's `reason`, who released it (`released_by`, the operator's name),
+/// the database role it logged in as (`released_as`, `session_user`) and when (`released_at`,
+/// the database's `now()`).
 fn hold_release(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
     let hold = HoldNames::new()?;
     let n = ReleaseNames::new()?;
@@ -390,6 +399,12 @@ fn hold_release(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
             plain(&n.reason, ColumnType::Text, true),
             plain(&n.released_by, ColumnType::Text, true),
             TableColumn::Plain(Column {
+                name: n.released_as.clone(),
+                ty: ColumnType::Text,
+                not_null: true,
+                default: Some(DefaultExpr::SessionUser),
+            }),
+            TableColumn::Plain(Column {
                 name: n.released_at.clone(),
                 ty: ColumnType::Timestamptz,
                 not_null: true,
@@ -403,7 +418,12 @@ fn hold_release(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
         checks: vec![],
         app_role: app_role.clone(),
     });
-    Ok(vec![added, audit])
+    // An audit record: the application role adds and reads rows, never changes or removes one.
+    let append_only = DdlOp::AppendOnly {
+        table: t.clone(),
+        app_role: app_role.clone(),
+    };
+    Ok(vec![added, audit, append_only])
 }
 
 #[cfg(test)]
@@ -448,7 +468,16 @@ mod tests {
             "{release}"
         );
         assert!(release.contains("FORCE ROW LEVEL SECURITY"), "{release}");
+        assert!(
+            release.contains("\"released_as\" text NOT NULL DEFAULT session_user"),
+            "{release}"
+        );
         assert!(release.contains("TO \"zn_app\""), "{release}");
+        assert!(
+            release
+                .ends_with("REVOKE UPDATE, DELETE ON \"zn_tenant_hold_release\" FROM \"zn_app\""),
+            "append-only: {release}"
+        );
         let sync: Vec<String> = lists[4].ops.iter().flat_map(DdlOp::statements).collect();
         let sync = sync.join("\n");
         assert!(sync.contains("PRIMARY KEY (\"tenant_id\")"), "{sync}");

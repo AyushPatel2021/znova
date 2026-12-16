@@ -505,9 +505,10 @@ zn tenant release <host> --reason TEXT          release the tenant's install hol
                                                 zn_tenant_hold_release); the tenant stays
                                                 refused until the next install run moves it,
                                                 which may then pass ZN-M091; ZN-M132 not held
-                                                or already released, ZN-M133 reason empty or
-                                                over 2000 characters, ZN-M134 a run is under
-                                                way (never waits)
+                                                or already released, ZN-M133 reason or $USER
+                                                empty or over 2000 characters, ZN-M134 a run
+                                                is under way (never waits) or zn migrate has
+                                                not applied install-0006-hold-release
 zn serve                                        the HTTP server (zn-server)
 zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document for a role set from
                                                 ZN_MODULE_PATH, as the route serves it (decisions
@@ -543,9 +544,11 @@ token); it checks only that the installed users are the ones on `ZN_MODULE_PATH`
 held tenant (`ZN-H426`, its hold read from the database) through `zn_server::admission`. `zn
 tenant release` (`tenant/release.rs`, decisions 5 "Releasing a hold") is the operator's way out of
 `ZN-M091` when only a new release fixes a held tenant: through the install executor it tries the
-migration lock once on `ZN_ADMIN_DATABASE_URL`, then, as the application role in one transaction of
-the tenant, marks its hold released and writes the audit record (the hold's code, text and time,
-`--reason`, `$USER` on the machine, when); it needs no `ZN_MODULE_PATH` modules.
+migration lock once on `ZN_ADMIN_DATABASE_URL` and reads the ledger there (`ZN-M134` before `zn
+migrate` applied `install-0006-hold-release`), then, as the application role in one transaction of
+the tenant, writes the audit record (the hold's code, text and time, `--reason`, `$USER` on the
+machine, the database role, when; append-only for the application role) and marks its hold
+released; it needs no `ZN_MODULE_PATH` modules.
 
 `zn-build` is the SDK's compiler (`packages/sdk/src/cli/build.ts`, help text there); `zn build` calls
 it. Given several module folders (`pnpm build:modules` and `pnpm build:examples` pass them all), it

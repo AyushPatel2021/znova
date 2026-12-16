@@ -3162,32 +3162,49 @@ only wake a worker sooner.
         was rejected: its data half is unfinished (a module's shipped data rolled back, recomputes
         part way), and a server already running, or an older binary starting during a rolling
         deploy (which moves no tenant), would serve it so.
+      - **The contract then runs first** (review of #21): with the hold released, the next run with
+        a new target contracts the pending release before the released tenant has finished that
+        release's data steps, and so does `zn migrate --contract` (`Options::contract`) after a
+        release. Acceptable because a contract only ever holds what the old release would trip
+        over (removing defaults, dropping indexes and the foreign keys of retired fields; section 5
+        "Planner phases") and drops are soft (retired columns keep their data, section 5): the
+        tenant's rows, shipped data and recompute progress stay, and the same run then moves the
+        tenant on the new target, which recomputes from what is there. The operator's reason in
+        the audit record says why this tenant was let past.
       - **Path** (rule 19): the install executor. It tries the migration lock once on the owner
         connection (`Migrator::try_lock`, no wait and no DDL: the release never interleaves with a
         run, which could be moving or holding that tenant, and never waits hours for one; refused
-        with `ZN-M134` instead) and writes as the application role in one transaction of the tenant,
-        so row-level security scopes every statement; the data role is checked first as for a run
-        (`ZN-M087`).
+        with `ZN-M134` instead), reads the migration ledger under it (before
+        `install-0006-hold-release` is applied, `ZN-M134` says to run `zn migrate` first, instead
+        of a raw database error), and writes as the application role in one transaction of the
+        tenant, so row-level security scopes every statement; the data role is checked first as
+        for a run (`ZN-M087`).
       - **Audit record** (rule 19): `zn_tenant_hold_release` (tenant-scoped, `(tenant_id, id)`,
         FORCE RLS, framework migration `install-0006-hold-release` with the column above; risk R0:
         a nullable column without a default is metadata only, and a new table): the hold's code,
         message and `held_at` as they were, the operator's reason, who (`released_by`: `$USER` on
-        the machine's name, as `zn tenant token` logs) and when, written in the same transaction as
-        the mark, so there is no release without its record. The framework never updates or deletes
-        it; one row per release, an operator action, so it needs no partitions or retention until
-        the general audit log absorbs it. The executor also logs a warning with the same fields.
+        the machine's name, as `zn tenant token` logs; an unset or empty `USER` is refused), the
+        database role it logged in as (`released_as`, the column's default `session_user`, no
+        statement more) and when (`released_at`, the database's `now()`, the same time the hold is
+        marked with), written in the same transaction as the mark, so there is no release without
+        its record. Append-only for the application role: the migration revokes `UPDATE` and
+        `DELETE` from it (`DdlOp::AppendOnly`, new in zn-sql; tested: both answer `42501`), so the
+        request path cannot rewrite or remove the record. One row per release, an operator action,
+        so it needs no partitions or retention until the general audit log absorbs it. The executor
+        also logs a warning with the same fields.
       - **Refusals**: a tenant not held, or whose hold is already released, `ZN-M132` (the second
         names who released it and when); a reason or operator empty or over
         `zn_install::hold::RELEASE_TEXT_MAX` (2,000 characters) `ZN-M133`, checked before anything
         connects (a fixed bound, not an operator setting: both are typed by the operator for a
         human reader); a host without an active tenant `ZN-C707`.
       - **Round trips** (rule 17): a release sends exactly `RELEASE` in
-        `crates/zn-install/tests/release.rs` (`zn_sql::meter`): the data role's check (1), the lock
-        tried and released on the owner connection (2), and the tenant's transaction: `BEGIN` with the
-        tenant's setting (2 statements, one round trip), the hold read `FOR NO KEY UPDATE`, the mark,
-        the audit insert and `COMMIT`: 9 statements in 8 round trips, plus opening the owner
-        connection (connection setup, which the meter does not count, as for a run); the CLI adds the host lookup and the isolation and pool checks
-        any database command makes. A refusal for a released hold adds one read of the newest audit
+        `crates/zn-install/tests/release.rs` (`zn_sql::meter`): the data role's check (1), on the
+        owner connection the lock tried, the ledger read and the lock released (3), and the tenant's
+        transaction: `BEGIN` with the tenant's setting (2 statements, one round trip), the hold read
+        `FOR NO KEY UPDATE`, the audit insert (returning its id, role and time), the mark and
+        `COMMIT`: 10 statements in 9 round trips, plus opening the owner connection (connection
+        setup, which the meter does not count, as for a run); the CLI adds the host lookup and the
+        isolation and pool checks any database command makes. A refusal for a released hold adds one read of the newest audit
         row (to name who released it).
       - **Tests** (`crates/zn-install/tests/release.rs`, `crates/zn-cli/tests/tenant.rs`): a tenant
         held with a release pending refuses the fixed module (`ZN-M091`); a tenant not held is
@@ -3197,7 +3214,10 @@ only wake a worker sooner.
         fixed module's run then contracts the pending release, moves the tenant and deletes the
         hold; a run holding the migration lock refuses the release with nothing written; a run
         that holds the tenant again clears the release, so the fixed module is refused again until
-        a second release.
+        a second release; the application role cannot update or delete an audit row (`42501`); a
+        database at `install-0005` with a hold refuses the release until the migration is applied
+        (`ZN-M134`), then the hold reads as not released, the release works and a second migrate
+        applies nothing; without `USER` the CLI refuses (`ZN-M133`).
 - **`sql-0002-guard`** (owner approved, 2026-12-05, NQ 1; built 2026-12-11): zn-sql's second framework
   migration (`zn_sql::wave::framework_migrations`, after `sql-0001-across` in the server's and the
   CLI's lists) creates `zn_guard(int8[], text, int4, int4)`, the function a wave's verdicts and locks

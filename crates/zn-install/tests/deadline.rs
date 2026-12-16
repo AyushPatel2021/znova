@@ -407,8 +407,13 @@ async fn a_page_out_of_memory_is_halved_like_one_past_the_deadline_and_one_row_h
     )
     .await?;
     let slow = items(t.db(), T2, &["55.55"]).await?;
+    // A deadline of 10 s, so the memory limit is always met first (`logic.timeout` never fires).
+    let options = Options {
+        compute: ComputeDeadline::new(10_000)?,
+        ..paged(8)?
+    };
     let outcome = executor
-        .run(&path.shop(Shop::V2)?, &[T1, T2], &paged(8)?)
+        .run(&path.shop(Shop::V2)?, &[T1, T2], &options)
         .await?;
     let [one] = outcome.tenants.as_slice() else {
         panic!("only T1 moved: {:?}", outcome.tenants);

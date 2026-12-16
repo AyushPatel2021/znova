@@ -227,15 +227,16 @@ async fn a_release_refuses_to_wait_for_a_run_and_a_new_hold_clears_it() -> Resul
 }
 
 /// What a release sends (docs/decisions.md section 5 "Releasing a hold"): the data role's check,
-/// the owner connection's lock tried and released, and the tenant's transaction: its `BEGIN` (two
-/// statements with the tenant's setting, one round trip), the hold read and locked, its update, the
-/// audit insert and the `COMMIT`: 9 statements in 8 round trips. Opening the owner connection
-/// (its session settings) is connection setup, which the meter does not count, as for a run.
+/// on the owner connection the lock tried, the ledger read and the lock released, and the
+/// tenant's transaction: its `BEGIN` (two statements with the tenant's setting, one round trip),
+/// the hold read and locked, the audit insert, the hold's mark and the `COMMIT`: 10 statements in 9
+/// round trips. Opening the owner connection (its session settings) is connection setup, which
+/// the meter does not count, as for a run.
 const RELEASE: zn_testkit::Counts = zn_testkit::Counts {
-    statements: 9,
-    syncs: 8,
+    statements: 10,
+    syncs: 9,
     prepares: 0,
-    round_trips: 8,
+    round_trips: 9,
 };
 
 /// The audit record of `released`, written in the same transaction; T2 sees none of it (row-level
@@ -249,6 +250,7 @@ async fn audited(db: &zn_sql::Db, released: &zn_install::Released) -> Result {
         "reason",
         "released_by",
         "released_at",
+        "released_as",
     ];
     let audit = rows(db, T1, "zn_tenant_hold_release", &columns).await?;
     let [row] = audit.as_slice() else {
@@ -261,9 +263,117 @@ async fn audited(db: &zn_sql::Db, released: &zn_install::Released) -> Result {
     assert_eq!(row[4], Some(txt("only the fixed module moves it")));
     assert_eq!(row[5], Some(txt("ops on test-host")));
     assert_eq!(row[6], Some(Value::Timestamp(released.released_at.clone())));
+    let app = std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned());
+    assert_eq!(row[7], Some(txt(&app)), "the role it logged in as");
+    assert_eq!(released.released_as, app);
+    // Append-only for the application role: no update, no delete (rule 19).
+    let tx = db.begin(T1).await?;
+    let table = zn_sql::Ident::new("zn_tenant_hold_release")?;
+    let update = tx
+        .update(&zn_sql::query::Update {
+            tenant: T1,
+            from: zn_sql::query::TableRef {
+                table: table.clone(),
+                alias: table.clone(),
+            },
+            columns: vec![zn_sql::Ident::new("reason")?],
+            computed: Vec::new(),
+            rows: vec![(released.record, vec![Some(txt("rewritten"))])],
+            filter: zn_sql::query::Cond::True,
+        })
+        .await
+        .err();
+    assert_eq!(update.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
+    tx.rollback().await?;
+    let tx = db.begin(T1).await?;
+    let delete = tx
+        .delete(&zn_sql::query::Delete {
+            tenant: T1,
+            from: zn_sql::query::TableRef {
+                table: table.clone(),
+                alias: table,
+            },
+            ids: vec![released.record],
+            filter: zn_sql::query::Cond::True,
+        })
+        .await
+        .err();
+    assert_eq!(delete.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
+    tx.rollback().await?;
     assert_eq!(
         rows(db, T2, "zn_tenant_hold_release", &["id"]).await?,
         Vec::<Vec<Option<Value>>>::new()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn a_database_with_a_hold_before_the_release_migration_upgrades_and_releases() -> Result {
+    // A database at install-0005 (an older binary) holding T1: the release is refused until the
+    // migration is applied, then the hold reads as not released and the release works; a second
+    // migrate applies nothing.
+    let t = zn_testkit::TestDb::new("install", "SELECT 1").await?;
+    let all = zn_install::framework_migrations(&common::app_role()?)?;
+    let (before, after): (Vec<_>, Vec<_>) = all
+        .into_iter()
+        .partition(|m| m.id != zn_install::schema::HOLD_RELEASE_MIGRATION);
+    assert_eq!(after.len(), 1, "install-0006 is the last");
+    assert_eq!(migrate(t.owner_url(), &before).await?.len(), 5);
+    insert(
+        t.db(),
+        T1,
+        "zn_tenant_hold",
+        &["code", "message"],
+        vec![vec![Some(txt("ZN-M090")), Some(txt("ZN-M090: refused"))]],
+    )
+    .await?;
+    let executor = zn_install::Executor::new(t.owner_url(), common::app_role()?, t.db().clone());
+    let early = executor.release_hold(T1, &release()?).await.err();
+    assert_eq!(
+        early.as_ref().map(ToString::to_string).as_deref(),
+        Some(
+            "ZN-M134: the hold of tenant 1 cannot be released yet: this database lacks the \
+             framework migration install-0006-hold-release that records releases; run zn migrate \
+             first"
+        )
+    );
+
+    let every = zn_install::framework_migrations(&common::app_role()?)?;
+    assert_eq!(
+        migrate(t.owner_url(), &every).await?,
+        [zn_install::schema::HOLD_RELEASE_MIGRATION]
+    );
+    assert_eq!(
+        codes(&zn_install::held(t.db(), &[T1, T2]).await?),
+        [(T1, "ZN-M090")]
+    );
+    let released = executor.release_hold(T1, &release()?).await?;
+    assert_eq!(released.hold.message, "ZN-M090: refused");
+    assert_eq!(
+        migrate(t.owner_url(), &every).await?,
+        Vec::<&str>::new(),
+        "a second migrate applies nothing"
+    );
+    Ok(())
+}
+
+/// Applies the entries of `list` the ledger lacks, under the migration lock, as the server's
+/// framework-migration runner does; returns their ids.
+async fn migrate(
+    owner: &str,
+    list: &[zn_sql::ddl::FrameworkMigration],
+) -> Result<Vec<&'static str>> {
+    let m = Migrator::connect(owner, 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    let applied = m.applied().await?;
+    let mut done = Vec::new();
+    for entry in list {
+        if !applied.iter().any(|id| id == entry.id) {
+            m.apply(entry).await?;
+            done.push(entry.id);
+        }
+    }
+    m.unlock().await?;
+    Ok(done)
 }

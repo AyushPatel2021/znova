@@ -484,8 +484,9 @@ impl Executor {
     /// application role in one transaction of that tenant.
     ///
     /// # Errors
-    /// `ZN-M134` while an install run holds the migration lock, `ZN-M132` for a tenant not held or
-    /// already released, `ZN-M087`, `ZN-M080`, `ZN-M079`.
+    /// `ZN-M134` while an install run holds the migration lock or before the framework migration
+    /// that records releases is applied, `ZN-M132` for a tenant not held or already released,
+    /// `ZN-M087`, `ZN-M080`, `ZN-M079`.
     pub async fn release_hold(
         &self,
         tenant: TenantId,
@@ -497,10 +498,23 @@ impl Executor {
             .try_lock()
             .await
             .map_err(InstallError::db("trying the migration lock"))?;
+        let not_now = |why| InstallError::ReleaseNotNow {
+            tenant: tenant.0,
+            why,
+        };
         if !taken {
-            return Err(InstallError::ReleaseBusy { tenant: tenant.0 });
+            return Err(not_now(error::NotNow::RunUnderWay));
         }
-        let result = hold::release_by_operator(&self.db, tenant, release).await;
+        // One read of the ledger, under the lock so no run applies the migration meanwhile; a
+        // ledger not created yet (`42P01`) has nothing applied.
+        let result = match m.applied().await {
+            Ok(ids) if ids.iter().any(|id| id == schema::HOLD_RELEASE_MIGRATION) => {
+                hold::release_by_operator(&self.db, tenant, release).await
+            }
+            Ok(_) => Err(not_now(error::NotNow::NotMigrated)),
+            Err(e) if e.sqlstate() == Some("42P01") => Err(not_now(error::NotNow::NotMigrated)),
+            Err(e) => Err(InstallError::db("reading the migration ledger")(e)),
+        };
         // Ending the connection releases the lock as well; unlocking first lets a run go sooner.
         let unlocked = m.unlock().await;
         let released = result?;
@@ -510,6 +524,7 @@ impl Executor {
             code = released.hold.code,
             record = released.record,
             by = release.by(),
+            role = released.released_as,
             reason = release.reason(),
             "tenant hold released by an operator; the next install run moves it"
         );

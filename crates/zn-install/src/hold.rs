@@ -301,14 +301,17 @@ impl Release {
 pub struct Released {
     pub hold: Hold,
     pub held_at: String,
+    /// The database's time of the release.
     pub released_at: String,
+    /// The database role the release logged in as (`session_user`).
+    pub released_as: String,
     /// The `zn_tenant_hold_release` row.
     pub record: i64,
 }
 
 /// Releases `tenant`'s hold for `release`, in one transaction as the application role: the hold row
-/// read and locked, marked released, and the audit row written (5 statements, decisions 5
-/// "Releasing a hold"). The caller holds the migration lock.
+/// read and locked, the audit row written, and the hold marked released at the audit row's time (5
+/// statements, decisions 5 "Releasing a hold"). The caller holds the migration lock.
 ///
 /// # Errors
 /// `ZN-M132` for a tenant not held or already released, `ZN-M080` for a database error,
@@ -336,17 +339,9 @@ pub(crate) async fn release_by_operator(
             });
         }
     };
-    let now = crate::record::now()?;
-    tx.update(&Update {
-        tenant,
-        from: from(&n),
-        columns: vec![n.released_at.clone()],
-        computed: Vec::new(),
-        rows: vec![(row.id, vec![Some(Value::Timestamp(now.clone()))])],
-        filter: Cond::True,
-    })
-    .await
-    .map_err(InstallError::db(&step))?;
+    // The audit row first: its `released_at` (the database's `now()`) and `released_as`
+    // (`session_user`) are its defaults, read back with its id, and the hold is marked with the same
+    // time.
     let inserted = tx
         .insert(&Insert {
             tenant,
@@ -358,7 +353,6 @@ pub(crate) async fn release_by_operator(
                 a.held_at.clone(),
                 a.reason.clone(),
                 a.released_by.clone(),
-                a.released_at.clone(),
             ],
             computed: Vec::new(),
             rows: vec![vec![
@@ -367,20 +361,33 @@ pub(crate) async fn release_by_operator(
                 Some(Value::Timestamp(row.held_at.clone())),
                 Some(Value::Text(release.reason.clone())),
                 Some(Value::Text(release.by.clone())),
-                Some(Value::Timestamp(now.clone())),
             ]],
-            returning: vec![a.id.clone()],
+            returning: vec![a.id.clone(), a.released_as.clone(), a.released_at.clone()],
         })
         .await
         .map_err(InstallError::db(&step))?;
-    let Some(record) = inserted.first().and_then(|r| match r.first() {
-        Some(Some(Value::Int(id))) => Some(*id),
+    let Some((record, role, at)) = inserted.first().and_then(|r| match r.as_slice() {
+        [
+            Some(Value::Int(id)),
+            Some(Value::Text(role)),
+            Some(Value::Timestamp(at)),
+        ] => Some((*id, role.clone(), at.clone())),
         _ => None,
     }) else {
         return Err(InstallError::Record(
-            "the hold release's audit row returned no id".into(),
+            "the hold release's audit row came back without its id, role or time".into(),
         ));
     };
+    tx.update(&Update {
+        tenant,
+        from: from(&n),
+        columns: vec![n.released_at.clone()],
+        computed: Vec::new(),
+        rows: vec![(row.id, vec![Some(Value::Timestamp(at.clone()))])],
+        filter: Cond::True,
+    })
+    .await
+    .map_err(InstallError::db(&step))?;
     tx.commit().await.map_err(InstallError::db(&step))?;
     Ok(Released {
         hold: Hold {
@@ -389,7 +396,8 @@ pub(crate) async fn release_by_operator(
             message: row.message,
         },
         held_at: row.held_at,
-        released_at: now,
+        released_at: at,
+        released_as: role,
         record,
     })
 }

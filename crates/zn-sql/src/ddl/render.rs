@@ -79,6 +79,9 @@ pub(super) fn statements(op: &DdlOp) -> Vec<String> {
         DdlOp::Comment { on, text } => vec![comment(on, text)],
         DdlOp::Function(f) => function(f),
         DdlOp::CreatePartialIndex(p) => vec![partial_index(p)],
+        DdlOp::AppendOnly { table, app_role } => {
+            vec![format!("REVOKE UPDATE, DELETE ON {table} FROM {app_role}")]
+        }
     }
 }
 
@@ -145,6 +148,7 @@ fn default_expr(expr: &DefaultExpr) -> String {
     match expr {
         DefaultExpr::Value(value) => literal(value),
         DefaultExpr::Now => "now()".into(),
+        DefaultExpr::SessionUser => "session_user".into(),
     }
 }
 

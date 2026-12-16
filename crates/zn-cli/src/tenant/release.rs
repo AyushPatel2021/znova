@@ -2,11 +2,12 @@
 //! (`docs/decisions.md` section 5 "Releasing a hold"), when only a new release fixes what holds it
 //! and that release would otherwise be refused (`ZN-M091`).
 //!
-//! The reason and the operator (`$USER` on this machine) are checked before anything connects;
-//! then the host's tenant is looked up on the control connection and the install executor
-//! releases the hold ([`zn_install::Executor::release_hold`]): only between install runs (the
-//! migration lock is tried once, `ZN-M134`), and as the application role in one transaction of
-//! that tenant, which marks the hold released and writes the audit record. The tenant stays
+//! The reason and the operator (`$USER` on this machine; unset or empty is refused) are checked
+//! before anything connects; then the host's tenant is looked up on the control connection and the
+//! install executor releases the hold ([`zn_install::Executor::release_hold`]): only between
+//! install runs and once the framework migration that records releases is applied (the migration
+//! lock is tried once and the ledger read, `ZN-M134`), and as the application role in one
+//! transaction of that tenant, which writes the audit record and marks the hold released. The tenant stays
 //! refused on every channel until the next install run moves it (`zn migrate`, or a server's
 //! start).
 
@@ -23,16 +24,22 @@ use crate::error::CliError;
 /// Releases the hold of `request.host`'s tenant.
 ///
 /// # Errors
-/// `ZN-M133` for an empty or too long reason, `ZN-C707` for a host without an active tenant,
-/// `ZN-M132` for a tenant not held or already released, `ZN-M134` during an install run, and the
+/// `ZN-M133` for an empty or too long reason or an unset `USER`, `ZN-C707` for a host without an active tenant,
+/// `ZN-M132` for a tenant not held or already released, `ZN-M134` during an install run or before `zn migrate`, and the
 /// errors of configuration and the database.
 pub async fn release(env: &Env, request: &ReleaseRequest) -> Result<Released, CliError> {
-    let by = format!(
-        "{} on {}",
-        env.var("USER").unwrap_or_else(|| "unknown".to_owned()),
-        hostname()
-    );
-    let release = Release::new(&by, &request.reason)?;
+    // The operator is `$USER`, required: an audit record names a person.
+    let Some(user) = env.var("USER").filter(|u| !u.trim().is_empty()) else {
+        return Err(zn_install::InstallError::ReleaseText {
+            what: "operator ($USER)",
+            chars: 0,
+        }
+        .into());
+    };
+    let release = Release::new(
+        &format!("{} on {}", user.trim(), hostname()),
+        &request.reason,
+    )?;
     let config = config(env)?;
     let control = control(&config).await?;
     zn_server::check_isolation(&control, &config.app_role).await?;
@@ -63,8 +70,8 @@ pub fn write_released(
 ) -> Result<(), CliError> {
     writeln!(
         out,
-        "tenant {} ({host}): hold released at {}, audit record {}",
-        released.hold.tenant.0, released.released_at, released.record
+        "tenant {} ({host}): hold released at {} as database role {}, audit record {}",
+        released.hold.tenant.0, released.released_at, released.released_as, released.record
     )?;
     writeln!(
         out,

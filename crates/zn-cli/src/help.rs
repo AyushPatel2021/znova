@@ -214,11 +214,13 @@ ZN-M130: its data could not be moved to the target), for when only a new release
 release would be refused while the tenant is held (ZN-M091). The tenant STAYS REFUSED on every
 channel (ZN-H426) until the next install run moves it (zn migrate with the fix, or a server's
 start); the release only lets that run past ZN-M091. It writes an audit record (the hold's code,
-text and time, the reason, $USER on this machine, and when) in the same transaction, and logs a
-warning. It runs only between install runs (ZN-M134 while one holds the migration lock: try again
-once it ends) and refuses a tenant that is not held or whose hold is already released (ZN-M132)
-and a reason that is empty or over 2000 characters (ZN-M133). Needs ZN_DATABASE_URL,
-ZN_ADMIN_DATABASE_URL (the migration lock only) and ZN_CONTROL_DATABASE_URL.
+text and time, the reason, $USER on this machine, the database role and when) in the same
+transaction, and logs a warning. It runs only between install runs (ZN-M134 while one holds the
+migration lock: try again once it ends; ZN-M134 too before zn migrate has applied the migration
+that records releases) and refuses a tenant that is not held or whose hold is already released
+(ZN-M132) and a reason or $USER that is unset, empty or over 2000 characters (ZN-M133). Needs
+ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL (the migration lock and ledger only) and
+ZN_CONTROL_DATABASE_URL.
 
 Options
   --host <host>             the host name the tenant is served on (lowercase ASCII, no port)
