@@ -141,6 +141,51 @@ As built in `zn-runtime` (2026-11-21):
   its call. The config is checked: `threads x max_per_thread x memory_bytes` must fit
   `memory_budget` (4 GiB by default), and the thread stack must be twice the engine's stack limit. Async
   callers use `Pool::submit` with a reply callback.
+- **One install per module version, one runtime per tenant** (2026-12-16, RT-3 of the 2026-12-14 review).
+  Before, the first call of each (tenant, module) trial-loaded the bundle on the blocking pool and then
+  built the runtime again on its engine thread (two builds per tenant and module), concurrent first calls
+  each ran their own trial, and the registry kept an entry per (tenant, module) for ever. Now
+  `Pool::install` takes a module, not a (tenant, module): the registry holds one version per module, so it
+  grows with modules and never with tenants, and needs no eviction setting. An install of the version and
+  bytecode already loaded runs no trial, and installs of one module at the same time share the one trial
+  running (`pool/flight.rs`: the registry check and the flight lookup under one lock, the leader enters
+  the version before it ends the flight; a waiter waits at most `Limits::load_cpu` plus `ANSWER_GRACE`,
+  then `logic.unavailable`; a trial that panics ends its flight as `logic.unavailable`). `zn_logic::Runtime`
+  installs a bundle at the first call into its module from any tenant: one load at a time per bundle
+  behind an async mutex, so calls at the same time wait on the async side and park no blocking thread,
+  each at most until its own deadline (then `logic.expired`, `ZN-L609`; the deadline is computed before
+  the load, so the load counts against it; `PoolStats::loads_expired` counts it). The blocking task holds
+  the load's turn until the trial ends and records the outcome itself, so a caller that gave up loses
+  nothing and the next caller waits for the turn on the async side, never starting an install of its
+  own. A failed load is the answer, with no trial, for a window that starts at 1 s and doubles with
+  each failure in a row up to `ZN_LOGIC_LOAD_BACKOFF_MS` (`PoolConfig::load_backoff`, 30 s by default,
+  1 ms to one hour); a successful load starts it over. A host fault so clears in about a second, and a
+  module whose top level never ends reaches one `load_cpu` trial per 30 s after five failures (1, 2, 4,
+  8, 16 s), not one per call (reviews rev22 and rev22b of PR #22). Only `logic.load` (the
+  bundle does not compile into a runtime or its top level throws) is remembered for good; `logic.memory`
+  is not, because an allocation failure under the runtime's limit cannot be told apart from the host
+  running short, and a runtime the host cannot allocate before any limit applies is `logic.unavailable`
+  (host state), never `logic.memory`. The default cap: long enough that a spinning module holds a
+  blocking thread at most a quarter of the time (10 s of `load_cpu` per 40 s); the 1 s start keeps a
+  passing fault short. The per-call registry read (a lock and a `String` clone
+  per call) is gone; a call into an installed module reads one atomic flag. What tenants share is only what no tenant can change: the bytecode (immutable,
+  never run outside a tenant's own runtime) and its trial's verdict (the trial evaluates top-level code
+  with no tenant input, and logic has no clock or randomness). What stays per tenant: the runtime (its
+  heap, module-scope variables, prototype changes, memory and limits), its engine thread (by hash of
+  tenant and module), its slot under `max_per_thread` and `idle`, and its queue share. A runtime that hit
+  a limit is still discarded and the tenant's next call builds a fresh one from the same bytecode, with no
+  new trial (`ZN-L601`, which the install's recompute pages rely on). `PoolStats` counts `builds`
+  (runtimes built for calls), `trials` and `trials_shared`; the server exports them as
+  `zn_logic_loads_total{kind}`. Builds for N tenants of M modules: 2·N·M before, plus one trial per
+  concurrent first call; N·M + M after (counter tests: 16 concurrent first calls run 1 trial and build 1
+  runtime; 4 more tenants build 4 runtimes and run no trial; 1,000 tenants leave one registry entry per
+  module). Measured with `cargo run -p zn-runtime --release --example bench` (wall time, laptop at load
+  about 3): a runtime from bytecode 0.17 ms for a small module and 0.61-0.73 ms for the sales bundle
+  (130 KB); the first call of a new tenant through the pool, the old binary (from a `main` archive)
+  and the new one run in turns six times: median 0.44 ms before, 0.27 ms after (every pair lower); a
+  warm no-op call through the pool unchanged (7-21 us either way, noise). One version
+  per module per pool: a process serves one release, and tenants on another release are moved by the
+  install step's own runtime, so no caller needs two versions of a module in one pool.
 - **Call deadlines and queue shares** (2026-12-12, audit 2.3 and 3.4): `Pool::submit` takes the
   caller's deadline and a `Reply` that says when its caller has gone. A deadline already past is
   refused at once (`logic.late`, `ZN-L611`); one tenant holds at most `queue_per_tenant`
@@ -637,8 +682,7 @@ only wake a worker sooner.
   (the role's read scope and the schedule's filter), re-checked in the write itself; a record changed
   since the page read it (a quotation confirmed meanwhile) is left alone, the page fails `ZN-H406`
   (an update that waited for the row lock while the change committed answers `ZN-H415`; a delete
-  answers `ZN-H406` either way) and is retried,
-  and the next attempt no longer selects it. That first write holds the row lock until commit, so
+  answers `ZN-H406` either way) and is retried, and the next attempt no longer selects it. That first write holds the row lock until commit, so
   later writes of the same record are not re-checked (an update that moves it out of the filter does
   not refuse the next one), and records the page did not read go through the role's scope only. A failure is judged by its code: a version conflict, a record gone or changed, the
   database or the logic engine busy or out of time, and database faults retry; the logic throwing or
