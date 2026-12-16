@@ -167,8 +167,10 @@ As built in `zn-runtime` (2026-11-21):
   concurrent first call; N·M + M after (counter tests: 16 concurrent first calls run 1 trial and build 1
   runtime; 4 more tenants build 4 runtimes and run no trial; 1,000 tenants leave one registry entry per
   module). Measured with `cargo run -p zn-runtime --release --example bench` (wall time, laptop at load
-  about 4): a runtime from bytecode 0.17 ms for a small module and 0.73 ms for the sales bundle (130 KB);
-  the first call of a new tenant through the pool 0.50 ms before and FIRST_AFTER after. One version
+  about 3): a runtime from bytecode 0.17 ms for a small module and 0.61-0.73 ms for the sales bundle
+  (130 KB); the first call of a new tenant through the pool, the old binary (from a `main` archive)
+  and the new one run in turns six times: median 0.44 ms before, 0.27 ms after (every pair lower); a
+  warm no-op call through the pool unchanged (7-21 us either way, noise). One version
   per module per pool: a process serves one release, and tenants on another release are moved by the
   install step's own runtime, so no caller needs two versions of a module in one pool.
 - **Call deadlines and queue shares** (2026-12-12, audit 2.3 and 3.4): `Pool::submit` takes the
