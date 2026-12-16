@@ -12,18 +12,38 @@
 #   2. No .tsx, .jsx or .svelte files. Views and components are Vue single files (.vue,
 #      owner 2026-11-25); large scripts and styles move to sibling .ts/.css files.
 #   3. No embedded repositories or submodules (an accidental `git add` of a nested checkout).
+#   4. No secret-shaped text in files or commit messages (CLAUDE.md rule 11): a PEM private key block, a GitHub,
+#      AWS access key or Slack token, a URL with an inline password. A credential URL passes only with a
+#      placeholder password (p, pw, pass, secret, x..., *..., {...}, $VAR, %s) or a reserved host (example,
+#      example.com/.net/.org, *.example, *.test, *.invalid, the documentation ranges 192.0.2.0/24,
+#      198.51.100.0/24, 203.0.113.0/24). Hits are reported as file:line only, never the text.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BANNED_B64="$(cat "$ROOT/config/banned-terms.b64")"
 BANNED="$(printf '%s' "$BANNED_B64" | base64 -d)"
 SFC_EXT='\.(tsx|jsx|svelte)$'
+# Rule 4. Written so that no pattern matches its own text (this file is scanned too).
+SECRET_HOST='(?:(?:[\w-]+\.)*(?:example(?:\.(?:com|net|org))?|test|invalid)|(?:192\.0\.2|198\.51\.100|203\.0\.113)\.\d{1,3})(?![\w.-])'
+SECRET_FAKE='(?:p|pw|pass|secret|x+|\*+|\{\w*\}|\$\{?\w+\}?|%s)@'
+SECRETS='-----BEGIN[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----'
+SECRETS+='|\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b'
+SECRETS+='|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'
+SECRETS+='|\bxox[baprs]-[0-9A-Za-z-]{10,}'
+SECRETS+="|\\b[a-z][a-z0-9+.-]*://[^\\s/:@\"'\`<>]*:(?!$SECRET_FAKE)[^\\s/@\"'\`<>]+@(?!$SECRET_HOST)"
 
 fail=0
 report() { printf 'guard: %s\n' "$1" >&2; fail=1; }
 
 check_text() { # $1 = label, stdin = text
-  if grep -P -i -n -- "$BANNED" >/dev/null; then report "$1 contains banned legacy vocabulary"; fi
+  local text; text="$(cat)"
+  if grep -P -i -n -- "$BANNED" <<<"$text" >/dev/null; then report "$1 contains banned legacy vocabulary"; fi
+  local rc=0; grep -P -q -- "$SECRETS" <<<"$text" || rc=$?
+  case "$rc" in
+    0) report "$1 contains a secret-shaped string (CLAUDE.md rule 11)" ;;
+    1) ;;
+    *) report "the secret check of $1 could not run (grep exit $rc)" ;;
+  esac
 }
 
 check_index() {
@@ -47,6 +67,11 @@ check_index() {
   hits="$(git ls-files -s | awk '$1 == "160000" {print $4}')"
   [ -z "$hits" ] || report "embedded repositories are not allowed (git rm --cached them):"$'\n'"$hits"
 
+  # Rule 4: file and line only, so the guard never prints a secret into a log.
+  rc=0
+  hits="$(git grep --cached -P -n -I -e "$SECRETS" | cut -d: -f1,2)" || rc=$?
+  [ "$rc" -le 1 ] || report "the secret check could not run (git grep exit $rc)"
+  [ -z "$hits" ] || report "secret-shaped strings (a private key, a token, a URL with a password; CLAUDE.md rule 11): remove them and rotate the secret if it was real:"$'\n'"$hits"
 }
 
 self_test() {
@@ -80,6 +105,33 @@ self_test() {
   seq 5000 > "$tmp/long.ts";                        git -C "$tmp" add .; expect 0 "no line limit (owner, 2026-11-22)"
   git -C "$tmp" update-index --add --cacheinfo 160000,"$(printf "%040d" 1)",nested
   expect 1 "embedded repository"
+  # Rule 4: every trigger is put together at run time, so no secret-shaped text is ever committed.
+  local pk="PRIV""ATE KEY" sep=":/""/" n36 n16 n12
+  n36="$(printf 'a%.0s' $(seq 36))"; n16="$(printf 'Q%.0s' $(seq 16))"; n12="$(printf '7%.0s' $(seq 12))"
+  for trigger in "-----BEGIN $pk-----" "-----BEGIN RSA $pk-----" "-----BEGIN OPENSSH $pk-----" \
+      "-----BEGIN ENCRYPTED $pk-----" "-----BEGIN PGP $pk BLOCK-----" "gh""p_$n36" "gh""o_$n36" "gh""s_$n36" \
+      "gh""u_$n36" "github""_pat_${n36}_$n16" "AK""IA$n16" "AS""IA$n16" "xo""xb-$n12" "xo""xp-$n12-$n12" \
+      "postgres${sep}zn:hunt""er2@db.internal/zn" "https${sep}deploy:s3cr""etvalue@ci.znova.dev/x" \
+      "redis${sep}:hunt""er2@cache:6379" "amqp${sep}zn:hunt""er2@example.com.evil.io/" "x=https${sep}u:hunt""er2@10.0.0.7"; do
+    printf 'let v = "%s";\n' "$trigger" > "$tmp/s.rs"; git -C "$tmp" add .; expect 1 "a secret: ${trigger:0:14}..."
+  done
+  for fake in "-----BEGIN CERTIFICATE-----" "-----BEGIN PUBLIC KEY-----" "gh""p_short" "AK""IA1234" "xo""xb-1" \
+      "https${sep}u:p@b.test/" "postgresql${sep}zn_app:pw@db.example:5432/zn" "postgres${sep}u:secret@h/zn" \
+      "postgres${sep}u:***@h:5/db" "https${sep}{}:{}@example.com/" 'postgres'"$sep"'u:${PG_PASS}@db/zn' \
+      'postgres'"$sep"'u:$PG_PASS@db/zn' "https${sep}u:hunt""er2@example.org/x" "https${sep}u:hunt""er2@192.0.2.10/" \
+      "https${sep}u:hunt""er2@api.example/" "https${sep}u:hunt""er2@svc.invalid/" "https${sep}user@host:8080/a@b" \
+      "https${sep}host:8080/path" "ssh${sep}git@host:22/repo" "203.0.113.7 and 198.51.100.1"; do
+    printf 'let v = "%s";\n' "$fake" > "$tmp/s.rs"; git -C "$tmp" add .; expect 0 "not a secret: $fake"
+  done
+  printf 'let v = "gh''p_%s";\n' "$n36" > "$tmp/s.rs"; git -C "$tmp" add .
+  if (cd "$tmp" && "$guard" 2>&1) | grep -F -- "$n36" >/dev/null; then
+    echo "self-test FAILED: the guard printed a secret it found" >&2; exit 1
+  fi
+  git -C "$tmp" rm -q -r --cached . >/dev/null 2>&1 || true; rm -rf "${tmp:?}"/*
+  printf 'fix: rotate AK''IA%s\n' "$n16" > "$base/msg"
+  "$guard" --msg "$base/msg" 2>/dev/null && { echo "self-test FAILED: a secret in a commit message" >&2; exit 1; }
+  printf 'fix: the https%su:p@b.test example\n' "$sep" > "$base/msg"
+  "$guard" --msg "$base/msg" 2>/dev/null || { echo "self-test FAILED: a placeholder in a commit message" >&2; exit 1; }
   printf 'x\n' | grep -P -i -- "$BANNED" >/dev/null && { echo "self-test FAILED: pattern matches clean text" >&2; exit 1; }
   printf '%s\n' "$bad_word" | grep -P -i -- "$BANNED" >/dev/null || { echo "self-test FAILED: message check" >&2; exit 1; }
   echo "guard self-test passed"

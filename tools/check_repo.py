@@ -212,7 +212,7 @@ def run(cwd: Path, staged: bool) -> list[str]:
     return (check_config(files, cwd) + check_docs(files, cwd, staged) + check_unsafe(files, cwd)
             + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd)
             + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd)
-            + check_private_paths(files, cwd))
+            + check_private_paths(files, cwd) + check_sql_text(files, cwd))
 
 
 def self_test() -> None:
@@ -419,6 +419,7 @@ def self_test() -> None:
         assert found and VECTOR_GENERATOR in found[0], "vectors without their generator must fail"
     stats_self_test()
     private_paths_self_test()
+    sql_text_self_test()
     print("check_repo self-test passed")
 
 
@@ -877,6 +878,271 @@ def private_paths_self_test() -> None:
         git("add", "a.md", "b.bin", "c.json", cwd=root)
         found = check_private_paths(["a.md", "b.bin", "c.json"], root)
         assert len(found) == 1 and found[0].startswith("a.md:1:"), found
+
+
+# CLAUDE.md rule 7: all SQL comes from zn-sql, and no other crate holds a Postgres client. Outside crates/zn-sql and
+# outside test code (tests/, benches/ and examples/ of a member, an inline `#[cfg(test)] mod`, or a file of one), no
+# Rust string literal (plain, raw, byte or C, and the pieces of one `concat!` joined) may read as a SQL statement: a
+# leading keyword (after blanks, `(`, SQL comments or a `{placeholder}`) followed by the shape of that statement
+# (SQL_SHAPES: `SELECT .. FROM`, `INSERT INTO`, `UPDATE x SET`, `CREATE TABLE`, `GRANT .. ON`, `SET x TO`, a `$1`
+# placeholder, ...). Keywords match in any case, but a match not written in upper case also needs a mark of code
+# (SQL_MARK: `$1`, `;`, `=`, `::`, `*` or a snake_case name), so a message such as "select one from the list" or
+# "grant {role} create on {} in its access section" passes. Out of scope: SQL assembled from pieces outside
+# `concat!` (`push_str`, `+`). No member but zn-sql names a Postgres driver or client crate in any of its
+# dependency tables (deny.toml's wrappers rule covers only tokio-postgres and the crates built on it, and only in CI).
+SQL_DIR = "crates/zn-sql/"
+SQL_TEST_DIRS = ("tests", "benches", "examples")
+SQL_ID = r"(?:[\w.\"$]|\{[^{}\s]*\})+"
+SQL_OBJECT = (r"(?:TABLE|INDEX|ROLE|SCHEMA|SEQUENCE|VIEW|MATERIALIZED\s+VIEW|FUNCTION|PROCEDURE|TRIGGER|TYPE|DOMAIN"
+              r"|POLICY|EXTENSION|DATABASE|USER|PUBLICATION|SUBSCRIPTION|AGGREGATE|COLLATION|OPERATOR|STATISTICS"
+              r"|TABLESPACE|SERVER|RULE|EVENT\s+TRIGGER|DEFAULT\s+PRIVILEGES|SYSTEM|COLUMN|CONSTRAINT)\b")
+SQL_KEYWORDS = (r"SELECT|INSERT|UPDATE|DELETE|MERGE|WITH|CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE|COPY|SET|BEGIN"
+                r"|START|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|LISTEN|UNLISTEN|NOTIFY|LOCK|DO|EXPLAIN")
+SQL_SHAPES = (
+    r"SELECT\b.*?\bFROM\b",
+    r"SELECT\s+(?:\*|\d|\(|'|[\w.]+\(|(?i:true|false|null)\b)",
+    r"INSERT\s+INTO\b",
+    rf"UPDATE\s+(?:ONLY\s+)?{SQL_ID}(?:\s+(?:AS\s+)?{SQL_ID})?\s+SET\b",
+    r"DELETE\s+FROM\b",
+    r"MERGE\s+INTO\b",
+    rf"WITH\s+(?:RECURSIVE\s+)?{SQL_ID}\s*(?:\([^)]*\)\s*)?AS\s+(?:NOT\s+)?(?:MATERIALIZED\s+)?\(",
+    rf"(?:CREATE(?:\s+OR\s+REPLACE)?(?:\s+(?:UNIQUE|TEMP|TEMPORARY|UNLOGGED|GLOBAL|LOCAL)\b|\s*\{{[^{{}}\s]*\}})*"
+    rf"|ALTER|DROP)(?:\s+|(?<=\}}))(?:IF\s+EXISTS\s+)?{SQL_OBJECT}",
+    r"DROP\s+(?:DEFAULT|NOT\s+NULL|IDENTITY)\b",
+    rf"TRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?{SQL_ID}\s*(?:[,;]|$|\b(?:CASCADE|RESTRICT|RESTART|CONTINUE)\b)",
+    r"GRANT\s.+?\s(?:ON|TO)\s",
+    r"REVOKE\s.+?\s(?:ON|FROM)\s",
+    rf"COPY\s+(?:{SQL_ID}|\().*?\b(?:FROM|TO)\b",
+    r"SET\s+(?:SESSION\s+|LOCAL\s+)?(?:ROLE\b|TRANSACTION\b|CONSTRAINTS\b|SESSION\s+AUTHORIZATION\b|[\w.]+\s*(?:=|TO\b))",
+    r"(?:BEGIN|START\s+TRANSACTION)\s*(?:;|$|\b(?:TRANSACTION|WORK|ISOLATION|READ|DEFERRABLE)\b)",
+    r"BEGIN\s+(?:ATOMIC|RETURN|IF|PERFORM|RAISE|FOR|EXECUTE|DECLARE)\b",
+    r"(?:COMMIT|ROLLBACK)\s*(?:;|$|\b(?:TRANSACTION|WORK|PREPARED|AND|TO)\b)",
+    rf"(?:RELEASE\s+)?SAVEPOINT\s+{SQL_ID}\s*(?:;|$)",
+    rf"(?:UN)?LISTEN\s+{SQL_ID}\s*(?:;|$)",
+    rf"NOTIFY\s+{SQL_ID}\s*(?:[,;]|$)",
+    rf"LOCK\s+(?:TABLE\s+)?{SQL_ID}\s+IN\b",
+    r"DO\s+(?:\$|\{)",
+    r"EXPLAIN\s+(?:\(|ANALYZE\b|SELECT\b|INSERT\b|UPDATE\b|DELETE\b)",
+    rf"(?:{SQL_KEYWORDS})\b.*?\$\d",
+)
+SQL_LEAD = r"^\s*(?:--[^\n]*(?:\n|$)\s*|/\*.*?\*/\s*|\(\s*|\{[^{}]*\}\s*)*"
+SQL_UPPER = re.compile(SQL_LEAD + "(?:" + "|".join(SQL_SHAPES) + ")", re.S)
+SQL_ANY_CASE = re.compile(SQL_LEAD + "(?:" + "|".join(SQL_SHAPES) + ")", re.S | re.I)
+SQL_MARK = re.compile(r"\$\d|;|=|::|\*|\b[a-z][a-z0-9]*_[a-z0-9_]*[a-z0-9]\b")
+SQL_CONCAT = re.compile(r"\bconcat\s*!\s*[(\[{]")
+POSTGRES_CLIENT = re.compile(r"postgres|^(?:sqlx|diesel|sea-orm|pq-sys|libpq)(?:[-_]|$)")
+SQL = "SQL text outside zn-sql"
+
+
+def rust_literals(code: str) -> tuple[str, list[tuple[int, str]]]:
+    """`code` with comments and literals turned to spaces (newlines kept, so offsets and lines stay true) and the
+    first character of every string literal left as a quote, plus each string literal's offset and body (as
+    written, escapes not decoded). Char literals are blanked and not returned."""
+    out, found, i = list(code), [], 0
+    while (m := RUST_NOISE.search(code, i)) is not None:
+        token, j, body = m.group(0), m.end(), None
+        if token == "//":
+            j = code.find("\n", j)
+            j = len(code) if j < 0 else j
+        elif token == "/*":
+            depth = 1
+            while j < len(code) and depth:
+                if code.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif code.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+        elif m.group(1) is not None:
+            close = code.find('"' + m.group(1), j)
+            body = code[j:len(code) if close < 0 else close]
+            j = len(code) if close < 0 else close + 1 + len(m.group(1))
+        elif token.endswith('"'):
+            start = j
+            while j < len(code) and code[j] != '"':
+                j += 2 if code[j] == "\\" else 1
+            body, j = code[start:j], min(j + 1, len(code))
+        for k in range(m.start(), j):
+            if out[k] != "\n":
+                out[k] = " "
+        if body is not None:
+            out[m.start()] = '"'
+            found.append((m.start(), body))
+        i = j
+    return "".join(out), found
+
+
+def sql_statement(body: str) -> str | None:
+    """The statement a literal's body reads as (one line, at most 60 characters), or None."""
+    text = re.sub(r"\\\n\s*", " ", body).replace("\\n", "\n").replace("\\t", " ").replace("\\r", " ")
+    text = text.replace('\\"', '"')
+    m = SQL_UPPER.match(text)
+    if m is None:
+        m = SQL_ANY_CASE.match(text)
+        if m is None or not SQL_MARK.search(text):
+            return None
+    return " ".join(text.split())[:60]
+
+
+
+def read_many(paths: list[str], cwd: Path) -> dict[str, str]:
+    """The index's text of every path in one `git cat-file --batch` (one process, not one per file); a path not
+    in the index reads as empty."""
+    feed = "".join(f":{p}\n" for p in paths).encode()
+    out = subprocess.run(["git", "cat-file", "--batch"], cwd=cwd, input=feed, capture_output=True, check=True).stdout
+    texts, i = {}, 0
+    for p in paths:
+        end = out.index(b"\n", i)
+        header = out[i:end].split()
+        i = end + 1
+        if len(header) == 3 and header[1] == b"blob":
+            size = int(header[2])
+            texts[p] = out[i:i + size].decode(errors="replace")
+            i += size + 1
+        else:
+            texts[p] = ""
+    return texts
+
+def check_sql_text(files: list[str], cwd: Path) -> list[str]:
+    crates, _ = rust_crates(files, cwd)
+    sources = [f for f in files if f.endswith(".rs") and not f.startswith(SQL_DIR)
+               and any(f.startswith(f"{d}/") for d in crates)]
+    scanned = {f: rust_literals(code) for f, code in read_many(sources, cwd).items()}
+    test_dirs = tuple(f"{d}/{t}/" for d in crates for t in SQL_TEST_DIRS)
+    test_mods = []  # `#[cfg(test)] mod name;`: name.rs and everything under name/ beside the declaring file
+    for f, (masked, _) in scanned.items():
+        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
+        test_mods += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(masked) if m.group(2) == ";"]
+    errors = []
+    for f, (masked, literals) in scanned.items():
+        if f.startswith(test_dirs) or any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods):
+            continue
+        outside, open_at = without_test_mods(masked)
+        if open_at is not None:
+            errors.append(f"{f}:{open_at}: a #[cfg(test)] mod whose braces never close, so the SQL text gate cannot "
+                          "tell where it ends; the whole file is checked")
+        literals = [(at, body) for at, body in literals if outside[at] == '"']
+        # The pieces of one `concat!` are read joined; each piece is then read on its own too, once.
+        groups = []
+        for m in SQL_CONCAT.finditer(outside):
+            depth, end = 0, len(outside)
+            for k in range(m.end() - 1, len(outside)):
+                depth += outside[k] in "([{"
+                depth -= outside[k] in ")]}"
+                if depth == 0:
+                    end = k
+                    break
+            inside = [(at, body) for at, body in literals if m.end() <= at < end]
+            if inside:
+                groups.append((inside[0][0], "".join(body for _, body in inside)))
+        reported = set()
+        for at, body in sorted(groups + literals, key=lambda piece: piece[0]):
+            statement = sql_statement(body)
+            if statement is None or at in reported:
+                continue
+            reported.add(at)
+            n = masked.count("\n", 0, at) + 1
+            errors.append(f"{f}:{n}: {SQL} ({statement}): build it in zn-sql (CLAUDE.md rule 7)")
+    for d in sorted(crates):
+        if f"{d}/" == SQL_DIR:
+            continue
+        data = tomllib.loads(read(f"{d}/Cargo.toml", cwd) or "")
+        kinds = ("dependencies", "dev-dependencies", "build-dependencies")
+        tables = [data.get(k, {}) for k in kinds]
+        for target in data.get("target", {}).values():
+            tables += [target.get(k, {}) for k in kinds]
+        for table in tables:
+            for key, spec in table.items():
+                name = spec.get("package", key) if isinstance(spec, dict) else key
+                if POSTGRES_CLIENT.search(name):
+                    errors.append(f"{d}/Cargo.toml: {name} is a Postgres client: only zn-sql holds one "
+                                  "(CLAUDE.md rule 7)")
+    return errors
+
+
+def sql_text_self_test() -> None:
+    """The SQL text rule: every literal form and statement shape outside zn-sql fails; messages, comments, zn-sql
+    and test code pass; a Postgres client in any dependency table of another member fails."""
+    folder = '[workspace]\nmembers = ["crates/*"]\n'
+    bad_rs = r'''fn a() { db.run("SELECT id FROM t WHERE x = 1"); }
+fn b() { let q = r#"
+    UPDATE "t" SET "a" = $1"#; }
+fn c() { let q = b"INSERT INTO t (a) VALUES (1)"; }
+fn d() { let q = format!("DELETE FROM {table} WHERE id = {id}"); }
+fn e() { let q = concat!("SELECT a ", "FROM t"); }
+fn f() { let q = "\
+    CREATE UNIQUE INDEX CONCURRENTLY x ON t (a)"; }
+fn g() { let q = br"GRANT SELECT ON t TO zn_app"; let r = cr"REVOKE ALL ON t FROM PUBLIC"; }
+fn h() { let q = "\n-- a comment\nWITH x AS (SELECT 1) SELECT * FROM x"; }
+fn i() { let q = "select count(*) from zn_job"; }
+fn j() { let q = "SET LOCAL zn.tenant_id = '1'"; let r = "BEGIN"; let s = c"COMMIT"; }
+fn k() { let q = "(SELECT 1)"; let r = "DO $zn$ BEGIN NULL; END $zn$"; let s = "NOTIFY zn_jobs"; }
+fn l() { let q = "TRUNCATE zn_job"; let r = "ALTER TABLE {table} ADD COLUMN x int"; let s = "DROP ROLE IF EXISTS x"; }
+fn m() { let q = "LISTEN zn_jobs"; let r = "COPY t FROM STDIN"; let s = "CREATE {}INDEX x ON t (a)"; }
+fn n() { let q = "update zn_job set run_at = now()"; let r = "LOCK TABLE t IN ACCESS EXCLUSIVE MODE"; }
+fn o() { let q = "SAVEPOINT a"; let r = "ROLLBACK TO a"; let s = "EXPLAIN SELECT 1"; let t = "SELECT true"; }
+#[cfg(test)]
+fn p() { let q = "SELECT 1"; }
+'''
+    good_rs = r'''// SELECT id FROM t in a comment
+/* UPDATE t SET a = 1 */
+fn a() -> &'static str { "update the field" }
+fn b() { let m = ["select one from the list", "grant {role} create on {} in its access section", "Set-Cookie",
+    "set the password with it", "DELETE /api/v1/models/{model}/records/{id}", "create", "listen", "BEGIN with x",
+    "insert returned no id", "drop null from the list and add [path, \"=\", null] in an or", "delete an order",
+    "set pii: true if it can hold personal data", "with an offset", "show more", "release it once the run has ended",
+    "grant rights to a role of this module", "SET NULL clears only the reference column", "do not load",
+    "update rows", "Lock waits ended by lock_timeout (55P03).", "select 2 items", "COMMIT the change later"]; }
+fn c() { let q = '"'; let s = "a \" SELECT 1 FROM t"; }
+#[cfg(test)]
+mod probe;
+#[cfg(test)]
+mod tests {
+    fn t() { db.run("SELECT 1 FROM zn_job"); }
+}
+'''
+    tree = {
+        "Cargo.toml": folder,
+        "crates/zn-sql/Cargo.toml": '[package]\nname = "zn-sql"\n\n[dependencies]\ntokio-postgres = "0.7"\n',
+        "crates/zn-sql/src/lib.rs": 'fn q() { "SELECT 1 FROM zn_job" }\n',
+        "crates/zn-a/Cargo.toml": '[package]\nname = "zn-a"\n\n[dependencies]\nzn-sql = { path = "../zn-sql" }\n'
+                                  'pg-stats = "1"\n',
+        "crates/zn-a/src/lib.rs": good_rs,
+        "crates/zn-a/src/probe.rs": 'fn p() { "DELETE FROM zn_job" }\n',
+        "crates/zn-a/tests/db.rs": 'fn t() { "TRUNCATE zn_job" }\n',
+        "crates/zn-a/benches/b.rs": 'fn t() { "INSERT INTO zn_job VALUES (1)" }\n',
+        "crates/zn-a/examples/e.rs": 'fn t() { "CREATE TABLE x (a int)" }\n',
+        "crates/zn-b/Cargo.toml": '[package]\nname = "zn-b"\n\n[dependencies]\ntokio-postgres = "0.7"\n'
+                                  'db = { package = "postgres", version = "0.19" }\n\n[dev-dependencies]\n'
+                                  'deadpool-postgres = "0.14"\n\n[build-dependencies]\nsqlx = "0.8"\n\n'
+                                  "[target.'cfg(unix)'.dependencies]\npostgres-types = \"0.2\"\n",
+        "crates/zn-b/src/lib.rs": bad_rs,
+        "crates/zn-b/src/open.rs": '#[cfg(test)]\nmod t {\n    fn t() { "SELECT 1 FROM zn_job" }\n',
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        for path, text in tree.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(text)
+        git("add", *tree, cwd=root)
+        found = check_sql_text(git("ls-files", cwd=root).splitlines(), root)
+        joined = "\n".join(found)
+        lib = "crates/zn-b/src/lib.rs"
+        lines = {1: 1, 2: 1, 4: 1, 5: 1, 6: 1, 7: 1, 9: 2, 10: 1, 11: 1, 12: 3, 13: 3, 14: 3, 15: 3, 16: 2, 17: 4, 19: 1}
+        for n, count in lines.items():
+            got = sum(e.startswith(f"{lib}:{n}: {SQL}") for e in found)
+            assert got == count, f"self-test: {count} SQL errors expected at {lib}:{n}, got {got} in:\n{joined}"
+        for expected in ("open.rs:1: a #[cfg(test)] mod whose braces never close", "open.rs:3: SQL text",
+                         "zn-b/Cargo.toml: tokio-postgres is a Postgres client",
+                         "zn-b/Cargo.toml: postgres is a Postgres client",
+                         "zn-b/Cargo.toml: deadpool-postgres is a Postgres client",
+                         "zn-b/Cargo.toml: sqlx is a Postgres client",
+                         "zn-b/Cargo.toml: postgres-types is a Postgres client"):
+            assert expected in joined, f"self-test: no error mentioning {expected!r} in:\n{joined}"
+        for unexpected in ("zn-a/", "zn-sql/"):
+            assert unexpected not in joined, f"self-test: an error mentioning {unexpected!r} in:\n{joined}"
+        assert len(found) == sum(lines.values()) + 7, f"self-test: unexpected SQL errors:\n{joined}"
 
 
 if __name__ == "__main__":
