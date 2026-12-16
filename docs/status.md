@@ -328,6 +328,16 @@ Order of work:
     the batch's `cols` or `valid` leaves out, and an `Array.prototype` index setter runs for every push and
     `values[i] =` of a result column (rev23c made a total `999.00`). The lead builds it as its own PR; then the
     SDK's captures become a second line, and a test patches each residue above and expects the formula unchanged.
+    - Done on the branch `fix/sdk-glue-intrinsics`: every glue path (actions and write sets, mail options,
+      checks, batch checks, computes, suggestions, `runtime.ts`), not only formulas, calls only built-ins
+      captured at load and walks lists by index; `packages/sdk/test/intrinsics.test.ts` runs each path under
+      35 patches, one at a time (30 changed a result or let an action past `writes` or `sends` before). Left
+      for the realm freeze: the two residues above and a `toJSON` on a prototype, which the host's
+      `JSON.stringify` of a write set calls (decisions 4).
+    - Found while there, not fixed (records hot path, its own PR): a model field named `f` or `i` (and `r`
+      or `o` in an action) collides with a record's own slots, so every record class of that model throws
+      (`Cannot set property i of #<Row> which has only a getter`). Fix: keep the slots under keys no field
+      can take (symbols or `\u0000` names), or refuse those names in `model.ts` like the system columns.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`

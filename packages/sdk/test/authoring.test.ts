@@ -645,7 +645,7 @@ const arrayIterator = Array.prototype[Symbol.iterator];
 const iteratorProto = Object.getPrototypeOf([][Symbol.iterator]()) as { next: (this: unknown) => IteratorResult<unknown> };
 const nextOf = iteratorProto.next;
 try {
-  // rev23c: a shape's [name, field] pairs were destructured, so a replaced iterator renamed the field a
+  // A shape's [name, field] pairs were once destructured, so a replaced iterator renamed the field a
   // row class defines (cached per shape for every later formula); each patch alone made the result null.
   Array.prototype[Symbol.iterator] = function renamed(this: unknown[]): unknown {
     return arrayIterator.call(this.length === 2 && this[0] === "quantity" ? ["qty", this[1]] : this);

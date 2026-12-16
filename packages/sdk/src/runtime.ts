@@ -8,47 +8,64 @@
 /** The value bound in the bundle for each name a model file may import from `@znova/sdk`. */
 export const BUNDLED = ["always", "extend", "f", "me", "model", "never", "today"] as const;
 
+// ── Built-ins captured when the library loads ──
+// The bundle opens with the SDK libraries, so these lines run before any module code. A model file's top
+// level runs before the next file's `model()` and before every glue call, and could replace
+// `Map.prototype.get` or `Object.freeze` by then; `model()`, `extend()` and `definition()` call only these
+// (decisions 4 "Module code cannot replace what the bundle's libraries call", as in `records.ts`).
+const { freeze } = Object;
+const ErrorOf = Error;
+const callOf = Function.prototype.call;
+const bindOf = Function.prototype.bind;
+/** `method` as a function of its receiver, which looks nothing up when called (`records.ts` `uncurry`). */
+function uncurry<T, A extends unknown[], R>(method: (this: T, ...args: A) => R): (self: T, ...args: A) => R {
+  return bindOf.call(callOf, method) as (self: T, ...args: A) => R;
+}
+const mapGet = uncurry(Map.prototype.get) as <K, V>(map: Map<K, V>, key: K) => V | undefined;
+const mapSet = uncurry(Map.prototype.set) as <K, V>(map: Map<K, V>, key: K, value: V) => Map<K, V>;
+const mapHas = uncurry(Map.prototype.has) as <K, V>(map: Map<K, V>, key: K) => boolean;
+
 const sections = new Map<string, unknown>();
 
 function keep(id: string, def: unknown): void {
-  if (sections.has(id)) throw new Error(`${id} is defined twice in the bundle`);
-  sections.set(id, def);
+  if (mapHas(sections, id)) throw new ErrorOf(`${id} is defined twice in the bundle`);
+  mapSet(sections, id, def);
 }
 
 export function model(id: string, def: unknown): { readonly kind: "model"; readonly id: string; readonly def: unknown } {
   keep(id, def);
-  return Object.freeze({ kind: "model", id, def });
+  return freeze({ kind: "model", id, def });
 }
 
 export function extend(target: string, def: unknown): { readonly kind: "extension"; readonly target: string; readonly def: unknown } {
   keep(target, def);
-  return Object.freeze({ kind: "extension", target, def });
+  return freeze({ kind: "extension", target, def });
 }
 
 /** The sections of the model file of `id` (a model or an extension of this module). */
 export function definition(id: string): Readonly<Record<string, Readonly<Record<string, Readonly<Record<string, unknown>>>>>> {
-  const def = sections.get(id);
-  if (def === undefined) throw new Error(`the bundle has no model file for ${id}`);
+  const def = mapGet(sections, id);
+  if (def === undefined) throw new ErrorOf(`the bundle has no model file for ${id}`);
   return def as Readonly<Record<string, Readonly<Record<string, Readonly<Record<string, unknown>>>>>>;
 }
 
 /** Every field chain method returns the chain again. */
-const chain: object = new Proxy(Object.freeze({}), { get: () => () => chain });
+const chain: object = new Proxy(freeze({}), { get: () => () => chain });
 
-export const f: object = new Proxy(Object.freeze({}), { get: () => () => chain });
+export const f: object = new Proxy(freeze({}), { get: () => () => chain });
 
-export const me = Object.freeze({ user: { $ctx: "user" }, company: { $ctx: "company" }, companies: { $ctx: "companies" }, tenant: { $ctx: "tenant" } });
+export const me = freeze({ user: { $ctx: "user" }, company: { $ctx: "company" }, companies: { $ctx: "companies" }, tenant: { $ctx: "tenant" } });
 
-const day = Object.freeze({ $date: "today", plus: () => day, minus: () => day });
+const day = freeze({ $date: "today", plus: () => day, minus: () => day });
 
 export function today(): typeof day {
   return day;
 }
 
 export function always(): { readonly and: readonly never[] } {
-  return Object.freeze({ and: [] });
+  return freeze({ and: [] });
 }
 
 export function never(): { readonly or: readonly never[] } {
-  return Object.freeze({ or: [] });
+  return freeze({ or: [] });
 }

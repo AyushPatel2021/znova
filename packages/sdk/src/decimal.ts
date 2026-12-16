@@ -32,8 +32,8 @@ const MAX_SCALE = 16383;
 // A logic bundle opens with the SDK libraries, so these lines run before any module code, which shares
 // the realm and could replace a static (`Number.isSafeInteger`), a global (`globalThis.BigInt`) or a
 // prototype method (`String.prototype.padStart`, `RegExp.prototype.exec`) before a formula runs. Every
-// call this file makes at call time goes through one of these (error messages aside, though their
-// constructor and `String` are captured too), and lists are walked by index, never iterated (decisions 4
+// call this file makes at call time goes through one of these (error texts included: the list of modes is
+// joined here), and lists are walked by index, never iterated (decisions 4
 // "Module code cannot replace what the bundle's libraries call").
 const BigIntOf = BigInt;
 const RangeErrorOf = RangeError;
@@ -50,6 +50,8 @@ const slice = uncurry(String.prototype.slice) as (text: string, start: number, e
 const indexOf = uncurry(String.prototype.indexOf) as (text: string, search: string) => number;
 const padStart = uncurry(String.prototype.padStart) as (text: string, length: number, fill: string) => string;
 const push = uncurry(Array.prototype.push) as <T>(list: T[], item: T) => number;
+/** The modes for an error text, joined when the library loads (`MODES.join` could be replaced later). */
+const MODE_LIST = MODES.join(", ");
 
 /**
  * A decimal as `units` x 10^-`scale`: what `parseDecimal` and the `*Parsed` functions return. `scale` is a
@@ -78,7 +80,7 @@ function checkCut(scale: number, mode: Rounding): void {
   if (!isSafeInteger(scale) || scale < 0 || scale > MAX_SCALE) {
     throw new RangeErrorOf(`scale must be a whole number from 0 to ${MAX_SCALE}, got ${StringOf(scale)}`);
   }
-  if (!isMode(mode)) throw new RangeErrorOf(`${stringify(mode)} is not a rounding mode: use ${MODES.join(", ")}`);
+  if (!isMode(mode)) throw new RangeErrorOf(`${stringify(mode)} is not a rounding mode: use ${MODE_LIST}`);
 }
 
 /** `units` 10^-scale as canonical text with exactly `scale` decimals; zero is never negative. */

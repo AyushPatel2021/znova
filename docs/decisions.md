@@ -2200,33 +2200,51 @@ only wake a worker sooner.
       the bundle, before module code runs: every static and constructor they use, file-wide
       (`Object.freeze`, `hasOwn`, `defineProperty`, `entries`, `keys`, `Array.isArray`, `Number.*`,
       `JSON.*`, `Reflect.get`, `BigInt`, `WeakMap`, `Map`, `Set`, `Proxy`, `String`, `Number`, `Error`,
-      `TypeError`, `RangeError`, the typed arrays); on the formula and record-class path also the
-      instance methods, uncurried (`WeakMap` get and set, `Map` get and set, `Set` add, `push`,
-      `indexOf`, `slice`, `RegExp` exec, `padStart`), with index loops instead of iterators, no array
-      destructuring or spread of the glue's data (both call `Array.prototype[Symbol.iterator]`, which a
-      module could replace to rename a field of a row class cached for every later formula: rev23c),
-      property descriptors without a prototype (`{ __proto__: null, get }`, so defining a getter reads
-      no `value` or `set` from `Object.prototype`), and own-key reads (`hasOwn`) of the formula trees and
-      field shapes instead of `in` or a missing optional field. A module that patches
-      `WeakMap.prototype.get`, `Object.hasOwn`, `Object.freeze`, `Array.prototype[Symbol.iterator]` or
-      the array iterator's `next` at its top level changes neither a formula's result nor the frozenness
-      of `__znS` (tested).
+      `TypeError`, `RangeError`, the typed arrays); on every path (formulas, record classes, computes,
+      defaults, checks, batch checks, suggestions, actions and their write sets, mail options, and
+      `runtime.ts`'s `model`, `extend` and `definition`) also the instance methods, uncurried (`WeakMap`
+      get and set, `Map` get, set and has, `Set` add and has, `push`, `splice`, `indexOf`, `slice`,
+      `charCodeAt`, `RegExp` exec, `padStart`), `Reflect.apply` instead of a getter's `.call`, `String`
+      instead of a BigInt's `toString`, with index loops instead of iterators, no array destructuring
+      or spread of the glue's data or of what module code hands it (both call
+      `Array.prototype[Symbol.iterator]`, which a module could replace to rename a field of a row class
+      cached for every later formula: rev23c), no `map`, `filter`, `some`, `every`, `findIndex` or
+      `join`, error texts included (decimal's list of modes is joined when it loads), property
+      descriptors without a prototype (`{ __proto__: null, get }`, so defining a getter reads no `value`
+      or `set` from `Object.prototype`), own-key reads (`hasOwn`) of the formula trees, field shapes and
+      a draft's own state instead of `in` or a missing optional field, and a write set's values defined
+      as own properties (never assigned, so a setter on `Object.prototype` cannot drop a field and a
+      key named `__proto__` stays a key). A module that patches any of 35 built-ins at its top level
+      (the array, string, `Set`, `Map` and `WeakMap` methods above, both iterators, `Object.keys`,
+      `entries`, `freeze`, `hasOwn`, `JSON.stringify`, `Function.prototype.call`,
+      `BigInt.prototype.toString`, `RegExp.prototype.test`, a setter or value on `Object.prototype`)
+      changes neither a formula's result nor the frozenness of `__znS`, nor any compute, check or
+      write set, nor lets an action past its `writes` (ZN-M055) or `sends` and mail checks (ZN-M108):
+      `packages/sdk/test/intrinsics.test.ts` runs every glue path under each patch alone. The glue's
+      refusals are checks it makes for the module, so a replaced `Set.prototype.has` that let an action
+      write what its `writes` leaves out was a hole, not only the module's own answer.
       What stays open, plainly: until zn-runtime freezes the realm's intrinsics before module code is
       evaluated (status Next, P1), a module can still forge its own formula results, and only its own
       (each module runs in its own runtime per tenant, zn-runtime `pool.rs`). The residue: a value or accessor placed on
       `Object.prototype` answers a read of a key an object does not own (the batch's `cols` and `valid`
       objects, which leave out a column with no nulls, so a bitmap there turns a value into null); an
       index setter on `Array.prototype` runs for every push into a fresh list and every `values[i] =` of
-      a result column (a setter made a total `999.00`); and `runtime.ts` captures nothing
-      (`definition()` reads through `Map.prototype.get`, `model()` calls `Object.freeze`), which only the
-      module's own `get` computes, checks and actions reach, never a formula. Capturing more cannot close
+      a result column (a setter made a total `999.00`); and the host reads a write set or a check's
+      violations with the engine's `JSON.stringify` (zn-runtime `from_js.rs`), which calls a `toJSON`
+      found on a prototype (`Object.prototype.toJSON`, `BigInt.prototype.toJSON`), so a module can still
+      rewrite its own write set after the glue checked it; the host then checks its shape and applies it
+      as the calling user (rule 10), as it would an action that declares no `writes`. The values
+      `Params` and the batch hand the glue (`params.args`, a column a batch leaves out) are host-made
+      objects with `Object.prototype` and stay in the first item above. Capturing more cannot close
       this (the engine itself writes through those setters), so the realm freeze is the answer, which
       the build sandbox already does (`sealGlobals`); until it lands a logic author who means harm
       changes only their own bundle's answers, which the one access path checks like any other write
       (rule 10 and 19). Rejected: a scope analysis to allow a global name in an inner scope (a `var`
-      hoists out of a block, and the rule is simpler to state as "never"), and capturing every
-      prototype method the libraries touch outside the formula path (it buys nothing while the residue
-      above stays open).
+      hoists out of a block, and the rule is simpler to state as "never"). Reversed (2026-12-17): an
+      earlier "capture only the formula path" left the glue's own refusals (`writes`, `sends`, mail
+      addresses and keys) and the runtime's registry behind built-ins any module could replace, so
+      every path now captures. `testing.ts` is left as it is: it runs only in `zn test` bundles, where
+      module test code is meant to do anything.
     - Typed registry: `zn-types <folder>` writes `<folder>/.gen/models.d.ts` (ignored by git) from the
       built manifests, so `f.ref("contacts:contact", ...)` and paths through it are typed without
       importing another module's file. Hidden folders are never modules.
