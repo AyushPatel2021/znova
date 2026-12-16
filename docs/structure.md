@@ -150,7 +150,7 @@ znova/
                                   statement, `Db::principal`, text in `render/principal.rs`,
                                   unit tests in `principal/tests.rs`; decisions 7.1)
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
-    zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`; the pool's caller deadline, abandoned-call skip and per-tenant queue share (`pool.rs` on `zn-fair`, scripted-engine tests in `pool/tests.rs`)
+    zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`; the pool's caller deadline, abandoned-call skip and per-tenant queue share (`pool.rs` on `zn-fair`, scripted-engine tests in `pool/tests.rs`); one trial load per module bytecode, shared by installs at the same time (`pool/flight.rs`)
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the
                                   round-trip budget tests, `fairness` (probes that assert their own
                                   admission while another tenant floods a shared resource; times
@@ -244,7 +244,7 @@ znova/
                                   runtime (records.ts, also `ctx.after.mail` and the `send_mail` op),
                                   mail definitions (mail.ts, the `mail/` layout in mail-files.ts) and
                                   mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
-                                  `@znova/sdk/decimal` (exact decimal arithmetic, inlined into bundles),
+                                  `@znova/sdk/decimal` (exact decimal arithmetic on text or parsed values, inlined into bundles),
                                   `@znova/sdk/testing` (model test helpers, inlined into test modules)
     client/                     ● @znova/client: shell, renderers, record store, registries, tokens
     vite-plugin/                ● compiles the merged .vue templates (patches applied by zn-build) with Vue

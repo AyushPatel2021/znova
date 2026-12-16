@@ -5,6 +5,12 @@ const { compare } = (() => {// @znova/sdk/decimal: exact arithmetic on the canon
 //   import { add, mul, compare } from "@znova/sdk/decimal";
 //   const amount = mul(quantity, price, 2);              // rounded half away from zero to 2 decimals
 //
+// A chain of operations can parse each input once and format only its result: `parseDecimal`, the
+// `*Parsed` functions (the same arithmetic on `Parsed` values, as exact and unbounded) and `formatDecimal`.
+// Formula computes run that way (`records.ts` `compileFormula`).
+//
+//   const total = formatDecimal(addParsed(mulParsed(parseDecimal(q), parseDecimal(p), 2), parseDecimal(fee)));
+//
 // zn-build inlines this file into a module's logic bundle when a logic file imports from it, so it stays
 // erasable TypeScript with no imports, its public surface is its `export function` declarations, and it
 // uses only what the logic runtime offers (no Intl, no Date).
@@ -23,7 +29,12 @@ const MODES                      = ["half_up", "half_even", "down", "up", "floor
 /** The most decimals a result may ask for: Postgres `numeric` keeps at most 16383 after the point. */
 const MAX_SCALE = 16383;
 
-                  
+/**
+ * A decimal as `units` x 10^-`scale`: what `parseDecimal` and the `*Parsed` functions return. `scale` is a
+ * whole number from 0 up (the decimals written, trailing zeros kept), never capped; a value made by hand
+ * must keep that, or the result means nothing.
+ */
+                         
                          
                          
  
@@ -95,37 +106,26 @@ function rescale(units        , from        , to        , mode          )       
 
 /** `a + b`, exact, with the larger of their two numbers of decimals. */
        function add(a        , b        )         {
-  const x = parse(a);
-  const y = parse(b);
-  const scale = Math.max(x.scale, y.scale);
-  return format(rescale(x.units, x.scale, scale, "down") + rescale(y.units, y.scale, scale, "down"), scale);
+  return formatDecimal(addParsed(parse(a), parse(b)));
 }
 
 /** `a - b`, exact, with the larger of their two numbers of decimals. */
        function sub(a        , b        )         {
-  const x = parse(a);
-  const y = parse(b);
-  const scale = Math.max(x.scale, y.scale);
-  return format(rescale(x.units, x.scale, scale, "down") - rescale(y.units, y.scale, scale, "down"), scale);
+  return formatDecimal(subParsed(parse(a), parse(b)));
 }
 
 /** `a x b` with `scale` decimals, the exact product cut by `mode`. */
        function mul(a        , b        , scale        , mode           = "half_up")         {
   checkCut(scale, mode);
   const x = parse(a);
-  const y = parse(b);
-  return format(rescale(x.units * y.units, x.scale + y.scale, scale, mode), scale);
+  return format(product(x, parse(b), scale, mode), scale);
 }
 
 /** `a / b` with `scale` decimals, cut by `mode`; a zero `b` throws. */
        function div(a        , b        , scale        , mode           = "half_up")         {
   checkCut(scale, mode);
   const x = parse(a);
-  const y = parse(b);
-  const shift = scale - x.scale + y.scale;
-  const n = shift >= 0 ? x.units * 10n ** BigInt(shift) : x.units;
-  const d = shift >= 0 ? y.units : y.units * 10n ** BigInt(-shift);
-  return format(divide(n, d, mode), scale);
+  return format(quotient(x, parse(b), scale, mode), scale);
 }
 
 /** `a` with exactly `scale` decimals: padded with zeros, or cut by `mode`. */
@@ -147,15 +147,79 @@ function rescale(units        , from        , to        , mode          )       
 
 /** `values` added exactly, keeping the most decimals among them; "0" for none. One parse each, one format. */
        function sum(values                   )         {
+  return formatDecimal(sumParsed(values.map((v) => parse(v))));
+}
+
+// ── Parsed values: parse once, compute exactly, format once ──
+
+/** `text` as a `Parsed` value; anything but a decimal string throws, as everywhere in this file. */
+       function parseDecimal(text        )         {
+  return parse(text);
+}
+
+/**
+ * `value` as canonical text with exactly its scale's decimals; zero is never negative. A value that is not
+ * `Parsed` (units not a BigInt, a scale that is not a whole number from 0 up) throws instead of printing
+ * text that means nothing.
+ */
+       function formatDecimal(value        )         {
+  const { units, scale } = value;
+  if (typeof units !== "bigint" || !Number.isSafeInteger(scale) || scale < 0) {
+    throw new RangeError(`not a Parsed decimal: units must be a BigInt and scale a whole number from 0 up, got ${typeof units} and ${String(scale)}`);
+  }
+  return format(units, scale);
+}
+
+/** `x + y`, exact, with the larger of their two scales (`add`). */
+       function addParsed(x        , y        )         {
+  const scale = Math.max(x.scale, y.scale);
+  return { units: rescale(x.units, x.scale, scale, "down") + rescale(y.units, y.scale, scale, "down"), scale };
+}
+
+/** `x - y`, exact, with the larger of their two scales (`sub`). */
+       function subParsed(x        , y        )         {
+  const scale = Math.max(x.scale, y.scale);
+  return { units: rescale(x.units, x.scale, scale, "down") - rescale(y.units, y.scale, scale, "down"), scale };
+}
+
+/** `x x y` at `scale`, the exact product cut by `mode` (`mul`); `x.scale + y.scale` keeps it exact. */
+       function mulParsed(x        , y        , scale        , mode           = "half_up")         {
+  checkCut(scale, mode);
+  return { units: product(x, y, scale, mode), scale };
+}
+
+/** `x / y` at `scale`, cut by `mode` (`div`); a zero `y` throws. */
+       function divParsed(x        , y        , scale        , mode           = "half_up")         {
+  checkCut(scale, mode);
+  return { units: quotient(x, y, scale, mode), scale };
+}
+
+/** `x` at exactly `scale`: padded with zeros, or cut by `mode` (`round`). */
+       function roundParsed(x        , scale        , mode           = "half_up")         {
+  checkCut(scale, mode);
+  return { units: rescale(x.units, x.scale, scale, mode), scale };
+}
+
+/** `values` added exactly, at the largest scale among them; zero at scale 0 for none (`sum`). */
+       function sumParsed(values                   )         {
   let scale = 0;
-  const parsed = values.map((v) => {
-    const p = parse(v);
-    if (p.scale > scale) scale = p.scale;
-    return p;
-  });
+  for (const p of values) if (p.scale > scale) scale = p.scale;
   let total = 0n;
-  for (const p of parsed) total += rescale(p.units, p.scale, scale, "down");
-  return format(total, scale);
+  for (const p of values) total += rescale(p.units, p.scale, scale, "down");
+  return { units: total, scale };
+}
+
+/** The exact product of `x` and `y` in units of 10^-`scale`, cut by `mode`. */
+function product(x        , y        , scale        , mode          )         {
+  return rescale(x.units * y.units, x.scale + y.scale, scale, mode);
+}
+
+/** `x / y` in units of 10^-`scale`, cut by `mode`; a zero `y` throws. */
+function quotient(x        , y        , scale        , mode          )         {
+  const shift = scale - x.scale + y.scale;
+  const n = shift >= 0 ? x.units * 10n ** BigInt(shift) : x.units;
+  const d = shift >= 0 ? y.units : y.units * 10n ** BigInt(-shift);
+  return divide(n, d, mode);
 }
 return { compare };
 })();
@@ -231,7 +295,7 @@ const __znRecords = (() => {// Write per record, run per batch (decisions 4 "Mod
 
                                                                                                                                
                                                 
-                                             
+                                                     
 
 /** The kinds of decisions 2.1; `file` never reaches logic. */
                   
@@ -261,19 +325,34 @@ const __znRecords = (() => {// Write per record, run per batch (decisions 4 "Mod
                                 
  
 
-/** The decimal library, passed in by the glue (`@znova/sdk/decimal`). */
+/** What formulas use of the decimal library, passed in by the glue (`@znova/sdk/decimal`). */
                           
-                                    
-                                    
-                                                                    
-                                                                    
-                                                           
-                                         
+                                   
+                                     
+                                       
+                                          
+                                          
+                                                                          
+                                                                          
+                                                                 
+                                               
  
+
+/**
+ * A formula operand: a field's text, unparsed until an operation takes it (so text no operation reaches
+ * is never checked: an operation with an operand without a value has none, whatever the other holds), a
+ * parsed value, or null for none.
+ */
+                                      
+
+                                                      
 
 const CODE_WRITE = "ZN-M055";
 const CODE_MAIL = "ZN-M108";
 const CODE_READ = "ZN-M052";
+
+/** A zero divisor's text: the division has no value. */
+const ZERO = /^-?0(?:\.0*)?$/;
 
 /** One batch level as rows see it: columns and validity. */
                  
@@ -303,6 +382,9 @@ function fail(code        , message        )        {
 const classes = new WeakMap                                             ();
 const idOnly        = Object.freeze({});
 const NONE                    = Object.freeze([]);
+
+/** Compiled formulas, by formula and decimal library. */
+const formulas = new WeakMap                                                                                ();
 
 /** The getter of one field, specialised by kind. */
 function getter(name        , col     )                          {
@@ -523,76 +605,30 @@ function idOf(v         , name        )         {
   return columnOf(name, out, values);
 }
 
-/** A formula over the batch, with no module code (`formula.ts`). */
+/**
+ * A formula over the batch, with no module code (`formula.ts`): compiled once (`compileFormula`, kept per
+ * formula like the record class per shape), never for a batch without rows.
+ */
        function formula(ast             , name        , out     , shape       , batch       , dec         )                {
-  const Row = rowClass(shape);
   const values                    = new Array               (batch.length);
-  for (let i = 0; i < batch.length; i += 1) values[i] = evaluate(ast, new Row(batch, i)                                      , dec);
+  if (batch.length > 0) {
+    const Row = rowClass(shape);
+    const run = compiled(ast, dec);
+    for (let i = 0; i < batch.length; i += 1) values[i] = run(new Row(batch, i)                                      );
+  }
   return columnOf(name, out, values);
 }
 
-function scaleOf(text        )         {
-  const dot = text.indexOf(".");
-  return dot < 0 ? 0 : text.length - dot - 1;
+/** The value of `ast` for one record (`compileFormula` for a single use). */
+       function evaluate(ast             , row                         , dec         )                {
+  return compileFormula(ast, dec)(row);
 }
 
-function decimalOf(v         )                {
+function decimalOf(v         )          {
   if (v === null || v === undefined) return null;
   if (typeof v === "string") return v;
-  if (typeof v === "bigint") return v.toString();
+  if (typeof v === "bigint") return { units: v, scale: 0 };
   throw new TypeError(`a formula operand is ${typeof v}, not a number`);
-}
-
-/** Formula paths split once. */
-const steps = new Map                           ();
-
-function read(row                         , path        )          {
-  let parts = steps.get(path);
-  if (parts === undefined) {
-    parts = path.split(".");
-    steps.set(path, parts);
-  }
-  let at          = row;
-  for (const step of parts) {
-    if (at === null || at === undefined) return null;
-    at = (at                           )[step];
-  }
-  return at;
-}
-
-/** The value of `ast` for one record; null when an operand has none or a division is by zero. */
-       function evaluate(ast             , row                         , dec         )                {
-  if ("field" in ast) return decimalOf(read(row, ast.field));
-  if ("value" in ast) return ast.value;
-  if (ast.op === "sum") {
-    const items = read(row, ast.path);
-    if (!Array.isArray(items)) throw new TypeError(`${ast.path} is not a list of records`);
-    const present           = [];
-    for (const item of items                             ) {
-      const v = evaluate(ast.of, item, dec);
-      if (v !== null) present.push(v);
-    }
-    return dec.sum(present);
-  }
-  if (ast.op === "round") {
-    const [x] = ast.args;
-    const v = evaluate(x, row, dec);
-    return v === null ? null : dec.round(v, ast.scale, ast.mode ?? "half_up");
-  }
-  const [x, y] = ast.args;
-  const a = evaluate(x, row, dec);
-  const b = evaluate(y, row, dec);
-  if (a === null || b === null) return null;
-  switch (ast.op) {
-    case "add":
-      return dec.add(a, b);
-    case "sub":
-      return dec.sub(a, b);
-    case "mul":
-      return "scale" in ast ? dec.mul(a, b, ast.scale, ast.mode ?? "half_up") : dec.mul(a, b, scaleOf(a) + scaleOf(b));
-    default:
-      return /^-?0(?:\.0*)?$/.test(b) ? null : dec.div(a, b, ast.scale, ast.mode ?? "half_up");
-  }
 }
 
 // ── Checks ──
@@ -1057,7 +1093,140 @@ function unloaded(list                    , name        )                     {
 function isCreated(v                                         )                     {
   return Object.hasOwn(v, "tmp");
 }
-return { MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, action, check, checkBatch, compute, defaults, evaluate, formula, isAddress, isMailKey, rowClass, suggest };
+
+// ── Formulas compiled once ──
+
+function compiled(ast             , dec         )                                                  {
+  let byDec = formulas.get(ast);
+  if (byDec === undefined) {
+    byDec = new WeakMap();
+    formulas.set(ast, byDec);
+  }
+  let run = byDec.get(dec);
+  if (run === undefined) {
+    run = compileFormula(ast, dec);
+    byDec.set(dec, run);
+  }
+  return run;
+}
+
+/**
+ * `ast` as one function of a record: each node a closure made once, paths split once, literals parsed
+ * once; values between nodes stay parsed (`Parsed`) and only the result is formatted. A field or literal
+ * alone is its text as read; null when an operand has none or a division is by zero.
+ */
+       function compileFormula(ast             , dec         )                                                  {
+  if ("value" in ast) {
+    const text = ast.value;
+    return () => text;
+  }
+  const run = compileNode(ast, dec);
+  return (row) => {
+    const v = run(row);
+    return v === null || typeof v === "string" ? v : dec.formatDecimal(v);
+  };
+}
+
+/**
+ * An operand with a value, parsed: the one place an operand's text is parsed. Anything but a parsed value
+ * goes to the parser, so a malformed literal (a number, say) throws its error.
+ */
+function parsed(v                 , dec         )         {
+  return typeof v === "object" ? v : dec.parseDecimal(v);
+}
+
+function walk(row                         , steps                   )          {
+  let at          = row;
+  for (const step of steps) {
+    if (at === null || at === undefined) return null;
+    at = (at                           )[step];
+  }
+  return at;
+}
+
+function compileNode(ast             , dec         )       {
+  if ("field" in ast) {
+    const steps = ast.field.split(".");
+    return (row) => decimalOf(walk(row, steps));
+  }
+  if ("value" in ast) {
+    // A malformed literal stays text and throws only where an operation takes it.
+    const value          = dec.isDecimal(ast.value) ? parsed(ast.value, dec) : ast.value;
+    return () => value;
+  }
+  if (ast.op === "sum") {
+    const steps = ast.path.split(".");
+    const path = ast.path;
+    const term = compileNode(ast.of, dec);
+    return (row) => {
+      const items = walk(row, steps);
+      if (!Array.isArray(items)) throw new TypeError(`${path} is not a list of records`);
+      const present           = [];
+      for (const item of items                             ) {
+        const v = term(item);
+        if (v !== null) present.push(parsed(v, dec));
+      }
+      return dec.sumParsed(present);
+    };
+  }
+  if (ast.op === "round") {
+    const x = compileNode(ast.args[0], dec);
+    const { scale } = ast;
+    const mode = ast.mode ?? "half_up";
+    return (row) => {
+      const a = x(row);
+      return a === null ? null : dec.roundParsed(parsed(a, dec), scale, mode);
+    };
+  }
+  const x = compileNode(ast.args[0], dec);
+  const y = compileNode(ast.args[1], dec);
+  switch (ast.op) {
+    case "add":
+      return (row) => {
+        const a = x(row);
+        const b = y(row);
+        return a === null || b === null ? null : dec.addParsed(parsed(a, dec), parsed(b, dec));
+      };
+    case "sub":
+      return (row) => {
+        const a = x(row);
+        const b = y(row);
+        return a === null || b === null ? null : dec.subParsed(parsed(a, dec), parsed(b, dec));
+      };
+    case "mul": {
+      if (!("scale" in ast)) {
+        return (row) => {
+          const a = x(row);
+          const b = y(row);
+          if (a === null || b === null) return null;
+          const l = parsed(a, dec);
+          const r = parsed(b, dec);
+          return dec.mulParsed(l, r, l.scale + r.scale);
+        };
+      }
+      const { scale } = ast;
+      const mode = ast.mode ?? "half_up";
+      return (row) => {
+        const a = x(row);
+        const b = y(row);
+        return a === null || b === null ? null : dec.mulParsed(parsed(a, dec), parsed(b, dec), scale, mode);
+      };
+    }
+    default: {
+      const { scale } = ast;
+      const mode = ast.mode ?? "half_up";
+      return (row) => {
+        const a = x(row);
+        const b = y(row);
+        if (a === null || b === null) return null;
+        // A literal that is not text (a number 0, say) tests as its text, as the text evaluator did.
+        if (typeof b === "object" ? b.units === 0n : ZERO.test(b)) return null;
+        return dec.divParsed(parsed(a, dec), parsed(b, dec), scale, mode);
+      };
+    }
+  }
+}
+return { MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, isAddress, isMailKey, rowClass, suggest };
 })();
 // Checks the reference data models share. Plain functions: model files import them, tests call them.
 
