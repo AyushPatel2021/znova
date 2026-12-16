@@ -869,7 +869,8 @@ def private_paths_self_test() -> None:
 # (SQL_MARK: `$1`, `;`, `=`, `::`, `*`), so a message such as "select the record_id from the menu" or "grant {role}
 # create on {} in its access section" passes. A piece of a statement built at run time (`push_str`, `+`) is caught by
 # SQL_FRAGMENT: an upper-case clause keyword followed by more text. No `.sql` file lives in a member outside zn-sql
-# and test directories, and no `include_str!` or `include_bytes!` outside test code names one. No member but zn-sql
+# and test directories, and no `include_str!` or `include_bytes!` outside test code names one (by its `.sql`
+# name; SQL kept under another extension or a name passed in a constant is out of scope). No member but zn-sql
 # names a Postgres driver or client crate in any of its dependency tables; an entry `x = { workspace = true }` is
 # read through `[workspace.dependencies]`, so a renamed tokio-postgres is found too (deny.toml's wrappers rule
 # covers tokio-postgres and the crates built on it as well, but only in CI).
@@ -1014,6 +1015,7 @@ def closing(code: str, open_at: int) -> int:
         if depth == 0:
             return k
     return len(code)
+
 
 def check_sql_text(files: list[str], cwd: Path) -> list[str]:
     crates, _ = rust_crates(files, cwd)

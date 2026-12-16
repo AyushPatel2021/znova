@@ -4934,8 +4934,9 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
     `+`, `format!` of parts) is caught piece by piece: an upper-case clause keyword followed by more text
     (`" WHERE id = "`, `"ORDER BY a"`), while a bare keyword and an HTTP method with a path pass. A `.sql`
     file outside zn-sql and test directories, and an `include_str!` or `include_bytes!` of one outside test
-    code, are refused too. Out of scope: lower-case pieces and SQL whose keyword comes from a variable; the
-    gate catches the common slip, the review the rest.
+    code, are refused too. Out of scope: lower-case pieces, SQL whose keyword comes from a variable, and an
+    included file under another extension or named through a constant; the gate catches the common slip, the
+    review the rest.
   - **Test code is outside the rule**, as for the limits gate: tests, benches and examples drive the
     database as its owner to set up and inspect, and none of it is shipped.
   - **No allowlist.** There is nothing to allow: SQL outside `zn-sql` is always moved, and a false
