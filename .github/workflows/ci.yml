@@ -96,20 +96,34 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-    services:
-      postgres:
-        image: pgvector/pgvector:0.8.7-pg18@sha256:38681dc6eaf55308e2a4c6de392d131652dcfac70e1263e35cd9b5ea3fe39782
-        env:
-          POSTGRES_USER: znova
-          POSTGRES_DB: znova
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports: ["54318:5432"]
-        options: >-
-          --health-cmd "pg_isready -U znova" --health-interval 2s --health-retries 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      # Postgres 18 with pgvector: the image dev/compose.yaml pins, by the same digest (tools/check_repo.py
+      # checks both). Started here rather than as a service container: a service pull has one registry and
+      # no retry, and Docker Hub refused GitHub's runners for over half an hour on 2026-12-16 (toomanyrequests),
+      # failing every pull request. The digest fixes the content, so where it comes from does not matter:
+      # Google's Docker Hub mirror first, Docker Hub second, three rounds with backoff and jitter, each pull
+      # bounded by a timeout.
+      - name: Postgres 18 with pgvector (pinned digest, two registries)
+        env:
+          PG_IMAGE: pgvector/pgvector:0.8.7-pg18@sha256:38681dc6eaf55308e2a4c6de392d131652dcfac70e1263e35cd9b5ea3fe39782
+        run: |
+          ref="${PG_IMAGE#*:}"; ref="${PG_IMAGE%%:*}@${ref#*@}"
+          pulled=""
+          for round in 1 2 3; do
+            for registry in mirror.gcr.io docker.io; do
+              if timeout 300 docker pull -q "$registry/$ref"; then pulled="$registry/$ref"; break 2; fi
+            done
+            [ "$round" = 3 ] || sleep $((round * 15 + RANDOM % 10))
+          done
+          [ -n "$pulled" ] || { echo "neither mirror.gcr.io nor docker.io served $ref in 3 rounds"; exit 1; }
+          echo "pulled $pulled"
+          docker run -d --name zn-postgres -p 54318:5432 -e POSTGRES_USER=znova -e POSTGRES_DB=znova \
+            -e POSTGRES_HOST_AUTH_METHOD=trust "$pulled"
+          timeout 120 sh -c 'until pg_isready -q -h 127.0.0.1 -p 54318 -U znova; do sleep 1; done' \
+            || { docker logs zn-postgres; echo "Postgres was not ready within 120 s"; exit 1; }
       # The hosted runner starts with about 14 GB free; the build, the test databases and Postgres's temp
       # files of the million-row plan tests share that disk, and one run hit "No space left on device"
       # (53100). Remove the preinstalled toolchains this job never uses, and show the space before and
@@ -149,7 +163,7 @@ jobs:
       - name: room for the test pools (max_connections 300, as dev/compose.yaml)
         run: |
           psql -h 127.0.0.1 -p 54318 -U znova -d znova -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_connections = 300"
-          docker restart ${{ job.services.postgres.id }}
+          docker restart zn-postgres
           timeout 60 sh -c 'until pg_isready -h 127.0.0.1 -p 54318 -U znova; do sleep 1; done' \
             || { echo "Postgres did not come back within 60 s after the restart"; exit 1; }
           max=$(psql -h 127.0.0.1 -p 54318 -U znova -d znova -At -c "SHOW max_connections")

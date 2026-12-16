@@ -190,8 +190,9 @@ Enforced now:
   `*.example`, `*.test`, `*.invalid`, the documentation address ranges); reported as file and line only, never
   the text; the self-test builds every trigger at run time).
 - `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
-  SHAs, image digests, no npx), and docs sync (error codes registered, dependencies registered, crates and
-  packages in `docs/structure.md`, `docs/status.md` touched when files are added or removed), and rule 13
+  SHAs, image digests in compose files and workflows with one digest per image, no npx), and docs sync
+  (error codes registered, dependencies registered, crates and packages in `docs/structure.md`,
+  `docs/status.md` touched when files are added or removed), and rule 13
   (`unsafe` only in `crates/zn-runtime/src/quickjs/raw.rs`, scanned across lines in every workspace member
   read from `Cargo.toml`; every other crate uses the workspace lints;
   zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`), and rule
@@ -233,8 +234,11 @@ Enforced now:
   wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only. CI sets
   `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and `ZN_BUILD_CACHE=off` (every module
   evaluated, never reused) and installs only rustfmt and clippy
-  (`RUSTUP_TOOLCHAIN` overrides the file for editor components). `.github/workflows/scan.yml` (RO1) runs
-  `cargo deny check` and `pnpm audit` daily and on demand, read-only, and fails loudly. `pnpm audit` keeps
+  (`RUSTUP_TOOLCHAIN` overrides the file for editor components). The rust job starts Postgres in a step, not a
+  service container: the image of `dev/compose.yaml` by the same digest, from Google's Docker Hub mirror first
+  and Docker Hub second, three rounds with backoff, so one registry refusing pulls does not fail every PR.
+  `.github/workflows/scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and on demand, read-only,
+  and fails loudly. `pnpm audit` keeps
   its default level (any severity fails); an advisory that does not apply is tolerated only through
   `audit.ignore` (a GHSA id) in `pnpm-workspace.yaml` with a reason beside it and a line in DEPENDENCIES.md.
 - Modules (CI): every module in `modules/` builds with `zn-build --frozen` and matches its committed

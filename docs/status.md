@@ -157,6 +157,8 @@ Order of work:
    after #9 against the cold run after #7: `perf` 357 s to 293 s; `rust` 481 s to 524 s, no gain: its time is a
    114 s step that frees runner disk plus a 315 s test step. Follow-up (CI-7): measure whether the disk step is
    still needed and what the test step rebuilds.
+   The rust job's Postgres comes from a step with two registries (Google's Docker Hub mirror, then Docker Hub)
+   since Docker Hub refused GitHub's runners on 2026-12-16 (branch `ci/postgres-two-registries`).
 5. **Server, first group** (SV-1, SV-2, SV-3, SEC-1, SEC-2, SEC-3):
    SV-1 removes the per-record and per-field loops on the write path (one statement per model and field, one scope
    check per model) with 100-record and 100-child write cases in the round-trip test. **Merged** (#10,
