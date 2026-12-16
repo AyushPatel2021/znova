@@ -571,16 +571,16 @@ async fn runtime(
 }
 
 /// The engine pool of the data steps: one thread, since they move one tenant at a time and make one
-/// compute call at a time (the server's pool has one per core), and runtimes for at most two
-/// tenants, the one being moved and the one before (the least recently used goes first), within a
-/// budget of exactly that. Its limits per call are the server's defaults; each compute call asks
+/// compute call at a time (the server's pool has one per core), and its kept runtimes within a
+/// budget of two runtimes at their limit (measured memory; the least recently used goes first), a
+/// tenant up to all of it, so the tenant being moved keeps its runtimes. Its limits per call are the server's defaults; each compute call asks
 /// for `compute` ([`ComputeDeadline`]), and an answer is awaited at least that long plus the
 /// engine's grace, so a long deadline is never cut short by the wait.
 fn install_pool(compute: std::time::Duration) -> PoolConfig {
     let one = PoolConfig::for_cores(1);
     PoolConfig {
-        max_per_thread: 2,
         memory_budget: 2 * one.limits.memory_bytes,
+        tenant_memory: 2 * one.limits.memory_bytes,
         call_deadline: one
             .call_deadline
             .max(compute.saturating_add(zn_runtime::ANSWER_GRACE)),
@@ -623,12 +623,12 @@ mod tests {
         let pool = install_pool(ComputeDeadline::DEFAULT.get());
         let one = PoolConfig::for_cores(1);
         assert_eq!(pool.threads, 1);
-        assert_eq!(pool.max_per_thread, 2);
         assert_eq!(pool.memory_budget, 2 * pool.limits.memory_bytes);
+        assert_eq!(pool.tenant_memory, pool.memory_budget);
         assert_eq!(pool.limits, one.limits, "the server's limits per call");
         assert!(
-            pool.threads * pool.max_per_thread * pool.limits.memory_bytes <= pool.memory_budget,
-            "the pool's own rule: every runtime fits in the budget"
+            pool.threads * pool.limits.memory_bytes <= pool.memory_budget,
+            "the pool's own rule: the running runtime fits in the budget"
         );
         assert_eq!(pool.call_deadline, one.call_deadline, "10 s covers 1 s");
         let longest = install_pool(std::time::Duration::from_millis(ComputeDeadline::MAX_MS));

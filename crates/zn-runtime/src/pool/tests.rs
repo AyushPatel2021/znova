@@ -85,6 +85,16 @@ struct Scripted {
 
 struct ScriptedInstance {
     seen: Arc<Seen>,
+    /// What it reports holding: the module's text as a number of bytes (0 when not a number),
+    /// plus what its `grow` calls added.
+    bytes: usize,
+    /// What its `creep` calls added, unseen until a re-measure (a growth too fast to measure).
+    creep: usize,
+    /// A call ran since the last re-measure.
+    unmeasured: bool,
+    /// Its next re-measure panics (set by a `panic_later` call).
+    panic_later: bool,
+    poisoned: bool,
 }
 
 impl LogicEngine for Scripted {
@@ -116,8 +126,17 @@ impl LogicEngine for Scripted {
         if file.contains("throws") {
             return Err(LogicError::new(LogicCode::Load, "scripted top-level throw"));
         }
+        let bytes = std::str::from_utf8(code.bytes())
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(0);
         Ok(ScriptedInstance {
             seen: Arc::clone(&self.seen),
+            bytes,
+            creep: 0,
+            unmeasured: false,
+            panic_later: false,
+            poisoned: false,
         })
     }
 }
@@ -134,6 +153,21 @@ impl LogicInstance for ScriptedInstance {
         if call.function == "wait" {
             self.seen.gate.pass();
         }
+        self.unmeasured = true;
+        let more = call.params.as_u64().and_then(|n| usize::try_from(n).ok());
+        if call.function == "grow" {
+            self.bytes += more.unwrap_or(0);
+        }
+        if call.function == "creep" {
+            self.creep += more.unwrap_or(0);
+        }
+        if call.function == "panic_later" {
+            self.panic_later = true;
+        }
+        if call.function == "poison" {
+            self.poisoned = true;
+            return Err(LogicError::new(LogicCode::Memory, "scripted out of memory"));
+        }
         Ok(Output::Json(json!(1)))
     }
 
@@ -142,11 +176,24 @@ impl LogicInstance for ScriptedInstance {
     }
 
     fn memory_used(&self) -> usize {
-        0
+        self.bytes
     }
 
     fn poisoned(&self) -> bool {
-        false
+        self.poisoned
+    }
+
+    fn memory_held(&self) -> usize {
+        self.bytes
+    }
+
+    fn remeasure(&mut self) -> Option<usize> {
+        assert!(!self.panic_later, "scripted panic in a re-measure");
+        if !std::mem::take(&mut self.unmeasured) {
+            return None;
+        }
+        self.bytes += std::mem::take(&mut self.creep);
+        Some(self.bytes)
     }
 }
 
@@ -154,8 +201,8 @@ fn config() -> PoolConfig {
     PoolConfig {
         threads: 1,
         idle: Duration::from_secs(600),
-        max_per_thread: 4,
         memory_budget: 1 << 30,
+        tenant_memory: 1 << 30,
         ..PoolConfig::default()
     }
 }
@@ -242,6 +289,11 @@ fn a_panic_in_a_call_fails_that_call_and_the_thread_lives_on() {
     assert_eq!(err.code, LogicCode::Unavailable);
     assert!(err.message.contains("panic"), "{}", err.message);
     assert_eq!(pool.loaded(), Ok(0), "the thread dropped its runtimes");
+    let stats = pool.stats();
+    assert_eq!(
+        (stats.evicted_panic, stats.runtimes, stats.runtime_bytes),
+        (1, 0, 0)
+    );
     assert_eq!(pool.call(key, call("ok")), Ok(Output::Json(json!(1))));
 }
 
@@ -351,6 +403,8 @@ fn a_tenant_queues_at_most_its_share_and_others_still_queue() {
             tenant_busy: 1,
             builds: 2,
             trials: 1,
+            runtimes: 2,
+            runtime_bytes: 2 * (64 << 10),
             ..PoolStats::default()
         }
     );
@@ -530,11 +584,8 @@ fn installs_at_the_same_time_share_one_trial_and_tenants_share_no_runtime() {
         6,
         "one trial, five runtimes"
     );
-    assert_eq!(
-        pool.loaded(),
-        Ok(4),
-        "a full thread drops its oldest runtime"
-    );
+    assert_eq!(pool.loaded(), Ok(5), "every runtime fits the budget");
+    assert_eq!(pool.stats().runtimes, 5);
 }
 
 fn code_of(pool: &Pool<Scripted>, tenant: i64) -> Option<LogicCode> {
@@ -603,10 +654,8 @@ fn a_tenants_concurrent_first_calls_build_one_runtime() {
 
 #[test]
 fn the_registry_holds_one_entry_per_module_whatever_the_tenants() {
-    let (pool, _) = pool(PoolConfig {
-        max_per_thread: 2,
-        ..config()
-    });
+    // Runtimes of 8 MiB in a budget of 64 MiB: eight are kept, whatever the tenants.
+    let (pool, _) = sized(1, 64 << 20, 64 << 20, &[("m", 8 << 20)]);
     pool.install("n", "1", &Source::new("n.js", ""))
         .expect("install");
     for tenant in 1..=1000 {
@@ -614,10 +663,15 @@ fn the_registry_holds_one_entry_per_module_whatever_the_tenants() {
     }
     let modules = pool.shared.modules.read().expect("registry").len();
     assert_eq!(modules, 2, "m and n, for 1,000 tenants");
-    // The runtimes stay within their bound: at most `max_per_thread` on the one thread.
-    assert_eq!(pool.loaded(), Ok(2));
+    // The runtimes stay within the budget.
+    assert_eq!(pool.loaded(), Ok(8));
     let stats = pool.stats();
-    assert_eq!((stats.trials, stats.builds), (2, 1000), "{stats:?}");
+    assert_eq!(
+        (stats.trials, stats.builds, stats.evicted_memory),
+        (2, 1000, 992),
+        "{stats:?}"
+    );
+    assert_eq!((stats.runtimes, stats.runtime_bytes), (8, 64 << 20));
 }
 
 #[test]
@@ -687,4 +741,311 @@ fn a_trial_that_panics_ends_its_flight_for_every_waiter() {
     assert_eq!(pool.stats().trials, 1, "the waiter ran no trial");
     assert_eq!(pool.shared.flights.len(), 0, "no flight left running");
     assert_eq!(pool.version("m"), Ok(None));
+}
+
+// ── The runtime cache by memory (RT-1) ──
+
+const MIB: usize = 1 << 20;
+
+/// A pool of `threads` threads with a memory budget and a tenant share, and each module installed
+/// with runtimes of the given bytes.
+fn sized(
+    threads: usize,
+    budget: usize,
+    share: usize,
+    modules: &[(&str, usize)],
+) -> (Pool<Scripted>, Arc<Seen>) {
+    sized_idle(config().idle, threads, budget, share, modules)
+}
+
+/// As [`sized`], with runtimes kept `idle` long (its tick a quarter of it, at least 5 ms).
+fn sized_idle(
+    idle: Duration,
+    threads: usize,
+    budget: usize,
+    share: usize,
+    modules: &[(&str, usize)],
+) -> (Pool<Scripted>, Arc<Seen>) {
+    let engine = Scripted::default();
+    let seen = Arc::clone(&engine.seen);
+    let pool = Pool::new(
+        engine,
+        PoolConfig {
+            threads,
+            memory_budget: budget,
+            tenant_memory: share,
+            idle,
+            ..config()
+        },
+    )
+    .expect("pool");
+    for (module, bytes) in modules {
+        let source = Source::new(format!("{module}.js"), bytes.to_string());
+        pool.install(module, "1", &source).expect("install");
+    }
+    (pool, seen)
+}
+
+/// Calls `function` of `module` for `tenant` and waits: the error code, if any.
+fn run_in(
+    pool: &Pool<Scripted>,
+    tenant: i64,
+    module: &str,
+    function: &str,
+    params: serde_json::Value,
+) -> Option<LogicCode> {
+    pool.call(
+        ModuleKey::new(tenant, module),
+        call(function).params(params),
+    )
+    .err()
+    .map(|e| e.code)
+}
+
+/// Tenants whose runtime of `module` lands on `thread`, the first `n` of them.
+fn tenants_on(pool: &Pool<Scripted>, module: &str, thread: usize, n: usize) -> Vec<i64> {
+    (1..)
+        .filter(|t| pool.thread_of(&ModuleKey::new(*t, module)) == thread)
+        .take(n)
+        .collect()
+}
+
+#[test]
+fn the_budget_is_one_for_every_thread_whatever_the_hash_split() {
+    // 16 runtimes of 8 MiB in a budget of 128 MiB on two threads: every one is kept, however
+    // the tenants split between the threads, so three rounds build each once.
+    let (pool, _) = sized(2, 128 * MIB, 64 * MIB, &[("m", 8 * MIB)]);
+    for _ in 0..3 {
+        for tenant in 1..=16 {
+            assert_eq!(run_in(&pool, tenant, "m", "ok", json!(null)), None);
+        }
+    }
+    let stats = pool.stats();
+    assert_eq!((stats.builds, stats.ran, stats.evicted_memory), (16, 48, 0));
+    assert_eq!((stats.runtimes, stats.runtime_bytes), (16, 128 << 20));
+    // One more tenant passes the budget: the least recently used runtime goes (tenant 1's).
+    assert_eq!(run_in(&pool, 17, "m", "ok", json!(null)), None);
+    assert_eq!(pool.stats().evicted_memory, 1);
+    assert_eq!(pool.loaded(), Ok(16));
+    assert_eq!(run_in(&pool, 2, "m", "ok", json!(null)), None);
+    assert_eq!(pool.stats().builds, 17, "tenant 2's runtime was kept");
+    assert_eq!(run_in(&pool, 1, "m", "ok", json!(null)), None);
+    assert_eq!(pool.stats().builds, 18, "tenant 1's runtime had gone");
+}
+
+#[test]
+fn a_runtime_another_thread_evicts_is_dropped_by_its_own_thread() {
+    // Three runtimes of 40 MiB fit a budget of 128 MiB; the fourth evicts the oldest, which
+    // lives on the other thread: its account goes at once and its thread drops it before its
+    // next job (here the count of `loaded`).
+    let (pool, _) = sized(2, 128 * MIB, 128 * MIB, &[("m", 40 * MIB)]);
+    let zero = tenants_on(&pool, "m", 0, 1);
+    let one = tenants_on(&pool, "m", 1, 3);
+    for tenant in zero.iter().chain(&one) {
+        assert_eq!(run_in(&pool, *tenant, "m", "ok", json!(null)), None);
+    }
+    let stats = pool.stats();
+    assert_eq!((stats.builds, stats.evicted_memory), (4, 1), "{stats:?}");
+    assert_eq!((stats.runtimes, stats.runtime_bytes), (3, 120 << 20));
+    assert_eq!(pool.loaded(), Ok(3), "thread 0 dropped its evicted runtime");
+    // The evicted tenant builds again; the others' runtimes were kept until then.
+    assert_eq!(run_in(&pool, zero[0], "m", "ok", json!(null)), None);
+    assert_eq!(pool.stats().builds, 5);
+}
+
+#[test]
+fn a_runtime_that_grows_is_accounted_again() {
+    // Ten runtimes of 1 MiB; tenant 1's grows by 60 MiB in a call, past the 64 MiB budget: the
+    // least recently used idle runtimes go (tenants 2 to 7), never the one that grew.
+    let (pool, _) = sized(1, 64 * MIB, 64 * MIB, &[("m", MIB)]);
+    for tenant in 1..=10 {
+        assert_eq!(run_in(&pool, tenant, "m", "ok", json!(null)), None);
+    }
+    assert_eq!(pool.stats().runtime_bytes, 10 << 20);
+    let grow = u64::try_from(60 * MIB).expect("fits");
+    assert_eq!(run_in(&pool, 1, "m", "grow", json!(grow)), None);
+    let stats = pool.stats();
+    assert_eq!((stats.evicted_memory, stats.runtimes), (6, 4), "{stats:?}");
+    assert_eq!(stats.runtime_bytes, 64 << 20);
+    assert_eq!(run_in(&pool, 1, "m", "ok", json!(null)), None);
+    assert_eq!(run_in(&pool, 8, "m", "ok", json!(null)), None);
+    assert_eq!(pool.stats().builds, 10, "tenants 1 and 8 were kept");
+}
+
+#[test]
+fn one_tenant_past_its_share_evicts_its_own_runtimes_never_the_others() {
+    let modules: Vec<(String, usize)> = (0..8).map(|i| (format!("m{i}"), 16 * MIB)).collect();
+    let named: Vec<(&str, usize)> = modules.iter().map(|(m, b)| (m.as_str(), *b)).collect();
+    // A share of 64 MiB in a budget of 128 MiB: tenant 1 calls eight modules of 16 MiB in turn,
+    // twice, while tenant 2 keeps one runtime of 16 MiB.
+    let (pool, _) = sized(1, 128 * MIB, 64 * MIB, &named);
+    assert_eq!(run_in(&pool, 2, "m0", "ok", json!(null)), None);
+    for _ in 0..2 {
+        for (module, _) in &named {
+            assert_eq!(run_in(&pool, 1, module, "ok", json!(null)), None);
+        }
+    }
+    let stats = pool.stats();
+    // Tenant 1 keeps at most four (64 MiB): 16 builds, 12 of its own runtimes evicted by its
+    // share, none of anyone else's by the budget.
+    assert_eq!(
+        (stats.builds, stats.evicted_share, stats.evicted_memory),
+        (17, 12, 0),
+        "{stats:?}"
+    );
+    assert_eq!((stats.runtimes, stats.runtime_bytes), (5, 80 << 20));
+    assert_eq!(run_in(&pool, 2, "m0", "ok", json!(null)), None);
+    assert_eq!(
+        pool.stats().builds,
+        17,
+        "tenant 2's runtime was never evicted"
+    );
+
+    // The same calls with the share as large as the budget: tenant 1 pushes tenant 2 out.
+    let (pool, _) = sized(1, 128 * MIB, 128 * MIB, &named);
+    assert_eq!(run_in(&pool, 2, "m0", "ok", json!(null)), None);
+    for (module, _) in &named {
+        assert_eq!(run_in(&pool, 1, module, "ok", json!(null)), None);
+    }
+    let stats = pool.stats();
+    assert_eq!(
+        (stats.evicted_share, stats.evicted_memory),
+        (0, 1),
+        "{stats:?}"
+    );
+    assert_eq!(run_in(&pool, 2, "m0", "ok", json!(null)), None);
+    assert_eq!(pool.stats().builds, 10, "tenant 2 built again");
+}
+
+#[test]
+fn every_eviction_is_counted_by_its_reason() {
+    let (pool, _) = sized(1, 64 * MIB, 64 * MIB, &[("m", MIB)]);
+    // A new version: the runtime of the old one goes at the next call.
+    assert_eq!(run_in(&pool, 1, "m", "ok", json!(null)), None);
+    pool.install("m", "2", &Source::new("m.js", "2097152"))
+        .expect("install");
+    assert_eq!(run_in(&pool, 1, "m", "ok", json!(null)), None);
+    let stats = pool.stats();
+    assert_eq!((stats.builds, stats.evicted_version), (2, 1), "{stats:?}");
+    assert_eq!(stats.runtime_bytes, 2 << 20, "the new version's size");
+    // Uninstalled: its runtime goes at the next call, which finds no module.
+    assert_eq!(pool.uninstall("m"), Ok(true));
+    assert_eq!(
+        run_in(&pool, 1, "m", "ok", json!(null)),
+        Some(LogicCode::NotFound)
+    );
+    assert_eq!(pool.stats().evicted_version, 2);
+    // A runtime that hit a limit is discarded at once.
+    pool.install("m", "3", &Source::new("m.js", "1048576"))
+        .expect("install");
+    assert_eq!(
+        run_in(&pool, 1, "m", "poison", json!(null)),
+        Some(LogicCode::Memory)
+    );
+    let stats = pool.stats();
+    assert_eq!((stats.evicted_limit, stats.runtimes), (1, 0), "{stats:?}");
+    assert_eq!(pool.loaded(), Ok(0));
+}
+
+#[test]
+fn idle_runtimes_are_dropped_and_counted() {
+    let idle = PoolConfig {
+        idle: Duration::from_millis(20),
+        memory_budget: 64 * MIB,
+        tenant_memory: 64 * MIB,
+        ..config()
+    };
+    let pool = Pool::new(Scripted::default(), idle).expect("pool");
+    pool.install("m", "1", &Source::new("m.js", "1048576"))
+        .expect("install");
+    assert_eq!(run_in(&pool, 1, "m", "ok", json!(null)), None);
+    assert_eq!(pool.stats().runtimes, 1);
+    let until = Instant::now() + Duration::from_secs(10);
+    while pool.stats().runtimes > 0 {
+        assert!(Instant::now() < until, "the idle runtime was never dropped");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let stats = pool.stats();
+    assert_eq!(
+        (stats.evicted_idle, stats.runtime_bytes),
+        (1, 0),
+        "{stats:?}"
+    );
+    assert_eq!(pool.loaded(), Ok(0));
+}
+
+#[test]
+fn a_runtime_that_grows_on_calls_too_fast_to_measure_is_accounted_within_a_tick() {
+    // Ten runtimes of 1 MiB; tenant 1's grows by 60 MiB unseen by its call (`creep`): the tick's
+    // re-measure finds it and the least recently used idle runtimes go, as after a measured call.
+    // Kept 200 ms: a tick of 50 ms, so the wait ends almost at once (the sweep re-measures before
+    // any of these runtimes is idle that long).
+    let idle = Duration::from_millis(200);
+    let (pool, _) = sized_idle(idle, 1, 64 * MIB, 64 * MIB, &[("m", MIB)]);
+    for tenant in 1..=10 {
+        assert_eq!(run_in(&pool, tenant, "m", "ok", json!(null)), None);
+    }
+    let creep = u64::try_from(60 * MIB).expect("fits");
+    assert_eq!(run_in(&pool, 1, "m", "creep", json!(creep)), None);
+    // The wait is a bound on a hang, not a measure.
+    let until = Instant::now() + Duration::from_secs(10);
+    while pool.stats().evicted_memory < 6 {
+        assert!(
+            Instant::now() < until,
+            "never re-measured: {:?}",
+            pool.stats()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Exactly six went for memory; the other four stay, unless a later sweep found them idle.
+    let stats = pool.stats();
+    assert_eq!(stats.evicted_memory, 6, "{stats:?}");
+    assert_eq!(stats.runtimes + stats.evicted_idle, 4, "{stats:?}");
+    assert!(stats.runtime_bytes <= 64 << 20, "{stats:?}");
+}
+
+#[test]
+fn an_eviction_drops_only_the_runtime_it_names() {
+    let engine = Scripted::default();
+    let code = Bytecode::new("scripted", "m.js", Vec::new());
+    let registered = Arc::new(super::Registered {
+        version: "1".to_owned(),
+        code: code.clone(),
+    });
+    let key = ModuleKey::new(1, "m");
+    let mut slots: super::Slots<ScriptedInstance> = std::collections::HashMap::new();
+    slots.insert(
+        key.clone(),
+        super::Slot {
+            registered,
+            instance: engine
+                .instantiate(&code, &Limits::default())
+                .expect("built"),
+            last_used: Instant::now(),
+            id: 9,
+        },
+    );
+    // An older eviction of the same key (id 5) leaves the newer runtime (id 9) alone.
+    super::drop_evicted(&mut slots, vec![(Arc::new(key.clone()), 5)]);
+    assert!(slots.contains_key(&key));
+    super::drop_evicted(&mut slots, vec![(Arc::new(key.clone()), 9)]);
+    assert!(!slots.contains_key(&key));
+}
+
+#[test]
+fn a_re_measure_that_panics_drops_its_runtime_and_the_thread_lives_on() {
+    let idle = Duration::from_millis(200);
+    let (pool, _) = sized_idle(idle, 1, 64 * MIB, 64 * MIB, &[("m", MIB)]);
+    assert_eq!(run_in(&pool, 1, "m", "panic_later", json!(null)), None);
+    // The wait is a bound on a hang, not a measure: a tick is 50 ms here.
+    let until = Instant::now() + Duration::from_secs(10);
+    while pool.stats().evicted_panic < 1 {
+        assert!(Instant::now() < until, "never swept: {:?}", pool.stats());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let stats = pool.stats();
+    assert_eq!((stats.evicted_panic, stats.runtimes), (1, 0), "{stats:?}");
+    // The thread lives on: the next call builds a fresh runtime and runs.
+    assert_eq!(run_in(&pool, 1, "m", "ok", json!(null)), None);
+    assert_eq!(pool.stats().builds, 2);
 }
