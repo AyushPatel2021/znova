@@ -661,10 +661,8 @@ fn the_host_cache_series_count_hosts_and_refreshes() -> Result {
 }
 
 #[test]
-fn the_listeners_and_the_request_slots_are_reported() -> Result {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+fn the_request_slots_are_reported() -> Result {
     use zn_server::inflight::{InFlight, InFlightLimits};
-    use zn_server::listener::{Limits as Bounds, Listener};
     zn_sql::block_on(async {
         let s = Server::new().await?;
         s.state.set_in_flight(InFlight::new(InFlightLimits {
@@ -701,6 +699,15 @@ fn the_listeners_and_the_request_slots_are_reported() -> Result {
         ] {
             assert_eq!(sample(&text, series), value, "{series} in {text}");
         }
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_listener_reports_its_connections() -> Result {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use zn_server::listener::{Limits as Bounds, Listener};
+    zn_sql::block_on(async {
         // A listener whose one connection sent half a head: accepted, then closed and counted.
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let listener = Listener::new(

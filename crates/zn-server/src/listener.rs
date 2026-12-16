@@ -36,7 +36,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -125,6 +125,8 @@ pub struct ListenerStats {
 struct Shared {
     limits: Limits,
     slots: Fair<()>,
+    /// Connections open now (the slots in use also count the one the loop holds for the next).
+    open: AtomicU32,
     accepted: AtomicU64,
     full: AtomicU64,
     failed: AtomicU64,
@@ -165,7 +167,7 @@ impl Connections {
         let slots = s.slots.stats();
         ListenerStats {
             slots: slots.total,
-            open: slots.in_use,
+            open: s.open.load(Ordering::Relaxed),
             accepted: s.accepted.load(Ordering::Relaxed),
             full: s.full.load(Ordering::Relaxed),
             failed: s.failed.load(Ordering::Relaxed),
@@ -202,6 +204,7 @@ impl Listener {
             shared: Arc::new(Shared {
                 limits,
                 slots,
+                open: AtomicU32::new(0),
                 accepted: AtomicU64::new(0),
                 full: AtomicU64::new(0),
                 failed: AtomicU64::new(0),
@@ -248,6 +251,7 @@ impl Listener {
             match accepted {
                 Ok((stream, peer)) => {
                     shared.accepted.fetch_add(1, Ordering::Relaxed);
+                    let slot = Open::new(&shared, slot);
                     tokio::spawn(connection(
                         Arc::clone(&shared),
                         stream,
@@ -293,7 +297,7 @@ async fn connection(
     stream: TcpStream,
     peer: SocketAddr,
     router: Router,
-    slot: Share<()>,
+    slot: Open,
     mut stopping: watch::Receiver<bool>,
     open: watch::Receiver<()>,
 ) {
@@ -486,6 +490,28 @@ impl Future for HeadWait {
 }
 
 impl Sleep for HeadWait {}
+
+/// An open connection's slot: counted open until dropped (also when its task is aborted).
+struct Open {
+    shared: Arc<Shared>,
+    _slot: Share<()>,
+}
+
+impl Open {
+    fn new(shared: &Arc<Shared>, slot: Share<()>) -> Self {
+        shared.open.fetch_add(1, Ordering::Relaxed);
+        Self {
+            shared: Arc::clone(shared),
+            _slot: slot,
+        }
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.shared.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 #[cfg(test)]
 mod tests {
