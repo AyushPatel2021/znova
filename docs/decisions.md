@@ -2128,29 +2128,44 @@ only wake a worker sooner.
       holders and the exports would still share the module scope with module code).
     - Module code cannot replace what the bundle's libraries call (2026-12-16, rev23 review of #23). The
       same module scope resolves the libraries' global names (`WeakMap`, `Object`, `BigInt`, ...), and a
-      function declaration in a module file is hoisted above them. So a module file may not bind or
-      assign a name the logic runtime has as a global, at any depth (ZN-M136; the list is
+      function declaration in a module file is hoisted above them. So a module file may not bind a name
+      the logic runtime has as a global, or assign one by name, at any depth (ZN-M136; the list is
       `packages/sdk/src/runtime-globals.json`, which a zn-runtime conformance test holds equal to
-      `zn_runtime::GLOBALS`, itself proven equal to the engine's globals). A module's top level still
-      runs before any formula and may patch the built-ins' properties (QuickJS freezes the global object
-      only after the module is evaluated). So `records.ts` and `decimal.ts` take what they call when the
-      library opens the bundle, before module code runs: every static and constructor they use, file-wide
+      `zn_runtime::GLOBALS`, itself proven equal to the engine's globals). An assignment through the
+      global object (`globalThis.TypeError = ...`, `Object.defineProperty(globalThis, ...)`,
+      `Reflect.set`) is not refused: a module's top level still runs before any formula and may replace
+      a global or patch the built-ins' properties (QuickJS freezes the global object only after the
+      module is evaluated). So `records.ts` and `decimal.ts` take what they call when the library opens
+      the bundle, before module code runs: every static and constructor they use, file-wide
       (`Object.freeze`, `hasOwn`, `defineProperty`, `entries`, `keys`, `Array.isArray`, `Number.*`,
-      `JSON.*`, `Reflect.get`, `BigInt`, `WeakMap`, `Map`, `Set`, the typed arrays); on the formula and
-      record-class path also the instance methods, uncurried (`WeakMap` get and set, `Map` get and set,
-      `push`, `indexOf`, `slice`, `RegExp` exec, `padStart`), with index loops instead of iterators and
-      own-key reads (`hasOwn`) of the formula trees and field shapes instead of `in` or a missing
-      optional field. A module that patches `WeakMap.prototype.get`, `Object.hasOwn` or `Object.freeze`
-      at its top level changes neither a formula's result nor the frozenness of `__znS` (tested). What
-      this does not cover: a value or accessor placed on `Object.prototype` or `Array.prototype` can
-      still answer a read of a key an object does not own (the batch functions' plain objects, an index
-      written past an array's end). The full answer is to freeze the realm's built-ins in zn-runtime
-      before module code is evaluated (status Next), which the build sandbox already does
-      (`sealGlobals`); until then a logic author who means harm can change only their own bundle's
-      answers, which the one access path checks like any other write (rule 10 and 19). Rejected: a
-      scope analysis to allow a global name in an inner scope (a `var` hoists out of a block, and the
-      rule is simpler to state as "never"), and capturing every prototype method the libraries touch
-      outside the formula path (it buys nothing while the residue above stays open).
+      `JSON.*`, `Reflect.get`, `BigInt`, `WeakMap`, `Map`, `Set`, `Proxy`, `String`, `Number`, `Error`,
+      `TypeError`, `RangeError`, the typed arrays); on the formula and record-class path also the
+      instance methods, uncurried (`WeakMap` get and set, `Map` get and set, `Set` add, `push`,
+      `indexOf`, `slice`, `RegExp` exec, `padStart`), with index loops instead of iterators, no array
+      destructuring or spread of the glue's data (both call `Array.prototype[Symbol.iterator]`, which a
+      module could replace to rename a field of a row class cached for every later formula: rev23c),
+      property descriptors without a prototype (`{ __proto__: null, get }`, so defining a getter reads
+      no `value` or `set` from `Object.prototype`), and own-key reads (`hasOwn`) of the formula trees and
+      field shapes instead of `in` or a missing optional field. A module that patches
+      `WeakMap.prototype.get`, `Object.hasOwn`, `Object.freeze`, `Array.prototype[Symbol.iterator]` or
+      the array iterator's `next` at its top level changes neither a formula's result nor the frozenness
+      of `__znS` (tested).
+      What stays open, plainly: until zn-runtime freezes the realm's intrinsics before module code is
+      evaluated (status Next, P1), a module can still forge its own formula results, and only its own
+      (each module runs in its own runtime per tenant, zn-runtime `pool.rs`). The residue: a value or accessor placed on
+      `Object.prototype` answers a read of a key an object does not own (the batch's `cols` and `valid`
+      objects, which leave out a column with no nulls, so a bitmap there turns a value into null); an
+      index setter on `Array.prototype` runs for every push into a fresh list and every `values[i] =` of
+      a result column (a setter made a total `999.00`); and `runtime.ts` captures nothing
+      (`definition()` reads through `Map.prototype.get`, `model()` calls `Object.freeze`), which only the
+      module's own `get` computes, checks and actions reach, never a formula. Capturing more cannot close
+      this (the engine itself writes through those setters), so the realm freeze is the answer, which
+      the build sandbox already does (`sealGlobals`); until it lands a logic author who means harm
+      changes only their own bundle's answers, which the one access path checks like any other write
+      (rule 10 and 19). Rejected: a scope analysis to allow a global name in an inner scope (a `var`
+      hoists out of a block, and the rule is simpler to state as "never"), and capturing every
+      prototype method the libraries touch outside the formula path (it buys nothing while the residue
+      above stays open).
     - Typed registry: `zn-types <folder>` writes `<folder>/.gen/models.d.ts` (ignored by git) from the
       built manifests, so `f.ref("contacts:contact", ...)` and paths through it are typed without
       importing another module's file. Hidden folders are never modules.

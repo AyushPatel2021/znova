@@ -379,7 +379,7 @@ test("a module file names nothing starting with __zn, which the logic bundle kee
   });
 });
 
-test("a module file binds or assigns no global of the logic runtime, at any depth (ZN-M136); uses and properties are fine", async () => {
+test("a module file binds no global of the logic runtime, nor assigns one by name, at any depth (ZN-M136); uses and properties are fine", async () => {
   const cases: readonly (readonly [string, string, string])[] = [
     ["a hoisted function", "export function WeakMap(): unknown {\n  return 1;\n}\n", "binds WeakMap"],
     ["a const", "const Object = 1;\n", "binds Object"],

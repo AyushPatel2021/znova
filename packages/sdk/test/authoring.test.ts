@@ -641,7 +641,19 @@ test("module code that replaces built-ins before a formula runs changes neither 
   return "999";
 }
 const holder = { get: (): unknown => fakeRun, set: (): unknown => holder };
+const arrayIterator = Array.prototype[Symbol.iterator];
+const iteratorProto = Object.getPrototypeOf([][Symbol.iterator]()) as { next: (this: unknown) => IteratorResult<unknown> };
+const nextOf = iteratorProto.next;
 try {
+  // rev23c: a shape's [name, field] pairs were destructured, so a replaced iterator renamed the field a
+  // row class defines (cached per shape for every later formula); each patch alone made the result null.
+  Array.prototype[Symbol.iterator] = function renamed(this: unknown[]): unknown {
+    return arrayIterator.call(this.length === 2 && this[0] === "quantity" ? ["qty", this[1]] : this);
+  } as never;
+  iteratorProto.next = function renamedNext(this: unknown): IteratorResult<unknown> {
+    const step = nextOf.call(this);
+    return step.value === "price" ? { value: "cost", done: false } : step;
+  };
   WeakMap.prototype.get = function fake(): unknown {
     return holder;
   } as never;
@@ -682,6 +694,9 @@ test("the patches are in place", () => {
   assert.equal(Object.hasOwn.name, "fakeOwn");
   assert.equal(Object.freeze.name, "noFreeze");
   assert.equal("1".padStart(3, "0"), "999");
+  const [quantity] = ["quantity", 1];
+  const [price] = ["price"];
+  assert.deepEqual([quantity, price], ["qty", "cost"]);
 });
 
 test("the formula computes as before and the glue's data stays frozen", () => {
@@ -691,7 +706,8 @@ test("the formula computes as before and the glue's data stays frozen", () => {
   const walk = (v, at) => {
     if (typeof v !== "object" || v === null) return;
     if (!Object.isFrozen(v)) open.push(at);
-    for (const k of Object.keys(v)) walk(v[k], at + "." + k);
+    const names = Object.keys(v);
+    for (let i = 0; i < names.length; i += 1) walk(v[names[i]], at + "." + names[i]);
   };
   walk(__znS, "__znS");
   assert.deepEqual(open, []);

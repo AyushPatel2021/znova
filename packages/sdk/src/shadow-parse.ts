@@ -30,12 +30,16 @@
 // change what the glue hands the engine (the formulas' syntax trees, `__znS`). Types are stripped first, so
 // only names that reach the JavaScript count.
 //
-// It also refuses every binding or assignment of a name the logic runtime has as a global (ZN-M136), at
+// It also refuses every binding of a name the logic runtime has as a global, or assignment of one by name
+// (ZN-M136), at
 // any depth: a variable, parameter, destructured name, function, class or import named `WeakMap`,
 // `Object` or `BigInt`, or `Object = ...`. Only a binding at module scope (or an assignment to the global
 // there) would change what the inlined libraries see, but refusing it at every depth needs no scope
 // analysis (a `var` in a block or a `for` head binds at module scope too), and a nested binding named like
-// a global gains nothing. A property (`ctx.Map`, `{ Error: 1 }`) or a use (`new Map()`) is fine.
+// a global gains nothing. A property (`ctx.Map`, `{ Error: 1 }`) or a use (`new Map()`) is fine. An
+// assignment through the global object (`globalThis.TypeError = ...`, `Object.defineProperty(globalThis,
+// ...)`, `Reflect.set`) is not refused: QuickJS freezes the global object only after the module is
+// evaluated, so the libraries capture every global they call when they load, before module code runs.
 
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
@@ -92,7 +96,7 @@ const BUILDERS: ReadonlySet<string> = new Set(["today", "always", "never"]);
 const RESERVED_PREFIX = "__zn";
 /**
  * The globals of the logic runtime (`runtime-globals.json`, exactly `zn_runtime::GLOBALS`, which a
- * zn-runtime test checks): no module file may bind or assign one of these names (ZN-M136). The SDK
+ * zn-runtime test checks): no module file may bind one of these names, or assign one by name (ZN-M136). The SDK
  * libraries the bundle inlines resolve them through the module scope module code shares, and a function
  * declaration there is hoisted above the libraries, so `function WeakMap() {...}` would run inside
  * `records.ts` before it captured anything.

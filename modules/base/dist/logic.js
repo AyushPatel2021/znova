@@ -32,9 +32,12 @@ const MAX_SCALE = 16383;
 // A logic bundle opens with the SDK libraries, so these lines run before any module code, which shares
 // the realm and could replace a static (`Number.isSafeInteger`), a global (`globalThis.BigInt`) or a
 // prototype method (`String.prototype.padStart`, `RegExp.prototype.exec`) before a formula runs. Every
-// call this file makes at call time goes through one of these (error messages aside), and lists are
-// walked by index, never iterated (decisions 4 "The glue's names are the bundle's own").
+// call this file makes at call time goes through one of these (error messages aside, though their
+// constructor and `String` are captured too), and lists are walked by index, never iterated (decisions 4
+// "Module code cannot replace what the bundle's libraries call").
 const BigIntOf = BigInt;
+const RangeErrorOf = RangeError;
+const StringOf = String;
 const { isSafeInteger } = Number;
 const { stringify } = JSON;
 const callOf = Function.prototype.call;
@@ -60,7 +63,7 @@ const push = uncurry(Array.prototype.push)                                     ;
 
 function parse(text        )         {
   if (typeof text !== "string" || !canonical(text)) {
-    throw new RangeError(`${stringify(text)} is not a decimal string such as "-12.50"`);
+    throw new RangeErrorOf(`${stringify(text)} is not a decimal string such as "-12.50"`);
   }
   const negative = text[0] === "-";
   const body = negative ? slice(text, 1) : text;
@@ -73,9 +76,9 @@ function parse(text        )         {
 /** A result's scale and rounding mode, checked before any arithmetic. */
 function checkCut(scale        , mode          )       {
   if (!isSafeInteger(scale) || scale < 0 || scale > MAX_SCALE) {
-    throw new RangeError(`scale must be a whole number from 0 to ${MAX_SCALE}, got ${String(scale)}`);
+    throw new RangeErrorOf(`scale must be a whole number from 0 to ${MAX_SCALE}, got ${StringOf(scale)}`);
   }
-  if (!isMode(mode)) throw new RangeError(`${stringify(mode)} is not a rounding mode: use ${MODES.join(", ")}`);
+  if (!isMode(mode)) throw new RangeErrorOf(`${stringify(mode)} is not a rounding mode: use ${MODES.join(", ")}`);
 }
 
 /** `units` 10^-scale as canonical text with exactly `scale` decimals; zero is never negative. */
@@ -89,7 +92,7 @@ function format(units        , scale        )         {
 
 /** `n / d` as a whole number, cut by `mode`. */
 function divide(n        , d        , mode          )         {
-  if (d === 0n) throw new RangeError("division by zero");
+  if (d === 0n) throw new RangeErrorOf("division by zero");
   const quotient = n / d;
   const remainder = n % d;
   if (remainder === 0n) return quotient;
@@ -186,7 +189,7 @@ function rescale(units        , from        , to        , mode          )       
        function formatDecimal(value        )         {
   const { units, scale } = value;
   if (typeof units !== "bigint" || !isSafeInteger(scale) || scale < 0) {
-    throw new RangeError(`not a Parsed decimal: units must be a BigInt and scale a whole number from 0 up, got ${typeof units} and ${String(scale)}`);
+    throw new RangeErrorOf(`not a Parsed decimal: units must be a BigInt and scale a whole number from 0 up, got ${typeof units} and ${StringOf(scale)}`);
   }
   return format(units, scale);
 }
@@ -416,10 +419,22 @@ const ZERO = /^-?0(?:\.0*)?$/;
 // The bundle opens with the SDK libraries, so these lines run before any module code, which shares the
 // realm and could replace a static (`Object.hasOwn`), a constructor (`globalThis.WeakMap`) or a prototype
 // method (`WeakMap.prototype.get`) before a formula runs. Every static and constructor this file calls is
-// one of these; on the formula path (row classes, related records, compiling and running a formula, the
-// column it returns, `frozen`) every method call is too, uncurried, and lists are walked by index, never
-// iterated (decisions 4 "The glue's names are the bundle's own" says what stays open).
-const { freeze, defineProperty, hasOwn, entries, keys } = Object;
+// one of these (the error constructors, `String`, `Number` and `Proxy` too); on the formula path (row
+// classes, related records, compiling and running a formula, the column it returns, `frozen`) every method
+// call is too, uncurried, lists and the glue's data are walked by index, never iterated or destructured
+// (that calls the realm's array iterator), and property descriptors have no prototype (`Bare`). Decisions
+// 4 "Module code cannot replace what the bundle's libraries call" says what stays open until the realm's
+// intrinsics are frozen.
+const { freeze, hasOwn, entries, keys } = Object;
+/**
+ * A property descriptor without a prototype (`{ __proto__: null, get }`): defining a property reads its
+ * `get`, `set`, `value`, `writable`, `enumerable` and `configurable` through the prototype chain, so a
+ * descriptor with Object.prototype would take whatever module code put there.
+ */
+                                           
+                           
+ 
+const defineProperty = Object.defineProperty                                                           ;
 const { isArray } = Array;
 const { isSafeInteger, isInteger } = Number;
 const { stringify, parse: parseJson } = JSON;
@@ -447,6 +462,12 @@ const push = uncurry(Array.prototype.push)                                     ;
 const indexOf = uncurry(String.prototype.indexOf)                                                           ;
 const slice = uncurry(String.prototype.slice)                                                         ;
 const exec = uncurry(RegExp.prototype.exec)                                                        ;
+const setAdd = uncurry(Set.prototype.add)                                       ;
+const ErrorOf = Error;
+const TypeErrorOf = TypeError;
+const StringOf = String;
+const NumberOf = Number;
+const ProxyOf = Proxy;
 
 /** One batch level as rows see it: columns and validity. */
                  
@@ -460,7 +481,7 @@ function valid(bits                        , i        )          {
 }
 
 function fail(code        , message        )        {
-  return new Error(`${code}: ${message}`);
+  return new ErrorOf(`${code}: ${message}`);
 }
 
 // ── Rows ──
@@ -560,7 +581,7 @@ function relation(name        , shape       , single         , shared         , 
     // A record reached through a ref or ref_many is the same object for every row of the batch.
     for (let j = from; j < to; j += 1) push(rows, ids === undefined ? new Row(nested, j) : identity(nested, ids[j] ?? 0n, () => new Row(nested, j)));
     const value = single ? (rows[0] ?? null) : freeze(rows);
-    defineProperty(this, key, { value, enumerable: false });
+    defineProperty(this, key, { __proto__: null, value, enumerable: false });
     return value;
   };
 }
@@ -583,16 +604,21 @@ function relation(name        , shape       , single         , shared         , 
     this.i = i;
   }                       ;
   const proto = Row.prototype          ;
-  defineProperty(proto, "id", { get: idGetter });
+  defineProperty(proto, "id", { __proto__: null, get: idGetter });
   const fields = entries(shape);
   for (let i = 0; i < fields.length; i += 1) {
-    const [name, col] = fields[i] ?? ["", { k: "string" }];
-    defineProperty(proto, name, { get: getter(name, col) });
+    // By index, never destructured: `[name, col] = ...` would call the realm's array iterator, which module
+    // code could replace to rename a field of a shape cached for every later formula.
+    const field = fields[i];
+    const name = field?.[0] ?? "";
+    const col      = field?.[1] ?? { k: "string" };
+    defineProperty(proto, name, { __proto__: null, get: getter(name, col) });
   }
   for (let i = 0; i < absent.length; i += 1) {
     const name = absent[i] ?? "";
     if (hasOwn(shape, name)) continue;
     defineProperty(proto, name, {
+      __proto__: null,
       get() {
         throw fail(CODE_READ, `${name} is read but not declared in uses`);
       },
@@ -645,21 +671,21 @@ function columnOf(name        , col     , values                    )           
     case "bool": {
       const out = new Uint8ArrayOf(n);
       return typed(out, (v, i) => {
-        if (typeof v !== "boolean") throw new TypeError(`${name}: expected true or false, got ${typeof v}`);
+        if (typeof v !== "boolean") throw new TypeErrorOf(`${name}: expected true or false, got ${typeof v}`);
         out[i] = v ? 1 : 0;
       });
     }
     case "date": {
       const out = new Int32ArrayOf(n);
       return typed(out, (v, i) => {
-        if (typeof v !== "number" || !isInteger(v)) throw new TypeError(`${name}: expected days since 1970-01-01, got ${String(v)}`);
+        if (typeof v !== "number" || !isInteger(v)) throw new TypeErrorOf(`${name}: expected days since 1970-01-01, got ${StringOf(v)}`);
         out[i] = v;
       });
     }
     case "datetime": {
       const out = new Float64ArrayOf(n);
       return typed(out, (v, i) => {
-        if (typeof v !== "number") throw new TypeError(`${name}: expected epoch milliseconds, got ${typeof v}`);
+        if (typeof v !== "number") throw new TypeErrorOf(`${name}: expected epoch milliseconds, got ${typeof v}`);
         out[i] = v;
       });
     }
@@ -673,13 +699,13 @@ function columnOf(name        , col     , values                    )           
     }
     case "ref_many":
     case "children":
-      throw new TypeError(`${name}: a ${col.k} field cannot be computed`);
+      throw new TypeErrorOf(`${name}: a ${col.k} field cannot be computed`);
     default: {
       const out                    = new ArrayOf               (n);
       for (let i = 0; i < n; i += 1) {
         const v = values[i];
         if (v === null || v === undefined) out[i] = null;
-        else if (typeof v !== "string") throw new TypeError(`${name}: expected a string, got ${typeof v}`);
+        else if (typeof v !== "string") throw new TypeErrorOf(`${name}: expected a string, got ${typeof v}`);
         else out[i] = v;
       }
       return { cols: { [name]: out } };
@@ -693,7 +719,7 @@ function idOf(v         , name        )         {
   if (typeof v === "number" && isSafeInteger(v)) return BigIntOf(v);
   if (typeof v === "string" && exec(DIGITS, v) !== null) return BigIntOf(v);
   if (typeof v === "object" && v !== null && "id" in v) return idOf((v                   ).id, name);
-  throw new TypeError(`${name}: expected a record or an id, got ${typeof v}`);
+  throw new TypeErrorOf(`${name}: expected a record or an id, got ${typeof v}`);
 }
 
 // ── Computes, defaults, formulas ──
@@ -737,7 +763,7 @@ function decimalOf(v         )          {
   if (v === null || v === undefined) return null;
   if (typeof v === "string") return v;
   if (typeof v === "bigint") return { units: v, scale: 0 };
-  throw new TypeError(`a formula operand is ${typeof v}, not a number`);
+  throw new TypeErrorOf(`a formula operand is ${typeof v}, not a number`);
 }
 
 // ── Checks ──
@@ -751,7 +777,7 @@ function decimalOf(v         )          {
     const result = test(new Row(batch, i), ctx);
     if (result === true) continue;
     const text = typeof result === "string" ? result : message;
-    if (result !== false && typeof result !== "string") throw new TypeError(`a check returned ${typeof result}: return true, false or a message`);
+    if (result !== false && typeof result !== "string") throw new TypeErrorOf(`a check returned ${typeof result}: return true, false or a message`);
     out.push(field === undefined ? { row: i, message: text } : { row: i, field, message: text });
   }
   return out;
@@ -763,10 +789,10 @@ function decimalOf(v         )          {
   const rows         = [];
   for (let i = 0; i < batch.length; i += 1) rows.push(new Row(batch, i));
   const failures = run(freeze(rows), freeze(callCtx(params)));
-  if (!isArray(failures)) throw new TypeError("a batch check returns a list of failures");
+  if (!isArray(failures)) throw new TypeErrorOf("a batch check returns a list of failures");
   return (failures                                                           ).map((f) => {
     const row = typeof f.row === "number" ? f.row : rows.indexOf(f.row        );
-    if (!isInteger(row) || row < 0 || row >= batch.length) throw new TypeError("a batch check failure names a row outside the batch");
+    if (!isInteger(row) || row < 0 || row >= batch.length) throw new TypeErrorOf("a batch check failure names a row outside the batch");
     const text = typeof f.message === "string" ? f.message : message;
     const at = typeof f.field === "string" ? f.field : field;
     return at === undefined ? { row, message: text } : { row, field: at, message: text };
@@ -798,8 +824,8 @@ class Recorder {
 
   constructor(model        , writes                    , sends                    ) {
     this.model = model;
-    this.writes = writes === undefined ? undefined : new SetOf(writes);
-    this.sends = sends === undefined ? undefined : new SetOf(sends);
+    this.writes = writes === undefined ? undefined : setOf(writes);
+    this.sends = sends === undefined ? undefined : setOf(sends);
   }
 
   /** Refuses a change to field `name` of the batch's records that the action's `writes` leaves out. */
@@ -921,7 +947,7 @@ function utf8Length(s        )         {
 function encode(v         , col                 , name        )          {
   if (v === undefined) throw fail(CODE_WRITE, `${name} was given undefined; write null to clear it`);
   if (v === null) return null;
-  if (typeof v === "bigint") return isSafeInteger(Number(v)) ? Number(v) : v.toString();
+  if (typeof v === "bigint") return isSafeInteger(NumberOf(v)) ? NumberOf(v) : v.toString();
   if (col?.k === "json") return v;
   if (col?.k === "ref_many") {
     if (!isArray(v)) throw fail(CODE_WRITE, `${name} is a list of records`);
@@ -969,12 +995,18 @@ function draftClass(reads       , fields       )             {
     this.o = {};
   }                         ;
   const proto = Draft.prototype          ;
-  defineProperty(proto, "id", { get: idGetter });
-  for (const [name, col] of entries(fields)) {
+  defineProperty(proto, "id", { __proto__: null, get: idGetter });
+  // Shapes are walked by index, never iterated (`rowClass`).
+  const own = entries(fields);
+  for (let at = 0; at < own.length; at += 1) {
+    const field = own[at];
+    const name = field?.[0] ?? "";
+    const col      = field?.[1] ?? { k: "string" };
     const loaded = reads[name];
     const base = loaded === undefined ? undefined : getter(name, loaded);
     if (col.k === "children" || col.k === "ref_many") {
       defineProperty(proto, name, {
+        __proto__: null,
         get(                                                        ) {
           const rows = base === undefined ? [] : (base.call(this)                      );
           const list = col.k === "children" ? childList(this, name, col, rows) : refList(this, name, col, rows, base !== undefined);
@@ -987,6 +1019,7 @@ function draftClass(reads       , fields       )             {
       continue;
     }
     defineProperty(proto, name, {
+      __proto__: null,
       get(                                           ) {
         if (hasOwn(this.o, name)) return this.o[name];
         if (base === undefined) throw fail(CODE_READ, `${name} is read but not declared in uses`);
@@ -1000,10 +1033,14 @@ function draftClass(reads       , fields       )             {
       },
     });
   }
-  for (const [name, col] of entries(reads)) {
-    if (!hasOwn(fields, name)) defineProperty(proto, name, { get: getter(name, col) });
+  const loads = entries(reads);
+  for (let at = 0; at < loads.length; at += 1) {
+    const field = loads[at];
+    const name = field?.[0] ?? "";
+    if (!hasOwn(fields, name)) defineProperty(proto, name, { __proto__: null, get: getter(name, field?.[1] ?? { k: "string" }) });
   }
   defineProperty(proto, "set", {
+    __proto__: null,
     value(                               input         ) {
       if (typeof input !== "object" || input === null) throw fail(CODE_WRITE, "set() takes an object of field values");
       for (const [name, v] of entries(input)) {
@@ -1034,6 +1071,7 @@ function childList(parent                                                       
   const target = col.t ?? "";
   const inverse = col.inv ?? "";
   defineProperty(list, "add", {
+    __proto__: null,
     value(input         ) {
       const own = values(input, undefined, `${name}.add()`);
       if (hasOwn(own, inverse)) throw fail(CODE_WRITE, `${name}.add(): ${inverse} is set by the parent`);
@@ -1045,6 +1083,7 @@ function childList(parent                                                       
     },
   });
   defineProperty(list, "remove", {
+    __proto__: null,
     value(row                                         ) {
       parent.r.allow(name);
       parent.r.remove(target, row);
@@ -1073,17 +1112,20 @@ function refList(parent                                              , name     
   };
   const key = (v         )         => idOf(v, name).toString();
   defineProperty(list, "add", {
+    __proto__: null,
     value(row         ) {
       const now = current();
       if (!now.some((r) => key(r) === key(row))) write([...now, row]);
     },
   });
   defineProperty(list, "remove", {
+    __proto__: null,
     value(row         ) {
       write(current().filter((r) => key(r) !== key(row)));
     },
   });
   defineProperty(list, "set", {
+    __proto__: null,
     value(rows2                    ) {
       write([...rows2]);
     },
@@ -1172,6 +1214,7 @@ function handleClass(absent                   )              {
     const name = absent[i] ?? "";
     if (name === "id") continue;
     defineProperty(proto, name, {
+      __proto__: null,
       get() {
         throw fail(CODE_READ, `${name} is read but not declared in uses (only the id of this related record is)`);
       },
@@ -1188,7 +1231,7 @@ function handleClass(absent                   )              {
  * so they throw unless `set` ran first (`refList`).
  */
 function unloaded(list                    , name        )                     {
-  return new Proxy(list, {
+  return new ProxyOf(list, {
     get(target, key) {
       if (key === "add" || key === "remove" || key === "set") return reflectGet(target, key)           ;
       throw fail(CODE_READ, `${name} is read but not declared in uses`);
@@ -1270,7 +1313,7 @@ function compileNode(ast             , dec         )       {
     const term = compileNode(ast.of, dec);
     return (row) => {
       const items = walk(row, steps);
-      if (!isArray(items)) throw new TypeError(`${path} is not a list of records`);
+      if (!isArray(items)) throw new TypeErrorOf(`${path} is not a list of records`);
       const present           = [];
       const list = items                             ;
       for (let i = 0; i < list.length; i += 1) {
@@ -1383,6 +1426,13 @@ function modeOf(ast             )           {
 /** Whether the formula node `ast` has `key` of its own (`in` would also read a patched Object.prototype). */
 function holds                                       (ast             , key   )                                                              {
   return hasOwn(ast, key);
+}
+
+/** The names of a list of the glue's data as a set, walked by index (`new Set(list)` calls the array iterator). */
+function setOf(list                   )              {
+  const set = new SetOf        ();
+  for (let i = 0; i < list.length; i += 1) setAdd(set, list[i] ?? "");
+  return set;
 }
 return { MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest };
 })();

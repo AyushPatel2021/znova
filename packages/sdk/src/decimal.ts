@@ -32,9 +32,12 @@ const MAX_SCALE = 16383;
 // A logic bundle opens with the SDK libraries, so these lines run before any module code, which shares
 // the realm and could replace a static (`Number.isSafeInteger`), a global (`globalThis.BigInt`) or a
 // prototype method (`String.prototype.padStart`, `RegExp.prototype.exec`) before a formula runs. Every
-// call this file makes at call time goes through one of these (error messages aside), and lists are
-// walked by index, never iterated (decisions 4 "The glue's names are the bundle's own").
+// call this file makes at call time goes through one of these (error messages aside, though their
+// constructor and `String` are captured too), and lists are walked by index, never iterated (decisions 4
+// "Module code cannot replace what the bundle's libraries call").
 const BigIntOf = BigInt;
+const RangeErrorOf = RangeError;
+const StringOf = String;
 const { isSafeInteger } = Number;
 const { stringify } = JSON;
 const callOf = Function.prototype.call;
@@ -60,7 +63,7 @@ export interface Parsed {
 
 function parse(text: string): Parsed {
   if (typeof text !== "string" || !canonical(text)) {
-    throw new RangeError(`${stringify(text)} is not a decimal string such as "-12.50"`);
+    throw new RangeErrorOf(`${stringify(text)} is not a decimal string such as "-12.50"`);
   }
   const negative = text[0] === "-";
   const body = negative ? slice(text, 1) : text;
@@ -73,9 +76,9 @@ function parse(text: string): Parsed {
 /** A result's scale and rounding mode, checked before any arithmetic. */
 function checkCut(scale: number, mode: Rounding): void {
   if (!isSafeInteger(scale) || scale < 0 || scale > MAX_SCALE) {
-    throw new RangeError(`scale must be a whole number from 0 to ${MAX_SCALE}, got ${String(scale)}`);
+    throw new RangeErrorOf(`scale must be a whole number from 0 to ${MAX_SCALE}, got ${StringOf(scale)}`);
   }
-  if (!isMode(mode)) throw new RangeError(`${stringify(mode)} is not a rounding mode: use ${MODES.join(", ")}`);
+  if (!isMode(mode)) throw new RangeErrorOf(`${stringify(mode)} is not a rounding mode: use ${MODES.join(", ")}`);
 }
 
 /** `units` 10^-scale as canonical text with exactly `scale` decimals; zero is never negative. */
@@ -89,7 +92,7 @@ function format(units: bigint, scale: number): string {
 
 /** `n / d` as a whole number, cut by `mode`. */
 function divide(n: bigint, d: bigint, mode: Rounding): bigint {
-  if (d === 0n) throw new RangeError("division by zero");
+  if (d === 0n) throw new RangeErrorOf("division by zero");
   const quotient = n / d;
   const remainder = n % d;
   if (remainder === 0n) return quotient;
@@ -186,7 +189,7 @@ export function parseDecimal(text: string): Parsed {
 export function formatDecimal(value: Parsed): string {
   const { units, scale } = value;
   if (typeof units !== "bigint" || !isSafeInteger(scale) || scale < 0) {
-    throw new RangeError(`not a Parsed decimal: units must be a BigInt and scale a whole number from 0 up, got ${typeof units} and ${String(scale)}`);
+    throw new RangeErrorOf(`not a Parsed decimal: units must be a BigInt and scale a whole number from 0 up, got ${typeof units} and ${StringOf(scale)}`);
   }
   return format(units, scale);
 }

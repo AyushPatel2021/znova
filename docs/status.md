@@ -249,14 +249,17 @@ Order of work:
     folders are looked at again after `mkdir`, stamps are opened with `O_NOFOLLOW | O_NONBLOCK` and checked on
     the open file (pruning too, so a FIFO never blocks a build), and a missing `spec/` is a clear error.
     Review rev23 taken (decisions 4 "Module code cannot replace what the bundle's libraries call"): module files
-    may not bind or assign a global of the logic runtime (`ZN-M136`, the list in
+    may not bind a global of the logic runtime, or assign one by name (`ZN-M136`, the list in
     `packages/sdk/src/runtime-globals.json`, held equal to `zn_runtime::GLOBALS` by a zn-runtime test);
     `records.ts` and `decimal.ts` call only built-ins captured when they load (a module patching
     `WeakMap.prototype.get` or `Object.hasOwn` changes no formula result); the glue's data is JSON text parsed by
     `frozenJson`; the cache tag is read like a stamp, only its signature, and a bad tag prunes nothing with one
-    warning; temporary stamps are created with `wx`. Follow-up (Next): freeze the realm's built-ins in
-    zn-runtime before module code is evaluated, which closes what the captures leave open (values placed on
-    `Object.prototype` or `Array.prototype`).
+    warning; temporary stamps are created with `wx`. Review rev23c taken: the record classes walk shapes by
+    index (array destructuring called the realm's iterator, which could rename a field of a cached row class),
+    descriptors have no prototype, and the error constructors, `String`, `Number` and `Proxy` are captured too;
+    a module patching the array iterator changes no formula result. Follow-up (Next item 18, P1): freeze the
+    realm's built-ins in zn-runtime before module code is evaluated, which closes what the captures leave open
+    (values and index setters placed on `Object.prototype` or `Array.prototype`).
 13. **Design notes the owner reads before anything is built:** D1 native column-wise decimal functions for the
     sandbox (decide after T1 shows what authors still write as `get`), still open; D2 built-in Rust features for
     heavy set-based work such as stock reservation, waiting for the Inventory app. D3 and D4 are decided (owner,
@@ -306,6 +309,14 @@ Order of work:
       request lock wait).
     - Listeners: SEC-3 (header-read timeout, connection caps, per-tenant in-flight share), in progress on the
       branch `fix/listener-limits` (item 5).
+18. **P1: freeze the logic realm's intrinsics** (#23, reviews rev23 and rev23c; decisions 4 "Module code cannot
+    replace what the bundle's libraries call"). Until zn-runtime freezes the realm's built-ins (the prototypes
+    of `Object`, `Array`, `Function`, the iterators, the error and collection constructors, every global) after
+    the SDK libraries load and before a bundle's module code is evaluated, as the build sandbox's `sealGlobals`
+    does, a module can forge its own formula results: a value on `Object.prototype` answers a read of a column
+    the batch's `cols` or `valid` leaves out, and an `Array.prototype` index setter runs for every push and
+    `values[i] =` of a result column (rev23c made a total `999.00`). The lead builds it as its own PR; then the
+    SDK's captures become a second line, and a test patches each residue above and expects the formula unchanged.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
@@ -317,10 +328,6 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   above).
 - Observability: wire `EgressShares` when the server gets an `Egress`; assert waves failed and open in the metrics;
   the log queue preallocates 1024 entries while `ZN_LOG_QUEUE` defaults to 8192, so align them.
-- Logic realm (#23, rev23 review; decisions 4 "Module code cannot replace what the bundle's libraries call"):
-  freeze the realm's built-ins in zn-runtime before a bundle's module code is evaluated, as the build sandbox's
-  `sealGlobals` does, so a value placed on `Object.prototype` or `Array.prototype` by module code cannot answer
-  the bundle's own reads; then the SDK's captures become a second line.
 
 ### Background by area (older list; cited elsewhere as "background item N")
 

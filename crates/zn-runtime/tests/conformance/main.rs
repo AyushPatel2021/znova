@@ -58,7 +58,7 @@ macro_rules! adapter {
 
 adapter!(quickjs, zn_runtime::QuickJs);
 
-/// The SDK refuses a module file that binds or assigns a global logic sees (ZN-M136), from its own list
+/// The SDK refuses a module file that binds a global logic sees, or assigns one by name (ZN-M136), from its own list
 /// (`packages/sdk/src/runtime-globals.json`): that list is exactly [`zn_runtime::GLOBALS`], which
 /// `faults::forbidden_globals` proves every engine exposes, so a global an engine gains fails one of the two.
 #[test]

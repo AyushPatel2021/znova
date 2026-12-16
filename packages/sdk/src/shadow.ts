@@ -68,7 +68,7 @@ export interface Shadow {
   readonly unreadable?: true;
   /** A name starting with `__zn`, which the logic bundle keeps for itself: ZN-M135 instead of ZN-M092. */
   readonly reserved?: true;
-  /** A binding or assignment of a global of the logic runtime: ZN-M136 instead of ZN-M092. */
+  /** A binding of a global of the logic runtime, or an assignment of one by name: ZN-M136 instead of ZN-M092. */
   readonly global?: true;
 }
 
