@@ -271,6 +271,25 @@ Order of work:
     (`spec/examples/sales/dist`, or a small bench module with the three formulas of `formula.bench.ts`) and per
     iteration runs one formula compute over a fixed batch of rows through the runtime; its baseline goes into
     `tools/bench-baselines.json` so `tools/bench.py check` (the CI perf job) gates instructions and heap blocks.
+17. **P1 of the measured review of 2026-12-16** (System reviews below; numbers from a scratch database with one
+    tenant of 2 million order lines, debug build on two cores):
+    - Reads at scale: no index served a model's default order, so a 50-row list page took 0.6 to 3 s and one cold
+      read reached the 8 s range timeout (503). One index per declared order, every term with its direction and
+      nulls position, then `id`, measured 806 to 6 ms: folded into SQL-5 (#25). Then: cut the page of ids before
+      joining display names and children (`zn-sql` render read; the lines subquery ran 80k times for 50 rows), and
+      `jit = off` in the lanes' startup options (JIT took 0.7 to 0.9 s of a 3 s read).
+    - Actions per record (rule 17): an action over 100 records sends 205 to 406 statements (`zn-server` records
+      ops, update and delete one by one); batch updates and deletes to a fixed count and add delete budgets to
+      decisions "Write budgets".
+    - Runtime: RT-1 measured (a runtime uses 105 to 378 KB but the cache reserves 64 MiB each, so 100 tenants in
+      turn rebuild on every call) and RT-2 measured (a queued call of a quiet tenant expired behind a busy one).
+    - Jobs: one lease statement for plain and effect kinds (the two pipelined leases cost an extra round trip
+      under load; the flaky `budget` test), and find due tenants from the oldest due jobs instead of walking
+      tenants with only future jobs (100k such tenants: about 10 polls before a due job is found).
+    - Install: a time budget for the whole recompute page (a page held 2000 row locks 1.55 s against the 2 s
+      request lock wait).
+    - Listeners: SEC-3 (header-read timeout, connection caps, per-tenant in-flight share), in progress on the
+      branch `fix/listener-limits` (item 5).
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
@@ -810,10 +829,11 @@ date. Reports are kept in the private notes; this table is the public log.
 | Date | Kind | Areas | Result |
 |---|---|---|---|
 | 2026-12-14 | read-only code review (nothing built or run) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI, docs and security | about 55 findings ranked P1 to P3; the P1 items are in Next above |
+| 2026-12-16 | measured (a scratch database of 50 tenants, one with 2 million rows, dropped after; runtime, jobs and server load; clippy and 1648 tests over the workspace; CI timings) | SQL and install at scale, runtime jobs and server, everything built and tested, re-check of the 2026-12-14 items (14 fixed, 3 in pull requests, the rest open) | 39 findings (34 measured, 5 new from the re-check); the P1 items are Next item 17 |
 
-Next review: due by 2026-12-28, or after 15 more merged pull requests, whichever comes first, before new builders
-start. Kind: measured (benches, statement counts, a large scratch database, clippy and tests over everything); it
-also re-checks the open items of this one.
+Next review: due by 2026-12-30, or after 15 more merged pull requests, whichever comes first, before new builders
+start. Kind: read-only code review (structure, design, security, drift from the rules); it also re-checks the open
+items of the two before it.
 
 ## Routines
 
