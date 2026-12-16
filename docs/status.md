@@ -190,10 +190,14 @@ Order of work:
    first call (merged, #22); RT-2 makes the logic queue fair in run time, not only in queue places.
 7. **SQL-5** (pull request #25, branch `feat/index-every-path`): every declared filter, sort, rule and login
    path (`zn_engine::paths`) is covered by an index; the planner creates `(tenant_id, column, id)`
-   (`__px`, `CONCURRENTLY`) for one nothing else covers, recorded in the install state so older
-   databases get them on their next plan, and `zn check` warns where it cannot (`ZN-E330` unbounded text,
-   `ZN-E331` substring match; decisions 5 "Indexes for declared paths"). Next after it: framework lengths
-   for email, phone and url so they can be indexed; multi-term and ordered indexes with `order-index`.
+   (`__px`, `CONCURRENTLY`) for one nothing else covers, `(tenant_id, column DESC NULLS LAST, id)`
+   (`__desc__px`) for a descending default order, recorded in the install state so older databases get
+   them on their next run (an unchanged target too), dropped first in expand when a field loses its
+   bound, and `zn check` warns where it cannot (`ZN-E330` unbounded text, `ZN-E331` substring match;
+   decisions 5 "Indexes for declared paths"). Review items of #25 done (desc, early drop, unchanged
+   target, live EXPLAIN, populated and interrupted builds). Next after it: framework lengths for email,
+   phone and url so they can be indexed; multi-term indexes and the nullable split scan with
+   `order-index`.
 8. **SDK, first group, beside the Rust work** (SDK-1, SDK-2, with T2): build many modules in one process (one
    probe, one parser) and in dependency order, so a module never reads a stale manifest of its dependency.
    **SDK-2 merged** (#9): `zn-build` takes many folders, evaluates them all,

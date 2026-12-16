@@ -17,18 +17,23 @@ pub(super) fn check(manifests: &[Manifest], findings: &mut Vec<Finding>) {
                     &need.module,
                     &need.pointer,
                     format!(
-                        "{} {:?} ends at {}, {kind} of {:?}, which no planned index covers",
+                        "{} {:?}{} ends at {}, {kind} of {:?}, which no planned index covers",
                         need.used,
                         need.path,
+                        if need.desc { " descending" } else { "" },
                         need.leaf_name(),
                         need.model_id
                     ),
                 )
-                .fix(
+                .fix(if need.desc {
+                    "sort by a field the planner indexes (a string with max at most 600, a \
+                     number, date, datetime, enum, bool or reference): index: true builds an \
+                     ascending index, which a descending order does not use"
+                } else {
                     "use a field the planner indexes (a string with max at most 600, a number, \
                      date, datetime, enum, bool or reference), or set index: true on the field \
-                     when its values are always short",
-                ),
+                     when its values are always short"
+                }),
             ),
             Cover::Substring(op) => findings.push(
                 Finding::warning(
@@ -155,5 +160,36 @@ mod tests {
         for (used, name) in names {
             assert_eq!(used.to_string(), name);
         }
+    }
+
+    #[test]
+    fn a_descending_sort_on_an_unindexable_field_says_why() {
+        let mut m = manifest();
+        m.rules.clear();
+        m.schedules.clear();
+        m.principal = None;
+        if let Some(model) = m.models.first_mut() {
+            model.order = vec![crate::manifest::OrderTerm {
+                field: "body".into(),
+                desc: true,
+            }];
+        }
+        let mut findings = Vec::new();
+        check(&[m], &mut findings);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let finding = &findings[0];
+        assert!(
+            finding.message.contains("\"body\" descending ends at"),
+            "{}",
+            finding.message
+        );
+        assert!(
+            finding
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("ascending index")),
+            "{:?}",
+            finding.fix
+        );
     }
 }

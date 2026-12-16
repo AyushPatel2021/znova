@@ -1,8 +1,10 @@
 //! Indexes for declared paths (CLAUDE.md rule 18; docs/decisions.md section 5 "Indexes for declared
-//! paths"): every path `zn_engine::paths` marks [`Cover::Derived`] gets `(tenant_id, column, id)`,
-//! built `CONCURRENTLY` (R1 on a table that may hold rows), so a filter on the column, or a sort on
-//! it, reads a range of the index and pages by id without a sort. One whose path is gone is dropped
-//! in the contract phase. What the database holds comes from the installed state
+//! paths"): every path `zn_engine::paths` marks [`Cover::Derived`] gets `(tenant_id, column, id)`
+//! (the column `DESC NULLS LAST` for a descending default order), built `CONCURRENTLY` (R1 on a
+//! table that may hold rows), so a filter on the column, or a sort on it, reads a range of the index
+//! and pages by id without a sort. One whose path is gone is dropped in the contract phase, or in
+//! expand before anything else when its field lost its bound (a long value would make an insert
+//! fail while the old release serves). What the database holds comes from the installed state
 //! (`PlanInput::path_indexes`), never from the installed manifests, so a database installed before
 //! these indexes existed gets them on its next plan.
 //!
@@ -11,8 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use zn_engine::paths::{Cover, Leaf, Need, needs};
-use zn_engine::physical::{ObjectKind, object_name};
+use zn_engine::paths::{Cover, Leaf, Need, needs, unbounded};
 use zn_sql::Ident;
 use zn_sql::ddl::{DdlOp, Index, TENANT_COLUMN};
 
@@ -37,8 +38,12 @@ impl Planner<'_> {
             let Some(table) = self.tables.get(&index.model).cloned() else {
                 continue;
             };
-            if let Ok(name) = object_name(&table, index.column.as_str(), ObjectKind::PathIndex) {
-                let what = format!("the path index of {table}.{}", index.column);
+            if let Ok(name) = index.name(&table) {
+                let what = format!(
+                    "the path index of {}.{}",
+                    table.as_str(),
+                    index.column.as_str()
+                );
                 self.reserve_relation(name, what);
             }
         }
@@ -70,8 +75,10 @@ impl Planner<'_> {
             }
         }
         for key in installed {
-            if !wanted.contains_key(key) && self.still_declared(key) {
-                self.drop_path_index(key);
+            if !wanted.contains_key(key)
+                && let Some(bounded) = self.still_declared(key)
+            {
+                self.drop_path_index(key, bounded);
             }
         }
     }
@@ -86,6 +93,7 @@ impl Planner<'_> {
         Some(PathIndex {
             model: need.model.clone(),
             column,
+            desc: need.desc,
         })
     }
 
@@ -94,9 +102,8 @@ impl Planner<'_> {
             return;
         };
         let (module, pointer) = (why.module.as_str(), why.pointer.as_str());
-        let named = object_name(&table, key.column.as_str(), ObjectKind::PathIndex);
         let (Some(name), Some(tenant), Some(id)) = (
-            self.ident(named, module, pointer, "index"),
+            self.ident(key.name(&table), module, pointer, "index"),
             self.ident(Ident::new(TENANT_COLUMN), module, pointer, "tenant column"),
             self.ident(Ident::new("id"), module, pointer, "id column"),
         ) else {
@@ -106,50 +113,67 @@ impl Planner<'_> {
         if !self.take_relation(&name, what, module, pointer) {
             return;
         }
+        // `id` breaks ties, unless the path is `id` itself (sorted descending).
+        let mut columns = vec![tenant, key.column.clone()];
+        if key.column != id {
+            columns.push(id);
+        }
         let op = DdlOp::CreateIndex(Index {
             name,
             table: table.clone(),
-            columns: vec![tenant, key.column.clone(), id],
+            columns,
             unique: false,
+            desc_nulls_last: if key.desc {
+                vec![key.column.clone()]
+            } else {
+                Vec::new()
+            },
         });
         self.step(Stage::Index, &table, op, &why.subject, &why.reason);
         self.changes.push(CatalogChange::AddPathIndex(key.clone()));
     }
 
     /// Whether the installed index's model is still declared and its column is a system column or
-    /// a declared field's: otherwise its model or field is retired or switched off, and it stays.
-    fn still_declared(&self, key: &PathIndex) -> bool {
+    /// a declared field's, with whether that column is still bounded (`zn_engine::paths::unbounded`);
+    /// `None` when its model or field is retired or switched off: then it stays.
+    fn still_declared(&self, key: &PathIndex) -> Option<bool> {
         if !self.new.models.contains_key(&key.model) {
-            return false;
+            return None;
         }
-        let system = zn_engine::physical::SYSTEM_COLUMNS.contains(&key.column.as_str());
-        system
-            || self
-                .new
-                .fields_of(&key.model)
-                .any(|(field, _)| self.columns.get(field) == Some(&key.column))
+        if zn_engine::physical::SYSTEM_COLUMNS.contains(&key.column.as_str()) {
+            return Some(true);
+        }
+        self.new
+            .fields_of(&key.model)
+            .find(|(field, _)| self.columns.get(field) == Some(&key.column))
+            .map(|(_, entry)| unbounded(&entry.field.kind).is_none())
     }
 
-    fn drop_path_index(&mut self, key: &PathIndex) {
+    /// In the contract phase, or first in expand when the column lost its bound (`bounded` false).
+    fn drop_path_index(&mut self, key: &PathIndex, bounded: bool) {
         let Some(table) = self.tables.get(&key.model).cloned() else {
             return;
         };
-        let Ok(name) = object_name(&table, key.column.as_str(), ObjectKind::PathIndex) else {
+        let Ok(name) = key.name(&table) else {
             return;
         };
         let subject = self
             .new
             .models
             .get(&key.model)
-            .map_or_else(String::new, |m| format!("{}.{}", m.model.id, key.column));
+            .map_or_else(String::new, |m| {
+                format!("{}.{}", m.model.id, key.column.as_str())
+            });
+        let (stage, reason) = if bounded {
+            (Stage::DropIndex, "no declared path needs it")
+        } else {
+            (
+                Stage::DropUnboundIndex,
+                "its field lost its bound: dropped before long values are allowed",
+            )
+        };
         let op = DdlOp::DropIndex { name };
-        self.step(
-            Stage::DropIndex,
-            &table,
-            op,
-            &subject,
-            "no declared path needs it",
-        );
+        self.step(stage, &table, op, &subject, reason);
         self.changes.push(CatalogChange::DropPathIndex(key.clone()));
     }
 }

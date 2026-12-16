@@ -6,8 +6,7 @@
 //!    dependencies, bridges, targets across modules, merged extensions, physical names;
 //! 3. against the resolved registry ([`models`], [`filters`], [`logic`]): display, order,
 //!    capabilities, constraints, compute dependencies, logic field paths, and every filter
-//!    type-checked by the real compiler.
-//!
+//!    type-checked by the real compiler;
 //! 4. every declared filter, sort and login path against the indexes the planner will create
 //!    ([`indexes`], warnings only).
 //!

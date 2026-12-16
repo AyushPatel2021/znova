@@ -316,7 +316,9 @@ impl Planner<'_> {
             Risk::R0
         } else {
             match stage {
-                Stage::Validate | Stage::Index | Stage::DropIndex => Risk::R1,
+                Stage::Validate | Stage::Index | Stage::DropIndex | Stage::DropUnboundIndex => {
+                    Risk::R1
+                }
                 _ => Risk::R0,
             }
         };

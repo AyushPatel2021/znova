@@ -2825,9 +2825,26 @@ only wake a worker sooner.
     may hold rows, R0 on a new one): a filter on the column, or a sort on it, reads a range and pages by
     `id` without sorting (a filtered list's default order is `id`). Its own name, never the field's
     `__ix`, so turning `index: true` on or off never collides with it: the field index is added in
-    expand and the path index dropped in contract, or the other way round. A path index whose path is
-    gone is dropped in the contract phase; one whose model or field is retired, or whose file a dev build
-    switched off, stays (retiring touches nothing physical).
+    expand and the path index dropped in contract, or the other way round. Bool and enum fields get one
+    too, even an enum of one value: a filter on a flag may keep most rows, but `(tenant_id, flag, id)`
+    still hands a keyset page of the rows it keeps in id order at any size (data is never capped),
+    where a scan reads every row before the page.
+  - *Direction*: the compiler orders every term `NULLS LAST` and ends with `id ASC`
+    (zn-engine compile/order.rs), so a descending first term reads `column DESC NULLS LAST, id ASC`. No
+    ascending index serves that (a backward scan gives `NULLS FIRST, id DESC`, which is a top-N sort of
+    every row), not the primary key, a unique, `index: true` or a reference either. A descending
+    default order gets `<table>__<column>__desc__px` on `(tenant_id, column DESC NULLS LAST, id)`
+    (`zn_sql::ddl::Index::desc_nulls_last`; `(tenant_id, id DESC NULLS LAST)` for `id` itself), keyed by
+    the direction in the need (`paths::Need::desc`), the plan (`PathIndex::desc`) and the install state.
+    Turning the order round builds the new one in expand and drops the old one in contract. A kind the
+    planner never indexes stays `ZN-E330` when sorted descending even with `index: true`, whose index is
+    ascending (the fix text says so). Filters, logins and references read in index order: no direction.
+  - *Dropped*: a path index whose path is gone is dropped in the contract phase. One whose field lost
+    its bound (a string `max` raised above 600 or removed; a kind never changes in place, `ZN-M021`) is
+    dropped first in expand (`Stage::DropUnboundIndex`, R1, before any column or check change): the old release
+    serves until the contract, and a value too long for the index would fail its insert (`54000`)
+    meanwhile. One whose model or field is retired, or whose file a dev build switched off, stays
+    (retiring touches nothing physical).
   - *Never indexed automatically*, warned instead (`ZN-E330`): text, rich_text, email, phone, url,
     json and file fields, strings without `max` or with `max` above 600
     (`paths::INDEXED_STRING_MAX`), and secret fields. A B-tree entry holds about 2,700 bytes, so a long
@@ -2836,8 +2853,11 @@ only wake a worker sooner.
     lengths for email, phone and url, so they can be indexed too.
   - *What the database holds* is recorded in the install state (`zn_install::State::path_indexes`,
     `CatalogChange::AddPathIndex`/`DropPathIndex`), never derived from the installed manifests, so a
-    database installed before these indexes existed gets them on its next plan (the next module
-    install or upgrade; an unchanged target applies nothing, as before). A state recorded before
+    database installed before these indexes existed gets them on its next run, even with an unchanged
+    target: a plan that adds or drops a path index is a change of its own (`zn_install` apply.rs
+    `changes_path_indexes`), recorded as a release, and a second run plans and sends nothing. A build
+    that died part way leaves an invalid index under the name, which the next run drops and builds
+    again (the migrator's `INDEX_VALID` probe). A state recorded before
     them has no `path_indexes` key: its release plans again with `PlanInput::path_indexes: None`
     (none planned), so its pending contract still hashes to the plan it recorded (`ZN-M079`). Known
     cost: an older framework reads a newer state as unknown (`deny_unknown_fields`) and refuses it, so a
@@ -2852,8 +2872,9 @@ only wake a worker sooner.
     examples (the contact's `name`, the order's `ordered_at`, and the sweep schedule's `state` and
     `quoted_on`); a second run
     plans and sends nothing. No request path changes.
-  - Left to `order-index`: composite indexes for multi-term orders, `DESC NULLS LAST` columns, the split
-    scan for a nullable leading key and the extended statistics. Leading columns only here.
+  - Left to `order-index`: composite indexes for multi-term orders, the split scan for a nullable
+    leading key (a keyset page after a cursor on a nullable column also keeps `IS NULL` rows, which is
+    not one range) and the extended statistics. The leading column only here, in either direction.
 - Planner risk: R0 is metadata only, and any step on a table the same plan creates; R1 scans or builds over
   existing rows (validate, index build or drop). The planner never emits R2 or R3: data changes are
   migrations and drops are retirements.

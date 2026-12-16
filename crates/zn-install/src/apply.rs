@@ -25,7 +25,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use zn_engine::manifest::Manifest;
-use zn_schema::{PathIndex, Phase, Plan, PlanInput, Retired, Risk, Step};
+use zn_schema::{CatalogChange, PathIndex, Phase, Plan, PlanInput, Retired, Risk, Step};
 use zn_sql::DbError;
 use zn_sql::control::{DEV, Migrator, Release, ReleasePhase};
 use zn_sql::ddl::AppRole;
@@ -249,7 +249,12 @@ pub(crate) async fn schema(
     }
     out.plan = plan.clone();
     out.plan_sha256.clone_from(&sha);
-    let changed = r.expanding.is_some() || r.settled.is_none() || state.target != target;
+    // An unchanged target still changes when its path indexes do: a database installed before them
+    // gets them on the next run (docs/decisions.md section 5 "Indexes for declared paths").
+    let changed = r.expanding.is_some()
+        || r.settled.is_none()
+        || state.target != target
+        || changes_path_indexes(&plan);
     if changed {
         if plan.has_disabled() && !dev {
             return Err(InstallError::DevBuild {
@@ -325,6 +330,15 @@ fn empty_plan() -> Plan {
         warnings: vec![],
         disabled: vec![],
     }
+}
+
+fn changes_path_indexes(plan: &Plan) -> bool {
+    plan.catalog.iter().any(|c| {
+        matches!(
+            c,
+            CatalogChange::AddPathIndex(_) | CatalogChange::DropPathIndex(_)
+        )
+    })
 }
 
 /// The plan from `state` to `target`, with the path indexes the database holds.

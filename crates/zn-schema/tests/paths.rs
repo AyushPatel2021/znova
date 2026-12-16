@@ -126,24 +126,39 @@ fn ident(s: &str) -> Ident {
     Ident::new(s).unwrap_or_else(|e| panic!("{e}"))
 }
 
+/// The path indexes of `demo:item` on `columns`; `"column desc"` is a descending one.
 fn held(columns: &[&str]) -> BTreeSet<PathIndex> {
     columns
         .iter()
-        .map(|c| PathIndex {
-            model: model_key("demo", 1),
-            column: ident(c),
+        .map(|c| {
+            let (column, desc) = c.strip_suffix(" desc").map_or((*c, false), |c| (c, true));
+            PathIndex {
+                model: model_key("demo", 1),
+                column: ident(column),
+                desc,
+            }
         })
         .collect()
 }
 
-/// Every index the plan creates for a declared path: its name and columns.
+/// Every index the plan creates for a declared path: its name and columns, `"column desc"` for a
+/// `DESC NULLS LAST` one.
 fn created(plan: &Plan) -> Vec<(String, Vec<String>)> {
     plan.steps
         .iter()
         .filter_map(|s| match &s.op {
             DdlOp::CreateIndex(i) if i.name.as_str().ends_with("__px") => Some((
                 i.name.as_str().to_owned(),
-                i.columns.iter().map(|c| c.as_str().to_owned()).collect(),
+                i.columns
+                    .iter()
+                    .map(|c| {
+                        if i.desc_nulls_last.contains(c) {
+                            format!("{} desc", c.as_str())
+                        } else {
+                            c.as_str().to_owned()
+                        }
+                    })
+                    .collect(),
             )),
             _ => None,
         })
@@ -158,7 +173,10 @@ fn a_fresh_plan_indexes_each_uncovered_path_once() {
     assert_eq!(
         created(&fresh),
         [
-            ("demo_item__ordered_at__px".to_owned(), cols("ordered_at")),
+            (
+                "demo_item__ordered_at__desc__px".to_owned(),
+                cols("ordered_at desc")
+            ),
             ("demo_item__quoted_on__px".to_owned(), cols("quoted_on")),
             ("demo_item__region__px".to_owned(), cols("region")),
             ("demo_item__state__px".to_owned(), cols("state")),
@@ -183,9 +201,11 @@ fn a_fresh_plan_indexes_each_uncovered_path_once() {
     assert!(notes.contains(&"expand R0 demo:item.region: declared path: schedule sweep".into()));
     assert!(sql(&fresh).iter().any(|s| s
         == "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"demo_item__state__px\" ON \"demo_item\" (\"tenant_id\", \"state\", \"id\")"));
+    assert!(sql(&fresh).iter().any(|s| s
+        == "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"demo_item__ordered_at__desc__px\" ON \"demo_item\" (\"tenant_id\", \"ordered_at\" DESC NULLS LAST, \"id\")"));
     assert_eq!(
         paths_after(&fresh, &none),
-        held(&["ordered_at", "quoted_on", "region", "state"])
+        held(&["ordered_at desc", "quoted_on", "region", "state"])
     );
 }
 
@@ -228,7 +248,7 @@ fn without_the_installed_set_nothing_is_planned() {
 #[test]
 fn a_path_that_goes_is_dropped_in_the_contract_phase() {
     let target = demo(&json!([{"field": "number"}]), &json!([]));
-    let before = held(&["ordered_at", "quoted_on", "region", "state"]);
+    let before = held(&["ordered_at desc", "quoted_on", "region", "state"]);
     let (shrunk, _) = plan(&full(), &target, Some(&before));
     let drops: Vec<String> = shrunk
         .steps
@@ -244,7 +264,7 @@ fn a_path_that_goes_is_dropped_in_the_contract_phase() {
     assert_eq!(
         drops,
         [
-            "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__ordered_at__px\"",
+            "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__ordered_at__desc__px\"",
             "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__state__px\"",
         ]
     );
@@ -265,7 +285,7 @@ fn an_index_turned_on_replaces_the_path_index() {
     {
         f.index = true;
     }
-    let before = held(&["ordered_at", "quoted_on", "region", "state"]);
+    let before = held(&["ordered_at desc", "quoted_on", "region", "state"]);
     let (turned, _) = plan(&full(), &target, Some(&before));
     let statements = sql(&turned);
     assert!(
@@ -295,7 +315,7 @@ fn a_retired_field_and_model_keep_theirs() {
     retired
         .fields
         .insert(common::field_key("demo", 1, "demo", 7));
-    let before = held(&["ordered_at", "quoted_on", "region", "state"]);
+    let before = held(&["ordered_at desc", "quoted_on", "region", "state"]);
     let catalog = {
         let none = BTreeSet::new();
         let first = run_with(
@@ -315,7 +335,7 @@ fn a_retired_field_and_model_keep_theirs() {
     assert_eq!(
         paths_after(&planned, &before),
         held(&["ordered_at", "quoted_on", "region"]),
-        "only state's path went; region is retired and keeps its index"
+        "the sort turned ascending and state's path went; region is retired and keeps its index"
     );
     // The whole model retired: its indexes stay with its table.
     let mut gone = full();
@@ -362,7 +382,8 @@ fn a_held_name_is_refused() {
 struct Provided {
     tables: HashMap<ModelKey, Ident>,
     columns: HashMap<zn_engine::physical::FieldKey, Ident>,
-    leading: HashSet<(Ident, Ident)>,
+    /// `(table, column, descending)` of the second column of every tenant-led index and key.
+    leading: HashSet<(Ident, Ident, bool)>,
     links: HashSet<Ident>,
 }
 
@@ -388,12 +409,13 @@ fn provided(plan: &Plan) -> Provided {
         match &step.op {
             DdlOp::CreateTable(t) => {
                 if let Some(c) = t.primary_key.columns.get(1) {
-                    p.leading.insert((t.table.clone(), c.clone()));
+                    p.leading.insert((t.table.clone(), c.clone(), false));
                 }
             }
             DdlOp::CreateIndex(i) if i.columns.first().map(Ident::as_str) == Some("tenant_id") => {
                 if let Some(c) = i.columns.get(1) {
-                    p.leading.insert((i.table.clone(), c.clone()));
+                    let desc = i.desc_nulls_last.contains(c);
+                    p.leading.insert((i.table.clone(), c.clone(), desc));
                 }
             }
             DdlOp::CreateLinkTable { table, .. } => {
@@ -465,8 +487,11 @@ fn every_covered_path_of_the_shipped_modules_has_its_index() {
                 },
             };
             assert!(
-                p.links.contains(&column) || p.leading.contains(&(table.clone(), column.clone())),
-                "{at}: no index of {table} leads with {column}"
+                (!need.desc && p.links.contains(&column))
+                    || p.leading
+                        .contains(&(table.clone(), column.clone(), need.desc)),
+                "{at}: no index of {table} leads with {column} (descending: {})",
+                need.desc
             );
         }
         assert!(
@@ -474,4 +499,135 @@ fn every_covered_path_of_the_shipped_modules_has_its_index() {
             "{name}: the shipped modules sort on uncovered fields"
         );
     }
+}
+
+#[test]
+fn a_direction_change_builds_the_new_index_and_drops_the_old() {
+    let before = held(&["ordered_at desc", "quoted_on", "region", "state"]);
+    let mut target = full();
+    if let Some(model) = target.first_mut().and_then(|m| m.models.first_mut())
+        && let Some(first) = model.order.first_mut()
+    {
+        first.desc = false;
+    }
+    let (turned, _) = plan(&full(), &target, Some(&before));
+    let cols = |c: &str| vec!["tenant_id".to_owned(), c.to_owned(), "id".to_owned()];
+    assert_eq!(
+        created(&turned),
+        [("demo_item__ordered_at__px".to_owned(), cols("ordered_at"))]
+    );
+    let drops: Vec<_> = turned
+        .steps
+        .iter()
+        .filter(|s| matches!(s.op, DdlOp::DropIndex { .. }))
+        .map(|s| (s.phase, s.op.statements().concat()))
+        .collect();
+    assert_eq!(
+        drops,
+        [(
+            Phase::Contract,
+            "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__ordered_at__desc__px\"".to_owned()
+        )],
+        "the old direction serves until the contract"
+    );
+    assert_eq!(
+        paths_after(&turned, &before),
+        held(&["ordered_at", "quoted_on", "region", "state"])
+    );
+}
+
+#[test]
+fn a_descending_sort_by_id_indexes_id_alone() {
+    let none = BTreeSet::new();
+    let (fresh, _) = plan(
+        &[],
+        &demo(&json!([{"field": "id", "desc": true}]), &json!([])),
+        Some(&none),
+    );
+    let px = created(&fresh);
+    assert!(
+        px.contains(&(
+            "demo_item__id__desc__px".to_owned(),
+            vec!["tenant_id".to_owned(), "id desc".to_owned()]
+        )),
+        "{px:?}"
+    );
+    let (ascending, _) = plan(
+        &[],
+        &demo(&json!([{"field": "id"}]), &json!([])),
+        Some(&none),
+    );
+    assert!(
+        created(&ascending)
+            .iter()
+            .all(|(name, _)| !name.contains("__id__")),
+        "the primary key serves an ascending id"
+    );
+}
+
+/// `full()` with the `region` field's type replaced.
+fn region_as(kind: &Value) -> Vec<Manifest> {
+    let mut target = full();
+    if let Some(f) = target
+        .first_mut()
+        .and_then(|m| m.models.first_mut())
+        .and_then(|m| m.fields.iter_mut().find(|f| f.name == "region"))
+    {
+        f.kind = serde_json::from_value(kind.clone()).unwrap_or_else(|e| panic!("{e}"));
+    }
+    target
+}
+
+#[test]
+fn a_field_that_loses_its_bound_loses_its_index_first_in_expand() {
+    let before = held(&["ordered_at desc", "quoted_on", "region", "state"]);
+    for kind in [
+        json!({"kind": "string", "max": 601}),
+        json!({"kind": "string"}),
+    ] {
+        let (widened, _) = plan(&full(), &region_as(&kind), Some(&before));
+        let position = |want: fn(&zn_schema::Step) -> bool| widened.steps.iter().position(want);
+        let drop = position(|s| {
+            s.op.statements().concat()
+                == "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__region__px\""
+        })
+        .unwrap_or_else(|| panic!("{kind}: no drop in {:?}", widened.steps));
+        let step = &widened.steps[drop];
+        assert_eq!(
+            (step.stage, step.phase, step.risk),
+            (Stage::DropUnboundIndex, Phase::Expand, Risk::R1),
+            "{kind}"
+        );
+        assert_eq!(
+            step.note(),
+            "expand R1 demo:item.region: its field lost its bound: dropped before long values are \
+             allowed"
+        );
+        let relax = position(|s| matches!(s.stage, Stage::AlterColumn | Stage::Check))
+            .unwrap_or_else(|| panic!("{kind}: nothing relaxes the column: {:?}", widened.steps));
+        assert!(
+            drop < relax,
+            "{kind}: dropped before the column takes long values"
+        );
+        assert_eq!(
+            paths_after(&widened, &before),
+            held(&["ordered_at desc", "quoted_on", "state"]),
+            "{kind}"
+        );
+    }
+    // Raised to the bound itself: still indexable, nothing dropped.
+    let (raised, _) = plan(
+        &full(),
+        &region_as(&json!({"kind": "string", "max": 600})),
+        Some(&before),
+    );
+    assert!(
+        raised
+            .steps
+            .iter()
+            .all(|s| !matches!(s.op, DdlOp::DropIndex { .. })),
+        "{:?}",
+        raised.steps
+    );
+    assert_eq!(paths_after(&raised, &before), before);
 }

@@ -61,7 +61,8 @@ pub enum Cover {
     /// constraint whose first field it is, `index: true`, a reference's foreign key index or a link
     /// table's key and target index.
     Planned,
-    /// Nothing else covers it, so the planner creates `(tenant_id, column, id)` for it.
+    /// Nothing else covers it, so the planner creates `(tenant_id, column, id)` for it, with the
+    /// column `DESC NULLS LAST` for a descending sort ([`Need::desc`]).
     Derived,
     /// Nothing covers it and the planner cannot index it safely; the reason names the kind.
     Unindexable(&'static str),
@@ -83,6 +84,11 @@ pub struct Need {
     pub model_id: String,
     pub leaf: Leaf,
     pub cover: Cover,
+    /// A descending default order: the compiler sorts `column DESC NULLS LAST, id ASC`, which only
+    /// an index with the column `DESC NULLS LAST` serves (a backward scan of an ascending one yields
+    /// `DESC NULLS FIRST, id DESC`). So no index the planner builds anyway covers it, the primary
+    /// key included.
+    pub desc: bool,
 }
 
 /// Every declared path of `manifests` (one installation), in manifest order. A path that does not
@@ -93,20 +99,32 @@ pub fn needs(manifests: &[Manifest]) -> Vec<Need> {
     let mut out = Vec::new();
     for manifest in manifests {
         let module = manifest.module.name.as_str();
-        let mut at = |m: &str, pointer: String, path: &str, used: Use, op: Op| {
-            if let Some(need) = index.need(module, m, pointer, path, used, op) {
+        let mut at = |m: &str, pointer: String, path: &str, used: Use, read: Read| {
+            if let Some(need) = index.need(module, m, pointer, path, used, read) {
                 out.push(need);
             }
         };
         for (i, model) in manifest.models.iter().enumerate() {
             if let Some(first) = model.order.first().filter(|t| !t.field.contains('.')) {
                 let pointer = format!("/models/{i}/order/0/field");
-                at(&model.id, pointer, &first.field, Use::Sort, Op::Eq);
+                at(
+                    &model.id,
+                    pointer,
+                    &first.field,
+                    Use::Sort,
+                    Read::sorted(first.desc),
+                );
             }
             for (k, field) in model.fields.iter().enumerate() {
                 if is_reference(field) {
                     let pointer = format!("/models/{i}/fields/{k}");
-                    at(&model.id, pointer, &field.name, Use::Reference, Op::Eq);
+                    at(
+                        &model.id,
+                        pointer,
+                        &field.name,
+                        Use::Reference,
+                        Read::by(Op::Eq),
+                    );
                 }
             }
         }
@@ -119,7 +137,7 @@ pub fn needs(manifests: &[Manifest]) -> Vec<Need> {
                         pointer,
                         &field.name,
                         Use::Reference,
-                        Op::Eq,
+                        Read::by(Op::Eq),
                     );
                 }
             }
@@ -128,7 +146,7 @@ pub fn needs(manifests: &[Manifest]) -> Vec<Need> {
             let used = Use::Rule(rule.name.clone());
             let base = format!("/rules/{i}/filter");
             conditions(&rule.filter, &base, false, &mut |pointer, path, op| {
-                at(&rule.model, pointer, path, used.clone(), op);
+                at(&rule.model, pointer, path, used.clone(), Read::by(op));
             });
         }
         for (i, schedule) in manifest.schedules.iter().enumerate() {
@@ -138,7 +156,7 @@ pub fn needs(manifests: &[Manifest]) -> Vec<Need> {
             let used = Use::Schedule(schedule.name.clone());
             let base = format!("/schedules/{i}/filter");
             conditions(filter, &base, false, &mut |pointer, path, op| {
-                at(model, pointer, path, used.clone(), op);
+                at(model, pointer, path, used.clone(), Read::by(op));
             });
         }
         if let Some(principal) = &manifest.principal {
@@ -148,20 +166,21 @@ pub fn needs(manifests: &[Manifest]) -> Vec<Need> {
                 pointer,
                 &principal.login,
                 Use::Login,
-                Op::Eq,
+                Read::by(Op::Eq),
             );
         }
     }
     out
 }
 
-/// The leaves the planner indexes with `(tenant_id, column, id)`: every [`Cover::Derived`] need.
+/// The leaves the planner indexes with `(tenant_id, column, id)`, and whether descending: every
+/// [`Cover::Derived`] need.
 #[must_use]
-pub fn derived(manifests: &[Manifest]) -> BTreeSet<(ModelKey, Leaf)> {
+pub fn derived(manifests: &[Manifest]) -> BTreeSet<(ModelKey, Leaf, bool)> {
     needs(manifests)
         .into_iter()
         .filter(|n| n.cover == Cover::Derived)
-        .map(|n| (n.model, n.leaf))
+        .map(|n| (n.model, n.leaf, n.desc))
         .collect()
 }
 
@@ -211,6 +230,23 @@ fn conditions(f: &Filter, at: &str, negated: bool, found: &mut dyn FnMut(String,
             found(format!("{at}/0"), &c.path, c.op);
         }
         Filter::Cond(_) => {}
+    }
+}
+
+/// How a path is read: by a condition's operator, or in order (`desc` for a descending one).
+#[derive(Debug, Clone, Copy)]
+struct Read {
+    op: Op,
+    desc: bool,
+}
+
+impl Read {
+    fn by(op: Op) -> Self {
+        Self { op, desc: false }
+    }
+
+    fn sorted(desc: bool) -> Self {
+        Self { op: Op::Eq, desc }
     }
 }
 
@@ -278,8 +314,9 @@ impl<'a> Index<'a> {
         pointer: String,
         path: &str,
         used: Use,
-        op: Op,
+        read: Read,
     ) -> Option<Need> {
+        let Read { op, desc } = read;
         let mut entry = self.models.get(model)?;
         let (last, hops) = path
             .split('.')
@@ -297,10 +334,10 @@ impl<'a> Index<'a> {
             entry = self.models.get(target.as_str())?;
         }
         let (leaf, cover) = if let Some((key, f)) = entry.fields.get(last) {
-            (Leaf::Field(key.clone()), field_cover(entry.model, f)?)
+            (Leaf::Field(key.clone()), field_cover(entry.model, f, desc)?)
         } else {
             let system = SYSTEM.iter().copied().find(|s| *s == last)?;
-            let cover = if system == "id" {
+            let cover = if system == "id" && !desc {
                 Cover::Planned
             } else {
                 Cover::Derived
@@ -320,6 +357,7 @@ impl<'a> Index<'a> {
             model_id: entry.model.id.clone(),
             leaf,
             cover,
+            desc,
         })
     }
 }
@@ -332,48 +370,61 @@ fn field_key(model: &ModelKey, declared_by: &str, f: &Field) -> FieldKey {
     }
 }
 
-/// How the planned schema serves a path ending at `f` of `model`; `None` for a field that stores
-/// nothing of its own to filter on (a compute that is not stored).
-fn field_cover(model: &Model, f: &Field) -> Option<Cover> {
+/// How the planned schema serves a path ending at `f` of `model` (`desc`: a descending sort, which
+/// no index built anyway serves); `None` for a field that stores nothing of its own to filter or
+/// sort on (a compute that is not stored, or a relation sorted on, which the compiler refuses).
+fn field_cover(model: &Model, f: &Field, desc: bool) -> Option<Cover> {
     if f.compute.as_ref().is_some_and(|c| !c.store) {
+        return None;
+    }
+    let many = matches!(
+        f.kind,
+        FieldKind::RefMany { .. } | FieldKind::Children { .. }
+    );
+    if desc && many {
         return None;
     }
     let leads_unique = model
         .constraints
         .iter()
         .any(|c| matches!(c, Constraint::Unique { fields, .. } if fields.first() == Some(&f.name)));
-    let structural = matches!(
-        f.kind,
-        FieldKind::Ref { .. } | FieldKind::RefMany { .. } | FieldKind::Children { .. }
-    );
-    if structural || f.index || leads_unique {
+    let structural = many || matches!(f.kind, FieldKind::Ref { .. });
+    if !desc && (structural || f.index || leads_unique) {
         return Some(Cover::Planned);
     }
     if f.secret {
         return Some(Cover::Unindexable("a secret field"));
     }
-    Some(match &f.kind {
+    Some(unbounded(&f.kind).map_or(Cover::Derived, Cover::Unindexable))
+}
+
+/// Why the planner never indexes a column of `kind` on its own (its values have no bound a B-tree
+/// entry holds), or `None` when it may. The schema planner drops its own index on a column whose
+/// field becomes unbounded before anything else of the plan runs.
+#[must_use]
+pub fn unbounded(kind: &FieldKind) -> Option<&'static str> {
+    match kind {
         FieldKind::Bool
         | FieldKind::Int
         | FieldKind::Decimal { .. }
         | FieldKind::Money { .. }
         | FieldKind::Date
         | FieldKind::Datetime
-        | FieldKind::Enum { .. } => Cover::Derived,
-        FieldKind::String { max: Some(max) } if *max <= INDEXED_STRING_MAX => Cover::Derived,
-        FieldKind::String { max: Some(_) } => Cover::Unindexable("a string with max above 600"),
-        FieldKind::String { max: None } => Cover::Unindexable("a string without max"),
-        FieldKind::Text => Cover::Unindexable("a text field"),
-        FieldKind::RichText => Cover::Unindexable("a rich_text field"),
-        FieldKind::Email => Cover::Unindexable("an email field"),
-        FieldKind::Phone => Cover::Unindexable("a phone field"),
-        FieldKind::Url => Cover::Unindexable("a url field"),
-        FieldKind::Json => Cover::Unindexable("a json field"),
-        FieldKind::File { .. } => Cover::Unindexable("a file field"),
-        FieldKind::Ref { .. } | FieldKind::RefMany { .. } | FieldKind::Children { .. } => {
-            Cover::Planned
-        }
-    })
+        | FieldKind::Enum { .. }
+        | FieldKind::Ref { .. }
+        | FieldKind::RefMany { .. }
+        | FieldKind::Children { .. } => None,
+        FieldKind::String { max: Some(max) } if *max <= INDEXED_STRING_MAX => None,
+        FieldKind::String { max: Some(_) } => Some("a string with max above 600"),
+        FieldKind::String { max: None } => Some("a string without max"),
+        FieldKind::Text => Some("a text field"),
+        FieldKind::RichText => Some("a rich_text field"),
+        FieldKind::Email => Some("an email field"),
+        FieldKind::Phone => Some("a phone field"),
+        FieldKind::Url => Some("a url field"),
+        FieldKind::Json => Some("a json field"),
+        FieldKind::File { .. } => Some("a file field"),
+    }
 }
 
 #[cfg(test)]

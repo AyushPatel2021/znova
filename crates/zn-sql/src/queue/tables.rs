@@ -101,12 +101,14 @@ fn job(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
         table: id(t)?,
         columns: vec![id(TENANT_COLUMN)?, id("idempotency_key")?],
         unique: true,
+        desc_nulls_last: Vec::new(),
     };
     let due = Index {
         name: object(t, "state", "ix")?,
         table: id(t)?,
         columns: vec![id(TENANT_COLUMN)?, id("state")?, id("run_at")?],
         unique: false,
+        desc_nulls_last: Vec::new(),
     };
     Ok(vec![
         DdlOp::CreateTable(table),
@@ -178,6 +180,7 @@ pub fn lease_indexes() -> Result<Vec<DdlOp>, IdentError> {
                 table: id(t)?,
                 columns: vec![id(TENANT_COLUMN)?, id("kind")?, id("run_at")?, id("id")?],
                 unique: false,
+                desc_nulls_last: Vec::new(),
             },
             filter: IndexFilter::Equals {
                 column: id("state")?,

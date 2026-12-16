@@ -6,7 +6,7 @@ use std::fmt;
 
 use zn_engine::check::{Finding, Severity};
 use zn_engine::manifest::Manifest;
-use zn_engine::physical::{Catalog, FieldKey, ModelKey};
+use zn_engine::physical::{Catalog, FieldKey, ModelKey, ObjectKind, object_name};
 use zn_sql::Ident;
 use zn_sql::ddl::{self, AppRole, DdlOp};
 
@@ -35,11 +35,29 @@ pub struct PlanInput<'a> {
 
 /// The planner's `(tenant_id, column, id)` index for a declared filter or sort path no other index
 /// covers (`zn_engine::paths`, docs/decisions.md section 5 "Indexes for declared paths"), named
-/// `physical::ObjectKind::PathIndex`. Keyed by the column, which keeps its name across renames.
+/// `physical::ObjectKind::PathIndex`. Keyed by the column, which keeps its name across renames, and
+/// the direction: `desc` keeps the column `DESC NULLS LAST` for a descending default order.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PathIndex {
     pub model: ModelKey,
     pub column: Ident,
+    pub desc: bool,
+}
+
+impl PathIndex {
+    /// `<table>__<column>__px`, or `<table>__<column>__desc__px` for a descending one (a field name
+    /// never holds `__`, so neither can be another column's name).
+    ///
+    /// # Errors
+    /// The name is not a valid identifier.
+    pub fn name(&self, table: &Ident) -> Result<Ident, zn_sql::IdentError> {
+        let subject = if self.desc {
+            format!("{}__desc", self.column.as_str())
+        } else {
+            self.column.as_str().to_owned()
+        };
+        object_name(table, &subject, ObjectKind::PathIndex)
+    }
 }
 
 /// Stable ids explicitly retired, so their disappearance is intended rather than an unrecorded rename.
@@ -71,6 +89,10 @@ pub enum Phase {
 pub enum Stage {
     /// A table with its primary key, identity sequence and forced row-level security, in one op.
     CreateTable,
+    /// The planner's own index for a declared path on a column whose field lost its bound (a string
+    /// max raised above 600 or removed): dropped before any check is relaxed, or a long value would
+    /// make an insert fail while the old release still serves.
+    DropUnboundIndex,
     AddColumn,
     AlterColumn,
     Comment,

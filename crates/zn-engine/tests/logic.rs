@@ -219,14 +219,16 @@ fn params(m: &mut [Json], list: &[Json]) {
     );
 }
 
+/// The case removing `people:user`'s constraints (its login's unique index with them).
+const LOGIN_UNIQUE_REMOVED: usize = 35;
+
 fn findings_of(mutate: fn(&mut Vec<Json>)) -> Vec<(&'static str, String, String)> {
     let mut m = installation();
     mutate(&mut m);
     let manifests: Vec<_> = m.into_iter().map(manifest).collect();
-    // Cascades: a model nobody may use, and a login a mistake left without its unique index.
     check(&manifests)
         .into_iter()
-        .filter(|f| ![code::NO_ACCESS, code::UNINDEXED_PATH].contains(&f.code))
+        .filter(|f| f.code != code::NO_ACCESS)
         .map(|f| (f.code, f.module, f.pointer))
         .collect()
 }
@@ -236,7 +238,17 @@ fn each_mistake_gives_exactly_its_finding() {
     let mut wrong = Vec::new();
     for (i, (code, module, pointer, mutate)) in CASES.iter().enumerate() {
         let found = findings_of(*mutate);
-        if found != [(*code, (*module).to_owned(), (*pointer).to_owned())] {
+        let mut want = vec![(*code, (*module).to_owned(), (*pointer).to_owned())];
+        // Removing the login's unique constraint also leaves the (email) login unindexed.
+        if i == LOGIN_UNIQUE_REMOVED {
+            assert_eq!(*code, code::PRINCIPAL_FIELD, "the case moved");
+            want.push((
+                code::UNINDEXED_PATH,
+                "people".into(),
+                "/principal/login".into(),
+            ));
+        }
+        if found != want {
             wrong.push(format!("case {i} {code} {module} {pointer}: got {found:?}"));
         }
     }

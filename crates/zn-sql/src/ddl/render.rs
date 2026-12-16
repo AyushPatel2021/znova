@@ -201,7 +201,16 @@ fn create_index(index: &Index) -> String {
         if index.unique { "UNIQUE " } else { "" },
         index.name,
         index.table,
-        list(&index.columns)
+        index
+            .columns
+            .iter()
+            .map(|c| if index.desc_nulls_last.contains(c) {
+                format!("{c} DESC NULLS LAST")
+            } else {
+                c.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     )
 }
 

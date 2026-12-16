@@ -201,6 +201,68 @@ const CASES: &[Case] = &[
     (code::SUBSTRING_PATH, "contacts", "/rules/1/filter/0", |m| rule_filter(m, json!(["name", "starts_with", "x"]))),
 ];
 
+/// The warnings a case's mistake also gives, by case index: a field made secret, unsortable or
+/// unindexable leaves a declared path no planned index covers (`ZN-E330`), and a filter changed to a
+/// substring match one no index serves (`ZN-E331`). `(case, its code, warning, module, pointer)`.
+const CASCADES: &[(usize, &str, &str, &str, &str)] = &[
+    (
+        56,
+        code::SECRET_MISUSE,
+        code::UNINDEXED_PATH,
+        "contacts",
+        "/rules/1/filter/0",
+    ),
+    (
+        56,
+        code::SECRET_MISUSE,
+        code::UNINDEXED_PATH,
+        "sales",
+        "/rules/0/filter/0",
+    ),
+    (
+        59,
+        code::SECRET_MISUSE,
+        code::UNINDEXED_PATH,
+        "contacts",
+        "/models/1/order/0/field",
+    ),
+    (
+        93,
+        code::OPERATOR,
+        code::SUBSTRING_PATH,
+        "contacts",
+        "/rules/1/filter/0",
+    ),
+    (
+        96,
+        code::VALUE_TYPE,
+        code::UNINDEXED_PATH,
+        "contacts",
+        "/rules/1/filter/0",
+    ),
+    (
+        99,
+        code::VALUE_TYPE,
+        code::SUBSTRING_PATH,
+        "contacts",
+        "/rules/1/filter/0",
+    ),
+    (
+        116,
+        code::FIELD_NOT_VISIBLE,
+        code::UNINDEXED_PATH,
+        "contacts",
+        "/rules/1/filter/0",
+    ),
+    (
+        119,
+        code::ORDER,
+        code::UNINDEXED_PATH,
+        "contacts",
+        "/models/1/order/0/field",
+    ),
+];
+
 fn findings_of(mutate: fn(&mut Vec<Json>)) -> Vec<(&'static str, Severity, String, String)> {
     let mut m = all_json();
     mutate(&mut m);
@@ -218,14 +280,23 @@ fn each_mistake_gives_exactly_its_finding() {
         let found = findings_of(*mutate);
         let found: Vec<_> = found
             .into_iter()
-            // Cascades: a model nobody may use, and a path a mistake left unindexed.
-            .filter(|f| {
-                f.0 == *code
-                    || ![code::NO_ACCESS, code::UNINDEXED_PATH, code::SUBSTRING_PATH].contains(&f.0)
-            })
+            .filter(|f| f.0 == *code || f.0 != code::NO_ACCESS)
             .map(|(c, _, m, p)| (c, m, p))
             .collect();
-        if found != [(*code, (*module).to_owned(), (*pointer).to_owned())] {
+        let mut want = vec![(*code, (*module).to_owned(), (*pointer).to_owned())];
+        for (case, case_code, extra, extra_module, extra_pointer) in CASCADES {
+            if *case == i {
+                assert_eq!(case_code, code, "case {i} moved");
+                want.push((
+                    extra,
+                    (*extra_module).to_owned(),
+                    (*extra_pointer).to_owned(),
+                ));
+            }
+        }
+        // `zn check` sorts by module, pointer and code.
+        want.sort_by(|a, b| (&a.1, &a.2, a.0).cmp(&(&b.1, &b.2, b.0)));
+        if found != want {
             wrong.push(format!("case {i} {code} {module} {pointer}: got {found:?}"));
         }
     }

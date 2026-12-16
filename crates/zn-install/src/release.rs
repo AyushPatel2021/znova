@@ -68,6 +68,17 @@ pub struct PathIndexName {
     #[serde(flatten)]
     pub model: ModelId,
     pub column: String,
+    /// The column is kept `DESC NULLS LAST` (a descending default order).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub desc: bool,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes skip predicates by reference"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl From<&PathIndex> for PathIndexName {
@@ -75,6 +86,7 @@ impl From<&PathIndex> for PathIndexName {
         Self {
             model: (&p.model).into(),
             column: p.column.as_str().to_owned(),
+            desc: p.desc,
         }
     }
 }
@@ -153,6 +165,7 @@ impl State {
                     .map(|column| PathIndex {
                         model: (&p.model).into(),
                         column,
+                        desc: p.desc,
                     })
                     .map_err(|e| InstallError::Record(format!("{:?}: {e}", p.column)))
             })
@@ -309,6 +322,7 @@ mod tests {
                 stable_id: 1,
             },
             column: ident(column),
+            desc: false,
         }
     }
 
@@ -358,6 +372,7 @@ mod tests {
                     model: 1,
                 },
                 column: "Bad Name".into(),
+                desc: false,
             }]),
             ..State::default()
         };

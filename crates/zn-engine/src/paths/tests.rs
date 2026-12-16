@@ -324,14 +324,15 @@ fn a_long_string_is_covered_only_by_a_leading_unique() {
 #[test]
 fn derived_lists_each_leaf_once() {
     let derived = derived(&manifests());
-    assert!(derived.contains(&(key("contacts", 1), contact_field("contacts", 1))));
-    assert!(derived.contains(&(key("contacts", 1), contact_field("demo", 1))));
-    assert!(derived.contains(&(key("demo", 1), Leaf::System("created_at"))));
-    assert!(!derived.contains(&(key("demo", 1), Leaf::System("id"))));
+    assert!(derived.contains(&(key("contacts", 1), contact_field("contacts", 1), false)));
+    assert!(derived.contains(&(key("contacts", 1), contact_field("demo", 1), false)));
+    assert!(derived.contains(&(key("demo", 1), Leaf::System("created_at"), true)));
+    assert!(!derived.contains(&(key("demo", 1), Leaf::System("created_at"), false)));
+    assert!(!derived.contains(&(key("demo", 1), Leaf::System("id"), false)));
     assert!(
         derived
             .iter()
-            .all(|(_, leaf)| *leaf != contact_field("contacts", 18)),
+            .all(|(_, leaf, _)| *leaf != contact_field("contacts", 18)),
         "a reference has its own index"
     );
     let twice = needs(&manifests())
@@ -339,4 +340,70 @@ fn derived_lists_each_leaf_once() {
         .filter(|n| n.cover == Cover::Derived)
         .count();
     assert!(twice > derived.len(), "the same leaf from two declarations");
+}
+
+/// The cover and direction of `contacts:contact` sorted first by `name`.
+fn sort_cover(name: &str, desc: bool) -> Option<(Cover, bool)> {
+    let mut contacts = contacts();
+    contacts["models"][0]["order"] = json!([{"field": name, "desc": desc}, {"field": "id"}]);
+    let all: Vec<Manifest> = [contacts, demo()]
+        .into_iter()
+        .map(|j| serde_json::from_value(j).unwrap_or_else(|e| panic!("{e}")))
+        .collect();
+    needs(&all)
+        .into_iter()
+        .find(|n| n.module == "contacts" && n.pointer == "/models/0/order/0/field")
+        .map(|n| (n.cover, n.desc))
+}
+
+#[test]
+fn a_descending_sort_needs_its_own_index_even_on_an_indexed_column() {
+    // Ascending: the primary key, a leading unique, `index: true` and a reference serve it.
+    for name in ["id", "code", "login", "parent"] {
+        assert_eq!(
+            sort_cover(name, false),
+            Some((Cover::Planned, false)),
+            "{name}"
+        );
+    }
+    assert_eq!(sort_cover("name", false), Some((Cover::Derived, false)));
+    // Descending: the order is `DESC NULLS LAST, id ASC`, which no ascending index gives in one scan.
+    for name in ["id", "parent", "name", "rank", "active"] {
+        assert_eq!(
+            sort_cover(name, true),
+            Some((Cover::Derived, true)),
+            "{name}"
+        );
+    }
+    // A column only its own declaration may index stays unindexable in the other direction.
+    assert_eq!(
+        sort_cover("code", true),
+        Some((Cover::Unindexable("a string with max above 600"), true))
+    );
+    assert_eq!(
+        sort_cover("login", true),
+        Some((Cover::Unindexable("an email field"), true))
+    );
+    assert_eq!(
+        sort_cover("body", true),
+        Some((Cover::Unindexable("a text field"), true))
+    );
+    assert_eq!(
+        sort_cover("key", true),
+        Some((Cover::Unindexable("a secret field"), true))
+    );
+    // A list relation is never a sort column: nothing to index whichever the direction.
+    assert_eq!(sort_cover("tags", true), None);
+    assert_eq!(sort_cover("children", true), None);
+}
+
+#[test]
+fn only_the_sort_carries_a_direction() {
+    assert!(
+        needs(&manifests())
+            .iter()
+            .filter(|n| n.desc)
+            .all(|n| n.used == Use::Sort),
+        "a filter, a login or a reference reads in index order"
+    );
 }
