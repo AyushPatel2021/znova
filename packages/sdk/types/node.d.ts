@@ -254,3 +254,11 @@ declare module "node:events" {
 declare module "node:timers" {
   export function setImmediate(callback: () => void): unknown;
 }
+
+declare module "node:perf_hooks" {
+  export const performance: { now(): number };
+}
+
+declare module "node:v8" {
+  export function getHeapStatistics(): { readonly total_allocated_bytes: number };
+}

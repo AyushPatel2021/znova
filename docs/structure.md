@@ -242,7 +242,7 @@ znova/
                                   runtime (records.ts, also `ctx.after.mail` and the `send_mail` op),
                                   mail definitions (mail.ts, the `mail/` layout in mail-files.ts) and
                                   mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
-                                  `@znova/sdk/decimal` (exact decimal arithmetic, inlined into bundles),
+                                  `@znova/sdk/decimal` (exact decimal arithmetic on text or parsed values, inlined into bundles),
                                   `@znova/sdk/testing` (model test helpers, inlined into test modules)
     client/                     ● @znova/client: shell, renderers, record store, registries, tokens
     vite-plugin/                ● compiles the merged .vue templates (patches applied by zn-build) with Vue

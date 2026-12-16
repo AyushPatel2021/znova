@@ -223,6 +223,13 @@ Order of work:
     speed, smaller logic bundles, prepared statements for fixed write statements, one date grammar, purity checks
     on a real syntax tree, job and input loading statements, redacting `Debug` on lease types, the docs pointer
     cleanup, gates for SQL built outside `zn-sql` and for secret-shaped strings, and the P3 list).
+    **SDK-3, formula evaluation speed: PR open** (branch `perf/formula-compile-once`; decisions 2.1 "Formulas
+    compiled once"): the bundle compiles each formula once into closures that keep values parsed between nodes
+    and format only the result (`@znova/sdk/decimal` gains `parseDecimal`, `formatDecimal` and the `*Parsed`
+    twins); results unchanged on every vector. 10,000 rows in Node: a product about 13.7 to 9.3 ms, a 5-line
+    sum 31.5 to 28.3 ms, a nested formula 62.4 to 26.2 ms (`packages/sdk/test/formula.bench.ts`). Checked
+    against an oracle copy of the old text library (`packages/sdk/test/fixtures/decimal-text-oracle.ts`). Not
+    measured in QuickJS yet: item 16.
 13. **Design notes the owner reads before anything is built:** D1 native column-wise decimal functions for the
     sandbox (decide after T1 shows what authors still write as `get`), still open; D2 built-in Rust features for
     heavy set-based work such as stock reservation, waiting for the Inventory app. D3 and D4 are decided (owner,
@@ -247,6 +254,12 @@ Order of work:
     `surface` module in zn-engine, the rendering in zn-server), `GET /api/v1/openapi.json` with `?module=`
     slices, its cache, single flight and build slots, the `ZN_OPENAPI_*` settings, `zn openapi` in the CLI, the
     golden documents under `spec/openapi/`, the round-trip budget and the bench.
+16. **Formula bench in QuickJS** (follow-up of SDK-3, decisions 2.1 "Formulas compiled once"): the Node numbers
+    do not cover the sandbox, where bundles run, and no bench of the gate covers formulas. Add a zn-runtime
+    `[[bench]]` (`harness = false`, iterations as its argument) that loads a built bundle with formula computes
+    (`spec/examples/sales/dist`, or a small bench module with the three formulas of `formula.bench.ts`) and per
+    iteration runs one formula compute over a fixed batch of rows through the runtime; its baseline goes into
+    `tools/bench-baselines.json` so `tools/bench.py check` (the CI perf job) gates instructions and heap blocks.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
