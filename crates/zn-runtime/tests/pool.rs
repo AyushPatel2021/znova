@@ -25,13 +25,13 @@ fn config(threads: usize) -> PoolConfig {
             ..Limits::default()
         },
         idle: Duration::from_secs(600),
-        max_per_thread: 100,
         queue: 64,
         thread_stack_bytes: 4 << 20,
         memory_budget: 64 << 30,
         queue_per_tenant: 64,
         call_deadline: Duration::from_secs(30),
         load_backoff: Duration::from_secs(30),
+        tenant_memory: 64 << 30,
     }
 }
 
@@ -188,22 +188,36 @@ fn idle_runtimes_are_evicted() {
 }
 
 #[test]
-fn a_full_thread_drops_its_least_recently_used_runtime() {
+fn a_full_budget_drops_the_least_recently_used_runtime() {
+    // Runtimes holding 25 MiB each (as measured: the engine counts array buffers) in a budget
+    // of 64 MiB: two are kept, the third evicts the least recently used.
+    let budget = 64 << 20;
     let pool = Pool::new(
         QuickJs,
         PoolConfig {
-            max_per_thread: 2,
+            memory_budget: budget,
+            tenant_memory: budget,
             ..config(1)
         },
     )
     .expect("pool");
     let keys: Vec<ModuleKey> = (1..=3).map(|t| ModuleKey::new(t, "sales")).collect();
-    pool.install("sales", "1.0.0", &version_source(1))
-        .expect("install");
+    let ballast = Source::new(
+        "logic/ballast.js",
+        "const ballast = new Uint8Array(25 << 20);\nlet calls = 0;\nexport function count() { return ballast.length > 0 ? ++calls : 0; }\n",
+    );
+    pool.install("sales", "1.0.0", &ballast).expect("install");
     for key in &keys {
         assert_eq!(json_of(&pool, key, "count"), json!(1));
     }
     assert_eq!(pool.loaded().expect("loaded"), 2);
+    let stats = pool.stats();
+    assert_eq!(
+        (stats.builds, stats.evicted_memory, stats.runtimes),
+        (3, 1, 2)
+    );
+    let held = usize::try_from(stats.runtime_bytes).expect("fits");
+    assert!(held > 50 << 20 && held <= budget, "{stats:?}");
     assert_eq!(
         json_of(&pool, &keys[2], "count"),
         json!(2),

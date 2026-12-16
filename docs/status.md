@@ -194,7 +194,7 @@ Order of work:
    runner dropped mid-read spends nothing. Follow-ups: one shared network-bucket type for the sign-in limiter, this allowance and the
    unknown-host allowance; a trusted-proxy setting, so clients behind a proxy stop sharing its buckets. SEC-3 gives the listeners a header-read timeout, a connection cap and a per-tenant in-flight cap (this absorbs the earlier listener caps item, rule 18).
 6. **Runtime, first group** (RT-1, RT-3, RT-2): RT-1 sizes the runtime cache from measured memory, not the worst
-   case limit, with eviction counters; RT-3 builds a module runtime once per module version and not twice per
+   case limit, with eviction counters (in progress, branch `perf/runtime-cache-by-memory`); RT-3 builds a module runtime once per module version and not twice per
    first call (pull request open, branch `perf/runtime-build-once`; row above); RT-2 makes the logic queue fair
    in run time, not only in queue places.
 7. **SQL-5**: a `zn check` finding for a filter, sort or rule path with no index (rule 18); the planner adds the

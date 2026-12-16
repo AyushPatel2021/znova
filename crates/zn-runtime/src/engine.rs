@@ -144,6 +144,12 @@ pub trait LogicInstance {
     /// True once a limit was hit: engine limits have known gaps, so such a runtime is never trusted
     /// again and the pool replaces it.
     fn poisoned(&self) -> bool;
+
+    /// Bytes the runtime held when last measured: as built, then after the calls that measure
+    /// (a slow or failed call, and every few calls). A field read, so the pool reads it after
+    /// every call to account the runtime against its memory budget; [`LogicInstance::memory_used`]
+    /// measures now and may walk the heap.
+    fn memory_held(&self) -> usize;
 }
 
 #[cfg(test)]

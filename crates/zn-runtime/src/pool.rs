@@ -14,9 +14,11 @@
 //! install of the version and bytecode already loaded runs no trial, and installs of one module at
 //! the same time share one trial ([`flight`]).
 //!
-//! Runtimes idle longer than [`PoolConfig::idle`] are dropped, a thread holds at most
-//! [`PoolConfig::max_per_thread`] (least recently used goes first), and a runtime that hit a limit is
-//! never reused. Each thread queues at most [`PoolConfig::queue`] calls and refuses more as busy. A panic
+//! The runtimes kept between calls are accounted by their measured memory against one budget for the
+//! whole pool, [`PoolConfig::memory_budget`], and each tenant's against its share of it,
+//! [`PoolConfig::tenant_memory`]; the least recently used idle runtimes go when a new or grown one
+//! would pass either ([`cache`]). Runtimes idle longer than [`PoolConfig::idle`] are dropped, and a
+//! runtime that hit a limit is never reused. Each thread queues at most [`PoolConfig::queue`] calls and refuses more as busy. A panic
 //! while running a call drops that thread's runtimes and fails the call; the thread lives on.
 //!
 //! Every call carries its caller's deadline (docs/decisions.md 2.1 "Pool"; audit 2.3, 3.4):
@@ -32,6 +34,7 @@
 //!
 //! [`Pool::stats`] counts each outcome (rule 20).
 
+mod cache;
 mod config;
 mod flight;
 #[cfg(test)]
@@ -53,6 +56,7 @@ use zn_fair::{Busy, Fair, Share};
 use crate::call::{Call, Output};
 use crate::engine::{Bytecode, LogicEngine, LogicInstance, Source};
 use crate::error::{LogicCode, LogicError};
+use cache::{Cache, Evicted, Reason};
 use flight::{Flights, Joined};
 
 /// How long past a call's deadline [`Pool::call`] still waits for its answer: a running call is cut
@@ -132,7 +136,7 @@ pub struct PoolStats {
     /// Calls refused `logic.unavailable` because the thread's queue was full.
     pub busy: u64,
     /// Runtimes built on the engine threads for calls, failed builds included: one per (tenant,
-    /// module version) on its thread, and again after an idle or full-thread eviction or a discard.
+    /// module version) on its thread, and again after an eviction or a discard.
     pub builds: u64,
     /// Trial loads run by installs, failed ones included: one per module version and bytecode.
     pub trials: u64,
@@ -142,6 +146,23 @@ pub struct PoolStats {
     /// Loads a caller stopped waiting for at its deadline (`logic.expired`), counted by the caller
     /// through [`Pool::load_expired`]: the wait is the caller's, the pool never sees it.
     pub loads_expired: u64,
+    /// Runtimes kept between calls now, on every thread.
+    pub runtimes: u64,
+    /// Bytes the kept runtimes held when last measured, together; at most
+    /// [`PoolConfig::memory_budget`] once the running calls' runtimes fit.
+    pub runtime_bytes: u64,
+    /// Kept runtimes dropped to keep the pool within [`PoolConfig::memory_budget`].
+    pub evicted_memory: u64,
+    /// Kept runtimes dropped to keep their tenant within [`PoolConfig::tenant_memory`].
+    pub evicted_share: u64,
+    /// Kept runtimes dropped after [`PoolConfig::idle`] unused.
+    pub evicted_idle: u64,
+    /// Kept runtimes dropped because their module was reinstalled at another version or removed.
+    pub evicted_version: u64,
+    /// Runtimes discarded after they hit a limit.
+    pub evicted_limit: u64,
+    /// Runtimes dropped when their thread recovered from a panic.
+    pub evicted_panic: u64,
 }
 
 #[derive(Default)]
@@ -175,6 +196,8 @@ struct Shared<E> {
     /// The trial loads running now.
     flights: Flights,
     counters: Counters,
+    /// The kept runtimes' memory, for every thread.
+    cache: Cache,
 }
 
 /// Engine threads and the installed modules.
@@ -200,6 +223,7 @@ impl<E: LogicEngine> Pool<E> {
             modules: RwLock::new(HashMap::new()),
             flights: Flights::default(),
             counters: Counters::default(),
+            cache: Cache::new(&config),
         });
         let mut pool = Self {
             shared,
@@ -220,7 +244,7 @@ impl<E: LogicEngine> Pool<E> {
             let handle = std::thread::Builder::new()
                 .name(format!("zn-logic-{i}"))
                 .stack_size(config.thread_stack_bytes)
-                .spawn(move || worker(&shared, &rx))
+                .spawn(move || worker(&shared, i, &rx))
                 .map_err(|e| unavailable(&format!("cannot start an engine thread: {e}")))?;
             pool.senders.push(tx);
             pool.queues.push(queue);
@@ -415,6 +439,7 @@ impl<E: LogicEngine> Pool<E> {
     pub fn stats(&self) -> PoolStats {
         let c = &self.shared.counters;
         let load = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        let kept = self.shared.cache.stats();
         PoolStats {
             queued: self
                 .queues
@@ -431,6 +456,14 @@ impl<E: LogicEngine> Pool<E> {
             trials: load(&c.trials),
             trials_shared: load(&c.trials_shared),
             loads_expired: load(&c.loads_expired),
+            runtimes: kept.runtimes,
+            runtime_bytes: kept.bytes,
+            evicted_memory: kept.memory,
+            evicted_share: kept.share,
+            evicted_idle: kept.idle,
+            evicted_version: kept.version,
+            evicted_limit: kept.limit,
+            evicted_panic: kept.panic,
         }
     }
 
@@ -462,15 +495,26 @@ struct Slot<I> {
     registered: Arc<Registered>,
     instance: I,
     last_used: Instant,
+    /// Its account in the cache.
+    id: u64,
 }
 
 type Slots<I> = HashMap<ModuleKey, Slot<I>>;
 
-fn worker<E: LogicEngine>(shared: &Shared<E>, rx: &Receiver<Job>) {
+/// How often an idle thread wakes: to drop runtimes idle too long, and runtimes another thread
+/// evicted from the cache, so their memory is freed within this.
+fn tick(idle: Duration) -> Duration {
+    (idle / 4).clamp(Duration::from_millis(5), Duration::from_secs(1))
+}
+
+fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, rx: &Receiver<Job>) {
     let mut slots: Slots<E::Instance> = HashMap::new();
-    let tick = (shared.config.idle / 4).clamp(Duration::from_millis(5), Duration::from_secs(60));
+    let tick = tick(shared.config.idle);
+    let mut swept = Instant::now();
     loop {
-        match rx.recv_timeout(tick) {
+        let job = rx.recv_timeout(tick);
+        drop_evicted(&mut slots, shared.cache.inbox(thread));
+        match job {
             Ok(Job::Call {
                 key,
                 mut call,
@@ -495,12 +539,16 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, rx: &Receiver<Job>) {
                         let own = shared.config.limits.effective_cpu(call.cpu);
                         call.cpu = Some(own.min(deadline - now));
                         bump(&counters.ran);
-                        catch_unwind(AssertUnwindSafe(|| run(shared, &mut slots, &key, &call)))
-                            .unwrap_or_else(|_| {
-                                // A runtime may be half-updated after a panic; start afresh.
-                                slots.clear();
-                                Err(unavailable("the engine thread recovered from a panic"))
-                            })
+                        catch_unwind(AssertUnwindSafe(|| {
+                            run(shared, thread, &mut slots, &key, &call)
+                        }))
+                        .unwrap_or_else(|_| {
+                            // A runtime may be half-updated after a panic; start afresh.
+                            for (key, slot) in slots.drain() {
+                                shared.cache.forget(&key, slot.id, Reason::Panic);
+                            }
+                            Err(unavailable("the engine thread recovered from a panic"))
+                        })
                     };
                     // A panicking reply is the caller's bug; it must not take the thread down.
                     let _ = catch_unwind(AssertUnwindSafe(|| reply.send(result)));
@@ -513,17 +561,37 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, rx: &Receiver<Job>) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        let idle = shared.config.idle;
-        slots.retain(|_, slot| slot.last_used.elapsed() < idle);
+        if swept.elapsed() >= tick {
+            swept = Instant::now();
+            let idle = shared.config.idle;
+            slots.retain(|key, slot| {
+                let keep = slot.last_used.elapsed() < idle;
+                if !keep {
+                    shared.cache.forget(key, slot.id, Reason::Idle);
+                }
+                keep
+            });
+        }
+    }
+}
+
+/// Drops the runtimes the cache evicted, unless the slot already holds a newer one.
+fn drop_evicted<I>(slots: &mut Slots<I>, evicted: Vec<Evicted>) {
+    for (key, id) in evicted {
+        if slots.get(&*key).is_some_and(|s| s.id == id) {
+            slots.remove(&*key);
+        }
     }
 }
 
 fn run<E: LogicEngine>(
     shared: &Shared<E>,
+    thread: usize,
     slots: &mut Slots<E::Instance>,
     key: &ModuleKey,
     call: &Call,
 ) -> Result<Output, LogicError> {
+    let cache = &shared.cache;
     let registered = shared
         .modules
         .read()
@@ -531,37 +599,47 @@ fn run<E: LogicEngine>(
         .get(&key.module)
         .cloned();
     let Some(registered) = registered else {
-        slots.remove(key);
+        if let Some(slot) = slots.remove(key) {
+            cache.forget(key, slot.id, Reason::Version);
+        }
         return Err(LogicError::new(
             LogicCode::NotFound,
             format!("module {} is not installed", key.module),
         ));
     };
-    let current = slots
-        .get(key)
-        .is_some_and(|s| Arc::ptr_eq(&s.registered, &registered) && !s.instance.poisoned());
-    if !current {
-        slots.remove(key);
-        while slots.len() >= shared.config.max_per_thread {
-            let oldest = slots
-                .iter()
-                .min_by_key(|(_, s)| s.last_used)
-                .map(|(k, _)| k.clone());
-            match oldest {
-                Some(k) => slots.remove(&k),
-                None => break,
-            };
+    let mut current = false;
+    if let Some(slot) = slots.get(key) {
+        let stale = if !Arc::ptr_eq(&slot.registered, &registered) {
+            Some(Reason::Version)
+        } else if slot.instance.poisoned() {
+            Some(Reason::Limit)
+        } else {
+            // False when another thread evicted it meanwhile: its account is gone already.
+            current = cache.take(key, slot.id);
+            None
+        };
+        if !current {
+            let id = slot.id;
+            slots.remove(key);
+            if let Some(reason) = stale {
+                cache.forget(key, id, reason);
+            }
         }
+    }
+    if !current {
         bump(&shared.counters.builds);
         let instance = shared
             .engine
             .instantiate(&registered.code, &shared.config.limits)?;
+        let (id, own) = cache.admit(thread, key, instance.memory_held());
+        drop_evicted(slots, own);
         slots.insert(
             key.clone(),
             Slot {
                 registered,
                 instance,
                 last_used: Instant::now(),
+                id,
             },
         );
     }
@@ -571,7 +649,13 @@ fn run<E: LogicEngine>(
     slot.last_used = Instant::now();
     let result = slot.instance.call(call);
     if slot.instance.poisoned() {
+        let id = slot.id;
         slots.remove(key);
+        cache.forget(key, id, Reason::Limit);
+    } else {
+        let (id, bytes) = (slot.id, slot.instance.memory_held());
+        let own = cache.release(thread, key, id, bytes);
+        drop_evicted(slots, own);
     }
     result
 }
