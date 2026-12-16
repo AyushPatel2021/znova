@@ -16,9 +16,12 @@
 //!
 //! Both clocks run on hyper's header read timer: hyper arms it whenever it starts reading a head, at
 //! the connection's start and again as soon as an answer is written, and closes the connection when it
-//! fires. [`Clock`] gives that timer the right deadline: the header read timeout on a new connection,
+//! fires. `Clock` gives that timer the right deadline: the header read timeout on a new connection,
 //! and on a kept-alive one the idle timeout until a byte arrives, then the header read timeout from
-//! that moment. A byte is seen by [`Counted`], the socket wrapper, as one relaxed atomic add per read.
+//! that moment. A byte is seen by `Counted`, the socket wrapper, as one relaxed atomic add per read.
+//! Bytes a client sent while its previous request was served were read before the wait began, so a
+//! head they leave unfinished has the idle timeout: either way a head never waits past the larger of
+//! the two.
 //!
 //! Shutdown is the one `axum::serve` had: the future given to [`Listener::serve`] ends accepting,
 //! every connection is asked to close once its request in flight is answered (an idle one closes at

@@ -372,7 +372,10 @@ fn a_tenant_above_its_share_is_refused_while_another_is_served() -> Result {
         assert!(refused.2["message"].is_string() && refused.2["fix"].is_string());
         assert!(refused.2["request"].is_string(), "the usual error answer");
         assert_eq!(beta.0, StatusCode::OK, "{:?}", beta.2);
-        assert_eq!(held?.0, StatusCode::OK);
+        // The held search was admitted: it ran (answered, or met the readers' own lock bound while
+        // the table was held), never refused for the share.
+        let held = held?;
+        assert_ne!(held.2["code"], "ZN-H441", "{:?}", held.2);
         // Counted by bound: one tenant refusal, nothing for every slot in use.
         assert_eq!((stats.busy_key, stats.busy_total), (1, 0), "{stats:?}");
         // Every slot came back; ACME is admitted again.
