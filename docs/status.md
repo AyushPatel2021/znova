@@ -171,9 +171,19 @@ Order of work:
    round trip (4 and 2 before), sign-in 7 statements (9), a due touch of a cached session the touch alone (4
    statements, 1 round trip; 8 and 5 before) keeping the cached principal; N concurrent cold requests of one
    session send one refresh; the principal and its role set are shared `Arc`s built once per read. SEC-1 stops a
-   flood of random host names from reaching the control database (a per-address limit first, evict one entry,
-   not clear the map). SEC-2 adds a short negative cache for unknown session tokens and a per-address limit on
-   401s. SEC-3 gives the listeners a header-read timeout, a connection cap and a per-tenant in-flight cap (this absorbs the earlier listener caps item, rule 18).
+   flood of random host names from reaching the control database, with SV-11 (the host cache's one lock):
+   **in review** (branch `fix/tenant-host-cache`; decisions 7.1 "Host lookups"): 64 shards of CLOCK maps (one
+   entry evicted, never the map cleared; a hit is one uncontended lock, no allocation), a per-network bucket of
+   lookups of unknown hosts before any control statement (`ZN_UNKNOWN_HOSTS_PER_MINUTE` 60, `429 ZN-H428`; a
+   found tenant gives its token back, a stale known host refreshes without one, the requests queued behind
+   a lookup, and only those, share its answer, the start warms the known hosts within
+   `ZN_TENANT_CACHE_WARM_MS`; bounds `ZN_TENANT_CACHE_KNOWN`, `ZN_TENANT_CACHE_UNKNOWN`,
+   `ZN_UNKNOWN_HOSTS_NETWORKS`), and a `host` bench in the bench gate. Next after it: call
+   `TenantCache::expire` (public, hidden from the docs until it has a caller) when a host is removed and
+   when a tenant is held or suspended, so neither waits out the TTL (invalidation, decisions 12 "Caching").
+   SEC-2 adds a short negative cache
+   for unknown session tokens and a per-address limit on 401s. SEC-3 gives the listeners a header-read timeout, a
+   connection cap and a per-tenant in-flight cap (this absorbs the earlier listener caps item, rule 18).
 6. **Runtime, first group** (RT-1, RT-3, RT-2): RT-1 sizes the runtime cache from measured memory, not the worst
    case limit, with eviction counters; RT-3 builds a module runtime once per module version and not twice per
    first call (pull request open, branch `perf/runtime-build-once`; row above); RT-2 makes the logic queue fair
@@ -216,12 +226,29 @@ Order of work:
     on a real syntax tree, job and input loading statements, redacting `Debug` on lease types, the docs pointer
     cleanup, gates for SQL built outside `zn-sql` and for secret-shaped strings, and the P3 list).
 13. **Design notes the owner reads before anything is built:** D1 native column-wise decimal functions for the
-    sandbox (decide after T1 shows what authors still write as `get`); D2 built-in Rust features for heavy
-    set-based work such as stock reservation (when the Inventory app starts); D3 the recipe for an external call
-    in the middle of a business flow (effect jobs after commit, reserve then confirm), with a worked example; D4
-    the OpenAPI document derived from the manifests (check first whether it exists). D3 and D4 are answered by the
-    owner (recommended answers), being recorded in decisions and then built; D1 is still open; D2 waits for
-    Inventory.
+    sandbox (decide after T1 shows what authors still write as `get`), still open; D2 built-in Rust features for
+    heavy set-based work such as stock reservation, waiting for the Inventory app. D3 and D4 are decided (owner,
+    2026-12-15, recommended answers; contract PR #14) and move to items 14 and 15.
+14. **D3: external calls in a business flow** (decided; decisions 2.3 "External calls in a business flow" and 4
+    "Call definitions"; codes `ZN-G870`-`G879`, `ZN-E310`-`E319` (`E310`-`E314` assigned by the contract),
+    `ZN-M140`-`M144` (`M140` assigned), `ZN-J722`-`J729` (`J722`-`J725` assigned)). Build order:
+    (1) the contract, PR #14; (2) one `Egress` in the server from `ZN_EGRESS_*` settings, with the shares wired;
+    (3) gates G1 (egress refuses a call inside an open transaction; jobs join a `zn_obs` scope first) and G3 (the
+    check_repo allowlist of crates and files that may use `zn_egress`); (4) the `zn.call` and `zn.call_as` kinds
+    (role-carrying framework kinds, `Handlers::with_role_effect`), the `zn_call` table, the `for_user` column
+    (framework migration `jobs-0003-call-user`, `Check::NullUnless`) with `Ctx::role_run_for`, the claim's role
+    check, the paged halving write-back (`Finish::Page(pages)`, the page's statement bound) and the
+    `EffectHandler::buried` hook (only `queued` units end `failed`; `sending` ones go to `zn.call_settle`, then
+    `unknown`; the effect bury in its own bounded transaction; `ZN-J724`, `ZN-J725`), with the budget
+    test for 1 and 100 units, G2, the unknown-outcome tests and `Finish::Retry(floor)` in zn-jobs; (5) the server applies
+    the `call` op with its host checks, the pinned values and the write-back guard, after C4d so the enqueue
+    rides in the action's wave; (6) `auth` once tenant secrets, bound to their origins, land.
+15. **D4: the OpenAPI document** (decided; decisions 7.1 "The OpenAPI document"; codes `ZN-H474`-`H479`). Build
+    order: (1) the prerequisites: one `Compiler::readable_fields(model, roles)` used by every channel, and read
+    and search leaving out a `ref_many` or `children` field into an unreadable model; (2) the generator (the
+    `surface` module in zn-engine, the rendering in zn-server), `GET /api/v1/openapi.json` with `?module=`
+    slices, its cache, single flight and build slots, the `ZN_OPENAPI_*` settings, `zn openapi` in the CLI, the
+    golden documents under `spec/openapi/`, the round-trip budget and the bench.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`

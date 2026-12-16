@@ -618,3 +618,37 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
         Ok(())
     })?
 }
+
+#[test]
+fn the_host_cache_series_count_hosts_and_refreshes() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let search = async |host: &str| {
+            s.call(
+                Method::POST,
+                host,
+                "/api/v1/models/demo:item/search",
+                Some(USER),
+                Some(&json!({})),
+            )
+            .await
+        };
+        assert_eq!(search(ACME).await?.0, StatusCode::OK);
+        assert_eq!(search("nobody.test").await?.0, StatusCode::NOT_FOUND);
+        let text = scrape(&s);
+        assert_eq!(sample(&text, "zn_tenants_known"), 2.0, "{text}");
+        assert_eq!(sample(&text, "zn_tenants_unknown"), 1.0, "{text}");
+        assert!(text.contains("zn_tenants_host_refreshes_total 0"), "{text}");
+        // A known host made stale is refreshed once, in place: still one known host.
+        assert!(s.state.tenants().expire(ACME));
+        assert_eq!(search(ACME).await?.0, StatusCode::OK);
+        let text = scrape(&s);
+        assert_eq!(sample(&text, "zn_tenants_known"), 2.0, "{text}");
+        assert_eq!(
+            sample(&text, "zn_tenants_host_refreshes_total"),
+            1.0,
+            "{text}"
+        );
+        Ok(())
+    })?
+}

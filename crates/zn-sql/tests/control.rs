@@ -389,3 +389,41 @@ async fn a_tenant_and_its_host_are_created_together_or_not_at_all() -> Result {
     assert_eq!(denied.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
     Ok(())
 }
+
+#[tokio::test]
+async fn the_hosts_of_active_tenants_page_by_host() -> Result {
+    let (t, m) = migrated().await?;
+    m.unlock().await?;
+    let c = Control::connect(t.owner_url()).await?;
+    let acme = c.create_tenant_with_host("Acme", "b.example").await?;
+    let beta = c.create_tenant_with_host("Beta", "a.example").await?;
+    let held = c.create_tenant_with_host("Held", "c.example").await?;
+    c.add_host("d.example", acme).await?;
+    c.add_host("e.example", held).await?;
+    Admin::connect(t.owner_url())
+        .await?
+        .script(&format!(
+            "UPDATE zn_tenant SET status = 'suspended' WHERE id = {}",
+            held.0
+        ))
+        .await?;
+    // Two at a time, each page after the last host of the one before; a suspended tenant's hosts
+    // are left out, as a lookup leaves them out.
+    let first = c.active_hosts("", 2).await?;
+    assert_eq!(
+        first,
+        [
+            ("a.example".to_owned(), beta),
+            ("b.example".to_owned(), acme)
+        ]
+    );
+    let second = c.active_hosts("b.example", 2).await?;
+    assert_eq!(second, [("d.example".to_owned(), acme)]);
+    assert_eq!(c.active_hosts("d.example", 2).await?, []);
+    // A limit of nothing still reads one.
+    assert_eq!(c.active_hosts("", 0).await?.len(), 1);
+    let app = Control::connect(t.app_url()).await?;
+    let denied = app.active_hosts("", 2).await.err();
+    assert_eq!(denied.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
+    Ok(())
+}

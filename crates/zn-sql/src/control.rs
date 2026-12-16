@@ -75,6 +75,10 @@ const ROLE_REACHES_CONTROL: &str = "SELECT EXISTS (SELECT 1 FROM pg_roles AS r, 
 const CREATE_TENANT_WITH_HOST: &str = "WITH t AS (INSERT INTO \"zn_tenant\" (\"name\") \
      VALUES ($1::text) RETURNING \"id\"), h AS (INSERT INTO \"zn_tenant_host\" (\"host\", \"tenant_id\") \
      SELECT $2::text, t.\"id\" FROM t) SELECT \"id\" FROM t";
+/// One keyset page of the hosts of active tenants, by host (the primary key's order and index).
+const ACTIVE_HOSTS_PAGE: &str = "SELECT h.\"host\", h.\"tenant_id\" FROM \"zn_tenant_host\" AS h \
+     JOIN \"zn_tenant\" AS t ON t.\"id\" = h.\"tenant_id\" \
+     WHERE h.\"host\" > $1::text AND t.\"status\" = 'active' ORDER BY h.\"host\" LIMIT $2::int8";
 
 fn stmt(sql: &str, params: Vec<Value>) -> Statement {
     Statement {
@@ -321,6 +325,31 @@ impl Control {
                 client: Mutex::new(Arc::new(client)),
             }),
         })
+    }
+
+    /// One page of the hosts of active tenants with their tenant, by host: at most `limit` (at
+    /// least one) hosts sorting after `after` (`""` for the first page). The server warms its host
+    /// cache with them at start (docs/decisions.md 7.1 "Host lookups").
+    ///
+    /// # Errors
+    /// As [`Control::tenant_ids`].
+    pub async fn active_hosts(
+        &self,
+        after: &str,
+        limit: u32,
+    ) -> Result<Vec<(String, TenantId)>, DbError> {
+        let params = vec![
+            Value::Text(after.to_owned()),
+            Value::Int(i64::from(limit.max(1))),
+        ];
+        let rows = self.read(&stmt(ACTIVE_HOSTS_PAGE, params)).await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| match <[_; 2]>::try_from(r) {
+                Ok([Some(Value::Text(host)), Some(Value::Int(id))]) => Some((host, TenantId(id))),
+                _ => None,
+            })
+            .collect())
     }
 }
 
