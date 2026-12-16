@@ -209,7 +209,7 @@ test("logic the bundle cannot keep or load fails the build with its code and pos
       ["folder", { "logic/sub/a.ts": "export function a() { return 1; }\n" }, /ZN-M038: logic\/sub is a folder/],
       ["name", { "logic/Order.ts": "export function a() { return 1; }\n" }, /ZN-M038: logic\/Order\.ts is not a snake_case \.ts file/],
       ["hidden-dynamic", { "logic/a.ts": "export function a() {\n  return import/**/(\"./b.ts\");\n}\n" }, /ZN-M038: logic\/a\.ts:2 uses import\(\) or import\.meta/],
-      ["library-name", { "logic/a.ts": 'import { addAll } from "@znova/sdk/decimal";\nexport function a() { return addAll(); }\n' }, /ZN-M038: logic\/a\.ts imports addAll from @znova\/sdk\/decimal, which exports add, compare, div/],
+      ["library-name", { "logic/a.ts": 'import { addAll } from "@znova/sdk/decimal";\nexport function a() { return addAll(); }\n' }, /ZN-M038: logic\/a\.ts imports addAll from @znova\/sdk\/decimal, which exports add, addParsed, compare, div, divParsed/],
       ["library-clash", { "logic/a.ts": 'import { add } from "@znova/sdk/decimal";\nexport function a() { return add("1", "2"); }\n', "logic/b.ts": "export function add() { return 2; }\n" }, /ZN-M040: the logic bundle does not compile: Identifier 'add' has already been declared/],
       ["library-alias", { "logic/a.ts": 'import { add as plus } from "@znova/sdk/decimal";\nexport function a() { return plus("1", "2"); }\n' }, /ZN-M038: logic\/a\.ts:1 imports "add as plus": renaming imports/],
     ];

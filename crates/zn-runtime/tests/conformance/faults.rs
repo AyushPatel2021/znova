@@ -289,7 +289,8 @@ pub fn spec_frames_map_to_sources<E: LogicEngine>(engine: &E) {
         .position(|l| l.contains("is not a decimal string"))
         .expect("the throw");
     assert_eq!(top.line as usize, thrown + 1, "{error:?}");
-    // The formula `quantity * price` (the model file) is evaluated by the bundled records runtime.
+    // The formula `quantity * price` (the model file) is evaluated by the bundled records runtime,
+    // which parses an operand's text in one place.
     let caller = error
         .stack
         .iter()
@@ -298,8 +299,8 @@ pub fn spec_frames_map_to_sources<E: LogicEngine>(engine: &E) {
     let runtime = include_str!("../../../../packages/sdk/src/records.ts");
     let call_line = runtime
         .lines()
-        // The one line of the evaluator that calls the library's mul, whatever its arguments.
-        .position(|l| l.contains("dec.mul("))
+        // The one line of the evaluator that calls the library's parser, whatever its arguments.
+        .position(|l| l.contains("dec.parseDecimal("))
         .expect("the call");
     assert_eq!(caller.line as usize, call_line + 1, "{error:?}");
 }

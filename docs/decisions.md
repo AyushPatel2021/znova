@@ -216,6 +216,50 @@ As built in `zn-runtime` (2026-11-21):
   batch JavaScript over 10k rows of floats takes about 1 ms. The cost is exact decimal string arithmetic
   (BigInt) in QuickJS and the per-record objects; formulas rendered to SQL (section 11) leave the
   sandbox. Not a CI gate yet (section 11).
+- Formulas compiled once (2026-12-16, SDK-3). The bundle's formula evaluator (`records.ts`) walked the
+  AST for every record and passed text between nodes, so every intermediate was formatted and parsed
+  again (an exact product of 40 digits: `toString`, pad, slice, regex, `BigInt` of the text, per node
+  per record). Now `compileFormula` turns a formula into one closure per node, once (kept per formula
+  AST and decimal library in a `WeakMap`, like the record class per shape, so single-record writes do
+  not pay it per call; a batch without rows compiles nothing), with paths split and literals parsed at
+  compile time. Values between nodes stay `Parsed` (`{ units: bigint, scale }`) and only the result is
+  formatted; `@znova/sdk/decimal` gained `parseDecimal`, `formatDecimal` and `addParsed`, `subParsed`,
+  `mulParsed`, `divParsed`, `roundParsed`, `sumParsed` (the same arithmetic, which the text functions
+  now call: one implementation, as exact and unbounded, the same scale and mode checks). Behaviour is
+  unchanged to the digit: a field's or literal's text stays unparsed until an operation takes it, so
+  a null operand still ends an operation before the other's text is checked, a zero divisor is still
+  any zero (text by the same pattern, a parsed value by `units === 0n`), and a field or literal alone
+  is its text as read. Only which error is reported first can differ, in three cases, none reachable
+  by a formula that passed authoring and `zn check`: (1) a `sum` now parses each item's term as it
+  reads it, where the text evaluator collected every term and parsed them at the end, so a malformed
+  term ahead of an item whose field holds a JS number reported the number's error; (2) an exact `mul`
+  took its scale from the decimals of the two texts and checked it before parsing, so a malformed
+  operand writing more than 16383 decimals (or a literal that is not text) reported the scale, where
+  now the operand is reported; (3) a node with two faults at once, a bad cut (scale or mode) and a
+  malformed operand, reported the cut, where now the operand is reported. They cannot happen because
+  every operand is canonical text before it runs: a field's value comes from the batch, where decimals
+  are canonical strings and ints `BigInt` (never a JS number, "Values in logic" below), and a literal
+  is a string the SDK checks when the formula is written and `zn check` refuses unless canonical and at
+  most 40 digits (ZN-S313); a cut's scale and mode are checked by the SDK (`checkScale`,
+  `checkMode`) and by `zn check` (ZN-E272, ZN-E273), and an exact `mul` past scale 255 has no known
+  scale (ZN-E270). Proven by every vector of `spec/vectors/formula.json` through the compiled closure,
+  row after row and as batches, and by 300 random trees over 1,800 records (digit strings up to 210
+  digits, zeros in every form the old zero pattern accepts, malformed text) against the evaluator
+  before compiling, line for line, over the text library as it was
+  (`packages/sdk/test/fixtures/decimal-text-oracle.ts`, a test-only copy that `src/` never imports,
+  so the oracle shares no code with what it checks): every result equal, and every refusal the same
+  error class and message (`packages/sdk/test/formula-compiled.test.ts`). Measured in Node 26.13.1
+  with `packages/sdk/test/formula.bench.ts` (10,000 rows through `records.formula`; 20 warm-up batches,
+  then the median and fastest of 30, then V8 `total_allocated_bytes` around one batch after a full
+  collection; run under `node --expose-gc` against this checkout and against a worktree of the base
+  commit, interleaved over six runs, load average 1 to 3; the fastest of 30 is quoted):
+  `round(quantity x price, 2)` 13.4-14.0 to 9.1-9.6 ms, a sum over 5 lines each 30.7-32.6 to
+  27.4-29.3 ms (the 50,000 line records dominate it), a nested formula of six operations 60.9-63.6 to
+  25.7-27.1 ms; bytes allocated per batch 8.4-8.8 to 7.5-8.1 MiB, 28.7-29.0 to 25.7 MiB and 32.5-33.9
+  to 20.9-22.2 MiB. The text functions did not move (within noise). No bench in
+  `tools/bench-baselines.json` covers this path (they are zn-obs and zn-server benches), so no
+  baseline changes; the gated number for QuickJS, where bundles run, is a zn-runtime bench over a
+  built formula bundle (`docs/status.md`, Next).
 
 Values in logic (contract, 2026-11-22). One table for every call that builds a batch or reads a result
 (computes, function defaults, logic constraints, actions); `zn_engine::encoding` and
@@ -238,10 +282,12 @@ Values in logic (contract, 2026-11-22). One table for every call that builds a b
   logic writes a larger value into it. Strings are the form the API and `zn-sql` already use
   (section 3), unbounded, and checked on return. Logic computes exactly with `@znova/sdk/decimal`
   (exact `add` and `sub`; `mul`, `div` and `round` to a scale with a rounding mode; `compare`, `isDecimal`;
-  `BigInt` counts of 10^-scale units inside; modes `half_up` (default), `half_even`, `down`, `up`,
-  `floor`, `ceiling`; a scale up to 16383, Postgres' limit, for logic's own arithmetic; a formula
-  compute's scale is at most 255, section 4 "Module authoring"), which `zn-build` inlines into the bundle
-  (section 2.2). `int` and ids are `BigInt` because `int8` ids above 2^53 lose precision as numbers.
+  `BigInt` counts of 10^-scale units inside, also offered as `Parsed` values with `parseDecimal`,
+  `formatDecimal` and the `*Parsed` twins, so a chain parses once and formats once; modes `half_up`
+  (default), `half_even`, `down`, `up`, `floor`, `ceiling`; a scale up to 16383, Postgres' limit,
+  for logic's own arithmetic; a formula compute's scale is at most 255, section 4 "Module
+  authoring"), which `zn-build` inlines into the bundle (section 2.2). `int` and ids are `BigInt`
+  because `int8` ids above 2^53 lose precision as numbers.
 - **Returned values are checked like an API write** (the same validators as the record API): a decimal
   with more fraction digits than the field's scale, a string over its `max`, an unknown enum key or a
   malformed decimal is `logic.contract`; the host never rounds, except datetimes to the microsecond.
