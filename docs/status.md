@@ -157,6 +157,8 @@ Order of work:
    after #9 against the cold run after #7: `perf` 357 s to 293 s; `rust` 481 s to 524 s, no gain: its time is a
    114 s step that frees runner disk plus a 315 s test step. Follow-up (CI-7): measure whether the disk step is
    still needed and what the test step rebuilds.
+   The rust job's Postgres comes from a step with two registries (Google's Docker Hub mirror, then Docker Hub)
+   since Docker Hub refused GitHub's runners on 2026-12-16 (branch `ci/postgres-two-registries`).
 5. **Server, first group** (SV-1, SV-2, SV-3, SEC-1, SEC-2, SEC-3):
    SV-1 removes the per-record and per-field loops on the write path (one statement per model and field, one scope
    check per model) with 100-record and 100-child write cases in the round-trip test. **Merged** (#10,
@@ -241,6 +243,25 @@ Order of work:
     sum 31.5 to 28.3 ms, a nested formula 62.4 to 26.2 ms (`packages/sdk/test/formula.bench.ts`). Checked
     against an oracle copy of the old text library (`packages/sdk/test/fixtures/decimal-text-oracle.ts`). Not
     measured in QuickJS yet: item 16.
+    **Glue guard (found in the #20 review): PR open** (branch `fix/sdk-glue-guard`; decisions 4 "The glue's names
+    are the bundle's own"): module files may name nothing starting with `__zn` (`ZN-M135`, the syntax-tree walk of
+    `shadow-parse.ts`), and the glue's `__znS` is frozen all the way down as it is made (`records.ts` `frozen`,
+    with `Object.freeze` captured before module code runs); bundles rebuilt. The same PR takes the #17 review's
+    build cache nits: the stamp folder is tagged whenever its `CACHEDIR.TAG` is missing (`wx`), both cache
+    folders are looked at again after `mkdir`, stamps are opened with `O_NOFOLLOW | O_NONBLOCK` and checked on
+    the open file (pruning too, so a FIFO never blocks a build), and a missing `spec/` is a clear error.
+    Review rev23 taken (decisions 4 "Module code cannot replace what the bundle's libraries call"): module files
+    may not bind a global of the logic runtime, or assign one by name (`ZN-M136`, the list in
+    `packages/sdk/src/runtime-globals.json`, held equal to `zn_runtime::GLOBALS` by a zn-runtime test);
+    `records.ts` and `decimal.ts` call only built-ins captured when they load (a module patching
+    `WeakMap.prototype.get` or `Object.hasOwn` changes no formula result); the glue's data is JSON text parsed by
+    `frozenJson`; the cache tag is read like a stamp, only its signature, and a bad tag prunes nothing with one
+    warning; temporary stamps are created with `wx`. Review rev23c taken: the record classes walk shapes by
+    index (array destructuring called the realm's iterator, which could rename a field of a cached row class),
+    descriptors have no prototype, and the error constructors, `String`, `Number` and `Proxy` are captured too;
+    a module patching the array iterator changes no formula result. Follow-up (Next item 18, P1): freeze the
+    realm's built-ins in zn-runtime before module code is evaluated, which closes what the captures leave open
+    (values and index setters placed on `Object.prototype` or `Array.prototype`).
 13. **Design notes the owner reads before anything is built:** D1 native column-wise decimal functions for the
     sandbox (decide after T1 shows what authors still write as `get`), still open; D2 built-in Rust features for
     heavy set-based work such as stock reservation, waiting for the Inventory app. D3 and D4 are decided (owner,
@@ -291,6 +312,14 @@ Order of work:
       request lock wait).
     - Listeners: SEC-3 (header-read timeout, connection caps, per-tenant in-flight share), in progress on the
       branch `fix/listener-limits` (item 5).
+18. **P1: freeze the logic realm's intrinsics** (#23, reviews rev23 and rev23c; decisions 4 "Module code cannot
+    replace what the bundle's libraries call"). Until zn-runtime freezes the realm's built-ins (the prototypes
+    of `Object`, `Array`, `Function`, the iterators, the error and collection constructors, every global) after
+    the SDK libraries load and before a bundle's module code is evaluated, as the build sandbox's `sealGlobals`
+    does, a module can forge its own formula results: a value on `Object.prototype` answers a read of a column
+    the batch's `cols` or `valid` leaves out, and an `Array.prototype` index setter runs for every push and
+    `values[i] =` of a result column (rev23c made a total `999.00`). The lead builds it as its own PR; then the
+    SDK's captures become a second line, and a test patches each residue above and expects the formula unchanged.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
