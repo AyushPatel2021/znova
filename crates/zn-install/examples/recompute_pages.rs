@@ -269,16 +269,7 @@ async fn run(server: &Server, page: PageRows, mode: &str, writers: u64) -> Resul
     guard.await?;
     let outcome = outcome?;
     let recomputed: u64 = outcome.tenants.iter().map(|t| t.recomputed).sum();
-    let paging = outcome
-        .tenants
-        .iter()
-        .map(|t| t.paging)
-        .fold(Paging::default(), |all, t| Paging {
-            pages: all.pages + t.pages,
-            longest_page: all.longest_page.max(t.longest_page),
-            longest_compute: all.longest_compute.max(t.longest_compute),
-            lock_retries: all.lock_retries + t.lock_retries,
-        });
+    let paging = all_pages(&outcome);
     edits.waits.sort();
     let pick = |q: usize| {
         edits
@@ -288,7 +279,7 @@ async fn run(server: &Server, page: PageRows, mode: &str, writers: u64) -> Resul
     };
     println!(
         "page={} mode={mode} rows={rows} wall_ms={} recomputed={recomputed} pages={} \
-         longest_page_ms={} longest_compute_ms={} lock_retries={} \
+         longest_page_ms={} longest_compute_ms={} lock_retries={} halvings={} second_tries={} \
          peak_rss_kib={} edits={} edit_p50_us={} edit_p99_us={} edit_max_us={} \
          edit_lock_timeouts={} edit_errors={}",
         page.get(),
@@ -297,6 +288,8 @@ async fn run(server: &Server, page: PageRows, mode: &str, writers: u64) -> Resul
         paging.longest_page.as_millis(),
         paging.longest_compute.as_millis(),
         paging.lock_retries,
+        paging.halvings,
+        paging.second_tries,
         status_kib("/proc/self/status", "VmHWM:"),
         edits.waits.len(),
         pick(50),
@@ -349,4 +342,20 @@ async fn main() -> Result {
                 .into(),
         ),
     }
+}
+
+/// Every tenant's recompute pages together: the counts added up, the longest kept.
+fn all_pages(outcome: &zn_install::Outcome) -> Paging {
+    outcome
+        .tenants
+        .iter()
+        .map(|t| t.paging)
+        .fold(Paging::default(), |all, t| Paging {
+            pages: all.pages + t.pages,
+            longest_page: all.longest_page.max(t.longest_page),
+            longest_compute: all.longest_compute.max(t.longest_compute),
+            lock_retries: all.lock_retries + t.lock_retries,
+            halvings: all.halvings + t.halvings,
+            second_tries: all.second_tries + t.second_tries,
+        })
 }

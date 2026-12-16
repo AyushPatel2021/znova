@@ -15,8 +15,10 @@
 //!    [`Options::demo`]; [`shipped`]), recomputes of stored computes whose logic or definition changed
 //!    (through [`zn_logic::Plan`] and the [`zn_logic::Runtime`] holder), and the tenant's `zn_module`
 //!    records ([`tenant`]). Each of these transactions is tried again after a lost deadlock or a busy
-//!    lock. A tenant whose shipped data fails (`ZN-M089`, `ZN-M090`) is held ([`hold`]) and the run
-//!    carries on with the others; a later run that moves it to the target releases it. A tenant whose
+//!    lock. A recompute page whose compute call runs past the logic deadline is tried again at half
+//!    its rows ([`recompute`]). A tenant whose shipped data fails (`ZN-M089`, `ZN-M090`), or whose
+//!    recompute page of one row still runs past that deadline (`ZN-M130`), is held ([`hold`]) and the
+//!    run carries on with the others; a later run that moves it to the target releases it. A tenant whose
 //!    last finished target has the run's key is skipped: found for every tenant in one statement, so
 //!    a start with nothing to do costs one statement, not one walk per tenant ([`sync`]).
 //!
@@ -55,7 +57,7 @@ use zn_sql::query::TenantId;
 pub use apply::{Retry, plan_sha256};
 pub use error::InstallError;
 pub use hold::{Hold, held};
-pub use pages::{PageLock, PageRows};
+pub use pages::{ComputeDeadline, PageLock, PageRows};
 pub use recompute::Paging;
 pub use release::State;
 pub use schema::framework_migrations;
@@ -89,6 +91,11 @@ pub struct Options {
     /// page keeps the patience it had with the install pool's 5 s lock wait
     /// (docs/decisions.md section 5 "Recompute pages").
     pub page_lock: PageLock,
+    /// How long one recompute page's compute call may run ([`ComputeDeadline`]:
+    /// `ZN_INSTALL_COMPUTE_MS`, `zn migrate --compute-ms`); a page past it is halved and tried
+    /// again, a page of one row past it holds its tenant (docs/decisions.md section 5 "Recompute
+    /// pages").
+    pub compute: ComputeDeadline,
     /// For tests only, not a tuning knob: the most rows one statement of a recompute page's write
     /// sends; `None` (the default, and the only value outside tests) sends as many as the
     /// protocol's bind parameters allow, which is also the ceiling of a smaller value. It lets the
@@ -114,6 +121,7 @@ impl Default for Options {
             downgrade: false,
             page_rows: PageRows::DEFAULT,
             page_lock: PageLock::DEFAULT,
+            compute: ComputeDeadline::DEFAULT,
             page_write_rows: None,
             retry: Retry::DEFAULT,
             demo: false,
@@ -142,7 +150,8 @@ pub struct Outcome {
     /// against the installed schema.
     pub older: bool,
     pub tenants: Vec<TenantReport>,
-    /// The tenants this run held: their shipped data failed, so they stay where they were.
+    /// The tenants this run held: their shipped data failed, or one of their rows alone ran a
+    /// compute past the logic deadline, so they stay where they were.
     pub held: Vec<Hold>,
     /// Every hold among the run's tenants when it ended, in their order: the ones it held and the
     /// ones still held from before, so a caller need not read them again (a tenant already up to
@@ -217,7 +226,8 @@ impl Executor {
             shipped: &raw,
             key: &key,
         };
-        let result = self.locked(&m, &input, tenants, options).await;
+        // Boxed: the schema and data steps' future is large; a caller's future stays small.
+        let result = Box::pin(self.locked(&m, &input, tenants, options)).await;
         // Ending the connection releases the lock as well; unlocking first lets a waiter go sooner.
         let unlocked = m.unlock().await;
         let outcome = result?;
@@ -279,7 +289,8 @@ impl Executor {
             }
         } else {
             let plan = Plan::new(&registry);
-            let runtime = Arc::new(runtime(&registry, input.bundles).await?);
+            let compute = options.compute.get();
+            let runtime = Arc::new(runtime(&registry, input.bundles, compute).await?);
             let context = tenant::Context {
                 db: &self.db,
                 registry: &registry,
@@ -290,6 +301,7 @@ impl Executor {
                 demo: options.demo,
                 rows: options.page_rows.get(),
                 page_lock: options.page_lock.get(),
+                compute,
                 write_rows: options.page_write_rows,
                 retry: options.retry,
             };
@@ -355,7 +367,8 @@ impl Executor {
     ) -> Result<(), InstallError> {
         for &tenant in todo {
             // Boxed: the data steps' future is large, and the executor's future stays small.
-            match Box::pin(tenant::sync(context, tenant)).await {
+            let mut paging = recompute::Paging::default();
+            match Box::pin(tenant::sync(context, tenant, &mut paging)).await {
                 Ok(report) => {
                     let p = report.paging;
                     tracing::info!(
@@ -365,6 +378,8 @@ impl Executor {
                         longest_page_ms = p.longest_page.as_millis(),
                         longest_compute_ms = p.longest_compute.as_millis(),
                         lock_retries = p.lock_retries,
+                        halvings = p.halvings,
+                        second_tries = p.second_tries,
                         "tenant data steps done"
                     );
                     if hold::release(&self.db, tenant).await? {
@@ -374,7 +389,18 @@ impl Executor {
                     moved.reports.push(report);
                 }
                 Err(e) if hold::holds(&e) => {
-                    tracing::error!(tenant = tenant.0, error = %e, "tenant held");
+                    // What its pages did up to the hold (rule 20): the operator sees how far it got.
+                    tracing::error!(
+                        tenant = tenant.0,
+                        error = %e,
+                        pages = paging.pages,
+                        longest_page_ms = paging.longest_page.as_millis(),
+                        longest_compute_ms = paging.longest_compute.as_millis(),
+                        lock_retries = paging.lock_retries,
+                        halvings = paging.halvings,
+                        second_tries = paging.second_tries,
+                        "tenant held"
+                    );
                     let h = hold::hold(&self.db, tenant, &e).await?;
                     before.insert(tenant, h.clone());
                     moved.held.push(h);
@@ -467,27 +493,34 @@ struct Moved {
 async fn runtime(
     registry: &Registry,
     bundles: &HashMap<String, String>,
+    compute: std::time::Duration,
 ) -> Result<Runtime, InstallError> {
     if bundles.is_empty() {
         return Ok(Runtime::empty());
     }
     let (registry, bundles) = (registry.clone(), bundles.clone());
-    let built =
-        tokio::task::spawn_blocking(move || Runtime::new(install_pool(), &registry, &bundles))
-            .await
-            .map_err(|e| InstallError::Record(format!("compiling the logic bundles: {e}")))?;
+    let built = tokio::task::spawn_blocking(move || {
+        Runtime::new(install_pool(compute), &registry, &bundles)
+    })
+    .await
+    .map_err(|e| InstallError::Record(format!("compiling the logic bundles: {e}")))?;
     Ok(built?)
 }
 
 /// The engine pool of the data steps: one thread, since they move one tenant at a time and make one
 /// compute call at a time (the server's pool has one per core), and runtimes for at most two
 /// tenants, the one being moved and the one before (the least recently used goes first), within a
-/// budget of exactly that. Its limits per call are the server's defaults.
-fn install_pool() -> PoolConfig {
+/// budget of exactly that. Its limits per call are the server's defaults; each compute call asks
+/// for `compute` ([`ComputeDeadline`]), and an answer is awaited at least that long plus the
+/// engine's grace, so a long deadline is never cut short by the wait.
+fn install_pool(compute: std::time::Duration) -> PoolConfig {
     let one = PoolConfig::for_cores(1);
     PoolConfig {
         max_per_thread: 2,
         memory_budget: 2 * one.limits.memory_bytes,
+        call_deadline: one
+            .call_deadline
+            .max(compute.saturating_add(zn_runtime::ANSWER_GRACE)),
         ..one
     }
 }
@@ -524,7 +557,7 @@ mod tests {
 
     #[test]
     fn the_install_pool_is_one_thread_keeping_two_runtimes_within_their_memory() {
-        let pool = install_pool();
+        let pool = install_pool(ComputeDeadline::DEFAULT.get());
         let one = PoolConfig::for_cores(1);
         assert_eq!(pool.threads, 1);
         assert_eq!(pool.max_per_thread, 2);
@@ -534,5 +567,13 @@ mod tests {
             pool.threads * pool.max_per_thread * pool.limits.memory_bytes <= pool.memory_budget,
             "the pool's own rule: every runtime fits in the budget"
         );
+        assert_eq!(pool.call_deadline, one.call_deadline, "10 s covers 1 s");
+        let longest = install_pool(std::time::Duration::from_millis(ComputeDeadline::MAX_MS));
+        assert_eq!(
+            longest.call_deadline,
+            std::time::Duration::from_millis(ComputeDeadline::MAX_MS) + zn_runtime::ANSWER_GRACE,
+            "the answer is awaited past the longest deadline"
+        );
+        assert!(longest.validate().is_ok(), "a valid pool");
     }
 }
