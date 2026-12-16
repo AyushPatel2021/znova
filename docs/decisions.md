@@ -3078,7 +3078,8 @@ only wake a worker sooner.
       of a row a page holds therefore waits at most the page lock wait plus that page's compute
       and write, inside the writers' 2 s while those stay under about 1.5 s (a 2,000-row page
       computed and wrote in a quarter of a second here, see Measured). Large pages weaken this: at
-      10,000 rows a page measured 1.10 s and once 1.5 s, so an edit there can still answer `409`. Postgres bounds each lock wait on
+      10,000 rows a page measured 1.10 s and once 1.5 s, so an edit there can still answer `409`
+      (until the page budget below halves such pages, after the first one). Postgres bounds each lock wait on
       its own, so a page that meets several held rows in turn keeps its earlier rows through each
       of those waits: the bound is per held row the page meets, and a page lock wait of 1 ms makes
       a page give up at the first one. This is the new fair-share concern
@@ -3266,7 +3267,14 @@ only wake a worker sooner.
       while the next tenant starts again at 8; pages at the budget keep 8. Unit tests: the
       decision (`recompute::pace`: within, at, past, halved from the rows held, one row stays, at
       most log2 halvings from any size), the counter clock, and each setting at both limits and one
-      past each (zn-install, zn-server config, `zn migrate`). Round trips (rule 17): unchanged; the
+      past each (zn-install, zn-server config, `zn migrate`). Measured
+      (`crates/zn-install/examples/recompute_pages.rs`, debug build, 200,000 rows at 10,000 per page,
+      every row changed, two editors, two rounds on the shared 2-core VM): with the budget out of
+      the way (60,000 ms) 20 pages, longest 635 to 650 ms, editors' p99 508 to 510 ms and slowest
+      edit 612 to 627 ms, wall 11.3 s; at the default 500 ms 1 to 2 pages overran and the rest ran
+      at 5,000 or 2,500 rows (39 to 50 pages), longest 543 to 581 ms (the page that overran),
+      editors' p99 204 to 211 ms and slowest edit 505 ms, wall 12.6 to 13.2 s; no lock timeout and
+      every row recomputed in all four. Round trips (rule 17): unchanged; the
       budget reads the clock twice per page and sends nothing. Section 12: SQL transactions (one
       per page, committed whole, its size now follows how long it holds its rows), rate limiting
       in its fair-share sense (the window in which install work holds rows the tenant's users edit
