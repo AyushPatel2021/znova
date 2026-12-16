@@ -181,7 +181,13 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 ## Gates
 
 Enforced now:
-- `tools/guard.sh` (pre-commit, commit-msg, CI): rules 1, 3 (file types), no embedded repositories.
+- `tools/guard.sh` (pre-commit, commit-msg, CI): rules 1, 3 (file types), no embedded repositories, and rule 11
+  (secret-shaped strings in the staged files and in commit messages: a PEM private key block, a GitHub token
+  `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_` or `github_pat_`, an AWS key id `AKIA` or `ASIA`, a Slack token `xoxb-`
+  and kin, a URL with an inline password unless the password is a placeholder (`p`, `pw`, `pass`, `secret`,
+  `x...`, `*...`, `{...}`, `$VAR`, `%s`) or the host is reserved (`example`, `example.com`, `.net`, `.org`,
+  `*.example`, `*.test`, `*.invalid`, the documentation address ranges); reported as file and line only, never
+  the text; the self-test builds every trigger at run time).
 - `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
   SHAs, image digests, no npx), and docs sync (error codes registered, dependencies registered, crates and
   packages in `docs/structure.md`, `docs/status.md` touched when files are added or removed), and rule 13
@@ -207,7 +213,15 @@ Enforced now:
   `Semaphore as` in a crate's `src/` goes through `zn-fair` or is listed in `SEMAPHORE_ALLOWED` with
   its reason; today only zn-sql's `db/lane.rs` until it moves onto `zn-fair`; rule 18), and private
   paths (routine RO6: no tracked text file names a path into the private notes folder, `check_private_paths`;
-  a JSON pointer such as `/values/notes/0` is fine).
+  a JSON pointer such as `/values/notes/0` is fine), and rule 7 (`check_sql_text`: outside `crates/zn-sql` and
+  test code (tests/, benches/ and examples/ of a member, an inline `#[cfg(test)] mod` or a file of one), no Rust
+  string literal (plain, raw, byte or C, and the pieces of one `concat!` joined) reads as a SQL statement: a
+  leading keyword with that statement's shape (`SELECT .. FROM`, `INSERT INTO`, `UPDATE x SET`, `DELETE FROM`,
+  `CREATE`, `ALTER` or `DROP` of an object, `GRANT .. ON|TO`, `SET x TO|=`, `BEGIN`, `COMMIT`, `DO $`, a `$1`
+  placeholder and the rest of `SQL_SHAPES`), in any case, but a match not in upper case also needs a mark of code
+  (`$1`, `;`, `=`, `::`, `*` or a snake_case name), so a message such as "select one from the list" passes; and no
+  member but zn-sql names a Postgres driver or client crate (`*postgres*`, sqlx, diesel, sea-orm, pq-sys,
+  libpq) in any dependency table, dev and build and per target included).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
   never workflow-level `paths:`, so the five required checks always report. `rust`, `perf` and `cargo-deny`

@@ -923,7 +923,9 @@ SQL_SHAPES = (
     rf"LOCK\s+(?:TABLE\s+)?{SQL_ID}\s+IN\b",
     r"DO\s+(?:\$|\{)",
     r"EXPLAIN\s+(?:\(|ANALYZE\b|SELECT\b|INSERT\b|UPDATE\b|DELETE\b)",
-    rf"(?:{SQL_KEYWORDS})\b.*?\$\d",
+    # A `$1` placeholder where SQL puts one (`= $1`, `($1`, `IN $1`, `$1::int8`), not a sum of money ("to $5").
+    rf"(?:{SQL_KEYWORDS})\b.*?(?:(?:[=(,<>]|\b(?:IN|LIMIT|OFFSET|ANY|ALL|VALUES|THEN|ELSE|AND|OR|NOT|IS|LIKE|BY))\s*\$\d"
+    r"|\$\d+::)",
 )
 SQL_LEAD = r"^\s*(?:--[^\n]*(?:\n|$)\s*|/\*.*?\*/\s*|\(\s*|\{[^{}]*\}\s*)*"
 SQL_UPPER = re.compile(SQL_LEAD + "(?:" + "|".join(SQL_SHAPES) + ")", re.S)
@@ -1092,7 +1094,8 @@ fn b() { let m = ["select one from the list", "grant {role} create on {} in its 
     "insert returned no id", "drop null from the list and add [path, \"=\", null] in an or", "delete an order",
     "set pii: true if it can hold personal data", "with an offset", "show more", "release it once the run has ended",
     "grant rights to a role of this module", "SET NULL clears only the reference column", "do not load",
-    "update rows", "Lock waits ended by lock_timeout (55P03).", "select 2 items", "COMMIT the change later"]; }
+    "update rows", "Lock waits ended by lock_timeout (55P03).", "select 2 items", "COMMIT the change later",
+    "set the price to $5 for each order", "DELETE costs $1 per record"]; }
 fn c() { let q = '"'; let s = "a \" SELECT 1 FROM t"; }
 #[cfg(test)]
 mod probe;
