@@ -104,7 +104,8 @@ impl LogicEngine for QuickJs {
     fn instantiate(&self, code: &Bytecode, limits: &Limits) -> Result<Instance, LogicError> {
         code.check_engine(Self::NAME)?;
         limits.validate()?;
-        let runtime = Runtime::new().map_err(|e| load_failed(&e))?;
+        // No limit is set yet: a failure here is the host's memory, not the module's.
+        let runtime = Runtime::new().map_err(|e| host_failed(&e))?;
         runtime.set_memory_limit(limits.memory_bytes);
         runtime.set_max_stack_size(limits.stack_bytes);
         let guard = Rc::new(Guard::default());
@@ -287,6 +288,19 @@ fn run(
 fn load_failed(e: &rquickjs::Error) -> LogicError {
     if matches!(e, rquickjs::Error::Allocation) {
         LogicError::new(LogicCode::Memory, "the engine could not allocate a runtime")
+    } else {
+        LogicError::new(LogicCode::Load, e.to_string())
+    }
+}
+
+/// A runtime the host could not allocate before any limit applied: host state, never the module's,
+/// so `logic.unavailable` (a caller may retry), not `logic.memory`.
+fn host_failed(e: &rquickjs::Error) -> LogicError {
+    if matches!(e, rquickjs::Error::Allocation) {
+        LogicError::new(
+            LogicCode::Unavailable,
+            "the host could not allocate a runtime",
+        )
     } else {
         LogicError::new(LogicCode::Load, e.to_string())
     }

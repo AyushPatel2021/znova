@@ -1,6 +1,8 @@
-//! `zn tenant create <name> --host <host> --admin <login>`: a tenant with its first administrator, and
+//! `zn tenant create <name> --host <host> --admin <login>`: a tenant with its first administrator,
 //! `zn tenant token <host> --admin <login>`: a new sign-in token for an administrator whose token was
-//! lost (`docs/decisions.md` section 7.1, "First user of a tenant").
+//! lost (`docs/decisions.md` section 7.1, "First user of a tenant"), and `zn tenant release <host>
+//! --reason <text>`: an operator's audited release of the tenant's install hold ([`release`];
+//! decisions 5 "Releasing a hold").
 //!
 //! 1. Everything that can be checked before writing is: the host is a host, a module declares the
 //!    principal, the role exists and may create companies and users, the company gets every
@@ -20,6 +22,7 @@
 //! [`bootstrap`] does the database work; this file holds the arguments, the checks and the report.
 
 pub mod bootstrap;
+pub mod release;
 
 use std::fmt;
 use std::io::Write;
@@ -47,6 +50,7 @@ const TOKEN_OPTS: &[Opt] = &[
     Opt::value("role"),
     Opt::switch("reset-password"),
 ];
+const RELEASE_OPTS: &[Opt] = &[Opt::value("reason")];
 
 /// How long the printed token stays valid when unused. Once used it lasts like any session.
 pub const TOKEN_LIFETIME: Duration = Duration::from_hours(1);
@@ -121,11 +125,18 @@ pub async fn run(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, CliE
             write_created(io.out, &request.host, &request.admin, &created)?;
             Ok(0)
         }
+        Some((c, rest)) if c == "release" => {
+            let request = parse_release(rest)?;
+            let released = release::release(env, &request).await?;
+            release::write_released(io.out, &request.host, &released)?;
+            Ok(0)
+        }
         Some((other, _)) => Err(CliError::Usage(format!(
-            "zn tenant {other:?}: expected create or token"
+            "zn tenant {other:?}: expected create, token or release"
         ))),
         None => Err(CliError::Usage(
-            "zn tenant needs a subcommand: create or token; see zn tenant --help".to_owned(),
+            "zn tenant needs a subcommand: create, token or release; see zn tenant --help"
+                .to_owned(),
         )),
     }
 }
@@ -384,6 +395,31 @@ pub fn write_created(
         "  then type {{\"password\": <the new password, quoted>}} and Ctrl-D"
     )?;
     Ok(())
+}
+
+/// What `zn tenant release` is asked to release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseRequest {
+    pub host: String,
+    /// `--reason`: why the operator releases the hold, kept in the audit record.
+    pub reason: String,
+}
+
+/// The arguments of `zn tenant release`.
+///
+/// # Errors
+/// `ZN-C701` without the host or `--reason`; `ZN-C707` for a host that is not one.
+pub fn parse_release(rest: &[String]) -> Result<ReleaseRequest, CliError> {
+    let a = args::parse(rest, RELEASE_OPTS, "tenant release")?;
+    a.at_most(1, "tenant release")?;
+    let given = a
+        .positional
+        .first()
+        .ok_or_else(|| CliError::Usage("zn tenant release needs the tenant's host".to_owned()))?;
+    Ok(ReleaseRequest {
+        host: host(given)?,
+        reason: a.required("reason", "tenant release")?.to_owned(),
+    })
 }
 
 #[cfg(test)]

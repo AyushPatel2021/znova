@@ -320,3 +320,13 @@ fn loading_has_its_own_deadline_and_calls_keep_theirs() {
         .map(|e| e.code);
     assert_eq!(err, Some(LogicCode::Timeout));
 }
+
+#[test]
+fn a_runtime_the_host_cannot_allocate_is_unavailable_not_logic_memory() {
+    // Before any limit applies, an allocation failure is the host's state: a caller may retry.
+    let host = super::host_failed(&rquickjs::Error::Allocation);
+    assert_eq!(host.code, LogicCode::Unavailable);
+    // Under the runtime's own limit it stays the module's `logic.memory`.
+    let limited = super::load_failed(&rquickjs::Error::Allocation);
+    assert_eq!(limited.code, LogicCode::Memory);
+}

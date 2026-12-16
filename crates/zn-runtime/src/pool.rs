@@ -6,6 +6,14 @@
 //! loads replaces the installed one. The next call on each thread then builds a fresh runtime from the
 //! new bytecode (hot reload); calls already running finish on the old one.
 //!
+//! A module is installed once for every tenant (docs/decisions.md 2.1 "Pool"; RT-3): the registry
+//! holds one version per module, so it grows with modules, never with tenants. What tenants share
+//! is only what no tenant can change: the bytecode and the verdict of its one trial load. Each
+//! tenant's runtime (its heap, module-scope variables, prototype changes, memory and limits) is
+//! built from that bytecode on the tenant's own thread at its first call and is never shared. An
+//! install of the version and bytecode already loaded runs no trial, and installs of one module at
+//! the same time share one trial ([`flight`]).
+//!
 //! Runtimes idle longer than [`PoolConfig::idle`] are dropped, a thread holds at most
 //! [`PoolConfig::max_per_thread`] (least recently used goes first), and a runtime that hit a limit is
 //! never reused. Each thread queues at most [`PoolConfig::queue`] calls and refuses more as busy. A panic
@@ -25,6 +33,7 @@
 //! [`Pool::stats`] counts each outcome (rule 20).
 
 mod config;
+mod flight;
 #[cfg(test)]
 mod tests;
 
@@ -37,19 +46,21 @@ use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub use config::PoolConfig;
+pub use config::{LOAD_BACKOFF, MAX_LOAD_BACKOFF, PoolConfig};
 
 use zn_fair::{Busy, Fair, Share};
 
 use crate::call::{Call, Output};
 use crate::engine::{Bytecode, LogicEngine, LogicInstance, Source};
 use crate::error::{LogicCode, LogicError};
+use flight::{Flights, Joined};
 
 /// How long past a call's deadline [`Pool::call`] still waits for its answer: a running call is cut
 /// at its deadline, and the engine notices the interrupt within this.
 pub const ANSWER_GRACE: Duration = Duration::from_secs(1);
 
-/// Which runtime a call needs: a module's logic for one tenant.
+/// Which runtime a call needs: a module's logic for one tenant. The module is installed for every
+/// tenant at once ([`Pool::install`]); the tenant picks the runtime, its thread and its queue share.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ModuleKey {
     pub tenant: i64,
@@ -120,6 +131,17 @@ pub struct PoolStats {
     pub tenant_busy: u64,
     /// Calls refused `logic.unavailable` because the thread's queue was full.
     pub busy: u64,
+    /// Runtimes built on the engine threads for calls, failed builds included: one per (tenant,
+    /// module version) on its thread, and again after an idle or full-thread eviction or a discard.
+    pub builds: u64,
+    /// Trial loads run by installs, failed ones included: one per module version and bytecode.
+    pub trials: u64,
+    /// Installs that ran no trial of their own: the same version and bytecode was already loaded,
+    /// or another install's trial of it was running and its outcome was theirs.
+    pub trials_shared: u64,
+    /// Loads a caller stopped waiting for at its deadline (`logic.expired`), counted by the caller
+    /// through [`Pool::load_expired`]: the wait is the caller's, the pool never sees it.
+    pub loads_expired: u64,
 }
 
 #[derive(Default)]
@@ -130,6 +152,10 @@ struct Counters {
     late: AtomicU64,
     tenant_busy: AtomicU64,
     busy: AtomicU64,
+    builds: AtomicU64,
+    trials: AtomicU64,
+    trials_shared: AtomicU64,
+    loads_expired: AtomicU64,
 }
 
 fn bump(counter: &AtomicU64) {
@@ -144,7 +170,10 @@ struct Registered {
 struct Shared<E> {
     engine: E,
     config: PoolConfig,
-    modules: RwLock<HashMap<ModuleKey, Arc<Registered>>>,
+    /// The installed version of each module, for every tenant: as many entries as modules.
+    modules: RwLock<HashMap<String, Arc<Registered>>>,
+    /// The trial loads running now.
+    flights: Flights,
     counters: Counters,
 }
 
@@ -169,6 +198,7 @@ impl<E: LogicEngine> Pool<E> {
             engine,
             config,
             modules: RwLock::new(HashMap::new()),
+            flights: Flights::default(),
             counters: Counters::default(),
         });
         let mut pool = Self {
@@ -199,67 +229,96 @@ impl<E: LogicEngine> Pool<E> {
         Ok(pool)
     }
 
-    /// Compiles, trial-loads and installs (or hot-reloads) a module for a tenant. Blocking: the trial
-    /// runs the module's top-level code under the configured limits, so call it off the async reactor.
+    /// Compiles, trial-loads and installs (or hot-reloads) a module for every tenant. Blocking: the
+    /// trial runs the module's top-level code under the configured limits, so call it off the async
+    /// reactor.
     ///
     /// # Errors
     /// `logic.load` when the source does not compile or evaluating it fails, `logic.timeout` or
     /// `logic.memory` when evaluating it exceeds the limits; the installed version, if any, stays.
-    pub fn install(
-        &self,
-        key: ModuleKey,
-        version: &str,
-        source: &Source,
-    ) -> Result<(), LogicError> {
+    pub fn install(&self, module: &str, version: &str, source: &Source) -> Result<(), LogicError> {
         let code = self.shared.engine.compile(source)?;
-        self.install_bytecode(key, version, code)
+        self.install_bytecode(module, version, code)
     }
 
-    /// Trial-loads and installs bytecode this pool's engine compiled earlier.
+    /// Trial-loads and installs bytecode this pool's engine compiled earlier, for every tenant. The
+    /// version and bytecode already installed run no trial and keep every tenant's runtime; installs
+    /// of the module at the same time wait for the one trial running, at most
+    /// [`Limits::load_cpu`](crate::Limits::load_cpu) plus [`ANSWER_GRACE`].
     ///
     /// # Errors
-    /// `logic.load` when another engine compiled it; otherwise as [`Pool::install`].
+    /// `logic.load` when another engine compiled it; `logic.unavailable` when another install's trial
+    /// of the module outlasted that wait; otherwise as [`Pool::install`].
     pub fn install_bytecode(
         &self,
-        key: ModuleKey,
+        module: &str,
         version: &str,
         code: Bytecode,
     ) -> Result<(), LogicError> {
         code.check_engine(self.shared.engine.name())?;
-        drop(
-            self.shared
-                .engine
-                .instantiate(&code, &self.shared.config.limits)?,
+        let (shared, counters) = (&self.shared, &self.shared.counters);
+        let (started, budget) = (
+            Instant::now(),
+            shared.config.limits.load_cpu.saturating_add(ANSWER_GRACE),
         );
-        let registered = Arc::new(Registered {
-            version: version.to_owned(),
-            code,
-        });
-        self.shared
-            .modules
-            .write()
-            .map_err(|_| poisoned_lock())?
-            .insert(key, registered);
-        Ok(())
+        loop {
+            let flight = match shared
+                .flights
+                .join(&shared.modules, module, version, &code)?
+            {
+                Joined::Loaded => {
+                    bump(&counters.trials_shared);
+                    return Ok(());
+                }
+                Joined::Wait(flight) => flight,
+                Joined::Lead(lead) => {
+                    bump(&counters.trials);
+                    let outcome = shared
+                        .engine
+                        .instantiate(&code, &shared.config.limits)
+                        .map(drop);
+                    if outcome.is_ok() {
+                        let registered = Arc::new(Registered {
+                            version: version.to_owned(),
+                            code,
+                        });
+                        let mut modules = shared.modules.write().map_err(|_| poisoned_lock())?;
+                        modules.insert(module.to_owned(), registered);
+                    }
+                    lead.end(outcome.clone());
+                    return outcome;
+                }
+            };
+            let Some(outcome) = flight.wait(started, budget) else {
+                return Err(unavailable(
+                    "another install's trial load of this module did not end in time",
+                ));
+            };
+            if flight.tries(version, &code) {
+                bump(&counters.trials_shared);
+                return outcome;
+            }
+            // That trial was of other bytecode: look again.
+        }
     }
 
-    /// Removes a module; its runtimes go on their thread's next call or idle sweep. False when it was not
-    /// installed.
+    /// Removes a module for every tenant; its runtimes go on their thread's next call or idle sweep.
+    /// False when it was not installed.
     ///
     /// # Errors
     /// `logic.unavailable` when the registry lock is poisoned.
-    pub fn uninstall(&self, key: &ModuleKey) -> Result<bool, LogicError> {
+    pub fn uninstall(&self, module: &str) -> Result<bool, LogicError> {
         let mut modules = self.shared.modules.write().map_err(|_| poisoned_lock())?;
-        Ok(modules.remove(key).is_some())
+        Ok(modules.remove(module).is_some())
     }
 
     /// The installed version of a module.
     ///
     /// # Errors
     /// `logic.unavailable` when the registry lock is poisoned.
-    pub fn version(&self, key: &ModuleKey) -> Result<Option<String>, LogicError> {
+    pub fn version(&self, module: &str) -> Result<Option<String>, LogicError> {
         let modules = self.shared.modules.read().map_err(|_| poisoned_lock())?;
-        Ok(modules.get(key).map(|r| r.version.clone()))
+        Ok(modules.get(module).map(|r| r.version.clone()))
     }
 
     /// Queues a call on the module's engine thread, to finish by `deadline`; `reply` runs there with
@@ -368,6 +427,10 @@ impl<E: LogicEngine> Pool<E> {
             late: load(&c.late),
             tenant_busy: load(&c.tenant_busy),
             busy: load(&c.busy),
+            builds: load(&c.builds),
+            trials: load(&c.trials),
+            trials_shared: load(&c.trials_shared),
+            loads_expired: load(&c.loads_expired),
         }
     }
 
@@ -376,6 +439,11 @@ impl<E: LogicEngine> Pool<E> {
         key.hash(&mut hasher);
         let threads = u64::try_from(self.senders.len().max(1)).unwrap_or(1);
         usize::try_from(hasher.finish() % threads).unwrap_or(0)
+    }
+
+    /// Counts a load whose caller stopped waiting for it at its deadline ([`PoolStats::loads_expired`]).
+    pub fn load_expired(&self) {
+        bump(&self.shared.counters.loads_expired);
     }
 }
 
@@ -460,16 +528,13 @@ fn run<E: LogicEngine>(
         .modules
         .read()
         .map_err(|_| poisoned_lock())?
-        .get(key)
+        .get(&key.module)
         .cloned();
     let Some(registered) = registered else {
         slots.remove(key);
         return Err(LogicError::new(
             LogicCode::NotFound,
-            format!(
-                "module {} is not installed for tenant {}",
-                key.module, key.tenant
-            ),
+            format!("module {} is not installed", key.module),
         ));
     };
     let current = slots
@@ -487,6 +552,7 @@ fn run<E: LogicEngine>(
                 None => break,
             };
         }
+        bump(&shared.counters.builds);
         let instance = shared
             .engine
             .instantiate(&registered.code, &shared.config.limits)?;
