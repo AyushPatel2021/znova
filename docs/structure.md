@@ -571,7 +571,9 @@ used; `zn build` passes `ZN_BUILD_CACHE`, `ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_
 private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux): before it starts,
 every `.ts` file of the copy but tests is stripped by Node and read with TypeScript's own parser, in a
 bounded child process (`shadow-parse.ts`, one per batch of at most 16 folders and 32 MB of source, `ZN_BUILD_CHECK_BATCH_FOLDERS` and `ZN_BUILD_CHECK_BATCH_BYTES`, so the compiler starts once per batch; 30 s and 4 MB of answer per folder in the batch; a batch's files are read only when it is sent), for a `today`, `always` or `never` that is not the SDK's
-(`packages/sdk/src/shadow.ts`, ZN-M092; the same parse also finds a `get` compute that is only decimal
+(`packages/sdk/src/shadow.ts`, ZN-M092), for a name starting with `__zn` (ZN-M135) and for a binding of a
+global of the logic runtime, or an assignment of one by name (ZN-M136, the list `packages/sdk/src/runtime-globals.json`, held
+equal to `zn_runtime::GLOBALS` by `crates/zn-runtime/tests/conformance`; the same parse also finds a `get` compute that is only decimal
 helpers on its `uses`, `arithmetic.ts`, at most 50 per folder; once the manifest is built, the build keeps
 those whose fields are `decimal` or `money` and whose printed formula records and fits the field's scale,
 and `zn-build` prints them as the warning ZN-M111 on stderr, `zn build` passing them through; they change

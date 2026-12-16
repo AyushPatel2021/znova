@@ -16,11 +16,12 @@
 // SHA-256 of the module folder's real path: a checkout or a pull request cannot bring one, and CI, which
 // starts with no cache and sets it off, always builds and proves every byte. A cache folder another user
 // could write to is not used (`cacheUsable`). A stamp whose module folder is gone is removed by the next
-// build that uses the cache, only inside a stamp folder this code made (it carries a `CACHEDIR.TAG`), so
-// it holds at most one small file per module folder on the machine and nothing else is ever removed.
+// build that uses the cache, only inside a stamp folder this code writes stamps to (it carries a
+// `CACHEDIR.TAG`, written with a stamp whenever it is missing), so it holds at most one small file per
+// module folder on the machine and nothing else is ever removed.
 
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, type Stats, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, type Stats, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -131,22 +132,14 @@ function sdkHash(): string {
 
 /**
  * SHA-256 of everything a build runs with besides the module folder and its dependencies: the stamp
- * format, Node's version, the SDK's files, the manifest of the `typescript` package the SDK resolves (its
- * scanner bundles logic, its parser checks the files), the limits on each definition and the parser.
+ * format, Node's version, the SDK's files, the manifest and real path of the `typescript` package the SDK
+ * resolves (its scanner bundles logic, its parser checks the files; `typescript` is that package's folder,
+ * a parameter for tests), the limits on each definition and the parser.
  */
-export function toolsHash(limits: DefinitionLimits, parser: string | undefined, spec: string = SPEC): string {
-  let typescript = "";
-  for (let dir = SDK_ROOT; ; dir = dirname(dir)) {
-    const folder = join(dir, "node_modules", "typescript");
-    const manifest = join(folder, "package.json");
-    if (existsSync(manifest)) {
-      // The real path too: pnpm's store path names the version and the hash of any patch applied.
-      typescript = `${sha256Hex(readFileSync(manifest))} ${realpathSync(folder)}`;
-      break;
-    }
-    if (dirname(dir) === dir) break;
-  }
-  const parts = [`format ${String(STAMP_FORMAT)}`, `node ${process.version}`, `sdk ${sdkHash()}`, `spec ${specHash(spec)}`, `typescript ${typescript}`, `depth ${String(limits.depth)}`, `nodes ${String(limits.nodes)}`, `parser ${parser ?? ""}`];
+export function toolsHash(limits: DefinitionLimits, parser: string | undefined, spec: string = SPEC, typescript: string | undefined = typescriptFolder()): string {
+  // The real path too: pnpm's store path names the version and the hash of any patch applied.
+  const ts = typescript === undefined ? "" : `${sha256Hex(readFileSync(join(typescript, "package.json")))} ${realpathSync(typescript)}`;
+  const parts = [`format ${String(STAMP_FORMAT)}`, `node ${process.version}`, `sdk ${sdkHash()}`, `spec ${specHash(spec)}`, `typescript ${ts}`, `depth ${String(limits.depth)}`, `nodes ${String(limits.nodes)}`, `parser ${parser ?? ""}`];
   return sha256Hex(parts.join("\n"));
 }
 
@@ -156,8 +149,16 @@ export function toolsHash(limits: DefinitionLimits, parser: string | undefined, 
  * builds every module again, so a manifest it refuses is never passed as unchanged.
  */
 function specHash(spec: string): string {
+  let names: string[];
+  try {
+    names = readdirSync(spec);
+  } catch (error) {
+    throw new Error(
+      `the JSON schemas the build checks every manifest against are missing: ${spec} could not be read (${(error as Error).message}); run zn-build from a checkout or install that has the repository's spec/ folder beside packages/`,
+    );
+  }
   const hash = createHash("sha256");
-  for (const name of readdirSync(spec).filter((n) => n.endsWith(".schema.json")).sort()) {
+  for (const name of names.filter((n) => n.endsWith(".schema.json")).sort()) {
     hash.update(`f\0${name}\0${sha256Hex(readFileSync(join(spec, name)))}\0`, "utf8");
   }
   return hash.digest("hex");
@@ -193,14 +194,22 @@ export function readStamp(cache: string, dir: string, warn: CacheWarn): Stamp | 
   const path = stampPath(cache, dir);
   let text: string;
   try {
-    const why = untrusted(lstatSync(path), "file");
-    if (why !== undefined) {
-      warn(cacheWarning(`the build cache entry ${path} ${why}; the module is built`));
-      return undefined;
+    // Opened without following a link, and without waiting on a FIFO; the checks then read the file opened.
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const why = untrusted(fstatSync(fd), "file");
+      if (why !== undefined) {
+        warn(cacheWarning(`the build cache entry ${path} ${why}; the module is built`));
+        return undefined;
+      }
+      text = readFileSync(fd, "utf8");
+    } finally {
+      closeSync(fd);
     }
-    text = readFileSync(path, "utf8");
   } catch (error) {
-    if ((error as { readonly code?: unknown }).code !== "ENOENT") warn(cacheWarning(`the build cache entry ${path} could not be read (${(error as Error).message}); the module is built`));
+    const code = (error as { readonly code?: unknown }).code;
+    if (code === "ELOOP") warn(cacheWarning(`the build cache entry ${path} is a link, which is not followed; the module is built`));
+    else if (code !== "ENOENT") warn(cacheWarning(`the build cache entry ${path} could not be read (${(error as Error).message}); the module is built`));
     return undefined;
   }
   try {
@@ -273,9 +282,20 @@ export function writeStamp(cache: string, stamp: Stamp, warn: CacheWarn): void {
   const temporary = `${path}.${String(process.pid)}.${randomBytes(4).toString("hex")}.tmp`;
   try {
     const folder = stampFolder(cache);
-    // `mkdirSync` names the first folder it made: the stamp folder is tagged only when this call made it.
-    if (mkdirSync(folder, { recursive: true, mode: 0o700 }) !== undefined) writeFileSync(join(folder, TAG_NAME), TAG, { mode: 0o600 });
-    writeFileSync(temporary, `${JSON.stringify(stamp)}\n`, { mode: 0o600 });
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    // Looked at again now that both folders exist: either may have been made, or replaced by a link, since
+    // `cacheUsable` looked; no stamp is written into a folder this user does not alone control.
+    for (const at of [cache, folder]) {
+      const why = untrusted(lstatSync(at), "folder");
+      if (why !== undefined) {
+        warn(cacheWarning(`the build cache folder ${at} ${why}; no stamp is written there and the module is built again next time`));
+        return;
+      }
+    }
+    const tagged = tag(folder);
+    if (tagged !== undefined) warn(cacheWarning(`the build cache tag ${join(folder, TAG_NAME)} ${tagged}; the stamp is written, but the stamps there are not pruned`));
+    // `wx`: a new file, never one planted at that name (nor through a link).
+    writeFileSync(temporary, `${JSON.stringify(stamp)}\n`, { mode: 0o600, flag: "wx" });
     renameSync(temporary, path);
   } catch (error) {
     try {
@@ -301,14 +321,20 @@ export function removeStamp(cache: string, dir: string, warn: CacheWarn): void {
  * Remove every stamp of `cache` whose module folder is gone or that does not read as a stamp, and every
  * temporary file `writeStamp` left over in a stopped build, so the cache holds one entry per module
  * folder on the machine at most. Only the stamp folder of this format is pruned, and only when this code
- * made it (it carries a `CACHEDIR.TAG`); a file of any other name is kept. A stamp is read only as far as
- * the start that names its folder (`PRUNE_READ_BYTES`), so pruning costs the same for any stamp size.
+ * has written a stamp there (it carries a `CACHEDIR.TAG`, `tag`); a file of any other name is kept. A
+ * stamp is read only as far as the start that names its folder (`PRUNE_READ_BYTES`), so pruning costs the
+ * same for any stamp size.
  */
 export function pruneStamps(cache: string, warn: CacheWarn, now: number = Date.now()): void {
   const folder = stampFolder(cache);
   let names: string[];
   try {
-    if (!readFileSync(join(folder, TAG_NAME), "utf8").startsWith(TAG_SIGNATURE)) return;
+    const why = tagProblem(folder);
+    if (why !== undefined) {
+      // No tag at all: a folder this code never wrote a stamp to, left alone without a word.
+      if (why !== "missing") warn(cacheWarning(`the build cache tag ${join(folder, TAG_NAME)} ${why}; the stamps there are not pruned`));
+      return;
+    }
     names = readdirSync(folder);
   } catch (error) {
     if ((error as { readonly code?: unknown }).code !== "ENOENT") warn(cacheWarning(`the build cache ${folder} could not be listed (${(error as Error).message})`));
@@ -332,13 +358,16 @@ export function pruneStamps(cache: string, warn: CacheWarn, now: number = Date.n
 
 /**
  * The module folder a stamp file names, from the start of the file (`writeStamp` writes `format` and
- * then `dir` first); `undefined` when it does not start like a stamp of this format.
+ * then `dir` first); `undefined` when it does not start like a stamp of this format or is not a regular
+ * file. A link throws (`ELOOP`), so pruning keeps it.
  */
 function stampDir(path: string): string | undefined {
   const buffer = new Uint8Array(PRUNE_READ_BYTES);
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  // Never through a link, never waiting on a FIFO; anything but a regular file is no stamp.
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   let length: number;
   try {
+    if (!fstatSync(fd).isFile()) return undefined;
     length = readSync(fd, buffer, 0, PRUNE_READ_BYTES, 0);
   } finally {
     closeSync(fd);
@@ -388,4 +417,57 @@ export function cacheUsable(cache: string, warn: CacheWarn): boolean {
     }
   }
   return true;
+}
+
+/**
+ * Write the `CACHEDIR.TAG` of the stamp folder `folder` when it is missing, whoever made the folder: a
+ * build stopped between making the folder and tagging it must not leave stamps that are never pruned.
+ * Never over a file that is there, and never through a link (`wx`: created only if nothing has the name).
+ * Returns why the entry already there is not a tag (`tagProblem`), or `undefined`.
+ */
+function tag(folder: string): string | undefined {
+  try {
+    writeFileSync(join(folder, TAG_NAME), TAG, { mode: 0o600, flag: "wx" });
+    return undefined;
+  } catch (error) {
+    if ((error as { readonly code?: unknown }).code !== "EEXIST") throw error;
+  }
+  const why = tagProblem(folder);
+  return why === "missing" ? "vanished while it was written" : why;
+}
+
+/**
+ * Why the `CACHEDIR.TAG` of `folder` is not a tag of this code, `"missing"` when there is none, or
+ * `undefined` when it is one: a regular file (opened without following a link or waiting on a FIFO)
+ * that starts with the signature. Only the signature's bytes are read, whatever the file's size.
+ */
+function tagProblem(folder: string): string | undefined {
+  let fd: number;
+  try {
+    fd = openSync(join(folder, TAG_NAME), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    const code = (error as { readonly code?: unknown }).code;
+    if (code === "ENOENT") return "missing";
+    if (code === "ELOOP") return "is a link, which is not followed";
+    return `could not be read (${(error as Error).message})`;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) return "is not a regular file";
+    const want = new TextEncoder().encode(TAG_SIGNATURE);
+    const buffer = new Uint8Array(want.length);
+    const length = readSync(fd, buffer, 0, want.length, 0);
+    for (let i = 0; i < want.length; i += 1) if (i >= length || buffer[i] !== want[i]) return "does not start with the cache folder signature";
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The `typescript` package folder the SDK resolves (the first `node_modules/typescript` up from the SDK), or `undefined`. */
+function typescriptFolder(): string | undefined {
+  for (let dir = SDK_ROOT; ; dir = dirname(dir)) {
+    const folder = join(dir, "node_modules", "typescript");
+    if (existsSync(join(folder, "package.json"))) return folder;
+    if (dirname(dir) === dir) return undefined;
+  }
 }
