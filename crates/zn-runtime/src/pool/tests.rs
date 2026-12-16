@@ -498,8 +498,10 @@ fn install_at_once(
             })
         })
         .collect();
-    // The first install leads the trial and holds it; each other one waits for it, or, arriving
-    // after it ended, finds the version loaded. Either way none runs a trial of its own.
+    // The first install to arrive leads the trial, held at the gate. Each other one either waits
+    // on that flight or, arriving after it ended, finds the version loaded; this helper does not
+    // tell the two apart, only that none runs a trial of its own (the waiting path itself is
+    // proven by the deadline and panic tests below).
     builds_started(seen, 1);
     seen.build_gate.open();
     installs

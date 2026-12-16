@@ -31,6 +31,7 @@ fn config(threads: usize) -> PoolConfig {
         memory_budget: 64 << 30,
         queue_per_tenant: 64,
         call_deadline: Duration::from_secs(30),
+        load_backoff: Duration::from_secs(30),
     }
 }
 

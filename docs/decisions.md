@@ -151,11 +151,21 @@ As built in `zn-runtime` (2026-11-21):
   running (`pool/flight.rs`: the registry check and the flight lookup under one lock, the leader enters
   the version before it ends the flight; a waiter waits at most `Limits::load_cpu` plus `ANSWER_GRACE`,
   then `logic.unavailable`; a trial that panics ends its flight as `logic.unavailable`). `zn_logic::Runtime`
-  installs a bundle at the first call into its module from any tenant, behind a `tokio::sync::OnceCell`
-  per bundle, so calls at the same time wait on the async side and park no blocking thread; it keeps a
-  failure that a retry would repeat (`logic.load`, `logic.memory`) and tries again after `logic.timeout`
-  (a loaded host) or `logic.unavailable`. The per-call registry read (a lock and a `String` clone per
-  call) is gone with it. What tenants share is only what no tenant can change: the bytecode (immutable,
+  installs a bundle at the first call into its module from any tenant: one load at a time per bundle
+  behind an async mutex, so calls at the same time wait on the async side and park no blocking thread,
+  each at most until its own deadline (then `logic.expired`, `ZN-L609`; the deadline is computed before
+  the load, so the load counts against it). The blocking task records the outcome itself, so a caller
+  that gave up loses nothing and the next caller joins the running trial in the pool instead of
+  starting one. A failed load is the answer, with no trial, for `ZN_LOGIC_LOAD_BACKOFF_MS`
+  (`PoolConfig::load_backoff`, 30 s by default, 1 ms to one hour): a module whose top level never ends
+  costs one `load_cpu` trial per window, not one per call (review rev22 of PR #22). Only `logic.load` (the
+  bundle does not compile into a runtime or its top level throws) is remembered for good; `logic.memory`
+  is not, because an allocation failure under the runtime's limit cannot be told apart from the host
+  running short, and a runtime the host cannot allocate before any limit applies is `logic.unavailable`
+  (host state), never `logic.memory`. The default window: long enough that a spinning module holds a
+  blocking thread at most a quarter of the time (10 s of `load_cpu` per 40 s), short enough that a host
+  that ran short recovers within half a minute. The per-call registry read (a lock and a `String` clone
+  per call) is gone; a call into an installed module reads one atomic flag. What tenants share is only what no tenant can change: the bytecode (immutable,
   never run outside a tenant's own runtime) and its trial's verdict (the trial evaluates top-level code
   with no tenant input, and logic has no clock or randomness). What stays per tenant: the runtime (its
   heap, module-scope variables, prototype changes, memory and limits), its engine thread (by hash of

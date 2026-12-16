@@ -46,7 +46,7 @@ use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub use config::PoolConfig;
+pub use config::{LOAD_BACKOFF, MAX_LOAD_BACKOFF, PoolConfig};
 
 use zn_fair::{Busy, Fair, Share};
 
@@ -524,10 +524,7 @@ fn run<E: LogicEngine>(
         slots.remove(key);
         return Err(LogicError::new(
             LogicCode::NotFound,
-            format!(
-                "module {} is not installed for tenant {}",
-                key.module, key.tenant
-            ),
+            format!("module {} is not installed", key.module),
         ));
     };
     let current = slots
