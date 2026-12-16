@@ -92,7 +92,8 @@ test("unchanged folders are reused without a parser or a sandbox; a change build
         ["sales", false],
       ],
     );
-    assert.match(readFileSync(join(sales, "dist/logic.js"), "utf8"), /"rank"/);
+    // The glue holds its data as JSON text in a string literal (`frozenJson`).
+    assert.match(readFileSync(join(sales, "dist/logic.js"), "utf8"), /\\"rank\\"/);
     // A lockfile that changed (the new field's id) records no stamp: the next build builds contacts once
     // more (a build that repeats itself), and from then on reuses it.
     assert.equal(changed[1]?.lockChanged, true);
@@ -537,7 +538,8 @@ test("a stamp folder without CACHEDIR.TAG is not pruned; writing a stamp tags it
     symlinkSync(target, join(stamps, "CACHEDIR.TAG"));
     writeStamp(cache, stampOf(one), warn);
     assert.equal(existsSync(target), false, "nothing written through the link");
-    assert.deepEqual(warnings, []);
+    assert.deepEqual(warnings, [`the build cache tag ${join(stamps, "CACHEDIR.TAG")} is a link, which is not followed; the stamp is written, but the stamps there are not pruned`]);
+    warnings.length = 0;
     assert.deepEqual(readStamp(cache, one, warn), stampOf(one), "the stamp is written all the same");
   });
 });
@@ -581,5 +583,50 @@ test("a stamp folder replaced by a link after the cache was checked gets no stam
     writeFileSync(join(stampFolder(cache), "CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n");
     pruneStamps(cache, warn);
     assert.equal(existsSync(stamp), false);
+  });
+});
+
+test("pruning reads only the tag's signature, from a regular file it opened without following a link or waiting on a FIFO", async () => {
+  await withScratch(async (dir) => {
+    const cache = join(dir, "cache");
+    const stamps = stampFolder(cache);
+    mkdirSync(stamps, { recursive: true, mode: 0o700 });
+    const tagPath = join(stamps, "CACHEDIR.TAG");
+    const gone = join(dir, "gone");
+    const dead = join(stamps, `${sha256Hex(gone)}.json`);
+    const warnings: string[] = [];
+    const warn = (w: BuildWarning): void => {
+      warnings.push(w.message);
+    };
+    /** Prunes with the tag `make` leaves and returns the warnings; the dead stamp must survive. */
+    const pruned = (make: () => void): string[] => {
+      rmSync(tagPath, { force: true });
+      make();
+      writeFileSync(dead, `${JSON.stringify(stampOf(gone))}\n`);
+      warnings.length = 0;
+      pruneStamps(cache, warn);
+      assert.equal(existsSync(dead), true, "nothing pruned under a tag that is not one");
+      return [...warnings];
+    };
+    const notPruned = (why: string): string => `the build cache tag ${tagPath} ${why}; the stamps there are not pruned`;
+    // A FIFO: refused at once, never waited on for a writer.
+    assert.deepEqual(pruned(() => execFileSync("mkfifo", ["-m", "600", tagPath], { encoding: "utf8" })), [notPruned("is not a regular file")]);
+    // A link, dangling or not, is never followed.
+    assert.deepEqual(pruned(() => symlinkSync(join(dir, "nowhere"), tagPath)), [notPruned("is a link, which is not followed")]);
+    const big = join(dir, "big");
+    writeFileSync(big, `Signature: 8a477f597d28d172789f06886806bc55\n${"x".repeat(1 << 20)}`);
+    assert.deepEqual(pruned(() => symlinkSync(big, tagPath)), [notPruned("is a link, which is not followed")]);
+    // A file without the signature.
+    assert.deepEqual(pruned(() => writeFileSync(tagPath, "Signature: 0000\n")), [notPruned("does not start with the cache folder signature")]);
+    assert.deepEqual(pruned(() => writeFileSync(tagPath, "")), [notPruned("does not start with the cache folder signature")]);
+    // A big tag is read only as far as the signature, and prunes.
+    rmSync(tagPath, { force: true });
+    writeFileSync(tagPath, readFileSync(big, "utf8"));
+    warnings.length = 0;
+    pruneStamps(cache, warn);
+    assert.deepEqual(warnings, []);
+    assert.equal(existsSync(dead), false);
+    // A temporary stamp is a new file: one planted at its name is never written through.
+    assert.ok(readFileSync(new URL("../src/stamp.ts", import.meta.url).pathname, "utf8").includes('writeFileSync(temporary, `${JSON.stringify(stamp)}\\n`, { mode: 0o600, flag: "wx" })'));
   });
 });

@@ -57,3 +57,15 @@ macro_rules! adapter {
 }
 
 adapter!(quickjs, zn_runtime::QuickJs);
+
+/// The SDK refuses a module file that binds or assigns a global logic sees (ZN-M136), from its own list
+/// (`packages/sdk/src/runtime-globals.json`): that list is exactly [`zn_runtime::GLOBALS`], which
+/// `faults::forbidden_globals` proves every engine exposes, so a global an engine gains fails one of the two.
+#[test]
+fn the_sdk_knows_every_global() {
+    let listed: Vec<String> = serde_json::from_str(include_str!(
+        "../../../../packages/sdk/src/runtime-globals.json"
+    ))
+    .expect("the SDK's list of runtime globals is a JSON list of names");
+    assert_eq!(listed, zn_runtime::GLOBALS);
+}

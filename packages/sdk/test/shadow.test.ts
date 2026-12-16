@@ -375,3 +375,53 @@ test("a module file names nothing starting with __zn, which the logic bundle kee
     await assert.rejects(() => checkFolders([both, glued], {}, ["first", "second"]), /ZN-M092: first: models\/a\.ts:1/);
   });
 });
+
+test("a module file binds or assigns no global of the logic runtime, at any depth (ZN-M136); uses and properties are fine", async () => {
+  const cases: readonly (readonly [string, string, string])[] = [
+    ["a hoisted function", "export function WeakMap(): unknown {\n  return 1;\n}\n", "binds WeakMap"],
+    ["a const", "const Object = 1;\n", "binds Object"],
+    ["a var in a block", "if (true) {\n  var BigInt = 1;\n}\n", "binds BigInt"],
+    ["a for head", "for (var Map = 0; Map < 1; Map += 1) {}\n", "binds Map"],
+    ["a class", "class Error {}\n", "binds Error"],
+    ["a class expression", "export const k = class Set {};\n", "binds Set"],
+    ["a parameter", "export const f = (JSON: unknown): unknown => JSON;\n", "binds JSON"],
+    ["a destructured name", "const { a: Math } = { a: 1 };\n", "binds Math"],
+    ["a shorthand destructuring", "const { Reflect } = { Reflect: 1 };\n", "binds Reflect"],
+    ["an import", 'import { Symbol } from "../lib/x.ts";\n', "binds Symbol"],
+    ["a default import", 'import Proxy from "../lib/x.ts";\n', "binds Proxy"],
+    ["a namespace import", 'import * as Number from "../lib/x.ts";\n', "binds Number"],
+    ["a catch binding", "try {\n  void 0;\n} catch (TypeError) {\n  void TypeError;\n}\n", "binds TypeError"],
+    ["a function expression's name", "export const g = function parseInt(): number {\n  return 1;\n};\n", "binds parseInt"],
+    ["an assignment", "Array = (() => []) as never;\n", "assigns Array"],
+    ["a destructuring assignment", "({ a: String } = { a: 1 } as never);\n", "assigns String"],
+    ["an escaped name", "const \\u0057eakMap = 1;\n", "binds WeakMap"],
+    ["the host object", "const host = 1;\n", "binds host"],
+  ];
+  const found = await findShadowedBuilders(new Map(cases.map(([, source], i) => [`f${i}.ts`, source])));
+  cases.forEach(([name, , what], i) => {
+    const shadow = found.get(`f${i}.ts`);
+    assert.equal(shadow?.global, true, name);
+    assert.equal(shadow?.what, `${what}, a global of the logic runtime`, name);
+  });
+  const clean = [
+    "export const m = new Map<string, number>();\nexport const k = Object.keys({});\nexport const e = new Error(\"x\");\n",
+    "export const o = { Map: 1, Error: 2 };\nexport const r = (ctx: any) => ctx.Map + ctx.Object;\nexport const { Map: m2 } = { Map: 1 };\n",
+    "export class A {\n  Map(): number {\n    return 1;\n  }\n}\nexport const b = { Object() {} };\n",
+    "WeakMap.prototype.toString;\nexport { m as Map } from \"../lib/x.ts\";\n",
+    "type Map = string;\ninterface Error2 { Object: string }\nexport const t = 1 as unknown as Map;\n",
+    "export const s = { Math };\nexport const date = 1;\nconst performance = 2;\nvoid performance;\n",
+  ];
+  assert.deepEqual(await check(clean), clean.map(() => undefined));
+  // The list is the engine's: every name zn_runtime::GLOBALS has, and only those (crates/zn-runtime/tests/conformance).
+  const listed = JSON.parse(readFileSync(new URL("../src/runtime-globals.json", import.meta.url).pathname, "utf8")) as string[];
+  assert.deepEqual(listed, [...listed].sort(), "sorted, like GLOBALS");
+  await withScratch(async (dir) => {
+    const hoisted = writeModule(join(dir, "hoisted"), { "lib/hoist.ts": "// Hoisted above the libraries.\nexport function WeakMap(): unknown {\n  return 1;\n}\n" });
+    await assert.rejects(() => checkModuleFiles(hoisted), (error: unknown) => {
+      assert.ok(error instanceof DefinitionError);
+      assert.equal(error.code, "ZN-M136");
+      assert.match(error.message, /^ZN-M136: lib\/hoist\.ts:2 binds WeakMap, a global of the logic runtime/);
+      return true;
+    });
+  });
+});

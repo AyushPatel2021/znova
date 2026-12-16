@@ -1016,6 +1016,15 @@ export function frozen<T>(data: T): T {
   return data;
 }
 
+/**
+ * The glue's `__znS` from the JSON text the glue holds: parsed with the `JSON.parse` captured at load and
+ * frozen all the way down (`frozen`). JSON, not an object literal in the bundle, so a key named
+ * `__proto__` stays a key and never sets a prototype.
+ */
+export function frozenJson(text: string): unknown {
+  return frozen(parseJson(text) as unknown);
+}
+
 /** The steps of a dotted path (`lines.amount`), split with the captured string methods only. */
 function pathSteps(path: string): string[] {
   const steps: string[] = [];

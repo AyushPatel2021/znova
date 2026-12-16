@@ -292,8 +292,10 @@ export function writeStamp(cache: string, stamp: Stamp, warn: CacheWarn): void {
         return;
       }
     }
-    tag(folder);
-    writeFileSync(temporary, `${JSON.stringify(stamp)}\n`, { mode: 0o600 });
+    const tagged = tag(folder);
+    if (tagged !== undefined) warn(cacheWarning(`the build cache tag ${join(folder, TAG_NAME)} ${tagged}; the stamp is written, but the stamps there are not pruned`));
+    // `wx`: a new file, never one planted at that name (nor through a link).
+    writeFileSync(temporary, `${JSON.stringify(stamp)}\n`, { mode: 0o600, flag: "wx" });
     renameSync(temporary, path);
   } catch (error) {
     try {
@@ -327,7 +329,12 @@ export function pruneStamps(cache: string, warn: CacheWarn, now: number = Date.n
   const folder = stampFolder(cache);
   let names: string[];
   try {
-    if (!readFileSync(join(folder, TAG_NAME), "utf8").startsWith(TAG_SIGNATURE)) return;
+    const why = tagProblem(folder);
+    if (why !== undefined) {
+      // No tag at all: a folder this code never wrote a stamp to, left alone without a word.
+      if (why !== "missing") warn(cacheWarning(`the build cache tag ${join(folder, TAG_NAME)} ${why}; the stamps there are not pruned`));
+      return;
+    }
     names = readdirSync(folder);
   } catch (error) {
     if ((error as { readonly code?: unknown }).code !== "ENOENT") warn(cacheWarning(`the build cache ${folder} could not be listed (${(error as Error).message})`));
@@ -416,12 +423,43 @@ export function cacheUsable(cache: string, warn: CacheWarn): boolean {
  * Write the `CACHEDIR.TAG` of the stamp folder `folder` when it is missing, whoever made the folder: a
  * build stopped between making the folder and tagging it must not leave stamps that are never pruned.
  * Never over a file that is there, and never through a link (`wx`: created only if nothing has the name).
+ * Returns why the entry already there is not a tag (`tagProblem`), or `undefined`.
  */
-function tag(folder: string): void {
+function tag(folder: string): string | undefined {
   try {
     writeFileSync(join(folder, TAG_NAME), TAG, { mode: 0o600, flag: "wx" });
+    return undefined;
   } catch (error) {
     if ((error as { readonly code?: unknown }).code !== "EEXIST") throw error;
+  }
+  const why = tagProblem(folder);
+  return why === "missing" ? "vanished while it was written" : why;
+}
+
+/**
+ * Why the `CACHEDIR.TAG` of `folder` is not a tag of this code, `"missing"` when there is none, or
+ * `undefined` when it is one: a regular file (opened without following a link or waiting on a FIFO)
+ * that starts with the signature. Only the signature's bytes are read, whatever the file's size.
+ */
+function tagProblem(folder: string): string | undefined {
+  let fd: number;
+  try {
+    fd = openSync(join(folder, TAG_NAME), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    const code = (error as { readonly code?: unknown }).code;
+    if (code === "ENOENT") return "missing";
+    if (code === "ELOOP") return "is a link, which is not followed";
+    return `could not be read (${(error as Error).message})`;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) return "is not a regular file";
+    const want = new TextEncoder().encode(TAG_SIGNATURE);
+    const buffer = new Uint8Array(want.length);
+    const length = readSync(fd, buffer, 0, want.length, 0);
+    for (let i = 0; i < want.length; i += 1) if (i >= length || buffer[i] !== want[i]) return "does not start with the cache folder signature";
+    return undefined;
+  } finally {
+    closeSync(fd);
   }
 }
 

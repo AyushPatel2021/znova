@@ -1923,7 +1923,11 @@ only wake a worker sooner.
   the next build that uses the cache, only in a stamp folder this code writes stamps to (it writes a
   `CACHEDIR.TAG`, which backup tools also skip, with a stamp whenever the tag is missing, never over a
   file or through a link: a build stopped between making the folder and tagging it would otherwise
-  leave stamps never pruned); any other file is kept,
+  leave stamps never pruned); any other file is kept. The tag is opened like a stamp (`O_NOFOLLOW |
+  O_NONBLOCK`, a regular file on the open descriptor) and only its signature's bytes are read; a tag
+  that is a link, a FIFO, another kind of file or a file without the signature prunes nothing, with
+  one warning naming it (`ZN-M123`, rev23 review). A temporary stamp is created with `wx`, so a file
+  planted at its name is never written through,
   and pruning reads only the first 64 KB of a stamp, the start that names its folder. `zn-build --rebuild` builds every module and still writes the stamps; the library default
   (`buildMany` without `cache`) is no cache. Measured on the 2-processor VM at load 5 to 7 (builders
   compiling beside), medians of 7 interleaved runs from git archive copies: the five examples with no
@@ -2113,15 +2117,40 @@ only wake a worker sooner.
       with `__zn` (`__znS`, the shapes and formula trees; the holders `__znRecords`, `__znRuntime`,
       `__znDecimal`; the test module's `__znH`, `__znFile0`, `__znLoad`, `__znCase`). So a module file
       may name no identifier that starts with `__zn` (a binding, a use or a property name; `shadow.ts`
-      walk, ZN-M135), and `__znS` is frozen all the way down as it is made (`records.ts` `frozen`, with
-      `Object.freeze` and `Object.keys` captured when the library opens the bundle, before module code
-      could replace them). A record class and a compiled formula are kept per shape and per tree
-      object, so a tree changed after compiling would have run stale; neither guard alone is enough
-      (a test file shares the scope and is not checked; module code could reach the data through a
-      path we did not foresee), so both hold. Test files keep the right to read `__znS`: they run only
-      under `zn test`. Rejected: renaming the bindings to something unguessable (a secret name is no
-      boundary), and wrapping the glue in its own function scope (the libraries' holders and the
-      exports would still share the module scope with module code).
+      walk, ZN-M135), and `__znS` is frozen all the way down as it is made (`records.ts` `frozenJson`:
+      the glue holds the data as JSON text in a string literal, parsed with the captured `JSON.parse`, so
+      a `"__proto__"` key in it is an own key, never a prototype). A record class and a compiled formula
+      are kept per shape and per tree object, so a tree changed after compiling would have run stale;
+      neither guard alone is enough (a test file shares the scope and is not checked; module code could
+      reach the data through a path we did not foresee), so both hold. Test files keep the right to read
+      `__znS`: they run only under `zn test`. Rejected: renaming the bindings to something unguessable
+      (a secret name is no boundary), and wrapping the glue in its own function scope (the libraries'
+      holders and the exports would still share the module scope with module code).
+    - Module code cannot replace what the bundle's libraries call (2026-12-16, rev23 review of #23). The
+      same module scope resolves the libraries' global names (`WeakMap`, `Object`, `BigInt`, ...), and a
+      function declaration in a module file is hoisted above them. So a module file may not bind or
+      assign a name the logic runtime has as a global, at any depth (ZN-M136; the list is
+      `packages/sdk/src/runtime-globals.json`, which a zn-runtime conformance test holds equal to
+      `zn_runtime::GLOBALS`, itself proven equal to the engine's globals). A module's top level still
+      runs before any formula and may patch the built-ins' properties (QuickJS freezes the global object
+      only after the module is evaluated). So `records.ts` and `decimal.ts` take what they call when the
+      library opens the bundle, before module code runs: every static and constructor they use, file-wide
+      (`Object.freeze`, `hasOwn`, `defineProperty`, `entries`, `keys`, `Array.isArray`, `Number.*`,
+      `JSON.*`, `Reflect.get`, `BigInt`, `WeakMap`, `Map`, `Set`, the typed arrays); on the formula and
+      record-class path also the instance methods, uncurried (`WeakMap` get and set, `Map` get and set,
+      `push`, `indexOf`, `slice`, `RegExp` exec, `padStart`), with index loops instead of iterators and
+      own-key reads (`hasOwn`) of the formula trees and field shapes instead of `in` or a missing
+      optional field. A module that patches `WeakMap.prototype.get`, `Object.hasOwn` or `Object.freeze`
+      at its top level changes neither a formula's result nor the frozenness of `__znS` (tested). What
+      this does not cover: a value or accessor placed on `Object.prototype` or `Array.prototype` can
+      still answer a read of a key an object does not own (the batch functions' plain objects, an index
+      written past an array's end). The full answer is to freeze the realm's built-ins in zn-runtime
+      before module code is evaluated (status Next), which the build sandbox already does
+      (`sealGlobals`); until then a logic author who means harm can change only their own bundle's
+      answers, which the one access path checks like any other write (rule 10 and 19). Rejected: a
+      scope analysis to allow a global name in an inner scope (a `var` hoists out of a block, and the
+      rule is simpler to state as "never"), and capturing every prototype method the libraries touch
+      outside the formula path (it buys nothing while the residue above stays open).
     - Typed registry: `zn-types <folder>` writes `<folder>/.gen/models.d.ts` (ignored by git) from the
       built manifests, so `f.ref("contacts:contact", ...)` and paths through it are typed without
       importing another module's file. Hidden folders are never modules.
