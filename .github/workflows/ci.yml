@@ -129,12 +129,13 @@ jobs:
       # free. It now starts with about 85 GB free of 145 GB (measured 2026-12-17), and removing the unused
       # preinstalled toolchains took 87 to 99 s of a 423 s job (measured review MR-16; in the background it
       # still held `cargo test` back 86 s). So the removal runs only when less than 30 GB is free, and the
-      # space is shown before the job and after the tests, so a shortage is visible in the log.
+      # space is shown at this step and after the tests, so a shortage is visible in the log.
       - name: room on the runner disk (hosted runner only, when under 30 GB free)
         if: runner.environment == 'github-hosted'
         run: |
           df -h /
           free=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+          free=${free:-0}  # unreadable counts as short, so the removal runs
           if [ "$free" -lt 30 ]; then
             sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
               /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
