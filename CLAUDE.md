@@ -198,7 +198,8 @@ Enforced now:
   zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`), and rule
   12 (`TcpStream::connect`, `lookup_host`, `to_socket_addrs`, `TcpSocket`, `UdpSocket`, `hyper::client`,
   `hyper_util::client` and `reqwest` only in `crates/zn-egress`, scanned the same way), and test-only
-  switches (zn-sql's `admin` and `meter` features only in dev-dependencies or through zn-testkit, never
+  switches (zn-sql's `admin` and `meter` features and zn-install's `test-clock` only in dev-dependencies
+  or through zn-testkit, never
   in the root `[workspace.dependencies]`, and zn-testkit only ever a dev-dependency), and connection
   limits (outside tests, `src/` of every crate but zn-testkit: no path to `DbConfig::new`,
   `Control::connect` or `Admin::connect`, called or not, raw (`r#new`), qualified (`<DbConfig>::`,
@@ -351,7 +352,10 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  of ZN_DB_LOCK_TIMEOUT_MS if shorter (1 to
                                                  60000, ZN-M145; zn migrate
                                                  --page-budget-ms; a page holding its rows
-                                                 past it halves the next pages);
+                                                 past it halves the next pages, four calm
+                                                 pages double them back; each statement of
+                                                 a page stops at the page lock wait plus
+                                                 this, below ZN_DB_LOCK_TIMEOUT_MS);
                                                  answers, decisions 3 "Bytes and memory in
                                                  flight": ZN_ANSWER_BYTES 16777216 (65536 to
                                                  1073741824), ZN_ANSWER_MEMORY 268435456 or
