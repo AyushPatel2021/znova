@@ -17,7 +17,7 @@ Modules
 Database
   plan [--json]                       what migrate would change, with risk levels and the plan SHA-256
   migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
-          [--all-tenants]
+          [--all-tenants] [--compute-ms N]
                                       framework migrations, then install or upgrade the modules
   tenant create <name> --host <host> --admin <login>
                                       a tenant, its host, its modules and its first administrator
@@ -128,7 +128,7 @@ installed release over ZN_DATABASE_URL. Writes nothing.
 
 pub const MIGRATE: &str = "\
 zn migrate [--confirm-risk <plan sha256>] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
-           [--all-tenants]
+           [--all-tenants] [--compute-ms N]
 
 Applies the framework migrations, then installs or upgrades the modules on ZN_MODULE_PATH for every
 tenant through the install executor (the same library the server's start uses):
@@ -149,9 +149,16 @@ tenant through the install executor (the same library the server's start uses):
   --all-tenants       move every tenant, also the ones already up to date (their last finished
                       target is this one): after an older binary or a restore wrote install
                       state, or to repair records changed by hand
+  --compute-ms N      how long one recompute page's compute call may run for this run, 1 to 30000
+                      ms (default ZN_INSTALL_COMPUTE_MS, else 1000; out of range is ZN-M131, and
+                      the variable is checked even when this overrides it): a page past it is
+                      tried again at half its rows, a page of one row gets one more try, and a
+                      row still past it holds its tenant (ZN-M130)
 Prints the release recorded, the steps run and what each tenant's data steps did (with its recompute
-pages: how many, the longest page and compute call, and the lock retries), and how many tenants were
-already up to date and skipped (their last finished target is this one).
+pages: how many, the longest page and compute call, the lock retries, the halvings of a page whose
+compute ran past the logic deadline and the second tries of a page of one row), each tenant held (its shipped data failed, ZN-M089/ZN-M090, or
+one row alone ran a compute past that deadline, ZN-M130) with the install error, and how many tenants
+were already up to date and skipped (their last finished target is this one).
 ";
 
 pub const SERVE: &str = "\

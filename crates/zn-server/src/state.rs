@@ -37,7 +37,7 @@ struct Inner {
     passwords: OnceLock<Arc<dyn Passwords>>,
     /// Set once the pool was found unsafe ([`crate::startup::watch_sessions`]); never cleared.
     unsafe_pool: AtomicBool,
-    /// The tenants held after their shipped data failed ([`crate::admission`]); swapped whole.
+    /// The tenants held after their data could not be moved ([`crate::admission`]); swapped whole.
     holds: RwLock<Arc<Holds>>,
     /// The operator's read settings ([`AppState::set_reads`]); the defaults until set.
     reads: OnceLock<Reads>,

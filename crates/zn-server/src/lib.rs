@@ -141,7 +141,7 @@ pub enum StartError {
     Logic(String),
     /// A database error with its own `ZN-S` code (the pool or control connection).
     Db(DbError),
-    /// `ZN-H439`: every tenant (at least one) is held after its shipped data failed.
+    /// `ZN-H439`: every tenant (at least one) is held after its data could not be moved.
     AllHeld { tenants: usize, codes: Vec<String> },
     /// `ZN-H440`: the job worker cannot be built from the installed schedules.
     Jobs(String),
@@ -333,6 +333,10 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     // Before anything reads it: the defaults would be fixed by the first request otherwise.
     state.set_reads(config.reads);
     state.set_idempotency(config.idempotency);
+    state.tenants().set_unknown_hosts(config.unknown_hosts);
+    state.tenants().set_bounds(config.host_bounds);
+    // Before the listener: a restart under a flood of unknown hosts still serves every tenant.
+    tenant::warm(&state, config.tenant_cache_warm).await;
     let auth_config = config.auth.clone();
     // Built before the listener binds, so a worker that cannot start (`ZN-H440`) refuses to serve.
     let worker = if config.jobs {

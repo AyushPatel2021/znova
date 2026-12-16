@@ -15,6 +15,10 @@ use zn_sql::render::MAX_LIMIT;
 use zn_sql::{DbConfig, Ident, Waits};
 
 use crate::records::{CURSOR_MAX_BYTES, Idempotency, PAGE_MAX, RELATED_PAGE_MAX, Reads, key};
+use crate::tenant::{
+    DEFAULT_PER_MINUTE, HostBounds, HostRate, MAX_KNOWN, MAX_NETWORKS, MAX_PER_MINUTE, MAX_UNKNOWN,
+    MIN_KNOWN, MIN_NETWORKS, MIN_UNKNOWN,
+};
 
 /// `ZN-H430`: a setting is missing or malformed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +176,19 @@ pub struct Config {
     /// The install executor's recompute pages at start, in `zn migrate` and `zn tenant create`
     /// ([`InstallPages`]).
     pub install: InstallPages,
+    /// `ZN_UNKNOWN_HOSTS_PER_MINUTE` (60, 1 to 60,000): lookups of hosts that turn out unknown one
+    /// client network may send per minute, all at once or spread (an IPv4 /24 and an IPv6 /48 16
+    /// times that, an IPv6 /56 4 times); beyond it a host the cache does not hold answers `429
+    /// ZN-H428` without a lookup (docs/decisions.md 7.1 "Host lookups").
+    pub unknown_hosts: HostRate,
+    /// The host cache's bounds ([`HostBounds`]): `ZN_TENANT_CACHE_KNOWN` (100,000, 1,000 to
+    /// 10,000,000), `ZN_TENANT_CACHE_UNKNOWN` (10,000, 1,000 to 1,000,000) and
+    /// `ZN_UNKNOWN_HOSTS_NETWORKS` (65,536, 1,024 to 4,194,304).
+    pub host_bounds: HostBounds,
+    /// `ZN_TENANT_CACHE_WARM_MS` (5,000, 0 to 600,000; 0: no warm-up): how long the start may read
+    /// the hosts of active tenants into the host cache before the listener binds; the hosts read by
+    /// then stay, the others are looked up on first use (docs/decisions.md 7.1 "Host lookups").
+    pub tenant_cache_warm: Duration,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -187,6 +204,11 @@ pub struct InstallPages {
     /// would answer `409`, while the page's compute and write stay under about 1.5 s (pages near
     /// 10,000 rows weaken this).
     pub lock: zn_install::PageLock,
+    /// `ZN_INSTALL_COMPUTE_MS` (1,000, 1 to 30,000; [`zn_install::ComputeDeadline`]): how long one
+    /// page's compute call may run; `zn migrate --compute-ms` overrides it; out of range is
+    /// `ZN-M131`. A page past it is halved and tried again, a page of one row past it holds its
+    /// tenant (`ZN-M130`).
+    pub compute: zn_install::ComputeDeadline,
 }
 
 /// The answer budget of the request pool (docs/decisions.md section 3 "Bytes and memory in
@@ -252,6 +274,9 @@ impl fmt::Debug for Config {
             .field("idempotency", &self.idempotency)
             .field("observe", &self.observe)
             .field("install", &self.install)
+            .field("unknown_hosts", &self.unknown_hosts)
+            .field("host_bounds", &self.host_bounds)
+            .field("tenant_cache_warm", &self.tenant_cache_warm)
             .finish()
     }
 }
@@ -389,17 +414,14 @@ impl Config {
                 number(&get, "ZN_BODY_LIMIT_BYTES", 1 << 20, 1024, 64 << 20)?,
                 "ZN_BODY_LIMIT_BYTES",
             )?,
-            tenant_cache: Duration::from_secs(number(
-                &get,
-                "ZN_TENANT_CACHE_SECONDS",
-                30,
-                0,
-                3600,
-            )?),
+            tenant_cache: tenant_cache(&get)?,
             log,
             answers: answer_budget(&get)?,
             observe: observe(&get, listen)?,
             install: install_pages(&get)?,
+            unknown_hosts: unknown_hosts(&get)?,
+            host_bounds: host_bounds(&get)?,
+            tenant_cache_warm: tenant_cache_warm(&get)?,
         })
     }
 
@@ -945,16 +967,22 @@ fn log_level(get: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigErro
     Ok(log)
 }
 
-/// `ZN_INSTALL_PAGE_ROWS` and `ZN_INSTALL_PAGE_LOCK_MS` ([`InstallPages`]); their `ZN-M110` and
-/// `ZN-M112` inside `ZN-H430`. The page lock wait must stay below `ZN_DB_LOCK_TIMEOUT_MS`, read
+/// `ZN_INSTALL_PAGE_ROWS`, `ZN_INSTALL_PAGE_LOCK_MS` and `ZN_INSTALL_COMPUTE_MS` ([`InstallPages`]);
+/// their `ZN-M110`, `ZN-M112` and `ZN-M131` inside `ZN-H430`. The page lock wait must stay below `ZN_DB_LOCK_TIMEOUT_MS`, read
 /// here as the request writers read it.
 fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, ConfigError> {
-    use zn_install::{PageLock, PageRows};
+    use zn_install::{ComputeDeadline, PageLock, PageRows};
     let rows = PageRows::from_vars(get).map_err(|e| err(PageRows::VAR, e.to_string()))?;
+    let compute =
+        ComputeDeadline::from_vars(get).map_err(|e| err(ComputeDeadline::VAR, e.to_string()))?;
     let write_lock = number(get, "ZN_DB_LOCK_TIMEOUT_MS", 2000, 1, MAX_TIMEOUT_MS)?;
     let Some(text) = get(PageLock::VAR) else {
         let lock = PageLock::under(Duration::from_millis(write_lock));
-        return Ok(InstallPages { rows, lock });
+        return Ok(InstallPages {
+            rows,
+            lock,
+            compute,
+        });
     };
     let lock = PageLock::parse(&text).map_err(|e| err(PageLock::VAR, e.to_string()))?;
     if lock.get() >= Duration::from_millis(write_lock) {
@@ -963,7 +991,59 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
             format!("must be below ZN_DB_LOCK_TIMEOUT_MS ({write_lock} ms)"),
         ));
     }
-    Ok(InstallPages { rows, lock })
+    Ok(InstallPages {
+        rows,
+        lock,
+        compute,
+    })
+}
+
+/// `ZN_TENANT_CACHE_SECONDS` ([`Config::tenant_cache`]).
+fn tenant_cache(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_TENANT_CACHE_SECONDS", 30, 0, 3600).map(Duration::from_secs)
+}
+
+/// `ZN_UNKNOWN_HOSTS_PER_MINUTE` ([`Config::unknown_hosts`]).
+fn unknown_hosts(get: &impl Fn(&str) -> Option<String>) -> Result<HostRate, ConfigError> {
+    let n = number(
+        get,
+        "ZN_UNKNOWN_HOSTS_PER_MINUTE",
+        u64::from(DEFAULT_PER_MINUTE),
+        1,
+        u64::from(MAX_PER_MINUTE),
+    )?;
+    let n = u32::try_from(n).map_err(|_| err("ZN_UNKNOWN_HOSTS_PER_MINUTE", "too large"))?;
+    Ok(HostRate::per_minute(n))
+}
+
+/// `ZN_TENANT_CACHE_WARM_MS` ([`Config::tenant_cache_warm`]).
+fn tenant_cache_warm(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_TENANT_CACHE_WARM_MS", 5_000, 0, 600_000).map(Duration::from_millis)
+}
+
+/// `ZN_TENANT_CACHE_KNOWN`, `ZN_TENANT_CACHE_UNKNOWN`, `ZN_UNKNOWN_HOSTS_NETWORKS`
+/// ([`Config::host_bounds`]).
+fn host_bounds(get: &impl Fn(&str) -> Option<String>) -> Result<HostBounds, ConfigError> {
+    let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let bound = |var: &'static str, default: usize, min: usize, max: usize| {
+        usize_of(number(get, var, wide(default), wide(min), wide(max))?, var)
+    };
+    let d = HostBounds::DEFAULT;
+    Ok(HostBounds {
+        known: bound("ZN_TENANT_CACHE_KNOWN", d.known, MIN_KNOWN, MAX_KNOWN)?,
+        unknown: bound(
+            "ZN_TENANT_CACHE_UNKNOWN",
+            d.unknown,
+            MIN_UNKNOWN,
+            MAX_UNKNOWN,
+        )?,
+        networks: bound(
+            "ZN_UNKNOWN_HOSTS_NETWORKS",
+            d.networks,
+            MIN_NETWORKS,
+            MAX_NETWORKS,
+        )?,
+    })
 }
 
 /// The unknown- and live-token settings of [`Config::auth`].
@@ -1921,6 +2001,26 @@ mod tests {
     }
 
     #[test]
+    fn install_compute_deadline_is_read_and_bounded() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.install.compute.get().as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(1000), "the default");
+        assert_eq!(ms(&[("ZN_INSTALL_COMPUTE_MS", "1")]), Ok(1));
+        assert_eq!(ms(&[("ZN_INSTALL_COMPUTE_MS", "30000")]), Ok(30_000));
+        for bad in ["0", "30001", "x", "1s"] {
+            let got = ms(&[("ZN_INSTALL_COMPUTE_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_INSTALL_COMPUTE_MS: ZN-M131")),
+                "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
     fn install_page_lock_is_read_bounded_and_below_the_writers_lock_wait() {
         let ms = |pairs: &[(&str, &str)]| {
             with(pairs)
@@ -2051,6 +2151,34 @@ mod tests {
     }
 
     #[test]
+    fn unknown_hosts_per_minute_has_a_default_and_bounds() {
+        let rate = |v: &str| {
+            with(&[("ZN_UNKNOWN_HOSTS_PER_MINUTE", v)])
+                .map(|c| c.unknown_hosts)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            with(&[])
+                .map(|c| c.unknown_hosts)
+                .map_err(|e| e.to_string()),
+            Ok(HostRate::DEFAULT)
+        );
+        assert_eq!(HostRate::DEFAULT, HostRate::per_minute(60));
+        assert_eq!(rate("1"), Ok(HostRate::per_minute(1)));
+        assert_eq!(rate("60000"), Ok(HostRate::per_minute(60_000)));
+        for bad in ["0", "60001", "x", "-1"] {
+            assert_eq!(
+                rate(bad),
+                Err(
+                    "ZN-H430: ZN_UNKNOWN_HOSTS_PER_MINUTE: expected a whole number from 1 to 60000"
+                        .to_owned()
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn live_token_and_network_settings_are_read_at_their_limits() {
         let read = |vars: &[(&str, &str)]| {
             with(vars).map_err(|e| e.to_string()).map(|c| {
@@ -2110,6 +2238,106 @@ mod tests {
                 got.as_ref()
                     .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
                 "{var}={value}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_cache_bounds_have_defaults_and_bounds() {
+        let bounds = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.host_bounds)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(bounds(&[]), Ok(HostBounds::DEFAULT));
+        assert_eq!(
+            HostBounds::DEFAULT,
+            HostBounds {
+                known: 100_000,
+                unknown: 10_000,
+                networks: 65_536
+            }
+        );
+        // Exactly at each limit, both ends.
+        let low = [
+            ("ZN_TENANT_CACHE_KNOWN", "1000"),
+            ("ZN_TENANT_CACHE_UNKNOWN", "1000"),
+            ("ZN_UNKNOWN_HOSTS_NETWORKS", "1024"),
+        ];
+        let high = [
+            ("ZN_TENANT_CACHE_KNOWN", "10000000"),
+            ("ZN_TENANT_CACHE_UNKNOWN", "1000000"),
+            ("ZN_UNKNOWN_HOSTS_NETWORKS", "4194304"),
+        ];
+        assert_eq!(
+            bounds(&low),
+            Ok(HostBounds {
+                known: 1_000,
+                unknown: 1_000,
+                networks: 1_024
+            })
+        );
+        assert_eq!(
+            bounds(&high),
+            Ok(HostBounds {
+                known: 10_000_000,
+                unknown: 1_000_000,
+                networks: 4_194_304
+            })
+        );
+        for (var, range, bad) in [
+            (
+                "ZN_TENANT_CACHE_KNOWN",
+                "1000 to 10000000",
+                ["999", "10000001", "x"],
+            ),
+            (
+                "ZN_TENANT_CACHE_UNKNOWN",
+                "1000 to 1000000",
+                ["999", "1000001", "-1"],
+            ),
+            (
+                "ZN_UNKNOWN_HOSTS_NETWORKS",
+                "1024 to 4194304",
+                ["1023", "4194305", "1e6"],
+            ),
+        ] {
+            for v in bad {
+                assert_eq!(
+                    bounds(&[(var, v)]),
+                    Err(format!(
+                        "ZN-H430: {var}: expected a whole number from {range}"
+                    )),
+                    "{var}={v:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_warm_up_time_has_a_default_and_bounds() {
+        let warm = |v: &str| {
+            with(&[("ZN_TENANT_CACHE_WARM_MS", v)])
+                .map(|c| c.tenant_cache_warm)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            with(&[])
+                .map(|c| c.tenant_cache_warm)
+                .map_err(|e| e.to_string()),
+            Ok(Duration::from_secs(5))
+        );
+        // Exactly at both ends: 0 turns the warm-up off.
+        assert_eq!(warm("0"), Ok(Duration::ZERO));
+        assert_eq!(warm("600000"), Ok(Duration::from_secs(600)));
+        for bad in ["600001", "-1", "x"] {
+            assert_eq!(
+                warm(bad),
+                Err(
+                    "ZN-H430: ZN_TENANT_CACHE_WARM_MS: expected a whole number from 0 to 600000"
+                        .to_owned()
+                ),
+                "{bad:?}"
             );
         }
     }
