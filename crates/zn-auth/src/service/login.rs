@@ -133,6 +133,8 @@ impl<S: PrincipalSource> Auth<S> {
             rehash,
         };
         store::start_session(&i.db, &i.names, tenant, &cred, new).await?;
+        // Committed: no refusal of this token read before now may be stored after it.
+        i.cache.issued(tenant, &token.sha256, cred.user, now);
         Ok(SignedIn {
             token: token.value,
             user: cred.user,

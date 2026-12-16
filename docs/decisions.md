@@ -3775,12 +3775,14 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   `set_password` and `revoke_sessions` drop the user, and a committed record-API update, delete or
   action write on the principal or role model drops the tenant (`AppState::principals_changed`); a
   read racing such a drop is not stored (a generation counter). A token the database refuses (unknown,
-  expired, an inactive user) drops only its own entry, with no generation move. Logout (a route with
+  expired, an inactive user) drops only its own entry, with no generation move, and is remembered as
+  unknown for a moment (SEC-2, "Unknown tokens" below). Logout (a route with
   no session and no rate limit) drops its entry before looking the session up, and moves the
   generation afterwards only when it ended a session or its database call failed; a logout that
-  ended nothing (unknown, expired, already ended) is again one map removal. So a flood of made-up
-  tokens, signed in with or signed out, costs one map removal each and never stops the cache for
-  anyone else (test: `zn-auth/tests/sessions.rs`). Bounded only by the TTL, also in this process:
+  ended nothing (unknown, expired, already ended) is again one map removal and one bounded unknown
+  entry. So a flood of made-up tokens, signed in with or signed out, costs one map removal each and
+  never stops the cache for anyone else (test: `zn-auth/tests/sessions.rs`); from the network, its
+  reads are bounded by the allowance below. Bounded only by the TTL, also in this process:
   changes that do not pass through those calls, namely a company deleted (its user links cascade in
   the database), writes to the principal or role model made by logic (computes, recomputes) and by
   jobs or schedules, and another process (a second server, the CLI's `zn tenant token
@@ -4166,6 +4168,128 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   back in during a broken upgrade. Reason: no default password, no unauthenticated endpoint,
   one access path (CLAUDE.md rule 9). The token can do more than set the password until zn-auth has
   a setup-only scope (follow-up in `docs/status.md`).
+- **Unknown tokens** (2026-12-16, SEC-2 of the 2026-12-14 system review; CLAUDE.md rules 17 to 19).
+  A well-formed session token that no cache entry answers costs one statement, so a client sending
+  random or dead tokens made the server read once per request, with no limit on the network
+  (`protect` and `POST /auth/logout`, the two lookups an HTTP client starts). Two parts:
+  - **A short memory of refusals.** A lookup that finds no live session (none, expired, revoked, or
+    its user no longer loads) stores the token's SHA-256 in its tenant's shard for
+    `unknown_cache_ttl` (`ZN_AUTH_UNKNOWN_TTL_MS`, 3 s, 0 to 5 s, zero keeps none), and the same
+    token is refused from memory meanwhile (`ZN-A502`, the same body and cleared cookie), by
+    `protect` and by sign-out; only from the instant of that read on, since a session past its
+    expiry was live before it (a lookup for an earlier instant reads again). Entries have one fixed size (`UNKNOWN_ENTRY_BYTES`, the digest, its
+    deadline and its place in the order of insertion): at most `ZN_AUTH_UNKNOWN_BYTES` (16 MiB, 64
+    KiB to 1 GiB) in all and `ZN_AUTH_UNKNOWN_TENANT_ENTRIES` (16,384, or what the budget holds if
+    less) per tenant, so a tenant's bytes are its count times the entry size; a tenant at either
+    bound drops its expired entries, then evicts its own oldest (one TTL for all, so the oldest
+    expires first), and stores nothing when it holds none (a full cache prunes expired entries
+    everywhere at most once a second, like the principals). **Fair share** (review of #18): when
+    the global bound is what blocks a put, a tenant below its fair share first takes the oldest
+    entry of the largest holder, if that holder is above the share; the share is the global bound
+    divided by the tenants holding entries (the storing tenant counted), at least one, at most the
+    per-tenant cap. A tenant at or below its share is never evicted for another, and one at or
+    above it makes room only in itself. The largest holder comes from a count per tenant kept
+    beside the global one (`O(log tenants)`, no scan of the shards). The same rule serves both
+    kinds of mark: the 3 s TTL alone would heal the unknown tokens' memory quickly, the live marks'
+    8 h would not (8 busy tenants at 16,384 each fill the default 16 MiB). A token stays
+    unknown only while nothing could have revived it: a sign-in drops its token's entry and stamps
+    the tenant once the session is committed (`Cache::issued`), and an unknown entry whose read
+    began before the stamp is not stored, so a token just issued is never shadowed (the read
+    either began after the commit and saw it, or its put meets the stamp or is dropped by it;
+    `cache/tests.rs`, `tests/unknown.rs`); a tenant forget (a user reactivated, roles changed)
+    drops them with the principals and refuses older puts the same way; a logout's forget drops its
+    token's; a user forget leaves them (no change to one user revives a token nobody holds). The
+    stamp moves only unknown puts, never a principal's. Another process issuing the same token
+    would need to draw the same 32 random bytes. Forgets are per process: a user reactivated (or
+    given back a role) through another process stays refused from memory in this one for up to
+    `unknown_cache_ttl` (3 s by default), since that forget reaches only the process that made it;
+    the next lookup after the TTL reads again and finds the session.
+  - **An allowance per client network.** A lookup that is not answered from memory, of a token not
+    marked live (below), takes one token of its client network's bucket first
+    (`ZN_AUTH_UNKNOWN_PER_MINUTE`, 60, 1 to 60,000; burst and refill per minute), at every level of
+    the sign-in limiter's hierarchy, which the server's unknown-host allowance uses too: an IPv4
+    address and its /24 (16 times), an IPv6 /64, its /56 (4 times) and its /48 (16 times). Only the
+    request that runs the token's read takes it (inside the read's single flight), so requests that
+    join that read take nothing (k concurrent requests of one token spend at most one). The runner
+    gives the token back when the read finds a live session or fails in the database (`ZN-A512`
+    spends nothing), and so does a runner dropped mid-read (its client went away: the taken token
+    gives itself back when dropped unsettled); only a read that found no session keeps it. A network with any level empty is
+    refused before the read: `429 ZN-A533` with `Retry-After`, nothing sent, and the flight is
+    landed so the next request starts a new read. The counted requests joined to that flight share
+    the `429`; a joined request that is not counted (an in-process caller, a live token) reads once
+    itself instead, so a refusal never reaches a caller the allowance does not cover. A request
+    keeps its cookie, a sign-out refused alike still
+    clears it (the browser asked to drop it; the session, unread, ends at its idle limit). A
+    refusal takes nothing. The map holds at most `unknown_networks` buckets
+    (`ZN_AUTH_UNKNOWN_NETWORKS`, 100,000, 4 to 1,000,000), the least recently used evicted first
+    (refused networks keep theirs fresh). Not counted: hits, refusals from memory, malformed tokens
+    (never read), a touch of a cached session (read live moments ago), a token marked live,
+    in-process callers (`Auth::authenticate`, `signed`, `logout`), and the sign-in's own sign-out
+    of the previous cookie, which the sign-in limiter already bounds. N lookups in flight hold at
+    most the burst.
+  - **The client address.** It is the address the server determined: a `ClientIp` extension, else
+    the socket's (`ConnectInfo`). zn-server sets `ClientIp` from the socket and trusts no forwarded
+    header, so every client behind one NAT, carrier-grade NAT, corporate proxy or reverse proxy
+    shares that address's buckets (and its /24 or /48 with the neighbours). One behaviour for a
+    missing address on every route that reads a session: a session cookie without a client address
+    is a wiring fault, `500 ZN-A511`, on `protect` and on sign-out, as a sign-in without one
+    always was, never a shared bucket; a sign-out without a cookie needs no address and answers as
+    before. A
+    trusted-proxy setting (take the client from a forwarded header only when the socket is a
+    listed proxy) is a follow-up in `docs/status.md`.
+  - **Live tokens skip the allowance** (review of #18). Without them an outsider on a shared address
+    could spend its allowance with random tokens and refuse the people behind it: a live session
+    whose principal entry expired or was evicted needs a read, and that read was counted like an
+    unknown token. A token a read just found live (and one a sign-in just issued) is marked in its
+    tenant's shard with its user for `live_cache_ttl` (`ZN_AUTH_LIVE_TTL_MS`, 28,800,000 ms, the
+    idle timeout; 0 to 604,800,000, seven days, the longest session; zero marks none), and each
+    read that finds it live marks it again; its lookups skip the allowance. A mark grants nothing:
+    every lookup still reads the session or finds its principal in the cache, as before. It is a
+    fixed-size entry like an unknown token's (`UNKNOWN_ENTRY_BYTES`), at most `ZN_AUTH_LIVE_BYTES`
+    (16 MiB, 64 KiB to 1 GiB) in all and `ZN_AUTH_LIVE_TENANT_ENTRIES` (16,384, or what the budget
+    holds if less) per tenant; a tenant at either bound drops its expired marks, then evicts its own
+    oldest, and stores nothing when it holds none; the fair share above keeps one tenant from
+    holding the whole budget. A mark goes with a
+    refusal of its token (the read that finds it dead stores an unknown entry in its place), a
+    logout of it, a user forget (`set_password`, `revoke_sessions`) and a tenant forget; a tenant
+    forget after a read began refuses that read's mark (a sign-in's stamp does not: it only stops
+    unknown puts). Precisely what a shared address still risks while an outsider keeps its bucket
+    empty: on this process, a token with no mark answers `429` until a token refills. That is a
+    session never read by this process within `live_cache_ttl`: used only through another process,
+    or since this process started, or idle longer than the TTL (with the default its session has
+    ended anyway), or evicted by the tenant's bound. A marked session, its cached requests and its
+    touches are served; sign-in has its own limiter and is unaffected.
+  Measured (`zn_testkit::measure`, `tests/unknown.rs`): 200 random tokens sent 200 statements and
+  still do in process; from one network they send 60 (the allowance) and the other 140 answer
+  `ZN-A533` with none; 50 requests of one dead token sent 50 and now send 1 (49 answered from
+  memory, the allowance spent once); a sign-out repeated with an ended token sends 1, then 0.
+  **Answers and timing:** an unknown token answers `401 ZN-A502` exactly as before, the body and the
+  cleared cookie byte for byte whether the refusal came from the database or from memory. Timing
+  differs in one way: a repeat within the TTL answers without a round trip. That tells only that
+  the same token was presented in the last seconds and found unknown, which only a holder of the
+  token can ask; it tells nothing about live sessions, since a live cached token is answered from
+  memory too, so the gap between a live and an unknown token narrows. `ZN-A533` answers every token
+  without a live mark alike, live or not; a marked token skips the allowance, which tells only the
+  holder of that token that this process read it live lately, something the holder already knows.
+  Trade-off: while a network is refused, a session of that network with no live mark whose entry
+  expired gets `429` until a token refills (the cases are listed under "Live tokens skip the
+  allowance"); the refill rate is an operator setting. Observed: the `zn_auth_unknown_held` and
+  `zn_auth_unknown_total` (hit, stored, discarded, refused, evicted) families, the same two for
+  live marks (`zn_auth_live_held`, `zn_auth_live_total`; a hit is a lookup that skipped the
+  allowance, counted only where it would otherwise have been counted), and `zn_auth_lookup_total` (spent, refused, evicted) with `zn_auth_lookup_networks`.
+  Per process, like the sign-in limiter (Valkey or tenant-affine routing later, section 12). The
+  bucket type is the sign-in limiter's (`limiter::Buckets`, LRU); the server's allowance for
+  unknown hosts (`crates/zn-server/src/tenant/lookups.rs`) keeps its own CLOCK map, and still
+  counts a request without an address against one `Local` network of its own, where zn-auth
+  answers `ZN-A511`; one shared network-bucket type for the three, with one behaviour for a
+  missing address, is a follow-up. Toolkit (section 12): caching (a negative cache, its staleness bound the TTL and the
+  issue stamp; a positive mark that grants nothing, dropped by every forget), rate limiting (token
+  buckets per network level, taken only by a read's runner and given back when it is dropped,
+  refused before any work, `Retry-After`), fair share (per-tenant caps, and a full global bound
+  makes room only from a tenant above its share),
+  limits (every bound a named setting with a test at it), monitoring (the families above), a
+  Bloom filter not needed (the exact bounded map is a few MiB); sharding, replication and queues do
+  not apply (a per-process guard in front of one read).
 
 ### 7.2 Egress (batch D)
 
@@ -4858,7 +4982,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Pub/Sub | one event, many listeners | the Postgres change log (the transactional outbox) feeds caches, realtime, search and webhooks through consumer cursors; core NATS carries only the realtime fan-out (stack table, no JetStream). Decided (owner, 2026-12-05, Q5): one relay per cell (a leader by advisory lock) reads the change log across tenants through `zn_change_tenants` and per tenant through row-level security, and publishes `(model, ids, txid)` per tenant on core NATS (no JetStream, no field values); Postgres stays the log, so a lost message is caught up from the cursor | planned (the change-log work first, NATS later) |
 | Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers. The cursor tracks transactions in progress (`xmax` frontier and an `xip` pending set) so no long transaction stalls a consumer, and every cursor lives in Postgres (section 3, "Change log and history") | planned |
 | WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy | planned |
-| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); answer memory per process with a tenant at most half, `503 ZN-H452` and `Retry-After` when it stays full (built, section 3 "Bytes and memory in flight"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres. Planned: OpenAPI build slots per process and per tenant through `zn-fair` (D4, section 7.1) | partly |
+| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); answer memory per process with a tenant at most half, `503 ZN-H452` and `Retry-After` when it stays full (built, section 3 "Bytes and memory in flight"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"); session lookups that find no session per client network, `ZN-A533` (built, section 7.1 "Unknown tokens"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres. Planned: OpenAPI build slots per process and per tenant through `zn-fair` (D4, section 7.1) | partly |
 | API gateway | one entry point for all services | `zn-server`: host routing, tenant admission, auth, records and actions; files, AI and MCP join behind it | partly |
 | Circuit breaker | one failing service breaks the rest | the database link: a failed reopen backs the lane off with jitter and callers fail fast (built, section 8 "Limits per lane"); per outbound origin in `zn-egress` (built, section 7.2 "Shared bounds"): open after 5 connection failures in a row, refuse at once for 30 s plus jitter, one trial call closes or reopens it, bounded entries; mail, webhooks, AI, object storage and module call definitions (D3, section 2.3 "External calls in a business flow", planned) get it by calling egress | built |
 | Replication | a server dies and data must survive | Postgres streaming replication and point-in-time recovery; files replicated by the object store; restore tested. Added (audit 3 R2, C3): per-tenant restore through the tenant move tool fed from a restored copy, a restore epoch that makes projections rebuild, and a restore drill in CI (section 8) | planned (operations) |
@@ -4869,6 +4993,6 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Saga pattern | one transaction across many services | a chain of jobs with the outbox and compensating steps, each idempotent, state in Postgres. Decided (D3, section 2.3 "External calls in a business flow"): reserve then confirm, where a committed state field is the lock, a schedule releases expired reservations and a late answer is compensated by another call | planned (needs the outbox; call definitions first) |
 | Object storage | images, video, large files | S3-compatible storage through `zn-egress` (Operator destination); Postgres keeps metadata and access | planned (the files work) |
 | Search index | full-text search over large data | Postgres pg_textsearch and pg_trgm, pgvector for meaning (stack table); an external engine only as a rebuildable projection | planned |
-| Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check. Egress's failed-name cache is a bounded exact map with a TTL for now (section 7.2), the Bloom filter its later form if it must remember more names than it can hold | planned |
+| Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check. Egress's failed-name cache (section 7.2) and the unknown session tokens (section 7.1 "Unknown tokens") are bounded exact maps with a TTL for now, the Bloom filter their later form if they must remember more than they can hold | planned |
 | Idempotency key | a retried request must not act twice | job keys (built); a stable effect key per unit of an effect job, the same on every re-run, for the receiver's deduplication (built, section 2.3 "Effect jobs"); `Idempotency-Key` on API writes and actions (built, section 3 "Request keys"); on every webhook and mail send, and on every module call through its receiver key and `dedupe` (planned, D3, section 2.3 "External calls in a business flow") | partly: API writes, actions and effect jobs |
 | Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported on the operator listener (built, section 8 "Observability as built": HTTP requests, time, statements and round trips per route, errors per code, lanes, fair slots, tenants, logs, process; one request line per request with tenant and user ids, never as labels); the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1), exported as a metric with observability PR 2; alerts on budgets and traces with PR 2 | partly |

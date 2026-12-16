@@ -182,9 +182,17 @@ Order of work:
    `ZN_UNKNOWN_HOSTS_NETWORKS`), and a `host` bench in the bench gate. Next after it: call
    `TenantCache::expire` (public, hidden from the docs until it has a caller) when a host is removed and
    when a tenant is held or suspended, so neither waits out the TTL (invalidation, decisions 12 "Caching").
-   SEC-2 adds a short negative cache
-   for unknown session tokens and a per-address limit on 401s. SEC-3 gives the listeners a header-read timeout, a
-   connection cap and a per-tenant in-flight cap (this absorbs the earlier listener caps item, rule 18).
+   SEC-2 adds a short negative cache for unknown session tokens and a per-address limit on
+   401s. **SEC-2 in a pull request** (branch `fix/unknown-token-limit`; decisions 7.1 "Unknown tokens"): a
+   token the database did not know is refused from memory for `ZN_AUTH_UNKNOWN_TTL_MS` (3 s), bounded in
+   bytes and per tenant; session lookups that find no session spend a per-network allowance
+   (`ZN_AUTH_UNKNOWN_PER_MINUTE`, 60; the sign-in limiter's network levels), then `429 ZN-A533`. 200 random
+   tokens from one network: 200 statements before, 60 now (140 refused with none); 50 requests of one dead
+   token: 50 before, 1 now. A token a read found live skips the allowance for `ZN_AUTH_LIVE_TTL_MS` (the
+   idle timeout), so an outsider on a shared address cannot refuse live sessions; the client address is the
+   socket's. Both memories give a full global bound's room only from a tenant above its fair share, and a
+   runner dropped mid-read spends nothing. Follow-ups: one shared network-bucket type for the sign-in limiter, this allowance and the
+   unknown-host allowance; a trusted-proxy setting, so clients behind a proxy stop sharing its buckets. SEC-3 gives the listeners a header-read timeout, a connection cap and a per-tenant in-flight cap (this absorbs the earlier listener caps item, rule 18).
 6. **Runtime, first group** (RT-1, RT-3, RT-2): RT-1 sizes the runtime cache from measured memory, not the worst
    case limit, with eviction counters; RT-3 builds a module runtime once per module version and not twice per
    first call (pull request open, branch `perf/runtime-build-once`; row above); RT-2 makes the logic queue fair

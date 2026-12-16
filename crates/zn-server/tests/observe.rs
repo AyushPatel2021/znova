@@ -501,6 +501,11 @@ fn no_secret_header_path_query_or_value_is_written() -> Result {
             "zn_auth_cache_held{unit=\"entries\"}",
             "zn_auth_cache_total{event=\"miss\"}",
             "zn_fair_permits{pool=\"password_hash\"}",
+            "zn_auth_unknown_total{event=\"hit\"}",
+            "zn_auth_live_total{event=\"hit\"}",
+            "zn_auth_live_held{unit=\"entries\"}",
+            "zn_auth_lookup_total{outcome=\"refused\"}",
+            "zn_auth_lookup_networks",
         ] {
             assert!(text.contains(series), "{series}: {text}");
         }
