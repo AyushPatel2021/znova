@@ -313,7 +313,14 @@ jobs:
           # only, so a saved entry never carries the leftovers of the one before (the cache stays bounded).
           restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-perf-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
       - name: valgrind (Ubuntu package, a CI tool never linked or shipped)
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends valgrind
+        # Valgrind comes from Ubuntu's own archive, so the update reads only Ubuntu's sources: the hosted
+        # image also lists a third-party apt source whose index stopped verifying (403, 2026-12-16), and
+        # one failing source fails the whole update.
+        run: |
+          # grep exits 1 when nothing matches; the step shell runs with -e and pipefail, so test the list instead.
+          stale=$(grep -l -r --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d || true)
+          if [ -n "$stale" ]; then echo "dropping: $stale"; echo "$stale" | xargs sudo rm -f; fi
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends valgrind
       - run: python3 tools/bench.py --self-test
       - run: cargo fetch --locked
       - run: python3 tools/bench.py check
