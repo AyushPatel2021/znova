@@ -124,17 +124,25 @@ jobs:
             -e POSTGRES_HOST_AUTH_METHOD=trust "$pulled"
           timeout 120 sh -c 'until pg_isready -q -h 127.0.0.1 -p 54318 -U znova; do sleep 1; done' \
             || { docker logs zn-postgres; echo "Postgres was not ready within 120 s"; exit 1; }
-      # The hosted runner starts with about 14 GB free; the build, the test databases and Postgres's temp
-      # files of the million-row plan tests share that disk, and one run hit "No space left on device"
-      # (53100). Remove the preinstalled toolchains this job never uses, and show the space before and
-      # after the tests so a shortage is visible in the log.
-      - name: room on the runner disk (hosted runner only)
+      # The build, the test databases and Postgres's temp files of the million-row plan tests share the runner
+      # disk, and one run hit "No space left on device" (53100) when the hosted runner started with about 14 GB
+      # free. It now starts with about 85 GB free of 145 GB (measured 2026-12-17), and removing the unused
+      # preinstalled toolchains took 87 to 99 s of a 423 s job (measured review MR-16; in the background it
+      # still held `cargo test` back 86 s). So the removal runs only when less than 30 GB is free, and the
+      # space is shown at this step and after the tests, so a shortage is visible in the log.
+      - name: room on the runner disk (hosted runner only, when under 30 GB free)
         if: runner.environment == 'github-hosted'
         run: |
           df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
-          df -h /
+          free=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+          free=${free:-0}  # unreadable counts as short, so the removal runs
+          if [ "$free" -lt 30 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+              /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
+            df -h /
+          else
+            echo "${free} GB free: no removal needed"
+          fi
       # CI-2: the pinned channel with rustfmt and clippy only; rust-analyzer and rust-src stay in
       # rust-toolchain.toml for local use. RUSTUP_TOOLCHAIN overrides the file for every later step.
       - name: toolchain (the pinned channel, rustfmt and clippy only)
