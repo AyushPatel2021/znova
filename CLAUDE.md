@@ -375,7 +375,8 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  kept runtimes, decisions 2.1 "Runtime
                                                  cache by memory": ZN_LOGIC_MEMORY 4 GiB
                                                  (64 MiB..1 TiB, measured bytes of every
-                                                 kept runtime), ZN_LOGIC_THREADS (cores;
+                                                 kept runtime), ZN_LOGIC_THREADS (cores up
+                                                 to what the budget holds;
                                                  1..1024, at most ZN_LOGIC_MEMORY / 64 MiB),
                                                  ZN_LOGIC_MEMORY_PER_TENANT (an eighth of
                                                  ZN_LOGIC_MEMORY, at least 64 MiB; 64 MiB

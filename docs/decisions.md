@@ -222,7 +222,8 @@ As built in `zn-runtime` (2026-11-21):
   accounted again. A growth on calls too fast to measure (under 250 us and not the 16th) is caught by
   the thread's tick: once a tick it re-measures every runtime called since its last measure
   (`LogicInstance::remeasure`, off the call path) and the cache evicts what no longer fits, so such a
-  growth is under-counted for at most a tick; the per-runtime limit (`Limits::memory_bytes`, 64 MiB)
+  growth is under-counted for at most a tick (a re-measure that panics drops its runtime as a panic,
+  and the thread lives on); the per-runtime limit (`Limits::memory_bytes`, 64 MiB)
   stays the cap of one runtime (review rev30). A runtime counts at least 64 KiB, so an
   engine that reports nothing still keeps a bounded number. When a new or grown runtime passes the
   budget, the least recently used idle runtimes go, whichever thread holds them: the cache drops the
@@ -252,7 +253,9 @@ As built in `zn-runtime` (2026-11-21):
   (`memory`, `share`, `idle`, `version`, `limit`, `panic`; `zn_logic_evictions_total{reason}`). Each
   call takes the cache's lock twice (take and give back); the idle sweep now scans a thread's runtimes
   once a tick, not after every call. The lock's contention across many threads is not measured yet (two
-  cores here): the next measured system review runs a many-threads case. A tenant's order of idle
+  cores here): the next measured system review runs a many-threads case. Also unmeasured: the tick's
+  re-measure of a hot runtime of 20 to 60 MiB walks its heap on its engine thread with no deadline, so
+  that thread's queue waits for the walk; the same review measures it. A tenant's order of idle
   runtimes with one entry keeps its tree node: a remove then an insert allocates nothing (measured with a
   counting allocator, 0 allocations in 10,000 turns, for one entry and for eight). Measured (`cargo run -p zn-runtime --release --example cache <tenants> <rounds>`, the sales
   bundle's formula compute on one row, default settings on two cores, the laptop at load 1 to 3;

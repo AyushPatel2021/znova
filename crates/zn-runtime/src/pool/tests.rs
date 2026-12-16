@@ -92,6 +92,8 @@ struct ScriptedInstance {
     creep: usize,
     /// A call ran since the last re-measure.
     unmeasured: bool,
+    /// Its next re-measure panics (set by a `panic_later` call).
+    panic_later: bool,
     poisoned: bool,
 }
 
@@ -133,6 +135,7 @@ impl LogicEngine for Scripted {
             bytes,
             creep: 0,
             unmeasured: false,
+            panic_later: false,
             poisoned: false,
         })
     }
@@ -158,6 +161,9 @@ impl LogicInstance for ScriptedInstance {
         if call.function == "creep" {
             self.creep += more.unwrap_or(0);
         }
+        if call.function == "panic_later" {
+            self.panic_later = true;
+        }
         if call.function == "poison" {
             self.poisoned = true;
             return Err(LogicError::new(LogicCode::Memory, "scripted out of memory"));
@@ -182,6 +188,7 @@ impl LogicInstance for ScriptedInstance {
     }
 
     fn remeasure(&mut self) -> Option<usize> {
+        assert!(!self.panic_later, "scripted panic in a re-measure");
         if !std::mem::take(&mut self.unmeasured) {
             return None;
         }
@@ -748,6 +755,17 @@ fn sized(
     share: usize,
     modules: &[(&str, usize)],
 ) -> (Pool<Scripted>, Arc<Seen>) {
+    sized_idle(config().idle, threads, budget, share, modules)
+}
+
+/// As [`sized`], with runtimes kept `idle` long (its tick a quarter of it, at least 5 ms).
+fn sized_idle(
+    idle: Duration,
+    threads: usize,
+    budget: usize,
+    share: usize,
+    modules: &[(&str, usize)],
+) -> (Pool<Scripted>, Arc<Seen>) {
     let engine = Scripted::default();
     let seen = Arc::clone(&engine.seen);
     let pool = Pool::new(
@@ -756,6 +774,7 @@ fn sized(
             threads,
             memory_budget: budget,
             tenant_memory: share,
+            idle,
             ..config()
         },
     )
@@ -959,13 +978,16 @@ fn idle_runtimes_are_dropped_and_counted() {
 fn a_runtime_that_grows_on_calls_too_fast_to_measure_is_accounted_within_a_tick() {
     // Ten runtimes of 1 MiB; tenant 1's grows by 60 MiB unseen by its call (`creep`): the tick's
     // re-measure finds it and the least recently used idle runtimes go, as after a measured call.
-    let (pool, _) = sized(1, 64 * MIB, 64 * MIB, &[("m", MIB)]);
+    // Kept 200 ms: a tick of 50 ms, so the wait ends almost at once (the sweep re-measures before
+    // any of these runtimes is idle that long).
+    let idle = Duration::from_millis(200);
+    let (pool, _) = sized_idle(idle, 1, 64 * MIB, 64 * MIB, &[("m", MIB)]);
     for tenant in 1..=10 {
         assert_eq!(run_in(&pool, tenant, "m", "ok", json!(null)), None);
     }
     let creep = u64::try_from(60 * MIB).expect("fits");
     assert_eq!(run_in(&pool, 1, "m", "creep", json!(creep)), None);
-    // A tick is at most 1 s (idle 600 s here); the wait is a bound on a hang, not a measure.
+    // The wait is a bound on a hang, not a measure.
     let until = Instant::now() + Duration::from_secs(10);
     while pool.stats().evicted_memory < 6 {
         assert!(
@@ -975,13 +997,11 @@ fn a_runtime_that_grows_on_calls_too_fast_to_measure_is_accounted_within_a_tick(
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+    // Exactly six went for memory; the other four stay, unless a later sweep found them idle.
     let stats = pool.stats();
-    assert_eq!(
-        (stats.evicted_memory, stats.runtimes, stats.runtime_bytes),
-        (6, 4, 64 << 20),
-        "{stats:?}"
-    );
-    assert_eq!(pool.loaded(), Ok(4));
+    assert_eq!(stats.evicted_memory, 6, "{stats:?}");
+    assert_eq!(stats.runtimes + stats.evicted_idle, 4, "{stats:?}");
+    assert!(stats.runtime_bytes <= 64 << 20, "{stats:?}");
 }
 
 #[test]
@@ -1010,4 +1030,22 @@ fn an_eviction_drops_only_the_runtime_it_names() {
     assert!(slots.contains_key(&key));
     super::drop_evicted(&mut slots, vec![(Arc::new(key.clone()), 9)]);
     assert!(!slots.contains_key(&key));
+}
+
+#[test]
+fn a_re_measure_that_panics_drops_its_runtime_and_the_thread_lives_on() {
+    let idle = Duration::from_millis(200);
+    let (pool, _) = sized_idle(idle, 1, 64 * MIB, 64 * MIB, &[("m", MIB)]);
+    assert_eq!(run_in(&pool, 1, "m", "panic_later", json!(null)), None);
+    // The wait is a bound on a hang, not a measure: a tick is 50 ms here.
+    let until = Instant::now() + Duration::from_secs(10);
+    while pool.stats().evicted_panic < 1 {
+        assert!(Instant::now() < until, "never swept: {:?}", pool.stats());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let stats = pool.stats();
+    assert_eq!((stats.evicted_panic, stats.runtimes), (1, 0), "{stats:?}");
+    // The thread lives on: the next call builds a fresh runtime and runs.
+    assert_eq!(run_in(&pool, 1, "m", "ok", json!(null)), None);
+    assert_eq!(pool.stats().builds, 2);
 }

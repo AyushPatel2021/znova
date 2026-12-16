@@ -575,7 +575,8 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, rx: &Receiver<Job>)
 
 /// Once a tick: drops the runtimes idle too long, and re-measures the ones called since their last
 /// measure (off the call path), so a runtime that grew on calls too fast to measure is accounted
-/// within a tick and what no longer fits is evicted.
+/// within a tick and what no longer fits is evicted. A re-measure runs engine code: one that panics
+/// drops that runtime (counted as a panic), and the thread lives on, as after a panicking call.
 fn sweep<E: LogicEngine>(shared: &Shared<E>, thread: usize, slots: &mut Slots<E::Instance>) {
     let (cache, idle) = (&shared.cache, shared.config.idle);
     let mut evicted = Vec::new();
@@ -584,7 +585,12 @@ fn sweep<E: LogicEngine>(shared: &Shared<E>, thread: usize, slots: &mut Slots<E:
             cache.forget(key, slot.id, Reason::Idle);
             return false;
         }
-        let Some(bytes) = slot.instance.remeasure() else {
+        let measured = catch_unwind(AssertUnwindSafe(|| slot.instance.remeasure()));
+        let Ok(measured) = measured else {
+            cache.forget(key, slot.id, Reason::Panic);
+            return false;
+        };
+        let Some(bytes) = measured else {
             return true;
         };
         if slot.instance.poisoned() {
