@@ -242,7 +242,7 @@ test("many folders build in dependency order, so a module never reads its depend
     // Given dependents first, one build still writes contacts before sales.
     const written: string[] = [];
     const results = await buildMany({ dirs: [sales, contacts, base], onBuilt: (r) => written.push(r.manifest.module.name) });
-    assert.match(readFileSync(logic, "utf8"), /"customer":\{"k":"ref","s":\{"credit_limit":\{"k":"decimal"\}\},"a":\[[^\]]*"rank"/);
+    assert.match(glueData(readFileSync(logic, "utf8")), /"customer":\{"k":"ref","s":\{"credit_limit":\{"k":"decimal"\}\},"a":\[[^\]]*"rank"/);
     assert.deepEqual(written, ["base", "contacts", "sales"]);
     assert.deepEqual(
       results.map((r) => r.manifest.module.name),
@@ -314,7 +314,7 @@ test("a module built in the run is read from its own folder, never from a copy o
       results.map((r) => r.manifest.module.name),
       ["base", "contacts", "sales"],
     );
-    assert.match(readFileSync(join(sales, "dist/logic.js"), "utf8"), /"customer":\{"k":"ref","s":\{"credit_limit":\{"k":"decimal"\}\},"a":\[[^\]]*"rank"/);
+    assert.match(glueData(readFileSync(join(sales, "dist/logic.js"), "utf8")), /"customer":\{"k":"ref","s":\{"credit_limit":\{"k":"decimal"\}\},"a":\[[^\]]*"rank"/);
   });
 });
 
@@ -336,3 +336,10 @@ test("a build of many folders starts one parser for all of them", async () => {
     assert.equal(readFileSync(log, "utf8"), "started\nstarted\n");
   });
 });
+
+/** The JSON text the glue hands `__znRecords.frozenJson`: the shapes and formula trees, as written. */
+function glueData(bundle: string): string {
+  const literal = /__znRecords\.frozenJson\(("(?:[^"\\]|\\.)*")\)/.exec(bundle)?.[1];
+  assert.ok(literal !== undefined, "the bundle holds the glue's data");
+  return JSON.parse(literal) as string;
+}
