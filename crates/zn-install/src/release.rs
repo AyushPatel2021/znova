@@ -7,10 +7,12 @@
 //! next plan resolve names through it. Contract steps are planned again from the previous release and
 //! this one's target and retired ids, so no DDL is ever stored.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use zn_engine::manifest::Manifest;
 use zn_engine::physical::{Catalog, FieldKey, ModelKey};
-use zn_schema::{CatalogChange, Retired};
+use zn_schema::{CatalogChange, PathIndex, Retired};
 use zn_sql::Ident;
 
 use crate::error::InstallError;
@@ -24,6 +26,11 @@ pub struct State {
     pub retired_fields: Vec<FieldId>,
     pub tables: Vec<TableName>,
     pub columns: Vec<ColumnName>,
+    /// The indexes for declared paths the database holds (docs/decisions.md section 5 "Indexes for
+    /// declared paths"). `None` in a state recorded before they existed: that release plans again
+    /// without them, so its contract still hashes to the plan it recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_indexes: Option<Vec<PathIndexName>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -54,6 +61,22 @@ pub struct ColumnName {
     #[serde(flatten)]
     pub field: FieldId,
     pub column: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PathIndexName {
+    #[serde(flatten)]
+    pub model: ModelId,
+    pub column: String,
+}
+
+impl From<&PathIndex> for PathIndexName {
+    fn from(p: &PathIndex) -> Self {
+        Self {
+            model: (&p.model).into(),
+            column: p.column.as_str().to_owned(),
+        }
+    }
 }
 
 impl From<&ModelKey> for ModelId {
@@ -116,6 +139,26 @@ impl State {
         Ok(catalog)
     }
 
+    /// The indexes for declared paths the database holds; empty in a state recorded before they
+    /// existed (see [`State::path_indexes`]).
+    ///
+    /// # Errors
+    /// `ZN-M079` when a recorded column is not a valid identifier.
+    pub fn held_path_indexes(&self) -> Result<BTreeSet<PathIndex>, InstallError> {
+        self.path_indexes
+            .iter()
+            .flatten()
+            .map(|p| {
+                Ident::new(&p.column)
+                    .map(|column| PathIndex {
+                        model: (&p.model).into(),
+                        column,
+                    })
+                    .map_err(|e| InstallError::Record(format!("{:?}: {e}", p.column)))
+            })
+            .collect()
+    }
+
     #[must_use]
     pub fn retired(&self) -> Retired {
         Retired {
@@ -125,8 +168,8 @@ impl State {
     }
 
     /// The state after a plan with `changes` went from this state to `target`: new tables and columns
-    /// are recorded (renames and retirements keep every physical name), `installed` becomes
-    /// `installed_after`.
+    /// are recorded (renames and retirements keep every physical name), path indexes added and
+    /// dropped (always recorded, also when there are none), `installed` becomes `installed_after`.
     #[must_use]
     pub fn next(&self, target: &[Manifest], retired: &Retired, changes: &[CatalogChange]) -> Self {
         let mut next = Self {
@@ -136,6 +179,7 @@ impl State {
             retired_fields: retired.fields.iter().map(Into::into).collect(),
             tables: self.tables.clone(),
             columns: self.columns.clone(),
+            path_indexes: Some(self.path_indexes.clone().unwrap_or_default()),
         };
         for change in changes {
             match change {
@@ -147,11 +191,24 @@ impl State {
                     field: field.into(),
                     column: column.as_str().to_owned(),
                 }),
+                CatalogChange::AddPathIndex(index) => {
+                    next.path_indexes.get_or_insert_default().push(index.into());
+                }
+                CatalogChange::DropPathIndex(index) => {
+                    let gone = PathIndexName::from(index);
+                    if let Some(held) = &mut next.path_indexes {
+                        held.retain(|p| *p != gone);
+                    }
+                }
                 CatalogChange::RenameModel { .. }
                 | CatalogChange::RenameField { .. }
                 | CatalogChange::RetireModel { .. }
                 | CatalogChange::RetireField { .. } => {}
             }
+        }
+        if let Some(held) = &mut next.path_indexes {
+            held.sort();
+            held.dedup();
         }
         next.tables.sort();
         next.tables.dedup();

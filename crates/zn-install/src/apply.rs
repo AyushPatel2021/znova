@@ -21,10 +21,11 @@
 //!    part way resumes on the next run. When asked, the contract steps run and it becomes
 //!    `contracted`.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use zn_engine::manifest::Manifest;
-use zn_schema::{Phase, Plan, PlanInput, Retired, Risk, Step};
+use zn_schema::{PathIndex, Phase, Plan, PlanInput, Retired, Risk, Step};
 use zn_sql::DbError;
 use zn_sql::control::{DEV, Migrator, Release, ReleasePhase};
 use zn_sql::ddl::AppRole;
@@ -237,7 +238,13 @@ pub(crate) async fn schema(
         out.older = true;
         return Ok(out);
     }
-    let plan = plan_for(&state, target, retired, app_role)?;
+    let plan = plan_for(
+        &state,
+        target,
+        retired,
+        app_role,
+        Some(&state.held_path_indexes()?),
+    )?;
     let sha = plan_sha256(&plan);
     if let Some((release, recorded, _)) = &r.expanding
         && *recorded != sha
@@ -281,7 +288,16 @@ pub(crate) async fn schema(
         && (changed || gate.contract)
         && gate.held.is_empty()
     {
-        let previous = plan_for(&r.before, &state.target, &state.retired(), app_role)?;
+        // Planned as it was recorded: with path indexes only when the release recorded them.
+        let held = r.before.held_path_indexes()?;
+        let path_indexes = state.path_indexes.is_some().then_some(&held);
+        let previous = plan_for(
+            &r.before,
+            &state.target,
+            &state.retired(),
+            app_role,
+            path_indexes,
+        )?;
         if plan_sha256(&previous) != release.plan_sha256 {
             return Err(InstallError::Record(format!(
                 "the contract of release {} planned again differs from the plan it recorded",
@@ -331,6 +347,7 @@ fn plan_for(
     target: &[Manifest],
     retired: &Retired,
     app_role: &AppRole,
+    path_indexes: Option<&BTreeSet<PathIndex>>,
 ) -> Result<Plan, InstallError> {
     let catalog = state.catalog()?;
     zn_schema::plan(&PlanInput {
@@ -339,6 +356,7 @@ fn plan_for(
         target,
         retired,
         app_role,
+        path_indexes,
     })
     .map_err(InstallError::Plan)
 }

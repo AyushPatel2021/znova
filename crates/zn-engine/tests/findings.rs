@@ -196,6 +196,9 @@ const CASES: &[Case] = &[
     (code::SEARCH_FIELD, "contacts", "/models/1/capabilities/search/0", |m| set(m, CONTACTS, "/models/1/capabilities/search/0", json!("sale_warning"))),
     (code::ORDER, "contacts", "/models/1/order/0/field", |m| set(m, CONTACTS, "/models/1/order/0/field", json!("sale_warning"))),
     (code::COMPUTE_DEPENDS, "contacts", "/models/1/fields/15/compute/depends/0", |m| set(m, CONTACTS, "/models/1/fields/15/compute/depends/0", json!("sale_warning"))),
+    (code::UNINDEXED_PATH, "contacts", "/models/1/order/0/field", |m| set(m, CONTACTS, "/models/1/order/0/field", json!("notes"))),
+    (code::UNINDEXED_PATH, "contacts", "/rules/1/filter/0", |m| rule_filter(m, json!(["notes", "=", "x"]))),
+    (code::SUBSTRING_PATH, "contacts", "/rules/1/filter/0", |m| rule_filter(m, json!(["name", "starts_with", "x"]))),
 ];
 
 fn findings_of(mutate: fn(&mut Vec<Json>)) -> Vec<(&'static str, Severity, String, String)> {
@@ -215,7 +218,11 @@ fn each_mistake_gives_exactly_its_finding() {
         let found = findings_of(*mutate);
         let found: Vec<_> = found
             .into_iter()
-            .filter(|f| f.0 == *code || f.0 != code::NO_ACCESS)
+            // Cascades: a model nobody may use, and a path a mistake left unindexed.
+            .filter(|f| {
+                f.0 == *code
+                    || ![code::NO_ACCESS, code::UNINDEXED_PATH, code::SUBSTRING_PATH].contains(&f.0)
+            })
             .map(|(c, _, m, p)| (c, m, p))
             .collect();
         if found != [(*code, (*module).to_owned(), (*pointer).to_owned())] {
@@ -232,6 +239,8 @@ fn warnings_are_warnings_and_fixes_are_given() {
         code::ACCESS_EMPTY,
         code::NO_ACCESS,
         code::FOREIGN_ROLE_ACCESS,
+        code::UNINDEXED_PATH,
+        code::SUBSTRING_PATH,
     ];
     for (code, _, _, mutate) in CASES {
         let found = findings_of(*mutate);

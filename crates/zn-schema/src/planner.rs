@@ -2,7 +2,7 @@
 //! `field.rs` and `diff.rs` (fields), `retire.rs` (vanished models and fields), `constraint.rs`
 //! (unique constraints), `names.rs` (physical names and collisions).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use zn_engine::check::{Finding, Severity};
 use zn_engine::manifest::{Constraint, FieldKind, Manifest};
@@ -14,7 +14,8 @@ use crate::code;
 use crate::column::{Storage, storage, system_columns};
 use crate::inventory::{Inventory, ModelEntry};
 use crate::plan::{
-    CatalogChange, LOCK_TIMEOUT_MS, Plan, PlanError, PlanInput, Retired, Risk, Stage, Step,
+    CatalogChange, LOCK_TIMEOUT_MS, PathIndex, Plan, PlanError, PlanInput, Retired, Risk, Stage,
+    Step,
 };
 
 pub(crate) struct Planner<'a> {
@@ -40,6 +41,8 @@ pub(crate) struct Planner<'a> {
     pub taken_columns: HashMap<Ident, HashMap<Ident, String>>,
     /// The manifests to install, for what each module switched off (`module.disabled`).
     pub target: &'a [Manifest],
+    /// The indexes for declared paths installed; `None` plans none (`PlanInput::path_indexes`).
+    pub path_indexes: Option<&'a BTreeSet<PathIndex>>,
 }
 
 pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
@@ -61,6 +64,7 @@ pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
         relations: HashMap::new(),
         taken_columns: HashMap::new(),
         target: input.target,
+        path_indexes: input.path_indexes,
     };
     planner
         .findings
@@ -70,9 +74,11 @@ pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
         }));
     planner.findings.extend(new_findings);
     planner.reserve_installed();
+    planner.reserve_path_indexes();
     planner.models();
     planner.fields();
     planner.constraints();
+    planner.path_indexes();
     planner.finish()
 }
 

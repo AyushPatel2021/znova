@@ -7,5 +7,6 @@ pub mod cron;
 pub mod encoding;
 pub mod filter;
 pub mod manifest;
+pub mod paths;
 pub mod physical;
 pub mod registry;

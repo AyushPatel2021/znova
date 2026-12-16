@@ -27,6 +27,19 @@ pub struct PlanInput<'a> {
     /// The application role (no superuser, no `BYPASSRLS`) granted DML on every table the plan
     /// creates, and use of its id sequence.
     pub app_role: &'a AppRole,
+    /// The indexes for declared paths the database holds ([`PathIndex`]; empty for a fresh
+    /// database). `None` plans none of them, as the planner did before they existed: only to plan a
+    /// release recorded then again, so its contract still hashes to the plan it recorded.
+    pub path_indexes: Option<&'a BTreeSet<PathIndex>>,
+}
+
+/// The planner's `(tenant_id, column, id)` index for a declared filter or sort path no other index
+/// covers (`zn_engine::paths`, docs/decisions.md section 5 "Indexes for declared paths"), named
+/// `physical::ObjectKind::PathIndex`. Keyed by the column, which keeps its name across renames.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PathIndex {
+    pub model: ModelKey,
+    pub column: Ident,
 }
 
 /// Stable ids explicitly retired, so their disappearance is intended rather than an unrecorded rename.
@@ -138,6 +151,10 @@ pub enum CatalogChange {
     RetireField {
         field: FieldKey,
     },
+    /// An index for a declared path was planned.
+    AddPathIndex(PathIndex),
+    /// An index for a declared path is no longer needed; it is dropped in the contract phase.
+    DropPathIndex(PathIndex),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

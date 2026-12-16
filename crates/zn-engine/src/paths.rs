@@ -1,0 +1,380 @@
+//! Declared paths and the indexes they need (CLAUDE.md rule 18; docs/decisions.md section 5
+//! "Indexes for declared paths"). `zn check` warns on a path no planned index covers, and the schema
+//! planner creates a `(tenant_id, column, id)` index for every path it can cover that nothing else
+//! covers. Both read [`needs`], so the warning and the plan can never disagree.
+//!
+//! A path is declared when a manifest names it in a place the framework reads rows by it:
+//! - the first term of a model's default `order` (later terms only break ties);
+//! - every condition of a record rule's filter or a schedule's filter that a B-tree serves: `=`,
+//!   `<`, `<=`, `>`, `>=`, `in` (and `= null`), outside any `not`; a negation (`!=`, `not_in`, a
+//!   `not`) selects most rows and renders `IS NOT TRUE`, which no index serves, so it needs none; a
+//!   substring match (`contains`, `icontains`, `starts_with`) is a [`Cover::Substring`];
+//! - the principal's `login` (every sign-in looks it up);
+//! - every `ref` and `ref_many` field (the foreign key and the link table).
+//!
+//! The need is on the column the path ends at, on the model it reaches: `order.company` of an order
+//! line needs `company` on the order model. Every hop on the way is covered by construction: a `ref`
+//! by its foreign key index and the target's primary key, a `ref_many` by its link key and target
+//! index, a `children` relation by its inverse reference's index. Search fields, `immutable_when`,
+//! action `when`, check constraints and compute `depends` declare none: text search brings its own
+//! index, and the others read rows by id.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+
+use crate::filter::{Filter, Op};
+use crate::manifest::{Constraint, Field, FieldKind, Manifest, Model};
+use crate::physical::{FieldKey, ModelKey};
+
+/// Longest `string` (in characters) the planner indexes: a B-tree entry holds at most about 2,700
+/// bytes, and 600 characters of four bytes each, with the tenant and id beside them, stay below it.
+/// Longer or unbounded text could make an insert fail, so it is never indexed automatically.
+pub const INDEXED_STRING_MAX: u32 = 600;
+
+/// The column a path ends at.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Leaf {
+    /// A system column other than `tenant_id` (`id`, `created_at`, ...).
+    System(&'static str),
+    Field(FieldKey),
+}
+
+/// Where the manifest declares the path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Use {
+    /// The first term of the model's default order.
+    Sort,
+    /// A condition of the named record rule.
+    Rule(String),
+    /// A condition of the named schedule's filter.
+    Schedule(String),
+    /// The principal's sign-in name.
+    Login,
+    /// A `ref` or `ref_many` field.
+    Reference,
+}
+
+/// How the planned schema serves a need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cover {
+    /// An index the planner creates anyway leads with the column: the primary key, a unique
+    /// constraint whose first field it is, `index: true`, a reference's foreign key index or a link
+    /// table's key and target index.
+    Planned,
+    /// Nothing else covers it, so the planner creates `(tenant_id, column, id)` for it.
+    Derived,
+    /// Nothing covers it and the planner cannot index it safely; the reason names the kind.
+    Unindexable(&'static str),
+    /// A substring match, which no B-tree serves.
+    Substring(Op),
+}
+
+/// One declared path and what serves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Need {
+    /// The module that declares the path (it may differ from the model's owner).
+    pub module: String,
+    /// JSON pointer of the declaration in that module's manifest.
+    pub pointer: String,
+    pub path: String,
+    pub used: Use,
+    /// The model the path ends on, and its id.
+    pub model: ModelKey,
+    pub model_id: String,
+    pub leaf: Leaf,
+    pub cover: Cover,
+}
+
+/// Every declared path of `manifests` (one installation), in manifest order. A path that does not
+/// resolve is left out: `zn check` reports it with its filter or order codes.
+#[must_use]
+pub fn needs(manifests: &[Manifest]) -> Vec<Need> {
+    let index = Index::build(manifests);
+    let mut out = Vec::new();
+    for manifest in manifests {
+        let module = manifest.module.name.as_str();
+        let mut at = |m: &str, pointer: String, path: &str, used: Use, op: Op| {
+            if let Some(need) = index.need(module, m, pointer, path, used, op) {
+                out.push(need);
+            }
+        };
+        for (i, model) in manifest.models.iter().enumerate() {
+            if let Some(first) = model.order.first().filter(|t| !t.field.contains('.')) {
+                let pointer = format!("/models/{i}/order/0/field");
+                at(&model.id, pointer, &first.field, Use::Sort, Op::Eq);
+            }
+            for (k, field) in model.fields.iter().enumerate() {
+                if is_reference(field) {
+                    let pointer = format!("/models/{i}/fields/{k}");
+                    at(&model.id, pointer, &field.name, Use::Reference, Op::Eq);
+                }
+            }
+        }
+        for (i, extension) in manifest.extensions.iter().enumerate() {
+            for (k, field) in extension.fields.iter().enumerate() {
+                if is_reference(field) {
+                    let pointer = format!("/extensions/{i}/fields/{k}");
+                    at(
+                        &extension.target,
+                        pointer,
+                        &field.name,
+                        Use::Reference,
+                        Op::Eq,
+                    );
+                }
+            }
+        }
+        for (i, rule) in manifest.rules.iter().enumerate() {
+            let used = Use::Rule(rule.name.clone());
+            let base = format!("/rules/{i}/filter");
+            conditions(&rule.filter, &base, false, &mut |pointer, path, op| {
+                at(&rule.model, pointer, path, used.clone(), op);
+            });
+        }
+        for (i, schedule) in manifest.schedules.iter().enumerate() {
+            let (Some(model), Some(filter)) = (&schedule.model, &schedule.filter) else {
+                continue;
+            };
+            let used = Use::Schedule(schedule.name.clone());
+            let base = format!("/schedules/{i}/filter");
+            conditions(filter, &base, false, &mut |pointer, path, op| {
+                at(model, pointer, path, used.clone(), op);
+            });
+        }
+        if let Some(principal) = &manifest.principal {
+            let pointer = "/principal/login".to_owned();
+            at(
+                &principal.model,
+                pointer,
+                &principal.login,
+                Use::Login,
+                Op::Eq,
+            );
+        }
+    }
+    out
+}
+
+/// The leaves the planner indexes with `(tenant_id, column, id)`: every [`Cover::Derived`] need.
+#[must_use]
+pub fn derived(manifests: &[Manifest]) -> BTreeSet<(ModelKey, Leaf)> {
+    needs(manifests)
+        .into_iter()
+        .filter(|n| n.cover == Cover::Derived)
+        .map(|n| (n.model, n.leaf))
+        .collect()
+}
+
+impl fmt::Display for Use {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Use::Sort => f.write_str("the default order"),
+            Use::Rule(name) => write!(f, "record rule {name}"),
+            Use::Schedule(name) => write!(f, "schedule {name}"),
+            Use::Login => f.write_str("the principal login"),
+            Use::Reference => f.write_str("the reference"),
+        }
+    }
+}
+
+impl Need {
+    /// The last segment of the path: the field or system column it ends at.
+    #[must_use]
+    pub fn leaf_name(&self) -> &str {
+        self.path.rsplit('.').next().unwrap_or(&self.path)
+    }
+}
+
+fn is_reference(field: &Field) -> bool {
+    matches!(
+        field.kind,
+        FieldKind::Ref { .. } | FieldKind::RefMany { .. }
+    )
+}
+
+/// Calls `found(pointer, path, op)` for every condition outside a `not` whose operator an index
+/// may serve or that matches substrings. The pointer is that of the condition's path (`.../0`).
+fn conditions(f: &Filter, at: &str, negated: bool, found: &mut dyn FnMut(String, &str, Op)) {
+    match f {
+        Filter::And(items) | Filter::Or(items) => {
+            let key = if matches!(f, Filter::And(_)) {
+                "and"
+            } else {
+                "or"
+            };
+            for (i, item) in items.iter().enumerate() {
+                conditions(item, &format!("{at}/{key}/{i}"), negated, found);
+            }
+        }
+        Filter::Not(inner) => conditions(inner, &format!("{at}/not"), true, found),
+        Filter::Cond(c) if !negated && !matches!(c.op, Op::Ne | Op::NotIn) => {
+            found(format!("{at}/0"), &c.path, c.op);
+        }
+        Filter::Cond(_) => {}
+    }
+}
+
+/// System columns a path may end at, besides `tenant_id`, all of fixed width.
+const SYSTEM: [&str; 6] = [
+    "id",
+    "version",
+    "created_at",
+    "updated_at",
+    "created_by",
+    "updated_by",
+];
+
+/// A model of the installation with its fields (owner's and extensions') by name.
+struct Entry<'a> {
+    key: ModelKey,
+    model: &'a Model,
+    fields: HashMap<&'a str, (FieldKey, &'a Field)>,
+}
+
+/// Models by id, resolved once per call.
+struct Index<'a> {
+    models: HashMap<&'a str, Entry<'a>>,
+}
+
+impl<'a> Index<'a> {
+    fn build(manifests: &'a [Manifest]) -> Self {
+        let mut models = HashMap::new();
+        for manifest in manifests {
+            for model in &manifest.models {
+                let key = ModelKey {
+                    module: manifest.module.name.clone(),
+                    stable_id: model.stable_id,
+                };
+                let fields = model
+                    .fields
+                    .iter()
+                    .map(|f| (f.name.as_str(), (field_key(&key, &key.module, f), f)))
+                    .collect();
+                models
+                    .entry(model.id.as_str())
+                    .or_insert(Entry { key, model, fields });
+            }
+        }
+        for manifest in manifests {
+            for extension in &manifest.extensions {
+                let Some(entry) = models.get_mut(extension.target.as_str()) else {
+                    continue;
+                };
+                for f in &extension.fields {
+                    let key = field_key(&entry.key, &manifest.module.name, f);
+                    entry.fields.entry(f.name.as_str()).or_insert((key, f));
+                }
+            }
+        }
+        Self { models }
+    }
+
+    /// The need of `path` on `model`, or `None` when it does not resolve or needs nothing (a
+    /// non-stored compute, which no filter or sort may name).
+    fn need(
+        &self,
+        module: &str,
+        model: &str,
+        pointer: String,
+        path: &str,
+        used: Use,
+        op: Op,
+    ) -> Option<Need> {
+        let mut entry = self.models.get(model)?;
+        let (last, hops) = path
+            .split('.')
+            .collect::<Vec<_>>()
+            .split_last()
+            .map(|(l, h)| (*l, h.to_vec()))?;
+        for name in hops {
+            let (_, f) = entry.fields.get(name)?;
+            let (FieldKind::Ref { target, .. }
+            | FieldKind::RefMany { target }
+            | FieldKind::Children { target, .. }) = &f.kind
+            else {
+                return None;
+            };
+            entry = self.models.get(target.as_str())?;
+        }
+        let (leaf, cover) = if let Some((key, f)) = entry.fields.get(last) {
+            (Leaf::Field(key.clone()), field_cover(entry.model, f)?)
+        } else {
+            let system = SYSTEM.iter().copied().find(|s| *s == last)?;
+            let cover = if system == "id" {
+                Cover::Planned
+            } else {
+                Cover::Derived
+            };
+            (Leaf::System(system), cover)
+        };
+        let cover = match op {
+            Op::Contains | Op::IContains | Op::StartsWith => Cover::Substring(op),
+            _ => cover,
+        };
+        Some(Need {
+            module: module.to_owned(),
+            pointer,
+            path: path.to_owned(),
+            used,
+            model: entry.key.clone(),
+            model_id: entry.model.id.clone(),
+            leaf,
+            cover,
+        })
+    }
+}
+
+fn field_key(model: &ModelKey, declared_by: &str, f: &Field) -> FieldKey {
+    FieldKey {
+        model: model.clone(),
+        declared_by: declared_by.to_owned(),
+        stable_id: f.stable_id,
+    }
+}
+
+/// How the planned schema serves a path ending at `f` of `model`; `None` for a field that stores
+/// nothing of its own to filter on (a compute that is not stored).
+fn field_cover(model: &Model, f: &Field) -> Option<Cover> {
+    if f.compute.as_ref().is_some_and(|c| !c.store) {
+        return None;
+    }
+    let leads_unique = model
+        .constraints
+        .iter()
+        .any(|c| matches!(c, Constraint::Unique { fields, .. } if fields.first() == Some(&f.name)));
+    let structural = matches!(
+        f.kind,
+        FieldKind::Ref { .. } | FieldKind::RefMany { .. } | FieldKind::Children { .. }
+    );
+    if structural || f.index || leads_unique {
+        return Some(Cover::Planned);
+    }
+    if f.secret {
+        return Some(Cover::Unindexable("a secret field"));
+    }
+    Some(match &f.kind {
+        FieldKind::Bool
+        | FieldKind::Int
+        | FieldKind::Decimal { .. }
+        | FieldKind::Money { .. }
+        | FieldKind::Date
+        | FieldKind::Datetime
+        | FieldKind::Enum { .. } => Cover::Derived,
+        FieldKind::String { max: Some(max) } if *max <= INDEXED_STRING_MAX => Cover::Derived,
+        FieldKind::String { max: Some(_) } => Cover::Unindexable("a string with max above 600"),
+        FieldKind::String { max: None } => Cover::Unindexable("a string without max"),
+        FieldKind::Text => Cover::Unindexable("a text field"),
+        FieldKind::RichText => Cover::Unindexable("a rich_text field"),
+        FieldKind::Email => Cover::Unindexable("an email field"),
+        FieldKind::Phone => Cover::Unindexable("a phone field"),
+        FieldKind::Url => Cover::Unindexable("a url field"),
+        FieldKind::Json => Cover::Unindexable("a json field"),
+        FieldKind::File { .. } => Cover::Unindexable("a file field"),
+        FieldKind::Ref { .. } | FieldKind::RefMany { .. } | FieldKind::Children { .. } => {
+            Cover::Planned
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,12 +1,15 @@
 //! `zn check`: validates a set of manifests and reports every finding, never only the first.
 //!
-//! Checks run in three passes over one installation:
+//! Checks run in four passes over one installation:
 //! 1. each manifest on its own ([`local`]): names, ids, field options, defaults, security entries;
 //! 2. the installation as a whole, while the [`Registry`] is built: dependency order, cycles, missing
 //!    dependencies, bridges, targets across modules, merged extensions, physical names;
 //! 3. against the resolved registry ([`models`], [`filters`], [`logic`]): display, order,
 //!    capabilities, constraints, compute dependencies, logic field paths, and every filter
 //!    type-checked by the real compiler.
+//!
+//! 4. every declared filter, sort and login path against the indexes the planner will create
+//!    ([`indexes`], warnings only).
 //!
 //! The module logic contract (docs/decisions.md section 2.2) is checked per manifest in [`bundle`]
 //! (the bundle entry, every function named is exported, function defaults, action names) and against
@@ -20,6 +23,7 @@ mod bundle;
 mod fields;
 mod filters;
 mod formula;
+mod indexes;
 mod local;
 mod logic;
 mod mail;
@@ -156,6 +160,11 @@ pub mod code {
     pub const MAIL_COMPANY: &str = "ZN-E309";
     /// Warning: no role that may run an action may send a mail it lists in `sends`.
     pub const SENDS_ROLES: &str = "ZN-E308";
+    // Declared paths and their indexes (CLAUDE.md rule 18, `crate::paths`).
+    /// Warning: a declared filter, sort or login path ends at a column no planned index covers.
+    pub const UNINDEXED_PATH: &str = "ZN-E330";
+    /// Warning: a declared filter matches substrings, which no index serves.
+    pub const SUBSTRING_PATH: &str = "ZN-E331";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";
@@ -262,6 +271,7 @@ pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<F
     schedules::check(&registry, &mut findings);
     mail::check(&registry, &mut findings);
     authoring::check(&registry, &mut findings);
+    indexes::check(manifests, &mut findings);
     findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
     findings.dedup();
     (registry, findings)

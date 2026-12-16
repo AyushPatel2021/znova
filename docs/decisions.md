@@ -2760,6 +2760,56 @@ only wake a worker sooner.
   - *Extended statistics* (audit 3 T8; `order-index`): with each derived `(tenant_id, x)` index, `CREATE
     STATISTICS (dependencies, mcv) ON tenant_id, x`, and higher per-column statistics targets on `scale:
     "large"` models, so one big tenant's value distribution does not decide every small tenant's plan.
+- **Indexes for declared paths (2026-12-16, SQL-5; CLAUDE.md rule 18).** `zn_engine::paths::needs` lists
+  every path a manifest declares and the index that covers it; `zn check` and the planner both read it,
+  so the warning and the plan never disagree.
+  - *Declared* means a place the framework reads rows by the path: the first term of a model's default
+    `order` (later terms only break ties); every condition of a record rule's or a schedule's filter
+    whose operator a B-tree serves (`=`, `<`, `<=`, `>`, `>=`, `in`, `= null`) outside any `not`; the
+    principal's `login`; every `ref` and `ref_many` field. Not declared: a negation (`!=`, `not_in`,
+    a `not`, rendered `IS NOT TRUE`) selects most rows and no index serves it; search fields get their
+    text index with text search; `immutable_when`, action `when`, check constraints and compute
+    `depends` read rows by id. A substring match (`contains`, `icontains`, `starts_with`) on a declared
+    filter is warned (`ZN-E331`): no B-tree serves it.
+  - *Where the need is*: on the column the path ends at, on the model it reaches (`order.company` of an
+    order line needs `company` on the order). Every hop is covered by construction: a `ref` by its
+    foreign key index and the target's primary key, a `ref_many` by its link key and target index, a
+    `children` relation by its inverse reference's index.
+  - *Covered* (no new index): the primary key (`id`), a unique constraint the field leads, `index:
+    true`, a reference or a link table. Otherwise the planner creates `<table>__<column>__px` on
+    `(tenant_id, column, id)` (`physical::ObjectKind::PathIndex`), `CONCURRENTLY` (R1 on a table that
+    may hold rows, R0 on a new one): a filter on the column, or a sort on it, reads a range and pages by
+    `id` without sorting (a filtered list's default order is `id`). Its own name, never the field's
+    `__ix`, so turning `index: true` on or off never collides with it: the field index is added in
+    expand and the path index dropped in contract, or the other way round. A path index whose path is
+    gone is dropped in the contract phase; one whose model or field is retired, or whose file a dev build
+    switched off, stays (retiring touches nothing physical).
+  - *Never indexed automatically*, warned instead (`ZN-E330`): text, rich_text, email, phone, url,
+    json and file fields, strings without `max` or with `max` above 600
+    (`paths::INDEXED_STRING_MAX`), and secret fields. A B-tree entry holds about 2,700 bytes, so a long
+    value would make an insert fail; 600 characters of four bytes with the tenant and id stay below it.
+    The author can still set `index: true` on a field whose values are always short. Later: framework
+    lengths for email, phone and url, so they can be indexed too.
+  - *What the database holds* is recorded in the install state (`zn_install::State::path_indexes`,
+    `CatalogChange::AddPathIndex`/`DropPathIndex`), never derived from the installed manifests, so a
+    database installed before these indexes existed gets them on its next plan (the next module
+    install or upgrade; an unchanged target applies nothing, as before). A state recorded before
+    them has no `path_indexes` key: its release plans again with `PlanInput::path_indexes: None`
+    (none planned), so its pending contract still hashes to the plan it recorded (`ZN-M079`). Known
+    cost: an older framework reads a newer state as unknown (`deny_unknown_fields`) and refuses it, so a
+    rolling deploy across this change must not restart old instances after the new one has recorded a
+    release; an expanding release recorded by the older framework and resumed by this one plans a
+    different hash and is refused (`ZN-M086`) until it is finished by the older binary.
+  - *Measured* (release build, fresh plan, `modules/` and `spec/examples/`): planning 225 to 253 µs
+    (`modules/base`, 101 to 106 steps) and 281 to 325 µs (the five examples, 137 to 141 steps);
+    `paths::needs` itself 20 and 29 µs, about a tenth of `zn check` (197 and 291 µs). An install sends
+    three more statements per path index (two catalog probes and the build), on the owner connection:
+    15 for `modules/base` (the `name` sorts of company, country, language, unit and user), 12 for the
+    examples (the contact's `name`, the order's `ordered_at`, and the sweep schedule's `state` and
+    `quoted_on`); a second run
+    plans and sends nothing. No request path changes.
+  - Left to `order-index`: composite indexes for multi-term orders, `DESC NULLS LAST` columns, the split
+    scan for a nullable leading key and the extended statistics. Leading columns only here.
 - Planner risk: R0 is metadata only, and any step on a table the same plan creates; R1 scans or builds over
   existing rows (validate, index build or drop). The planner never emits R2 or R3: data changes are
   migrations and drops are retirements.
@@ -4654,7 +4704,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b) |
 | Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
 | CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links | planned (client, files) |
-| Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs); to come: an index for every declared filter, sort and rule path, and an unindexed path as a `zn check` finding (rule 18) | partly |
+| Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)` (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). Composite and ordered indexes for multi-term sorts come with `order-index` | partly: leading columns built |
 | Sharding | data too big for one database | `tenant_id` leads every key, so tenants can move to separate databases or a sharding layer (PgDog or Citus, stack table); control would route a tenant to its database (today it maps hosts to tenants only). Decided 2026-12-05 (owner, Q1, Q2): cells, each with its own 2^40 id range per sequence, and a global placement map from host and tenant to cell (sections 3, 7.1); a tenant move tool; `scale: "large"` models hash-partitioned by tenant into 16 parts inside a database (section 5) | planned (the `cells` and `partitions` briefs) |
 | Read replicas | too many database reads | reader connections can point at replicas; a request that just wrote reads from the primary. Recorded (audit 3 R1) so no code assumes one primary for reads: (a) read-your-writes across requests through a commit LSN token returned after a write, a replica read only once `pg_last_wal_replay_lsn()` has reached it, else the primary; (b) security reads (principal, admission, access rules) stay on the primary or are bounded by lag; (c) standby conflicts: `max_standby_streaming_delay` above the longest range read, and `40001` from a replica is retried, never a 500; (d) range readers go to replicas first, point readers only with the token | planned |
 | Consistent hashing | spreading keys across servers | placement of sandbox runtimes, workers and cache shards by tenant or (tenant, module). Job firings spread by `hash(tenant, schedule)` (section 2.3, planned). Decided (Q4): the edge's host-to-instance routing by rendezvous or ring hashing with bounded load (row "Load balancer") | planned |

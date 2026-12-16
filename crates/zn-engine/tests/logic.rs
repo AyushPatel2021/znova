@@ -223,9 +223,10 @@ fn findings_of(mutate: fn(&mut Vec<Json>)) -> Vec<(&'static str, String, String)
     let mut m = installation();
     mutate(&mut m);
     let manifests: Vec<_> = m.into_iter().map(manifest).collect();
+    // Cascades: a model nobody may use, and a login a mistake left without its unique index.
     check(&manifests)
         .into_iter()
-        .filter(|f| f.code != code::NO_ACCESS)
+        .filter(|f| ![code::NO_ACCESS, code::UNINDEXED_PATH].contains(&f.code))
         .map(|f| (f.code, f.module, f.pointer))
         .collect()
 }

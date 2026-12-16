@@ -72,6 +72,9 @@ pub enum ObjectKind {
     PrimaryKey,
     /// Identity sequence of the `id` column; subject `id` (`<table>__id__seq`).
     Sequence,
+    /// The planner's `(tenant_id, column, id)` index for a declared filter or sort path no other
+    /// index covers (`crate::paths`); subject the column (`<table>__<column>__px`).
+    PathIndex,
 }
 
 impl ObjectKind {
@@ -83,11 +86,12 @@ impl ObjectKind {
             ObjectKind::Unique => "uq",
             ObjectKind::PrimaryKey => "pk",
             ObjectKind::Sequence => "seq",
+            ObjectKind::PathIndex => "px",
         }
     }
 }
 
-/// Name of an index or constraint: `<table>__<subject>__<ix|fk|ck|uq>`, where the subject is a column
+/// Name of an index or constraint: `<table>__<subject>__<ix|fk|ck|uq|px>`, where the subject is a column
 /// name or a declared constraint name. Names over 63 bytes keep a readable prefix and end in an 8-digit
 /// hash of the full name, so they stay unique and stable.
 ///
@@ -237,6 +241,10 @@ mod tests {
         assert_eq!(
             object_name(&t, "number", ObjectKind::Unique),
             Ok(ident("sales_order__number__uq"))
+        );
+        assert_eq!(
+            object_name(&t, "ordered_at", ObjectKind::PathIndex),
+            Ok(ident("sales_order__ordered_at__px"))
         );
 
         let long = ident(&"a".repeat(60));

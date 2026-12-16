@@ -97,7 +97,9 @@ znova/
                                   roles: `manifest/mail.rs`, `registry/mail.rs` (ids, shape, expiry,
                                   model and roles: `ZN-E301`-`E303`), `check/mail.rs` (paths,
                                   subject slots, sends, mailboxes: `E300`, `E303`-`E306`),
-                                  `tests/mail.rs`
+                                  `tests/mail.rs`; `paths.rs`: declared filter, sort and login
+                                  paths and the index that covers each (`paths/tests.rs`), read by
+                                  `check/indexes.rs` (warnings `ZN-E330`, `E331`) and the planner
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -149,7 +151,9 @@ znova/
                                   session or a user with its companies and roles in one
                                   statement, `Db::principal`, text in `render/principal.rs`,
                                   unit tests in `principal/tests.rs`; decisions 7.1)
-    zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
+    zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
+                                  `path_index.rs`: the `(tenant_id, column, id)` index of every declared
+                                  path nothing else covers (`tests/paths.rs`)
     zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`; the pool's caller deadline, abandoned-call skip and per-tenant queue share (`pool.rs` on `zn-fair`, scripted-engine tests in `pool/tests.rs`)
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the
                                   round-trip budget tests, `fairness` (probes that assert their own

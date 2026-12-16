@@ -1,0 +1,342 @@
+//! Every declaration [`needs`] reads, every cover it gives, and what it leaves out.
+
+use serde_json::{Value as Json, json};
+
+use super::*;
+
+fn field(name: &str, id: u32, kind: &Json) -> Json {
+    json!({"name": name, "stable_id": id, "label": "L", "help": "H", "type": kind, "pii": false})
+}
+
+/// The two modules below, parsed.
+fn manifests() -> Vec<Manifest> {
+    [contacts(), demo()]
+        .into_iter()
+        .map(|j| serde_json::from_value(j).unwrap_or_else(|e| panic!("{e}")))
+        .collect()
+}
+
+/// `contacts:contact` with one field of every kind, and `contacts:tag`.
+fn contacts() -> Json {
+    json!({
+        "format": 1,
+        "module": {"name": "contacts", "version": "0.1.0", "framework": "^0.1", "label": "C",
+                   "summary": "S"},
+        "models": [
+            {"id": "contacts:contact", "stable_id": 1, "label": "Contact", "help": "H",
+             "order": [{"field": "name"}],
+             "constraints": [
+                 {"kind": "unique", "name": "pair", "fields": ["code", "name"], "message": "M"}
+             ],
+             "fields": [
+                 field("name", 1, &json!({"kind": "string", "max": 600})),
+                 field("code", 2, &json!({"kind": "string", "max": 601})),
+                 field("note", 3, &json!({"kind": "string"})),
+                 field("body", 4, &json!({"kind": "text"})),
+                 field("page", 5, &json!({"kind": "rich_text"})),
+                 field("email", 6, &json!({"kind": "email"})),
+                 field("phone", 7, &json!({"kind": "phone"})),
+                 field("site", 8, &json!({"kind": "url"})),
+                 field("data", 9, &json!({"kind": "json"})),
+                 field("photo", 10, &json!({"kind": "file"})),
+                 field("active", 11, &json!({"kind": "bool"})),
+                 field("rank", 12, &json!({"kind": "int"})),
+                 field("rate", 13, &json!({"kind": "decimal", "precision": 9, "scale": 2})),
+                 field("cost", 14, &json!({"kind": "money", "currency": "parent"})),
+                 field("born", 15, &json!({"kind": "date"})),
+                 field("seen", 16, &json!({"kind": "datetime"})),
+                 field("level", 17, &json!({"kind": "enum", "values": [{"key": "a", "label": "A"}]})),
+                 field("parent", 18, &json!({"kind": "ref", "target": "contacts:contact"})),
+                 field("tags", 19, &json!({"kind": "ref_many", "target": "contacts:tag"})),
+                 field("children", 20, &json!({"kind": "children", "target": "contacts:contact",
+                                                "inverse": "parent"})),
+                 {"name": "key", "stable_id": 21, "label": "L", "help": "H",
+                  "type": {"kind": "string", "max": 40}, "pii": false, "secret": true},
+                 {"name": "login", "stable_id": 22, "label": "L", "help": "H",
+                  "type": {"kind": "email"}, "pii": false, "index": true},
+                 {"name": "score", "stable_id": 23, "label": "L", "help": "H",
+                  "type": {"kind": "int"}, "compute": {"function": "score", "depends": ["rank"]}},
+                 {"name": "total", "stable_id": 24, "label": "L", "help": "H",
+                  "type": {"kind": "int"},
+                  "compute": {"function": "total", "depends": ["rank"], "store": true}}
+             ]},
+            {"id": "contacts:tag", "stable_id": 2, "label": "Tag", "help": "H",
+             "order": [{"field": "parent.name"}],
+             "fields": [field("label", 1, &json!({"kind": "string", "max": 50}))]}
+        ]
+    })
+}
+
+/// `demo`: extends the contact, orders `demo:item`, declares rules, schedules and the principal.
+fn demo() -> Json {
+    json!({
+        "format": 1,
+        "module": {"name": "demo", "version": "0.1.0", "framework": "^0.1", "label": "D",
+                   "summary": "S", "depends": ["contacts"]},
+        "models": [
+            {"id": "demo:item", "stable_id": 1, "label": "Item", "help": "H",
+             "order": [{"field": "created_at", "desc": true}],
+             "fields": [
+                 field("contact", 1, &json!({"kind": "ref", "target": "contacts:contact"})),
+                 field("state", 2, &json!({"kind": "enum", "values": [{"key": "a", "label": "A"}]}))
+             ]},
+            {"id": "demo:empty", "stable_id": 2, "label": "Empty", "help": "H",
+             "order": [{"field": "id"}], "fields": []}
+        ],
+        "extensions": [
+            {"target": "contacts:contact",
+             "fields": [field("region", 1, &json!({"kind": "string", "max": 20})),
+                        field("item", 2, &json!({"kind": "ref", "target": "demo:item"}))]},
+            {"target": "contacts:gone", "fields": [field("x", 1, &json!({"kind": "int"}))]}
+        ],
+        "rules": [
+            {"name": "mine", "model": "demo:item", "ops": {"read": true},
+             "filter": {"and": [
+                 ["contact.region", "=", "north"],
+                 ["contact.tags.label", "in", ["a"]],
+                 ["contact.children.rank", ">", 1],
+                 ["state", "!=", "a"],
+                 ["state", "not_in", ["a"]],
+                 {"not": ["contact.born", "=", null]},
+                 ["contact.email", "icontains", "x"],
+                 ["contact.missing", "=", 1],
+                 ["state.deeper", "=", 1],
+                 ["contact.score", "=", 1],
+                 ["contact.total", "=", 1],
+                 {"or": [["updated_by", "=", {"$ctx": "user"}], ["contact", "=", null]]},
+                 ["nowhere", "<", 1]
+             ]}},
+            {"name": "lost", "model": "demo:none", "ops": {"read": true},
+             "filter": ["id", "=", 1]}
+        ],
+        "schedules": [
+            {"name": "sweep", "label": "L", "help": "H", "cron": "0 * * * *", "function": "f",
+             "run_as": "demo:user", "model": "demo:item",
+             "filter": {"and": [["contact.seen", "<=", {"$date": "today"}],
+                                ["contact.region", "=", "south"]]}},
+            {"name": "tick", "label": "L", "help": "H", "cron": "0 * * * *", "function": "g",
+             "run_as": "demo:user", "model": "demo:item"}
+        ],
+        "principal": {"model": "contacts:contact", "login": "login", "active": "active",
+                      "roles": "tags.label", "company": "parent", "companies": "tags"}
+    })
+}
+
+fn key(module: &str, id: u32) -> ModelKey {
+    ModelKey {
+        module: module.into(),
+        stable_id: id,
+    }
+}
+
+fn contact_field(declared_by: &str, id: u32) -> Leaf {
+    Leaf::Field(FieldKey {
+        model: key("contacts", 1),
+        declared_by: declared_by.into(),
+        stable_id: id,
+    })
+}
+
+/// `(pointer, cover)` of every need of `module`.
+fn by_pointer(module: &str) -> Vec<(String, Cover)> {
+    needs(&manifests())
+        .into_iter()
+        .filter(|n| n.module == module)
+        .map(|n| (n.pointer, n.cover))
+        .collect()
+}
+
+fn cover_of(module: &str, pointer: &str) -> Option<Cover> {
+    by_pointer(module)
+        .into_iter()
+        .find(|(p, _)| p == pointer)
+        .map(|(_, c)| c)
+}
+
+#[test]
+fn the_text_names_the_bound() {
+    assert_eq!(INDEXED_STRING_MAX, 600);
+}
+
+#[test]
+fn rule_conditions_end_on_the_model_they_reach() {
+    let all = needs(&manifests());
+    let region = all
+        .iter()
+        .find(|n| n.pointer == "/rules/0/filter/and/0/0")
+        .unwrap_or_else(|| panic!("region need"));
+    assert_eq!(region.module, "demo");
+    assert_eq!(region.used, Use::Rule("mine".into()));
+    assert_eq!(region.model, key("contacts", 1));
+    assert_eq!(region.model_id, "contacts:contact");
+    assert_eq!(region.path, "contact.region");
+    assert_eq!(
+        region.leaf,
+        contact_field("demo", 1),
+        "the extension's own key"
+    );
+    assert_eq!(region.cover, Cover::Derived);
+    let label = all
+        .iter()
+        .find(|n| n.pointer == "/rules/0/filter/and/1/0")
+        .unwrap_or_else(|| panic!("label need"));
+    assert_eq!(label.model_id, "contacts:tag", "through ref_many");
+    assert_eq!(label.cover, Cover::Derived);
+    let rank = all
+        .iter()
+        .find(|n| n.pointer == "/rules/0/filter/and/2/0")
+        .unwrap_or_else(|| panic!("rank need"));
+    assert_eq!(rank.model_id, "contacts:contact", "through children");
+    assert_eq!(rank.leaf, contact_field("contacts", 12));
+}
+
+#[test]
+fn negations_unresolved_paths_and_unstored_computes_need_nothing() {
+    let pointers: Vec<String> = by_pointer("demo").into_iter().map(|(p, _)| p).collect();
+    for absent in [
+        "/rules/0/filter/and/3/0",     // !=
+        "/rules/0/filter/and/4/0",     // not_in
+        "/rules/0/filter/and/5/not/0", // under a not
+        "/rules/0/filter/and/7/0",     // unknown field
+        "/rules/0/filter/and/8/0",     // past a field that is no relation
+        "/rules/0/filter/and/9/0",     // a compute that is not stored
+        "/rules/0/filter/and/12/0",    // unknown last segment
+        "/rules/1/filter/0",           // unknown model
+    ] {
+        assert!(!pointers.iter().any(|p| p == absent), "{absent}");
+    }
+    assert!(
+        cover_of("contacts", "/models/1/order/0/field").is_none(),
+        "a sort on a related path is refused elsewhere"
+    );
+}
+
+#[test]
+fn covers_of_rules_schedules_sorts_and_the_principal() {
+    let expect = [
+        (
+            "demo",
+            "/rules/0/filter/and/6/0",
+            Cover::Substring(Op::IContains),
+        ),
+        ("demo", "/rules/0/filter/and/10/0", Cover::Derived),
+        ("demo", "/rules/0/filter/and/11/or/0/0", Cover::Derived),
+        ("demo", "/rules/0/filter/and/11/or/1/0", Cover::Planned),
+        ("demo", "/schedules/0/filter/and/0/0", Cover::Derived),
+        ("demo", "/models/0/order/0/field", Cover::Derived),
+        ("demo", "/models/1/order/0/field", Cover::Planned),
+        ("demo", "/models/0/fields/0", Cover::Planned),
+        ("demo", "/extensions/0/fields/1", Cover::Planned),
+        ("demo", "/principal/login", Cover::Planned),
+        ("contacts", "/models/0/order/0/field", Cover::Derived),
+        ("contacts", "/models/0/fields/17", Cover::Planned),
+        ("contacts", "/models/0/fields/18", Cover::Planned),
+    ];
+    for (module, pointer, cover) in expect {
+        assert_eq!(cover_of(module, pointer), Some(cover), "{module} {pointer}");
+    }
+    assert!(
+        !by_pointer("demo")
+            .iter()
+            .any(|(p, _)| p.starts_with("/schedules/1")),
+        "a schedule without a filter"
+    );
+    assert!(
+        !by_pointer("demo")
+            .iter()
+            .any(|(p, _)| p.starts_with("/extensions/1")),
+        "an extension of an unknown model"
+    );
+}
+
+/// The cover of a path ending at the contact field `name`, as a rule condition.
+fn cover_at(name: &str) -> Option<Cover> {
+    let mut all = manifests();
+    let filter = json!([name, "=", 1]);
+    if let Some(rule) = all.get_mut(1).and_then(|m| m.rules.get_mut(1)) {
+        rule.model = "contacts:contact".into();
+        rule.filter = serde_json::from_value(filter).unwrap_or_else(|e| panic!("{e}"));
+    }
+    needs(&all)
+        .into_iter()
+        .find(|n| n.pointer == "/rules/1/filter/0")
+        .map(|n| n.cover)
+}
+
+#[test]
+fn every_kind_has_its_cover() {
+    let expect = [
+        ("name", Cover::Derived),
+        ("code", Cover::Planned),
+        ("note", Cover::Unindexable("a string without max")),
+        ("body", Cover::Unindexable("a text field")),
+        ("page", Cover::Unindexable("a rich_text field")),
+        ("email", Cover::Unindexable("an email field")),
+        ("phone", Cover::Unindexable("a phone field")),
+        ("site", Cover::Unindexable("a url field")),
+        ("data", Cover::Unindexable("a json field")),
+        ("photo", Cover::Unindexable("a file field")),
+        ("active", Cover::Derived),
+        ("rank", Cover::Derived),
+        ("rate", Cover::Derived),
+        ("cost", Cover::Derived),
+        ("born", Cover::Derived),
+        ("seen", Cover::Derived),
+        ("level", Cover::Derived),
+        ("parent", Cover::Planned),
+        ("tags", Cover::Planned),
+        ("children", Cover::Planned),
+        ("key", Cover::Unindexable("a secret field")),
+        ("login", Cover::Planned),
+        ("total", Cover::Derived),
+        ("id", Cover::Planned),
+        ("version", Cover::Derived),
+        ("created_by", Cover::Derived),
+    ];
+    for (name, cover) in expect {
+        assert_eq!(cover_at(name), Some(cover), "{name}");
+    }
+    assert_eq!(cover_at("score"), None, "not stored");
+    assert_eq!(cover_at("tenant_id"), None, "structural, never named");
+}
+
+#[test]
+fn a_long_string_is_covered_only_by_a_leading_unique() {
+    let mut all = manifests();
+    if let Some(model) = all.get_mut(0).and_then(|m| m.models.get_mut(0)) {
+        model.constraints.clear();
+    }
+    if let Some(rule) = all.get_mut(1).and_then(|m| m.rules.get_mut(1)) {
+        rule.model = "contacts:contact".into();
+        rule.filter =
+            serde_json::from_value(json!(["code", "=", "x"])).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let cover = needs(&all)
+        .into_iter()
+        .find(|n| n.pointer == "/rules/1/filter/0")
+        .map(|n| n.cover);
+    assert_eq!(
+        cover,
+        Some(Cover::Unindexable("a string with max above 600"))
+    );
+}
+
+#[test]
+fn derived_lists_each_leaf_once() {
+    let derived = derived(&manifests());
+    assert!(derived.contains(&(key("contacts", 1), contact_field("contacts", 1))));
+    assert!(derived.contains(&(key("contacts", 1), contact_field("demo", 1))));
+    assert!(derived.contains(&(key("demo", 1), Leaf::System("created_at"))));
+    assert!(!derived.contains(&(key("demo", 1), Leaf::System("id"))));
+    assert!(
+        derived
+            .iter()
+            .all(|(_, leaf)| *leaf != contact_field("contacts", 18)),
+        "a reference has its own index"
+    );
+    let twice = needs(&manifests())
+        .into_iter()
+        .filter(|n| n.cover == Cover::Derived)
+        .count();
+    assert!(twice > derived.len(), "the same leaf from two declarations");
+}
