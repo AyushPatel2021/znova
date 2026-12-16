@@ -372,6 +372,15 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_LOGIC_LOAD_BACKOFF_MS 30000
                                                  (1..3600000; the cap of a failed
                                                  load's window, 1 s doubling);
+                                                 kept runtimes, decisions 2.1 "Runtime
+                                                 cache by memory": ZN_LOGIC_MEMORY 4 GiB
+                                                 (64 MiB..1 TiB, measured bytes of every
+                                                 kept runtime), ZN_LOGIC_THREADS (cores;
+                                                 1..1024, at most ZN_LOGIC_MEMORY / 64 MiB),
+                                                 ZN_LOGIC_MEMORY_PER_TENANT (an eighth of
+                                                 ZN_LOGIC_MEMORY, at least 64 MiB; 64 MiB
+                                                 to ZN_LOGIC_MEMORY), ZN_LOGIC_IDLE_MS
+                                                 600000 (1000..86400000);
                                                  hosts, decisions 7.1 "Host lookups":
                                                  ZN_UNKNOWN_HOSTS_PER_MINUTE 60 (1..60000,
                                                  per client network; then 429 ZN-H428),

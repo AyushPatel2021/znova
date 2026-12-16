@@ -379,7 +379,7 @@ fn a_tenant_queues_at_most_its_share_and_others_still_queue() {
             builds: 2,
             trials: 1,
             runtimes: 2,
-            runtime_bytes: 2 * 64 << 10,
+            runtime_bytes: 2 * (64 << 10),
             ..PoolStats::default()
         }
     );

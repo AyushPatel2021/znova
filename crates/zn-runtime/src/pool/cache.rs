@@ -230,8 +230,7 @@ impl Cache {
         index
             .inbox
             .get_mut(thread)
-            .map(std::mem::take)
-            .unwrap_or_default()
+            .map_or_else(Vec::new, std::mem::take)
     }
 
     pub(super) fn stats(&self) -> CacheStats {
@@ -301,7 +300,7 @@ impl Cache {
 impl Index {
     /// Removes the account `id` of `key`; false when there is none.
     fn remove(&mut self, key: &ModuleKey, id: u64) -> bool {
-        if !self.entries.get(key).is_some_and(|e| e.id == id) {
+        if self.entries.get(key).is_none_or(|e| e.id != id) {
             return false;
         }
         let Some(entry) = self.entries.remove(key) else {
@@ -336,5 +335,178 @@ impl Index {
             Reason::Panic => &mut d.panic,
         };
         *n += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+
+    /// A cache of `threads` threads, a budget and a tenant share, in MiB.
+    fn cache(threads: usize, budget: usize, share: usize) -> Cache {
+        Cache::new(&PoolConfig {
+            threads,
+            memory_budget: budget * MIB,
+            tenant_memory: share * MIB,
+            ..PoolConfig::default()
+        })
+    }
+
+    fn key(tenant: i64, module: &str) -> ModuleKey {
+        ModuleKey::new(tenant, module)
+    }
+
+    /// Admits and releases at once: an idle runtime of `mib` MiB on `thread`.
+    fn kept(c: &Cache, thread: usize, k: &ModuleKey, mib: usize) -> u64 {
+        let (id, own) = c.admit(thread, k, mib * MIB);
+        assert!(own.is_empty());
+        assert!(c.release(thread, k, id, mib * MIB).is_empty());
+        id
+    }
+
+    fn keys(evicted: &[Evicted]) -> Vec<(i64, &str)> {
+        evicted
+            .iter()
+            .map(|(k, _)| (k.tenant, k.module.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn an_account_is_taken_only_by_its_id_and_only_while_it_lasts() {
+        let c = cache(1, 64, 64);
+        let k = key(1, "m");
+        assert!(!c.take(&k, 1), "nothing accounted");
+        let id = kept(&c, 0, &k, 1);
+        assert!(!c.take(&k, id + 1), "another id");
+        assert!(c.take(&k, id));
+        assert!(c.take(&k, id), "taken twice: still accounted");
+        assert!(c.release(0, &k, id + 1, MIB).is_empty(), "another id");
+        // Released twice without a take: the second moves it in the order, nothing more.
+        assert!(c.release(0, &k, id, MIB).is_empty());
+        assert!(c.release(0, &k, id, 2 * MIB).is_empty());
+        let s = c.stats();
+        assert_eq!((s.runtimes, s.bytes), (1, 2 << 20));
+        c.forget(&k, id + 1, Reason::Idle);
+        assert_eq!(c.stats().idle, 0, "another id is not forgotten");
+        c.forget(&k, id, Reason::Idle);
+        let s = c.stats();
+        assert_eq!((s.runtimes, s.bytes, s.idle), (0, 0, 1));
+        assert!(
+            c.lock().tenants.is_empty(),
+            "no tenant left without runtimes"
+        );
+        assert!(c.lock().idle.is_empty());
+    }
+
+    #[test]
+    fn a_runtime_counts_at_least_the_floor() {
+        let c = cache(1, 64, 64);
+        let k = key(1, "m");
+        let (id, _) = c.admit(0, &k, 0);
+        assert_eq!(c.stats().bytes, 64 << 10);
+        c.release(0, &k, id, 1);
+        assert_eq!(c.stats().bytes, 64 << 10);
+    }
+
+    #[test]
+    fn a_new_account_for_a_key_replaces_the_old_one() {
+        let c = cache(1, 64, 64);
+        let k = key(1, "m");
+        let old = kept(&c, 0, &k, 4);
+        let new = kept(&c, 0, &k, 2);
+        assert_ne!(old, new);
+        assert!(!c.take(&k, old));
+        let s = c.stats();
+        assert_eq!((s.runtimes, s.bytes, s.memory), (1, 2 << 20, 0));
+    }
+
+    #[test]
+    fn the_budget_evicts_the_least_recently_used_idle_runtime_of_any_thread() {
+        let c = cache(2, 128, 128);
+        let (a, b, d) = (key(1, "m"), key(2, "m"), key(3, "m"));
+        let a_id = kept(&c, 0, &a, 60);
+        kept(&c, 1, &b, 60);
+        // A third on thread 1 passes the budget: the oldest (thread 0's) goes to thread 0's inbox.
+        let (_, own) = c.admit(1, &d, 60 * MIB);
+        assert!(own.is_empty(), "not thread 1's own");
+        assert!(c.inbox(1).is_empty());
+        let inbox = c.inbox(0);
+        assert_eq!(keys(&inbox), vec![(1, "m")]);
+        assert_eq!(inbox.first().map(|e| e.1), Some(a_id));
+        assert!(c.inbox(0).is_empty(), "emptied");
+        assert!(c.inbox(7).is_empty(), "no such thread");
+        let s = c.stats();
+        assert_eq!((s.runtimes, s.bytes, s.memory), (2, 120 << 20, 1));
+    }
+
+    #[test]
+    fn a_runtime_running_a_call_is_never_evicted() {
+        let c = cache(2, 128, 128);
+        let (a, b, d) = (key(1, "m"), key(2, "m"), key(3, "m"));
+        let a_id = kept(&c, 0, &a, 60);
+        assert!(c.take(&a, a_id), "a call runs on it");
+        kept(&c, 1, &b, 60);
+        // Past the budget: b goes (idle), never a (running), and d stays (being admitted).
+        let (_, own) = c.admit(1, &d, 60 * MIB);
+        assert_eq!(keys(&own), vec![(2, "m")], "thread 1's own");
+        // Every one running: past the budget, nothing to evict, nothing breaks.
+        let (e, f) = (key(4, "m"), key(5, "m"));
+        let (_, own) = c.admit(1, &e, 60 * MIB);
+        assert_eq!(keys(&own), Vec::<(i64, &str)>::new());
+        assert_eq!(c.stats().bytes, 180 << 20, "over while every runtime runs");
+        let (_, own) = c.admit(0, &f, MIB);
+        assert!(own.is_empty());
+        // a's call ends: it is the oldest idle one now and goes, back within the budget.
+        let own = c.release(0, &a, a_id, 60 * MIB);
+        assert_eq!(keys(&own), vec![(1, "m")]);
+        assert_eq!(c.stats().bytes, 121 << 20);
+    }
+
+    #[test]
+    fn a_tenant_past_its_share_loses_its_own_runtimes_first() {
+        let c = cache(1, 256, 64);
+        kept(&c, 0, &key(2, "m0"), 30);
+        for i in 0..4 {
+            kept(&c, 0, &key(1, &format!("m{i}")), 16);
+        }
+        let s = c.stats();
+        assert_eq!((s.share, s.memory), (0, 0));
+        // The fifth passes the share: tenant 1's oldest goes, tenant 2's stays.
+        let (_, own) = c.admit(0, &key(1, "m4"), 16 * MIB);
+        assert_eq!(keys(&own), vec![(1, "m0")]);
+        let s = c.stats();
+        assert_eq!((s.share, s.memory, s.runtimes), (1, 0, 5));
+        // A runtime that grows past the share alone on its release: the tenant's others go.
+        let id = c.lock().entries.get(&key(1, "m4")).map(|e| e.id);
+        let own = c.release(0, &key(1, "m4"), id.unwrap_or_default(), 64 * MIB);
+        assert_eq!(keys(&own), vec![(1, "m1"), (1, "m2"), (1, "m3")]);
+        let s = c.stats();
+        assert_eq!((s.share, s.runtimes, s.bytes), (4, 2, 94 << 20));
+    }
+
+    #[test]
+    fn every_reason_is_counted_apart() {
+        let c = cache(1, 64, 64);
+        let reasons = [
+            Reason::Memory,
+            Reason::Share,
+            Reason::Idle,
+            Reason::Version,
+            Reason::Limit,
+            Reason::Panic,
+        ];
+        for (i, reason) in reasons.into_iter().enumerate() {
+            let k = key(i64::try_from(i).unwrap_or(0), "m");
+            let id = kept(&c, 0, &k, 1);
+            c.forget(&k, id, reason);
+        }
+        let s = c.stats();
+        assert_eq!(
+            (s.memory, s.share, s.idle, s.version, s.limit, s.panic),
+            (1, 1, 1, 1, 1, 1)
+        );
+        assert_eq!((s.runtimes, s.bytes), (0, 0));
     }
 }

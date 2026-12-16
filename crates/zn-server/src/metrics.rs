@@ -20,7 +20,9 @@
 //!   network). Pushed by `listen`, which holds the `Auth`.
 //! - [`Logic`]: `zn_logic::Runtime::stats`, the logic pool's `zn_runtime::Pool::stats` (its queues
 //!   are the `Fair::new` of `crates/zn-runtime/src/pool.rs`; their refusals are `tenant_busy` and
-//!   `busy` here; its runtimes built and trial loads are `zn_logic_loads_total`).
+//!   `busy` here; its runtimes built and trial loads are `zn_logic_loads_total`; the runtimes it
+//!   keeps between calls and their measured memory are `zn_logic_runtimes` and
+//!   `zn_logic_runtime_bytes`, and the ones it dropped `zn_logic_evictions_total`).
 //! - [`Answers`]: `Db::answers` of each pool, its answer memory (`Fair::new`:
 //!   `crates/zn-sql/src/db/memory.rs` -> pools `answers_requests` and `answers_jobs`, in 64 KiB
 //!   permits).
@@ -706,6 +708,23 @@ const LOGIC_LOADS: Family = Family {
            for at its deadline).",
 };
 
+const LOGIC_RUNTIMES: Family = Family {
+    name: "zn_logic_runtimes",
+    help: "Module logic runtimes kept between calls now, on every engine thread.",
+};
+const LOGIC_RUNTIME_BYTES: Family = Family {
+    name: "zn_logic_runtime_bytes",
+    help: "Bytes the kept module logic runtimes held when last measured, together (within \
+           ZN_LOGIC_MEMORY).",
+};
+const LOGIC_EVICTIONS: Family = Family {
+    name: "zn_logic_evictions_total",
+    help: "Module logic runtimes dropped, by reason (memory: the pool's budget needed the room; \
+           share: their tenant's share did; idle: unused for ZN_LOGIC_IDLE_MS; version: their \
+           module was reinstalled or removed; limit: they hit a limit; panic: their thread \
+           recovered from a panic).",
+};
+
 /// The module logic pool (`zn_logic::Runtime::stats`); nothing when no module has logic.
 pub struct Logic(pub AppState);
 
@@ -735,6 +754,18 @@ impl Source for Logic {
             ("expired", p.loads_expired),
         ] {
             out.counter(LOGIC_LOADS, &[("kind", kind)], n as f64);
+        }
+        out.gauge(LOGIC_RUNTIMES, &[], p.runtimes as f64);
+        out.gauge(LOGIC_RUNTIME_BYTES, &[], p.runtime_bytes as f64);
+        for (reason, n) in [
+            ("memory", p.evicted_memory),
+            ("share", p.evicted_share),
+            ("idle", p.evicted_idle),
+            ("version", p.evicted_version),
+            ("limit", p.evicted_limit),
+            ("panic", p.evicted_panic),
+        ] {
+            out.counter(LOGIC_EVICTIONS, &[("reason", reason)], n as f64);
         }
     }
 }
