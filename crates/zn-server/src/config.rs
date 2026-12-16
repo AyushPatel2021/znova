@@ -162,7 +162,9 @@ pub struct Config {
     /// Module logic (`zn_runtime::PoolConfig`, defaults elsewhere): `ZN_LOGIC_QUEUE_PER_TENANT`
     /// (256, 1 to the thread queue of 1,024), the calls of one tenant waiting per engine thread
     /// (one more is `ZN-L610`); `ZN_LOGIC_DEADLINE_MS` (10,000, 1 to 3,600,000), the longest a
-    /// call takes from submission to answer, queue included (then `ZN-L609`).
+    /// call takes from submission to answer, queue included (then `ZN-L609`);
+    /// `ZN_LOGIC_LOAD_BACKOFF_MS` (30,000, 1 to 3,600,000), the cap of the window a module's
+    /// failed load is the answer for before a call tries it again (1 s, doubling per failure).
     pub logic: PoolConfig,
     /// `Idempotency-Key` (docs/decisions.md 3 "Request keys"): `ZN_IDEMPOTENCY_TTL_S` (86,400, 60
     /// to 604,800: how long a key replays), `ZN_IDEMPOTENCY_KEY_MAX` (128, 16 to 255 bytes),
@@ -722,7 +724,8 @@ fn auth_settings(
     })
 }
 
-/// `ZN_LOGIC_QUEUE_PER_TENANT` and `ZN_LOGIC_DEADLINE_MS` over the defaults of [`PoolConfig`].
+/// `ZN_LOGIC_QUEUE_PER_TENANT`, `ZN_LOGIC_DEADLINE_MS` and `ZN_LOGIC_LOAD_BACKOFF_MS` over the
+/// defaults of [`PoolConfig`].
 fn logic_settings(get: &impl Fn(&str) -> Option<String>) -> Result<PoolConfig, ConfigError> {
     let d = PoolConfig::default();
     let queue_per_tenant = usize_of(
@@ -736,9 +739,13 @@ fn logic_settings(get: &impl Fn(&str) -> Option<String>) -> Result<PoolConfig, C
         "ZN_LOGIC_QUEUE_PER_TENANT",
     )?;
     let deadline = number(get, "ZN_LOGIC_DEADLINE_MS", 10_000, 1, MAX_TIMEOUT_MS)?;
+    let most = u64::try_from(zn_runtime::MAX_LOAD_BACKOFF.as_millis()).unwrap_or(u64::MAX);
+    let backoff = u64::try_from(d.load_backoff.as_millis()).unwrap_or(most);
+    let load_backoff = number(get, "ZN_LOGIC_LOAD_BACKOFF_MS", backoff, 1, most)?;
     Ok(PoolConfig {
         queue_per_tenant,
         call_deadline: Duration::from_millis(deadline),
+        load_backoff: Duration::from_millis(load_backoff),
         ..d
     })
 }
@@ -2339,6 +2346,23 @@ mod tests {
                 ),
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_load_backoff_is_a_setting_checked_at_its_limits() {
+        let backoff = |vars: &[(&'static str, &'static str)]| {
+            with(vars).map(|c| c.logic.load_backoff).map_err(|e| e.var)
+        };
+        assert_eq!(backoff(&[]), Ok(Duration::from_secs(30)));
+        let low = [("ZN_LOGIC_LOAD_BACKOFF_MS", "1")];
+        assert_eq!(backoff(&low), Ok(Duration::from_millis(1)));
+        let high = [("ZN_LOGIC_LOAD_BACKOFF_MS", "3600000")];
+        assert_eq!(backoff(&high), Ok(Duration::from_secs(3600)));
+        assert!(with(&high).is_ok_and(|c| c.logic.validate().is_ok()));
+        for value in ["0", "3600001"] {
+            let got = backoff(&[("ZN_LOGIC_LOAD_BACKOFF_MS", value)]);
+            assert_eq!(got, Err("ZN_LOGIC_LOAD_BACKOFF_MS"), "{value}");
         }
     }
 }
