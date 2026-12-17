@@ -294,7 +294,7 @@ fn px_ident(s: &str) -> zn_sql::Ident {
 /// does.
 async fn path_index(owner: &Client, column: &str, desc: bool) -> Result {
     let name = if desc {
-        format!("px_row__{column}__desc__px")
+        format!("px_row__{column}__0desc__px")
     } else {
         format!("px_row__{column}__px")
     };
@@ -424,7 +424,7 @@ async fn path_indexes_serve_their_order_and_filter_without_a_sort() -> Result {
     // A descending one: `n DESC NULLS LAST, id ASC` reads its own index forwards.
     let page = px_deep_page(&c, &px_order("n", Dir::Desc)).await?;
     let plan = px_plan(&c, &page).await?;
-    served(&plan, "px_row__n__desc__px");
+    served(&plan, "px_row__n__0desc__px");
     assert!(
         plan.contains("n <="),
         "the range is an index condition:\n{plan}"
@@ -432,7 +432,7 @@ async fn path_indexes_serve_their_order_and_filter_without_a_sort() -> Result {
 
     // On a nullable column too: the first page is the highest values, its nulls come last.
     let first = px_select(Cond::True, px_order("m", Dir::Desc), None);
-    served(&px_plan(&c, &first).await?, "px_row__m__desc__px");
+    served(&px_plan(&c, &first).await?, "px_row__m__0desc__px");
     let last = px_select(Cond::True, px_order("m", Dir::Desc), Some(49_993));
     let st = scoped_select(&Select {
         columns: vec![col("p", "m")],
@@ -460,7 +460,7 @@ async fn path_indexes_serve_their_order_and_filter_without_a_sort() -> Result {
 
     // Without its own index a descending order sorts: the ascending one does not serve it.
     owner
-        .batch_execute("DROP INDEX px_row__n__desc__px; ANALYZE px_row")
+        .batch_execute("DROP INDEX px_row__n__0desc__px; ANALYZE px_row")
         .await?;
     let plan = px_plan(&c, &px_select(Cond::True, px_order("n", Dir::Desc), None)).await?;
     assert!(plan.contains("Sort"), "{plan}");
@@ -522,13 +522,13 @@ async fn a_many_term_order_index_serves_a_nullable_first_term_without_a_sort() -
     // The negative control: an index on the first term alone serves `m` and leaves `n, id` to a
     // sort of each group.
     owner
-        .batch_execute("DROP INDEX px_row__m__desc__n__px")
+        .batch_execute("DROP INDEX px_row__m__0desc__n__px")
         .await?;
     path_index(&owner, "m", true).await?;
     owner.batch_execute("ANALYZE px_row").await?;
     let plan = px_plan(&c, &first).await?;
     assert!(plan.contains("Incremental Sort"), "{plan}");
-    assert!(plan.contains("px_row__m__desc__px"), "{plan}");
+    assert!(plan.contains("px_row__m__0desc__px"), "{plan}");
     Ok(())
 }
 
@@ -688,7 +688,7 @@ async fn a_cut_read_runs_its_nested_rows_once_per_row_of_the_page() -> Result {
 // ── The many-term order's index (docs/decisions.md section 5 "Indexes for declared paths") ──
 
 /// The path index of the many-term order `m DESC NULLS LAST, n, id`.
-const PX_MANY_INDEX: &str = "px_row__m__desc__n__px";
+const PX_MANY_INDEX: &str = "px_row__m__0desc__n__px";
 
 /// `PX_ROWS` with the many-term order's index `(tenant_id, m DESC NULLS LAST, n, id)`, analysed:
 /// the database, the owner's client and `zn_app`'s.

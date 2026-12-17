@@ -3248,8 +3248,9 @@ only wake a worker sooner.
     `0desc` (`zn_schema::DESC_MARK`), a trailing ascending `id` left out (`demo_item__state__px`,
     `demo_item__ordered_at__0desc__number__px`). A column name starts with a letter and never holds
     `__` (`ZN-E120`), so every part between two `__` is a column or the mark, which starts with a
-    digit: two different keys never share a name, a field named `desc` included (one too long is cut
-    and hashed whole). A name another relation holds is refused (`ZN-M007`).
+    digit: two different keys never share a name, a field named `desc` included. A name too long is
+    cut and hashed whole, so two keys could in principle meet in the hash; that, and a name another
+    relation holds, is refused (`ZN-M007`), never silently shared.
   - *Direction*: the compiler orders every term `NULLS LAST` and ends with `id ASC`, so a descending
     term reads `column DESC NULLS LAST`. No ascending index serves that (a backward scan gives `NULLS
     FIRST, id DESC`, which is a top-N sort of every row), not the primary key, a unique, `index:
