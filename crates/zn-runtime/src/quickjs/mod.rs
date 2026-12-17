@@ -22,7 +22,8 @@ use rquickjs::context::intrinsic::{
     Eval, Json, MapSet, Promise, Proxy, RegExp, RegExpCompiler, TypedArrays,
 };
 use rquickjs::{
-    CatchResultExt, Context, Ctx, Function, Module, Persistent, Runtime, Value, WriteOptions,
+    CatchResultExt, CaughtError, Context, Ctx, Function, Module, Persistent, Runtime, Value,
+    WriteOptions,
 };
 
 use crate::call::{Call, Expect, Limits, Output};
@@ -123,17 +124,7 @@ impl LogicEngine for QuickJs {
         let host = Rc::new(HostState::default());
 
         let exports = context.with(|ctx| {
-            guard.arm(REALM_CPU);
-            let built = globals::install(&ctx, &host, realm)
-                .catch(&ctx)
-                .map_err(|e| errors::classify(&ctx, e, LogicCode::Unavailable));
-            if guard.disarm() {
-                return Err(LogicError::new(
-                    LogicCode::Unavailable,
-                    "the host could not build the logic realm in time",
-                ));
-            }
-            built?;
+            build_realm(&ctx, &host, realm, &guard, REALM_CPU)?;
             guard.arm(limits.load_cpu);
             let loaded = load(&ctx, code);
             if guard.disarm() {
@@ -344,4 +335,40 @@ fn host_failed(e: &rquickjs::Error) -> LogicError {
     } else {
         LogicError::new(LogicCode::Load, e.to_string())
     }
+}
+
+/// A failure while building the realm: out of memory stays `logic.memory` (the runtime's limit cannot
+/// hold the realm), anything else is the host's (`logic.unavailable`). `realm.js` throws only errors, so
+/// a thrown value that is not one is the engine failing to allocate the out-of-memory error itself
+/// (QuickJS-ng then leaves `null`).
+fn realm_failed<'js>(ctx: &Ctx<'js>, e: CaughtError<'js>) -> LogicError {
+    let not_an_error = matches!(e, CaughtError::Value(_));
+    let error = errors::classify(ctx, e, LogicCode::Unavailable);
+    if not_an_error {
+        errors::memory()
+    } else {
+        error
+    }
+}
+
+/// Builds the realm (`globals::install`) under its own deadline `cpu`, before the module's load deadline
+/// starts.
+fn build_realm(
+    ctx: &Ctx<'_>,
+    host: &Rc<HostState>,
+    realm: &Bytecode,
+    guard: &Guard,
+    cpu: Duration,
+) -> Result<(), LogicError> {
+    guard.arm(cpu);
+    let built = globals::install(ctx, host, realm)
+        .catch(ctx)
+        .map_err(|e| realm_failed(ctx, e));
+    if guard.disarm() {
+        return Err(LogicError::new(
+            LogicCode::Unavailable,
+            "the host could not build the logic realm in time",
+        ));
+    }
+    built
 }
