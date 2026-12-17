@@ -122,6 +122,7 @@ async fn a_key_at_its_cap_does_not_delay_another_key() {
             let now = flood_in.fetch_add(1, Ordering::SeqCst) + 1;
             flood_max.fetch_max(now, Ordering::SeqCst);
             release.notified().await;
+            // Counted out before the permit goes, so `flood_max` never sees a fourth holder.
             flood_in.fetch_sub(1, Ordering::SeqCst);
             drop(share);
             true
@@ -162,16 +163,22 @@ async fn a_key_at_its_cap_does_not_delay_another_key() {
             "the flood kept its share"
         );
     }
-    // Let the flood finish, a round at a time (a holder may register for the release just after one).
-    for _ in 0..2_000 {
-        if fair.stats().in_use == 0 && fair.stats().waiters == 0 {
+    // Let the flood finish, a round at a time (a holder may register for the release just after one),
+    // until every task has ended: a task that took its permit after the last round still gets one.
+    for _ in 0..5_000 {
+        if flood.iter().all(tokio::task::JoinHandle::is_finished) {
             break;
         }
         release.notify_waiters();
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     for t in flood {
-        assert_eq!(t.await.ok(), Some(true));
+        let ended = tokio::time::timeout(Duration::from_secs(10), t).await;
+        assert_eq!(
+            ended.ok().and_then(Result::ok),
+            Some(true),
+            "a flood task never ended"
+        );
     }
     assert_eq!(flood_max.load(Ordering::SeqCst), 3, "never above its share");
     let s = fair.stats();
