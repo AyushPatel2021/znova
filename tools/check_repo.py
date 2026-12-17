@@ -119,6 +119,7 @@ def check_config(files: list[str], cwd: Path) -> list[str]:
     npmrc = read(".npmrc", cwd)
     if npmrc is not None and not re.search(r"^ignore-scripts=true$", npmrc, re.M):
         errors.append(".npmrc must contain ignore-scripts=true")
+    errors += check_pnpm_pin(cwd)
     digests: dict[str, set[str]] = {}
     for f in files:
         text = read(f, cwd) or ""
@@ -655,6 +656,7 @@ def main() -> int:
     if "--self-test" in sys.argv:
         self_test()
         self_test_workflows()
+        self_test_pnpm_pin()
         return 0
     root = Path(git("rev-parse", "--show-toplevel", cwd=Path.cwd()).strip())
     base = None
@@ -1314,7 +1316,8 @@ def check_workflows(files: list[str], cwd: Path) -> list[str]:
     with the base repository's token and secrets), only GitHub-hosted runners named literally (no
     `self-hosted`, no expression that could pick one), a top-level `permissions: {}` (each job grants its own),
     no secret but `GITHUB_TOKEN`, and no `${{ }}` expression inside a `run:` script (an event field there is
-    shell injection; pass it through `env:`). Comment lines are skipped."""
+    shell injection; pass it through `env:`). Tools are installed pinned (`install_pins`, CI-7). Comment lines
+    are skipped."""
     errors = []
     for f in files:
         if not (f.startswith(".github/workflows/") and f.endswith((".yml", ".yaml"))):
@@ -1331,6 +1334,7 @@ def check_workflows(files: list[str], cwd: Path) -> list[str]:
                     if "${{" in line:
                         errors.append(f"{f}:{n}: an expression inside a run script; pass it through env: "
                                   "and use the variable")
+                    errors += [f"{f}:{n}: {e}" for e in install_pins(line)]
                     continue
                 block = None
             code = line.split(" #", 1)[0]
@@ -1347,6 +1351,7 @@ def check_workflows(files: list[str], cwd: Path) -> list[str]:
                     errors.append(f"{f}:{n}: secret {secret} used; workflows here take no secrets")
             run = WORKFLOW_RUN.match(code)
             if run:
+                errors += [f"{f}:{n}: {e}" for e in install_pins(run[2])]
                 if "${{" in run[2]:
                     errors.append(f"{f}:{n}: an expression inside a run script; pass it through env: "
                                   "and use the variable")
@@ -1362,6 +1367,8 @@ def self_test_workflows() -> None:
         "on: [push]\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    permissions:\n"
         "      contents: read\n    steps:\n      - run: |\n          echo \"$BASE\"\n        env:\n"
         "          BASE: ${{ github.base_ref }}\n      - if: github.event_name == 'push'\n        run: true\n"
+        "      - run: npm ci --prefix tools/pnpm --ignore-scripts\n"
+        "      - run: sudo apt-get update -q && sudo apt-get install -y \"valgrind=$V\" jq=1.7 | tee log\n"
         "      # pull_request_target in a comment is fine\n"
     )
     bad = (
@@ -1371,6 +1378,8 @@ def self_test_workflows() -> None:
         "  b:\n    runs-on: ${{ vars.RUNNER }}\n    secrets: inherit\n"
         "    env:\n      ALL: ${{ toJSON(secrets) }}\n"
         "on:\n  workflow_run:\n"
+        "      - run: npm install -g --ignore-scripts pnpm@12.20.0\n"
+        "      - run: |\n          sudo apt-get install -y -q valgrind \"jq=1.7\" && echo ok\n"
     )
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1391,12 +1400,108 @@ def self_test_workflows() -> None:
             "bad.yml:14: secrets passed whole",
             "bad.yml:16: secrets passed whole",
             "bad.yml:18: pull_request_target and workflow_run",
+            "bad.yml:19: pnpm installed by name",
+            "bad.yml:21: apt package valgrind without an exact version",
         ]
         joined = "\n".join(found)
         for w in want:
             assert w in joined, f"self-test: workflow check missed {w!r}:\n{joined}"
         assert len(found) == len(want), f"self-test: unexpected workflow errors:\n{joined}"
     print("check_repo workflow self-test passed")
+
+
+# ── Pinned tools in CI | CI-7 ──
+
+PNPM_SPEC = re.compile(r"pnpm@(\d+\.\d+\.\d+)\+sha512\.([0-9a-f]{128})")
+APT_INSTALL = re.compile(r"\bapt(?:-get)?\s+install\b([^;&|]*)")
+
+
+def install_pins(code: str) -> list[str]:
+    """Tools a workflow installs are pinned: pnpm only through `npm ci` of tools/pnpm (its lockfile pins
+    every tarball, the platform binary included), never `npm install pnpm` by name; every apt package
+    with an exact `name=version`. `code` is one line of a run script."""
+    errors = []
+    if re.search(r"\bnpm\s+(i|install|add)\b.*\bpnpm\b", code):
+        errors.append("pnpm installed by name; use `npm ci --prefix tools/pnpm` (lockfile pins every tarball)")
+    for args in APT_INSTALL.findall(code):
+        for word in args.split():
+            word = word.strip("\"'")
+            if word and not word.startswith("-") and "=" not in word:
+                errors.append(f"apt package {word} without an exact version (name=version)")
+    return errors
+
+
+def check_pnpm_pin(cwd: Path) -> list[str]:
+    """The pnpm CI installs is the pnpm `packageManager` pins: package.json names an exact version with its
+    sha512, tools/pnpm/package.json depends on that version alone, and tools/pnpm/package-lock.json resolves
+    it to the same tarball hash, every entry from the npm registry with a sha512 integrity."""
+    import base64
+
+    root = read("package.json", cwd)
+    if root is None:
+        return []
+    spec = PNPM_SPEC.fullmatch(json.loads(root).get("packageManager", ""))
+    if not spec:
+        return ["package.json packageManager must be pnpm@X.Y.Z+sha512.<128 hex digits>"]
+    version, digest = spec[1], spec[2]
+    errors = []
+    tool = json.loads(read("tools/pnpm/package.json", cwd) or "{}")
+    if tool.get("dependencies") != {"pnpm": version} or any(
+            tool.get(k) for k in ("devDependencies", "optionalDependencies", "peerDependencies")):
+        errors.append(f"tools/pnpm/package.json must depend on pnpm {version} alone (packageManager)")
+    packages = json.loads(read("tools/pnpm/package-lock.json", cwd) or "{}").get("packages", {})
+    entry = packages.get("node_modules/pnpm", {})
+    integrity = str(entry.get("integrity", ""))
+    hashed = base64.b64decode(integrity[7:]).hex() if integrity.startswith("sha512-") else ""
+    if entry.get("version") != version or hashed != digest:
+        errors.append(f"tools/pnpm/package-lock.json must resolve pnpm {version} to packageManager's sha512 "
+                      "(run npm install --package-lock-only in tools/pnpm)")
+    for name, item in packages.items():
+        if name and (not str(item.get("resolved", "")).startswith("https://registry.npmjs.org/")
+                     or not str(item.get("integrity", "")).startswith("sha512-")):
+            errors.append(f"tools/pnpm/package-lock.json: {name} must come from registry.npmjs.org with a sha512")
+    return errors
+
+
+def self_test_pnpm_pin() -> None:
+    import base64
+    import tempfile
+
+    digest = "ab" * 64
+    integrity = "sha512-" + base64.b64encode(bytes.fromhex(digest)).decode()
+
+    def tree(spec: str, dep: str, lock_version: str, lock_integrity: str, host: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools/pnpm").mkdir(parents=True)
+            (root / "package.json").write_text(json.dumps({"packageManager": spec}))
+            (root / "tools/pnpm/package.json").write_text(json.dumps({"dependencies": {"pnpm": dep}}))
+            entry = {"version": lock_version, "resolved": f"https://{host}/pnpm/-/pnpm-{lock_version}.tgz",
+                     "integrity": lock_integrity}
+            (root / "tools/pnpm/package-lock.json").write_text(
+                json.dumps({"packages": {"": {}, "node_modules/pnpm": entry}}))
+            git("init", "-q", cwd=root)
+            git("add", ".", cwd=root)
+            return check_pnpm_pin(root)
+
+    good = f"pnpm@1.2.3+sha512.{digest}"
+    assert tree(good, "1.2.3", "1.2.3", integrity, "registry.npmjs.org") == []
+    cases = [
+        (("pnpm@1.2.3", "1.2.3", "1.2.3", integrity, "registry.npmjs.org"), ["packageManager must be"]),
+        ((good, "1.2.4", "1.2.3", integrity, "registry.npmjs.org"), ["tools/pnpm/package.json must depend"]),
+        ((good, "1.2.3", "1.2.4", integrity, "registry.npmjs.org"), ["must resolve pnpm 1.2.3"]),
+        ((good, "1.2.3", "1.2.3", "sha512-" + base64.b64encode(bytes(64)).decode(), "registry.npmjs.org"),
+         ["must resolve pnpm 1.2.3"]),
+        ((good, "1.2.3", "1.2.3", "sha1-AAAA", "registry.npmjs.org"),
+         ["must resolve pnpm 1.2.3", "must come from registry.npmjs.org with a sha512"]),
+        ((good, "1.2.3", "1.2.3", integrity, "mirror.example"), ["must come from registry.npmjs.org"]),
+    ]
+    for args, want in cases:
+        found = tree(*args)
+        for w in want:
+            assert any(w in e for e in found), f"self-test: pnpm pin missed {w!r} for {args[:3]}: {found}"
+        assert len(found) == len(want), f"self-test: unexpected pnpm pin errors for {args[:3]}: {found}"
+    print("check_repo pnpm pin self-test passed")
 
 
 if __name__ == "__main__":
