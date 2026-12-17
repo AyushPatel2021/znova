@@ -132,11 +132,10 @@ pub struct Options {
     /// enable.
     #[cfg(feature = "test-clock")]
     pub page_clock: PageClock,
-    /// For tests only, not a tuning knob: the logic input limit of the data steps' engine pool
-    /// (`zn_runtime::Limits::input_bytes`); `None` (the default, and the only value outside tests)
-    /// keeps the server's. It lets the integration tests reach the limit with a few rows; public
-    /// because those tests are another crate, hidden from the documentation.
-    #[doc(hidden)]
+    /// The logic input limit of the data steps' engine pool (`zn_runtime::Limits::input_bytes`)
+    /// instead of the server's default, so the tests reach it with a few rows: a test switch, only
+    /// in builds with the feature `test-clock`, like `page_clock`.
+    #[cfg(feature = "test-clock")]
     pub page_input_bytes: Option<std::num::NonZeroUsize>,
 }
 
@@ -159,6 +158,7 @@ impl Default for Options {
             writers_lock: zn_sql::db::WRITE_LOCK,
             #[cfg(feature = "test-clock")]
             page_clock: PageClock::Wall,
+            #[cfg(feature = "test-clock")]
             page_input_bytes: None,
         }
     }
@@ -330,7 +330,10 @@ impl Executor {
         } else {
             let plan = Plan::new(&registry);
             let compute = options.compute.get();
+            #[cfg(feature = "test-clock")]
             let pool = (compute, options.page_input_bytes);
+            #[cfg(not(feature = "test-clock"))]
+            let pool = (compute, None);
             let runtime = Arc::new(runtime(&registry, input.bundles, pool).await?);
             let context = tenant::Context {
                 db: &self.db,

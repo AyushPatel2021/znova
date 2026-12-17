@@ -170,7 +170,9 @@ pub struct Config {
     /// (one more is `ZN-L610`); `ZN_LOGIC_DEADLINE_MS` (10,000, 1 to 3,600,000), the longest a
     /// call takes from submission to answer, queue included (then `ZN-L609`);
     /// `ZN_LOGIC_LOAD_BACKOFF_MS` (30,000, 1 to 3,600,000), the cap of the window a module's
-    /// failed load is the answer for before a call tries it again (1 s, doubling per failure).
+    /// failed load is the answer for before a call tries it again (1 s, doubling per failure);
+    /// `ZN_LOGIC_INPUT_BYTES` (33,554,432, 65,536 to 67,108,864; `ZN-L613`), the largest batch a
+    /// call may carry, which every load counts while it reads (then `ZN-L612`).
     /// The kept runtimes (docs/decisions.md 2.1 "Runtime cache by memory"): `ZN_LOGIC_MEMORY`
     /// (4 GiB, 64 MiB to 1 TiB), the bytes all kept runtimes may hold together as measured;
     /// `ZN_LOGIC_THREADS` (one per core, 1 to 1,024 and at most what the budget holds at 64 MiB
@@ -773,7 +775,8 @@ fn auth_settings(
     })
 }
 
-/// `ZN_LOGIC_QUEUE_PER_TENANT`, `ZN_LOGIC_DEADLINE_MS`, `ZN_LOGIC_LOAD_BACKOFF_MS` and the kept
+/// `ZN_LOGIC_QUEUE_PER_TENANT`, `ZN_LOGIC_DEADLINE_MS`, `ZN_LOGIC_LOAD_BACKOFF_MS`,
+/// `ZN_LOGIC_INPUT_BYTES` (`ZN-L613` inside `ZN-H430`) and the kept
 /// runtimes' `ZN_LOGIC_MEMORY`, `ZN_LOGIC_THREADS`, `ZN_LOGIC_MEMORY_PER_TENANT` and
 /// `ZN_LOGIC_IDLE_MS` over the defaults of [`PoolConfig`].
 fn logic_settings(get: &impl Fn(&str) -> Option<String>) -> Result<PoolConfig, ConfigError> {
@@ -792,10 +795,16 @@ fn logic_settings(get: &impl Fn(&str) -> Option<String>) -> Result<PoolConfig, C
     let most = u64::try_from(zn_runtime::MAX_LOAD_BACKOFF.as_millis()).unwrap_or(u64::MAX);
     let backoff = u64::try_from(d.load_backoff.as_millis()).unwrap_or(most);
     let load_backoff = number(get, "ZN_LOGIC_LOAD_BACKOFF_MS", backoff, 1, most)?;
+    let input = zn_logic::InputBytes::from_vars(get)
+        .map_err(|e| err(zn_logic::InputBytes::VAR, e.to_string()))?;
     Ok(PoolConfig {
         queue_per_tenant,
         call_deadline: Duration::from_millis(deadline),
         load_backoff: Duration::from_millis(load_backoff),
+        limits: zn_runtime::Limits {
+            input_bytes: input.get(),
+            ..d.limits
+        },
         ..d
     })
 }
@@ -2942,5 +2951,25 @@ mod tests {
             Ok(zn_install::Options::default()),
             "the defaults agree"
         );
+    }
+
+    #[test]
+    fn the_logic_input_limit_is_read_at_its_bounds() {
+        let input = |vars: &[(&'static str, &'static str)]| {
+            with(vars)
+                .map(|c| c.logic.limits.input_bytes)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(input(&[]), Ok(32 << 20), "the default");
+        assert_eq!(input(&[("ZN_LOGIC_INPUT_BYTES", "65536")]), Ok(65_536));
+        assert_eq!(input(&[("ZN_LOGIC_INPUT_BYTES", "67108864")]), Ok(64 << 20));
+        for bad in ["65535", "67108865", "x"] {
+            let got = input(&[("ZN_LOGIC_INPUT_BYTES", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_LOGIC_INPUT_BYTES: ZN-L613")),
+                "{bad:?}: {got:?}"
+            );
+        }
     }
 }

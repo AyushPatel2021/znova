@@ -963,8 +963,9 @@ impl<'a> Meter<'a> {
 // ── Pages over the logic input limit (RT-5) ──
 
 /// `e`, the error of loading a page's batch, as `ZN-M130` when the batch is over the logic engine's
-/// input limit (`logic.input_budget`, found while it was read), naming the page's rows and the
-/// group's function, so the page is halved like one past the deadline; any other error as it is.
+/// input limit (`logic.input_budget`, found while it was read) or its rows got no answer memory
+/// (`ZN-S335`, which a big batch meets before the limit), naming the page's rows and the group's
+/// function, so the page is halved like one past the deadline; any other error as it is.
 fn over_input(
     e: zn_logic::LogicFault,
     group: &Group,
@@ -972,18 +973,22 @@ fn over_input(
     page: &Page,
     rows: NonZeroU32,
 ) -> InstallError {
-    match e {
+    let error = match e {
         zn_logic::LogicFault::Budget { limit, read, .. } => {
-            let error = zn_logic::error::over_input(limit, read);
-            let logic = InstallError::Logic {
-                module: group.module.clone(),
-                function: group.function.clone(),
-                error,
-            };
-            past_limit(logic, model, page, rows)
+            zn_logic::error::over_input(limit, read)
         }
-        other => other.into(),
-    }
+        zn_logic::LogicFault::Db {
+            error: error @ zn_sql::DbError::AnswerMemory { .. },
+            ..
+        } => zn_logic::error::over_memory(&error),
+        other => return other.into(),
+    };
+    let logic = InstallError::Logic {
+        module: group.module.clone(),
+        function: group.function.clone(),
+        error,
+    };
+    past_limit(logic, model, page, rows)
 }
 
 #[cfg(test)]

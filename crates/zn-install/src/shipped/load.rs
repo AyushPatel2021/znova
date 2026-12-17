@@ -2,7 +2,9 @@
 //! per module, as the application role: a trusted framework write (no caller scope or record rules)
 //! through the write path of `zn-logic`: static defaults, function defaults and stored computes before
 //! the insert, recomputes of what watches the rows and their logic constraints before the commit. A
-//! broken constraint rolls the module's records back (`ZN-M089`).
+//! broken constraint rolls the module's records back (`ZN-M089`), and so does a call whose records
+//! read a batch over the logic input limit or its answer memory (`ZN-L612`): both depend on the
+//! tenant's own records, so they hold that tenant and the run carries on.
 //!
 //! Per key: a new one is created; one loaded before gets the fields whose shipped value changed since
 //! the last load, but only where the record still holds what was last shipped (the tenant has not
@@ -19,7 +21,7 @@ use serde_json::{Map, Value as Json, json};
 use zn_engine::manifest::Constraint;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Storage};
-use zn_logic::{Broken, Change, Create, Effects, NewRow, prepare, values};
+use zn_logic::{Broken, Change, Create, Effects, LogicFault, NewRow, prepare, values};
 use zn_sql::query::{
     CmpOp, Col, Cond, DeleteLinks, Insert, Select, TableRef, TenantId, Update, Value,
 };
@@ -49,7 +51,8 @@ struct Entry {
 /// Loads `c.files` for `tenant`, module by module in install order.
 ///
 /// # Errors
-/// `ZN-M089` broken logic constraints, `ZN-M090` records the database refuses, `ZN-M080`, `ZN-M081`.
+/// `ZN-M089` broken logic constraints or a batch over the logic input limit, `ZN-M090` records the
+/// database refuses, `ZN-M080`, `ZN-M081`.
 pub(crate) async fn run(c: &Context<'_>, tenant: TenantId) -> Result<Loaded, InstallError> {
     let kinds: &[Kind] = if c.demo {
         &[Kind::Data, Kind::Demo]
@@ -396,7 +399,9 @@ impl<'a> Load<'a> {
             runtime: self.c.runtime,
             params: &self.params,
         };
-        prepare(&create, model, &mut rows).await?;
+        prepare(&create, model, &mut rows)
+            .await
+            .map_err(limited(self.module))?;
         let names: BTreeSet<&String> = rows.iter().flat_map(|r| r.values.keys()).collect();
         let mut columns = Vec::with_capacity(names.len());
         for name in &names {
@@ -664,7 +669,10 @@ impl<'a> Load<'a> {
         names.extend(links.iter().map(|(f, _, _)| f.name.clone()));
         names.extend(["version", "updated_at", "updated_by"].map(String::from));
         let change = Change::Fields(names);
-        self.effects.note(model.handle(), &[id], &change).await?;
+        self.effects
+            .note(model.handle(), &[id], &change)
+            .await
+            .map_err(limited(self.module))?;
         let mut cols = Vec::with_capacity(writes.len() + 3);
         let mut vals = Vec::with_capacity(writes.len() + 3);
         for (field, v) in &writes {
@@ -699,7 +707,10 @@ impl<'a> Load<'a> {
         for (field, now, next) in &links {
             self.link(model, field, id, now, next, &keys).await?;
         }
-        self.effects.note(model.handle(), &[id], &change).await?;
+        self.effects
+            .note(model.handle(), &[id], &change)
+            .await
+            .map_err(limited(self.module))?;
         self.report.updated += 1;
         Ok(())
     }
@@ -829,7 +840,7 @@ async fn load_module(
         load.file(file).await?;
     }
     load.retire(kinds).await?;
-    let broken = load.effects.settle().await?;
+    let broken = load.effects.settle().await.map_err(limited(module))?;
     if !broken.is_empty() {
         let lines = load.describe(&broken);
         drop(load);
@@ -843,4 +854,25 @@ async fn load_module(
     drop(load);
     tx.commit().await.map_err(InstallError::db(step))?;
     Ok(report)
+}
+
+/// The error of a logic fault while loading `module`'s records: a batch over the logic input limit
+/// (`ZN-L612`), or one its answer memory refuses (`ZN-S335`), depends on the tenant's own records
+/// (the shipped records' computes and constraints read them), so it holds the tenant (`ZN-M089`)
+/// like a broken constraint; any other fault stops the run.
+fn limited(module: &str) -> impl FnOnce(LogicFault) -> InstallError + '_ {
+    move |fault| {
+        let line = match fault {
+            LogicFault::Budget { .. } => fault.to_string(),
+            LogicFault::Db {
+                step,
+                error: error @ DbError::AnswerMemory { .. },
+            } => format!("{step}: {}", zn_logic::error::over_memory(&error)),
+            other => return other.into(),
+        };
+        InstallError::DataBroken {
+            module: module.to_owned(),
+            broken: vec![line],
+        }
+    }
 }

@@ -8,7 +8,10 @@
 //! which row-level security scopes to the tenant. Computes, function defaults and logic constraints
 //! load as a trusted framework read ([`Trusted`]: no caller, no rules); actions load through the
 //! caller's read scope ([`Visible`]), so a related row the caller cannot read is left out (a `ref` to
-//! one reads as null). [`Loader::new_rows`] builds the batch of rows not inserted yet from their
+//! one reads as null). The scope rides in the relation's own statement (on the target table for
+//! `children`, an `EXISTS` on the target for `ref_many`), so a hidden row never leaves Postgres; a
+//! `ref` read through a scope sends one statement for the targets it names (at most one per row
+//! already read) and keeps those the scope sees. [`Loader::new_rows`] builds the batch of rows not inserted yet from their
 //! values.
 //!
 //! A load never holds more than the logic engine's input limit allows (`docs/decisions.md` section
@@ -16,9 +19,9 @@
 //! each row counted as it is decoded at the bytes it adds to the batch
 //! ([`values::batch_bytes`], times the rows of the batch that repeat it), so a batch past the limit
 //! is refused (`ZN-L612`, [`LogicFault::Budget`]) while it is read, at most one row past it; the
-//! batch built is checked exactly at the end. Rows the caller cannot see are never counted: a
-//! relation read through a caller's scope counts its rows once the scope has kept them. The rows
-//! read hold the pool's answer memory until the load returns.
+//! batch built is checked exactly at the end. Rows the caller cannot see are never read, so never
+//! counted. The rows read hold the pool's answer memory until the load returns; memory refused is
+//! `ZN-S335` (a [`LogicFault::Db`]), which can come before the limit.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -31,7 +34,7 @@ use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Model, Registry, Storage};
 use zn_runtime::{Batch, Children, Column, Values};
 use zn_sql::db::Cost;
-use zn_sql::query::{Col, Cond, Dir, OrderBy, Select, TableRef, Value};
+use zn_sql::query::{Col, Cond, Dir, Exists, OrderBy, Select, TableRef, Value};
 use zn_sql::{Ident, ReadBudget, Row, Tx};
 
 use crate::error::LogicFault;
@@ -159,34 +162,32 @@ async fn rows_by_id(
     Ok(out)
 }
 
-/// `(parent, child)` pairs of a relation read from `table` under `budget`, each counted at `cost`,
-/// ordered by child id.
+/// `(parent, child)` pairs of a relation read `from` a table under `budget`, each counted at
+/// `cost`, ordered by child id: the rows whose `parent` is one of `parents` and that meet `scope`
+/// (the caller's read scope, in the same statement, so a row it cannot read never leaves
+/// Postgres).
 async fn pairs(
     tx: &Tx,
     model: &Model,
-    (table, parent, child): (&Ident, &Ident, &Ident),
-    parents: &[i64],
+    from: TableRef,
+    (parent, child): (Col, Col),
+    (parents, scope): (&[i64], Cond),
     (budget, cost): (&mut ReadBudget, Cost<'_>),
 ) -> Result<Vec<(i64, i64)>, LogicFault> {
-    let alias = ident(model, "r")?;
-    let col = |c: &Ident| Col {
-        alias: alias.clone(),
-        column: c.clone(),
-    };
     let q = Select {
         tenant: tx.tenant(),
-        from: TableRef {
-            table: table.clone(),
-            alias: alias.clone(),
-        },
-        columns: vec![col(parent), col(child)],
-        filter: Cond::In {
-            col: col(parent),
-            values: ints(parents),
-            negated: false,
-        },
+        from,
+        columns: vec![parent.clone(), child.clone()],
+        filter: Cond::And(vec![
+            Cond::In {
+                col: parent,
+                values: ints(parents),
+                negated: false,
+            },
+            scope,
+        ]),
         order: vec![OrderBy {
-            col: col(child),
+            col: child,
             dir: Dir::Asc,
             nulls_first: false,
         }],
@@ -254,12 +255,16 @@ async fn related(
     budget: &mut ReadBudget,
 ) -> Result<(Vec<u32>, Vec<i64>), LogicFault> {
     let (model, name) = (r.model, r.name);
-    // Pairs read through a scope that keeps every row are counted as they arrive; through any
-    // other scope once it kept them, so a row the caller cannot see never counts.
-    let all = visible.rows(r.target) == Some(Cond::True);
+    // The scope rides in the pairs' own statement, so every pair read is one the batch holds:
+    // counted as it arrives, once for every row of the batch that repeats its parent.
+    let scope = visible.rows(r.target);
     let per_parent = |row: &Row| match row.first() {
-        Some(Some(Value::Int(p))) if all => ID_BYTES.saturating_mul(r.times.of(*p)),
+        Some(Some(Value::Int(p))) => ID_BYTES.saturating_mul(r.times.of(*p)),
         _ => 0,
+    };
+    let col = |alias: &Ident, column: &Ident| Col {
+        alias: alias.clone(),
+        column: column.clone(),
     };
     let (offsets, children) = match (&f.kind, &f.storage) {
         (FieldKind::Ref { .. }, _) => {
@@ -279,27 +284,66 @@ async fn related(
             (offsets, children)
         }
         (FieldKind::RefMany { .. }, Storage::Link(link)) => {
-            let (source, target_col) = (ident(model, LINK_SOURCE)?, ident(model, LINK_TARGET)?);
-            let table = (link, &source, &target_col);
-            let found = pairs(tx, model, table, r.unique, (budget, &per_parent)).await?;
-            let found = keep(tx, r.target, found, visible).await?;
+            let found = match scope {
+                // No row of the target is visible: no statement.
+                None => Vec::new(),
+                Some(scope) => {
+                    let (at, root) = (ident(model, "r")?, ident(model, ROOT_ALIAS)?);
+                    let source = col(&at, &ident(model, LINK_SOURCE)?);
+                    let target = col(&at, &ident(model, LINK_TARGET)?);
+                    // The link's target must meet the scope: an `EXISTS` on the target table.
+                    let scope = if scope == Cond::True {
+                        scope
+                    } else {
+                        Cond::Exists(Box::new(Exists {
+                            from: TableRef {
+                                table: r.target.table.clone(),
+                                alias: root.clone(),
+                            },
+                            join: vec![(col(&root, &ident(model, "id")?), target.clone())],
+                            filter: scope,
+                        }))
+                    };
+                    let from = TableRef {
+                        table: link.clone(),
+                        alias: at,
+                    };
+                    let read = (r.unique, scope);
+                    pairs(
+                        tx,
+                        model,
+                        from,
+                        (source, target),
+                        read,
+                        (budget, &per_parent),
+                    )
+                    .await?
+                }
+            };
             group(model, name, r.ids, &found)?
         }
         (FieldKind::Children { inverse, .. }, _) => {
             let Some(column) = r.target.field(inverse).and_then(|i| i.column()) else {
                 return Err(shape(model, name, "the inverse reference has no column"));
             };
-            let id = ident(model, "id")?;
-            let table = (&r.target.table, column, &id);
-            let found = pairs(tx, r.target, table, r.unique, (budget, &per_parent)).await?;
-            let found = keep(tx, r.target, found, visible).await?;
+            let found = match scope {
+                None => Vec::new(),
+                Some(scope) => {
+                    // The scope is a condition on the target's own rows, read here as the root.
+                    let root = ident(model, ROOT_ALIAS)?;
+                    let from = TableRef {
+                        table: r.target.table.clone(),
+                        alias: root.clone(),
+                    };
+                    let cols = (col(&root, column), col(&root, &ident(model, "id")?));
+                    let read = (r.unique, scope);
+                    pairs(tx, r.target, from, cols, read, (budget, &per_parent)).await?
+                }
+            };
             group(model, name, r.ids, &found)?
         }
         _ => return Err(shape(model, name, "only relations have sub-paths")),
     };
-    if !all && !matches!(f.kind, FieldKind::Ref { .. }) {
-        count(model, budget, bytes_of(children.len(), ID_BYTES))?;
-    }
     count(model, budget, bytes_of(offsets.len(), OFFSET_BYTES))?;
     Ok((offsets, children))
 }
@@ -445,20 +489,6 @@ async fn seen(
             })
             .collect(),
     ))
-}
-
-/// `pairs` without those whose child row of `model` the load may not see.
-async fn keep(
-    tx: &Tx,
-    model: &Model,
-    pairs: Vec<(i64, i64)>,
-    visible: &dyn Visible,
-) -> Result<Vec<(i64, i64)>, LogicFault> {
-    let children: Vec<i64> = pairs.iter().map(|p| p.1).collect();
-    Ok(match seen(tx, model, &children, visible).await? {
-        None => pairs,
-        Some(s) => pairs.into_iter().filter(|p| s.contains(&p.1)).collect(),
-    })
 }
 
 /// A row about to be created: its column values by field name (absent: not given), and the targets of

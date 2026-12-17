@@ -18,7 +18,8 @@ pub enum LogicCode {
     NotFound,
     /// `ZN-L606 logic.load`: the source does not compile, or the bytecode cannot be loaded or evaluated.
     Load,
-    /// `ZN-L607 logic.input`: the host built an invalid batch (lengths, names, offsets) or one over budget.
+    /// `ZN-L607 logic.input`: the host built an invalid batch (lengths, names, offsets); a batch over
+    /// the input limit is `ZN-L612` ([`LogicCode::InputBudget`]).
     Input,
     /// `ZN-L608 logic.unavailable`: the runtime pool is shut down or a worker thread is gone.
     Unavailable,

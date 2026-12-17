@@ -481,29 +481,45 @@ Values in logic (contract, 2026-11-22). One table for every call that builds a b
   recompute page or a wide action could hold any amount of memory before the refusal. Now every load
   (`zn_logic::Loader`: computes, logic constraints, function defaults, actions, schedules and the
   install's recompute pages) reads under one `zn_sql::ReadBudget` of the runtime's input limit
-  (`Runtime::input_bytes`; no new setting). Its statements stream (`Tx::select_within`,
+  (`Runtime::input_bytes`, the operator setting `ZN_LOGIC_INPUT_BYTES`: default 33,554,432 bytes, the
+  engine's own, from 65,536 to 67,108,864, the memory limit of one runtime, which the batch must fit in
+  once it crosses; anything else refuses the server's start, `ZN-L613` inside `ZN-H430`; the install
+  keeps the default). Its statements stream (`Tx::select_within`,
   `Tx::select_for_update_within`) and each row is counted as it decodes at the bytes it adds to the
   batch, measured as `Batch::byte_size` measures it (`values::batch_bytes`: a string 16 plus its bytes,
   a JSON value its compact text, a fixed width its width, a null its placeholder), times the batch rows
   that repeat it (a `ref` target read once for 10,000 lines counts 10,000 times); the offsets and child
   ids of nested batches are counted as they are built. The count never exceeds the built batch's size
-  (column names and validity bitmaps are left to the end), so the read refuses only what the engine
-  would; the row that takes it past the limit ends the read (the rows after it are never decoded, so at
-  most one row past the limit is held) and the built batch is measured exactly once more. Over is
+  (column names and validity bitmaps are left to the end), so the limit refuses only what the engine
+  would; the pool's answer memory may refuse first (`ZN-S335`, a `LogicFault::Db`: a large read while
+  other reads hold the memory), which the record API answers as before (`503 ZN-H452`) and which a
+  recompute page halves on like `ZN-L612` (one row still refused holds its tenant; the text says
+  "over the logic input limit or its answer memory"), so a busy pool never stops an install run;
+  the row that takes it past the limit ends the read (the rows after it are never decoded, so at most
+  one row past the limit is held) and the built batch is measured exactly once more. Over is
   `ZN-L612 logic.input_budget` (`LogicFault::Budget`; the engine's own check answers the same code,
   before `ZN-L607`): the record API answers `503 ZN-H423` like `logic.memory`, and a recompute page
   halves on it like `ZN-L602`, a page of one row holding its tenant at once (`ZN-M130`, naming the row
-  and the limit; another try reads the same bytes; section 5 "Recompute pages"). Rows the caller may
-  not read never count: a relation read through a caller's scope counts its rows once the scope's read
-  kept them, since counting them would let a refusal and its byte count reveal hidden rows (rule 19);
-  such a read is bounded by answer memory alone while it runs. The rows hold the pool's answer memory
-  (section 3 "Bytes and memory in flight") like any read, charged as they decode and given back when
-  the load returns, on every exit path. Statements per load are unchanged (one per model or link table
-  per level; ids already bind as one array, `= ANY($1)`), so the request and job budgets stay exact.
-  Not chosen: counting wire bytes (an `int8` is 12 wire bytes and 8 in the batch, so a batch within
-  the limit would be refused), a separate setting for the read (two limits for one batch), holding the
-  answer memory through the call (the rows are dropped once the batch is built; the batch itself is
-  bounded by the input limit and the pool's queue).
+  and the limit; another try reads the same bytes; section 5 "Recompute pages"). Shipped records whose
+  computes or constraints read over the limit (or the answer memory) hold their tenant like a broken
+  constraint (`ZN-M089`, the module's records rolled back), since what they read is the tenant's own
+  records; the run carries on. Rows the caller may not read are never read (rule 19): the scope rides
+  in the relation's own statement, ANDed on the target table for `children` and as an `EXISTS` on the
+  target for `ref_many`, so a hidden row never leaves Postgres and cannot change a refusal or its byte
+  count, and every pair read counts as it arrives; a target the caller can see none of sends no
+  statement. Before, those pairs were read whole and a second statement asked which child ids the
+  scope kept (every child id sent outside both budgets); that statement is gone, so a scoped action
+  or schedule reading `children` or `ref_many` sends one statement less per such relation and level
+  (rule 17): a scoped load sends what a trusted one sends (`crates/zn-server/tests/load.rs` counts
+  it). No budget of `crates/zn-server/tests/roundtrips.rs` or `crates/zn-jobs/tests/budget.rs` reads
+  a scoped relation in a logic batch, so their exact counts stay. A `ref` read through a scope still sends one statement for the targets it names, at
+  most one per row already read. The rows hold the pool's answer memory (section 3 "Bytes and memory
+  in flight") like any read, charged once at their held size as they decode and given back when the
+  load returns, on every exit path. Ids bind as one array (`= ANY($1)`). Not chosen: counting wire
+  bytes (an `int8` is 12 wire bytes and 8 in the batch, so a batch within the limit would be refused),
+  a separate setting for the read (two limits for one batch), holding the answer memory through the
+  call (the rows are dropped once the batch is built; the batch itself is bounded by the input limit
+  and the writer lane's connections, one call per connection at a time).
 
 ### 2.2 Module logic contract (2026-11-22)
 
@@ -2511,7 +2527,7 @@ only wake a worker sooner.
       the condition refuses is ZN-H427, naming the record and never a field value. An action on no
       records has no `when` (ZN-E233). Inside the transaction the batch load reads the records with
       `when` and `FOR NO KEY UPDATE` in the statement that reads their fields (`zn_logic::load::
-      load_locked`, `zn_sql::Tx::select_for_update`, in id order so two runs lock the records they
+      Loader::locked`, `zn_sql::Tx::select_for_update`, in id order so two runs lock the records they
       share in the same order; no statement more when `reads` names an own field of the model, one
       when it names none): a record another request is changing is waited for and checked again, one that
       left `when` is ZN-H427 before the function runs, and the locked records cannot change before
@@ -3553,7 +3569,9 @@ only wake a worker sooner.
       load reads it, section 2.1 "Input budget") is rolled back and halved the same way, within
       the same bound; a page of one row over it holds its tenant at once, without the second try
       (the row reads the same bytes again), `ZN-M130` then saying "reads a batch over the logic
-      input limit". Every other logic error still stops the run with `ZN-M081`. A page that held one row on its first try
+      input limit or its answer memory". A load the pool's answer memory refuses (`ZN-S335`, a
+      read larger than the memory a tenant may hold, or one while other reads hold it) is halved
+      and held the same way, never stopping the run (review of #53). Every other logic error still stops the run with `ZN-M081`. A page that held one row on its first try
       at its cursor (a last page of one row, or one row per page) was tried only once, so it gets
       one more try on a fresh runtime (`Paging::second_tries`); a page halved down to one row does
       not, since its row was already tried in every bigger page. A page of one row still past the
@@ -3607,7 +3625,7 @@ only wake a worker sooner.
       and one round trip per extra part (`a_page_costs_the_same_statements_at_any_size_plus_one_per_extra_write`,
       `zn_sql::meter`: a whole run sends 61 statements at 1 row and at 10, 63 with the write in
       three parts). The page's locked read and the batch's read of the same rows' own columns
-      stay two statements: `zn_logic::load_locked` reads known ids under a condition, and the page
+      stay two statements: `zn_logic::Loader::locked` reads known ids under a condition, and the page
       learns its ids from that keyset read, so using it adds a statement; merging the two needs
       zn-logic to build a batch from rows already read, a change to its public surface left for
       later (one statement less per page).

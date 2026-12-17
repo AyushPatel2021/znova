@@ -130,10 +130,9 @@ impl Take for Bounded<'_> {
     }
 
     fn take(&mut self, r: &tokio_postgres::Row, _spread: u64) -> Result<Option<Kept>, DbError> {
-        Ok(self.count(decode_row(r)?).map(|cost| Kept {
-            json: cost,
-            cells: 0,
-        }))
+        // Charged as held: the row once, at its wire bytes and values, whatever the caller's measure
+        // counts for it (a row repeated in a batch is still held once).
+        Ok(self.count(decode_row(r)?).map(|_| Kept::default()))
     }
 
     fn pop(&mut self) {

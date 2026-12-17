@@ -394,9 +394,13 @@ Order of work:
       runtime's input limit, each row counted as it decodes at the bytes it adds to the batch and the read
       stopped at the row past it (`Tx::select_within`), the rows charged to the answer memory; over is
       `ZN-L612 logic.input_budget` (the engine's own check too), `503 ZN-H423` on a request, and a recompute
-      page halves on it like `ZN-L602`, a page of one row holding its tenant at once (`ZN-M130`). Ids already
-      bound as one array (`= ANY($1)`): statement counts unchanged. Tests: `zn-sql/tests/bounded.rs`,
-      `zn-install/tests/input.rs`.
+      page halves on it like `ZN-L602`, a page of one row holding its tenant at once (`ZN-M130`). After the
+      review of #53: a page whose answer memory refuses the load (`ZN-S335`) halves the same way; shipped
+      records over the limit hold their tenant (`ZN-M089`); the limit is the operator setting
+      `ZN_LOGIC_INPUT_BYTES` (32 MiB, 64 KiB to 64 MiB, `ZN-L613`); a caller's scope rides in the relation's
+      own statement, so hidden rows are never read and the second statement that filtered them is gone.
+      Tests: `zn-sql/tests/bounded.rs`, `zn-install/tests/input.rs`, `zn-server/tests/load.rs`, the
+      action test in `zn-server/tests/actions.rs`.
     - The migration lock is polled forever (`zn-sql` control migrator `lock`), against decisions 5 "never waiting
       without a timeout": a stuck holder hangs the server start, `zn tenant create` and `zn migrate`. Fixed in
       #52 (branch `fix/migration-lock-wait`): `ZN_MIGRATION_LOCK_WAIT_MS` (`zn_sql::control::LockWait`,

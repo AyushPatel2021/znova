@@ -463,7 +463,7 @@ impl<'a> Writer<'a> {
         if deleted == 0 {
             // Changed between the check above and the delete (it waited for the other request): the
             // guard's answer when it is still in scope, like an update, never "not found". Defence in
-            // depth for actions: their batch load (`load_locked`) holds the records under `when`, so no
+            // depth for actions: their batch load (`Loader::locked`) holds the records under `when`, so no
             // other request can change one before this delete; their race is tested end to end in
             // tests/actions.rs (`a_deleting_action_whose_record_changed_is_a_conflict_not_missing`).
             return match self.refusal(model, scope, id).await? {

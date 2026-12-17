@@ -31,3 +31,6 @@ pub use load::{Loader, NewRow, Tree, Trusted, Visible};
 pub use plan::{Group, Plan};
 pub use prepare::{Create, prepare};
 pub use runtime::Runtime;
+
+// Appended: the logic input limit setting (RT-5).
+pub use runtime::InputBytes;

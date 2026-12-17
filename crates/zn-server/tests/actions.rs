@@ -664,3 +664,47 @@ async fn held_by(s: &Server, ids: &[i64]) -> Result<Vec<(Json, Json, Json)>> {
         })
         .collect())
 }
+
+#[test]
+fn an_action_whose_records_are_over_the_logic_input_limit_answers_503_and_writes_nothing() -> Result
+{
+    zn_sql::block_on(async {
+        // `confirm` reads each order's state and number: one order's batch is about 70 bytes,
+        // eight are over 300.
+        let config = zn_runtime::PoolConfig {
+            threads: 2,
+            limits: zn_runtime::Limits {
+                input_bytes: 300,
+                ..zn_runtime::Limits::default()
+            },
+            ..zn_runtime::PoolConfig::default()
+        };
+        let (s, _) = common::shop::shop_with(false, config).await?;
+        let mut ids = Vec::new();
+        for n in 1..=8 {
+            ids.push(alice_order(&s, &format!("A{n}")).await?);
+        }
+        let answer = act(&s, ALICE, "confirm", &json!({ "ids": ids })).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::SERVICE_UNAVAILABLE, "ZN-H423", None)
+        );
+        let message = answer.1["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("ZN-L612") && message.contains("over the input limit of 300 bytes"),
+            "{message}"
+        );
+        for &id in &ids {
+            let (_, read) = s.get(ACME, ALICE, "sales:order", id).await?;
+            assert_eq!(
+                (&read["record"]["state"], &read["record"]["version"]),
+                (&json!("draft"), &json!(1)),
+                "nothing written: {read}"
+            );
+        }
+        // One order fits.
+        let (status, done) = act(&s, ALICE, "confirm", &json!({ "ids": [ids[0]] })).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        Ok(())
+    })?
+}

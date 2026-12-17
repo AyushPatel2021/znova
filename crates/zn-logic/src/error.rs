@@ -81,6 +81,52 @@ pub fn over_input(limit: u64, read: u64) -> LogicError {
     )
 }
 
+/// The engine's error for a batch whose rows got no answer memory while they were read (`error`, a
+/// `ZN-S335`), for callers that report it like a batch over the input limit (`ZN-L612`): a smaller
+/// batch needs less.
+#[must_use]
+pub fn over_memory(error: &DbError) -> LogicError {
+    LogicError::new(
+        zn_runtime::LogicCode::InputBudget,
+        format!(
+            "the records read for the call got no answer memory ({error}); call it on fewer \
+             records"
+        ),
+    )
+}
+
+/// `ZN-L613`: the logic input limit setting (`ZN_LOGIC_INPUT_BYTES`) is not a whole number of
+/// bytes from [`crate::runtime::InputBytes::MIN`] to [`crate::runtime::InputBytes::MAX`]; `given`
+/// is the value as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputBytesError {
+    pub given: String,
+}
+
+impl InputBytesError {
+    /// The stable code.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        "ZN-L613"
+    }
+}
+
+impl fmt::Display for InputBytesError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::runtime::InputBytes;
+        write!(
+            f,
+            "ZN-L613: the logic input limit must be a whole number of bytes from {} to {} (the \
+             memory limit of one runtime), not {:?}",
+            InputBytes::MIN,
+            InputBytes::MAX,
+            self.given
+        )
+    }
+}
+
+impl std::error::Error for InputBytesError {}
+
 #[cfg(test)]
 mod tests {
     use zn_runtime::LogicCode;
@@ -114,5 +160,12 @@ mod tests {
              bytes, over the input limit of 10 bytes; call it on fewer records"
         );
         assert_eq!(over_input(1, 2).code, LogicCode::InputBudget);
+        let busy = DbError::AnswerMemory {
+            tenant_share: true,
+            waited_ms: 0,
+        };
+        let memory = over_memory(&busy);
+        assert_eq!(memory.code, LogicCode::InputBudget);
+        assert!(memory.message.contains("ZN-S335"), "{}", memory.message);
     }
 }

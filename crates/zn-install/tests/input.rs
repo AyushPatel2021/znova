@@ -2,7 +2,9 @@
 //! docs/decisions.md sections 2.1 "Input budget" and 5 "Recompute pages"): the load refuses it while
 //! it reads (`ZN-L612`), the page is rolled back and tried again at half its rows like a page past
 //! the deadline, and a page of one row still over it holds only its tenant at once (`ZN-M130`
-//! naming the row and the limit), since another try reads the same bytes.
+//! naming the row and the limit), since another try reads the same bytes. A page whose answer
+//! memory refuses the read is halved the same way, and shipped records whose logic reads a batch
+//! over the limit hold their tenant (`ZN-M089`) instead of stopping the run.
 //!
 //! The data steps' input limit is set per run (`Options::page_input_bytes`, a test switch) so a few
 //! rows reach it. An item's batch (`price`, `qty`) takes 28 bytes per row with a 4-character price
@@ -130,7 +132,7 @@ async fn a_row_over_the_input_limit_alone_holds_its_tenant_at_once_naming_the_ro
     assert!(
         message.starts_with(&format!(
             "ZN-M130: recomputing shop itemDouble on shop:item row {}: the call reads a batch \
-             over the logic input limit even on a page of one row (ZN-L612 \
+             over the logic input limit or its answer memory even on a page of one row (ZN-L612 \
              logic.input_budget: the records read for the call hold at least 47 bytes, over the \
              input limit of 40 bytes",
             ids[2]
@@ -144,5 +146,85 @@ async fn a_row_over_the_input_limit_alone_holds_its_tenant_at_once_naming_the_ro
     // The rows before the held one were committed in pages of one.
     let kept = totals(t.db(), T1).await?;
     assert_eq!(kept[..2], decs(&["2.00", "4.00"])[..]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_whose_answer_memory_refuses_the_read_is_halved_like_one_over_the_input_limit()
+-> Result {
+    // A pool whose answer memory holds 6 permits (64 KiB each, a tenant at most half, 192 KiB): the
+    // load of a page of 4,000 items (far within the input limit) needs more, which the memory
+    // refuses (ZN-S335), while a halved page fits.
+    let (t, _) = database().await?;
+    let mut config = zn_sql::DbConfig::install(t.app_url());
+    config.answer_bytes = zn_sql::db::MIN_ANSWER_BYTES;
+    config.answer_memory = 6 * zn_sql::db::PERMIT;
+    let db = Db::connect(&config).await?;
+    let executor = zn_install::Executor::new(t.owner_url(), common::app_role()?, db.clone());
+    let path = common::ModulePath::new()?;
+    common::run(&executor, &path.shop(Shop::V1)?).await?;
+    let all = (0..4_000)
+        .map(|_| vec![Some(txt("thing")), Some(dec("1.00")), Some(int(1))])
+        .collect();
+    insert(t.db(), T1, "shop_item", &["name", "price", "qty"], all).await?;
+    let outcome = executor
+        .run(&path.shop(Shop::V2)?, &[T1], &limited(4_000, 32 << 20)?)
+        .await?;
+    assert!(outcome.held.is_empty(), "nobody held: {:?}", outcome.held);
+    let [one] = outcome.tenants.as_slice() else {
+        panic!("T1 moved: {:?}", outcome.tenants);
+    };
+    assert_eq!(one.recomputed, 4_000);
+    assert!(one.paging.halvings >= 1, "{:?}", one.paging);
+    assert!(
+        totals(t.db(), T1)
+            .await?
+            .iter()
+            .all(|v| *v == Some(dec("2.00"))),
+        "every total is computed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn shipped_records_whose_logic_reads_over_the_input_limit_hold_their_tenant() -> Result {
+    // Module `base` ships 155 currencies, whose logic constraints read them in one batch: far over
+    // 1,024 bytes. Each tenant is held (its records rolled back) and the run stops nobody else;
+    // the next run with the default limit moves them.
+    let (t, executor) = database().await?;
+    let modules = zn_install::load_path(&[
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../modules")
+    ])?;
+    let outcome = executor
+        .run(&modules, &[T1, T2], &limited(2_000, 1_024)?)
+        .await?;
+    assert_eq!(codes(&outcome.held), [(T1, "ZN-M089"), (T2, "ZN-M089")]);
+    for h in &outcome.held {
+        assert!(
+            h.message.starts_with(
+                "ZN-M089: the shipped records of base break logic constraints or read over the \
+                 logic input limit\n"
+            ),
+            "{}",
+            h.message
+        );
+        assert!(
+            h.message.contains(
+                "ZN-L612 logic.input_budget: the records read for the call hold at least"
+            ) && h.message.contains("over the input limit of 1024 bytes"),
+            "{}",
+            h.message
+        );
+    }
+    assert_eq!(outcome.tenants, []);
+    let tx = t.db().begin(T1).await?;
+    let loaded = zn_install::shipped::store::read(&tx).await?;
+    tx.rollback().await?;
+    assert_eq!(loaded.len(), 0, "the module's records rolled back");
+    let again = executor
+        .run(&modules, &[T1, T2], &Options::default())
+        .await?;
+    assert!(again.held.is_empty(), "{:?}", again.held);
+    assert_eq!(again.tenants.len(), 2);
     Ok(())
 }
