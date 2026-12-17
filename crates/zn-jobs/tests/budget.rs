@@ -1,15 +1,21 @@
 //! Round-trip budgets of the worker (CLAUDE.md rule 17): a visit of a tenant with no job sends a
 //! fixed number of statements, and each job adds the same fixed number (its transaction: BEGIN with
 //! the tenant and the opening, the handler's write, the completion with COMMIT in one round trip),
-//! whatever the number of jobs. The pass runs its jobs in its own task, so `measure` counts them. A tick sends the same
-//! statements for one schedule as for fifty: the firings are enqueued in one statement and the new
-//! states written in one.
+//! whatever the number of jobs. The pass runs its jobs in its own task, so `measure` counts them.
+//! Jobs of one visit run side by side: two jobs kept in step ([`Lockstep`]) wait exactly as often
+//! as one, a count no scheduling can move. A tick sends the same statements for one schedule as for
+//! fifty: the firings are enqueued in one statement and the new states written in one.
 
 mod common;
 
-use common::{Act, Recorder, T1, T2, database, nothing, quick};
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{Act, Recorder, T1, T2, database, nothing, quick, write_run};
+use tokio::sync::Barrier;
 use zn_engine::cron::Cron;
-use zn_jobs::{Handlers, NewJob, RunAs, Schedule, Worker, enqueue, tick};
+use zn_jobs::{Handler, Handlers, Job, NewJob, RunAs, Running, Schedule, Worker, enqueue, tick};
+use zn_sql::Tx;
 use zn_sql::admin::Admin;
 use zn_sql::query::TenantId;
 use zn_testkit::{Budget, measure};
@@ -37,21 +43,32 @@ fn plus(base: Budget, jobs: u32) -> Budget {
 }
 
 async fn add(worker_db: &zn_sql::Db, n: u32) -> common::Result {
+    add_of(worker_db, "work", n).await
+}
+
+async fn add_of(worker_db: &zn_sql::Db, kind: &str, n: u32) -> common::Result {
     let tx = worker_db.begin(T1).await?;
     for _ in 0..n {
-        let job = NewJob::new("work", nothing(), RunAs::Role("test:worker".into()));
+        let job = NewJob::new(kind, nothing(), RunAs::Role("test:worker".into()));
         enqueue(&tx, &job).await?;
     }
     tx.commit().await?;
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// On one thread (the default test runtime): the database's answers are read only when the visit's
+/// task yields, so every request of one step is sent before any answer is read. On a pool of
+/// threads a task preempted between sending a request and polling for its answer reads a whole
+/// round trip in one poll, before the other job is polled at all, and no count can be pinned (the
+/// two-job check failed 1 run in 20 under load that way, 2026-12-17).
+#[tokio::test]
 async fn a_visit_sends_a_fixed_count_and_each_job_adds_the_same() -> common::Result {
     let t = database().await?;
     let mut config = quick();
     config.per_tenant = Some(2);
-    let handlers = Handlers::new().with("work", Recorder::new(Act::Succeed));
+    let handlers = Handlers::new()
+        .with("work", Recorder::new(Act::Succeed))
+        .with("step", Lockstep::new(2));
     let worker = Worker::new(t.db().clone(), handlers, vec![], config)?;
     // Warm the statement caches; the measured passes start from the same state.
     worker.pass(T1).await?;
@@ -63,20 +80,51 @@ async fn a_visit_sends_a_fixed_count_and_each_job_adds_the_same() -> common::Res
     assert_eq!(pass?.outcomes.len(), 1);
     plus(IDLE, 1).check("a visit with one job", one)?;
     // Two jobs run side by side: each adds its statements, but their round trips overlap, so the
-    // visit waits no more often than with one job.
-    add(t.db(), 2).await?;
-    let (pass, two) = measure(worker.pass(T1)).await;
+    // visit waits exactly as often as with one job. Kept in step (`Lockstep`), so the count holds
+    // whatever the order the database answers in (two jobs left to themselves overlap only as far
+    // as their answers happen to come together); jobs run one after another would never pass the
+    // first gate (the bound is a hang guard, nothing is timed).
+    add_of(t.db(), "step", 2).await?;
+    let (pass, two) = tokio::time::timeout(Duration::from_secs(30), measure(worker.pass(T1)))
+        .await
+        .map_err(|_| "the two jobs of one visit never ran side by side")?;
     assert_eq!(pass?.outcomes.len(), 2);
-    assert_eq!(
-        two.statements,
-        plus(IDLE, 2).statements,
-        "a visit with two jobs: {two}"
-    );
-    assert!(
-        two.round_trips <= one.round_trips,
-        "two jobs waited more often than one: {two}, one job {one}"
-    );
+    Budget {
+        statements: plus(IDLE, 2).statements,
+        round_trips: one.round_trips,
+    }
+    .check("a visit with two jobs in step", two)?;
     Ok(())
+}
+
+/// Two (or `n`) jobs kept in step: each waits for the others after its `BEGIN` and after its write,
+/// so the requests of one step leave together and the next step starts only when all are answered.
+/// The last job to reach a gate goes on at once and the others in the same or the next poll of the
+/// pass, before its answer is read: one round trip per step.
+#[derive(Clone)]
+struct Lockstep {
+    begun: Arc<Barrier>,
+    written: Arc<Barrier>,
+}
+
+impl Lockstep {
+    fn new(n: usize) -> Self {
+        Self {
+            begun: Arc::new(Barrier::new(n)),
+            written: Arc::new(Barrier::new(n)),
+        }
+    }
+}
+
+impl Handler for Lockstep {
+    fn run<'a>(&'a self, job: &'a Job, tx: &'a Tx) -> Running<'a> {
+        Box::pin(async move {
+            self.begun.wait().await;
+            write_run(tx, job).await?;
+            self.written.wait().await;
+            Ok(())
+        })
+    }
 }
 
 /// A tick of new schedules: BEGIN with the tenant and the lock wait, the tick lock, the states, the

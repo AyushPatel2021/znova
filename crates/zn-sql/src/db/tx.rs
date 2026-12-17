@@ -287,6 +287,10 @@ impl Tx {
         let _sent = meter::send(1);
         runtime.spawn(async move {
             let outcome = self.end(Verb::Commit).await;
+            // The tenant's share goes back before the answer wakes the caller (MR-5): a caller that
+            // opens its next transactions at once (a job visit starting its jobs) finds the share
+            // free, never waits on this task being scheduled again.
+            drop(self);
             // The caller was cancelled before the answer: only the log sees the outcome.
             match answer.send(outcome) {
                 Ok(()) => {}

@@ -176,7 +176,7 @@ impl Recorder {
     }
 }
 
-async fn write_run(tx: &Tx, job: &Job) -> std::result::Result<(), Failure> {
+pub async fn write_run(tx: &Tx, job: &Job) -> std::result::Result<(), Failure> {
     tx.insert(&Insert {
         tenant: job.tenant,
         table: ident("job_run"),

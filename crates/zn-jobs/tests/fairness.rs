@@ -247,8 +247,14 @@ async fn the_writers_worth_of_jobs_run_at_once_across_tenants() -> common::Resul
     for tenant in [T1, T2, T3] {
         enqueue_in(t.db(), tenant, 1).await?;
     }
-    let hold = Duration::from_millis(800);
-    let handler = PerTenant::new(&[(T1, hold), (T2, hold), (T3, hold)]);
+    // Each run holds its slot until all three run at once (no duration is measured: without room
+    // for three, the condition is never met).
+    let mut handler = PerTenant::new(&[
+        (T1, Duration::ZERO),
+        (T2, Duration::ZERO),
+        (T3, Duration::ZERO),
+    ]);
+    handler.gated_tenants.extend([T1.0, T2.0, T3.0]);
     let worker = Worker::new(
         t.db().clone(),
         Handlers::new().with("work", handler.clone()),
@@ -257,11 +263,14 @@ async fn the_writers_worth_of_jobs_run_at_once_across_tenants() -> common::Resul
     )?;
     let listed = Listed(vec![T1, T2, T3]);
     let met = serve_until(&worker, &listed, Duration::from_secs(10), async || {
+        if handler.counts(|c| c.total_now) == 3 {
+            handler.open();
+        }
         handler.counts(|c| c.ended.len() == 3)
     })
     .await?;
     assert!(met, "all three ran");
-    // Measured overlap, not durations: all three were running at one moment.
+    // Counted overlap, not durations: all three were running at one moment.
     assert_eq!(handler.counts(|c| c.total_most), 3);
     Ok(())
 }
@@ -307,7 +316,7 @@ async fn a_tenant_alone_uses_its_whole_share_and_no_batch_is_awaited() -> common
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_job_cut_at_shutdown_is_ready_again_within_a_second() -> common::Result {
+async fn a_job_cut_at_shutdown_is_ready_again_once_the_worker_stopped() -> common::Result {
     let t = database().await?;
     let [id] = enqueue_in(t.db(), T1, 1).await?[..] else {
         return Err("one job".into());
@@ -328,15 +337,8 @@ async fn a_job_cut_at_shutdown_is_ready_again_within_a_second() -> common::Resul
     })
     .await?;
     assert!(met, "the job started");
-    let stopped = Instant::now();
-    let mut state = String::new();
-    while stopped.elapsed() < Duration::from_secs(1) {
-        state = row(t.db(), T1, id).await?.0;
-        if state == "ready" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // `serve` returns after the stop released the cut jobs: read once, no wait measured.
+    let state = row(t.db(), T1, id).await?.0;
     assert_eq!(
         state, "ready",
         "released at shutdown, not left to its 30 s lease"
