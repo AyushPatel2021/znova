@@ -126,6 +126,22 @@ async fn holds(db: &TestDb, what: &str, check: &str) -> Result {
     Err(format!("{what}: {check}").into())
 }
 
+/// A test database whose later tables stay out of the application role's reach, as in a deployment
+/// (the test kit grants it every new table by default; the start refuses that, `ZN-H434`).
+async fn database() -> Result<TestDb> {
+    let db = TestDb::new("server", "SELECT 1").await?;
+    let app = app_role()?;
+    let app = app.ident().as_str();
+    Admin::connect(db.owner_url())
+        .await?
+        .script(&format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM \"{app}\";\
+             ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM \"{app}\""
+        ))
+        .await?;
+    Ok(db)
+}
+
 /// Every framework migration and an empty module install for every tenant: what `zn migrate` runs.
 async fn zn_migrate(db: &TestDb, config: &Config) -> Result {
     migrate::run(db.owner_url(), &migrate::lists(config)?).await?;
@@ -142,7 +158,7 @@ async fn zn_migrate(db: &TestDb, config: &Config) -> Result {
 #[test]
 fn a_server_without_the_owner_url_waits_for_zn_migrate_and_then_serves() -> Result {
     zn_sql::block_on(async {
-        let db = TestDb::new("server", "SELECT 1").await?;
+        let db = database().await?;
         let path = scratch()?;
         let port = free_port()?;
         let config = config(&db, &path, port, &[])?;
@@ -207,7 +223,7 @@ fn a_server_without_the_owner_url_waits_for_zn_migrate_and_then_serves() -> Resu
 #[test]
 fn a_server_on_a_migrated_database_serves_at_once_after_one_statement() -> Result {
     zn_sql::block_on(async {
-        let db = TestDb::new("server", "SELECT 1").await?;
+        let db = database().await?;
         let path = scratch()?;
         let port = free_port()?;
         let config = config(&db, &path, port, &[])?;
@@ -243,7 +259,7 @@ fn a_server_on_a_migrated_database_serves_at_once_after_one_statement() -> Resul
 #[test]
 fn a_start_that_migrates_then_holds_no_owner_connection() -> Result {
     zn_sql::block_on(async {
-        let db = TestDb::new("server", "SELECT 1").await?;
+        let db = database().await?;
         let path = scratch()?;
         let port = free_port()?;
         // The owner's connections are told apart by their name.
@@ -286,7 +302,7 @@ fn a_start_that_migrates_then_holds_no_owner_connection() -> Result {
 #[test]
 fn a_start_that_migrates_is_refused_beside_another_instance() -> Result {
     zn_sql::block_on(async {
-        let db = TestDb::new("server", "SELECT 1").await?;
+        let db = database().await?;
         let path = scratch()?;
         let config = config(
             &db,
