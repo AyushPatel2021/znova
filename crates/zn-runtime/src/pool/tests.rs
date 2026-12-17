@@ -50,6 +50,8 @@ struct Seen {
     built: AtomicUsize,
     /// Holds the build of bytecode compiled from a file whose name holds `slow`.
     build_gate: Gate,
+    /// The numbers `mark` calls were given, in the order they ran.
+    marks: Mutex<Vec<u64>>,
 }
 
 impl Seen {
@@ -163,6 +165,14 @@ impl LogicInstance for ScriptedInstance {
         }
         if call.function == "panic_later" {
             self.panic_later = true;
+        }
+        if call.function == "mark" {
+            let mark = call.params.as_u64().unwrap_or(0);
+            self.seen
+                .marks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(mark);
         }
         if call.function == "poison" {
             self.poisoned = true;
@@ -1048,4 +1058,83 @@ fn a_re_measure_that_panics_drops_its_runtime_and_the_thread_lives_on() {
     // The thread lives on: the next call builds a fresh runtime and runs.
     assert_eq!(run_in(&pool, 1, "m", "ok", json!(null)), None);
     assert_eq!(pool.stats().builds, 2);
+}
+
+// ── Turns by run time (RT-2) ──
+
+#[test]
+fn one_call_of_a_tenant_never_waits_behind_another_tenants_backlog() {
+    let (pool, seen) = pool(PoolConfig {
+        queue: 64,
+        queue_per_tenant: 40,
+        ..config()
+    });
+    // Tenant 1 holds the thread and queues 30 calls behind it; then tenant 2 queues one.
+    let held = hold(&pool, &seen);
+    let mark = |tenant: i64| {
+        let (tx, rx) = mpsc::channel();
+        pool.submit(
+            ModuleKey::new(tenant, "m"),
+            call("mark").params(json!(tenant)),
+            later(),
+            move |r| {
+                // The test may have stopped listening; nothing to do then.
+                let _ = tx.send(r);
+            },
+        );
+        rx
+    };
+    let flood: Vec<_> = (0..30).map(|_| mark(1)).collect();
+    let one = mark(2);
+    assert_eq!(pool.stats().queued, 31);
+    seen.gate.open();
+    assert_eq!(code(&held), None);
+    assert_eq!(code(&one), None);
+    for rx in &flood {
+        assert_eq!(code(rx), None);
+    }
+    // Tenant 1's next turn starts where its held turn ended, behind tenant 2's, which started at
+    // the present: tenant 2 runs first, not 31st (before, one queue first in first out).
+    let marks = seen
+        .marks
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(marks.len(), 31);
+    assert_eq!(marks.first(), Some(&2), "{marks:?}");
+    let stats = pool.stats();
+    assert_eq!(
+        (stats.ran, stats.queued, stats.expired),
+        (32, 0, 0),
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn a_closing_lane_gives_its_queued_calls_and_refuses_new_ones() {
+    let fair = zn_fair::Fair::new(4, 4).expect("fair");
+    let queued = |tenant: i64| super::Queued {
+        key: ModuleKey::new(tenant, "m"),
+        call: call("ok"),
+        deadline: later(),
+        reply: Box::new(|_: Result<Output, LogicError>| {}),
+        queued: fair.try_acquire(&tenant, 1).expect("place"),
+    };
+    let lane = super::Lane::new();
+    assert!(lane.push(queued(1)).is_ok());
+    let (tx, rx) = mpsc::channel();
+    assert!(lane.count(tx).is_ok());
+    lane.close();
+    assert!(lane.push(queued(2)).is_err(), "refused once closing");
+    assert!(lane.count(mpsc::channel().0).is_err());
+    let tick = Duration::from_secs(10);
+    // The count asked first, then the call queued before the close, then the end, none waiting.
+    assert!(matches!(lane.next(tick), super::Job::Count(_)));
+    drop(rx);
+    let super::Job::Call(job) = lane.next(tick) else {
+        panic!("the queued call");
+    };
+    assert_eq!(job.key.tenant, 1);
+    lane.done(Duration::from_millis(1));
+    assert!(matches!(lane.next(tick), super::Job::Closed));
 }

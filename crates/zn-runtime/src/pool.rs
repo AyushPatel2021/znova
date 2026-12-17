@@ -21,6 +21,12 @@
 //! runtime that hit a limit is never reused. Each thread queues at most [`PoolConfig::queue`] calls and refuses more as busy. A panic
 //! while running a call drops that thread's runtimes and fails the call; the thread lives on.
 //!
+//! A thread runs its waiting calls in turns between tenants by the run time each has used
+//! ([`turns`]; docs/decisions.md 2.1 "Turns by run time"), first in first out within a tenant: a
+//! tenant with one call waits behind at most the call running and calls of tenants as far behind as
+//! it, never behind another tenant's backlog, so a flood of one tenant cannot make another's calls
+//! expire (RT-2).
+//!
 //! Every call carries its caller's deadline (docs/decisions.md 2.1 "Pool"; audit 2.3, 3.4):
 //!
 //! - A deadline already past at submission is refused at once (`logic.late`, `ZN-L611`).
@@ -39,13 +45,14 @@ mod config;
 mod flight;
 #[cfg(test)]
 mod tests;
+mod turns;
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, RwLock};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -58,6 +65,7 @@ use crate::engine::{Bytecode, LogicEngine, LogicInstance, Source};
 use crate::error::{LogicCode, LogicError};
 use cache::{Cache, Evicted, Reason};
 use flight::{Flights, Joined};
+use turns::Turns;
 
 /// How long past a call's deadline [`Pool::call`] still waits for its answer: a running call is cut
 /// at its deadline, and the engine notices the interrupt within this.
@@ -104,17 +112,25 @@ where
     }
 }
 
+/// A call waiting on its engine thread.
+struct Queued {
+    key: ModuleKey,
+    call: Call,
+    deadline: Instant,
+    reply: Box<dyn Reply>,
+    /// The call's place in its tenant's share of the queue, given back when the thread takes it off
+    /// the queue.
+    queued: Share<i64>,
+}
+
+/// What an engine thread does next.
 enum Job {
-    Call {
-        key: ModuleKey,
-        call: Call,
-        deadline: Instant,
-        reply: Box<dyn Reply>,
-        /// The call's place in its tenant's share of the queue, given back when the thread takes
-        /// it off the queue.
-        queued: Share<i64>,
-    },
+    Call(Queued),
     Count(mpsc::Sender<usize>),
+    /// Nothing came within a tick.
+    Idle,
+    /// The pool is closing and nothing waits.
+    Closed,
 }
 
 /// What the pool did with the calls submitted to it (rule 20): counts since start, and the calls
@@ -207,7 +223,8 @@ struct Shared<E> {
 /// Engine threads and the installed modules.
 pub struct Pool<E: LogicEngine> {
     shared: Arc<Shared<E>>,
-    senders: Vec<SyncSender<Job>>,
+    /// Per thread: its waiting calls in turns by run time.
+    lanes: Vec<Arc<Lane>>,
     /// Per thread: its queue's places, a tenant at most `queue_per_tenant` of them.
     queues: Vec<Fair<i64>>,
     handles: Vec<JoinHandle<()>>,
@@ -231,7 +248,7 @@ impl<E: LogicEngine> Pool<E> {
         });
         let mut pool = Self {
             shared,
-            senders: Vec::new(),
+            lanes: Vec::new(),
             queues: Vec::new(),
             handles: Vec::new(),
         };
@@ -242,15 +259,14 @@ impl<E: LogicEngine> Pool<E> {
         for i in 0..config.threads {
             let queue = Fair::new(places, per_tenant)
                 .map_err(|e| LogicError::input(format!("pool config: {e}")))?;
-            // One place more than the calls it queues, for the count job of `loaded`.
-            let (tx, rx) = mpsc::sync_channel(config.queue.saturating_add(1));
-            let shared = Arc::clone(&pool.shared);
+            let lane = Arc::new(Lane::new());
+            let (shared, own) = (Arc::clone(&pool.shared), Arc::clone(&lane));
             let handle = std::thread::Builder::new()
                 .name(format!("zn-logic-{i}"))
                 .stack_size(config.thread_stack_bytes)
-                .spawn(move || worker(&shared, i, &rx))
+                .spawn(move || worker(&shared, i, &own))
                 .map_err(|e| unavailable(&format!("cannot start an engine thread: {e}")))?;
-            pool.senders.push(tx);
+            pool.lanes.push(lane);
             pool.queues.push(queue);
             pool.handles.push(handle);
         }
@@ -361,7 +377,7 @@ impl<E: LogicEngine> Pool<E> {
             return reply.send(Err(late()));
         }
         let thread = self.thread_of(&key);
-        let (Some(tx), Some(queue)) = (self.senders.get(thread), self.queues.get(thread)) else {
+        let (Some(lane), Some(queue)) = (self.lanes.get(thread), self.queues.get(thread)) else {
             return reply.send(Err(gone()));
         };
         let queued = match queue.try_acquire(&key.tenant, 1) {
@@ -375,21 +391,15 @@ impl<E: LogicEngine> Pool<E> {
                 return reply.send(Err(busy()));
             }
         };
-        let job = Job::Call {
+        let job = Queued {
             key,
             call,
             deadline,
             reply,
             queued,
         };
-        // Only a `Job::Call` was sent, so only it can come back.
-        match tx.try_send(job) {
-            Err(TrySendError::Full(Job::Call { reply, .. })) => {
-                bump(&counters.busy);
-                reply.send(Err(busy()));
-            }
-            Err(TrySendError::Disconnected(Job::Call { reply, .. })) => reply.send(Err(gone())),
-            Ok(()) | Err(_) => {}
+        if let Err(job) = lane.push(job) {
+            job.reply.send(Err(gone()));
         }
     }
 
@@ -415,18 +425,15 @@ impl<E: LogicEngine> Pool<E> {
         }
     }
 
-    /// Runtimes alive across all engine threads.
+    /// Runtimes alive across all engine threads; each thread counts between two calls.
     ///
     /// # Errors
-    /// `logic.unavailable` when an engine thread is busy or gone.
+    /// `logic.unavailable` when an engine thread is gone.
     pub fn loaded(&self) -> Result<usize, LogicError> {
         let mut total = 0;
-        for tx in &self.senders {
+        for lane in &self.lanes {
             let (count_tx, count_rx) = mpsc::channel();
-            tx.try_send(Job::Count(count_tx)).map_err(|e| match e {
-                TrySendError::Full(_) => busy(),
-                TrySendError::Disconnected(_) => gone(),
-            })?;
+            lane.count(count_tx).map_err(|()| gone())?;
             total += count_rx.recv().map_err(|_| gone())?;
         }
         Ok(total)
@@ -475,7 +482,7 @@ impl<E: LogicEngine> Pool<E> {
     fn thread_of(&self, key: &ModuleKey) -> usize {
         let mut hasher = DefaultHasher::new();
         key.hash(&mut hasher);
-        let threads = u64::try_from(self.senders.len().max(1)).unwrap_or(1);
+        let threads = u64::try_from(self.lanes.len().max(1)).unwrap_or(1);
         usize::try_from(hasher.finish() % threads).unwrap_or(0)
     }
 
@@ -487,8 +494,10 @@ impl<E: LogicEngine> Pool<E> {
 
 impl<E: LogicEngine> Drop for Pool<E> {
     fn drop(&mut self) {
-        // Closing the channels ends each worker loop after its queued jobs.
-        self.senders.clear();
+        // Closing the lanes ends each worker loop after its queued calls.
+        for lane in &self.lanes {
+            lane.close();
+        }
         for handle in self.handles.drain(..) {
             // Workers contain their panics; a join error has nothing left to report.
             let _ = handle.join();
@@ -512,21 +521,23 @@ fn tick(idle: Duration) -> Duration {
     (idle / 4).clamp(Duration::from_millis(5), Duration::from_secs(1))
 }
 
-fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, rx: &Receiver<Job>) {
+fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
     let mut slots: Slots<E::Instance> = HashMap::new();
     let tick = tick(shared.config.idle);
     let mut swept = Instant::now();
     loop {
-        let job = rx.recv_timeout(tick);
+        let job = lane.next(tick);
         drop_evicted(&mut slots, shared.cache.inbox(thread));
         match job {
-            Ok(Job::Call {
+            Job::Call(Queued {
                 key,
                 mut call,
                 deadline,
                 reply,
                 queued,
             }) => {
+                // The turn's length is its tenant's run time, skipped calls included (rule 18).
+                let started = Instant::now();
                 // Off the queue: the place goes back to the tenant's share.
                 drop(queued);
                 let counters = &shared.counters;
@@ -558,17 +569,19 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, rx: &Receiver<Job>)
                     // A panicking reply is the caller's bug; it must not take the thread down.
                     let _ = catch_unwind(AssertUnwindSafe(|| reply.send(result)));
                 }
+                lane.done(started.elapsed());
             }
-            Ok(Job::Count(tx)) => {
+            Job::Count(tx) => {
                 // The asker may have given up; then the count has no reader.
                 let _ = tx.send(slots.len());
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            Job::Idle => {}
+            Job::Closed => break,
         }
         if swept.elapsed() >= tick {
             swept = Instant::now();
             sweep(shared, thread, &mut slots);
+            lane.prune();
         }
     }
 }
@@ -729,4 +742,109 @@ fn expired() -> LogicError {
 
 fn poisoned_lock() -> LogicError {
     unavailable("the module registry lock is poisoned")
+}
+
+/// One engine thread's waiting work: its calls in turns by run time ([`Turns`]), the counts asked of
+/// it, and whether the pool is closing. The lock guards plain data only: no reply, engine or caller
+/// code runs under it.
+struct Lane {
+    state: Mutex<LaneState>,
+    wake: Condvar,
+}
+
+struct LaneState {
+    turns: Turns<Queued>,
+    counts: Vec<mpsc::Sender<usize>>,
+    closed: bool,
+}
+
+impl Lane {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(LaneState {
+                turns: Turns::new(),
+                counts: Vec::new(),
+                closed: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// The state; a panic elsewhere while holding it left plain data, still usable.
+    fn lock(&self) -> MutexGuard<'_, LaneState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queues a call for its tenant's turn; the call back when the pool is closing.
+    fn push(&self, job: Queued) -> Result<(), Queued> {
+        let mut state = self.lock();
+        if state.closed {
+            return Err(job);
+        }
+        state.turns.push(job.key.tenant, job);
+        drop(state);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Asks the thread for its count of runtimes, answered between two calls.
+    fn count(&self, tx: mpsc::Sender<usize>) -> Result<(), ()> {
+        let mut state = self.lock();
+        if state.closed {
+            return Err(());
+        }
+        state.counts.push(tx);
+        drop(state);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// The thread's next job, waiting at most `tick` for one: a count asked, else the next turn's
+    /// call; once closing, the calls still queued and then [`Job::Closed`]. A whole tick with nothing
+    /// to do forgives every tenant's debt of run time.
+    fn next(&self, tick: Duration) -> Job {
+        let state = self.lock();
+        let (mut state, waited) = if Self::ready(&state) {
+            (state, false)
+        } else {
+            let (state, waited) = self
+                .wake
+                .wait_timeout(state, tick)
+                .unwrap_or_else(PoisonError::into_inner);
+            (state, waited.timed_out())
+        };
+        if let Some(tx) = state.counts.pop() {
+            return Job::Count(tx);
+        }
+        if let Some((_, job)) = state.turns.take() {
+            return Job::Call(job);
+        }
+        if state.closed {
+            return Job::Closed;
+        }
+        if waited {
+            state.turns.forgive();
+        }
+        Job::Idle
+    }
+
+    fn ready(state: &LaneState) -> bool {
+        state.closed || !state.counts.is_empty() || state.turns.len() > 0
+    }
+
+    /// Ends the running call's turn after `ran` of run time.
+    fn done(&self, ran: Duration) {
+        self.lock().turns.done(ran);
+    }
+
+    /// Drops the debts of run time the turns have passed (once a tick).
+    fn prune(&self) {
+        self.lock().turns.prune();
+    }
+
+    /// Refuses new calls; the thread runs the queued ones and ends.
+    fn close(&self) {
+        self.lock().closed = true;
+        self.wake.notify_all();
+    }
 }

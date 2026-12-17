@@ -202,7 +202,8 @@ Order of work:
 6. **Runtime, first group** (RT-1, RT-3, RT-2): RT-1 sizes the runtime cache from measured memory, not the worst
    case limit, with eviction counters (pull request open, branch `perf/runtime-cache-by-memory`; row above); RT-3 builds a module runtime once per module version and not twice per
    first call (pull request open, branch `perf/runtime-build-once`; row above); RT-2 makes the logic queue fair
-   in run time, not only in queue places.
+   in run time, not only in queue places (pull request open, branch `perf/logic-turns`; decisions 2.1 "Turns by
+   run time": a queue per tenant on each engine thread, turns by start-time fair queueing on run time).
 7. **SQL-5**: a `zn check` finding for a filter, sort or rule path with no index (rule 18); the planner adds the
    index afterwards.
 8. **SDK, first group, beside the Rust work** (SDK-1, SDK-2, with T2): build many modules in one process (one
