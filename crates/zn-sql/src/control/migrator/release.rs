@@ -9,7 +9,9 @@
 //! retired ids) as one JSON document this crate never looks into. The newest row is the installed
 //! schema. `zn_flag` holds named switches of the database; `dev` marks a dev database, the only kind a
 //! dev build (files switched off in `module.ts`) is ever applied to. Both are control tables: no
-//! tenant column, no row-level security, `REVOKE ALL FROM PUBLIC`, readable by the owner only.
+//! tenant column, no row-level security, `REVOKE ALL FROM PUBLIC`, written by the owner only;
+//! the control role may read them (`SELECT`, granted by the server's `server-0002-control-reads`) for a
+//! start's schema check, which `zn_sql::control::Control::schema_version` makes.
 
 use super::{Migrator, stmt};
 use crate::db::{execute, run};

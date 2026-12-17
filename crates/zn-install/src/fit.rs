@@ -146,9 +146,7 @@ mod tests {
     }
 
     fn of(latest: Vec<Release>, target: &[Manifest]) -> Fit {
-        fit(latest, target)
-            .map(|(f, _)| f)
-            .unwrap_or_else(|e| panic!("{e}"))
+        fit(latest, target).map_or_else(|e| panic!("{e}"), |(f, _)| f)
     }
 
     #[test]

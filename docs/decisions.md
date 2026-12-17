@@ -3100,8 +3100,8 @@ only wake a worker sooner.
   are always safe.
 - Risk levels R0 to R3. R2 (data-changing) needs a human to approve the plan hash; R3 (destructive) also a
   typed confirmation. Agents never hold production credentials; apply runs only in the control plane.
-- **Migrations run outside server startup (owner, 2026-12-05, Q6; designed 2026-12-18, the `migrate-out`
-  brief; being built).** In production a separate step, `zn migrate` (a Kubernetes Job before the rollout;
+- **Migrations run outside server startup (owner, 2026-12-05, Q6; as built 2026-12-18, the `migrate-out`
+  brief).** In production a separate step, `zn migrate` (a Kubernetes Job before the rollout;
   `znova upgrade` in self-host), runs the framework migrations, the schema expand and the per-tenant data
   steps, takes the migration lock with a bound (`ZN_MIGRATION_LOCK_WAIT_MS`, never "waiting without a
   timeout"), and records each long concurrent index build as its own step so a stopped run continues with
@@ -3121,11 +3121,12 @@ only wake a worker sooner.
     process given one drops it before anything connects and logs a warning to remove it. A start
     reads the installed schema version in **one statement on the control role** (`Control::
     schema_version`): the ids of this binary's framework migrations missing from `zn_migration`, the
-    `dev` flag, and the newest three rows of `zn_schema_release` (a release in progress, the settled one
-    and the one before, as the executor reads them). The control role gets `SELECT` on those three
-    tables through a new framework migration, `server-0002-control-reads`, last in the order; they hold
-    no row data and no secret, the control role already lists the tenants, and the application role
-    still reaches none of them (`ZN-H434`). A fresh database (`42P01`) or the grant not yet applied
+    `dev` flag, the tenants without a `zn_tenant_sync` row (a held tenant never has one, so the holds
+    are read for those only: none on a database whose runs all finished), and the newest three rows of
+    `zn_schema_release` (a release in progress, the settled one and the one before, as the executor
+    reads them). The control role gets `SELECT` on those four tables through a new framework migration,
+    `server-0002-control-reads`, last in the order; they hold no row data and no secret, the control
+    role already lists the tenants, and the application role still reaches none of them (`ZN-H434`). A fresh database (`42P01`) or the grant not yet applied
     (`42501`) reads as "not migrated". `zn_install::fit` (pure, the executor's own rules) compares the
     installed state with the module path: the same target, or an older release of the installed modules
     (only lower versions: during a rolling deploy release N-1 runs against schema N, above),
@@ -3143,7 +3144,10 @@ only wake a worker sooner.
     migrate` checks them) and serves on the same socket. Not checked: whether each tenant's data steps
     ran for this target, since the run's key depends on `--demo`, which a server does not know; a run
     stopped between tenants fails `zn migrate`, which is run again (a tenant it had not reached serves
-    on the previous data steps meanwhile), and `zn tenant create` installs a new tenant itself.
+    on the previous data steps meanwhile, and the start logs how many tenants have no finished run),
+    and `zn tenant create` installs a new tenant itself. The waiting router has no observation layer
+    and the operator listener starts with the application, so the wait is seen in the log and in the
+    readiness answers.
   - **`on`: migrate at startup, then forget the owner.** `ZN_ADMIN_DATABASE_URL` is required (`ZN-H430`
     wrapping `ZN-H500`). The start takes the URL out of `Config` first, so the served configuration
     never holds it; it runs the framework migrations, then the install executor (expand only), as the
@@ -3362,9 +3366,10 @@ only wake a worker sooner.
   `Registry::has_disabled()` report it, and the install executor refuses to apply such a plan to a
   database that is not marked as a dev database.
 - **The install executor (2026-11-22, `crates/zn-install`).** Modules reach the database only through
-  it: the server runs it at startup for every module on `ZN_MODULE_PATH` (folders holding built module
-  folders, the layout `zn-build` reads; it replaces `ZN_MANIFESTS`), and the `zn` CLI will call the same
-  library. A run is: (1) every logic bundle checked before anything is applied (section 2.2: SHA-256,
+  it: `zn migrate` runs it for every module on `ZN_MODULE_PATH` (folders holding built module
+  folders, the layout `zn-build` reads; it replaces `ZN_MANIFESTS`), and so does a server's start with
+  `ZN_MIGRATE_ON_START=on` (section 5 "Migrations run outside server startup"); a server that does not
+  migrate builds its registry from the module path and the installed catalog with nothing applied. A run is: (1) every logic bundle checked before anything is applied (section 2.2: SHA-256,
   trial load in `zn-runtime`, exports; `ZN-M072`-`ZN-M075`) and the target loaded by `zn check`
   (`ZN-M077`); (2) under the migration advisory lock, the schema planned **once per database**, from
   the installed release to the target; (3) per tenant, the data steps. Reason for (2): module tables
@@ -3376,7 +3381,8 @@ only wake a worker sooner.
   every tenant gets every module on the module path; choosing modules per tenant is an open item
   (section 11).
   - **The installed schema** is the newest row of the control table `zn_schema_release (id, phase,
-    plan_sha256, state, created_at)` (owner only): `state` holds the target manifests, the installed
+    plan_sha256, state, created_at)` (written by the owner only; the control role reads it for the
+    start's schema check, section 5 "Migrations run outside server startup"): `state` holds the target manifests, the installed
     record (`zn_schema::installed_after`), the retired ids it was planned with (read from each module's
     `schema.lock.json`) and the physical catalog (table and column of every model and field by stable
     key; a renamed model keeps its table, so the registry resolves names through it). No DDL is
@@ -3745,8 +3751,9 @@ only wake a worker sooner.
     one record (one more of each per 10,000 tenants moved) and 22 statements in 17 round trips per
     tenant with nothing to change in it (its hold read, data steps and release check), 3 more than
     before for a run that moves every tenant; `skip.rs` pins both budgets.
-    Reason: the table is owner only (no row-level security, no grant to the application role, tenant
-    ids and keys only, like `zn_schema_release`) and read and written on the executor's owner
+    Reason: the table is written by the owner only (no row-level security, no grant to the application
+    role, tenant ids and keys only, like `zn_schema_release`; the control role reads it for the start's
+    schema check, section 5 "Migrations run outside server startup") and read and written on the executor's owner
     connection, which rule 19 allows. The other option, a cross-tenant definer over `zn_module`,
     `zn_module_step` and `zn_tenant_hold` (7.1), would add a function to the reviewed set and still
     could not tell a changed shipped file, which no tenant row records. An unchanged shipped file
@@ -4028,9 +4035,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   then `zn_install::framework_migrations`, then `zn_jobs::framework_migrations`).
   Ids read `<owner>-<NNNN>-<name>` (`server-0001-tenants`, `auth-0001-credential`) and are never
   reused or renamed once released.
-  As built, the server is the one runner (decided 2026-12-05, owner Q6: in production `zn migrate` becomes
-  the one runner and the server only checks the schema version, section 5 "Migrations run outside server
-  startup"; the lock wait gets a bound): at startup, on the owner connection, it takes an advisory lock
+  The runner is `zn migrate` (owner Q6, as built 2026-12-18: section 5 "Migrations run outside server
+  startup"); a server runs it at startup only with `ZN_MIGRATE_ON_START=on`, and otherwise only reads
+  which ids are applied. On the owner connection it takes an advisory lock
   (polling with `pg_try_advisory_lock`, 50 ms doubling to 1 s with jitter, for at most
   `ZN_MIGRATION_LOCK_WAIT_MS`: 10 minutes by default, 1 second to 24 hours; then `ZN-S395`; the DDL
   `lock_timeout` is set only once it holds the lock), creates the
@@ -4150,8 +4157,10 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     a function made `INVOKER` or given another search path, a stray definer, an old signature of a
     reviewed name left behind as a definer or not, a view the role owns).
 - **Three connections, three roles:** the owner (`ZN_ADMIN_DATABASE_URL`) only runs framework
-  migrations; the control role (`ZN_CONTROL_DATABASE_URL`, `ZN_CONTROL_ROLE`, `zn_control` by
-  default) holds the control tables and serves host lookups, tenant management and readiness; the
+  migrations and module installs, in `zn migrate` (a serving process holds none unless it migrates at
+  start, `ZN_MIGRATE_ON_START=on`, and then drops it before serving; section 5); the control role (`ZN_CONTROL_DATABASE_URL`, `ZN_CONTROL_ROLE`, `zn_control` by
+  default) holds the control tables and serves host lookups, tenant management, readiness and the
+  start's schema check (reading the ledger, the releases, the flags and the finished runs); the
   application role serves requests. The server refuses to start (`ZN-H434`) when the application role
   holds any privilege on a control table or the tenant id sequence, directly, through a column grant or
   through a role it can switch to. Reason: least privilege; a request path never runs as the owner, and a
@@ -4167,7 +4176,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   Reason: a `SET ROLE` at run time, or an owner's `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY`,
   would escape row-level security as surely as a superuser URL.
 - **Readiness is cheap; the deep check runs in the background.** `/health/ready` is two pings (one reader
-  and the control connection). A background probe checks every 60 s that no idle pooled connection carries a
+  and the control connection). While a start that does not migrate waits for `zn migrate` it answers
+  `503 ZN-H495` (`ZN-H502` while the schema version cannot be read) with no database work at all, the
+  background check on its own backoff (section 5 "Migrations run outside server startup"). A background probe checks every 60 s that no idle pooled connection carries a
   session tenant (`ZN-S325`); if one ever does, the process reports not ready (`ZN-H420`) for good and
   must be restarted. Reason: a probe flood must not churn the writer pool, while a leaked tenant setting
   must never be served.
@@ -5080,7 +5091,8 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
 ## 8. Operations
 
 - Packaging: one glibc binary (x86_64, aarch64) with the client embedded; hardened minimal container base.
-- Self-host: `znova init` then `docker compose up -d`; the binary runs its own migrations; `znova upgrade`
+- Self-host: `znova init` then `docker compose up -d`; the binary runs its own migrations
+  (`ZN_MIGRATE_ON_START=on`, set by the self-host files; section 5); `znova upgrade`
   plans, backs up, swaps, health-checks and reverts automatically. No auto-update by default. A
   single-machine self-host keeps migrating at startup (owner, 2026-12-05, Q6: section 5); more than one
   instance uses the separate step as in SaaS.
