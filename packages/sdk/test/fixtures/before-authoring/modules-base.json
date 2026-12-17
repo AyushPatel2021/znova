@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "base",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "framework": "^0.1",
     "label": "Base",
     "summary": "Users, roles, companies, currencies, countries, languages and units of measure"
@@ -475,6 +475,35 @@
             "kind": "bool"
           },
           "default": true
+        },
+        {
+          "name": "base",
+          "stable_id": 7,
+          "label": "Base unit",
+          "help": "The unit the category's factors count in; each category has at most one",
+          "type": {
+            "kind": "bool"
+          },
+          "default": false
+        },
+        {
+          "name": "base_of",
+          "stable_id": 8,
+          "label": "Base unit of",
+          "help": "The category when this is its base unit, else empty; keeps one base unit per category",
+          "type": {
+            "kind": "ref",
+            "target": "base:unit_category"
+          },
+          "readonly": true,
+          "compute": {
+            "function": "base$unit$compute$base_of",
+            "depends": [
+              "base",
+              "category"
+            ],
+            "store": true
+          }
         }
       ],
       "order": [
@@ -516,6 +545,33 @@
             "decimals"
           ],
           "message": "Decimals are from 0 to 6"
+        },
+        {
+          "kind": "unique",
+          "name": "base_unique",
+          "fields": [
+            "base_of"
+          ],
+          "message": "The category already has a base unit"
+        },
+        {
+          "kind": "check",
+          "name": "base_factor",
+          "filter": {
+            "or": [
+              [
+                "base",
+                "!=",
+                true
+              ],
+              [
+                "factor",
+                "=",
+                "1"
+              ]
+            ]
+          },
+          "message": "A base unit has the factor 1"
         }
       ]
     },
@@ -668,6 +724,15 @@
             "companies"
           ],
           "message": "The user's company is one of their companies"
+        },
+        {
+          "kind": "logic",
+          "name": "login_sign_in_form",
+          "function": "base$user$check$login_sign_in_form",
+          "depends": [
+            "login"
+          ],
+          "message": "The login is lower case, without spaces at either end"
         }
       ]
     },
@@ -909,6 +974,23 @@
         "in",
         {
           "$ctx": "companies"
+        }
+      ],
+      "ops": {
+        "read": true
+      }
+    },
+    {
+      "name": "themselves",
+      "model": "base:user",
+      "roles": [
+        "base:user"
+      ],
+      "filter": [
+        "id",
+        "=",
+        {
+          "$ctx": "user"
         }
       ],
       "ops": {
