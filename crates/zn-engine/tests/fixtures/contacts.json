@@ -14,8 +14,8 @@
      "order": [{"field": "name"}],
      "capabilities": {"search": ["name", "email"], "embed": ["notes", "employer.notes"], "history": true},
      "constraints": [
-       {"kind": "check", "name": "credit_positive", "filter": ["credit_limit", ">=", 0],
-        "message": "The credit limit cannot be negative"}
+       {"kind": "unique", "name": "name_unique", "fields": ["name"],
+        "message": "Another contact has this name"}
      ],
      "fields": [
        {"name": "name", "stable_id": 1, "label": "Name", "help": "Full name",

@@ -137,6 +137,9 @@ fn sdk_manifests_pass_check() {
     let errors: Vec<_> = check(&manifests)
         .into_iter()
         .filter(|finding| finding.severity == Severity::Error)
+        // The examples show every part of the SDK and are never planned, so their `where` checks stay
+        // until the planner renders them; `zn check` refuses them for a module that is installed.
+        .filter(|finding| finding.code != zn_engine::check::code::CHECK_NOT_PLANNED)
         .collect();
     assert!(
         errors.is_empty(),

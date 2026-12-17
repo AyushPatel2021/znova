@@ -35,20 +35,28 @@ impl Planner<'_> {
                         code::CHECK_UNSUPPORTED,
                         entry.module,
                         &at,
-                        format!("check constraint {name} on {} cannot be planned yet", entry.model.id),
-                        Some("enforce it in a constraint function in logic until the planner renders filter checks".into()),
+                        format!(
+                            "check constraint {name} on {} cannot be planned yet",
+                            entry.model.id
+                        ),
+                        Some(zn_engine::manifest::CHECK_UNPLANNED_FIX.into()),
                     )),
                     Constraint::Unique { name, fields, .. } => {
-                        let Some(columns) = self.unique_columns(&key, fields, entry.module, &at) else {
+                        let Some(columns) = self.unique_columns(&key, fields, entry.module, &at)
+                        else {
                             continue;
                         };
                         let resolved = object_name(&table, name, ObjectKind::Unique);
-                        let Some(index_name) = self.ident(resolved, entry.module, &at, "unique constraint") else {
+                        let Some(index_name) =
+                            self.ident(resolved, entry.module, &at, "unique constraint")
+                        else {
                             continue;
                         };
                         match old.and_then(|m| unique_fields(m, name)) {
                             Some(old_fields) => {
-                                if resolve(&self.old, &self.columns, &key, old_fields).as_ref() != Some(&columns) {
+                                if resolve(&self.old, &self.columns, &key, old_fields).as_ref()
+                                    != Some(&columns)
+                                {
                                     self.findings.push(code::error(
                                         code::UNIQUE_CHANGED,
                                         entry.module,
@@ -58,7 +66,14 @@ impl Planner<'_> {
                                     ));
                                 }
                             }
-                            None => self.unique_index(&table, index_name, columns, entry.module, &at, &entry.model.id),
+                            None => self.unique_index(
+                                &table,
+                                index_name,
+                                columns,
+                                entry.module,
+                                &at,
+                                &entry.model.id,
+                            ),
                         }
                     }
                 }

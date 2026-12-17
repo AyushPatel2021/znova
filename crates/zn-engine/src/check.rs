@@ -165,6 +165,9 @@ pub mod code {
     pub const UNINDEXED_PATH: &str = "ZN-E330";
     /// Warning: a declared filter matches substrings, which no index serves.
     pub const SUBSTRING_PATH: &str = "ZN-E331";
+    /// A `where` check constraint, which the schema planner refuses at install (`ZN-M060`); reported by
+    /// `check()` only, not by the registry load.
+    pub const CHECK_NOT_PLANNED: &str = "ZN-E335";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";
@@ -253,7 +256,10 @@ impl Finding {
 /// physical names).
 #[must_use]
 pub fn check(manifests: &[Manifest]) -> Vec<Finding> {
-    run(manifests, &Catalog::default()).1
+    let (registry, mut findings) = run(manifests, &Catalog::default());
+    models::unplanned(&registry, &mut findings);
+    findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
+    findings
 }
 
 /// Validate `manifests` against the physical names already installed, returning the registry built on
