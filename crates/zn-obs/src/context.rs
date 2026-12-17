@@ -237,6 +237,21 @@ impl Ctx {
         (self.channel, opens)
     }
 
+    /// Opens a wave of requests sent without waiting for each other ([`crate::db::hold`]): a round
+    /// trip unless one is in flight already, and in flight itself (no statement, no sync) until its
+    /// [`Ctx::end_send`]. Returns the channel and whether it opened a wave.
+    pub(crate) fn start_hold(&self) -> (Channel, bool) {
+        let opens = self.in_flight.get() == 0;
+        if opens {
+            let mut s = self.stats.get();
+            s.round_trips = s.round_trips.saturating_add(1);
+            self.stats.set(s);
+            self.wave_start.set(Some(Instant::now()));
+        }
+        self.in_flight.set(self.in_flight.get().saturating_add(1));
+        (self.channel, opens)
+    }
+
     /// Ends a request; the last one in flight closes the wave and adds its time.
     pub(crate) fn end_send(&self) {
         let left = self.in_flight.get().saturating_sub(1);

@@ -52,7 +52,7 @@ use zn_logic::{Plan, Runtime};
 use zn_runtime::PoolConfig;
 use zn_schema::Risk;
 use zn_sql::Db;
-use zn_sql::control::{DEV, Migrator};
+use zn_sql::control::{DEV, LockWait, Migrator};
 use zn_sql::ddl::AppRole;
 use zn_sql::query::TenantId;
 
@@ -118,6 +118,10 @@ pub struct Options {
     /// the next page is halved ([`PageBudget`]: `ZN_INSTALL_PAGE_BUDGET_MS`, `zn migrate
     /// --page-budget-ms`; docs/decisions.md section 5 "Recompute pages").
     pub page_budget: PageBudget,
+    /// How long the run waits for the framework migration lock another process holds
+    /// ([`LockWait`]: `ZN_MIGRATION_LOCK_WAIT_MS`, `zn migrate --lock-wait-ms`); past it the run
+    /// stops with `ZN-S395` (docs/decisions.md section 5 "Never waiting without a timeout").
+    pub lock_wait: LockWait,
     /// The request writers' lock wait (`ZN_DB_LOCK_TIMEOUT_MS`, 2 s by default), which a recompute
     /// page's statements stay under: each page of more than one row opens with a
     /// `statement_timeout` of the page lock wait plus the page budget, at most this less 1 ms
@@ -151,6 +155,7 @@ impl Default for Options {
             demo: false,
             tenants: Tenants::Stale,
             page_budget: PageBudget::DEFAULT,
+            lock_wait: LockWait::DEFAULT,
             writers_lock: zn_sql::db::WRITE_LOCK,
             #[cfg(feature = "test-clock")]
             page_clock: PageClock::Wall,
@@ -244,7 +249,7 @@ impl Executor {
         let key = sync::key(&sync::code(), &target, &raw, options.demo)?;
         let retired = source::retired(modules);
         self.check_data_role().await?;
-        let m = self.migrator().await?;
+        let m = self.migrator().await?.with_lock_wait(options.lock_wait);
         m.lock()
             .await
             .map_err(InstallError::db("taking the migration lock"))?;

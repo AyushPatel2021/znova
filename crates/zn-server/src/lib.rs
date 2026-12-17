@@ -296,9 +296,10 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
         zn_sql::request_key::framework_migrations(&config.app_role)
             .map_err(|e| StartError::Migrate(e.into()))?,
     ];
-    let applied = migrate::run(&config.admin_database_url, &lists)
-        .await
-        .map_err(StartError::Migrate)?;
+    let applied =
+        migrate::run_waiting(&config.admin_database_url, &lists, config.install.lock_wait)
+            .await
+            .map_err(StartError::Migrate)?;
     tracing::info!(count = applied.len(), "framework migrations up to date");
     let control = Control::connect_with(&config.control_database_url, Limits::CONTROL)
         .await

@@ -697,20 +697,34 @@ only wake a worker sooner.
   with the cron it was computed from and `next_at`. The statements are fixed and parameterised in
   `zn_sql::queue` (rule 7): the query model has no `FOR UPDATE SKIP LOCKED`, `ON CONFLICT` or advisory
   locks, and only the queue needs them, so they stay out of the shared query model.
-- **Leases.** A worker leases due jobs of one tenant in one statement: the candidates (per kind the
-  oldest ready jobs whose `run_at` has passed, and running jobs whose lease expired, each branch
-  `FOR UPDATE SKIP LOCKED LIMIT n`, then the oldest `n` of them) are a `MATERIALIZED` CTE that the
-  `UPDATE` joins, so they are read exactly once (2026-12-06: as `UPDATE ... WHERE id IN (SELECT ...
+- **Leases.** A worker leases due jobs of one tenant in one statement (`zn_sql::queue::LEASE`): the
+  candidates (per kind the oldest ready jobs whose `run_at` has passed, and running jobs whose lease
+  expired, each branch `FOR UPDATE SKIP LOCKED LIMIT n`, then the oldest `n` of them) are a
+  `MATERIALIZED` CTE that the `UPDATE` joins, so they are read exactly once. The same statement
+  leases the plain kinds and the effect kinds as two such candidate sets, each with its own limit
+  (writer slots and effect slots), and buries the expired last attempts (MR-5, 2026-12-17; see
+  "Effect jobs" and *Round trips* below) (2026-12-06: as `UPDATE ... WHERE id IN (SELECT ...
   LIMIT n FOR UPDATE SKIP LOCKED)` a plan that ran the subquery again per row skipped the rows the
   statement had just updated and leased more than `n`, a CI flake in `deadline.rs`); each lease counts an attempt, sets `lease_until` from the database clock (no clock
   skew between workers) and a fresh random `lease_token`. A job runs in one transaction that also marks
   it `done`, guarded by its token: a worker whose lease expired and whose job was leased again can
-  never complete it, so its effects roll back (database work happens exactly once per success). A
+  never complete it, so its effects roll back (database work happens exactly once per success). The
+  completion is sent with the `COMMIT` in one round trip (MR-5): on a lost lease it raises `ZNV01`
+  through `zn_guard` (`zn_sql::queue::complete_held`), the `COMMIT` behind it answers `ROLLBACK`,
+  and the worker reports the lease lost (the commit rule of decisions 8 "Waves"). These finishes
+  (the job's completion, a release, an effect record's `finish_job`) are sent on the caller's task,
+  not through a spawned commit, so a cut at shutdown (`abort_all`) or the record's visit bound can
+  drop a `COMMIT` in flight; the lease token keeps that safe, as decisions 3 "Request keys" says for
+  keyed writes: a cut `COMMIT` that rolled back leaves the job leased with its work rolled back, so it
+  runs again, and one that committed leaves nothing for the token to match, so `release_cut` (which
+  first waits on the row lock of a `COMMIT` still running) changes nothing. A
   failure releases the job in a new transaction: `ready` again after a backoff drawn uniformly
   below a window of 30 s doubling to at most 1 h (full jitter, audit2 F7, 2026-12-06: jobs that failed
   together, a database restart, do not come back together), or `dead` once `attempts`
   reaches `max_attempts` (5 by default) or the handler says it can never succeed. A running job whose
-  lease expired on its last attempt is made `dead` before the next lease (`ZN-J704`). Two workers never
+  lease expired on its last attempt is made `dead` by the next lease of its tenant, in the lease's
+  own statement (`ZN-J704`; a data-modifying CTE over rows the lease never takes, `attempts >=
+  max_attempts` against `<`, so one snapshot changes nothing). Two workers never
   run one job at once: `SKIP LOCKED` hands each row to one lease, the token decides which run may
   finish, and a run never outlives its lease. The lease length crosses in fractional seconds; the
   worker's deadline is that length after an instant taken before the leasing transaction starts (the
@@ -923,11 +937,26 @@ only wake a worker sooner.
     (`crates/zn-sql/tests/queue_plans.rs`, 1,000,000 ready jobs of one kind in one tenant): a lease of
     another kind and the busy check read under 100 buffers each; a lease of the backlog kind reads
     under 100 plus 25 per job it takes (its row and the new row version's index entries).
-  - *Round trips* (rule 17, `crates/zn-jobs/tests/budget.rs`): a visit with no job sends 10
-    statements in 8 round trips (the tick's transaction with its lock, schedules and deferrals, then
-    the burial and the lease in one transaction); each job adds 5 statements in 4 round trips (its own
-    transaction: the opening with the tenant, the handler's statement, the completion, the commit). Jobs of one visit run side by side, so their round trips overlap: a visit with
-    two jobs waits no more often than with one. A tick sends the same count for one schedule as for
+  - *Round trips* (rule 17, `crates/zn-jobs/tests/budget.rs`): a visit with no job sends 9
+    statements in 6 round trips (the tick's transaction with its lock, schedules and deferrals, 5 in
+    4; then the lease's transaction, 4 in 2: its `BEGIN` with the tenant and the one lease statement
+    in one round trip through `Db::open`, then the commit, which runs to its answer); each job adds 5
+    statements in 3 round trips (its own transaction: the opening with the tenant, the handler's
+    statement, then the completion and the commit together through `Tx::finish`). Before MR-5
+    (2026-12-17) a visit was 10 in 8 (11 in 8 with effect kinds) and a job 5 in 4: the burial and each
+    lease were statements of their own, and the plain and effect leases, pipelined with `try_join!`,
+    took a round trip more whenever the second was sent after the first answer (the budget test
+    failed 4 runs in 50 under load in the 2026-12-16 review). A failed job's release (retry or bury)
+    and an effect job's put-back are one `Db::write`: `BEGIN`, the release and `COMMIT`, 4 statements
+    in 1 round trip (4 in 3 before; a visit with one failed job 17 in 10, `budget.rs`). Folding the lease's `COMMIT` into the same round trip
+    (`Db::write`) would cost the bound's guarantee: a visit bound that fires after the `COMMIT` went
+    out could leave leased rows unspawned until their lease ends, so the commit stays its own round
+    trip, sent only after the lease answered. Jobs of one visit run side by side, so their round trips overlap: a visit with
+    two jobs kept in step waits exactly as often as with one (19 statements in 9 round trips; the
+    test runs on one thread with a handler that gates both jobs after their `BEGIN` and their write,
+    so the count does not hang on the order the database answers in, and a worker that ran them one
+    after another would never pass the first gate; before MR-5 it asserted "no more than one job"
+    on a pool of threads and failed 1 run in 20 under load). A tick sends the same count for one schedule as for
     fifty: 6 statements in 5 round trips for new schedules (BEGIN with the tenant and the lock wait,
     the tick lock, the states, the new states, COMMIT) and 8 in 7 for due ones (also the busy kinds
     and the firings).
@@ -1002,23 +1031,26 @@ only wake a worker sooner.
   writers are busy must not burn its effect jobs' attempts; tested). A claim whose own handler
   runs to the deadline is retried and counted, like any job that does. A visit takes the tenant's
   free effect slots after its tick, as many as its ready jobs plus the jobs the tick enqueued (at
-  most its share), and leases effect kinds in a second lease statement limited by them, sent
-  together with the plain lease (pipelined: one statement more, no round trip more, and only when
-  the worker has effect kinds and holds effect slots, so workers without effects keep their counts;
-  folding both into one statement would rewrite the plan-gated lease for every worker, review of
-  #58). At shutdown, effect performs still
+  most its share), and leases effect kinds in the same lease statement as the plain kinds, a
+  candidate set of their own limited by them (MR-5, 2026-12-17; until then a second lease statement
+  pipelined with the plain one, which took a round trip more under load whenever the second went out
+  after the first answer: the flaky budget test). The two sets are disjoint by contract (a kind is plain or an effect; `Ask` documents it and a
+  debug build asserts it); the statement still leaves out of the effect set a job the plain set took.
+  The plan gate (`crates/zn-sql/tests/queue_plans.rs`) measures the combined statement with the
+  backlog kind in either set. At shutdown, effect performs still
   running after the grace are told to stop and record what finished; only those still recording
   after `(RECORD_TRIES + 1) x` the visit bound are cut and released like plain jobs.
   **Round trips** (rule 17, `tests/budget.rs`, the test effect kind): a visit leasing one effect
   job, its claim (BEGIN with the tenant and the opening, the handler's select and update, COMMIT),
-  its perform (none) and its record (BEGIN, the handler's update, the completion, COMMIT) send the
-  same count for 1 unit and for 100: 20 statements in 16 round trips (the visit 10 in 8 as an
-  idle one, the effect lease in place of the plain one; the claim 5 in 4; the record 5 in 4). An
-  idle visit of a worker with both plain and effect kinds holding effect slots is 11 in 8 (the two
-  leases pipelined). A caller-carrying job's reload adds 1 statement in 1 round trip (the user
+  its perform (none) and its record (BEGIN, the handler's update, then the completion and COMMIT
+  together through `Tx::finish`) send the same count for 1 unit and for 100: 19 statements in 13
+  round trips (the visit 9 in 6 as an idle one; the claim 5 in 4; the record 5 in 3; MR-5, 20 in 16
+  before). An idle visit of a worker with both plain and effect kinds holding effect slots is the
+  same 9 in 6 (one lease statement). A caller-carrying job's reload adds 1 statement in 1 round trip (the user
   row, its companies and its roles in one joined statement since SV-2; `zn-server` `tests/jobs.rs`).
-  Waves are not used yet because the job's own finish is a fixed queue statement and wave items are query-model only: once
-  `feat/idempotency` lands `Item::Fixed`, claim and record each become one wave (status.md).
+  The record's finish is an `Item::Fixed` (`zn_sql::queue::release_item`) sent with its `COMMIT`; it
+  is not guarded, since a lost lease must still commit the outcomes the claim tokens guard. The
+  claim's own statements are the handler's, so it keeps its separate `COMMIT`.
   **Caller-carrying framework kinds:** a `zn.*` kind registered with `Handlers::with_caller` or
   `with_caller_effect` runs as the user who caused it (`run_as_user`), not as the framework. Only the
   host enqueues one (`zn_jobs::enqueue_caller`; the serving process's `zn_server::jobs::enqueue_for`);
@@ -1612,7 +1644,10 @@ only wake a worker sooner.
       one unit refused in a job of 1 needs no group, so the record is 10 statements in 8 round trips;
       the last unit by id refused in a job of 100 visits 12 groups of which 6 are refused (halves 50,
       25, 12, 6, 3, then 1), so 4 in 3 plus 48 in 23, 52 statements in 26 round trips.
-    - Per job, a visit that leases it (10 statements in 8 round trips, section 2.3 "Effect jobs"),
+    - Per job, a visit that leases it (9 statements in 6 round trips since MR-5, section 2.3 "Effect
+      jobs"; the totals in this item were set at 10 in 8 with a record whose completion and COMMIT
+      were two round trips, so on the built path each per-job total below drops by 1 statement and
+      3 round trips, and the implementation PR's budget tests fix the exact counts),
       the claim step and the record, exactly: `zn.call` 23 statements in 19 round trips, `zn.call_as`
       22 in 18; with `writes: []` 22 in 18 and 21 in 17; 1 statement and 1 round trip more with a
       compensating enqueue; plus the write path's own statements above. With a constraint refusal:
@@ -3985,9 +4020,16 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   As built, the server is the one runner (decided 2026-12-05, owner Q6: in production `zn migrate` becomes
   the one runner and the server only checks the schema version, section 5 "Migrations run outside server
   startup"; the lock wait gets a bound): at startup, on the owner connection, it takes an advisory lock
-  (waiting without a timeout; the DDL `lock_timeout` is set only once it holds the lock), creates the
+  (polling with `pg_try_advisory_lock`, 50 ms doubling to 1 s with jitter, for at most
+  `ZN_MIGRATION_LOCK_WAIT_MS`: 10 minutes by default, 1 second to 24 hours; then `ZN-S395`; the DDL
+  `lock_timeout` is set only once it holds the lock), creates the
   `zn_migration (id, applied_at)` control table if missing, and applies every entry whose id is not
-  recorded. An entry whose ops all run in a transaction is applied with its record in one
+  recorded. The lock wait: a wait past 5 s is logged, again every minute. The default is long because a
+  second server starting while the first migrates legitimately waits for it, while a holder stuck longer,
+  such as a crashed process whose session lingers, must show as an error with a code and not as a start
+  that hangs without a message; the bounds keep a value that would never time out or never wait out of
+  reach. `zn migrate --lock-wait-ms` and `zn tenant create` use the same setting. Polling stays: a
+  blocking `pg_advisory_lock` deadlocks against `CREATE INDEX CONCURRENTLY`. An entry whose ops all run in a transaction is applied with its record in one
   transaction; one holding a concurrent index runs op by op and records itself last, and a retry
   skips the ops already in place (from the catalog) and drops an index a failed concurrent build left
   `INVALID` before building it again. The migration connection has no statement timeout; an entry
@@ -5047,6 +5089,21 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   metrics above come with the observability work. `zn_testkit::measure` scopes a future and
   `zn_testkit::Budget::check` compares exactly: above the budget a change must say why here and raise
   it, below it the budget comes down, so the committed numbers always state what the code sends.
+  A wave (`db/wave.rs`, MR-5, 2026-12-17) is itself in flight in the meter (`meter::hold`) and in the
+  observability context (`zn_obs::db::hold`, so the production round trips per request and per
+  channel count it the same way, and its time is the whole wave's) from before its first request
+  until its last answer is read, so its requests always ride it: counting by the
+  requests alone, a task preempted between two requests of one wave on a loaded machine could read
+  the first answer before queuing the second and count two round trips where nothing waited. The
+  guard is per wave, so a wave of another job in the same measured task never hides that job's own
+  wait. No count moves on a run that was not preempted: every route budget of
+  `crates/zn-server/tests/roundtrips.rs` passes unchanged. Requests sent outside a wave
+  (`try_join!` of single statements) keep the request rule; on a pool of threads they can still read
+  a whole round trip in one poll, so a budget that depends on two independent chains overlapping
+  runs on one thread (`crates/zn-jobs/tests/budget.rs`, the two-job visit). A commit sent in its own
+  task (`Tx::commit`) gives the tenant's lane share back before its answer wakes the caller, so the
+  caller's next transactions (a visit's jobs) never wait for that task to be scheduled again (the
+  rule of "release guards before replies").
   `crates/zn-server/tests/roundtrips.rs` holds one budget per route the server declares (it reads the
   `.route(...)` calls) and fails on a route without one. One statement may hold the scopes of several
   models (a read's joins). The root's scope is compiled by the request handler, the joined models'

@@ -400,9 +400,15 @@ fn a_migration_waits_out_busy_tables_in_short_tries() -> Result {
             first_delay: std::time::Duration::from_millis(10),
             max_delay: std::time::Duration::from_millis(10),
         };
-        let e = run_with(s.db.owner_url(), &[note("test-0001-busy")?], 50, once)
-            .await
-            .err();
+        let e = run_with(
+            s.db.owner_url(),
+            &[note("test-0001-busy")?],
+            50,
+            once,
+            zn_sql::control::LockWait::DEFAULT,
+        )
+        .await
+        .err();
         assert!(
             e.as_ref().is_some_and(|e| e.to_string().contains("55P03")),
             "{e:?}"
@@ -421,8 +427,16 @@ fn a_migration_waits_out_busy_tables_in_short_tries() -> Result {
             Ok::<_, Box<dyn std::error::Error>>(())
         };
         let lists = [note("test-0001-busy")?];
-        let (applied, released) =
-            tokio::join!(run_with(s.db.owner_url(), &lists, 50, patient), release);
+        let (applied, released) = tokio::join!(
+            run_with(
+                s.db.owner_url(),
+                &lists,
+                50,
+                patient,
+                zn_sql::control::LockWait::DEFAULT
+            ),
+            release
+        );
         released?;
         assert_eq!(applied?, ["test-0001-busy"]);
         Ok(())

@@ -498,7 +498,7 @@ zn test [dir] [--json]                          model, lib and logic tests in Qu
 zn plan [--json]                                schema plan of ZN_MODULE_PATH, risk levels, SHA-256
 zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
            [--all-tenants] [--compute-ms N]     framework migrations, then install or upgrade;
-           [--page-budget-ms N]
+           [--page-budget-ms N] [--lock-wait-ms N]
                                                 --page-rows: rows per recompute page, 1 to
                                                 10000 (ZN_INSTALL_PAGE_ROWS, 2000; ZN-M110);
                                                 --compute-ms: a page's compute deadline, 1 to
@@ -507,6 +507,10 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
                                                 its rows before the next pages are halved, 1
                                                 to 60000 (ZN_INSTALL_PAGE_BUDGET_MS, 500 or
                                                 a quarter of ZN_DB_LOCK_TIMEOUT_MS; ZN-M145);
+                                                --lock-wait-ms: how long to wait for the
+                                                migration lock another process holds, 1000
+                                                to 86400000 (ZN_MIGRATION_LOCK_WAIT_MS,
+                                                600000; ZN-S396; past it ZN-S395);
                                                 --all-tenants: move the tenants already up to
                                                 date too (after an older binary or a restore);
                                                 prints each tenant's recompute pages, longest
