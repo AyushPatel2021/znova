@@ -190,7 +190,7 @@ fn a_fresh_plan_indexes_each_uncovered_path_once() {
         created(&fresh),
         [
             (
-                "demo_item__ordered_at__desc__number__px".to_owned(),
+                "demo_item__ordered_at__0desc__number__px".to_owned(),
                 vec![
                     "tenant_id".to_owned(),
                     "ordered_at desc".to_owned(),
@@ -224,7 +224,7 @@ fn a_fresh_plan_indexes_each_uncovered_path_once() {
     assert!(sql(&fresh).iter().any(|s| s
         == "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"demo_item__state__px\" ON \"demo_item\" (\"tenant_id\", \"state\", \"id\")"));
     assert!(sql(&fresh).iter().any(|s| s
-        == "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"demo_item__ordered_at__desc__number__px\" ON \"demo_item\" (\"tenant_id\", \"ordered_at\" DESC NULLS LAST, \"number\", \"id\")"));
+        == "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"demo_item__ordered_at__0desc__number__px\" ON \"demo_item\" (\"tenant_id\", \"ordered_at\" DESC NULLS LAST, \"number\", \"id\")"));
     assert_eq!(
         paths_after(&fresh, &none),
         held(&[FULL_ORDER, "quoted_on", "region", "state"])
@@ -287,7 +287,7 @@ fn a_path_that_goes_is_dropped_in_the_contract_phase() {
     assert_eq!(
         drops,
         [
-            "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__ordered_at__desc__number__px\"",
+            "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__ordered_at__0desc__number__px\"",
             "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__state__px\"",
         ]
     );
@@ -550,6 +550,25 @@ fn every_covered_path_of_the_shipped_modules_has_its_index() {
             derived > 0,
             "{name}: the shipped modules sort on uncovered fields"
         );
+        // The planner's own indexes are a budget: three install statements each (docs/decisions.md
+        // section 5 "Indexes for declared paths", "Measured").
+        let want = if name == "modules" { 8 } else { 6 };
+        let built = fresh
+            .steps
+            .iter()
+            .filter(|s| matches!(&s.op, DdlOp::CreateIndex(i) if i.name.as_str().ends_with("__px")))
+            .count();
+        let recorded = fresh
+            .catalog
+            .iter()
+            .filter(|c| matches!(c, CatalogChange::AddPathIndex(_)))
+            .count();
+        assert_eq!(
+            (built, recorded),
+            (want, want),
+            "{name}: {:?}",
+            created(&fresh)
+        );
     }
 }
 
@@ -580,7 +599,7 @@ fn a_direction_change_builds_the_new_index_and_drops_the_old() {
         drops,
         [(
             Phase::Contract,
-            "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__ordered_at__desc__number__px\""
+            "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__ordered_at__0desc__number__px\""
                 .to_owned()
         )],
         "the old direction serves until the contract"
@@ -602,7 +621,7 @@ fn a_descending_sort_by_id_indexes_id_alone() {
     let px = created(&fresh);
     assert!(
         px.contains(&(
-            "demo_item__id__desc__px".to_owned(),
+            "demo_item__id__0desc__px".to_owned(),
             vec!["tenant_id".to_owned(), "id desc".to_owned()]
         )),
         "{px:?}"
@@ -718,4 +737,61 @@ fn an_order_and_a_filter_on_its_one_column_share_an_index() {
         "{:?}",
         created(&by_owner)
     );
+}
+
+/// `demo()` sorted by `order`, with an int field named `desc`.
+fn with_desc_field(order: &Value) -> Vec<Manifest> {
+    let mut target = demo(order, &json!([]));
+    let desc = field("desc", 9, &json!({"kind": "int"}), &json!({"pii": false}));
+    if let Some(model) = target.first_mut().and_then(|m| m.models.first_mut()) {
+        model
+            .fields
+            .push(serde_json::from_value(desc).unwrap_or_else(|e| panic!("{e}")));
+    }
+    target
+}
+
+#[test]
+fn a_field_named_desc_never_reads_as_a_direction() {
+    // `ordered_at desc` and `ordered_at, desc` once shared `demo_item__ordered_at__desc__px`, so
+    // the second order was refused while the first was held (`ZN-M007`).
+    let installed = with_desc_field(&json!([{"field": "ordered_at", "desc": true}]));
+    let none = BTreeSet::new();
+    let (fresh, _) = plan(&[], &installed, Some(&none));
+    assert!(
+        created(&fresh).contains(&(
+            "demo_item__ordered_at__0desc__px".to_owned(),
+            ["tenant_id", "ordered_at desc", "id"]
+                .map(str::to_owned)
+                .to_vec()
+        )),
+        "{:?}",
+        created(&fresh)
+    );
+    let before = paths_after(&fresh, &none);
+    let target = with_desc_field(&json!([{"field": "ordered_at"}, {"field": "desc"}]));
+    let (turned, _) = plan(&installed, &target, Some(&before));
+    assert_eq!(
+        created(&turned),
+        [(
+            "demo_item__ordered_at__desc__px".to_owned(),
+            ["tenant_id", "ordered_at", "desc", "id"]
+                .map(str::to_owned)
+                .to_vec()
+        )]
+    );
+    let drops: Vec<_> = turned
+        .steps
+        .iter()
+        .filter(|s| matches!(s.op, DdlOp::DropIndex { .. }))
+        .map(|s| (s.phase, s.op.statements().concat()))
+        .collect();
+    assert_eq!(
+        drops,
+        [(
+            Phase::Contract,
+            "DROP INDEX CONCURRENTLY IF EXISTS \"demo_item__ordered_at__0desc__px\"".to_owned()
+        )]
+    );
+    assert_eq!(zn_schema::DESC_MARK, "0desc");
 }

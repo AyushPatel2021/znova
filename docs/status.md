@@ -207,14 +207,20 @@ Order of work:
    path (`zn_engine::paths`) is covered by an index; the planner creates `(tenant_id, column, id)`
    (`__px`, `CONCURRENTLY`) for a filter nothing else covers and one index per default order with every
    term in its direction then `id` (`(tenant_id, ordered_at DESC NULLS LAST, number, id)`,
-   `__ordered_at__desc__number__px`; approved by the owner 2026-12-17), recorded in the install state so older databases get
+   `__ordered_at__0desc__number__px`; approved by the owner 2026-12-17), recorded in the install state so older databases get
    them on their next run (an unchanged target too), dropped first in expand when a field loses its
    bound, and `zn check` warns where it cannot (`ZN-E330` unbounded text, `ZN-E331` substring match;
    decisions 5 "Indexes for declared paths"). Review items of #25 done (desc, early drop, unchanged
    target, live EXPLAIN, populated and interrupted builds); `zn-sql/tests/plans.rs` proves a many-term
    order with a nullable first term reads its index with no sort, first page and deep in the null group.
-   Next after it: framework lengths for email, phone and url so they can be indexed; the nullable split
-   scan and extended statistics with `order-index`.
+   Second review done: the planner's index count is a tested budget (base 8, examples 6), a release an
+   older framework left `expanding` finishes without path indexes instead of `ZN-M086`, the direction mark
+   `0desc` cannot be a field name, and an order term only the author's index covers on an unbounded field
+   is kept and warned (`ZN-E330`).
+   Next after it: framework lengths for email, phone and url so they can be indexed; the compiler stops an
+   order at a required single-column unique term, then the duplicate order indexes (currency `code`, role
+   `key`, unit category `name`) are dropped in a contract; the nullable split scan and extended statistics
+   with `order-index`.
 8. **SDK, first group, beside the Rust work** (SDK-1, SDK-2, with T2): build many modules in one process (one
    probe, one parser) and in dependency order, so a module never reads a stale manifest of its dependency.
    **SDK-2 merged** (#9): `zn-build` takes many folders, evaluates them all,

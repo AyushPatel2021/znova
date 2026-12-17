@@ -1,8 +1,9 @@
 //! Declared paths and the indexes they need (CLAUDE.md rule 18; docs/decisions.md section 5
-//! "Indexes for declared paths"). `zn check` warns on a path no planned index covers, and the schema
-//! planner creates a `(tenant_id, column, id)` index for every path it can cover that nothing else
-//! covers, and one index per default order ([`orders`]). Both read [`needs`], so the warning and the
-//! plan can never disagree.
+//! "Indexes for declared paths"). `zn check` warns on a path no planned index covers and on an
+//! order term its index holds although the planner would not index it alone ([`Order::wide`]), and
+//! the schema planner creates a `(tenant_id, column, id)` index for every filter path it can cover
+//! that nothing else covers, and one index per default order ([`orders`]). Both read [`needs`] and
+//! [`orders`], so the warning and the plan can never disagree.
 //!
 //! A path is declared when a manifest names it in a place the framework reads rows by it:
 //! - every term of a model's default `order` (one index covers them all, [`orders`]);
@@ -62,8 +63,9 @@ pub enum Cover {
     /// constraint whose first field it is, `index: true`, a reference's foreign key index or a link
     /// table's key and target index.
     Planned,
-    /// Nothing else covers it, so the planner creates `(tenant_id, column, id)` for it, with the
-    /// column `DESC NULLS LAST` for a descending sort ([`Need::desc`]).
+    /// Nothing else covers it, so the planner indexes it: a filter, login or reference gets
+    /// `(tenant_id, column, id)`; a sort term is served by its order's index ([`orders`]), with the
+    /// column `DESC NULLS LAST` for a descending one ([`Need::desc`]).
     Derived,
     /// Nothing covers it and the planner cannot index it safely; the reason names the kind.
     Unindexable(&'static str),
@@ -191,6 +193,21 @@ pub struct Order {
     /// to the first one no index may hold (a [`Cover::Unindexable`] term, which `zn check` warns
     /// about), then `id` unless a term is `id`.
     pub terms: Vec<(Leaf, bool)>,
+    /// Terms the index holds although the planner never indexes their column on its own: an
+    /// unbounded or secret field covered only by the author's `index: true` or a unique constraint
+    /// it leads. Kept for speed; `zn check` warns (`ZN-E330`), since the order's entry is wider
+    /// than the field's own and a long value could make an insert fail.
+    pub wide: Vec<Wide>,
+}
+
+/// A [`Order::wide`] term: the pointer of its order term, the field, why the planner would not
+/// index it on its own, and the order's index as a reader sees it (`name, number, id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wide {
+    pub pointer: String,
+    pub field: String,
+    pub kind: &'static str,
+    pub index: String,
 }
 
 /// Every default order of `manifests` an index must serve: a model's order whose index is not the
@@ -207,6 +224,8 @@ pub fn orders(manifests: &[Manifest]) -> Vec<Order> {
                 continue;
             };
             let mut terms = Vec::with_capacity(model.order.len() + 1);
+            let mut wide = Vec::new();
+            let mut shown = Vec::with_capacity(model.order.len() + 1);
             for (k, term) in model.order.iter().enumerate() {
                 // A related path is refused (`ZN-F212`) and never reaches the index.
                 if term.field.contains('.') {
@@ -220,6 +239,19 @@ pub fn orders(manifests: &[Manifest]) -> Vec<Order> {
                 else {
                     break;
                 };
+                if let Some(kind) = index.unindexed_kind(&model.id, &term.field) {
+                    wide.push(Wide {
+                        pointer: need.pointer.clone(),
+                        field: term.field.clone(),
+                        kind,
+                        index: String::new(),
+                    });
+                }
+                shown.push(if term.desc {
+                    format!("{} desc", term.field)
+                } else {
+                    term.field.clone()
+                });
                 terms.push((need.leaf, term.desc));
             }
             if terms.is_empty() && !model.order.is_empty() {
@@ -227,6 +259,11 @@ pub fn orders(manifests: &[Manifest]) -> Vec<Order> {
             }
             if !terms.iter().any(|(leaf, _)| *leaf == Leaf::System("id")) {
                 terms.push((Leaf::System("id"), false));
+                shown.push("id".to_owned());
+            }
+            let shown = shown.join(", ");
+            for w in &mut wide {
+                w.index.clone_from(&shown);
             }
             if terms == [(Leaf::System("id"), false)] {
                 continue;
@@ -237,6 +274,7 @@ pub fn orders(manifests: &[Manifest]) -> Vec<Order> {
                 model: key,
                 model_id: model.id.clone(),
                 terms,
+                wide,
             });
         }
     }
@@ -483,6 +521,18 @@ pub fn unbounded(kind: &FieldKind) -> Option<&'static str> {
         FieldKind::Url => Some("a url field"),
         FieldKind::Json => Some("a json field"),
         FieldKind::File { .. } => Some("a file field"),
+    }
+}
+
+impl Index<'_> {
+    /// Why the planner would not index field `name` of `model` on its own (unbounded or secret),
+    /// or `None` for a system column or a field it indexes.
+    fn unindexed_kind(&self, model: &str, name: &str) -> Option<&'static str> {
+        let (_, f) = self.models.get(model)?.fields.get(name)?;
+        if f.secret {
+            return Some("a secret field");
+        }
+        unbounded(&f.kind)
     }
 }
 

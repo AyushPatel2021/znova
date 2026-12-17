@@ -3103,7 +3103,8 @@ only wake a worker sooner.
     too, even an enum of one value: a filter on a flag may keep most rows, but `(tenant_id, flag, id)`
     still hands a keyset page of the rows it keeps in id order at any size (data is never capped),
     where a scan reads every row before the page.
-  - *One index per default order* (2026-12-17, the lead's measurements below): a model's default
+  - *One index per default order* (2026-12-17, from the lead's measurements of 2026-12-16 under
+    *Measured*): a model's default
     order gets one index with every term, in order and in its direction, then `id`:
     `(tenant_id, t1, t2, ..., id)` (`paths::orders`, `paths::Order`), even when its first term is
     covered, since a field's index `(tenant_id, column)` hands ties in heap order and the page still
@@ -3118,11 +3119,11 @@ only wake a worker sooner.
     an entry with no columns is refused, `ZN-M079`), so changing a term, its direction or the order's
     length builds the new index in expand and drops the old one in contract.
   - *Names*: `<table>__<columns>__px`, the columns joined by `__`, a descending one followed by
-    `desc`, a trailing ascending `id` left out (`demo_item__state__px`,
-    `demo_item__ordered_at__desc__number__px`). A field name never holds `__`, so the name is the
-    column list; a field named `desc` right after an ascending term reads like a descending term,
-    and the planner refuses the second of two equal names (`ZN-M007`) rather than build the wrong
-    index.
+    `0desc` (`zn_schema::DESC_MARK`), a trailing ascending `id` left out (`demo_item__state__px`,
+    `demo_item__ordered_at__0desc__number__px`). A column name starts with a letter and never holds
+    `__` (`ZN-E120`), so every part between two `__` is a column or the mark, which starts with a
+    digit: two different keys never share a name, a field named `desc` included (one too long is cut
+    and hashed whole). A name another relation holds is refused (`ZN-M007`).
   - *Direction*: the compiler orders every term `NULLS LAST` and ends with `id ASC`, so a descending
     term reads `column DESC NULLS LAST`. No ascending index serves that (a backward scan gives `NULLS
     FIRST, id DESC`, which is a top-N sort of every row), not the primary key, a unique, `index:
@@ -3142,8 +3143,11 @@ only wake a worker sooner.
     json and file fields, strings without `max` or with `max` above 600
     (`paths::INDEXED_STRING_MAX`), and secret fields. A B-tree entry holds about 2,700 bytes, so a long
     value would make an insert fail; 600 characters of four bytes with the tenant and id stay below it.
-    The author can still set `index: true` on a field whose values are always short. Later: framework
-    lengths for email, phone and url, so they can be indexed too.
+    The author can still set `index: true` on a field whose values are always short. Such a field
+    covered only by `index: true` or a unique constraint it leads stays in its default order's index
+    (speed), but that entry is wider than the field's own, so `zn check` warns there too (`ZN-E330`,
+    naming the field and the order's index; `paths::Order::wide`). Later: framework lengths for
+    email, phone and url, so they can be indexed too.
   - *What the database holds* is recorded in the install state (`zn_install::State::path_indexes`,
     `CatalogChange::AddPathIndex`/`DropPathIndex`), never derived from the installed manifests, so a
     database installed before these indexes existed gets them on its next run, even with an unchanged
@@ -3152,28 +3156,34 @@ only wake a worker sooner.
     that died part way leaves an invalid index under the name, which the next run drops and builds
     again (the migrator's `INDEX_VALID` probe). A state recorded before
     them has no `path_indexes` key: its release plans again with `PlanInput::path_indexes: None`
-    (none planned), so its pending contract still hashes to the plan it recorded (`ZN-M079`). Known
-    cost: an older framework reads a newer state as unknown (`deny_unknown_fields`) and refuses it, so a
-    rolling deploy across this change must not restart old instances after the new one has recorded a
-    release; an expanding release recorded by the older framework and resumed by this one plans a
-    different hash and is refused (`ZN-M086`) until it is finished by the older binary.
-  - *Measured*. Reads (the lead, on a large scratch database, the examples' sales order list, sorted
-    `ordered_at desc, number`, before and after its order's index): the first page of the default order
-    806 ms to 6.4 ms, the next keyset page 1,399 ms to 7.0 ms, a page scoped by a record rule 253 ms to
-    6.9 ms, a draft-filtered page with its lines and display names composed in 2,977 ms to 8.4 ms; the
-    contacts list on `(name, id)` took 188 ms without its index. `zn-sql/tests/plans.rs` proves the
+    (none planned), so its pending contract still hashes to the plan it recorded (`ZN-M079`). An
+    `expanding` release the older framework recorded (no `path_indexes` in its state) is finished the
+    same way, planned with `None` so its hash matches and recorded without them (`zn_install` apply.rs
+    `plan_toward`), never refused (`ZN-M086`); the next run adds them. Known cost: an older framework
+    reads a newer state as unknown (`deny_unknown_fields`) and refuses it, so a rolling deploy across
+    this change must not restart old instances after the new one has recorded a release.
+  - *Measured*. Reads (the lead's measured system review of 2026-12-16: one tenant of about 400,000
+    sales orders and 2 million order lines, debug build, two cores; the examples' sales order list,
+    sorted `ordered_at desc, number`, before and after the index `(tenant_id, ordered_at DESC NULLS
+    LAST, number, id)`): the first page of the default order 806 ms to 6.4 ms, the next keyset page
+    1,399 ms to 7.0 ms, a page scoped by a record rule 253 ms to 6.9 ms, a draft-filtered page with its
+    lines and display names composed in 2,977 ms to 8.4 ms (measured before the page was cut ahead of
+    its joins, decisions 3 "The page first", #43); the contacts list on `(name, id)` took 188 ms
+    without its index. `zn-sql/tests/plans.rs` proves the
     plans with `EXPLAIN` over 50,000 rows: a single-column order ascending and descending, a rule's `=`
     in id order, and a many-term order with a nullable first term holding 5,000 nulls (`m DESC NULLS
     LAST, n, id`), first page and a keyset page inside the null group, each an index scan with no
-    `Sort` or `Incremental Sort`. Planning (release build, fresh plan; measured with the leading-column
-    indexes, the per-order ones add no pass): 225 to 253 µs for `modules/base` and 281 to 325 µs for the
+    `Sort` or `Incremental Sort`, where an index on `m` alone leaves an `Incremental Sort`; a cursor
+    among the values is pinned as it is (below). Planning (release build, fresh plan; measured with
+    the leading-column indexes, the per-order ones add no pass): 225 to 253 µs for `modules/base` and 281 to 325 µs for the
     five examples; `paths::needs` itself 20 and 29 µs, about a tenth of `zn check` (197 and 291 µs). A
     fresh plan is now 109 steps for `modules/base` and 143 for the examples. An install sends three
     statements per path index (two catalog probes and the build), on the owner connection: 24 for
     `modules/base` (8 indexes: the `name` order of company, country, language, unit, unit category and
     user, currency's `code`, role's `key`) and 18 for the examples (6: currency's `code`, role's `key`,
     the contact's `name`, the order's `ordered_at desc, number`, and the sweep schedule's `state` and
-    `quoted_on`); a second run plans and sends nothing. No request path sends more statements.
+    `quoted_on`), a budget `zn-schema/tests/paths.rs` asserts exactly; a second run plans and sends
+    nothing. No request path sends more statements.
   - *Known cost*: an order on a required field with a unique constraint of its own (currency `code`,
     role `key`, unit category `name`) gets an order index beside the unique one, since the compiler
     still appends `id` and Postgres does not know the unique column has no ties. The three are small
@@ -3181,8 +3191,9 @@ only wake a worker sooner.
     the unique index serves it, and the order index is dropped in the next contract.
   - Left to `order-index`: the split scan for a nullable leading key (a keyset page after a cursor
     among its values also keeps the `IS NULL` rows, which is not one range; a cursor inside the null
-    group already starts there, Postgres moving the shared `IS NULL` into the index condition) and
-    the extended statistics.
+    group already starts there, Postgres moving the shared `IS NULL` into the index condition;
+    `zn-sql/tests/plans.rs` pins the filter from the tenant's first row, so the split scan shows up
+    as a change) and the extended statistics.
 - Planner risk: R0 is metadata only, and any step on a table the same plan creates; R1 scans or builds over
   existing rows (validate, index build or drop). The planner never emits R2 or R3: data changes are
   migrations and drops are retirements.

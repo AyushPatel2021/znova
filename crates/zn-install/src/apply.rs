@@ -4,7 +4,8 @@
 //! 1. The newest settled release is the installed state (none on a fresh database). A target equal to
 //!    its target plans nothing and records nothing. A release still `expanding` (a run that stopped
 //!    part way) is resumed only toward its own target (`ZN-M086`), since ops already in place are
-//!    skipped by name and a different target could bind to them. A target that drops an installed
+//!    skipped by name and a different target could bind to them; one an older framework recorded,
+//!    without path indexes, is finished without them. A target that drops an installed
 //!    module (`ZN-M084`) or lowers a version alongside raised ones (`ZN-M085`) is refused unless
 //!    [`Gate::downgrade`]; a target that only lowers versions is an older release starting during a
 //!    rolling deploy, which plans nothing.
@@ -238,7 +239,7 @@ pub(crate) async fn schema(
         out.older = true;
         return Ok(out);
     }
-    let plan = plan_next(&state, target, retired, app_role)?;
+    let (plan, older_expanding) = plan_toward(&r, target, retired, app_role)?;
     let sha = plan_sha256(&plan);
     if let Some((release, recorded, _)) = &r.expanding
         && *recorded != sha
@@ -301,7 +302,9 @@ pub(crate) async fn schema(
     if !changed {
         return Ok(out);
     }
-    let next = state.next(target, retired, &plan.catalog);
+    let mut next = state.next(target, retired, &plan.catalog);
+    // As the older framework recorded it (none), so its contract plans again without them.
+    next.path_indexes = next.path_indexes.take().filter(|_| !older_expanding);
     let id = match r.expanding {
         Some((id, _, _)) => id,
         // Recorded first, so a run that stops part way can only be resumed toward this target.
@@ -464,6 +467,28 @@ fn serves_as_is(
         });
     }
     Ok(false)
+}
+
+/// The plan from the installed state to `target`, and whether it finishes a release an older
+/// framework left `expanding`: that one recorded no path indexes, so it is planned without them, as
+/// it was, and its hash matches; the next run adds them (docs/decisions.md section 5 "Indexes for
+/// declared paths").
+fn plan_toward(
+    r: &Releases,
+    target: &[Manifest],
+    retired: &Retired,
+    app_role: &AppRole,
+) -> Result<(Plan, bool), InstallError> {
+    let older = r
+        .expanding
+        .as_ref()
+        .is_some_and(|(_, _, recorded)| recorded.path_indexes.is_none());
+    let plan = if older {
+        plan_for(&r.state, target, retired, app_role, None)?
+    } else {
+        plan_next(&r.state, target, retired, app_role)?
+    };
+    Ok((plan, older))
 }
 
 #[cfg(test)]

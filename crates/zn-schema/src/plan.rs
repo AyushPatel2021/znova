@@ -33,6 +33,10 @@ pub struct PlanInput<'a> {
     pub path_indexes: Option<&'a BTreeSet<PathIndex>>,
 }
 
+/// What follows a descending column in a [`PathIndex`] name. It starts with a digit, which no
+/// field name may (`ZN-E120`), so no column can be read as it.
+pub const DESC_MARK: &str = "0desc";
+
 /// The planner's index for a declared path or a default order no other index covers
 /// (`zn_engine::paths`, docs/decisions.md section 5 "Indexes for declared paths"), named
 /// `physical::ObjectKind::PathIndex`: `(tenant_id, columns...)`, a filter's `(column, id)` or an
@@ -73,11 +77,13 @@ impl PathIndex {
         Ok(Self { model, columns })
     }
 
-    /// `<table>__<columns>__px`: the columns joined by `__`, a descending one followed by `desc`,
-    /// a trailing ascending `id` left out (`demo_item__state__px`,
-    /// `demo_item__ordered_at__desc__number__px`). A field name never holds `__`; one named `desc`
-    /// right after an ascending term would name the term descending, and the planner refuses the
-    /// second name taken (`ZN-M007`) rather than build the wrong index.
+    /// `<table>__<columns>__px`: the columns joined by `__`, a descending one followed by
+    /// [`DESC_MARK`], a trailing ascending `id` left out (`demo_item__state__px`,
+    /// `demo_item__ordered_at__0desc__number__px`). A column name is a field's or a system
+    /// column's: it starts with a letter and never holds `__`, so every part between two `__` is a
+    /// column or the mark, which starts with a digit, and two different keys never share a name
+    /// (one too long is cut and hashed whole, `physical::object_name`). A name another relation
+    /// holds is refused (`ZN-M007`).
     ///
     /// # Errors
     /// The name is not a valid identifier.
@@ -94,7 +100,7 @@ impl PathIndex {
             .iter()
             .map(|c| {
                 if c.desc {
-                    format!("{}__desc", c.column.as_str())
+                    format!("{}__{DESC_MARK}", c.column.as_str())
                 } else {
                     c.column.as_str().to_owned()
                 }

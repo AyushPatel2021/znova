@@ -72,8 +72,10 @@ pub enum ObjectKind {
     PrimaryKey,
     /// Identity sequence of the `id` column; subject `id` (`<table>__id__seq`).
     Sequence,
-    /// The planner's `(tenant_id, column, id)` index for a declared filter or sort path no other
-    /// index covers (`crate::paths`); subject the column (`<table>__<column>__px`).
+    /// The planner's index for a declared path (`crate::paths`): `(tenant_id, column, id)` for a
+    /// filter no other index covers, `(tenant_id, t1, ..., id)` for a default order, each term in
+    /// its direction; subject the columns joined by `__`, a descending one followed by `0desc`
+    /// (`<table>__<column>__px`, `<table>__ordered_at__0desc__number__px`).
     PathIndex,
 }
 

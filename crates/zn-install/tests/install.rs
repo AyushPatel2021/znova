@@ -384,3 +384,61 @@ async fn an_interrupted_build_is_rebuilt_on_the_next_run() -> Result {
     assert_eq!(next.state.path_indexes, Some(price_index()));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_release_an_older_framework_left_expanding_is_finished_without_them() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let v1 = shop_sorted(&path, Shop::V1, true)?;
+    run(&executor, &v1).await?;
+    recorded_before_path_indexes(&t, &v1).await?;
+    // The older framework contracts release 1, records release 2 `expanding` toward V2 without
+    // path indexes, and stops before its first step (a rolling deploy across this change).
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.set_release_phase(1, ReleasePhase::Contracted).await?;
+    let settled = m.latest_releases(1).await?;
+    let state = zn_install::release::State::from_json(settled[0].state.clone())?;
+    assert_eq!(state.path_indexes, None);
+    let v2 = shop_sorted(&path, Shop::V2, true)?;
+    let target: Vec<_> = v2.iter().map(|m| m.manifest.clone()).collect();
+    let retired = zn_install::source::retired(&v2);
+    let older = zn_schema::plan(&zn_schema::PlanInput {
+        installed: &state.installed,
+        catalog: &state.catalog()?,
+        target: &target,
+        retired: &retired,
+        app_role: &common::app_role()?,
+        path_indexes: None,
+    })?;
+    let mut recorded = state.next(&target, &retired, &older.catalog);
+    recorded.path_indexes = None;
+    let sha = zn_install::plan_sha256(&older);
+    let id = m
+        .insert_release(ReleasePhase::Expanding, &sha, recorded.to_json()?)
+        .await?;
+    assert_eq!(id, 2);
+    // This framework finishes it as planned (no `ZN-M086`), still without path indexes.
+    let finished = run(&executor, &v2).await?;
+    assert_eq!(finished.release, Some(2));
+    assert_eq!(finished.state.path_indexes, None);
+    assert!(
+        !finished
+            .plan
+            .steps
+            .iter()
+            .any(|s| s.reason.starts_with("declared path")),
+        "{:?}",
+        finished.plan.steps
+    );
+    let owner = Admin::connect(t.owner_url()).await?;
+    assert!(!exists(&owner, "shop_item__price__px").await?);
+    // The next run contracts it, planned again without them (same hash), and builds the index.
+    let next = run(&executor, &v2).await?;
+    assert_eq!((next.contracted, next.release), (Some(2), Some(3)));
+    assert!(valid_px(&owner).await?);
+    assert_eq!(next.state.path_indexes, Some(price_index()));
+    // And then nothing is left to do.
+    let again = run(&executor, &v2).await?;
+    assert_eq!((again.release, again.ran), (None, 0));
+    Ok(())
+}

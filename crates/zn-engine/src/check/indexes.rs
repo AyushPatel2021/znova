@@ -5,7 +5,7 @@
 
 use super::{Finding, code};
 use crate::manifest::Manifest;
-use crate::paths::{Cover, needs};
+use crate::paths::{Cover, needs, orders};
 
 pub(super) fn check(manifests: &[Manifest], findings: &mut Vec<Finding>) {
     for need in needs(manifests) {
@@ -50,6 +50,34 @@ pub(super) fn check(manifests: &[Manifest], findings: &mut Vec<Finding>) {
                 )
                 .fix("match whole values with = or in; substring search belongs to text search"),
             ),
+        }
+    }
+    wide_order_terms(manifests, findings);
+}
+
+/// A default order's index keeps a term whose column the planner never indexes on its own, when
+/// the author's `index: true` or a unique constraint covers it (`paths::Order::wide`): kept for
+/// speed, but its entry is wider than the field's own index, so it is warned like an uncovered one.
+fn wide_order_terms(manifests: &[Manifest], findings: &mut Vec<Finding>) {
+    for order in orders(manifests) {
+        for wide in &order.wide {
+            findings.push(
+                Finding::warning(
+                    code::UNINDEXED_PATH,
+                    &order.module,
+                    &wide.pointer,
+                    format!(
+                        "the default order of {:?} keeps {}, {}, in its index ({}), whose entry \
+                         is wider than the field's own index: a long value could make an insert fail",
+                        order.model_id, wide.field, wide.kind, wide.index
+                    ),
+                )
+                .fix(
+                    "sort by a field the planner indexes (a string with max at most 600, a number, \
+                     date, datetime, enum, bool or reference), or keep it when its values are \
+                     always short",
+                ),
+            );
         }
     }
 }
@@ -191,5 +219,65 @@ mod tests {
             "{:?}",
             finding.fix
         );
+    }
+
+    #[test]
+    fn an_order_term_only_the_authors_index_covers_is_kept_and_warned() {
+        let mut m = manifest();
+        m.rules.clear();
+        m.schedules.clear();
+        m.principal = None;
+        let label = json!({"name": "label", "stable_id": 3, "label": "L", "help": "H",
+                           "type": {"kind": "string"}, "pii": false, "index": true});
+        let code = json!({"name": "code", "stable_id": 4, "label": "C", "help": "H",
+                          "type": {"kind": "string", "max": 900}, "pii": false});
+        let unique = json!({"kind": "unique", "name": "code_unique", "fields": ["code"],
+                            "message": "Each code once"});
+        if let Some(model) = m.models.first_mut() {
+            for f in [label, code] {
+                model
+                    .fields
+                    .push(serde_json::from_value(f).unwrap_or_else(|e| panic!("{e}")));
+            }
+            model
+                .constraints
+                .push(serde_json::from_value(unique).unwrap_or_else(|e| panic!("{e}")));
+            model.order = ["label", "code", "rank"]
+                .map(|field| crate::manifest::OrderTerm {
+                    field: field.into(),
+                    desc: false,
+                })
+                .to_vec();
+        }
+        let mut findings = Vec::new();
+        check(&[m.clone()], &mut findings);
+        let seen: Vec<(&str, &str, &str)> = findings
+            .iter()
+            .map(|f| (f.code, f.pointer.as_str(), f.message.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    code::UNINDEXED_PATH,
+                    "/models/0/order/0/field",
+                    "the default order of \"demo:item\" keeps label, a string without max, in its \
+                     index (label, code, rank, id), whose entry is wider than the field's own \
+                     index: a long value could make an insert fail"
+                ),
+                (
+                    code::UNINDEXED_PATH,
+                    "/models/0/order/1/field",
+                    "the default order of \"demo:item\" keeps code, a string with max above 600, in \
+                     its index (label, code, rank, id), whose entry is wider than the field's own \
+                     index: a long value could make an insert fail"
+                ),
+            ]
+        );
+        assert!(findings.iter().all(|f| f.severity == Severity::Warning));
+        // The planner keeps both in the order's index, for speed.
+        let order = crate::paths::orders(&[m]);
+        assert_eq!(order.len(), 1);
+        assert_eq!(order[0].terms.len(), 4);
     }
 }
