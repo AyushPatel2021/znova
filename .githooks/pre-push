@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Clippy before every push (routine RO6): a red CI run emails the owner, and pushing before clippy
 # finished happened twice. Lints the workspace crates the pushed commits change since they left
-# origin/main, plus the members that depend on them directly (a bigger future or a changed signature
+# origin/main (a file outside crates/ counts for each crate that compiles it in with include_str! or
+# include_bytes!), plus the members that depend on them directly (a bigger future or a changed signature
 # fails clippy in a caller, not in the crate itself). A change to the root Cargo files or the
-# toolchain lints the whole workspace. Pushes that change no Rust skip it.
+# toolchain lints the whole workspace. Pushes that change nothing a crate compiles skip it.
 set -euo pipefail
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
@@ -12,7 +13,10 @@ changed=""
 while read -r _local_ref local_sha _remote_ref _remote_sha; do
   [ "$local_sha" = "$zero" ] && continue
   base="$(git merge-base origin/main "$local_sha" 2>/dev/null || true)"
-  [ -n "$base" ] || base="$(git rev-list --max-parents=0 "$local_sha" | tail -n1)"
+  if [ -z "$base" ]; then
+    echo "pre-push: no merge base with origin/main (fetch it?): linting everything since the first commit" >&2
+    base="$(git rev-list --max-parents=0 "$local_sha" | tail -n1)"
+  fi
   changed+="$(git diff --name-only "$base" "$local_sha")"$'\n'
 done
 [ -n "${changed//[[:space:]]/}" ] || exit 0
