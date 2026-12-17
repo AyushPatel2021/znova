@@ -24,6 +24,14 @@ pub enum LogicFault {
         function: String,
         error: LogicError,
     },
+    /// `ZN-L612 logic.input_budget`: the records a call on `model` reads take its batch past the
+    /// engine's input limit (`limit` bytes, [`zn_runtime::Limits::input_bytes`]), found while they
+    /// were read: at least `read` bytes. Counts only rows the caller may read.
+    Budget {
+        model: String,
+        limit: u64,
+        read: u64,
+    },
 }
 
 impl LogicFault {
@@ -48,11 +56,76 @@ impl fmt::Display for LogicFault {
                 function,
                 error,
             } => write!(f, "{module} {function}: {error}"),
+            Self::Budget { model, limit, read } => {
+                write!(f, "{model}: {}", over_input(*limit, *read))
+            }
         }
     }
 }
 
 impl std::error::Error for LogicFault {}
+
+// ── Over the input limit (RT-5) ──
+
+/// The engine's error for a batch past the input limit of `limit` bytes found holding at least
+/// `read` ([`LogicFault::Budget`], `ZN-L612`, no source position), for callers that report it like
+/// a call's own failure.
+#[must_use]
+pub fn over_input(limit: u64, read: u64) -> LogicError {
+    LogicError::new(
+        zn_runtime::LogicCode::InputBudget,
+        format!(
+            "the records read for the call hold at least {read} bytes, over the input limit of \
+             {limit} bytes; call it on fewer records"
+        ),
+    )
+}
+
+/// The engine's error for a batch whose rows got no answer memory while they were read (`error`, a
+/// `ZN-S335`), for callers that report it like a batch over the input limit (`ZN-L612`): a smaller
+/// batch needs less.
+#[must_use]
+pub fn over_memory(error: &DbError) -> LogicError {
+    LogicError::new(
+        zn_runtime::LogicCode::InputBudget,
+        format!(
+            "the records read for the call got no answer memory ({error}); call it on fewer \
+             records"
+        ),
+    )
+}
+
+/// `ZN-L613`: the logic input limit setting (`ZN_LOGIC_INPUT_BYTES`) is not a whole number of
+/// bytes from [`crate::runtime::InputBytes::MIN`] to [`crate::runtime::InputBytes::MAX`]; `given`
+/// is the value as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputBytesError {
+    pub given: String,
+}
+
+impl InputBytesError {
+    /// The stable code.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        "ZN-L613"
+    }
+}
+
+impl fmt::Display for InputBytesError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::runtime::InputBytes;
+        write!(
+            f,
+            "ZN-L613: the logic input limit must be a whole number of bytes from {} to {} (the \
+             memory limit of one runtime), not {:?}",
+            InputBytes::MIN,
+            InputBytes::MAX,
+            self.given
+        )
+    }
+}
+
+impl std::error::Error for InputBytesError {}
 
 #[cfg(test)]
 mod tests {
@@ -76,5 +149,23 @@ mod tests {
             error: LogicError::new(LogicCode::Error, "boom"),
         };
         assert_eq!(logic.to_string(), "sales f: ZN-L603 logic.error: boom");
+        let budget = LogicFault::Budget {
+            model: "a:b".into(),
+            limit: 10,
+            read: 11,
+        };
+        assert_eq!(
+            budget.to_string(),
+            "a:b: ZN-L612 logic.input_budget: the records read for the call hold at least 11 \
+             bytes, over the input limit of 10 bytes; call it on fewer records"
+        );
+        assert_eq!(over_input(1, 2).code, LogicCode::InputBudget);
+        let busy = DbError::AnswerMemory {
+            tenant_share: true,
+            waited_ms: 0,
+        };
+        let memory = over_memory(&busy);
+        assert_eq!(memory.code, LogicCode::InputBudget);
+        assert!(memory.message.contains("ZN-S335"), "{}", memory.message);
     }
 }

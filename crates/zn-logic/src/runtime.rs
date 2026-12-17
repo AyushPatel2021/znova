@@ -336,6 +336,74 @@ fn deadline_for(own: Duration) -> Instant {
         .unwrap_or(own)
 }
 
+// ── The input limit loads count against (RT-5) ──
+
+impl Runtime {
+    /// The largest input batch a call may carry ([`zn_runtime::Limits::input_bytes`]), which every
+    /// load of a batch counts against while it reads ([`crate::load::Loader::input_bytes`]); the
+    /// engine's default for a runtime without logic.
+    #[must_use]
+    pub fn input_bytes(&self) -> u64 {
+        let bytes = self.pool.as_ref().map_or_else(
+            || zn_runtime::Limits::default().input_bytes,
+            |p| p.config().limits.input_bytes,
+        );
+        u64::try_from(bytes).unwrap_or(u64::MAX)
+    }
+}
+
+/// The logic input limit as an operator setting (`ZN_LOGIC_INPUT_BYTES`, CLAUDE.md rule 18): the
+/// largest batch one call may carry ([`zn_runtime::Limits::input_bytes`]), which every load counts
+/// against while it reads (docs/decisions.md section 2.1 "Input budget").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputBytes(usize);
+
+impl InputBytes {
+    /// The environment variable.
+    pub const VAR: &'static str = "ZN_LOGIC_INPUT_BYTES";
+    /// 32 MiB, the engine's default.
+    pub const DEFAULT: Self = Self(32 << 20);
+    /// 64 KiB.
+    pub const MIN: usize = 64 << 10;
+    /// 64 MiB, the memory limit of one runtime, which the batch must fit in once it crosses.
+    pub const MAX: usize = 64 << 20;
+
+    /// `text` as a whole number of bytes from [`InputBytes::MIN`] to [`InputBytes::MAX`].
+    ///
+    /// # Errors
+    /// `ZN-L613` ([`crate::error::InputBytesError`]) for anything else.
+    pub fn parse(text: &str) -> Result<Self, crate::error::InputBytesError> {
+        match text.trim().parse::<usize>() {
+            Ok(n) if (Self::MIN..=Self::MAX).contains(&n) => Ok(Self(n)),
+            _ => Err(crate::error::InputBytesError {
+                given: text.to_owned(),
+            }),
+        }
+    }
+
+    /// [`InputBytes::VAR`] through `get`, [`InputBytes::DEFAULT`] when unset.
+    ///
+    /// # Errors
+    /// As [`InputBytes::parse`].
+    pub fn from_vars(
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, crate::error::InputBytesError> {
+        get(Self::VAR).map_or(Ok(Self::DEFAULT), |text| Self::parse(&text))
+    }
+
+    /// The bytes.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for InputBytes {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,5 +733,41 @@ mod tests {
             (0, 0, 1),
             "{stats:?}"
         );
+    }
+
+    #[test]
+    fn the_input_limit_setting_is_read_within_its_range() {
+        let get = |v: Option<&'static str>| move |_: &str| v.map(str::to_owned);
+        assert_eq!(InputBytes::from_vars(get(None)), Ok(InputBytes::DEFAULT));
+        assert_eq!(
+            InputBytes::DEFAULT.get(),
+            zn_runtime::Limits::default().input_bytes,
+            "the engine's default"
+        );
+        assert_eq!(
+            InputBytes::MAX,
+            zn_runtime::Limits::default().memory_bytes,
+            "one runtime's memory limit"
+        );
+        assert_eq!(InputBytes::default(), InputBytes::DEFAULT);
+        assert_eq!(
+            InputBytes::from_vars(get(Some("65536"))).map(InputBytes::get),
+            Ok(65_536)
+        );
+        assert_eq!(
+            InputBytes::from_vars(get(Some(" 67108864 "))).map(InputBytes::get),
+            Ok(64 << 20)
+        );
+        for bad in ["65535", "67108865", "", "x", "-1", "1e6"] {
+            let e = InputBytes::parse(bad).err();
+            assert_eq!(
+                e.as_ref().map(crate::error::InputBytesError::code),
+                Some("ZN-L613"),
+                "{bad:?}"
+            );
+            let text = e.map_or_else(String::new, |e| e.to_string());
+            assert!(text.starts_with("ZN-L613: the logic input limit"), "{text}");
+            assert!(text.contains("65536 to 67108864"), "{text}");
+        }
     }
 }

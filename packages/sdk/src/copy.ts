@@ -10,17 +10,30 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { CODES, DefinitionError } from "./errors.ts";
+import { COPY_BYTES, wholeSetting } from "./settings.ts";
 
 /** Folders that are never definitions: dependencies and build output. */
 export const SKIPPED = new Set(["node_modules", "dist", ".git"]);
-/** Definitions are text; anything near this size is a mistake or an attack. */
-export const COPY_LIMIT_BYTES = 32 * 1024 * 1024;
+/**
+ * Folders at the top of a module folder that are shipped records, not definitions: install reads them from
+ * the module folder itself (`zn-install` shipped data), the sandbox never loads them, so they are neither
+ * copied nor counted (data is never capped, rule 18).
+ */
+export const SHIPPED_DATA = new Set(["data", "demo"]);
 
-/** Copy `dir` into a new temporary folder and return it; the caller removes it with `removeCopy`. */
-export function copyDefinitions(dir: string): string {
+/** Whether `name`, found at `at` ("" is the top of the module folder), is left out of the copy and its hash. */
+export function leftOut(name: string, at: string): boolean {
+  return SKIPPED.has(name) || (at === "" && SHIPPED_DATA.has(name));
+}
+
+/**
+ * Copy `dir` into a new temporary folder and return it; the caller removes it with `removeCopy`. At most
+ * `limit` bytes (default `ZN_BUILD_COPY_BYTES`).
+ */
+export function copyDefinitions(dir: string, limit: number = wholeSetting(COPY_BYTES)): string {
   const copy = mkdtempSync(join(tmpdir(), "zn-build-"));
   try {
-    copyTree(dir, copy, "", { bytes: 0 });
+    copyTree(dir, copy, "", { bytes: 0, limit });
     return copy;
   } catch (error) {
     removeCopy(copy);
@@ -36,9 +49,9 @@ function unsafe(path: string, why: string): DefinitionError {
   return new DefinitionError(`${path} ${why}`, "keep only real files and folders inside the module folder", CODES.unsafeTree);
 }
 
-function copyTree(from: string, to: string, at: string, budget: { bytes: number }): void {
+function copyTree(from: string, to: string, at: string, budget: { bytes: number; limit: number }): void {
   for (const name of readdirSync(from).sort()) {
-    if (SKIPPED.has(name)) continue;
+    if (leftOut(name, at)) continue;
     const source = join(from, name);
     const shown = at === "" ? name : `${at}/${name}`;
     const stat = lstatSync(source);
@@ -54,7 +67,7 @@ function copyTree(from: string, to: string, at: string, budget: { bytes: number 
   }
 }
 
-function readRegular(path: string, shown: string, budget: { bytes: number }): Uint8Array {
+function readRegular(path: string, shown: string, budget: { bytes: number; limit: number }): Uint8Array {
   let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -66,7 +79,7 @@ function readRegular(path: string, shown: string, budget: { bytes: number }): Ui
     if (!stat.isFile()) throw unsafe(shown, "is not a regular file");
     if (stat.nlink > 1) throw unsafe(shown, `has ${stat.nlink} hard links`);
     budget.bytes += stat.size;
-    if (budget.bytes > COPY_LIMIT_BYTES) throw unsafe(shown, `takes the module folder over ${COPY_LIMIT_BYTES / 1024 / 1024} MB`);
+    if (budget.bytes > budget.limit) throw unsafe(shown, `takes the module folder over ${budget.limit} bytes (raise ZN_BUILD_COPY_BYTES)`);
     return readFileSync(fd);
   } finally {
     closeSync(fd);

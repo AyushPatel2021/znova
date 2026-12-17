@@ -96,6 +96,11 @@ pub(crate) fn fault(e: LogicFault) -> ApiError {
             }
         },
         LogicFault::Value { .. } => ApiError::internal(&e.to_string()),
+        // Over the logic input limit like `logic.memory` is over the memory limit: fewer records
+        // fit (only rows the caller may read were counted).
+        LogicFault::Budget { .. } => {
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code::LOGIC, e.to_string())
+        }
         LogicFault::Logic {
             module,
             function,
@@ -104,9 +109,13 @@ pub(crate) fn fault(e: LogicFault) -> ApiError {
             use zn_runtime::LogicCode as L;
             let status = match error.code {
                 L::Error => StatusCode::UNPROCESSABLE_ENTITY,
-                L::Timeout | L::Memory | L::Unavailable | L::Expired | L::TenantBusy | L::Late => {
-                    StatusCode::SERVICE_UNAVAILABLE
-                }
+                L::Timeout
+                | L::Memory
+                | L::Unavailable
+                | L::Expired
+                | L::TenantBusy
+                | L::Late
+                | L::InputBudget => StatusCode::SERVICE_UNAVAILABLE,
                 L::Contract | L::NotFound | L::Load | L::Input => {
                     tracing::error!(module, function, error = %error, "module logic failed");
                     StatusCode::INTERNAL_SERVER_ERROR
@@ -454,7 +463,7 @@ impl<'a> Writer<'a> {
         if deleted == 0 {
             // Changed between the check above and the delete (it waited for the other request): the
             // guard's answer when it is still in scope, like an update, never "not found". Defence in
-            // depth for actions: their batch load (`load_locked`) holds the records under `when`, so no
+            // depth for actions: their batch load (`Loader::locked`) holds the records under `when`, so no
             // other request can change one before this delete; their race is tested end to end in
             // tests/actions.rs (`a_deleting_action_whose_record_changed_is_a_conflict_not_missing`).
             return match self.refusal(model, scope, id).await? {
@@ -987,5 +996,37 @@ mod tests {
         let many: Vec<((), i64)> = (1..=100).map(|id| ((), id)).collect();
         let all = grouped(&many, |(), ()| true);
         assert_eq!((all.len(), all[0].1.len()), (1, 100));
+    }
+
+    #[test]
+    fn records_over_the_logic_input_limit_answer_like_logic_memory() {
+        use zn_runtime::{LogicCode, LogicError};
+        let budget = super::fault(zn_logic::LogicFault::Budget {
+            model: "contacts:contact".into(),
+            limit: 100,
+            read: 112,
+        });
+        let memory = super::fault(zn_logic::LogicFault::Logic {
+            module: "contacts".into(),
+            function: "f".into(),
+            error: LogicError::new(LogicCode::Memory, "x"),
+        });
+        let engine = super::fault(zn_logic::LogicFault::Logic {
+            module: "contacts".into(),
+            function: "f".into(),
+            error: LogicError::new(LogicCode::InputBudget, "x"),
+        });
+        for e in [&budget, &engine] {
+            assert_eq!((e.status, e.code), (memory.status, memory.code));
+        }
+        assert_eq!(budget.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            budget.message.starts_with(
+                "contacts:contact: ZN-L612 logic.input_budget: the records read for the call \
+                 hold at least 112 bytes, over the input limit of 100 bytes"
+            ),
+            "{}",
+            budget.message
+        );
     }
 }

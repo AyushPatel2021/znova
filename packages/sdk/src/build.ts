@@ -31,7 +31,7 @@ import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
 import { glue, visibleFields } from "./glue.ts";
 import { removeCopy } from "./copy.ts";
 import { buildLimits, bundleOf, type ReportBounds, type Reported, reportsOf, type SandboxResult } from "./sandbox.ts";
-import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, SANDBOXES, wholeSetting } from "./settings.ts";
+import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "./settings.ts";
 import type { DefinitionLimits } from "./snapshot.ts";
 import { cacheUsable, ownHash, pruneStamps, readStamp, removeStamp, type Stamp, STAMP_FORMAT, sha256Hex, toolsHash, treeHash, writeStamp } from "./stamp.ts";
 import { checkManifest, currentOf, functionReferences, type LogicResult, numberTemplate, readLogic, readTemplate, type Template } from "./template.ts";
@@ -61,6 +61,12 @@ export interface BuildOptions {
   /** The parser batches; default `ZN_BUILD_CHECK_BATCH_BYTES` and `ZN_BUILD_CHECK_BATCH_FOLDERS`. */
   readonly checkBatchBytes?: number;
   readonly checkBatchFolders?: number;
+  /** Bytes of definitions one module folder may hold; default `ZN_BUILD_COPY_BYTES` (`data/` and `demo/` do not count). */
+  readonly copyBytes?: number;
+  /** One sandbox's time (ms), heap (MiB) and result (bytes); default `ZN_BUILD_SANDBOX_MS`, `_SANDBOX_HEAP_MB`, `_RESULT_BYTES`. */
+  readonly sandboxMs?: number;
+  readonly sandboxHeapMb?: number;
+  readonly resultBytes?: number;
   /** Called with each problem of the cache (ZN-M123, a warning): the build goes on and builds the module. */
   readonly onWarning?: (warning: BuildWarning) => void;
 }
@@ -392,6 +398,10 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
     sandboxes: wholeSetting(SANDBOXES, options.sandboxes),
     batchBytes: wholeSetting(CHECK_BATCH_BYTES, options.checkBatchBytes),
     batchFolders: wholeSetting(CHECK_BATCH_FOLDERS, options.checkBatchFolders),
+    copyBytes: wholeSetting(COPY_BYTES, options.copyBytes),
+    sandboxMs: wholeSetting(SANDBOX_MS, options.sandboxMs),
+    sandboxHeapMb: wholeSetting(SANDBOX_HEAP_MB, options.sandboxHeapMb),
+    resultBytes: wholeSetting(RESULT_BYTES, options.resultBytes),
   };
   // One warning per build: a cache that cannot be used fails the same way for every module.
   let warned = false;
@@ -405,7 +415,7 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
   const tools = cache === undefined || decided ? undefined : toolsHash(limits, options.parser);
   const modulePathOf = (dir: string): readonly string[] => options.modulePath ?? defaultModulePath(dir);
   const stamps = dirs.map((dir) => (cache === undefined || tools === undefined ? undefined : readStamp(cache, dir, warn)));
-  const candidates = dirs.map((dir, i) => (tools === undefined || options.rebuild === true ? undefined : candidateOf(dir, stamps[i], tools)));
+  const candidates = dirs.map((dir, i) => (tools === undefined || options.rebuild === true ? undefined : candidateOf(dir, stamps[i], tools, bounds.copyBytes)));
   // Which folders can be reused, guessed from the names their stamps give (a folder whose sources
   // changed most likely keeps its module's name), so that, as a rule, one evaluation covers every
   // folder that needs one; confirmed below with the names the evaluations report.
@@ -442,7 +452,7 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
       const reported = reports.get(i);
       const template = templates.get(i);
       if (reported === undefined || template === undefined) throw new DefinitionError(`evaluating ${dir} reported nothing`, undefined, CODES.evaluation);
-      const tree = tools === undefined ? undefined : treeHash(reported.copy);
+      const tree = tools === undefined ? undefined : treeHash(reported.copy, bounds.copyBytes);
       return { kind: "built", dir, modulePath, name: template.name, depends: template.depends, reported, template, own: tools === undefined || tree === undefined ? undefined : ownHash(tools, tree) };
     });
     const results: BuildResult[] = [];
@@ -553,9 +563,9 @@ type Node = Built | Reused;
  * `dir` as a {@link Candidate}: its stamp's tools and folder hash are those of now, and `dist/manifest.json`,
  * `dist/logic.js` (or its absence) and `schema.lock.json` hash as that build wrote them; else `undefined`.
  */
-function candidateOf(dir: string, stamp: Stamp | undefined, tools: string): Candidate | undefined {
+function candidateOf(dir: string, stamp: Stamp | undefined, tools: string, copyBytes: number | undefined): Candidate | undefined {
   if (stamp === undefined) return undefined;
-  const tree = treeHash(dir);
+  const tree = treeHash(dir, copyBytes);
   if (tree === undefined || ownHash(tools, tree) !== stamp.own) return undefined;
   try {
     const manifest = readFileSync(join(dir, "dist", "manifest.json"));

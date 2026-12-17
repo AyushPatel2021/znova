@@ -79,8 +79,11 @@ sees only PATH, HOME, NVM_DIR, ZN_NODE, ZN_LOG, ZN_MODULE_PATH, TMPDIR, XDG_CACH
 limits on each definition, ZN_BUILD_DEFINITION_DEPTH (default 64 levels, at most 1000) and
 ZN_BUILD_DEFINITION_NODES (default 100000 values), and its own settings: ZN_BUILD_SANDBOXES
 (sandboxes at once, default the processors, at most 4; 1 to 64), ZN_BUILD_CHECK_BATCH_FOLDERS
-(default 16, 1 to 64), ZN_BUILD_CHECK_BATCH_BYTES (default 33554432, 1 to 268435456) and
-ZN_BUILD_CACHE (a value out of range is ZN-M122). Exits with zn-build's status.
+(default 16, 1 to 64), ZN_BUILD_CHECK_BATCH_BYTES (default 33554432, 1 to 268435456),
+ZN_BUILD_COPY_BYTES (definitions per module folder, default 33554432, 1 to 1073741824; data/ and
+demo/ are not copied or counted), ZN_BUILD_SANDBOX_MS (default 60000, 1000 to 3600000),
+ZN_BUILD_SANDBOX_HEAP_MB (default 256, 64 to 4096), ZN_BUILD_RESULT_BYTES (default 16777216,
+1048576 to 268435456) and ZN_BUILD_CACHE (a value out of range is ZN-M122). Exits with zn-build's status.
 
 zn-build's output passes through: its warnings (ZN-M111, a get compute that is only decimal
 arithmetic and could be a formula that runs in SQL) on stderr; they change neither the manifest

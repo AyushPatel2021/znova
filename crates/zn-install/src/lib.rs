@@ -134,6 +134,11 @@ pub struct Options {
     /// enable.
     #[cfg(feature = "test-clock")]
     pub page_clock: PageClock,
+    /// The logic input limit of the data steps' engine pool (`zn_runtime::Limits::input_bytes`)
+    /// instead of the server's default, so the tests reach it with a few rows: a test switch, only
+    /// in builds with the feature `test-clock`, like `page_clock`.
+    #[cfg(feature = "test-clock")]
+    pub page_input_bytes: Option<std::num::NonZeroUsize>,
 }
 
 impl Default for Options {
@@ -155,6 +160,8 @@ impl Default for Options {
             writers_lock: zn_sql::db::WRITE_LOCK,
             #[cfg(feature = "test-clock")]
             page_clock: PageClock::Wall,
+            #[cfg(feature = "test-clock")]
+            page_input_bytes: None,
         }
     }
 }
@@ -325,7 +332,11 @@ impl Executor {
         } else {
             let plan = Plan::new(&registry);
             let compute = options.compute.get();
-            let runtime = Arc::new(runtime(&registry, input.bundles, compute).await?);
+            #[cfg(feature = "test-clock")]
+            let pool = (compute, options.page_input_bytes);
+            #[cfg(not(feature = "test-clock"))]
+            let pool = (compute, None);
+            let runtime = Arc::new(runtime(&registry, input.bundles, pool).await?);
             let context = tenant::Context {
                 db: &self.db,
                 registry: &registry,
@@ -596,17 +607,19 @@ struct Moved {
 async fn runtime(
     registry: &Registry,
     bundles: &HashMap<String, String>,
-    compute: std::time::Duration,
+    (compute, input_bytes): (std::time::Duration, Option<std::num::NonZeroUsize>),
 ) -> Result<Runtime, InstallError> {
     if bundles.is_empty() {
         return Ok(Runtime::empty());
     }
     let (registry, bundles) = (registry.clone(), bundles.clone());
-    let built = tokio::task::spawn_blocking(move || {
-        Runtime::new(install_pool(compute), &registry, &bundles)
-    })
-    .await
-    .map_err(|e| InstallError::Record(format!("compiling the logic bundles: {e}")))?;
+    let mut pool = install_pool(compute);
+    if let Some(bytes) = input_bytes {
+        pool.limits.input_bytes = bytes.get();
+    }
+    let built = tokio::task::spawn_blocking(move || Runtime::new(pool, &registry, &bundles))
+        .await
+        .map_err(|e| InstallError::Record(format!("compiling the logic bundles: {e}")))?;
     Ok(built?)
 }
 

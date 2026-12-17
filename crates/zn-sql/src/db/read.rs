@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use futures_core::Stream;
 use tokio_postgres::{Row as PgRow, RowStream};
+use zn_fair::Busy;
 
 use super::memory::{Held, charge, memory_busy};
 use super::{Row, chain, decode_row};
@@ -315,6 +316,8 @@ pub(crate) struct Sink<T> {
     /// The most one tenant may hold: a buffered first row is charged at most this.
     tenant_bytes: u64,
     charged: u64,
+    /// The bound that refused a grow after the first row, which ended the page there.
+    refused: Option<Busy>,
 }
 
 impl<T: Take> Sink<T> {
@@ -325,6 +328,7 @@ impl<T: Take> Sink<T> {
             wait,
             tenant_bytes,
             charged: 0,
+            refused: None,
         }
     }
 
@@ -378,7 +382,10 @@ impl<T: Take> Sink<T> {
                 }
                 match held.cover(target, self.wait).await {
                     Ok(()) => self.charged = self.charged.max(target),
-                    Err(_) if !first => return Ok(Ok(true)),
+                    Err(busy) if !first => {
+                        self.refused = Some(busy);
+                        return Ok(Ok(true));
+                    }
                     Err(busy) => return Err(memory_busy(busy, self.wait)),
                 }
             }
@@ -415,7 +422,10 @@ impl<T: Take> Sink<T> {
                 self.charged = self.charged.max(target);
                 Ok(true)
             }
-            Err(_) if !first => Ok(false),
+            Err(busy) if !first => {
+                self.refused = Some(busy);
+                Ok(false)
+            }
             Err(busy) => Err(memory_busy(busy, self.wait)),
         }
     }
@@ -423,6 +433,29 @@ impl<T: Take> Sink<T> {
     /// The rows and the memory they hold.
     pub(crate) fn finish(self) -> (T, Memory) {
         (self.rows, Memory(self.held.map(Arc::new)))
+    }
+
+    // ── Reads of one budget over several statements (`super::bounded`) ──
+
+    /// Like [`Sink::new`], for a statement after others of the same budget: `held` already
+    /// covers `charged` bytes, which this statement's rows add to.
+    pub(crate) fn resume(
+        rows: T,
+        held: Option<Held>,
+        wait: Duration,
+        tenant_bytes: u64,
+        charged: u64,
+    ) -> Self {
+        Self {
+            charged,
+            ..Self::new(rows, held, wait, tenant_bytes)
+        }
+    }
+
+    /// The rows, the memory held, the bytes charged to it, and the bound that refused a grow (the
+    /// page then ended early for want of memory, not for its budget).
+    pub(crate) fn into_parts(self) -> (T, Option<Held>, u64, Option<Busy>) {
+        (self.rows, self.held, self.charged, self.refused)
     }
 }
 
@@ -478,11 +511,7 @@ impl Take for Flat {
     }
 
     fn spread(&mut self, r: &PgRow) -> Result<u64, DbError> {
-        let mut n = 0u64;
-        for (i, column) in r.columns().iter().enumerate() {
-            n = n.saturating_add(size::spread(column.type_(), raw(r, i)?.0));
-        }
-        Ok(n)
+        row_spread(r)
     }
 
     fn take(&mut self, r: &PgRow, spread: u64) -> Result<Option<Kept>, DbError> {
@@ -1027,6 +1056,18 @@ fn own_bytes(mut deferred: Vec<Deferred>, wire: &[u64]) -> Vec<Deferred> {
         d.bytes = wire.get(d.column).copied().unwrap_or(d.bytes);
     }
     deferred
+}
+
+/// What decoding the flat row `r` takes beyond its wire bytes ([`size::spread`] of each value).
+///
+/// # Errors
+/// `ZN-S322` for a value that does not read.
+pub(crate) fn row_spread(r: &PgRow) -> Result<u64, DbError> {
+    let mut n = 0u64;
+    for (i, column) in r.columns().iter().enumerate() {
+        n = n.saturating_add(size::spread(column.type_(), raw(r, i)?.0));
+    }
+    Ok(n)
 }
 
 #[cfg(test)]

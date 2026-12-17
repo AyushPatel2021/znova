@@ -329,7 +329,14 @@ pnpm build:modules [--frozen]                    rebuild every module in modules
                                                  (processors, at most 4; 1..64),
                                                  ZN_BUILD_CHECK_BATCH_FOLDERS 16 (1..64),
                                                  ZN_BUILD_CHECK_BATCH_BYTES 33554432
-                                                 (1..268435456), ZN_BUILD_CACHE
+                                                 (1..268435456),
+                                                 ZN_BUILD_COPY_BYTES 33554432
+                                                 (definitions per module folder, 1..1073741824;
+                                                 data/ and demo/ are not copied or counted),
+                                                 ZN_BUILD_SANDBOX_MS 60000 (1000..3600000),
+                                                 ZN_BUILD_SANDBOX_HEAP_MB 256 (64..4096),
+                                                 ZN_BUILD_RESULT_BYTES 16777216
+                                                 (1048576..268435456), ZN_BUILD_CACHE
                                                  ($XDG_CACHE_HOME/znova/zn-build, else
                                                  ~/.cache/znova/zn-build; off, or an
                                                  absolute path; ZN-M122; CI: off);
@@ -458,7 +465,11 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_LOGIC_DEADLINE_MS 10000,
                                                  ZN_LOGIC_LOAD_BACKOFF_MS 30000
                                                  (1..3600000; the cap of a failed
-                                                 load's window, 1 s doubling);
+                                                 load's window, 1 s doubling),
+                                                 ZN_LOGIC_INPUT_BYTES 33554432
+                                                 (65536..67108864, ZN-L613; the
+                                                 largest batch a call carries,
+                                                 counted while read, then ZN-L612);
                                                  kept runtimes, decisions 2.1 "Runtime
                                                  cache by memory": ZN_LOGIC_MEMORY 4 GiB
                                                  (64 MiB..1 TiB, measured bytes of every

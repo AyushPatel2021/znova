@@ -576,3 +576,64 @@ fn a_scripted_clock_gives_its_holds_in_turn_then_the_last() {
     assert_eq!(crate::PageClock::default(), crate::PageClock::Wall);
     assert_eq!(crate::Options::default().page_clock, crate::PageClock::Wall);
 }
+
+#[test]
+fn a_batch_over_the_input_limit_or_its_answer_memory_halves_like_a_compute_past_a_limit() {
+    let registry = examples();
+    let model = registry
+        .models()
+        .first()
+        .unwrap_or_else(|| panic!("the examples have models"));
+    let group = Group {
+        module: "m".into(),
+        function: "f".into(),
+        fields: vec![],
+        depends: vec![],
+    };
+    let page = Page {
+        ids: vec![4, 9, 12],
+        current: vec![vec![], vec![], vec![]],
+    };
+    let rows = NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN);
+    let budget = || zn_logic::LogicFault::Budget {
+        model: "x:y".into(),
+        limit: 10,
+        read: 12,
+    };
+    let memory = || zn_logic::LogicFault::Db {
+        step: "reading x:y".into(),
+        error: zn_sql::DbError::AnswerMemory {
+            tenant_share: true,
+            waited_ms: 0,
+        },
+    };
+    for fault in [budget(), memory()] {
+        match over_input(fault, &group, model, &page, rows) {
+            InstallError::PageLimit(p) => {
+                assert_eq!((p.module.as_str(), p.function.as_str()), ("m", "f"));
+                assert_eq!((p.rows, p.first, p.last), (3, 4, 12));
+                assert_eq!(p.error.code, LogicCode::InputBudget);
+            }
+            other => panic!("{other}"),
+        }
+    }
+    let held = over_input(memory(), &group, model, &one_row(), rows);
+    assert!(crate::hold::holds(&held), "one row holds its tenant");
+    assert!(
+        held.to_string().contains(
+            " row 7: the call reads a batch over the logic input limit or its answer memory even \
+             on a page of one row (ZN-L612 logic.input_budget: the records read for the call got \
+             no answer memory (ZN-S335"
+        ),
+        "{held}"
+    );
+    let other = zn_logic::LogicFault::Db {
+        step: "reading x:y".into(),
+        error: zn_sql::DbError::Decode("odd".into()),
+    };
+    assert_eq!(
+        over_input(other, &group, model, &page, rows).code(),
+        "ZN-M080",
+        "any other database error stops the run as before"
+    );
+}
