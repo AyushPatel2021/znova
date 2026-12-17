@@ -323,3 +323,30 @@ fn printable_escapes_only_hidden_characters() {
         "a\\u{a}b\\u{202e}c\\u{2028}d\\u{feff}"
     );
 }
+
+#[test]
+fn a_released_hold_prints_its_message_escaped() {
+    let released = zn_install::Released {
+        hold: zn_install::Hold {
+            tenant: TenantId(4),
+            code: "ZN-L601".to_owned(),
+            message: "logic of sales failed\nreleased by nobody \u{202e}kcatta".to_owned(),
+        },
+        held_at: "2026-12-17 10:00:00+00".to_owned(),
+        released_at: "2026-12-17 11:00:00+00".to_owned(),
+        released_as: "zn_app".to_owned(),
+        record: 9,
+    };
+    let mut out = Vec::new();
+    assert!(super::release::write_released(&mut out, "a.test", &released).is_ok());
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.contains("it was held since 2026-12-17 10:00:00+00: logic of sales failed\\u{a}released by nobody \\u{202e}kcatta\n"),
+        "{text}"
+    );
+    assert_eq!(
+        text.lines().count(),
+        3,
+        "the message stays on its line: {text}"
+    );
+}

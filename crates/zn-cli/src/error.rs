@@ -52,7 +52,7 @@ pub enum CliError {
     /// The tenant is not admitted on any channel, with the server's own code (`ZN-H426`, held).
     Refused(Refused),
     /// `ZN-C711`: a text `zn` writes into an audit record (the operator `$USER`, a release reason)
-    /// holds a control character.
+    /// holds a control or invisible character.
     Control(String),
 }
 
