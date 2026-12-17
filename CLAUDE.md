@@ -196,8 +196,9 @@ Enforced now:
 - `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
   SHAs, image digests in compose files and workflows with one digest per image, no npx; CI-7: pnpm itself
   installed in workflows only by `npm ci --prefix tools/pnpm`, whose `package-lock.json` must resolve the
-  version and sha512 of `packageManager` with every entry from registry.npmjs.org, never `npm install pnpm`;
-  every apt package a workflow installs pinned as `name=version`), and docs sync
+  version and sha512 of `packageManager` with every entry from registry.npmjs.org, never by name, corepack,
+  yarn, the install script or `pnpm/action-setup`; every apt package a workflow installs pinned as
+  `name=version` with a literal version, no `dpkg -i`, npm and apt commands on one line), and docs sync
   (error codes registered, dependencies registered, crates and packages in `docs/structure.md`,
   `docs/status.md` touched when files are added or removed: per commit with `--staged`, and in CI over the
   pull request's commits with `--base origin/<base>`), and workflow safety for a public repository

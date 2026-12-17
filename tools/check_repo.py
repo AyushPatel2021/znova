@@ -1346,6 +1346,8 @@ def check_workflows(files: list[str], cwd: Path) -> list[str]:
             runs_on = re.match(r"^\s*runs-on:\s*(.*)$", code)
             if runs_on and not re.fullmatch(r"(ubuntu|windows|macos)-[\w.-]+", runs_on[1].strip()):
                 errors.append(f"{f}:{n}: runs-on must name a GitHub-hosted runner literally")
+            if re.match(r"^\s*(-\s+)?uses:\s*pnpm/action-setup\b", code):
+                errors.append(f"{f}:{n}: pnpm/action-setup installs pnpm unpinned; use `npm ci --prefix tools/pnpm`")
             for secret in re.findall(r"secrets\.(\w+)", code):
                 if secret != "GITHUB_TOKEN":
                     errors.append(f"{f}:{n}: secret {secret} used; workflows here take no secrets")
@@ -1368,7 +1370,8 @@ def self_test_workflows() -> None:
         "      contents: read\n    steps:\n      - run: |\n          echo \"$BASE\"\n        env:\n"
         "          BASE: ${{ github.base_ref }}\n      - if: github.event_name == 'push'\n        run: true\n"
         "      - run: npm ci --prefix tools/pnpm --ignore-scripts\n"
-        "      - run: sudo apt-get update -q && sudo apt-get install -y \"valgrind=$V\" jq=1.7 | tee log\n"
+        "      - run: sudo apt-get update -q && sudo apt-get install -y \"valgrind=1:3.22.0-0ubuntu3\" jq=1.7 | tee log\n"
+        "      - run: sudo apt-get -y -q install jq=1.7.1-3build1 && npm test\n"
         "      # pull_request_target in a comment is fine\n"
     )
     bad = (
@@ -1380,6 +1383,14 @@ def self_test_workflows() -> None:
         "on:\n  workflow_run:\n"
         "      - run: npm install -g --ignore-scripts pnpm@12.20.0\n"
         "      - run: |\n          sudo apt-get install -y -q valgrind \"jq=1.7\" && echo ok\n"
+        "          sudo apt-get -y install curl=8.5 \"jq=$JQ\" lz4=1.9.*\n"
+        "          npm i -g pnpm\n"
+        "          corepack enable pnpm\n"
+        "          sudo dpkg -i x.deb\n"
+        "          sudo apt-get install -y \\\n"
+        "            zstd\n"
+        "          npm exec --yes \\\n"
+        "      - uses: pnpm/action-setup@" + "b" * 40 + "\n"
     )
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1402,6 +1413,14 @@ def self_test_workflows() -> None:
             "bad.yml:18: pull_request_target and workflow_run",
             "bad.yml:19: pnpm installed by name",
             "bad.yml:21: apt package valgrind without an exact version",
+            "bad.yml:22: apt package jq=$JQ without",
+            "bad.yml:22: apt package lz4=1.9.* without",
+            "bad.yml:23: pnpm installed by name",
+            "bad.yml:24: tool installed outside a pinned route (corepack)",
+            "bad.yml:25: tool installed outside a pinned route (dpkg -i)",
+            "bad.yml:26: an npm or apt command continued",
+            "bad.yml:28: an npm or apt command continued",
+            "bad.yml:29: pnpm/action-setup installs pnpm unpinned",
         ]
         joined = "\n".join(found)
         for w in want:
@@ -1413,21 +1432,31 @@ def self_test_workflows() -> None:
 # ── Pinned tools in CI | CI-7 ──
 
 PNPM_SPEC = re.compile(r"pnpm@(\d+\.\d+\.\d+)\+sha512\.([0-9a-f]{128})")
-APT_INSTALL = re.compile(r"\bapt(?:-get)?\s+install\b([^;&|]*)")
+APT_INSTALL = re.compile(r"\b(?:apt|apt-get|aptitude)\b[^;&|]*?\binstall\b([^;&|]*)")
+APT_PIN = re.compile(r"[a-z0-9][a-z0-9+.:-]*=[0-9][0-9A-Za-z.+:~-]*")
+PNPM_ROUTE = re.compile(r"\bcorepack\b|get\.pnpm\.io|\byarn\b.*\bpnpm\b|\bdpkg\s+(-i|--install)\b")
 
 
 def install_pins(code: str) -> list[str]:
-    """Tools a workflow installs are pinned: pnpm only through `npm ci` of tools/pnpm (its lockfile pins
-    every tarball, the platform binary included), never `npm install pnpm` by name; every apt package
-    with an exact `name=version`. `code` is one line of a run script."""
+    """Tools a workflow installs are pinned: pnpm only through `npm ci --prefix tools/pnpm` (its lockfile
+    pins every tarball, the platform binary included), never by name, corepack, yarn or the install script;
+    every apt package as `name=version` with a literal version (no variable, no wildcard); no `dpkg -i`; an
+    npm or apt command on one line (a `\\` continuation could hide either). `code` is one line of a run
+    script. Out of scope: a download piped to a shell, and a command built at run time."""
     errors = []
-    if re.search(r"\bnpm\s+(i|install|add)\b.*\bpnpm\b", code):
+    if re.search(r"\bnpm\b.*\bpnpm\b", code) and not re.search(r"\bnpm\s+ci\s+--prefix\s+tools/pnpm\b", code):
         errors.append("pnpm installed by name; use `npm ci --prefix tools/pnpm` (lockfile pins every tarball)")
+    route = PNPM_ROUTE.search(code)
+    if route:
+        errors.append(f"tool installed outside a pinned route ({route[0].strip()}); use `npm ci --prefix tools/pnpm` "
+                      "or apt name=version")
+    if re.search(r"\b(npm|apt|apt-get|aptitude)\b", code) and code.rstrip().endswith("\\"):
+        errors.append("an npm or apt command continued on the next line; keep it on one line so it is checked")
     for args in APT_INSTALL.findall(code):
         for word in args.split():
             word = word.strip("\"'")
-            if word and not word.startswith("-") and "=" not in word:
-                errors.append(f"apt package {word} without an exact version (name=version)")
+            if word and word != "\\" and not word.startswith("-") and not APT_PIN.fullmatch(word):
+                errors.append(f"apt package {word} without an exact version (name=version, a literal version)")
     return errors
 
 
@@ -1457,6 +1486,8 @@ def check_pnpm_pin(cwd: Path) -> list[str]:
         errors.append(f"tools/pnpm/package-lock.json must resolve pnpm {version} to packageManager's sha512 "
                       "(run npm install --package-lock-only in tools/pnpm)")
     for name, item in packages.items():
+        if name.startswith("node_modules/@pnpm/exe.") and item.get("version") != version:
+            errors.append(f"tools/pnpm/package-lock.json: {name} must be at {version} like pnpm itself")
         if name and (not str(item.get("resolved", "")).startswith("https://registry.npmjs.org/")
                      or not str(item.get("integrity", "")).startswith("sha512-")):
             errors.append(f"tools/pnpm/package-lock.json: {name} must come from registry.npmjs.org with a sha512")
@@ -1470,7 +1501,8 @@ def self_test_pnpm_pin() -> None:
     digest = "ab" * 64
     integrity = "sha512-" + base64.b64encode(bytes.fromhex(digest)).decode()
 
-    def tree(spec: str, dep: str, lock_version: str, lock_integrity: str, host: str) -> list[str]:
+    def tree(spec: str, dep: str, lock_version: str, lock_integrity: str, host: str,
+             exe_version: str = "1.2.3") -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "tools/pnpm").mkdir(parents=True)
@@ -1478,8 +1510,9 @@ def self_test_pnpm_pin() -> None:
             (root / "tools/pnpm/package.json").write_text(json.dumps({"dependencies": {"pnpm": dep}}))
             entry = {"version": lock_version, "resolved": f"https://{host}/pnpm/-/pnpm-{lock_version}.tgz",
                      "integrity": lock_integrity}
+            exe = {"version": exe_version, "resolved": "https://registry.npmjs.org/x.tgz", "integrity": integrity}
             (root / "tools/pnpm/package-lock.json").write_text(
-                json.dumps({"packages": {"": {}, "node_modules/pnpm": entry}}))
+                json.dumps({"packages": {"": {}, "node_modules/pnpm": entry, "node_modules/@pnpm/exe.linux-x64": exe}}))
             git("init", "-q", cwd=root)
             git("add", ".", cwd=root)
             return check_pnpm_pin(root)
@@ -1495,6 +1528,7 @@ def self_test_pnpm_pin() -> None:
         ((good, "1.2.3", "1.2.3", "sha1-AAAA", "registry.npmjs.org"),
          ["must resolve pnpm 1.2.3", "must come from registry.npmjs.org with a sha512"]),
         ((good, "1.2.3", "1.2.3", integrity, "mirror.example"), ["must come from registry.npmjs.org"]),
+        ((good, "1.2.3", "1.2.3", integrity, "registry.npmjs.org", "1.2.4"), ["exe.linux-x64 must be at 1.2.3"]),
     ]
     for args, want in cases:
         found = tree(*args)

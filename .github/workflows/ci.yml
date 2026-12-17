@@ -355,8 +355,6 @@ jobs:
         # CI-7: the exact version, since the instruction counts of the bench gate depend on it. This is the
         # version in noble's release pocket, which never changes for the life of ubuntu-24.04; moving to
         # another runner image or valgrind is a deliberate change that re-measures tools/bench-baselines.json.
-        env:
-          VALGRIND: 1:3.22.0-0ubuntu3
         # Valgrind comes from Ubuntu's own archive, so the update reads only Ubuntu's sources: the hosted
         # image also lists a third-party apt source whose index stopped verifying, and one failing source
         # fails the whole update. A list file naming that host is removed whole (any other host in it
@@ -367,7 +365,7 @@ jobs:
           stale=$(grep -l -r --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d || true)
           if [ -n "$stale" ]; then echo "dropping: $stale"; echo "$stale" | xargs sudo rm -f; fi
           if [ -f /etc/apt/sources.list ]; then sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list; fi
-          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends "valgrind=$VALGRIND"
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends valgrind=1:3.22.0-0ubuntu3
       - run: python3 tools/bench.py --self-test
       - run: cargo fetch --locked
       - run: python3 tools/bench.py check
