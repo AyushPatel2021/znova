@@ -205,14 +205,16 @@ Order of work:
    in run time, not only in queue places.
 7. **SQL-5** (pull request #25, branch `feat/index-every-path`): every declared filter, sort, rule and login
    path (`zn_engine::paths`) is covered by an index; the planner creates `(tenant_id, column, id)`
-   (`__px`, `CONCURRENTLY`) for one nothing else covers, `(tenant_id, column DESC NULLS LAST, id)`
-   (`__desc__px`) for a descending default order, recorded in the install state so older databases get
+   (`__px`, `CONCURRENTLY`) for a filter nothing else covers and one index per default order with every
+   term in its direction then `id` (`(tenant_id, ordered_at DESC NULLS LAST, number, id)`,
+   `__ordered_at__desc__number__px`; approved by the owner 2026-12-17), recorded in the install state so older databases get
    them on their next run (an unchanged target too), dropped first in expand when a field loses its
    bound, and `zn check` warns where it cannot (`ZN-E330` unbounded text, `ZN-E331` substring match;
    decisions 5 "Indexes for declared paths"). Review items of #25 done (desc, early drop, unchanged
-   target, live EXPLAIN, populated and interrupted builds). Next after it: framework lengths for email,
-   phone and url so they can be indexed; multi-term indexes and the nullable split scan with
-   `order-index`.
+   target, live EXPLAIN, populated and interrupted builds); `zn-sql/tests/plans.rs` proves a many-term
+   order with a nullable first term reads its index with no sort, first page and deep in the null group.
+   Next after it: framework lengths for email, phone and url so they can be indexed; the nullable split
+   scan and extended statistics with `order-index`.
 8. **SDK, first group, beside the Rust work** (SDK-1, SDK-2, with T2): build many modules in one process (one
    probe, one parser) and in dependency order, so a module never reads a stale manifest of its dependency.
    **SDK-2 merged** (#9): `zn-build` takes many folders, evaluates them all,
@@ -701,8 +703,9 @@ disagrees with the order above, the order above wins.
       endpoint and tenant.
     - Raise the `ZN_ANSWER_CELLS` ceiling (2,500,000): answers stream since C5b; it waits for the decoded size per value to be measured.
     - A nullable leading sort key gets no keyset range (its nulls sort last, outside any `>=`), so a
-      deep page on it filters in index order: a split scan (the values, then the nulls) with
-      `order-index`.
+      deep page on it among the values filters in index order from the first row (inside the null
+      group its order's index starts at the nulls, SQL-5): a split scan (the values, then the nulls)
+      with `order-index`.
 
 12. Open work (2026-12-08): PR #49 (`feat/cross-tenant`, X1: the reviewed cross-tenant functions and the
     `zn_across` role, decisions 7.1, rule 8), review fixes compiled, waiting for re-review; `feat/jobs-fair` (F1, job fairness on

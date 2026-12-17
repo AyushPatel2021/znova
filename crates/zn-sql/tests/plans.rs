@@ -523,22 +523,6 @@ async fn a_many_term_order_index_serves_a_nullable_first_term_without_a_sort() -
         limit: Some(7),
         offset,
     };
-    let rows = |st: Statement| {
-        let c = &c;
-        async move {
-            query(c, &st.sql, &texts(&st)?)
-                .await?
-                .iter()
-                .map(|r| {
-                    Ok((
-                        r.try_get::<_, Option<i32>>(0)?.map(i64::from),
-                        i64::from(r.try_get::<_, i32>(1)?),
-                        r.try_get::<_, i64>(2)?,
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()
-        }
-    };
     let served = |plan: &str| {
         assert!(
             plan.contains("Index Scan using px_row__m__desc__n__px on px_row")
@@ -556,22 +540,22 @@ async fn a_many_term_order_index_serves_a_nullable_first_term_without_a_sort() -
     // The first page: the highest `m`, read straight off the index.
     let first = select(Cond::True, None);
     served(&px_plan(&c, &first).await?);
-    let top = rows(scoped_select(&first)?).await?;
+    let top = px_triples(&c, &first).await?;
     assert_eq!(top.len(), 7);
     assert!(top.iter().all(|r| r.0.is_some()), "values first: {top:?}");
 
     // A deep page inside the null group: the cursor is the 49,000th row, a null `m`.
-    let anchor = rows(scoped_select(&select(Cond::True, Some(48_999)))?).await?;
+    let anchor = px_triples(&c, &select(Cond::True, Some(48_999))).await?;
     let Some(&(m, n, id)) = anchor.first() else {
         return Err("no anchor row".into());
     };
     assert_eq!(m, None, "the cursor is inside the null group");
     let after = [None, Some(Value::Int(n)), Some(Value::Int(id))];
     let page = select(zn_sql::keyset(&order, &after, &[true, false, false]), None);
-    let want = rows(scoped_select(&select(Cond::True, Some(49_000)))?).await?;
+    let want = px_triples(&c, &select(Cond::True, Some(49_000))).await?;
     assert_eq!(want.len(), 7);
     assert_eq!(
-        rows(scoped_select(&page)?).await?,
+        px_triples(&c, &page).await?,
         want,
         "the seven rows after the cursor"
     );
@@ -588,4 +572,20 @@ async fn a_many_term_order_index_serves_a_nullable_first_term_without_a_sort() -
         "the later terms filter inside it:\n{plan}"
     );
     Ok(())
+}
+
+/// The `(m, n, id)` triples `select` returns as `zn_app`.
+async fn px_triples(c: &Client, select: &Select) -> Result<Vec<(Option<i64>, i64, i64)>> {
+    let st = scoped_select(select)?;
+    query(c, &st.sql, &texts(&st)?)
+        .await?
+        .iter()
+        .map(|r| {
+            Ok((
+                r.try_get::<_, Option<i32>>(0)?.map(i64::from),
+                i64::from(r.try_get::<_, i32>(1)?),
+                r.try_get::<_, i64>(2)?,
+            ))
+        })
+        .collect()
 }
