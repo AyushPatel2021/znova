@@ -2270,33 +2270,59 @@ only wake a worker sooner.
       the bundle, before module code runs: every static and constructor they use, file-wide
       (`Object.freeze`, `hasOwn`, `defineProperty`, `entries`, `keys`, `Array.isArray`, `Number.*`,
       `JSON.*`, `Reflect.get`, `BigInt`, `WeakMap`, `Map`, `Set`, `Proxy`, `String`, `Number`, `Error`,
-      `TypeError`, `RangeError`, the typed arrays); on the formula and record-class path also the
-      instance methods, uncurried (`WeakMap` get and set, `Map` get and set, `Set` add, `push`,
-      `indexOf`, `slice`, `RegExp` exec, `padStart`), with index loops instead of iterators, no array
-      destructuring or spread of the glue's data (both call `Array.prototype[Symbol.iterator]`, which a
-      module could replace to rename a field of a row class cached for every later formula: rev23c),
-      property descriptors without a prototype (`{ __proto__: null, get }`, so defining a getter reads
-      no `value` or `set` from `Object.prototype`), and own-key reads (`hasOwn`) of the formula trees and
-      field shapes instead of `in` or a missing optional field. A module that patches
-      `WeakMap.prototype.get`, `Object.hasOwn`, `Object.freeze`, `Array.prototype[Symbol.iterator]` or
-      the array iterator's `next` at its top level changes neither a formula's result nor the frozenness
-      of `__znS` (tested).
-      What stays open, plainly: until zn-runtime freezes the realm's intrinsics before module code is
-      evaluated (status Next, P1), a module can still forge its own formula results, and only its own
-      (each module runs in its own runtime per tenant, zn-runtime `pool.rs`). The residue: a value or accessor placed on
-      `Object.prototype` answers a read of a key an object does not own (the batch's `cols` and `valid`
-      objects, which leave out a column with no nulls, so a bitmap there turns a value into null); an
-      index setter on `Array.prototype` runs for every push into a fresh list and every `values[i] =` of
-      a result column (a setter made a total `999.00`); and `runtime.ts` captures nothing
-      (`definition()` reads through `Map.prototype.get`, `model()` calls `Object.freeze`), which only the
-      module's own `get` computes, checks and actions reach, never a formula. Capturing more cannot close
-      this (the engine itself writes through those setters), so the realm freeze is the answer, which
-      the build sandbox already does (`sealGlobals`); until it lands a logic author who means harm
-      changes only their own bundle's answers, which the one access path checks like any other write
-      (rule 10 and 19). Rejected: a scope analysis to allow a global name in an inner scope (a `var`
-      hoists out of a block, and the rule is simpler to state as "never"), and capturing every
-      prototype method the libraries touch outside the formula path (it buys nothing while the residue
-      above stays open).
+      `TypeError`, `RangeError`, the typed arrays); on every path (formulas, record classes, computes,
+      defaults, checks, batch checks, suggestions, actions and their write sets, mail options, and
+      `runtime.ts`'s `model`, `extend` and `definition`) also the instance methods, uncurried (`WeakMap`
+      get and set, `Map` get, set and has, `Set` add and has, `push`, `splice`, `indexOf`, `slice`,
+      `charCodeAt`, `RegExp` exec, `padStart`), `Reflect.apply` instead of a getter's `.call`, `String`
+      instead of a BigInt's `toString`, with index loops instead of iterators, no array destructuring
+      or spread of the glue's data or of what module code hands it (both call
+      `Array.prototype[Symbol.iterator]`, which a module could replace to rename a field of a row class
+      cached for every later formula: rev23c), no `map`, `filter`, `some`, `every`, `findIndex` or
+      `join`, error texts included (decimal's list of modes is joined when it loads), property
+      descriptors without a prototype (`{ __proto__: null, get }`, so defining a getter reads no `value`
+      or `set` from `Object.prototype`), own-key reads (`hasOwn`) of the formula trees, field shapes and
+      a draft's own state instead of `in` or a missing optional field, and a write set's values defined
+      as own properties (never assigned, so a setter on `Object.prototype` cannot drop a field and a
+      key named `__proto__` stays a key), each `Col` flag (`w`, `t`, `inv`) read only when the shape
+      owns it, and Proxy handlers without a prototype. A record's frame and row, and a draft's recorder and own
+      writes, are private class fields (`RecordBase`, `DraftBase` in `records.ts`), never properties: a
+      property was readable (`row.r.ops` was the write set, so module code pushed any op past `writes`
+      and `sends` with no patch at all), assigning it ran an `Object.prototype` setter (an accessor `f`
+      handed the record a forged frame and changed a formula), and a model field named `f`, `i`, `r` or
+      `o` collided with it (every record class of that model threw). What a relation read is kept in a
+      private field too, and records, drafts and the record classes' prototypes are frozen, so a record
+      owns no property and module code can add none (a `\u0000lines` defined first was read back as
+      the relation before). Records cannot be wrapped: a getter called on a Proxy of a record or on an
+      object made with `Object.create(record)` throws a bare TypeError (the private-field brand check). A module that patches any of 47 built-ins at its top level (the array, string, `Set`,
+      `Map` and `WeakMap` methods above, both iterators, `Object.keys`, `entries`, `freeze`, `hasOwn`,
+      `JSON.stringify`, `Function.prototype.call`, `BigInt.prototype.toString`,
+      `RegExp.prototype.test`, setters on `Object.prototype` for a field name, `to`, `cc`, `bcc`, `key`,
+      `at`, `id`, `f`, `i`, `r` and `o`, an accessor `f`, a value `w` or a draft's list changes) changes
+      neither a formula's result nor the frozenness of `__znS`, nor any compute, check or write set, nor
+      lets an action past the glue's `writes` (ZN-M055) or `sends` and mail checks (ZN-M108):
+      `packages/sdk/test/intrinsics.test.ts` runs every glue path under each patch alone, and a record
+      or draft owns no property at all, relations read or not.
+      Who checks what: the glue's ZN-M055 and ZN-M108 are the early answer, with the module's own line.
+      The host checks again what it applies: zn-server refuses an update of the action's own model that
+      sets a field its `writes` leaves out (`records/ops.rs`), zn-runtime checks each `send_mail` op's
+      addresses, key and `at` (`call/write_set.rs`), and the server refuses `send_mail` for now (no mail
+      host yet). A `children` `add` or `remove` is held to `writes` by the glue alone (the host sees a
+      create or delete of the child model, which `writes` does not cover), and `ctx.create` gets around
+      that anyway (creates of other models are not covered by `writes` yet, below).
+      Closed since 2026-12-17 (decisions 2.1 "The realm is frozen before the bundle"): the residue the captures
+      left open, a value or accessor on `Object.prototype` answering a read of a key a host-made
+      object does not own (the batch's `cols` and `valid`, `params.args`), an index setter on
+      `Array.prototype` running for every push and every `values[i] =` (a total became `999.00`), and a
+      `toJSON` on a prototype rewriting a write set or violations after the glue checked them (the host
+      reads them with the engine's `JSON.stringify`), can no longer be planted: zn-runtime freezes every
+      built-in before the bundle loads, and a conformance case patches each one and expects the answers
+      unchanged. The captures here stay as the second line. Rejected: a scope analysis to allow a global name in
+      an inner scope (a `var` hoists out of a block, and the rule is simpler to state as "never").
+      Reversed (2026-12-17): an earlier "capture only the formula path" left the glue's own refusals
+      (`writes`, `sends`, mail addresses and keys) and the runtime's registry behind built-ins any module
+      could replace, so every path now captures. `testing.ts` is left as it is: it runs only in
+      `zn test` bundles, where module test code is meant to do anything.
     - Typed registry: `zn-types <folder>` writes `<folder>/.gen/models.d.ts` (ignored by git) from the
       built manifests, so `f.ref("contacts:contact", ...)` and paths through it are typed without
       importing another module's file. Hidden folders are never modules.
@@ -2555,8 +2581,8 @@ only wake a worker sooner.
       shape the target's fields it leaves out (`Col.a`), a related record loaded by id only is a handle
       whose other fields throw, and an action's `children` or `ref_many` list its `uses` leaves out
       throws on any read. A `children` list still takes `add` and `remove` (they need no read); a
-      `ref_many` list takes `set`, and `add` and `remove` throw unless `set` ran first (they start from
-      the current list, which was not loaded). Reason: `undefined` from an undeclared
+      `ref_many` list takes `set` (of an array: anything else is ZN-M055), and `add` and `remove` throw
+      unless `set` ran first (they start from the current list, which was not loaded). Reason: `undefined` from an undeclared
       read passes a check and gives a compute a wrong value.
     - What one entry prefetches is bounded (rule 18, ZN-E236): a `depends` or `reads` list of a compute,
       logic check, action or schedule names at most 64 paths (`MAX_LOGIC_PATHS`), each at most 4 fields
@@ -3148,7 +3174,8 @@ only wake a worker sooner.
       of a row a page holds therefore waits at most the page lock wait plus that page's compute
       and write, inside the writers' 2 s while those stay under about 1.5 s (a 2,000-row page
       computed and wrote in a quarter of a second here, see Measured). Large pages weaken this: at
-      10,000 rows a page measured 1.10 s and once 1.5 s, so an edit there can still answer `409`. Postgres bounds each lock wait on
+      10,000 rows a page measured 1.10 s and once 1.5 s, so an edit there can still answer `409`
+      (until the page budget below halves such pages, after the first one). Postgres bounds each lock wait on
       its own, so a page that meets several held rows in turn keeps its earlier rows through each
       of those waits: the bound is per held row the page meets, and a page lock wait of 1 ms makes
       a page give up at the first one. This is the new fair-share concern
@@ -3297,6 +3324,106 @@ only wake a worker sooner.
       learns its ids from that keyset read, so using it adds a statement; merging the two needs
       zn-logic to build a batch from rows already read, a change to its public surface left for
       later (one statement less per page).
+    - **Page budget** (measured review 2026-12-16, MR-7; rule 18): only the compute call had a
+      deadline, while a page's locked read, batch read, write and commit were unbounded, and the
+      review measured a page holding 2,000 row locks for up to 1.55 s against the request writers'
+      2 s lock wait. Every page now has a time budget for how long it holds its rows, timed from
+      just before its locking read (its first row lock) to its commit, each try from its own read:
+      the operator setting `ZN_INSTALL_PAGE_BUDGET_MS` (`zn_install::PageBudget`), **500 ms by
+      default, or a quarter of `ZN_DB_LOCK_TIMEOUT_MS` when that is shorter, never under 1 ms
+      (`PageBudget::under`, as the page lock wait); 1 to 60,000**, out of range refused with
+      `ZN-M145` before anything connects (wrapped in `ZN-H430` from the environment); `zn migrate
+      --page-budget-ms` overrides it for one run, and the server's start and `zn tenant create`
+      read it too (all three through `zn_server::config::Config::install_options`, which also
+      hands the executor `ZN_DB_LOCK_TIMEOUT_MS` as `Options::writers_lock`).
+      - **Paced rows** (`zn_install::recompute::Pacer`). A page past the budget commits what it
+        did, and the next pages ask for half the rows it held (rounded down). A page held within
+        half the budget is calm, and after four calm pages in a row the rows double; a page
+        between half the budget and the budget (the budget included) keeps them and breaks the run.
+        The rows never grow above the pass's ceiling: `ZN_INSTALL_PAGE_ROWS`, halved for good by
+        each compute call past a logic limit ("A page past the deadline" above, unchanged: that
+        ceiling only shrinks, so its bound of log2(page rows) + 1 calls per pass holds). A page of
+        one row past the budget only counts and never holds the tenant: the budget paces pages, it
+        refuses no data, and every row is still recomputed. Reason for growing back (review of
+        PR #33): `held` includes stalls that have nothing to do with the page's size (a lock wait
+        on a user's row, itself up to 500 ms, the logic queue, an fsync, a noisy machine), so with
+        a size that only shrank about eleven such stalls would leave a million-row pass at one row
+        per page for hours; with the run of four calm pages a stall costs a few smaller pages. Half
+        the budget, not the budget, is the calm mark, so a doubled page still fits when its time
+        grows with its rows, and a size whose pages take between half the budget and the budget is
+        kept: the pages settle at a size that fits. Where the doubled size does not fit, at most
+        one page in five overruns, and it is still committed. Reason for commit over
+        retrying smaller: when the overrun is known (at the commit) the rows were already held that
+        long and the work is done; rolling it back would give no user their row sooner, would throw
+        the compute away, and would lock the same rows a second time for the retry. A check before
+        the write was rejected too: it saves only one page's write per halving and wastes that
+        page's compute. **Computing before locking** and re-checking versions under the lock was
+        rejected: the re-check needs a per-row condition in `Update` or a second locking read
+        comparing versions plus a loop recomputing the rows that moved (a query model change,
+        rejected above for the same reason), framework writes leave `version` alone, and rows read
+        through a path still could not be checked.
+      - **Statement bound** (review of PR #33). The budget alone bounds no page: until the commit
+        shows the overrun, a page's statements ran under the install pool's 600 s
+        (`zn_sql::db::INSTALL_STATEMENT`). A page of more than one row now opens with a
+        `statement_timeout` of the page lock wait plus the budget, at most `ZN_DB_LOCK_TIMEOUT_MS`
+        less 1 ms and never under 1 ms (`recompute::statement_ceiling`; 1 s with the defaults),
+        sent in the `BEGIN` text with the lock wait, so no statement more. The lock wait always
+        ends first (55P03, tried again at the same size as before), since the bound is at least
+        the lock wait. A statement past the bound (57014) drops the page's transaction, as a lock
+        wait does, and the next try asks for half the rows (`Paging::cancels`); calm pages grow
+        them back as above. A page of one row runs without the bound, under the install pool's
+        own, so no row is ever refused for its time. Bounded: each cancel halves, and the rows grow
+        only after four committed pages, so between two commits a pass meets at most log2(page
+        rows) cancels. Every statement of a page therefore ends before a user's edit of one of
+        its rows would answer `409`; the page as a whole can still hold them longer (several
+        statements, and the compute call, bounded by its own deadline), which the paced rows
+        correct from the next page on.
+      - **Not carried across tenants** (review of PR #33, should 3): each tenant's pass starts at
+        `ZN_INSTALL_PAGE_ROWS`. The size a pass learned reflects that tenant's rows and that
+        moment's load (a slow row, a busy editor), which say nothing about the next tenant, and the
+        grow-back would reach the configured size again within eight calm pages anyway; carrying
+        it would also make the walk's tenants depend on each other's order.
+      - Not range-checked against `ZN_DB_LOCK_TIMEOUT_MS` (unlike the page lock wait, which is a
+        hard wait): the budget is a pacing target, and the statement bound stays under that wait
+        whatever the budget. `Paging::overruns`, `growths` and `cancels` are logged per tenant and
+        printed by `zn migrate` and the page-size example; a halving logs a warning, a growth an
+        info line, a page of one row past the budget only counts, so a slow tenant cannot flood the
+        log.
+      - **Tests.** The holds are scripted (`zn_install::PageClock::Holds`, `Options::page_clock`):
+        a test switch behind the feature `test-clock`, which only zn-install's own dev-dependency
+        on itself enables, and which `tools/check_repo.py` refuses in any normal dependency (as
+        zn-sql's `meter`), so no server or CLI build carries a way to turn the budget off and no
+        assertion depends on elapsed time. `crates/zn-install/tests/budget.rs`: pages past the
+        budget go 8, 4, 2, 1 rows over 15 rows while the next tenant starts again at 8; pages at
+        the budget keep 8; two stalls then calm pages go 8, 4, 2, 2, 2, 2, 4, 4, 4, 4, 8 over 40
+        rows; an overrun followed by a compute halving keeps the ceiling of 2 (a failed try reads
+        no hold, so the committing try is timed from its own read); a trigger sleeping 50 ms per
+        written row cancels pages of 8, 4 and 2 rows at a 2 ms bound while pages of one row finish.
+        Unit tests: `Pacer` (within, at, past, halved from the rows held, one row stays, at most
+        log2 halvings, growth after four calm pages only, a page above half the budget breaking the
+        run, the ceiling never passed, a cancel halving and growing back), `statement_ceiling`, the
+        cancel mapping, both clocks, each setting at both limits and one past each (zn-install,
+        zn-server config, `zn migrate`), and the wiring of `Config::install_options`.
+      - **Measured** (`crates/zn-install/examples/recompute_pages.rs`, debug build, 200,000 rows at
+        10,000 per page, every row changed, two editors, two rounds on the shared 2-core VM, busier
+        than in the first round of PR #33). The budget out of the way (60,000 ms): 20 pages,
+        longest 1.40 to 1.57 s, editors' p99 1.04 to 1.26 s and slowest edit 1.27 to 1.42 s, wall
+        19.4 to 24.6 s. At the default 500 ms: 87 to 99 pages, 8 to 10 overruns and 6 to 8
+        growths (the pages settle near 2,500 rows, and a doubled page overruns now and then),
+        longest page 0.99 to 1.09 s (the first page, at 10,000 rows), no statement cancelled (each
+        stayed under the 1 s bound), editors' p99 67 to 87 ms and slowest edit 0.73 to 0.92 s,
+        wall 27.4 to 29.6 s; no lock timeout and every row recomputed in all four. The first
+        round, with the rows only shrinking, gave p99 204 to 211 ms against 508 to 510 ms on a
+        quieter machine.
+      - Round trips (rule 17): unchanged; the budget reads the clock once per committed page and
+        the statement bound rides in the `BEGIN` text. Section 12: SQL transactions (one per page,
+        committed whole, its size now follows how long it holds its rows, each statement bounded),
+        rate limiting in its fair-share sense (the window in which install work holds rows the
+        tenant's users edit is bounded per statement and paced per page), back-off (halve on
+        trouble, grow back on calm, the shape of a circuit breaker's half-open probe), monitoring
+        (`Paging::overruns`, `growths`, `cancels`); caching, indexes, queues, replicas, sharding and
+        the rest do not apply (no new read, store or service: the same statements on the tenant's
+        own rows).
   - **Tenants already up to date** (2026-12-15, R2): a run skips a tenant whose row in the control
     table `zn_tenant_sync` (`zn_sql::control::sync_table`) holds the run's key: the SHA-256
     (`zn_install::sync::key`) of the code (`zn_install::sync::code`: zn-install's version, the

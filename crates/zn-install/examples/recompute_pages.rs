@@ -22,7 +22,11 @@
 //!
 //! The run reports the executor's own page numbers (`zn_install::Paging`): pages committed, the
 //! longest page transaction (open to commit), the longest compute call of one page, and the page
-//! tries retried after a lock wait. Commits and WAL are read around a run from outside, since
+//! tries retried after a lock wait, and the pages that held their rows past the page budget
+//! (`ZN_INSTALL_PAGE_BUDGET_MS` from the environment, else 500 ms; each halves the pages after it),
+//! the times calm pages doubled the rows back, and the page tries cancelled by the page's statement
+//! bound.
+//! Commits and WAL are read around a run from outside, since
 //! zn-sql's admin connection returns no rows (the benchmark's numbers in decisions came this way):
 //!
 //! ```text
@@ -41,7 +45,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{LOGIC, ModulePath, Result, Shop, T1, app_role};
-use zn_install::{Executor, Options, PageRows, Paging};
+use zn_install::{Executor, Options, PageBudget, PageRows, Paging};
 use zn_sql::admin::Admin;
 use zn_sql::control::Migrator;
 use zn_sql::query::{Cond, TableRef, Update, Value};
@@ -215,8 +219,10 @@ async fn run(server: &Server, page: PageRows, mode: &str, writers: u64) -> Resul
     let executor = Executor::new(owner_url, app_role()?, db);
     let path = ModulePath::new()?;
     let modules = modules(&path)?;
+    let budget = PageBudget::from_vars(|k| std::env::var(k).ok(), Duration::from_secs(2))?;
     let options = Options {
         page_rows: page,
+        page_budget: budget,
         ..Options::default()
     };
     let stop = Arc::new(AtomicBool::new(false));
@@ -278,11 +284,12 @@ async fn run(server: &Server, page: PageRows, mode: &str, writers: u64) -> Resul
             .map_or(0, Duration::as_micros)
     };
     println!(
-        "page={} mode={mode} rows={rows} wall_ms={} recomputed={recomputed} pages={} \
+        "page={} budget_ms={} mode={mode} rows={rows} wall_ms={} recomputed={recomputed} pages={} \
          longest_page_ms={} longest_compute_ms={} lock_retries={} halvings={} second_tries={} \
-         peak_rss_kib={} edits={} edit_p50_us={} edit_p99_us={} edit_max_us={} \
+         overruns={} growths={} cancels={} peak_rss_kib={} edits={} edit_p50_us={} edit_p99_us={} edit_max_us={} \
          edit_lock_timeouts={} edit_errors={}",
         page.get(),
+        budget.get().as_millis(),
         wall.as_millis(),
         paging.pages,
         paging.longest_page.as_millis(),
@@ -290,6 +297,9 @@ async fn run(server: &Server, page: PageRows, mode: &str, writers: u64) -> Resul
         paging.lock_retries,
         paging.halvings,
         paging.second_tries,
+        paging.overruns,
+        paging.growths,
+        paging.cancels,
         status_kib("/proc/self/status", "VmHWM:"),
         edits.waits.len(),
         pick(50),
@@ -357,5 +367,8 @@ fn all_pages(outcome: &zn_install::Outcome) -> Paging {
             lock_retries: all.lock_retries + t.lock_retries,
             halvings: all.halvings + t.halvings,
             second_tries: all.second_tries + t.second_tries,
+            overruns: all.overruns + t.overruns,
+            growths: all.growths + t.growths,
+            cancels: all.cancels + t.cancels,
         })
 }
