@@ -32,6 +32,14 @@
 //! - `zn_obs::process::Process`, `zn_obs::DbCounts` and [`Build`].
 //! - [`Undercounted`]: answers written longer than zn-sql counted them
 //!   (`crate::records::undercounted`; never expected).
+//! - [`Sockets`]: each listener's connections (`crate::listener::Connections::stats`: open, slots,
+//!   accepted, waits at the cap, accept errors, header timeouts, idle closes, evictions, write
+//!   timeouts, connections dropped past the shutdown grace). Its slots are the
+//!   `Fair::new` of `crates/zn-server/src/listener.rs`, reported through these families, not as a
+//!   pool. Pushed by `listen`, which binds both listeners.
+//! - [`InFlightShares`]: the request slots per tenant (`crate::inflight::InFlight::stats`; the
+//!   `Fair::new` of `crates/zn-server/src/inflight.rs` -> pool `requests_in_flight`, its `key`
+//!   refusals the `503 ZN-H441` answers).
 //!
 //! `tools/check_repo.py` fails when a `pub fn <name>(&self) -> <...>Stats` outside tests is not
 //! read here (its type named, its `Stats` type and `.<name>(` in code, not in comments), or a file
@@ -916,6 +924,7 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
         }));
     }
     out.push(Box::new(Undercounted));
+    out.push(Box::new(InFlightShares(state.clone())));
     out
 }
 
@@ -972,6 +981,71 @@ fn mark_samples(out: &mut Collect<'_>, held: Family, events: Family, m: &zn_auth
         ("evicted", m.evicted),
     ] {
         out.counter(events, &[("event", event)], n as f64);
+    }
+}
+
+const CONNECTIONS_OPEN: Family = Family {
+    name: "zn_http_connections",
+    help: "Connections a listener holds open now.",
+};
+const CONNECTION_SLOTS: Family = Family {
+    name: "zn_http_connection_slots",
+    help: "Connections a listener keeps open at most (ZN_MAX_CONNECTIONS, ZN_METRICS_MAX_CONNECTIONS).",
+};
+const CONNECTION_EVENTS: Family = Family {
+    name: "zn_http_connections_total",
+    help: "Connection events by kind (accepted; full: accepted while every slot was taken, so \
+           it waited for room; failed: an accept error; header_timeout: closed, a request head took \
+           longer than ZN_HEADER_READ_TIMEOUT_MS; idle: a kept-alive connection closed after \
+           ZN_IDLE_TIMEOUT_MS; evicted: an idle connection asked to close to make room at the cap; \
+           write_timeout: closed, the client took no bytes within ZN_WRITE_TIMEOUT_MS; dropped: \
+           still open past ZN_SHUTDOWN_GRACE_MS).",
+};
+
+/// One listener's connections (`crate::listener::Connections::stats`); `listener` is `api` or
+/// `operator`.
+pub struct Sockets {
+    pub listener: &'static str,
+    pub connections: crate::listener::Connections,
+}
+
+impl Source for Sockets {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let s: crate::listener::ListenerStats = self.connections.stats();
+        let labels = [("listener", self.listener)];
+        out.gauge(CONNECTIONS_OPEN, &labels, f64::from(s.open));
+        out.gauge(CONNECTION_SLOTS, &labels, f64::from(s.slots));
+        for (event, n) in [
+            ("accepted", s.accepted),
+            ("full", s.full),
+            ("failed", s.failed),
+            ("header_timeout", s.header_timeouts),
+            ("idle", s.idle_closes),
+            ("evicted", s.evicted),
+            ("write_timeout", s.write_timeouts),
+            ("dropped", s.dropped),
+        ] {
+            out.counter(
+                CONNECTION_EVENTS,
+                &[("listener", self.listener), ("event", event)],
+                n as f64,
+            );
+        }
+    }
+}
+
+/// The request slots per tenant (`crate::inflight::InFlight::stats`), pool `requests_in_flight`;
+/// nothing until the server's start sets them.
+pub struct InFlightShares(pub AppState);
+
+impl Source for InFlightShares {
+    fn collect(&self, out: &mut Collect<'_>) {
+        if let Some(slots) = self.0.in_flight() {
+            let s: zn_fair::FairStats = slots.stats();
+            fair_samples(out, "requests_in_flight", &s);
+        }
     }
 }
 

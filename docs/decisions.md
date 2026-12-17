@@ -5093,6 +5093,118 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
     Its number is the baseline later PRs are held to.
   - Left for PR 2: spans and their OTLP export, logic, egress and job metrics, the job, schedule,
     install and boot scopes, `/debug/top`, the open-loop latency bench with its ceilings and A/B.
+- **Listener limits** (2026-12-16, SEC-3 of the 2026-12-14 system review; CLAUDE.md rules 18 to 20).
+  Both listeners (`ZN_LISTEN`, `ZN_METRICS_ADDR`) serve HTTP/1.1 through zn-server's own accept loop
+  (`listener.rs`) on hyper's server connection instead of `axum::serve`, which offers no bound at all:
+  its connections were neither counted nor timed, and the request deadline (`harden::layer`) starts only
+  once a head is parsed. What is bounded now, each a setting with a checked range (`ZN-H430` outside it):
+  - Request heads: `ZN_HEADER_READ_TIMEOUT_MS` (10,000; 100 to 600,000). A new connection has that long
+    for its first complete head, a kept-alive one that long from the first byte of its next head; then
+    it is closed with no answer (slowloris). The body is read inside the request deadline, as before.
+  - Idle keep-alive: `ZN_IDLE_TIMEOUT_MS` (75,000; 100 to 3,600,000): a connection whose answer was sent
+    and whose next request has not begun is closed after that long. 75 s is above the 60 s idle timeout
+    common to proxies and load balancers, so a proxy in front drops an idle upstream connection before
+    this side does and never sends a request on one being closed; that is also why it is a setting apart
+    from the head timeout and not the same one.
+  - Connections: `ZN_MAX_CONNECTIONS` (4,096; 1 to 1,000,000) on the API listener,
+    `ZN_METRICS_MAX_CONNECTIONS` (16; 1 to 1,024) on the operator one. A connection is accepted only with
+    a slot (a `zn_fair::Fair` with one key, so no plain semaphore: rule 18's gate), held until it closes.
+    With every slot taken the loop accepts one connection more and holds it unserved while it makes
+    room: it asks the connection idle longest to close (hyper's graceful shutdown, which closes an idle
+    keep-alive connection at once), never one with a request in flight, a head on its way or a
+    pipelined request already in hyper's buffer, and serves the held one on the slot that frees. With none idle it waits for a slot or for a connection to go
+    idle; the next connections wait in the kernel's listen backlog, which refuses beyond it, and no task
+    is spawned above the cap. Eviction, because the idle timeout alone does not free slots fast enough:
+    a client with no token can open every slot with one cheap request each (`GET /health/live`) and
+    then hold them idle for the whole `ZN_IDLE_TIMEOUT_MS`, and the same goes for the operator listener.
+    Every other state of a slot is bounded within seconds: a head by the head timeout, a request by the
+    request deadline, its answer by the write timeout. The idle connections are a list in the order
+    they went idle, each entry the connection's head, read and request counts at that moment (requests
+    are counted as they reach the router, so a pipelined request parsed from the buffer with no read
+    counts too), so an entry whose connection read a byte since, started its next head or request, or
+    closed is skipped as stale; stale entries
+    are dropped once the list reaches twice the slots, so it stays bounded and costs O(1) per entry. A
+    connection that read a byte of its next head just as it was asked may still be closed: the client
+    sees a closed idle connection, which every HTTP client already retries; the connection's own
+    future is polled before the request to close, so a head already in its buffer is parsed first and
+    the connection is busy, not idle. The open-file limit must be above the cap plus the database
+    connections; at the limit an accept fails, is counted and
+    retried after 1 s, as `axum::serve` did.
+  - Head size: `ZN_MAX_HEAD_BYTES` (65,536; 8,192 to 1,048,576) and `ZN_MAX_HEADERS` (100; 1 to 1,000),
+    hyper's read buffer (`max_buf_size`, about 400 KiB by default) and header count, both listeners. A
+    larger head is answered `431` and closed. 8,192 is hyper's least buffer (it refuses a smaller one).
+    The header count is set only when it is not hyper's 100, which hyper keeps on the stack: any other
+    count costs a heap allocation per request. hyper's one `max_buf_size` also caps its write buffer
+    (an answer's bytes queued before it waits for the socket) and the chunk a body is read in, so both
+    are 64 KiB by default too; what that costs large answers and uploads is not measured yet (the bench
+    below sends a two-byte answer).
+  - Writes: `ZN_WRITE_TIMEOUT_MS` (30,000; 100 to 3,600,000), both listeners. A write the client does
+    not take (it stopped reading an answer larger than the socket buffers) fails as `TimedOut` after
+    that long without progress, which closes the connection and frees its slot; progress of any size
+    restarts the clock, so a slow reader that keeps reading is never cut. The deadline lives in the
+    socket wrapper beside the read count (one timer per connection, made at its first stalled write and
+    reused). Without it a signed-in client could hold a slot for ever, and shutdown would never end.
+    One limit: hyper starts reading the next head as soon as an answer's body has ended, while up to
+    `max_buf_size` (64 KiB by default) of that answer may still sit in its buffer, so the idle clock
+    (`ZN_IDLE_TIMEOUT_MS`) already runs over that tail. A reader slower than about 870 bytes a second
+    on it (64 KiB in 75 s) is closed as idle, and a connection asked to close at the cap flushes its
+    tail first, so the accept loop waits on it that long. Follow-up: start the idle wait only once the
+    socket is flushed.
+  - Shutdown grace: `ZN_SHUTDOWN_GRACE_MS` (15,000; 0 to 600,000), the API listener's. After the signal
+    its connections have that long to finish their request in flight; the ones still open then are
+    dropped and counted, and serving returns. The operator listener is stopped right after (its task
+    is aborted, which asks its connections to close). The orchestrator's stop timeout must be above
+    the grace plus the job worker's (`ZN_JOBS_GRACE`), or it kills the process first: Docker's default
+    of 10 s is below the 15 s default here, so set `stop_grace_period` (Kubernetes:
+    `terminationGracePeriodSeconds`, 30 s by default).
+  - Requests in flight per tenant: `ZN_IN_FLIGHT_PER_TENANT` (a quarter of `ZN_MAX_CONNECTIONS`, at
+    least 1; 1 to `ZN_MAX_CONNECTIONS`), out of `ZN_MAX_CONNECTIONS` slots in all (an HTTP/1.1
+    connection carries one request at a time, so the total is reached first through the connections;
+    only in-process callers can meet it here, `503 ZN-H442`). A record request above its tenant's share
+    answers `503 ZN-H441` with `Retry-After: 1` at once, never waiting, the usual JSON error answer, while
+    every other tenant is still admitted (`inflight.rs`; the share is a `Fair<TenantId>` taken with
+    `try_acquire`). The slot is given back once the answer is written to the socket, not when the
+    handler returns: it rides in the answer's body, which never reports its end while it holds the
+    slot (so hyper polls it once more when its buffer has room again, instead of dropping it with the
+    whole answer still queued), and at the body's end the connection holds it until hyper's buffer is
+    written (`listener::Delivery`, released at the socket's next flush, which hyper calls only with
+    its buffer empty) or the connection closes. Otherwise a tenant's signed-in clients could read big
+    answers slowly enough to pass the write timeout (a few bytes per interval) on more connections
+    than its share, each holding a connection slot for as long as it reads, until every slot of the
+    listener was theirs and nothing was idle to evict; now they hold at most the tenant's share. Where it sits:
+    after the tenant layer, the admission layer (a held tenant is refused as before, with no slot) and
+    the auth layer, before the handler. Behind the auth layer on purpose: a slot taken before it could be
+    spent by anyone who knows a tenant's host, so an outsider could hold a tenant's whole share with slow
+    sign-in bodies and shut its users out; behind it only the tenant's own signed-in users spend it.
+    Unsigned requests are bounded by the connection slots and the head timeout, the sign-in routes by
+    their hashing slots (`ZN_AUTH_HASH_PER_TENANT`) and the per-network allowances.
+  How the two clocks run: hyper arms its header read timer whenever it starts reading a head, at a
+  connection's start and again as soon as an answer is written, and closes the connection when it
+  fires. The listener gives hyper its own timer (`Clock`), whose wait is the head timeout on a new
+  connection and, on a kept-alive one, the idle timeout until a byte arrives (seen by the socket wrapper
+  as one relaxed atomic add per read), then the head timeout from that moment. hyper uses that timer for
+  nothing else on an HTTP/1 server; the unit tests pin the deadlines, the live tests (`tests/listener.rs`)
+  the closes over real sockets (`an_idle_connection_is_closed_and_a_next_head_has_the_header_timeout`
+  is the canary for a hyper bump that changes how it uses the timer). Shutdown is the one
+  `axum::serve` had, with a bound: the signal ends accepting, every connection is asked to close once
+  its request in flight is answered (an idle one closes at once), and serving returns when the last one
+  has closed or, past the shutdown grace, once the rest were dropped; dropping the operator's task asks
+  the same. Every request still carries
+  `ConnectInfo` (the client address of `zn_auth::http::ClientIp`). No upgrades are served (no route
+  needs one), and HTTP/2 stays off as before.
+  Metrics (rule 20): `zn_http_connections{listener}` (open), `zn_http_connection_slots{listener}` and
+  `zn_http_connections_total{listener,event}` with `accepted`, `full` (the loop found every slot taken and
+  waited), `failed` (accept errors), `header_timeout`, `idle`, `evicted` (an idle connection asked to
+  close at the cap), `write_timeout` and `dropped` (open past the shutdown grace); the request slots as
+  pool `requests_in_flight` of the `zn_fair_*` families (`bound="key"` counts the `ZN-H441` answers).
+  Nothing is logged per connection, so a flood of slow heads costs no log line. Cost (rule 20): the bench
+  `listener` (zn-server) measures instructions per kept-alive request over loopback through the socket
+  wrapper and the clock. Follow-up: a share of the connection slots per client network once the
+  trusted-proxy setting exists (until then every client behind a proxy is one network, so such a share
+  would starve them). Until then one client can still hold every slot without a byte: a connection
+  that never sends one is not idle (it is not in the eviction list), it is closed only by the head
+  timeout, so a client reconnecting about `ZN_MAX_CONNECTIONS / ZN_HEADER_READ_TIMEOUT_MS` times a
+  second (410 with the defaults) keeps every slot taken.
 
 ## 9. Repository
 
@@ -5257,7 +5369,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Pub/Sub | one event, many listeners | the Postgres change log (the transactional outbox) feeds caches, realtime, search and webhooks through consumer cursors; core NATS carries only the realtime fan-out (stack table, no JetStream). Decided (owner, 2026-12-05, Q5): one relay per cell (a leader by advisory lock) reads the change log across tenants through `zn_change_tenants` and per tenant through row-level security, and publishes `(model, ids, txid)` per tenant on core NATS (no JetStream, no field values); Postgres stays the log, so a lost message is caught up from the cursor | planned (the change-log work first, NATS later) |
 | Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers. The cursor tracks transactions in progress (`xmax` frontier and an `xip` pending set) so no long transaction stalls a consumer, and every cursor lives in Postgres (section 3, "Change log and history") | planned |
 | WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy | planned |
-| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); answer memory per process with a tenant at most half, `503 ZN-H452` and `Retry-After` when it stays full (built, section 3 "Bytes and memory in flight"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"); session lookups that find no session per client network, `ZN-A533` (built, section 7.1 "Unknown tokens"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres. Planned: OpenAPI build slots per process and per tenant through `zn-fair` (D4, section 7.1) | partly |
+| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); answer memory per process with a tenant at most half, `503 ZN-H452` and `Retry-After` when it stays full (built, section 3 "Bytes and memory in flight"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"); session lookups that find no session per client network, `ZN-A533` (built, section 7.1 "Unknown tokens"). Record requests in flight per tenant, `503 ZN-H441`, and connection slots per listener with head and idle timeouts (built, section 8 "Listener limits"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres. Planned: OpenAPI build slots per process and per tenant through `zn-fair` (D4, section 7.1) | partly |
 | API gateway | one entry point for all services | `zn-server`: host routing, tenant admission, auth, records and actions; files, AI and MCP join behind it | partly |
 | Circuit breaker | one failing service breaks the rest | the database link: a failed reopen backs the lane off with jitter and callers fail fast (built, section 8 "Limits per lane"); per outbound origin in `zn-egress` (built, section 7.2 "Shared bounds"): open after 5 connection failures in a row, refuse at once for 30 s plus jitter, one trial call closes or reopens it, bounded entries; mail, webhooks, AI, object storage and module call definitions (D3, section 2.3 "External calls in a business flow", planned) get it by calling egress | built |
 | Replication | a server dies and data must survive | Postgres streaming replication and point-in-time recovery; files replicated by the object store; restore tested. Added (audit 3 R2, C3): per-tenant restore through the tenant move tool fed from a restored copy, a restore epoch that makes projections rebuild, and a restore drill in CI (section 8) | planned (operations) |
