@@ -407,6 +407,15 @@ Order of work:
     or slot, the zone lookup without single flight, a role run binding every company id, an audit record for
     password and session admin actions, the tenant cache never expired on a suspend, redacted `Debug` for tokens,
     hashes and payloads with a gate, and the trusted-proxy setting (with a start warning until it exists).
+20. **SDK-12: base module gaps** (lead, 2026-12-17; pull request open, branch `fix/base-gaps`; base 0.2.0).
+    Three of four closed in the module: logins stored in the sign-in form, so `login_unique` refuses a case
+    variant at the write (decisions 7.1 "Logins in the sign-in form"); at most one base unit per unit category
+    (`base`, the computed `base_of` and its unique index, the factor 1 checked; decisions 4 "Base units"); a
+    user reads their own record (rule `themselves`, decisions 7.1 "Users read themselves"). The fourth, a
+    company never its own ancestor, needs a framework check form (decisions 4 "A company is never its own
+    ancestor": a recursive check per write set); queued for a Rust builder with the contract change first.
+    Rust follow-ups: `zn tenant create --admin` and `zn tenant token --admin` pass the login as typed, so a
+    login with capitals is refused by the new check; they should normalise it first.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
@@ -932,7 +941,7 @@ owner (CLAUDE.md "Autopilot mode"). What is left:
   the owner to allow it.
 Decided by the lead under autopilot rule 2 (2026-12-17), no longer waiting: SV-12(a) (decisions 8 "Per tenant
 without tenant labels"); SDK-12, the base module gaps (company parent cycle check, case-insensitive login
-uniqueness, one base unit per category, a user without companies reads themselves), queued as Next work.
+uniqueness, one base unit per category, a user without companies reads themselves), Next item 20.
 
 ## Private research
 

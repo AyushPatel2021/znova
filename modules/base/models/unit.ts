@@ -20,6 +20,16 @@ export const Unit = model("base:unit", {
       .default("1"),
     decimals: f.int("Decimals").help("Digits after the decimal point quantities in this unit are rounded to").required().default(2),
     active: f.bool("Active").help("Offered when quantities are entered; inactive units stay on existing records").default(true),
+    base: f.bool("Base unit").help("The unit the category's factors count in; each category has at most one").default(false),
+    base_of: f.ref("base:unit_category", "Base unit of").help("The category when this is its base unit, else empty; keeps one base unit per category").computed(),
+  },
+
+  computes: {
+    /**
+     * The category of a base unit and nothing for the others, so base_unique allows one base unit per
+     * category while any number of other units leave it empty (unique indexes keep NULLS DISTINCT).
+     */
+    base_of: { uses: (u) => [u.base, u.category], get: (u) => (u.base ? u.category : null) },
   },
 
   capabilities: { search: ["name", "symbol"] },
@@ -35,6 +45,10 @@ export const Unit = model("base:unit", {
     },
     /** Quantities are rounded to 0 to 6 decimals. */
     decimals_range: { uses: (u) => [u.decimals], test: (u) => decimalsInRange(u.decimals), field: "decimals", message: "Decimals are from 0 to 6" },
+    /** At most one base unit per category (decisions 4 "Base units"). */
+    base_unique: { unique: ["base_of"], message: "The category already has a base unit" },
+    /** The base unit is what the other factors count in, so its own factor is 1. */
+    base_factor: { where: (u) => u.base.isNot(true).or(u.factor.is("1")), message: "A base unit has the factor 1" },
   },
 
   access: {

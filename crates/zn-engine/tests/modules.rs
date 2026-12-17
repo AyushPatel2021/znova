@@ -174,13 +174,15 @@ fn rows(reg: &Registry, roles: &[&str], model: &str, op: Operation) -> String {
 
 /// Rows per (model, role, operation) for a caller with user id 7 in companies 3 and 4: a plain user
 /// writes nothing the principal reads rights from (users, roles, companies) nor the reference data,
-/// reads the companies they belong to and the colleagues sharing one, and owns only their own
-/// preferences; an administrator writes users, companies and reference data, renames roles but never
+/// reads the companies they belong to, the colleagues sharing one and their own user record, and
+/// owns only their own preferences; an administrator writes users, companies and reference data, renames roles but never
 /// creates or deletes one, and has no reach into other users' preferences.
 #[test]
 fn base_access_matches_decisions() {
-    const COLLEAGUES: &str =
-        "EXISTS(base_user__companies t1 ON t1.source = t0.id WHERE t1.target IN [3, 4])";
+    const COLLEAGUES: &str = concat!(
+        "(EXISTS(base_user__companies t1 ON t1.source = t0.id WHERE t1.target IN [3, 4]) ",
+        "OR t0.id = 7)"
+    );
     const OWN: &str = "t0.user = 7";
     let reference = [
         "base:currency",
@@ -262,8 +264,9 @@ fn many_companies_compile_to_a_membership_exists() {
     );
     assert_eq!(
         rows(&linked, &["base:user"], "base:user", None),
-        "EXISTS(base_user__companies t1 ON t1.source = t0.id WHERE \
-         EXISTS(base_user__companies t2 ON t2.target = t1.target WHERE t2.source = 7))"
+        "(EXISTS(base_user__companies t1 ON t1.source = t0.id WHERE \
+         EXISTS(base_user__companies t2 ON t2.target = t1.target WHERE t2.source = 7)) \
+         OR t0.id = 7)"
     );
     let outside = serde_json::json!(["id", "not_in", {"$ctx": "companies"}]);
     assert_eq!(
@@ -312,4 +315,38 @@ fn the_inline_bound_holds_its_own_count_as_an_array() {
         assert!(!role.companies_linked());
         assert_eq!(rows(&role), "t0.id IN [3, 4]");
     }
+}
+
+/// A user reads their own user record whatever companies it shares (SDK-12, rule `themselves`), and
+/// that grant is the caller's own id, never a constant: user 8 in the same companies reads id 8 and
+/// not id 7, and every other user record still needs a shared company. A run as a role has no user,
+/// so the rule grants it nothing (decisions 4 "Filters": `$ctx user` fails closed).
+#[test]
+fn a_user_reads_their_own_record_and_no_other_without_a_shared_company() {
+    use zn_engine::compile::{Access, Compiler, Ctx};
+    const SHARED: &str =
+        "EXISTS(base_user__companies t1 ON t1.source = t0.id WHERE t1.target IN [3, 4])";
+    let reg = base_registry();
+    let read = |ctx: &Ctx| {
+        let set = reg.role_set(["base:user"]);
+        match Compiler::new(&reg, ctx).scope_json(
+            common::handle(&reg, "base:user"),
+            &set,
+            Operation::Read,
+            None,
+        ) {
+            Ok(Access::Allow(scope)) => common::show(&scope.rows),
+            other => panic!("base:user: {other:?}"),
+        }
+    };
+    assert_eq!(
+        read(&common::user_ctx(7)),
+        format!("({SHARED} OR t0.id = 7)")
+    );
+    assert_eq!(
+        read(&common::user_ctx(8)),
+        format!("({SHARED} OR t0.id = 8)")
+    );
+    let role = read(&common::role_ctx());
+    assert!(!role.contains("t0.id ="), "{role}");
 }

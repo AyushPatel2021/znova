@@ -3018,6 +3018,31 @@ only wake a worker sooner.
   copying another platform's field set or lifecycle (no lead-to-opportunity conversion, stage "fold" or
   "expected revenue" fields). The guard bans the giveaway terms.
 
+- **Base units** (lead, 2026-12-17, SDK-12). A unit category has at most one base unit: `base:unit.base`
+  (a bool, false by default) marks it, the stored compute `base_of` holds the unit's category when `base`
+  is true and nothing otherwise, and the unique constraint `base_unique` on `base_of` is a plain unique
+  index (`NULLS DISTINCT`, section 5), so any number of other units leave it empty and a second base
+  unit of one category is refused by the database, race-free, at the write that makes it (409 `ZN-H416`).
+  `base_factor` (a database check) holds a base unit to the factor 1. Other units may also have the
+  factor 1 (an alias such as a piece beside the unit), which is why the flag is explicit and not "the
+  unit with factor 1". Rejected: a logic check over the category's units (loads every unit of the
+  category on each write and two concurrent writes could each pass), a `base` reference on the category
+  (the category and unit data files would reference each other, a cycle the shipped data cannot load).
+  "At least one base unit" is not checked at write time: a new category exists before its first unit,
+  and swapping the base unit passes through a moment with none; quantities convert through the factors
+  alone, so a category without a base unit converts correctly. Base's shipped data has exactly one per
+  category, tested in `modules/data.test.ts`.
+- **A company is never its own ancestor** (lead, 2026-12-17, SDK-12): needs the framework, not built yet.
+  The module surface cannot express it without a cap: a logic check sees only the paths its `uses`
+  declares, a fixed depth, and a stored compute of the ancestor path would recompute one level per
+  round (at most 256) and grow with the depth. The proposal for the lead: a check form
+  `{ acyclic: "<ref field>", message }` (manifest `{ kind: "acyclic", name, field, message }`, the field a
+  `ref` to the model itself), checked after the write set by one recursive statement over the rows whose
+  field changed (walking up by primary key, Postgres' `CYCLE` clause so a cycle already stored elsewhere
+  still ends), under a transaction lock per (tenant, model, field) so two concurrent re-parentings cannot
+  each miss the other's edge; any depth, one statement per write set, inside the statement timeout.
+  `base:company.parent` declares it once the form exists.
+
 ## 5. Migrations and upgrades
 
 - Declarative by default: the planner diffs the installed manifest against the new one and emits ordered,
@@ -4201,9 +4226,10 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   (`ZN-A517` and a rollback when another credential holds it); deleting a principal record deletes its
   credential (sessions and failure rows cascade); `active = false` keeps the credential and ends every
   session at its next request. Setting a password takes the login from the principal record and
-  creates the credential, answering `ZN-A517` when the normalised login is taken: the module's unique
-  constraint is on the raw value, so two records differing only in case can exist, but only one can
-  sign in.
+  creates the credential, answering `ZN-A517` when the normalised login is taken. Module `base` stores
+  logins in the normalised form (below, "Logins in the sign-in form"), so its unique constraint already
+  refuses two logins differing only in case when they are written; a principal model that does not is
+  still safe, since only one of them can hold a credential.
 - **Principal cache** (2026-11-25, CLAUDE.md rule 17): `zn_auth::Auth` keeps, per (tenant, session
   token hash), the session row and the principal it read, and answers a request from memory (no round
   trip) until the earlier of `AuthConfig::principal_cache_ttl` (10 s by default, at most 60 s, zero
@@ -4329,6 +4355,23 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   or not it is a member of those companies; ordinary users stay limited to their own companies. Reason:
   someone must be able to administer the whole account without joining every company; tenants stay
   isolated from each other by row-level security regardless.
+- **Users read themselves** (lead, 2026-12-17, SDK-12): `base:user` has the rule `themselves` (`id =
+  $ctx user`, read only, role `base:user`) beside `colleagues`, so a user reads their own record whatever
+  companies it shares. Today a signed-in user always has a company (the principal reader answers `None`
+  without company links), so the rule widens nothing a caller reaches now; it keeps reading oneself
+  independent of membership for every channel. Every other user record still needs a shared company
+  (`crates/zn-engine/tests/modules.rs`), and a run as a role has no user, so the rule grants it nothing.
+- **Logins in the sign-in form** (lead, 2026-12-17, SDK-12): `base:user` checks (`login_sign_in_form`)
+  that a login is stored exactly as `normalize_login` makes it: no White_Space character at either end
+  (the Rust set, spelled out, since `String.prototype.trim` differs on U+FEFF and U+0085), lower case, no
+  control character. The plain unique index on `login` is then case-insensitive for sign-in, the
+  credential's login equals the stored one, and sign-in keeps its lookup and cache unchanged. Chosen over
+  a unique index on `lower(login)` (needs an expression index in the planner, and a stored value unlike
+  the signed-in one) and over rewriting the value on write (the SDK has no write hook, and a silent
+  rewrite would answer a different value than was sent). A writer sending `Ann@Example.test` gets 422
+  `ZN-H422` with the form to use. Accepted: the sandbox's and Rust's Unicode case tables may differ on a
+  character newer than either; such a pair still cannot both sign in (`ZN-A517` above). Existing rows are
+  checked from their next write (section 2.2, logic constraints added by an upgrade).
 - **Role records:** the install and upgrade executor keeps one role-model record per role an installed
   module declares, matched on the key, created when missing with the display field set to the role's
   label (unless the display is the key or there is none), never deleted (an undeclared key grants
