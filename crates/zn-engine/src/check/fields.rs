@@ -359,7 +359,7 @@ impl Local<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::RECORD_MEMBERS;
+    use super::{MAX_IDENT_LEN, PG_SYSTEM_COLUMNS, RECORD_MEMBERS};
     use crate::physical::SYSTEM_COLUMNS;
 
     /// The SDK's model definitions, which refuse the same names at authoring.
@@ -384,5 +384,13 @@ mod tests {
     fn reserved_names_match_the_sdk() {
         assert_eq!(sdk_list("RECORD_MEMBERS"), RECORD_MEMBERS);
         assert_eq!(sdk_list("SYSTEM_COLUMNS"), SYSTEM_COLUMNS);
+        assert_eq!(sdk_list("PG_SYSTEM_COLUMNS"), PG_SYSTEM_COLUMNS);
+        let head = "export const MAX_FIELD_NAME_BYTES = ";
+        let bytes = SDK_MODEL
+            .lines()
+            .find_map(|l| l.strip_prefix(head))
+            .and_then(|rest| rest.strip_suffix(';'))
+            .expect("model.ts declares MAX_FIELD_NAME_BYTES on one line");
+        assert_eq!(bytes, MAX_IDENT_LEN.to_string());
     }
 }

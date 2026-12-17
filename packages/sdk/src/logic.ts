@@ -13,7 +13,7 @@ import { DefinitionError, requireFunction, requireModelId, requireSnake, require
 import type { FieldDef } from "./fields.ts";
 import type { Path } from "./filter.ts";
 import type { ActionJson, AiMode, ParamJson, PrincipalJson, RecordsMode } from "./manifest.ts";
-import type { Constraint, Fields } from "./model.ts";
+import { type Constraint, type Fields, requireColumnName } from "./model.ts";
 import type { Role } from "./security.ts";
 
 declare const actionKey: unique symbol;
@@ -164,8 +164,8 @@ const NO_PARAM_KINDS: readonly string[] = ["file", "ref_many", "children"];
 function paramsJson(action: string, params: { readonly [name: string]: FieldDef }): ParamJson[] {
   const entries = Object.entries(params);
   return entries.map(([name, def]): ParamJson => {
-    requireSnake(`argument of action ${action}`, name);
     const what = `argument ${name} of action ${action}`;
+    requireColumnName(`argument of action ${action}`, what, name, def.type);
     if (def.secret === true) throw new DefinitionError(`${what} is secret`, "an argument is shown to the user and in AI proposals; pass secrets through a secret field instead");
     const stored = (["readonly", "index", "compute", "defaultFunction"] as const).filter((key) => def[key] !== undefined);
     if (stored.length > 0) throw new DefinitionError(`${what} sets ${stored.join(", ")}`, "an argument is never stored: keep help, label, required, pii and a literal default");
