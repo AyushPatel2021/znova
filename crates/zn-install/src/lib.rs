@@ -17,8 +17,8 @@
 //!    records ([`tenant`]). Each of these transactions is tried again after a lost deadlock or a busy
 //!    lock. A recompute page whose compute call runs past the logic deadline or out of its memory
 //!    limit is tried again at half its rows ([`recompute`]). A tenant whose shipped data fails
-//!    (`ZN-M089`, `ZN-M090`), or whose recompute page of one row still runs past either limit
-//!    (`ZN-M130`), is held ([`hold`]) and the run carries on with the others; a later run that
+//!    (`ZN-M089`, `ZN-M090`), whose computed values the database refuses (`ZN-M160`), or whose
+//!    recompute page of one row still runs past either limit (`ZN-M130`), is held ([`hold`]) and the run carries on with the others; a later run that
 //!    moves it to the target releases it, and an operator may release the hold before that
 //!    ([`Executor::release_hold`]) so a new target can reach it. A tenant whose
 //!    last finished target has the run's key is skipped: found for every tenant in one statement, so

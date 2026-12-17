@@ -179,6 +179,7 @@ fn token_arguments_are_parsed_or_refused() {
         TokenRequest {
             host: "example.test".to_owned(),
             admin: "a".to_owned(),
+            typed: "a".to_owned(),
             role: Some("base:admin".to_owned()),
             reset_password: true,
         }
@@ -361,6 +362,10 @@ fn the_admin_login_is_taken_in_the_sign_in_form() {
     assert_eq!(r.admin, "admin@example.com");
     let t = parse_token(&strings(&["x.test", "--admin", "ADMIN@example.com"])).expect("parses");
     assert_eq!(t.admin, "admin@example.com");
+    assert_eq!(
+        t.typed, "ADMIN@example.com",
+        "kept for a user without a credential"
+    );
     for bad in ["   ", "ad\u{7}min"] {
         let create = request(&["x", "--host", "x.test", "--admin", bad]).expect_err("refused");
         assert_eq!(create.code(), "ZN-A510", "{bad:?}");

@@ -20,6 +20,14 @@ const EDGE_SPACE = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u20
 /** A control character (general category Cc), which sign-in refuses anywhere in a login. */
 const CONTROL = /\p{Cc}/u;
 
+/**
+ * A code point the engine's Unicode tables do not assign (Cn). Sign-in lower-cases with Rust's
+ * tables, which may be a version newer: a character the engine does not know may lower-case there and
+ * not here, so it is refused rather than guessed (`crates/zn-cli/tests/login_forms.rs` compares the
+ * two over every scalar).
+ */
+const UNASSIGNED = /\p{Cn}/u;
+
 /** `login` as sign-in looks it up: spaces trimmed from both ends, then lower case. */
 export function signInForm(login: string): string {
   return login.replace(EDGE_SPACE, "").toLowerCase();
@@ -33,6 +41,7 @@ export function signInForm(login: string): string {
 export function loginInSignInForm(login: string | null): true | string {
   if (login === null) return true;
   if (CONTROL.test(login)) return "The login holds a control character";
+  if (UNASSIGNED.test(login)) return "The login holds a character this version does not know yet";
   const form = signInForm(login);
   if (form === "") return "The login is empty";
   return form === login ? true : `Write the login as ${JSON.stringify(form)}: logins are lower case, without spaces at either end`;

@@ -480,7 +480,7 @@
           "name": "base",
           "stable_id": 7,
           "label": "Base unit",
-          "help": "The unit the category's factors count in; each category has at most one",
+          "help": "Marks the unit the category's factors count in; it is the base unit while its factor is 1",
           "type": {
             "kind": "bool"
           },
@@ -490,7 +490,7 @@
           "name": "base_of",
           "stable_id": 8,
           "label": "Base unit of",
-          "help": "The category when this is its base unit, else empty; keeps one base unit per category",
+          "help": "The category this unit is the base unit of: marked base with the factor 1; each category has at most one",
           "type": {
             "kind": "ref",
             "target": "base:unit_category"
@@ -500,7 +500,8 @@
             "function": "base$unit$compute$base_of",
             "depends": [
               "base",
-              "category"
+              "category",
+              "factor"
             ],
             "store": true
           }
@@ -553,16 +554,6 @@
             "base_of"
           ],
           "message": "The category already has a base unit"
-        },
-        {
-          "kind": "logic",
-          "name": "base_factor",
-          "function": "base$unit$check$base_factor",
-          "depends": [
-            "base",
-            "factor"
-          ],
-          "message": "A base unit has the factor 1"
         }
       ]
     },

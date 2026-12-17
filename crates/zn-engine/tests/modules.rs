@@ -347,6 +347,9 @@ fn a_user_reads_their_own_record_and_no_other_without_a_shared_company() {
         read(&common::user_ctx(8)),
         format!("({SHARED} OR t0.id = 8)")
     );
-    let role = read(&common::role_ctx());
-    assert!(!role.contains("t0.id ="), "{role}");
+    assert_eq!(
+        read(&common::role_ctx()),
+        SHARED,
+        "a role run has no user to read"
+    );
 }

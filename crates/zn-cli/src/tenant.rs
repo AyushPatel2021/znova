@@ -71,7 +71,11 @@ pub struct Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenRequest {
     pub host: String,
+    /// `--admin` in the sign-in form.
     pub admin: String,
+    /// `--admin` as given: a user record without a credential is found by its stored login, which
+    /// may predate the sign-in form (SDK-12).
+    pub typed: String,
     pub role: Option<String>,
     /// `--reset-password`: the explicit consent to replace the user's password.
     pub reset_password: bool,
@@ -205,9 +209,11 @@ pub fn parse_token(rest: &[String]) -> Result<TokenRequest, CliError> {
         .positional
         .first()
         .ok_or_else(|| CliError::Usage("zn tenant token needs the tenant's host".to_owned()))?;
+    let typed = a.required("admin", "tenant token")?;
     Ok(TokenRequest {
         host: host(given)?,
-        admin: zn_auth::normalize_login(a.required("admin", "tenant token")?)?,
+        admin: zn_auth::normalize_login(typed)?,
+        typed: typed.to_owned(),
         role: a.value("role").map(str::to_owned),
         reset_password: a.switch("reset-password"),
     })

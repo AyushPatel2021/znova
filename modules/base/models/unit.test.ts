@@ -22,19 +22,17 @@ test("unit decimals stay from 0 to 6", () => {
 test("base_of holds the category of a base unit only, so the unique index allows one base unit per category", () => {
   const baseOf = computeOf(Unit, "base_of");
   // Two base units of one category get the same key, so the second collides on base_unique ...
-  assert.deepEqual(baseOf({ base: true, category: { id: 3n } }), { id: 3n });
-  assert.deepEqual(baseOf({ base: true, category: { id: 3n } }), baseOf({ base: true, category: { id: 3n } }));
+  assert.deepEqual(baseOf({ base: true, category: { id: 3n }, factor: "1" }), { id: 3n });
+  assert.deepEqual(baseOf({ base: true, category: { id: 3n }, factor: "1.000000000000" }), { id: 3n });
   // ... the base unit of another category has its own key ...
-  assert.deepEqual(baseOf({ base: true, category: { id: 2n } }), { id: 2n });
-  // ... and any number of other units leave it empty (unique indexes keep NULLS DISTINCT).
-  for (const base of [false, null]) assert.equal(baseOf({ base, category: { id: 3n } }), null, String(base));
+  assert.deepEqual(baseOf({ base: true, category: { id: 2n }, factor: "1" }), { id: 2n });
+  // ... and any number of other units leave it empty (unique indexes keep NULLS DISTINCT), also with
+  // the factor 1.
+  for (const base of [false, null]) assert.equal(baseOf({ base, category: { id: 3n }, factor: "1" }), null, String(base));
 });
 
-test("a base unit has the factor 1; other units may have any factor above zero, 1 too", () => {
-  const factor = checkOf(Unit, "base_factor");
-  for (const f of ["1", "1.000000000000"]) assert.equal(factor({ base: true, factor: f }), true, f);
-  for (const base of [false, null]) for (const f of ["1", "12", null]) assert.equal(factor({ base, factor: f }), true, `${String(base)} ${String(f)}`);
-  assert.equal(factor({ base: true, factor: "1000" }), "A base unit has the factor 1, not 1000");
-  assert.equal(factor({ base: true, factor: "0.999999999999" }), "A base unit has the factor 1, not 0.999999999999");
-  assert.equal(factor({ base: true, factor: null }), "A base unit has the factor 1, not none");
+test("a unit marked base counts as the base unit only while its factor is 1", () => {
+  const baseOf = computeOf(Unit, "base_of");
+  // A category the tenant rebased (gram 1, kilogram 1000): kilogram marked base is not its base unit.
+  for (const factor of ["1000", "0.999999999999", "1.000000000001", null]) assert.equal(baseOf({ base: true, category: { id: 2n }, factor }), null, String(factor));
 });

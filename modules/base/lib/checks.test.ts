@@ -34,4 +34,6 @@ test("loginInSignInForm passes only the sign-in form and leaves an empty value t
   assert.equal(loginInSignInForm(""), "The login is empty");
   assert.equal(loginInSignInForm("\u2028"), "The login is empty");
   for (const login of ["a\u0000", "\tann", "ann\u0085", "a\u007fb", "a\u009fb"]) assert.equal(loginInSignInForm(login), "The login holds a control character", JSON.stringify(login));
+  // U+0378 and U+10FFFF have been unassigned in every Unicode version so far.
+  for (const login of ["a\u0378b", "a\u{10ffff}"]) assert.equal(loginInSignInForm(login), "The login holds a character this version does not know yet", JSON.stringify(login));
 });

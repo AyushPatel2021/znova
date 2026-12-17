@@ -652,6 +652,25 @@ impl<S: PrincipalSource> Auth<S> {
         }
         ended
     }
+
+    /// The principal record id whose credential holds `login` in the sign-in form, whatever case or
+    /// surrounding spaces `login` is given in; `None` when no credential does (the user never had a
+    /// password). For operator tools (`zn tenant token`), never a request path: it reads the
+    /// credential table as the application role, tenant-scoped, and returns the id only.
+    ///
+    /// # Errors
+    /// `ZN-A510` for a login sign-in refuses, `ZN-A512`.
+    pub async fn user_of_login(
+        &self,
+        tenant: TenantId,
+        login: &str,
+    ) -> Result<Option<i64>, AuthError> {
+        let i = &*self.inner;
+        let login = normalize_login(login)?;
+        Ok(store::credential_by_login(&i.db, &i.names, tenant, &login)
+            .await?
+            .map(|c| c.user))
+    }
 }
 
 /// `principal` when it belongs to `tenant` and `user`: `ZN-A514` otherwise.

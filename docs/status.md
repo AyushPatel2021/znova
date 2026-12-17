@@ -422,6 +422,15 @@ Order of work:
     data is proven by `crates/zn-install/tests/base_upgrade.rs` (decisions 4 "Base 0.1.0 to 0.2.0 on an
     existing tenant"). Follow-up: `zn check` passes a `where` check the planner then refuses (`ZN-M060`);
     it should report it at check time.
+    Review rev50 in progress (stopped at the usage limit): done in code and tested: the token's admin found
+    through the credential (MUST 1), unassigned code points refused and every scalar compared with sign-in
+    (SHOULD 2, `crates/zn-cli/tests/login_forms.rs`), the hold path tested, with a tenant whose computed
+    values the database refuses now held (`ZN-M160`, zn-install) instead of failing the run (SHOULD 3), no
+    hold for a rebased category: `base_of` counts a marked unit only at factor 1 and `base_factor` is gone
+    (SHOULD 4), the role scope exact (NIT 5). Still to do: decisions 4 and 7.1 text, decisions 5 for
+    `ZN-M160`, the PR body. Follow-up (NIT 6): `base_of` gets both the reference index and `base_unique`
+    on `(tenant_id, base_of)`; zn-schema should skip the reference index when a unique constraint leads
+    with that column.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`

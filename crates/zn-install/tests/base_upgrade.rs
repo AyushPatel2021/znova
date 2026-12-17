@@ -1,19 +1,34 @@
 //! Module `base` upgraded over its previous release with data, against Postgres 18 as `zn_app`
 //! (SDK-12): 0.1.0 is the committed module less what 0.2.0 added (the unit fields `base` and
-//! `base_of`, the constraints `base_unique`, `base_factor` and `login_sign_in_form`, the rule
-//! `themselves`, the shipped `base` flags). The upgrade backfills `base_of` for every unit, ships the
-//! six base units (whose factor 1 passes the logic constraint `base_factor`), keeps a stored login
-//! that is not in the sign-in form (a logic constraint holds from a row's next write), and afterwards
-//! the database refuses a second base unit of a category. A second run changes nothing.
+//! `base_of`, the constraints `base_unique` and `login_sign_in_form`, the rule `themselves`, the
+//! shipped `base` flags). The upgrade ships the six base units and backfills `base_of` for every
+//! unit; it keeps a stored login that is not in the sign-in form (a logic constraint holds from a
+//! row's next write). A tenant that rebased a category (gram 1, kilogram 1000) upgrades too: its
+//! kilogram is marked base but is not the base unit while its factor is not 1. A tenant that moved
+//! metre into weight beside kilogram is held (`ZN-M160`: the database refuses the computed
+//! `base_of` of a second base unit of weight) while the other upgrades, and the run after its data
+//! is fixed moves it. Afterwards the database refuses a
+//! second base unit of a category, and a second run changes nothing.
 
 mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{Result, T1, T2, database, insert, int, rows, run, txt};
+use common::{Result, T1, T2, database, dec, insert, int, rows, run, txt};
 use serde_json::{Value as Json, json};
 use zn_install::shipped::record_id;
-use zn_sql::query::Value;
+use zn_sql::Ident;
+use zn_sql::query::{Cond, TableRef, TenantId, Update, Value};
+
+/// The units 0.2.0 ships as their category's base unit.
+const BASE_UNITS: [&str; 6] = [
+    "unit",
+    "kilogram",
+    "metre",
+    "square_metre",
+    "litre",
+    "second",
+];
 
 fn modules_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../modules")
@@ -72,11 +87,7 @@ fn base_before(to: &Path) -> Result {
     manifest["module"]["version"] = json!("0.1.0");
     let unit = model(&mut manifest, "base:unit")?;
     drop_named(&mut unit["fields"], "name", &["base", "base_of"])?;
-    drop_named(
-        &mut unit["constraints"],
-        "name",
-        &["base_unique", "base_factor"],
-    )?;
+    drop_named(&mut unit["constraints"], "name", &["base_unique"])?;
     let user = model(&mut manifest, "base:user")?;
     drop_named(&mut user["constraints"], "name", &["login_sign_in_form"])?;
     drop_named(&mut manifest["rules"], "name", &["themselves"])?;
@@ -131,33 +142,59 @@ fn sqlstate(e: &(dyn std::error::Error + 'static)) -> Option<String> {
         .and_then(|d| d.sqlstate().map(str::to_owned))
 }
 
+/// Sets `column` of shipped record `key` of `model` in `tenant`, as a tenant's own edit would.
+async fn set(
+    db: &zn_sql::Db,
+    outcome: &zn_install::Outcome,
+    tenant: TenantId,
+    (model, key): (&str, &str),
+    field: &str,
+    value: Value,
+) -> Result {
+    let id = record_id(db, &outcome.registry, tenant, model, key)
+        .await?
+        .ok_or_else(|| format!("no {key}"))?;
+    let tx = db.begin(tenant).await?;
+    tx.update(&Update {
+        tenant,
+        from: TableRef {
+            table: Ident::new(&table(outcome, model)?)?,
+            alias: Ident::new("t")?,
+        },
+        columns: vec![Ident::new(&column(outcome, model, field)?)?],
+        computed: Vec::new(),
+        rows: vec![(id, vec![Some(value)])],
+        filter: Cond::True,
+    })
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn base_upgrades_over_its_previous_release_with_data() -> Result {
     let (t, executor) = database().await?;
     let path = common::ModulePath::new()?;
 
-    // 0.1.0, then a user whose stored login is not in the sign-in form, as 0.1.0 allowed.
+    // 0.1.0, then each tenant's own edits (tenants_edit).
     base_before(path.path())?;
     let before = run(&executor, &path.load()?).await?;
     assert_eq!(before.held, [], "0.1.0 installs");
-    let users = table(&before, "base:user")?;
-    let name = column(&before, "base:user", "name")?;
-    let login = column(&before, "base:user", "login")?;
-    let ann = insert(
-        t.db(),
-        T1,
-        &users,
-        &[&name, &login],
-        vec![vec![Some(txt("Ann")), Some(txt("Ann@Example.TEST"))]],
-    )
-    .await?;
+    let (users, login, ann) = tenants_edit(t.db(), &before).await?;
 
-    // 0.2.0 over it.
+    // 0.2.0 over it: T1 is held, T2 upgrades.
     std::fs::remove_dir_all(path.path().join("base"))?;
     copy_base(path.path())?;
     let modules = path.load()?;
     let after = run(&executor, &modules).await?;
-    assert_eq!(after.held, [], "the upgrade holds no tenant");
+    let held: Vec<(TenantId, &str)> = after
+        .held
+        .iter()
+        .map(|h| (h.tenant, h.code.as_str()))
+        .collect();
+    assert_eq!(held, [(T1, "ZN-M160")], "{:?}", after.held);
+    let moved: Vec<TenantId> = after.tenants.iter().map(|r| r.tenant).collect();
+    assert_eq!(moved, [T2]);
     for report in &after.tenants {
         assert_eq!(report.modules, ["base"], "{report:?}");
         assert_eq!(
@@ -166,11 +203,11 @@ async fn base_upgrades_over_its_previous_release_with_data() -> Result {
             "the six base units get their flag, nothing else changes: {report:?}"
         );
     }
-
-    every_unit_has_its_base_of(t.db(), &after).await?;
+    // T2's kilogram is marked base but its factor is 1000: weight has no base unit there.
+    units_have_their_base_of(t.db(), &after, T2, &["kilogram"]).await?;
 
     // The stored login is kept: the new check holds from that row's next write of the login.
-    let kept = rows(t.db(), T1, &users, &["id", &login]).await?;
+    let kept = rows(t.db(), T2, &users, &["id", &login]).await?;
     assert!(
         kept.iter().any(
             |r| r.first().cloned().flatten() == ann.first().copied().map(int)
@@ -179,7 +216,31 @@ async fn base_upgrades_over_its_previous_release_with_data() -> Result {
         "{kept:?}"
     );
 
-    a_second_base_unit_is_refused(t.db(), &after).await?;
+    // T1's data fixed (metre back in length), the next run moves it and ends the hold.
+    let length = record_id(t.db(), &after.registry, T1, "base:unit_category", "length")
+        .await?
+        .ok_or("no length")?;
+    set(
+        t.db(),
+        &after,
+        T1,
+        ("base:unit", "metre"),
+        "category",
+        int(length),
+    )
+    .await?;
+    let fixed = run(&executor, &modules).await?;
+    assert_eq!(
+        (fixed.held.len(), fixed.holds.len()),
+        (0, 0),
+        "{:?}",
+        fixed.holds
+    );
+    let moved: Vec<TenantId> = fixed.tenants.iter().map(|r| r.tenant).collect();
+    assert_eq!(moved, [T1]);
+    units_have_their_base_of(t.db(), &fixed, T1, &[]).await?;
+
+    a_second_base_unit_is_refused(t.db(), &fixed).await?;
 
     // A second run of the same release changes nothing.
     let again = run(&executor, &modules).await?;
@@ -187,43 +248,50 @@ async fn base_upgrades_over_its_previous_release_with_data() -> Result {
     Ok(())
 }
 
-/// Every unit has `base_of`: its category for the six shipped base units, empty for the others.
-async fn every_unit_has_its_base_of(db: &zn_sql::Db, after: &zn_install::Outcome) -> Result {
-    let units = table(after, "base:unit")?;
-    let cols = ["base", "base_of", "category", "factor"]
+/// In `tenant`, every shipped base unit is marked base and is its category's base unit (`base_of`)
+/// unless named in `not_base`; every other unit is neither.
+async fn units_have_their_base_of(
+    db: &zn_sql::Db,
+    outcome: &zn_install::Outcome,
+    tenant: TenantId,
+    not_base: &[&str],
+) -> Result {
+    let units = table(outcome, "base:unit")?;
+    let cols = ["id", "base", "base_of", "category"]
         .into_iter()
-        .map(|f| column(after, "base:unit", f))
+        .map(|f| {
+            if f == "id" {
+                Ok("id".to_owned())
+            } else {
+                column(outcome, "base:unit", f)
+            }
+        })
         .collect::<Result<Vec<_>>>()?;
     let cols: Vec<&str> = cols.iter().map(String::as_str).collect();
-    let base_ids = [
-        "unit",
-        "kilogram",
-        "metre",
-        "square_metre",
-        "litre",
-        "second",
-    ];
-    for tenant in [T1, T2] {
-        let mut bases = Vec::new();
-        for key in base_ids {
-            bases.push(
-                record_id(db, &after.registry, tenant, "base:unit", key)
-                    .await?
-                    .ok_or("a base unit is missing")?,
-            );
-        }
-        let found = rows(db, tenant, &units, &[&["id"], cols.as_slice()].concat()).await?;
-        assert_eq!(found.len(), 29);
-        for row in &found {
-            let id = match row.first() {
-                Some(Some(Value::Int(id))) => *id,
-                other => return Err(format!("id {other:?}").into()),
-            };
-            let get = |i: usize| row.get(i).cloned().flatten();
-            if bases.contains(&id) {
+    let mut bases = Vec::new();
+    for key in BASE_UNITS {
+        let id = record_id(db, &outcome.registry, tenant, "base:unit", key)
+            .await?
+            .ok_or("a base unit is missing")?;
+        bases.push((id, not_base.contains(&key)));
+    }
+    let found = rows(db, tenant, &units, &cols).await?;
+    assert_eq!(found.len(), 29);
+    for row in &found {
+        let get = |i: usize| row.get(i).cloned().flatten();
+        let Some(Value::Int(id)) = get(0) else {
+            return Err(format!("id {row:?}").into());
+        };
+        match bases.iter().find(|(b, _)| *b == id) {
+            Some((_, false)) => {
                 assert_eq!(get(1), Some(Value::Bool(true)), "unit {id}");
                 assert_eq!(get(2), get(3), "unit {id}: base_of is its category");
-            } else {
+            }
+            Some((_, true)) => {
+                assert_eq!(get(1), Some(Value::Bool(true)), "unit {id}");
+                assert_eq!(get(2), None, "unit {id}: marked base, factor not 1");
+            }
+            None => {
                 assert_eq!(get(1), Some(Value::Bool(false)), "unit {id}");
                 assert_eq!(get(2), None, "unit {id}: not a base unit");
             }
@@ -233,53 +301,89 @@ async fn every_unit_has_its_base_of(db: &zn_sql::Db, after: &zn_install::Outcome
 }
 
 /// The database refuses a second base unit of a category and takes any number of other units
-/// (these trusted inserts skip the compute and the logic constraints, so they name `base_of`).
-async fn a_second_base_unit_is_refused(db: &zn_sql::Db, after: &zn_install::Outcome) -> Result {
-    let units = table(after, "base:unit")?;
-    let weight = record_id(db, &after.registry, T1, "base:unit_category", "weight")
+/// (these trusted inserts skip the compute, so they name `base_of` themselves).
+async fn a_second_base_unit_is_refused(db: &zn_sql::Db, outcome: &zn_install::Outcome) -> Result {
+    let units = table(outcome, "base:unit")?;
+    let weight = record_id(db, &outcome.registry, T1, "base:unit_category", "weight")
         .await?
         .ok_or("no weight")?;
-    let unit_cols = [
+    let cols = [
         "name", "symbol", "category", "factor", "decimals", "base", "base_of",
     ]
     .into_iter()
-    .map(|f| column(after, "base:unit", f))
+    .map(|f| column(outcome, "base:unit", f))
     .collect::<Result<Vec<_>>>()?;
-    let unit_cols: Vec<&str> = unit_cols.iter().map(String::as_str).collect();
-    let unit = |symbol: &str, factor: &str, base_of: Option<i64>| {
+    let cols: Vec<&str> = cols.iter().map(String::as_str).collect();
+    let unit = |symbol: &str, base_of: Option<i64>| {
         vec![
             Some(txt(symbol)),
             Some(txt(symbol)),
             Some(int(weight)),
-            Some(Value::Decimal(factor.to_owned())),
+            Some(dec("1")),
             Some(int(0)),
             Some(Value::Bool(base_of.is_some())),
             base_of.map(int),
         ]
     };
-    let second = insert(
-        db,
-        T1,
-        &units,
-        &unit_cols,
-        vec![unit("st", "1", Some(weight))],
-    )
-    .await
-    .err()
-    .ok_or("a second base unit of weight was stored")?;
+    let second = insert(db, T1, &units, &cols, vec![unit("st", Some(weight))])
+        .await
+        .err()
+        .ok_or("a second base unit of weight was stored")?;
     assert_eq!(
         sqlstate(second.as_ref()).as_deref(),
         Some("23505"),
         "{second}"
     );
-    // Other units, also with the factor 1, leave base_of empty and still go in, any number of them.
     insert(
         db,
         T1,
         &units,
-        &unit_cols,
-        vec![unit("kg2", "1", None), unit("kg3", "1", None)],
+        &cols,
+        vec![unit("kg2", None), unit("kg3", None)],
     )
     .await?;
     Ok(())
+}
+
+/// Each tenant's own data as 0.1.0 allowed: in T1 metre moved into weight (beside kilogram, both
+/// factor 1); in T2 weight rebased on the gram and a user whose stored login is not in the
+/// sign-in form. Returns the user table, its login column and the user's id.
+async fn tenants_edit(
+    db: &zn_sql::Db,
+    before: &zn_install::Outcome,
+) -> Result<(String, String, Vec<i64>)> {
+    let weight_t1 = record_id(db, &before.registry, T1, "base:unit_category", "weight")
+        .await?
+        .ok_or("no weight")?;
+    set(
+        db,
+        before,
+        T1,
+        ("base:unit", "metre"),
+        "category",
+        int(weight_t1),
+    )
+    .await?;
+    set(db, before, T2, ("base:unit", "gram"), "factor", dec("1")).await?;
+    set(
+        db,
+        before,
+        T2,
+        ("base:unit", "kilogram"),
+        "factor",
+        dec("1000"),
+    )
+    .await?;
+    let users = table(before, "base:user")?;
+    let name = column(before, "base:user", "name")?;
+    let login = column(before, "base:user", "login")?;
+    let ann = insert(
+        db,
+        T2,
+        &users,
+        &[&name, &login],
+        vec![vec![Some(txt("Ann")), Some(txt("Ann@Example.TEST"))]],
+    )
+    .await?;
+    Ok((users, login, ann))
 }

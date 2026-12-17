@@ -19,7 +19,7 @@ use serde_json::{Map, Value as Json, json};
 use zn_engine::manifest::Constraint;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Storage};
-use zn_logic::{Broken, Change, Create, Effects, NewRow, prepare, values};
+use zn_logic::{Broken, Change, Create, Effects, LogicFault, NewRow, prepare, values};
 use zn_sql::query::{
     CmpOp, Col, Cond, DeleteLinks, Insert, Select, TableRef, TenantId, Update, Value,
 };
@@ -829,7 +829,7 @@ async fn load_module(
         load.file(file).await?;
     }
     load.retire(kinds).await?;
-    let broken = load.effects.settle().await?;
+    let broken = load.effects.settle().await.map_err(settled)?;
     if !broken.is_empty() {
         let lines = load.describe(&broken);
         drop(load);
@@ -843,4 +843,22 @@ async fn load_module(
     drop(load);
     tx.commit().await.map_err(InstallError::db(step))?;
     Ok(report)
+}
+
+// ── Computed values the database refuses (SDK-12) ──
+
+/// A failure of the data step's compute cascade: an integrity error (class `23`) writing the
+/// computed values of a model (the cascade's step is `writing <model>`) is `ZN-M160`, which holds
+/// the tenant; anything else as before.
+fn settled(fault: LogicFault) -> InstallError {
+    match fault {
+        LogicFault::Db { step, error } if error.sqlstate().is_some_and(|s| s.starts_with("23")) => {
+            InstallError::ComputeRefused(Box::new(crate::error::Refused {
+                model: step.strip_prefix("writing ").unwrap_or(&step).to_owned(),
+                rows: None,
+                error,
+            }))
+        }
+        other => other.into(),
+    }
 }
