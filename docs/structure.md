@@ -41,6 +41,7 @@ znova/
   tools/base_data.py                                      ● regenerates modules/base/data/*.json
   tools/formula_vectors.py                                ● regenerates spec/vectors/formula.json (check_repo)
   tools/bench.py  tools/bench-baselines.json              ● instruction and allocation gates (valgrind, CI perf job)
+  tools/push_crates.py                                    ● the crates the pre-push hook lints (RO6)
   .githooks/  .github/workflows/                          ● hooks; ci, scan (daily advisories), nightly, release
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
 
