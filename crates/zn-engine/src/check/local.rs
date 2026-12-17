@@ -27,6 +27,7 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
         c.text(&model.help, &format!("{at}/help"));
         for (j, field) in model.fields.iter().enumerate() {
             c.field(field, &format!("{at}/fields/{j}"));
+            c.record_member(field, &format!("{at}/fields/{j}"));
         }
         let mut names = HashSet::new();
         for (k, constraint) in model.constraints.iter().enumerate() {
@@ -79,6 +80,7 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
         }
         for (j, field) in ext.fields.iter().enumerate() {
             c.field(field, &format!("{at}/fields/{j}"));
+            c.record_member(field, &format!("{at}/fields/{j}"));
         }
     }
     c.security(m);

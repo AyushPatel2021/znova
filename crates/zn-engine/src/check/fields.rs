@@ -15,6 +15,11 @@ use crate::physical::SYSTEM_COLUMNS;
 /// Columns Postgres adds to every table; a field cannot shadow them.
 const PG_SYSTEM_COLUMNS: [&str; 6] = ["xmin", "xmax", "cmin", "cmax", "ctid", "tableoid"];
 
+/// Members every record and action draft has in logic besides its fields and system columns (the
+/// draft's `set()` and the class `constructor`): a field of the same name would take the member's place.
+/// Mirrors the SDK's `RECORD_MEMBERS` (`model.ts`), which refuses them at authoring with `ZN-M146`.
+const RECORD_MEMBERS: [&str; 2] = ["set", "constructor"];
+
 /// Kinds that can hold personal data, so they must declare `pii`.
 fn needs_pii(kind: &FieldKind) -> bool {
     matches!(
@@ -332,4 +337,52 @@ fn default_problem(kind: &FieldKind, value: &Json) -> Option<String> {
         }
         _ => "remove the default; null is not a default".to_owned(),
     })
+}
+
+impl Local<'_> {
+    /// A field of a model or an extension may not take the name of a record member (`RECORD_MEMBERS`);
+    /// an action argument may, since no record carries it.
+    pub(super) fn record_member(&mut self, f: &Field, at: &str) {
+        if RECORD_MEMBERS.contains(&f.name.as_str()) {
+            self.error(
+                code::SYSTEM_COLUMN,
+                format!("{at}/name"),
+                format!(
+                    "{:?} is the name of a member every record and action draft has in logic",
+                    f.name
+                ),
+                format!("choose a name other than: {}", list(RECORD_MEMBERS)),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RECORD_MEMBERS;
+    use crate::physical::SYSTEM_COLUMNS;
+
+    /// The SDK's model definitions, which refuse the same names at authoring.
+    const SDK_MODEL: &str = include_str!("../../../../packages/sdk/src/model.ts");
+
+    /// The quoted names of the SDK's `export const <name>: readonly string[] = [...]`.
+    fn sdk_list(name: &str) -> Vec<String> {
+        let head = format!("export const {name}: readonly string[] = [");
+        let mut lines = SDK_MODEL.lines().filter(|l| l.starts_with(&head));
+        let line = lines
+            .next()
+            .unwrap_or_else(|| panic!("model.ts declares {name} on one line"));
+        assert!(lines.next().is_none(), "model.ts declares {name} once");
+        let body = line[head.len()..].split(']').next().unwrap_or_default();
+        body.split(',')
+            .map(|s| s.trim().trim_matches('"').to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn reserved_names_match_the_sdk() {
+        assert_eq!(sdk_list("RECORD_MEMBERS"), RECORD_MEMBERS);
+        assert_eq!(sdk_list("SYSTEM_COLUMNS"), SYSTEM_COLUMNS);
+    }
 }

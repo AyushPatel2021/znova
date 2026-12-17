@@ -6,7 +6,7 @@
 // constraints, actions and the principal declaration), so field names and filters there are checked
 // against the fields just declared.
 
-import { DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
+import { CODES, DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
 import type { FieldDef } from "./fields.ts";
 import type { Filter, FilterJson, Path } from "./filter.ts";
 import { type Action, type PrincipalOptions, principalJson } from "./logic.ts";
@@ -18,6 +18,14 @@ export type Fields = { readonly [name: string]: FieldDef };
 
 /** Columns every table has; field names may not use them. Mirrors `physical::SYSTEM_COLUMNS`. */
 export const SYSTEM_COLUMNS: readonly string[] = ["tenant_id", "id", "version", "created_at", "updated_at", "created_by", "updated_by"];
+
+/**
+ * Members a record or an action draft has besides its fields and system columns (`records.ts`): the draft's
+ * `set()` and the class `constructor`. A field of the same name would take the member's place on the
+ * prototype (a draft class could not be built at all), so field names may not use them (ZN-M146).
+ * Mirrors `check::fields::RECORD_MEMBERS`; a test reads the prototypes and fails on a member missing here.
+ */
+export const RECORD_MEMBERS: readonly string[] = ["set", "constructor"];
 
 export interface ModelDef<F extends Fields> {
   readonly label: string;
@@ -179,6 +187,13 @@ function checkFields(model: string, fields: Fields, owned: boolean): void {
     requireSnake(`field of ${model}`, name);
     if (SYSTEM_COLUMNS.includes(name)) {
       throw new DefinitionError(`field ${model}.${name} uses a system column name`, `rename it; reserved: ${SYSTEM_COLUMNS.join(", ")}`);
+    }
+    if (RECORD_MEMBERS.includes(name)) {
+      throw new DefinitionError(
+        `field ${model}.${name} takes the name of a member every record or action draft has, so the field and the member would collide`,
+        `rename it; reserved: ${RECORD_MEMBERS.join(", ")}`,
+        CODES.recordMember,
+      );
     }
     const type = fields[name]?.type;
     if (owned && type?.kind === "money" && fields[type.currency]?.type.kind !== "ref") {
