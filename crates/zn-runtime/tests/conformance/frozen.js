@@ -16,9 +16,43 @@ export function unfrozen() {
     ["arguments", Object.getPrototypeOf((function () { return arguments; })())],
   ];
   if (typeof arrayIterator.map === "function") roots.push(["iterator helper", Object.getPrototypeOf(arrayIterator.map((x) => x))]);
+  // Roots of its own, reached another way than the freeze reaches them, so a root the freeze drops
+  // still shows here. An instance made here is not frozen and is not checked: its prototype and the
+  // members it has from the engine are.
+  const inside = (path, instance) => {
+    roots.push([`${path}.[[Prototype]]`, Object.getPrototypeOf(instance)]);
+    for (const key of Reflect.ownKeys(instance)) {
+      const d = Object.getOwnPropertyDescriptor(instance, key);
+      if (Object.hasOwn(d, "value")) roots.push([`${path}.${String(key)}`, d.value]);
+      else roots.push([`${path}.${String(key)}.get`, d.get], [`${path}.${String(key)}.set`, d.set]);
+    }
+  };
+  const promise = (async () => {})();
+  inside("async result", promise);
+  roots.push(["async result.constructor", Object.getPrototypeOf(promise).constructor]);
+  const Iterator = Object.getPrototypeOf(Object.getPrototypeOf([].values())).constructor;
+  roots.push(["Iterator", Iterator], ["Iterator.from", Iterator.from], ["Iterator.zip", Iterator.zip]);
+  if (typeof Iterator.from === "function") inside("Iterator.from result", Iterator.from({ next: () => ({ done: true }) }));
+  // A zip's `next` and `return` are closures made for each zip (the engine writes it in JavaScript), so
+  // only its prototype is shared; two zips not sharing them is checked below.
+  const zips = typeof Iterator.zip === "function" ? [Iterator.zip([]), Iterator.zip([])] : [];
+  if (zips.length > 0) roots.push(["Iterator.zip result.[[Prototype]]", Object.getPrototypeOf(zips[0])]);
+  inside("strict arguments", (function () { "use strict"; return arguments; })());
+  try {
+    null.x;
+  } catch (thrown) {
+    inside("engine error", thrown);
+  }
+  const generator = (function* () {})();
+  // Its prototype is the generator function's own `prototype`, made with the function; the one above it
+  // is the engine's.
+  inside("generator", Object.getPrototypeOf(generator));
   const isObject = (value) => typeof value === "function" || (typeof value === "object" && value !== null);
   const seen = new Set();
   const found = [];
+  for (const key of zips.length > 0 ? Reflect.ownKeys(zips[0]) : []) {
+    if (zips[0][key] === zips[1][key]) found.push(`Iterator.zip result.${String(key)} (shared)`);
+  }
   const stack = roots.slice();
   while (stack.length > 0) {
     const [path, at] = stack.pop();

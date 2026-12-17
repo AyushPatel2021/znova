@@ -81,7 +81,7 @@ fn all_refused(outcomes: &Output, when: &str) {
     let Output::Json(Value::Object(outcomes)) = outcomes else {
         panic!("{when}: outcomes expected, got {outcomes:?}")
     };
-    assert_eq!(outcomes.len(), 21, "{when}: every attempt reported");
+    assert_eq!(outcomes.len(), 23, "{when}: every attempt reported");
     for (name, outcome) in outcomes {
         let outcome = outcome.as_str().unwrap_or_default();
         assert!(

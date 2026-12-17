@@ -38,8 +38,10 @@
 // analysis (a `var` in a block or a `for` head binds at module scope too), and a nested binding named like
 // a global gains nothing. A property (`ctx.Map`, `{ Error: 1 }`) or a use (`new Map()`) is fine. An
 // assignment through the global object (`globalThis.TypeError = ...`, `Object.defineProperty(globalThis,
-// ...)`, `Reflect.set`) is not refused: QuickJS freezes the global object only after the module is
-// evaluated, so the libraries capture every global they call when they load, before module code runs.
+// ...)`, `Reflect.set`) is not refused: the runtime freezes the realm, every built-in and the global
+// object, before the bundle is evaluated (decisions 2.1 "The realm is frozen before the bundle"), so such
+// an assignment fails (it throws, or `Reflect.set` answers false); the libraries' captures of every
+// global they call at load are the second line.
 
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";

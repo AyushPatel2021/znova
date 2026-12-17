@@ -142,23 +142,30 @@ As built in `zn-runtime` (2026-11-21):
   assignment would, and refuses with "<key> of a built-in prototype cannot be changed: the realm is
   frozen" when the object is the prototype itself. Other prototypes keep plain data members (a getter
   on `Array.prototype.push` would cost every call; assigning over an inherited array method is not
-  ordinary code). And a native setter that writes engine state still works on a frozen object:
+  ordinary code), so assigning `constructor` on an object made from another built-in prototype
+  (`Object.create(Map.prototype).constructor = ...`) now throws, where before it made an own property.
+  And a native setter that writes engine state still works on a frozen object:
   `Error.prepareStackTrace` (a function the engine calls for every error made, with call-site objects
   nothing else reaches) and `Error.stackTraceLimit` become read-only data holding what they answered.
   A patch from module code now fails like any other write to a frozen object (a `TypeError`; at the top
   level, uncaught, the load fails with `logic.load`), and no error code was needed. The freeze runs under
-  its own deadline (`REALM_CPU`, 10 s, the host's fixed work), before the module's `Limits::load_cpu`
+  its own deadline (`REALM_CPU`, 10 s: the host's fixed work, the same for every module and not driven
+  by its input, so it is not counted against the module), before the module's `Limits::load_cpu`
   starts; running out of time there is `logic.unavailable`, running out of the runtime's memory
   `logic.memory`. Kept runtimes (the RT-1 cache) stay frozen for every later call: nothing of it is
-  undone. Proven by the conformance cases in `tests/conformance/realm.rs`: 21 patches (a value, a defined
+  undone. Proven by the conformance cases in `tests/conformance/realm.rs`: 23 patches (a value, a defined
   value and a setter on `Object.prototype`, an index setter on `Array.prototype`, `toJSON` on the
   `Object`, `Array` and `BigInt` prototypes, a global assigned, defined, set through `Reflect` and added,
   replaced statics, methods, the array iterator, `Map.prototype.get`, `Function.prototype.call`,
-  `String.prototype.padStart`, a swapped prototype, `Error.prepareStackTrace` and `stackTraceLimit`)
-  appended to the sales bundle, tried at load and again at call time, are each refused, and two formulas
+  `String.prototype.padStart`, a swapped prototype, `Error.prepareStackTrace` and `stackTraceLimit`,
+  and the override setter of `Object.prototype` called on `Math` and through `Reflect.set` with
+  `Array.prototype` as the receiver) appended to the sales bundle, tried at load and again at call time, are each refused, and two formulas
   (one over children) and two write sets (the glue's action recorder and a schedule pushing into its own
   list) answer exactly what the unpatched bundle answers, call after call on the same runtime; a walk
-  from module code finds no object left open (`host` included); and ordinary code (an error subclass
+  from module code finds no object left open (`host` included), from the freeze's roots and from roots
+  of its own it reaches another way (a promise and its constructor, `Iterator` with `from` and `zip` and
+  what they make, a strict `arguments` object and its `callee` accessor, an error the engine throws, a
+  generator), so a root the freeze drops shows; and ordinary code (an error subclass
   naming itself, `toString`, `valueOf`, `constructor` assigned on a plain object and a function, its own
   constructors' and classes' prototypes, collections, arrays, generators, JSON, `BigInt`) works.
   `zn test` over every module and the sales example's conformance pass unchanged.

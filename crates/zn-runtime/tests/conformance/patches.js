@@ -68,6 +68,14 @@ const attempts = {
   stack_limit: () => {
     Error.stackTraceLimit = 0;
   },
+  // The setter that lets ordinary objects shadow a frozen prototype's member, called on a frozen built-in:
+  // directly, and through Reflect.set with a frozen receiver.
+  override_setter_on_builtin: () => {
+    Object.getOwnPropertyDescriptor(Object.prototype, "toString").set.call(Math, forged);
+  },
+  override_setter_reflected: () => {
+    if (!Reflect.set(Object.prototype, "valueOf", forged, Array.prototype)) throw new TypeError("Reflect.set answered false");
+  },
 };
 
 function attemptAll() {

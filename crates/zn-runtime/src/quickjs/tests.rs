@@ -91,13 +91,15 @@ fn bytecode_of_another_engine_is_refused() {
     assert_eq!(QuickJs.name(), QuickJs::NAME);
 }
 
+/// 4 KiB fails while the context is made (`Context::custom`), before the realm is built; a limit that
+/// fails inside the realm build is the 192 KiB test below.
 #[test]
 fn a_memory_limit_too_small_for_a_runtime_is_logic_memory() {
     let code = QuickJs
         .compile(&Source::new("logic/t.ts", "export function f() {}"))
         .expect("compiles");
     let tiny = Limits {
-        memory_bytes: 192 << 10,
+        memory_bytes: 4 << 10,
         ..Limits::default()
     };
     let err = QuickJs.instantiate(&code, &tiny).err().map(|e| e.code);
@@ -371,5 +373,44 @@ fn a_realm_not_built_in_time_is_unavailable() {
             LogicCode::Unavailable,
             "the host could not build the logic realm in time".to_owned()
         ))
+    );
+}
+
+/// What `realm_failed` makes of a value thrown while the realm is built, from `throw` in `text`.
+fn realm_failure(text: &'static str) -> (LogicCode, String) {
+    use rquickjs::CatchResultExt;
+
+    let runtime = rquickjs::Runtime::new().expect("runtime");
+    let context = rquickjs::Context::full(&runtime).expect("context");
+    context.with(|ctx| {
+        let caught = ctx
+            .eval::<(), _>(text)
+            .catch(&ctx)
+            .expect_err("the script throws");
+        let error = super::realm_failed(&ctx, caught);
+        (error.code, error.message)
+    })
+}
+
+#[test]
+fn a_realm_build_that_throws_a_value_ran_out_of_memory() {
+    // An engine out of memory cannot build its error, so it throws null.
+    assert_eq!(
+        realm_failure("throw null"),
+        (
+            LogicCode::Memory,
+            "the logic ran out of its memory limit".to_owned()
+        )
+    );
+}
+
+#[test]
+fn a_realm_build_that_throws_an_error_is_unavailable() {
+    assert_eq!(
+        realm_failure("throw new Error('the realm could not be frozen')"),
+        (
+            LogicCode::Unavailable,
+            "the realm could not be frozen".to_owned()
+        )
     );
 }
