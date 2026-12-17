@@ -461,8 +461,12 @@ Values in logic (contract, 2026-11-22). One table for every call that builds a b
   (tests: tenant 2's call runs first after a held call, not 31st; 50 calls of 10 against 50 of 1 share
   time within one call). The admission caps (`queue`, `queue_per_tenant`, `zn_fair::Fair` tried without
   waiting) are unchanged. A debt (a turn's end ahead of the present) is kept only while ahead (pruned
-  once a tick) and forgiven when the thread was idle a whole tick, so time nobody else wanted is no one's
-  debt and memory stays bounded by the tenants with calls queued or recent debts. Steady state allocates
+  once a tick), forgiven when the thread was idle a whole tick (time nobody else wanted is no one's
+  debt), and at most `queue` of them per thread: the present moves only when a turn starts ahead of it,
+  so tenants that each come once leave debts it never passes, and at the cap the debt nearest the
+  present goes (its tenant gains at most one turn's run time; review rev44). A thread that ends, closed
+  or by a panic no catch held (a reply's drop), closes its lane and answers every queued call and count
+  asked as gone (`logic.unavailable`), so callers never wait on a thread that is not there. Steady state allocates
   nothing per call (queues, order and debts keep their room; 16 spare queues are reused), and the
   tenant maps use a multiply hash (tenant ids are the server's, never a caller's choice; with SipHash a
   cached pool call cost 3.0 % more instructions, with it 0.6 %; heap blocks unchanged at 8, `pool_call`

@@ -47,7 +47,7 @@ mod flight;
 mod tests;
 mod turns;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -259,7 +259,7 @@ impl<E: LogicEngine> Pool<E> {
         for i in 0..config.threads {
             let queue = Fair::new(places, per_tenant)
                 .map_err(|e| LogicError::input(format!("pool config: {e}")))?;
-            let lane = Arc::new(Lane::new());
+            let lane = Arc::new(Lane::new(config.queue));
             let (shared, own) = (Arc::clone(&pool.shared), Arc::clone(&lane));
             let handle = std::thread::Builder::new()
                 .name(format!("zn-logic-{i}"))
@@ -520,6 +520,9 @@ fn tick(idle: Duration) -> Duration {
 }
 
 fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
+    // However the loop ends (closed, or a panic no catch held), the lane closes and what waits on
+    // it is answered gone, so no caller waits for a thread that is not there.
+    let _ending = Ending(lane);
     let mut slots: Slots<E::Instance> = HashMap::new();
     let tick = tick(shared.config.idle);
     let mut swept = Instant::now();
@@ -755,16 +758,17 @@ struct Lane {
 
 struct LaneState {
     turns: Turns<Waiting>,
-    counts: Vec<mpsc::Sender<usize>>,
+    counts: VecDeque<mpsc::Sender<usize>>,
     closed: bool,
 }
 
 impl Lane {
-    fn new() -> Self {
+    /// A lane for a thread of `queue` places (the most debts of run time it keeps).
+    fn new(queue: usize) -> Self {
         Self {
             state: Mutex::new(LaneState {
-                turns: Turns::new(),
-                counts: Vec::new(),
+                turns: Turns::new(queue),
+                counts: VecDeque::new(),
                 closed: false,
             }),
             wake: Condvar::new(),
@@ -795,7 +799,7 @@ impl Lane {
         if state.closed {
             return Err(());
         }
-        state.counts.push(tx);
+        state.counts.push_back(tx);
         drop(state);
         self.wake.notify_one();
         Ok(())
@@ -819,7 +823,7 @@ impl Lane {
                 .unwrap_or_else(PoisonError::into_inner);
             (state, waited.timed_out())
         };
-        if let Some(tx) = state.counts.pop() {
+        if let Some(tx) = state.counts.pop_front() {
             return Job::Count(tx);
         }
         if let Some((_, job)) = state.turns.take() {
@@ -847,5 +851,29 @@ impl Lane {
     fn close(&self) {
         self.lock().closed = true;
         self.wake.notify_all();
+    }
+
+    /// Closes the lane for a thread that has ended: every call still queued is answered gone and every
+    /// count asked is dropped (its asker reads gone), outside the lock. A reply that panics is the
+    /// caller's bug and stops nothing here.
+    fn abandon(&self) {
+        let (calls, counts) = {
+            let mut state = self.lock();
+            state.closed = true;
+            (state.turns.drain(), std::mem::take(&mut state.counts))
+        };
+        drop(counts);
+        for job in calls {
+            let _ = catch_unwind(AssertUnwindSafe(|| job.reply.send(Err(gone()))));
+        }
+    }
+}
+
+/// Abandons its lane when the engine thread's loop ends, by return or by panic.
+struct Ending<'a>(&'a Lane);
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        self.0.abandon();
     }
 }

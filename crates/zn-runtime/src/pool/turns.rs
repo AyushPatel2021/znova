@@ -11,11 +11,13 @@
 //! equal parts whatever the length of their calls.
 //!
 //! What it keeps is bounded by the calls queued (one queue and one entry in the order per waiting
-//! tenant, both kept for reuse) and by the tenants whose last turn ended ahead of the present (their
-//! debts, dropped by [`Turns::prune`] once the present passes them). A thread idle for a whole tick
-//! forgives every debt ([`Turns::forgive`]): time nobody else wanted is no one's debt. Nothing here
-//! allocates per call once the thread has seen its tenants: the queues, the order and the debts keep
-//! their room.
+//! tenant, both kept for reuse) and by the debts: the tenants whose last turn ended ahead of the
+//! present, dropped by [`Turns::prune`] once the present passes them, and never more than the thread's
+//! queue places (the operator's `queue`). The present moves only when a turn starts ahead of it, so
+//! tenants that each come once leave debts it never passes; at the cap the debt nearest the present
+//! goes, which gains its tenant at most one turn's run time. A thread idle for a whole tick forgives
+//! every debt ([`Turns::forgive`]): time nobody else wanted is no one's debt. Nothing here allocates per
+//! call once the thread has seen its tenants: the queues, the order and the debts keep their room.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
@@ -45,10 +47,13 @@ pub(super) struct Turns<J> {
     /// Calls queued, every tenant together.
     len: usize,
     spare: Vec<VecDeque<J>>,
+    /// The most debts kept (at least one).
+    max_debts: usize,
 }
 
 impl<J> Turns<J> {
-    pub(super) fn new() -> Self {
+    /// Turns keeping at most `max_debts` debts (the thread's queue places; at least one).
+    pub(super) fn new(max_debts: usize) -> Self {
         Self {
             queues: ByTenant::default(),
             order: BinaryHeap::new(),
@@ -58,6 +63,7 @@ impl<J> Turns<J> {
             arrivals: 0,
             len: 0,
             spare: Vec::new(),
+            max_debts: max_debts.max(1),
         }
     }
 
@@ -88,8 +94,12 @@ impl<J> Turns<J> {
             return None;
         }
         let Reverse((start, _, tenant)) = self.order.pop()?;
+        // A tenant in the order always has a call queued; were that ever broken, the entry would be
+        // dropped and `len` would keep the thread waking for nothing, so tests stop there.
+        let job = self.queues.get_mut(&tenant).and_then(VecDeque::pop_front);
+        debug_assert!(job.is_some(), "a tenant in the order has no call queued");
+        let job = job?;
         let queue = self.queues.get_mut(&tenant)?;
-        let job = queue.pop_front()?;
         if queue.is_empty()
             && let Some(queue) = self.queues.remove(&tenant)
             && self.spare.len() < SPARE_QUEUES
@@ -114,6 +124,15 @@ impl<J> Turns<J> {
         if self.queues.contains_key(&tenant) {
             self.enter(tenant, end);
         } else if end > self.now {
+            if self.debts.len() >= self.max_debts && !self.debts.contains_key(&tenant) {
+                self.prune();
+                if self.debts.len() >= self.max_debts {
+                    let nearest = self.debts.iter().min_by_key(|(_, end)| **end);
+                    if let Some(nearest) = nearest.map(|(t, _)| *t) {
+                        self.debts.remove(&nearest);
+                    }
+                }
+            }
             self.debts.insert(tenant, end);
         }
     }
@@ -135,6 +154,21 @@ impl<J> Turns<J> {
     /// Calls queued, every tenant together.
     pub(super) fn len(&self) -> usize {
         self.len
+    }
+
+    /// Debts kept now.
+    #[cfg(test)]
+    pub(super) fn debts(&self) -> usize {
+        self.debts.len()
+    }
+
+    /// Takes every queued call out and forgets the turns: for a thread that ends with calls queued.
+    pub(super) fn drain(&mut self) -> Vec<J> {
+        self.order.clear();
+        self.debts.clear();
+        self.running = None;
+        self.len = 0;
+        self.queues.drain().flat_map(|(_, q)| q).collect()
     }
 
     fn enter(&mut self, tenant: i64, start: u64) {
@@ -199,7 +233,7 @@ mod tests {
 
     #[test]
     fn a_lone_call_goes_before_a_backlog() {
-        let mut turns = Turns::new();
+        let mut turns = Turns::new(1024);
         turns.push(1, 10);
         assert_eq!(turns.take(), Some((1, 10)));
         // Tenant 1 queues 100 more while its first call runs; tenant 2 queues one.
@@ -219,7 +253,7 @@ mod tests {
     fn busy_tenants_share_run_time_not_turns() {
         // Tenant 1's calls last 10, tenant 2's last 1, 50 each queued: while both wait, each gets
         // the same run time within one call of tenant 1.
-        let mut turns = Turns::new();
+        let mut turns = Turns::new(1024);
         for _ in 0..50 {
             turns.push(1, 10);
             turns.push(2, 1);
@@ -243,7 +277,7 @@ mod tests {
 
     #[test]
     fn a_tenants_calls_run_oldest_first() {
-        let mut turns = Turns::new();
+        let mut turns = Turns::new(1024);
         for cost in 1..=5 {
             turns.push(7, cost);
         }
@@ -257,7 +291,7 @@ mod tests {
 
     #[test]
     fn equal_starts_go_in_arrival_order() {
-        let mut turns = Turns::new();
+        let mut turns = Turns::new(1024);
         turns.push(3, 1);
         turns.push(1, 1);
         turns.push(2, 1);
@@ -266,7 +300,7 @@ mod tests {
 
     #[test]
     fn a_debt_is_kept_until_the_present_passes_it_or_the_thread_idles() {
-        let mut turns = Turns::new();
+        let mut turns = Turns::new(1024);
         // Tenant 1 runs 100 alone and stops waiting: its next turn starts at 100.
         turns.push(1, 100);
         assert_eq!(run_all(&mut turns), [1]);
@@ -290,7 +324,7 @@ mod tests {
 
     #[test]
     fn forgiving_waits_for_an_empty_thread() {
-        let mut turns = Turns::new();
+        let mut turns = Turns::new(1024);
         turns.push(1, 100);
         assert_eq!(run_all(&mut turns), [1]);
         turns.push(2, 1);
@@ -300,7 +334,7 @@ mod tests {
 
     #[test]
     fn debts_the_present_passed_are_pruned() {
-        let mut turns = Turns::new();
+        let mut turns = Turns::new(1024);
         for tenant in 1..=100 {
             turns.push(tenant, 1);
         }
@@ -317,7 +351,7 @@ mod tests {
 
     #[test]
     fn a_call_of_the_running_tenant_waits_for_its_turn_to_end() {
-        let mut turns = Turns::new();
+        let mut turns = Turns::new(1024);
         turns.push(1, 5);
         assert_eq!(turns.take(), Some((1, 5)));
         turns.push(1, 6);
@@ -329,7 +363,7 @@ mod tests {
 
     #[test]
     fn queues_are_reused_up_to_the_spare_limit() {
-        let mut turns = Turns::new();
+        let mut turns = Turns::new(1024);
         for tenant in 0..40 {
             turns.push(tenant, 1);
         }
@@ -354,10 +388,29 @@ mod tests {
 
     #[test]
     fn a_turn_of_no_measurable_time_still_moves_its_tenant_back() {
-        let mut turns = Turns::new();
+        let mut turns = Turns::new(1024);
         turns.push(1, 0);
         turns.push(1, 0);
         turns.push(2, 0);
         assert_eq!(run_all(&mut turns), [1, 2, 1]);
+    }
+
+    #[test]
+    fn debts_stay_within_their_cap_dropping_the_nearest() {
+        // 100 tenants come once each: all start at the present, which never moves, so every one
+        // would leave a debt; with a cap of 8 the debts nearest the present go first.
+        let mut turns = Turns::new(8);
+        for tenant in 1..=100 {
+            turns.push(tenant, u64::try_from(tenant).unwrap_or(0));
+            assert_eq!(run_all(&mut turns), [tenant]);
+            assert!(turns.debts.len() <= 8, "{}", turns.debts.len());
+        }
+        let mut kept: Vec<i64> = turns.debts.keys().copied().collect();
+        kept.sort_unstable();
+        assert_eq!(
+            kept,
+            (93..=100).collect::<Vec<_>>(),
+            "the furthest ahead stay"
+        );
     }
 }

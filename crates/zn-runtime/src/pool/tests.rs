@@ -1135,7 +1135,7 @@ fn a_closing_lane_gives_its_queued_calls_and_refuses_new_ones() {
             queued: fair.try_acquire(&tenant, 1).expect("place"),
         }
     };
-    let lane = super::Lane::new();
+    let lane = super::Lane::new(4);
     lane.push(queued(1));
     let (tx, rx) = mpsc::channel();
     assert!(lane.count(tx).is_ok());
@@ -1159,4 +1159,102 @@ fn a_closing_lane_gives_its_queued_calls_and_refuses_new_ones() {
         lane.next(tick, Some(Duration::from_millis(1))),
         super::Job::Closed
     ));
+}
+
+#[test]
+fn a_lane_idle_a_whole_tick_forgives_every_debt() {
+    let fair = zn_fair::Fair::new(4, 4).expect("fair");
+    let lane = super::Lane::new(4);
+    lane.push(super::Waiting {
+        key: ModuleKey::new(1, "m"),
+        call: call("ok"),
+        deadline: later(),
+        reply: Box::new(|_: Result<Output, LogicError>| {}),
+        queued: fair.try_acquire(&1, 1).expect("place"),
+    });
+    assert!(matches!(
+        lane.next(Duration::from_millis(1), None),
+        super::Job::Call(_)
+    ));
+    // The turn ends with a debt (100 ms ahead of the present); nothing else comes within the tick.
+    let job = lane.next(Duration::from_millis(1), Some(Duration::from_millis(100)));
+    assert!(matches!(job, super::Job::Idle));
+    // A spurious wake-up ends a wait early without forgiving; a whole tick always comes.
+    let until = Instant::now() + Duration::from_secs(10);
+    while lane.lock().turns.debts() > 0 {
+        assert!(Instant::now() < until, "never forgiven");
+        assert!(matches!(
+            lane.next(Duration::from_millis(1), None),
+            super::Job::Idle
+        ));
+    }
+}
+
+#[test]
+fn loaded_answers_while_the_queue_is_full() {
+    let (pool, seen) = pool(PoolConfig {
+        queue: 2,
+        queue_per_tenant: 2,
+        ..config()
+    });
+    let held = hold(&pool, &seen);
+    let queued = [
+        submit(&pool, 1, "ok", later()),
+        submit(&pool, 2, "ok", later()),
+    ];
+    assert_eq!(
+        code(&submit(&pool, 3, "ok", later())),
+        Some(LogicCode::Unavailable),
+        "the queue is full"
+    );
+    let counting = std::thread::scope(|s| {
+        let counting = s.spawn(|| pool.loaded());
+        // Answered between two calls: once the held one ends.
+        seen.gate.open();
+        counting.join().expect("counted")
+    });
+    assert!(matches!(counting, Ok(n) if n >= 1), "{counting:?}");
+    assert_eq!(code(&held), None);
+    for rx in &queued {
+        assert_eq!(code(rx), None);
+    }
+}
+
+/// An abandoned call whose reply panics when it is dropped: the worker drops it outside any catch.
+struct PanicsOnDrop;
+
+impl Reply for PanicsOnDrop {
+    fn send(self: Box<Self>, _result: Result<Output, LogicError>) {}
+
+    fn closed(&self) -> bool {
+        true
+    }
+}
+
+impl Drop for PanicsOnDrop {
+    fn drop(&mut self) {
+        assert!(std::thread::panicking(), "scripted panic in a reply's drop");
+    }
+}
+
+#[test]
+fn a_thread_that_dies_answers_what_waits_and_refuses_what_comes() {
+    let (pool, seen) = pool(config());
+    let held = hold(&pool, &seen);
+    pool.submit(ModuleKey::new(1, "m"), call("ok"), later(), PanicsOnDrop);
+    let behind = submit(&pool, 1, "ok", later());
+    seen.gate.open();
+    assert_eq!(code(&held), None);
+    // The thread died dropping the abandoned reply: the call behind it is answered gone.
+    assert_eq!(code(&behind), Some(LogicCode::Unavailable));
+    assert_eq!(
+        code(&submit(&pool, 2, "ok", later())),
+        Some(LogicCode::Unavailable),
+        "refused at once"
+    );
+    assert_eq!(
+        pool.loaded().map_err(|e| e.code),
+        Err(LogicCode::Unavailable)
+    );
+    assert_eq!(pool.stats().queued, 0, "no place is held");
 }
