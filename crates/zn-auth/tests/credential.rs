@@ -87,3 +87,23 @@ async fn a_delete_removes_the_credential_and_its_sessions() -> Result {
     );
     Ok(())
 }
+
+/// `user_of_login` finds the user whose credential holds the login in the sign-in form, given in any
+/// case, in its own tenant only; no credential is `None`, an invalid login `ZN-A510` (SDK-12).
+#[tokio::test]
+async fn the_user_of_a_login_is_found_through_its_credential_in_any_case() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    a.set_password(T1, 7, "Ada@Example.org", PASSWORD, false)
+        .await?;
+    for typed in ["ada@example.org", " ADA@example.ORG "] {
+        assert_eq!(a.user_of_login(T1, typed).await?, Some(7), "{typed:?}");
+    }
+    assert_eq!(a.user_of_login(T2, "ada@example.org").await?, None);
+    assert_eq!(a.user_of_login(T1, "bob@example.org").await?, None);
+    assert_eq!(
+        a.user_of_login(T1, "a\u{7}b").await.map_err(|e| e.code()),
+        Err("ZN-A510")
+    );
+    Ok(())
+}

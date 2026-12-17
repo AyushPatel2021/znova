@@ -1,7 +1,8 @@
 //! Tenants held after their data could not be moved (`docs/decisions.md` 5 "Shipped data" and
 //! "Recompute pages"): a run records a tenant whose shipped records break a logic constraint
-//! (`ZN-M089`) or that the database refuses (`ZN-M090`), or whose recompute page of one row still
-//! runs past the logic deadline or out of its memory limit (`ZN-M130`), in `zn_tenant_hold` (see
+//! (`ZN-M089`) or that the database refuses (`ZN-M090`), whose recompute page of one row still
+//! runs past the logic deadline or out of its memory limit (`ZN-M130`), or whose recomputed values
+//! the database refuses (`ZN-M160`), in `zn_tenant_hold` (see
 //! [`crate::schema`]) and carries on with the other tenants; the server refuses the held tenant's
 //! requests until a later run moves it to the target, which deletes the row.
 //!
@@ -28,14 +29,17 @@ pub struct Hold {
     pub message: String,
 }
 
-/// Whether `e`, failing one tenant's data steps, holds only that tenant: its shipped data meets the
-/// tenant's own records, or one of its rows alone takes a compute past the logic deadline (a page of
-/// more rows is halved first, never held). Every other error stops the run.
+/// Whether `e`, failing one tenant's data steps, holds only that tenant: its shipped data or its
+/// recomputed values meet the tenant's own records, or one of its rows alone takes a compute past
+/// the logic deadline (a page of more rows is halved first, never held). Every other error stops
+/// the run.
 #[must_use]
 pub fn holds(e: &InstallError) -> bool {
     matches!(
         e,
-        InstallError::DataBroken { .. } | InstallError::DataRefused { .. }
+        InstallError::DataBroken { .. }
+            | InstallError::DataRefused { .. }
+            | InstallError::ComputeRefused(_)
     ) || matches!(e, InstallError::PageLimit(page) if page.rows <= 1)
 }
 
@@ -465,8 +469,17 @@ mod tests {
                 error: zn_runtime::LogicError::new(zn_runtime::LogicCode::Timeout, "x"),
             }))
         };
+        let computed = InstallError::ComputeRefused(Box::new(crate::error::Refused {
+            model: "atlas:currency".into(),
+            rows: None,
+            error: zn_sql::DbError::Connect("x".into()),
+        }));
         assert!(holds(&broken));
         assert!(holds(&refused));
+        assert!(
+            holds(&computed),
+            "recomputed values the database refuses hold"
+        );
         assert!(holds(&deadline(1)), "one row past the deadline holds");
         assert!(
             !holds(&deadline(2)),

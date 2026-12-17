@@ -165,14 +165,7 @@ pub async fn token(env: &Env, request: &TokenRequest) -> Result<Created, CliErro
     );
     // Sign-in below reaches the database directly, past the router's admission layer.
     tenant_admission(&state, tenant)?;
-    let api = Local::as_principal(state.clone(), host, caller(tenant, &shape.role, 0));
-    let found = search(
-        &api,
-        &shape.user_model,
-        &json!({"filter": [shape.login, "=", request.admin], "fields": [shape.login], "limit": 1}),
-    )
-    .await?;
-    let Some(user) = found.first().and_then(|r| r["id"].as_i64()) else {
+    let Some(user) = admin_user(&state, tenant, host, &shape, request).await? else {
         return Err(CliError::Bootstrap(format!(
             "no {} record of tenant {} has the login {}",
             shape.user_model, tenant.0, request.admin
@@ -598,6 +591,43 @@ pub(super) fn hostname() -> String {
 /// The `ZN-M` error reading the hold.
 async fn holds(db: &Db, tenant: TenantId) -> Result<Holds, CliError> {
     Ok(Holds::new(zn_install::held(db, &[tenant]).await?, 1))
+}
+
+// ── The administrator of zn tenant token (SDK-12) ──
+
+/// The user `request.admin` names. Through the credential first: it holds the login in the sign-in
+/// form, so any case finds every user who can sign in, also one whose record still holds a login
+/// stored before the principal module kept the sign-in form (an older `zn tenant create`, or a write
+/// before base 0.2.0). Only a user without a credential (never given a password) is looked up by
+/// the stored login, as typed or in the sign-in form. A record filter on both forms alone would miss
+/// a stored `Admin@Example.TEST` typed in any third case, which the credential finds.
+async fn admin_user(
+    state: &AppState,
+    tenant: TenantId,
+    host: &str,
+    shape: &Shape,
+    request: &TokenRequest,
+) -> Result<Option<i64>, CliError> {
+    let auth = Auth::new(
+        state.db().clone(),
+        principals(state)?,
+        AuthConfig::default(),
+    )?;
+    if let Some(user) = auth.user_of_login(tenant, &request.admin).await? {
+        return Ok(Some(user));
+    }
+    let mut logins = vec![request.admin.clone()];
+    if request.typed != request.admin {
+        logins.push(request.typed.clone());
+    }
+    let api = Local::as_principal(state.clone(), host, caller(tenant, &shape.role, 0));
+    let found = search(
+        &api,
+        &shape.user_model,
+        &json!({"filter": [shape.login, "in", logins], "fields": [shape.login], "limit": 1}),
+    )
+    .await?;
+    Ok(found.first().and_then(|r| r["id"].as_i64()))
 }
 
 #[cfg(test)]

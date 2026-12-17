@@ -181,7 +181,8 @@ pages: how many, the longest page and compute call, the lock retries, the halvin
 compute ran past the logic deadline or memory limit, the second tries of a page of one row, the
 pages over the page budget, the times the rows grew back and the pages cancelled by their statement
 bound), each
-tenant held (its shipped data failed, ZN-M089/ZN-M090, or one row alone ran a compute past that
+tenant held (its shipped data failed, ZN-M089/ZN-M090, the database refused its computed values,
+ZN-M160, or one row alone ran a compute past that
 deadline or memory limit, ZN-M130) with the install error, and how many tenants were already up to
 date and skipped (their last finished target is this one). While a tenant is held, a new target that
 would first contract the pending release is refused (ZN-M091); when only that target fixes the
@@ -236,8 +237,8 @@ the token as the session cookie, from stdin so the password is never on a comman
     -H 'Sec-Fetch-Site: same-origin' --data-binary @-
 There is no default password.
 
-release: an operator's release of the install hold of the tenant of that host (ZN-M089, ZN-M090 or
-ZN-M130: its data could not be moved to the target), for when only a new release fixes it and that
+release: an operator's release of the install hold of the tenant of that host (ZN-M089, ZN-M090,
+ZN-M130 or ZN-M160: its data could not be moved to the target), for when only a new release fixes it and that
 release would be refused while the tenant is held (ZN-M091). The tenant STAYS REFUSED on every
 channel (ZN-H426) until the next install run moves it (zn migrate with the fix, or a start with
 ZN_MIGRATE_ON_START=on); the release only lets that run past ZN-M091. It writes an audit record (the hold's code,
@@ -251,7 +252,8 @@ ZN_CONTROL_DATABASE_URL.
 
 Options
   --host <host>             the host name the tenant is served on (lowercase ASCII, no port)
-  --admin <login>           the administrator's login
+  --admin <login>           the administrator's login, trimmed and lower-cased as sign-in
+                            does (ZN-A510 for one sign-in refuses)
   --admin-name <text>       the user's display field when it is not the login (default: the login)
   --company <text>          the company's display field (default: the tenant name)
   --company-values <json>   more values of the company, in the record API's create form; a

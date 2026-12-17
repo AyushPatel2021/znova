@@ -179,6 +179,7 @@ fn token_arguments_are_parsed_or_refused() {
         TokenRequest {
             host: "example.test".to_owned(),
             admin: "a".to_owned(),
+            typed: "a".to_owned(),
             role: Some("base:admin".to_owned()),
             reset_password: true,
         }
@@ -349,4 +350,26 @@ fn a_released_hold_prints_its_message_escaped() {
         3,
         "the message stays on its line: {text}"
     );
+}
+
+// ── The administrator's login in the sign-in form (SDK-12) ──
+
+/// `--admin` is taken as sign-in looks it up (trimmed, lower case), the form module `base` stores,
+/// for `create` and `token` alike; a login sign-in refuses answers `ZN-A510` before anything runs.
+#[test]
+fn the_admin_login_is_taken_in_the_sign_in_form() {
+    let r = request(&["x", "--host", "x.test", "--admin", " Admin@Example.COM "]).expect("parses");
+    assert_eq!(r.admin, "admin@example.com");
+    let t = parse_token(&strings(&["x.test", "--admin", "ADMIN@example.com"])).expect("parses");
+    assert_eq!(t.admin, "admin@example.com");
+    assert_eq!(
+        t.typed, "ADMIN@example.com",
+        "kept for a user without a credential"
+    );
+    for bad in ["   ", "ad\u{7}min"] {
+        let create = request(&["x", "--host", "x.test", "--admin", bad]).expect_err("refused");
+        assert_eq!(create.code(), "ZN-A510", "{bad:?}");
+        let token = parse_token(&strings(&["x.test", "--admin", bad])).expect_err("refused");
+        assert_eq!(token.code(), "ZN-A510", "{bad:?}");
+    }
 }
