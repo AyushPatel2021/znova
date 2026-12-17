@@ -620,7 +620,7 @@ impl Loader<'_> {
             (&mut budget, &cost),
         )
         .await
-        .map_err(|e| self.root_fault(model, e))?;
+        .map_err(|e| root_fault(model, e))?;
         let left: Vec<i64> = unique
             .iter()
             .copied()
@@ -664,7 +664,7 @@ impl Loader<'_> {
     /// `batch` when it is within the input limit exactly as the engine measures it; a budget
     /// refusal from inside the load named after `model`, the model of the call.
     fn fits(&self, model: &Model, batch: Result<Batch, LogicFault>) -> Result<Batch, LogicFault> {
-        let batch = batch.map_err(|e| self.root_fault(model, e))?;
+        let batch = batch.map_err(|e| root_fault(model, e))?;
         let size = u64::try_from(batch.byte_size()).unwrap_or(u64::MAX);
         if size > self.input_bytes {
             return Err(LogicFault::Budget {
@@ -674,18 +674,6 @@ impl Loader<'_> {
             });
         }
         Ok(batch)
-    }
-
-    /// A budget refusal found reading any model of the load, named after `model`.
-    fn root_fault(&self, model: &Model, e: LogicFault) -> LogicFault {
-        match e {
-            LogicFault::Budget { limit, read, .. } => LogicFault::Budget {
-                model: model.id.clone(),
-                limit,
-                read,
-            },
-            other => other,
-        }
     }
 
     /// One level of a load: [`Loader::load`] under the load's `budget`.
@@ -818,7 +806,7 @@ fn costs(
         .iter()
         .map(|(name, _)| {
             let through = tree.0.get(name).is_some_and(|sub| !sub.0.is_empty());
-            (!through && !(with_id && name == "id"))
+            (!through && (!with_id || name != "id"))
                 .then(|| values::encoding_of(model.field(name).map(|f| &f.kind), name))
         })
         .collect()
@@ -862,5 +850,17 @@ fn over(model: &Model, budget: &ReadBudget) -> LogicFault {
         model: model.id.clone(),
         limit: budget.limit(),
         read: budget.spent(),
+    }
+}
+
+/// A budget refusal found reading any model of a load, named after `model`, the model of the call.
+fn root_fault(model: &Model, e: LogicFault) -> LogicFault {
+    match e {
+        LogicFault::Budget { limit, read, .. } => LogicFault::Budget {
+            model: model.id.clone(),
+            limit,
+            read,
+        },
+        other => other,
     }
 }

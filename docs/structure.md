@@ -137,6 +137,10 @@ znova/
                                   the server writes, keys, cursors and side tables included) and
                                   the answer memory per pool, a tenant at most
                                   half (`db/memory.rs`, `ZN-S335`), live in `tests/stream.rs`;
+                                  `db/bounded.rs` (`ReadBudget`, `Tx::select_within`: the reads of
+                                  one logic batch under one byte budget, counted in the caller's
+                                  measure as rows decode, decisions 2.1 "Input budget"), live in
+                                  `tests/bounded.rs`;
                                   `ddl/function.rs` (`DdlOp::Function`: framework functions, the
                                   reviewed definer list `DEFINERS`, `ZN-S389`/`ZN-S391`) and
                                   `DdlOp::CreatePartialIndex`; `across` (the cross-tenant listings
@@ -182,8 +186,8 @@ znova/
                                   (`pages.rs`); the key of a run's target, so tenants already up to
                                   date are skipped (`sync.rs`)
     zn-logic/                   ● module logic against stored records, shared by the server's write path
-                                  and `zn-install`: batch loading (trusted, or cut to the caller's
-                                  reads), values between the database, columns and logic JSON, the
+                                  and `zn-install`: batch loading (`Loader`: trusted, or cut to the
+                                  caller's reads, within the logic input limit while it reads), values between the database, columns and logic JSON, the
                                   runtime holder (bundles compiled once, loaded per tenant), call
                                   grouping and watches (`plan`), function defaults and computes before
                                   an insert (`prepare`), recomputes and logic constraints after a write

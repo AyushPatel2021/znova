@@ -997,4 +997,36 @@ mod tests {
         let all = grouped(&many, |(), ()| true);
         assert_eq!((all.len(), all[0].1.len()), (1, 100));
     }
+
+    #[test]
+    fn records_over_the_logic_input_limit_answer_like_logic_memory() {
+        use zn_runtime::{LogicCode, LogicError};
+        let budget = super::fault(zn_logic::LogicFault::Budget {
+            model: "contacts:contact".into(),
+            limit: 100,
+            read: 112,
+        });
+        let memory = super::fault(zn_logic::LogicFault::Logic {
+            module: "contacts".into(),
+            function: "f".into(),
+            error: LogicError::new(LogicCode::Memory, "x"),
+        });
+        let engine = super::fault(zn_logic::LogicFault::Logic {
+            module: "contacts".into(),
+            function: "f".into(),
+            error: LogicError::new(LogicCode::InputBudget, "x"),
+        });
+        for e in [&budget, &engine] {
+            assert_eq!((e.status, e.code), (memory.status, memory.code));
+        }
+        assert_eq!(budget.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            budget.message.starts_with(
+                "contacts:contact: ZN-L612 logic.input_budget: the records read for the call \
+                 hold at least 112 bytes, over the input limit of 100 bytes"
+            ),
+            "{}",
+            budget.message
+        );
+    }
 }

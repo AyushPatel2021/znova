@@ -279,7 +279,11 @@ mod tests {
         assert_eq!(b.count(flat(7)), Some(7));
         assert_eq!(b.count(flat(1)), None, "one byte past it");
         assert!(!b.fits(0), "past the limit nothing more fits");
-        assert_eq!((b.spent, b.decoded, b.rows.len()), (11, 2, 1));
+        assert_eq!(
+            (b.spent, b.decoded, b.rows.len()),
+            (11, 3, 1),
+            "the row popped was decoded too"
+        );
         let fresh = Bounded {
             rows: Vec::new(),
             spent: 0,
