@@ -390,9 +390,12 @@ Order of work:
     - The migration lock is polled forever (`zn-sql` control migrator `lock`), against decisions 5 "never waiting
       without a timeout": a stuck holder hangs the server start, `zn tenant create` and `zn migrate`. Fix: a
       ranged lock wait setting, a code, a test at the limit.
-    - Sort terms are uncapped and the keyset grows with their square (`zn-server` records body `order`, `zn-engine`
-      compile order keeps repeats and terms after `id`, `zn-sql` keyset repeats the equality prefix). Fix: drop
-      repeats, stop at `id`, a nested keyset form linear in the terms, and a named limit with a code and tests.
+    - Sort terms (branch `fix/order-terms`, pull request open; decisions 3 "Sort terms"): the compiler drops a
+      field's later terms and stops at `id` (every term still checked), `zn_sql::keyset` is nested and linear in
+      the terms (200 terms: 399 parameters, was 20,100; same plans and pages), and `ZN_ORDER_TERMS` (32) bounds
+      `order` and `ZN_GROUP_TERMS` (8, was a fixed 8) `group_by` and `measures`, refused with `400 ZN-H412`.
+      Left for its own change: a row comparison in the query model, one index condition for an order of one
+      direction without nulls (9 buffers against 830 for a page of 7 on 200,000 rows).
     - Action ops one record at a time (MR-4; item 17's second bullet): waits for the owner (Waiting on the owner).
     - The serving process holds the database owner's URL (`ZN_ADMIN_DATABASE_URL`) for its whole life, so a
       sandbox escape would reach owner rights (FORCE RLS off). Fix: the server stops needing it (decisions 5,
