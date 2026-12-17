@@ -185,8 +185,8 @@ pub async fn token(env: &Env, request: &TokenRequest) -> Result<Created, CliErro
         )));
     };
     let token = sign_in(&state, tenant, user, &request.admin).await?;
-    // A security event: there is no audit table yet, so the operator's log keeps it (never the
-    // token).
+    // A security event: no audit table covers password resets yet (only hold releases have one), so
+    // the operator's log keeps it (never the token).
     tracing::warn!(
         "password of user {user} ({}) of tenant {} reset by zn tenant token (user {}, host {})",
         super::release::printable(&request.admin),
