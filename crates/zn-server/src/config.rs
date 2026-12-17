@@ -14,7 +14,10 @@ use zn_sql::query::MAX_ANSWER_CELLS;
 use zn_sql::render::MAX_LIMIT;
 use zn_sql::{DbConfig, Ident, Waits};
 
-use crate::records::{CURSOR_MAX_BYTES, Idempotency, PAGE_MAX, RELATED_PAGE_MAX, Reads, key};
+use crate::records::{
+    CURSOR_MAX_BYTES, GROUP_TERMS, Idempotency, MAX_TERMS_SETTING, ORDER_TERMS, PAGE_MAX,
+    RELATED_PAGE_MAX, Reads, key,
+};
 use crate::tenant::{
     DEFAULT_PER_MINUTE, HostBounds, HostRate, MAX_KNOWN, MAX_NETWORKS, MAX_PER_MINUTE, MAX_UNKNOWN,
     MIN_KNOWN, MIN_NETWORKS, MIN_UNKNOWN,
@@ -130,7 +133,10 @@ pub struct Config {
     /// in one answer, a longer list continues through `more`; `ZN_COMPANIES_INLINE` (1,000, 0 to
     /// 100,000): above this many companies a user's `$ctx companies` is read from their company
     /// links in SQL instead of bound as one array; `ZN_CURSOR_MAX_BYTES` (65,536, 1,024 to
-    /// 1,048,576): most bytes of one `after` cursor, refused before it is decoded.
+    /// 1,048,576): most bytes of one `after` cursor, refused before it is decoded;
+    /// `ZN_ORDER_TERMS` (32, 1 to 256): most terms of one request's `order`, and `ZN_GROUP_TERMS`
+    /// (8, 1 to 256): most `group_by` fields and most `measures` of one group request, both refused
+    /// above it (`400 ZN-H412`, docs/decisions.md section 3 "Sort terms").
     pub reads: Reads,
     /// `ZN_ACROSS_ROLE`: the `NOLOGIN` role that owns the cross-tenant listing functions, `zn_across`
     /// by default; never the application or control role, and checked at start (`ZN-H497`).
@@ -527,7 +533,8 @@ fn jobs_switch(get: &impl Fn(&str) -> Option<String>) -> Result<bool, ConfigErro
     }
 }
 
-/// `ZN_PAGE_MAX`, `ZN_RELATED_PAGE_MAX`, `ZN_COMPANIES_INLINE` and `ZN_CURSOR_MAX_BYTES`.
+/// `ZN_PAGE_MAX`, `ZN_RELATED_PAGE_MAX`, `ZN_COMPANIES_INLINE`, `ZN_CURSOR_MAX_BYTES`,
+/// `ZN_ORDER_TERMS` and `ZN_GROUP_TERMS`.
 fn read_settings(get: &impl Fn(&str) -> Option<String>) -> Result<Reads, ConfigError> {
     Ok(Reads {
         page_max: page(number(
@@ -564,6 +571,8 @@ fn read_settings(get: &impl Fn(&str) -> Option<String>) -> Result<Reads, ConfigE
             )?,
             "ZN_CURSOR_MAX_BYTES",
         )?,
+        order_terms: terms(get, "ZN_ORDER_TERMS", ORDER_TERMS)?,
+        group_terms: terms(get, "ZN_GROUP_TERMS", GROUP_TERMS)?,
     })
 }
 
@@ -1392,6 +1401,19 @@ fn runtime_cache(get: &impl Fn(&str) -> Option<String>) -> Result<PoolConfig, Co
     })
 }
 
+/// `ZN_ORDER_TERMS` or `ZN_GROUP_TERMS`: 1 to [`MAX_TERMS_SETTING`], `default` when unset.
+fn terms(
+    get: &impl Fn(&str) -> Option<String>,
+    var: &'static str,
+    default: usize,
+) -> Result<usize, ConfigError> {
+    let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    usize_of(
+        number(get, var, wide(default), 1, wide(MAX_TERMS_SETTING))?,
+        var,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1636,6 +1658,8 @@ mod tests {
             ("ZN_RELATED_PAGE_MAX", "0"),
             ("ZN_COMPANIES_INLINE", "0"),
             ("ZN_CURSOR_MAX_BYTES", "1024"),
+            ("ZN_ORDER_TERMS", "1"),
+            ("ZN_GROUP_TERMS", "1"),
         ])
         .map(|c| (c.reads, c.request_pool().answer_cells));
         assert_eq!(
@@ -1646,6 +1670,8 @@ mod tests {
                     related_max: 0,
                     companies_inline: 0,
                     cursor_max_bytes: 1024,
+                    order_terms: 1,
+                    group_terms: 1,
                 },
                 1000
             ))
@@ -1656,6 +1682,8 @@ mod tests {
             ("ZN_RELATED_PAGE_MAX", "10000"),
             ("ZN_COMPANIES_INLINE", "100000"),
             ("ZN_CURSOR_MAX_BYTES", "1048576"),
+            ("ZN_ORDER_TERMS", "256"),
+            ("ZN_GROUP_TERMS", "256"),
         ]);
         assert!(top.is_ok(), "{top:?}");
         for (var, value) in [
@@ -1667,6 +1695,10 @@ mod tests {
             ("ZN_COMPANIES_INLINE", "100001"),
             ("ZN_CURSOR_MAX_BYTES", "1023"),
             ("ZN_CURSOR_MAX_BYTES", "1048577"),
+            ("ZN_ORDER_TERMS", "0"),
+            ("ZN_ORDER_TERMS", "257"),
+            ("ZN_GROUP_TERMS", "0"),
+            ("ZN_GROUP_TERMS", "257"),
         ] {
             let got = with(&[(var, value)]).map(|_| ()).map_err(|e| e.to_string());
             assert!(

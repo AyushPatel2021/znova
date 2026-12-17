@@ -254,7 +254,7 @@ pub async fn search(
     let scope = scope(&state, &caller, model, Operation::Read, b.get("filter"))?;
     let q = Query {
         fields: body::opt_names(b, "fields")?,
-        order: body::order(b)?,
+        order: body::order(b, reads.order_terms)?,
         filter: Cond::True,
         limit: body::opt_u32(b, "limit")?
             .unwrap_or(DEFAULT_LIMIT)
