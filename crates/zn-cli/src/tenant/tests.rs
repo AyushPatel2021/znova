@@ -269,14 +269,57 @@ fn audit_texts_refuse_control_characters() {
         "ops\t",
         "ops\u{7f}",
         "ops\u{85}",
+        "ops\u{202e}gro.kcatta",
+        "ops\u{2028}forged line",
+        "ops\u{2029}",
+        "o\u{200b}ps",
+        "\u{feff}ops",
     ] {
         let err = super::release::plain("operator ($USER)", bad).err();
         let text = err.as_ref().map_or_else(String::new, ToString::to_string);
         assert_eq!(err.map(|e| e.code()), Some("ZN-C711"), "{bad:?}");
         assert!(
-            text.starts_with("ZN-C711: the operator ($USER) holds the control character U+"),
+            text.starts_with(
+                "ZN-C711: the operator ($USER) holds the control or invisible character U+"
+            ),
             "{text}"
         );
         assert!(!text.contains("forged"), "the text is never echoed: {text}");
     }
+}
+
+#[test]
+fn a_reason_with_a_control_character_is_refused_before_anything_connects() {
+    let dir = Scratch::new("release-reason");
+    // No database is configured: the refusal comes first.
+    let (status, out, err) = zn(
+        &[
+            "tenant",
+            "release",
+            "a.test",
+            "--reason",
+            "fixed\nreleased by nobody",
+        ],
+        dir.path(),
+        &[("USER", "ops")],
+    );
+    assert_eq!((status, out.as_str()), (1, ""));
+    assert!(
+        err.starts_with(
+            "ZN-C711: the reason (--reason) holds the control or invisible character U+000A"
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn printable_escapes_only_hidden_characters() {
+    use super::release::printable;
+    let plain = "module \"sales\" failed: total < 0 (é)";
+    assert!(matches!(printable(plain), std::borrow::Cow::Borrowed(_)));
+    assert_eq!(printable(plain), plain);
+    assert_eq!(
+        printable("a\nb\u{202e}c\u{2028}d\u{feff}"),
+        "a\\u{a}b\\u{202e}c\\u{2028}d\\u{feff}"
+    );
 }

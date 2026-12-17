@@ -551,7 +551,9 @@ async fn refuses_a_forged_operator(env: &Env, release: &[&str]) {
     let (status, _, err) = zn(release, &Env::new(env.cwd().to_path_buf(), vars)).await;
     assert_eq!(status, 1);
     assert!(
-        err.starts_with("ZN-C711: the operator ($USER) holds the control character U+000A"),
+        err.starts_with(
+            "ZN-C711: the operator ($USER) holds the control or invisible character U+000A"
+        ),
         "{err}"
     );
 }
