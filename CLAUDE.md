@@ -396,6 +396,11 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  pages double them back; each statement of
                                                  a page stops at the page lock wait plus
                                                  this, below ZN_DB_LOCK_TIMEOUT_MS);
+                                                 ZN_MIGRATION_LOCK_WAIT_MS 600000 (1000 to
+                                                 86400000, ZN-S396; zn migrate
+                                                 --lock-wait-ms; how long a start, zn migrate
+                                                 or zn tenant create waits for the migration
+                                                 lock another process holds, then ZN-S395);
                                                  answers, decisions 3 "Bytes and memory in
                                                  flight": ZN_ANSWER_BYTES 16777216 (65536 to
                                                  1073741824), ZN_ANSWER_MEMORY 268435456 or

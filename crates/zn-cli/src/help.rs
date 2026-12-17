@@ -17,7 +17,7 @@ Modules
 Database
   plan [--json]                       what migrate would change, with risk levels and the plan SHA-256
   migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
-          [--all-tenants] [--compute-ms N] [--page-budget-ms N]
+          [--all-tenants] [--compute-ms N] [--page-budget-ms N] [--lock-wait-ms N]
                                       framework migrations, then install or upgrade the modules
   tenant create <name> --host <host> --admin <login>
                                       a tenant, its host, its modules and its first administrator
@@ -131,7 +131,7 @@ installed release over ZN_DATABASE_URL. Writes nothing.
 
 pub const MIGRATE: &str = "\
 zn migrate [--confirm-risk <plan sha256>] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
-           [--all-tenants] [--compute-ms N] [--page-budget-ms N]
+           [--all-tenants] [--compute-ms N] [--page-budget-ms N] [--lock-wait-ms N]
 
 Applies the framework migrations, then installs or upgrades the modules on ZN_MODULE_PATH for every
 tenant through the install executor (the same library the server's start uses):
@@ -152,6 +152,10 @@ tenant through the install executor (the same library the server's start uses):
   --all-tenants       move every tenant, also the ones already up to date (their last finished
                       target is this one): after an older binary or a restore wrote install
                       state, or to repair records changed by hand
+  --lock-wait-ms N    how long to wait for the framework migration lock another process holds,
+                      1000 to 86400000 ms (default ZN_MIGRATION_LOCK_WAIT_MS, else 600000; out of
+                      range is ZN-S396, and the variable is checked even when this overrides it):
+                      past it the run stops with ZN-S395 instead of waiting on
   --compute-ms N      how long one recompute page's compute call may run for this run, 1 to 30000
                       ms (default ZN_INSTALL_COMPUTE_MS, else 1000; out of range is ZN-M131, and
                       the variable is checked even when this overrides it): a page past it is

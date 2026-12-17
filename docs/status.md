@@ -394,9 +394,11 @@ Order of work:
       batch is built. Fix: a byte budget while reading (the input limit, a code the install halves on like
       `ZN-L602`), ids bound as one array.
     - The migration lock is polled forever (`zn-sql` control migrator `lock`), against decisions 5 "never waiting
-      without a timeout": a stuck holder hangs the server start, `zn tenant create` and `zn migrate`. Fix: a
-      ranged lock wait setting, a code, a test at the limit.
-    - Sort terms (branch `fix/order-terms`, pull request open; decisions 3 "Sort terms"): the compiler drops a
+      without a timeout": a stuck holder hangs the server start, `zn tenant create` and `zn migrate`. Fixed in
+      #52 (branch `fix/migration-lock-wait`): `ZN_MIGRATION_LOCK_WAIT_MS` (`zn_sql::control::LockWait`,
+      10 minutes, 1 s to 24 h, `ZN-S396`; `zn migrate --lock-wait-ms`), `ZN-S395` past it, jittered polling, a
+      log line while waiting; live test in `crates/zn-sql/tests/migrator.rs`.
+    - Sort terms (merged #48, e30b230; decisions 3 "Sort terms"): the compiler drops a
       field's later terms and stops at `id` (every term still checked), `zn_sql::keyset` is nested and linear in
       the terms (200 terms: 399 parameters, was 20,100; same plans and pages), and `ZN_ORDER_TERMS` (32) bounds
       `order` and `ZN_GROUP_TERMS` (8, was a fixed 8) `group_by` and `measures`, refused with `400 ZN-H412`.
