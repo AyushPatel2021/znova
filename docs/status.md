@@ -348,7 +348,7 @@ Order of work:
       residue above (the `toJSON` one included) patched from module code is refused and the formulas and write
       sets answer unchanged (`tests/conformance/realm.rs`); the freeze costs about 2.5 ms and 150 KiB per
       runtime built, nothing per call but a dearer memory measure (bench `pool_call` baseline 25,829
-      instructions and 8 blocks).
+      instructions and 8 blocks; bench `instantiate` gates the runtime build itself).
     - Record member names: pull request open (branch `fix/sdk-draft-method-names`; decisions 4 "Names",
       "Record member names"). A model field named `set` made every draft class of its model throw ("Cannot
       redefine property: set"), so every action on the model failed. Field names of models and extensions may

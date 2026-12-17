@@ -186,7 +186,10 @@ As built in `zn-runtime` (2026-11-21):
   `zn-runtime/pool_call` bench rose from 24,430 to 25,515 instructions a call under cachegrind (+4.4 %;
   the baseline moved from 24,298 to 25,829, measured by the PR's CI perf run, with this reason) and fell from 9.90 to 7.98 heap blocks a
   call (the walk leaves free slots in QuickJS-ng's object arenas, so a call's input objects and its
-  JSON result no longer take a fresh arena each; baseline 10 to 8). Cheaper walks were measured and
+  JSON result no longer take a fresh arena each; baseline 10 to 8). The build itself is gated by the
+  `zn-runtime/instantiate` bench (a runtime from a small module's bytecode, realm included, 50
+  iterations a run): 20.2 million instructions and 279 heap blocks a build under cachegrind on the
+  development VM; the baseline is CI's measured number. Cheaper walks were measured and
   taken where they held: wrapping the walk in a function so its set and stack are freed (70 KiB less
   per runtime), skipping `length` and `name` of built-in functions and using index loops (29.0 to 20.3
   million instructions); reading members through `__lookupGetter__` instead of descriptors saved 6 %
