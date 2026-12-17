@@ -2038,7 +2038,11 @@ only wake a worker sooner.
 - **Names:** SQL reserved words (`order`, `user`, `group`) are valid model and field names, because
   every identifier is quoted. Refused: `__` (the separator of physical names), the system columns, the
   hidden Postgres columns (`xmin`, `xmax`, `cmin`, `cmax`, `ctid`, `tableoid`), an `_id`/`_ids` suffix,
-  and names over 63 bytes.
+  and names over 63 bytes, for fields and action arguments alike. The SDK refuses each of them at
+  authoring (`requireColumnName` in `model.ts`) and `zn check` again (`ZN-E120`, `ZN-E122`,
+  `ZN-E124`), so an author meets the refusal where the name is written; the
+  reserved lists and the length are written on both sides and a zn-engine test reads the SDK's
+  `model.ts` and fails when they differ (2026-12-17).
   - **Record member names** (2026-12-17): a field of a model or an extension may not be named like a
     member every record and action draft has in logic besides its fields and system columns: `set` (the
     draft's `set({...})`) and `constructor` (the record's class), listed in both the SDK's
