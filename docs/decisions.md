@@ -1770,7 +1770,11 @@ only wake a worker sooner.
     carries `more` beside `record`. The keyset condition is `zn_sql::keyset` over the
     order the compiler gives (each term asc or desc with nulls last, ending in `id`; a link list by
     target, a group by its keys): for some term, the earlier ones equal and this one after the value
-    (`>` or `<`, or null, which sorts last; nothing is after a null). Only a column that may hold
+    (`>` or `<`, or null, which sorts last; nothing is after a null), written nested, `c1 after v1 OR
+    (c1 = v1 AND (c2 after v2 OR (c2 = v2 AND ...)))`, so each term appears at most twice and the
+    condition grows linearly with the terms (2026-12-17: the sum of products it replaced repeated the
+    equality prefix per term, `k * (k + 1) / 2` parameters, 20,100 for 200 terms against 399 now;
+    the same predicate under three-valued logic, the same plans and pages). Only a column that may hold
     nulls gets the `IS NULL` arm (a field that is not required, `created_by`, `updated_by`); when the
     leading column never holds nulls the whole condition is also bounded by `c1 >= v1` (`<=`
     descending), so an index on the order starts a deep page at the cursor (`zn-sql/tests/plans.rs`
@@ -1781,6 +1785,20 @@ only wake a worker sooner.
     up to the cursor; a cursor among the values filters from the tenant's first row, in index order
     and with no sort, until the split scan of `order-index` lands. The sort keys not selected are
     read with the rows (appended columns, never returned) so each cursor comes from the rows.
+  - Sort terms (2026-12-17): the compiler keeps only the terms that can change the order. A field's
+    first term decides, so its later copies are left out, and the order ends at `id` (unique, never
+    null: nothing after it breaks a tie); every term is still checked, so a typo after `id` is
+    refused at its own pointer. A compiled order is thus at most the model's sortable columns plus
+    `id`, whatever the request sends, and so is its cursor. A cursor names the compiled order, so a
+    cursor of an order sent with repeats before this change no longer matches (`400 ZN-H457`, read
+    the first page again). The request itself is bounded by protection limits, not data caps:
+    `order` holds at most `ZN_ORDER_TERMS` terms (32, 1 to 256) and `group_by` and `measures` each at
+    most `ZN_GROUP_TERMS` (8, 1 to 256, the old fixed 8), refused whole with `400 ZN-H412` at the
+    list, never cut. Measured on 200,000 rows with an index on the order: the nested and the old
+    form give the same plan (`Index Cond: tenant_id = 1 AND a >= 90`, the rest a filter, 830
+    buffers for a page of 7). A row comparison `(a, b, c, id) > (...)` is one index condition (9
+    buffers) when every term has one direction and none holds nulls; it needs a row comparison in
+    `zn_sql::query::Cond` (a query model change), so it is left for its own change.
   - What keyset paging gives under concurrent change: each page is its own statement over the live
     table, so a walk is not one snapshot. While no row the walk covers changes, following `next` to
     the end returns every row exactly once, in order (the tests prove it on real sorts: descending,

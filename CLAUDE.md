@@ -343,7 +343,10 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
                                                  ZN_RELATED_PAGE_MAX 1000,
                                                  ZN_COMPANIES_INLINE 1000,
-                                                 ZN_CURSOR_MAX_BYTES 65536;
+                                                 ZN_CURSOR_MAX_BYTES 65536,
+                                                 ZN_ORDER_TERMS 32 (1..256),
+                                                 ZN_GROUP_TERMS 8 (1..256; group_by
+                                                 and measures each; then 400 ZN-H412);
                                                  writes, decisions 8 "Waves":
                                                  ZN_LOCK_CAP 10000 (1 to 1000000);
                                                  install, decisions 5 "Recompute pages":
