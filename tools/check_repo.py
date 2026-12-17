@@ -3,6 +3,7 @@
 
     tools/check_repo.py              check the staged index (pre-commit) or HEAD (CI)
     tools/check_repo.py --staged     also require docs/status.md when files are added or removed
+    tools/check_repo.py --base REV   the same for the changes from REV to HEAD (CI, on a pull request)
     tools/check_repo.py --self-test  prove each rule fails when it should
 
 Standard library only. Reads file contents from the git index, so it checks what is being committed.
@@ -167,7 +168,7 @@ def declared_deps(files: list[str], cwd: Path) -> set[str]:
     return deps
 
 
-def check_docs(files: list[str], cwd: Path, staged: bool) -> list[str]:
+def check_docs(files: list[str], cwd: Path, staged: bool, base: str | None = None) -> list[str]:
     errors = []
     codes_doc = read("docs/error-codes.md", cwd) or ""
     documented = set(CODE.findall(codes_doc))
@@ -185,14 +186,15 @@ def check_docs(files: list[str], cwd: Path, staged: bool) -> list[str]:
         for name in sorted(names):
             if f"{name}/" not in structure:
                 errors.append(f"{top}/{name} is not described in docs/structure.md")
-    if staged:
-        changed = git("diff", "--cached", "--name-status", "--no-renames", cwd=cwd).splitlines()
+    if staged or base:
+        since = ["--cached"] if staged else [f"{base}...HEAD"]
+        changed = git("diff", *since, "--name-status", "--no-renames", cwd=cwd).splitlines()
         structural = [line for line in changed if line[:1] in "AD" and
                       line.split("\t", 1)[1].startswith(("crates/", "packages/", "modules/"))]
         touched = any(line.split("\t", 1)[1] == "docs/status.md" for line in changed)
         if structural and not touched:
             errors.append("files were added or removed under crates/, packages/ or modules/: "
-                          "update docs/status.md in the same commit")
+                          "update docs/status.md in the same change")
     return errors
 
 
@@ -236,12 +238,12 @@ def check_unsafe(files: list[str], cwd: Path) -> list[str]:
     return errors
 
 
-def run(cwd: Path, staged: bool) -> list[str]:
+def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
     files = git("ls-files", cwd=cwd).splitlines()
-    return (check_config(files, cwd) + check_docs(files, cwd, staged) + check_unsafe(files, cwd)
+    return (check_config(files, cwd) + check_docs(files, cwd, staged, base) + check_unsafe(files, cwd)
             + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd)
             + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd)
-            + check_private_paths(files, cwd) + check_sql_text(files, cwd))
+            + check_private_paths(files, cwd) + check_sql_text(files, cwd) + check_workflows(files, cwd))
 
 
 def self_test() -> None:
@@ -272,7 +274,7 @@ def self_test() -> None:
                                         '\n[lints.clippy]\npedantic = { level = "warn", priority = -1 }\n'
                                         'undocumented_unsafe_blocks = "deny"\n',
         UNSAFE_FILE: "#![allow(unsafe_code)]\nfn f() { unsafe { g() } }\n",
-        ".github/workflows/ci.yml": "steps:\n  - uses: actions/checkout@" + "a" * 40 + "\n    env:\n"
+        ".github/workflows/ci.yml": "permissions: {}\nsteps:\n  - uses: actions/checkout@" + "a" * 40 + "\n    env:\n"
                                     "      A_IMAGE: \"localhost:5000/x:1@sha256:cc\"\n"
                                     "      B_IMAGE: 'localhost:5000/y:1@sha256:dd'\n",
         "crates/zn-egress/Cargo.toml": '[package]\nname = "zn-egress"\n\n[lints]\nworkspace = true\n',
@@ -375,6 +377,19 @@ def self_test() -> None:
         stage(good)
         assert run(root, staged=False) == [], run(root, staged=False)
         assert run(root, staged=True), "new crate files without docs/status.md must fail when staged"
+        # The same rule over a pull request's commits (CI): files added since the base without status.md.
+        commit = ("-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m")
+        (root / "docs/status.md").write_text("# Status\n")
+        git("add", "docs/status.md", cwd=root)
+        git(*commit, "base", cwd=root)
+        assert run(root, staged=False, base="HEAD") == [], run(root, staged=False, base="HEAD")
+        (root / "crates/zn-sql/src/extra.rs").write_text("")
+        git("add", "crates/zn-sql/src/extra.rs", cwd=root)
+        git(*commit, "add a file", cwd=root)
+        assert any("docs/status.md" in e for e in run(root, staged=False, base="HEAD~1")), \
+            "files added since the base without docs/status.md must fail"
+        git("rm", "-q", "crates/zn-sql/src/extra.rs", cwd=root)
+        git(*commit, "remove it again", cwd=root)
         stage(bad)
         found = "\n".join(run(root, staged=False))
         for expected in ("global-min-publish-age", "exact version", "ZN-E999", "'rand'", "full commit SHA",
@@ -639,9 +654,11 @@ def check_limits(files: list[str], cwd: Path) -> list[str]:
 def main() -> int:
     if "--self-test" in sys.argv:
         self_test()
+        self_test_workflows()
         return 0
     root = Path(git("rev-parse", "--show-toplevel", cwd=Path.cwd()).strip())
-    errors = run(root, staged="--staged" in sys.argv)
+    base = sys.argv[sys.argv.index("--base") + 1] if "--base" in sys.argv else None
+    errors = run(root, staged="--staged" in sys.argv, base=base)
     for e in errors:
         print(f"check_repo: {e}", file=sys.stderr)
     return 1 if errors else 0
@@ -1278,6 +1295,92 @@ const D: &str = include_str!(concat!(env!("OUT_DIR"), "/c.sql"));
             assert unexpected not in joined, f"self-test: an error mentioning {unexpected!r} in:\n{joined}"
         total = sum(sum(counts.values()) for counts in per_file.values()) + 10
         assert len(found) == total, f"self-test: unexpected SQL errors:\n{joined}"
+
+
+
+# ── Public-repository workflow safety (CI review 2026-12-17) ──
+
+WORKFLOW_RUN = re.compile(r"^(\s*(?:- )?)run:\s*(.*)$")
+
+
+def check_workflows(files: list[str], cwd: Path) -> list[str]:
+    """Every workflow is safe for a public repository: no `pull_request_target` (it runs a fork's pull request
+    with the base repository's token and secrets), only GitHub-hosted runners named literally (no
+    `self-hosted`, no expression that could pick one), a top-level `permissions: {}` (each job grants its own),
+    no secret but `GITHUB_TOKEN`, and no `${{ }}` expression inside a `run:` script (an event field there is
+    shell injection; pass it through `env:`). Comment lines are skipped."""
+    errors = []
+    for f in files:
+        if not (f.startswith(".github/workflows/") and f.endswith((".yml", ".yaml"))):
+            continue
+        lines = (read(f, cwd) or "").splitlines()
+        if not any(re.fullmatch(r"permissions:\s*\{\}\s*(#.*)?", line) for line in lines):
+            errors.append(f"{f}: needs a top-level `permissions: {{}}`; each job grants what it needs")
+        block = None
+        for n, line in enumerate(lines, 1):
+            if line.lstrip().startswith("#"):
+                continue
+            if block is not None:
+                if not line.strip() or len(line) - len(line.lstrip()) > block:
+                    if "${{" in line:
+                        errors.append(f"{f}:{n}: an expression inside a run script; pass it through env:")
+                    continue
+                block = None
+            code = line.split(" #", 1)[0]
+            if "pull_request_target" in code:
+                errors.append(f"{f}:{n}: pull_request_target is not allowed in a public repository")
+            runs_on = re.match(r"^\s*runs-on:\s*(.*)$", code)
+            if runs_on and not re.fullmatch(r"(ubuntu|windows|macos)-[\w.-]+", runs_on[1].strip()):
+                errors.append(f"{f}:{n}: runs-on must name a GitHub-hosted runner literally")
+            for secret in re.findall(r"secrets\.(\w+)", code):
+                if secret != "GITHUB_TOKEN":
+                    errors.append(f"{f}:{n}: secret {secret} used; workflows here take no secrets")
+            run = WORKFLOW_RUN.match(code)
+            if run:
+                if "${{" in run[2]:
+                    errors.append(f"{f}:{n}: an expression inside a run script; pass it through env:")
+                if run[2].strip()[:1] in "|>":
+                    block = len(run[1])
+    return errors
+
+
+def self_test_workflows() -> None:
+    import tempfile
+
+    good = (
+        "on: [push]\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    permissions:\n"
+        "      contents: read\n    steps:\n      - run: |\n          echo \"$BASE\"\n        env:\n"
+        "          BASE: ${{ github.base_ref }}\n      - if: github.event_name == 'push'\n        run: true\n"
+        "      # pull_request_target in a comment is fine\n"
+    )
+    bad = (
+        "on: [pull_request_target]\njobs:\n  a:\n    runs-on: self-hosted\n    steps:\n"
+        "      - run: echo ${{ github.event.pull_request.title }}\n      - run: |\n          ok\n"
+        "          echo ${{ github.head_ref }}\n      - env:\n          T: ${{ secrets.NPM_TOKEN }}\n"
+        "  b:\n    runs-on: ${{ vars.RUNNER }}\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / ".github/workflows").mkdir(parents=True)
+        (root / ".github/workflows/good.yml").write_text(good)
+        (root / ".github/workflows/bad.yml").write_text(bad)
+        git("add", ".github", cwd=root)
+        found = check_workflows(git("ls-files", cwd=root).splitlines(), root)
+        want = [
+            "bad.yml: needs a top-level `permissions: {}`",
+            "bad.yml:1: pull_request_target",
+            "bad.yml:4: runs-on must name",
+            "bad.yml:6: an expression inside a run script",
+            "bad.yml:9: an expression inside a run script",
+            "bad.yml:11: secret NPM_TOKEN",
+            "bad.yml:13: runs-on must name",
+        ]
+        joined = "\n".join(found)
+        for w in want:
+            assert w in joined, f"self-test: workflow check missed {w!r}:\n{joined}"
+        assert len(found) == len(want), f"self-test: unexpected workflow errors:\n{joined}"
+    print("check_repo workflow self-test passed")
 
 
 if __name__ == "__main__":

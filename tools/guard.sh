@@ -41,8 +41,13 @@ report() { printf 'guard: %s\n' "$1" >&2; fail=1; }
 
 check_text() { # $1 = label, stdin = text
   local text; text="$(cat)"
-  if grep -P -i -n -- "$BANNED" <<<"$text" >/dev/null; then report "$1 contains banned legacy vocabulary"; fi
-  local rc=0; grep -P -q -- "$SECRETS" <<<"$text" || rc=$?
+  local rc=0; grep -P -i -q -- "$BANNED" <<<"$text" || rc=$?
+  case "$rc" in
+    0) report "$1 contains banned legacy vocabulary" ;;
+    1) ;;
+    *) report "the vocabulary check of $1 could not run (grep exit $rc)" ;;
+  esac
+  rc=0; grep -P -q -- "$SECRETS" <<<"$text" || rc=$?
   case "$rc" in
     0) report "$1 contains a secret-shaped string (CLAUDE.md rule 11)" ;;
     1) ;;
@@ -51,14 +56,19 @@ check_text() { # $1 = label, stdin = text
 }
 
 check_index() {
-  local hits
-  hits="$(git grep --cached -P -i -I -n -- "$BANNED" || true)"
+  local hits rc=0
+  hits="$(git grep --cached -P -i -I -n -- "$BANNED")" || rc=$?
+  [ "$rc" -le 1 ] || report "the vocabulary check of the files could not run (git grep exit $rc)"
   [ -z "$hits" ] || report "banned legacy vocabulary in files:"$'\n'"$hits"
 
-  hits="$(git ls-files | grep -P -i -- "$BANNED" || true)"
+  rc=0
+  hits="$(git ls-files | grep -P -i -- "$BANNED")" || rc=$?
+  [ "$rc" -le 1 ] || report "the vocabulary check of the paths could not run (grep exit $rc)"
   [ -z "$hits" ] || report "banned legacy vocabulary in paths:"$'\n'"$hits"
 
-  hits="$(git ls-files | grep -E -- "$SFC_EXT" || true)"
+  rc=0
+  hits="$(git ls-files | grep -E -- "$SFC_EXT")" || rc=$?
+  [ "$rc" -le 1 ] || report "the file type check could not run (grep exit $rc)"
   [ -z "$hits" ] || report ".tsx, .jsx and .svelte files are not allowed (views and components are .vue files):"$'\n'"$hits"
 
   # Attribute forms only (a quote after `=`), so script code such as `const style = 1` passes.
@@ -139,6 +149,17 @@ self_test() {
   "$guard" --msg "$base/msg" 2>/dev/null && { echo "self-test FAILED: a secret in a commit message" >&2; exit 1; }
   printf 'fix: the https%su:p@b.test example\n' "$sep" > "$base/msg"
   "$guard" --msg "$base/msg" 2>/dev/null || { echo "self-test FAILED: a placeholder in a commit message" >&2; exit 1; }
+  # A grep that cannot run (exit 2) must fail the guard, never read as clean (rule 16).
+  mkdir -p "$base/broken"; printf '#!/bin/sh\nexit 2\n' > "$base/broken/grep"; chmod +x "$base/broken/grep"
+  echo 'fn main() {}' > "$tmp/ok.rs"; git -C "$tmp" add .
+  if (cd "$tmp" && PATH="$base/broken:$PATH" "$guard" >/dev/null 2>&1); then
+    echo "self-test FAILED: a grep that could not run passed the index check" >&2; exit 1
+  fi
+  printf 'fix: x\n' > "$base/msg"
+  if PATH="$base/broken:$PATH" "$guard" --msg "$base/msg" >/dev/null 2>&1; then
+    echo "self-test FAILED: a grep that could not run passed the message check" >&2; exit 1
+  fi
+  git -C "$tmp" rm -q -r --cached . >/dev/null 2>&1 || true; rm -rf "${tmp:?}"/*
   printf 'x\n' | grep -P -i -- "$BANNED" >/dev/null && { echo "self-test FAILED: pattern matches clean text" >&2; exit 1; }
   printf '%s\n' "$bad_word" | grep -P -i -- "$BANNED" >/dev/null || { echo "self-test FAILED: message check" >&2; exit 1; }
   echo "guard self-test passed"

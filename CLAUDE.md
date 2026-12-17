@@ -188,11 +188,15 @@ Enforced now:
   unless the password is a placeholder (`p`, `pw`, `pass`, `secret`,
   `x...`, `*...`, `{...}`, `$VAR`, `%s`) or the host is reserved (`example`, `example.com`, `.net`, `.org`,
   `*.example`, `*.test`, `*.invalid`, the documentation address ranges); reported as file and line only, never
-  the text; the self-test builds every trigger at run time).
+  the text; the self-test builds every trigger at run time). A check whose grep cannot run (exit above 1)
+  fails the guard, never reads as clean (self-tested with a broken grep).
 - `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
   SHAs, image digests in compose files and workflows with one digest per image, no npx), and docs sync
   (error codes registered, dependencies registered, crates and packages in `docs/structure.md`,
-  `docs/status.md` touched when files are added or removed), and rule 13
+  `docs/status.md` touched when files are added or removed: per commit with `--staged`, and in CI over the
+  pull request's commits with `--base origin/<base>`), and workflow safety for a public repository
+  (`check_workflows`: no `pull_request_target`, `runs-on` names a GitHub-hosted runner literally, a top-level
+  `permissions: {}`, no secret but `GITHUB_TOKEN`, no `${{ }}` expression inside a `run:` script), and rule 13
   (`unsafe` only in `crates/zn-runtime/src/quickjs/raw.rs`, scanned across lines in every workspace member
   read from `Cargo.toml`; every other crate uses the workspace lints;
   zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`), and rule
@@ -231,7 +235,8 @@ Enforced now:
   through `[workspace.dependencies]`).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
-  never workflow-level `paths:`, so the five required checks always report. `rust`, `perf` and `cargo-deny`
+  never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
+  run of a pull request, never of `main`, so every merge gets its verdict. `rust`, `perf` and `cargo-deny`
   wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only. CI sets
   `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and `ZN_BUILD_CACHE=off` (every module
   evaluated, never reused) and installs only rustfmt and clippy
