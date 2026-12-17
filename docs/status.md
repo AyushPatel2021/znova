@@ -328,6 +328,8 @@ Order of work:
     the batch's `cols` or `valid` leaves out, and an `Array.prototype` index setter runs for every push and
     `values[i] =` of a result column (rev23c made a total `999.00`). The lead builds it as its own PR; then the
     SDK's captures become a second line, and a test patches each residue above and expects the formula unchanged.
+    In progress (branch `fix/realm-freeze`): the realm walk (`zn-runtime` `quickjs/realm.js`) and its conformance
+    cases (`tests/conformance/realm.rs`) are in; cost numbers and the decisions text next.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
