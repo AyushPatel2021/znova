@@ -86,8 +86,10 @@ pub enum DefaultExpr {
     SessionUser,
 }
 
-/// A column with at most a constant default. The only kind an existing table can gain, so an
-/// added column can never be an identity.
+/// A column with at most a non-volatile default (a constant, `now()` or `session_user`): on
+/// `ADD COLUMN` Postgres evaluates it once for the rows already there and keeps that value in the
+/// catalog, so adding the column never rewrites the table; a row inserted later evaluates it then.
+/// The only kind an existing table can gain, so an added column can never be an identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
     pub name: Ident,
