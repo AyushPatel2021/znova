@@ -44,15 +44,17 @@ GIT_OPTIONS = re.compile(r"\bgit((?:\s+(?:-C|-c)\s*\S+|\s+--(?:git-dir|work-tree
 
 
 # A heredoc's body is data (a commit message given with -F -), like quoted text, unless a shell reads it.
-HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n(.*?)\n\s*\2[ \t]*(?=\n|$)", re.S)
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n(.*?)\n\s*\2[ \t]*(?=\n|$)", re.S)
+# A shell or eval reads the heredoc: it is the command before `<<`, or a pipe on the same line leads to one.
 SHELL_HEREDOC = re.compile(r"\b(?:ba|z|da)?sh\b[^\n|;&]*$|\beval\b[^\n|;&]*$")
+SHELL_PIPE = re.compile(r"\|\s*(?:\S*/)?(?:(?:ba|z|da)?sh|eval|xargs)\b")
 
 
 def verdict(command: str) -> str | None:
     for doc in HEREDOC.finditer(command):
         line = command[: doc.start()].rsplit("\n", 1)[-1]
-        if SHELL_HEREDOC.search(line):
-            reason = verdict(doc[3])
+        if SHELL_HEREDOC.search(line) or SHELL_PIPE.search(doc[3]):
+            reason = verdict(doc[4])
             if reason:
                 return reason
     command = HEREDOC.sub("<<''", command)
@@ -83,7 +85,8 @@ def self_test() -> None:
                "git add *", "git -c core.hooksPath=/dev/null commit -m x", "git config core.hooksPath /dev/null",
                "git push -uf origin x", "git -c user.name=x commit -n -m y", "echo ok\ngit add -A",
                "git -c \"core.hooksPath=/dev/null\" commit -m x", "git -c 'core.hooksPath=' commit -m x",
-               "git add \\\n  -A", "eval 'git add -A'", "cat <<EOF\nx\nEOF\ngit add -A", "bash <<'EOF'\ngit add -A\nEOF", "sh -s <<EOF\ngit push --force\nEOF", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath git commit"]
+               "git add \\\n  -A", "eval 'git add -A'", "cat <<EOF\nx\nEOF\ngit add -A", "bash <<'EOF'\ngit add -A\nEOF", "sh -s <<EOF\ngit push --force\nEOF",
+               "cat <<EOF | bash\ngit add -A\nEOF", "cat <<'X' | /bin/sh\ngit commit -nm y\nX", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath git commit"]
     allowed = ["git add docs/status.md", "git add ./tools/guard.sh", "git commit -m 'no -n here'",
                "git push", "git commit -m \"fix: -A and --force in text\"", "pnpm install", "cargo build", "git status --short", "echo npxs", "gh pr merge 5 --squash --delete-branch",
                "git -C /x/y log --oneline -3", "git -C . status --short", "git push -u origin feat/x",
