@@ -205,10 +205,13 @@ impl LogicInstance for Instance {
         }
         let size = call.input.byte_size();
         if size > self.limits.input_bytes {
-            return Err(LogicError::input(format!(
-                "the input batch is {size} bytes, over the budget of {}",
-                self.limits.input_bytes
-            )));
+            return Err(LogicError::new(
+                LogicCode::InputBudget,
+                format!(
+                    "the input batch is {size} bytes, over the budget of {}",
+                    self.limits.input_bytes
+                ),
+            ));
         }
         let Ok(index) = self
             .exports

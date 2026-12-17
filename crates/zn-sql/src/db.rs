@@ -67,6 +67,10 @@ pub use wave::{
     Answer, Answers, End, Fixed, Item, MAX_WAVE_ITEMS, Outcome, Wave, WaveError, WaveStats,
 };
 
+// Appended: reads under one byte budget (RT-5).
+mod bounded;
+pub use bounded::{Cost, ReadBudget};
+
 use crate::decode::Cell;
 use crate::error::DbError;
 use crate::meter;

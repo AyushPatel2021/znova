@@ -209,6 +209,12 @@ impl From<zn_logic::LogicFault> for InstallError {
                 function,
                 error,
             },
+            // Outside a recompute page (which names its function): the model read for the call.
+            zn_logic::LogicFault::Budget { model, limit, read } => Self::Logic {
+                module: model,
+                function: String::new(),
+                error: zn_logic::error::over_input(limit, read),
+            },
         }
     }
 }
@@ -452,22 +458,30 @@ impl fmt::Display for PastLimit {
             last,
             error,
         } = self;
-        let (runs, ran) = if error.code == zn_runtime::LogicCode::Memory {
-            (
+        let (runs, ran) = match error.code {
+            zn_runtime::LogicCode::Memory => (
                 "runs out of the logic memory limit",
                 "ran out of the logic memory limit",
-            )
-        } else {
-            (
+            ),
+            zn_runtime::LogicCode::InputBudget => (
+                "reads a batch over the logic input limit",
+                "read a batch over the logic input limit",
+            ),
+            _ => (
                 "runs past the logic deadline",
                 "ran past the logic deadline",
-            )
+            ),
+        };
+        let fix = if error.code == zn_runtime::LogicCode::InputBudget {
+            "read less through its depends"
+        } else {
+            "make the compute lighter"
         };
         if *rows <= 1 {
             write!(
                 f,
                 "recomputing {module} {function} on {model} row {first}: the call {runs} even on \
-                 a page of one row ({error}); make the compute lighter, then run the install again"
+                 a page of one row ({error}); {fix}, then run the install again"
             )
         } else {
             write!(

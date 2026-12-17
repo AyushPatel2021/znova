@@ -299,7 +299,7 @@ pub fn host_side_checks<E: LogicEngine>(engine: &E) {
         big,
         columns(&[spec("amount", ColumnType::F64, false)]),
     );
-    let err = fails(&mut logic, &call, LogicCode::Input);
+    let err = fails(&mut logic, &call, LogicCode::InputBudget);
     assert!(err.message.contains("budget"), "{}", err.message);
 }
 

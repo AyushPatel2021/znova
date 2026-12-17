@@ -550,16 +550,21 @@ async fn one_page(
             .map_err(InstallError::db("ending a read"))?;
         return Ok(None);
     };
-    let batch = load::load(
-        &tx,
-        job.registry,
-        model,
-        &page.ids,
-        p.tree,
-        false,
-        &load::Trusted,
-    )
-    .await?;
+    let loader = load::Loader {
+        tx: &tx,
+        registry: job.registry,
+        visible: &load::Trusted,
+        input_bytes: job.runtime.input_bytes(),
+    };
+    let batch = match loader.load(model, &page.ids, p.tree, false).await {
+        Ok(batch) => batch,
+        Err(e) => {
+            if let Err(rolled) = tx.rollback().await {
+                tracing::warn!(error = %rolled, "ending a page whose batch failed");
+            }
+            return Err(over_input(e, p.group, model, &page, rows));
+        }
+    };
     let computing = Instant::now();
     let result = match compute(job, p.group, p.specs, batch).await {
         Ok(result) => result,
@@ -620,7 +625,11 @@ fn past_limit(e: InstallError, model: &Model, page: &Page, rows: NonZeroU32) -> 
             module,
             function,
             error,
-        } if matches!(error.code, LogicCode::Timeout | LogicCode::Memory) => {
+        } if matches!(
+            error.code,
+            LogicCode::Timeout | LogicCode::Memory | LogicCode::InputBudget
+        ) =>
+        {
             InstallError::PageLimit(Box::new(PastLimit {
                 model: model.id.clone(),
                 module,
@@ -811,7 +820,12 @@ fn limited(
     here: &mut Tried,
     paging: &mut Paging,
 ) -> Result<(), InstallError> {
-    match next_try(page.rows, pacer.rows, *here) {
+    let next = match next_try(page.rows, pacer.rows, *here) {
+        // A batch over the input limit stays over on another try: a page of one row holds at once.
+        Next::Again if page.error.code == LogicCode::InputBudget => Next::Hold,
+        next => next,
+    };
+    match next {
         Next::Halve(half) => {
             tracing::warn!(
                 tenant = job.tenant.0,
@@ -943,6 +957,32 @@ impl<'a> Meter<'a> {
                     .unwrap_or_default()
             }
         }
+    }
+}
+
+// ── Pages over the logic input limit (RT-5) ──
+
+/// `e`, the error of loading a page's batch, as `ZN-M130` when the batch is over the logic engine's
+/// input limit (`logic.input_budget`, found while it was read), naming the page's rows and the
+/// group's function, so the page is halved like one past the deadline; any other error as it is.
+fn over_input(
+    e: zn_logic::LogicFault,
+    group: &Group,
+    model: &Model,
+    page: &Page,
+    rows: NonZeroU32,
+) -> InstallError {
+    match e {
+        zn_logic::LogicFault::Budget { limit, read, .. } => {
+            let error = zn_logic::error::over_input(limit, read);
+            let logic = InstallError::Logic {
+                module: group.module.clone(),
+                function: group.function.clone(),
+                error,
+            };
+            past_limit(logic, model, page, rows)
+        }
+        other => other.into(),
     }
 }
 

@@ -336,6 +336,22 @@ fn deadline_for(own: Duration) -> Instant {
         .unwrap_or(own)
 }
 
+// ── The input limit loads count against (RT-5) ──
+
+impl Runtime {
+    /// The largest input batch a call may carry ([`zn_runtime::Limits::input_bytes`]), which every
+    /// load of a batch counts against while it reads ([`crate::load::Loader::input_bytes`]); the
+    /// engine's default for a runtime without logic.
+    #[must_use]
+    pub fn input_bytes(&self) -> u64 {
+        let bytes = self.pool.as_ref().map_or_else(
+            || zn_runtime::Limits::default().input_bytes,
+            |p| p.config().limits.input_bytes,
+        );
+        u64::try_from(bytes).unwrap_or(u64::MAX)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

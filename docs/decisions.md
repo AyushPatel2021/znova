@@ -198,8 +198,8 @@ As built in `zn-runtime` (2026-11-21):
   unrealized (a method realized later is a fresh, open function whose `call` module code could
   shadow), and walking in Rust over the raw engine API (a fourth `unsafe` block with manual reference
   counts, for a once-per-runtime cost).
-- **Codes:** `ZN-L601`-`ZN-L608` (`logic.timeout`, `memory`, `error`, `contract`, `not_found`, `load`,
-  `input`, `unavailable`). A runtime that hit the CPU or memory limit, or holds 90 % of its memory limit
+- **Codes:** `ZN-L601`-`ZN-L612` (`logic.timeout`, `memory`, `error`, `contract`, `not_found`, `load`,
+  `input`, `unavailable`, `expired`, `tenant_busy`, `late`, `input_budget`). A runtime that hit the CPU or memory limit, or holds 90 % of its memory limit
   after a call (an out-of-memory error caught by the logic), is discarded, never reused. Memory is
   measured after a call that failed or took 250 us or more, and every 16th call, because measuring
   walks the heap (about 3.5 us on an idle runtime).
@@ -475,6 +475,35 @@ Values in logic (contract, 2026-11-22). One table for every call that builds a b
   `Pool::loaded` are answered between two calls instead of behind the queue, so it is never busy. Not
   chosen: weights per tenant (no plan or tier exists yet; a weight divides `d` when one does), and a
   deadline-first order (it lets a tenant jump the line by asking for short deadlines).
+- **Input budget** (2026-12-17, RT-5 of the 2026-12-17 code review). Before, `zn-logic` `load.rs`
+  read a call's records with `Tx::select`, which collects every row, and `Limits::input_bytes` (32 MiB)
+  was checked only by the engine once the whole batch was built, outside the answer memory: an install
+  recompute page or a wide action could hold any amount of memory before the refusal. Now every load
+  (`zn_logic::Loader`: computes, logic constraints, function defaults, actions, schedules and the
+  install's recompute pages) reads under one `zn_sql::ReadBudget` of the runtime's input limit
+  (`Runtime::input_bytes`; no new setting). Its statements stream (`Tx::select_within`,
+  `Tx::select_for_update_within`) and each row is counted as it decodes at the bytes it adds to the
+  batch, measured as `Batch::byte_size` measures it (`values::batch_bytes`: a string 16 plus its bytes,
+  a JSON value its compact text, a fixed width its width, a null its placeholder), times the batch rows
+  that repeat it (a `ref` target read once for 10,000 lines counts 10,000 times); the offsets and child
+  ids of nested batches are counted as they are built. The count never exceeds the built batch's size
+  (column names and validity bitmaps are left to the end), so the read refuses only what the engine
+  would; the row that takes it past the limit ends the read (the rows after it are never decoded, so at
+  most one row past the limit is held) and the built batch is measured exactly once more. Over is
+  `ZN-L612 logic.input_budget` (`LogicFault::Budget`; the engine's own check answers the same code,
+  before `ZN-L607`): the record API answers `503 ZN-H423` like `logic.memory`, and a recompute page
+  halves on it like `ZN-L602`, a page of one row holding its tenant at once (`ZN-M130`, naming the row
+  and the limit; another try reads the same bytes; section 5 "Recompute pages"). Rows the caller may
+  not read never count: a relation read through a caller's scope counts its rows once the scope's read
+  kept them, since counting them would let a refusal and its byte count reveal hidden rows (rule 19);
+  such a read is bounded by answer memory alone while it runs. The rows hold the pool's answer memory
+  (section 3 "Bytes and memory in flight") like any read, charged as they decode and given back when
+  the load returns, on every exit path. Statements per load are unchanged (one per model or link table
+  per level; ids already bind as one array, `= ANY($1)`), so the request and job budgets stay exact.
+  Not chosen: counting wire bytes (an `int8` is 12 wire bytes and 8 in the batch, so a batch within
+  the limit would be refused), a separate setting for the read (two limits for one batch), holding the
+  answer memory through the call (the rows are dropped once the batch is built; the batch itself is
+  bounded by the input limit and the pool's queue).
 
 ### 2.2 Module logic contract (2026-11-22)
 
@@ -1919,6 +1948,11 @@ only wake a worker sooner.
       settings (requests, jobs, and install at start), each with its own memory, so a serving
       process holds at most twice `ZN_ANSWER_MEMORY`. A wave's `Read` items have no byte budget
       yet: they decode after the wave is received, inside the cell budget (`ZN_ANSWER_CELLS`).
+    - Logic loads (2026-12-17, RT-5): the rows a logic batch is built from stream through the same
+      answer memory (`Tx::select_within`), charged per row as above, a grow never waiting and a
+      refused one `ZN-S335` (a batch cannot continue on a next page), held until the load returns.
+      Their byte budget is the logic input limit, not `ZN_ANSWER_BYTES`, and the row that passes it
+      refuses the batch (`ZN-L612`) instead of ending a page (section 2.1 "Input budget").
     - Release point: the answer's memory travels in `ReadRows::memory` into the response bytes
       (`records/json.rs`, `Bytes::from_owner`): it goes back when the last `Bytes` sharing the
       buffer is dropped, after hyper has written it, not when the JSON is built
@@ -3479,8 +3513,12 @@ only wake a worker sooner.
       says "runs out of the logic memory limit"). Reason: the engine discards the runtime on both,
       and both usually mean the batch is too big for the function (memory that grows with the rows
       of a page), which a smaller page fixes; a row that needs the whole memory alone holds only
-      its tenant instead of stopping the run for every tenant after it. Every other logic error
-      still stops the run with `ZN-M081`. A page that held one row on its first try
+      its tenant instead of stopping the run for every tenant after it. **A page over the input
+      limit** (2026-12-17, RT-5): a batch over the logic input limit (`ZN-L612`, found while the
+      load reads it, section 2.1 "Input budget") is rolled back and halved the same way, within
+      the same bound; a page of one row over it holds its tenant at once, without the second try
+      (the row reads the same bytes again), `ZN-M130` then saying "reads a batch over the logic
+      input limit". Every other logic error still stops the run with `ZN-M081`. A page that held one row on its first try
       at its cursor (a last page of one row, or one row per page) was tried only once, so it gets
       one more try on a fresh runtime (`Paging::second_tries`); a page halved down to one row does
       not, since its row was already tried in every bigger page. A page of one row still past the

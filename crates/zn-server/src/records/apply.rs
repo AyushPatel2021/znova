@@ -96,6 +96,11 @@ pub(crate) fn fault(e: LogicFault) -> ApiError {
             }
         },
         LogicFault::Value { .. } => ApiError::internal(&e.to_string()),
+        // Over the logic input limit like `logic.memory` is over the memory limit: fewer records
+        // fit (only rows the caller may read were counted).
+        LogicFault::Budget { .. } => {
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code::LOGIC, e.to_string())
+        }
         LogicFault::Logic {
             module,
             function,
@@ -104,9 +109,13 @@ pub(crate) fn fault(e: LogicFault) -> ApiError {
             use zn_runtime::LogicCode as L;
             let status = match error.code {
                 L::Error => StatusCode::UNPROCESSABLE_ENTITY,
-                L::Timeout | L::Memory | L::Unavailable | L::Expired | L::TenantBusy | L::Late => {
-                    StatusCode::SERVICE_UNAVAILABLE
-                }
+                L::Timeout
+                | L::Memory
+                | L::Unavailable
+                | L::Expired
+                | L::TenantBusy
+                | L::Late
+                | L::InputBudget => StatusCode::SERVICE_UNAVAILABLE,
                 L::Contract | L::NotFound | L::Load | L::Input => {
                     tracing::error!(module, function, error = %error, "module logic failed");
                     StatusCode::INTERNAL_SERVER_ERROR

@@ -30,11 +30,14 @@ pub enum LogicCode {
     TenantBusy,
     /// `ZN-L611 logic.late`: the call's deadline had already passed when it was submitted.
     Late,
+    /// `ZN-L612 logic.input_budget`: the input batch is over [`crate::Limits::input_bytes`]: found
+    /// by the host while it read the batch's records, or by the engine before the call.
+    InputBudget,
 }
 
 impl LogicCode {
     /// Every code, in numbering order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Timeout,
         Self::Memory,
         Self::Error,
@@ -46,6 +49,7 @@ impl LogicCode {
         Self::Expired,
         Self::TenantBusy,
         Self::Late,
+        Self::InputBudget,
     ];
 
     /// The stable `ZN-L6xx` code.
@@ -63,6 +67,7 @@ impl LogicCode {
             Self::Expired => "ZN-L609",
             Self::TenantBusy => "ZN-L610",
             Self::Late => "ZN-L611",
+            Self::InputBudget => "ZN-L612",
         }
     }
 
@@ -81,6 +86,7 @@ impl LogicCode {
             Self::Expired => "logic.expired",
             Self::TenantBusy => "logic.tenant_busy",
             Self::Late => "logic.late",
+            Self::InputBudget => "logic.input_budget",
         }
     }
 }

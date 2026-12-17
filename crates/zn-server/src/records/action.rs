@@ -38,7 +38,7 @@ use serde_json::{Value as Json, json};
 use zn_engine::compile::{Compiler, Scope};
 use zn_engine::manifest::{Ai, Records};
 use zn_engine::registry::{Action, Model, Operation};
-use zn_logic::load::{Locked, Tree, load, load_locked};
+use zn_logic::load::{Loader, Locked, Tree};
 use zn_runtime::{Call, Expect, Output};
 use zn_sql::query::{Cond, Select};
 use zn_sql::request_key::Stored;
@@ -259,10 +259,17 @@ async fn execute(
         caller: w.caller,
     };
     let tree = Tree::of(action.reads.iter().map(String::as_str));
+    let loader = Loader {
+        tx: w.tx,
+        registry: state.registry(),
+        visible: &sees,
+        input_bytes: state.runtime().input_bytes(),
+    };
     let batch = match when {
         // The records are read with `when` and locked until commit: one changed meanwhile by another
         // request is waited for and checked again.
-        Some(when) => match load_locked(w.tx, state.registry(), model, ids, &tree, &sees, when)
+        Some(when) => match loader
+            .locked(model, ids, &tree, when)
             .await
             .map_err(fault)?
         {
@@ -274,9 +281,7 @@ async fn execute(
                 ));
             }
         },
-        None => load(w.tx, state.registry(), model, ids, &tree, true, &sees)
-            .await
-            .map_err(fault)?,
+        None => loader.load(model, ids, &tree, true).await.map_err(fault)?,
     };
     let mut params = w.params().clone();
     params["args"] = args;

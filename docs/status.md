@@ -387,10 +387,14 @@ Order of work:
       suffix at authoring, for fields and action arguments, as `zn check` does; a zn-engine test keeps the
       lists and the length equal.
 19. **P1 of the code review of 2026-12-17** (System reviews below; every item checked in the code by the lead).
-    - Logic input reads unbounded (RT-5): `zn-logic` `load.rs` reads a write set's records and their relations
-      with no limit (`Tx::select` collects all) and the input byte limit is checked only in the engine, after the
-      batch is built. Fix: a byte budget while reading (the input limit, a code the install halves on like
-      `ZN-L602`), ids bound as one array.
+    - Logic input reads unbounded (RT-5; branch `fix/logic-input-budget`, pull request open; decisions 2.1
+      "Input budget"): every logic load (`zn_logic::Loader`) now reads under one `zn_sql::ReadBudget` of the
+      runtime's input limit, each row counted as it decodes at the bytes it adds to the batch and the read
+      stopped at the row past it (`Tx::select_within`), the rows charged to the answer memory; over is
+      `ZN-L612 logic.input_budget` (the engine's own check too), `503 ZN-H423` on a request, and a recompute
+      page halves on it like `ZN-L602`, a page of one row holding its tenant at once (`ZN-M130`). Ids already
+      bound as one array (`= ANY($1)`): statement counts unchanged. Tests: `zn-sql/tests/bounded.rs`,
+      `zn-install/tests/input.rs`.
     - The migration lock is polled forever (`zn-sql` control migrator `lock`), against decisions 5 "never waiting
       without a timeout": a stuck holder hangs the server start, `zn tenant create` and `zn migrate`. Fix: a
       ranged lock wait setting, a code, a test at the limit.

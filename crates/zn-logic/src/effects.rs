@@ -20,7 +20,7 @@ use zn_sql::query::{Col, Cond, Select, TableRef, Update, Value};
 use zn_sql::{Ident, Tx};
 
 use crate::error::LogicFault;
-use crate::load::{Tree, Trusted, load};
+use crate::load::{Loader, Tree, Trusted};
 use crate::plan::{Group, Hop, Plan, Target, Watch};
 use crate::runtime::Runtime;
 use crate::values;
@@ -453,7 +453,7 @@ impl<'a> Effects<'a> {
             return Ok(Vec::new());
         }
         let tree = Tree::of(group.depends.iter().map(String::as_str));
-        let batch = load(self.tx, self.registry, model, ids, &tree, false, &Trusted).await?;
+        let batch = self.loader().load(model, ids, &tree, false).await?;
         let call = Call::new(
             &group.function,
             batch,
@@ -578,7 +578,7 @@ impl<'a> Effects<'a> {
         }
         let module = model.origin.module.as_str();
         let tree = Tree::of(depends.iter().map(String::as_str));
-        let batch = load(self.tx, self.registry, model, ids, &tree, false, &Trusted).await?;
+        let batch = self.loader().load(model, ids, &tree, false).await?;
         let call = Call::new(function, batch, Expect::Violations).params(self.params.clone());
         let Output::Violations(found) = self.runtime.call(self.tx.tenant().0, module, call).await?
         else {
@@ -605,5 +605,18 @@ impl<'a> Effects<'a> {
                 })
             })
             .collect()
+    }
+
+    // ── Loads within the input budget (RT-5) ──
+
+    /// The trusted loader of this write's computes and constraints, within the engine's input
+    /// limit.
+    fn loader(&self) -> Loader<'_> {
+        Loader {
+            tx: self.tx,
+            registry: self.registry,
+            visible: &Trusted,
+            input_bytes: self.runtime.input_bytes(),
+        }
     }
 }
