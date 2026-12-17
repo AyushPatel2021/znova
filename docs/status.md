@@ -207,7 +207,7 @@ Order of work:
    first call (merged, #22, branch `perf/runtime-build-once`; row above); RT-2 makes the logic queue fair
    in run time, not only in queue places (merged, #44, branch `perf/logic-turns`; decisions 2.1 "Turns by
    run time": a queue per tenant on each engine thread, turns by start-time fair queueing on run time).
-7. **SQL-5** (pull request #25, branch `feat/index-every-path`): every declared filter, sort, rule and login
+7. **SQL-5** (merged, #25, e3e1db3; branch `feat/index-every-path`): every declared filter, sort, rule and login
    path (`zn_engine::paths`) is covered by an index; the planner creates `(tenant_id, column, id)`
    (`__px`, `CONCURRENTLY`) for a filter nothing else covers and one index per default order with every
    term in its direction then `id` (`(tenant_id, ordered_at DESC NULLS LAST, number, id)`,
