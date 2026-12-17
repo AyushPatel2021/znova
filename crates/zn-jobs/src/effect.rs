@@ -33,8 +33,8 @@ use std::time::{Duration, Instant};
 
 use zn_fair::Share;
 use zn_sql::query::TenantId;
-use zn_sql::queue::{self, Leased};
-use zn_sql::{DbError, Opening, Tx};
+use zn_sql::queue::{self, Leased, Release};
+use zn_sql::{DbError, End, Item, Opening, Tx, Wave};
 
 use crate::error::code;
 use crate::handler::{EffectHandler, Failure, Finish};
@@ -236,13 +236,9 @@ async fn put_back(
         );
     }
     let wait = MIN_LATER + zn_sql::db::jitter(MIN_LATER);
-    let later = async {
-        let tx = worker.inner.db.begin(tenant).await?;
-        let held = queue::later(&tx, row.id, &row.token, wait).await?;
-        tx.commit().await?;
-        Ok::<bool, DbError>(held)
-    };
-    let put = later.await;
+    let put = worker
+        .release_write(tenant, row, &Release::Later { delay: wait })
+        .await;
     tracing::warn!(
         code = code::TIMED_OUT,
         job = row.id,
@@ -442,10 +438,9 @@ async fn record_once<H: EffectHandler>(
         };
         match recorded {
             Some(Ok(finish)) => {
-                let outcome = finish_job(&tx, at.row, finish)
+                let outcome = finish_job(tx, at.row, finish)
                     .await
                     .map_err(|e| Tried::Again(e.code()))?;
-                tx.commit().await.map_err(|e| Tried::Again(e.code()))?;
                 Ok((outcome, slot))
             }
             Some(Err(Failure::Retry(_))) => {
@@ -480,22 +475,23 @@ async fn record_once<H: EffectHandler>(
     }
 }
 
-/// Finishes the job in the record transaction, guarded by its lease token: `done`, `ready` again
-/// later without the attempt (a wait below [`MIN_LATER`] raised to it), or buried for a wait beyond
-/// [`MAX_LATER`]. A lease no longer the job's skips its row; the outcomes stay (their own claim
-/// tokens guard them).
-async fn finish_job(tx: &Tx, row: &Leased, finish: Finish) -> Result<Outcome, DbError> {
-    let (held, outcome) = match finish {
-        Finish::Done => (
-            queue::complete(tx, row.id, &row.token).await?,
-            Outcome::Done,
-        ),
+/// Finishes the job in the record transaction, guarded by its lease token, and commits it, both in
+/// one round trip (MR-5): `done`, `ready` again later without the attempt (a wait below
+/// [`MIN_LATER`] raised to it), or buried for a wait beyond [`MAX_LATER`]. A lease no longer the
+/// job's skips its row and the transaction still commits: the outcomes stay (their own claim tokens
+/// guard them).
+async fn finish_job(tx: Tx, row: &Leased, finish: Finish) -> Result<Outcome, DbError> {
+    let why;
+    let (how, outcome) = match finish {
+        Finish::Done => (Release::Complete, Outcome::Done),
         Finish::Later(wait) if wait <= MAX_LATER => (
-            queue::later(tx, row.id, &row.token, wait.max(MIN_LATER)).await?,
+            Release::Later {
+                delay: wait.max(MIN_LATER),
+            },
             Outcome::Later,
         ),
         Finish::Later(wait) => {
-            let why = format!(
+            why = format!(
                 "{}: the handler asked to wait {} s, above the most of {} s",
                 code::EFFECT_MISUSE,
                 wait.as_secs(),
@@ -506,13 +502,18 @@ async fn finish_job(tx: &Tx, row: &Leased, finish: Finish) -> Result<Outcome, Db
                 job = row.id,
                 "an effect handler asked for too long a wait; the job is buried"
             );
-            (
-                queue::bury(tx, row.id, &row.token, &why).await?,
-                Outcome::Buried,
-            )
+            (Release::Bury { error: &why }, Outcome::Buried)
         }
     };
-    if held {
+    let mut wave = Wave::new();
+    let at = wave.push(Item::Fixed(queue::release_item(
+        tx.tenant(),
+        row.id,
+        &row.token,
+        &how,
+    )));
+    let answers = tx.finish(wave, End::Commit).await.map_err(|e| e.error)?;
+    if queue::released(answers.get(at))? {
         Ok(outcome)
     } else {
         tracing::warn!(

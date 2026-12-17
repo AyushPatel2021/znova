@@ -1,10 +1,11 @@
 //! Reading request bodies with exact pointers: unknown keys are refused, so a typo is an error and
 //! never a silently ignored option.
 
+use axum::http::StatusCode;
 use serde_json::{Map, Value as Json};
 use zn_engine::manifest::OrderTerm;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, code};
 
 pub type Object = Map<String, Json>;
 
@@ -85,11 +86,12 @@ pub fn opt_names<'a>(map: &'a Object, key: &str) -> Result<Option<Vec<&'a str>>,
         .map(Some)
 }
 
-/// `order`: a list of `{"field": name, "desc"?: bool}`.
+/// `order`: a list of at most `max` (`ZN_ORDER_TERMS`) `{"field": name, "desc"?: bool}` terms.
 ///
 /// # Errors
-/// `400 ZN-H402` with the pointer of the first malformed term.
-pub fn order(map: &Object) -> Result<Vec<OrderTerm>, ApiError> {
+/// `400 ZN-H402` with the pointer of the first malformed term; `400 ZN-H412` at `/order` for more
+/// than `max` terms, refused before any is read, never cut.
+pub fn order(map: &Object, max: usize) -> Result<Vec<OrderTerm>, ApiError> {
     let Some(v) = map.get("order").filter(|v| !v.is_null()) else {
         return Ok(Vec::new());
     };
@@ -99,6 +101,11 @@ pub fn order(map: &Object) -> Result<Vec<OrderTerm>, ApiError> {
             "expected a list of {\"field\", \"desc\"} terms",
         ));
     };
+    if items.len() > max {
+        return Err(too_many("/order", max, "order terms").fix(
+            "a field's later terms and every term after id cannot change the order: drop them",
+        ));
+    }
     items
         .iter()
         .enumerate()
@@ -158,6 +165,16 @@ pub fn opt_in(map: &Object, key: &str, lo: u32, hi: u32) -> Result<Option<u32>, 
                 )
             }),
     }
+}
+
+/// `400 ZN-H412` at `pointer`: a list longer than its operator setting allows (`max` `what`).
+pub fn too_many(pointer: &str, max: usize, what: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        code::LIST_TOO_LONG,
+        format!("at most {max} {what}"),
+    )
+    .at(pointer)
 }
 
 #[cfg(test)]
@@ -229,9 +246,10 @@ mod tests {
     #[test]
     fn order_terms_parse_with_pointers() {
         let m = |v: Json| json!({"order": v}).as_object().cloned().unwrap_or_default();
-        let terms = order(&m(
-            json!([{"field": "name"}, {"field": "id", "desc": true}]),
-        ));
+        let terms = order(
+            &m(json!([{"field": "name"}, {"field": "id", "desc": true}])),
+            2,
+        );
         assert_eq!(
             terms.ok(),
             Some(vec![
@@ -245,20 +263,55 @@ mod tests {
                 }
             ])
         );
-        assert_eq!(order(&Object::new()).ok(), Some(vec![]));
-        assert_eq!(pointer(order(&m(json!("name")))), Some("/order".into()));
-        assert_eq!(pointer(order(&m(json!(["name"])))), Some("/order/0".into()));
+        assert_eq!(order(&Object::new(), 4).ok(), Some(vec![]));
+        assert_eq!(pointer(order(&m(json!("name")), 4)), Some("/order".into()));
         assert_eq!(
-            pointer(order(&m(json!([{"field": 1}])))),
+            pointer(order(&m(json!(["name"])), 4)),
+            Some("/order/0".into())
+        );
+        assert_eq!(
+            pointer(order(&m(json!([{"field": 1}])), 4)),
             Some("/order/0/field".into())
         );
         assert_eq!(
-            pointer(order(&m(json!([{"field": "a", "desc": 1}])))),
+            pointer(order(&m(json!([{"field": "a", "desc": 1}])), 4)),
             Some("/order/0/desc".into())
         );
         assert_eq!(
-            pointer(order(&m(json!([{"field": "a", "dir": "up"}])))),
+            pointer(order(&m(json!([{"field": "a", "dir": "up"}])), 4)),
             Some("/order/0/dir".into())
+        );
+    }
+
+    #[test]
+    fn order_terms_stop_at_the_setting() {
+        let m = |n: usize| {
+            let terms: Vec<Json> = (0..n).map(|_| json!({"field": "name"})).collect();
+            json!({"order": terms})
+                .as_object()
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert_eq!(order(&m(32), 32).map(|t| t.len()).ok(), Some(32));
+        let e = order(&m(33), 32).err();
+        assert_eq!(
+            e.as_ref()
+                .map(|e| (e.code, e.pointer.as_deref(), e.message.as_str())),
+            Some((
+                code::LIST_TOO_LONG,
+                Some("/order"),
+                "at most 32 order terms"
+            ))
+        );
+        assert_eq!(e.map(|e| e.status), Some(StatusCode::BAD_REQUEST));
+        // Refused on the count alone, before a malformed term is read.
+        let mut long = m(2);
+        if let Some(Json::Array(items)) = long.get_mut("order") {
+            items.push(json!("name"));
+        }
+        assert_eq!(
+            order(&long, 2).err().map(|e| e.code),
+            Some(code::LIST_TOO_LONG)
         );
     }
 }

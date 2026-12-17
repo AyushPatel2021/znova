@@ -5,10 +5,15 @@
 //! keys.
 //!
 //! For terms `c1 .. ck` and the last row's values `v1 .. vk`, a row is after it when, for some `i`,
-//! every earlier term equals its value (a null value: the column is null) and term `i` is after `vi`:
-//! ascending `ci > vi`, descending `ci < vi`, or, for a column that may hold nulls, `ci IS NULL`
-//! (nulls sort last); nothing is after a null `vi` in its own term. A column that never holds nulls
-//! gets no `IS NULL` arm. When the leading column never holds nulls, the whole condition is also
+//! every earlier term equals its value (a null value: the column is null) and term `i` is after
+//! `vi`: ascending `ci > vi`, descending `ci < vi`, or, for a column that may hold nulls, `ci IS
+//! NULL` (nulls sort last); nothing is after a null `vi` in its own term (with nulls first, every
+//! value is: `ci IS NOT NULL`). A column that never holds nulls gets no `IS NULL` arm. The
+//! condition is written nested, `after1 OR (same1 AND (after2 OR (same2 AND ...)))`, so each term
+//! appears twice at most and the condition, its nodes and its parameters grow linearly with the
+//! terms (the flat sum of products repeats the equality prefix per term: about `k * k / 2`
+//! comparisons). Both are the same predicate, also under SQL's three-valued logic, where `AND`
+//! distributes over `OR`. When the leading column never holds nulls, the whole condition is also
 //! bounded by `c1 >= v1` (`<=` descending), a range an index on the order serves as its index
 //! condition, so a deep page starts at the cursor instead of filtering every row before it. Every
 //! value is a bound parameter like any filter value, and the condition is plain [`Cond`]: the
@@ -30,20 +35,19 @@ pub fn keyset(order: &[OrderBy], after: &[Option<Value>], nullable: &[bool]) -> 
     if order.len() != after.len() || order.len() != nullable.len() {
         return Cond::False;
     }
-    let mut ors = Vec::with_capacity(order.len());
-    let mut equal: Vec<Cond> = Vec::with_capacity(order.len());
-    for ((term, value), &null) in order.iter().zip(after).zip(nullable) {
-        if let Some(next) = beyond(term, value.as_ref(), null) {
-            let mut parts = equal.clone();
-            parts.push(next);
-            ors.push(all(parts));
-        }
-        equal.push(same(&term.col, value.as_ref()));
+    // From the last term back: `tail` is what comes after the cursor within terms `i + 1 ..`, `None`
+    // when nothing can.
+    let mut tail: Option<Cond> = None;
+    for ((term, value), &null) in order.iter().zip(after).zip(nullable).rev() {
+        let past = beyond(term, value.as_ref(), null);
+        let tied = tail.map(|t| Cond::And(vec![same(&term.col, value.as_ref()), t]));
+        tail = match (past, tied) {
+            (Some(p), Some(t)) => Some(Cond::Or(vec![p, t])),
+            (p, t) => p.or(t),
+        };
     }
-    let rows = match ors.len() {
-        0 => return Cond::False,
-        1 => ors.pop().unwrap_or(Cond::False),
-        _ => Cond::Or(ors),
+    let Some(rows) = tail else {
+        return Cond::False;
     };
     // The leading term's range, for an index on the order to start at the cursor.
     match (order.first(), after.first(), nullable.first()) {
@@ -77,9 +81,15 @@ fn same(col: &Col, value: Option<&Value>) -> Cond {
     }
 }
 
-/// `term`'s column sorts after `value`; `None` when nothing can (a null is last in both directions).
+/// `term`'s column sorts after `value`; `None` when nothing can (a null sorting last). After a null
+/// sorting first comes every value: `IS NOT NULL`.
 fn beyond(term: &OrderBy, value: Option<&Value>, nullable: bool) -> Option<Cond> {
-    let v = value?;
+    let Some(v) = value else {
+        return (nullable && term.nulls_first).then(|| Cond::IsNull {
+            col: term.col.clone(),
+            negated: true,
+        });
+    };
     let op = match term.dir {
         Dir::Asc => CmpOp::Gt,
         Dir::Desc => CmpOp::Lt,
@@ -100,14 +110,6 @@ fn beyond(term: &OrderBy, value: Option<&Value>, nullable: bool) -> Option<Cond>
             negated: false,
         },
     ]))
-}
-
-fn all(mut parts: Vec<Cond>) -> Cond {
-    if parts.len() == 1 {
-        parts.pop().unwrap_or(Cond::False)
-    } else {
-        Cond::And(parts)
-    }
 }
 
 #[cfg(test)]
@@ -209,8 +211,16 @@ mod tests {
         let mut t = term("k", Dir::Asc);
         t.nulls_first = true;
         assert_eq!(
-            keyset(&[t], &[Some(Value::Int(1))], &[true]),
+            keyset(&[t.clone()], &[Some(Value::Int(1))], &[true]),
             cmp("k", CmpOp::Gt, 1)
+        );
+        // After a null that sorts first, every value.
+        assert_eq!(
+            keyset(&[t], &[None], &[true]),
+            Cond::IsNull {
+                col: col("k"),
+                negated: true
+            }
         );
     }
 
@@ -222,5 +232,215 @@ mod tests {
             Cond::False
         );
         assert_eq!(keyset(&[], &[], &[]), Cond::False);
+    }
+
+    #[test]
+    fn later_terms_nest_inside_the_tie_of_earlier_ones() {
+        let order = [
+            term("a", Dir::Asc),
+            term("b", Dir::Desc),
+            term("id", Dir::Asc),
+        ];
+        let v = [
+            Some(Value::Int(1)),
+            Some(Value::Int(2)),
+            Some(Value::Int(3)),
+        ];
+        assert_eq!(
+            keyset(&order, &v, &[true, false, false]),
+            Cond::Or(vec![
+                Cond::Or(vec![cmp("a", CmpOp::Gt, 1), null("a")]),
+                Cond::And(vec![
+                    cmp("a", CmpOp::Eq, 1),
+                    Cond::Or(vec![
+                        cmp("b", CmpOp::Lt, 2),
+                        Cond::And(vec![cmp("b", CmpOp::Eq, 2), cmp("id", CmpOp::Gt, 3)]),
+                    ]),
+                ]),
+            ])
+        );
+        // A null in the middle: nothing is after it in its own term, only within its tie.
+        let v = [Some(Value::Int(1)), None, Some(Value::Int(3))];
+        assert_eq!(
+            keyset(&order, &v, &[false, true, false]),
+            Cond::And(vec![
+                cmp("a", CmpOp::Ge, 1),
+                Cond::Or(vec![
+                    cmp("a", CmpOp::Gt, 1),
+                    Cond::And(vec![
+                        cmp("a", CmpOp::Eq, 1),
+                        Cond::And(vec![null("b"), cmp("id", CmpOp::Gt, 3)]),
+                    ]),
+                ]),
+            ])
+        );
+    }
+
+    /// `c` on a row of the columns `a`, `b`, `c` (`None` a null) under SQL's three-valued logic: a
+    /// comparison with a null is unknown (`None`), `AND` and `OR` are Kleene's.
+    fn eval(c: &Cond, row: &[Option<i64>; 3]) -> Option<bool> {
+        let at = |col: &Col| match col.column.as_str() {
+            "a" => row[0],
+            "b" => row[1],
+            "c" => row[2],
+            other => panic!("no column {other}"),
+        };
+        match c {
+            Cond::True => Some(true),
+            Cond::False => Some(false),
+            Cond::Cmp { col, op, value } => {
+                let Value::Int(v) = value else {
+                    panic!("ints only: {value:?}");
+                };
+                let x = at(col)?;
+                Some(match op {
+                    CmpOp::Eq => x == *v,
+                    CmpOp::Ne => x != *v,
+                    CmpOp::Lt => x < *v,
+                    CmpOp::Le => x <= *v,
+                    CmpOp::Gt => x > *v,
+                    CmpOp::Ge => x >= *v,
+                })
+            }
+            Cond::IsNull { col, negated } => Some(at(col).is_none() != *negated),
+            // Kleene: a false part decides an AND (a true one an OR), else an unknown part leaves
+            // it unknown.
+            Cond::And(cs) | Cond::Or(cs) => {
+                let decides = matches!(c, Cond::Or(_));
+                let parts: Vec<Option<bool>> = cs.iter().map(|c| eval(c, row)).collect();
+                if parts.contains(&Some(decides)) {
+                    Some(decides)
+                } else if parts.contains(&None) {
+                    None
+                } else {
+                    Some(!decides)
+                }
+            }
+            other => panic!("keyset never writes {other:?}"),
+        }
+    }
+
+    /// How `x` sorts against `y` under `term`: nulls last, or first with `nulls_first`, in both
+    /// directions.
+    fn sort(term: &OrderBy, x: Option<i64>, y: Option<i64>) -> std::cmp::Ordering {
+        use std::cmp::Ordering::{Greater, Less};
+        match (x, y) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => {
+                if term.nulls_first {
+                    Less
+                } else {
+                    Greater
+                }
+            }
+            (Some(_), None) => {
+                if term.nulls_first {
+                    Greater
+                } else {
+                    Less
+                }
+            }
+            (Some(x), Some(y)) => match term.dir {
+                Dir::Asc => x.cmp(&y),
+                Dir::Desc => y.cmp(&x),
+            },
+        }
+    }
+
+    #[test]
+    fn every_row_strictly_after_the_cursor_and_no_other_for_every_mix() {
+        let values = [None, Some(1), Some(2)];
+        let mut checked = 0_u32;
+        // Per term: the direction, nulls first or last, and whether the column may hold nulls.
+        for mix in 0..512_u32 {
+            let bit = |term: u32, k: u32| mix >> (term * 3 + k) & 1 == 1;
+            let order: Vec<OrderBy> = ["a", "b", "c"]
+                .iter()
+                .zip(0..)
+                .map(|(name, i)| OrderBy {
+                    col: col(name),
+                    dir: if bit(i, 0) { Dir::Desc } else { Dir::Asc },
+                    nulls_first: bit(i, 1),
+                })
+                .collect();
+            let nullable: Vec<bool> = (0..3).map(|i| bit(i, 2)).collect();
+            // Every row of {null, 1, 2}^3, a column that never holds nulls only its values.
+            let mut rows = Vec::new();
+            for a in values {
+                for b in values {
+                    for c in values {
+                        let row = [a, b, c];
+                        if row.iter().zip(&nullable).all(|(v, &n)| n || v.is_some()) {
+                            rows.push(row);
+                        }
+                    }
+                }
+            }
+            for cursor in &rows {
+                let after: Vec<Option<Value>> = cursor.iter().map(|v| v.map(Value::Int)).collect();
+                let k = keyset(&order, &after, &nullable);
+                for row in &rows {
+                    let later = order
+                        .iter()
+                        .zip(row.iter().zip(cursor))
+                        .map(|(t, (x, y))| sort(t, *x, *y))
+                        .find(|o| o.is_ne())
+                        == Some(std::cmp::Ordering::Greater);
+                    // A filter keeps a row only when its condition is true: unknown is left out.
+                    assert_eq!(
+                        eval(&k, row) == Some(true),
+                        later,
+                        "order {order:?} nullable {nullable:?} cursor {cursor:?} row {row:?}: {k:?}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 100_000, "{checked}");
+    }
+
+    /// The statement of a page after a cursor of `k` terms (`k - 1` nullable ones, then `id`).
+    fn page(k: usize) -> crate::query::Statement {
+        let mut order: Vec<OrderBy> = (1..k).map(|i| term(&format!("c{i}"), Dir::Asc)).collect();
+        order.push(term("id", Dir::Asc));
+        let after: Vec<Option<Value>> = (0_i64..).take(k).map(|i| Some(Value::Int(i))).collect();
+        let mut nullable = vec![true; k];
+        if let Some(last) = nullable.last_mut() {
+            *last = false;
+        }
+        let select = crate::query::Select {
+            tenant: crate::query::TenantId(1),
+            from: crate::query::TableRef {
+                table: Ident::new("demo_row").unwrap_or_else(|e| panic!("{e}")),
+                alias: Ident::new("t0").unwrap_or_else(|e| panic!("{e}")),
+            },
+            columns: vec![col("id")],
+            filter: keyset(&order, &after, &nullable),
+            order,
+            limit: Some(10),
+            offset: None,
+        };
+        crate::render::scoped_select(&select).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn parameters_grow_linearly_with_the_terms() {
+        // Two parameters a term (its comparison and its tie; the last has no tie), beside the tenant
+        // and the limit: the flat form sent k * (k + 1) / 2 (100 terms: 5,050; 200 terms: 20,100).
+        let base = page(1).params.len();
+        for k in [2, 100, 200] {
+            assert_eq!(page(k).params.len(), base + 2 * (k - 1), "{k} terms");
+        }
+        let (k, two_k) = (page(100), page(200));
+        // A hundred more terms, two hundred more parameters.
+        assert_eq!(two_k.params.len() - k.params.len(), 200);
+        // The text is linear too: under 200 bytes a term (the flat form grew with the square).
+        for (terms, st) in [(100, &k), (200, &two_k)] {
+            assert!(
+                st.sql.len() < 200 * terms,
+                "{terms} terms: {}",
+                st.sql.len()
+            );
+        }
     }
 }
