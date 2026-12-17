@@ -79,10 +79,12 @@ fn a_reference_joins_under_its_scope() {
             r#"SELECT "zn$q".* FROM "#,
             SCOPE,
             r#"CROSS JOIN LATERAL (SELECT "t0"."id" AS "c0", "r1"."id" AS "c1", "r1"."name" AS "c2" "#,
-            r#"FROM "demo_item" AS "t0" LEFT JOIN "demo_group" AS "r1" ON "r1"."tenant_id" = $1::int8 "#,
+            // The page first, under the root's alias; the join runs for its rows only.
+            r#"FROM (SELECT "t0".* FROM "demo_item" AS "t0" WHERE "zn$t"."t" IS NOT NULL AND "t0"."tenant_id" = $1::int8 "#,
+            r#"ORDER BY "t0"."id" ASC NULLS LAST LIMIT $3::int8) AS "t0" "#,
+            r#"LEFT JOIN "demo_group" AS "r1" ON "r1"."tenant_id" = $1::int8 "#,
             r#"AND "r1"."id" = "t0"."group" AND "r1"."tenant_id" = "t0"."tenant_id" AND "r1"."name" = $2::text "#,
-            r#"WHERE "zn$t"."t" IS NOT NULL AND "t0"."tenant_id" = $1::int8 ORDER BY "t0"."id" ASC NULLS LAST "#,
-            r#"LIMIT $3::int8 OFFSET 0) AS "zn$q""#,
+            r#"ORDER BY "t0"."id" ASC NULLS LAST OFFSET 0) AS "zn$q""#,
         ]
         .concat()
     );
@@ -102,7 +104,12 @@ fn a_reference_joins_under_its_scope() {
         "{}",
         s.sql
     );
-    assert!(s.sql.ends_with(r#"LIMIT $3::int8) AS "zn$q""#), "{}", s.sql);
+    assert!(
+        s.sql
+            .ends_with(r#"ORDER BY "t0"."id" ASC NULLS LAST) AS "zn$q""#),
+        "{}",
+        s.sql
+    );
 }
 
 #[test]
@@ -111,14 +118,16 @@ fn nested_rows_aggregate_in_a_lateral_with_their_cap() {
     assert_eq!(
         s.sql,
         [
-            r#"SELECT "zn$q".* FROM (SELECT "t0"."id" AS "c0", "zn$n0"."a" AS "c1" FROM "demo_item" AS "t0" "#,
+            r#"SELECT "zn$q".* FROM (SELECT "t0"."id" AS "c0", "zn$n0"."a" AS "c1" FROM (SELECT "t0".* "#,
+            r#"FROM "demo_item" AS "t0" WHERE "t0"."tenant_id" = $1::int8 ORDER BY "t0"."id" ASC NULLS LAST "#,
+            r#"LIMIT $3::int8) AS "t0" "#,
             r#"LEFT JOIN LATERAL (SELECT array_agg(ROW("zn$x"."c0", "zn$x"."c1", "zn$x"."c2") "#,
             r#"ORDER BY "zn$x"."o0" DESC NULLS FIRST) AS "a" FROM (SELECT "n1"."id" AS "c0", "n1"."qty" AS "c1", "#,
             r#""r2"."id" AS "c2", "n1"."id" AS "o0" FROM "demo_line" AS "n1" JOIN "demo_unit" AS "r2" "#,
             r#"ON "r2"."tenant_id" = $1::int8 AND "r2"."id" = "n1"."unit" AND "r2"."tenant_id" = "n1"."tenant_id" "#,
             r#"WHERE "n1"."tenant_id" = $1::int8 AND "n1"."item" = "t0"."id" AND "n1"."tenant_id" = "t0"."tenant_id" "#,
             r#"ORDER BY "n1"."id" DESC NULLS FIRST LIMIT $2::int8) AS "zn$x") AS "zn$n0" ON true "#,
-            r#"WHERE "t0"."tenant_id" = $1::int8 ORDER BY "t0"."id" ASC NULLS LAST LIMIT $3::int8) AS "zn$q""#,
+            r#"ORDER BY "t0"."id" ASC NULLS LAST) AS "zn$q""#,
         ]
         .concat()
     );
@@ -139,9 +148,9 @@ fn the_count_is_a_lateral_beside_the_page() {
             r#"CROSS JOIN LATERAL (SELECT count(*) AS "n" FROM (SELECT 1 FROM "demo_item" AS "t0" "#,
             r#"WHERE "zn$t"."t" IS NOT NULL AND "t0"."tenant_id" = $1::int8 AND "t0"."name" = $2::text "#,
             r#"LIMIT $3::int8) AS "zn$k") AS "zn$c" LEFT JOIN LATERAL (SELECT TRUE AS "zn$p", "#,
-            r#""t0"."id" AS "c0" FROM "demo_item" AS "t0" WHERE "zn$t"."t" IS NOT NULL AND "#,
+            r#""t0"."id" AS "c0" FROM (SELECT "t0".* FROM "demo_item" AS "t0" WHERE "zn$t"."t" IS NOT NULL AND "#,
             r#""t0"."tenant_id" = $1::int8 AND "t0"."name" = $4::text ORDER BY "t0"."id" ASC NULLS LAST "#,
-            r#"LIMIT $5::int8 OFFSET 0) AS "zn$q" ON true"#,
+            r#"LIMIT $5::int8) AS "t0" ORDER BY "t0"."id" ASC NULLS LAST OFFSET 0) AS "zn$q" ON true"#,
         ]
         .concat()
     );
@@ -285,4 +294,49 @@ fn rebase_moves_one_alias_everywhere() {
     };
     assert_eq!(at("t0").rebase(&id("t0"), &id("r1")), at("r1"));
     assert_eq!(at("t5").rebase(&id("t0"), &id("r1")), at("t5"));
+}
+
+#[test]
+fn the_joins_run_before_the_cut_only_when_they_must() {
+    let one_level = |q: &Read| {
+        let s = read(q).unwrap();
+        !s.sql.contains(r#"(SELECT "t0".* FROM"#)
+    };
+    let joined = || read_of(vec![group_join(Cond::True)], vec![lines()], None);
+    assert!(
+        !one_level(&joined()),
+        "a limit, a root order, no inner join: the page first"
+    );
+    // No limit: nothing to cut.
+    let mut q = joined();
+    q.root.limit = None;
+    assert!(one_level(&q));
+    // An inner join drops root rows, so it must run before the limit.
+    let mut q = joined();
+    q.refs[0].inner = true;
+    assert!(one_level(&q));
+    // A sort on a joined column needs the join first.
+    let mut q = joined();
+    q.root.order.insert(
+        0,
+        OrderBy {
+            col: col("r1", "name"),
+            dir: Dir::Asc,
+            nulls_first: false,
+        },
+    );
+    assert!(one_level(&q));
+    // Both forms bind the same values in the same order.
+    let mut q = joined();
+    q.root.offset = Some(100);
+    let cut = read(&q).unwrap();
+    q.refs[0].inner = true;
+    let flat = read(&q).unwrap();
+    assert_eq!(cut.params, flat.params);
+    assert!(
+        cut.sql
+            .contains(r#"LIMIT $3::int8 OFFSET $4::int8) AS "t0""#),
+        "{}",
+        cut.sql
+    );
 }

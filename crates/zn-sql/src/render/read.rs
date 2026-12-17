@@ -1,6 +1,7 @@
 //! A screen's read as one statement ([`Read`]): the page of root rows, the records their `ref`
 //! columns name (each joined under the target's read scope), their related rows nested as one array
-//! per row, and a capped count, all in one snapshot.
+//! per row, and a capped count, all in one snapshot. The page is cut first (filter, order, limit
+//! over the root table alone) and the joins and nested arrays run for its rows only ([`cuts_first`]).
 //!
 //! Scoped (on a shared reader), with a count:
 //!
@@ -9,10 +10,12 @@
 //! CROSS JOIN LATERAL (SELECT count(*) AS "n" FROM (SELECT 1 FROM <root> WHERE "zn$t"."t" IS NOT NULL
 //!   AND <tenant> AND <filter> LIMIT cap + 1) AS "zn$k") AS "zn$c"
 //! LEFT JOIN LATERAL (SELECT TRUE AS "zn$p", <root columns>, "r1"."id", "r1"."name", "zn$n0"."a"
-//!   FROM <root> LEFT JOIN <target> AS "r1" ON <tenant> AND "r1"."id" = "t0"."customer" AND <scope>
+//!   FROM (SELECT "t0".* FROM <root> AS "t0" WHERE "zn$t"."t" IS NOT NULL AND <tenant> AND <filter>
+//!   ORDER BY ... LIMIT ...) AS "t0"
+//!   LEFT JOIN <target> AS "r1" ON <tenant> AND "r1"."id" = "t0"."customer" AND <scope>
 //!   LEFT JOIN LATERAL (SELECT array_agg(ROW(...) ORDER BY ...) AS "a" FROM (SELECT ... LIMIT cap + 1)
 //!   AS "zn$x") AS "zn$n0" ON true
-//!   WHERE "zn$t"."t" IS NOT NULL AND <tenant> AND <filter> ORDER BY ... LIMIT ... OFFSET 0) AS "zn$q" ON true
+//!   ORDER BY ... OFFSET 0) AS "zn$q" ON true
 //! ```
 //!
 //! The count is a lateral off `zn$t` and the page joins it with `LEFT JOIN ... ON true`, so an empty
@@ -163,14 +166,39 @@ fn page(w: &mut Writer, q: &Read, scoped: bool) -> Result<(), RenderError> {
         out(w, &mut n);
     }
     w.push(" FROM ");
-    w.ident(&root.from.table);
-    w.push(" AS ");
-    w.ident(&root.from.alias);
-    w.push(&joins);
-    w.push(" WHERE ");
-    w.push(&filter);
-    order(w, &root.order)?;
-    limit_offset(w, root.limit, root.offset, scoped);
+    if cuts_first(q) {
+        // The page of root rows first, under the root's own alias, so the joins, the nested arrays
+        // and the select list (written against that alias) run for the page's rows only, never for
+        // every row the filter matches before the sort and limit cut them (decisions 3 "The page
+        // first"). The order is applied again over at most one page, since a join may reorder.
+        w.push("(SELECT ");
+        w.ident(&root.from.alias);
+        w.push(".* FROM ");
+        w.ident(&root.from.table);
+        w.push(" AS ");
+        w.ident(&root.from.alias);
+        w.push(" WHERE ");
+        w.push(&filter);
+        order(w, &root.order)?;
+        limit_offset(w, root.limit, root.offset, false);
+        w.push(") AS ");
+        w.ident(&root.from.alias);
+        w.push(&joins);
+        order(w, &root.order)?;
+        if scoped {
+            // The fence that keeps the scoped page from being pulled up, as below.
+            w.push(" OFFSET 0");
+        }
+    } else {
+        w.ident(&root.from.table);
+        w.push(" AS ");
+        w.ident(&root.from.alias);
+        w.push(&joins);
+        w.push(" WHERE ");
+        w.push(&filter);
+        order(w, &root.order)?;
+        limit_offset(w, root.limit, root.offset, scoped);
+    }
     for _ in 0..=q.refs.len() {
         w.leave();
     }
@@ -294,4 +322,18 @@ fn nested(w: &mut Writer, n: &Nested, i: usize) -> Result<(), RenderError> {
         w.leave();
     }
     Ok(())
+}
+
+/// Whether the page of root rows can be cut before the joins: the read has a limit, sorts on root
+/// columns only (the engine sorts on nothing else, `compile::order`), and no root join is inner (an
+/// inner join drops rows, so it must run before the limit; only a `ref_many` link row's target is
+/// inner, and that join sits in a nested array). Otherwise the joins run before the cut, as one
+/// level.
+fn cuts_first(q: &Read) -> bool {
+    q.root.limit.is_some()
+        && q.root
+            .order
+            .iter()
+            .all(|o| o.col.alias == q.root.from.alias)
+        && q.refs.iter().all(|r| !r.inner)
 }
