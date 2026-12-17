@@ -37,10 +37,12 @@ UNSAFE_CRATE_LINTS = {"rust": {"unsafe_code": "deny"}, "clippy": {"undocumented_
 # module. Listening (TcpListener) is not egress. The database connection is opened inside tokio-postgres,
 # behind zn-sql, not in our source: deny.toml keeps that crate to zn-sql, so no exemption is needed here.
 EGRESS_DIR = "crates/zn-egress/"
-# Test-only switches of zn-sql: the owner-side `admin` module and the round-trip `meter`. Only zn-testkit
-# turns them on in a normal dependency, and zn-testkit itself is only ever a dev-dependency, so no build of a
-# server, CLI or job runner carries either.
-TEST_ONLY_FEATURES = {"zn-sql": {"admin", "meter"}}
+# Test-only switches of zn-sql: the owner-side `admin` module and the round-trip `meter`; of zn-install: the
+# scripted page clock `test-clock`, which can turn the recompute page budget off (decisions 5 "Page budget";
+# only zn-install's own dev-dependency on itself sets it). Only zn-testkit turns them on in a normal
+# dependency, and zn-testkit itself is only ever a dev-dependency, so no build of a server, CLI or job runner
+# carries any of them.
+TEST_ONLY_FEATURES = {"zn-sql": {"admin", "meter"}, "zn-install": {"test-clock"}}
 TESTKIT = "zn-testkit"
 EGRESS_CODE = re.compile(r"\bTcpStream\s*::\s*connect\w*|\blookup_host\b|\bto_socket_addrs\b|\bTcpSocket\b"
                          r"|\bUdpSocket\b|\bhyper_util\s*::\s*client\b|\bhyper\s*::\s*client\b|\breqwest\b")
@@ -253,7 +255,8 @@ def self_test() -> None:
         "crates/zn-a/Cargo.toml": '[package]\nname = "zn-a"\n\n[lints]\nworkspace = true\n\n[dependencies]\n'
                                   'zn-sql = { path = "../zn-sql" }\n\n[dev-dependencies]\n'
                                   'zn-testkit = { path = "../zn-testkit" }\n'
-                                  'zn-sql = { path = "../zn-sql", features = ["admin", "meter"] }\n',
+                                  'zn-sql = { path = "../zn-sql", features = ["admin", "meter"] }\n'
+                                  'zn-install = { path = "../zn-install", features = ["test-clock"] }\n',
         "crates/zn-testkit/Cargo.toml": '[package]\nname = "zn-testkit"\n\n[lints]\nworkspace = true\n\n'
                                         '[dependencies]\nzn-sql = { path = "../zn-sql", features = ["admin", "meter"] }\n',
         "crates/zn-a/src/lib.rs": "// ZN-E101\n// an `unsafe { }` block in a comment is fine\n#![deny(unsafe_code)]\n"
@@ -325,6 +328,7 @@ def self_test() -> None:
         "crates/zn-c/Cargo.toml": '[package]\nname = "zn-c"\n\n[lints]\nworkspace = true\n\n[dependencies]\n'
                                   'zn-testkit = { path = "../zn-testkit" }\n'
                                   'db = { path = "../zn-sql", package = "zn-sql", features = ["meter"] }\n\n'
+                                  'zn-install = { path = "../zn-install", features = ["test-clock"] }\n\n'
                                   "[target.'cfg(unix)'.build-dependencies]\n"
                                   'zn-sql = { path = "../zn-sql", features = ["admin"] }\n',
         "crates/zn-a/src/pools.rs": "fn a() { Db::connect(&DbConfig::new(u)) }\nfn b() { Control::connect(u) }\n"
@@ -396,6 +400,7 @@ def self_test() -> None:
                          "zn-c/Cargo.toml: zn-testkit only as a dev-dependency",
                          "zn-c/Cargo.toml: zn-sql feature 'meter' only in dev-dependencies",
                          "zn-c/Cargo.toml: zn-sql feature 'admin' only in dev-dependencies",
+                         "zn-c/Cargo.toml: zn-install feature 'test-clock' only in dev-dependencies",
                          "Cargo.toml: [workspace.dependencies] zn-sql feature 'meter' reaches normal builds",
                          "pools.rs:1: a database pool without explicit limits (DbConfig::new)",
                          "pools.rs:2: a database pool without explicit limits (Control::connect)",

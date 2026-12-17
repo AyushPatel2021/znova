@@ -1984,6 +1984,7 @@ dependencies = [
  "tokio",
  "tracing",
  "zn-engine",
+ "zn-install",
  "zn-jobs",
  "zn-logic",
  "zn-runtime",
