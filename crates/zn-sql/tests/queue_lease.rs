@@ -1,0 +1,154 @@
+//! The lease's guard against a kind in both sets (MR-5, `zn_sql::queue::LEASE`: `f` leaves out what
+//! `p` took), run on the SQL itself. The Rust builder refuses such an ask with a `debug_assert`, so a
+//! release build is the only other way to reach the statement with one. The test connects as the
+//! owner with the tenant setting, as the plan gate does: row-level security is not under test here.
+mod common;
+
+use std::collections::BTreeSet;
+use std::error::Error;
+
+use common::id;
+use tokio_postgres::{Client, NoTls};
+use zn_sql::TENANT_SETTING;
+use zn_sql::admin::Admin;
+use zn_sql::control::Migrator;
+use zn_sql::ddl::{AppRole, FrameworkMigration};
+use zn_sql::queue::LEASE;
+use zn_testkit::TestDb;
+
+type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+
+/// One leased job: id, kind, leased as an effect job, attempts after the lease.
+type Leased = (i64, String, bool, i64);
+
+/// A database with the queue (`jobs-0001-queue`, `jobs-0002-lease`) holding the jobs `seed` inserts
+/// for tenant 1, and an owner connection.
+async fn queue_db(seed: &str) -> Result<(TestDb, Client)> {
+    let t = TestDb::new("sqllease", "SELECT 1").await?;
+    let app = AppRole::new(id(
+        &std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned())
+    ))?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0001-queue",
+        ops: zn_sql::queue::tables(&app)?,
+    })
+    .await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0002-lease",
+        ops: zn_sql::queue::lease_indexes()?,
+    })
+    .await?;
+    m.unlock().await?;
+    Admin::connect(t.owner_url()).await?.script(seed).await?;
+    let (client, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok((t, client))
+}
+
+/// The lease of tenant 1 with up to `plain` jobs of `kinds` and `effect` jobs of `effects` (JSON
+/// arrays), in a transaction rolled back, sorted by job id.
+async fn lease(
+    c: &Client,
+    plain: u32,
+    kinds: &str,
+    effect: u32,
+    effects: &str,
+) -> Result<Vec<Leased>> {
+    let sql = LEASE
+        .replace("$6", &format!("'{effects}'"))
+        .replace("$5", &effect.to_string())
+        .replace("$4", &format!("'{kinds}'"))
+        .replace("$3", "30")
+        .replace("$2", &plain.to_string())
+        .replace("$1", "1");
+    c.batch_execute("BEGIN").await?;
+    c.execute(
+        &format!("SELECT set_config('{TENANT_SETTING}', '1', true)"),
+        &[],
+    )
+    .await?;
+    let rows = c.query(&sql, &[]).await;
+    c.batch_execute("ROLLBACK").await?;
+    let mut leased: Vec<Leased> = rows?
+        .iter()
+        .filter_map(|r| {
+            let job: Option<i64> = r.get(1);
+            job.map(|job| (job, r.get(2), r.get(9), r.get(6)))
+        })
+        .collect();
+    leased.sort_unstable();
+    Ok(leased)
+}
+
+/// Every job of `jobs` leased exactly once (one answer row, one attempt more than `before`).
+fn once(leased: &[Leased], jobs: usize, before: i64) {
+    let ids: BTreeSet<i64> = leased.iter().map(|l| l.0).collect();
+    assert_eq!(ids.len(), jobs, "every job leased: {leased:?}");
+    assert_eq!(leased.len(), jobs, "no job answered twice: {leased:?}");
+    assert!(
+        leased.iter().all(|l| l.3 == before + 1),
+        "each job updated once: {leased:?}"
+    );
+}
+
+const READY: &str = "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at) \
+     SELECT 1, k, '{}', 3, now() - make_interval(secs => g) \
+     FROM (VALUES ('both', 5), ('both', 4), ('both', 3), ('eff', 2), ('eff', 1)) AS v(k, g)";
+
+#[tokio::test]
+async fn a_kind_in_both_sets_is_leased_once_as_plain() -> Result {
+    let (_t, c) = queue_db(READY).await?;
+    let leased = lease(&c, 10, r#"["both"]"#, 10, r#"["both","eff"]"#).await?;
+    once(&leased, 5, 0);
+    for (job, kind, effect, _) in &leased {
+        assert_eq!(
+            *effect,
+            kind == "eff",
+            "job {job} of {kind} leased as effect {effect}"
+        );
+    }
+    Ok(())
+}
+
+/// With a plain limit below the shared kind's jobs, `f` asks for the jobs `p` took as well: the
+/// guard leaves those out, and the shared kind's other jobs go as effect jobs.
+#[tokio::test]
+async fn a_kind_in_both_sets_is_leased_once_when_the_plain_limit_is_smaller() -> Result {
+    let (_t, c) = queue_db(READY).await?;
+    let leased = lease(&c, 2, r#"["both"]"#, 10, r#"["both","eff"]"#).await?;
+    once(&leased, 5, 0);
+    let plain: Vec<&Leased> = leased.iter().filter(|l| !l.2).collect();
+    assert_eq!(plain.len(), 2, "the plain limit: {leased:?}");
+    assert!(
+        plain.iter().all(|l| l.1 == "both"),
+        "plain jobs: {leased:?}"
+    );
+    Ok(())
+}
+
+/// The candidates' other branch: running jobs of the shared kind whose lease ran out with attempts
+/// left.
+#[tokio::test]
+async fn an_expired_lease_of_a_kind_in_both_sets_is_leased_once() -> Result {
+    let (_t, c) = queue_db(
+        "INSERT INTO zn_job (tenant_id, kind, payload, state, attempts, max_attempts, run_at, \
+         lease_until, lease_token) SELECT 1, 'both', '{}', 'running', 1, 3, now() - interval '1 hour', \
+         now() - make_interval(secs => g), 'old' || g FROM generate_series(1, 3) AS g",
+    )
+    .await?;
+    for (plain, effect) in [(10, 10), (1, 10)] {
+        let leased = lease(&c, plain, r#"["both"]"#, effect, r#"["both"]"#).await?;
+        once(&leased, 3, 1);
+        assert_eq!(
+            leased.iter().filter(|l| !l.2).count(),
+            usize::try_from(plain.min(3))?,
+            "plain {plain}: {leased:?}"
+        );
+    }
+    Ok(())
+}
