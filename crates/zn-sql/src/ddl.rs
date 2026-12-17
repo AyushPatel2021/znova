@@ -203,7 +203,8 @@ pub enum DdlOp {
         primary_key: Ident,
         app_role: AppRole,
     },
-    /// Constant defaults only, so the add is metadata-only (no rewrite).
+    /// Non-volatile defaults only (a constant, `now()` or `session_user`), so the add is
+    /// metadata-only (no rewrite).
     AddColumn {
         table: Ident,
         column: Column,
