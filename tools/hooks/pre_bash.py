@@ -15,7 +15,7 @@ RULES = [
      "stage explicit paths (git add <path>...) and review `git status --short` first; -A/./--all once "
      "committed nested agent worktrees"),
     (r"--no-verify\b|\bgit\s+commit\b.*\s-[a-zA-Z]*n[a-zA-Z]*(\s|$)"
-     r"|(?i:(?<!--get )\bcore\.hookspath\b(?![\s=]+\.githooks(\s|$)))|\bGIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)\b",
+     r"|(?i:(?<!--get )(?<!--get-all )(?<!--get-regexp )\bcore\.hookspath\b(?![\s=]+\.githooks(\s|$)))|\bGIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)\b",
      "never skip the hooks; fix what the guard or checks report"),
     (r"\bgit\s+push\b.*\s(-[a-zA-Z]*f[a-zA-Z]*|--force|--force-with-lease|--force-if-includes)(\s|$|=)"
      r"|\bgit\s+push\b.*\s\+\S",
@@ -43,7 +43,12 @@ QUOTED_SETTING = re.compile(r"\bgit\b[^|;&]*\s-c\s*[\"']?\s*core\.hookspath\s*=(
 GIT_OPTIONS = re.compile(r"\bgit((?:\s+(?:-C|-c)\s*\S+|\s+--(?:git-dir|work-tree|namespace)(?:=|\s+)\S+)+)")
 
 
+# A heredoc's body is data (a commit message given with -F -), like quoted text.
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2[ \t]*(?=\n|$)", re.S)
+
+
 def verdict(command: str) -> str | None:
+    command = HEREDOC.sub("<<''", command)
     # A backslash before a newline continues the command on the next line.
     command = command.replace("\\\n", " ")
     if QUOTED_SETTING.search(command):
@@ -71,14 +76,16 @@ def self_test() -> None:
                "git add *", "git -c core.hooksPath=/dev/null commit -m x", "git config core.hooksPath /dev/null",
                "git push -uf origin x", "git -c user.name=x commit -n -m y", "echo ok\ngit add -A",
                "git -c \"core.hooksPath=/dev/null\" commit -m x", "git -c 'core.hooksPath=' commit -m x",
-               "git add \\\n  -A", "eval 'git add -A'", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath git commit"]
+               "git add \\\n  -A", "eval 'git add -A'", "cat <<EOF\nx\nEOF\ngit add -A", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath git commit"]
     allowed = ["git add docs/status.md", "git add ./tools/guard.sh", "git commit -m 'no -n here'",
                "git push", "git commit -m \"fix: -A and --force in text\"", "pnpm install", "cargo build", "git status --short", "echo npxs", "gh pr merge 5 --squash --delete-branch",
                "git -C /x/y log --oneline -3", "git -C . status --short", "git push -u origin feat/x",
                "git commit -m 'core.hooksPath in a message'", "git merge --no-edit origin/main",
                "git push -q origin HEAD", "bash -c 'git status'", "git commit -am 'x'",
                "git config core.hooksPath .githooks", "git push -n origin x",
-               "git config --get core.hooksPath", "git commit -m 'about core.hooksPath and --no-verify'"]
+               "git config --get core.hooksPath", "git commit -m 'about core.hooksPath and --no-verify'",
+               "git config --get-all core.hooksPath", "git config --get-regexp core.hooksPath",
+               "git commit -q -F - <<'EOF'\nci: core.hooksPath and git add -A in the message\nEOF\ngit log -1"]
     for cmd in blocked:
         assert verdict(cmd), f"should block: {cmd}"
     for cmd in allowed:
