@@ -41,6 +41,7 @@ znova/
   tools/base_data.py                                      ● regenerates modules/base/data/*.json
   tools/formula_vectors.py                                ● regenerates spec/vectors/formula.json (check_repo)
   tools/bench.py  tools/bench-baselines.json              ● instruction and allocation gates (valgrind, CI perf job)
+  tools/push_crates.py                                    ● the crates the pre-push hook lints (RO6)
   .githooks/  .github/workflows/                          ● hooks; ci, scan (daily advisories), nightly, release
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
 
@@ -159,7 +160,7 @@ znova/
                                   `path_index.rs`: the `(tenant_id, column, id)` index of every declared
                                   filter nothing else covers and one `(tenant_id, t1, ..., id)` index
                                   per default order, each term in its direction (`tests/paths.rs`)
-    zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`; the pool's caller deadline, abandoned-call skip and per-tenant queue share (`pool.rs` on `zn-fair`, scripted-engine tests in `pool/tests.rs`); one trial load per module bytecode, shared by installs at the same time (`pool/flight.rs`); the kept runtimes accounted by measured memory in one budget with a share per tenant (`pool/cache.rs`); the many-tenant cache probe (`examples/cache.rs`) the cached pool call bench (`benches/pool_call.rs`) and the runtime build bench (`benches/instantiate.rs`, a runtime from bytecode with its realm frozen); the realm freeze every runtime runs before the bundle (`src/quickjs/realm.js`, compiled once by `realm.rs`; conformance `tests/conformance/realm.rs`)
+    zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`; the pool's caller deadline, abandoned-call skip and per-tenant queue share (`pool.rs` on `zn-fair`, scripted-engine tests in `pool/tests.rs`); one trial load per module bytecode, shared by installs at the same time (`pool/flight.rs`); the kept runtimes accounted by measured memory in one budget with a share per tenant (`pool/cache.rs`); the many-tenant cache probe (`examples/cache.rs`) the cached pool call bench (`benches/pool_call.rs`) and the runtime build bench (`benches/instantiate.rs`, a runtime from bytecode with its realm frozen); the realm freeze every runtime runs before the bundle (`src/quickjs/realm.js`, compiled once by `realm.rs`; conformance `tests/conformance/realm.rs`); turns between tenants by run time on each engine thread (`pool/turns.rs`, the thread's `Lane` in `pool.rs`)
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the
                                   round-trip budget tests, `fairness` (probes that assert their own
                                   admission while another tenant floods a shared resource; times

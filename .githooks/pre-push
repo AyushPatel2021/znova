@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Clippy before every push (routine RO6): a red CI run emails the owner, and pushing before clippy
+# finished happened twice. Lints the workspace crates the pushed commits change since they left
+# origin/main (a file outside crates/ counts for each crate that compiles it in with include_str! or
+# include_bytes!), plus the members that depend on them directly (a bigger future or a changed signature
+# fails clippy in a caller, not in the crate itself). A change to the root Cargo files or the
+# toolchain lints the whole workspace. Pushes that change nothing a crate compiles skip it.
+set -euo pipefail
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+zero=0000000000000000000000000000000000000000
+changed=""
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+  [ "$local_sha" = "$zero" ] && continue
+  base="$(git merge-base origin/main "$local_sha" 2>/dev/null || true)"
+  if [ -z "$base" ]; then
+    echo "pre-push: no merge base with origin/main (fetch it?): linting everything since the first commit" >&2
+    base="$(git rev-list --max-parents=0 "$local_sha" | tail -n1)"
+  fi
+  changed+="$(git diff --name-only "$base" "$local_sha")"$'\n'
+done
+[ -n "${changed//[[:space:]]/}" ] || exit 0
+
+crates="$(printf '%s' "$changed" | python3 "$root/tools/push_crates.py")"
+[ -n "$crates" ] || exit 0
+
+args=()
+if [ "$crates" = "--workspace" ]; then
+  args=(--workspace)
+else
+  for c in $crates; do args+=(-p "$c"); done
+fi
+echo "pre-push: cargo clippy ${args[*]} --all-targets -- -D warnings" >&2
+run=(cargo clippy "${args[@]}" --all-targets -- -D warnings)
+# Builders share one machine: take the same lock as their cargo runs when it is there.
+if command -v flock >/dev/null; then
+  flock /tmp/zn-cargo.lock "${run[@]}"
+else
+  "${run[@]}"
+fi || { echo "pre-push: fix the clippy findings above, commit, then push again" >&2; exit 1; }

@@ -50,6 +50,8 @@ struct Seen {
     built: AtomicUsize,
     /// Holds the build of bytecode compiled from a file whose name holds `slow`.
     build_gate: Gate,
+    /// The numbers `mark` calls were given, in the order they ran.
+    marks: Mutex<Vec<u64>>,
 }
 
 impl Seen {
@@ -163,6 +165,14 @@ impl LogicInstance for ScriptedInstance {
         }
         if call.function == "panic_later" {
             self.panic_later = true;
+        }
+        if call.function == "mark" {
+            let mark = call.params.as_u64().unwrap_or(0);
+            self.seen
+                .marks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(mark);
         }
         if call.function == "poison" {
             self.poisoned = true;
@@ -552,11 +562,19 @@ fn install_at_once(
             })
         })
         .collect();
-    // The first install to arrive leads the trial, held at the gate. Each other one either waits
-    // on that flight or, arriving after it ended, finds the version loaded; this helper does not
-    // tell the two apart, only that none runs a trial of its own (the waiting path itself is
-    // proven by the deadline and panic tests below).
+    // The first install to arrive leads the trial, held at the gate; the gate opens only once every
+    // other one waits on that flight. Opened earlier, a slow thread could arrive after a failed trial
+    // ended and run its own (a failure is not kept), which the counts below would read as a second
+    // trial (seen once on a loaded runner).
     builds_started(seen, 1);
+    let until = Instant::now() + Duration::from_secs(10);
+    while pool.shared.flights.waiters("m") < n - 1 {
+        assert!(
+            Instant::now() < until,
+            "the installs never all joined the flight"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     seen.build_gate.open();
     installs
         .into_iter()
@@ -1048,4 +1066,201 @@ fn a_re_measure_that_panics_drops_its_runtime_and_the_thread_lives_on() {
     // The thread lives on: the next call builds a fresh runtime and runs.
     assert_eq!(run_in(&pool, 1, "m", "ok", json!(null)), None);
     assert_eq!(pool.stats().builds, 2);
+}
+
+// ── Turns by run time (RT-2) ──
+
+#[test]
+fn one_call_of_a_tenant_never_waits_behind_another_tenants_backlog() {
+    let (pool, seen) = pool(PoolConfig {
+        queue: 64,
+        queue_per_tenant: 40,
+        ..config()
+    });
+    // Tenant 1 holds the thread and queues 30 calls behind it; then tenant 2 queues one.
+    let held = hold(&pool, &seen);
+    let mark = |tenant: i64| {
+        let (tx, rx) = mpsc::channel();
+        pool.submit(
+            ModuleKey::new(tenant, "m"),
+            call("mark").params(json!(tenant)),
+            later(),
+            move |r| {
+                // The test may have stopped listening; nothing to do then.
+                let _ = tx.send(r);
+            },
+        );
+        rx
+    };
+    let flood: Vec<_> = (0..30).map(|_| mark(1)).collect();
+    let one = mark(2);
+    assert_eq!(pool.stats().queued, 31);
+    seen.gate.open();
+    assert_eq!(code(&held), None);
+    assert_eq!(code(&one), None);
+    for rx in &flood {
+        assert_eq!(code(rx), None);
+    }
+    // Tenant 1's next turn starts where its held turn ended, behind tenant 2's, which started at
+    // the present: tenant 2 runs first, not 31st (before, one queue first in first out).
+    let marks = seen
+        .marks
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(marks.len(), 31);
+    assert_eq!(marks.first(), Some(&2), "{marks:?}");
+    let stats = pool.stats();
+    assert_eq!(
+        (stats.ran, stats.queued, stats.expired),
+        (32, 0, 0),
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn a_closing_lane_gives_its_queued_calls_and_refuses_new_ones() {
+    let fair = zn_fair::Fair::new(4, 4).expect("fair");
+    let (answers, answered) = mpsc::channel();
+    let queued = |tenant: i64| {
+        let answers = answers.clone();
+        super::Waiting {
+            key: ModuleKey::new(tenant, "m"),
+            call: call("ok"),
+            deadline: later(),
+            reply: Box::new(move |r: Result<Output, LogicError>| {
+                // The test may have stopped listening; nothing to do then.
+                let _ = answers.send(r.err().map(|e| e.code));
+            }),
+            queued: fair.try_acquire(&tenant, 1).expect("place"),
+        }
+    };
+    let lane = super::Lane::new(4);
+    lane.push(queued(1));
+    let (tx, rx) = mpsc::channel();
+    assert!(lane.count(tx).is_ok());
+    lane.close();
+    lane.push(queued(2));
+    assert_eq!(
+        answered.try_recv(),
+        Ok(Some(LogicCode::Unavailable)),
+        "refused at once once closing"
+    );
+    assert!(lane.count(mpsc::channel().0).is_err());
+    let tick = Duration::from_secs(10);
+    // The count asked first, then the call queued before the close, then the end, none waiting.
+    assert!(matches!(lane.next(tick, None), super::Job::Count(_)));
+    drop(rx);
+    let super::Job::Call(job) = lane.next(tick, None) else {
+        panic!("the queued call");
+    };
+    assert_eq!(job.key.tenant, 1);
+    assert!(matches!(
+        lane.next(tick, Some(Duration::from_millis(1))),
+        super::Job::Closed
+    ));
+}
+
+#[test]
+fn a_lane_idle_a_whole_tick_forgives_every_debt() {
+    let fair = zn_fair::Fair::new(4, 4).expect("fair");
+    let lane = super::Lane::new(4);
+    lane.push(super::Waiting {
+        key: ModuleKey::new(1, "m"),
+        call: call("ok"),
+        deadline: later(),
+        reply: Box::new(|_: Result<Output, LogicError>| {}),
+        queued: fair.try_acquire(&1, 1).expect("place"),
+    });
+    assert!(matches!(
+        lane.next(Duration::from_millis(1), None),
+        super::Job::Call(_)
+    ));
+    // The turn ends with a debt (100 ms ahead of the present); nothing else comes within the tick.
+    let job = lane.next(Duration::from_millis(1), Some(Duration::from_millis(100)));
+    assert!(matches!(job, super::Job::Idle));
+    // A spurious wake-up ends a wait early without forgiving; a whole tick always comes.
+    let until = Instant::now() + Duration::from_secs(10);
+    while lane.lock().turns.debts() > 0 {
+        assert!(Instant::now() < until, "never forgiven");
+        assert!(matches!(
+            lane.next(Duration::from_millis(1), None),
+            super::Job::Idle
+        ));
+    }
+}
+
+#[test]
+fn loaded_answers_while_the_queue_is_full() {
+    let (pool, seen) = pool(PoolConfig {
+        queue: 2,
+        queue_per_tenant: 2,
+        ..config()
+    });
+    let held = hold(&pool, &seen);
+    let queued = [
+        submit(&pool, 1, "ok", later()),
+        submit(&pool, 2, "ok", later()),
+    ];
+    assert_eq!(
+        code(&submit(&pool, 3, "ok", later())),
+        Some(LogicCode::Unavailable),
+        "the queue is full"
+    );
+    let counting = std::thread::scope(|s| {
+        let counting = s.spawn(|| pool.loaded());
+        let until = Instant::now() + Duration::from_secs(10);
+        while pool.lanes[0].lock().counts.is_empty() {
+            assert!(Instant::now() < until, "the count was never asked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Answered between two calls, ahead of the queue: right after the held call, before
+        // tenant 2's runtime is built (behind the queue it would count two).
+        seen.gate.open();
+        counting.join().expect("counted")
+    });
+    assert_eq!(counting, Ok(1));
+    assert_eq!(code(&held), None);
+    for rx in &queued {
+        assert_eq!(code(rx), None);
+    }
+}
+
+/// An abandoned call whose reply panics when it is dropped: the worker drops it outside any catch.
+struct PanicsOnDrop;
+
+impl Reply for PanicsOnDrop {
+    fn send(self: Box<Self>, _result: Result<Output, LogicError>) {}
+
+    fn closed(&self) -> bool {
+        true
+    }
+}
+
+impl Drop for PanicsOnDrop {
+    fn drop(&mut self) {
+        assert!(std::thread::panicking(), "scripted panic in a reply's drop");
+    }
+}
+
+#[test]
+fn a_thread_that_dies_answers_what_waits_and_refuses_what_comes() {
+    let (pool, seen) = pool(config());
+    let held = hold(&pool, &seen);
+    pool.submit(ModuleKey::new(1, "m"), call("ok"), later(), PanicsOnDrop);
+    let behind = submit(&pool, 1, "ok", later());
+    seen.gate.open();
+    assert_eq!(code(&held), None);
+    // The thread died dropping the abandoned reply: the call behind it is answered gone.
+    assert_eq!(code(&behind), Some(LogicCode::Unavailable));
+    assert_eq!(
+        code(&submit(&pool, 2, "ok", later())),
+        Some(LogicCode::Unavailable),
+        "refused at once"
+    );
+    assert_eq!(
+        pool.loaded().map_err(|e| e.code),
+        Err(LogicCode::Unavailable)
+    );
+    assert_eq!(pool.stats().queued, 0, "no place is held");
 }

@@ -281,13 +281,12 @@ As built in `zn-runtime` (2026-11-21):
   awaits the answer at most until then: a request's logic calls share its budget, and a call made after
   it is `ZN-L611` at once (2026-12-13, rev61). Jobs and other paths outside a request keep
   `call_deadline`. The blocking `Pool::call` waits at most the deadline plus `ANSWER_GRACE` (1 s). The
-  queue share bounds how many calls a tenant has queued on a thread, not their order: each thread's
-  queue is one bounded FIFO (1,024 places), so a tenant's calls wait behind every call queued before
-  them, at most the queue's length; order across tenants (least-loaded dispatch, a weighted pick) is
-  the later design below. `Pool::stats` counts ran,
+  queue share bounds how many calls a tenant has queued on a thread (1,024 places in all); their order
+  across tenants is "Turns by run time" below (RT-2; before, one FIFO per thread, so a tenant's call
+  waited behind every call queued before it). `Pool::stats` counts ran,
   abandoned, expired, late, tenant-busy and busy calls and the calls queued. Not here: least-loaded
-  dispatch (audit 5.1, RT-2), which needs a measured design; the runtime budget by measured memory is
-  "Runtime cache by memory" below.
+  dispatch across threads (audit 5.1): a (tenant, module) stays on its thread, where its runtime is
+  kept; the runtime budget by measured memory is "Runtime cache by memory" below.
 - **Runtime cache by memory** (2026-12-17, RT-1 of the 2026-12-16 measured review). Before, the cache
   was sized from the worst case: `max_per_thread = memory_budget / (threads x memory_bytes)`, 64 MiB a
   runtime, so two cores kept 32 runtimes a thread (64 in all) in a 4 GiB budget while a runtime really
@@ -449,6 +448,33 @@ Values in logic (contract, 2026-11-22). One table for every call that builds a b
   `@znova/sdk/<library>` (line minus the entry's first bundle line plus one, same column; the first line
   of a library also carries the binding of the imported names, so its column shifts) before an error is
   shown.
+- **Turns by run time** (2026-12-17, RT-2 of the 2026-12-16 measured review). Before, each engine thread
+  took its calls from one FIFO: with tenant 1's 256 calls of 35 ms queued, tenant 2's one call waited
+  about 9 s and expired at its 2 s deadline, and one thread could hold some 256 s of backlog for one
+  tenant. Now each thread keeps a queue per waiting tenant, first in first out within it, and gives the
+  next turn by start-time fair queueing on run time (`zn-runtime` `pool/turns.rs`): a turn that starts
+  at `s` and runs `d` (wall time on the engine thread, which runs nothing else: runtime builds and
+  skipped calls included) ends at `s + d`, where the tenant's next turn starts; a tenant that starts
+  waiting starts at the present (the start of the turn taken last) or at the end of its last turn if
+  later. So a tenant's one call waits behind the call running and at most the turns of tenants no further
+  ahead than it, and tenants that keep a thread busy get equal run time whatever their calls' length
+  (tests: tenant 2's call runs first after a held call, not 31st; 50 calls of 10 against 50 of 1 share
+  time within one call). The admission caps (`queue`, `queue_per_tenant`, `zn_fair::Fair` tried without
+  waiting) are unchanged. A debt (a turn's end ahead of the present) is kept only while ahead (pruned
+  once a tick), forgiven when the thread was idle a whole tick (time nobody else wanted is no one's
+  debt), and at most `queue` of them per thread: the present moves only when a turn starts ahead of it,
+  so tenants that each come once leave debts it never passes, and at the cap the half nearest the
+  present goes in one pass (amortized; each of those tenants gains at most one turn's run time; review
+  rev44). A thread that ends, closed
+  or by a panic no catch held (a reply's drop), closes its lane and answers every queued call and count
+  asked as gone (`logic.unavailable`), so callers never wait on a thread that is not there. Steady state allocates
+  nothing per call (queues, order and debts keep their room; 16 spare queues are reused), and the
+  tenant maps use a multiply hash (tenant ids are the server's, never a caller's choice; with SipHash a
+  cached pool call cost 3.0 % more instructions, with it 0.6 %; heap blocks unchanged at 8, `pool_call`
+  bench under valgrind). A turn ends under the same lock that takes the next call. Counts asked by
+  `Pool::loaded` are answered between two calls instead of behind the queue, so it is never busy. Not
+  chosen: weights per tenant (no plan or tier exists yet; a weight divides `d` when one does), and a
+  deadline-first order (it lets a tenant jump the line by asking for short deadlines).
 
 ### 2.2 Module logic contract (2026-11-22)
 
