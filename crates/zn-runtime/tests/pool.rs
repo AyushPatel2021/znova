@@ -12,7 +12,7 @@ fn version_source(n: u32) -> Source {
     Source::new(
         "logic/version.ts",
         format!(
-            "let calls = 0;\nexport function version() {{ return {n}; }}\nexport function count() {{ return ++calls; }}\nexport function spin() {{ for (;;) {{}} }}\nexport function mark() {{ Array.prototype.marked = true; return 1; }}\nexport function marked() {{ return [].marked === true; }}\n"
+            "let calls = 0;\nexport function version() {{ return {n}; }}\nexport function count() {{ return ++calls; }}\nexport function spin() {{ for (;;) {{}} }}\nexport function mark() {{ try {{ Array.prototype.marked = true; return \"marked\"; }} catch {{ return \"refused\"; }} }}\nexport function marked() {{ return [].marked === true; }}\n"
         ),
     )
 }
@@ -106,14 +106,11 @@ fn tenants_are_separate_runtimes() {
         json!(1),
         "no module-scope state crosses tenants"
     );
-    // A prototype one tenant's logic changed stays in that tenant's runtime.
-    assert_eq!(json_of(&pool, &a, "mark"), json!(1));
-    assert_eq!(json_of(&pool, &a, "marked"), json!(true));
-    assert_eq!(
-        json_of(&pool, &b, "marked"),
-        json!(false),
-        "no prototype change crosses tenants"
-    );
+    // A built-in prototype cannot be changed at all (the realm is frozen), so nothing can cross tenants
+    // or stay for the runtime's next call.
+    assert_eq!(json_of(&pool, &a, "mark"), json!("refused"));
+    assert_eq!(json_of(&pool, &a, "marked"), json!(false));
+    assert_eq!(json_of(&pool, &b, "marked"), json!(false));
     assert_eq!(pool.loaded().expect("loaded"), 2);
     let stats = pool.stats();
     assert_eq!((stats.trials, stats.builds), (1, 2), "{stats:?}");

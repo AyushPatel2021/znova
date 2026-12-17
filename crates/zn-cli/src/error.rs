@@ -51,6 +51,9 @@ pub enum CliError {
     Auth(AuthError),
     /// The tenant is not admitted on any channel, with the server's own code (`ZN-H426`, held).
     Refused(Refused),
+    /// `ZN-C711`: a text `zn` writes into an audit record (the operator `$USER`, a release reason)
+    /// holds a control or invisible character.
+    Control(String),
 }
 
 impl CliError {
@@ -75,6 +78,7 @@ impl CliError {
             Self::Start(e) => start_code(e),
             Self::Auth(e) => e.code(),
             Self::Refused(e) => e.code(),
+            Self::Control(_) => "ZN-C711",
         }
     }
 
@@ -123,7 +127,8 @@ impl fmt::Display for CliError {
             | Self::Tenant(m)
             | Self::Bootstrap(m)
             | Self::Tests(m)
-            | Self::Io(m) => write!(f, "{}: {m}", self.code()),
+            | Self::Io(m)
+            | Self::Control(m) => write!(f, "{}: {m}", self.code()),
             // These carry their own code in their text.
             Self::Config(e) => e.fmt(f),
             Self::Migrate(e) => e.fmt(f),
@@ -203,6 +208,7 @@ mod tests {
             (CliError::Bootstrap("x".into()), "ZN-C708", 1),
             (CliError::Tests("x".into()), "ZN-C709", 1),
             (CliError::Io("x".into()), "ZN-C710", 1),
+            (CliError::Control("x".into()), "ZN-C711", 1),
         ];
         for (e, code, status) in cases {
             assert_eq!((e.code(), e.status()), (code, status));

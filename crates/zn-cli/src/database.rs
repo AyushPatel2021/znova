@@ -371,7 +371,8 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
         writeln!(
             out,
             "tenant {} held, refused on every channel until a run moves it: {}",
-            h.tenant.0, h.message
+            h.tenant.0,
+            crate::tenant::release::printable(&h.message)
         )?;
     }
     if o.skipped > 0 {

@@ -24,7 +24,8 @@ use crate::error::CliError;
 /// Releases the hold of `request.host`'s tenant.
 ///
 /// # Errors
-/// `ZN-M133` for an empty or too long reason or an unset `USER`, `ZN-C707` for a host without an active tenant,
+/// `ZN-M133` for an empty or too long reason or an unset `USER`, `ZN-C711` for a control character in
+/// either, `ZN-C707` for a host without an active tenant,
 /// `ZN-M132` for a tenant not held or already released, `ZN-M134` during an install run or before `zn migrate`, and the
 /// errors of configuration and the database.
 pub async fn release(env: &Env, request: &ReleaseRequest) -> Result<Released, CliError> {
@@ -36,6 +37,8 @@ pub async fn release(env: &Env, request: &ReleaseRequest) -> Result<Released, Cl
         }
         .into());
     };
+    plain("operator ($USER)", &user)?;
+    plain("reason (--reason)", &request.reason)?;
     let release = Release::new(
         &format!("{} on {}", user.trim(), hostname()),
         &request.reason,
@@ -76,7 +79,8 @@ pub fn write_released(
     writeln!(
         out,
         "it was held since {}: {}",
-        released.held_at, released.hold.message
+        released.held_at,
+        printable(&released.hold.message)
     )?;
     writeln!(
         out,
@@ -85,4 +89,47 @@ pub fn write_released(
          server"
     )?;
     Ok(())
+}
+
+/// Refuses a control or invisible character in `text`, which goes into the audit record and the
+/// operator's output, so no line of either can be forged, hidden or reordered (rule 19): a control
+/// character (a newline, a carriage return, an escape), the line and paragraph separators (U+2028,
+/// U+2029) and the format characters (`zn_runtime::is_format`: bidi controls, zero-width characters,
+/// the byte-order mark). The text itself is never echoed, only the character's code point.
+///
+/// # Errors
+/// `ZN-C711`.
+pub(super) fn plain(what: &str, text: &str) -> Result<(), CliError> {
+    match text.chars().find(|c| hidden(*c)) {
+        Some(c) => Err(CliError::Control(format!(
+            "the {what} holds the control or invisible character U+{:04X}; give it as plain text on one line",
+            u32::from(c)
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// A control or invisible character: a control character, the line and paragraph separators
+/// (U+2028, U+2029) or a format character (`zn_runtime::is_format`). Such a character can forge, hide or
+/// reorder a line of an audit record, a log or the terminal.
+fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || zn_runtime::is_format(c)
+}
+
+/// `text` with every control or invisible character (`hidden`) written as `\u{..}`, so text `zn`
+/// did not write itself (a hold's message, which can quote a module, `$USER` in a log line) stays
+/// on its one line and shows what it holds. Everything else, quotes included, is kept as is.
+pub(crate) fn printable(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(hidden) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if hidden(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }

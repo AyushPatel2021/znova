@@ -88,7 +88,7 @@ As built in `zn-runtime` (2026-11-21):
   `Promise`, `queueMicrotask`, `SharedArrayBuffer`, `Atomics`, `WeakRef`/`FinalizationRegistry`, Annex B
   `escape`/`unescape`, newer-than-ES2023 globals and engine-specific classes, plus our frozen `host`
   object (`host.read` is a stub that throws until actions get batch reads). The global object is frozen
-  after the module loads. Runtimes are built from bytecode without the parser entry point, so `eval` and
+  before the bundle loads, with every built-in ("The realm is frozen before the bundle" below). Runtimes are built from bytecode without the parser entry point, so `eval` and
   `new Function` throw. The conformance suite compares the list exactly.
 - **Call shape:** `fn(batch, params)`, where `batch` is `{ length, cols, valid }`: numbers are typed
   arrays (`Float64Array`, `Int32Array`, `BigInt64Array`), booleans `Uint8Array` 0/1, strings an array
@@ -103,8 +103,8 @@ As built in `zn-runtime` (2026-11-21):
   Proxy traps, `toJSON`, setters on prototypes). So the CPU deadline is armed for the whole time the host
   is inside the engine (building input, calling, reading the result, reading an error's `message` and
   `stack`), and once it fires every further instruction is interrupted. Input objects have no prototype
-  and are filled with defined properties, so no planted setter runs; `Object.freeze`/`isFrozen` are
-  taken before module code runs. `Limits::output_bytes` caps what is copied out (string and key bytes,
+  and are filled with defined properties, so no planted setter runs (a second line now: the realm is
+  frozen before module code runs, so no such setter can be planted). `Limits::output_bytes` caps what is copied out (string and key bytes,
   and an upper bound of the host memory a JSON result takes to parse: 3x its text plus its parsed
   values; all charged before copying; text must be valid UTF-8), error messages and stacks are capped
   as they are read (an unpaired surrogate becomes U+FFFD), and `Limits::max_cpu` caps the deadline a
@@ -114,11 +114,90 @@ As built in `zn-runtime` (2026-11-21):
   first (`JSON.stringify` of a 1.5-million-element array ran 0.75 s past a 10 ms deadline on the
   development laptop). That overrun is bounded only by the runtime's memory limit; the killable worker
   process is the hard limit. Details on `zn_runtime::Limits`.
-- **State between calls:** module-scope variables and changes a module makes to intrinsic prototypes
-  persist across calls within one (tenant, module version) runtime; keeping logic free of such state is
-  the author's responsibility (globals cannot be added: the global object is frozen). Prototypes are
-  not frozen, because that breaks ordinary code (assigning `error.message` throws once
-  `Error.prototype` is frozen).
+- **State between calls:** module-scope variables persist across calls within one (tenant, module
+  version) runtime; keeping logic free of such state is the author's responsibility. Built-ins and
+  globals cannot carry state: the realm is frozen before the bundle loads (next item).
+- **The realm is frozen before the bundle** (2026-12-17, status Next 18; reviews rev23 and rev23c of #23).
+  Before, the prototypes stayed open (freezing `Error.prototype` makes `this.name =` in an error subclass
+  throw) and the global object was frozen only after the module loaded, so a module's top level could
+  put a value or a setter on `Object.prototype` (read for a column a batch's `cols` or `valid` left out),
+  an index setter on `Array.prototype` (it ran for every push into a fresh list and every `values[i] =`
+  of a result column: a total became `999.00`), a `toJSON` on a prototype (the host reads a write set
+  with the engine's `JSON.stringify`), or replace a global the SDK glue reads. Now every runtime, before
+  the bundle (the SDK libraries and the module's own code, which share one module) is evaluated, runs
+  `crates/zn-runtime/src/quickjs/realm.js`: compiled once per process with the adapter's own compiler and
+  loaded from that bytecode, it removes nothing and adds nothing, and freezes every object reachable
+  from the global object or only through syntax (the generator, async function, iterator, iterator
+  helper and wrapped iterator prototypes): each object and function, its prototype chain, and every
+  value, getter and setter of its own properties, all the way down. Reading each descriptor also
+  realizes the methods QuickJS-ng defines lazily, so none appears unfrozen later. Then the host removes
+  the globals logic does not get, adds the frozen `host`, freezes the global object and checks that it
+  and `Object.prototype` are frozen. This mirrors the build sandbox's `sealGlobals`
+  (`packages/sdk/src/load.ts`, decisions 4), deeper: that one stops two levels down, this one walks everything.
+  Two kinds of member are prepared first. Assigning a property an object inherits from a frozen
+  prototype throws in strict code (the "override mistake"), so the data members of `Object.prototype`,
+  `constructor`, `name` and `message` of every error prototype, `toString` of `Error.prototype`, and
+  `constructor` and `toString` of `Function.prototype` become a frozen getter and setter pair: the getter
+  answers the built-in value; the setter defines the property on the object assigned to, as an ordinary
+  assignment would, and refuses with "<key> of a built-in prototype cannot be changed: the realm is
+  frozen" when the object is the prototype itself. Other prototypes keep plain data members (a getter
+  on `Array.prototype.push` would cost every call; assigning over an inherited array method is not
+  ordinary code), so assigning `constructor` on an object made from another built-in prototype
+  (`Object.create(Map.prototype).constructor = ...`) now throws, where before it made an own property.
+  And a native setter that writes engine state still works on a frozen object:
+  `Error.prepareStackTrace` (a function the engine calls for every error made, with call-site objects
+  nothing else reaches) and `Error.stackTraceLimit` become read-only data holding what they answered.
+  A patch from module code now fails like any other write to a frozen object (a `TypeError`; at the top
+  level, uncaught, the load fails with `logic.load`), and no error code was needed. The freeze runs under
+  its own deadline (`REALM_CPU`, 10 s: the host's fixed work, the same for every module and not driven
+  by its input, so it is not counted against the module), before the module's `Limits::load_cpu`
+  starts; running out of time there is `logic.unavailable`, running out of the runtime's memory
+  `logic.memory`. Kept runtimes (the RT-1 cache) stay frozen for every later call: nothing of it is
+  undone. Proven by the conformance cases in `tests/conformance/realm.rs`: 23 patches (a value, a defined
+  value and a setter on `Object.prototype`, an index setter on `Array.prototype`, `toJSON` on the
+  `Object`, `Array` and `BigInt` prototypes, a global assigned, defined, set through `Reflect` and added,
+  replaced statics, methods, the array iterator, `Map.prototype.get`, `Function.prototype.call`,
+  `String.prototype.padStart`, a swapped prototype, `Error.prepareStackTrace` and `stackTraceLimit`,
+  and the override setter of `Object.prototype` called on `Math` and through `Reflect.set` with
+  `Array.prototype` as the receiver) appended to the sales bundle, tried at load and again at call time, are each refused, and two formulas
+  (one over children) and two write sets (the glue's action recorder and a schedule pushing into its own
+  list) answer exactly what the unpatched bundle answers, call after call on the same runtime; a walk
+  from module code finds no object left open (`host` included), from the freeze's roots and from roots
+  of its own it reaches another way (a promise and its constructor, `Iterator` with `from` and `zip` and
+  what they make, a strict `arguments` object and its `callee` accessor, an error the engine throws, a
+  generator), so a root the freeze drops shows; and ordinary code (an error subclass
+  naming itself, `toString`, `valueOf`, `constructor` assigned on a plain object and a function, its own
+  constructors' and classes' prototypes, collections, arrays, generators, JSON, `BigInt`) works.
+  `zn test` over every module and the sales example's conformance pass unchanged.
+  The host reads a write set with the engine's `JSON.stringify`, which calls `toJSON` and getters. It
+  keeps doing so, with no second line that reads own data properties only: no built-in prototype can
+  gain a `toJSON` or a getter any more, and what is left (a getter or `toJSON` on an object the module
+  made itself) changes only what that module returns, which it could return directly; a reader of own
+  data in Rust would cost a property read per value through the engine for no power taken away.
+  Cost (`cargo run -p zn-runtime --release --example bench`, wall time; instructions under cachegrind):
+  the freeze is paid once per runtime built, never per call. On the development VM (2 cores, aarch64,
+  shared with another build), old and new binaries in turns: a runtime from bytecode 0.17 ms before and
+  2.6 ms after for a small module (1.2 million instructions and 20.3 million), 0.9 ms and 3.5 ms for the
+  sales bundle, the first call of a new tenant through the pool 0.27 ms and 3.3 ms; an idle runtime
+  holds 103 KiB before and 252 KiB after (every built-in method realized, and a shape of its own per
+  frozen object), the sales runtime about 427 KiB and 571 KiB, so the RT-1 cache keeps fewer runtimes
+  in the same budget. Calls cost the same (the 10k-row batches and the sales formulas, checks and
+  actions within noise), except that measuring memory, every 16th call, walks a larger heap: the
+  `zn-runtime/pool_call` bench rose from 24,430 to 25,515 instructions a call under cachegrind (+4.4 %;
+  the baseline moved from 24,298 to 25,829, measured by the PR's CI perf run, with this reason) and fell from 9.90 to 7.98 heap blocks a
+  call (the walk leaves free slots in QuickJS-ng's object arenas, so a call's input objects and its
+  JSON result no longer take a fresh arena each; baseline 10 to 8). The build itself is gated by the
+  `zn-runtime/instantiate` bench (a runtime from a small module's bytecode, realm included, 50
+  iterations a run): 20.2 million instructions and 279 heap blocks a build under cachegrind on the
+  development VM (aarch64); the baseline, 20,739,681 instructions and 279 blocks, is CI's measured
+  number (x86; first seeded from the VM's number times `pool_call`'s CI-to-VM ratio, then replaced). Cheaper walks were measured and
+  taken where they held: wrapping the walk in a function so its set and stack are freed (70 KiB less
+  per runtime), skipping `length` and `name` of built-in functions and using index loops (29.0 to 20.3
+  million instructions); reading members through `__lookupGetter__` instead of descriptors saved 6 %
+  more and was not worth the second way of reading. Rejected: freezing objects and leaving methods
+  unrealized (a method realized later is a fresh, open function whose `call` module code could
+  shadow), and walking in Rust over the raw engine API (a fourth `unsafe` block with manual reference
+  counts, for a once-per-runtime cost).
 - **Codes:** `ZN-L601`-`ZN-L608` (`logic.timeout`, `memory`, `error`, `contract`, `not_found`, `load`,
   `input`, `unavailable`). A runtime that hit the CPU or memory limit, or holds 90 % of its memory limit
   after a call (an out-of-memory error caught by the logic), is discarded, never reused. Memory is
@@ -2234,9 +2313,11 @@ only wake a worker sooner.
       `packages/sdk/src/runtime-globals.json`, which a zn-runtime conformance test holds equal to
       `zn_runtime::GLOBALS`, itself proven equal to the engine's globals). An assignment through the
       global object (`globalThis.TypeError = ...`, `Object.defineProperty(globalThis, ...)`,
-      `Reflect.set`) is not refused: a module's top level still runs before any formula and may replace
-      a global or patch the built-ins' properties (QuickJS freezes the global object only after the
-      module is evaluated). So `records.ts` and `decimal.ts` take what they call when the library opens
+      `Reflect.set`) is not refused by the build. Until 2026-12-17 a module's top level could then
+      replace a global or patch the built-ins' properties before any formula ran (QuickJS froze the
+      global object only after the module was evaluated); now the runtime freezes the realm before the
+      bundle loads (decisions 2.1 "The realm is frozen before the bundle"), which closes the residue
+      below and makes these captures the second line. So `records.ts` and `decimal.ts` take what they call when the library opens
       the bundle, before module code runs: every static and constructor they use, file-wide
       (`Object.freeze`, `hasOwn`, `defineProperty`, `entries`, `keys`, `Array.isArray`, `Number.*`,
       `JSON.*`, `Reflect.get`, `BigInt`, `WeakMap`, `Map`, `Set`, `Proxy`, `String`, `Number`, `Error`,
@@ -2280,21 +2361,14 @@ only wake a worker sooner.
       host yet). A `children` `add` or `remove` is held to `writes` by the glue alone (the host sees a
       create or delete of the child model, which `writes` does not cover), and `ctx.create` gets around
       that anyway (creates of other models are not covered by `writes` yet, below).
-      What stays open, plainly: until zn-runtime freezes the realm's intrinsics before module code is
-      evaluated (status Next, P1), a module can still forge its own answers, and only its own (each
-      module runs in its own runtime per tenant, zn-runtime `pool.rs`). The residue: a value or accessor
-      placed on `Object.prototype` answers a read of a key a host-made object does not own (the batch's
-      `cols` and `valid` objects, which leave out a column with no nulls, so a bitmap there turns a value
-      into null; `params.args`); an index setter on `Array.prototype` runs for every push into a fresh
-      list and every `values[i] =` of a result column (a setter made a total `999.00`); and the host
-      reads a write set or a check's violations with the engine's `JSON.stringify` (zn-runtime
-      `from_js.rs`), which calls a `toJSON` found on a prototype (`Object.prototype.toJSON`,
-      `BigInt.prototype.toJSON`), so a module can still rewrite its own write set after the glue checked
-      it. The host's own checks above still hold for what it then applies, as the calling user (rule
-      10). Capturing more cannot close this (the engine itself writes through those setters), so the
-      realm freeze is the answer, which the build sandbox already does (`sealGlobals`); until it lands a
-      logic author who means harm changes only their own bundle's answers, which the one access path
-      checks like any other write (rule 10 and 19). Rejected: a scope analysis to allow a global name in
+      Closed since 2026-12-17 (decisions 2.1 "The realm is frozen before the bundle"): the residue the captures
+      left open, a value or accessor on `Object.prototype` answering a read of a key a host-made
+      object does not own (the batch's `cols` and `valid`, `params.args`), an index setter on
+      `Array.prototype` running for every push and every `values[i] =` (a total became `999.00`), and a
+      `toJSON` on a prototype rewriting a write set or violations after the glue checked them (the host
+      reads them with the engine's `JSON.stringify`), can no longer be planted: zn-runtime freezes every
+      built-in before the bundle loads, and a conformance case patches each one and expects the answers
+      unchanged. The captures here stay as the second line. Rejected: a scope analysis to allow a global name in
       an inner scope (a `var` hoists out of a block, and the rule is simpler to state as "never").
       Reversed (2026-12-17): an earlier "capture only the formula path" left the glue's own refusals
       (`writes`, `sends`, mail addresses and keys) and the runtime's registry behind built-ins any module

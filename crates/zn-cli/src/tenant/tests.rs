@@ -258,3 +258,95 @@ fn release_needs_a_host_and_a_reason() {
     );
     assert_eq!(code(&["bad host", "--reason", "r"]), Some("ZN-C707"));
 }
+
+#[test]
+fn audit_texts_refuse_control_characters() {
+    assert!(super::release::plain("operator ($USER)", "ops on host-1 (é, 運用)").is_ok());
+    for bad in [
+        "ops\nforged line",
+        "ops\r",
+        "ops\u{1b}[2J",
+        "ops\t",
+        "ops\u{7f}",
+        "ops\u{85}",
+        "ops\u{202e}gro.kcatta",
+        "ops\u{2028}forged line",
+        "ops\u{2029}",
+        "o\u{200b}ps",
+        "\u{feff}ops",
+    ] {
+        let err = super::release::plain("operator ($USER)", bad).err();
+        let text = err.as_ref().map_or_else(String::new, ToString::to_string);
+        assert_eq!(err.map(|e| e.code()), Some("ZN-C711"), "{bad:?}");
+        assert!(
+            text.starts_with(
+                "ZN-C711: the operator ($USER) holds the control or invisible character U+"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("forged"), "the text is never echoed: {text}");
+    }
+}
+
+#[test]
+fn a_reason_with_a_control_character_is_refused_before_anything_connects() {
+    let dir = Scratch::new("release-reason");
+    // No database is configured: the refusal comes first.
+    let (status, out, err) = zn(
+        &[
+            "tenant",
+            "release",
+            "a.test",
+            "--reason",
+            "fixed\nreleased by nobody",
+        ],
+        dir.path(),
+        &[("USER", "ops")],
+    );
+    assert_eq!((status, out.as_str()), (1, ""));
+    assert!(
+        err.starts_with(
+            "ZN-C711: the reason (--reason) holds the control or invisible character U+000A"
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn printable_escapes_only_hidden_characters() {
+    use super::release::printable;
+    let plain = "module \"sales\" failed: total < 0 (é)";
+    assert!(matches!(printable(plain), std::borrow::Cow::Borrowed(_)));
+    assert_eq!(printable(plain), plain);
+    assert_eq!(
+        printable("a\nb\u{202e}c\u{2028}d\u{feff}"),
+        "a\\u{a}b\\u{202e}c\\u{2028}d\\u{feff}"
+    );
+}
+
+#[test]
+fn a_released_hold_prints_its_message_escaped() {
+    let released = zn_install::Released {
+        hold: zn_install::Hold {
+            tenant: TenantId(4),
+            code: "ZN-L601".to_owned(),
+            message: "logic of sales failed\nreleased by nobody \u{202e}kcatta".to_owned(),
+        },
+        held_at: "2026-12-17 10:00:00+00".to_owned(),
+        released_at: "2026-12-17 11:00:00+00".to_owned(),
+        released_as: "zn_app".to_owned(),
+        record: 9,
+    };
+    let mut out = Vec::new();
+    assert!(super::release::write_released(&mut out, "a.test", &released).is_ok());
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.contains("it was held since 2026-12-17 10:00:00+00: logic of sales failed\\u{a}released by nobody \\u{202e}kcatta\n"),
+        "{text}"
+    );
+    assert_eq!(
+        text.lines().count(),
+        3,
+        "the message stays on its line: {text}"
+    );
+}
