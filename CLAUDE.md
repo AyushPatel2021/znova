@@ -257,7 +257,9 @@ Enforced now:
 - `cargo deny check` (CI): licences, bans, wrappers, feature bans (rquickjs `allocator`/`rust-alloc`), sources, advisories. CI also runs fmt, clippy with
   warnings as errors, and tests against Postgres 18.
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes,
-  `npx`/`pnpm dlx`, cooldown bypass and destructive git commands.
+  `npx`/`pnpm dlx`, cooldown bypass and destructive git commands; it also reads through git's own options
+  (`git -C dir`, `git -c k=v`), a command passed to `bash -c '...'`, combined short flags (`-nm`), `+refspec`
+  pushes and `core.hooksPath` set to anything but `.githooks`. It guards the agents; CI is the backstop.
 - The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside
   the repo, where `rust-toolchain.toml` applies.
 - Rule 17 (CI): `zn_sql::meter` counts what each request sends and `zn_testkit::Budget` compares it
