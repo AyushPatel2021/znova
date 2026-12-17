@@ -8,7 +8,6 @@ import { availableParallelism, homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import process from "node:process";
 
-import { COPY_LIMIT_BYTES } from "./copy.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 
 export type Env = Readonly<Record<string, string | undefined>>;
@@ -30,9 +29,24 @@ export const SANDBOXES: WholeSetting = { name: "ZN_BUILD_SANDBOXES", fallback: M
  * Most source bytes one parser batch reads (`shadow.ts`); default the copy limit of one folder, 32 MB, at
  * most 256 MB (the request is one JSON string, and V8 strings stop near 512 M characters).
  */
-export const CHECK_BATCH_BYTES: WholeSetting = { name: "ZN_BUILD_CHECK_BATCH_BYTES", fallback: COPY_LIMIT_BYTES, min: 1, max: 256 * 1024 * 1024 };
+export const CHECK_BATCH_BYTES: WholeSetting = { name: "ZN_BUILD_CHECK_BATCH_BYTES", fallback: 32 * 1024 * 1024, min: 1, max: 256 * 1024 * 1024 };
 /** Most module folders in one parser batch; default 16, at most 64 (its bounds are one folder's times this). */
 export const CHECK_BATCH_FOLDERS: WholeSetting = { name: "ZN_BUILD_CHECK_BATCH_FOLDERS", fallback: 16, min: 1, max: 64 };
+/**
+ * Most bytes of one module folder's definitions the private copy takes (`copy.ts`); `data/` and `demo/`
+ * at the top of the folder (shipped records, read by install from the folder itself) are not copied and
+ * not counted. Default 32 MB, at most 1 GiB (the copy and the parser read the files into memory).
+ */
+export const COPY_BYTES: WholeSetting = { name: "ZN_BUILD_COPY_BYTES", fallback: 32 * 1024 * 1024, min: 1, max: 1024 * 1024 * 1024 };
+/** How long one sandbox may evaluate a module folder, in milliseconds (`sandbox.ts`); default 60 s, 1 s to 1 h. */
+export const SANDBOX_MS: WholeSetting = { name: "ZN_BUILD_SANDBOX_MS", fallback: 60_000, min: 1000, max: 3_600_000 };
+/**
+ * V8's old-space size of one sandbox in MiB (`--max-old-space-size`); default 256, 64 to 4096. The
+ * sandbox's address space grows with it (`sandbox.ts` `addressSpace`).
+ */
+export const SANDBOX_HEAP_MB: WholeSetting = { name: "ZN_BUILD_SANDBOX_HEAP_MB", fallback: 256, min: 64, max: 4096 };
+/** Most bytes a sandbox may send as its result (`sandbox.ts`); default 16 MB, 1 MB to 256 MB (one JSON string). */
+export const RESULT_BYTES: WholeSetting = { name: "ZN_BUILD_RESULT_BYTES", fallback: 16 * 1024 * 1024, min: 1024 * 1024, max: 256 * 1024 * 1024 };
 /** The build cache folder (`stamp.ts`), or `off`. */
 export const CACHE_SETTING = "ZN_BUILD_CACHE";
 

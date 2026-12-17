@@ -121,6 +121,10 @@ mod tests {
             ("ZN_BUILD_SANDBOXES", "0"),
             ("ZN_BUILD_CHECK_BATCH_FOLDERS", "65"),
             ("ZN_BUILD_CHECK_BATCH_BYTES", "0"),
+            ("ZN_BUILD_COPY_BYTES", "0"),
+            ("ZN_BUILD_SANDBOX_MS", "999"),
+            ("ZN_BUILD_SANDBOX_HEAP_MB", "63"),
+            ("ZN_BUILD_RESULT_BYTES", "1"),
             ("ZN_BUILD_CACHE", "relative"),
         ] {
             let mut refused: Vec<(&str, &str)> =

@@ -26,16 +26,23 @@ import { type Code, CODES, DefinitionError } from "./errors.ts";
 import type { SandboxError } from "./evaluate.ts";
 import { type CheckedFiles, checkFolders } from "./shadow.ts";
 import { DEFINITION_LIMITS, type DefinitionLimits, MAX_DEFINITION_LIMITS } from "./snapshot.ts";
-import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, SANDBOXES, wholeSetting } from "./settings.ts";
+import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "./settings.ts";
 
 const SDK_SRC = fileURLToPath(new URL(".", import.meta.url));
 const EVALUATE = fileURLToPath(new URL("./evaluate.ts", import.meta.url));
-const TIMEOUT_MS = 60_000;
-/** Address space of the sandbox. V8 needs about 1.5 GiB of reservations to start; 2 GiB leaves well under 1 GiB for data. */
+/**
+ * Address space of the sandbox at the default heap of 256 MiB. V8 needs about 1.5 GiB of reservations to
+ * start; 2 GiB leaves well under 1 GiB for data. A larger heap (`ZN_BUILD_SANDBOX_HEAP_MB`) adds its excess.
+ */
 export const ADDRESS_SPACE_BYTES = 2 * 1024 * 1024 * 1024;
+const DEFAULT_HEAP_MB = 256;
+
+/** The address space of a sandbox with a heap of `heapMb` MiB. */
+export function addressSpace(heapMb: number = DEFAULT_HEAP_MB): number {
+  return ADDRESS_SPACE_BYTES + Math.max(0, heapMb - DEFAULT_HEAP_MB) * 1024 * 1024;
+}
 /** Caps on what the child may print; more is an error, never buffered or echoed. */
 export const OUTPUT_CAP_BYTES = 4 * 1024 * 1024;
-export const RESULT_CAP_BYTES = 16 * 1024 * 1024;
 /** How much of the definitions' own output is shown in the build log. */
 const ECHO_BYTES = 16 * 1024;
 const PRLIMIT_PATHS = ["/usr/bin/prlimit", "/bin/prlimit"];
@@ -56,7 +63,7 @@ export const PROBE_ROUTES = ["pipe", "socket", "reopen", "tcp"] as const;
  * `typescript` package (`scan.ts`) only. Without a grant there are no file writes, child processes,
  * workers, addons, WASI, inspector or network.
  */
-export function sandboxFlags(dir: string): string[] {
+export function sandboxFlags(dir: string, heapMb: number = DEFAULT_HEAP_MB): string[] {
   return [
     "--permission",
     `--allow-fs-read=${dir}`,
@@ -68,7 +75,7 @@ export function sandboxFlags(dir: string): string[] {
     // it never counts against the stderr cap.
     "--frozen-intrinsics",
     "--disable-warning=ExperimentalWarning",
-    "--max-old-space-size=256",
+    `--max-old-space-size=${String(heapMb)}`,
   ];
 }
 
@@ -158,10 +165,10 @@ export function authenticated(result: string, key: string): string | undefined {
   return timingSafeEqual(encoder.encode(head[1] ?? ""), encoder.encode(expected)) ? text : undefined;
 }
 
-function run(prlimit: string, copy: string, original: string, checked: CheckedFiles, limits: DefinitionLimits, stopped?: AbortSignal): Promise<SandboxResult> {
+function run(prlimit: string, copy: string, original: string, checked: CheckedFiles, limits: DefinitionLimits, caps: Caps, stopped?: AbortSignal): Promise<SandboxResult> {
   // A fresh key per run: only this process and the sandbox's result path know it.
   const key = randomBytes(32).toString("hex");
-  const args = [`--as=${ADDRESS_SPACE_BYTES}`, "--", process.execPath, ...sandboxFlags(copy), EVALUATE];
+  const args = [`--as=${addressSpace(caps.heapMb)}`, "--", process.execPath, ...sandboxFlags(copy, caps.heapMb), EVALUATE];
   const child = spawn(prlimit, args, { cwd: copy, env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
   const resultPipe = child.stdio[3];
   let stdout = "";
@@ -178,7 +185,7 @@ function run(prlimit: string, copy: string, original: string, checked: CheckedFi
   for (const stream of [child.stdout, child.stderr, resultPipe]) stream?.setEncoding("utf8");
   child.stdout.on("data", collect("stdout", OUTPUT_CAP_BYTES, (c) => (stdout += c).length));
   child.stderr.on("data", collect("stderr", OUTPUT_CAP_BYTES, (c) => (stderr += c).length));
-  resultPipe?.on("data", collect("its result channel", RESULT_CAP_BYTES, (c) => (result += c).length));
+  resultPipe?.on("data", collect("its result channel", caps.resultBytes, (c) => (result += c).length));
   const shownPaths = (text: string): string => text.replaceAll(copy, original);
   const failed = (why: string): DefinitionError => {
     const tail = stderr.trim() === "" ? "" : `:\n${shownPaths(stderr.trim().slice(-2000))}`;
@@ -193,9 +200,9 @@ function run(prlimit: string, copy: string, original: string, checked: CheckedFi
   else stopped?.addEventListener("abort", stop, { once: true });
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      overflow ??= `ran over ${TIMEOUT_MS / 1000} s`;
+      overflow ??= `ran over ${caps.timeoutMs / 1000} s (ZN_BUILD_SANDBOX_MS)`;
       child.kill("SIGKILL");
-    }, TIMEOUT_MS);
+    }, caps.timeoutMs);
     child.on("error", (error) => {
       clearTimeout(timer);
       stopped?.removeEventListener("abort", stop);
@@ -391,6 +398,19 @@ export interface ReportBounds {
   /** The parser batches; default `ZN_BUILD_CHECK_BATCH_BYTES` and `_FOLDERS`. */
   readonly batchBytes?: number;
   readonly batchFolders?: number;
+  /** Bytes of definitions per module folder; default `ZN_BUILD_COPY_BYTES`. */
+  readonly copyBytes?: number;
+  /** One sandbox's time (ms), heap (MiB) and result bytes; default `ZN_BUILD_SANDBOX_MS`, `_SANDBOX_HEAP_MB`, `_RESULT_BYTES`. */
+  readonly sandboxMs?: number;
+  readonly sandboxHeapMb?: number;
+  readonly resultBytes?: number;
+}
+
+/** What one sandbox run is held to. */
+interface Caps {
+  readonly timeoutMs: number;
+  readonly heapMb: number;
+  readonly resultBytes: number;
 }
 
 /**
@@ -407,6 +427,12 @@ export interface ReportBounds {
 export async function reportsOf(dirs: readonly string[], limits: DefinitionLimits = buildLimits(), bounds: ReportBounds = {}): Promise<Reported[]> {
   const sandboxes = wholeSetting(SANDBOXES, bounds.sandboxes);
   const batches = { batchBytes: wholeSetting(CHECK_BATCH_BYTES, bounds.batchBytes), batchFolders: wholeSetting(CHECK_BATCH_FOLDERS, bounds.batchFolders) };
+  const copyBytes = wholeSetting(COPY_BYTES, bounds.copyBytes);
+  const caps: Caps = {
+    timeoutMs: wholeSetting(SANDBOX_MS, bounds.sandboxMs),
+    heapMb: wholeSetting(SANDBOX_HEAP_MB, bounds.sandboxHeapMb),
+    resultBytes: wholeSetting(RESULT_BYTES, bounds.resultBytes),
+  };
   const prlimit = prlimitPath();
   // Started now, so it runs while the copies are made and checked, and awaited with the check: its
   // refusal (a rejected promise) is handled by Promise.all, which also stops the parser (`stopped`).
@@ -415,7 +441,7 @@ export async function reportsOf(dirs: readonly string[], limits: DefinitionLimit
   const stopped = new AbortController();
   const copies: string[] = [];
   try {
-    for (const dir of dirs) copies.push(copyDefinitions(dir));
+    for (const dir of dirs) copies.push(copyDefinitions(dir, copyBytes));
     // Every file the sandbox may load, read with TypeScript's parser before any module code runs
     // (ZN-M092); the sandbox loads only these bytes (their hashes travel with the request).
     const [, checked] = await Promise.all([pinned, checkFolders(copies, { ...(bounds.parser === undefined ? {} : { parser: bounds.parser }), ...batches, signal: stopped.signal }, dirs)]);
@@ -424,7 +450,7 @@ export async function reportsOf(dirs: readonly string[], limits: DefinitionLimit
       const copy = copies[i];
       const files = checked[i];
       if (copy === undefined || files === undefined) throw new DefinitionError(`the check of ${dir} gave no result`, undefined, CODES.evaluation);
-      return { ...(await run(prlimit, copy, dir, files, limits, signal)), copy, hints: files.hints };
+      return { ...(await run(prlimit, copy, dir, files, limits, caps, signal)), copy, hints: files.hints };
     });
   } catch (error) {
     // The probe or the parser may still run: the parser is killed, and a failure of the probe is kept

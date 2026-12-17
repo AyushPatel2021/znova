@@ -413,7 +413,8 @@ Order of work:
     - CI cancelled runs on `main` when a newer merge came: fixed in the CI pull request of the review (with the
       guard failing closed, the status rule and a workflow safety gate in CI, a stricter `.vue` and secret check
       and a harder Bash hook).
-    Next after these (P2, ranked in the review): the shipped-data copy cap at build (32 MB, no setting), the
+    Next after these (P2, ranked in the review): the shipped-data copy cap at build (PR: `fix/build-copy-cap`, `data/` and `demo/` out of the copy, the
+    copy, time, heap and result limits are `ZN_BUILD_*` settings), the
     authoring taint check still a token scan (`ZN-M051`, two bypasses), the readiness route without a rate limit
     or slot, the zone lookup without single flight, a role run binding every company id, an audit record for
     password and session admin actions, the tenant cache never expired on a suspend, redacted `Debug` for tokens,
