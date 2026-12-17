@@ -535,7 +535,9 @@ zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--rebuild] [--module-p
 next to `zn` (above its binary, or in the repository it was built in; never one in the module folder)
 on the Node.js pinned in the `.nvmrc` above it (`ZN_NODE`, else `node` on PATH at that version, else
 `$NVM_DIR`'s, `~/.nvm` by default), passing it only `PATH`, `HOME`, `NVM_DIR`, `ZN_NODE`, `ZN_LOG`,
-`ZN_MODULE_PATH`, `TMPDIR`, `ZN_BUILD_DEFINITION_DEPTH` and `ZN_BUILD_DEFINITION_NODES`; `zn check` runs no Node.js. `zn check` points each finding at the source file and line
+`ZN_MODULE_PATH`, `TMPDIR`, `XDG_CACHE_HOME`, `ZN_BUILD_DEFINITION_DEPTH`, `ZN_BUILD_DEFINITION_NODES`,
+`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`, `ZN_BUILD_CHECK_BATCH_BYTES` and `ZN_BUILD_CACHE` (as
+`zn help build` lists them); `zn check` runs no Node.js. `zn check` points each finding at the source file and line
 (`check/locate.rs`: the model, security or principal file, else the line in `dist/manifest.json`).
 `zn test` checks the bundle as an install does, has the SDK build a test module (`tests.ts`: the bundle,
 a `node:test`/`node:assert/strict` stand-in from `test-engine.ts`, each test file), and runs each case
