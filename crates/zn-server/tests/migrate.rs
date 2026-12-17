@@ -59,9 +59,15 @@ fn an_entry_that_loses_a_deadlock_is_tried_again() -> Result {
         };
         // A lock timeout far above the server's deadlock check (1 s), so only a deadlock ends a wait.
         let runner = tokio::spawn(async move {
-            run_with(&url, &lists, 60_000, retry)
-                .await
-                .map(|ids| ids.len())
+            run_with(
+                &url,
+                &lists,
+                60_000,
+                retry,
+                zn_sql::control::LockWait::DEFAULT,
+            )
+            .await
+            .map(|ids| ids.len())
         });
         let probe = Admin::connect(t.owner_url()).await?;
         let waited = Instant::now();
@@ -88,6 +94,34 @@ fn an_entry_that_loses_a_deadlock_is_tried_again() -> Result {
         probe
             .script("SELECT added FROM dl_first; SELECT added FROM dl_second")
             .await?;
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_runner_gives_up_with_a_code_when_another_holds_the_migration_lock() -> Result {
+    use zn_server::migrate::{MigrateError, run_waiting};
+    use zn_sql::control::{LockWait, Migrator};
+    zn_sql::block_on(async {
+        let t = TestDb::new("migrate", "SELECT 1").await?;
+        let holder = Migrator::connect(t.owner_url(), 2000).await?;
+        holder.lock().await?;
+        let lists = vec![vec![FrameworkMigration {
+            id: "test-0001-never",
+            ops: vec![],
+        }]];
+        let started = Instant::now();
+        let refused = run_waiting(t.owner_url(), &lists, LockWait::new(LockWait::MIN_MS)?).await;
+        // Lower bound only.
+        assert!(started.elapsed() >= Duration::from_millis(LockWait::MIN_MS));
+        let Err(MigrateError::Ledger(e)) = refused else {
+            return Err(format!("expected the lock to be refused, got {refused:?}").into());
+        };
+        assert_eq!(e.code(), "ZN-S395", "{e}");
+        // Once released, the same call applies the entry.
+        holder.unlock().await?;
+        let applied = run_waiting(t.owner_url(), &lists, LockWait::DEFAULT).await?;
+        assert_eq!(applied, ["test-0001-never"]);
         Ok(())
     })?
 }

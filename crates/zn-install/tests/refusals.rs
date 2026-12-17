@@ -217,3 +217,32 @@ async fn a_module_found_twice_or_without_its_lockfile_is_refused() -> Result {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_run_gives_up_with_a_code_while_another_session_holds_the_migration_lock() -> Result {
+    use std::time::{Duration, Instant};
+    use zn_sql::control::LockWait;
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    path.write(&people(), None, Some(&common::empty_lock()))?;
+    path.write(&shop(Shop::V1), Some(LOGIC), Some(&shop_lock(Shop::V1)))?;
+    let modules = path.load()?;
+    let holder = Migrator::connect(t.owner_url(), 2000).await?;
+    holder.lock().await?;
+    let options = Options {
+        lock_wait: LockWait::new(LockWait::MIN_MS)?,
+        ..Options::default()
+    };
+    let started = Instant::now();
+    let refused = executor.run(&modules, &[T1, T2], &options).await;
+    // Lower bound only.
+    assert!(started.elapsed() >= Duration::from_millis(LockWait::MIN_MS));
+    match refused {
+        Err(InstallError::Db { error, .. }) => assert_eq!(error.code(), "ZN-S395", "{error}"),
+        other => panic!("expected ZN-S395, got {other:?}"),
+    }
+    assert_eq!(releases(t.owner_url()).await?, 0);
+    holder.unlock().await?;
+    assert!(run(&executor, &modules).await?.release.is_some());
+    Ok(())
+}

@@ -185,6 +185,13 @@ pub enum DbError {
     /// `tenant_share` when the tenant held its half, else every permit was in use. Busy, not too
     /// big: retry shortly.
     AnswerMemory { tenant_share: bool, waited_ms: u64 },
+    /// `ZN-S395`: the framework migration lock stayed held by another session for the whole wait
+    /// ([`crate::control::LockWait`]); nothing was applied. The text never names the holder.
+    MigrationLockBusy { waited_ms: u64 },
+    /// `ZN-S396`: a migration lock wait outside [`crate::control::LockWait::MIN_MS`] to
+    /// [`crate::control::LockWait::MAX_MS`], or not a whole number of milliseconds; `given` is the
+    /// text as written, cut at 32 characters.
+    LockWaitSetting { given: String },
 }
 
 impl DbError {
@@ -209,6 +216,8 @@ impl DbError {
             Self::Verdict { .. } => "ZN-S330",
             Self::LockCap { .. } | Self::LockCapSetting { .. } => "ZN-S334",
             Self::AnswerMemory { .. } => "ZN-S335",
+            Self::MigrationLockBusy { .. } => "ZN-S395",
+            Self::LockWaitSetting { .. } => "ZN-S396",
         }
     }
 
@@ -246,6 +255,28 @@ impl DbError {
 const LOCK_NOT_AVAILABLE: &str = "55P03";
 /// `query_canceled`: a statement ran past `statement_timeout`.
 const QUERY_CANCELED: &str = "57014";
+
+impl DbError {
+    /// The text of the migration lock errors ([`DbError::MigrationLockBusy`],
+    /// [`DbError::LockWaitSetting`]), after their code.
+    fn fmt_migration_lock(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MigrationLockBusy { waited_ms } => write!(
+                f,
+                "another process holds the framework migration lock; gave up after {waited_ms} ms \
+                 (ZN_MIGRATION_LOCK_WAIT_MS); stop or wait for the other `zn migrate` or server start"
+            ),
+            Self::LockWaitSetting { given } => write!(
+                f,
+                "the migration lock wait {given:?} is not a whole number of milliseconds from {} \
+                 to {}",
+                crate::control::LockWait::MIN_MS,
+                crate::control::LockWait::MAX_MS
+            ),
+            _ => Ok(()),
+        }
+    }
+}
 
 impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -287,6 +318,9 @@ impl fmt::Display for DbError {
                 f,
                 "every {lane} connection is busy (waited {waited_ms} ms); retry shortly"
             ),
+            Self::MigrationLockBusy { .. } | Self::LockWaitSetting { .. } => {
+                self.fmt_migration_lock(f)
+            }
             Self::OldServer(v) => write!(
                 f,
                 "the database server is version {v} (server_version_num); znova needs Postgres 18 \

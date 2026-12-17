@@ -35,6 +35,7 @@ const MIGRATE_OPTS: &[Opt] = &[
     Opt::switch("all-tenants"),
     Opt::value("compute-ms"),
     Opt::value("page-budget-ms"),
+    Opt::value("lock-wait-ms"),
 ];
 
 /// The server's configuration from `env`.
@@ -261,8 +262,10 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
     let page_rows = page_rows(&a, &config)?;
     let compute = compute_ms(&a, &config)?;
     let page_budget = page_budget_ms(&a, &config)?;
+    let lock_wait = lock_wait_ms(&a, &config)?;
     let modules = zn_install::load_path(&config.module_path)?;
-    let applied = migrate::run(&config.admin_database_url, &lists(&config)?).await?;
+    let applied =
+        migrate::run_waiting(&config.admin_database_url, &lists(&config)?, lock_wait).await?;
     if applied.is_empty() {
         writeln!(io.out, "framework migrations: up to date")?;
     } else {
@@ -293,6 +296,7 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
         page_rows,
         compute,
         page_budget,
+        lock_wait,
         tenants: if a.switch("all-tenants") {
             Tenants::All
         } else {
@@ -430,6 +434,19 @@ fn page_budget_ms(a: &args::Args, config: &Config) -> Result<zn_install::PageBud
     a.value("page-budget-ms")
         .map_or(Ok(config.install.budget), |text| {
             Ok(zn_install::PageBudget::parse(text)?)
+        })
+}
+
+/// The longest wait for the framework migration lock of one `zn migrate`: `--lock-wait-ms`, else
+/// `ZN_MIGRATION_LOCK_WAIT_MS` (`config`, 600,000 by default). The variable is checked even when
+/// the flag overrides it: `config` read it first.
+///
+/// # Errors
+/// `ZN-S396` when `--lock-wait-ms` is not a whole number from 1,000 to 86,400,000.
+fn lock_wait_ms(a: &args::Args, config: &Config) -> Result<zn_sql::control::LockWait, CliError> {
+    a.value("lock-wait-ms")
+        .map_or(Ok(config.install.lock_wait), |text| {
+            Ok(zn_sql::control::LockWait::parse(text)?)
         })
 }
 

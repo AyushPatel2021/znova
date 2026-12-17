@@ -3982,9 +3982,16 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   As built, the server is the one runner (decided 2026-12-05, owner Q6: in production `zn migrate` becomes
   the one runner and the server only checks the schema version, section 5 "Migrations run outside server
   startup"; the lock wait gets a bound): at startup, on the owner connection, it takes an advisory lock
-  (waiting without a timeout; the DDL `lock_timeout` is set only once it holds the lock), creates the
+  (polling with `pg_try_advisory_lock`, 50 ms doubling to 1 s with jitter, for at most
+  `ZN_MIGRATION_LOCK_WAIT_MS`: 10 minutes by default, 1 second to 24 hours; then `ZN-S395`; the DDL
+  `lock_timeout` is set only once it holds the lock), creates the
   `zn_migration (id, applied_at)` control table if missing, and applies every entry whose id is not
-  recorded. An entry whose ops all run in a transaction is applied with its record in one
+  recorded. The lock wait: a wait past 5 s is logged, again every minute. The default is long because a
+  second server starting while the first migrates legitimately waits for it, while a holder stuck longer,
+  such as a crashed process whose session lingers, must show as an error with a code and not as a start
+  that hangs without a message; the bounds keep a value that would never time out or never wait out of
+  reach. `zn migrate --lock-wait-ms` and `zn tenant create` use the same setting. Polling stays: a
+  blocking `pg_advisory_lock` deadlocks against `CREATE INDEX CONCURRENTLY`. An entry whose ops all run in a transaction is applied with its record in one
   transaction; one holding a concurrent index runs op by op and records itself last, and a retry
   skips the ops already in place (from the catalog) and drops an index a failed concurrent build left
   `INVALID` before building it again. The migration connection has no statement timeout; an entry
