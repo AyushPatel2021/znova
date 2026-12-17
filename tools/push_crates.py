@@ -9,9 +9,9 @@ dependency, per target included), since a changed signature or a bigger future f
 caller. A change to a file every member compiles under (the root Cargo files, the toolchain, the
 cargo or clippy config) prints `--workspace`. Prints nothing when no member is touched.
 
-Limits: `workspace.members` must list plain paths (a glob is refused with a message, so the push stops
-and the tool is extended instead of linting too little); an include built by a macro (`concat!`) is
-not seen.
+Limits: `workspace.members` must list plain paths and an include must name a literal path; a glob or
+an include built by a macro (`concat!`, `env!`) is refused with a message, so the push stops and the
+tool is extended instead of linting too little.
 
 `--self-test` checks the mapping on a made-up workspace and on this repository.
 """
@@ -36,6 +36,8 @@ WHOLE = {
 }
 TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 INCLUDE = re.compile(r'include_(?:str|bytes)!\(\s*"([^"\\]+)"\s*,?\s*\)')
+# Any include whose argument is not a plain string literal (`concat!`, `env!`): the scan cannot follow it.
+OPAQUE = re.compile(r'include_(?:str|bytes)!\((?!\s*")')
 
 
 class Workspace:
@@ -60,7 +62,10 @@ class Workspace:
             for rs in sorted((root / d).rglob("*.rs")):
                 if "target" in rs.relative_to(root / d).parts:
                     continue
-                for lit in INCLUDE.findall(rs.read_text(errors="replace")):
+                text = rs.read_text(errors="replace")
+                if OPAQUE.search(text):
+                    sys.exit(f"push_crates: {rs.relative_to(root)} includes a path built by a macro; use a literal path or extend tools/push_crates.py")
+                for lit in INCLUDE.findall(text):
                     path = os.path.normpath(os.path.join(rs.parent, lit))
                     rel = os.path.relpath(path, root)
                     self.includes.setdefault(rel, set()).add(name)
@@ -110,6 +115,13 @@ def self_test() -> None:
         (root / "crates/a/src/lib.rs").write_text('const T: &str = include_str!(\n    "../../../docs/codes.md"\n);\n')
         (root / "crates/c/src/lib.rs").write_text('const B: &[u8] = include_bytes!("../../a/fixture.json");\n')
         ws = Workspace(root)
+        (root / "crates/e/src/lib.rs").write_text('const X: &str = include_str!(concat!(env!("OUT_DIR"), "/x"));\n')
+        try:
+            Workspace(root)
+        except SystemExit as e:
+            assert "built by a macro" in str(e.code), e.code
+        else:
+            raise AssertionError("an include built by a macro was not refused")
         cases = [
             (["crates/a/src/lib.rs"], "a b"),
             (["crates/b/tests/x.rs"], "b c"),
