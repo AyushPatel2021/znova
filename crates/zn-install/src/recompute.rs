@@ -20,7 +20,14 @@
 //! again at half its rows, which stay halved for the rest of that group's pass over the tenant; a
 //! page of one row past either holds the tenant (`ZN-M130`, [`crate::hold`]) after one more try
 //! when it held one row on its first try. The deadline is [`crate::ComputeDeadline`]. Computes
-//! receive empty params, so a stored value never depends on who or when. Framework writes leave
+//! receive empty params, so a stored value never depends on who or when. A page that commits after
+//! holding its rows longer than [`crate::PageBudget`] (from its locking read to its commit) keeps
+//! what it did, and the next pages ask for half the rows it held; after four committed pages in a
+//! row held within half the budget the rows double again, never above what the compute limits
+//! left ([`Pacer`]). A page of more than one row runs its statements under a `statement_timeout`
+//! below the request writers' lock wait ([`statement_ceiling`]); a statement cancelled by it
+//! (`57014`) rolls the page back and halves the rows like an overrun, and a page of one row keeps
+//! the install pool's own bound, so every row is still recomputed. Framework writes leave
 //! `version`, `updated_at` and `updated_by` alone: no user changed the record.
 //!
 //! A new logic constraint does not check existing rows; it holds from the next write of each.
@@ -28,6 +35,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
+#[cfg(feature = "test-clock")]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -260,6 +269,12 @@ pub(crate) struct Job<'a> {
     /// How often a page that lost a deadlock or found its locks busy is tried again, before
     /// [`page_retry`] stretches it to the page lock wait.
     pub retry: Retry,
+    /// How long a page may hold its rows before the next is halved ([`crate::PageBudget`]).
+    pub page_budget: Duration,
+    /// The `statement_timeout` of a page of more than one row ([`statement_ceiling`]).
+    pub page_statement: Duration,
+    /// What times a page's hold against `page_budget`.
+    pub clock: &'a Clock,
 }
 
 /// What the recompute pages of one tenant's run did (rule 20), for picking `ZN_INSTALL_PAGE_ROWS`
@@ -282,6 +297,15 @@ pub struct Paging {
     /// that were given
     /// their one more try on a fresh runtime before the tenant would be held.
     pub second_tries: u64,
+    /// Pages committed after holding their rows past the page budget ([`crate::PageBudget`]),
+    /// each halving the next page unless it held one row (docs/decisions.md section 5 "Recompute
+    /// pages").
+    pub overruns: u64,
+    /// Times the rows doubled back after pages held within half the budget ([`Pacer`]).
+    pub growths: u64,
+    /// Page tries whose statement ran past the page's `statement_timeout` ([`statement_ceiling`])
+    /// and were tried again at half the rows.
+    pub cancels: u64,
 }
 
 /// Recomputes `due` for the job's tenant; returns how many rows changed and adds its pages to
@@ -342,19 +366,24 @@ pub(crate) async fn run(job: &Job<'_>, due: Due, paging: &mut Paging) -> Result<
     };
     let mut written = 0;
     let retry = page_retry(job.retry, job.page_lock);
-    let mut rows = job.rows;
+    let mut pacer = Pacer::new(job.rows);
+    // Times each page's hold against the page budget, for the whole pass.
+    let meter = Meter::new(job.clock);
     // What the page at the cursor met past the deadline or the memory limit so far: reset when
     // the cursor moves.
     let mut here = Tried::default();
     // Each page is one transaction, tried again from its cursor after a lost deadlock or a row held
     // past the page lock wait (rolled back, so it holds nothing while it pauses), and at half its
     // rows after a compute call past the deadline or the memory limit (rolled back too; the engine
-    // discarded that runtime, so the next call loads a fresh one). The rows only ever shrink in a
-    // pass, so it sees at most log2(rows) + 1 calls past either limit before it ends or holds the
-    // tenant, and a page of one row on its first try at the cursor gets one more (`next_try`).
+    // discarded that runtime, so the next call loads a fresh one). Those halvings set the pass's
+    // ceiling, which only ever shrinks, so it sees at most log2(rows) + 1 calls past either limit
+    // before it ends or holds the tenant, and a page of one row on its first try at the cursor
+    // gets one more (`next_try`). Below the ceiling the budget paces the rows ([`Pacer`]), and a
+    // statement cancelled by the page's statement bound halves them too.
     loop {
+        let rows = pacer.rows;
         let tried = retrying_counted(retry, &step, &mut paging.lock_retries, async || {
-            one_page(job, &pass, cursor, rows).await
+            one_page(job, &pass, &meter, cursor, rows).await
         })
         .await;
         match tried {
@@ -362,37 +391,15 @@ pub(crate) async fn run(job: &Job<'_>, due: Due, paging: &mut Paging) -> Result<
                 written += page.written;
                 cursor = page.last;
                 here = Tried::default();
-                paging.pages += 1;
-                paging.longest_page = paging.longest_page.max(page.took);
-                paging.longest_compute = paging.longest_compute.max(page.compute);
+                committed(job, &step, &page, &mut pacer, paging);
             }
             Ok(None) => return Ok(written),
-            Err(InstallError::PageLimit(page)) => match next_try(page.rows, rows, here) {
-                Next::Halve(half) => {
-                    tracing::warn!(
-                        tenant = job.tenant.0,
-                        step,
-                        rows = page.rows,
-                        half = half.get(),
-                        error = %page,
-                        "a recompute page ran past a logic limit; trying it at half the rows"
-                    );
-                    rows = half;
-                    here.halved = true;
-                    paging.halvings += 1;
-                }
-                Next::Again => {
-                    tracing::warn!(
-                        tenant = job.tenant.0,
-                        step,
-                        error = %page,
-                        "a recompute page of one row ran past a logic limit; one more try"
-                    );
-                    here.again = true;
-                    paging.second_tries += 1;
-                }
-                Next::Hold => return Err(InstallError::PageLimit(page)),
-            },
+            Err(InstallError::PageLimit(page)) => {
+                limited(job, &step, page, &mut pacer, &mut here, paging)?;
+            }
+            Err(e) if rows.get() > 1 && cancelled(&e) => {
+                halved_after_cancel(job, &step, &e, &mut pacer, paging);
+            }
             Err(e) => return Err(e),
         }
     }
@@ -502,12 +509,14 @@ struct Pass<'a> {
 }
 
 /// One committed page: its last id, the rows it changed, how long it took and how long its compute
-/// call took.
+/// call took, how many rows it read and how long it held them (by the pass's [`Meter`]).
 struct Paged {
     last: i64,
     written: u64,
     took: Duration,
     compute: Duration,
+    rows: u32,
+    held: Duration,
 }
 
 /// Recomputes the page after `cursor` in one transaction, advancing the step's cursor with it;
@@ -515,14 +524,16 @@ struct Paged {
 async fn one_page(
     job: &Job<'_>,
     p: &Pass<'_>,
+    meter: &Meter<'_>,
     cursor: i64,
     rows: NonZeroU32,
 ) -> Result<Option<Paged>, InstallError> {
     let model = p.model;
     let started = Instant::now();
-    // The page lock wait rides in the BEGIN text: no statement more.
+    // The page lock wait and the statement bound ride in the BEGIN text: no statement more. A page
+    // of one row keeps the install pool's own bound, so no row is ever refused for its time.
     let opening = Opening {
-        statement: None,
+        statement: (rows.get() > 1).then_some(job.page_statement),
         lock: Some(job.page_lock),
     };
     let tx = job
@@ -530,6 +541,8 @@ async fn one_page(
         .begin_with(job.tenant, opening)
         .await
         .map_err(InstallError::db("opening a transaction"))?;
+    // The page holds its first row from this read on: its hold is timed from here to the commit.
+    let locking = Instant::now();
     let page = page(&tx, model, p.columns, cursor, rows).await?;
     let Some(&last) = page.ids.last() else {
         tx.rollback()
@@ -586,11 +599,14 @@ async fn one_page(
         "committing a page of {}",
         model.id
     )))?;
+    let held = meter.held(locking);
     Ok(Some(Paged {
         last,
         written,
         took: started.elapsed(),
         compute: compute_took,
+        rows: u32::try_from(page.ids.len()).unwrap_or(rows.get()),
+        held,
     }))
 }
 
@@ -658,6 +674,277 @@ pub fn page_retry(retry: Retry, lock: Duration) -> Retry {
 
 /// The most tries [`page_retry`] gives a page.
 const MAX_PAGE_TRIES: u32 = 100_000;
+
+// ── Page budget (docs/decisions.md section 5 "Recompute pages", "Page budget") ──
+
+/// Committed pages in a row held within half the budget after which the rows double.
+const CALM_PAGES: u32 = 4;
+
+/// The rows of one pass's pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pacer {
+    /// The most rows a page asks for: the configured rows, halved for good by each compute call
+    /// past a logic limit.
+    ceiling: NonZeroU32,
+    /// The rows the next page asks for, at most `ceiling`: halved by a page past the budget or a
+    /// cancelled statement, doubled after [`CALM_PAGES`] calm pages in a row.
+    rows: NonZeroU32,
+    /// Committed pages in a row held within half the budget since the rows last changed.
+    calm: u32,
+}
+
+/// What a committed page did to the rows of the pages after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    /// The rows stay.
+    Within,
+    /// It held its rows past the budget: the next pages ask for these rows.
+    Halve(NonZeroU32),
+    /// It held them past the budget with one row, which cannot shrink: the rows stay.
+    Smallest,
+    /// It was the last of [`CALM_PAGES`] calm pages in a row: the next pages ask for these rows.
+    Grow(NonZeroU32),
+}
+
+impl Pacer {
+    fn new(rows: NonZeroU32) -> Self {
+        Self {
+            ceiling: rows,
+            rows,
+            calm: 0,
+        }
+    }
+
+    /// After a page that held `read` rows for `held` against `budget`: past the budget the next
+    /// pages ask for half the rows it held (the last page may hold fewer than asked), rounded
+    /// down, unless it held one; within half the budget it counts as calm, and the last of
+    /// [`CALM_PAGES`] calm pages in a row doubles the rows up to the ceiling; in between (and at
+    /// the budget) the rows stay. A stall that has nothing to do with the page's size (a lock
+    /// wait, a slow fsync, a noisy machine) therefore costs a few smaller pages, never the rest of
+    /// the pass; every row is still recomputed.
+    fn committed(&mut self, held: Duration, budget: Duration, read: u32) -> Pace {
+        if held > budget {
+            self.calm = 0;
+            let rows = NonZeroU32::new(read).map_or(self.rows, |r| r.min(self.rows));
+            return halve(rows).map_or(Pace::Smallest, |half| {
+                self.rows = half;
+                Pace::Halve(half)
+            });
+        }
+        if held > budget / 2 {
+            self.calm = 0;
+            return Pace::Within;
+        }
+        self.calm = self.calm.saturating_add(1);
+        if self.calm < CALM_PAGES || self.rows >= self.ceiling {
+            return Pace::Within;
+        }
+        self.calm = 0;
+        self.rows = self
+            .rows
+            .saturating_mul(NonZeroU32::MIN.saturating_add(1))
+            .min(self.ceiling);
+        Pace::Grow(self.rows)
+    }
+
+    /// After a compute call past a logic limit, halved to `half` ([`next_try`]): the ceiling for
+    /// the rest of the pass.
+    fn limited(&mut self, half: NonZeroU32) {
+        self.ceiling = half;
+        self.rows = half;
+        self.calm = 0;
+    }
+
+    /// After a statement cancelled by the page's statement bound: half the rows, or `None` at one
+    /// row (a page of one row runs without that bound, so its cancel came from elsewhere).
+    fn cancelled(&mut self) -> Option<NonZeroU32> {
+        let half = halve(self.rows)?;
+        self.rows = half;
+        self.calm = 0;
+        Some(half)
+    }
+}
+
+/// Counts `page` in `paging` and paces the rows of the pages after it ([`Pacer::committed`];
+/// a halving and a growth are logged).
+fn committed(job: &Job<'_>, step: &str, page: &Paged, pacer: &mut Pacer, paging: &mut Paging) {
+    paging.pages += 1;
+    paging.longest_page = paging.longest_page.max(page.took);
+    paging.longest_compute = paging.longest_compute.max(page.compute);
+    match pacer.committed(page.held, job.page_budget, page.rows) {
+        Pace::Within => {}
+        Pace::Halve(half) => {
+            tracing::warn!(
+                tenant = job.tenant.0,
+                step,
+                rows = page.rows,
+                half = half.get(),
+                held_ms = page.held.as_millis(),
+                budget_ms = job.page_budget.as_millis(),
+                "a recompute page held its rows past the page budget; halving the next pages"
+            );
+            paging.overruns += 1;
+        }
+        Pace::Smallest => paging.overruns += 1,
+        Pace::Grow(rows) => {
+            tracing::info!(
+                tenant = job.tenant.0,
+                step,
+                rows = rows.get(),
+                "recompute pages held their rows well within the page budget; doubling the rows"
+            );
+            paging.growths += 1;
+        }
+    }
+}
+
+/// After a page whose compute call ran past a logic limit: halves the pass's ceiling, gives a
+/// page of one row its one more try, or holds the tenant.
+///
+/// # Errors
+/// `ZN-M130` when the page of one row is held.
+fn limited(
+    job: &Job<'_>,
+    step: &str,
+    page: Box<PastLimit>,
+    pacer: &mut Pacer,
+    here: &mut Tried,
+    paging: &mut Paging,
+) -> Result<(), InstallError> {
+    match next_try(page.rows, pacer.rows, *here) {
+        Next::Halve(half) => {
+            tracing::warn!(
+                tenant = job.tenant.0,
+                step,
+                rows = page.rows,
+                half = half.get(),
+                error = %page,
+                "a recompute page ran past a logic limit; trying it at half the rows"
+            );
+            pacer.limited(half);
+            here.halved = true;
+            paging.halvings += 1;
+            Ok(())
+        }
+        Next::Again => {
+            tracing::warn!(
+                tenant = job.tenant.0,
+                step,
+                error = %page,
+                "a recompute page of one row ran past a logic limit; one more try"
+            );
+            here.again = true;
+            paging.second_tries += 1;
+            Ok(())
+        }
+        Next::Hold => Err(InstallError::PageLimit(page)),
+    }
+}
+
+/// Whether `e` is a statement cancelled by its `statement_timeout` (`57014`).
+fn cancelled(e: &InstallError) -> bool {
+    matches!(e, InstallError::Db { error, .. } if error.sqlstate() == Some(QUERY_CANCELED))
+}
+
+/// `query_canceled`: a statement ran past `statement_timeout`.
+const QUERY_CANCELED: &str = "57014";
+
+/// After a page of more than one row whose statement ran past the page's statement bound (rolled
+/// back: its transaction is dropped, as after a lock wait): the next try asks for half the rows.
+fn halved_after_cancel(
+    job: &Job<'_>,
+    step: &str,
+    e: &InstallError,
+    pacer: &mut Pacer,
+    paging: &mut Paging,
+) {
+    let rows = pacer.rows.get();
+    if let Some(half) = pacer.cancelled() {
+        tracing::warn!(
+            tenant = job.tenant.0,
+            step,
+            rows,
+            half = half.get(),
+            statement_ms = job.page_statement.as_millis(),
+            error = %e,
+            "a recompute page's statement ran past its bound; trying it at half the rows"
+        );
+        paging.cancels += 1;
+    }
+}
+
+/// The `statement_timeout` of a recompute page of more than one row: the page lock wait plus the
+/// page budget, so a statement that waited out the lock wait still has the budget to finish, but
+/// at most the request writers' lock wait `writers` less 1 ms, so no single statement of a page
+/// holds a user's edit as long as that edit waits, and never under 1 ms.
+#[must_use]
+pub fn statement_ceiling(page_lock: Duration, budget: Duration, writers: Duration) -> Duration {
+    let floor = Duration::from_millis(1);
+    page_lock
+        .saturating_add(budget)
+        .min(writers.saturating_sub(floor))
+        .max(floor)
+}
+
+/// What times a recompute page's hold: the wall clock, or, in builds with the feature
+/// `test-clock`, a script ([`crate::PageClock`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Clock {
+    #[default]
+    Wall,
+    #[cfg(feature = "test-clock")]
+    Holds(Arc<[Duration]>),
+}
+
+impl Clock {
+    /// The clock `options` asks for.
+    #[cfg_attr(
+        not(feature = "test-clock"),
+        expect(unused_variables, reason = "only the test clock reads the options")
+    )]
+    pub(crate) fn of(options: &crate::Options) -> Self {
+        #[cfg(feature = "test-clock")]
+        if let crate::PageClock::Holds(holds) = &options.page_clock {
+            return Self::Holds(holds.as_slice().into());
+        }
+        Self::Wall
+    }
+}
+
+/// One pass's clock of page holds.
+struct Meter<'a> {
+    clock: &'a Clock,
+    /// How many holds a scripted clock has given.
+    #[cfg(feature = "test-clock")]
+    given: AtomicUsize,
+}
+
+impl<'a> Meter<'a> {
+    fn new(clock: &'a Clock) -> Self {
+        Self {
+            clock,
+            #[cfg(feature = "test-clock")]
+            given: AtomicUsize::new(0),
+        }
+    }
+
+    /// How long a page that took its first row lock at `since` held its rows, read at its
+    /// commit: by the wall clock, or the script's next hold.
+    fn held(&self, since: Instant) -> Duration {
+        match self.clock {
+            Clock::Wall => since.elapsed(),
+            #[cfg(feature = "test-clock")]
+            Clock::Holds(holds) => {
+                let n = self.given.fetch_add(1, Ordering::Relaxed);
+                holds
+                    .get(n)
+                    .or_else(|| holds.last())
+                    .copied()
+                    .unwrap_or_default()
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;
