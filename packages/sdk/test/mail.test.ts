@@ -393,11 +393,25 @@ test("ctx.after.mail refuses a mail the action's sends leaves out and a malforme
   assert.throws(() => send((o, ctx) => ctx.after.mail("t:other", o)), /ZN-M108: ctx\.after\.mail: t:other is not in the action's sends \(t:quote_sent\)/);
   const undeclared = (o: unknown, c: unknown): void => (c as Ctx).after.mail("t:quote_sent", o);
   assert.throws(() => records.action(undeclared, false, "t:order", READS, FIELDS, ONE, PARAMS), /ZN-M108: ctx\.after\.mail: t:quote_sent is not in the action's sends \(none\)/);
+  let leaked: unknown;
+  send((_, ctx) => {
+    leaked = (ctx as unknown as { create(m: string, v: object): unknown }).create("t:order", {});
+  });
   const cases: readonly [(o: { readonly id: bigint }, ctx: Ctx) => void, RegExp][] = [
     [(o, ctx) => ctx.after.mail({ id: "t:quote_sent" }, o), /give the mail id as a string/],
     [(_, ctx) => ctx.after.mail("t:quote_sent", 4), /the record is a record of the batch, one this run created, or an id/],
     [(_, ctx) => ctx.after.mail("t:quote_sent", { id: 4 }), /the record is a record of the batch/],
-    [(_, ctx) => ctx.after.mail("t:quote_sent", { model: "t:order", tmp: "new9" }), /the created record new9 is not part of this run/],
+    // A plain object with a handle's keys is no created record; a handle another run made is not this run's.
+    [(_, ctx) => ctx.after.mail("t:quote_sent", { model: "t:order", tmp: "new1" }), /the record is a record of the batch, one this run created, or an id/],
+    // Even once this run made its own new1.
+    [(_, ctx) => ctx.after.mail("t:quote_sent", leaked), /the created record new1 is not part of this run/],
+    [
+      (_, ctx) => {
+        (ctx as unknown as { create(m: string, v: object): unknown }).create("t:order", {});
+        ctx.after.mail("t:quote_sent", leaked);
+      },
+      /the created record new1 is not part of this run/,
+    ],
     [(o, ctx) => ctx.after.mail("t:quote_sent", o, "quote:4"), /options is an object/],
     [(o, ctx) => ctx.after.mail("t:quote_sent", o, { subject: "Hi" }), /unknown option "subject"/],
     [(o, ctx) => ctx.after.mail("t:quote_sent", o, { to: "a@example.com" }), /to is a list of mail addresses/],

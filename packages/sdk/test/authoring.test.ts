@@ -429,9 +429,9 @@ test("inside an action, one related record is one object, and children lists sho
       const first = list?.[0];
       const added = list?.add({ description: "Extra" });
       if (first !== undefined) a?.lines.remove(first);
-      seen.push(a?.lines.map((l) => l.id ?? l.tmp));
+      seen.push(a?.lines.map((l) => l.id ?? `added ${String(added?.tmp)}`));
       if (added !== undefined) a?.lines.remove(added);
-      seen.push(a?.lines.map((l) => l.id ?? l.tmp));
+      seen.push(a?.lines.map((l) => l.id ?? `added ${String(added?.tmp)}`));
     },
     true,
     "t:order",
@@ -440,7 +440,7 @@ test("inside an action, one related record is one object, and children lists sho
     batch,
     PARAMS,
   );
-  assert.deepEqual(seen, [true, false, [11n, "new1"], [11n]]);
+  assert.deepEqual(seen, [true, false, [11n, "added new1"], [11n]]);
 });
 
 // ── Undeclared reads through relations (ZN-M052), through a built bundle ──
@@ -726,4 +726,51 @@ test("the formula computes as before and the glue's data stays frozen", () => {
     assert.deepEqual(ran.map((r) => r.name), ["the patches are in place", "the formula computes as before and the glue's data stays frozen"]);
     for (const r of ran) assert.equal(r.ok, true, `${r.name}: ${(r.message ?? "").split("\n")[0] ?? ""}`);
   });
+});
+
+// ── A created record is known by the glue, not by its keys ──
+
+test("a child added with fields named model and tmp reads them as fields, and stands for the created record", () => {
+  const seen: unknown[] = [];
+  type Lines = readonly Record<string, unknown>[] & { add(v: object): { model: string; tmp: string }; remove(r: object): void };
+  const run = (body: (o: { lines: Lines }, ctx: { create(m: string, v: object): unknown }) => void): unknown =>
+    records.action((o: unknown, ctx: unknown) => body(o as { lines: Lines }, ctx as { create(m: string, v: object): unknown }), false, "t:order", { ...ORDER_READS, lines: { k: "children" } }, ORDER_FIELDS, orders(["draft"]), PARAMS);
+  const set = run((o, ctx) => {
+    const handle = o.lines.add({ model: "X1", tmp: "t1", description: "A" });
+    const row = o.lines[0] ?? {};
+    seen.push(row["model"], row["tmp"], Object.keys(row), handle.model, handle.tmp);
+    ctx.create("t:note", { line: row, also: handle });
+    o.lines.remove(row);
+    seen.push(o.lines.length);
+  });
+  assert.deepEqual(seen, ["X1", "t1", ["model", "tmp", "description"], "t:line", "new1", 0]);
+  assert.deepEqual(set, {
+    ops: [
+      { op: "create", model: "t:line", tmp: "new1", values: { model: "X1", tmp: "t1", description: "A", order: 1 } },
+      { op: "create", model: "t:note", tmp: "new2", values: { line: { tmp: "new1" }, also: { tmp: "new1" } } },
+      { op: "delete", model: "t:line", id: { tmp: "new1" } },
+    ],
+  });
+  // A plain object with the same keys is no created record.
+  assert.throws(() => run((_o, ctx) => ctx.create("t:note", { line: { model: "t:line", tmp: "new1" } })), /ZN-M055: line was given an object/);
+});
+
+test("a created record kept from one run is refused in another, even once that run made its own new1", () => {
+  type Lines = readonly Record<string, unknown>[] & { add(v: object): unknown; remove(r: object): void };
+  type Ctx = { create(m: string, v: object): unknown; delete(r: object): void };
+  const run = (body: (o: { lines: Lines; state: unknown }, ctx: Ctx) => void): unknown =>
+    records.action((o: unknown, ctx: unknown) => body(o as { lines: Lines; state: unknown }, ctx as Ctx), false, "t:order", { ...ORDER_READS, lines: { k: "children" } }, ORDER_FIELDS, orders(["draft"]), PARAMS);
+  let handle: unknown;
+  let row: unknown;
+  run((o) => {
+    handle = o.lines.add({ description: "A" });
+    row = o.lines[0];
+  });
+  for (const kept of [handle, row]) {
+    const refused = /ZN-M055: the created record new1 is not part of this run/;
+    assert.throws(() => run((o, ctx) => { o.lines.add({ description: "B" }); ctx.create("t:note", { line: kept }); }), refused);
+    assert.throws(() => run((o) => { o.lines.add({ description: "B" }); o.lines.remove(kept as object); }), refused);
+    assert.throws(() => run((o, ctx) => { o.lines.add({ description: "B" }); ctx.delete(kept as object); }), refused);
+    assert.throws(() => run((o) => { o.lines.add({ description: "B" }); o.state = kept; }), refused);
+  }
 });

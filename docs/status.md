@@ -349,6 +349,13 @@ Order of work:
       sets answer unchanged (`tests/conformance/realm.rs`); the freeze costs about 2.5 ms and 150 KiB per
       runtime built, nothing per call but a dearer memory measure (bench `pool_call` baseline 25,829
       instructions and 8 blocks).
+    - Record member names: pull request open (branch `fix/sdk-draft-method-names`; decisions 4 "Names",
+      "Record member names"). A model field named `set` made every draft class of its model throw ("Cannot
+      redefine property: set"), so every action on the model failed. Field names of models and extensions may
+      not be `set` or `constructor` (the members records and drafts have besides fields and system columns):
+      the SDK refuses them at authoring (`ZN-M146`, `RECORD_MEMBERS` in `model.ts`), `zn check` reports them
+      as `ZN-E122`; action arguments may use them. A test walks the row and draft prototypes and fails on a
+      member the reserved lists leave out.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
