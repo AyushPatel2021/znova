@@ -57,7 +57,7 @@ pub(super) fn classify<'js>(
     error
 }
 
-fn memory() -> LogicError {
+pub(super) fn memory() -> LogicError {
     LogicError::new(LogicCode::Memory, "the logic ran out of its memory limit")
 }
 

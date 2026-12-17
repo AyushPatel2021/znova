@@ -16,6 +16,7 @@ pub fn source(file: &str) -> Source {
         "constraints.js" => include_str!("constraints.js"),
         "contract.js" => include_str!("contract.js"),
         "errors.js" => include_str!("errors.js"),
+        "frozen.js" => include_str!("frozen.js"),
         "globals.js" => include_str!("globals.js"),
         "hostile.js" => include_str!("hostile.js"),
         "limits.js" => include_str!("limits.js"),

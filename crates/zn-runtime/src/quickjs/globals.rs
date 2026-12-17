@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use rquickjs::object::Property;
 use rquickjs::{Ctx, Exception, Function, Object};
 
+use crate::engine::Bytecode;
+
 /// Globals QuickJS-ng installs that logic does not get: code from strings, async and job queues, shared
 /// memory, GC-observable and newer-than-ES2023 objects, and engine-specific classes. Date and Performance
 /// (wall clocks) are never added at all.
@@ -69,50 +71,31 @@ impl Guard {
     }
 }
 
-/// The intrinsics the host itself calls, taken before any module code runs, so a module that replaces
-/// `Object.freeze` cannot hook the host.
-pub(super) struct Hardening<'js> {
-    freeze: Function<'js>,
-    is_frozen: Function<'js>,
-}
-
-impl<'js> Hardening<'js> {
-    /// Freezes the global object once the module is evaluated, so calls cannot leave globals behind for
-    /// later calls (module-scope state and changes to prototypes remain the author's responsibility).
-    ///
-    /// # Errors
-    /// The engine error, or a type error when the global object did not end up frozen.
-    pub(super) fn freeze_global(&self, ctx: &Ctx<'js>) -> rquickjs::Result<()> {
-        let global = ctx.globals();
-        self.freeze.call::<_, Object>((global.clone(),))?;
-        if self.is_frozen.call::<_, bool>((global,))? {
-            Ok(())
-        } else {
-            Err(Exception::throw_type(
-                ctx,
-                "the global object could not be frozen",
-            ))
-        }
-    }
-}
-
-/// Removes the globals logic must not see, installs the frozen `host` object, and captures the
-/// intrinsics the host relies on later.
+/// Builds the environment logic runs in, before any of the bundle is evaluated: removes `Math.random`,
+/// freezes the realm's built-ins (`realm.js`, evaluated from `realm`), removes the globals logic must not
+/// see, installs the frozen `host` object, and freezes the global object. From then on module code can
+/// neither change a built-in the SDK libraries or the host read nor add or replace a global, on any
+/// call of the runtime.
+///
+/// # Errors
+/// The engine error, or a type error when the global object or `Object.prototype` did not end up frozen.
 pub(super) fn install<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<HostState>,
-) -> rquickjs::Result<Hardening<'js>> {
+    realm: &Bytecode,
+) -> rquickjs::Result<()> {
     let globals = ctx.globals();
     let object_ctor: Object = globals.get("Object")?;
-    let hardening = Hardening {
-        freeze: object_ctor.get("freeze")?,
-        is_frozen: object_ctor.get("isFrozen")?,
-    };
+    let freeze: Function = object_ctor.get("freeze")?;
+    let is_frozen: Function = object_ctor.get("isFrozen")?;
+    let object_proto: Object = object_ctor.get("prototype")?;
+    // `Math` is frozen by the walk, so its member goes first.
+    let math: Object = globals.get("Math")?;
+    math.remove("random")?;
+    super::realm::freeze(ctx, realm)?;
     for name in REMOVED {
         globals.remove(*name)?;
     }
-    let math: Object = globals.get("Math")?;
-    math.remove("random")?;
 
     let host = Object::new(ctx.clone())?;
     host.set_prototype(None)?;
@@ -125,10 +108,16 @@ pub(super) fn install<'js>(
         };
         Err(Exception::throw_message(&ctx, message))
     })?;
+    freeze.call::<_, Function>((read.clone(),))?;
     host.prop("read", Property::from(read).enumerable())?;
-    hardening.freeze.call::<_, Object>((host.clone(),))?;
+    freeze.call::<_, Object>((host.clone(),))?;
     globals.prop("host", Property::from(host))?;
-    Ok(hardening)
+    freeze.call::<_, Object>((globals.clone(),))?;
+    if is_frozen.call::<_, bool>((globals,))? && is_frozen.call::<_, bool>((object_proto,))? {
+        Ok(())
+    } else {
+        Err(Exception::throw_type(ctx, "the realm could not be frozen"))
+    }
 }
 
 #[cfg(test)]
