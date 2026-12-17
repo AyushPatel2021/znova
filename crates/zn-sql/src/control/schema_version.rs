@@ -1,8 +1,10 @@
 //! The installed schema version as the control role reads it, for a server start that does not
 //! migrate (docs/decisions.md section 5 "Migrations run outside server startup"): one statement,
-//! never the migration lock, never DDL.
+//! never the migration lock, never DDL. It also says whether a migration run holds the lock right
+//! now: `pg_locks` is readable by every role, so the start sees a run in progress without waiting on
+//! it.
 
-use super::migrator::{DEV, Release, ReleasePhase};
+use super::migrator::{DEV, MIGRATION_LOCK, Release, ReleasePhase};
 use super::{Control, stmt};
 use crate::error::DbError;
 use crate::query::{TenantId, Value};
@@ -12,15 +14,22 @@ use crate::query::{TenantId, Value};
 pub const RELEASES_READ: i64 = 3;
 
 /// The framework migration ids of `$1` (a JSON array, in its order) missing from the ledger, whether
-/// the flag `$2` is set, the tenants without a finished install run (no `zn_tenant_sync` row: the
-/// only ones that can be held), and the newest `$3` schema releases, newest first; at least one row
-/// (the release columns null when none is recorded).
-const SCHEMA_VERSION: &str = "SELECT m.missing, f.dev, u.unsynced, \
+/// the flag `$2` is set, whether a session holds the advisory lock `$4` (high 32 bits) `$5` (low 32
+/// bits) in this database (a bigint key shows in `pg_locks` as `classid`, `objid`, `objsubid` 1),
+/// the tenants without a finished install run (no `zn_tenant_sync` row: the only ones that can be
+/// held), and the newest `$3` schema releases, newest first; at least one row (the release columns
+/// null when none is recorded).
+const SCHEMA_VERSION: &str = "SELECT m.missing, f.dev, k.running, u.unsynced, \
      r.\"id\", r.\"phase\", r.\"plan_sha256\", r.\"state\" \
      FROM (SELECT coalesce(jsonb_agg(x.id ORDER BY x.n), '[]'::jsonb) AS missing \
      FROM jsonb_array_elements_text($1::jsonb) WITH ORDINALITY AS x(id, n) \
      WHERE NOT EXISTS (SELECT 1 FROM \"zn_migration\" AS l WHERE l.\"id\" = x.id)) AS m \
      CROSS JOIN (SELECT EXISTS (SELECT 1 FROM \"zn_flag\" WHERE \"name\" = $2::text) AS dev) AS f \
+     CROSS JOIN (SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks AS l \
+     WHERE l.locktype = 'advisory' AND l.granted \
+     AND l.database = (SELECT d.oid FROM pg_catalog.pg_database AS d \
+     WHERE d.datname = current_database()) \
+     AND l.classid = $4::int8::oid AND l.objid = $5::int8::oid AND l.objsubid = 1) AS running) AS k \
      CROSS JOIN (SELECT coalesce(jsonb_agg(t.\"id\" ORDER BY t.\"id\"), '[]'::jsonb) AS unsynced \
      FROM \"zn_tenant\" AS t WHERE NOT EXISTS \
      (SELECT 1 FROM \"zn_tenant_sync\" AS s WHERE s.\"tenant_id\" = t.\"id\")) AS u \
@@ -35,6 +44,9 @@ pub struct SchemaVersion {
     pub missing: Vec<String>,
     /// Whether the database is flagged `dev`.
     pub dev: bool,
+    /// Whether a migration run (`zn migrate`, a start that migrates, a tenant bootstrap) holds the
+    /// migration lock right now: its release may be recorded while its data half still runs.
+    pub running: bool,
     /// The tenants without a finished install run, by id: a held tenant is always among them (the
     /// executor records a tenant only once its data steps finished).
     pub unsynced: Vec<TenantId>,
@@ -44,8 +56,8 @@ pub struct SchemaVersion {
 
 impl Control {
     /// The installed schema version in one statement: which of `ids` (the framework migrations a
-    /// binary knows) are not applied, the `dev` flag, the tenants without a finished install run and
-    /// the newest schema releases. Needs `SELECT` on `zn_migration`, `zn_flag`,
+    /// binary knows) are not applied, the `dev` flag, whether a run holds the migration lock, the
+    /// tenants without a finished install run and the newest schema releases. Needs `SELECT` on `zn_migration`, `zn_flag`,
     /// `zn_schema_release` and `zn_tenant_sync`, which the framework migration
     /// `server-0002-control-reads` grants the control role.
     ///
@@ -61,11 +73,19 @@ impl Control {
                     Value::Json(serde_json::Value::Array(asked)),
                     Value::Text(DEV.to_owned()),
                     Value::Int(RELEASES_READ),
+                    Value::Int(lock_half(MIGRATION_LOCK >> 32)),
+                    Value::Int(lock_half(MIGRATION_LOCK)),
                 ],
             ))
             .await?;
         decode(rows)
     }
+}
+
+/// The low 32 bits of `key`, as `pg_locks` shows each half of a bigint advisory lock key (an `oid`,
+/// so never negative).
+fn lock_half(key: i64) -> i64 {
+    key & 0xffff_ffff
 }
 
 fn shape() -> DbError {
@@ -75,31 +95,34 @@ fn shape() -> DbError {
 /// The rows of [`SCHEMA_VERSION`] as a [`SchemaVersion`]: the first row's head, every row's release.
 fn decode(rows: Vec<Vec<Option<Value>>>) -> Result<SchemaVersion, DbError> {
     let mut rows = rows.into_iter();
-    let [missing, dev, unsynced, id, phase, sha, state] = seven(rows.next().ok_or_else(shape)?)?;
-    let mut version = head(missing, dev, unsynced)?;
+    let [missing, dev, running, unsynced, id, phase, sha, state] =
+        eight(rows.next().ok_or_else(shape)?)?;
+    let mut version = head(missing, dev, running, unsynced)?;
     push(&mut version, [id, phase, sha, state])?;
     for row in rows {
-        let [_, _, _, id, phase, sha, state] = seven(row)?;
+        let [_, _, _, _, id, phase, sha, state] = eight(row)?;
         push(&mut version, [id, phase, sha, state])?;
     }
     Ok(version)
 }
 
-fn seven(row: Vec<Option<Value>>) -> Result<[Option<Value>; 7], DbError> {
-    <[Option<Value>; 7]>::try_from(row).map_err(|_| shape())
+fn eight(row: Vec<Option<Value>>) -> Result<[Option<Value>; 8], DbError> {
+    <[Option<Value>; 8]>::try_from(row).map_err(|_| shape())
 }
 
-/// The ledger, flag and tenant columns.
+/// The ledger, flag, lock and tenant columns.
 fn head(
     missing: Option<Value>,
     dev: Option<Value>,
+    running: Option<Value>,
     unsynced: Option<Value>,
 ) -> Result<SchemaVersion, DbError> {
     let (
         Some(Value::Json(serde_json::Value::Array(missing))),
         Some(Value::Bool(dev)),
+        Some(Value::Bool(running)),
         Some(Value::Json(serde_json::Value::Array(unsynced))),
-    ) = (missing, dev, unsynced)
+    ) = (missing, dev, running, unsynced)
     else {
         return Err(shape());
     };
@@ -117,6 +140,7 @@ fn head(
     Ok(SchemaVersion {
         missing,
         dev,
+        running,
         unsynced,
         releases: Vec::new(),
     })
@@ -149,10 +173,11 @@ fn push(version: &mut SchemaVersion, release: [Option<Value>; 4]) -> Result<(), 
 mod tests {
     use super::*;
 
-    fn head(missing: &[&str], dev: bool) -> [Option<Value>; 3] {
+    fn head(missing: &[&str], dev: bool) -> [Option<Value>; 4] {
         [
             Some(Value::Json(serde_json::json!(missing))),
             Some(Value::Bool(dev)),
+            Some(Value::Bool(!dev)),
             Some(Value::Json(serde_json::json!([4, 9]))),
         ]
     }
@@ -165,6 +190,7 @@ mod tests {
             Ok(SchemaVersion {
                 missing: vec!["a".to_owned()],
                 dev: true,
+                running: false,
                 unsynced: vec![TenantId(4), TenantId(9)],
                 releases: vec![],
             })
@@ -196,7 +222,7 @@ mod tests {
         for bad in [
             vec![],
             vec![vec![None]],
-            vec![[vec![None, None, None], vec![None, None, None, None]].concat()],
+            vec![[vec![None, None, None, None], vec![None, None, None, None]].concat()],
             vec![release(1, "gone")],
             vec![
                 [
@@ -210,6 +236,7 @@ mod tests {
                     vec![
                         Some(Value::Json(serde_json::json!([1]))),
                         Some(Value::Bool(false)),
+                        Some(Value::Bool(false)),
                         Some(Value::Json(serde_json::json!([]))),
                     ],
                     vec![None, None, None, None],
@@ -221,6 +248,7 @@ mod tests {
                     vec![
                         Some(Value::Json(serde_json::json!([]))),
                         Some(Value::Bool(false)),
+                        Some(Value::Bool(false)),
                         Some(Value::Json(serde_json::json!(["x"]))),
                     ],
                     vec![None, None, None, None],
@@ -230,5 +258,27 @@ mod tests {
         ] {
             assert!(decode(bad.clone()).is_err(), "{bad:?}");
         }
+        let no_lock = [
+            vec![
+                Some(Value::Json(serde_json::json!([]))),
+                Some(Value::Bool(false)),
+                None,
+                Some(Value::Json(serde_json::json!([]))),
+            ],
+            vec![None, None, None, None],
+        ]
+        .concat();
+        assert!(
+            decode(vec![no_lock]).is_err(),
+            "the lock column is required"
+        );
+    }
+
+    #[test]
+    fn the_lock_key_splits_as_pg_locks_shows_it() {
+        let (high, low) = (lock_half(MIGRATION_LOCK >> 32), lock_half(MIGRATION_LOCK));
+        assert_eq!((high << 32) | low, MIGRATION_LOCK);
+        assert!((0..=0xffff_ffff).contains(&high) && (0..=0xffff_ffff).contains(&low));
+        assert_eq!(lock_half(-1), 0xffff_ffff, "an oid is never negative");
     }
 }

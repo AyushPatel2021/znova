@@ -41,6 +41,10 @@ pub enum Behind {
     Lowered(Vec<String>),
     /// The target is not installed yet (new modules, higher versions or changed manifests).
     Target,
+    /// The target's release is recorded but a migration run still holds the lock: its data half
+    /// (recompute, shipped data) may not have reached every tenant yet. Never returned by [`fit`]:
+    /// the caller adds it when the lock is held and the fit is [`Fit::Same`].
+    Running,
 }
 
 impl fmt::Display for Behind {
@@ -72,6 +76,10 @@ impl fmt::Display for Behind {
                 modules.join(", ")
             ),
             Self::Target => f.write_str("this release's modules are not installed yet"),
+            Self::Running => f.write_str(
+                "a migration run holds the migration lock; its data steps may not have reached \
+                 every tenant yet",
+            ),
         }
     }
 }
@@ -226,6 +234,7 @@ mod tests {
                 "lowers the version of m",
             ),
             (Behind::Target, "not installed yet"),
+            (Behind::Running, "holds the migration lock"),
         ];
         for (b, text) in all {
             assert!(b.to_string().contains(text), "{b}");

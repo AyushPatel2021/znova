@@ -31,8 +31,8 @@ Database
 Run `zn <command> --help` for the options of one command.
 Database commands read ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH (and the
 optional settings of zn-server) from the environment; migrate, plan, tenant create and tenant
-release also ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it), which serve does not
-need unless ZN_MIGRATE_ON_START=on.
+release also ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it), which serve refuses
+unless ZN_MIGRATE_ON_START=on (ZN-H503).
 ";
 
 pub const NEW: &str = "\
@@ -202,12 +202,14 @@ ZN_LOG, ZN_JOBS (on or off: the job worker and schedules), ZN_JOBS_WRITERS, ZN_J
 ZN_MIGRATE_ON_START, ZN_SCHEMA_CHECK_MAX_MS. Stops on SIGTERM or Ctrl-C after the requests in flight
 finish, giving running jobs ZN_JOBS_GRACE seconds.
 By default (ZN_MIGRATE_ON_START=off) it holds no owner credentials and never migrates: run
-zn migrate first. On a schema older than it needs it listens, answers /health/live 200 and every
-other path 503 ZN-H495, and checks again (1 s, doubling up to ZN_SCHEMA_CHECK_MAX_MS, 30000) until
-zn migrate ran. ZN_MIGRATE_ON_START=on (a single machine) migrates at start with
-ZN_ADMIN_DATABASE_URL (required, ZN-H500), refused while another server instance is connected
-(ZN-H496), then drops the URL and every owner connection before serving; the URL stays in the
-process environment, so off is the protection against code escaping the sandbox.
+zn migrate first, and keep ZN_ADMIN_DATABASE_URL out of its environment (a set one refuses the
+start, ZN-H503). On a schema older than it needs, or while a migration run holds the lock, it
+listens, answers /health/live 200 and every other path 503 ZN-H495, and checks again (1 s, doubling
+up to ZN_SCHEMA_CHECK_MAX_MS, 30000) until zn migrate is done. ZN_MIGRATE_ON_START=on (development)
+migrates at start with ZN_ADMIN_DATABASE_URL (required, ZN-H500), refused while another server
+instance is connected (ZN-H496), then drops the URL and every owner connection before serving; the
+URL stays in the process environment, so off is the protection against code escaping the sandbox
+(one machine: zn migrate && exec env -u ZN_ADMIN_DATABASE_URL zn serve).
 ";
 
 pub const TENANT: &str = "\

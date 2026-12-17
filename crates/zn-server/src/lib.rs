@@ -275,9 +275,10 @@ async fn shutdown_signal() {
 /// Runs the server until a shutdown signal. The owner URL is taken out of `config` first, so the
 /// served configuration never holds it. With `ZN_MIGRATE_ON_START=on` the start migrates as the owner
 /// (refused beside another instance, `ZN-H496`) and drops the URL and every owner connection before
-/// serving; otherwise it holds no owner credentials, serves only a schema this release can run
-/// against, and waits not ready (`ZN-H495`) until `zn migrate` ran ([`schema`]; docs/decisions.md
-/// section 5 "Migrations run outside server startup").
+/// serving; otherwise an owner URL refuses the start (`ZN-H503`), and the server holds no owner
+/// credentials, serves only a schema this release can run against, and waits not ready
+/// (`ZN-H495`) until `zn migrate` ran ([`schema`]; docs/decisions.md section 5 "Migrations run
+/// outside server startup").
 ///
 /// # Errors
 /// [`StartError`] when startup fails or serving stops with an error.
@@ -303,12 +304,15 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
         return Box::pin(run(config, control, db, installed, None, token)).await;
     }
     if owner.is_some() {
-        tracing::warn!(
-            "ZN_ADMIN_DATABASE_URL is set but unused (ZN_MIGRATE_ON_START=off): remove it from the \
-             serving process; only zn migrate needs it"
-        );
+        // A server never gets owner rights by forgetting a setting (decisions 5).
+        return Err(StartError::Config(config::ConfigError {
+            var: "ZN_ADMIN_DATABASE_URL",
+            reason: "ZN-H503: is set while ZN_MIGRATE_ON_START is off: a server that does not \
+                     migrate holds no owner credentials; remove it from the server's environment \
+                     (only zn migrate reads it) or set ZN_MIGRATE_ON_START=on"
+                .to_owned(),
+        }));
     }
-    drop(owner);
     let control = control_connection(&config).await?;
     let modules = checked_modules(&config).await?;
     let manifests: Vec<Manifest> = modules.iter().map(|m| m.manifest.clone()).collect();
@@ -368,20 +372,23 @@ async fn wait_for_schema(
 }
 
 /// The start of `ZN_MIGRATE_ON_START=on`: the framework migrations as the owner (refused beside
-/// another instance), the control connection, the checked request pool, then the install executor
-/// on its own short-lived pool. `owner` is dropped on return, with every owner connection: the
-/// served process holds none.
+/// another instance), the control connection and the checked request pool opened while the lock is
+/// still held (so an instance starting next counts them), then the install executor on its own
+/// short-lived pool. `owner` is dropped on return, with every owner connection: the served process
+/// holds none.
 async fn migrated(
     config: &Config,
     owner: config::OwnerUrl,
     lists: &[Vec<zn_sql::ddl::FrameworkMigration>],
 ) -> Result<(Control, Db, startup::Installed), StartError> {
-    let applied = migrate::run_alone(owner.as_str(), lists, config.install.lock_wait)
+    let (alone, applied) = migrate::run_alone(owner.as_str(), lists, config.install.lock_wait)
         .await
         .map_err(StartError::Migrate)?;
     tracing::info!(count = applied.len(), "framework migrations up to date");
+    // Opened under the lock: a failure drops `alone`, whose session ends and frees the lock.
     let control = control_connection(config).await?;
-    let db = checked_pool(config, &control).await?;
+    let db = Box::pin(checked_pool(config, &control)).await?;
+    alone.unlock().await.map_err(StartError::Migrate)?;
     // The executor's pages may take minutes: its own pool on the install bounds, closed once done.
     let install_db = Db::connect(&config.install_pool())
         .await

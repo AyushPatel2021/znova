@@ -778,8 +778,10 @@ fn the_start_applies_the_listener_settings() -> Result {
         let client = async {
             // Wait for the operator listener (bound after the API one): bounded attempts.
             let mut up = false;
+            // A fresh client per attempt: refused connects while the start migrates would open
+            // one client's circuit breaker for its cooldown (zn-egress), longer than this wait.
             for _ in 0..600 {
-                if connect(&egress, operator).await.is_ok() {
+                if connect(&zn_egress::Egress::new()?, operator).await.is_ok() {
                     up = true;
                     break;
                 }

@@ -419,10 +419,17 @@ Order of work:
       server needs no owner URL and never migrates; it reads the installed schema version in one statement on
       the control role (framework migration `server-0002-control-reads` grants the reads) and serves a schema
       it can run against, else listens not ready (`503 ZN-H495`) and checks again with backoff
-      (`ZN_SCHEMA_CHECK_MAX_MS`) until `zn migrate` ran. `ZN_MIGRATE_ON_START=on` (a single machine) migrates
-      at start, refused beside another instance (`ZN-H496`, connections named `znova-server`), and drops the
+      (`ZN_SCHEMA_CHECK_MAX_MS`) until `zn migrate` ran, and while a run holds the migration lock (the same
+      statement reads `pg_locks`); an owner URL with `off` refuses the start (`ZN-H503`).
+      `ZN_MIGRATE_ON_START=on` (development) migrates at start, refused beside another instance (`ZN-H496`,
+      connections named `znova-server`, the lock kept until its own connections are open), and drops the
       URL and every owner connection before serving. `zn migrate`, `zn plan`, `zn tenant create|release`
-      need the owner URL (`ZN-C720`).
+      need the owner URL (`ZN-C720`). The first `zn migrate` after it moves every tenant's data half once
+      (zn-install's `lib.rs` is in the sync key). Follow-ups: `zn_install::fit` serves an older binary
+      against any newer installed versions, wider than N-1 (it copies the executor's rule, `apply.rs`
+      `serves_as_is`; both should bound it together); the start reads holds one tenant transaction per
+      tenant without a finished run (few after a finished run, every tenant after a crashed one): one
+      statement needs a cross-tenant listing of held tenant ids (decisions 7.1, a reviewed addition).
     - The status rows of merged work said "pull request open": brought up to date in the review's docs pull
       request; every merge updates its row from now on.
     - CI cancelled runs on `main` when a newer merge came: fixed in the CI pull request of the review (with the

@@ -4,7 +4,8 @@
 //! schema this release can run against ([`zn_install::fit`]). Until then it answers from a waiting
 //! router ([`waiting`]: `/health/live` `200`, everything else `503 ZN-H495`, or `ZN-H502` while the
 //! version cannot be read) and checks again with backoff ([`wait`]); it never takes the migration
-//! lock and never waits on DDL. The answers name no module and no migration (the readiness route is
+//! lock and never waits on DDL. While a migration run holds the lock its own target is not served
+//! (the release is recorded before the run's data half), a newer one is. The answers name no module and no migration (the readiness route is
 //! unauthenticated); the log says what is behind.
 
 use std::sync::Arc;
@@ -84,6 +85,10 @@ fn judge(version: zn_sql::control::SchemaVersion, target: &[Manifest]) -> Check 
     }
     match zn_install::fit(version.releases, target) {
         Ok((Fit::Behind(b), _)) => Check::Behind(b.to_string()),
+        // The executor records the release before its data half: while a run holds the lock this
+        // target is not served yet. A newer release (an older binary in a rolling deploy) still
+        // serves, so the pods of the previous release keep their capacity during the run.
+        Ok((Fit::Same, _)) if version.running => Check::Behind(Behind::Running.to_string()),
         Ok((fit, state)) => Check::Ready(Served {
             state,
             dev: version.dev,
@@ -214,6 +219,7 @@ mod tests {
         SchemaVersion {
             missing: missing.iter().map(|&m| m.to_owned()).collect(),
             dev: true,
+            running: false,
             unsynced: vec![TenantId(3)],
             releases,
         }
@@ -249,6 +255,28 @@ mod tests {
         let mut bad = version(&[], Some(&v1));
         bad.releases[0].state = json!({"nope": true});
         assert!(matches!(judge(bad, &v1), Check::Failed(_)));
+    }
+
+    #[test]
+    fn a_run_holding_the_lock_keeps_its_own_target_unserved_but_not_a_newer_one() {
+        let v1 = [manifest("1.0.0")];
+        let v2 = [manifest("1.1.0")];
+        let running = |installed: &[Manifest]| SchemaVersion {
+            running: true,
+            ..version(&[], Some(installed))
+        };
+        match judge(running(&v1), &v1) {
+            Check::Behind(why) => assert!(why.contains("holds the migration lock"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        match judge(running(&v2), &v1) {
+            Check::Ready(s) => assert!(s.older, "the previous release keeps serving"),
+            other => panic!("{other:?}"),
+        }
+        // Behind for another reason first: the lock adds nothing.
+        assert!(
+            matches!(judge(running(&v1), &v2), Check::Behind(w) if w.contains("not installed"))
+        );
     }
 
     #[test]

@@ -262,8 +262,9 @@ pub fn ids(lists: &[Vec<FrameworkMigration>]) -> Vec<&'static str> {
 
 /// [`run_waiting`] for a start that migrates (`ZN_MIGRATE_ON_START=on`): under the migration lock,
 /// before any DDL, it refuses with [`MigrateError::Crowded`] when another server instance is
-/// connected (connections named [`SERVER_APPLICATION`]). Under the lock, so of two instances
-/// starting together the second sees the first's pools.
+/// connected (connections named [`SERVER_APPLICATION`]). On success the lock is still held
+/// ([`Alone`]): the caller opens its own named connections first and then unlocks, so of two
+/// instances starting together the second, which gets the lock only then, counts the first's.
 ///
 /// # Errors
 /// As [`run_waiting`], and `ZN-H496`.
@@ -271,7 +272,7 @@ pub async fn run_alone(
     url: &str,
     lists: &[Vec<FrameworkMigration>],
     lock_wait: LockWait,
-) -> Result<Vec<&'static str>, MigrateError> {
+) -> Result<(Alone, Vec<&'static str>), MigrateError> {
     let m = Migrator::connect(url, LOCK_TIMEOUT_MS)
         .await
         .map_err(MigrateError::Ledger)?
@@ -282,10 +283,35 @@ pub async fn run_alone(
         Ok(connections) => Err(MigrateError::Crowded { connections }),
         Err(e) => Err(MigrateError::Ledger(e)),
     };
-    let unlocked = m.unlock().await;
-    let ids = result?;
-    unlocked.map_err(MigrateError::Ledger)?;
-    Ok(ids)
+    match result {
+        Ok(ids) => Ok((Alone(m), ids)),
+        Err(e) => {
+            // The error is the answer; a failed unlock ends with the session anyway.
+            let _ = m.unlock().await;
+            Err(e)
+        }
+    }
+}
+
+/// The migration lock [`run_alone`] still holds, on the owner's connection: [`Alone::unlock`]
+/// releases it and closes the connection; dropping it closes the connection, which releases the
+/// lock as well.
+pub struct Alone(Migrator);
+
+impl fmt::Debug for Alone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Alone")
+    }
+}
+
+impl Alone {
+    /// Releases the migration lock and closes the owner's connection.
+    ///
+    /// # Errors
+    /// `ZN-H431` when the unlock cannot be sent.
+    pub async fn unlock(self) -> Result<(), MigrateError> {
+        self.0.unlock().await.map_err(MigrateError::Ledger)
+    }
 }
 
 #[cfg(test)]

@@ -541,9 +541,11 @@ zn tenant release <host> --reason TEXT          release the tenant's install hol
                                                 not applied install-0006-hold-release
 zn serve                                        the HTTP server (zn-server); by default no
                                                 owner and no migrating: not ready, 503
-                                                ZN-H495, until zn migrate ran;
+                                                ZN-H495, until zn migrate ran and while a
+                                                run holds the migration lock; an owner URL
+                                                refuses the start (ZN-H503);
                                                 ZN_MIGRATE_ON_START=on migrates first
-                                                (single machine; ZN-H496 beside another
+                                                (development; ZN-H496 beside another
                                                 instance, ZN-H500 without the owner URL)
 zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document for a role set from
                                                 ZN_MODULE_PATH, as the route serves it (decisions
@@ -557,7 +559,7 @@ zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--rebuild] [--module-p
 `ZN-C701`-`ZN-C711`, `ZN-C720`). Database commands read `ZN_DATABASE_URL`,
 `ZN_CONTROL_DATABASE_URL` and `ZN_MODULE_PATH` like zn-server; `zn migrate`, `zn plan`, `zn tenant
 create` and `zn tenant release` also `ZN_ADMIN_DATABASE_URL` (`ZN-C720` without it), which `zn
-serve` reads only with `ZN_MIGRATE_ON_START=on`. The framework migration lists are built once, in
+serve` takes only with `ZN_MIGRATE_ON_START=on` and refuses otherwise (`ZN-H503`). The framework migration lists are built once, in
 `zn_server::migrate::lists`. `zn build` and `zn test` run the SDK
 next to `zn` (above its binary, or in the repository it was built in; never one in the module folder)
 on the Node.js pinned in the `.nvmrc` above it (`ZN_NODE`, else `node` on PATH at that version, else
