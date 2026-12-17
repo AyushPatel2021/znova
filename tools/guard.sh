@@ -32,6 +32,7 @@ SECRETS+='|\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b
 SECRETS+='|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'
 SECRETS+='|\bxox[baprs]-[0-9A-Za-z-]{10,}'
 SECRETS+='|\bsk-ant-[A-Za-z0-9_-]{20,}|\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}'
+SECRETS+='|\bAIza[0-9A-Za-z_-]{35}\b|\bglpat-[0-9A-Za-z_-]{20,}|\bnpm_[A-Za-z0-9]{36}\b|\b[rs]k_live_[0-9A-Za-z]{24,}'
 # User info stops at the first `/`: RFC 3986 allows no raw `/` there (a password holding one is written %2F,
 # which the password class matches), so `scheme://host/a:b@c` is a path, not a password.
 SECRETS+="|\\b[a-z][a-z0-9+.-]*://[^\\s/:@\"'\`<>]*:(?!$SECRET_FAKE)[^\\s/@\"'\`<>]+@(?!$SECRET_HOST)"
@@ -71,10 +72,12 @@ check_index() {
   [ "$rc" -le 1 ] || report "the file type check could not run (grep exit $rc)"
   [ -z "$hits" ] || report ".tsx, .jsx and .svelte files are not allowed (views and components are .vue files):"$'\n'"$hits"
 
-  # Attribute forms only (a quote after `=`), so script code such as `const style = 1` passes.
+  # Attribute forms only: a quote after `=`, or an unquoted value right after `=` (`style=x`), at the start
+  # of a line or after whitespace; script code such as `const style = 1` passes.
   local rc=0
   hits="$(git grep --cached -P -n -I -e '\bv-html\b' -e '(?i)(:|v-bind:)inner-?html\b' \
-    -e '(?i)\sstyle\s*=\s*["'"'"']' -e '(?i)\son[a-z]+\s*=\s*["'"'"']' -- '*.vue')" || rc=$?
+    -e '(?i)(^|\s)style(\s*=\s*["'"'"']|=[^\s"'"'"'=>])' \
+    -e '(?i)(^|\s)on[a-z]+(\s*=\s*["'"'"']|=[^\s"'"'"'=>])' -- '*.vue')" || rc=$?
   [ "$rc" -le 1 ] || report "the .vue attribute check could not run (git grep exit $rc)"
   [ -z "$hits" ] || report ".vue files may not use v-html, innerHTML bindings, style=\"\" or on* attributes (CLAUDE.md rule 3):"$'\n'"$hits"
 
@@ -114,6 +117,10 @@ self_test() {
   printf '<template><b onClick="x()"/></template>\n' > "$tmp/E.vue"; git -C "$tmp" add .; expect 1 "an on* attribute in another case"
   printf '<template><b oncontextmenu="x()"/></template>\n' > "$tmp/F.vue"; git -C "$tmp" add .; expect 1 "any on* event attribute"
   printf '<template><b :innerHTML="x"/></template>\n' > "$tmp/G.vue"; git -C "$tmp" add .; expect 1 "an innerHTML binding"
+  printf '<template><p style=color:red /></template>\n' > "$tmp/H.vue"; git -C "$tmp" add .; expect 1 "an unquoted style attribute"
+  printf '<template><b onclick=go() /></template>\n' > "$tmp/I.vue"; git -C "$tmp" add .; expect 1 "an unquoted on* attribute"
+  printf '<template><b\nonclick="go()"\n/></template>\n' > "$tmp/J.vue"; git -C "$tmp" add .; expect 1 "an on* attribute at the start of a line"
+  printf '<template><p\nstyle="color: red"\n/></template>\n' > "$tmp/K.vue"; git -C "$tmp" add .; expect 1 "a style attribute at the start of a line"
   printf '<template><b @click="go" :style="s"/></template>\n<script setup lang="ts">\nconst style = 1; const onSave = () => style;\n</script>\n<style scoped>b{}</style>\n' > "$tmp/D.vue"; git -C "$tmp" add .; expect 0 "Vue events, style bindings, script code and scoped styles"
   touch "$tmp/Card.tsx";                            git -C "$tmp" add .; expect 1 "a .tsx file"
   seq 5000 > "$tmp/long.ts";                        git -C "$tmp" add .; expect 0 "no line limit (owner, 2026-11-22)"
@@ -128,7 +135,8 @@ self_test() {
       "postgres${sep}zn:hunt""er2@db.internal/zn" "https${sep}deploy:s3cr""etvalue@ci.internal/x" \
       "redis${sep}:hunt""er2@cache:6379" "amqp${sep}zn:hunt""er2@example.com.internal/" "x=https${sep}u:hunt""er2@db.internal:5432" \
       "postgres${sep}zn:a%2Fb@db.internal/zn" "s""k-ant-api03-$n36" "s""k-ant-${n16}_-ab" "s""k-proj-$n36" "s""k-$n36" \
-      "key=s""k-proj-${n16}-${n16}"; do
+      "key=s""k-proj-${n16}-${n16}" "AI""za${n16}${n16}abc" "gl""pat-${n16}abcd" "np""m_$n36" "s""k_live_${n16}${n16}" \
+      "r""k_live_${n16}${n16}"; do
     printf 'let v = "%s";\n' "$trigger" > "$tmp/s.rs"; git -C "$tmp" add .; expect 1 "a secret: ${trigger:0:14}..."
   done
   for fake in "-----BEGIN CERTIFICATE-----" "-----BEGIN PUBLIC KEY-----" "gh""p_short" "AK""IA1234" "xo""xb-1" \
@@ -137,7 +145,8 @@ self_test() {
       'postgres'"$sep"'u:$PG_PASS@db/zn' "https${sep}u:hunt""er2@example.org/x" "https${sep}u:hunt""er2@192.0.2.10/" \
       "https${sep}u:hunt""er2@api.example/" "https${sep}u:hunt""er2@svc.invalid/" "https${sep}user@host:8080/a@b" \
       "https${sep}host:8080/path" "ssh${sep}git@host:22/repo" "203.0.113.7 and 198.51.100.1" \
-      "https${sep}host/a:hunt""er2@b" "s""k-ant-short" "s""k-$n16" "s""k-proj-$n16" "task-$n36" "dis""k-ant-$n36"; do
+      "https${sep}host/a:hunt""er2@b" "s""k-ant-short" "s""k-$n16" "s""k-proj-$n16" "task-$n36" "dis""k-ant-$n36" "np""m_install" "s""k_live_short" \
+      "gl""pat-short"; do
     printf 'let v = "%s";\n' "$fake" > "$tmp/s.rs"; git -C "$tmp" add .; expect 0 "not a secret: $fake"
   done
   printf 'let v = "gh''p_%s";\n' "$n36" > "$tmp/s.rs"; git -C "$tmp" add .

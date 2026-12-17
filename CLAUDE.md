@@ -184,11 +184,13 @@ Enforced now:
 - `tools/guard.sh` (pre-commit, commit-msg, CI): rules 1, 3 (file types), no embedded repositories, and rule 11
   (secret-shaped strings in every file in the index and in commit messages: a PEM private key block, a GitHub
   token `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_` or `github_pat_`, an AWS key id `AKIA` or `ASIA`, a Slack token
-  `xoxb-` and kin, an Anthropic key `sk-ant-` or an OpenAI key `sk-` or `sk-proj-`, a URL with an inline password
+  `xoxb-` and kin, an Anthropic key `sk-ant-` or an OpenAI key `sk-` or `sk-proj-`, a Google API key `AIza`, a
+  GitLab token `glpat-`, an npm token `npm_`, a Stripe live key `sk_live_` or `rk_live_`, a URL with an inline password
   unless the password is a placeholder (`p`, `pw`, `pass`, `secret`,
   `x...`, `*...`, `{...}`, `$VAR`, `%s`) or the host is reserved (`example`, `example.com`, `.net`, `.org`,
   `*.example`, `*.test`, `*.invalid`, the documentation address ranges); reported as file and line only, never
-  the text; the self-test builds every trigger at run time). A check whose grep cannot run (exit above 1)
+  the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes are caught quoted or
+  unquoted, after whitespace or at the start of a line. A check whose grep cannot run (exit above 1)
   fails the guard, never reads as clean (self-tested with a broken grep).
 - `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
   SHAs, image digests in compose files and workflows with one digest per image, no npx), and docs sync
