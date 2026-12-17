@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -180,4 +180,25 @@ test("checkData refuses each kind of bad data file", async () => {
 test("a reference into a module listed in depends passes the visibility check", async () => {
   const found = await findings({ "data/shade.json": shades({ key: "a", values: { color: { $key: "other.red" } } }) }, { depends: ["other"] });
   assert.deepEqual(found, ["modules/shop/data/shade.json a: other.red is no shop:color record in modules/other/data"]);
+});
+
+// ── Module base: one base unit per unit category (SDK-12) ──
+
+interface UnitValues {
+  readonly category: { readonly $key: string };
+  readonly factor: string;
+  readonly base?: boolean;
+}
+
+test("base ships exactly one base unit per unit category, with the factor 1", () => {
+  const read = <V>(file: string): { records: { key: string; values: V }[] } => JSON.parse(readFileSync(join(import.meta.dirname, "base", "data", file), "utf8")) as never;
+  const categories = read<object>("unit_category.json").records.map((r) => `base.${r.key}`);
+  const units = read<UnitValues>("unit.json").records;
+  for (const category of categories) {
+    const bases = units.filter((u) => u.values.category.$key === category && u.values.base === true);
+    assert.equal(bases.length, 1, `${category} has ${String(bases.length)} base units`);
+    assert.equal(bases[0]?.values.factor, "1", `the base unit of ${category}`);
+  }
+  // Every unit belongs to a shipped category, so no base unit sits outside the loop above.
+  for (const unit of units) assert.ok(categories.includes(unit.values.category.$key), unit.key);
 });

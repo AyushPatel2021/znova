@@ -20,10 +20,12 @@ use zn_cli::Env;
 use zn_server::admission::Holds;
 use zn_server::local::Local;
 use zn_sql::Ident;
-use zn_sql::query::{Insert, TenantId, Value};
+use zn_sql::query::{Insert, TableRef, TenantId, Update, Value};
 
 const HOST: &str = "example.test";
 const ADMIN: &str = "admin@example.test";
+/// `ADMIN` as an operator might type it: `zn tenant create` stores it as `ADMIN` (SDK-12).
+const TYPED: &str = " Admin@Example.TEST ";
 const EUR: &str = r#"{"currency": {"$key": "base.eur"}}"#;
 
 /// The ids and the token printed after the tenant line (`create`) or first (`token`).
@@ -57,7 +59,7 @@ fn create(values: &str) -> [&str; 11] {
         "--host",
         HOST,
         "--admin",
-        ADMIN,
+        TYPED,
         "--admin-name",
         "Example Admin",
         "--company-values",
@@ -141,6 +143,7 @@ fn create_resume_sign_in_and_reissue() -> Result {
         );
 
         reissues(&env, tenant, user, &secret).await?;
+        finds_a_login_stored_before_the_sign_in_form(&env, tenant, user).await?;
         refuses_a_held_tenant(&env, tenant).await?;
         releases_a_held_tenant(&env, tenant).await
     })?
@@ -264,7 +267,8 @@ async fn reissues(env: &Env, tenant: TenantId, user: i64, secret: &str) -> Resul
             "token",
             HOST,
             "--admin",
-            ADMIN,
+            // Any case finds the stored login.
+            "ADMIN@example.test",
             "--reset-password",
         ],
         env,
@@ -556,4 +560,64 @@ async fn refuses_a_forged_operator(env: &Env, release: &[&str]) {
         ),
         "{err}"
     );
+}
+
+/// `zn tenant token` finds an administrator whose record still holds a login stored before the
+/// principal module kept the sign-in form (an older `zn tenant create` stored it as typed): through
+/// the credential in any case while there is one, and by the stored login as typed when the user has
+/// no credential (SDK-12). Each run sets a password, so the credential is back afterwards.
+async fn finds_a_login_stored_before_the_sign_in_form(
+    env: &Env,
+    tenant: TenantId,
+    user: i64,
+) -> Result {
+    const STORED: &str = "Admin@Example.TEST";
+    let (state, _) = server(env).await?;
+    let tx = state.db().begin(tenant).await?;
+    tx.update(&Update {
+        tenant,
+        from: TableRef {
+            table: Ident::new("base_user")?,
+            alias: Ident::new("t")?,
+        },
+        columns: vec![Ident::new("login")?],
+        computed: Vec::new(),
+        rows: vec![(user, vec![Some(Value::Text(STORED.to_owned()))])],
+        filter: zn_sql::query::Cond::True,
+    })
+    .await?;
+    tx.commit().await?;
+    let token = |admin: &'static str| {
+        [
+            "tenant",
+            "token",
+            HOST,
+            "--admin",
+            admin,
+            "--reset-password",
+        ]
+    };
+    // The credential holds the sign-in form: any case finds the user.
+    for typed in ["admin@example.test", "ADMIN@EXAMPLE.TEST"] {
+        let (status, out, err) = zn(&token(typed), env).await;
+        assert_eq!((status, err.as_str()), (0, ""), "{typed}: {out}");
+        assert_eq!(printed(&out)?.1, user, "{typed}");
+    }
+    // Without a credential only the stored login finds it, as typed.
+    let tx = state.db().begin(tenant).await?;
+    assert!(zn_auth::credential::remove(&tx, user).await?);
+    tx.commit().await?;
+    let (status, _, err) = zn(&token("admin@example.test"), env).await;
+    assert_eq!(status, 1);
+    assert!(
+        err.starts_with("ZN-C708: no base:user record of tenant"),
+        "{err}"
+    );
+    let (status, out, err) = zn(&token(STORED), env).await;
+    assert_eq!((status, err.as_str()), (0, ""), "{out}");
+    assert_eq!(printed(&out)?.1, user);
+    // The run gave the user a credential again, in the sign-in form.
+    let (status, out, err) = zn(&token("admin@example.test"), env).await;
+    assert_eq!((status, err.as_str()), (0, ""), "{out}");
+    Ok(())
 }

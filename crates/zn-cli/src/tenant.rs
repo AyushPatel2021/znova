@@ -71,7 +71,11 @@ pub struct Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenRequest {
     pub host: String,
+    /// `--admin` in the sign-in form.
     pub admin: String,
+    /// `--admin` as given: a user record without a credential is found by its stored login, which
+    /// may predate the sign-in form (SDK-12).
+    pub typed: String,
     pub role: Option<String>,
     /// `--reset-password`: the explicit consent to replace the user's password.
     pub reset_password: bool,
@@ -156,10 +160,11 @@ fn host(given: &str) -> Result<String, CliError> {
         })
 }
 
-/// The arguments of `zn tenant create`.
+/// The arguments of `zn tenant create`; `--admin` in the form sign-in looks it up
+/// ([`zn_auth::normalize_login`]), the form the principal module stores.
 ///
 /// # Errors
-/// `ZN-C701`; `ZN-C707` for a host that is not one.
+/// `ZN-C701`; `ZN-C707` for a host that is not one; `ZN-A510` for a login sign-in refuses.
 pub fn parse(rest: &[String]) -> Result<Request, CliError> {
     let a = args::parse(rest, CREATE_OPTS, "tenant create")?;
     a.at_most(1, "tenant create")?;
@@ -184,7 +189,7 @@ pub fn parse(rest: &[String]) -> Result<Request, CliError> {
     Ok(Request {
         name: name.trim().to_owned(),
         host,
-        admin: a.required("admin", "tenant create")?.to_owned(),
+        admin: zn_auth::normalize_login(a.required("admin", "tenant create")?)?,
         admin_name: a.value("admin-name").map(str::to_owned),
         company: a.value("company").map(str::to_owned),
         company_values,
@@ -192,10 +197,11 @@ pub fn parse(rest: &[String]) -> Result<Request, CliError> {
     })
 }
 
-/// The arguments of `zn tenant token`.
+/// The arguments of `zn tenant token`; `--admin` in the form sign-in looks it up, so any case
+/// finds the stored login.
 ///
 /// # Errors
-/// `ZN-C701`; `ZN-C707` for a host that is not one.
+/// `ZN-C701`; `ZN-C707` for a host that is not one; `ZN-A510` for a login sign-in refuses.
 pub fn parse_token(rest: &[String]) -> Result<TokenRequest, CliError> {
     let a = args::parse(rest, TOKEN_OPTS, "tenant token")?;
     a.at_most(1, "tenant token")?;
@@ -203,9 +209,11 @@ pub fn parse_token(rest: &[String]) -> Result<TokenRequest, CliError> {
         .positional
         .first()
         .ok_or_else(|| CliError::Usage("zn tenant token needs the tenant's host".to_owned()))?;
+    let typed = a.required("admin", "tenant token")?;
     Ok(TokenRequest {
         host: host(given)?,
-        admin: a.required("admin", "tenant token")?.to_owned(),
+        admin: zn_auth::normalize_login(typed)?,
+        typed: typed.to_owned(),
         role: a.value("role").map(str::to_owned),
         reset_password: a.switch("reset-password"),
     })

@@ -525,7 +525,9 @@ zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
          [--company-values JSON] [--role R]     tenant, host, modules, company, first administrator
                                                 and a sign-in token (installed release only)
 zn tenant token <host> --admin LOGIN --reset-password [--role R]
-                                                a new sign-in token; replaces the password
+                                                a new sign-in token; replaces the password;
+                                                both take LOGIN trimmed and lower-cased as
+                                                sign-in does (ZN-A510 when it refuses it)
 zn tenant release <host> --reason TEXT          release the tenant's install hold (audited:
                                                 zn_tenant_hold_release); the tenant stays
                                                 refused until the next install run moves it,

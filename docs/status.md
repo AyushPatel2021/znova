@@ -426,6 +426,22 @@ Order of work:
     or slot, the zone lookup without single flight, a role run binding every company id, an audit record for
     password and session admin actions, the tenant cache never expired on a suspend, redacted `Debug` for tokens,
     hashes and payloads with a gate, and the trusted-proxy setting (with a start warning until it exists).
+20. **SDK-12: base module gaps** (lead, 2026-12-17; pull request #50, branch `fix/base-gaps`; base 0.2.0).
+    Three of four closed in the module: logins stored in the sign-in form, so `login_unique` refuses a case
+    variant at the write (decisions 7.1 "Logins in the sign-in form"); at most one base unit per unit category
+    (`base`, the computed `base_of`, set only at factor 1, and its unique index; decisions 4 "Base units"); a
+    user reads their own record (rule `themselves`, decisions 7.1 "Users read themselves"). The fourth, a
+    company never its own ancestor, needs a framework check form (decisions 4 "A company is never its own
+    ancestor": a recursive check per write set); queued for a Rust builder with the contract change first.
+    `zn tenant create` and `zn tenant token` normalise `--admin` the same way; the token finds the user through
+    the credential first. The upgrade from 0.1.0 with data, a held tenant (`ZN-M160`, new: the database refusing
+    computed values now holds the tenant instead of stopping the run) and its release after the fix are proven
+    by `crates/zn-install/tests/base_upgrade.rs` (decisions 4 "Base 0.1.0 to 0.2.0 on an existing tenant",
+    section 5 "Shipped data"); the login check against sign-in over every scalar by
+    `crates/zn-cli/tests/login_forms.rs`. Review rev50's items are all in. Follow-ups: `zn check` passes a
+    `where` check the planner then refuses (`ZN-M060`) and should report it at check time; `base_of` gets both
+    the reference index and `base_unique` on `(tenant_id, base_of)` (zn-schema `field.rs`), so zn-schema should
+    skip the reference index when a unique constraint leads with that column.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
@@ -952,7 +968,7 @@ owner (CLAUDE.md "Autopilot mode"). What is left:
   the owner to allow it.
 Decided by the lead under autopilot rule 2 (2026-12-17), no longer waiting: SV-12(a) (decisions 8 "Per tenant
 without tenant labels"); SDK-12, the base module gaps (company parent cycle check, case-insensitive login
-uniqueness, one base unit per category, a user without companies reads themselves), queued as Next work.
+uniqueness, one base unit per category, a user without companies reads themselves), Next item 20.
 
 ## Private research
 

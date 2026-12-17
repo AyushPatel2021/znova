@@ -46,10 +46,10 @@ use zn_logic::plan::{Group, Plan, Target};
 use zn_logic::{Runtime, load, values};
 use zn_runtime::{Batch, Call, ColumnSpec, Expect, LogicCode, Output};
 use zn_sql::query::{CmpOp, Col, Cond, Dir, OrderBy, Select, TableRef, Update, Value};
-use zn_sql::{Db, Ident, Opening};
+use zn_sql::{Db, DbError, Ident, Opening};
 
 use crate::apply::Retry;
-use crate::error::{InstallError, PastLimit};
+use crate::error::{InstallError, PastLimit, Refused};
 use crate::record;
 use crate::retrying::retrying_counted;
 
@@ -596,7 +596,7 @@ async fn one_page(
             filter: Cond::True,
         })
         .await
-        .map_err(InstallError::db(format!("writing {}", model.id)))?;
+        .map_err(refused(model, &page))?;
         to_write = rest;
     }
     record::advance(&tx, &p.group.module, p.step, last).await?;
@@ -989,6 +989,30 @@ fn over_input(
         error,
     };
     past_limit(logic, model, page, rows)
+}
+
+// ── Recomputed values the database refuses (SDK-12) ──
+
+/// A database refusal of a page's computed values: `ZN-M160` for an integrity error (class `23`),
+/// which holds the tenant (a retry never gets past it), else `ZN-M080`.
+fn refused(model: &Model, page: &Page) -> impl FnOnce(DbError) -> InstallError {
+    let model = model.id.clone();
+    let first = page.ids.first().copied().unwrap_or_default();
+    let last = page.ids.last().copied().unwrap_or_default();
+    move |error| {
+        if error.sqlstate().is_some_and(|s| s.starts_with("23")) {
+            InstallError::ComputeRefused(Box::new(Refused {
+                model,
+                rows: Some((first, last)),
+                error,
+            }))
+        } else {
+            InstallError::Db {
+                step: format!("writing {model}"),
+                error,
+            }
+        }
+    }
 }
 
 #[cfg(test)]

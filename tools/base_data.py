@@ -134,6 +134,7 @@ LANGUAGES = [
 CATEGORIES = [("unit", "Unit"), ("weight", "Weight"), ("length", "Length"), ("area", "Area"), ("volume", "Volume"), ("time", "Time")]
 # (key, name, symbol, category, factor against the category's base unit, decimals). Exact SI and
 # international definitions; the base units are the unit, kilogram, metre, square metre, litre and second.
+# The unit with factor 1 is shipped as its category's base unit (base: true), one per category.
 UNITS = [
     ("unit", "Unit", "unit", "unit", "1", 0),
     ("dozen", "Dozen", "dozen", "unit", "12", 0),
@@ -228,7 +229,10 @@ write(
     "unit",
     "base:unit",
     [
-        {"key": key, "values": {"name": name, "symbol": symbol, "category": {"$key": f"base.{cat}"}, "factor": factor, "decimals": decimals}}
+        {
+            "key": key,
+            "values": {"name": name, "symbol": symbol, "category": {"$key": f"base.{cat}"}, "factor": factor, "decimals": decimals, **({"base": True} if factor == "1" else {})},
+        }
         for key, name, symbol, cat, factor, decimals in UNITS
     ],
 )

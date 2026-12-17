@@ -840,7 +840,14 @@ async fn load_module(
         load.file(file).await?;
     }
     load.retire(kinds).await?;
-    let broken = load.effects.settle().await.map_err(limited(module))?;
+    let broken = load.effects.settle().await.map_err(|fault| match fault {
+        LogicFault::Budget { .. }
+        | LogicFault::Db {
+            error: DbError::AnswerMemory { .. },
+            ..
+        } => limited(module)(fault),
+        other => settled(other),
+    })?;
     if !broken.is_empty() {
         let lines = load.describe(&broken);
         drop(load);
@@ -874,5 +881,23 @@ fn limited(module: &str) -> impl FnOnce(LogicFault) -> InstallError + '_ {
             module: module.to_owned(),
             broken: vec![line],
         }
+    }
+}
+
+// ── Computed values the database refuses (SDK-12) ──
+
+/// A failure of the data step's compute cascade: an integrity error (class `23`) writing the
+/// computed values of a model (the cascade's step is `writing <model>`) is `ZN-M160`, which holds
+/// the tenant; anything else as before.
+fn settled(fault: LogicFault) -> InstallError {
+    match fault {
+        LogicFault::Db { step, error } if error.sqlstate().is_some_and(|s| s.starts_with("23")) => {
+            InstallError::ComputeRefused(Box::new(crate::error::Refused {
+                model: step.strip_prefix("writing ").unwrap_or(&step).to_owned(),
+                rows: None,
+                error,
+            }))
+        }
+        other => other.into(),
     }
 }
