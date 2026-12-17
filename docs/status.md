@@ -333,8 +333,16 @@ Order of work:
     the SDK libraries load and before a bundle's module code is evaluated, as the build sandbox's `sealGlobals`
     does, a module can forge its own formula results: a value on `Object.prototype` answers a read of a column
     the batch's `cols` or `valid` leaves out, and an `Array.prototype` index setter runs for every push and
-    `values[i] =` of a result column (rev23c made a total `999.00`). The lead builds it as its own PR; then the
-    SDK's captures become a second line, and a test patches each residue above and expects the formula unchanged.
+    `values[i] =` of a result column (rev23c made a total `999.00`), and a `toJSON` on a prototype runs when the
+    host turns a write set or violations into JSON (`from_js.rs`), after the glue's checks. The lead builds it as
+    its own PR; then the SDK's captures become a second line, and a test patches each residue above and expects
+    the result unchanged.
+    - Done on the branch `fix/sdk-glue-intrinsics`: every glue path (actions and write sets, mail options,
+      checks, batch checks, computes, suggestions, `runtime.ts`), not only formulas, calls only built-ins
+      captured at load and walks lists by index; a record's frame, row, recorder, writes and related records
+      are private class fields and records are frozen (a draft's `r` was the write set, and a model field
+      named `f`, `i`, `r` or `o` broke every record class of its model); `packages/sdk/test/intrinsics.test.ts` runs each path under 47 patches, one at a
+      time. What is left is the three residues above (decisions 4).
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
@@ -887,10 +895,10 @@ Rules: CLAUDE.md, "Routines". The lead updates the last done and next due column
 | Routine | How often | Last done | Next due |
 |---|---|---|---|
 | RO1 Dependency and advisory scan (CI schedule) | daily | 2026-12-15 (started: `.github/workflows/scan.yml`, `cargo deny check` and `pnpm audit`; first scheduled run 2026-12-16 05:17 UTC) | daily; read a failed run the same day. GitHub disables a scheduled workflow after 60 days without repository activity: re-enable it if that happens |
-| RO8 Action and crate update pass (7-day cooldown) | weekly | not yet | first week after the CI cache pull request |
+| RO8 Action and crate update pass (7-day cooldown) | weekly | 2026-12-17 (actions/setup-node v7.1.0 to v7.2.0; actions/checkout v7.0.1 and actions/cache v6.1.0 current; crates: `cargo update --dry-run` locks nothing inside the cooldown, 43 newer versions are younger than 7 days or need a major bump) | by 2026-12-24 |
 | RO2 Upgrade test gate, previous release to current, with data; a second run changes nothing | every pull request touching manifests, migrations, install | not yet (queued) | when the gate lands |
-| RO3 VM housekeeping (disk, scratch databases, worktrees, branches) | weekly | not yet | by 2026-12-21 |
-| RO4 Autopilot usage report; owner questions open over 7 days and pull requests over 3 days | weekly | not yet | by 2026-12-21 |
+| RO3 VM housekeeping (disk, scratch databases, worktrees, branches) | weekly | 2026-12-17 (disk 69 %, 60 GB free; two stale merged agent branches deleted; testkit template databases kept while builders run tests) | by 2026-12-24 |
+| RO4 Autopilot usage report; owner questions open over 7 days and pull requests over 3 days | weekly | 2026-12-17 (16 windows since 2026-12-14: night windows peak at 95 to 99 %, the hard stop, with the lead running most samples; day windows reach 100 % from the owner's own use; no owner question open over 7 days; no pull request open over 3 days, the oldest is #25 from 2026-12-16) | by 2026-12-24 |
 | RO5 Security review by the strongest model | monthly, and before the first customer | not yet | by 2027-01-14, or before the first customer |
 | RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-15 (first instance: `check_private_paths` in `tools/check_repo.py`, no tracked file names a path in the private notes folder); 2026-12-16 (CI-5, pull request #27, branch `ci/rule7-rule11-gates`: `check_sql_text` in `tools/check_repo.py` for rule 7, no SQL text outside `zn-sql` and no Postgres client crate in another member; a secret scan in `tools/guard.sh` for rule 11; none found on `main`) | next time a lesson repeats; start by listing the lessons a script could catch |
 | RO7 Restore drill | quarterly, and before the first customer | not yet | before the first customer |
