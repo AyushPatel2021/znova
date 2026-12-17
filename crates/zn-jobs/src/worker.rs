@@ -1306,4 +1306,25 @@ mod tests {
         assert_eq!(effects_share(0), 1);
         assert_eq!(effects_share(5), 2);
     }
+
+    #[test]
+    fn only_the_completions_own_missing_verdict_is_a_lost_lease() {
+        let failed = |at, verdict| WaveError {
+            at,
+            error: DbError::Verdict {
+                verdict,
+                op: 0,
+                ids: vec![7],
+            },
+            outcome: zn_sql::Outcome::RolledBack,
+        };
+        // The completion at position 2 found the lease gone.
+        assert!(lost_lease(&failed(Some(2), Verdict::Missing), 2));
+        // A `ZNV01` of another statement (a guarded wave of the handler's own) is the handler's
+        // failure, not a lost lease; nor is a failure blamed on no statement.
+        assert!(!lost_lease(&failed(Some(1), Verdict::Missing), 2));
+        assert!(!lost_lease(&failed(None, Verdict::Missing), 2));
+        // Another verdict at the completion's place is not a lost lease either.
+        assert!(!lost_lease(&failed(Some(2), Verdict::Version), 2));
+    }
 }

@@ -607,8 +607,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
     .await?;
     tx.commit().await?;
     assert_eq!(none, queue::Leases::default());
-    // A kind both sets name is leased once, as a plain job; the effect set takes the rest.
-    let both = ["work".to_owned(), "mail".to_owned()];
+    // A next lease takes the rest of each set, the leased ones skipped.
     let tx = t.db().begin(T1).await?;
     let rest = queue::lease(
         &tx,
@@ -616,7 +615,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
             limit: 5,
             kinds: &plain_kinds,
             effect_limit: 5,
-            effect_kinds: &both,
+            effect_kinds: &effect_kinds,
             lease,
         },
     )

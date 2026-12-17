@@ -682,7 +682,13 @@ only wake a worker sooner.
   never complete it, so its effects roll back (database work happens exactly once per success). The
   completion is sent with the `COMMIT` in one round trip (MR-5): on a lost lease it raises `ZNV01`
   through `zn_guard` (`zn_sql::queue::complete_held`), the `COMMIT` behind it answers `ROLLBACK`,
-  and the worker reports the lease lost (the commit rule of decisions 8 "Waves"). A
+  and the worker reports the lease lost (the commit rule of decisions 8 "Waves"). These finishes
+  (the job's completion, a release, an effect record's `finish_job`) are sent on the caller's task,
+  not through a spawned commit, so a cut at shutdown (`abort_all`) or the record's visit bound can
+  drop a `COMMIT` in flight; the lease token keeps that safe, as decisions 3 "Request keys" says for
+  keyed writes: a cut `COMMIT` that rolled back leaves the job leased with its work rolled back, so it
+  runs again, and one that committed leaves nothing for the token to match, so `release_cut` (which
+  first waits on the row lock of a `COMMIT` still running) changes nothing. A
   failure releases the job in a new transaction: `ready` again after a backoff drawn uniformly
   below a window of 30 s doubling to at most 1 h (full jitter, audit2 F7, 2026-12-06: jobs that failed
   together, a database restart, do not come back together), or `dead` once `attempts`
@@ -999,7 +1005,8 @@ only wake a worker sooner.
   most its share), and leases effect kinds in the same lease statement as the plain kinds, a
   candidate set of their own limited by them (MR-5, 2026-12-17; until then a second lease statement
   pipelined with the plain one, which took a round trip more under load whenever the second went out
-  after the first answer: the flaky budget test). A kind in both sets is leased once, as a plain job.
+  after the first answer: the flaky budget test). The two sets are disjoint by contract (a kind is plain or an effect; `Ask` documents it and a
+  debug build asserts it); the statement still leaves out of the effect set a job the plain set took.
   The plan gate (`crates/zn-sql/tests/queue_plans.rs`) measures the combined statement with the
   backlog kind in either set. At shutdown, effect performs still
   running after the grace are told to stop and record what finished; only those still recording
@@ -5018,8 +5025,10 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   metrics above come with the observability work. `zn_testkit::measure` scopes a future and
   `zn_testkit::Budget::check` compares exactly: above the budget a change must say why here and raise
   it, below it the budget comes down, so the committed numbers always state what the code sends.
-  A wave (`db/wave.rs`, MR-5, 2026-12-17) is itself in flight in the meter (`meter::hold`) from before
-  its first request until its last answer is read, so its requests always ride it: counting by the
+  A wave (`db/wave.rs`, MR-5, 2026-12-17) is itself in flight in the meter (`meter::hold`) and in the
+  observability context (`zn_obs::db::hold`, so the production round trips per request and per
+  channel count it the same way, and its time is the whole wave's) from before its first request
+  until its last answer is read, so its requests always ride it: counting by the
   requests alone, a task preempted between two requests of one wave on a loaded machine could read
   the first answer before queuing the second and count two round trips where nothing waited. The
   guard is per wave, so a wave of another job in the same measured task never hides that job's own

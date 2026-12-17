@@ -13,8 +13,9 @@
 //! it. Counting by the requests alone could see two round trips where nothing waited, when the client
 //! task was preempted between two requests of one wave while the server answered the first.
 //!
-//! The same choke point feeds the observability context (`zn_obs::db::sent`), always on: the
-//! production numbers per request and per channel (docs/decisions.md section 8 "Observability").
+//! The same choke point feeds the observability context (`zn_obs::db::sent`, and
+//! `zn_obs::db::hold` for a wave, by the same rule), always on: the production numbers per request
+//! and per channel (docs/decisions.md section 8 "Observability").
 //!
 //! The counter exists only with the `meter` feature, which only `zn-testkit` (a dev-dependency)
 //! enables: a release build compiles [`send`] to nothing. [`measure`] scopes a future: everything it
@@ -152,6 +153,9 @@ pub(crate) fn prepare() -> Sent {
 pub(crate) struct Held {
     #[cfg(feature = "meter")]
     counted: bool,
+    /// The same wave in the observability context (always on), so the per-request and per-channel
+    /// round trips count a wave as the meter does.
+    _observed: zn_obs::db::InFlight,
 }
 
 impl Drop for Held {
@@ -173,6 +177,7 @@ pub(crate) fn hold() -> Held {
     Held {
         #[cfg(feature = "meter")]
         counted: on::hold(),
+        _observed: zn_obs::db::hold(),
     }
 }
 

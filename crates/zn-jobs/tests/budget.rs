@@ -83,7 +83,8 @@ async fn a_visit_sends_a_fixed_count_and_each_job_adds_the_same() -> common::Res
     // visit waits exactly as often as with one job. Kept in step (`Lockstep`), so the count holds
     // whatever the order the database answers in (two jobs left to themselves overlap only as far
     // as their answers happen to come together); jobs run one after another would never pass the
-    // first gate (the bound is a hang guard, nothing is timed).
+    // first gate (the bound is a hang guard, nothing is timed). The one-poll overlap relies on this
+    // test's current-thread runtime.
     add_of(t.db(), "step", 2).await?;
     let (pass, two) = tokio::time::timeout(Duration::from_secs(30), measure(worker.pass(T1)))
         .await
@@ -100,7 +101,9 @@ async fn a_visit_sends_a_fixed_count_and_each_job_adds_the_same() -> common::Res
 /// Two (or `n`) jobs kept in step: each waits for the others after its `BEGIN` and after its write,
 /// so the requests of one step leave together and the next step starts only when all are answered.
 /// The last job to reach a gate goes on at once and the others in the same or the next poll of the
-/// pass, before its answer is read: one round trip per step.
+/// pass, before its answer is read: one round trip per step. That holds on the current-thread test
+/// runtime only, where no answer is read while the pass is being polled; on a pool of threads a
+/// preempted poll can read a whole round trip before the other job goes on.
 #[derive(Clone)]
 struct Lockstep {
     begun: Arc<Barrier>,

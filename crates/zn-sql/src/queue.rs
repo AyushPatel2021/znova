@@ -71,8 +71,9 @@ macro_rules! candidates {
 /// jobs whose lease ran out on their last attempt (`b`, the rows the lease's expired branch never
 /// takes: `attempts >= max_attempts` against `<`), up to `$2` plain jobs of the kinds `$4` (`p`) and
 /// up to `$5` effect jobs of the kinds `$6` (`f`), each set with its own limit, so an effect job never
-/// takes a writer slot's place and the per-tenant caps stay those of two leases. A job both kind sets
-/// name is leased once, as a plain one. The candidates are `MATERIALIZED` CTEs, evaluated exactly
+/// takes a writer slot's place and the per-tenant caps stay those of two leases. The two kind sets
+/// are disjoint by contract ([`Ask`]); should one kind be in both, its job is still leased once, as a
+/// plain one (`f` leaves out what `p` took). The candidates are `MATERIALIZED` CTEs, evaluated exactly
 /// once: as `UPDATE ... WHERE id IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED)` the planner may run
 /// the subquery again for each row, and a rerun skips the rows the statement itself just updated, so
 /// one lease could take more than its limit. Each lease counts an attempt, sets `lease_until` `$3`
@@ -591,6 +592,8 @@ pub fn install_statements() -> [&'static str; 2] {
 /// What one visit leases ([`lease`], [`lease_item`]): up to `limit` jobs of `kinds` (the plain kinds,
 /// one per writer slot) and up to `effect_limit` jobs of `effect_kinds` (one per effect slot), each
 /// limit on its own. A limit of 0, or no kinds, leases nothing of that set; the burial runs anyway.
+/// The two kind sets are disjoint: a kind is either plain or an effect (the worker's
+/// `leased_kinds` builds them from one handler each); a debug build asserts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ask<'a> {
     pub limit: u32,
@@ -624,6 +627,10 @@ pub enum Release<'a> {
 }
 
 fn lease_statement(tenant: TenantId, ask: &Ask<'_>) -> Statement {
+    debug_assert!(
+        ask.kinds.iter().all(|k| !ask.effect_kinds.contains(k)),
+        "a kind is plain or an effect, never both"
+    );
     // No kinds, no rows: a limit of 0 also keeps the expired branch from reading the tenant's
     // expired running rows of other kinds.
     let limit = |n: u32, kinds: &[String]| int(if kinds.is_empty() { 0 } else { i64::from(n) });
