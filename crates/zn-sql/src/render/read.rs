@@ -1,7 +1,8 @@
 //! A screen's read as one statement ([`Read`]): the page of root rows, the records their `ref`
 //! columns name (each joined under the target's read scope), their related rows nested as one array
-//! per row, and a capped count, all in one snapshot. The page is cut first (filter, order, limit
-//! over the root table alone) and the joins and nested arrays run for its rows only ([`cuts_first`]).
+//! per row, and a capped count, all in one snapshot. When [`cuts_first`] holds, the page is cut first
+//! (filter, order, limit over the root table alone) and the joins and nested arrays run for its rows
+//! only.
 //!
 //! Scoped (on a shared reader), with a count:
 //!
@@ -171,6 +172,9 @@ fn page(w: &mut Writer, q: &Read, scoped: bool) -> Result<(), RenderError> {
         // and the select list (written against that alias) run for the page's rows only, never for
         // every row the filter matches before the sort and limit cut them (decisions 3 "The page
         // first"). The order is applied again over at most one page, since a join may reorder.
+        // `"t0".*`, not a column list: a join's scope or a nested join may name any root column,
+        // and Postgres drops the outputs nothing uses. It needs the app role's table-level SELECT
+        // (column grants are only the cross-tenant role's, decisions 7.1).
         w.push("(SELECT ");
         w.ident(&root.from.alias);
         w.push(".* FROM ");
