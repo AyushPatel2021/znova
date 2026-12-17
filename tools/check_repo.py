@@ -48,13 +48,14 @@ EGRESS_CODE = re.compile(r"\bTcpStream\s*::\s*connect\w*|\blookup_host\b|\bto_so
                          r"|\bUdpSocket\b|\bhyper_util\s*::\s*client\b|\bhyper\s*::\s*client\b|\breqwest\b")
 # The same client modules reached in ways the path above cannot see: a braced group of the crate naming
 # `client` at any depth (`use hyper::{server, client::conn}`) or renaming the crate (`{self as h}`), a glob
-# of the crate (`use hyper::*`), and the crate renamed (`use hyper as h;`, `use {hyper as h};`,
+# of the crate (`use hyper::*`), and the crate renamed (`use hyper as h;`, anywhere in a group as in
+# `use {hyper as h};` or `use {std::io, hyper as h};`,
 # `extern crate hyper_util as u;`),
 # whose later paths no scan can follow. The group's braces are balanced, so nested groups count.
 EGRESS_GROUP = re.compile(r"\bhyper(?:_util)?\s*::\s*\{")
 EGRESS_GROUP_INNER = re.compile(r"\bclient\b|\bself\s+as\b")
 EGRESS_RENAME = re.compile(r"\bhyper(?:_util)?\s*::\s*\*|\b(?:use|crate)\s+(?:::\s*)?hyper(?:_util)?\s+as\b"
-                           r"|\{\s*(?:::\s*)?hyper(?:_util)?\s+as\b")
+                           r"|[{,]\s*(?:::\s*)?hyper(?:_util)?\s+as\b")
 # docs/decisions.md section 8 "Limits per lane": outside tests every database pool and connection states its
 # server-side bounds: `DbConfig::requests|jobs|install` (or a literal), `Control::connect_with`,
 # `Admin::connect_with`. `DbConfig::new`, `Control::connect` and `Admin::connect` are for tests: code in
@@ -326,7 +327,7 @@ def self_test() -> None:
                                   "use hyper::{server, client::conn};\nuse hyper_util::{rt::{TokioIo},\n client};\n"
                                   "use hyper::{self as h};\nuse hyper::*;\nuse hyper as h2;\n"
                                   "extern crate hyper_util as u;\nuse hyper::{server::conn::http1, rt};\n"
-                                  "use {hyper as h3, std::io};\n",
+                                  "use {hyper as h3, std::io};\nuse {std::io, hyper_util as u2};\n",
         "crates/zn-a/tests/helper.rs": "fn t() { std::net::TcpStream::connect(a) }\n",
         "crates/zn-c/Cargo.toml": '[package]\nname = "zn-c"\n\n[lints]\nworkspace = true\n\n[dependencies]\n'
                                   'zn-testkit = { path = "../zn-testkit" }\n'
@@ -400,6 +401,7 @@ def self_test() -> None:
                          "net.rs:15: outbound network (hyper renamed: use hyper as)",
                          "net.rs:16: outbound network (hyper renamed: crate hyper_util as)",
                          "net.rs:18: outbound network (hyper renamed: {hyper as)",
+                         "net.rs:19: outbound network (hyper renamed: , hyper_util as)",
                          "zn-a/tests/helper.rs:1: outbound network",
                          "zn-c/Cargo.toml: zn-testkit only as a dev-dependency",
                          "zn-c/Cargo.toml: zn-sql feature 'meter' only in dev-dependencies",

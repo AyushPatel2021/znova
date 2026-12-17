@@ -139,6 +139,9 @@ pub async fn layer(State(state): State<AppState>, req: Request, next: Next) -> R
 /// (to the connection's [`Delivery`] when there is one, which keeps it until the bytes are written).
 /// It never says it has ended while it holds the slot, so hyper polls it once more after the last
 /// bytes, when its buffer has room again, instead of dropping it with a whole answer still queued.
+/// An outer layer that collects the body and then awaits something else would give the slot back
+/// early, for that wait; the one that collects today (`observe::with_request`, small JSON error
+/// answers) awaits nothing after it.
 struct Held {
     body: Body,
     slot: Option<Share<TenantId>>,

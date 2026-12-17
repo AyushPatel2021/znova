@@ -879,6 +879,31 @@ fn a_slow_reader_keeps_its_tenants_slot_until_its_answer_is_written() -> Result 
         .await?;
         assert_eq!(search(&s, ACME, "demo:tag").await?.0, StatusCode::OK);
         assert_eq!(slots.stats().busy_key, 1, "refused once");
+        // A client gone mid-answer: hyper's write fails, the connection closes and the slot it
+        // held comes back with it.
+        let mut gone = connect(&egress, addr).await?;
+        gone.write_all(
+            format!(
+                "POST /api/v1/models/demo:item/search HTTP/1.1\r\nHost: {ACME}\r\n\
+                 x-test-user: {USER}\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\n\r\n{wide}",
+                wide.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+        let mut begun = vec![0_u8; 1024];
+        let n = tokio::time::timeout(GUARD, gone.read(&mut begun)).await??;
+        assert!(begun[..n].starts_with(b"HTTP/1.1 200"));
+        assert_eq!(slots.stats().in_use, 1, "held mid-answer");
+        drop(gone);
+        tokio::time::timeout(GUARD, async {
+            while slots.stats().in_use > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(search(&s, ACME, "demo:tag").await?.0, StatusCode::OK);
         stop.notify_one();
         drop(slow);
         tokio::time::timeout(GUARD, task).await??;

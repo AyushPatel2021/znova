@@ -5123,6 +5123,12 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
     restarts the clock, so a slow reader that keeps reading is never cut. The deadline lives in the
     socket wrapper beside the read count (one timer per connection, made at its first stalled write and
     reused). Without it a signed-in client could hold a slot for ever, and shutdown would never end.
+    One limit: hyper starts reading the next head as soon as an answer's body has ended, while up to
+    `max_buf_size` (64 KiB by default) of that answer may still sit in its buffer, so the idle clock
+    (`ZN_IDLE_TIMEOUT_MS`) already runs over that tail. A reader slower than about 870 bytes a second
+    on it (64 KiB in 75 s) is closed as idle, and a connection asked to close at the cap flushes its
+    tail first, so the accept loop waits on it that long. Follow-up: start the idle wait only once the
+    socket is flushed.
   - Shutdown grace: `ZN_SHUTDOWN_GRACE_MS` (15,000; 0 to 600,000), the API listener's. After the signal
     its connections have that long to finish their request in flight; the ones still open then are
     dropped and counted, and serving returns. The operator listener is stopped right after (its task

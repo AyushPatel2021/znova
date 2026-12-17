@@ -595,9 +595,12 @@ impl Conn {
     /// Drops the guards held: everything queued before them was written.
     fn written(&self) {
         if self.holding.load(Ordering::Relaxed) && self.holding.swap(false, Ordering::Acquire) {
-            let held =
-                std::mem::take(&mut *self.held.lock().unwrap_or_else(PoisonError::into_inner));
-            drop(held);
+            // Drained in place, so the list keeps its room for the connection's next answers.
+            self.held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .drain(..)
+                .for_each(drop);
         }
     }
 }
