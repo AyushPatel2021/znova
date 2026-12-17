@@ -8,8 +8,8 @@
 
 use std::time::Duration;
 
-use super::{LEDGER_TABLE, stmt};
-use crate::db::{Bounded, Limits, Owned, execute, parse_config, run};
+use super::{LEDGER_TABLE, LockWait, stmt};
+use crate::db::{Bounded, Limits, Owned, execute, jitter, parse_config, run};
 use crate::ddl::{
     self, ColumnType, CreateControlTable, DdlOp, DefaultExpr, FrameworkMigration, PartialIndex,
     PrimaryKey, TableColumn,
@@ -34,6 +34,10 @@ const TRY_LOCK: &str = "SELECT pg_try_advisory_lock($1::int8)";
 /// The first and the longest pause between two tries of [`TRY_LOCK`].
 const LOCK_POLL_FIRST: Duration = Duration::from_millis(50);
 const LOCK_POLL_MAX: Duration = Duration::from_secs(1);
+/// A waiting run logs once after this, then once per [`LOCK_LOG_EVERY`], so an operator sees why
+/// a start is slow.
+const LOCK_LOG_AFTER: Duration = Duration::from_secs(5);
+const LOCK_LOG_EVERY: Duration = Duration::from_secs(60);
 const UNLOCK: &str = "SELECT pg_advisory_unlock($1::int8)";
 /// Waiting for the advisory lock is never cut short, whatever the role or database default is.
 const NO_LOCK_TIMEOUT: &str = "SET lock_timeout = 0";
@@ -98,6 +102,7 @@ enum Step {
 pub struct Migrator {
     client: Owned,
     lock_timeout_ms: u32,
+    lock_wait: LockWait,
 }
 
 impl Migrator {
@@ -117,27 +122,57 @@ impl Migrator {
         Ok(Self {
             client,
             lock_timeout_ms,
+            lock_wait: LockWait::DEFAULT,
         })
     }
 
-    /// Waits for [`MIGRATION_LOCK`] as long as another runner holds it, then sets the DDL
-    /// `lock_timeout`. Held until [`Migrator::unlock`] or the connection ends.
+    /// The longest [`Migrator::lock`] waits for another runner ([`LockWait::DEFAULT`] until set).
+    #[must_use]
+    pub const fn with_lock_wait(mut self, wait: LockWait) -> Self {
+        self.lock_wait = wait;
+        self
+    }
+
+    /// Waits for [`MIGRATION_LOCK`] while another runner holds it, for at most the lock wait
+    /// ([`Migrator::with_lock_wait`]), then sets the DDL `lock_timeout`. Held until
+    /// [`Migrator::unlock`] or the connection ends. A wait longer than a few seconds is logged.
     ///
-    /// The wait polls with short `pg_try_advisory_lock` statements (50 ms, doubling up to 1 s) rather
-    /// than one blocking `pg_advisory_lock`: a waiting statement holds a snapshot, and the holder's
-    /// `CREATE INDEX CONCURRENTLY` waits for every older snapshot, so a blocking wait deadlocks.
+    /// The wait polls with short `pg_try_advisory_lock` statements (50 ms, doubling up to 1 s, each
+    /// pause jittered) rather than one blocking `pg_advisory_lock`: a waiting statement holds a
+    /// snapshot, and the holder's `CREATE INDEX CONCURRENTLY` waits for every older snapshot, so a
+    /// blocking wait deadlocks.
     ///
     /// # Errors
-    /// `ZN-S321`.
+    /// `ZN-S321`; `ZN-S395` when the lock was still held when the wait ran out.
     pub async fn lock(&self) -> Result<(), DbError> {
         self.client.batch_execute(NO_LOCK_TIMEOUT).await?;
+        let started = tokio::time::Instant::now();
+        let deadline = started + self.lock_wait.get();
         let mut wait = LOCK_POLL_FIRST;
+        let mut log_at = LOCK_LOG_AFTER;
         while self
             .flag(TRY_LOCK, vec![Value::Int(MIGRATION_LOCK)])
             .await?
             != Some(true)
         {
-            tokio::time::sleep(wait).await;
+            let now = tokio::time::Instant::now();
+            let waited = now.saturating_duration_since(started);
+            if now >= deadline {
+                return Err(DbError::MigrationLockBusy {
+                    waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                });
+            }
+            if waited >= log_at {
+                tracing::warn!(
+                    waited_s = waited.as_secs(),
+                    "waiting for the framework migration lock held by another process (ZN-S395 \
+                     after {} s)",
+                    self.lock_wait.get().as_secs()
+                );
+                log_at = waited + LOCK_LOG_EVERY;
+            }
+            let pause = (wait / 2 + jitter(wait / 2)).min(deadline - now);
+            tokio::time::sleep(pause).await;
             wait = wait.saturating_mul(2).min(LOCK_POLL_MAX);
         }
         Ok(self

@@ -25,7 +25,10 @@ use crate::error::DbError;
 use crate::ident::Ident;
 use crate::query::{Statement, TenantId, Value};
 
+pub mod lock_wait;
 pub mod migrator;
+
+pub use lock_wait::LockWait;
 
 pub use migrator::{
     DEV, FLAG_TABLE, MIGRATION_LOCK, Migrator, RELEASE_TABLE, Release, ReleasePhase, SYNC_PAGE,

@@ -6,6 +6,7 @@ mod common;
 use std::error::Error;
 
 use common::id;
+use zn_sql::DbError;
 use zn_sql::admin::Admin;
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{
@@ -194,5 +195,37 @@ async fn an_index_name_held_by_another_relation_is_refused() -> Result {
     assert!(m.apply_op(&index).await?, "built");
     assert!(!m.apply_op(&index).await?, "in place: skipped");
     m.unlock().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lock_held_by_another_session_is_refused_after_the_wait_and_taken_once_released() -> Result
+{
+    use std::time::{Duration, Instant};
+    use zn_sql::control::LockWait;
+    let t = TestDb::new("sql", "SELECT 1").await?;
+    let holder = Migrator::connect(t.owner_url(), 2000).await?;
+    holder.lock().await?;
+    let wait = LockWait::new(LockWait::MIN_MS)?;
+    let waiter = Migrator::connect(t.owner_url(), 2000)
+        .await?
+        .with_lock_wait(wait);
+    let started = Instant::now();
+    let refused = waiter.lock().await;
+    let took = started.elapsed();
+    let Err(error) = refused else {
+        return Err("a held lock was taken".into());
+    };
+    assert_eq!(error.code(), "ZN-S395", "{error}");
+    // Lower bound only: the wait is never cut short.
+    assert!(took >= Duration::from_millis(LockWait::MIN_MS), "{took:?}");
+    let DbError::MigrationLockBusy { waited_ms } = error else {
+        return Err(format!("unexpected {error}").into());
+    };
+    assert!(waited_ms >= LockWait::MIN_MS, "{waited_ms}");
+    // The holder lets go: the same waiter now takes it at once.
+    holder.unlock().await?;
+    waiter.lock().await?;
+    waiter.unlock().await?;
     Ok(())
 }

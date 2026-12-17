@@ -12,7 +12,7 @@ use std::fmt;
 
 use zn_sql::DbError;
 use zn_sql::IdentError;
-use zn_sql::control::{self, Migrator};
+use zn_sql::control::{self, LockWait, Migrator};
 use zn_sql::ddl::{AppRole, FrameworkMigration};
 
 /// `lock_timeout` of every DDL statement: the schema planner's (`zn_schema::LOCK_TIMEOUT_MS`), so both
@@ -91,7 +91,9 @@ pub fn pending<'a>(
 /// that blocks every request. The install executor's policy, so both runners retry alike.
 pub use zn_install::Retry;
 
-/// Applies the pending entries of `lists` on the owner connection at `url`; returns their ids.
+/// Applies the pending entries of `lists` on the owner connection at `url`; returns their ids. The
+/// migration lock another process holds is waited for at most [`LockWait::DEFAULT`]; the server and
+/// the CLI use [`run_waiting`] with the operator's setting.
 ///
 /// # Errors
 /// [`MigrateError`]; an entry that failed is named, and entries before it stay applied.
@@ -99,7 +101,19 @@ pub async fn run(
     url: &str,
     lists: &[Vec<FrameworkMigration>],
 ) -> Result<Vec<&'static str>, MigrateError> {
-    run_with(url, lists, LOCK_TIMEOUT_MS, Retry::DEFAULT).await
+    run_waiting(url, lists, LockWait::DEFAULT).await
+}
+
+/// [`run`] waiting for the migration lock at most `lock_wait` (`ZN_MIGRATION_LOCK_WAIT_MS`).
+///
+/// # Errors
+/// As [`run`]; a lock still held when the wait ran out is [`MigrateError::Ledger`] with `ZN-S395`.
+pub async fn run_waiting(
+    url: &str,
+    lists: &[Vec<FrameworkMigration>],
+    lock_wait: LockWait,
+) -> Result<Vec<&'static str>, MigrateError> {
+    run_with(url, lists, LOCK_TIMEOUT_MS, Retry::DEFAULT, lock_wait).await
 }
 
 /// [`run`] with its own lock timeout and retry policy.
@@ -111,10 +125,12 @@ pub async fn run_with(
     lists: &[Vec<FrameworkMigration>],
     lock_timeout_ms: u32,
     retry: Retry,
+    lock_wait: LockWait,
 ) -> Result<Vec<&'static str>, MigrateError> {
     let m = Migrator::connect(url, lock_timeout_ms)
         .await
-        .map_err(MigrateError::Ledger)?;
+        .map_err(MigrateError::Ledger)?
+        .with_lock_wait(lock_wait);
     m.lock().await.map_err(MigrateError::Ledger)?;
     let result = apply_locked(&m, lists, retry).await;
     // Ending the connection releases the lock as well; unlocking first lets a waiter go sooner.

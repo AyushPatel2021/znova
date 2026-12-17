@@ -44,7 +44,12 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
     let declared = Registry::load(&manifests, &Catalog::default())
         .map_err(zn_install::InstallError::Manifests)?;
     shape(&declared, request)?;
-    zn_server::migrate::run(&config.admin_database_url, &lists(&config)?).await?;
+    zn_server::migrate::run_waiting(
+        &config.admin_database_url,
+        &lists(&config)?,
+        config.install.lock_wait,
+    )
+    .await?;
     let open = Open::new(&config, modules).await?;
     release_matches(&open.state.target, &manifests)?;
     let (tenant, resumed) = match open.control.tenant_for_host(&request.host).await? {
