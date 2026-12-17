@@ -457,6 +457,33 @@ Order of work:
     `where` check as the planner does (`ZN-E335`, SDK-13, done); `base_of` gets both
     the reference index and `base_unique` on `(tenant_id, base_of)` (zn-schema `field.rs`), so zn-schema should
     skip the reference index when a unique constraint leads with that column.
+21. **P1 of the measured review of 2026-12-18** (System reviews below; the top items checked in the code by the
+    lead). In order:
+    - Holds are read only at start: `AppState::replace_holds` has no caller outside tests, so after
+      `zn tenant release`, or a hold made by a `zn migrate` run while servers serve (the normal path since #56),
+      a live server admits a held tenant or refuses a released one until restart (rule 19). Refresh them on a
+      bounded interval in one statement, or with the schema re-check.
+    - `Debug` of secrets: `Credential` (zn-auth, the password hash), `Leased` (zn-sql) and `Job`/`NewJob`
+      (zn-jobs, payloads) derive `Debug`; redacting impls like `Token`'s, a canary test, and a `check_repo` gate
+      on a derived `Debug` over a secret-named field.
+    - `ZN-M051` is still a token scan: a `computes` object held in a variable, a destructured binding of a
+      server function and a bracket call pass (run on the scanner itself). An AST allowlist (SDK-5).
+    - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13): measured on
+      1,000,000 rows, a page of 7 at offset 300,000 reads 153 to 1,811 buffers in the nested form, growing with
+      the page's depth, and 4 as a row comparison.
+    - The tenant cache is never expired on a suspend or a removed host (bounded by `ZN_TENANT_CACHE_SECONDS`).
+    P2 (measured or checked in code): filter limits as settings (`ZN-H412` style, like `ZN_ORDER_TERMS`); three
+    reads without a limit that grow with data (`principal.rs` company list, `records/read.rs` exact scope,
+    `records/apply.rs`) and a renderer that requires a limit or a stated reason; the request-key meter read by
+    metrics and the gate matching it; rule 20 sandbox run and queue-wait time and job outcome counters and lag;
+    the readiness route's protection; the trusted-proxy setting; an audit table for password, session and
+    user or role writes; SDK-4 comments blanked in library text (measured: base `logic.js` 93,712 B, minus
+    25.6 % raw and 36 % gzip); `build.test.ts` split by feature (most of the TypeScript test time); CI tests in
+    parallel (285 s of the rust job runs test binaries one after another) and a freshness check on the
+    scheduled scan (it ran every one to two days); a per-compute source hash so a logic change recomputes only
+    what changed; job visits run side by side; shipped records and the write path's `existing` reads batched
+    (measured by each pull request's own budget); `tenant_activity` deleted (no caller); a field indexed and
+    unique gets one index; links in `data/` and `demo/` refused by install.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
@@ -1006,12 +1033,11 @@ date. Reports are kept in the private notes; this table is the public log.
 |---|---|---|---|
 | 2026-12-14 | read-only code review (nothing built or run) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI, docs and security | about 55 findings ranked P1 to P3; the P1 items are in Next above |
 | 2026-12-16 | measured (a scratch database of 50 tenants, one with 2 million rows, dropped after; runtime, jobs and server load; clippy and 1648 tests over the workspace; CI timings) | SQL and install at scale, runtime jobs and server, everything built and tested, re-check of the 2026-12-14 items (14 fixed, 3 in pull requests, the rest open) | 39 findings (34 measured, 5 new from the re-check); the P1 items are Next item 17 |
-
 | 2026-12-17 | read-only code review (nothing built or run) | six areas: SQL and engine, runtime and jobs, server and auth, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-14 and 2026-12-16 items | about 70 findings ranked P1 to P3; seven P1 (Next 19), CI ones fixed in the review's CI pull request |
+| 2026-12-18 | measured (scratch databases of 1,000,000 job and keyset rows and 100,000 tenants, dropped after; clippy and 1,914 tests over the workspace, all passing; CI timings over 30 runs; bundle sizes and test times) | six areas: SQL and engine, runtime and jobs, server and auth, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-17 items | closed: COMMIT counted once, stale status rows, the CI test step rebuild; P1 in Next item 21 (holds refreshed while serving, `Debug` of secrets, the `ZN-M051` scan, the row-comparison keyset, the tenant cache on suspend); about 20 P2 |
 
-Next review: due by 2026-12-31, or after 15 more merged pull requests, whichever comes first, before new builders
-start. Kind: measured (statement counts, the bench gate, a large scratch database, clippy and tests over
-everything; the scratch database dropped after); it also re-checks the open items of the three before it.
+Next review: due by 2027-01-01, or after 15 more merged pull requests, whichever comes first, before new builders
+start. Kind: read-only code review; it also re-checks the open items of the reviews before it.
 
 ## Routines
 
