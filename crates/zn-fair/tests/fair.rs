@@ -129,17 +129,23 @@ async fn a_key_at_its_cap_does_not_delay_another_key() {
     }
     // The flood holds its share and has nine callers waiting. Wait by time, not by a count of
     // yields: on a loaded runner the twelve spawned tasks may not all have queued after 10,000
-    // yields (CI saw eight waiters).
+    // yields (CI saw eight waiters). A holder counts itself in `flood_in` only after its acquire
+    // returns, so wait for that count too: three permits held can still read two holders (CI).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while tokio::time::Instant::now() < deadline {
         let s = fair.stats();
-        if s.in_use == 3 && s.waiters == 9 {
+        if s.in_use == 3 && s.waiters == 9 && flood_in.load(Ordering::SeqCst) == 3 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     let s = fair.stats();
     assert_eq!((s.in_use, s.waiters), (3, 9), "{s:?}");
+    assert_eq!(
+        flood_in.load(Ordering::SeqCst),
+        3,
+        "the flood took its share"
+    );
     // While the flood stays at its cap with callers queued before it, the other key runs 50 jobs,
     // each on the one permit left, with no wait at all.
     for _ in 0..50 {
