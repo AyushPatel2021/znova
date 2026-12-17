@@ -142,15 +142,21 @@ function memberNames(proto: object, fields: readonly string[]): string[] {
 
 test("the reserved names cover every member the record and draft prototypes define", () => {
   const reserved = [...SYSTEM_COLUMNS, ...RECORD_MEMBERS];
-  const shape = { title: { k: "string" } } as const;
+  // One field of each kind whose accessor differs: a value, a reference with fields of its own, a list of
+  // references and children.
+  const shape = { title: { k: "string" }, customer: { k: "ref", s: { name: { k: "string" } } }, tags: { k: "ref_many" }, lines: { k: "children" } } as const;
+  const names = Object.keys(shape);
   const Row = records.rowClass(shape);
-  const rowMembers = memberNames(Row.prototype as object, ["title"]);
-  const batch = { length: 1, cols: { id: BigInt64Array.from([1n]), title: ["T"] }, valid: {} } as unknown as Batch;
+  const rowMembers = memberNames(Row.prototype as object, names);
+  const nested = (cols: object): unknown => ({ length: 0, offsets: Uint32Array.from([0, 0]), cols: { id: new BigInt64Array(0), ...cols }, valid: {} });
+  const customer = { length: 1, cols: { id: BigInt64Array.from([5n]), name: ["C"] }, valid: {} };
+  const batch = { length: 1, cols: { id: BigInt64Array.from([1n]), title: ["T"], customer, tags: nested({}), lines: nested({}) }, valid: {} } as unknown as Batch;
   const params = { now: 0, today: "2024-01-31", user: "7", company: "3", companies: ["3"], tenant: "1", args: {} } as unknown as Params;
+  const fields = { title: { k: "string", w: true }, customer: { k: "ref", t: "crm:customer", w: true }, tags: { k: "ref_many", t: "crm:tag", w: true }, lines: { k: "children", t: "crm:line", inv: "lead", w: true } } as const;
   let draftProto: object | null = null;
-  records.action((o: unknown) => { draftProto = Object.getPrototypeOf(o) as object; }, false, "crm:lead", shape, { title: { k: "string", w: true } }, batch, params);
+  records.action((o: unknown) => { draftProto = Object.getPrototypeOf(o) as object; }, false, "crm:lead", shape, fields, batch, params);
   assert.notEqual(draftProto, null);
-  const draftMembers = memberNames(draftProto ?? {}, ["title"]);
+  const draftMembers = memberNames(draftProto ?? {}, names);
   assert.deepEqual(rowMembers, ["constructor", "id"]);
   assert.deepEqual(draftMembers, ["constructor", "id", "set"]);
   for (const name of [...rowMembers, ...draftMembers]) assert.ok(reserved.includes(name), `${name} is a member of records or drafts but field names may use it`);

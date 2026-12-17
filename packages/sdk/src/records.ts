@@ -530,6 +530,13 @@ interface CreatedHandle {
   readonly tmp: string;
 }
 
+/**
+ * Every object that stands for a record this run created, to its handle: the handle itself (`ctx.create`,
+ * `children.add`) and the row `children.add` puts in the list. Kept out of the objects' own keys, so a
+ * field named `model` or `tmp` reads as the field and a plain object with those keys is no handle.
+ */
+const createdOf = new WeakMapOf<object, CreatedHandle>();
+
 /** What one action call records. */
 class Recorder {
   readonly ops: WriteOp[] = [];
@@ -580,17 +587,20 @@ class Recorder {
     const tmp = `new${StringOf(this.labels)}`;
     mapSet(this.creates, tmp, this.ops.length);
     push(this.ops, { op: "create", model, tmp, values });
-    return freeze({ model, tmp });
+    const handle: CreatedHandle = freeze({ model, tmp });
+    weakSet(createdOf, handle, handle);
+    return handle;
   }
 
   remove(model: string, target: { readonly id: bigint } | CreatedHandle): void {
-    if (isCreated(target)) {
-      const at = mapGet(this.creates, target.tmp);
-      if (at === undefined) throw fail(CODE_WRITE, `the created record ${target.tmp} is not part of this run`);
-      push(this.ops, { op: "delete", model: target.model, id: { tmp: target.tmp } });
+    const handle = createdHandle(target);
+    if (handle !== undefined) {
+      const at = mapGet(this.creates, handle.tmp);
+      if (at === undefined) throw fail(CODE_WRITE, `the created record ${handle.tmp} is not part of this run`);
+      push(this.ops, { op: "delete", model: handle.model, id: { tmp: handle.tmp } });
       return;
     }
-    push(this.ops, { op: "delete", model, id: StringOf(target.id) });
+    push(this.ops, { op: "delete", model, id: StringOf((target as { readonly id: bigint }).id) });
   }
 
   /** `ctx.after.mail(id, record, options)`: a `send_mail` op, checked as the server checks it (ZN-M108). */
@@ -603,10 +613,10 @@ class Recorder {
     let target: unknown;
     if (typeof record === "bigint") target = encode(record, undefined, "record");
     else if (typeof record === "object" && record !== null) {
-      if (hasOwn(record, "tmp") && hasOwn(record, "model")) {
-        const tmp = (record as CreatedHandle).tmp;
-        if (!mapHas(this.creates, tmp)) return bad(`the created record ${tmp} is not part of this run`);
-        target = { tmp };
+      const handle = createdHandle(record);
+      if (handle !== undefined) {
+        if (!mapHas(this.creates, handle.tmp)) return bad(`the created record ${handle.tmp} is not part of this run`);
+        target = { tmp: handle.tmp };
       } else if ("id" in record && typeof (record as { id: unknown }).id === "bigint") target = encode((record as { id: bigint }).id, undefined, "record");
     }
     if (target === undefined) return bad("the record is a record of the batch, one this run created, or an id (bigint)");
@@ -707,8 +717,8 @@ function encode(v: unknown, col: Col | undefined, name: string): unknown {
     return out;
   }
   if (typeof v === "object") {
-    // Own properties: a handle of a model with fields named tmp or model has getters for them.
-    if (hasOwn(v, "tmp") && hasOwn(v, "model")) return { tmp: (v as CreatedHandle).tmp };
+    const handle = createdHandle(v);
+    if (handle !== undefined) return { tmp: handle.tmp };
     if ("id" in v) return encode((v as { id: unknown }).id, undefined, name);
     throw fail(CODE_WRITE, `${name} was given an object; give a value, a record or an id`);
   }
@@ -824,7 +834,8 @@ interface ChildChanges {
 
 /**
  * A draft's `children` list: the loaded rows less those `remove` took, then those `add` gave (each the
- * created handle with the values it was given). Each read is a fresh frozen list.
+ * values it was given, standing for the created record through `createdOf`; `add` returns the handle).
+ * Each read is a fresh frozen list.
  */
 function childList(parent: DraftBase, name: string, col: Col, rows: readonly unknown[]): readonly unknown[] {
   const key = `\u0000${name}`;
@@ -848,9 +859,10 @@ function childList(parent: DraftBase, name: string, col: Col, rows: readonly unk
       rec.allow(name);
       put(given, inverse, encode(recordId(parent), undefined, inverse));
       const created = rec.create(target, given);
-      const row = freeze({ ...(input as object), ...created });
+      const row = freeze({ ...(input as object) });
+      weakSet(createdOf, row, created);
       push(changes.added, row);
-      return row;
+      return created;
     },
   });
   defineProperty(list, "remove", {
@@ -858,12 +870,13 @@ function childList(parent: DraftBase, name: string, col: Col, rows: readonly unk
     value(row: { readonly id: bigint } | CreatedHandle) {
       rec.allow(name);
       rec.remove(target, row);
-      if (isCreated(row)) {
+      const handle = createdHandle(row);
+      if (handle !== undefined) {
         let at = -1;
-        for (let i = 0; i < changes.added.length && at < 0; i += 1) if ((changes.added[i] as CreatedHandle).tmp === row.tmp) at = i;
+        for (let i = 0; i < changes.added.length && at < 0; i += 1) if (createdHandle(changes.added[i]) === handle) at = i;
         if (at >= 0) splice(changes.added, at, 1);
       } else {
-        setAdd(changes.removed, row.id);
+        setAdd(changes.removed, (row as { readonly id: bigint }).id);
       }
     },
   });
@@ -1025,12 +1038,9 @@ function unloaded(list: readonly unknown[], name: string): readonly unknown[] {
   return new ProxyOf(list, handler);
 }
 
-/**
- * Whether `v` is a record this run created: an own `tmp` (a handle of a model with a field named `tmp`
- * has a getter for it on its prototype, which `in` would also see).
- */
-function isCreated(v: { readonly id: bigint } | CreatedHandle): v is CreatedHandle {
-  return hasOwn(v, "tmp");
+/** The handle of a record this run created that `v` stands for (`createdOf`), if it is one. */
+function createdHandle(v: unknown): CreatedHandle | undefined {
+  return typeof v === "object" && v !== null ? weakGet(createdOf, v) : undefined;
 }
 
 // ── Formulas compiled once ──

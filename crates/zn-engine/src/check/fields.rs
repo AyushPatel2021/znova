@@ -356,3 +356,33 @@ impl Local<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::RECORD_MEMBERS;
+    use crate::physical::SYSTEM_COLUMNS;
+
+    /// The SDK's model definitions, which refuse the same names at authoring.
+    const SDK_MODEL: &str = include_str!("../../../../packages/sdk/src/model.ts");
+
+    /// The quoted names of the SDK's `export const <name>: readonly string[] = [...]`.
+    fn sdk_list(name: &str) -> Vec<String> {
+        let head = format!("export const {name}: readonly string[] = [");
+        let mut lines = SDK_MODEL.lines().filter(|l| l.starts_with(&head));
+        let line = lines
+            .next()
+            .unwrap_or_else(|| panic!("model.ts declares {name} on one line"));
+        assert!(lines.next().is_none(), "model.ts declares {name} once");
+        let body = line[head.len()..].split(']').next().unwrap_or_default();
+        body.split(',')
+            .map(|s| s.trim().trim_matches('"').to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn reserved_names_match_the_sdk() {
+        assert_eq!(sdk_list("RECORD_MEMBERS"), RECORD_MEMBERS);
+        assert_eq!(sdk_list("SYSTEM_COLUMNS"), SYSTEM_COLUMNS);
+    }
+}
