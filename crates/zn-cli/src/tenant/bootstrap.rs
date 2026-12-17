@@ -45,7 +45,7 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
         .map_err(zn_install::InstallError::Manifests)?;
     shape(&declared, request)?;
     zn_server::migrate::run_waiting(
-        &config.admin_database_url,
+        crate::database::owner(&config, "tenant create")?,
         &lists(&config)?,
         config.install.lock_wait,
     )
@@ -229,7 +229,7 @@ impl Open {
         let db = pool(config).await?;
         zn_server::startup::check_pool(&db, &config.app_role).await?;
         let executor = Executor::new(
-            config.admin_database_url.clone(),
+            crate::database::owner(config, "tenant create")?,
             config.app_role.clone(),
             db.clone(),
         );

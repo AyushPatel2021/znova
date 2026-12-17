@@ -55,6 +55,14 @@ fn module_path(disabled: &[&str]) -> Result<ModulePath> {
     Ok(ModulePath(root))
 }
 
+/// The owner URL of `config`, which a start with `ZN_MIGRATE_ON_START=on` takes out of it.
+fn owner(config: &Config) -> Result<zn_server::config::OwnerUrl> {
+    Ok(config
+        .admin_database_url
+        .clone()
+        .ok_or("ZN_ADMIN_DATABASE_URL is set in these tests")?)
+}
+
 fn config(db: &TestDb, path: &std::path::Path) -> Result<Config> {
     let vars: HashMap<&str, String> = [
         ("ZN_DATABASE_URL", db.app_url().to_owned()),
@@ -84,10 +92,11 @@ fn startup_installs_the_module_path_for_every_tenant() -> Result {
             // The executor writes each tenant's schedule states into the queue's tables.
             zn_jobs::framework_migrations(&config.app_role)?,
         ];
-        zn_server::migrate::run(&config.admin_database_url, &lists).await?;
+        zn_server::migrate::run(db.owner_url(), &lists).await?;
         let control = Control::connect(&config.control_database_url).await?;
         let acme = control.create_tenant("Acme").await?;
-        let first = zn_server::startup::install(&config, &control, db.db()).await?;
+        let first =
+            zn_server::startup::install(&config, &owner(&config)?, &control, db.db()).await?;
         assert!(first.registry.model("demo:item").is_some());
         assert!(first.release.is_some());
         assert_eq!(first.bundles.get("demo").map(String::as_str), Some(BUNDLE));
@@ -96,14 +105,15 @@ fn startup_installs_the_module_path_for_every_tenant() -> Result {
         tx.rollback().await?;
         assert_eq!(installed.keys().collect::<Vec<_>>(), ["demo"]);
         // Started again with nothing changed, it plans nothing.
-        let again = zn_server::startup::install(&config, &control, db.db()).await?;
+        let again =
+            zn_server::startup::install(&config, &owner(&config)?, &control, db.db()).await?;
         assert_eq!(again.release, None);
         assert_eq!(again.registry.models().len(), first.registry.models().len());
 
         let unbuilt = path.0.join("other");
         std::fs::create_dir_all(&unbuilt)?;
         std::fs::write(unbuilt.join("module.ts"), "")?;
-        let refused = zn_server::startup::install(&config, &control, db.db())
+        let refused = zn_server::startup::install(&config, &owner(&config)?, &control, db.db())
             .await
             .err();
         assert!(
@@ -149,9 +159,9 @@ fn startup_refuses_a_dev_build_on_a_database_not_flagged_dev() -> Result {
             // The executor writes each tenant's schedule states into the queue's tables.
             zn_jobs::framework_migrations(&config.app_role)?,
         ];
-        zn_server::migrate::run(&config.admin_database_url, &lists).await?;
+        zn_server::migrate::run(db.owner_url(), &lists).await?;
         let control = Control::connect(&config.control_database_url).await?;
-        let refused = zn_server::startup::install(&config, &control, db.db())
+        let refused = zn_server::startup::install(&config, &owner(&config)?, &control, db.db())
             .await
             .err();
         assert!(
@@ -161,7 +171,8 @@ fn startup_refuses_a_dev_build_on_a_database_not_flagged_dev() -> Result {
         let executor =
             zn_install::Executor::new(db.owner_url(), config.app_role.clone(), db.db().clone());
         executor.mark_dev().await?;
-        let installed = zn_server::startup::install(&config, &control, db.db()).await?;
+        let installed =
+            zn_server::startup::install(&config, &owner(&config)?, &control, db.db()).await?;
         assert!(installed.registry.has_disabled());
         Ok(())
     })?
@@ -285,13 +296,14 @@ fn a_tenant_whose_shipped_data_fails_is_held_while_the_others_serve() -> Result 
             // The executor writes each tenant's schedule states into the queue's tables.
             zn_jobs::framework_migrations(&config.app_role)?,
         ];
-        zn_server::migrate::run(&config.admin_database_url, &lists).await?;
+        zn_server::migrate::run(db.owner_url(), &lists).await?;
         let control = Control::connect(&config.control_database_url).await?;
         let acme = control.create_tenant("Acme").await?;
         let beta = control.create_tenant("Beta").await?;
         control.add_host(common::ACME, acme).await?;
         control.add_host(common::BETA, beta).await?;
-        let first = zn_server::startup::install(&config, &control, db.db()).await?;
+        let first =
+            zn_server::startup::install(&config, &owner(&config)?, &control, db.db()).await?;
         assert!(first.holds.is_empty());
         // Both tenants make a unit by hand; the next release ships one with the same unique code.
         let acme_kg = unit_by_hand(&db, &first.registry, acme, "KG").await?;
@@ -301,7 +313,7 @@ fn a_tenant_whose_shipped_data_fails_is_held_while_the_others_serve() -> Result 
         let units = serde_json::json!({"format": 1, "model": "demo:unit",
             "records": [{"key": "kg", "values": {"code": "KG"}}]});
         std::fs::write(data.join("unit.json"), units.to_string())?;
-        let refused = zn_server::startup::install(&config, &control, db.db())
+        let refused = zn_server::startup::install(&config, &owner(&config)?, &control, db.db())
             .await
             .err()
             .map(|e| e.to_string());
@@ -313,7 +325,8 @@ fn a_tenant_whose_shipped_data_fails_is_held_while_the_others_serve() -> Result 
         );
         // Beta removes its own: only Acme stays held, and Beta gets the shipped unit.
         delete_unit(&db, &first.registry, beta, beta_kg).await?;
-        let installed = zn_server::startup::install(&config, &control, db.db()).await?;
+        let installed =
+            zn_server::startup::install(&config, &owner(&config)?, &control, db.db()).await?;
         assert_eq!(installed.holds.len(), 1);
         assert_eq!(
             installed.holds.get(acme).map(|h| h.code.as_str()),
@@ -359,7 +372,8 @@ fn a_tenant_whose_shipped_data_fails_is_held_while_the_others_serve() -> Result 
         );
         // Acme removes its own too: the next start releases it and it serves.
         delete_unit(&db, &first.registry, acme, acme_kg).await?;
-        let fixed = zn_server::startup::install(&config, &control, db.db()).await?;
+        let fixed =
+            zn_server::startup::install(&config, &owner(&config)?, &control, db.db()).await?;
         assert!(fixed.holds.is_empty());
         let kg = zn_install::shipped::record_id(db.db(), &fixed.registry, acme, "demo:unit", "kg")
             .await?
@@ -387,10 +401,11 @@ fn readiness_fails_while_every_tenant_is_held() -> Result {
             // The executor writes each tenant's schedule states into the queue's tables.
             zn_jobs::framework_migrations(&config.app_role)?,
         ];
-        zn_server::migrate::run(&config.admin_database_url, &lists).await?;
+        zn_server::migrate::run(db.owner_url(), &lists).await?;
         let control = Control::connect(&config.control_database_url).await?;
         let acme = control.create_tenant("Acme").await?;
-        let installed = zn_server::startup::install(&config, &control, db.db()).await?;
+        let installed =
+            zn_server::startup::install(&config, &owner(&config)?, &control, db.db()).await?;
         let state = zn_server::state::AppState::new(
             db.db().clone(),
             control,

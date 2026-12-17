@@ -748,6 +748,8 @@ fn the_start_applies_the_listener_settings() -> Result {
         let vars: HashMap<&str, String> = [
             ("ZN_DATABASE_URL", db.app_url().to_owned()),
             ("ZN_ADMIN_DATABASE_URL", db.owner_url().to_owned()),
+            // This start migrates as the owner (the test harness says so; the default is off).
+            ("ZN_MIGRATE_ON_START", "on".to_owned()),
             ("ZN_CONTROL_DATABASE_URL", control_url(&db)?),
             ("ZN_MODULE_PATH", modules.0.display().to_string()),
             ("ZN_APP_ROLE", app_role()?.ident().as_str().to_owned()),
@@ -776,8 +778,10 @@ fn the_start_applies_the_listener_settings() -> Result {
         let client = async {
             // Wait for the operator listener (bound after the API one): bounded attempts.
             let mut up = false;
+            // A fresh client per attempt: refused connects while the start migrates would open
+            // one client's circuit breaker for its cooldown (zn-egress), longer than this wait.
             for _ in 0..600 {
-                if connect(&egress, operator).await.is_ok() {
+                if connect(&zn_egress::Egress::new()?, operator).await.is_ok() {
                     up = true;
                     break;
                 }

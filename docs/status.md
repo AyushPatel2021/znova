@@ -414,8 +414,22 @@ Order of work:
       direction without nulls (9 buffers against 830 for a page of 7 on 200,000 rows).
     - Action ops one record at a time (MR-4; item 17's second bullet): waits for the owner (Waiting on the owner).
     - The serving process holds the database owner's URL (`ZN_ADMIN_DATABASE_URL`) for its whole life, so a
-      sandbox escape would reach owner rights (FORCE RLS off). Fix: the server stops needing it (decisions 5,
-      "migrate-out"); until then the URL comes from a file setting and leaves `Config` after startup.
+      sandbox escape would reach owner rights (FORCE RLS off). Fixed (merged #56; decisions 5 "Migrations run outside server startup"): by default (`ZN_MIGRATE_ON_START=off`) the
+      server needs no owner URL and never migrates; it reads the installed schema version in one statement on
+      the control role (framework migration `server-0002-control-reads` grants the reads) and serves a schema
+      it can run against, else listens not ready (`503 ZN-H495`) and checks again with backoff
+      (`ZN_SCHEMA_CHECK_MAX_MS`) until `zn migrate` ran, and while a run holds the migration lock (the same
+      statement reads `pg_locks`); an owner URL with `off` refuses the start (`ZN-H503`).
+      `ZN_MIGRATE_ON_START=on` (development) migrates at start, refused beside another instance (`ZN-H496`,
+      connections named `znova-server`, the lock kept until its own connections are open), and drops the
+      URL and every owner connection before serving. `zn migrate`, `zn plan`, `zn tenant create|release`
+      need the owner URL (`ZN-C720`). The first `zn migrate` after it moves every tenant's data half once
+      (zn-install's `lib.rs` is in the sync key).
+    - Follow-up of #56: `zn_install::fit` serves an older binary against any newer installed versions, wider
+      than N-1 (it copies the executor's rule, `apply.rs` `serves_as_is`); bound both to N-1 together.
+    - Follow-up of #56: a start reads holds one tenant transaction per tenant without a finished run (few after
+      a finished run, every tenant after a crashed one); one statement needs a cross-tenant listing of held
+      tenant ids (decisions 7.1, a reviewed addition, its own design pull request).
     - The status rows of merged work said "pull request open": brought up to date in the review's docs pull
       request; every merge updates its row from now on.
     - CI cancelled runs on `main` when a newer merge came: fixed in the CI pull request of the review (with the

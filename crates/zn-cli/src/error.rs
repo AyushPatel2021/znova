@@ -54,6 +54,10 @@ pub enum CliError {
     /// `ZN-C711`: a text `zn` writes into an audit record (the operator `$USER`, a release reason)
     /// holds a control or invisible character.
     Control(String),
+    /// `ZN-C720`: a command that changes the schema or a tenant's install state (`zn migrate`, `zn
+    /// plan`, `zn tenant create`, `zn tenant release`) runs without `ZN_ADMIN_DATABASE_URL`, the
+    /// database owner; the server no longer needs it, these do (docs/decisions.md section 5).
+    Owner(String),
 }
 
 impl CliError {
@@ -72,13 +76,14 @@ impl CliError {
             Self::Tests(_) => "ZN-C709",
             Self::Io(_) => "ZN-C710",
             Self::Config(_) => "ZN-H430",
-            Self::Migrate(_) => "ZN-H431",
+            Self::Migrate(e) => e.code(),
             Self::Install(e) => e.code(),
             Self::Db(e) => e.code(),
             Self::Start(e) => start_code(e),
             Self::Auth(e) => e.code(),
             Self::Refused(e) => e.code(),
             Self::Control(_) => "ZN-C711",
+            Self::Owner(_) => "ZN-C720",
         }
     }
 
@@ -99,7 +104,7 @@ impl CliError {
 fn start_code(e: &StartError) -> &'static str {
     match e {
         StartError::Config(_) => "ZN-H430",
-        StartError::Migrate(_) => "ZN-H431",
+        StartError::Migrate(e) => e.code(),
         StartError::Manifests(_) => "ZN-H432",
         StartError::Serve(_) => "ZN-H433",
         StartError::Exposed(_) => "ZN-H434",
@@ -128,7 +133,8 @@ impl fmt::Display for CliError {
             | Self::Bootstrap(m)
             | Self::Tests(m)
             | Self::Io(m)
-            | Self::Control(m) => write!(f, "{}: {m}", self.code()),
+            | Self::Control(m)
+            | Self::Owner(m) => write!(f, "{}: {m}", self.code()),
             // These carry their own code in their text.
             Self::Config(e) => e.fmt(f),
             Self::Migrate(e) => e.fmt(f),
@@ -209,6 +215,7 @@ mod tests {
             (CliError::Tests("x".into()), "ZN-C709", 1),
             (CliError::Io("x".into()), "ZN-C710", 1),
             (CliError::Control("x".into()), "ZN-C711", 1),
+            (CliError::Owner("x".into()), "ZN-C720", 1),
         ];
         for (e, code, status) in cases {
             assert_eq!((e.code(), e.status()), (code, status));

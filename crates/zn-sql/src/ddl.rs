@@ -260,6 +260,13 @@ pub enum DdlOp {
         table: Ident,
         app_role: AppRole,
     },
+    /// `GRANT SELECT ON table TO role`: a control table (no row-level security) another framework
+    /// role reads, such as the schema version the server's start reads as the control role
+    /// (docs/decisions.md section 5 "Migrations run outside server startup"). Idempotent.
+    GrantRead {
+        table: Ident,
+        role: AppRole,
+    },
 }
 
 impl DdlOp {
@@ -307,7 +314,8 @@ impl DdlOp {
             | Self::ValidateConstraint { .. }
             | Self::Comment { .. }
             | Self::CreatePartialIndex(_)
-            | Self::AppendOnly { .. } => Lock::ShareUpdateExclusive,
+            | Self::AppendOnly { .. }
+            | Self::GrantRead { .. } => Lock::ShareUpdateExclusive,
             // A definer's policies lock each table it reads; an invoker creates only itself.
             Self::Function(f) if f.is_definer() => Lock::AccessExclusive,
             Self::Function(_) => Lock::NewObject,

@@ -9,6 +9,7 @@ use std::time::Duration;
 use zn_auth::AuthConfig;
 use zn_engine::compile::INLINE_COMPANIES;
 use zn_runtime::PoolConfig;
+use zn_sql::control::SERVER_APPLICATION;
 use zn_sql::ddl::AppRole;
 use zn_sql::query::MAX_ANSWER_CELLS;
 use zn_sql::render::MAX_LIMIT;
@@ -44,8 +45,12 @@ pub struct Config {
     pub listen: SocketAddr,
     /// `ZN_DATABASE_URL`: the application role (no superuser, no `BYPASSRLS`) that serves requests.
     pub database_url: String,
-    /// `ZN_ADMIN_DATABASE_URL`: the owner, for framework migrations and module installs (DDL) only.
-    pub admin_database_url: String,
+    /// `ZN_ADMIN_DATABASE_URL`: the owner, for framework migrations and module installs (DDL) only:
+    /// `zn migrate` and the other `zn` database commands, and a start with `ZN_MIGRATE_ON_START=on`,
+    /// which takes it out ([`Config::split_owner`]) and drops it before serving. Optional otherwise:
+    /// a server that does not migrate never uses it (docs/decisions.md section 5 "Migrations run
+    /// outside server startup").
+    pub admin_database_url: Option<OwnerUrl>,
     /// `ZN_CONTROL_DATABASE_URL`: the control role, for host lookups, tenants and readiness.
     pub control_database_url: String,
     /// `ZN_CONTROL_ROLE`: the role the control tables are granted to, `zn_control` by default; never
@@ -208,6 +213,17 @@ pub struct Config {
     pub tenant_cache_warm: Duration,
     /// The listeners' connections and the request slots per tenant ([`Listeners`]).
     pub listeners: Listeners,
+    /// `ZN_MIGRATE_ON_START` (`off`; `on` or `off`, else `ZN-H498`): `on` runs the framework
+    /// migrations and the module install at start with the owner URL (required, `ZN-H500`), refused
+    /// when another instance is connected (`ZN-H496`), for a single-machine self-host; `off` reads
+    /// the installed schema version and serves only a schema this release can run against, waiting
+    /// not ready (`ZN-H495`) until `zn migrate` ran (docs/decisions.md section 5 "Migrations run
+    /// outside server startup").
+    pub migrate_on_start: bool,
+    /// `ZN_SCHEMA_CHECK_MAX_MS` (30,000, 1,000 to 600,000, else `ZN-H501`): the longest pause between
+    /// two checks of the installed schema while a start waits for `zn migrate` (1 s first, doubling,
+    /// jittered).
+    pub schema_check_max: Duration,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -264,7 +280,10 @@ impl fmt::Debug for Config {
         f.debug_struct("Config")
             .field("listen", &self.listen)
             .field("database_url", &"<set>")
-            .field("admin_database_url", &"<set>")
+            .field(
+                "admin_database_url",
+                &self.admin_database_url.as_ref().map(|_| "<set>"),
+            )
             .field("control_database_url", &"<set>")
             .field("app_role", &self.app_role)
             .field("control_role", &self.control_role)
@@ -308,6 +327,8 @@ impl fmt::Debug for Config {
             .field("host_bounds", &self.host_bounds)
             .field("tenant_cache_warm", &self.tenant_cache_warm)
             .field("listeners", &self.listeners)
+            .field("migrate_on_start", &self.migrate_on_start)
+            .field("schema_check_max", &self.schema_check_max)
             .finish()
     }
 }
@@ -423,7 +444,7 @@ impl Config {
             across_role,
             listen,
             database_url: required("ZN_DATABASE_URL")?,
-            admin_database_url: required("ZN_ADMIN_DATABASE_URL")?,
+            admin_database_url: owner_url(&get)?,
             control_database_url: required("ZN_CONTROL_DATABASE_URL")?,
             app_role,
             control_role,
@@ -454,6 +475,8 @@ impl Config {
             host_bounds: host_bounds(&get)?,
             tenant_cache_warm: tenant_cache_warm(&get)?,
             listeners: listeners(&get)?,
+            migrate_on_start: migrate_on_start(&get)?,
+            schema_check_max: schema_check_max(&get)?,
         })
     }
 
@@ -478,6 +501,7 @@ impl Config {
         db.lock_cap = self.lock_cap;
         db.answer_bytes = self.answers.bytes;
         db.answer_memory = self.answers.memory;
+        db.application_name = Some(SERVER_APPLICATION);
         db
     }
 
@@ -488,6 +512,7 @@ impl Config {
         db.lock_cap = self.lock_cap;
         db.answer_bytes = self.answers.bytes;
         db.answer_memory = self.answers.memory;
+        db.application_name = Some(SERVER_APPLICATION);
         db
     }
 
@@ -516,6 +541,15 @@ impl Config {
             writers_lock: self.write_lock,
             ..zn_install::Options::default()
         }
+    }
+
+    /// These settings without the owner URL, and the URL: a start takes it out first, so the
+    /// configuration it serves with never holds it (docs/decisions.md section 5 "Migrations run
+    /// outside server startup").
+    #[must_use]
+    pub fn split_owner(mut self) -> (Self, Option<OwnerUrl>) {
+        let owner = self.admin_database_url.take();
+        (self, owner)
     }
 }
 
@@ -1434,6 +1468,53 @@ fn terms(
     )
 }
 
+/// `ZN_MIGRATE_ON_START`: `off` (the default; empty counts as unset) or `on`, else `ZN-H498`.
+fn migrate_on_start(get: &impl Fn(&str) -> Option<String>) -> Result<bool, ConfigError> {
+    match get("ZN_MIGRATE_ON_START").as_deref().map(str::trim) {
+        None | Some("" | "off") => Ok(false),
+        Some("on") => Ok(true),
+        Some(_) => Err(err("ZN_MIGRATE_ON_START", "ZN-H498: expected on or off")),
+    }
+}
+
+/// `ZN_ADMIN_DATABASE_URL`: optional, required with `ZN_MIGRATE_ON_START=on` (`ZN-H500`).
+fn owner_url(get: &impl Fn(&str) -> Option<String>) -> Result<Option<OwnerUrl>, ConfigError> {
+    match get("ZN_ADMIN_DATABASE_URL").filter(|v| !v.trim().is_empty()) {
+        Some(url) => Ok(Some(OwnerUrl(url))),
+        None if migrate_on_start(get)? => Err(err(
+            "ZN_ADMIN_DATABASE_URL",
+            "ZN-H500: is required with ZN_MIGRATE_ON_START=on (the start migrates as the owner)",
+        )),
+        None => Ok(None),
+    }
+}
+
+/// `ZN_SCHEMA_CHECK_MAX_MS`: 1,000 to 600,000, 30,000 when unset, else `ZN-H501`.
+fn schema_check_max(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_SCHEMA_CHECK_MAX_MS", 30_000, 1_000, 600_000)
+        .map(Duration::from_millis)
+        .map_err(|e| err(e.var, format!("ZN-H501: {}", e.reason)))
+}
+
+/// The database owner's connection string (`ZN_ADMIN_DATABASE_URL`): never printed, by `Debug`
+/// either (it may hold a password; CLAUDE.md rule 11).
+#[derive(Clone, PartialEq, Eq)]
+pub struct OwnerUrl(String);
+
+impl OwnerUrl {
+    /// The connection string, for the one call that connects with it.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for OwnerUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OwnerUrl(<set>)")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1514,9 +1595,25 @@ mod tests {
             ]
         );
         // The pools: the request pool is the request defaults, and every pool passes its checks.
-        assert_eq!(c.request_pool(), DbConfig::requests(c.database_url.clone()));
+        // Named, so a start that migrates sees this instance (ZN-H496).
+        assert_eq!(
+            c.request_pool(),
+            DbConfig {
+                application_name: Some(SERVER_APPLICATION),
+                ..DbConfig::requests(c.database_url.clone())
+            }
+        );
         assert_eq!(c.request_pool().check_requests(c.request_timeout), Ok(()));
-        assert_eq!(c.job_pool(), DbConfig::jobs(c.database_url.clone(), 2));
+        assert_eq!(
+            c.job_pool(),
+            DbConfig {
+                application_name: Some(SERVER_APPLICATION),
+                ..DbConfig::jobs(c.database_url.clone(), 2)
+            }
+        );
+        assert_eq!(c.install_pool().application_name, None);
+        assert!(!c.migrate_on_start, "off by default");
+        assert_eq!(c.schema_check_max, Duration::from_secs(30));
         assert_eq!(c.install_pool().check(), Ok(()));
         assert_eq!(
             c.module_path,
@@ -2951,6 +3048,78 @@ mod tests {
             Ok(zn_install::Options::default()),
             "the defaults agree"
         );
+    }
+
+    #[test]
+    fn the_owner_url_is_optional_unless_the_start_migrates_and_never_shown() {
+        let canary = "host=h user=owner password=canary_9f3e dbname=owner_canary";
+        let mode = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| (c.migrate_on_start, c.admin_database_url.is_some()))
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(mode(&[("ZN_ADMIN_DATABASE_URL", "")]), Ok((false, false)));
+        assert_eq!(mode(&[("ZN_MIGRATE_ON_START", "off")]), Ok((false, true)));
+        assert_eq!(mode(&[("ZN_MIGRATE_ON_START", "")]), Ok((false, true)));
+        assert_eq!(mode(&[("ZN_MIGRATE_ON_START", " on ")]), Ok((true, true)));
+        for bad in ["yes", "ON", "1", "true"] {
+            assert_eq!(
+                mode(&[("ZN_MIGRATE_ON_START", bad)]),
+                Err("ZN-H430: ZN_MIGRATE_ON_START: ZN-H498: expected on or off".to_owned()),
+                "{bad:?}"
+            );
+        }
+        for url in ["", "  "] {
+            let got = mode(&[
+                ("ZN_MIGRATE_ON_START", "on"),
+                ("ZN_ADMIN_DATABASE_URL", url),
+            ]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_ADMIN_DATABASE_URL: ZN-H500")),
+                "{got:?}"
+            );
+        }
+        let c = with(&[
+            ("ZN_MIGRATE_ON_START", "on"),
+            ("ZN_ADMIN_DATABASE_URL", canary),
+        ]);
+        let Ok(c) = c else {
+            panic!("{c:?}");
+        };
+        for shown in [format!("{c:?}"), format!("{:?}", c.admin_database_url)] {
+            assert!(
+                !shown.contains("canary_9f3e") && !shown.contains("owner_canary"),
+                "{shown}"
+            );
+        }
+        let (served, owner) = c.split_owner();
+        assert_eq!(owner.as_ref().map(OwnerUrl::as_str), Some(canary));
+        assert_eq!(
+            served.admin_database_url, None,
+            "the served settings hold no owner"
+        );
+        assert!(format!("{served:?}").contains("admin_database_url: None"));
+    }
+
+    #[test]
+    fn the_schema_check_pause_is_read_and_bounded() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.schema_check_max.as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(30_000));
+        assert_eq!(ms(&[("ZN_SCHEMA_CHECK_MAX_MS", "1000")]), Ok(1000));
+        assert_eq!(ms(&[("ZN_SCHEMA_CHECK_MAX_MS", "600000")]), Ok(600_000));
+        for bad in ["999", "600001", "0", "x", "-1"] {
+            let got = ms(&[("ZN_SCHEMA_CHECK_MAX_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_SCHEMA_CHECK_MAX_MS: ZN-H501")),
+                "{bad:?}: {got:?}"
+            );
+        }
     }
 
     #[test]

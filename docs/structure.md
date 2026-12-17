@@ -497,8 +497,11 @@ zn test [dir] [--json]                          model, lib and logic tests in Qu
                                                 built bundle
 zn plan [--json]                                schema plan of ZN_MODULE_PATH, risk levels, SHA-256
 zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
-           [--all-tenants] [--compute-ms N]     framework migrations, then install or upgrade;
+           [--all-tenants] [--compute-ms N]     the production runner (a Job before the
            [--page-budget-ms N] [--lock-wait-ms N]
+                                                rollout): framework migrations, then install
+                                                or upgrade; needs ZN_ADMIN_DATABASE_URL
+                                                (ZN-C720, as plan and tenant create|release);
                                                 --page-rows: rows per recompute page, 1 to
                                                 10000 (ZN_INSTALL_PAGE_ROWS, 2000; ZN-M110);
                                                 --compute-ms: a page's compute deadline, 1 to
@@ -536,7 +539,14 @@ zn tenant release <host> --reason TEXT          release the tenant's install hol
                                                 empty or over 2000 characters, ZN-M134 a run
                                                 is under way (never waits) or zn migrate has
                                                 not applied install-0006-hold-release
-zn serve                                        the HTTP server (zn-server)
+zn serve                                        the HTTP server (zn-server); by default no
+                                                owner and no migrating: not ready, 503
+                                                ZN-H495, until zn migrate ran and while a
+                                                run holds the migration lock; an owner URL
+                                                refuses the start (ZN-H503);
+                                                ZN_MIGRATE_ON_START=on migrates first
+                                                (development; ZN-H496 beside another
+                                                instance, ZN-H500 without the owner URL)
 zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document for a role set from
                                                 ZN_MODULE_PATH, as the route serves it (decisions
                                                 7.1 "The OpenAPI document")
@@ -546,8 +556,11 @@ zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--rebuild] [--module-p
 ```
 
 `zn` is `crates/zn-cli` (help text in `src/help.rs`, `zn help` and `zn <command> --help`; errors
-`ZN-C701`-`ZN-C710`). Database commands read `ZN_DATABASE_URL`, `ZN_ADMIN_DATABASE_URL`,
-`ZN_CONTROL_DATABASE_URL` and `ZN_MODULE_PATH` like zn-server. `zn build` and `zn test` run the SDK
+`ZN-C701`-`ZN-C711`, `ZN-C720`). Database commands read `ZN_DATABASE_URL`,
+`ZN_CONTROL_DATABASE_URL` and `ZN_MODULE_PATH` like zn-server; `zn migrate`, `zn plan`, `zn tenant
+create` and `zn tenant release` also `ZN_ADMIN_DATABASE_URL` (`ZN-C720` without it), which `zn
+serve` takes only with `ZN_MIGRATE_ON_START=on` and refuses otherwise (`ZN-H503`). The framework migration lists are built once, in
+`zn_server::migrate::lists`. `zn build` and `zn test` run the SDK
 next to `zn` (above its binary, or in the repository it was built in; never one in the module folder)
 on the Node.js pinned in the `.nvmrc` above it (`ZN_NODE`, else `node` on PATH at that version, else
 `$NVM_DIR`'s, `~/.nvm` by default), passing it only `PATH`, `HOME`, `NVM_DIR`, `ZN_NODE`, `ZN_LOG`,
