@@ -172,7 +172,8 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
     operations are rate limited. Owner or admin database connections are used only by the planner, the
     install executor and `zn maintain` (partitions ahead, retention). Admin actions leave an audit record.
 20. **Measure what matters.** Statements per request, sandbox time, pool waits, lock waits and slow
-    queries are recorded as metrics per endpoint and tenant; latency budgets and benchmarks run in CI and
+    queries are recorded per endpoint as metrics and per tenant on the request lines (a tenant id is never a
+    metric label; decisions 8 "Per tenant without tenant labels"); latency budgets and benchmarks run in CI and
     fail on regression. A design without numbers is not done.
 21. **System design toolkit** (owner, 2026-11-28). Every design is checked against the concepts of
     docs/decisions.md section 12: the PR says which apply and how, and which do not and why. The
@@ -328,13 +329,23 @@ pnpm build:modules [--frozen]                    rebuild every module in modules
                                                  ($XDG_CACHE_HOME/znova/zn-build, else
                                                  ~/.cache/znova/zn-build; off, or an
                                                  absolute path; ZN-M122; CI: off);
-                                                 --rebuild ignores the cache
+                                                 --rebuild ignores the cache; ZN_NODE: the Node
+                                                 binary (else `node` on PATH when it is the
+                                                 .nvmrc version)
 cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL,
                                                  ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH,
                                                  ZN_ACROSS_ROLE zn_across (the NOLOGIN owner of
                                                  the cross-tenant functions; start refused,
                                                  ZN-H497, unless it is fit)
-                                                 (+ optional, zn_server::config::Config; database
+                                                 (+ optional, zn_server::config::Config; the
+                                                 process: ZN_LISTEN 127.0.0.1:8080, ZN_APP_ROLE
+                                                 zn_app, ZN_CONTROL_ROLE zn_control (three roles
+                                                 that must differ), ZN_LOG info (error, warn, info,
+                                                 debug, trace), ZN_REQUEST_TIMEOUT_MS 10000
+                                                 (100..600000; then ZN-H419), ZN_BODY_LIMIT_BYTES
+                                                 1048576 (1024..67108864; then ZN-H413),
+                                                 ZN_TENANT_CACHE_SECONDS 30 (0..3600, how long a
+                                                 resolved host is trusted); database
                                                  lanes, decisions 8 "Limits per lane":
                                                  ZN_DB_READERS 2, ZN_DB_WRITERS 4, ZN_DB_SCANNERS 4,
                                                  ZN_DB_WAIT_MS 1000, ZN_DB_PER_TENANT (lane - 1),
