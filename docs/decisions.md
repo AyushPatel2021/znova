@@ -3074,13 +3074,16 @@ only wake a worker sooner.
 
 - **Base units** (lead, 2026-12-17, SDK-12). A unit category has at most one base unit: `base:unit.base`
   (a bool, false by default) marks it, the stored compute `base_of` holds the unit's category when `base`
-  is true and nothing otherwise, and the unique constraint `base_unique` on `base_of` is a plain unique
-  index (`NULLS DISTINCT`, section 5), so any number of other units leave it empty and a second base
-  unit of one category is refused by the database, race-free, at the write that makes it (409 `ZN-H416`).
-  `base_factor` (a logic check; the planner does not render `where` checks yet, `ZN-M060`) holds a base
-  unit to the factor 1. Other units may also have the
-  factor 1 (an alias such as a piece beside the unit), which is why the flag is explicit and not "the
-  unit with factor 1". Rejected: a logic check over the category's units (loads every unit of the
+  is true and the factor is exactly 1, and nothing otherwise, and the unique constraint `base_unique` on
+  `base_of` is a plain unique index (`NULLS DISTINCT`, section 5), so any number of other units leave it
+  empty and a second base unit of one category is refused by the database, race-free, at the write that
+  makes it (409 `ZN-H416`). A unit marked base whose factor is not 1 is not the base unit: its category
+  has none until the factor is 1 again (review rev50). Chosen over a check that holds a marked unit to the
+  factor 1 (`base_factor`, removed): shipped data cannot condition on a tenant's own factor, so a tenant
+  that legitimately rebased a category (gram 1, kilogram 1000) would have been held at the upgrade with
+  hand SQL as its only fix; a category without a base unit still converts correctly (below). Other units
+  may also have the factor 1 (an alias such as a piece beside the unit), which is why the flag is explicit
+  and not "the unit with factor 1". Rejected: a logic check over the category's units (loads every unit of the
   category on each write and two concurrent writes could each pass), a `base` reference on the category
   (the category and unit data files would reference each other, a cycle the shipped data cannot load).
   "At least one base unit" is not checked at write time: a new category exists before its first unit,
@@ -3095,10 +3098,16 @@ only wake a worker sooner.
   overwritten), and the recompute of the new stored compute fills `base_of` for every unit, keyset paged
   (section 5). Logic constraints added by an upgrade check no existing row (section 2.2): a stored
   login not in the sign-in form stays as it is and still signs in (its credential holds the normalised
-  form); it is refused only when that user's login is written next. A tenant that had moved one of the
-  six shipped base units into another of their categories, or changed one's factor away from 1, is held
-  (`ZN-M090` from the index, `ZN-M089` from `base_factor`) like any shipped-data conflict, and released
-  once its data is fixed (section 5 "Shipped data").
+  form); it is refused only when that user's login is written next. A tenant that rebased a category
+  (kilogram's factor 1000, gram's 1) upgrades: its kilogram is marked base and `base_of` stays empty, so
+  that category has no base unit. A tenant that had moved one of the six shipped base units into another
+  category beside that category's base unit (metre into weight) is held with `ZN-M160`: the data step's
+  compute cascade gives both units `base_of` = weight and the database refuses the second (section 5
+  "Shipped data"); every other tenant moves. The fix is the tenant's data: move the unit back to its
+  category or give it a factor other than 1 (the operator, in that tenant's rows), and the next install
+  run moves the tenant and deletes the hold; `zn tenant release` is needed only when a new release must
+  pass first (`ZN-M091`). The test proves the hold, the other tenant moving, the run after the fix, and a
+  last run that skips both.
 - **A company is never its own ancestor** (lead, 2026-12-17, SDK-12): needs the framework, not built yet.
   The module surface cannot express it without a cap: a logic check sees only the paths its `uses`
   declares, a fixed depth, and a stored compute of the ancestor path would recompute one level per
@@ -3563,7 +3572,7 @@ only wake a worker sooner.
       run carries on with the next tenant. The held tenant keeps the pages committed before it and is
       never marked up to date, so a later run moves it again: with the same target it resumes at the
       row (after its data was fixed), with a fixed module (a new target) it recomputes from the start,
-      and the run that moves it releases the hold, as for `ZN-M089`/`ZN-M090`. The executor logs the
+      and the run that moves it releases the hold, as for `ZN-M089`/`ZN-M090`/`ZN-M160`. The executor logs the
       held tenant's pages up to the hold (pages, longest page and compute, lock retries, halvings,
       second tries) in its `tenant held` line (rule 20). "A hold holds back the contract" applies as
       for those holds: with a release still to contract, a new target waits for the held tenant
@@ -3810,13 +3819,18 @@ only wake a worker sooner.
   manifest and the module's logic constraints at build time, and `zn-install` (`zn_install::shipped`)
   runs the same checks again at install before anything is applied (`ZN-M088`), then loads per tenant
   (`ZN-M089` a broken logic constraint rolls the module's records back for that tenant, `ZN-M090` the
-  database refuses a record); moving the build-time check into `zn-build` or `zn check` is a
+  database refuses a record, `ZN-M160` the database refuses a value the load's compute cascade computed);
+  moving the build-time check into `zn-build` or `zn check` is a
   follow-up. Shipped keys are permanent: a record is never re-keyed (structure.md section 3), since a
   new key is a new record and the old one is retired, not renamed.
   - **A tenant's failed shipped data stops only that tenant** (lead, 2026-11-24; owner may override).
     A `ZN-M089`/`ZN-M090` for one tenant is recorded for that tenant in `zn_tenant_hold` with its code
-    and text, and the run carries on with the others (`Outcome::held`); every other error still stops
-    the run. A held tenant stays where it was: the module whose data failed rolled back, and its
+    and text, and the run carries on with the others (`Outcome::held`); so is a `ZN-M160` (review
+    rev50, SDK-12: the database refuses values computed for the tenant's rows, an integrity error,
+    class `23`, in the data step's compute cascade or in a recompute page, which names its first and
+    last id), since the tenant's own rows meet the release there just as with `ZN-M090` and a retry
+    never gets past it. Before, such a refusal was a plain `ZN-M080` and stopped the run for every
+    tenant. Every other error still stops the run. A held tenant stays where it was: the module whose data failed rolled back, and its
     later steps (recomputes, `zn_module` records) wait for the next run, which retries it and, once it
     gets through, deletes the hold. The server reads the holds at startup and refuses every API
     request of a held tenant with `503 ZN-H426` (inside the tenant layer, before auth) until an
@@ -4436,11 +4450,22 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   a unique index on `lower(login)` (needs an expression index in the planner, and a stored value unlike
   the signed-in one) and over rewriting the value on write (the SDK has no write hook, and a silent
   rewrite would answer a different value than was sent). A writer sending `Ann@Example.test` gets 422
-  `ZN-H422` with the form to use. Accepted: the sandbox's and Rust's Unicode case tables may differ on a
-  character newer than either; such a pair still cannot both sign in (`ZN-A517` above). Existing rows are
-  checked from their next write (section 2.2, logic constraints added by an upgrade). `zn tenant
-  create --admin` and `zn tenant token --admin` take the login through `normalize_login` first (an
-  invalid one answers `ZN-A510`), so an operator may type it in any case.
+  `ZN-H422` with the form to use. The check runs in the sandbox, whose Unicode tables (QuickJS, Unicode 17)
+  are older than Rust's (Unicode 18): 20 code points lower-case in Rust but not in the sandbox (U+A7DD,
+  U+A7E2, U+AB6C, U+AB6D and 16 in U+1DF40-U+1DF7E). So the check also refuses a code point unassigned
+  in the engine's tables (`\p{Cn}`, "a character this version does not know yet"), and the exact claim
+  is: over every Unicode scalar, a login the check passes is one `normalize_login` returns unchanged, and
+  a "write as" names exactly what `normalize_login` returns; anything else is refused. Proven by
+  `crates/zn-cli/tests/login_forms.rs`, which runs the built check in the sandbox over every scalar and
+  compares with `normalize_login`, and fails if one of the 20 passes (review rev50). When the engine's
+  tables catch up, those code points pass on their own. Existing rows are checked from their next write
+  (section 2.2, logic constraints added by an upgrade). `zn tenant create --admin` and `zn tenant token
+  --admin` take the login through `normalize_login` first (an invalid one answers `ZN-A510`), so an
+  operator may type it in any case. `zn tenant token` finds the user through the credential
+  (`zn_auth::Auth::user_of_login` on the normalised login; it holds the sign-in form, so any case finds
+  every user who can sign in) and, when there is none, by the stored login as typed or normalised (a user
+  stored before the sign-in form and without a password yet); a filter on the two forms alone would miss
+  a third spelling.
 - **Role records:** the install and upgrade executor keeps one role-model record per role an installed
   module declares, matched on the key, created when missing with the display field set to the role's
   label (unless the display is the key or there is none), never deleted (an undeclared key grants
@@ -4467,7 +4492,7 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   id, in the file's encoding, keeping a field's last value while a release leaves it out;
   `retired_at` set once the key left the files, the record stays; `loaded_at`), and
   `zn_tenant_hold (tenant_id)` (section 5 "Shipped data": present while the tenant is held; `code`
-  `ZN-M089` or `ZN-M090`, `message` the error's text, `held_at`). The tenant tables
+  `ZN-M089`, `ZN-M090`, `ZN-M130` or `ZN-M160`, `message` the error's text, `held_at`). The tenant tables
   have an `id` identity column for the query model, force row-level security and grant DML to the
   application role.
 - **The migration lock waits by polling** (2026-11-22): `pg_try_advisory_lock` every 50 ms, doubling up to

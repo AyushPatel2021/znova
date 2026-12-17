@@ -419,23 +419,19 @@ Order of work:
 20. **SDK-12: base module gaps** (lead, 2026-12-17; pull request #50, branch `fix/base-gaps`; base 0.2.0).
     Three of four closed in the module: logins stored in the sign-in form, so `login_unique` refuses a case
     variant at the write (decisions 7.1 "Logins in the sign-in form"); at most one base unit per unit category
-    (`base`, the computed `base_of` and its unique index, the factor 1 checked; decisions 4 "Base units"); a
+    (`base`, the computed `base_of`, set only at factor 1, and its unique index; decisions 4 "Base units"); a
     user reads their own record (rule `themselves`, decisions 7.1 "Users read themselves"). The fourth, a
     company never its own ancestor, needs a framework check form (decisions 4 "A company is never its own
     ancestor": a recursive check per write set); queued for a Rust builder with the contract change first.
-    `zn tenant create` and `zn tenant token` normalise `--admin` the same way. The upgrade from 0.1.0 with
-    data is proven by `crates/zn-install/tests/base_upgrade.rs` (decisions 4 "Base 0.1.0 to 0.2.0 on an
-    existing tenant"). Follow-up: `zn check` passes a `where` check the planner then refuses (`ZN-M060`);
-    it should report it at check time.
-    Review rev50 in progress (stopped at the usage limit): done in code and tested: the token's admin found
-    through the credential (MUST 1), unassigned code points refused and every scalar compared with sign-in
-    (SHOULD 2, `crates/zn-cli/tests/login_forms.rs`), the hold path tested, with a tenant whose computed
-    values the database refuses now held (`ZN-M160`, zn-install) instead of failing the run (SHOULD 3), no
-    hold for a rebased category: `base_of` counts a marked unit only at factor 1 and `base_factor` is gone
-    (SHOULD 4), the role scope exact (NIT 5). Still to do: decisions 4 and 7.1 text, decisions 5 for
-    `ZN-M160`, the PR body. Follow-up (NIT 6): `base_of` gets both the reference index and `base_unique`
-    on `(tenant_id, base_of)`; zn-schema should skip the reference index when a unique constraint leads
-    with that column.
+    `zn tenant create` and `zn tenant token` normalise `--admin` the same way; the token finds the user through
+    the credential first. The upgrade from 0.1.0 with data, a held tenant (`ZN-M160`, new: the database refusing
+    computed values now holds the tenant instead of stopping the run) and its release after the fix are proven
+    by `crates/zn-install/tests/base_upgrade.rs` (decisions 4 "Base 0.1.0 to 0.2.0 on an existing tenant",
+    section 5 "Shipped data"); the login check against sign-in over every scalar by
+    `crates/zn-cli/tests/login_forms.rs`. Review rev50's items are all in. Follow-ups: `zn check` passes a
+    `where` check the planner then refuses (`ZN-M060`) and should report it at check time; `base_of` gets both
+    the reference index and `base_unique` on `(tenant_id, base_of)` (zn-schema `field.rs`), so zn-schema should
+    skip the reference index when a unique constraint leads with that column.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
