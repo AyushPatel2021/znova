@@ -22,8 +22,9 @@ impl Compiler<'_> {
     /// Sort for a caller: `terms` (or the model's default order when empty) on the scope's model at
     /// [`super::ROOT_ALIAS`], each field readable by the scope's roles. Nulls sort last in both
     /// directions, and the order always ends in `id`: a field's later copies and every term after
-    /// `id` are checked and left out (they cannot change the order). A `ref` term of the default order is left out
-    /// for a caller who cannot read every record it points at; asked for explicitly, it is refused.
+    /// `id` are checked and left out (they cannot change the order). A `ref` term of the default
+    /// order is left out for a caller who cannot read every record it points at; asked for
+    /// explicitly, it is refused.
     ///
     /// # Errors
     /// Unknown, related, unsortable, unstored or unreadable fields, with pointers `/<index>/field`.
