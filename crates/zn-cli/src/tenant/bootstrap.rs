@@ -191,11 +191,13 @@ pub async fn token(env: &Env, request: &TokenRequest) -> Result<Created, CliErro
     // token).
     tracing::warn!(
         "password of user {user} ({}) of tenant {} reset by zn tenant token (user {}, host {})",
-        request.admin,
+        super::release::printable(&request.admin),
         tenant.0,
         // Escaped, so a control character in $USER cannot forge a line of the log (rule 19).
-        env.var("USER")
-            .map_or_else(|| "unknown".to_owned(), |u| u.escape_debug().to_string()),
+        env.var("USER").map_or_else(
+            || "unknown".to_owned(),
+            |u| super::release::printable(&u).into_owned()
+        ),
         hostname()
     );
     Ok(Created {

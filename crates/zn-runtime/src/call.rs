@@ -19,7 +19,7 @@ pub(crate) use json::json_cost;
 pub use json::violations_from_json;
 pub use limits::Limits;
 pub use write_set::{
-    Labels, MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, is_address, write_set_from_json,
+    Labels, MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, is_address, is_format, write_set_from_json,
 };
 
 /// One output column a compute declares.

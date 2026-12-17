@@ -79,7 +79,8 @@ pub fn write_released(
     writeln!(
         out,
         "it was held since {}: {}",
-        released.held_at, released.hold.message
+        released.held_at,
+        printable(&released.hold.message)
     )?;
     writeln!(
         out,
@@ -90,18 +91,45 @@ pub fn write_released(
     Ok(())
 }
 
-/// Refuses a control character (a newline, a carriage return, an escape, ...) in `text`, which goes
-/// into the audit record and the operator's output, so no line of either can be forged (rule 19). The
-/// text itself is never echoed, only the character's code point.
+/// Refuses a control or invisible character in `text`, which goes into the audit record and the
+/// operator's output, so no line of either can be forged, hidden or reordered (rule 19): a control
+/// character (a newline, a carriage return, an escape), the line and paragraph separators (U+2028,
+/// U+2029) and the format characters (`zn_runtime::is_format`: bidi controls, zero-width characters,
+/// the byte-order mark). The text itself is never echoed, only the character's code point.
 ///
 /// # Errors
 /// `ZN-C711`.
 pub(super) fn plain(what: &str, text: &str) -> Result<(), CliError> {
-    match text.chars().find(|c| c.is_control()) {
+    match text.chars().find(|c| hidden(*c)) {
         Some(c) => Err(CliError::Control(format!(
-            "the {what} holds the control character U+{:04X}; give it as plain text on one line",
+            "the {what} holds the control or invisible character U+{:04X}; give it as plain text on one line",
             u32::from(c)
         ))),
         None => Ok(()),
     }
+}
+
+/// A control or invisible character: a control character, the line and paragraph separators
+/// (U+2028, U+2029) or a format character (`zn_runtime::is_format`). Such a character can forge, hide or
+/// reorder a line of an audit record, a log or the terminal.
+fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || zn_runtime::is_format(c)
+}
+
+/// `text` with every control or invisible character (`hidden`) written as `\u{..}`, so text `zn`
+/// did not write itself (a hold's message, which can quote a module, `$USER` in a log line) stays
+/// on its one line and shows what it holds. Everything else, quotes included, is kept as is.
+pub(crate) fn printable(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(hidden) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if hidden(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
