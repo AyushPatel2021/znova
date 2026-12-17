@@ -59,7 +59,9 @@ use zn_sql::query::TenantId;
 pub use apply::{Retry, plan_sha256};
 pub use error::InstallError;
 pub use hold::{Hold, Release, Released, held};
-pub use pages::{ComputeDeadline, PageLock, PageRows};
+#[cfg(feature = "test-clock")]
+pub use pages::PageClock;
+pub use pages::{ComputeDeadline, PageBudget, PageLock, PageRows};
 pub use recompute::Paging;
 pub use release::State;
 pub use schema::framework_migrations;
@@ -112,6 +114,20 @@ pub struct Options {
     /// Which tenants the run moves ([`Tenants`]): the ones not already up to date, or every one
     /// (`zn migrate --all-tenants`).
     pub tenants: Tenants,
+    /// How long a recompute page may hold its rows, from its locking read to its commit, before
+    /// the next page is halved ([`PageBudget`]: `ZN_INSTALL_PAGE_BUDGET_MS`, `zn migrate
+    /// --page-budget-ms`; docs/decisions.md section 5 "Recompute pages").
+    pub page_budget: PageBudget,
+    /// The request writers' lock wait (`ZN_DB_LOCK_TIMEOUT_MS`, 2 s by default), which a recompute
+    /// page's statements stay under: each page of more than one row opens with a
+    /// `statement_timeout` of the page lock wait plus the page budget, at most this less 1 ms
+    /// (docs/decisions.md section 5 "Recompute pages", "Page budget").
+    pub writers_lock: std::time::Duration,
+    /// What times a page's hold against `page_budget` ([`PageClock::Wall`] by default): a test
+    /// switch, only in builds with the feature `test-clock`, which only this crate's own tests
+    /// enable.
+    #[cfg(feature = "test-clock")]
+    pub page_clock: PageClock,
 }
 
 impl Default for Options {
@@ -128,6 +144,10 @@ impl Default for Options {
             retry: Retry::DEFAULT,
             demo: false,
             tenants: Tenants::Stale,
+            page_budget: PageBudget::DEFAULT,
+            writers_lock: zn_sql::db::WRITE_LOCK,
+            #[cfg(feature = "test-clock")]
+            page_clock: PageClock::Wall,
         }
     }
 }
@@ -312,6 +332,13 @@ impl Executor {
                 compute,
                 write_rows: options.page_write_rows,
                 retry: options.retry,
+                page_budget: options.page_budget.get(),
+                page_statement: recompute::statement_ceiling(
+                    options.page_lock.get(),
+                    options.page_budget.get(),
+                    options.writers_lock,
+                ),
+                clock: recompute::Clock::of(options),
             };
             self.move_tenants(m, input.key, &context, todo, holds)
                 .await?
@@ -388,6 +415,9 @@ impl Executor {
                         lock_retries = p.lock_retries,
                         halvings = p.halvings,
                         second_tries = p.second_tries,
+                        overruns = p.overruns,
+                        growths = p.growths,
+                        cancels = p.cancels,
                         "tenant data steps done"
                     );
                     if hold::release(&self.db, tenant).await? {
@@ -407,6 +437,9 @@ impl Executor {
                         lock_retries = paging.lock_retries,
                         halvings = paging.halvings,
                         second_tries = paging.second_tries,
+                        overruns = paging.overruns,
+                        growths = paging.growths,
+                        cancels = paging.cancels,
                         "tenant held"
                     );
                     let h = hold::hold(&self.db, tenant, &e).await?;
@@ -571,16 +604,16 @@ async fn runtime(
 }
 
 /// The engine pool of the data steps: one thread, since they move one tenant at a time and make one
-/// compute call at a time (the server's pool has one per core), and runtimes for at most two
-/// tenants, the one being moved and the one before (the least recently used goes first), within a
-/// budget of exactly that. Its limits per call are the server's defaults; each compute call asks
+/// compute call at a time (the server's pool has one per core), and its kept runtimes within a
+/// budget of two runtimes at their limit (measured memory; the least recently used goes first), a
+/// tenant up to all of it, so the tenant being moved keeps its runtimes. Its limits per call are the server's defaults; each compute call asks
 /// for `compute` ([`ComputeDeadline`]), and an answer is awaited at least that long plus the
 /// engine's grace, so a long deadline is never cut short by the wait.
 fn install_pool(compute: std::time::Duration) -> PoolConfig {
     let one = PoolConfig::for_cores(1);
     PoolConfig {
-        max_per_thread: 2,
         memory_budget: 2 * one.limits.memory_bytes,
+        tenant_memory: 2 * one.limits.memory_bytes,
         call_deadline: one
             .call_deadline
             .max(compute.saturating_add(zn_runtime::ANSWER_GRACE)),
@@ -623,12 +656,12 @@ mod tests {
         let pool = install_pool(ComputeDeadline::DEFAULT.get());
         let one = PoolConfig::for_cores(1);
         assert_eq!(pool.threads, 1);
-        assert_eq!(pool.max_per_thread, 2);
         assert_eq!(pool.memory_budget, 2 * pool.limits.memory_bytes);
+        assert_eq!(pool.tenant_memory, pool.memory_budget);
         assert_eq!(pool.limits, one.limits, "the server's limits per call");
         assert!(
-            pool.threads * pool.max_per_thread * pool.limits.memory_bytes <= pool.memory_budget,
-            "the pool's own rule: every runtime fits in the budget"
+            pool.threads * pool.limits.memory_bytes <= pool.memory_budget,
+            "the pool's own rule: the running runtime fits in the budget"
         );
         assert_eq!(pool.call_deadline, one.call_deadline, "10 s covers 1 s");
         let longest = install_pool(std::time::Duration::from_millis(ComputeDeadline::MAX_MS));

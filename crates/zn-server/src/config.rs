@@ -145,7 +145,19 @@ pub struct Config {
     /// least 1, up to all of them),
     /// the hashes one tenant computes at once; `ZN_AUTH_TOUCH_PERCENT` (10, 1 to 50), the share of
     /// the idle window after which a session's `last_seen` is written again. `/auth/me` lists
-    /// `ZN_COMPANIES_INLINE` companies.
+    /// `ZN_COMPANIES_INLINE` companies. Unknown session tokens (docs/decisions.md 7.1 "Unknown
+    /// tokens"): `ZN_AUTH_UNKNOWN_TTL_MS` (3,000, 0 to 5,000; zero keeps none), how long a token
+    /// the database did not know is refused from memory; `ZN_AUTH_UNKNOWN_BYTES` (16 MiB, 64 KiB
+    /// to 1 GiB) and `ZN_AUTH_UNKNOWN_TENANT_ENTRIES` (16,384 or the whole budget if smaller, 1 to
+    /// what the budget holds), their budget in all and their count per tenant;
+    /// `ZN_AUTH_UNKNOWN_PER_MINUTE` (60, 1 to 60,000), the session lookups finding no session one
+    /// client network may send per minute (an IPv4 /24 and an IPv6 /48 16 times that, an IPv6 /56
+    /// 4 times), then `429 ZN-A533`; `ZN_AUTH_UNKNOWN_NETWORKS` (100,000, 4 to 1,000,000), the
+    /// networks with a bucket. Live session tokens skip that allowance: `ZN_AUTH_LIVE_TTL_MS`
+    /// (28,800,000, the idle timeout; 0 to 604,800,000, seven days; zero marks none), how long a
+    /// token a read found live skips it; `ZN_AUTH_LIVE_BYTES` (16 MiB, 64 KiB to 1 GiB) and
+    /// `ZN_AUTH_LIVE_TENANT_ENTRIES` (16,384 or what the budget holds if smaller), their budget
+    /// in all and their count per tenant.
     pub auth: AuthConfig,
     /// Module logic (`zn_runtime::PoolConfig`, defaults elsewhere): `ZN_LOGIC_QUEUE_PER_TENANT`
     /// (256, 1 to the thread queue of 1,024), the calls of one tenant waiting per engine thread
@@ -153,6 +165,13 @@ pub struct Config {
     /// call takes from submission to answer, queue included (then `ZN-L609`);
     /// `ZN_LOGIC_LOAD_BACKOFF_MS` (30,000, 1 to 3,600,000), the cap of the window a module's
     /// failed load is the answer for before a call tries it again (1 s, doubling per failure).
+    /// The kept runtimes (docs/decisions.md 2.1 "Runtime cache by memory"): `ZN_LOGIC_MEMORY`
+    /// (4 GiB, 64 MiB to 1 TiB), the bytes all kept runtimes may hold together as measured;
+    /// `ZN_LOGIC_THREADS` (one per core, 1 to 1,024 and at most what the budget holds at 64 MiB
+    /// a running runtime), the engine threads; `ZN_LOGIC_MEMORY_PER_TENANT` (an eighth of the
+    /// budget, at least 64 MiB; 64 MiB to the budget), one tenant's share, past which its own
+    /// least recently used runtimes go first; `ZN_LOGIC_IDLE_MS` (600,000, 1,000 to
+    /// 86,400,000), how long an unused runtime is kept.
     pub logic: PoolConfig,
     /// `Idempotency-Key` (docs/decisions.md 3 "Request keys"): `ZN_IDEMPOTENCY_TTL_S` (86,400, 60
     /// to 604,800: how long a key replays), `ZN_IDEMPOTENCY_KEY_MAX` (128, 16 to 255 bytes),
@@ -179,6 +198,8 @@ pub struct Config {
     /// the hosts of active tenants into the host cache before the listener binds; the hosts read by
     /// then stay, the others are looked up on first use (docs/decisions.md 7.1 "Host lookups").
     pub tenant_cache_warm: Duration,
+    /// The listeners' connections and the request slots per tenant ([`Listeners`]).
+    pub listeners: Listeners,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -199,6 +220,11 @@ pub struct InstallPages {
     /// `ZN-M131`. A page past it is halved and tried again, a page of one row past it holds its
     /// tenant (`ZN-M130`).
     pub compute: zn_install::ComputeDeadline,
+    /// `ZN_INSTALL_PAGE_BUDGET_MS` (500 or a quarter of `ZN_DB_LOCK_TIMEOUT_MS` if shorter, 1 to
+    /// 60,000; [`zn_install::PageBudget`]): how long a page may hold its rows, from its locking
+    /// read to its commit, before the next page is halved; `zn migrate --page-budget-ms`
+    /// overrides it; out of range is `ZN-M145`.
+    pub budget: zn_install::PageBudget,
 }
 
 /// The answer budget of the request pool (docs/decisions.md section 3 "Bytes and memory in
@@ -267,6 +293,7 @@ impl fmt::Debug for Config {
             .field("unknown_hosts", &self.unknown_hosts)
             .field("host_bounds", &self.host_bounds)
             .field("tenant_cache_warm", &self.tenant_cache_warm)
+            .field("listeners", &self.listeners)
             .finish()
     }
 }
@@ -412,6 +439,7 @@ impl Config {
             unknown_hosts: unknown_hosts(&get)?,
             host_bounds: host_bounds(&get)?,
             tenant_cache_warm: tenant_cache_warm(&get)?,
+            listeners: listeners(&get)?,
         })
     }
 
@@ -456,6 +484,23 @@ impl Config {
         db.answer_bytes = self.answers.bytes;
         db.answer_memory = self.answers.memory;
         db
+    }
+
+    /// The install executor's options these settings give (docs/decisions.md section 5 "Recompute
+    /// pages"): the recompute page rows, lock wait, compute deadline and budget, and the request
+    /// writers' lock wait the page statements stay under; every other option at its default. The
+    /// server's start and `zn tenant create` run with exactly these, and `zn migrate` starts from
+    /// them.
+    #[must_use]
+    pub fn install_options(&self) -> zn_install::Options {
+        zn_install::Options {
+            page_rows: self.install.rows,
+            page_lock: self.install.lock,
+            compute: self.install.compute,
+            page_budget: self.install.budget,
+            writers_lock: self.write_lock,
+            ..zn_install::Options::default()
+        }
     }
 }
 
@@ -692,6 +737,7 @@ fn auth_settings(
     )?;
     let touch_percent = u32::try_from(number(get, "ZN_AUTH_TOUCH_PERCENT", 10, 1, 50)?)
         .map_err(|_| err("ZN_AUTH_TOUCH_PERCENT", "too large"))?;
+    let unknown = unknown_tokens(get, &d)?;
     Ok(AuthConfig {
         principal_cache_bytes: bytes,
         principal_cache_tenant_bytes: tenant_bytes,
@@ -699,14 +745,23 @@ fn auth_settings(
         hash_per_tenant,
         touch_percent,
         me_companies: reads.companies_inline,
+        unknown_cache_ttl: unknown.unknown.ttl,
+        unknown_cache_bytes: unknown.unknown.bytes,
+        unknown_cache_tenant_capacity: unknown.unknown.tenant_entries,
+        unknown_per_network: unknown.per_network,
+        unknown_networks: unknown.networks,
+        live_cache_ttl: unknown.live.ttl,
+        live_cache_bytes: unknown.live.bytes,
+        live_cache_tenant_capacity: unknown.live.tenant_entries,
         ..d
     })
 }
 
-/// `ZN_LOGIC_QUEUE_PER_TENANT`, `ZN_LOGIC_DEADLINE_MS` and `ZN_LOGIC_LOAD_BACKOFF_MS` over the
-/// defaults of [`PoolConfig`].
+/// `ZN_LOGIC_QUEUE_PER_TENANT`, `ZN_LOGIC_DEADLINE_MS`, `ZN_LOGIC_LOAD_BACKOFF_MS` and the kept
+/// runtimes' `ZN_LOGIC_MEMORY`, `ZN_LOGIC_THREADS`, `ZN_LOGIC_MEMORY_PER_TENANT` and
+/// `ZN_LOGIC_IDLE_MS` over the defaults of [`PoolConfig`].
 fn logic_settings(get: &impl Fn(&str) -> Option<String>) -> Result<PoolConfig, ConfigError> {
-    let d = PoolConfig::default();
+    let d = runtime_cache(get)?;
     let queue_per_tenant = usize_of(
         number(
             get,
@@ -953,21 +1008,25 @@ fn log_level(get: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigErro
     Ok(log)
 }
 
-/// `ZN_INSTALL_PAGE_ROWS`, `ZN_INSTALL_PAGE_LOCK_MS` and `ZN_INSTALL_COMPUTE_MS` ([`InstallPages`]);
-/// their `ZN-M110`, `ZN-M112` and `ZN-M131` inside `ZN-H430`. The page lock wait must stay below `ZN_DB_LOCK_TIMEOUT_MS`, read
+/// `ZN_INSTALL_PAGE_ROWS`, `ZN_INSTALL_PAGE_LOCK_MS`, `ZN_INSTALL_COMPUTE_MS` and
+/// `ZN_INSTALL_PAGE_BUDGET_MS` ([`InstallPages`]); their `ZN-M110`, `ZN-M112`, `ZN-M131` and
+/// `ZN-M145` inside `ZN-H430`. The page budget follows `ZN_DB_LOCK_TIMEOUT_MS` when unset. The page lock wait must stay below `ZN_DB_LOCK_TIMEOUT_MS`, read
 /// here as the request writers read it.
 fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, ConfigError> {
-    use zn_install::{ComputeDeadline, PageLock, PageRows};
+    use zn_install::{ComputeDeadline, PageBudget, PageLock, PageRows};
     let rows = PageRows::from_vars(get).map_err(|e| err(PageRows::VAR, e.to_string()))?;
     let compute =
         ComputeDeadline::from_vars(get).map_err(|e| err(ComputeDeadline::VAR, e.to_string()))?;
     let write_lock = number(get, "ZN_DB_LOCK_TIMEOUT_MS", 2000, 1, MAX_TIMEOUT_MS)?;
+    let budget = PageBudget::from_vars(get, Duration::from_millis(write_lock))
+        .map_err(|e| err(PageBudget::VAR, e.to_string()))?;
     let Some(text) = get(PageLock::VAR) else {
         let lock = PageLock::under(Duration::from_millis(write_lock));
         return Ok(InstallPages {
             rows,
             lock,
             compute,
+            budget,
         });
     };
     let lock = PageLock::parse(&text).map_err(|e| err(PageLock::VAR, e.to_string()))?;
@@ -981,6 +1040,7 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
         rows,
         lock,
         compute,
+        budget,
     })
 }
 
@@ -1029,6 +1089,306 @@ fn host_bounds(get: &impl Fn(&str) -> Option<String>) -> Result<HostBounds, Conf
             MIN_NETWORKS,
             MAX_NETWORKS,
         )?,
+    })
+}
+
+/// The unknown- and live-token settings of [`Config::auth`].
+struct UnknownTokens {
+    unknown: Marks,
+    per_network: zn_auth::Rate,
+    networks: usize,
+    live: Marks,
+}
+
+/// One kind of token mark: its TTL, its byte budget and its count per tenant.
+struct Marks {
+    ttl: Duration,
+    bytes: usize,
+    tenant_entries: usize,
+}
+
+/// The names of one kind's settings and their defaults.
+struct MarkVars {
+    ttl: &'static str,
+    ttl_default: Duration,
+    ttl_max: Duration,
+    bytes: &'static str,
+    bytes_default: usize,
+    entries: &'static str,
+    entries_default: usize,
+}
+
+/// A TTL in milliseconds (0 to `max`), a byte budget (64 KiB to 1 GiB) and a count per tenant (1
+/// to what the budget holds, by default the smaller of `entries_default` and that).
+fn marks(get: &impl Fn(&str) -> Option<String>, v: &MarkVars) -> Result<Marks, ConfigError> {
+    let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let ttl = number(get, v.ttl, millis(v.ttl_default), 0, millis(v.ttl_max))?;
+    let bytes = usize_of(
+        number(get, v.bytes, wide(v.bytes_default), 1 << 16, 1 << 30)?,
+        v.bytes,
+    )?;
+    let held = bytes / zn_auth::UNKNOWN_ENTRY_BYTES;
+    let tenant_entries = usize_of(
+        number(
+            get,
+            v.entries,
+            wide(v.entries_default.min(held)),
+            1,
+            wide(held),
+        )?,
+        v.entries,
+    )?;
+    Ok(Marks {
+        ttl: Duration::from_millis(ttl),
+        bytes,
+        tenant_entries,
+    })
+}
+
+/// `ZN_AUTH_UNKNOWN_TTL_MS`, `ZN_AUTH_UNKNOWN_BYTES`, `ZN_AUTH_UNKNOWN_TENANT_ENTRIES`,
+/// `ZN_AUTH_UNKNOWN_PER_MINUTE`, `ZN_AUTH_UNKNOWN_NETWORKS`, `ZN_AUTH_LIVE_TTL_MS`,
+/// `ZN_AUTH_LIVE_BYTES` and `ZN_AUTH_LIVE_TENANT_ENTRIES` over the defaults `d` ([`Config::auth`]).
+fn unknown_tokens(
+    get: &impl Fn(&str) -> Option<String>,
+    d: &AuthConfig,
+) -> Result<UnknownTokens, ConfigError> {
+    let unknown = marks(
+        get,
+        &MarkVars {
+            ttl: "ZN_AUTH_UNKNOWN_TTL_MS",
+            ttl_default: d.unknown_cache_ttl,
+            ttl_max: zn_auth::UNKNOWN_CACHE_TTL_MAX,
+            bytes: "ZN_AUTH_UNKNOWN_BYTES",
+            bytes_default: d.unknown_cache_bytes,
+            entries: "ZN_AUTH_UNKNOWN_TENANT_ENTRIES",
+            entries_default: d.unknown_cache_tenant_capacity,
+        },
+    )?;
+    let live = marks(
+        get,
+        &MarkVars {
+            ttl: "ZN_AUTH_LIVE_TTL_MS",
+            ttl_default: d.live_cache_ttl,
+            ttl_max: zn_auth::LIVE_CACHE_TTL_MAX,
+            bytes: "ZN_AUTH_LIVE_BYTES",
+            bytes_default: d.live_cache_bytes,
+            entries: "ZN_AUTH_LIVE_TENANT_ENTRIES",
+            entries_default: d.live_cache_tenant_capacity,
+        },
+    )?;
+    let per_minute = u32::try_from(number(
+        get,
+        "ZN_AUTH_UNKNOWN_PER_MINUTE",
+        u64::from(d.unknown_per_network.burst),
+        1,
+        60_000,
+    )?)
+    .map_err(|_| err("ZN_AUTH_UNKNOWN_PER_MINUTE", "too large"))?;
+    let networks = usize_of(
+        number(
+            get,
+            "ZN_AUTH_UNKNOWN_NETWORKS",
+            wide(d.unknown_networks),
+            4,
+            1_000_000,
+        )?,
+        "ZN_AUTH_UNKNOWN_NETWORKS",
+    )?;
+    Ok(UnknownTokens {
+        unknown,
+        per_network: zn_auth::Rate {
+            burst: per_minute,
+            per: Duration::from_mins(1),
+        },
+        networks,
+        live,
+    })
+}
+
+/// The bounds of both listeners and the request slots (docs/decisions.md 8 "Listener limits"): protection
+/// settings, never caps on data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Listeners {
+    /// `ZN_HEADER_READ_TIMEOUT_MS` (10,000, 100 to 600,000): how long a request head may take to
+    /// arrive, from a connection's start or from the first byte of a kept-alive connection's next
+    /// head; then the connection is closed without an answer. Both listeners.
+    pub header_read: Duration,
+    /// `ZN_IDLE_TIMEOUT_MS` (75,000, 100 to 3,600,000): how long a kept-alive connection may wait
+    /// for its next request to begin. Both listeners; keep it above the idle timeout of a proxy in
+    /// front.
+    pub idle: Duration,
+    /// `ZN_MAX_CONNECTIONS` (4,096, 1 to 1,000,000): connections the API listener keeps open at
+    /// once; beyond them new ones wait in the listen backlog. Also the request slots in all (an
+    /// HTTP/1.1 connection carries one request at a time). Keep the open-file limit above it plus
+    /// the database connections.
+    pub connections: u32,
+    /// `ZN_METRICS_MAX_CONNECTIONS` (16, 1 to 1,024): connections the operator listener keeps open.
+    pub metrics_connections: u32,
+    /// `ZN_IN_FLIGHT_PER_TENANT` (a quarter of `ZN_MAX_CONNECTIONS`, at least 1; 1 to
+    /// `ZN_MAX_CONNECTIONS`): record requests of one tenant in flight at once; one more answers
+    /// `503 ZN-H441` (`crate::inflight`).
+    pub in_flight_per_tenant: u32,
+    /// `ZN_WRITE_TIMEOUT_MS` (30,000, 100 to 3,600,000): how long a write to a client may make no
+    /// progress (the client stopped reading) before the connection is closed. Both listeners.
+    pub write: Duration,
+    /// `ZN_MAX_HEAD_BYTES` (65,536, 8,192 to 1,048,576): the largest request head; a larger one is
+    /// answered `431`. Both listeners.
+    pub head_bytes: u32,
+    /// `ZN_MAX_HEADERS` (100, 1 to 1,000): the most header fields of a request head; more are
+    /// answered `431`. Both listeners.
+    pub headers: u32,
+    /// `ZN_SHUTDOWN_GRACE_MS` (15,000, 0 to 600,000): how long the API listener's connections may
+    /// take to finish their request in flight after the shutdown signal; the ones left are dropped.
+    pub grace: Duration,
+}
+
+impl Default for Listeners {
+    fn default() -> Self {
+        let api = crate::listener::Limits::api();
+        Self {
+            header_read: api.header_read,
+            idle: api.idle,
+            connections: api.connections,
+            metrics_connections: crate::listener::OPERATOR_CONNECTIONS,
+            in_flight_per_tenant: crate::inflight::InFlightLimits::quarter(api.connections)
+                .per_tenant,
+            write: api.write,
+            head_bytes: api.head_bytes,
+            headers: api.headers,
+            grace: api.grace,
+        }
+    }
+}
+
+impl Listeners {
+    /// The API listener's limits.
+    #[must_use]
+    pub fn api(&self) -> crate::listener::Limits {
+        crate::listener::Limits {
+            header_read: self.header_read,
+            idle: self.idle,
+            connections: self.connections,
+            write: self.write,
+            head_bytes: self.head_bytes,
+            headers: self.headers,
+            grace: self.grace,
+        }
+    }
+
+    /// The operator listener's limits.
+    #[must_use]
+    pub fn operator(&self) -> crate::listener::Limits {
+        crate::listener::Limits {
+            connections: self.metrics_connections,
+            ..self.api()
+        }
+    }
+
+    /// The request slots.
+    #[must_use]
+    pub fn in_flight(&self) -> crate::inflight::InFlightLimits {
+        crate::inflight::InFlightLimits {
+            total: self.connections,
+            per_tenant: self.in_flight_per_tenant,
+        }
+    }
+}
+
+/// `ZN_HEADER_READ_TIMEOUT_MS`, `ZN_IDLE_TIMEOUT_MS`, `ZN_MAX_CONNECTIONS`,
+/// `ZN_METRICS_MAX_CONNECTIONS`, `ZN_IN_FLIGHT_PER_TENANT`, `ZN_WRITE_TIMEOUT_MS`,
+/// `ZN_MAX_HEAD_BYTES`, `ZN_MAX_HEADERS` and `ZN_SHUTDOWN_GRACE_MS` ([`Config::listeners`]).
+fn listeners(get: &impl Fn(&str) -> Option<String>) -> Result<Listeners, ConfigError> {
+    let d = Listeners::default();
+    let millis = |var: &'static str, default: Duration, max: u64| {
+        number(get, var, wide_ms(default), 100, max).map(Duration::from_millis)
+    };
+    let grace = number(get, "ZN_SHUTDOWN_GRACE_MS", wide_ms(d.grace), 0, 600_000)
+        .map(Duration::from_millis)?;
+    let count = |var: &'static str, default: u32, min: u32, max: u32| {
+        number(get, var, u64::from(default), u64::from(min), u64::from(max))
+            .and_then(|n| u32::try_from(n).map_err(|_| err(var, "too large")))
+    };
+    let connections = count("ZN_MAX_CONNECTIONS", d.connections, 1, 1_000_000)?;
+    let share = crate::inflight::InFlightLimits::quarter(connections).per_tenant;
+    Ok(Listeners {
+        header_read: millis("ZN_HEADER_READ_TIMEOUT_MS", d.header_read, 600_000)?,
+        idle: millis("ZN_IDLE_TIMEOUT_MS", d.idle, MAX_TIMEOUT_MS)?,
+        connections,
+        metrics_connections: count("ZN_METRICS_MAX_CONNECTIONS", d.metrics_connections, 1, 1024)?,
+        in_flight_per_tenant: count("ZN_IN_FLIGHT_PER_TENANT", share, 1, connections)?,
+        write: millis("ZN_WRITE_TIMEOUT_MS", d.write, MAX_TIMEOUT_MS)?,
+        head_bytes: count(
+            "ZN_MAX_HEAD_BYTES",
+            d.head_bytes,
+            crate::listener::MIN_HEAD_BYTES,
+            1 << 20,
+        )?,
+        headers: count("ZN_MAX_HEADERS", d.headers, 1, 1000)?,
+        grace,
+    })
+}
+
+/// `d` in whole milliseconds (the defaults are far below `u64::MAX` of them).
+fn wide_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+// ── Runtime cache by memory | RT-1 ──
+
+/// The most `ZN_LOGIC_MEMORY` may be: 1 TiB.
+const MAX_LOGIC_MEMORY: u64 = 1 << 40;
+/// The most `ZN_LOGIC_THREADS` may be, whatever the budget holds.
+const MAX_LOGIC_THREADS: u64 = 1024;
+/// `ZN_LOGIC_IDLE_MS`: 1 s to one day.
+const LOGIC_IDLE_MS: (u64, u64) = (1_000, 86_400_000);
+
+/// `ZN_LOGIC_MEMORY`, `ZN_LOGIC_THREADS`, `ZN_LOGIC_MEMORY_PER_TENANT` and `ZN_LOGIC_IDLE_MS`
+/// over the defaults of [`PoolConfig`] (docs/decisions.md 2.1 "Runtime cache by memory"). The
+/// threads are at most what the budget holds with one runtime at its limit running on each, and
+/// the tenant share between one runtime's limit and the budget, so the result passes
+/// [`PoolConfig::validate`].
+fn runtime_cache(get: &impl Fn(&str) -> Option<String>) -> Result<PoolConfig, ConfigError> {
+    let d = PoolConfig::default();
+    let one = wide(d.limits.memory_bytes);
+    let memory = usize_of(
+        number(
+            get,
+            "ZN_LOGIC_MEMORY",
+            wide(d.memory_budget),
+            one,
+            MAX_LOGIC_MEMORY,
+        )?,
+        "ZN_LOGIC_MEMORY",
+    )?;
+    let most = wide(PoolConfig::most_threads(memory, &d.limits)).min(MAX_LOGIC_THREADS);
+    let cores = PoolConfig::threads_for(PoolConfig::cores(), memory, &d.limits);
+    let threads = usize_of(
+        number(get, "ZN_LOGIC_THREADS", wide(cores).min(most), 1, most)?,
+        "ZN_LOGIC_THREADS",
+    )?;
+    let tenant_memory = usize_of(
+        number(
+            get,
+            "ZN_LOGIC_MEMORY_PER_TENANT",
+            wide(PoolConfig::tenant_share(memory, &d.limits)),
+            one,
+            wide(memory),
+        )?,
+        "ZN_LOGIC_MEMORY_PER_TENANT",
+    )?;
+    let idle = number(
+        get,
+        "ZN_LOGIC_IDLE_MS",
+        u64::try_from(d.idle.as_millis()).unwrap_or(LOGIC_IDLE_MS.1),
+        LOGIC_IDLE_MS.0,
+        LOGIC_IDLE_MS.1,
+    )?;
+    Ok(PoolConfig {
+        threads,
+        memory_budget: memory,
+        tenant_memory,
+        idle: Duration::from_millis(idle),
+        ..d
     })
 }
 
@@ -1949,6 +2309,81 @@ mod tests {
     }
 
     #[test]
+    fn unknown_token_settings_are_read_at_their_limits() {
+        let read = |vars: &[(&str, &str)]| {
+            with(vars).map_err(|e| e.to_string()).map(|c| {
+                assert_eq!(c.auth.validate(), Ok(()), "{vars:?}");
+                (
+                    c.auth.unknown_cache_ttl,
+                    c.auth.unknown_cache_bytes,
+                    c.auth.unknown_cache_tenant_capacity,
+                    c.auth.unknown_per_network.burst,
+                )
+            })
+        };
+        assert_eq!(
+            read(&[]),
+            Ok((Duration::from_secs(3), 16 << 20, 16_384, 60))
+        );
+        assert_eq!(
+            AuthConfig::default().unknown_per_network.per,
+            Duration::from_mins(1)
+        );
+        // At each limit; a small budget makes its tenant count the whole budget by default.
+        let least = (1 << 16) / zn_auth::UNKNOWN_ENTRY_BYTES;
+        assert_eq!(
+            read(&[
+                ("ZN_AUTH_UNKNOWN_TTL_MS", "0"),
+                ("ZN_AUTH_UNKNOWN_BYTES", "65536"),
+                ("ZN_AUTH_UNKNOWN_PER_MINUTE", "1"),
+            ]),
+            Ok((Duration::ZERO, 1 << 16, least, 1))
+        );
+        assert_eq!(
+            read(&[
+                ("ZN_AUTH_UNKNOWN_BYTES", "65536"),
+                ("ZN_AUTH_UNKNOWN_TENANT_ENTRIES", "1"),
+            ])
+            .map(|r| r.2),
+            Ok(1)
+        );
+        let most = ((1 << 30) / zn_auth::UNKNOWN_ENTRY_BYTES).to_string();
+        assert_eq!(
+            read(&[
+                ("ZN_AUTH_UNKNOWN_TTL_MS", "5000"),
+                ("ZN_AUTH_UNKNOWN_BYTES", "1073741824"),
+                ("ZN_AUTH_UNKNOWN_TENANT_ENTRIES", most.as_str()),
+                ("ZN_AUTH_UNKNOWN_PER_MINUTE", "60000"),
+            ]),
+            Ok((
+                Duration::from_secs(5),
+                1 << 30,
+                (1 << 30) / zn_auth::UNKNOWN_ENTRY_BYTES,
+                60_000
+            ))
+        );
+        // One past each limit.
+        let over = ((16 << 20) / zn_auth::UNKNOWN_ENTRY_BYTES + 1).to_string();
+        for (var, value) in [
+            ("ZN_AUTH_UNKNOWN_TTL_MS", "5001"),
+            ("ZN_AUTH_UNKNOWN_BYTES", "65535"),
+            ("ZN_AUTH_UNKNOWN_BYTES", "1073741825"),
+            ("ZN_AUTH_UNKNOWN_TENANT_ENTRIES", "0"),
+            ("ZN_AUTH_UNKNOWN_TENANT_ENTRIES", over.as_str()),
+            ("ZN_AUTH_UNKNOWN_PER_MINUTE", "0"),
+            ("ZN_AUTH_UNKNOWN_PER_MINUTE", "60001"),
+            ("ZN_AUTH_UNKNOWN_TTL_MS", "x"),
+        ] {
+            let got = read(&[(var, value)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={value}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
     fn unknown_hosts_per_minute_has_a_default_and_bounds() {
         let rate = |v: &str| {
             with(&[("ZN_UNKNOWN_HOSTS_PER_MINUTE", v)])
@@ -1972,6 +2407,70 @@ mod tests {
                         .to_owned()
                 ),
                 "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_token_and_network_settings_are_read_at_their_limits() {
+        let read = |vars: &[(&str, &str)]| {
+            with(vars).map_err(|e| e.to_string()).map(|c| {
+                assert_eq!(c.auth.validate(), Ok(()), "{vars:?}");
+                (
+                    c.auth.live_cache_ttl,
+                    c.auth.live_cache_bytes,
+                    c.auth.live_cache_tenant_capacity,
+                    c.auth.unknown_networks,
+                )
+            })
+        };
+        assert_eq!(
+            read(&[]),
+            Ok((Duration::from_hours(8), 16 << 20, 16_384, 100_000))
+        );
+        let least = (1 << 16) / zn_auth::UNKNOWN_ENTRY_BYTES;
+        assert_eq!(
+            read(&[
+                ("ZN_AUTH_LIVE_TTL_MS", "0"),
+                ("ZN_AUTH_LIVE_BYTES", "65536"),
+                ("ZN_AUTH_UNKNOWN_NETWORKS", "4"),
+            ]),
+            Ok((Duration::ZERO, 1 << 16, least, 4))
+        );
+        assert_eq!(
+            read(&[("ZN_AUTH_LIVE_TENANT_ENTRIES", "1")]).map(|r| r.2),
+            Ok(1)
+        );
+        let most = ((1 << 30) / zn_auth::UNKNOWN_ENTRY_BYTES).to_string();
+        assert_eq!(
+            read(&[
+                ("ZN_AUTH_LIVE_TTL_MS", "604800000"),
+                ("ZN_AUTH_LIVE_BYTES", "1073741824"),
+                ("ZN_AUTH_LIVE_TENANT_ENTRIES", most.as_str()),
+                ("ZN_AUTH_UNKNOWN_NETWORKS", "1000000"),
+            ]),
+            Ok((
+                Duration::from_hours(7 * 24),
+                1 << 30,
+                (1 << 30) / zn_auth::UNKNOWN_ENTRY_BYTES,
+                1_000_000
+            ))
+        );
+        let over = ((16 << 20) / zn_auth::UNKNOWN_ENTRY_BYTES + 1).to_string();
+        for (var, value) in [
+            ("ZN_AUTH_LIVE_TTL_MS", "604800001"),
+            ("ZN_AUTH_LIVE_BYTES", "65535"),
+            ("ZN_AUTH_LIVE_BYTES", "1073741825"),
+            ("ZN_AUTH_LIVE_TENANT_ENTRIES", "0"),
+            ("ZN_AUTH_LIVE_TENANT_ENTRIES", over.as_str()),
+            ("ZN_AUTH_UNKNOWN_NETWORKS", "3"),
+            ("ZN_AUTH_UNKNOWN_NETWORKS", "1000001"),
+        ] {
+            let got = read(&[(var, value)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={value}: {got:?}"
             );
         }
     }
@@ -2091,5 +2590,288 @@ mod tests {
             let got = backoff(&[("ZN_LOGIC_LOAD_BACKOFF_MS", value)]);
             assert_eq!(got, Err("ZN_LOGIC_LOAD_BACKOFF_MS"), "{value}");
         }
+    }
+
+    #[test]
+    fn listener_settings_have_defaults_and_are_checked_at_their_limits() {
+        let l = |vars: &[(&'static str, &'static str)]| {
+            with(vars).map(|c| c.listeners).map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            l(&[]),
+            Ok(Listeners {
+                header_read: Duration::from_secs(10),
+                idle: Duration::from_secs(75),
+                connections: 4096,
+                metrics_connections: 16,
+                in_flight_per_tenant: 1024,
+                write: Duration::from_secs(30),
+                head_bytes: 65536,
+                headers: 100,
+                grace: Duration::from_secs(15),
+            })
+        );
+        let at_low = l(&[
+            ("ZN_HEADER_READ_TIMEOUT_MS", "100"),
+            ("ZN_IDLE_TIMEOUT_MS", "100"),
+            ("ZN_MAX_CONNECTIONS", "1"),
+            ("ZN_METRICS_MAX_CONNECTIONS", "1"),
+            ("ZN_WRITE_TIMEOUT_MS", "100"),
+            ("ZN_MAX_HEAD_BYTES", "8192"),
+            ("ZN_MAX_HEADERS", "1"),
+            ("ZN_SHUTDOWN_GRACE_MS", "0"),
+        ]);
+        assert_eq!(
+            at_low,
+            Ok(Listeners {
+                header_read: Duration::from_millis(100),
+                idle: Duration::from_millis(100),
+                connections: 1,
+                metrics_connections: 1,
+                in_flight_per_tenant: 1,
+                write: Duration::from_millis(100),
+                head_bytes: 8192,
+                headers: 1,
+                grace: Duration::ZERO,
+            })
+        );
+        let at_high = l(&[
+            ("ZN_HEADER_READ_TIMEOUT_MS", "600000"),
+            ("ZN_IDLE_TIMEOUT_MS", "3600000"),
+            ("ZN_MAX_CONNECTIONS", "1000000"),
+            ("ZN_METRICS_MAX_CONNECTIONS", "1024"),
+            ("ZN_IN_FLIGHT_PER_TENANT", "1000000"),
+            ("ZN_WRITE_TIMEOUT_MS", "3600000"),
+            ("ZN_MAX_HEAD_BYTES", "1048576"),
+            ("ZN_MAX_HEADERS", "1000"),
+            ("ZN_SHUTDOWN_GRACE_MS", "600000"),
+        ]);
+        assert_eq!(
+            at_high,
+            Ok(Listeners {
+                header_read: Duration::from_mins(10),
+                idle: Duration::from_hours(1),
+                connections: 1_000_000,
+                metrics_connections: 1024,
+                in_flight_per_tenant: 1_000_000,
+                write: Duration::from_hours(1),
+                head_bytes: 1 << 20,
+                headers: 1000,
+                grace: Duration::from_mins(10),
+            })
+        );
+        // The share follows the connections by default.
+        assert_eq!(
+            l(&[("ZN_MAX_CONNECTIONS", "10")]).map(|l| l.in_flight_per_tenant),
+            Ok(2)
+        );
+    }
+
+    #[test]
+    fn listener_settings_out_of_range_are_refused_and_build_the_listeners() {
+        let l = |vars: &[(&'static str, &'static str)]| {
+            with(vars).map(|c| c.listeners).map_err(|e| e.to_string())
+        };
+        for (var, bad, range) in [
+            ("ZN_HEADER_READ_TIMEOUT_MS", "99", "100 to 600000"),
+            ("ZN_HEADER_READ_TIMEOUT_MS", "600001", "100 to 600000"),
+            ("ZN_IDLE_TIMEOUT_MS", "99", "100 to 3600000"),
+            ("ZN_IDLE_TIMEOUT_MS", "3600001", "100 to 3600000"),
+            ("ZN_MAX_CONNECTIONS", "0", "1 to 1000000"),
+            ("ZN_MAX_CONNECTIONS", "1000001", "1 to 1000000"),
+            ("ZN_METRICS_MAX_CONNECTIONS", "0", "1 to 1024"),
+            ("ZN_METRICS_MAX_CONNECTIONS", "1025", "1 to 1024"),
+            ("ZN_IN_FLIGHT_PER_TENANT", "0", "1 to 4096"),
+            ("ZN_IN_FLIGHT_PER_TENANT", "4097", "1 to 4096"),
+            ("ZN_IN_FLIGHT_PER_TENANT", "x", "1 to 4096"),
+            ("ZN_WRITE_TIMEOUT_MS", "99", "100 to 3600000"),
+            ("ZN_WRITE_TIMEOUT_MS", "3600001", "100 to 3600000"),
+            ("ZN_MAX_HEAD_BYTES", "8191", "8192 to 1048576"),
+            ("ZN_MAX_HEAD_BYTES", "1048577", "8192 to 1048576"),
+            ("ZN_MAX_HEADERS", "0", "1 to 1000"),
+            ("ZN_MAX_HEADERS", "1001", "1 to 1000"),
+            ("ZN_SHUTDOWN_GRACE_MS", "-1", "0 to 600000"),
+            ("ZN_SHUTDOWN_GRACE_MS", "600001", "0 to 600000"),
+        ] {
+            assert_eq!(
+                l(&[(var, bad)]),
+                Err(format!(
+                    "ZN-H430: {var}: expected a whole number from {range}"
+                )),
+                "{var}={bad}"
+            );
+        }
+        // A share above the connections is refused against them.
+        assert_eq!(
+            l(&[
+                ("ZN_MAX_CONNECTIONS", "8"),
+                ("ZN_IN_FLIGHT_PER_TENANT", "9")
+            ]),
+            Err("ZN-H430: ZN_IN_FLIGHT_PER_TENANT: expected a whole number from 1 to 8".to_owned())
+        );
+        // What the listeners and the slots are built from.
+        let Ok(c) = with(&[
+            ("ZN_MAX_CONNECTIONS", "8"),
+            ("ZN_METRICS_MAX_CONNECTIONS", "3"),
+            ("ZN_IN_FLIGHT_PER_TENANT", "5"),
+        ]) else {
+            panic!("the settings are valid");
+        };
+        assert_eq!(c.listeners.api().connections, 8);
+        assert_eq!(c.listeners.operator().connections, 3);
+        assert_eq!(c.listeners.operator().header_read, c.listeners.header_read);
+        assert_eq!(c.listeners.operator().idle, c.listeners.idle);
+        assert_eq!(
+            c.listeners.operator(),
+            crate::listener::Limits {
+                connections: 3,
+                ..c.listeners.api()
+            },
+            "every other limit is the API listener's"
+        );
+        assert_eq!(
+            c.listeners.in_flight(),
+            crate::inflight::InFlightLimits {
+                total: 8,
+                per_tenant: 5
+            }
+        );
+        assert!(format!("{c:?}").contains("in_flight_per_tenant: 5"));
+    }
+
+    // ── Runtime cache by memory | RT-1 ──
+
+    #[test]
+    fn runtime_cache_settings_are_read_at_their_limits() {
+        let read = |vars: &[(&'static str, &'static str)]| {
+            with(vars).map_err(|e| e.var).map(|c| {
+                assert_eq!(c.logic.validate(), Ok(()), "{vars:?}");
+                (
+                    c.logic.memory_budget,
+                    c.logic.threads,
+                    c.logic.tenant_memory,
+                    c.logic.idle,
+                )
+            })
+        };
+        let d = PoolConfig::default();
+        assert_eq!(
+            read(&[]),
+            Ok((4 << 30, d.threads, 512 << 20, Duration::from_secs(600)))
+        );
+        // The lowest: one runtime's limit, one thread, the share all of it, 1 s.
+        let low = read(&[
+            ("ZN_LOGIC_MEMORY", "67108864"),
+            ("ZN_LOGIC_THREADS", "1"),
+            ("ZN_LOGIC_MEMORY_PER_TENANT", "67108864"),
+            ("ZN_LOGIC_IDLE_MS", "1000"),
+        ]);
+        assert_eq!(low, Ok((64 << 20, 1, 64 << 20, Duration::from_secs(1))));
+        // A budget of one runtime takes the threads and the share down with it by default.
+        let small = read(&[("ZN_LOGIC_MEMORY", "67108864")]);
+        assert_eq!(small.map(|r| (r.1, r.2)), Ok((1, 64 << 20)));
+        // The highest: 1 TiB, 1,024 threads, the share all of it, one day.
+        let high = read(&[
+            ("ZN_LOGIC_MEMORY", "1099511627776"),
+            ("ZN_LOGIC_THREADS", "1024"),
+            ("ZN_LOGIC_MEMORY_PER_TENANT", "1099511627776"),
+            ("ZN_LOGIC_IDLE_MS", "86400000"),
+        ]);
+        assert_eq!(high, Ok((1 << 40, 1024, 1 << 40, Duration::from_hours(24))));
+        // Threads at the most a budget holds (two runtimes at their limit), and one past it.
+        let two = [("ZN_LOGIC_MEMORY", "134217728"), ("ZN_LOGIC_THREADS", "2")];
+        assert_eq!(read(&two).map(|r| r.1), Ok(2));
+        let three = [("ZN_LOGIC_MEMORY", "134217728"), ("ZN_LOGIC_THREADS", "3")];
+        assert_eq!(read(&three), Err("ZN_LOGIC_THREADS"));
+        let past = [
+            ("ZN_LOGIC_MEMORY", "1099511627776"),
+            ("ZN_LOGIC_THREADS", "1025"),
+        ];
+        assert_eq!(read(&past), Err("ZN_LOGIC_THREADS"));
+        // A larger budget raises the default threads to the cores, past the 64 of 4 GiB.
+        let cores = PoolConfig::cores().min(1024);
+        let large = read(&[("ZN_LOGIC_MEMORY", "1099511627776")]);
+        assert_eq!(large.map(|r| r.1), Ok(cores));
+        // One past each limit, refused as ZN-H430 naming the variable.
+        for (var, value) in [
+            ("ZN_LOGIC_MEMORY", "67108863"),
+            ("ZN_LOGIC_MEMORY", "1099511627777"),
+            ("ZN_LOGIC_THREADS", "0"),
+            ("ZN_LOGIC_THREADS", "65"),
+            ("ZN_LOGIC_MEMORY_PER_TENANT", "67108863"),
+            ("ZN_LOGIC_MEMORY_PER_TENANT", "4294967297"),
+            ("ZN_LOGIC_IDLE_MS", "999"),
+            ("ZN_LOGIC_IDLE_MS", "86400001"),
+            ("ZN_LOGIC_IDLE_MS", "soon"),
+        ] {
+            let got = with(&[(var, value)]).map(|_| ());
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.var == var && e.to_string().starts_with("ZN-H430")),
+                "{var}={value}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn install_page_budget_is_read_bounded_and_follows_the_writers_lock_wait() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.install.budget.get().as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(500), "the default");
+        let derived = |writers| ms(&[("ZN_DB_LOCK_TIMEOUT_MS", writers)]);
+        assert_eq!(derived("1"), Ok(1), "never under 1 ms");
+        assert_eq!(
+            derived("1000"),
+            Ok(250),
+            "a quarter of a shorter writers' wait"
+        );
+        assert_eq!(derived("60000"), Ok(500), "never above the default");
+        // Both ends of the range, and one past each.
+        assert_eq!(ms(&[("ZN_INSTALL_PAGE_BUDGET_MS", "1")]), Ok(1));
+        assert_eq!(ms(&[("ZN_INSTALL_PAGE_BUDGET_MS", "60000")]), Ok(60_000));
+        for bad in ["0", "60001", "x", "1s"] {
+            let got = ms(&[("ZN_INSTALL_PAGE_BUDGET_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_INSTALL_PAGE_BUDGET_MS: ZN-M145")),
+                "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_install_options_carry_every_install_setting() {
+        let options = with(&[
+            ("ZN_INSTALL_PAGE_ROWS", "300"),
+            ("ZN_INSTALL_PAGE_LOCK_MS", "40"),
+            ("ZN_INSTALL_COMPUTE_MS", "700"),
+            ("ZN_INSTALL_PAGE_BUDGET_MS", "90"),
+            ("ZN_DB_LOCK_TIMEOUT_MS", "1500"),
+        ])
+        .map(|c| c.install_options())
+        .map_err(|e| e.to_string());
+        let expected = (|| {
+            Ok::<_, zn_install::InstallError>(zn_install::Options {
+                page_rows: zn_install::PageRows::new(300)?,
+                page_lock: zn_install::PageLock::new(40)?,
+                compute: zn_install::ComputeDeadline::new(700)?,
+                page_budget: zn_install::PageBudget::new(90)?,
+                writers_lock: Duration::from_millis(1500),
+                ..zn_install::Options::default()
+            })
+        })()
+        .map_err(|e| e.to_string());
+        assert_eq!(options, expected);
+        let defaults = with(&[])
+            .map(|c| c.install_options())
+            .map_err(|e| e.to_string());
+        assert_eq!(
+            defaults,
+            Ok(zn_install::Options::default()),
+            "the defaults agree"
+        );
     }
 }

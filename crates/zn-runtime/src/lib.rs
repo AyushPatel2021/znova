@@ -13,7 +13,9 @@
 //!
 //! Logic sees only the globals in [`GLOBALS`]: no `Date` or `Math.random` (dates cross as numbers and
 //! `now` arrives in the params, so a call is deterministic and can be retried), no `Intl` (formatting is
-//! the host's), no `Promise` or job queue (logic is synchronous), no `eval`.
+//! the host's), no `Promise` or job queue (logic is synchronous), no `eval`. The realm is frozen before
+//! the bundle loads (every built-in and global, `quickjs/realm.js`), so module code can change neither
+//! what the SDK libraries in its bundle nor what the host reads (docs/decisions.md 2.1).
 //!
 //! # Unsafe inventory
 //!
@@ -49,7 +51,8 @@ pub use batch::{
 };
 pub use call::{
     Call, ColumnSpec, Expect, IdRef, Labels, Limits, MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY,
-    Output, Violation, WriteOp, WriteSet, is_address, violations_from_json, write_set_from_json,
+    Output, Violation, WriteOp, WriteSet, is_address, is_format, violations_from_json,
+    write_set_from_json,
 };
 pub use engine::{Bytecode, LogicEngine, LogicInstance, Source};
 pub use error::{

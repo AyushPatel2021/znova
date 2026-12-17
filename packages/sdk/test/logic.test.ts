@@ -273,6 +273,11 @@ test("action arguments are field values the caller gives", () => {
     [() => action({ ...ok, params: { fee: f.money({ help: "Fee", currency: "currency" }) } }), /takes its currency from currency, which is not a ref argument/],
     [() => action({ ...ok, params: { fee: f.money({ help: "Fee", currency: "constructor" }) } }), /takes its currency from constructor, which is not a ref argument/],
     [() => action({ ...ok, params: { who: f.ref({ help: "Who", target: "a:b", onDelete: "cascade" }) } }), /argument who of action cancel sets onDelete/],
+    // The names a field may not take, as zn check refuses them for arguments too.
+    [() => action({ ...ok, params: { id: f.int({ help: "N" }) } }), /argument id of action cancel uses a system column name/],
+    [() => action({ ...ok, params: { ctid: f.int({ help: "N" }) } }), /argument ctid of action cancel uses a hidden column name Postgres/],
+    [() => action({ ...ok, params: { [`a${"b".repeat(63)}`]: f.int({ help: "N" }) } }), /is 64 bytes long/],
+    [() => action({ ...ok, params: { customer_id: f.ref({ help: "Who", target: "contacts:customer" }) } }), /argument customer_id of action cancel ends in _id or _ids\n {2}fix: name it by what it holds, e\.g\. customer$/],
   ];
   for (const [fn, message] of cases) assert.throws(fn, message);
 });

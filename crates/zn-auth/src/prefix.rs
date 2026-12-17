@@ -47,37 +47,28 @@ const V4_LEVELS: [(u8, u32); 2] = [(32, 1), (24, 16)];
 const V6_LEVELS: [(u8, u32); 3] = [(64, 1), (56, 4), (48, 16)];
 
 impl Net {
-    /// The networks `ip` is counted in, finest first, each with its share factor. IPv4-mapped IPv6
-    /// addresses count as their IPv4 address.
-    pub(crate) fn levels(ip: IpAddr) -> Vec<(Self, u32)> {
+    /// The networks `ip` is counted in, finest first, each with its share factor, in a fixed array
+    /// (no allocation; an IPv4 address fills two places). IPv4-mapped IPv6 addresses count as
+    /// their IPv4 address.
+    pub(crate) fn levels(ip: IpAddr) -> [Option<(Self, u32)>; 3] {
+        let mut out = [None; 3];
         match ip.to_canonical() {
-            IpAddr::V4(v4) => V4_LEVELS
-                .iter()
-                .map(|&(len, factor)| {
+            IpAddr::V4(v4) => {
+                for (slot, &(len, factor)) in out.iter_mut().zip(&V4_LEVELS) {
                     let masked = u32::from(v4) & mask32(len);
-                    (
-                        Self {
-                            addr: IpAddr::V4(Ipv4Addr::from(masked)),
-                            len,
-                        },
-                        factor,
-                    )
-                })
-                .collect(),
-            IpAddr::V6(v6) => V6_LEVELS
-                .iter()
-                .map(|&(len, factor)| {
+                    let addr = IpAddr::V4(Ipv4Addr::from(masked));
+                    *slot = Some((Self { addr, len }, factor));
+                }
+            }
+            IpAddr::V6(v6) => {
+                for (slot, &(len, factor)) in out.iter_mut().zip(&V6_LEVELS) {
                     let masked = u128::from(v6) & mask128(len);
-                    (
-                        Self {
-                            addr: IpAddr::V6(Ipv6Addr::from(masked)),
-                            len,
-                        },
-                        factor,
-                    )
-                })
-                .collect(),
+                    let addr = IpAddr::V6(Ipv6Addr::from(masked));
+                    *slot = Some((Self { addr, len }, factor));
+                }
+            }
         }
+        out
     }
 }
 
@@ -130,6 +121,7 @@ mod tests {
         let shown = |ip: &str| -> Vec<String> {
             Net::levels(ip.parse().expect("valid"))
                 .iter()
+                .flatten()
                 .map(|(n, f)| format!("{n} x{f}"))
                 .collect()
         };

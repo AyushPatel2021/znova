@@ -114,6 +114,10 @@ pub enum InstallError {
     /// migrate`) holds the migration lock, or the framework migration that adds the release is not
     /// applied yet (`why` says which).
     ReleaseNotNow { tenant: i64, why: NotNow },
+    /// `ZN-M145`: a recompute page's time budget (`ZN_INSTALL_PAGE_BUDGET_MS`, `zn migrate
+    /// --page-budget-ms`) is not a whole number of milliseconds from [`crate::PageBudget::MIN_MS`]
+    /// to [`crate::PageBudget::MAX_MS`]; `given` is the value as written.
+    PageBudget { given: String },
 }
 
 /// Why a hold cannot be released now (`ZN-M134`).
@@ -173,6 +177,7 @@ impl InstallError {
             Self::NotHeld { .. } => "ZN-M132",
             Self::ReleaseText { .. } => "ZN-M133",
             Self::ReleaseNotNow { .. } => "ZN-M134",
+            Self::PageBudget { .. } => "ZN-M145",
         }
     }
 
@@ -293,9 +298,10 @@ impl fmt::Display for InstallError {
                 "the data steps must run as a role row-level security filters: {m}"
             ),
             Self::Data(_) | Self::DataBroken { .. } | Self::DataRefused { .. } => self.fmt_data(f),
-            Self::PageRows { .. } | Self::PageLock { .. } | Self::ComputeMs { .. } => {
-                self.fmt_setting(f)
-            }
+            Self::PageRows { .. }
+            | Self::PageLock { .. }
+            | Self::ComputeMs { .. }
+            | Self::PageBudget { .. } => self.fmt_setting(f),
             Self::PageLimit(page) => page.fmt(f),
             Self::ContractHeld { .. }
             | Self::NotHeld { .. }
@@ -337,7 +343,7 @@ impl InstallError {
         }
     }
 
-    /// The text of a refused setting (`ZN-M110`, `ZN-M112`, `ZN-M131`).
+    /// The text of a refused setting (`ZN-M110`, `ZN-M112`, `ZN-M131`, `ZN-M145`).
     fn fmt_setting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PageRows { given } => write!(
@@ -362,6 +368,14 @@ impl InstallError {
                 crate::ComputeDeadline::MIN_MS,
                 crate::ComputeDeadline::MAX_MS,
                 crate::ComputeDeadline::VAR
+            ),
+            Self::PageBudget { given } => write!(
+                f,
+                "{given:?} ms for a recompute page's time budget: give a whole number from {} to \
+                 {} ({}, zn migrate --page-budget-ms)",
+                crate::PageBudget::MIN_MS,
+                crate::PageBudget::MAX_MS,
+                crate::PageBudget::VAR
             ),
             _ => Ok(()),
         }
@@ -555,6 +569,7 @@ mod tests {
                 error: LogicError::new(LogicCode::Timeout, "x"),
             })),
             InstallError::ComputeMs { given: "0".into() },
+            InstallError::PageBudget { given: "0".into() },
         ]
         .into_iter()
         .chain(release_errors())

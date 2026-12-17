@@ -82,7 +82,11 @@ znova/
                                   at a time) and every `stats()` read at scrape; `logging` also
                                   `start` (JSON or text through the log queue) and `request`; benches
                                   `line` (the request line) and `layer` (observation around a stub
-                                  router) for `tools/bench.py`
+                                  router) for `tools/bench.py`; `listener`: both listeners' accept
+                                  loop on hyper's HTTP/1 server connection (connection slots, the
+                                  head and idle timeouts, shutdown; decisions 8 "Listener limits");
+                                  `inflight`: the record requests in flight per tenant behind the
+                                  auth layer (`503 ZN-H441`); `tests/listener.rs`
     zn-cli/                     ● `zn`: new, build, check, test, plan, migrate, tenant, serve (planned:
                                   docs, import, mcp; migration tests in `zn test`)
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities,
@@ -154,7 +158,7 @@ znova/
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
                                   `path_index.rs`: the `(tenant_id, column, id)` index of every declared
                                   path nothing else covers (`tests/paths.rs`)
-    zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`; the pool's caller deadline, abandoned-call skip and per-tenant queue share (`pool.rs` on `zn-fair`, scripted-engine tests in `pool/tests.rs`); one trial load per module bytecode, shared by installs at the same time (`pool/flight.rs`)
+    zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`; the pool's caller deadline, abandoned-call skip and per-tenant queue share (`pool.rs` on `zn-fair`, scripted-engine tests in `pool/tests.rs`); one trial load per module bytecode, shared by installs at the same time (`pool/flight.rs`); the kept runtimes accounted by measured memory in one budget with a share per tenant (`pool/cache.rs`); the many-tenant cache probe (`examples/cache.rs`) the cached pool call bench (`benches/pool_call.rs`) and the runtime build bench (`benches/instantiate.rs`, a runtime from bytecode with its realm frozen); the realm freeze every runtime runs before the bundle (`src/quickjs/realm.js`, compiled once by `realm.rs`; conformance `tests/conformance/realm.rs`)
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the
                                   round-trip budget tests, `fairness` (probes that assert their own
                                   admission while another tenant floods a shared resource; times
@@ -487,17 +491,23 @@ zn test [dir] [--json]                          model, lib and logic tests in Qu
 zn plan [--json]                                schema plan of ZN_MODULE_PATH, risk levels, SHA-256
 zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
            [--all-tenants] [--compute-ms N]     framework migrations, then install or upgrade;
+           [--page-budget-ms N]
                                                 --page-rows: rows per recompute page, 1 to
                                                 10000 (ZN_INSTALL_PAGE_ROWS, 2000; ZN-M110);
                                                 --compute-ms: a page's compute deadline, 1 to
                                                 30000 (ZN_INSTALL_COMPUTE_MS, 1000; ZN-M131);
+                                                --page-budget-ms: how long a page may hold
+                                                its rows before the next pages are halved, 1
+                                                to 60000 (ZN_INSTALL_PAGE_BUDGET_MS, 500 or
+                                                a quarter of ZN_DB_LOCK_TIMEOUT_MS; ZN-M145);
                                                 --all-tenants: move the tenants already up to
                                                 date too (after an older binary or a restore);
                                                 prints each tenant's recompute pages, longest
                                                 page and compute call, lock retries,
                                                 halvings (a page past the logic deadline or
                                                 memory limit) and
-                                                second tries (a page of one row),
+                                                second tries (a page of one row), pages
+                                                over the page budget,
                                                 each tenant held with its install error, and
                                                 how many tenants were already up to date
 zn tenant create <name> --host H --admin LOGIN [--admin-name N] [--company N]
@@ -575,7 +585,9 @@ used; `zn build` passes `ZN_BUILD_CACHE`, `ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_
 private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux): before it starts,
 every `.ts` file of the copy but tests is stripped by Node and read with TypeScript's own parser, in a
 bounded child process (`shadow-parse.ts`, one per batch of at most 16 folders and 32 MB of source, `ZN_BUILD_CHECK_BATCH_FOLDERS` and `ZN_BUILD_CHECK_BATCH_BYTES`, so the compiler starts once per batch; 30 s and 4 MB of answer per folder in the batch; a batch's files are read only when it is sent), for a `today`, `always` or `never` that is not the SDK's
-(`packages/sdk/src/shadow.ts`, ZN-M092; the same parse also finds a `get` compute that is only decimal
+(`packages/sdk/src/shadow.ts`, ZN-M092), for a name starting with `__zn` (ZN-M135) and for a binding of a
+global of the logic runtime, or an assignment of one by name (ZN-M136, the list `packages/sdk/src/runtime-globals.json`, held
+equal to `zn_runtime::GLOBALS` by `crates/zn-runtime/tests/conformance`; the same parse also finds a `get` compute that is only decimal
 helpers on its `uses`, `arithmetic.ts`, at most 50 per folder; once the manifest is built, the build keeps
 those whose fields are `decimal` or `money` and whose printed formula records and fits the field's scale,
 and `zn-build` prints them as the warning ZN-M111 on stderr, `zn build` passing them through; they change

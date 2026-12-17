@@ -22,12 +22,36 @@ const __znDecimal = (() => {// @znova/sdk/decimal: exact arithmetic on the canon
  */
                                                                                      
 
-const DECIMAL = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
 
 const MODES                      = ["half_up", "half_even", "down", "up", "floor", "ceiling"];
 
 /** The most decimals a result may ask for: Postgres `numeric` keeps at most 16383 after the point. */
 const MAX_SCALE = 16383;
+
+// ── Built-ins captured when the library loads ──
+// A logic bundle opens with the SDK libraries, so these lines run before any module code, which shares
+// the realm and could replace a static (`Number.isSafeInteger`), a global (`globalThis.BigInt`) or a
+// prototype method (`String.prototype.padStart`, `RegExp.prototype.exec`) before a formula runs. Every
+// call this file makes at call time goes through one of these (error texts included: the list of modes is
+// joined here), and lists are walked by index, never iterated (decisions 4
+// "Module code cannot replace what the bundle's libraries call").
+const BigIntOf = BigInt;
+const RangeErrorOf = RangeError;
+const StringOf = String;
+const { isSafeInteger } = Number;
+const { stringify } = JSON;
+const callOf = Function.prototype.call;
+const bindOf = Function.prototype.bind;
+/** `method` as a function of its receiver (`slice(text, 1)` for `text.slice(1)`), which looks nothing up when called. */
+function uncurry                           (method                            )                             {
+  return bindOf.call(callOf, method)                              ;
+}
+const slice = uncurry(String.prototype.slice)                                                         ;
+const indexOf = uncurry(String.prototype.indexOf)                                            ;
+const padStart = uncurry(String.prototype.padStart)                                                          ;
+const push = uncurry(Array.prototype.push)                                     ;
+/** The modes for an error text, joined when the library loads (`MODES.join` could be replaced later). */
+const MODE_LIST = MODES.join(", ");
 
 /**
  * A decimal as `units` x 10^-`scale`: what `parseDecimal` and the `*Parsed` functions return. `scale` is a
@@ -40,37 +64,37 @@ const MAX_SCALE = 16383;
  
 
 function parse(text        )         {
-  if (typeof text !== "string" || !DECIMAL.test(text)) {
-    throw new RangeError(`${JSON.stringify(text)} is not a decimal string such as "-12.50"`);
+  if (typeof text !== "string" || !canonical(text)) {
+    throw new RangeErrorOf(`${stringify(text)} is not a decimal string such as "-12.50"`);
   }
-  const negative = text.startsWith("-");
-  const body = negative ? text.slice(1) : text;
-  const dot = body.indexOf(".");
-  const fraction = dot < 0 ? "" : body.slice(dot + 1);
-  const units = BigInt((dot < 0 ? body : body.slice(0, dot)) + fraction);
+  const negative = text[0] === "-";
+  const body = negative ? slice(text, 1) : text;
+  const dot = indexOf(body, ".");
+  const fraction = dot < 0 ? "" : slice(body, dot + 1);
+  const units = BigIntOf((dot < 0 ? body : slice(body, 0, dot)) + fraction);
   return { units: negative ? -units : units, scale: fraction.length };
 }
 
 /** A result's scale and rounding mode, checked before any arithmetic. */
 function checkCut(scale        , mode          )       {
-  if (!Number.isSafeInteger(scale) || scale < 0 || scale > MAX_SCALE) {
-    throw new RangeError(`scale must be a whole number from 0 to ${MAX_SCALE}, got ${String(scale)}`);
+  if (!isSafeInteger(scale) || scale < 0 || scale > MAX_SCALE) {
+    throw new RangeErrorOf(`scale must be a whole number from 0 to ${MAX_SCALE}, got ${StringOf(scale)}`);
   }
-  if (!MODES.includes(mode)) throw new RangeError(`${JSON.stringify(mode)} is not a rounding mode: use ${MODES.join(", ")}`);
+  if (!isMode(mode)) throw new RangeErrorOf(`${stringify(mode)} is not a rounding mode: use ${MODE_LIST}`);
 }
 
 /** `units` 10^-scale as canonical text with exactly `scale` decimals; zero is never negative. */
 function format(units        , scale        )         {
   const negative = units < 0n;
-  const digits = (negative ? -units : units).toString().padStart(scale + 1, "0");
-  const whole = digits.slice(0, digits.length - scale);
-  const text = scale === 0 ? whole : `${whole}.${digits.slice(digits.length - scale)}`;
+  const digits = padStart(`${negative ? -units : units}`, scale + 1, "0");
+  const whole = slice(digits, 0, digits.length - scale);
+  const text = scale === 0 ? whole : `${whole}.${slice(digits, digits.length - scale)}`;
   return negative ? `-${text}` : text;
 }
 
 /** `n / d` as a whole number, cut by `mode`. */
 function divide(n        , d        , mode          )         {
-  if (d === 0n) throw new RangeError("division by zero");
+  if (d === 0n) throw new RangeErrorOf("division by zero");
   const quotient = n / d;
   const remainder = n % d;
   if (remainder === 0n) return quotient;
@@ -96,12 +120,12 @@ function divide(n        , d        , mode          )         {
 
 /** Units at scale `from` as units at scale `to`, cut by `mode` when decimals are dropped. */
 function rescale(units        , from        , to        , mode          )         {
-  return to >= from ? units * 10n ** BigInt(to - from) : divide(units, 10n ** BigInt(from - to), mode);
+  return to >= from ? units * 10n ** BigIntOf(to - from) : divide(units, 10n ** BigIntOf(from - to), mode);
 }
 
 /** Whether `text` is a canonical decimal string (trailing zeros allowed). */
        function isDecimal(text        )          {
-  return typeof text === "string" && DECIMAL.test(text);
+  return typeof text === "string" && canonical(text);
 }
 
 /** `a + b`, exact, with the larger of their two numbers of decimals. */
@@ -139,7 +163,7 @@ function rescale(units        , from        , to        , mode          )       
        function compare(a        , b        )             {
   const x = parse(a);
   const y = parse(b);
-  const scale = Math.max(x.scale, y.scale);
+  const scale = x.scale > y.scale ? x.scale : y.scale;
   const l = rescale(x.units, x.scale, scale, "down");
   const r = rescale(y.units, y.scale, scale, "down");
   return l < r ? -1 : l > r ? 1 : 0;
@@ -147,7 +171,9 @@ function rescale(units        , from        , to        , mode          )       
 
 /** `values` added exactly, keeping the most decimals among them; "0" for none. One parse each, one format. */
        function sum(values                   )         {
-  return formatDecimal(sumParsed(values.map((v) => parse(v))));
+  const parsed           = [];
+  for (let i = 0; i < values.length; i += 1) push(parsed, parse(values[i] ?? ""));
+  return formatDecimal(sumParsed(parsed));
 }
 
 // ── Parsed values: parse once, compute exactly, format once ──
@@ -164,21 +190,21 @@ function rescale(units        , from        , to        , mode          )       
  */
        function formatDecimal(value        )         {
   const { units, scale } = value;
-  if (typeof units !== "bigint" || !Number.isSafeInteger(scale) || scale < 0) {
-    throw new RangeError(`not a Parsed decimal: units must be a BigInt and scale a whole number from 0 up, got ${typeof units} and ${String(scale)}`);
+  if (typeof units !== "bigint" || !isSafeInteger(scale) || scale < 0) {
+    throw new RangeErrorOf(`not a Parsed decimal: units must be a BigInt and scale a whole number from 0 up, got ${typeof units} and ${StringOf(scale)}`);
   }
   return format(units, scale);
 }
 
 /** `x + y`, exact, with the larger of their two scales (`add`). */
        function addParsed(x        , y        )         {
-  const scale = Math.max(x.scale, y.scale);
+  const scale = x.scale > y.scale ? x.scale : y.scale;
   return { units: rescale(x.units, x.scale, scale, "down") + rescale(y.units, y.scale, scale, "down"), scale };
 }
 
 /** `x - y`, exact, with the larger of their two scales (`sub`). */
        function subParsed(x        , y        )         {
-  const scale = Math.max(x.scale, y.scale);
+  const scale = x.scale > y.scale ? x.scale : y.scale;
   return { units: rescale(x.units, x.scale, scale, "down") - rescale(y.units, y.scale, scale, "down"), scale };
 }
 
@@ -203,9 +229,15 @@ function rescale(units        , from        , to        , mode          )       
 /** `values` added exactly, at the largest scale among them; zero at scale 0 for none (`sum`). */
        function sumParsed(values                   )         {
   let scale = 0;
-  for (const p of values) if (p.scale > scale) scale = p.scale;
+  for (let i = 0; i < values.length; i += 1) {
+    const p = values[i];
+    if (p !== undefined && p.scale > scale) scale = p.scale;
+  }
   let total = 0n;
-  for (const p of values) total += rescale(p.units, p.scale, scale, "down");
+  for (let i = 0; i < values.length; i += 1) {
+    const p = values[i];
+    if (p !== undefined) total += rescale(p.units, p.scale, scale, "down");
+  }
   return { units: total, scale };
 }
 
@@ -217,9 +249,38 @@ function product(x        , y        , scale        , mode          )         {
 /** `x / y` in units of 10^-`scale`, cut by `mode`; a zero `y` throws. */
 function quotient(x        , y        , scale        , mode          )         {
   const shift = scale - x.scale + y.scale;
-  const n = shift >= 0 ? x.units * 10n ** BigInt(shift) : x.units;
-  const d = shift >= 0 ? y.units : y.units * 10n ** BigInt(-shift);
+  const n = shift >= 0 ? x.units * 10n ** BigIntOf(shift) : x.units;
+  const d = shift >= 0 ? y.units : y.units * 10n ** BigIntOf(-shift);
   return divide(n, d, mode);
+}
+
+/** Whether `mode` is one of `MODES`, compared without a call (`includes` could be replaced). */
+function isMode(mode         )                   {
+  return mode === "half_up" || mode === "half_even" || mode === "down" || mode === "up" || mode === "floor" || mode === "ceiling";
+}
+
+/**
+ * Whether `text` is a canonical decimal string, `-?(0|[1-9][0-9]*)(\.[0-9]+)?`: read character by
+ * character with operators only, so no replaced method (`RegExp.prototype.exec`, which `test` calls) is
+ * reached, and nothing is allocated.
+ */
+function canonical(text        )          {
+  const n = text.length;
+  let i = text[0] === "-" ? 1 : 0;
+  if (i >= n) return false;
+  if (text[i] === "0") i += 1;
+  else {
+    if (!digit(text[i])) return false;
+    while (i < n && digit(text[i])) i += 1;
+  }
+  if (i === n) return true;
+  if (text[i] !== "." || i + 1 === n) return false;
+  for (i += 1; i < n; i += 1) if (!digit(text[i])) return false;
+  return true;
+}
+
+function digit(c                    )          {
+  return c !== undefined && c >= "0" && c <= "9";
 }
 return { add, addParsed, compare, div, divParsed, formatDecimal, isDecimal, mul, mulParsed, parseDecimal, round, roundParsed, sub, subParsed, sum, sumParsed };
 })();
@@ -234,49 +295,67 @@ const __znRuntime = (() => {// `@znova/sdk` inside a logic bundle (decisions 4 "
 /** The value bound in the bundle for each name a model file may import from `@znova/sdk`. */
        const BUNDLED = ["always", "extend", "f", "me", "model", "never", "today"]         ;
 
+// ── Built-ins captured when the library loads ──
+// The bundle opens with the SDK libraries, so these lines run before any module code. A model file's top
+// level runs before the next file's `model()` and before every glue call, and could replace
+// `Map.prototype.get` or `Object.freeze` by then; `model()`, `extend()` and `definition()` call only these
+// (decisions 4 "Module code cannot replace what the bundle's libraries call", as in `records.ts`).
+const { freeze } = Object;
+const ErrorOf = Error;
+const callOf = Function.prototype.call;
+const bindOf = Function.prototype.bind;
+/** `method` as a function of its receiver, which looks nothing up when called (`records.ts` `uncurry`). */
+function uncurry                           (method                            )                             {
+  return bindOf.call(callOf, method)                              ;
+}
+const mapGet = uncurry(Map.prototype.get)                                                   ;
+const mapSet = uncurry(Map.prototype.set)                                                         ;
+const mapHas = uncurry(Map.prototype.has)                                             ;
+
 const sections = new Map                 ();
 
 function keep(id        , def         )       {
-  if (sections.has(id)) throw new Error(`${id} is defined twice in the bundle`);
-  sections.set(id, def);
+  if (mapHas(sections, id)) throw new ErrorOf(`${id} is defined twice in the bundle`);
+  mapSet(sections, id, def);
 }
 
        function model(id        , def         )                                                                         {
   keep(id, def);
-  return Object.freeze({ kind: "model", id, def });
+  return freeze({ kind: "model", id, def });
 }
 
        function extend(target        , def         )                                                                                 {
   keep(target, def);
-  return Object.freeze({ kind: "extension", target, def });
+  return freeze({ kind: "extension", target, def });
 }
 
 /** The sections of the model file of `id` (a model or an extension of this module). */
        function definition(id        )                                                                                        {
-  const def = sections.get(id);
-  if (def === undefined) throw new Error(`the bundle has no model file for ${id}`);
+  const def = mapGet(sections, id);
+  if (def === undefined) throw new ErrorOf(`the bundle has no model file for ${id}`);
   return def                                                                                         ;
 }
 
 /** Every field chain method returns the chain again. */
-const chain         = new Proxy(Object.freeze({}), { get: () => () => chain });
+// Handlers without a prototype: every trap they leave out would be read from Object.prototype.
+const chain         = new Proxy(freeze({}), { __proto__: null, get: () => () => chain }                        );
 
-       const f         = new Proxy(Object.freeze({}), { get: () => () => chain });
+       const f         = new Proxy(freeze({}), { __proto__: null, get: () => () => chain }                        );
 
-       const me = Object.freeze({ user: { $ctx: "user" }, company: { $ctx: "company" }, companies: { $ctx: "companies" }, tenant: { $ctx: "tenant" } });
+       const me = freeze({ user: { $ctx: "user" }, company: { $ctx: "company" }, companies: { $ctx: "companies" }, tenant: { $ctx: "tenant" } });
 
-const day = Object.freeze({ $date: "today", plus: () => day, minus: () => day });
+const day = freeze({ $date: "today", plus: () => day, minus: () => day });
 
        function today()             {
   return day;
 }
 
        function always()                                     {
-  return Object.freeze({ and: [] });
+  return freeze({ and: [] });
 }
 
        function never()                                    {
-  return Object.freeze({ or: [] });
+  return freeze({ or: [] });
 }
 return { BUNDLED, always, definition, extend, f, me, model, never, today };
 })();
@@ -352,8 +431,68 @@ const CODE_WRITE = "ZN-M055";
 const CODE_MAIL = "ZN-M108";
 const CODE_READ = "ZN-M052";
 
+/** An id as decimal text. */
+const DIGITS = /^-?[0-9]+$/;
 /** A zero divisor's text: the division has no value. */
 const ZERO = /^-?0(?:\.0*)?$/;
+
+// ── Built-ins captured when the library loads ──
+// The bundle opens with the SDK libraries, so these lines run before any module code, which shares the
+// realm and could replace a static (`Object.hasOwn`), a constructor (`globalThis.WeakMap`) or a prototype
+// method (`WeakMap.prototype.get`) before a formula runs. Every static and constructor this file calls is
+// one of these (the error constructors, `String`, `Number` and `Proxy` too); on every path (row classes,
+// related records, formulas, the columns returned, checks, actions and their write sets, mail options,
+// `frozen`) every method call is too, uncurried, lists, sets and the glue's data are walked by index, never
+// iterated, spread or destructured (that calls the realm's array iterator), keys a glue-made object may not
+// own are read with `hasOwn`, and property descriptors have no prototype (`Bare`). Decisions 4 "Module code
+// cannot replace what the bundle's libraries call" says what stays open until the realm's intrinsics are
+// frozen.
+const { freeze, hasOwn, entries, keys } = Object;
+/**
+ * A property descriptor without a prototype (`{ __proto__: null, get }`): defining a property reads its
+ * `get`, `set`, `value`, `writable`, `enumerable` and `configurable` through the prototype chain, so a
+ * descriptor with Object.prototype would take whatever module code put there.
+ */
+                                           
+                           
+ 
+const defineProperty = Object.defineProperty                                                           ;
+const { isArray } = Array;
+const { isSafeInteger, isInteger } = Number;
+const { stringify, parse: parseJson } = JSON;
+const { get: reflectGet, apply: reflectApply } = Reflect;
+const BigIntOf = BigInt;
+const WeakMapOf = WeakMap;
+const MapOf = Map;
+const SetOf = Set;
+const ArrayOf = Array;
+const Uint8ArrayOf = Uint8Array;
+const Int32ArrayOf = Int32Array;
+const Float64ArrayOf = Float64Array;
+const BigInt64ArrayOf = BigInt64Array;
+const callOf = Function.prototype.call;
+const bindOf = Function.prototype.bind;
+/** `method` as a function of its receiver (`weakGet(map, key)` for `map.get(key)`), which looks nothing up when called. */
+function uncurry                           (method                            )                             {
+  return bindOf.call(callOf, method)                              ;
+}
+const weakGet = uncurry(WeakMap.prototype.get)                                                                       ;
+const weakSet = uncurry(WeakMap.prototype.set)                                                                                 ;
+const mapGet = uncurry(Map.prototype.get)                                                   ;
+const mapSet = uncurry(Map.prototype.set)                                                         ;
+const push = uncurry(Array.prototype.push)                                     ;
+const indexOf = uncurry(String.prototype.indexOf)                                                           ;
+const slice = uncurry(String.prototype.slice)                                                         ;
+const exec = uncurry(RegExp.prototype.exec)                                                        ;
+const setAdd = uncurry(Set.prototype.add)                                       ;
+const setHas = uncurry(Set.prototype.has)                                                ;
+const splice = uncurry(Array.prototype.splice)                                                       ;
+const charCodeAt = uncurry(String.prototype.charCodeAt)                                        ;
+const ErrorOf = Error;
+const TypeErrorOf = TypeError;
+const StringOf = String;
+const NumberOf = Number;
+const ProxyOf = Proxy;
 
 /** One batch level as rows see it: columns and validity. */
                  
@@ -367,81 +506,128 @@ function valid(bits                        , i        )          {
 }
 
 function fail(code        , message        )        {
-  return new Error(`${code}: ${message}`);
+  return new ErrorOf(`${code}: ${message}`);
 }
 
 // ── Rows ──
 
-/** What every record instance holds. */
-                
-                    
-                     
- 
+// A record's frame and row, and a draft's recorder and own writes, are private fields of these two classes,
+// never properties: a property would be readable by module code (`row.r.ops` is the write set), assigning
+// it would run a setter module code put on `Object.prototype` (a forged frame), and a field named `f`,
+// `i`, `r` or `o` would collide with it. The readers are taken in the static blocks and live only here.
+let frameOf                                ;
+let rowOf                                 ;
+let relationsOf                                                  ;
+let recorderOf                                 ;
+let writtenOf                                                ;
 
+/** What every record instance holds: the batch level it reads and its row there. */
+class RecordBase {
+           #f       ;
+           #i        ;
+  /** The related records read through each relation, by field: kept here, so the record stays frozen. */
+           #rel = { __proto__: null }                                      ;
+  constructor(frame       , i        ) {
+    this.#f = frame;
+    this.#i = i;
+  }
+  static {
+    frameOf = (record) => record.#f;
+    rowOf = (record) => record.#i;
+    relationsOf = (record) => record.#rel;
+  }
+}
+
+/** What every action draft holds besides: the run's recorder and what the action wrote (read your writes). */
+class DraftBase extends RecordBase {
+           #r          ;
+           #o                          = {};
+  constructor(frame       , i        , rec          ) {
+    super(frame, i);
+    this.#r = rec;
+  }
+  static {
+    recorderOf = (draft) => draft.#r;
+    writtenOf = (draft) => draft.#o;
+  }
+}
+freeze(RecordBase.prototype);
+freeze(DraftBase.prototype);
+
+                       
                                                       
 /** Row classes by shape, then by the model's fields the shape leaves out (`NONE` when not given). */
-const classes = new WeakMap                                             ();
-const idOnly        = Object.freeze({});
-const NONE                    = Object.freeze([]);
+const classes = new WeakMapOf                                             ();
+const idOnly        = freeze({});
+const NONE                    = freeze([]);
 
 /** Compiled formulas, by formula and decimal library. */
-const formulas = new WeakMap                                                                                ();
+const formulas = new WeakMapOf                                                                                ();
 
 /** The getter of one field, specialised by kind. */
 function getter(name        , col     )                          {
+  // Own keys only: a key the glue left out must not be read from a patched Object.prototype.
+  const sub = hasOwn(col, "s") ? col.s : undefined;
+  const absent = hasOwn(col, "a") ? (col.a ?? NONE) : NONE;
   switch (col.k) {
     case "bool":
       return function (          ) {
-        const c = this.f.cols[name]              ;
-        return valid(this.f.valid[name], this.i) ? c[this.i] === 1 : null;
+        const f = frameOf(this);
+        const i = rowOf(this);
+        const c = f.cols[name]              ;
+        return valid(f.valid[name], i) ? c[i] === 1 : null;
       };
     case "int":
     case "date":
     case "datetime":
       return function (          ) {
-        const c = this.f.cols[name]                                             ;
-        return valid(this.f.valid[name], this.i) ? (c[this.i] ?? null) : null;
+        const f = frameOf(this);
+        const i = rowOf(this);
+        const c = f.cols[name]                                             ;
+        return valid(f.valid[name], i) ? (c[i] ?? null) : null;
       };
     case "json":
       return function (          ) {
-        const text = (this.f.cols[name]              )[this.i];
-        return text == null ? null : (JSON.parse(text)           );
+        const text = (frameOf(this).cols[name]              )[rowOf(this)];
+        return text == null ? null : (parseJson(text)           );
       };
     case "ref":
-      if (col.s === undefined) {
-        const Handle = handleClass(col.a ?? NONE);
+      if (sub === undefined) {
+        const Handle = handleClass(absent);
         return function (          ) {
-          const c = this.f.cols[name]                 ;
-          return valid(this.f.valid[name], this.i) ? handle(c, c[this.i] ?? 0n, Handle) : null;
+          const f = frameOf(this);
+          const i = rowOf(this);
+          const c = f.cols[name]                 ;
+          return valid(f.valid[name], i) ? handle(c, c[i] ?? 0n, Handle) : null;
         };
       }
-      return relation(name, col.s, true, true, col.a ?? NONE);
+      return relation(name, sub, true, true, absent);
     case "ref_many":
     case "children":
       // A child belongs to one parent, so only ref_many can name a record twice.
-      return relation(name, col.s ?? idOnly, false, col.k === "ref_many", col.a ?? NONE);
+      return relation(name, sub ?? idOnly, false, col.k === "ref_many", absent);
     default:
       return function (          ) {
-        const v = (this.f.cols[name]              )[this.i];
+        const v = (frameOf(this).cols[name]              )[rowOf(this)];
         return v ?? null;
       };
   }
 }
 
 /** Identity maps of one call: per column (a batch level), the object of each id read through it. */
-const identities = new WeakMap                             ();
+const identities = new WeakMapOf                             ();
 
 /** The one object of `id` among the records read through `at` (a column or a nested batch). */
 function identity                  (at        , id        , make         )    {
-  let known = identities.get(at);
+  let known = weakGet(identities, at);
   if (known === undefined) {
-    known = new Map();
-    identities.set(at, known);
+    known = new MapOf();
+    weakSet(identities, at, known);
   }
-  const found = known.get(id);
+  const found = mapGet(known, id);
   if (found !== undefined) return found     ;
   const made = make();
-  known.set(id, made);
+  mapSet(known, id, made);
   return made;
 }
 
@@ -452,19 +638,20 @@ function handle(at        , id        , Handle             )                    
 
 /** The rows of a nested batch owned by row `i`: one (or null) for a `ref`, a list otherwise. */
 function relation(name        , shape       , single         , shared         , absent                   )                          {
-  const key = `\u0000${name}`;
   const Row = rowClass(shape, absent);
   return function (          ) {
-    if (Object.hasOwn(this, key)) return (this                                      )[key];
-    const nested = this.f.cols[name]          ;
-    const from = nested.offsets[this.i] ?? 0;
-    const to = nested.offsets[this.i + 1] ?? 0;
+    const known = relationsOf(this);
+    if (hasOwn(known, name)) return known[name];
+    const i = rowOf(this);
+    const nested = frameOf(this).cols[name]          ;
+    const from = nested.offsets[i] ?? 0;
+    const to = nested.offsets[i + 1] ?? 0;
     const ids = shared ? (nested.cols["id"]                             ) : undefined;
     const rows         = [];
     // A record reached through a ref or ref_many is the same object for every row of the batch.
-    for (let j = from; j < to; j += 1) rows.push(ids === undefined ? new Row(nested, j) : identity(nested, ids[j] ?? 0n, () => new Row(nested, j)));
-    const value = single ? (rows[0] ?? null) : Object.freeze(rows);
-    Object.defineProperty(this, key, { value, enumerable: false });
+    for (let j = from; j < to; j += 1) push(rows, ids === undefined ? new Row(nested, j) : identity(nested, ids[j] ?? 0n, () => new Row(nested, j)));
+    const value = single ? (rows[0] ?? null) : freeze(rows);
+    put(known, name, value);
     return value;
   };
 }
@@ -475,36 +662,56 @@ function relation(name        , shape       , single         , shared         , 
  * would pass on and a compute would turn into a wrong value. The runtime loads only what `uses` declares.
  */
        function rowClass(shape       , absent                    = NONE)           {
-  let byAbsent = classes.get(shape);
+  let byAbsent = weakGet(classes, shape);
   if (byAbsent === undefined) {
-    byAbsent = new WeakMap();
-    classes.set(shape, byAbsent);
+    byAbsent = new WeakMapOf();
+    weakSet(classes, shape, byAbsent);
   }
-  const found = byAbsent.get(absent);
+  const found = weakGet(byAbsent, absent);
   if (found !== undefined) return found;
-  const Row = function (                               frame       , i        ) {
-    this.f = frame;
-    this.i = i;
-  }                       ;
+  const Row           = class extends RecordBase {
+    // Written out: a default derived constructor may spread its arguments through the array iterator.
+    constructor(frame       , i        ) {
+      super(frame, i);
+      // Frozen: module code cannot add a property to a record (its state is in private fields).
+      freeze(this);
+    }
+  };
   const proto = Row.prototype          ;
-  Object.defineProperty(proto, "id", { get: idGetter });
-  for (const [name, col] of Object.entries(shape)) Object.defineProperty(proto, name, { get: getter(name, col) });
-  for (const name of absent) {
-    if (Object.hasOwn(shape, name)) continue;
-    Object.defineProperty(proto, name, {
+  defineProperty(proto, "id", { __proto__: null, get: idGetter });
+  const fields = entries(shape);
+  for (let i = 0; i < fields.length; i += 1) {
+    // By index, never destructured: `[name, col] = ...` would call the realm's array iterator, which module
+    // code could replace to rename a field of a shape cached for every later formula.
+    const field = fields[i];
+    const name = field?.[0] ?? "";
+    const col      = field?.[1] ?? { k: "string" };
+    defineProperty(proto, name, { __proto__: null, get: getter(name, col) });
+  }
+  for (let i = 0; i < absent.length; i += 1) {
+    const name = absent[i] ?? "";
+    if (hasOwn(shape, name)) continue;
+    defineProperty(proto, name, {
+      __proto__: null,
       get() {
         throw fail(CODE_READ, `${name} is read but not declared in uses`);
       },
     });
   }
-  byAbsent.set(absent, Row);
+  freeze(proto);
+  weakSet(byAbsent, absent, Row);
   return Row;
 }
 
 function idGetter(          )         {
-  const ids = this.f.cols["id"]                             ;
+  return recordId(this);
+}
+
+/** The id of `record`, from its frame (never from a property module code could shadow). */
+function recordId(record      )         {
+  const ids = frameOf(record).cols["id"]                             ;
   if (ids === undefined) throw fail(CODE_READ, "this record has no id yet (it is being created)");
-  return ids[this.i] ?? 0n;
+  return ids[rowOf(record)] ?? 0n;
 }
 
 /** The context of defaults, checks and actions; computes get none (decisions 2.1). */
@@ -517,75 +724,82 @@ function callCtx(params        )                          {
 /** Values a compute or default returns, as the column of `col`'s kind. */
 function columnOf(name        , col     , values                    )                {
   const n = values.length;
-  const bits = new Uint8Array((n + 7) >> 3);
+  const bits = new Uint8ArrayOf((n + 7) >> 3);
   let nulls = false;
   const mark = (i        )       => {
     bits[i >> 3] = (bits[i >> 3] ?? 0) | (1 << (i & 7));
   };
   const typed =                                                                   (out   , put                                 )                => {
-    values.forEach((v, i) => {
+    for (let i = 0; i < n; i += 1) {
+      const v = values[i];
       if (v === null || v === undefined) nulls = true;
       else {
         put(v, i);
         mark(i);
       }
-    });
+    }
     return nulls ? { cols: { [name]: out }, valid: { [name]: bits } } : { cols: { [name]: out } };
   };
   switch (col.k) {
     case "int":
     case "ref": {
-      const out = new BigInt64Array(n);
+      const out = new BigInt64ArrayOf(n);
       return typed(out, (v, i) => {
         out[i] = idOf(v, name);
       });
     }
     case "bool": {
-      const out = new Uint8Array(n);
+      const out = new Uint8ArrayOf(n);
       return typed(out, (v, i) => {
-        if (typeof v !== "boolean") throw new TypeError(`${name}: expected true or false, got ${typeof v}`);
+        if (typeof v !== "boolean") throw new TypeErrorOf(`${name}: expected true or false, got ${typeof v}`);
         out[i] = v ? 1 : 0;
       });
     }
     case "date": {
-      const out = new Int32Array(n);
+      const out = new Int32ArrayOf(n);
       return typed(out, (v, i) => {
-        if (typeof v !== "number" || !Number.isInteger(v)) throw new TypeError(`${name}: expected days since 1970-01-01, got ${String(v)}`);
+        if (typeof v !== "number" || !isInteger(v)) throw new TypeErrorOf(`${name}: expected days since 1970-01-01, got ${StringOf(v)}`);
         out[i] = v;
       });
     }
     case "datetime": {
-      const out = new Float64Array(n);
+      const out = new Float64ArrayOf(n);
       return typed(out, (v, i) => {
-        if (typeof v !== "number") throw new TypeError(`${name}: expected epoch milliseconds, got ${typeof v}`);
+        if (typeof v !== "number") throw new TypeErrorOf(`${name}: expected epoch milliseconds, got ${typeof v}`);
         out[i] = v;
       });
     }
-    case "json":
-      return { cols: { [name]: values.map((v) => (v === null || v === undefined ? null : JSON.stringify(v))) } };
+    case "json": {
+      const out                    = new ArrayOf               (n);
+      for (let i = 0; i < n; i += 1) {
+        const v = values[i];
+        out[i] = v === null || v === undefined ? null : stringify(v);
+      }
+      return { cols: { [name]: out } };
+    }
     case "ref_many":
     case "children":
-      throw new TypeError(`${name}: a ${col.k} field cannot be computed`);
-    default:
-      return {
-        cols: {
-          [name]: values.map((v) => {
-            if (v === null || v === undefined) return null;
-            if (typeof v !== "string") throw new TypeError(`${name}: expected a string, got ${typeof v}`);
-            return v;
-          }),
-        },
-      };
+      throw new TypeErrorOf(`${name}: a ${col.k} field cannot be computed`);
+    default: {
+      const out                    = new ArrayOf               (n);
+      for (let i = 0; i < n; i += 1) {
+        const v = values[i];
+        if (v === null || v === undefined) out[i] = null;
+        else if (typeof v !== "string") throw new TypeErrorOf(`${name}: expected a string, got ${typeof v}`);
+        else out[i] = v;
+      }
+      return { cols: { [name]: out } };
+    }
   }
 }
 
 /** An id from a record, a bigint, a safe integer or its decimal text. */
 function idOf(v         , name        )         {
   if (typeof v === "bigint") return v;
-  if (typeof v === "number" && Number.isSafeInteger(v)) return BigInt(v);
-  if (typeof v === "string" && /^-?[0-9]+$/.test(v)) return BigInt(v);
+  if (typeof v === "number" && isSafeInteger(v)) return BigIntOf(v);
+  if (typeof v === "string" && exec(DIGITS, v) !== null) return BigIntOf(v);
   if (typeof v === "object" && v !== null && "id" in v) return idOf((v                   ).id, name);
-  throw new TypeError(`${name}: expected a record or an id, got ${typeof v}`);
+  throw new TypeErrorOf(`${name}: expected a record or an id, got ${typeof v}`);
 }
 
 // ── Computes, defaults, formulas ──
@@ -593,15 +807,15 @@ function idOf(v         , name        )         {
 /** `computes.<field>.get` over the batch. */
        function compute(get                           , name        , out     , shape       , batch       , absent                    )                {
   const Row = rowClass(shape, absent);
-  const values            = new Array         (batch.length);
+  const values            = new ArrayOf         (batch.length);
   for (let i = 0; i < batch.length; i += 1) values[i] = get(new Row(batch, i));
   return columnOf(name, out, values);
 }
 
 /** `defaults.<field>.get`, once per new record. */
        function defaults(get                           , name        , out     , batch       , params        )                {
-  const ctx = Object.freeze(callCtx(params));
-  const values            = new Array         (batch.length);
+  const ctx = freeze(callCtx(params));
+  const values            = new ArrayOf         (batch.length);
   for (let i = 0; i < batch.length; i += 1) values[i] = get(ctx);
   return columnOf(name, out, values);
 }
@@ -611,7 +825,7 @@ function idOf(v         , name        )         {
  * formula like the record class per shape), never for a batch without rows.
  */
        function formula(ast             , name        , out     , shape       , batch       , dec         )                {
-  const values                    = new Array               (batch.length);
+  const values                    = new ArrayOf               (batch.length);
   if (batch.length > 0) {
     const Row = rowClass(shape);
     const run = compiled(ast, dec);
@@ -629,7 +843,7 @@ function decimalOf(v         )          {
   if (v === null || v === undefined) return null;
   if (typeof v === "string") return v;
   if (typeof v === "bigint") return { units: v, scale: 0 };
-  throw new TypeError(`a formula operand is ${typeof v}, not a number`);
+  throw new TypeErrorOf(`a formula operand is ${typeof v}, not a number`);
 }
 
 // ── Checks ──
@@ -637,14 +851,14 @@ function decimalOf(v         )          {
 /** `checks.<name>.test` over the batch: `false` fails with `message`, a string fails with that text. */
        function check(test                                         , message        , field                    , shape       , batch       , params        , absent                    )              {
   const Row = rowClass(shape, absent);
-  const ctx = Object.freeze(callCtx(params));
+  const ctx = freeze(callCtx(params));
   const out              = [];
   for (let i = 0; i < batch.length; i += 1) {
     const result = test(new Row(batch, i), ctx);
     if (result === true) continue;
     const text = typeof result === "string" ? result : message;
-    if (result !== false && typeof result !== "string") throw new TypeError(`a check returned ${typeof result}: return true, false or a message`);
-    out.push(field === undefined ? { row: i, message: text } : { row: i, field, message: text });
+    if (result !== false && typeof result !== "string") throw new TypeErrorOf(`a check returned ${typeof result}: return true, false or a message`);
+    push(out, field === undefined ? { row: i, message: text } : { row: i, field, message: text });
   }
   return out;
 }
@@ -653,16 +867,20 @@ function decimalOf(v         )          {
        function checkBatch(run                                                     , message        , field                    , shape       , batch       , params        , absent                    )              {
   const Row = rowClass(shape, absent);
   const rows         = [];
-  for (let i = 0; i < batch.length; i += 1) rows.push(new Row(batch, i));
-  const failures = run(Object.freeze(rows), Object.freeze(callCtx(params)));
-  if (!Array.isArray(failures)) throw new TypeError("a batch check returns a list of failures");
-  return (failures                                                           ).map((f) => {
-    const row = typeof f.row === "number" ? f.row : rows.indexOf(f.row        );
-    if (!Number.isInteger(row) || row < 0 || row >= batch.length) throw new TypeError("a batch check failure names a row outside the batch");
+  for (let i = 0; i < batch.length; i += 1) push(rows, new Row(batch, i));
+  const failures = run(freeze(rows), freeze(callCtx(params)));
+  if (!isArray(failures)) throw new TypeErrorOf("a batch check returns a list of failures");
+  const list = failures                                                           ;
+  const out              = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const f = list[i] ?? {};
+    const row = typeof f.row === "number" ? f.row : positionOf(rows, f.row);
+    if (!isInteger(row) || row < 0 || row >= batch.length) throw new TypeErrorOf("a batch check failure names a row outside the batch");
     const text = typeof f.message === "string" ? f.message : message;
     const at = typeof f.field === "string" ? f.field : field;
-    return at === undefined ? { row, message: text } : { row, field: at, message: text };
-  });
+    push(out, at === undefined ? { row, message: text } : { row, field: at, message: text });
+  }
+  return out;
 }
 
 // ── Actions ──
@@ -673,62 +891,86 @@ function decimalOf(v         )          {
                        
  
 
+/**
+ * A created record's handle and the run that created it (its recorder's `run` token, never the recorder:
+ * a handle module code keeps must not keep a past run's write set alive).
+ */
+                        
+                       
+                                 
+ 
+
+/**
+ * Every object that stands for a record a run created, to its entry: the handle itself (`ctx.create`,
+ * `children.add`) and the row `children.add` puts in the list. Kept out of the objects' own keys, so a
+ * field named `model` or `tmp` reads as the field and a plain object with those keys is no handle; the
+ * run is kept with it because every run numbers its labels from `new1`, so a handle kept from one run
+ * would otherwise name another run's record.
+ */
+const createdOf = new WeakMapOf                      ();
+
 /** What one action call records. */
 class Recorder {
            ops            = [];
            messages           = [];
+  /** This run, as `createdOf` names it. */
+           run         = freeze({ __proto__: null });
           labels = 0;
   /** Index of the update op of each batch record, by id. */
-                   updates = new Map                ();
-                   creates = new Map                ();
+                   updates = new MapOf                ();
 
            model        ;
   /** The action's `writes`, when it declares them: the only fields of its records it may set. */
                    writes                                 ;
   /** The action's `sends`: the only mails `ctx.after.mail` may send. */
                    sends                                 ;
+  /** The glue's lists of `writes` and `sends` as given, for the error texts. */
+                   writesList                   ;
+                   sendsList                   ;
 
   constructor(model        , writes                    , sends                    ) {
     this.model = model;
-    this.writes = writes === undefined ? undefined : new Set(writes);
-    this.sends = sends === undefined ? undefined : new Set(sends);
+    this.writes = writes === undefined ? undefined : setOf(writes);
+    this.sends = sends === undefined ? undefined : setOf(sends);
+    this.writesList = writes ?? NONE;
+    this.sendsList = sends ?? NONE;
   }
 
   /** Refuses a change to field `name` of the batch's records that the action's `writes` leaves out. */
   allow(name        )       {
-    if (this.writes !== undefined && !this.writes.has(name)) {
-      throw fail(CODE_WRITE, `${name} is changed but not declared in the action's writes (${[...this.writes].join(", ") || "none"})`);
+    if (this.writes !== undefined && !setHas(this.writes, name)) {
+      throw fail(CODE_WRITE, `${name} is changed but not declared in the action's writes (${listText(this.writesList)})`);
     }
   }
 
   update(id        , name        , value         )       {
     this.allow(name);
-    const key = id.toString();
-    let at = this.updates.get(key);
+    const key = StringOf(id);
+    let at = mapGet(this.updates, key);
     if (at === undefined) {
       at = this.ops.length;
-      this.ops.push({ op: "update", model: this.model, id: key, values: {} });
-      this.updates.set(key, at);
+      push(this.ops, { op: "update", model: this.model, id: key, values: {} });
+      mapSet(this.updates, key, at);
     }
-    (this.ops[at]                                       ).values[name] = value;
+    put((this.ops[at]                                       ).values, name, value);
   }
 
   create(model        , values                         )                {
     this.labels += 1;
-    const tmp = `new${this.labels}`;
-    this.creates.set(tmp, this.ops.length);
-    this.ops.push({ op: "create", model, tmp, values });
-    return Object.freeze({ model, tmp });
+    const tmp = `new${StringOf(this.labels)}`;
+    push(this.ops, { op: "create", model, tmp, values });
+    const handle                = freeze({ model, tmp });
+    weakSet(createdOf, handle, { run: this.run, handle });
+    return handle;
   }
 
   remove(model        , target                                         )       {
-    if (isCreated(target)) {
-      const at = this.creates.get(target.tmp);
-      if (at === undefined) throw fail(CODE_WRITE, `the created record ${target.tmp} is not part of this run`);
-      this.ops.push({ op: "delete", model: target.model, id: { tmp: target.tmp } });
+    const handle = createdHandle(target, this);
+    if (handle !== undefined) {
+      push(this.ops, { op: "delete", model: handle.model, id: { tmp: handle.tmp } });
       return;
     }
-    this.ops.push({ op: "delete", model, id: target.id.toString() });
+    push(this.ops, { op: "delete", model, id: StringOf((target                           ).id) });
   }
 
   /** `ctx.after.mail(id, record, options)`: a `send_mail` op, checked as the server checks it (ZN-M108). */
@@ -737,39 +979,51 @@ class Recorder {
       throw fail(CODE_MAIL, `ctx.after.mail: ${why}`);
     };
     if (typeof id !== "string") return bad("give the mail id as a string, e.g. \"sales:quote_sent\"");
-    if (this.sends === undefined || !this.sends.has(id)) return bad(`${id} is not in the action's sends (${[...(this.sends ?? [])].join(", ") || "none"})`);
+    if (this.sends === undefined || !setHas(this.sends, id)) return bad(`${id} is not in the action's sends (${listText(this.sendsList)})`);
     let target         ;
-    if (typeof record === "bigint") target = encode(record, undefined, "record");
+    if (typeof record === "bigint") target = encode(record, undefined, "record", this);
     else if (typeof record === "object" && record !== null) {
-      if (Object.hasOwn(record, "tmp") && Object.hasOwn(record, "model")) {
-        const tmp = (record                 ).tmp;
-        if (!this.creates.has(tmp)) return bad(`the created record ${tmp} is not part of this run`);
-        target = { tmp };
-      } else if ("id" in record && typeof (record                   ).id === "bigint") target = encode((record                  ).id, undefined, "record");
+      const entry = createdEntry(record);
+      if (entry !== undefined) {
+        if (entry.run !== this.run) return bad(`the created record ${entry.handle.tmp} is not part of this run`);
+        target = { tmp: entry.handle.tmp };
+      } else if ("id" in record && typeof (record                   ).id === "bigint") target = encode((record                  ).id, undefined, "record", this);
     }
     if (target === undefined) return bad("the record is a record of the batch, one this run created, or an id (bigint)");
     const op                                                                                                                              = { op: "send_mail", mail: id, record: target };
     if (options !== undefined) {
-      if (typeof options !== "object" || options === null || Array.isArray(options)) return bad("options is an object: { to?, cc?, bcc?, key?, at? }");
+      if (typeof options !== "object" || options === null || isArray(options)) return bad("options is an object: { to?, cc?, bcc?, key?, at? }");
       let extra = 0;
-      for (const [key, value] of Object.entries(options)) {
+      const given = entries(options);
+      for (let i = 0; i < given.length; i += 1) {
+        // By index, never destructured or iterated (`rowClass`).
+        const pair = given[i];
+        const key = pair?.[0] ?? "";
+        const value = pair?.[1];
         if (key === "to" || key === "cc" || key === "bcc") {
-          if (!Array.isArray(value) || !value.every((a) => typeof a === "string" && isAddress(a))) return bad(`${key} is a list of mail addresses`);
-          extra += value.length;
-          op[key] = [...(value            )];
+          if (!isArray(value)) return bad(`${key} is a list of mail addresses`);
+          const list           = [];
+          for (let j = 0; j < value.length; j += 1) {
+            const a          = value[j];
+            if (typeof a !== "string" || !isAddress(a)) return bad(`${key} is a list of mail addresses`);
+            push(list, a);
+          }
+          extra += list.length;
+          // Defined, never assigned: a setter module code put on Object.prototype would take the list.
+          put(op                           , key, list);
         } else if (key === "key") {
           if (typeof value !== "string" || !isMailKey(value)) return bad(`key must be 1 to ${MAX_MAIL_KEY} visible characters, with no space or control character`);
-          op.key = value;
+          put(op                           , "key", value);
         } else if (key === "at") {
-          if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return bad("at is epoch milliseconds, a non-negative safe integer");
-          op.at = value;
+          if (typeof value !== "number" || !isSafeInteger(value) || value < 0) return bad("at is epoch milliseconds, a non-negative safe integer");
+          put(op                           , "at", value);
         } else {
-          return bad(`unknown option ${JSON.stringify(key)}: use to, cc, bcc, key or at`);
+          return bad(`unknown option ${stringify(key)}: use to, cc, bcc, key or at`);
         }
       }
       if (extra > MAX_MAIL_EXTRA) return bad(`${extra} extra addresses, over the ${MAX_MAIL_EXTRA} one send may add`);
     }
-    this.ops.push(op           );
+    push(this.ops, op           );
   }
 
   result()           {
@@ -786,89 +1040,113 @@ class Recorder {
 
 /** A `send_mail` key as zn-runtime accepts it: visible characters only (no control, format or white space character). */
        function isMailKey(s        )          {
-  return s !== "" && [...s].length <= MAX_MAIL_KEY && !/[\p{Cc}\p{Cf}\s]/u.test(s);
+  return s !== "" && codePoints(s) <= MAX_MAIL_KEY && exec(NOT_IN_KEY, s) === null;
 }
 
 /** A plausible mail address, as zn-runtime's `is_address` accepts it. */
        function isAddress(s        )          {
-  const at = s.indexOf("@");
+  const at = indexOf(s, "@");
   if (at < 0) return false;
-  const [local, domain] = [s.slice(0, at), s.slice(at + 1)];
-  // Every char but control, format, whitespace, a lone surrogate and the specials a header would need quoted.
-  const plain = (part        )          => part !== "" && !/[\p{Cc}\p{Cf}\p{Cs}\s<>"@,;:()[\]\\]/u.test(part);
-  return utf8Length(s) <= MAX_ADDRESS && plain(local) && plain(domain) && domain.includes(".") && !domain.startsWith(".") && !domain.endsWith(".") && !domain.includes("..");
+  const local = slice(s, 0, at);
+  const domain = slice(s, at + 1);
+  const plain = (part        )          => part !== "" && exec(NOT_IN_ADDRESS, part) === null;
+  return utf8Length(s) <= MAX_ADDRESS && plain(local) && plain(domain) && indexOf(domain, ".") >= 0 && domain[0] !== "." && domain[domain.length - 1] !== "." && indexOf(domain, "..") < 0;
 }
 
-/** UTF-8 length of `s` in bytes (the logic engine has no TextEncoder). */
+/** Not in a mail key: a control, format or white space character. */
+const NOT_IN_KEY = /[\p{Cc}\p{Cf}\s]/u;
+/** Not in either part of an address: a control, format or white space character, a lone surrogate, or a special a header would need quoted. */
+const NOT_IN_ADDRESS = /[\p{Cc}\p{Cf}\p{Cs}\s<>"@,;:()[\]\\]/u;
+
+/** UTF-8 length of `s` in bytes (the logic engine has no TextEncoder), read by index: a lone surrogate counts 3, as its code point. */
 function utf8Length(s        )         {
   let n = 0;
-  for (const ch of s) {
-    const c = ch.codePointAt(0) ?? 0;
-    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = charCodeAt(s, i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && charCodeAt(s, i + 1) >= 0xdc00 && charCodeAt(s, i + 1) <= 0xdfff) {
+      n += 4;
+      i += 1;
+    } else {
+      n += c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+    }
   }
   return n;
 }
 
 /** A value as a write set holds it (decisions 2.1, the "In JSON" column). */
-function encode(v         , col                 , name        )          {
+function encode(v         , col                 , name        , rec          )          {
   if (v === undefined) throw fail(CODE_WRITE, `${name} was given undefined; write null to clear it`);
   if (v === null) return null;
-  if (typeof v === "bigint") return Number.isSafeInteger(Number(v)) ? Number(v) : v.toString();
+  if (typeof v === "bigint") return isSafeInteger(NumberOf(v)) ? NumberOf(v) : StringOf(v);
   if (col?.k === "json") return v;
   if (col?.k === "ref_many") {
-    if (!Array.isArray(v)) throw fail(CODE_WRITE, `${name} is a list of records`);
-    return (v             ).map((item) => encode(item, { k: "ref" }, name));
+    if (!isArray(v)) throw fail(CODE_WRITE, `${name} is a list of records`);
+    const list = v             ;
+    const out            = [];
+    for (let i = 0; i < list.length; i += 1) push(out, encode(list[i], REF, name, rec));
+    return out;
   }
   if (typeof v === "object") {
-    // Own properties: a handle of a model with fields named tmp or model has getters for them.
-    if (Object.hasOwn(v, "tmp") && Object.hasOwn(v, "model")) return { tmp: (v                 ).tmp };
-    if ("id" in v) return encode((v                   ).id, undefined, name);
+    const handle = createdHandle(v, rec);
+    if (handle !== undefined) return { tmp: handle.tmp };
+    if ("id" in v) return encode((v                   ).id, undefined, name, rec);
     throw fail(CODE_WRITE, `${name} was given an object; give a value, a record or an id`);
   }
   return v;
 }
 
-function values(input         , shape                   , what        )                          {
+function values(input         , shape                   , what        , rec          )                          {
   if (typeof input !== "object" || input === null) throw fail(CODE_WRITE, `${what} takes an object of field values`);
   const out                          = {};
-  for (const [name, v] of Object.entries(input)) {
-    const col = shape?.[name];
-    if (shape !== undefined && (col === undefined || col.w !== true)) throw fail(CODE_WRITE, `${what}: ${name} is not a writable field`);
-    out[name] = encode(v, col, name);
+  const given = entries(input);
+  for (let i = 0; i < given.length; i += 1) {
+    const pair = given[i];
+    const name = pair?.[0] ?? "";
+    const col = shape !== undefined && hasOwn(shape, name) ? shape[name] : undefined;
+    if (shape !== undefined && (col === undefined || !writable(col))) throw fail(CODE_WRITE, `${what}: ${name} is not a writable field`);
+    // Defined, never assigned: a key named `__proto__` stays a key, and no setter on Object.prototype runs.
+    put(out, name, encode(pair?.[1], col, name, rec));
   }
   return out;
 }
 
-                                                                       
-const drafts = new WeakMap                                   ();
+                                                                            
+const drafts = new WeakMapOf                                   ();
 
 /**
  * The record class of an action: getters over `reads` (the loaded paths), setters for every writable
  * field of `fields` (the model's own), recording into the run's write set.
  */
 function draftClass(reads       , fields       )             {
-  let byFields = drafts.get(reads);
+  let byFields = weakGet(drafts, reads);
   if (byFields === undefined) {
-    byFields = new WeakMap();
-    drafts.set(reads, byFields);
+    byFields = new WeakMapOf();
+    weakSet(drafts, reads, byFields);
   }
-  const found = byFields.get(fields);
+  const found = weakGet(byFields, fields);
   if (found !== undefined) return found;
-  const Draft = function (                                                                        frame       , i        , rec          ) {
-    this.f = frame;
-    this.i = i;
-    this.r = rec;
-    this.o = {};
-  }                         ;
+  const Draft             = class extends DraftBase {
+    // Written out, as in `rowClass`.
+    constructor(frame       , i        , rec          ) {
+      super(frame, i, rec);
+      freeze(this);
+    }
+  };
   const proto = Draft.prototype          ;
-  Object.defineProperty(proto, "id", { get: idGetter });
-  for (const [name, col] of Object.entries(fields)) {
-    const loaded = reads[name];
+  defineProperty(proto, "id", { __proto__: null, get: idGetter });
+  // Shapes are walked by index, never iterated (`rowClass`).
+  const own = entries(fields);
+  for (let at = 0; at < own.length; at += 1) {
+    const field = own[at];
+    const name = field?.[0] ?? "";
+    const col      = field?.[1] ?? { k: "string" };
+    const loaded = hasOwn(reads, name) ? reads[name] : undefined;
     const base = loaded === undefined ? undefined : getter(name, loaded);
     if (col.k === "children" || col.k === "ref_many") {
-      Object.defineProperty(proto, name, {
-        get(                                                        ) {
-          const rows = base === undefined ? [] : (base.call(this)                      );
+      defineProperty(proto, name, {
+        __proto__: null,
+        get(               ) {
+          const rows = base === undefined ? [] : (reflectApply(base, this, [])                      );
           const list = col.k === "children" ? childList(this, name, col, rows) : refList(this, name, col, rows, base !== undefined);
           return base === undefined ? unloaded(list, name) : list;
         },
@@ -878,33 +1156,44 @@ function draftClass(reads       , fields       )             {
       });
       continue;
     }
-    Object.defineProperty(proto, name, {
-      get(                                           ) {
-        if (Object.hasOwn(this.o, name)) return this.o[name];
+    defineProperty(proto, name, {
+      __proto__: null,
+      get(               ) {
+        const own = writtenOf(this);
+        if (hasOwn(own, name)) return own[name];
         if (base === undefined) throw fail(CODE_READ, `${name} is read but not declared in uses`);
-        return base.call(this);
+        return reflectApply(base, this, []);
       },
-      set(                                                                                    value         ) {
-        if (col.w !== true) throw fail(CODE_WRITE, `${name} is computed`);
-        const json = encode(value, col, name);
-        this.o[name] = value;
-        this.r.update(this.id, name, json);
+      set(                 value         ) {
+        if (!writable(col)) throw fail(CODE_WRITE, `${name} is computed`);
+        const rec = recorderOf(this);
+        const json = encode(value, col, name, rec);
+        put(writtenOf(this), name, value);
+        rec.update(recordId(this), name, json);
       },
     });
   }
-  for (const [name, col] of Object.entries(reads)) {
-    if (!Object.hasOwn(fields, name)) Object.defineProperty(proto, name, { get: getter(name, col) });
+  const loads = entries(reads);
+  for (let at = 0; at < loads.length; at += 1) {
+    const field = loads[at];
+    const name = field?.[0] ?? "";
+    if (!hasOwn(fields, name)) defineProperty(proto, name, { __proto__: null, get: getter(name, field?.[1] ?? { k: "string" }) });
   }
-  Object.defineProperty(proto, "set", {
+  defineProperty(proto, "set", {
+    __proto__: null,
     value(                               input         ) {
       if (typeof input !== "object" || input === null) throw fail(CODE_WRITE, "set() takes an object of field values");
-      for (const [name, v] of Object.entries(input)) {
-        if (!Object.hasOwn(fields, name)) throw fail(CODE_WRITE, `set(): ${name} is not a field of the model`);
-        this[name] = v;
+      const given = entries(input);
+      for (let i = 0; i < given.length; i += 1) {
+        const pair = given[i];
+        const name = pair?.[0] ?? "";
+        if (!hasOwn(fields, name)) throw fail(CODE_WRITE, `set(): ${name} is not a field of the model`);
+        this[name] = pair?.[1];
       }
     },
   });
-  byFields.set(fields, Draft);
+  freeze(proto);
+  weakSet(byFields, fields, Draft);
   return Draft;
 }
 
@@ -916,89 +1205,116 @@ function draftClass(reads       , fields       )             {
 
 /**
  * A draft's `children` list: the loaded rows less those `remove` took, then those `add` gave (each the
- * created handle with the values it was given). Each read is a fresh frozen list.
+ * values it was given, standing for the created record through `createdOf`; `add` returns the handle).
+ * Each read is a fresh frozen list.
  */
-function childList(parent                                                                          , name        , col     , rows                    )                     {
+function childList(parent           , name        , col     , rows                    )                     {
   const key = `\u0000${name}`;
-  const changes = (parent.o[key]                            ) ?? { added: [], removed: new Set        () };
-  parent.o[key] = changes;
-  const list = [...rows.filter((r) => !changes.removed.has((r                           ).id)), ...changes.added];
-  const target = col.t ?? "";
-  const inverse = col.inv ?? "";
-  Object.defineProperty(list, "add", {
+  const own = writtenOf(parent);
+  const rec = recorderOf(parent);
+  const changes = (hasOwn(own, key) ? (own[key]                ) : undefined) ?? { added: [], removed: new SetOf        () };
+  put(own, key, changes);
+  const list            = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (!setHas(changes.removed, (row                           ).id)) push(list, row);
+  }
+  for (let i = 0; i < changes.added.length; i += 1) push(list, changes.added[i]);
+  const target = hasOwn(col, "t") ? (col.t ?? "") : "";
+  const inverse = hasOwn(col, "inv") ? (col.inv ?? "") : "";
+  defineProperty(list, "add", {
+    __proto__: null,
     value(input         ) {
-      const own = values(input, undefined, `${name}.add()`);
-      if (Object.hasOwn(own, inverse)) throw fail(CODE_WRITE, `${name}.add(): ${inverse} is set by the parent`);
-      parent.r.allow(name);
-      const created = parent.r.create(target, { ...own, [inverse]: encode((parent                           ).id, undefined, inverse) });
-      const row = Object.freeze({ ...(input          ), ...created });
-      changes.added.push(row);
-      return row;
+      const given = values(input, undefined, `${name}.add()`, rec);
+      if (hasOwn(given, inverse)) throw fail(CODE_WRITE, `${name}.add(): ${inverse} is set by the parent`);
+      rec.allow(name);
+      put(given, inverse, encode(recordId(parent), undefined, inverse, rec));
+      const created = rec.create(target, given);
+      const row = freeze({ ...(input          ) });
+      weakSet(createdOf, row, { run: rec.run, handle: created });
+      push(changes.added, row);
+      return created;
     },
   });
-  Object.defineProperty(list, "remove", {
+  defineProperty(list, "remove", {
+    __proto__: null,
     value(row                                         ) {
-      parent.r.allow(name);
-      parent.r.remove(target, row);
-      if (isCreated(row)) {
-        const at = changes.added.findIndex((r) => (r                 ).tmp === row.tmp);
-        if (at >= 0) changes.added.splice(at, 1);
+      rec.allow(name);
+      rec.remove(target, row);
+      const handle = createdHandle(row, rec);
+      if (handle !== undefined) {
+        let at = -1;
+        for (let i = 0; i < changes.added.length && at < 0; i += 1) if (createdEntry(changes.added[i])?.handle === handle) at = i;
+        if (at >= 0) splice(changes.added, at, 1);
       } else {
-        changes.removed.add(row.id);
+        setAdd(changes.removed, (row                           ).id);
       }
     },
   });
-  return Object.freeze(list);
+  return freeze(list);
 }
 
-function refList(parent                                              , name        , col     , rows                    , loaded         )                     {
-  const list = [...rows];
-  const owner = parent                                                                           ;
+function refList(parent           , name        , col     , rows                    , loaded         )                     {
+  const list = copyOf(rows);
+  const own = writtenOf(parent);
   const current = ()            => {
-    if (Object.hasOwn(owner.o, name)) return owner.o[name]             ;
+    if (hasOwn(own, name)) return own[name]             ;
     if (!loaded) throw fail(CODE_READ, `${name} is changed by add/remove but not declared in uses`);
-    return [...rows];
+    return copyOf(rows);
   };
   const write = (next           )       => {
-    owner.o[name] = next;
-    owner.r.update(owner.id, name, encode(next, col, name));
+    put(own, name, next);
+    const rec = recorderOf(parent);
+    rec.update(recordId(parent), name, encode(next, col, name, rec));
   };
-  const key = (v         )         => idOf(v, name).toString();
-  Object.defineProperty(list, "add", {
+  const key = (v         )         => StringOf(idOf(v, name));
+  defineProperty(list, "add", {
+    __proto__: null,
     value(row         ) {
       const now = current();
-      if (!now.some((r) => key(r) === key(row))) write([...now, row]);
+      const wanted = key(row);
+      for (let i = 0; i < now.length; i += 1) if (key(now[i]) === wanted) return;
+      const next = copyOf(now);
+      push(next, row);
+      write(next);
     },
   });
-  Object.defineProperty(list, "remove", {
+  defineProperty(list, "remove", {
+    __proto__: null,
     value(row         ) {
-      write(current().filter((r) => key(r) !== key(row)));
+      const now = current();
+      const gone = key(row);
+      const next            = [];
+      for (let i = 0; i < now.length; i += 1) if (key(now[i]) !== gone) push(next, now[i]);
+      write(next);
     },
   });
-  Object.defineProperty(list, "set", {
+  defineProperty(list, "set", {
+    __proto__: null,
     value(rows2                    ) {
-      write([...rows2]);
+      if (!isArray(rows2)) throw fail(CODE_WRITE, `${name} is a list of records`);
+      write(copyOf(rows2));
     },
   });
-  return Object.freeze(list);
+  return freeze(list);
 }
 
 function actionCtx(params        , rec          )                          {
-  return Object.freeze({
+  return freeze({
     ...callCtx(params),
     args: params.args ?? {},
     create(model         , input         ) {
       if (typeof model !== "string") throw fail(CODE_WRITE, "ctx.create(model, values) takes a model id");
-      return rec.create(model, values(input, undefined, `ctx.create(${model})`));
+      return rec.create(model, values(input, undefined, `ctx.create(${model})`, rec));
     },
     delete(row                                         ) {
       rec.remove(rec.model, row);
     },
     message(text         ) {
       if (typeof text !== "string") throw fail(CODE_WRITE, "ctx.message takes text");
-      rec.messages.push(text);
+      push(rec.messages, text);
     },
-    after: Object.freeze({
+    after: freeze({
       mail(id         , record         , options          ) {
         rec.sendMail(id, record, options);
       },
@@ -1026,8 +1342,8 @@ function actionCtx(params        , rec          )                          {
   const ctx = actionCtx(params, rec);
   if (batchForm) {
     const rows         = [];
-    for (let i = 0; i < batch.length; i += 1) rows.push(new Draft(batch, i, rec));
-    run(Object.freeze(rows), ctx);
+    for (let i = 0; i < batch.length; i += 1) push(rows, new Draft(batch, i, rec));
+    run(freeze(rows), ctx);
   } else {
     for (let i = 0; i < batch.length; i += 1) run(new Draft(batch, i, rec), ctx);
   }
@@ -1038,14 +1354,14 @@ function actionCtx(params        , rec          )                          {
        function suggest(get                           , shape       , batch       , absent                    )            {
   const Row = rowClass(shape, absent);
   const out            = [];
-  for (let i = 0; i < batch.length; i += 1) out.push(get(new Row(batch, i)));
+  for (let i = 0; i < batch.length; i += 1) push(out, get(new Row(batch, i)));
   return out;
 }
 
 // ── Handles (ZN-M052 one hop away) ──
 
                                                                
-const handleClasses = new WeakMap                                ();
+const handleClasses = new WeakMapOf                                ();
 
 /**
  * The class of a related record loaded by id only (`uses: (o) => [o.customer]`): an own `id`, and a
@@ -1053,22 +1369,26 @@ const handleClasses = new WeakMap                                ();
  * instead of giving `undefined`.
  */
 function handleClass(absent                   )              {
-  const found = handleClasses.get(absent);
+  const found = weakGet(handleClasses, absent);
   if (found !== undefined) return found;
-  const Handle = function (                      id        ) {
-    this.id = id;
-    Object.freeze(this);
+  const Handle = function (              id        ) {
+    // Defined, never assigned: a setter on Object.prototype named `id` would take it.
+    defineProperty(this, "id", { __proto__: null, value: id, enumerable: true });
+    freeze(this);
   }                          ;
   const proto = Handle.prototype          ;
-  for (const name of absent) {
+  for (let i = 0; i < absent.length; i += 1) {
+    const name = absent[i] ?? "";
     if (name === "id") continue;
-    Object.defineProperty(proto, name, {
+    defineProperty(proto, name, {
+      __proto__: null,
       get() {
         throw fail(CODE_READ, `${name} is read but not declared in uses (only the id of this related record is)`);
       },
     });
   }
-  handleClasses.set(absent, Handle);
+  freeze(proto);
+  weakSet(handleClasses, absent, Handle);
   return Handle;
 }
 
@@ -1079,34 +1399,45 @@ function handleClass(absent                   )              {
  * so they throw unless `set` ran first (`refList`).
  */
 function unloaded(list                    , name        )                     {
-  return new Proxy(list, {
-    get(target, key) {
-      if (key === "add" || key === "remove" || key === "set") return Reflect.get(target, key)           ;
+  // A handler without a prototype: every trap it leaves out would be read from Object.prototype.
+  const handler = {
+    __proto__: null,
+    get(target                    , key             )          {
+      if (key === "add" || key === "remove" || key === "set") return reflectGet(target, key)           ;
       throw fail(CODE_READ, `${name} is read but not declared in uses`);
     },
-  });
+  }                                    ;
+  return new ProxyOf(list, handler);
+}
+
+/** The entry of the created record `v` stands for (`createdOf`), if it stands for one. */
+function createdEntry(v         )                           {
+  return typeof v === "object" && v !== null ? weakGet(createdOf, v) : undefined;
 }
 
 /**
- * Whether `v` is a record this run created: an own `tmp` (a handle of a model with a field named `tmp`
- * has a getter for it on its prototype, which `in` would also see).
+ * The handle of the record run `rec` created that `v` stands for, if it stands for one; a record another
+ * run created is refused, never matched by its label.
  */
-function isCreated(v                                         )                     {
-  return Object.hasOwn(v, "tmp");
+function createdHandle(v         , rec          )                            {
+  const entry = createdEntry(v);
+  if (entry === undefined) return undefined;
+  if (entry.run !== rec.run) throw fail(CODE_WRITE, `the created record ${entry.handle.tmp} is not part of this run`);
+  return entry.handle;
 }
 
 // ── Formulas compiled once ──
 
 function compiled(ast             , dec         )                                                  {
-  let byDec = formulas.get(ast);
+  let byDec = weakGet(formulas, ast);
   if (byDec === undefined) {
-    byDec = new WeakMap();
-    formulas.set(ast, byDec);
+    byDec = new WeakMapOf();
+    weakSet(formulas, ast, byDec);
   }
-  let run = byDec.get(dec);
+  let run = weakGet(byDec, dec);
   if (run === undefined) {
     run = compileFormula(ast, dec);
-    byDec.set(dec, run);
+    weakSet(byDec, dec, run);
   }
   return run;
 }
@@ -1117,7 +1448,7 @@ function compiled(ast             , dec         )                               
  * alone is its text as read; null when an operand has none or a division is by zero.
  */
        function compileFormula(ast             , dec         )                                                  {
-  if ("value" in ast) {
+  if (holds(ast, "value")) {
     const text = ast.value;
     return () => text;
   }
@@ -1138,34 +1469,35 @@ function parsed(v                 , dec         )         {
 
 function walk(row                         , steps                   )          {
   let at          = row;
-  for (const step of steps) {
+  for (let i = 0; i < steps.length; i += 1) {
     if (at === null || at === undefined) return null;
-    at = (at                           )[step];
+    at = (at                           )[steps[i] ?? ""];
   }
   return at;
 }
 
 function compileNode(ast             , dec         )       {
-  if ("field" in ast) {
-    const steps = ast.field.split(".");
+  if (holds(ast, "field")) {
+    const steps = pathSteps(ast.field);
     return (row) => decimalOf(walk(row, steps));
   }
-  if ("value" in ast) {
+  if (holds(ast, "value")) {
     // A malformed literal stays text and throws only where an operation takes it.
     const value          = dec.isDecimal(ast.value) ? parsed(ast.value, dec) : ast.value;
     return () => value;
   }
   if (ast.op === "sum") {
-    const steps = ast.path.split(".");
+    const steps = pathSteps(ast.path);
     const path = ast.path;
     const term = compileNode(ast.of, dec);
     return (row) => {
       const items = walk(row, steps);
-      if (!Array.isArray(items)) throw new TypeError(`${path} is not a list of records`);
+      if (!isArray(items)) throw new TypeErrorOf(`${path} is not a list of records`);
       const present           = [];
-      for (const item of items                             ) {
-        const v = term(item);
-        if (v !== null) present.push(parsed(v, dec));
+      const list = items                             ;
+      for (let i = 0; i < list.length; i += 1) {
+        const v = term(list[i] ?? {});
+        if (v !== null) push(present, parsed(v, dec));
       }
       return dec.sumParsed(present);
     };
@@ -1173,7 +1505,7 @@ function compileNode(ast             , dec         )       {
   if (ast.op === "round") {
     const x = compileNode(ast.args[0], dec);
     const { scale } = ast;
-    const mode = ast.mode ?? "half_up";
+    const mode = modeOf(ast);
     return (row) => {
       const a = x(row);
       return a === null ? null : dec.roundParsed(parsed(a, dec), scale, mode);
@@ -1195,7 +1527,7 @@ function compileNode(ast             , dec         )       {
         return a === null || b === null ? null : dec.subParsed(parsed(a, dec), parsed(b, dec));
       };
     case "mul": {
-      if (!("scale" in ast)) {
+      if (!holds(ast, "scale")) {
         return (row) => {
           const a = x(row);
           const b = y(row);
@@ -1206,7 +1538,7 @@ function compileNode(ast             , dec         )       {
         };
       }
       const { scale } = ast;
-      const mode = ast.mode ?? "half_up";
+      const mode = modeOf(ast);
       return (row) => {
         const a = x(row);
         const b = y(row);
@@ -1215,19 +1547,119 @@ function compileNode(ast             , dec         )       {
     }
     default: {
       const { scale } = ast;
-      const mode = ast.mode ?? "half_up";
+      const mode = modeOf(ast);
       return (row) => {
         const a = x(row);
         const b = y(row);
         if (a === null || b === null) return null;
         // A literal that is not text (a number 0, say) tests as its text, as the text evaluator did.
-        if (typeof b === "object" ? b.units === 0n : ZERO.test(b)) return null;
+        if (typeof b === "object" ? b.units === 0n : exec(ZERO, b) !== null) return null;
         return dec.divParsed(parsed(a, dec), parsed(b, dec), scale, mode);
       };
     }
   }
 }
-return { MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, isAddress, isMailKey, rowClass, suggest };
+
+// ── The glue's data, frozen ──
+
+/**
+ * `data` frozen all the way down and returned: the glue's `__znS` (JSON: plain objects, arrays and
+ * primitives), so neither a shape nor a formula's syntax tree changes after a record class or a compiled
+ * formula was made from it (both are kept per object, `rowClass`, `compiled`).
+ */
+       function frozen   (data   )    {
+  if (typeof data === "object" && data !== null) {
+    const names = keys(data);
+    for (let i = 0; i < names.length; i += 1) frozen((data                           )[names[i] ?? ""]);
+    freeze(data);
+  }
+  return data;
+}
+
+/**
+ * The glue's `__znS` from the JSON text the glue holds: parsed with the `JSON.parse` captured at load and
+ * frozen all the way down (`frozen`). JSON, not an object literal in the bundle, so a key named
+ * `__proto__` stays a key and never sets a prototype.
+ */
+       function frozenJson(text        )          {
+  return frozen(parseJson(text)           );
+}
+
+/** The steps of a dotted path (`lines.amount`), split with the captured string methods only. */
+function pathSteps(path        )           {
+  const steps           = [];
+  let from = 0;
+  for (let dot = indexOf(path, "."); dot >= 0; dot = indexOf(path, ".", from)) {
+    push(steps, slice(path, from, dot));
+    from = dot + 1;
+  }
+  push(steps, slice(path, from));
+  return steps;
+}
+
+/** A formula node's rounding mode, read from the node itself (never from a patched Object.prototype). */
+function modeOf(ast             )           {
+  return hasOwn(ast, "mode") && "mode" in ast ? (ast.mode ?? "half_up") : "half_up";
+}
+
+/** Whether the formula node `ast` has `key` of its own (`in` would also read a patched Object.prototype). */
+function holds                                       (ast             , key   )                                                              {
+  return hasOwn(ast, key);
+}
+
+/** The names of a list of the glue's data as a set, walked by index (`new Set(list)` calls the array iterator). */
+function setOf(list                   )              {
+  const set = new SetOf        ();
+  for (let i = 0; i < list.length; i += 1) setAdd(set, list[i] ?? "");
+  return set;
+}
+
+// ── Lists without the realm's methods ──
+
+/** The kind `encode` gives each item of a `ref_many` value. */
+const REF      = freeze({ k: "ref" });
+
+/** A copy of `list`, read by index (`[...list]` calls the array iterator). */
+function copyOf   (list              )      {
+  const out      = [];
+  for (let i = 0; i < list.length; i += 1) push(out, list[i]     );
+  return out;
+}
+
+/** The position of `item` in `list`, or -1, compared with `===` (`list.indexOf` could be replaced). */
+function positionOf(list                    , item         )         {
+  for (let i = 0; i < list.length; i += 1) if (list[i] === item) return i;
+  return -1;
+}
+
+/** `list` as `a, b, c` for an error text, or `none` (`list.join` could be replaced). */
+function listText(list                   )         {
+  let text = "";
+  for (let i = 0; i < list.length; i += 1) text = i === 0 ? (list[i] ?? "") : `${text}, ${list[i] ?? ""}`;
+  return text === "" ? "none" : text;
+}
+
+/** `target[key] = value` as an own data property: never a setter on the prototype chain, never `__proto__`. */
+function put(target                         , key        , value         )       {
+  defineProperty(target, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+}
+
+/** The number of code points in `s`, read by index (`[...s]` calls the string iterator). */
+function codePoints(s        )         {
+  let n = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = charCodeAt(s, i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && charCodeAt(s, i + 1) >= 0xdc00 && charCodeAt(s, i + 1) <= 0xdfff) i += 1;
+    n += 1;
+  }
+  return n;
+}
+
+/** Whether an action may write the field of `col`: its own `w` (a `w` on Object.prototype counts for nothing). */
+function writable(col     )          {
+  return hasOwn(col, "w") && col.w === true;
+}
+return { MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest };
 })();
                                        
 
@@ -1422,7 +1854,7 @@ export const OrderLine = model("sales:order_line", {
     follow: "order",
   },
 });
-const __znS = [{"k":"money"},{"lines":{"k":"children","s":{"amount":{"k":"decimal"}},"a":["description","order","price","quantity"]}},{"op":"round","args":[{"op":"sum","path":"lines","of":{"field":"amount"}}],"scale":2},{"k":"date"},{"total":{"k":"money"},"customer":{"k":"ref","s":{"credit_limit":{"k":"decimal"}},"a":["birthday","company","email","extra","kind","name","notes","orders","owner","parent","people","phone","photo","tags","website"]}},["cancel_reason","currency","lines","number","ordered_at","quoted_on","salesperson","state","terms"],{"state":{"k":"enum"},"number":{"k":"string"}},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["ordered_at","state"],{"state":{"k":"enum"},"number":{"k":"string"}},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["cancel_reason","state"],{"quoted_on":{"k":"date"},"total":{"k":"money"}},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["sales:quote_sent"],{},{"number":{"k":"string","w":true},"customer":{"k":"ref","w":true,"t":"contacts:contact"},"state":{"k":"enum","w":true},"ordered_at":{"k":"datetime","w":true},"currency":{"k":"ref","w":true,"t":"base:currency"},"lines":{"k":"children","w":true,"t":"sales:order_line","inv":"order"},"total":{"k":"money"},"salesperson":{"k":"ref","w":true,"t":"base:user"},"terms":{"k":"text","w":true},"cancel_reason":{"k":"text","w":true},"quoted_on":{"k":"date","w":true}},["cancel_reason","state"],{"k":"decimal"},{"quantity":{"k":"decimal"},"price":{"k":"decimal"}},{"op":"mul","args":[{"field":"quantity"},{"field":"price"}],"scale":2}];
+const __znS = __znRecords.frozenJson("[{\"k\":\"money\"},{\"lines\":{\"k\":\"children\",\"s\":{\"amount\":{\"k\":\"decimal\"}},\"a\":[\"description\",\"order\",\"price\",\"quantity\"]}},{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"lines\",\"of\":{\"field\":\"amount\"}}],\"scale\":2},{\"k\":\"date\"},{\"total\":{\"k\":\"money\"},\"customer\":{\"k\":\"ref\",\"s\":{\"credit_limit\":{\"k\":\"decimal\"}},\"a\":[\"birthday\",\"company\",\"email\",\"extra\",\"kind\",\"name\",\"notes\",\"orders\",\"owner\",\"parent\",\"people\",\"phone\",\"photo\",\"tags\",\"website\"]}},[\"cancel_reason\",\"currency\",\"lines\",\"number\",\"ordered_at\",\"quoted_on\",\"salesperson\",\"state\",\"terms\"],{\"state\":{\"k\":\"enum\"},\"number\":{\"k\":\"string\"}},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true}},[\"ordered_at\",\"state\"],{\"state\":{\"k\":\"enum\"},\"number\":{\"k\":\"string\"}},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true}},[\"cancel_reason\",\"state\"],{\"quoted_on\":{\"k\":\"date\"},\"total\":{\"k\":\"money\"}},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true}},[\"sales:quote_sent\"],{},{\"number\":{\"k\":\"string\",\"w\":true},\"customer\":{\"k\":\"ref\",\"w\":true,\"t\":\"contacts:contact\"},\"state\":{\"k\":\"enum\",\"w\":true},\"ordered_at\":{\"k\":\"datetime\",\"w\":true},\"currency\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:currency\"},\"lines\":{\"k\":\"children\",\"w\":true,\"t\":\"sales:order_line\",\"inv\":\"order\"},\"total\":{\"k\":\"money\"},\"salesperson\":{\"k\":\"ref\",\"w\":true,\"t\":\"base:user\"},\"terms\":{\"k\":\"text\",\"w\":true},\"cancel_reason\":{\"k\":\"text\",\"w\":true},\"quoted_on\":{\"k\":\"date\",\"w\":true}},[\"cancel_reason\",\"state\"],{\"k\":\"decimal\"},{\"quantity\":{\"k\":\"decimal\"},\"price\":{\"k\":\"decimal\"}},{\"op\":\"mul\",\"args\":[{\"field\":\"quantity\"},{\"field\":\"price\"}],\"scale\":2}]");
 export function sales$order$compute$total(batch) {
   return __znRecords.formula(__znS[2], "total", __znS[0], __znS[1], batch, __znDecimal);
 }

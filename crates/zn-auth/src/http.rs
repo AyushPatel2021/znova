@@ -91,7 +91,9 @@ pub fn error_response(e: &AuthError) -> Response {
     }
     let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut response = json_response(status, &Value::Object(body));
-    if let AuthError::TooManyAttempts { retry_after } = e {
+    if let AuthError::TooManyAttempts { retry_after } | AuthError::TooManyLookups { retry_after } =
+        e
+    {
         let secs = retry_after.as_secs().max(1);
         response
             .headers_mut()
@@ -178,13 +180,16 @@ async fn protect<S: PrincipalSource>(
 ) -> Response {
     // Everything read from the request is owned before the first await: a borrow of the request
     // (whose body is not `Sync`) would make the future not `Send`.
+    // A lookup that finds no session spends the client network's allowance (`crate::lookups`); a
+    // session cookie without a client address is a wiring fault (`ZN-A511`), as for a sign-in,
+    // never a shared bucket.
     let prepared = check_origin(&req).and_then(|()| {
         let tenant = tenant(&req)?;
         let token = session_cookie(req.headers()).ok_or(AuthError::NotSignedIn)?;
-        Ok((tenant, token.to_owned()))
+        Ok((tenant, token.to_owned(), client_ip(&req)?))
     });
     let signed = match prepared {
-        Ok((tenant, token)) => auth.signed(tenant, &token).await,
+        Ok((tenant, token, client)) => auth.signed_from(tenant, &token, client).await,
         Err(e) => Err(e),
     };
     match signed {
@@ -273,13 +278,19 @@ async fn login<S: PrincipalSource>(State(auth): State<Auth<S>>, req: Request) ->
 }
 
 async fn logout<S: PrincipalSource>(State(auth): State<Auth<S>>, req: Request) -> Response {
+    // With a cookie, the client address is required like everywhere else (`ZN-A511`).
     let prepared = check_origin(&req).and_then(|()| {
-        let token = session_cookie(req.headers()).map(str::to_owned);
-        Ok((tenant(&req)?, token))
+        let tenant = tenant(&req)?;
+        match session_cookie(req.headers()) {
+            Some(token) => Ok(Some((tenant, token.to_owned(), client_ip(&req)?))),
+            None => Ok(None),
+        }
     });
     let ended = match prepared {
-        Ok((tenant, Some(token))) => auth.logout(tenant, &token).await.map(|_| ()),
-        Ok((_, None)) => Ok(()),
+        Ok(Some((tenant, token, client))) => {
+            auth.logout_from(tenant, &token, client).await.map(|_| ())
+        }
+        Ok(None) => Ok(()),
         Err(e) => Err(e),
     };
     match ended {
@@ -288,6 +299,13 @@ async fn logout<S: PrincipalSource>(State(auth): State<Auth<S>>, req: Request) -
             response
                 .headers_mut()
                 .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            set_cookie(&mut response, &token::clear_cookie());
+            response
+        }
+        // Refused before the lookup: the browser still drops the cookie it asked to drop (the
+        // session, unread, ends at its idle limit), and is told when a retry could end it.
+        Err(e @ AuthError::TooManyLookups { .. }) => {
+            let mut response = error_response(&e);
             set_cookie(&mut response, &token::clear_cookie());
             response
         }

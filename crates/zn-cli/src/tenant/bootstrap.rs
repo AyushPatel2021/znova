@@ -12,7 +12,7 @@ use zn_auth::{Auth, AuthConfig, Principal, PrincipalSource};
 use zn_engine::manifest::Manifest;
 use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
-use zn_install::{Executor, Module, Options, State};
+use zn_install::{Executor, Module, State};
 use zn_server::admission::{Holds, tenant_admission};
 use zn_server::config::Config;
 use zn_server::local::Local;
@@ -61,16 +61,7 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
     };
     let outcome = open
         .executor
-        .run(
-            &open.modules,
-            &[tenant],
-            &Options {
-                page_rows: config.install.rows,
-                page_lock: config.install.lock,
-                compute: config.install.compute,
-                ..Options::default()
-            },
-        )
+        .run(&open.modules, &[tenant], &config.install_options())
         .await?;
     let shape = shape(&outcome.registry, request)?;
     // The run's own holds: the executor read this tenant's already.
@@ -200,9 +191,13 @@ pub async fn token(env: &Env, request: &TokenRequest) -> Result<Created, CliErro
     // token).
     tracing::warn!(
         "password of user {user} ({}) of tenant {} reset by zn tenant token (user {}, host {})",
-        request.admin,
+        super::release::printable(&request.admin),
         tenant.0,
-        env.var("USER").unwrap_or_else(|| "unknown".to_owned()),
+        // Escaped, so a control character in $USER cannot forge a line of the log (rule 19).
+        env.var("USER").map_or_else(
+            || "unknown".to_owned(),
+            |u| super::release::printable(&u).into_owned()
+        ),
         hostname()
     );
     Ok(Created {

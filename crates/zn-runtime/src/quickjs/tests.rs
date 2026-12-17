@@ -91,6 +91,8 @@ fn bytecode_of_another_engine_is_refused() {
     assert_eq!(QuickJs.name(), QuickJs::NAME);
 }
 
+/// 4 KiB fails while the context is made (`Context::custom`), before the realm is built; a limit that
+/// fails inside the realm build is the 192 KiB test below.
 #[test]
 fn a_memory_limit_too_small_for_a_runtime_is_logic_memory() {
     let code = QuickJs
@@ -329,4 +331,86 @@ fn a_runtime_the_host_cannot_allocate_is_unavailable_not_logic_memory() {
     // Under the runtime's own limit it stays the module's `logic.memory`.
     let limited = super::load_failed(&rquickjs::Error::Allocation);
     assert_eq!(limited.code, LogicCode::Memory);
+}
+
+#[test]
+fn a_memory_limit_too_small_for_the_frozen_realm_is_logic_memory() {
+    let code = QuickJs
+        .compile(&Source::new(
+            "logic/t.ts",
+            "export function f() { return 1; }\n",
+        ))
+        .expect("compiles");
+    // The context fits in this limit; the realm's freeze, which realizes every built-in method, does not.
+    let tiny = Limits {
+        memory_bytes: 192 << 10,
+        ..Limits::default()
+    };
+    let err = QuickJs.instantiate(&code, &tiny).err();
+    assert_eq!(
+        err.as_ref().map(|e| (e.code, e.message.as_str())),
+        Some((LogicCode::Memory, "the logic ran out of its memory limit")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_realm_not_built_in_time_is_unavailable() {
+    use std::rc::Rc;
+
+    let runtime = rquickjs::Runtime::new().expect("runtime");
+    let guard = Rc::new(super::Guard::default());
+    let handler = Rc::clone(&guard);
+    runtime.set_interrupt_handler(Some(Box::new(move || handler.expired())));
+    let context = rquickjs::Context::custom::<super::Intrinsics>(&runtime).expect("context");
+    let host = Rc::new(super::HostState::default());
+    let realm = super::realm::code().expect("the realm compiles");
+    let err = context
+        .with(|ctx| super::build_realm(&ctx, &host, realm, &guard, std::time::Duration::ZERO));
+    assert_eq!(
+        err.map_err(|e| (e.code, e.message)),
+        Err((
+            LogicCode::Unavailable,
+            "the host could not build the logic realm in time".to_owned()
+        ))
+    );
+}
+
+/// What `realm_failed` makes of a value thrown while the realm is built, from `throw` in `text`.
+fn realm_failure(text: &'static str) -> (LogicCode, String) {
+    use rquickjs::CatchResultExt;
+
+    let runtime = rquickjs::Runtime::new().expect("runtime");
+    let context = rquickjs::Context::full(&runtime).expect("context");
+    context.with(|ctx| {
+        let caught = ctx
+            .eval::<(), _>(text)
+            .catch(&ctx)
+            .expect_err("the script throws");
+        let error = super::realm_failed(&ctx, caught);
+        (error.code, error.message)
+    })
+}
+
+#[test]
+fn a_realm_build_that_throws_a_value_ran_out_of_memory() {
+    // An engine out of memory cannot build its error, so it throws null.
+    assert_eq!(
+        realm_failure("throw null"),
+        (
+            LogicCode::Memory,
+            "the logic ran out of its memory limit".to_owned()
+        )
+    );
+}
+
+#[test]
+fn a_realm_build_that_throws_an_error_is_unavailable() {
+    assert_eq!(
+        realm_failure("throw new Error('the realm could not be frozen')"),
+        (
+            LogicCode::Unavailable,
+            "the realm could not be frozen".to_owned()
+        )
+    );
 }

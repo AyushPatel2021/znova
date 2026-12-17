@@ -13,12 +13,17 @@
 //!   breakers). `Fair::new`: `crates/zn-egress/src/budget.rs` -> pools `egress_*` and `resolver`. The
 //!   server holds no `Egress` yet; the change that gives it one pushes this source beside
 //!   [`sources`].
-//! - [`Signin`]: `zn_auth::Auth::cache_stats` (the principal cache) and `Auth::hash_stats` (the
-//!   password-hashing slots: the `Hasher` of `crates/zn-auth/src/password.rs`, whose `Fair::new` is
-//!   pool `password_hash`). Pushed by `listen`, which holds the `Auth`.
+//! - [`Signin`]: `zn_auth::Auth::cache_stats` (the principal cache, with its unknown tokens),
+//!   `Auth::hash_stats` (the password-hashing slots: the `Hasher` of
+//!   `crates/zn-auth/src/password.rs`, whose `Fair::new` is pool `password_hash`) and
+//!   `Auth::lookup_stats` (the allowance of session lookups that find no session, per client
+//!   network). Pushed by `listen`, which holds the `Auth`.
 //! - [`Logic`]: `zn_logic::Runtime::stats`, the logic pool's `zn_runtime::Pool::stats` (its queues
 //!   are the `Fair::new` of `crates/zn-runtime/src/pool.rs`; their refusals are `tenant_busy` and
-//!   `busy` here; its runtimes built and trial loads are `zn_logic_loads_total`).
+//!   `busy` here; its runtimes built and trial loads are `zn_logic_loads_total`; the runtimes it
+//!   keeps between calls and their measured memory are `zn_logic_runtimes` and
+//!   `zn_logic_runtime_bytes`, the evicted ones a thread has not dropped yet
+//!   `zn_logic_runtime_bytes_unfreed`, and the ones it dropped `zn_logic_evictions_total`).
 //! - [`Answers`]: `Db::answers` of each pool, its answer memory (`Fair::new`:
 //!   `crates/zn-sql/src/db/memory.rs` -> pools `answers_requests` and `answers_jobs`, in 64 KiB
 //!   permits).
@@ -27,6 +32,14 @@
 //! - `zn_obs::process::Process`, `zn_obs::DbCounts` and [`Build`].
 //! - [`Undercounted`]: answers written longer than zn-sql counted them
 //!   (`crate::records::undercounted`; never expected).
+//! - [`Sockets`]: each listener's connections (`crate::listener::Connections::stats`: open, slots,
+//!   accepted, waits at the cap, accept errors, header timeouts, idle closes, evictions, write
+//!   timeouts, connections dropped past the shutdown grace). Its slots are the
+//!   `Fair::new` of `crates/zn-server/src/listener.rs`, reported through these families, not as a
+//!   pool. Pushed by `listen`, which binds both listeners.
+//! - [`InFlightShares`]: the request slots per tenant (`crate::inflight::InFlight::stats`; the
+//!   `Fair::new` of `crates/zn-server/src/inflight.rs` -> pool `requests_in_flight`, its `key`
+//!   refusals the `503 ZN-H441` answers).
 //!
 //! `tools/check_repo.py` fails when a `pub fn <name>(&self) -> <...>Stats` outside tests is not
 //! read here (its type named, its `Stats` type and `.<name>(` in code, not in comments), or a file
@@ -612,7 +625,38 @@ const CACHE_EVENTS: Family = Family {
            another request's refresh of the same token).",
 };
 
-/// The sign-in service's principal cache and password-hashing slots.
+const UNKNOWN_HELD: Family = Family {
+    name: "zn_auth_unknown_held",
+    help: "Session tokens found unknown moments ago and refused from memory, held now, by unit \
+           (entries, bytes).",
+};
+const UNKNOWN_EVENTS: Family = Family {
+    name: "zn_auth_unknown_total",
+    help: "Unknown session tokens, by event (hit: a request refused from memory; stored; discarded: \
+           the tenant forgot something or issued a token meanwhile; refused: no room; evicted).",
+};
+const LIVE_HELD: Family = Family {
+    name: "zn_auth_live_held",
+    help: "Session tokens a read found live, which skip their client network's lookup allowance, \
+           held now, by unit (entries, bytes).",
+};
+const LIVE_EVENTS: Family = Family {
+    name: "zn_auth_live_total",
+    help: "Live session tokens, by event (hit: a lookup that skipped the allowance; stored; \
+           discarded: the tenant forgot something meanwhile; refused: no room; evicted).",
+};
+const LOOKUPS_HELD: Family = Family {
+    name: "zn_auth_lookup_networks",
+    help: "Client networks with a bucket of session lookups that find no session, now.",
+};
+const LOOKUPS_EVENTS: Family = Family {
+    name: "zn_auth_lookup_total",
+    help: "Session lookups counted against their client network's allowance, by outcome (spent: \
+           found no session; refused: 429 ZN-A533 before any lookup; evicted: a bucket dropped \
+           from the full map).",
+};
+
+/// The sign-in service's principal cache, password-hashing slots and lookup allowance.
 pub struct Signin<S: zn_auth::PrincipalSource>(pub zn_auth::Auth<S>);
 
 impl<S: zn_auth::PrincipalSource> Source for Signin<S> {
@@ -641,6 +685,17 @@ impl<S: zn_auth::PrincipalSource> Source for Signin<S> {
             out.counter(CACHE_EVENTS, &[("event", event)], n as f64);
         }
         fair_samples(out, "password_hash", &self.0.hash_stats());
+        mark_samples(out, UNKNOWN_HELD, UNKNOWN_EVENTS, &c.unknown);
+        mark_samples(out, LIVE_HELD, LIVE_EVENTS, &c.live);
+        let l: zn_auth::LookupStats = self.0.lookup_stats();
+        out.gauge(LOOKUPS_HELD, &[], l.networks as f64);
+        for (outcome, n) in [
+            ("spent", l.spent),
+            ("refused", l.refused),
+            ("evicted", l.evicted),
+        ] {
+            out.counter(LOOKUPS_EVENTS, &[("outcome", outcome)], n as f64);
+        }
     }
 }
 
@@ -660,6 +715,28 @@ const LOGIC_LOADS: Family = Family {
            an install's trial load, one per module version; trial_shared: an install that reused \
            a trial of the same bytecode, run or running; expired: a load a caller stopped waiting \
            for at its deadline).",
+};
+
+const LOGIC_RUNTIMES: Family = Family {
+    name: "zn_logic_runtimes",
+    help: "Module logic runtimes kept between calls now, on every engine thread.",
+};
+const LOGIC_RUNTIME_BYTES: Family = Family {
+    name: "zn_logic_runtime_bytes",
+    help: "Bytes the kept module logic runtimes held when last measured, together (within \
+           ZN_LOGIC_MEMORY).",
+};
+const LOGIC_RUNTIME_UNFREED: Family = Family {
+    name: "zn_logic_runtime_bytes_unfreed",
+    help: "Bytes of module logic runtimes evicted from the budget that their engine thread has not \
+           dropped yet (it is running a call); real memory may pass ZN_LOGIC_MEMORY by these.",
+};
+const LOGIC_EVICTIONS: Family = Family {
+    name: "zn_logic_evictions_total",
+    help: "Module logic runtimes dropped, by reason (memory: the pool's budget needed the room; \
+           share: their tenant's share did; idle: unused for ZN_LOGIC_IDLE_MS; version: their \
+           module was reinstalled or removed; limit: they hit a limit; panic: their thread \
+           recovered from a panic).",
 };
 
 /// The module logic pool (`zn_logic::Runtime::stats`); nothing when no module has logic.
@@ -691,6 +768,19 @@ impl Source for Logic {
             ("expired", p.loads_expired),
         ] {
             out.counter(LOGIC_LOADS, &[("kind", kind)], n as f64);
+        }
+        out.gauge(LOGIC_RUNTIMES, &[], p.runtimes as f64);
+        out.gauge(LOGIC_RUNTIME_BYTES, &[], p.runtime_bytes as f64);
+        out.gauge(LOGIC_RUNTIME_UNFREED, &[], p.runtime_bytes_unfreed as f64);
+        for (reason, n) in [
+            ("memory", p.evicted_memory),
+            ("share", p.evicted_share),
+            ("idle", p.evicted_idle),
+            ("version", p.evicted_version),
+            ("limit", p.evicted_limit),
+            ("panic", p.evicted_panic),
+        ] {
+            out.counter(LOGIC_EVICTIONS, &[("reason", reason)], n as f64);
         }
     }
 }
@@ -834,6 +924,7 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
         }));
     }
     out.push(Box::new(Undercounted));
+    out.push(Box::new(InFlightShares(state.clone())));
     out
 }
 
@@ -872,6 +963,89 @@ impl Source for Undercounted {
     #[allow(clippy::cast_precision_loss)]
     fn collect(&self, out: &mut Collect<'_>) {
         out.counter(UNDERCOUNTED, &[], crate::records::undercounted() as f64);
+    }
+}
+
+/// One kind of token mark's samples (`zn_auth::CacheStats::unknown` or `live`).
+// Exact below 2^53.
+#[allow(clippy::cast_precision_loss)]
+fn mark_samples(out: &mut Collect<'_>, held: Family, events: Family, m: &zn_auth::MarkStats) {
+    for (unit, n) in [("entries", m.entries), ("bytes", m.bytes)] {
+        out.gauge(held, &[("unit", unit)], n as f64);
+    }
+    for (event, n) in [
+        ("hit", m.hits),
+        ("stored", m.stored),
+        ("discarded", m.discarded),
+        ("refused", m.refused),
+        ("evicted", m.evicted),
+    ] {
+        out.counter(events, &[("event", event)], n as f64);
+    }
+}
+
+const CONNECTIONS_OPEN: Family = Family {
+    name: "zn_http_connections",
+    help: "Connections a listener holds open now.",
+};
+const CONNECTION_SLOTS: Family = Family {
+    name: "zn_http_connection_slots",
+    help: "Connections a listener keeps open at most (ZN_MAX_CONNECTIONS, ZN_METRICS_MAX_CONNECTIONS).",
+};
+const CONNECTION_EVENTS: Family = Family {
+    name: "zn_http_connections_total",
+    help: "Connection events by kind (accepted; full: accepted while every slot was taken, so \
+           it waited for room; failed: an accept error; header_timeout: closed, a request head took \
+           longer than ZN_HEADER_READ_TIMEOUT_MS; idle: a kept-alive connection closed after \
+           ZN_IDLE_TIMEOUT_MS; evicted: an idle connection asked to close to make room at the cap; \
+           write_timeout: closed, the client took no bytes within ZN_WRITE_TIMEOUT_MS; dropped: \
+           still open past ZN_SHUTDOWN_GRACE_MS).",
+};
+
+/// One listener's connections (`crate::listener::Connections::stats`); `listener` is `api` or
+/// `operator`.
+pub struct Sockets {
+    pub listener: &'static str,
+    pub connections: crate::listener::Connections,
+}
+
+impl Source for Sockets {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let s: crate::listener::ListenerStats = self.connections.stats();
+        let labels = [("listener", self.listener)];
+        out.gauge(CONNECTIONS_OPEN, &labels, f64::from(s.open));
+        out.gauge(CONNECTION_SLOTS, &labels, f64::from(s.slots));
+        for (event, n) in [
+            ("accepted", s.accepted),
+            ("full", s.full),
+            ("failed", s.failed),
+            ("header_timeout", s.header_timeouts),
+            ("idle", s.idle_closes),
+            ("evicted", s.evicted),
+            ("write_timeout", s.write_timeouts),
+            ("dropped", s.dropped),
+        ] {
+            out.counter(
+                CONNECTION_EVENTS,
+                &[("listener", self.listener), ("event", event)],
+                n as f64,
+            );
+        }
+    }
+}
+
+/// The request slots per tenant (`crate::inflight::InFlight::stats`), pool `requests_in_flight`;
+/// nothing until the server's start sets them.
+pub struct InFlightShares(pub AppState);
+
+impl Source for InFlightShares {
+    fn collect(&self, out: &mut Collect<'_>) {
+        if let Some(slots) = self.0.in_flight() {
+            let s: zn_fair::FairStats = slots.stats();
+            fair_samples(out, "requests_in_flight", &s);
+        }
     }
 }
 

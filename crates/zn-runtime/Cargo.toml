@@ -25,3 +25,12 @@ undocumented_unsafe_blocks = "deny"
 rquickjs = { workspace = true }
 serde_json = { workspace = true }
 zn-fair = { path = "../zn-fair" }
+
+# Instruction and allocation benches (tools/bench.py runs them under valgrind): `<bench> <iterations>`.
+[[bench]]
+name = "pool_call"
+harness = false
+
+[[bench]]
+name = "instantiate"
+harness = false

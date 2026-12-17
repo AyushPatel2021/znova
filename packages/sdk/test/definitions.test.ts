@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { allow, and, check, cond, ctx, defineModel, defineModule, defineRole, defineSecurity, extendModel, f, type Fields, modelRef, not, rule, unique } from "../src/index.ts";
+import { extend, model } from "../src/index.ts";
+import type { Batch, Params } from "../src/logic-types.ts";
+import { MAX_FIELD_NAME_BYTES, PG_SYSTEM_COLUMNS, RECORD_MEMBERS, SYSTEM_COLUMNS } from "../src/model.ts";
+import * as records from "../src/records.ts";
 
 test("field builders write the manifest type and only the options that were set", () => {
   assert.deepEqual(f.string({ help: "Name", pii: true, max: 80, required: true }), {
@@ -103,4 +107,77 @@ test("security writes access and rules in manifest form", () => {
   assert.throws(() => allow(Lead, User, {}), /allows no operation/);
   assert.throws(() => defineSecurity({ roles: [User, User] }), /role crm:user is declared twice/);
   assert.throws(() => defineRole("user", { label: "U", help: "h" }), /is not a model id/);
+});
+
+// ── Field names that records and drafts keep for their own members ──
+
+test("a field named like a record or draft member is refused at authoring with ZN-M146, in every form", () => {
+  assert.deepEqual(RECORD_MEMBERS, ["set", "constructor"]);
+  const head = { label: "L", help: "h" } as const;
+  const any = defineModel as unknown as (id: string, def: object) => unknown;
+  for (const name of RECORD_MEMBERS) {
+    const reason = new RegExp(`ZN-M146: field (crm:lead|contacts:contact)\\.${name} takes the name of a member every record or action draft has, so the field and the member would collide\\n  fix: rename it; reserved: set, constructor$`);
+    const field = f.string({ help: "x", pii: false });
+    assert.throws(() => any("crm:lead", { ...head, fields: { title: field, [name]: field } }), (e: unknown) => e instanceof Error && reason.test(e.message) && (e as { code?: string }).code === "ZN-M146");
+    assert.throws(() => extendModel("contacts:contact", { fields: { [name]: field } }), reason);
+    const chain = f.string("Value").help("A value").pii(false);
+    assert.throws(() => model("crm:lead", { ...head, display: "title", fields: { title: chain, [name]: chain } }), reason);
+    assert.throws(() => extend("contacts:contact", { fields: { [name]: chain } }), reason);
+  }
+  // Names that only contain a member name are fields like any other.
+  const honest = defineModel("crm:lead", { ...head, fields: { setting: f.string({ help: "x", pii: false }), set_on: f.date({ help: "x", pii: false }), constructor_name: f.string({ help: "x", pii: false }) } });
+  assert.deepEqual(Object.keys(honest.fields), ["setting", "set_on", "constructor_name"]);
+});
+
+/** Every snake_case name a record of this prototype answers that is not one of `fields`, up its chain. */
+function memberNames(proto: object, fields: readonly string[]): string[] {
+  const names = new Set<string>();
+  for (let at: object | null = proto; at !== null; at = Object.getPrototypeOf(at) as object | null) {
+    for (const key of Object.getOwnPropertyNames(at)) {
+      if (/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(key) && !fields.includes(key)) names.add(key);
+    }
+  }
+  return [...names].sort();
+}
+
+test("the reserved names cover every member the record and draft prototypes define", () => {
+  const reserved = [...SYSTEM_COLUMNS, ...RECORD_MEMBERS];
+  // One field of each kind whose accessor differs: a value, a reference with fields of its own, a list of
+  // references and children.
+  const shape = { title: { k: "string" }, customer: { k: "ref", s: { name: { k: "string" } } }, tags: { k: "ref_many" }, lines: { k: "children" } } as const;
+  const names = Object.keys(shape);
+  const Row = records.rowClass(shape);
+  const rowMembers = memberNames(Row.prototype as object, names);
+  const nested = (cols: object): unknown => ({ length: 0, offsets: Uint32Array.from([0, 0]), cols: { id: new BigInt64Array(0), ...cols }, valid: {} });
+  const customer = { length: 1, cols: { id: BigInt64Array.from([5n]), name: ["C"] }, valid: {} };
+  const batch = { length: 1, cols: { id: BigInt64Array.from([1n]), title: ["T"], customer, tags: nested({}), lines: nested({}) }, valid: {} } as unknown as Batch;
+  const params = { now: 0, today: "2024-01-31", user: "7", company: "3", companies: ["3"], tenant: "1", args: {} } as unknown as Params;
+  const fields = { title: { k: "string", w: true }, customer: { k: "ref", t: "crm:customer", w: true }, tags: { k: "ref_many", t: "crm:tag", w: true }, lines: { k: "children", t: "crm:line", inv: "lead", w: true } } as const;
+  let draftProto: object | null = null;
+  records.action((o: unknown) => { draftProto = Object.getPrototypeOf(o) as object; }, false, "crm:lead", shape, fields, batch, params);
+  assert.notEqual(draftProto, null);
+  const draftMembers = memberNames(draftProto ?? {}, names);
+  assert.deepEqual(rowMembers, ["constructor", "id"]);
+  assert.deepEqual(draftMembers, ["constructor", "id", "set"]);
+  for (const name of [...rowMembers, ...draftMembers]) assert.ok(reserved.includes(name), `${name} is a member of records or drafts but field names may use it`);
+});
+
+test("field names follow zn check: no hidden Postgres column, at most 63 bytes, no _id or _ids suffix", () => {
+  const head = { label: "Lead", help: "A lead" };
+  const field = f.string({ help: "x", pii: false });
+  for (const name of PG_SYSTEM_COLUMNS) {
+    assert.throws(() => defineModel("crm:lead", { ...head, fields: { [name]: field } }), /uses a hidden column name Postgres adds to every table/);
+    assert.throws(() => extendModel("contacts:contact", { fields: { [name]: field } }), /uses a hidden column name Postgres/);
+  }
+  const longest = `a${"b".repeat(MAX_FIELD_NAME_BYTES - 1)}`;
+  assert.deepEqual(Object.keys(defineModel("crm:lead", { ...head, fields: { [longest]: field } }).fields), [longest]);
+  assert.throws(() => defineModel("crm:lead", { ...head, fields: { [`${longest}c`]: field } }), /is 64 bytes long\n {2}fix: shorten the name to at most 63 characters/);
+  const suffix = (fields: Fields): unknown => defineModel("crm:lead", { ...head, fields });
+  assert.throws(() => suffix({ customer_id: f.ref({ target: "contacts:contact", help: "x" }) }), /ends in _id or _ids\n {2}fix: name it by what it holds, e.g\. contact$/);
+  assert.throws(() => suffix({ tag_ids: f.refMany({ target: "crm:tag", help: "x" }) }), /fix: name it by what it holds, e\.g\. tags$/);
+  assert.throws(() => suffix({ line_ids: f.children({ target: "crm:lead_line", inverse: "lead", help: "x" }) }), /fix: name it by what it holds, e\.g\. lead_lines$/);
+  assert.throws(() => suffix({ external_id: field }), /fix: name it by what it holds, e\.g\. external$/);
+  assert.throws(() => extend("contacts:contact", { fields: { owner_id: f.string("Owner").help("x").pii(false) } }), /ends in _id or _ids/);
+  // Names that only contain the suffix are fields like any other.
+  assert.deepEqual(Object.keys((suffix({ idle: field, id_card: field, paid: field, ids_seen: field }) as { fields: Fields }).fields), ["idle", "id_card", "paid", "ids_seen"]);
 });

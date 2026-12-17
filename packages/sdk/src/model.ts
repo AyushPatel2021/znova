@@ -6,11 +6,11 @@
 // constraints, actions and the principal declaration), so field names and filters there are checked
 // against the fields just declared.
 
-import { DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
+import { CODES, DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
 import type { FieldDef } from "./fields.ts";
 import type { Filter, FilterJson, Path } from "./filter.ts";
 import { type Action, type PrincipalOptions, principalJson } from "./logic.ts";
-import type { ConstraintJson } from "./manifest.ts";
+import type { ConstraintJson, FieldTypeJson } from "./manifest.ts";
 import { isCondition } from "./condition.ts";
 import { plainCopy, sealed } from "./snapshot.ts";
 
@@ -18,6 +18,20 @@ export type Fields = { readonly [name: string]: FieldDef };
 
 /** Columns every table has; field names may not use them. Mirrors `physical::SYSTEM_COLUMNS`. */
 export const SYSTEM_COLUMNS: readonly string[] = ["tenant_id", "id", "version", "created_at", "updated_at", "created_by", "updated_by"];
+
+/**
+ * Members a record or an action draft has besides its fields and system columns (`records.ts`): the draft's
+ * `set()` and the class `constructor`. A field of the same name would take the member's place on the
+ * prototype (a draft class could not be built at all), so field names may not use them (ZN-M146).
+ * Mirrors `check::fields::RECORD_MEMBERS`; a test reads the prototypes and fails on a member missing here.
+ */
+export const RECORD_MEMBERS: readonly string[] = ["set", "constructor"];
+
+/** Columns Postgres adds to every table; field names may not use them. Mirrors `check::fields::PG_SYSTEM_COLUMNS`. */
+export const PG_SYSTEM_COLUMNS: readonly string[] = ["xmin", "xmax", "cmin", "cmax", "ctid", "tableoid"];
+
+/** The longest field name, in bytes: a Postgres identifier. Mirrors `zn_sql::ident::MAX_IDENT_LEN`. */
+export const MAX_FIELD_NAME_BYTES = 63;
 
 export interface ModelDef<F extends Fields> {
   readonly label: string;
@@ -176,11 +190,15 @@ function checkFields(model: string, fields: Fields, owned: boolean): void {
     throw new DefinitionError(`the extension of ${model} adds no fields`);
   }
   for (const name of names) {
-    requireSnake(`field of ${model}`, name);
-    if (SYSTEM_COLUMNS.includes(name)) {
-      throw new DefinitionError(`field ${model}.${name} uses a system column name`, `rename it; reserved: ${SYSTEM_COLUMNS.join(", ")}`);
-    }
     const type = fields[name]?.type;
+    requireColumnName(`field of ${model}`, `field ${model}.${name}`, name, type);
+    if (RECORD_MEMBERS.includes(name)) {
+      throw new DefinitionError(
+        `field ${model}.${name} takes the name of a member every record or action draft has, so the field and the member would collide`,
+        `rename it; reserved: ${RECORD_MEMBERS.join(", ")}`,
+        CODES.recordMember,
+      );
+    }
     if (owned && type?.kind === "money" && fields[type.currency]?.type.kind !== "ref") {
       throw new DefinitionError(`money field ${model}.${name} names currency ${JSON.stringify(type.currency)}, which is not a reference field of ${model}`);
     }
@@ -193,4 +211,32 @@ function paths(ast: FilterJson): string[] {
   const group = ast as { readonly and?: readonly FilterJson[]; readonly or?: readonly FilterJson[]; readonly not?: FilterJson };
   if (group.not !== undefined) return paths(group.not);
   return (group.and ?? group.or ?? []).flatMap(paths);
+}
+
+// ── Names of fields and action arguments ──
+
+/**
+ * The rules every field and action argument name follows, as `zn check`'s `name()` applies them to both
+ * (`check/fields.rs`, `check/params.rs`): snake_case without `__`, not a system column, not a hidden
+ * Postgres column, at most `MAX_FIELD_NAME_BYTES`, and no `_id`/`_ids` suffix (a reference is named by
+ * what it holds). `what` names the kind for the snake_case refusal, `label` the one name for the others.
+ */
+export function requireColumnName(what: string, label: string, name: string, type: FieldTypeJson | undefined): void {
+  requireSnake(what, name);
+  if (SYSTEM_COLUMNS.includes(name)) {
+    throw new DefinitionError(`${label} uses a system column name`, `rename it; reserved: ${SYSTEM_COLUMNS.join(", ")}`);
+  }
+  if (PG_SYSTEM_COLUMNS.includes(name)) {
+    throw new DefinitionError(`${label} uses a hidden column name Postgres adds to every table`, `rename it; reserved: ${PG_SYSTEM_COLUMNS.join(", ")}`);
+  }
+  // snake_case is ASCII, so its length is its byte length.
+  if (name.length > MAX_FIELD_NAME_BYTES) {
+    throw new DefinitionError(`${label} is ${String(name.length)} bytes long`, `shorten the name to at most ${String(MAX_FIELD_NAME_BYTES)} characters`);
+  }
+  const suffix = /_ids?$/.exec(name);
+  if (suffix !== null) {
+    const held = type !== undefined && "target" in type ? type.target.slice(type.target.indexOf(":") + 1) : undefined;
+    const suggestion = held === undefined ? name.slice(0, suffix.index) : type?.kind === "ref" ? held : `${held}s`;
+    throw new DefinitionError(`${label} ends in _id or _ids`, `name it by what it holds, e.g. ${suggestion}`);
+  }
 }

@@ -4,9 +4,10 @@
 //! writers) and the control and owner connections carry [`Limits`]: `statement_timeout`,
 //! `lock_timeout`, `idle_in_transaction_session_timeout`, `transaction_timeout` and
 //! `client_connection_check_interval`, sent as startup options so they cost no round trip. Every new
-//! connection reads the five back once, before its first use, and is refused (`ZN-S326`) when the
+//! connection reads them back once, before its first use, and is refused (`ZN-S326`) when the
 //! server applies something else: a pooler that drops startup options would otherwise leave the lane
-//! unbounded. A transaction may raise its own statement and lock bounds with an [`Opening`], which
+//! unbounded. Every connection also sends `jit=off` and reads it back in the same statement (see
+//! [`JIT`]). A transaction may raise its own statement and lock bounds with an [`Opening`], which
 //! rides in the `BEGIN` text and adds no statement.
 
 use std::fmt::Write as _;
@@ -213,12 +214,14 @@ impl Limits {
 
     fn options_with(&self, client_check: bool) -> String {
         let values = self.settings(client_check);
-        SETTINGS
+        let mut options = SETTINGS
             .iter()
             .zip(values)
             .map(|(name, v)| format!("-c {name}={v}"))
             .collect::<Vec<_>>()
-            .join(" ")
+            .join(" ");
+        let _ = write!(options, " -c jit={JIT}");
+        options
     }
 
     /// `ZN-S326` when a bound is below 1 ms or above [`MAX_BOUND`].
@@ -254,17 +257,25 @@ const SETTINGS: [&str; 5] = [
     "client_connection_check_interval",
 ];
 
+/// `jit` on every connection: off. The framework's statements are keyset pages, point probes and
+/// bounded writes; on a large table the planner's cost estimate can pass `jit_above_cost` and compile
+/// the plan, which took 0.7 to 0.9 s of a 3 s list read in the measured review (docs/decisions.md
+/// section 8, "Limits per lane"), more than the read itself once it is indexed. Read back like the
+/// bounds, so a pooler that drops startup options is refused instead of compiling silently.
+pub const JIT: &str = "off";
+
 /// The oldest Postgres the framework runs on (`server_version_num`): 18.0.
 pub const MIN_SERVER_VERSION: u32 = 180_000;
 
-/// Reads the five settings back, in the order of [`SETTINGS`], then the server version.
+/// Reads the five settings back, in the order of [`SETTINGS`], then the server version, then `jit`.
 const VERIFY: &str = "SELECT \
      (SELECT setting FROM pg_settings WHERE name = 'statement_timeout'), \
      (SELECT setting FROM pg_settings WHERE name = 'lock_timeout'), \
      (SELECT setting FROM pg_settings WHERE name = 'idle_in_transaction_session_timeout'), \
      (SELECT setting FROM pg_settings WHERE name = 'transaction_timeout'), \
      (SELECT setting FROM pg_settings WHERE name = 'client_connection_check_interval'), \
-     current_setting('server_version_num')";
+     current_setting('server_version_num'), \
+     current_setting('jit')";
 
 /// Whole milliseconds, rounded up, so a bound of 1 µs is 1 ms and never 0 (off).
 fn millis(d: Duration) -> u64 {
@@ -617,13 +628,31 @@ async fn verify(
 ) -> Result<(), DbError> {
     let rows = client.query(VERIFY, &[]).await?;
     let got: Vec<Option<String>> = match rows.first() {
-        Some(row) => (0..=SETTINGS.len())
+        Some(row) => (0..=SETTINGS.len() + 1)
             .map(|i| row.try_get::<_, Option<String>>(i).ok().flatten())
             .collect(),
         None => Vec::new(),
     };
     supported(got.get(SETTINGS.len()).cloned().flatten().as_deref())?;
-    mismatch(&got, limits, client_check, lane).map_or(Ok(()), |m| Err(DbError::Limits(m)))
+    mismatch(&got, limits, client_check, lane)
+        .or_else(|| {
+            jit_mismatch(
+                got.get(SETTINGS.len() + 1).cloned().flatten().as_deref(),
+                lane,
+            )
+        })
+        .map_or(Ok(()), |m| Err(DbError::Limits(m)))
+}
+
+/// The refusal when the server does not apply [`JIT`].
+fn jit_mismatch(seen: Option<&str>, lane: &str) -> Option<String> {
+    (seen != Some(JIT)).then(|| {
+        format!(
+            "the {lane} lane asked for jit = {JIT} and the server applies {}: a pooler that does not \
+             forward startup options leaves it unset (with PgBouncer, set it in connect_query)",
+            seen.unwrap_or("nothing")
+        )
+    })
 }
 
 /// `ZN-S328` unless `server_version_num` is [`MIN_SERVER_VERSION`] or later.
@@ -774,7 +803,7 @@ mod tests {
             Limits::WRITE.options(),
             "-c statement_timeout=5000 -c lock_timeout=2000 \
              -c idle_in_transaction_session_timeout=15000 -c transaction_timeout=12000 \
-             -c client_connection_check_interval=1000"
+             -c client_connection_check_interval=1000 -c jit=off"
         );
         // Off is sent as 0, never left to a role default; without a client check, 0 too.
         assert!(
@@ -785,7 +814,7 @@ mod tests {
         assert!(
             Limits::POINT
                 .options_with(false)
-                .ends_with("client_connection_check_interval=0")
+                .ends_with("client_connection_check_interval=0 -c jit=off")
         );
         // Rounded up, so a bound is never 0.
         assert_eq!(millis(Duration::from_micros(1)), 1);
@@ -1129,6 +1158,16 @@ mod tests {
                 (c.answer_bytes, c.answer_memory),
                 (MAX_ANSWER_BYTES, ANSWER_MEMORY)
             );
+        }
+    }
+
+    #[test]
+    fn a_connection_without_jit_off_is_refused() {
+        assert_eq!(jit_mismatch(Some("off"), "writer"), None);
+        for seen in [Some("on"), None] {
+            let says = jit_mismatch(seen, "writer").unwrap_or_default();
+            assert!(says.contains("jit = off"), "{says}");
+            assert!(says.contains(seen.unwrap_or("nothing")), "{says}");
         }
     }
 }

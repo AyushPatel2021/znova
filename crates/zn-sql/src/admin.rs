@@ -45,7 +45,8 @@ impl Admin {
     /// An owner connection without server-side bounds, for test setup: it waits on advisory locks
     /// (template databases are built one at a time) as long as they are held. Anything else uses
     /// [`Admin::connect_with`] and [`Limits::ADMIN`] (`tools/check_repo.py` refuses `connect`
-    /// outside tests).
+    /// outside tests). It sends no startup options, so `jit` stays the server's default too, which is
+    /// fine for test setup.
     ///
     /// # Errors
     /// `ZN-S320` when the string is invalid or the server cannot be reached.

@@ -9,6 +9,7 @@ mod errors;
 mod from_js;
 mod globals;
 mod raw;
+mod realm;
 mod to_js;
 
 #[cfg(test)]
@@ -21,7 +22,8 @@ use rquickjs::context::intrinsic::{
     Eval, Json, MapSet, Promise, Proxy, RegExp, RegExpCompiler, TypedArrays,
 };
 use rquickjs::{
-    CatchResultExt, Context, Ctx, Function, Module, Persistent, Runtime, Value, WriteOptions,
+    CatchResultExt, CaughtError, Context, Ctx, Function, Module, Persistent, Runtime, Value,
+    WriteOptions,
 };
 
 use crate::call::{Call, Expect, Limits, Output};
@@ -67,6 +69,12 @@ const NEAR_LIMIT_PERCENT: usize = 90;
 const MEMORY_CHECK_AFTER: Duration = Duration::from_micros(250);
 const MEMORY_CHECK_EVERY: u32 = 16;
 
+/// The deadline for building the realm (`globals::install`: freezing the built-ins and installing the
+/// host set), which is the host's own fixed work, so it never counts against the module's
+/// `Limits::load_cpu`. Generous because unoptimized test builds of the engine take tens of milliseconds;
+/// an optimized build takes a few.
+const REALM_CPU: Duration = Duration::from_secs(10);
+
 /// Exported functions, sorted by name.
 type Exports = Vec<(String, Persistent<Function<'static>>)>;
 
@@ -104,6 +112,7 @@ impl LogicEngine for QuickJs {
     fn instantiate(&self, code: &Bytecode, limits: &Limits) -> Result<Instance, LogicError> {
         code.check_engine(Self::NAME)?;
         limits.validate()?;
+        let realm = realm::code()?;
         // No limit is set yet: a failure here is the host's memory, not the module's.
         let runtime = Runtime::new().map_err(|e| host_failed(&e))?;
         runtime.set_memory_limit(limits.memory_bytes);
@@ -115,31 +124,35 @@ impl LogicEngine for QuickJs {
         let host = Rc::new(HostState::default());
 
         let exports = context.with(|ctx| {
+            build_realm(&ctx, &host, realm, &guard, REALM_CPU)?;
             guard.arm(limits.load_cpu);
-            let loaded = load(&ctx, code, &host);
+            let loaded = load(&ctx, code);
             if guard.disarm() {
                 return Err(errors::timeout());
             }
             loaded
         })?;
 
-        Ok(Instance {
+        let mut instance = Instance {
             exports,
             guard,
             host,
             limits: *limits,
             poisoned: false,
             unmeasured: 0,
+            measured: 0,
             context,
             runtime,
-        })
+        };
+        // Measured once as built, so the pool accounts what the runtime holds from the start.
+        instance.measured = instance.memory_used();
+        Ok(instance)
     }
 }
 
-/// Evaluates the module, collects its exported functions and freezes the global object.
-fn load(ctx: &Ctx<'_>, code: &Bytecode, host: &Rc<HostState>) -> Result<Exports, LogicError> {
+/// Evaluates the module in the frozen realm and collects its exported functions.
+fn load(ctx: &Ctx<'_>, code: &Bytecode) -> Result<Exports, LogicError> {
     let fail = |e| errors::classify(ctx, e, LogicCode::Load);
-    let hardening = globals::install(ctx, host).catch(ctx).map_err(fail)?;
     let namespace = raw::load_module(ctx.clone(), code)
         .and_then(Module::eval)
         .and_then(|(module, promise)| {
@@ -157,7 +170,6 @@ fn load(ctx: &Ctx<'_>, code: &Bytecode, host: &Rc<HostState>) -> Result<Exports,
         }
     }
     exports.sort_by(|a, b| a.0.cmp(&b.0));
-    hardening.freeze_global(ctx).catch(ctx).map_err(fail)?;
     Ok(exports)
 }
 
@@ -171,13 +183,15 @@ pub struct Instance {
     poisoned: bool,
     /// Calls since memory was last measured.
     unmeasured: u32,
+    /// Bytes the runtime held when last measured: as built, then after each call that measured.
+    measured: usize,
     context: Context,
     runtime: Runtime,
 }
 
 impl Instance {
     fn near_limit(&self) -> bool {
-        self.memory_used() >= self.limits.memory_bytes / 100 * NEAR_LIMIT_PERCENT
+        self.measured >= self.limits.memory_bytes / 100 * NEAR_LIMIT_PERCENT
     }
 }
 
@@ -238,6 +252,7 @@ impl LogicInstance for Instance {
             || self.unmeasured >= MEMORY_CHECK_EVERY;
         if measure {
             self.unmeasured = 0;
+            self.measured = self.memory_used();
         }
         if hit_limit || (measure && self.near_limit()) {
             self.poisoned = true;
@@ -255,6 +270,22 @@ impl LogicInstance for Instance {
 
     fn poisoned(&self) -> bool {
         self.poisoned
+    }
+
+    fn memory_held(&self) -> usize {
+        self.measured
+    }
+
+    fn remeasure(&mut self) -> Option<usize> {
+        if self.unmeasured == 0 {
+            return None;
+        }
+        self.unmeasured = 0;
+        self.measured = self.memory_used();
+        if self.near_limit() {
+            self.poisoned = true;
+        }
+        Some(self.measured)
     }
 }
 
@@ -304,4 +335,40 @@ fn host_failed(e: &rquickjs::Error) -> LogicError {
     } else {
         LogicError::new(LogicCode::Load, e.to_string())
     }
+}
+
+/// A failure while building the realm: out of memory stays `logic.memory` (the runtime's limit cannot
+/// hold the realm), anything else is the host's (`logic.unavailable`). `realm.js` throws only errors, so
+/// a thrown value that is not one is the engine failing to allocate the out-of-memory error itself
+/// (QuickJS-ng then leaves `null`).
+fn realm_failed<'js>(ctx: &Ctx<'js>, e: CaughtError<'js>) -> LogicError {
+    let not_an_error = matches!(e, CaughtError::Value(_));
+    let error = errors::classify(ctx, e, LogicCode::Unavailable);
+    if not_an_error {
+        errors::memory()
+    } else {
+        error
+    }
+}
+
+/// Builds the realm (`globals::install`) under its own deadline `cpu`, before the module's load deadline
+/// starts.
+fn build_realm(
+    ctx: &Ctx<'_>,
+    host: &Rc<HostState>,
+    realm: &Bytecode,
+    guard: &Guard,
+    cpu: Duration,
+) -> Result<(), LogicError> {
+    guard.arm(cpu);
+    let built = globals::install(ctx, host, realm)
+        .catch(ctx)
+        .map_err(|e| realm_failed(ctx, e));
+    if guard.disarm() {
+        return Err(LogicError::new(
+            LogicCode::Unavailable,
+            "the host could not build the logic realm in time",
+        ));
+    }
+    built
 }

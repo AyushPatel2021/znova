@@ -34,6 +34,7 @@ const MIGRATE_OPTS: &[Opt] = &[
     Opt::value("page-rows"),
     Opt::switch("all-tenants"),
     Opt::value("compute-ms"),
+    Opt::value("page-budget-ms"),
 ];
 
 /// The server's configuration from `env`.
@@ -250,8 +251,8 @@ fn write_plan(
 /// `zn migrate`.
 ///
 /// # Errors
-/// `ZN-H430`, `ZN-H431`, `ZN-H434`, `ZN-M110`, `ZN-M131`, database errors and the executor's `ZN-M`
-/// errors.
+/// `ZN-H430`, `ZN-H431`, `ZN-H434`, `ZN-M110`, `ZN-M131`, `ZN-M145`, database errors and the
+/// executor's `ZN-M` errors.
 pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, CliError> {
     let a = args::parse(rest, MIGRATE_OPTS, "migrate")?;
     a.at_most(0, "migrate")?;
@@ -259,6 +260,7 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
     // Refused before anything connects.
     let page_rows = page_rows(&a, &config)?;
     let compute = compute_ms(&a, &config)?;
+    let page_budget = page_budget_ms(&a, &config)?;
     let modules = zn_install::load_path(&config.module_path)?;
     let applied = migrate::run(&config.admin_database_url, &lists(&config)?).await?;
     if applied.is_empty() {
@@ -289,14 +291,14 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
         contract: a.switch("contract"),
         downgrade: a.switch("downgrade"),
         page_rows,
-        page_lock: config.install.lock,
         compute,
+        page_budget,
         tenants: if a.switch("all-tenants") {
             Tenants::All
         } else {
             Tenants::Stale
         },
-        ..Options::default()
+        ..config.install_options()
     };
     let outcome = executor.run(&modules, &tenants, &options).await?;
     write_outcome(io.out, &outcome)?;
@@ -351,14 +353,18 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
             writeln!(
                 out,
                 "tenant {} recompute: {} page(s), longest {} ms (compute {} ms), {} lock retry(s), \
-                 {} halving(s), {} second try(s)",
+                 {} halving(s), {} second try(s), {} over the page budget, {} regrown, {} \
+                 cancelled",
                 t.tenant.0,
                 p.pages,
                 p.longest_page.as_millis(),
                 p.longest_compute.as_millis(),
                 p.lock_retries,
                 p.halvings,
-                p.second_tries
+                p.second_tries,
+                p.overruns,
+                p.growths,
+                p.cancels
             )?;
         }
     }
@@ -366,7 +372,8 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
         writeln!(
             out,
             "tenant {} held, refused on every channel until a run moves it: {}",
-            h.tenant.0, h.message
+            h.tenant.0,
+            crate::tenant::release::printable(&h.message)
         )?;
     }
     if o.skipped > 0 {
@@ -410,6 +417,19 @@ fn compute_ms(a: &args::Args, config: &Config) -> Result<zn_install::ComputeDead
     a.value("compute-ms")
         .map_or(Ok(config.install.compute), |text| {
             Ok(zn_install::ComputeDeadline::parse(text)?)
+        })
+}
+
+/// The page budget of each recompute page of one `zn migrate`: `--page-budget-ms`, else
+/// `ZN_INSTALL_PAGE_BUDGET_MS` (`config`: 500, or a quarter of `ZN_DB_LOCK_TIMEOUT_MS` if shorter).
+/// The variable is checked even when the flag overrides it: `config` read it first.
+///
+/// # Errors
+/// `ZN-M145` when `--page-budget-ms` is not a whole number from 1 to 60,000.
+fn page_budget_ms(a: &args::Args, config: &Config) -> Result<zn_install::PageBudget, CliError> {
+    a.value("page-budget-ms")
+        .map_or(Ok(config.install.budget), |text| {
+            Ok(zn_install::PageBudget::parse(text)?)
         })
 }
 
@@ -484,6 +504,9 @@ mod tests {
             lock_retries: 1,
             halvings: 2,
             second_tries: 1,
+            overruns: 3,
+            growths: 4,
+            cancels: 5,
         };
         let report = zn_install::TenantReport {
             tenant: TenantId(2),
@@ -526,7 +549,7 @@ mod tests {
         assert!(
             text.contains(
                 "tenant 2 recompute: 5 page(s), longest 40 ms (compute 30 ms), 1 lock retry(s), \
-                 2 halving(s), 1 second try(s)"
+                 2 halving(s), 1 second try(s), 3 over the page budget, 4 regrown, 5 cancelled"
             ),
             "{text}"
         );

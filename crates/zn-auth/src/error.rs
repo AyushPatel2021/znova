@@ -72,6 +72,9 @@ pub enum AuthError {
     /// `ZN-A532`: the tenant's share of the password-hashing slots (`hash_per_tenant`) stayed full
     /// for the configured wait; answered like `ZN-A505`.
     TenantBusy,
+    /// `ZN-A533`: the client's network has no session lookup that finds no session left
+    /// (`unknown_per_network`); retry after the delay. Nothing was sent to the database.
+    TooManyLookups { retry_after: Duration },
 }
 
 impl AuthError {
@@ -97,6 +100,7 @@ impl AuthError {
             Self::LoginTaken => "ZN-A517",
             Self::Config(_) => "ZN-A518",
             Self::TenantBusy => "ZN-A532",
+            Self::TooManyLookups { .. } => "ZN-A533",
         }
     }
 
@@ -106,7 +110,7 @@ impl AuthError {
         match self {
             Self::InvalidCredentials | Self::NotSignedIn => 401,
             Self::CrossSite => 403,
-            Self::TooManyAttempts { .. } => 429,
+            Self::TooManyAttempts { .. } | Self::TooManyLookups { .. } => 429,
             Self::Busy | Self::TenantBusy | Self::Database(_) | Self::Contention => 503,
             Self::BadRequest { .. } => 400,
             Self::NotJson => 415,
@@ -154,7 +158,9 @@ impl AuthError {
             Self::InvalidCredentials => Some("check the login and password"),
             Self::NotSignedIn => Some("sign in again"),
             Self::CrossSite => Some("send the request from the application's own origin"),
-            Self::TooManyAttempts { .. } => Some("wait for the Retry-After delay"),
+            Self::TooManyAttempts { .. } | Self::TooManyLookups { .. } => {
+                Some("wait for the Retry-After delay")
+            }
             Self::Busy | Self::TenantBusy | Self::Contention | Self::Database(_) => {
                 Some("retry shortly")
             }
@@ -209,6 +215,10 @@ impl AuthError {
             Self::Random => "the operating system random source failed".to_owned(),
             Self::LoginTaken => "the login is already in use".to_owned(),
             Self::Config(what) => format!("invalid configuration: {what}"),
+            Self::TooManyLookups { retry_after } => format!(
+                "too many requests with a session that does not exist from this network; retry in {} s",
+                retry_after.as_secs().max(1)
+            ),
         }
     }
 }
@@ -264,6 +274,9 @@ mod tests {
             AuthError::LoginTaken,
             AuthError::Config("hash_concurrency"),
             AuthError::TenantBusy,
+            AuthError::TooManyLookups {
+                retry_after: Duration::from_millis(10),
+            },
         ]
     }
 
@@ -271,7 +284,7 @@ mod tests {
     fn codes_are_unique_and_in_order() {
         let codes: Vec<&str> = all().iter().map(AuthError::code).collect();
         let expected: Vec<String> = (501..=518)
-            .chain([532])
+            .chain([532, 533])
             .map(|n| format!("ZN-A{n}"))
             .collect();
         assert_eq!(codes, expected);
@@ -292,7 +305,7 @@ mod tests {
             statuses,
             [
                 401, 401, 403, 429, 503, 400, 415, 413, 422, 422, 500, 503, 500, 500, 503, 500,
-                409, 500, 503
+                409, 500, 503, 429
             ]
         );
     }

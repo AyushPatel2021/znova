@@ -65,13 +65,14 @@ declare module "node:fs" {
   export function openSync(path: string, flags: number): number;
   export function closeSync(fd: number): void;
   export function readFileSync(fd: number): Uint8Array;
+  export function readFileSync(fd: number, encoding: "utf8"): string;
   export function readFileSync(path: string): Uint8Array;
   export function writeFileSync(path: string, data: Uint8Array): void;
   export function writeSync(fd: number, data: Uint8Array, offset: number, length: number): number;
-  export const constants: { readonly O_RDONLY: number; readonly O_NOFOLLOW: number };
+  export const constants: { readonly O_RDONLY: number; readonly O_NOFOLLOW: number; readonly O_NONBLOCK: number };
   /** The first folder it made, `undefined` when every folder existed. */
   export function mkdirSync(path: string, options: { recursive: true; mode: number }): string | undefined;
-  export function writeFileSync(path: string, data: string, options: { mode: number }): void;
+  export function writeFileSync(path: string, data: string, options: { mode: number; flag?: "wx" }): void;
   export function rmSync(path: string, options: { force: true }): void;
   export function renameSync(from: string, to: string): void;
   export function statSync(path: string): Stats & { readonly mtimeMs: number };
@@ -125,7 +126,7 @@ declare module "node:child_process" {
     args: readonly string[],
     options: { readonly cwd?: string; readonly env: Readonly<Record<string, string>>; readonly stdio: readonly ("pipe")[]; readonly detached?: boolean },
   ): ChildProcess;
-  export function execFileSync(command: string, args: readonly string[], options: { readonly encoding: "utf8" }): string;
+  export function execFileSync(command: string, args: readonly string[], options: { readonly encoding: "utf8"; readonly timeout?: number }): string;
 }
 
 declare module "node:path" {

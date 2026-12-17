@@ -23,27 +23,54 @@
 // declaration, a parameter, a destructured binding, an alias, an import from elsewhere, an export, a
 // property assignment (`globalThis.always = ...`), a method or key named so, a use as a value, or a call
 // without the import (which would reach a global).
+//
+// The same walk refuses every identifier that starts with `__zn` (ZN-M135): a binding, a use or a
+// property name. The logic bundle joins every logic, model and lib file in one module scope with the glue
+// and the SDK libraries it inlines, whose names start so; a module file that named one could read or
+// change what the glue hands the engine (the formulas' syntax trees, `__znS`). Types are stripped first, so
+// only names that reach the JavaScript count.
+//
+// It also refuses every binding of a name the logic runtime has as a global, or assignment of one by name
+// (ZN-M136), at
+// any depth: a variable, parameter, destructured name, function, class or import named `WeakMap`,
+// `Object` or `BigInt`, or `Object = ...`. Only a binding at module scope (or an assignment to the global
+// there) would change what the inlined libraries see, but refusing it at every depth needs no scope
+// analysis (a `var` in a block or a `for` head binds at module scope too), and a nested binding named like
+// a global gains nothing. A property (`ctx.Map`, `{ Error: 1 }`) or a use (`new Map()`) is fine. An
+// assignment through the global object (`globalThis.TypeError = ...`, `Object.defineProperty(globalThis,
+// ...)`, `Reflect.set`) is not refused: the runtime freezes the realm, every built-in and the global
+// object, before the bundle is evaluated (decisions 2.1 "The realm is frozen before the bundle"), so such
+// an assignment fails (it throws, or `Reflect.set` answers false); the libraries' captures of every
+// global they call at load are the second line.
 
+import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 
 import type { ImportDeclaration, Node, SourceFile } from "typescript/unstable/ast";
 import { SyntaxKind } from "typescript/unstable/ast";
 import {
   isArrayLiteralExpression,
   isBinaryExpression,
+  isBindingElement,
   isCallExpression,
+  isClassDeclaration,
+  isClassExpression,
   isForInStatement,
   isForOfStatement,
   isFunctionDeclaration,
   isFunctionExpression,
   isGetAccessorDeclaration,
   isIdentifier,
+  isImportClause,
   isImportDeclaration,
   isImportSpecifier,
   isMethodDeclaration,
   isNamedImports,
+  isNamespaceImport,
   isObjectLiteralExpression,
+  isParameterDeclaration,
   isPostfixUnaryExpression,
   isPrefixUnaryExpression,
   isPropertyAccessExpression,
@@ -53,6 +80,7 @@ import {
   isSpreadAssignment,
   isSpreadElement,
   isStringLiteral,
+  isVariableDeclaration,
 } from "typescript/unstable/ast/is";
 import { API } from "typescript/unstable/async";
 import { createVirtualFileSystem } from "typescript/unstable/fs";
@@ -62,6 +90,20 @@ import { MAX_SHADOW_DEPTH, SHADOW_CLOSE_MS, type Shadow } from "./shadow.ts";
 
 /** The SDK functions a recorded lambda may call by name; the recorder always takes them as the SDK's own. */
 const BUILDERS: ReadonlySet<string> = new Set(["today", "always", "never"]);
+/**
+ * The prefix of the names the logic bundle binds in the scope module code shares (`glue.ts` `__znS`, the
+ * library holders `__znRecords`, `__znRuntime`, `__znDecimal`; the test module's `__znH`, `__znFile0`):
+ * no module file may name one (ZN-M135), so module code never reads or changes what the glue runs.
+ */
+const RESERVED_PREFIX = "__zn";
+/**
+ * The globals of the logic runtime (`runtime-globals.json`, exactly `zn_runtime::GLOBALS`, which a
+ * zn-runtime test checks): no module file may bind one of these names, or assign one by name (ZN-M136). The SDK
+ * libraries the bundle inlines resolve them through the module scope module code shares, and a function
+ * declaration there is hoisted above the libraries, so `function WeakMap() {...}` would run inside
+ * `records.ts` before it captured anything.
+ */
+const GLOBALS: ReadonlySet<string> = new Set(JSON.parse(readFileSync(fileURLToPath(new URL("./runtime-globals.json", import.meta.url)), "utf8")) as string[]);
 /** Where the sources sit in the parser's virtual file system; nothing else is in it. */
 const VIRTUAL_ROOT = "/zn-shadow";
 
@@ -161,10 +203,10 @@ function unreadable(lineOf: (at: number) => number, at: number, message: string)
 }
 
 /**
- * The first refused use of a builder name in `file` (`lineOf` gives the line of an offset in its
- * stripped text), walking in source order; a node deeper than {@link MAX_SHADOW_DEPTH} (the source file
- * is depth 0, its statements 1) is refused before the walk goes further, so no source can overflow the
- * stack.
+ * The first refused use of a builder name, or the first reserved name, in `file` (`lineOf` gives the
+ * line of an offset in its stripped text), walking in source order; a node deeper than
+ * {@link MAX_SHADOW_DEPTH} (the source file is depth 0, its statements 1) is refused before the walk goes
+ * further, so no source can overflow the stack.
  */
 function shadowIn(file: SourceFile, lineOf: (at: number) => number): Shadow | undefined {
   const imported = plainImports(file);
@@ -180,6 +222,25 @@ function shadowIn(file: SourceFile, lineOf: (at: number) => number): Shadow | un
         fix: "split the expression or the statement into named parts",
       };
       return;
+    }
+    if (isIdentifier(node) && node.text.startsWith(RESERVED_PREFIX)) {
+      const at = node.getStart(file);
+      found = {
+        at,
+        line: lineOf(at),
+        what: `names ${node.text}: names starting with ${RESERVED_PREFIX} belong to the logic bundle the build writes`,
+        fix: `rename it so it does not start with ${RESERVED_PREFIX}`,
+        reserved: true,
+      };
+      return;
+    }
+    if (isIdentifier(node) && GLOBALS.has(node.text)) {
+      const what = globalBinding(node, node.text);
+      if (what !== undefined) {
+        const at = node.getStart(file);
+        found = { at, line: lineOf(at), what, fix: `rename it: ${node.text} is a global of the logic runtime, which the bundle's own code relies on`, global: true };
+        return;
+      }
     }
     if (isIdentifier(node) && BUILDERS.has(node.text)) {
       const what = refusal(node, node.text, imported);
@@ -236,6 +297,25 @@ function refusal(id: Node, name: string, imported: ReadonlySet<string>): string 
     return `declares a function or method named ${name}`;
   }
   return `binds or uses ${name} other than by calling the SDK's ${name}()`;
+}
+
+/** How the identifier `id` (named `name`, a runtime global) is bound or assigned, or `undefined` for a use or a property. */
+function globalBinding(id: Node, name: string): string | undefined {
+  const parent = id.parent;
+  const binds =
+    (isVariableDeclaration(parent) ||
+      isBindingElement(parent) ||
+      isParameterDeclaration(parent) ||
+      isFunctionDeclaration(parent) ||
+      isFunctionExpression(parent) ||
+      isClassDeclaration(parent) ||
+      isClassExpression(parent) ||
+      isImportClause(parent) ||
+      isImportSpecifier(parent) ||
+      isNamespaceImport(parent)) &&
+    parent.name === id;
+  if (binds) return `binds ${name}, a global of the logic runtime`;
+  return isAssigned(id) ? `assigns ${name}, a global of the logic runtime` : undefined;
 }
 
 /** Whether `node` is written to: the target of an assignment, `++`/`--`, a destructuring target or a for-in/of head. */

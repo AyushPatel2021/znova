@@ -501,6 +501,11 @@ fn no_secret_header_path_query_or_value_is_written() -> Result {
             "zn_auth_cache_held{unit=\"entries\"}",
             "zn_auth_cache_total{event=\"miss\"}",
             "zn_fair_permits{pool=\"password_hash\"}",
+            "zn_auth_unknown_total{event=\"hit\"}",
+            "zn_auth_live_total{event=\"hit\"}",
+            "zn_auth_live_held{unit=\"entries\"}",
+            "zn_auth_lookup_total{outcome=\"refused\"}",
+            "zn_auth_lookup_networks",
         ] {
             assert!(text.contains(series), "{series}: {text}");
         }
@@ -597,6 +602,22 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
                 "{text}"
             );
         }
+        // The kept runtimes (RT-1): their count, their memory and every eviction reason.
+        let mut kept = vec![
+            "\nzn_logic_runtimes ".to_owned(),
+            "\nzn_logic_runtime_bytes ".to_owned(),
+            "\nzn_logic_runtime_bytes_unfreed ".to_owned(),
+        ];
+        for reason in ["memory", "share", "idle", "version", "limit", "panic"] {
+            kept.push(format!("zn_logic_evictions_total{{reason=\"{reason}\"}}"));
+        }
+        for series in &kept {
+            assert_eq!(
+                text.contains(series.as_str()),
+                s.state.runtime().stats().is_some(),
+                "{series}: {text}"
+            );
+        }
         // The refused scrapes took nothing from the scraper's budget of 2; above it in one
         // window (60 s, so no wall-clock bound): 429 with Retry-After.
         let second = send(&router, get(Some(format!("Bearer {token}")))?).await?;
@@ -651,6 +672,137 @@ fn the_host_cache_series_count_hosts_and_refreshes() -> Result {
             1.0,
             "{text}"
         );
+        Ok(())
+    })?
+}
+
+#[test]
+fn the_request_slots_are_reported() -> Result {
+    use zn_server::inflight::{InFlight, InFlightLimits};
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        s.state.set_in_flight(InFlight::new(InFlightLimits {
+            total: 4,
+            per_tenant: 1,
+        })?);
+        let slots = s.state.in_flight().ok_or("no request slots")?.clone();
+        // ACME's one slot taken: its request is refused and counted by code and by bound.
+        let taken = slots.admit(s.acme).map_err(|e| e.code)?;
+        let search = s
+            .call(
+                Method::POST,
+                ACME,
+                "/api/v1/models/demo:item/search",
+                Some(USER),
+                Some(&json!({})),
+            )
+            .await?;
+        assert_eq!(search.1["code"], "ZN-H441", "{search:?}");
+        drop(taken);
+        let text = scrape(&s);
+        for (series, value) in [
+            ("zn_fair_permits{pool=\"requests_in_flight\"}", 4.0),
+            ("zn_fair_in_use{pool=\"requests_in_flight\"}", 0.0),
+            (
+                "zn_fair_refused_total{pool=\"requests_in_flight\",bound=\"key\"}",
+                1.0,
+            ),
+            (
+                "zn_fair_refused_total{pool=\"requests_in_flight\",bound=\"total\"}",
+                0.0,
+            ),
+            ("zn_http_errors_total{code=\"ZN-H441\"}", 1.0),
+        ] {
+            assert_eq!(sample(&text, series), value, "{series} in {text}");
+        }
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_listener_reports_its_connections() -> Result {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use zn_server::listener::{Limits as Bounds, Listener};
+    zn_sql::block_on(async {
+        // A listener whose one connection sent half a head: accepted, then closed and counted.
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let listener = Listener::new(
+            tcp,
+            Bounds {
+                header_read: Duration::from_millis(300),
+                idle: Duration::from_mins(5),
+                connections: 3,
+                ..Bounds::api()
+            },
+        )?;
+        let addr = listener.local_addr()?;
+        let connections = listener.connections();
+        let serving = tokio::spawn(listener.serve(Router::new(), std::future::pending()));
+        let op =
+            zn_egress::Destination::Operator(zn_egress::Operator::new(&format!("http://{addr}"))?);
+        let mut slow = zn_egress::Egress::new()?
+            .connect_checked(&op, "127.0.0.1", addr.port(), Duration::from_secs(5))
+            .await?
+            .into_stream();
+        slow.write_all(b"GET / HTTP/1.1\r\n").await?;
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), slow.read_to_end(&mut rest)).await??;
+        assert!(rest.is_empty(), "closed without an answer");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while connections.stats().open > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        let text = Metrics::new(
+            vec![Box::new(zn_server::metrics::Sockets {
+                listener: "api",
+                connections,
+            })],
+            None,
+            Limits::default(),
+        )
+        .render();
+        serving.abort();
+        for (series, value) in [
+            ("zn_http_connections{listener=\"api\"}", 0.0),
+            ("zn_http_connection_slots{listener=\"api\"}", 3.0),
+            (
+                "zn_http_connections_total{listener=\"api\",event=\"accepted\"}",
+                1.0,
+            ),
+            (
+                "zn_http_connections_total{listener=\"api\",event=\"header_timeout\"}",
+                1.0,
+            ),
+            (
+                "zn_http_connections_total{listener=\"api\",event=\"idle\"}",
+                0.0,
+            ),
+            (
+                "zn_http_connections_total{listener=\"api\",event=\"full\"}",
+                0.0,
+            ),
+            (
+                "zn_http_connections_total{listener=\"api\",event=\"failed\"}",
+                0.0,
+            ),
+            (
+                "zn_http_connections_total{listener=\"api\",event=\"evicted\"}",
+                0.0,
+            ),
+            (
+                "zn_http_connections_total{listener=\"api\",event=\"write_timeout\"}",
+                0.0,
+            ),
+            (
+                "zn_http_connections_total{listener=\"api\",event=\"dropped\"}",
+                0.0,
+            ),
+        ] {
+            assert!(text.contains(series), "{series} in {text}");
+            assert_eq!(sample(&text, series), value, "{series} in {text}");
+        }
         Ok(())
     })?
 }

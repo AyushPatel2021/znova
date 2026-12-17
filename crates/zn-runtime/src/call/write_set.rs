@@ -81,9 +81,11 @@ pub fn write_set_from_json(value: Value) -> Result<WriteSet, LogicError> {
 }
 
 /// A Unicode format character (category Cf): invisible, and able to reorder or hide the text around
-/// it (U+202E, U+200B, a byte-order mark), so addresses and keys refuse it. The ranges are those of
-/// Unicode 16; the TypeScript side checks `\p{Cf}`.
-fn is_format(c: char) -> bool {
+/// it (U+202E, U+200B, a byte-order mark), so addresses and keys refuse it, and so does the CLI in
+/// the texts it writes into an audit record. The ranges are those of Unicode 16; the TypeScript side
+/// checks `\p{Cf}`.
+#[must_use]
+pub fn is_format(c: char) -> bool {
     matches!(u32::from(c),
         0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
         | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF

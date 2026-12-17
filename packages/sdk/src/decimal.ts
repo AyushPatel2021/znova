@@ -22,12 +22,36 @@
  */
 export type Rounding = "half_up" | "half_even" | "down" | "up" | "floor" | "ceiling";
 
-const DECIMAL = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
 
 const MODES: readonly Rounding[] = ["half_up", "half_even", "down", "up", "floor", "ceiling"];
 
 /** The most decimals a result may ask for: Postgres `numeric` keeps at most 16383 after the point. */
 const MAX_SCALE = 16383;
+
+// ── Built-ins captured when the library loads ──
+// A logic bundle opens with the SDK libraries, so these lines run before any module code, which shares
+// the realm and could replace a static (`Number.isSafeInteger`), a global (`globalThis.BigInt`) or a
+// prototype method (`String.prototype.padStart`, `RegExp.prototype.exec`) before a formula runs. Every
+// call this file makes at call time goes through one of these (error texts included: the list of modes is
+// joined here), and lists are walked by index, never iterated (decisions 4
+// "Module code cannot replace what the bundle's libraries call").
+const BigIntOf = BigInt;
+const RangeErrorOf = RangeError;
+const StringOf = String;
+const { isSafeInteger } = Number;
+const { stringify } = JSON;
+const callOf = Function.prototype.call;
+const bindOf = Function.prototype.bind;
+/** `method` as a function of its receiver (`slice(text, 1)` for `text.slice(1)`), which looks nothing up when called. */
+function uncurry<T, A extends unknown[], R>(method: (this: T, ...args: A) => R): (self: T, ...args: A) => R {
+  return bindOf.call(callOf, method) as (self: T, ...args: A) => R;
+}
+const slice = uncurry(String.prototype.slice) as (text: string, start: number, end?: number) => string;
+const indexOf = uncurry(String.prototype.indexOf) as (text: string, search: string) => number;
+const padStart = uncurry(String.prototype.padStart) as (text: string, length: number, fill: string) => string;
+const push = uncurry(Array.prototype.push) as <T>(list: T[], item: T) => number;
+/** The modes for an error text, joined when the library loads (`MODES.join` could be replaced later). */
+const MODE_LIST = MODES.join(", ");
 
 /**
  * A decimal as `units` x 10^-`scale`: what `parseDecimal` and the `*Parsed` functions return. `scale` is a
@@ -40,37 +64,37 @@ export interface Parsed {
 }
 
 function parse(text: string): Parsed {
-  if (typeof text !== "string" || !DECIMAL.test(text)) {
-    throw new RangeError(`${JSON.stringify(text)} is not a decimal string such as "-12.50"`);
+  if (typeof text !== "string" || !canonical(text)) {
+    throw new RangeErrorOf(`${stringify(text)} is not a decimal string such as "-12.50"`);
   }
-  const negative = text.startsWith("-");
-  const body = negative ? text.slice(1) : text;
-  const dot = body.indexOf(".");
-  const fraction = dot < 0 ? "" : body.slice(dot + 1);
-  const units = BigInt((dot < 0 ? body : body.slice(0, dot)) + fraction);
+  const negative = text[0] === "-";
+  const body = negative ? slice(text, 1) : text;
+  const dot = indexOf(body, ".");
+  const fraction = dot < 0 ? "" : slice(body, dot + 1);
+  const units = BigIntOf((dot < 0 ? body : slice(body, 0, dot)) + fraction);
   return { units: negative ? -units : units, scale: fraction.length };
 }
 
 /** A result's scale and rounding mode, checked before any arithmetic. */
 function checkCut(scale: number, mode: Rounding): void {
-  if (!Number.isSafeInteger(scale) || scale < 0 || scale > MAX_SCALE) {
-    throw new RangeError(`scale must be a whole number from 0 to ${MAX_SCALE}, got ${String(scale)}`);
+  if (!isSafeInteger(scale) || scale < 0 || scale > MAX_SCALE) {
+    throw new RangeErrorOf(`scale must be a whole number from 0 to ${MAX_SCALE}, got ${StringOf(scale)}`);
   }
-  if (!MODES.includes(mode)) throw new RangeError(`${JSON.stringify(mode)} is not a rounding mode: use ${MODES.join(", ")}`);
+  if (!isMode(mode)) throw new RangeErrorOf(`${stringify(mode)} is not a rounding mode: use ${MODE_LIST}`);
 }
 
 /** `units` 10^-scale as canonical text with exactly `scale` decimals; zero is never negative. */
 function format(units: bigint, scale: number): string {
   const negative = units < 0n;
-  const digits = (negative ? -units : units).toString().padStart(scale + 1, "0");
-  const whole = digits.slice(0, digits.length - scale);
-  const text = scale === 0 ? whole : `${whole}.${digits.slice(digits.length - scale)}`;
+  const digits = padStart(`${negative ? -units : units}`, scale + 1, "0");
+  const whole = slice(digits, 0, digits.length - scale);
+  const text = scale === 0 ? whole : `${whole}.${slice(digits, digits.length - scale)}`;
   return negative ? `-${text}` : text;
 }
 
 /** `n / d` as a whole number, cut by `mode`. */
 function divide(n: bigint, d: bigint, mode: Rounding): bigint {
-  if (d === 0n) throw new RangeError("division by zero");
+  if (d === 0n) throw new RangeErrorOf("division by zero");
   const quotient = n / d;
   const remainder = n % d;
   if (remainder === 0n) return quotient;
@@ -96,12 +120,12 @@ function divide(n: bigint, d: bigint, mode: Rounding): bigint {
 
 /** Units at scale `from` as units at scale `to`, cut by `mode` when decimals are dropped. */
 function rescale(units: bigint, from: number, to: number, mode: Rounding): bigint {
-  return to >= from ? units * 10n ** BigInt(to - from) : divide(units, 10n ** BigInt(from - to), mode);
+  return to >= from ? units * 10n ** BigIntOf(to - from) : divide(units, 10n ** BigIntOf(from - to), mode);
 }
 
 /** Whether `text` is a canonical decimal string (trailing zeros allowed). */
 export function isDecimal(text: string): boolean {
-  return typeof text === "string" && DECIMAL.test(text);
+  return typeof text === "string" && canonical(text);
 }
 
 /** `a + b`, exact, with the larger of their two numbers of decimals. */
@@ -139,7 +163,7 @@ export function round(a: string, scale: number, mode: Rounding = "half_up"): str
 export function compare(a: string, b: string): -1 | 0 | 1 {
   const x = parse(a);
   const y = parse(b);
-  const scale = Math.max(x.scale, y.scale);
+  const scale = x.scale > y.scale ? x.scale : y.scale;
   const l = rescale(x.units, x.scale, scale, "down");
   const r = rescale(y.units, y.scale, scale, "down");
   return l < r ? -1 : l > r ? 1 : 0;
@@ -147,7 +171,9 @@ export function compare(a: string, b: string): -1 | 0 | 1 {
 
 /** `values` added exactly, keeping the most decimals among them; "0" for none. One parse each, one format. */
 export function sum(values: readonly string[]): string {
-  return formatDecimal(sumParsed(values.map((v) => parse(v))));
+  const parsed: Parsed[] = [];
+  for (let i = 0; i < values.length; i += 1) push(parsed, parse(values[i] ?? ""));
+  return formatDecimal(sumParsed(parsed));
 }
 
 // ── Parsed values: parse once, compute exactly, format once ──
@@ -164,21 +190,21 @@ export function parseDecimal(text: string): Parsed {
  */
 export function formatDecimal(value: Parsed): string {
   const { units, scale } = value;
-  if (typeof units !== "bigint" || !Number.isSafeInteger(scale) || scale < 0) {
-    throw new RangeError(`not a Parsed decimal: units must be a BigInt and scale a whole number from 0 up, got ${typeof units} and ${String(scale)}`);
+  if (typeof units !== "bigint" || !isSafeInteger(scale) || scale < 0) {
+    throw new RangeErrorOf(`not a Parsed decimal: units must be a BigInt and scale a whole number from 0 up, got ${typeof units} and ${StringOf(scale)}`);
   }
   return format(units, scale);
 }
 
 /** `x + y`, exact, with the larger of their two scales (`add`). */
 export function addParsed(x: Parsed, y: Parsed): Parsed {
-  const scale = Math.max(x.scale, y.scale);
+  const scale = x.scale > y.scale ? x.scale : y.scale;
   return { units: rescale(x.units, x.scale, scale, "down") + rescale(y.units, y.scale, scale, "down"), scale };
 }
 
 /** `x - y`, exact, with the larger of their two scales (`sub`). */
 export function subParsed(x: Parsed, y: Parsed): Parsed {
-  const scale = Math.max(x.scale, y.scale);
+  const scale = x.scale > y.scale ? x.scale : y.scale;
   return { units: rescale(x.units, x.scale, scale, "down") - rescale(y.units, y.scale, scale, "down"), scale };
 }
 
@@ -203,9 +229,15 @@ export function roundParsed(x: Parsed, scale: number, mode: Rounding = "half_up"
 /** `values` added exactly, at the largest scale among them; zero at scale 0 for none (`sum`). */
 export function sumParsed(values: readonly Parsed[]): Parsed {
   let scale = 0;
-  for (const p of values) if (p.scale > scale) scale = p.scale;
+  for (let i = 0; i < values.length; i += 1) {
+    const p = values[i];
+    if (p !== undefined && p.scale > scale) scale = p.scale;
+  }
   let total = 0n;
-  for (const p of values) total += rescale(p.units, p.scale, scale, "down");
+  for (let i = 0; i < values.length; i += 1) {
+    const p = values[i];
+    if (p !== undefined) total += rescale(p.units, p.scale, scale, "down");
+  }
   return { units: total, scale };
 }
 
@@ -217,7 +249,36 @@ function product(x: Parsed, y: Parsed, scale: number, mode: Rounding): bigint {
 /** `x / y` in units of 10^-`scale`, cut by `mode`; a zero `y` throws. */
 function quotient(x: Parsed, y: Parsed, scale: number, mode: Rounding): bigint {
   const shift = scale - x.scale + y.scale;
-  const n = shift >= 0 ? x.units * 10n ** BigInt(shift) : x.units;
-  const d = shift >= 0 ? y.units : y.units * 10n ** BigInt(-shift);
+  const n = shift >= 0 ? x.units * 10n ** BigIntOf(shift) : x.units;
+  const d = shift >= 0 ? y.units : y.units * 10n ** BigIntOf(-shift);
   return divide(n, d, mode);
+}
+
+/** Whether `mode` is one of `MODES`, compared without a call (`includes` could be replaced). */
+function isMode(mode: unknown): mode is Rounding {
+  return mode === "half_up" || mode === "half_even" || mode === "down" || mode === "up" || mode === "floor" || mode === "ceiling";
+}
+
+/**
+ * Whether `text` is a canonical decimal string, `-?(0|[1-9][0-9]*)(\.[0-9]+)?`: read character by
+ * character with operators only, so no replaced method (`RegExp.prototype.exec`, which `test` calls) is
+ * reached, and nothing is allocated.
+ */
+function canonical(text: string): boolean {
+  const n = text.length;
+  let i = text[0] === "-" ? 1 : 0;
+  if (i >= n) return false;
+  if (text[i] === "0") i += 1;
+  else {
+    if (!digit(text[i])) return false;
+    while (i < n && digit(text[i])) i += 1;
+  }
+  if (i === n) return true;
+  if (text[i] !== "." || i + 1 === n) return false;
+  for (i += 1; i < n; i += 1) if (!digit(text[i])) return false;
+  return true;
+}
+
+function digit(c: string | undefined): boolean {
+  return c !== undefined && c >= "0" && c <= "9";
 }

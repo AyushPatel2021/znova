@@ -58,8 +58,10 @@ deny = [
   # Outbound network (CLAUDE.md rule 12, docs/decisions.md "Egress"): only zn-egress opens connections.
   # axum and hyper-util are the upstream crates that already depend on hyper (the server side); rustls'
   # own helpers depend on rustls; rcgen (test certificates) is a dev-dependency of zn-egress and zn-sql.
-  { crate = "hyper", wrappers = ["zn-egress", "axum", "hyper-util"] },
-  { crate = "hyper-util", wrappers = ["zn-egress", "axum"] },
+  # zn-server serves its listeners on hyper's server connection (docs/decisions.md 8 "Listener limits");
+  # its client side stays refused there by tools/check_repo.py (rule 12).
+  { crate = "hyper", wrappers = ["zn-egress", "axum", "hyper-util", "zn-server"] },
+  { crate = "hyper-util", wrappers = ["zn-egress", "axum", "zn-server"] },
   # zn-sql: TLS to Postgres (docs/decisions.md "Database TLS"), the driver's connector; no HTTP.
   { crate = "rustls", wrappers = ["zn-egress", "zn-sql", "tokio-rustls", "rustls-platform-verifier"] },
   { crate = "tokio-rustls", wrappers = ["zn-egress", "zn-sql"] },

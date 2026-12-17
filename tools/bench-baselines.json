@@ -9,6 +9,16 @@
     "iterations": 10000,
     "ir": 2459.6
   },
+  "zn-runtime/instantiate": {
+    "blocks": 279.0,
+    "iterations": 50,
+    "ir": 20739681.3
+  },
+  "zn-runtime/pool_call": {
+    "blocks": 8.0,
+    "iterations": 10000,
+    "ir": 25828.7
+  },
   "zn-server/host": {
     "blocks": 0.0,
     "iterations": 10000,
@@ -23,5 +33,10 @@
     "blocks": 1.0,
     "iterations": 10000,
     "ir": 3416.0
+  },
+  "zn-server/listener": {
+    "blocks": 17.01,
+    "iterations": 2000,
+    "ir": 15966.6
   }
 }

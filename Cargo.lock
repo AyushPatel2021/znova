@@ -1984,6 +1984,7 @@ dependencies = [
  "tokio",
  "tracing",
  "zn-engine",
+ "zn-install",
  "zn-jobs",
  "zn-logic",
  "zn-runtime",
@@ -2048,6 +2049,8 @@ name = "zn-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "hyper",
+ "hyper-util",
  "serde_json",
  "tokio",
  "tower",

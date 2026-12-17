@@ -12,7 +12,7 @@ fn version_source(n: u32) -> Source {
     Source::new(
         "logic/version.ts",
         format!(
-            "let calls = 0;\nexport function version() {{ return {n}; }}\nexport function count() {{ return ++calls; }}\nexport function spin() {{ for (;;) {{}} }}\nexport function mark() {{ Array.prototype.marked = true; return 1; }}\nexport function marked() {{ return [].marked === true; }}\n"
+            "let calls = 0;\nexport function version() {{ return {n}; }}\nexport function count() {{ return ++calls; }}\nexport function spin() {{ for (;;) {{}} }}\nexport function mark() {{ try {{ Array.prototype.marked = true; return \"marked\"; }} catch {{ return \"refused\"; }} }}\nexport function marked() {{ return [].marked === true; }}\n"
         ),
     )
 }
@@ -25,13 +25,13 @@ fn config(threads: usize) -> PoolConfig {
             ..Limits::default()
         },
         idle: Duration::from_secs(600),
-        max_per_thread: 100,
         queue: 64,
         thread_stack_bytes: 4 << 20,
         memory_budget: 64 << 30,
         queue_per_tenant: 64,
         call_deadline: Duration::from_secs(30),
         load_backoff: Duration::from_secs(30),
+        tenant_memory: 64 << 30,
     }
 }
 
@@ -106,14 +106,11 @@ fn tenants_are_separate_runtimes() {
         json!(1),
         "no module-scope state crosses tenants"
     );
-    // A prototype one tenant's logic changed stays in that tenant's runtime.
-    assert_eq!(json_of(&pool, &a, "mark"), json!(1));
-    assert_eq!(json_of(&pool, &a, "marked"), json!(true));
-    assert_eq!(
-        json_of(&pool, &b, "marked"),
-        json!(false),
-        "no prototype change crosses tenants"
-    );
+    // A built-in prototype cannot be changed at all (the realm is frozen), so nothing can cross tenants
+    // or stay for the runtime's next call.
+    assert_eq!(json_of(&pool, &a, "mark"), json!("refused"));
+    assert_eq!(json_of(&pool, &a, "marked"), json!(false));
+    assert_eq!(json_of(&pool, &b, "marked"), json!(false));
     assert_eq!(pool.loaded().expect("loaded"), 2);
     let stats = pool.stats();
     assert_eq!((stats.trials, stats.builds), (1, 2), "{stats:?}");
@@ -188,22 +185,36 @@ fn idle_runtimes_are_evicted() {
 }
 
 #[test]
-fn a_full_thread_drops_its_least_recently_used_runtime() {
+fn a_full_budget_drops_the_least_recently_used_runtime() {
+    // Runtimes holding 25 MiB each (as measured: the engine counts array buffers) in a budget
+    // of 64 MiB: two are kept, the third evicts the least recently used.
+    let budget = 64 << 20;
     let pool = Pool::new(
         QuickJs,
         PoolConfig {
-            max_per_thread: 2,
+            memory_budget: budget,
+            tenant_memory: budget,
             ..config(1)
         },
     )
     .expect("pool");
     let keys: Vec<ModuleKey> = (1..=3).map(|t| ModuleKey::new(t, "sales")).collect();
-    pool.install("sales", "1.0.0", &version_source(1))
-        .expect("install");
+    let ballast = Source::new(
+        "logic/ballast.js",
+        "const ballast = new Uint8Array(25 << 20);\nlet calls = 0;\nexport function count() { return ballast.length > 0 ? ++calls : 0; }\n",
+    );
+    pool.install("sales", "1.0.0", &ballast).expect("install");
     for key in &keys {
         assert_eq!(json_of(&pool, key, "count"), json!(1));
     }
     assert_eq!(pool.loaded().expect("loaded"), 2);
+    let stats = pool.stats();
+    assert_eq!(
+        (stats.builds, stats.evicted_memory, stats.runtimes),
+        (3, 1, 2)
+    );
+    let held = usize::try_from(stats.runtime_bytes).expect("fits");
+    assert!(held > 50 << 20 && held <= budget, "{stats:?}");
     assert_eq!(
         json_of(&pool, &keys[2], "count"),
         json!(2),
@@ -413,4 +424,37 @@ fn a_call_queued_past_its_deadline_never_runs() {
     assert_eq!(json_of(&pool, &other, "count"), json!(1));
     let stats = pool.stats();
     assert_eq!((stats.expired, stats.queued), (1, 0), "{stats:?}");
+}
+
+#[test]
+fn memory_kept_in_module_scope_is_accounted_within_a_tick() {
+    // A call stores 20 MiB in module scope. Whether the call measured it (slow, or the 16th) or
+    // not, the tick's re-measure accounts it, well before the 10-minute idle sweep.
+    // Kept 200 ms: a tick of 50 ms, so the wait ends almost at once.
+    let pool = Pool::new(
+        QuickJs,
+        PoolConfig {
+            idle: Duration::from_millis(200),
+            ..config(1)
+        },
+    )
+    .expect("pool");
+    let source = Source::new(
+        "logic/store.js",
+        "const kept = [];\nexport function store() { kept.push(new Uint8Array(20 << 20)); return kept.length; }\n",
+    );
+    pool.install("sales", "1.0.0", &source).expect("install");
+    let key = ModuleKey::new(1, "sales");
+    assert_eq!(json_of(&pool, &key, "store"), json!(1));
+    // The wait bounds a hang, it measures nothing.
+    let until = Instant::now() + Duration::from_secs(10);
+    while pool.stats().runtime_bytes < 20 << 20 {
+        assert!(
+            Instant::now() < until,
+            "never accounted: {:?}",
+            pool.stats()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(pool.stats().builds, 1);
 }

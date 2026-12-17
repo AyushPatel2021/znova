@@ -64,6 +64,7 @@ pub mod code {
     // Fields.
     pub const FIELD_NAME: &str = "ZN-E120";
     pub const DUPLICATE_FIELD: &str = "ZN-E121";
+    /// A reserved field name: a system column, a hidden Postgres column or a record member.
     pub const SYSTEM_COLUMN: &str = "ZN-E122";
     pub const DUPLICATE_FIELD_STABLE_ID: &str = "ZN-E123";
     pub const REF_ID_SUFFIX: &str = "ZN-E124";

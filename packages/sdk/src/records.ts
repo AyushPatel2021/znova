@@ -69,8 +69,68 @@ const CODE_WRITE = "ZN-M055";
 const CODE_MAIL = "ZN-M108";
 const CODE_READ = "ZN-M052";
 
+/** An id as decimal text. */
+const DIGITS = /^-?[0-9]+$/;
 /** A zero divisor's text: the division has no value. */
 const ZERO = /^-?0(?:\.0*)?$/;
+
+// ── Built-ins captured when the library loads ──
+// The bundle opens with the SDK libraries, so these lines run before any module code, which shares the
+// realm and could replace a static (`Object.hasOwn`), a constructor (`globalThis.WeakMap`) or a prototype
+// method (`WeakMap.prototype.get`) before a formula runs. Every static and constructor this file calls is
+// one of these (the error constructors, `String`, `Number` and `Proxy` too); on every path (row classes,
+// related records, formulas, the columns returned, checks, actions and their write sets, mail options,
+// `frozen`) every method call is too, uncurried, lists, sets and the glue's data are walked by index, never
+// iterated, spread or destructured (that calls the realm's array iterator), keys a glue-made object may not
+// own are read with `hasOwn`, and property descriptors have no prototype (`Bare`). Decisions 4 "Module code
+// cannot replace what the bundle's libraries call" says what stays open until the realm's intrinsics are
+// frozen.
+const { freeze, hasOwn, entries, keys } = Object;
+/**
+ * A property descriptor without a prototype (`{ __proto__: null, get }`): defining a property reads its
+ * `get`, `set`, `value`, `writable`, `enumerable` and `configurable` through the prototype chain, so a
+ * descriptor with Object.prototype would take whatever module code put there.
+ */
+interface Bare extends PropertyDescriptor {
+  readonly __proto__: null;
+}
+const defineProperty = Object.defineProperty as <T>(target: T, key: PropertyKey, descriptor: Bare) => T;
+const { isArray } = Array;
+const { isSafeInteger, isInteger } = Number;
+const { stringify, parse: parseJson } = JSON;
+const { get: reflectGet, apply: reflectApply } = Reflect;
+const BigIntOf = BigInt;
+const WeakMapOf = WeakMap;
+const MapOf = Map;
+const SetOf = Set;
+const ArrayOf = Array;
+const Uint8ArrayOf = Uint8Array;
+const Int32ArrayOf = Int32Array;
+const Float64ArrayOf = Float64Array;
+const BigInt64ArrayOf = BigInt64Array;
+const callOf = Function.prototype.call;
+const bindOf = Function.prototype.bind;
+/** `method` as a function of its receiver (`weakGet(map, key)` for `map.get(key)`), which looks nothing up when called. */
+function uncurry<T, A extends unknown[], R>(method: (this: T, ...args: A) => R): (self: T, ...args: A) => R {
+  return bindOf.call(callOf, method) as (self: T, ...args: A) => R;
+}
+const weakGet = uncurry(WeakMap.prototype.get) as <K extends WeakKey, V>(map: WeakMap<K, V>, key: K) => V | undefined;
+const weakSet = uncurry(WeakMap.prototype.set) as <K extends WeakKey, V>(map: WeakMap<K, V>, key: K, value: V) => WeakMap<K, V>;
+const mapGet = uncurry(Map.prototype.get) as <K, V>(map: Map<K, V>, key: K) => V | undefined;
+const mapSet = uncurry(Map.prototype.set) as <K, V>(map: Map<K, V>, key: K, value: V) => Map<K, V>;
+const push = uncurry(Array.prototype.push) as <T>(list: T[], item: T) => number;
+const indexOf = uncurry(String.prototype.indexOf) as (text: string, search: string, from?: number) => number;
+const slice = uncurry(String.prototype.slice) as (text: string, start: number, end?: number) => string;
+const exec = uncurry(RegExp.prototype.exec) as (re: RegExp, text: string) => RegExpExecArray | null;
+const setAdd = uncurry(Set.prototype.add) as <T>(set: Set<T>, item: T) => Set<T>;
+const setHas = uncurry(Set.prototype.has) as <T>(set: ReadonlySet<T>, item: T) => boolean;
+const splice = uncurry(Array.prototype.splice) as <T>(list: T[], start: number, count: number) => T[];
+const charCodeAt = uncurry(String.prototype.charCodeAt) as (text: string, at: number) => number;
+const ErrorOf = Error;
+const TypeErrorOf = TypeError;
+const StringOf = String;
+const NumberOf = Number;
+const ProxyOf = Proxy;
 
 /** One batch level as rows see it: columns and validity. */
 interface Frame {
@@ -84,81 +144,128 @@ function valid(bits: Uint8Array | undefined, i: number): boolean {
 }
 
 function fail(code: string, message: string): Error {
-  return new Error(`${code}: ${message}`);
+  return new ErrorOf(`${code}: ${message}`);
 }
 
 // ── Rows ──
 
-/** What every record instance holds. */
-interface Base {
-  readonly f: Frame;
-  readonly i: number;
+// A record's frame and row, and a draft's recorder and own writes, are private fields of these two classes,
+// never properties: a property would be readable by module code (`row.r.ops` is the write set), assigning
+// it would run a setter module code put on `Object.prototype` (a forged frame), and a field named `f`,
+// `i`, `r` or `o` would collide with it. The readers are taken in the static blocks and live only here.
+let frameOf!: (record: RecordBase) => Frame;
+let rowOf!: (record: RecordBase) => number;
+let relationsOf!: (record: RecordBase) => Record<string, unknown>;
+let recorderOf!: (draft: DraftBase) => Recorder;
+let writtenOf!: (draft: DraftBase) => Record<string, unknown>;
+
+/** What every record instance holds: the batch level it reads and its row there. */
+class RecordBase {
+  readonly #f: Frame;
+  readonly #i: number;
+  /** The related records read through each relation, by field: kept here, so the record stays frozen. */
+  readonly #rel = { __proto__: null } as unknown as Record<string, unknown>;
+  constructor(frame: Frame, i: number) {
+    this.#f = frame;
+    this.#i = i;
+  }
+  static {
+    frameOf = (record) => record.#f;
+    rowOf = (record) => record.#i;
+    relationsOf = (record) => record.#rel;
+  }
 }
 
+/** What every action draft holds besides: the run's recorder and what the action wrote (read your writes). */
+class DraftBase extends RecordBase {
+  readonly #r: Recorder;
+  readonly #o: Record<string, unknown> = {};
+  constructor(frame: Frame, i: number, rec: Recorder) {
+    super(frame, i);
+    this.#r = rec;
+  }
+  static {
+    recorderOf = (draft) => draft.#r;
+    writtenOf = (draft) => draft.#o;
+  }
+}
+freeze(RecordBase.prototype);
+freeze(DraftBase.prototype);
+
+type Base = RecordBase;
 type RowClass = new (frame: Frame, i: number) => Base;
 /** Row classes by shape, then by the model's fields the shape leaves out (`NONE` when not given). */
-const classes = new WeakMap<Shape, WeakMap<readonly string[], RowClass>>();
-const idOnly: Shape = Object.freeze({});
-const NONE: readonly string[] = Object.freeze([]);
+const classes = new WeakMapOf<Shape, WeakMap<readonly string[], RowClass>>();
+const idOnly: Shape = freeze({});
+const NONE: readonly string[] = freeze([]);
 
 /** Compiled formulas, by formula and decimal library. */
-const formulas = new WeakMap<FormulaJson, WeakMap<Decimal, (row: Record<string, unknown>) => string | null>>();
+const formulas = new WeakMapOf<FormulaJson, WeakMap<Decimal, (row: Record<string, unknown>) => string | null>>();
 
 /** The getter of one field, specialised by kind. */
 function getter(name: string, col: Col): (this: Base) => unknown {
+  // Own keys only: a key the glue left out must not be read from a patched Object.prototype.
+  const sub = hasOwn(col, "s") ? col.s : undefined;
+  const absent = hasOwn(col, "a") ? (col.a ?? NONE) : NONE;
   switch (col.k) {
     case "bool":
       return function (this: Base) {
-        const c = this.f.cols[name] as Uint8Array;
-        return valid(this.f.valid[name], this.i) ? c[this.i] === 1 : null;
+        const f = frameOf(this);
+        const i = rowOf(this);
+        const c = f.cols[name] as Uint8Array;
+        return valid(f.valid[name], i) ? c[i] === 1 : null;
       };
     case "int":
     case "date":
     case "datetime":
       return function (this: Base) {
-        const c = this.f.cols[name] as BigInt64Array | Int32Array | Float64Array;
-        return valid(this.f.valid[name], this.i) ? (c[this.i] ?? null) : null;
+        const f = frameOf(this);
+        const i = rowOf(this);
+        const c = f.cols[name] as BigInt64Array | Int32Array | Float64Array;
+        return valid(f.valid[name], i) ? (c[i] ?? null) : null;
       };
     case "json":
       return function (this: Base) {
-        const text = (this.f.cols[name] as TextColumn)[this.i];
-        return text == null ? null : (JSON.parse(text) as unknown);
+        const text = (frameOf(this).cols[name] as TextColumn)[rowOf(this)];
+        return text == null ? null : (parseJson(text) as unknown);
       };
     case "ref":
-      if (col.s === undefined) {
-        const Handle = handleClass(col.a ?? NONE);
+      if (sub === undefined) {
+        const Handle = handleClass(absent);
         return function (this: Base) {
-          const c = this.f.cols[name] as BigInt64Array;
-          return valid(this.f.valid[name], this.i) ? handle(c, c[this.i] ?? 0n, Handle) : null;
+          const f = frameOf(this);
+          const i = rowOf(this);
+          const c = f.cols[name] as BigInt64Array;
+          return valid(f.valid[name], i) ? handle(c, c[i] ?? 0n, Handle) : null;
         };
       }
-      return relation(name, col.s, true, true, col.a ?? NONE);
+      return relation(name, sub, true, true, absent);
     case "ref_many":
     case "children":
       // A child belongs to one parent, so only ref_many can name a record twice.
-      return relation(name, col.s ?? idOnly, false, col.k === "ref_many", col.a ?? NONE);
+      return relation(name, sub ?? idOnly, false, col.k === "ref_many", absent);
     default:
       return function (this: Base) {
-        const v = (this.f.cols[name] as TextColumn)[this.i];
+        const v = (frameOf(this).cols[name] as TextColumn)[rowOf(this)];
         return v ?? null;
       };
   }
 }
 
 /** Identity maps of one call: per column (a batch level), the object of each id read through it. */
-const identities = new WeakMap<object, Map<bigint, object>>();
+const identities = new WeakMapOf<object, Map<bigint, object>>();
 
 /** The one object of `id` among the records read through `at` (a column or a nested batch). */
 function identity<T extends object>(at: object, id: bigint, make: () => T): T {
-  let known = identities.get(at);
+  let known = weakGet(identities, at);
   if (known === undefined) {
-    known = new Map();
-    identities.set(at, known);
+    known = new MapOf();
+    weakSet(identities, at, known);
   }
-  const found = known.get(id);
+  const found = mapGet(known, id);
   if (found !== undefined) return found as T;
   const made = make();
-  known.set(id, made);
+  mapSet(known, id, made);
   return made;
 }
 
@@ -169,19 +276,20 @@ function handle(at: object, id: bigint, Handle: HandleClass): { readonly id: big
 
 /** The rows of a nested batch owned by row `i`: one (or null) for a `ref`, a list otherwise. */
 function relation(name: string, shape: Shape, single: boolean, shared: boolean, absent: readonly string[]): (this: Base) => unknown {
-  const key = `\u0000${name}`;
   const Row = rowClass(shape, absent);
   return function (this: Base) {
-    if (Object.hasOwn(this, key)) return (this as unknown as Record<string, unknown>)[key];
-    const nested = this.f.cols[name] as Nested;
-    const from = nested.offsets[this.i] ?? 0;
-    const to = nested.offsets[this.i + 1] ?? 0;
+    const known = relationsOf(this);
+    if (hasOwn(known, name)) return known[name];
+    const i = rowOf(this);
+    const nested = frameOf(this).cols[name] as Nested;
+    const from = nested.offsets[i] ?? 0;
+    const to = nested.offsets[i + 1] ?? 0;
     const ids = shared ? (nested.cols["id"] as BigInt64Array | undefined) : undefined;
     const rows: Base[] = [];
     // A record reached through a ref or ref_many is the same object for every row of the batch.
-    for (let j = from; j < to; j += 1) rows.push(ids === undefined ? new Row(nested, j) : identity(nested, ids[j] ?? 0n, () => new Row(nested, j)));
-    const value = single ? (rows[0] ?? null) : Object.freeze(rows);
-    Object.defineProperty(this, key, { value, enumerable: false });
+    for (let j = from; j < to; j += 1) push(rows, ids === undefined ? new Row(nested, j) : identity(nested, ids[j] ?? 0n, () => new Row(nested, j)));
+    const value = single ? (rows[0] ?? null) : freeze(rows);
+    put(known, name, value);
     return value;
   };
 }
@@ -192,36 +300,56 @@ function relation(name: string, shape: Shape, single: boolean, shared: boolean, 
  * would pass on and a compute would turn into a wrong value. The runtime loads only what `uses` declares.
  */
 export function rowClass(shape: Shape, absent: readonly string[] = NONE): RowClass {
-  let byAbsent = classes.get(shape);
+  let byAbsent = weakGet(classes, shape);
   if (byAbsent === undefined) {
-    byAbsent = new WeakMap();
-    classes.set(shape, byAbsent);
+    byAbsent = new WeakMapOf();
+    weakSet(classes, shape, byAbsent);
   }
-  const found = byAbsent.get(absent);
+  const found = weakGet(byAbsent, absent);
   if (found !== undefined) return found;
-  const Row = function (this: { f: Frame; i: number }, frame: Frame, i: number) {
-    this.f = frame;
-    this.i = i;
-  } as unknown as RowClass;
+  const Row: RowClass = class extends RecordBase {
+    // Written out: a default derived constructor may spread its arguments through the array iterator.
+    constructor(frame: Frame, i: number) {
+      super(frame, i);
+      // Frozen: module code cannot add a property to a record (its state is in private fields).
+      freeze(this);
+    }
+  };
   const proto = Row.prototype as object;
-  Object.defineProperty(proto, "id", { get: idGetter });
-  for (const [name, col] of Object.entries(shape)) Object.defineProperty(proto, name, { get: getter(name, col) });
-  for (const name of absent) {
-    if (Object.hasOwn(shape, name)) continue;
-    Object.defineProperty(proto, name, {
+  defineProperty(proto, "id", { __proto__: null, get: idGetter });
+  const fields = entries(shape);
+  for (let i = 0; i < fields.length; i += 1) {
+    // By index, never destructured: `[name, col] = ...` would call the realm's array iterator, which module
+    // code could replace to rename a field of a shape cached for every later formula.
+    const field = fields[i];
+    const name = field?.[0] ?? "";
+    const col: Col = field?.[1] ?? { k: "string" };
+    defineProperty(proto, name, { __proto__: null, get: getter(name, col) });
+  }
+  for (let i = 0; i < absent.length; i += 1) {
+    const name = absent[i] ?? "";
+    if (hasOwn(shape, name)) continue;
+    defineProperty(proto, name, {
+      __proto__: null,
       get() {
         throw fail(CODE_READ, `${name} is read but not declared in uses`);
       },
     });
   }
-  byAbsent.set(absent, Row);
+  freeze(proto);
+  weakSet(byAbsent, absent, Row);
   return Row;
 }
 
 function idGetter(this: Base): bigint {
-  const ids = this.f.cols["id"] as BigInt64Array | undefined;
+  return recordId(this);
+}
+
+/** The id of `record`, from its frame (never from a property module code could shadow). */
+function recordId(record: Base): bigint {
+  const ids = frameOf(record).cols["id"] as BigInt64Array | undefined;
   if (ids === undefined) throw fail(CODE_READ, "this record has no id yet (it is being created)");
-  return ids[this.i] ?? 0n;
+  return ids[rowOf(record)] ?? 0n;
 }
 
 /** The context of defaults, checks and actions; computes get none (decisions 2.1). */
@@ -234,75 +362,82 @@ function callCtx(params: Params): Record<string, unknown> {
 /** Values a compute or default returns, as the column of `col`'s kind. */
 function columnOf(name: string, col: Col, values: readonly unknown[]): ColumnsResult {
   const n = values.length;
-  const bits = new Uint8Array((n + 7) >> 3);
+  const bits = new Uint8ArrayOf((n + 7) >> 3);
   let nulls = false;
   const mark = (i: number): void => {
     bits[i >> 3] = (bits[i >> 3] ?? 0) | (1 << (i & 7));
   };
   const typed = <T extends BigInt64Array | Int32Array | Float64Array | Uint8Array>(out: T, put: (v: unknown, i: number) => void): ColumnsResult => {
-    values.forEach((v, i) => {
+    for (let i = 0; i < n; i += 1) {
+      const v = values[i];
       if (v === null || v === undefined) nulls = true;
       else {
         put(v, i);
         mark(i);
       }
-    });
+    }
     return nulls ? { cols: { [name]: out }, valid: { [name]: bits } } : { cols: { [name]: out } };
   };
   switch (col.k) {
     case "int":
     case "ref": {
-      const out = new BigInt64Array(n);
+      const out = new BigInt64ArrayOf(n);
       return typed(out, (v, i) => {
         out[i] = idOf(v, name);
       });
     }
     case "bool": {
-      const out = new Uint8Array(n);
+      const out = new Uint8ArrayOf(n);
       return typed(out, (v, i) => {
-        if (typeof v !== "boolean") throw new TypeError(`${name}: expected true or false, got ${typeof v}`);
+        if (typeof v !== "boolean") throw new TypeErrorOf(`${name}: expected true or false, got ${typeof v}`);
         out[i] = v ? 1 : 0;
       });
     }
     case "date": {
-      const out = new Int32Array(n);
+      const out = new Int32ArrayOf(n);
       return typed(out, (v, i) => {
-        if (typeof v !== "number" || !Number.isInteger(v)) throw new TypeError(`${name}: expected days since 1970-01-01, got ${String(v)}`);
+        if (typeof v !== "number" || !isInteger(v)) throw new TypeErrorOf(`${name}: expected days since 1970-01-01, got ${StringOf(v)}`);
         out[i] = v;
       });
     }
     case "datetime": {
-      const out = new Float64Array(n);
+      const out = new Float64ArrayOf(n);
       return typed(out, (v, i) => {
-        if (typeof v !== "number") throw new TypeError(`${name}: expected epoch milliseconds, got ${typeof v}`);
+        if (typeof v !== "number") throw new TypeErrorOf(`${name}: expected epoch milliseconds, got ${typeof v}`);
         out[i] = v;
       });
     }
-    case "json":
-      return { cols: { [name]: values.map((v) => (v === null || v === undefined ? null : JSON.stringify(v))) } };
+    case "json": {
+      const out: (string | null)[] = new ArrayOf<string | null>(n);
+      for (let i = 0; i < n; i += 1) {
+        const v = values[i];
+        out[i] = v === null || v === undefined ? null : stringify(v);
+      }
+      return { cols: { [name]: out } };
+    }
     case "ref_many":
     case "children":
-      throw new TypeError(`${name}: a ${col.k} field cannot be computed`);
-    default:
-      return {
-        cols: {
-          [name]: values.map((v) => {
-            if (v === null || v === undefined) return null;
-            if (typeof v !== "string") throw new TypeError(`${name}: expected a string, got ${typeof v}`);
-            return v;
-          }),
-        },
-      };
+      throw new TypeErrorOf(`${name}: a ${col.k} field cannot be computed`);
+    default: {
+      const out: (string | null)[] = new ArrayOf<string | null>(n);
+      for (let i = 0; i < n; i += 1) {
+        const v = values[i];
+        if (v === null || v === undefined) out[i] = null;
+        else if (typeof v !== "string") throw new TypeErrorOf(`${name}: expected a string, got ${typeof v}`);
+        else out[i] = v;
+      }
+      return { cols: { [name]: out } };
+    }
   }
 }
 
 /** An id from a record, a bigint, a safe integer or its decimal text. */
 function idOf(v: unknown, name: string): bigint {
   if (typeof v === "bigint") return v;
-  if (typeof v === "number" && Number.isSafeInteger(v)) return BigInt(v);
-  if (typeof v === "string" && /^-?[0-9]+$/.test(v)) return BigInt(v);
+  if (typeof v === "number" && isSafeInteger(v)) return BigIntOf(v);
+  if (typeof v === "string" && exec(DIGITS, v) !== null) return BigIntOf(v);
   if (typeof v === "object" && v !== null && "id" in v) return idOf((v as { id: unknown }).id, name);
-  throw new TypeError(`${name}: expected a record or an id, got ${typeof v}`);
+  throw new TypeErrorOf(`${name}: expected a record or an id, got ${typeof v}`);
 }
 
 // ── Computes, defaults, formulas ──
@@ -310,15 +445,15 @@ function idOf(v: unknown, name: string): bigint {
 /** `computes.<field>.get` over the batch. */
 export function compute(get: (row: unknown) => unknown, name: string, out: Col, shape: Shape, batch: Batch, absent?: readonly string[]): ColumnsResult {
   const Row = rowClass(shape, absent);
-  const values: unknown[] = new Array<unknown>(batch.length);
+  const values: unknown[] = new ArrayOf<unknown>(batch.length);
   for (let i = 0; i < batch.length; i += 1) values[i] = get(new Row(batch, i));
   return columnOf(name, out, values);
 }
 
 /** `defaults.<field>.get`, once per new record. */
 export function defaults(get: (ctx: unknown) => unknown, name: string, out: Col, batch: Batch, params: Params): ColumnsResult {
-  const ctx = Object.freeze(callCtx(params));
-  const values: unknown[] = new Array<unknown>(batch.length);
+  const ctx = freeze(callCtx(params));
+  const values: unknown[] = new ArrayOf<unknown>(batch.length);
   for (let i = 0; i < batch.length; i += 1) values[i] = get(ctx);
   return columnOf(name, out, values);
 }
@@ -328,7 +463,7 @@ export function defaults(get: (ctx: unknown) => unknown, name: string, out: Col,
  * formula like the record class per shape), never for a batch without rows.
  */
 export function formula(ast: FormulaJson, name: string, out: Col, shape: Shape, batch: Batch, dec: Decimal): ColumnsResult {
-  const values: (string | null)[] = new Array<string | null>(batch.length);
+  const values: (string | null)[] = new ArrayOf<string | null>(batch.length);
   if (batch.length > 0) {
     const Row = rowClass(shape);
     const run = compiled(ast, dec);
@@ -346,7 +481,7 @@ function decimalOf(v: unknown): Operand {
   if (v === null || v === undefined) return null;
   if (typeof v === "string") return v;
   if (typeof v === "bigint") return { units: v, scale: 0 };
-  throw new TypeError(`a formula operand is ${typeof v}, not a number`);
+  throw new TypeErrorOf(`a formula operand is ${typeof v}, not a number`);
 }
 
 // ── Checks ──
@@ -354,14 +489,14 @@ function decimalOf(v: unknown): Operand {
 /** `checks.<name>.test` over the batch: `false` fails with `message`, a string fails with that text. */
 export function check(test: (row: unknown, ctx: unknown) => unknown, message: string, field: string | undefined, shape: Shape, batch: Batch, params: Params, absent?: readonly string[]): Violation[] {
   const Row = rowClass(shape, absent);
-  const ctx = Object.freeze(callCtx(params));
+  const ctx = freeze(callCtx(params));
   const out: Violation[] = [];
   for (let i = 0; i < batch.length; i += 1) {
     const result = test(new Row(batch, i), ctx);
     if (result === true) continue;
     const text = typeof result === "string" ? result : message;
-    if (result !== false && typeof result !== "string") throw new TypeError(`a check returned ${typeof result}: return true, false or a message`);
-    out.push(field === undefined ? { row: i, message: text } : { row: i, field, message: text });
+    if (result !== false && typeof result !== "string") throw new TypeErrorOf(`a check returned ${typeof result}: return true, false or a message`);
+    push(out, field === undefined ? { row: i, message: text } : { row: i, field, message: text });
   }
   return out;
 }
@@ -370,16 +505,20 @@ export function check(test: (row: unknown, ctx: unknown) => unknown, message: st
 export function checkBatch(run: (rows: readonly unknown[], ctx: unknown) => unknown, message: string, field: string | undefined, shape: Shape, batch: Batch, params: Params, absent?: readonly string[]): Violation[] {
   const Row = rowClass(shape, absent);
   const rows: Base[] = [];
-  for (let i = 0; i < batch.length; i += 1) rows.push(new Row(batch, i));
-  const failures = run(Object.freeze(rows), Object.freeze(callCtx(params)));
-  if (!Array.isArray(failures)) throw new TypeError("a batch check returns a list of failures");
-  return (failures as { row?: unknown; message?: unknown; field?: unknown }[]).map((f) => {
-    const row = typeof f.row === "number" ? f.row : rows.indexOf(f.row as Base);
-    if (!Number.isInteger(row) || row < 0 || row >= batch.length) throw new TypeError("a batch check failure names a row outside the batch");
+  for (let i = 0; i < batch.length; i += 1) push(rows, new Row(batch, i));
+  const failures = run(freeze(rows), freeze(callCtx(params)));
+  if (!isArray(failures)) throw new TypeErrorOf("a batch check returns a list of failures");
+  const list = failures as { row?: unknown; message?: unknown; field?: unknown }[];
+  const out: Violation[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const f = list[i] ?? {};
+    const row = typeof f.row === "number" ? f.row : positionOf(rows, f.row);
+    if (!isInteger(row) || row < 0 || row >= batch.length) throw new TypeErrorOf("a batch check failure names a row outside the batch");
     const text = typeof f.message === "string" ? f.message : message;
     const at = typeof f.field === "string" ? f.field : field;
-    return at === undefined ? { row, message: text } : { row, field: at, message: text };
-  });
+    push(out, at === undefined ? { row, message: text } : { row, field: at, message: text });
+  }
+  return out;
 }
 
 // ── Actions ──
@@ -390,62 +529,86 @@ interface CreatedHandle {
   readonly tmp: string;
 }
 
+/**
+ * A created record's handle and the run that created it (its recorder's `run` token, never the recorder:
+ * a handle module code keeps must not keep a past run's write set alive).
+ */
+interface CreatedEntry {
+  readonly run: object;
+  readonly handle: CreatedHandle;
+}
+
+/**
+ * Every object that stands for a record a run created, to its entry: the handle itself (`ctx.create`,
+ * `children.add`) and the row `children.add` puts in the list. Kept out of the objects' own keys, so a
+ * field named `model` or `tmp` reads as the field and a plain object with those keys is no handle; the
+ * run is kept with it because every run numbers its labels from `new1`, so a handle kept from one run
+ * would otherwise name another run's record.
+ */
+const createdOf = new WeakMapOf<object, CreatedEntry>();
+
 /** What one action call records. */
 class Recorder {
   readonly ops: WriteOp[] = [];
   readonly messages: string[] = [];
+  /** This run, as `createdOf` names it. */
+  readonly run: object = freeze({ __proto__: null });
   private labels = 0;
   /** Index of the update op of each batch record, by id. */
-  private readonly updates = new Map<string, number>();
-  private readonly creates = new Map<string, number>();
+  private readonly updates = new MapOf<string, number>();
 
   readonly model: string;
   /** The action's `writes`, when it declares them: the only fields of its records it may set. */
   private readonly writes: ReadonlySet<string> | undefined;
   /** The action's `sends`: the only mails `ctx.after.mail` may send. */
   private readonly sends: ReadonlySet<string> | undefined;
+  /** The glue's lists of `writes` and `sends` as given, for the error texts. */
+  private readonly writesList: readonly string[];
+  private readonly sendsList: readonly string[];
 
   constructor(model: string, writes?: readonly string[], sends?: readonly string[]) {
     this.model = model;
-    this.writes = writes === undefined ? undefined : new Set(writes);
-    this.sends = sends === undefined ? undefined : new Set(sends);
+    this.writes = writes === undefined ? undefined : setOf(writes);
+    this.sends = sends === undefined ? undefined : setOf(sends);
+    this.writesList = writes ?? NONE;
+    this.sendsList = sends ?? NONE;
   }
 
   /** Refuses a change to field `name` of the batch's records that the action's `writes` leaves out. */
   allow(name: string): void {
-    if (this.writes !== undefined && !this.writes.has(name)) {
-      throw fail(CODE_WRITE, `${name} is changed but not declared in the action's writes (${[...this.writes].join(", ") || "none"})`);
+    if (this.writes !== undefined && !setHas(this.writes, name)) {
+      throw fail(CODE_WRITE, `${name} is changed but not declared in the action's writes (${listText(this.writesList)})`);
     }
   }
 
   update(id: bigint, name: string, value: unknown): void {
     this.allow(name);
-    const key = id.toString();
-    let at = this.updates.get(key);
+    const key = StringOf(id);
+    let at = mapGet(this.updates, key);
     if (at === undefined) {
       at = this.ops.length;
-      this.ops.push({ op: "update", model: this.model, id: key, values: {} });
-      this.updates.set(key, at);
+      push(this.ops, { op: "update", model: this.model, id: key, values: {} });
+      mapSet(this.updates, key, at);
     }
-    (this.ops[at] as { values: Record<string, unknown> }).values[name] = value;
+    put((this.ops[at] as { values: Record<string, unknown> }).values, name, value);
   }
 
   create(model: string, values: Record<string, unknown>): CreatedHandle {
     this.labels += 1;
-    const tmp = `new${this.labels}`;
-    this.creates.set(tmp, this.ops.length);
-    this.ops.push({ op: "create", model, tmp, values });
-    return Object.freeze({ model, tmp });
+    const tmp = `new${StringOf(this.labels)}`;
+    push(this.ops, { op: "create", model, tmp, values });
+    const handle: CreatedHandle = freeze({ model, tmp });
+    weakSet(createdOf, handle, { run: this.run, handle });
+    return handle;
   }
 
   remove(model: string, target: { readonly id: bigint } | CreatedHandle): void {
-    if (isCreated(target)) {
-      const at = this.creates.get(target.tmp);
-      if (at === undefined) throw fail(CODE_WRITE, `the created record ${target.tmp} is not part of this run`);
-      this.ops.push({ op: "delete", model: target.model, id: { tmp: target.tmp } });
+    const handle = createdHandle(target, this);
+    if (handle !== undefined) {
+      push(this.ops, { op: "delete", model: handle.model, id: { tmp: handle.tmp } });
       return;
     }
-    this.ops.push({ op: "delete", model, id: target.id.toString() });
+    push(this.ops, { op: "delete", model, id: StringOf((target as { readonly id: bigint }).id) });
   }
 
   /** `ctx.after.mail(id, record, options)`: a `send_mail` op, checked as the server checks it (ZN-M108). */
@@ -454,39 +617,51 @@ class Recorder {
       throw fail(CODE_MAIL, `ctx.after.mail: ${why}`);
     };
     if (typeof id !== "string") return bad("give the mail id as a string, e.g. \"sales:quote_sent\"");
-    if (this.sends === undefined || !this.sends.has(id)) return bad(`${id} is not in the action's sends (${[...(this.sends ?? [])].join(", ") || "none"})`);
+    if (this.sends === undefined || !setHas(this.sends, id)) return bad(`${id} is not in the action's sends (${listText(this.sendsList)})`);
     let target: unknown;
-    if (typeof record === "bigint") target = encode(record, undefined, "record");
+    if (typeof record === "bigint") target = encode(record, undefined, "record", this);
     else if (typeof record === "object" && record !== null) {
-      if (Object.hasOwn(record, "tmp") && Object.hasOwn(record, "model")) {
-        const tmp = (record as CreatedHandle).tmp;
-        if (!this.creates.has(tmp)) return bad(`the created record ${tmp} is not part of this run`);
-        target = { tmp };
-      } else if ("id" in record && typeof (record as { id: unknown }).id === "bigint") target = encode((record as { id: bigint }).id, undefined, "record");
+      const entry = createdEntry(record);
+      if (entry !== undefined) {
+        if (entry.run !== this.run) return bad(`the created record ${entry.handle.tmp} is not part of this run`);
+        target = { tmp: entry.handle.tmp };
+      } else if ("id" in record && typeof (record as { id: unknown }).id === "bigint") target = encode((record as { id: bigint }).id, undefined, "record", this);
     }
     if (target === undefined) return bad("the record is a record of the batch, one this run created, or an id (bigint)");
     const op: { op: "send_mail"; mail: string; record: unknown; to?: string[]; cc?: string[]; bcc?: string[]; key?: string; at?: number } = { op: "send_mail", mail: id, record: target };
     if (options !== undefined) {
-      if (typeof options !== "object" || options === null || Array.isArray(options)) return bad("options is an object: { to?, cc?, bcc?, key?, at? }");
+      if (typeof options !== "object" || options === null || isArray(options)) return bad("options is an object: { to?, cc?, bcc?, key?, at? }");
       let extra = 0;
-      for (const [key, value] of Object.entries(options)) {
+      const given = entries(options);
+      for (let i = 0; i < given.length; i += 1) {
+        // By index, never destructured or iterated (`rowClass`).
+        const pair = given[i];
+        const key = pair?.[0] ?? "";
+        const value = pair?.[1];
         if (key === "to" || key === "cc" || key === "bcc") {
-          if (!Array.isArray(value) || !value.every((a) => typeof a === "string" && isAddress(a))) return bad(`${key} is a list of mail addresses`);
-          extra += value.length;
-          op[key] = [...(value as string[])];
+          if (!isArray(value)) return bad(`${key} is a list of mail addresses`);
+          const list: string[] = [];
+          for (let j = 0; j < value.length; j += 1) {
+            const a: unknown = value[j];
+            if (typeof a !== "string" || !isAddress(a)) return bad(`${key} is a list of mail addresses`);
+            push(list, a);
+          }
+          extra += list.length;
+          // Defined, never assigned: a setter module code put on Object.prototype would take the list.
+          put(op as Record<string, unknown>, key, list);
         } else if (key === "key") {
           if (typeof value !== "string" || !isMailKey(value)) return bad(`key must be 1 to ${MAX_MAIL_KEY} visible characters, with no space or control character`);
-          op.key = value;
+          put(op as Record<string, unknown>, "key", value);
         } else if (key === "at") {
-          if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return bad("at is epoch milliseconds, a non-negative safe integer");
-          op.at = value;
+          if (typeof value !== "number" || !isSafeInteger(value) || value < 0) return bad("at is epoch milliseconds, a non-negative safe integer");
+          put(op as Record<string, unknown>, "at", value);
         } else {
-          return bad(`unknown option ${JSON.stringify(key)}: use to, cc, bcc, key or at`);
+          return bad(`unknown option ${stringify(key)}: use to, cc, bcc, key or at`);
         }
       }
       if (extra > MAX_MAIL_EXTRA) return bad(`${extra} extra addresses, over the ${MAX_MAIL_EXTRA} one send may add`);
     }
-    this.ops.push(op as WriteOp);
+    push(this.ops, op as WriteOp);
   }
 
   result(): WriteSet {
@@ -503,89 +678,113 @@ export const MAX_ADDRESS = 254;
 
 /** A `send_mail` key as zn-runtime accepts it: visible characters only (no control, format or white space character). */
 export function isMailKey(s: string): boolean {
-  return s !== "" && [...s].length <= MAX_MAIL_KEY && !/[\p{Cc}\p{Cf}\s]/u.test(s);
+  return s !== "" && codePoints(s) <= MAX_MAIL_KEY && exec(NOT_IN_KEY, s) === null;
 }
 
 /** A plausible mail address, as zn-runtime's `is_address` accepts it. */
 export function isAddress(s: string): boolean {
-  const at = s.indexOf("@");
+  const at = indexOf(s, "@");
   if (at < 0) return false;
-  const [local, domain] = [s.slice(0, at), s.slice(at + 1)];
-  // Every char but control, format, whitespace, a lone surrogate and the specials a header would need quoted.
-  const plain = (part: string): boolean => part !== "" && !/[\p{Cc}\p{Cf}\p{Cs}\s<>"@,;:()[\]\\]/u.test(part);
-  return utf8Length(s) <= MAX_ADDRESS && plain(local) && plain(domain) && domain.includes(".") && !domain.startsWith(".") && !domain.endsWith(".") && !domain.includes("..");
+  const local = slice(s, 0, at);
+  const domain = slice(s, at + 1);
+  const plain = (part: string): boolean => part !== "" && exec(NOT_IN_ADDRESS, part) === null;
+  return utf8Length(s) <= MAX_ADDRESS && plain(local) && plain(domain) && indexOf(domain, ".") >= 0 && domain[0] !== "." && domain[domain.length - 1] !== "." && indexOf(domain, "..") < 0;
 }
 
-/** UTF-8 length of `s` in bytes (the logic engine has no TextEncoder). */
+/** Not in a mail key: a control, format or white space character. */
+const NOT_IN_KEY = /[\p{Cc}\p{Cf}\s]/u;
+/** Not in either part of an address: a control, format or white space character, a lone surrogate, or a special a header would need quoted. */
+const NOT_IN_ADDRESS = /[\p{Cc}\p{Cf}\p{Cs}\s<>"@,;:()[\]\\]/u;
+
+/** UTF-8 length of `s` in bytes (the logic engine has no TextEncoder), read by index: a lone surrogate counts 3, as its code point. */
 function utf8Length(s: string): number {
   let n = 0;
-  for (const ch of s) {
-    const c = ch.codePointAt(0) ?? 0;
-    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = charCodeAt(s, i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && charCodeAt(s, i + 1) >= 0xdc00 && charCodeAt(s, i + 1) <= 0xdfff) {
+      n += 4;
+      i += 1;
+    } else {
+      n += c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+    }
   }
   return n;
 }
 
 /** A value as a write set holds it (decisions 2.1, the "In JSON" column). */
-function encode(v: unknown, col: Col | undefined, name: string): unknown {
+function encode(v: unknown, col: Col | undefined, name: string, rec: Recorder): unknown {
   if (v === undefined) throw fail(CODE_WRITE, `${name} was given undefined; write null to clear it`);
   if (v === null) return null;
-  if (typeof v === "bigint") return Number.isSafeInteger(Number(v)) ? Number(v) : v.toString();
+  if (typeof v === "bigint") return isSafeInteger(NumberOf(v)) ? NumberOf(v) : StringOf(v);
   if (col?.k === "json") return v;
   if (col?.k === "ref_many") {
-    if (!Array.isArray(v)) throw fail(CODE_WRITE, `${name} is a list of records`);
-    return (v as unknown[]).map((item) => encode(item, { k: "ref" }, name));
+    if (!isArray(v)) throw fail(CODE_WRITE, `${name} is a list of records`);
+    const list = v as unknown[];
+    const out: unknown[] = [];
+    for (let i = 0; i < list.length; i += 1) push(out, encode(list[i], REF, name, rec));
+    return out;
   }
   if (typeof v === "object") {
-    // Own properties: a handle of a model with fields named tmp or model has getters for them.
-    if (Object.hasOwn(v, "tmp") && Object.hasOwn(v, "model")) return { tmp: (v as CreatedHandle).tmp };
-    if ("id" in v) return encode((v as { id: unknown }).id, undefined, name);
+    const handle = createdHandle(v, rec);
+    if (handle !== undefined) return { tmp: handle.tmp };
+    if ("id" in v) return encode((v as { id: unknown }).id, undefined, name, rec);
     throw fail(CODE_WRITE, `${name} was given an object; give a value, a record or an id`);
   }
   return v;
 }
 
-function values(input: unknown, shape: Shape | undefined, what: string): Record<string, unknown> {
+function values(input: unknown, shape: Shape | undefined, what: string, rec: Recorder): Record<string, unknown> {
   if (typeof input !== "object" || input === null) throw fail(CODE_WRITE, `${what} takes an object of field values`);
   const out: Record<string, unknown> = {};
-  for (const [name, v] of Object.entries(input)) {
-    const col = shape?.[name];
-    if (shape !== undefined && (col === undefined || col.w !== true)) throw fail(CODE_WRITE, `${what}: ${name} is not a writable field`);
-    out[name] = encode(v, col, name);
+  const given = entries(input);
+  for (let i = 0; i < given.length; i += 1) {
+    const pair = given[i];
+    const name = pair?.[0] ?? "";
+    const col = shape !== undefined && hasOwn(shape, name) ? shape[name] : undefined;
+    if (shape !== undefined && (col === undefined || !writable(col))) throw fail(CODE_WRITE, `${what}: ${name} is not a writable field`);
+    // Defined, never assigned: a key named `__proto__` stays a key, and no setter on Object.prototype runs.
+    put(out, name, encode(pair?.[1], col, name, rec));
   }
   return out;
 }
 
-type DraftClass = new (frame: Frame, i: number, rec: Recorder) => Base;
-const drafts = new WeakMap<Shape, WeakMap<Shape, DraftClass>>();
+type DraftClass = new (frame: Frame, i: number, rec: Recorder) => DraftBase;
+const drafts = new WeakMapOf<Shape, WeakMap<Shape, DraftClass>>();
 
 /**
  * The record class of an action: getters over `reads` (the loaded paths), setters for every writable
  * field of `fields` (the model's own), recording into the run's write set.
  */
 function draftClass(reads: Shape, fields: Shape): DraftClass {
-  let byFields = drafts.get(reads);
+  let byFields = weakGet(drafts, reads);
   if (byFields === undefined) {
-    byFields = new WeakMap();
-    drafts.set(reads, byFields);
+    byFields = new WeakMapOf();
+    weakSet(drafts, reads, byFields);
   }
-  const found = byFields.get(fields);
+  const found = weakGet(byFields, fields);
   if (found !== undefined) return found;
-  const Draft = function (this: { f: Frame; i: number; r: Recorder; o: Record<string, unknown> }, frame: Frame, i: number, rec: Recorder) {
-    this.f = frame;
-    this.i = i;
-    this.r = rec;
-    this.o = {};
-  } as unknown as DraftClass;
+  const Draft: DraftClass = class extends DraftBase {
+    // Written out, as in `rowClass`.
+    constructor(frame: Frame, i: number, rec: Recorder) {
+      super(frame, i, rec);
+      freeze(this);
+    }
+  };
   const proto = Draft.prototype as object;
-  Object.defineProperty(proto, "id", { get: idGetter });
-  for (const [name, col] of Object.entries(fields)) {
-    const loaded = reads[name];
+  defineProperty(proto, "id", { __proto__: null, get: idGetter });
+  // Shapes are walked by index, never iterated (`rowClass`).
+  const own = entries(fields);
+  for (let at = 0; at < own.length; at += 1) {
+    const field = own[at];
+    const name = field?.[0] ?? "";
+    const col: Col = field?.[1] ?? { k: "string" };
+    const loaded = hasOwn(reads, name) ? reads[name] : undefined;
     const base = loaded === undefined ? undefined : getter(name, loaded);
     if (col.k === "children" || col.k === "ref_many") {
-      Object.defineProperty(proto, name, {
-        get(this: Base & { r: Recorder; o: Record<string, unknown> }) {
-          const rows = base === undefined ? [] : (base.call(this) as readonly unknown[]);
+      defineProperty(proto, name, {
+        __proto__: null,
+        get(this: DraftBase) {
+          const rows = base === undefined ? [] : (reflectApply(base, this, []) as readonly unknown[]);
           const list = col.k === "children" ? childList(this, name, col, rows) : refList(this, name, col, rows, base !== undefined);
           return base === undefined ? unloaded(list, name) : list;
         },
@@ -595,33 +794,44 @@ function draftClass(reads: Shape, fields: Shape): DraftClass {
       });
       continue;
     }
-    Object.defineProperty(proto, name, {
-      get(this: Base & { o: Record<string, unknown> }) {
-        if (Object.hasOwn(this.o, name)) return this.o[name];
+    defineProperty(proto, name, {
+      __proto__: null,
+      get(this: DraftBase) {
+        const own = writtenOf(this);
+        if (hasOwn(own, name)) return own[name];
         if (base === undefined) throw fail(CODE_READ, `${name} is read but not declared in uses`);
-        return base.call(this);
+        return reflectApply(base, this, []);
       },
-      set(this: Base & { r: Recorder; o: Record<string, unknown> } & { readonly id: bigint }, value: unknown) {
-        if (col.w !== true) throw fail(CODE_WRITE, `${name} is computed`);
-        const json = encode(value, col, name);
-        this.o[name] = value;
-        this.r.update(this.id, name, json);
+      set(this: DraftBase, value: unknown) {
+        if (!writable(col)) throw fail(CODE_WRITE, `${name} is computed`);
+        const rec = recorderOf(this);
+        const json = encode(value, col, name, rec);
+        put(writtenOf(this), name, value);
+        rec.update(recordId(this), name, json);
       },
     });
   }
-  for (const [name, col] of Object.entries(reads)) {
-    if (!Object.hasOwn(fields, name)) Object.defineProperty(proto, name, { get: getter(name, col) });
+  const loads = entries(reads);
+  for (let at = 0; at < loads.length; at += 1) {
+    const field = loads[at];
+    const name = field?.[0] ?? "";
+    if (!hasOwn(fields, name)) defineProperty(proto, name, { __proto__: null, get: getter(name, field?.[1] ?? { k: "string" }) });
   }
-  Object.defineProperty(proto, "set", {
+  defineProperty(proto, "set", {
+    __proto__: null,
     value(this: Record<string, unknown>, input: unknown) {
       if (typeof input !== "object" || input === null) throw fail(CODE_WRITE, "set() takes an object of field values");
-      for (const [name, v] of Object.entries(input)) {
-        if (!Object.hasOwn(fields, name)) throw fail(CODE_WRITE, `set(): ${name} is not a field of the model`);
-        this[name] = v;
+      const given = entries(input);
+      for (let i = 0; i < given.length; i += 1) {
+        const pair = given[i];
+        const name = pair?.[0] ?? "";
+        if (!hasOwn(fields, name)) throw fail(CODE_WRITE, `set(): ${name} is not a field of the model`);
+        this[name] = pair?.[1];
       }
     },
   });
-  byFields.set(fields, Draft);
+  freeze(proto);
+  weakSet(byFields, fields, Draft);
   return Draft;
 }
 
@@ -633,89 +843,116 @@ interface ChildChanges {
 
 /**
  * A draft's `children` list: the loaded rows less those `remove` took, then those `add` gave (each the
- * created handle with the values it was given). Each read is a fresh frozen list.
+ * values it was given, standing for the created record through `createdOf`; `add` returns the handle).
+ * Each read is a fresh frozen list.
  */
-function childList(parent: Base & { r: Recorder; o: Record<string, unknown>; readonly id?: bigint }, name: string, col: Col, rows: readonly unknown[]): readonly unknown[] {
+function childList(parent: DraftBase, name: string, col: Col, rows: readonly unknown[]): readonly unknown[] {
   const key = `\u0000${name}`;
-  const changes = (parent.o[key] as ChildChanges | undefined) ?? { added: [], removed: new Set<bigint>() };
-  parent.o[key] = changes;
-  const list = [...rows.filter((r) => !changes.removed.has((r as { readonly id: bigint }).id)), ...changes.added];
-  const target = col.t ?? "";
-  const inverse = col.inv ?? "";
-  Object.defineProperty(list, "add", {
+  const own = writtenOf(parent);
+  const rec = recorderOf(parent);
+  const changes = (hasOwn(own, key) ? (own[key] as ChildChanges) : undefined) ?? { added: [], removed: new SetOf<bigint>() };
+  put(own, key, changes);
+  const list: unknown[] = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (!setHas(changes.removed, (row as { readonly id: bigint }).id)) push(list, row);
+  }
+  for (let i = 0; i < changes.added.length; i += 1) push(list, changes.added[i]);
+  const target = hasOwn(col, "t") ? (col.t ?? "") : "";
+  const inverse = hasOwn(col, "inv") ? (col.inv ?? "") : "";
+  defineProperty(list, "add", {
+    __proto__: null,
     value(input: unknown) {
-      const own = values(input, undefined, `${name}.add()`);
-      if (Object.hasOwn(own, inverse)) throw fail(CODE_WRITE, `${name}.add(): ${inverse} is set by the parent`);
-      parent.r.allow(name);
-      const created = parent.r.create(target, { ...own, [inverse]: encode((parent as { readonly id: bigint }).id, undefined, inverse) });
-      const row = Object.freeze({ ...(input as object), ...created });
-      changes.added.push(row);
-      return row;
+      const given = values(input, undefined, `${name}.add()`, rec);
+      if (hasOwn(given, inverse)) throw fail(CODE_WRITE, `${name}.add(): ${inverse} is set by the parent`);
+      rec.allow(name);
+      put(given, inverse, encode(recordId(parent), undefined, inverse, rec));
+      const created = rec.create(target, given);
+      const row = freeze({ ...(input as object) });
+      weakSet(createdOf, row, { run: rec.run, handle: created });
+      push(changes.added, row);
+      return created;
     },
   });
-  Object.defineProperty(list, "remove", {
+  defineProperty(list, "remove", {
+    __proto__: null,
     value(row: { readonly id: bigint } | CreatedHandle) {
-      parent.r.allow(name);
-      parent.r.remove(target, row);
-      if (isCreated(row)) {
-        const at = changes.added.findIndex((r) => (r as CreatedHandle).tmp === row.tmp);
-        if (at >= 0) changes.added.splice(at, 1);
+      rec.allow(name);
+      rec.remove(target, row);
+      const handle = createdHandle(row, rec);
+      if (handle !== undefined) {
+        let at = -1;
+        for (let i = 0; i < changes.added.length && at < 0; i += 1) if (createdEntry(changes.added[i])?.handle === handle) at = i;
+        if (at >= 0) splice(changes.added, at, 1);
       } else {
-        changes.removed.add(row.id);
+        setAdd(changes.removed, (row as { readonly id: bigint }).id);
       }
     },
   });
-  return Object.freeze(list);
+  return freeze(list);
 }
 
-function refList(parent: Base & { r: Recorder; readonly id?: bigint }, name: string, col: Col, rows: readonly unknown[], loaded: boolean): readonly unknown[] {
-  const list = [...rows];
-  const owner = parent as Base & { r: Recorder; o: Record<string, unknown>; readonly id: bigint };
+function refList(parent: DraftBase, name: string, col: Col, rows: readonly unknown[], loaded: boolean): readonly unknown[] {
+  const list = copyOf(rows);
+  const own = writtenOf(parent);
   const current = (): unknown[] => {
-    if (Object.hasOwn(owner.o, name)) return owner.o[name] as unknown[];
+    if (hasOwn(own, name)) return own[name] as unknown[];
     if (!loaded) throw fail(CODE_READ, `${name} is changed by add/remove but not declared in uses`);
-    return [...rows];
+    return copyOf(rows);
   };
   const write = (next: unknown[]): void => {
-    owner.o[name] = next;
-    owner.r.update(owner.id, name, encode(next, col, name));
+    put(own, name, next);
+    const rec = recorderOf(parent);
+    rec.update(recordId(parent), name, encode(next, col, name, rec));
   };
-  const key = (v: unknown): string => idOf(v, name).toString();
-  Object.defineProperty(list, "add", {
+  const key = (v: unknown): string => StringOf(idOf(v, name));
+  defineProperty(list, "add", {
+    __proto__: null,
     value(row: unknown) {
       const now = current();
-      if (!now.some((r) => key(r) === key(row))) write([...now, row]);
+      const wanted = key(row);
+      for (let i = 0; i < now.length; i += 1) if (key(now[i]) === wanted) return;
+      const next = copyOf(now);
+      push(next, row);
+      write(next);
     },
   });
-  Object.defineProperty(list, "remove", {
+  defineProperty(list, "remove", {
+    __proto__: null,
     value(row: unknown) {
-      write(current().filter((r) => key(r) !== key(row)));
+      const now = current();
+      const gone = key(row);
+      const next: unknown[] = [];
+      for (let i = 0; i < now.length; i += 1) if (key(now[i]) !== gone) push(next, now[i]);
+      write(next);
     },
   });
-  Object.defineProperty(list, "set", {
+  defineProperty(list, "set", {
+    __proto__: null,
     value(rows2: readonly unknown[]) {
-      write([...rows2]);
+      if (!isArray(rows2)) throw fail(CODE_WRITE, `${name} is a list of records`);
+      write(copyOf(rows2));
     },
   });
-  return Object.freeze(list);
+  return freeze(list);
 }
 
 function actionCtx(params: Params, rec: Recorder): Record<string, unknown> {
-  return Object.freeze({
+  return freeze({
     ...callCtx(params),
     args: params.args ?? {},
     create(model: unknown, input: unknown) {
       if (typeof model !== "string") throw fail(CODE_WRITE, "ctx.create(model, values) takes a model id");
-      return rec.create(model, values(input, undefined, `ctx.create(${model})`));
+      return rec.create(model, values(input, undefined, `ctx.create(${model})`, rec));
     },
     delete(row: { readonly id: bigint } | CreatedHandle) {
       rec.remove(rec.model, row);
     },
     message(text: unknown) {
       if (typeof text !== "string") throw fail(CODE_WRITE, "ctx.message takes text");
-      rec.messages.push(text);
+      push(rec.messages, text);
     },
-    after: Object.freeze({
+    after: freeze({
       mail(id: unknown, record: unknown, options?: unknown) {
         rec.sendMail(id, record, options);
       },
@@ -743,8 +980,8 @@ export function action(
   const ctx = actionCtx(params, rec);
   if (batchForm) {
     const rows: Base[] = [];
-    for (let i = 0; i < batch.length; i += 1) rows.push(new Draft(batch, i, rec));
-    run(Object.freeze(rows), ctx);
+    for (let i = 0; i < batch.length; i += 1) push(rows, new Draft(batch, i, rec));
+    run(freeze(rows), ctx);
   } else {
     for (let i = 0; i < batch.length; i += 1) run(new Draft(batch, i, rec), ctx);
   }
@@ -755,14 +992,14 @@ export function action(
 export function suggest(get: (row: unknown) => unknown, shape: Shape, batch: Batch, absent?: readonly string[]): unknown[] {
   const Row = rowClass(shape, absent);
   const out: unknown[] = [];
-  for (let i = 0; i < batch.length; i += 1) out.push(get(new Row(batch, i)));
+  for (let i = 0; i < batch.length; i += 1) push(out, get(new Row(batch, i)));
   return out;
 }
 
 // ── Handles (ZN-M052 one hop away) ──
 
 type HandleClass = new (id: bigint) => { readonly id: bigint };
-const handleClasses = new WeakMap<readonly string[], HandleClass>();
+const handleClasses = new WeakMapOf<readonly string[], HandleClass>();
 
 /**
  * The class of a related record loaded by id only (`uses: (o) => [o.customer]`): an own `id`, and a
@@ -770,22 +1007,26 @@ const handleClasses = new WeakMap<readonly string[], HandleClass>();
  * instead of giving `undefined`.
  */
 function handleClass(absent: readonly string[]): HandleClass {
-  const found = handleClasses.get(absent);
+  const found = weakGet(handleClasses, absent);
   if (found !== undefined) return found;
-  const Handle = function (this: { id: bigint }, id: bigint) {
-    this.id = id;
-    Object.freeze(this);
+  const Handle = function (this: object, id: bigint) {
+    // Defined, never assigned: a setter on Object.prototype named `id` would take it.
+    defineProperty(this, "id", { __proto__: null, value: id, enumerable: true });
+    freeze(this);
   } as unknown as HandleClass;
   const proto = Handle.prototype as object;
-  for (const name of absent) {
+  for (let i = 0; i < absent.length; i += 1) {
+    const name = absent[i] ?? "";
     if (name === "id") continue;
-    Object.defineProperty(proto, name, {
+    defineProperty(proto, name, {
+      __proto__: null,
       get() {
         throw fail(CODE_READ, `${name} is read but not declared in uses (only the id of this related record is)`);
       },
     });
   }
-  handleClasses.set(absent, Handle);
+  freeze(proto);
+  weakSet(handleClasses, absent, Handle);
   return Handle;
 }
 
@@ -796,34 +1037,45 @@ function handleClass(absent: readonly string[]): HandleClass {
  * so they throw unless `set` ran first (`refList`).
  */
 function unloaded(list: readonly unknown[], name: string): readonly unknown[] {
-  return new Proxy(list, {
-    get(target, key) {
-      if (key === "add" || key === "remove" || key === "set") return Reflect.get(target, key) as unknown;
+  // A handler without a prototype: every trap it leaves out would be read from Object.prototype.
+  const handler = {
+    __proto__: null,
+    get(target: readonly unknown[], key: PropertyKey): unknown {
+      if (key === "add" || key === "remove" || key === "set") return reflectGet(target, key) as unknown;
       throw fail(CODE_READ, `${name} is read but not declared in uses`);
     },
-  });
+  } as ProxyHandler<readonly unknown[]>;
+  return new ProxyOf(list, handler);
+}
+
+/** The entry of the created record `v` stands for (`createdOf`), if it stands for one. */
+function createdEntry(v: unknown): CreatedEntry | undefined {
+  return typeof v === "object" && v !== null ? weakGet(createdOf, v) : undefined;
 }
 
 /**
- * Whether `v` is a record this run created: an own `tmp` (a handle of a model with a field named `tmp`
- * has a getter for it on its prototype, which `in` would also see).
+ * The handle of the record run `rec` created that `v` stands for, if it stands for one; a record another
+ * run created is refused, never matched by its label.
  */
-function isCreated(v: { readonly id: bigint } | CreatedHandle): v is CreatedHandle {
-  return Object.hasOwn(v, "tmp");
+function createdHandle(v: unknown, rec: Recorder): CreatedHandle | undefined {
+  const entry = createdEntry(v);
+  if (entry === undefined) return undefined;
+  if (entry.run !== rec.run) throw fail(CODE_WRITE, `the created record ${entry.handle.tmp} is not part of this run`);
+  return entry.handle;
 }
 
 // ── Formulas compiled once ──
 
 function compiled(ast: FormulaJson, dec: Decimal): (row: Record<string, unknown>) => string | null {
-  let byDec = formulas.get(ast);
+  let byDec = weakGet(formulas, ast);
   if (byDec === undefined) {
-    byDec = new WeakMap();
-    formulas.set(ast, byDec);
+    byDec = new WeakMapOf();
+    weakSet(formulas, ast, byDec);
   }
-  let run = byDec.get(dec);
+  let run = weakGet(byDec, dec);
   if (run === undefined) {
     run = compileFormula(ast, dec);
-    byDec.set(dec, run);
+    weakSet(byDec, dec, run);
   }
   return run;
 }
@@ -834,7 +1086,7 @@ function compiled(ast: FormulaJson, dec: Decimal): (row: Record<string, unknown>
  * alone is its text as read; null when an operand has none or a division is by zero.
  */
 export function compileFormula(ast: FormulaJson, dec: Decimal): (row: Record<string, unknown>) => string | null {
-  if ("value" in ast) {
+  if (holds(ast, "value")) {
     const text = ast.value;
     return () => text;
   }
@@ -855,34 +1107,35 @@ function parsed(v: string | Parsed, dec: Decimal): Parsed {
 
 function walk(row: Record<string, unknown>, steps: readonly string[]): unknown {
   let at: unknown = row;
-  for (const step of steps) {
+  for (let i = 0; i < steps.length; i += 1) {
     if (at === null || at === undefined) return null;
-    at = (at as Record<string, unknown>)[step];
+    at = (at as Record<string, unknown>)[steps[i] ?? ""];
   }
   return at;
 }
 
 function compileNode(ast: FormulaJson, dec: Decimal): Node {
-  if ("field" in ast) {
-    const steps = ast.field.split(".");
+  if (holds(ast, "field")) {
+    const steps = pathSteps(ast.field);
     return (row) => decimalOf(walk(row, steps));
   }
-  if ("value" in ast) {
+  if (holds(ast, "value")) {
     // A malformed literal stays text and throws only where an operation takes it.
     const value: Operand = dec.isDecimal(ast.value) ? parsed(ast.value, dec) : ast.value;
     return () => value;
   }
   if (ast.op === "sum") {
-    const steps = ast.path.split(".");
+    const steps = pathSteps(ast.path);
     const path = ast.path;
     const term = compileNode(ast.of, dec);
     return (row) => {
       const items = walk(row, steps);
-      if (!Array.isArray(items)) throw new TypeError(`${path} is not a list of records`);
+      if (!isArray(items)) throw new TypeErrorOf(`${path} is not a list of records`);
       const present: Parsed[] = [];
-      for (const item of items as Record<string, unknown>[]) {
-        const v = term(item);
-        if (v !== null) present.push(parsed(v, dec));
+      const list = items as Record<string, unknown>[];
+      for (let i = 0; i < list.length; i += 1) {
+        const v = term(list[i] ?? {});
+        if (v !== null) push(present, parsed(v, dec));
       }
       return dec.sumParsed(present);
     };
@@ -890,7 +1143,7 @@ function compileNode(ast: FormulaJson, dec: Decimal): Node {
   if (ast.op === "round") {
     const x = compileNode(ast.args[0], dec);
     const { scale } = ast;
-    const mode = ast.mode ?? "half_up";
+    const mode = modeOf(ast);
     return (row) => {
       const a = x(row);
       return a === null ? null : dec.roundParsed(parsed(a, dec), scale, mode);
@@ -912,7 +1165,7 @@ function compileNode(ast: FormulaJson, dec: Decimal): Node {
         return a === null || b === null ? null : dec.subParsed(parsed(a, dec), parsed(b, dec));
       };
     case "mul": {
-      if (!("scale" in ast)) {
+      if (!holds(ast, "scale")) {
         return (row) => {
           const a = x(row);
           const b = y(row);
@@ -923,7 +1176,7 @@ function compileNode(ast: FormulaJson, dec: Decimal): Node {
         };
       }
       const { scale } = ast;
-      const mode = ast.mode ?? "half_up";
+      const mode = modeOf(ast);
       return (row) => {
         const a = x(row);
         const b = y(row);
@@ -932,15 +1185,115 @@ function compileNode(ast: FormulaJson, dec: Decimal): Node {
     }
     default: {
       const { scale } = ast;
-      const mode = ast.mode ?? "half_up";
+      const mode = modeOf(ast);
       return (row) => {
         const a = x(row);
         const b = y(row);
         if (a === null || b === null) return null;
         // A literal that is not text (a number 0, say) tests as its text, as the text evaluator did.
-        if (typeof b === "object" ? b.units === 0n : ZERO.test(b)) return null;
+        if (typeof b === "object" ? b.units === 0n : exec(ZERO, b) !== null) return null;
         return dec.divParsed(parsed(a, dec), parsed(b, dec), scale, mode);
       };
     }
   }
+}
+
+// ── The glue's data, frozen ──
+
+/**
+ * `data` frozen all the way down and returned: the glue's `__znS` (JSON: plain objects, arrays and
+ * primitives), so neither a shape nor a formula's syntax tree changes after a record class or a compiled
+ * formula was made from it (both are kept per object, `rowClass`, `compiled`).
+ */
+export function frozen<T>(data: T): T {
+  if (typeof data === "object" && data !== null) {
+    const names = keys(data);
+    for (let i = 0; i < names.length; i += 1) frozen((data as Record<string, unknown>)[names[i] ?? ""]);
+    freeze(data);
+  }
+  return data;
+}
+
+/**
+ * The glue's `__znS` from the JSON text the glue holds: parsed with the `JSON.parse` captured at load and
+ * frozen all the way down (`frozen`). JSON, not an object literal in the bundle, so a key named
+ * `__proto__` stays a key and never sets a prototype.
+ */
+export function frozenJson(text: string): unknown {
+  return frozen(parseJson(text) as unknown);
+}
+
+/** The steps of a dotted path (`lines.amount`), split with the captured string methods only. */
+function pathSteps(path: string): string[] {
+  const steps: string[] = [];
+  let from = 0;
+  for (let dot = indexOf(path, "."); dot >= 0; dot = indexOf(path, ".", from)) {
+    push(steps, slice(path, from, dot));
+    from = dot + 1;
+  }
+  push(steps, slice(path, from));
+  return steps;
+}
+
+/** A formula node's rounding mode, read from the node itself (never from a patched Object.prototype). */
+function modeOf(ast: FormulaJson): Rounding {
+  return hasOwn(ast, "mode") && "mode" in ast ? (ast.mode ?? "half_up") : "half_up";
+}
+
+/** Whether the formula node `ast` has `key` of its own (`in` would also read a patched Object.prototype). */
+function holds<K extends "field" | "value" | "scale">(ast: FormulaJson, key: K): ast is Extract<FormulaJson, { readonly [P in K]: unknown }> {
+  return hasOwn(ast, key);
+}
+
+/** The names of a list of the glue's data as a set, walked by index (`new Set(list)` calls the array iterator). */
+function setOf(list: readonly string[]): Set<string> {
+  const set = new SetOf<string>();
+  for (let i = 0; i < list.length; i += 1) setAdd(set, list[i] ?? "");
+  return set;
+}
+
+// ── Lists without the realm's methods ──
+
+/** The kind `encode` gives each item of a `ref_many` value. */
+const REF: Col = freeze({ k: "ref" });
+
+/** A copy of `list`, read by index (`[...list]` calls the array iterator). */
+function copyOf<T>(list: readonly T[]): T[] {
+  const out: T[] = [];
+  for (let i = 0; i < list.length; i += 1) push(out, list[i] as T);
+  return out;
+}
+
+/** The position of `item` in `list`, or -1, compared with `===` (`list.indexOf` could be replaced). */
+function positionOf(list: readonly unknown[], item: unknown): number {
+  for (let i = 0; i < list.length; i += 1) if (list[i] === item) return i;
+  return -1;
+}
+
+/** `list` as `a, b, c` for an error text, or `none` (`list.join` could be replaced). */
+function listText(list: readonly string[]): string {
+  let text = "";
+  for (let i = 0; i < list.length; i += 1) text = i === 0 ? (list[i] ?? "") : `${text}, ${list[i] ?? ""}`;
+  return text === "" ? "none" : text;
+}
+
+/** `target[key] = value` as an own data property: never a setter on the prototype chain, never `__proto__`. */
+function put(target: Record<string, unknown>, key: string, value: unknown): void {
+  defineProperty(target, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+}
+
+/** The number of code points in `s`, read by index (`[...s]` calls the string iterator). */
+function codePoints(s: string): number {
+  let n = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = charCodeAt(s, i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && charCodeAt(s, i + 1) >= 0xdc00 && charCodeAt(s, i + 1) <= 0xdfff) i += 1;
+    n += 1;
+  }
+  return n;
+}
+
+/** Whether an action may write the field of `col`: its own `w` (a `w` on Object.prototype counts for nothing). */
+function writable(col: Col): boolean {
+  return hasOwn(col, "w") && col.w === true;
 }

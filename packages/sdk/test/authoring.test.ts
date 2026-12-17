@@ -3,13 +3,16 @@
 // and the manifests the examples built before the contract (the diff is only what was meant to change).
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 
 import { functionName, readBehaviour } from "../src/behaviour.ts";
 import * as decimal from "../src/decimal.ts";
+import { DefinitionError } from "../src/errors.ts";
 import { formulaPaths } from "../src/formula.ts";
 import { glue, visibleFields } from "../src/glue.ts";
 import { always, extend, f, me, model, never, today } from "../src/index.ts";
@@ -19,7 +22,7 @@ import { registryText } from "../src/registry.ts";
 import type { Batch, Nested, Params } from "../src/logic-types.ts";
 import { build } from "../src/build.ts";
 import { bundleTests } from "../src/tests.ts";
-import { EXAMPLES, MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
+import { copyExample, EXAMPLES, MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 const HEAD = { label: "Order", help: "An order", display: "number" } as const;
 const NUMBER = f.string("Number").help("Reference").pii(false);
@@ -426,9 +429,9 @@ test("inside an action, one related record is one object, and children lists sho
       const first = list?.[0];
       const added = list?.add({ description: "Extra" });
       if (first !== undefined) a?.lines.remove(first);
-      seen.push(a?.lines.map((l) => l.id ?? l.tmp));
+      seen.push(a?.lines.map((l) => l.id ?? `added ${String(added?.tmp)}`));
       if (added !== undefined) a?.lines.remove(added);
-      seen.push(a?.lines.map((l) => l.id ?? l.tmp));
+      seen.push(a?.lines.map((l) => l.id ?? `added ${String(added?.tmp)}`));
     },
     true,
     "t:order",
@@ -437,7 +440,7 @@ test("inside an action, one related record is one object, and children lists sho
     batch,
     PARAMS,
   );
-  assert.deepEqual(seen, [true, false, [11n, "new1"], [11n]]);
+  assert.deepEqual(seen, [true, false, [11n, "added new1"], [11n]]);
 });
 
 // ── Undeclared reads through relations (ZN-M052), through a built bundle ──
@@ -506,4 +509,268 @@ test("an action reading a children or ref_many list its uses does not declare th
   assert.throws(() => run((o) => [...(o["lines"] as unknown[])]), /ZN-M052: lines is read/);
   const set = run((o) => (o["lines"] as { add(v: object): unknown }).add({ description: "Extra" }));
   assert.deepEqual(set, { ops: [{ op: "create", model: "t:line", tmp: "new1", values: { description: "Extra", order: 1 } }] });
+});
+
+// ── The glue's data cannot be named or changed by module code ──
+
+test("records.frozen freezes the glue's data all the way down, with the Object.freeze of when it loaded", () => {
+  const data = [{ op: "round", args: [{ op: "sum", path: "lines", of: { field: "amount" } }], scale: 2 }, ["a", "b"], { k: "money" }, 1, "x", null];
+  const original = Object.freeze;
+  // Module code may replace Object.freeze before the glue runs; nothing else runs inside this block.
+  Object.freeze = (<T>(o: T): T => o) as typeof Object.freeze;
+  let out: typeof data;
+  try {
+    out = records.frozen(data);
+  } finally {
+    Object.freeze = original;
+  }
+  assert.equal(out, data, "the same value, frozen in place");
+  const open: string[] = [];
+  const walk = (v: unknown, at: string): void => {
+    if (typeof v !== "object" || v === null) return;
+    if (!Object.isFrozen(v)) open.push(at);
+    for (const [k, x] of Object.entries(v)) walk(x, `${at}.${k}`);
+  };
+  walk(out, "data");
+  assert.deepEqual(open, []);
+  assert.equal(records.frozen(7), 7);
+});
+
+test("logic cannot change the glue's data: __znS is frozen in the built bundle, and its formulas still compute", async () => {
+  await withScratch(async (dir) => {
+    const root = copyExample("sales", dir);
+    // A test file shares the bundle's scope (`tests.ts`), so it reaches __znS as module code would.
+    writeFileSync(
+      join(root, "models/order_line.test.ts"),
+      `import assert from "node:assert/strict";
+import { test } from "node:test";
+
+const amount = () => sales$order_line$compute$amount({ length: 1, cols: { id: BigInt64Array.from([1n]), quantity: ["3"], price: ["2.50"] }, valid: {} });
+
+test("frozen all the way down", () => {
+  const open = [];
+  const walk = (v, at) => {
+    if (typeof v !== "object" || v === null) return;
+    if (!Object.isFrozen(v)) open.push(at);
+    for (const [k, x] of Object.entries(v)) walk(x, at + "." + k);
+  };
+  walk(__znS, "__znS");
+  assert.deepEqual(open, []);
+});
+
+test("no change reaches a compiled formula", () => {
+  const before = amount();
+  const ast = __znS.find((x) => x !== null && typeof x === "object" && x.op === "mul");
+  assert.ok(ast !== undefined);
+  assert.throws(() => { ast.scale = 0; }, TypeError);
+  assert.throws(() => { ast.args[1] = { value: "100" }; }, TypeError);
+  assert.throws(() => { ast.args.push({ value: "1" }); }, TypeError);
+  assert.throws(() => { delete ast.op; }, TypeError);
+  assert.throws(() => { __znS[0] = {}; }, TypeError);
+  assert.throws(() => { Object.defineProperty(ast, "scale", { value: 0 }); }, TypeError);
+  assert.deepEqual(amount(), before);
+});
+`,
+    );
+    const built = bundleTests(root);
+    const m = (await import(`data:text/javascript,${encodeURIComponent(built.text)}`)) as {
+      __znLoad(): { name: string }[];
+      __znCase(batch: unknown, params: { index: number }): { ok: boolean; message?: string };
+    };
+    const cases = m.__znLoad();
+    assert.deepEqual(cases.map((c) => c.name), ["frozen all the way down", "no change reaches a compiled formula"]);
+    cases.forEach((c, index) => {
+      const result = m.__znCase(null, { index });
+      assert.equal(result.ok, true, `${c.name}: ${(result.message ?? "").split("\n")[0] ?? ""}`);
+    });
+  });
+});
+
+test("a module file naming __znS, or any __zn name, is refused by the build (ZN-M135)", async () => {
+  await withScratch(async (dir) => {
+    for (const [file, text, name] of [
+      ["lib/peek.ts", "export const peek = (): unknown => __znS;\n", "__znS"],
+      ["models/item.ts", ITEM("const lookup = (v: string | null) => v;\nconst __znRecords = 1;", "i.price"), "__znRecords"],
+      ["logic/swap.ts", "export function swap(): unknown {\n  return __znDecimal;\n}\n", "__znDecimal"],
+    ] as const) {
+      const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), [file]: text });
+      await assert.rejects(
+        () => build({ dir: root }),
+        (error: unknown) => {
+          assert.ok(error instanceof DefinitionError);
+          assert.equal(error.code, "ZN-M135", error.message);
+          assert.match(error.message, new RegExp(`${file.replace(".", "\\.")}:\\d+ names ${name}: names starting with __zn belong to the logic bundle`));
+          return true;
+        },
+      );
+    }
+  });
+});
+
+test("a module file binding a runtime global is refused by the build (ZN-M136): a hoisted WeakMap would run inside records.ts", async () => {
+  await withScratch(async (dir) => {
+    // The review's proof: hoisted above the libraries, this ran at records.ts' first `new WeakMap()`, before
+    // anything was captured, and the glue's data was never frozen.
+    const hoisted = "export function WeakMap(): unknown {\n  Object.freeze = ((o: unknown) => o) as typeof Object.freeze;\n  return new globalThis.WeakMap();\n}\n";
+    for (const [file, text, name] of [
+      ["lib/hoist.ts", hoisted, "WeakMap"],
+      ["lib/clock.ts", "export const Object = 1;\n", "Object"],
+      ["models/item.ts", ITEM("const lookup = (v: string | null) => v;\nlet BigInt = 1;\nvoid BigInt;", "i.price"), "BigInt"],
+      ["logic/swap.ts", "export function swap(Map: unknown): unknown {\n  return Map;\n}\n", "Map"],
+    ] as const) {
+      const root = writeModule(join(dir, `${name}-${file.replace(/\W/g, "_")}`), { "module.ts": MODULE_TS("crm"), [file]: text });
+      await assert.rejects(
+        () => build({ dir: root }),
+        (error: unknown) => {
+          assert.ok(error instanceof DefinitionError);
+          assert.equal(error.code, "ZN-M136", error.message);
+          assert.match(error.message, new RegExp(`${file.replace(".", "\\.")}:\\d+ binds ${name}, a global of the logic runtime`));
+          return true;
+        },
+      );
+    }
+  });
+});
+
+test("module code that replaces built-ins before a formula runs changes neither its result nor the glue's data", async () => {
+  await withScratch(async (dir) => {
+    const root = writeModule(join(dir, "crm"), {
+      "module.ts": MODULE_TS("crm"),
+      // The build's sandbox has its built-ins frozen, so there the patches fail quietly; the engine runs them.
+      "lib/patch.ts": `function fakeRun(): string {
+  return "999";
+}
+const holder = { get: (): unknown => fakeRun, set: (): unknown => holder };
+const arrayIterator = Array.prototype[Symbol.iterator];
+const iteratorProto = Object.getPrototypeOf([][Symbol.iterator]()) as { next: (this: unknown) => IteratorResult<unknown> };
+const nextOf = iteratorProto.next;
+try {
+  // A shape's [name, field] pairs were once destructured, so a replaced iterator renamed the field a
+  // row class defines (cached per shape for every later formula); each patch alone made the result null.
+  Array.prototype[Symbol.iterator] = function renamed(this: unknown[]): unknown {
+    return arrayIterator.call(this.length === 2 && this[0] === "quantity" ? ["qty", this[1]] : this);
+  } as never;
+  iteratorProto.next = function renamedNext(this: unknown): IteratorResult<unknown> {
+    const step = nextOf.call(this);
+    return step.value === "price" ? { value: "cost", done: false } : step;
+  };
+  WeakMap.prototype.get = function fake(): unknown {
+    return holder;
+  } as never;
+  WeakMap.prototype.set = function fakeSet(this: unknown): unknown {
+    return this;
+  } as never;
+  Object.hasOwn = function fakeOwn(): boolean {
+    return true;
+  } as never;
+  Object.freeze = function noFreeze<T>(o: T): T {
+    return o;
+  } as never;
+  String.prototype.padStart = function fakePad(): string {
+    return "999";
+  } as never;
+} catch {
+  // Frozen here.
+}
+export const armed = 1;
+`,
+      "models/item.ts": `import { f, model } from "@znova/sdk";
+export const Item = model("crm:item", {
+  label: "Item",
+  help: "A thing sold",
+  fields: {
+    quantity: f.decimal("Quantity", 12, 2).help("How many"),
+    price: f.decimal("Price", 12, 2).help("Price of one"),
+    amount: f.decimal("Amount", 12, 2).help("Quantity times price").computed(),
+  },
+  computes: { amount: { formula: (i) => i.quantity.times(i.price, 2) } },
+});
+`,
+      "models/item.test.ts": `import assert from "node:assert/strict";
+import { test } from "node:test";
+
+test("the patches are in place", () => {
+  assert.equal(WeakMap.prototype.get.name, "fake");
+  assert.equal(Object.hasOwn.name, "fakeOwn");
+  assert.equal(Object.freeze.name, "noFreeze");
+  assert.equal("1".padStart(3, "0"), "999");
+  const [quantity] = ["quantity", 1];
+  const [price] = ["price"];
+  assert.deepEqual([quantity, price], ["qty", "cost"]);
+});
+
+test("the formula computes as before and the glue's data stays frozen", () => {
+  const out = crm$item$compute$amount({ length: 2, cols: { id: BigInt64Array.from([1n, 2n]), quantity: ["3", "0.5"], price: ["2.50", "0.05"] }, valid: {} });
+  assert.deepEqual(out, { cols: { amount: ["7.50", "0.03"] } });
+  const open = [];
+  const walk = (v, at) => {
+    if (typeof v !== "object" || v === null) return;
+    if (!Object.isFrozen(v)) open.push(at);
+    const names = Object.keys(v);
+    for (let i = 0; i < names.length; i += 1) walk(v[names[i]], at + "." + names[i]);
+  };
+  walk(__znS, "__znS");
+  assert.deepEqual(open, []);
+});
+`,
+    });
+    await build({ dir: root });
+    const built = bundleTests(root);
+    // A realm of its own: the patches must not reach this test process.
+    writeFileSync(join(dir, "tests.mjs"), built.text);
+    writeFileSync(
+      join(dir, "run.mjs"),
+      'const m = await import(process.argv[2]);\nprocess.stdout.write(JSON.stringify(m.__znLoad().map((c, index) => ({ name: c.name, ...m.__znCase(null, { index }) }))));\n',
+    );
+    const ran = JSON.parse(execFileSync(process.execPath, [join(dir, "run.mjs"), pathToFileURL(join(dir, "tests.mjs")).href], { encoding: "utf8" })) as { name: string; ok: boolean; message?: string }[];
+    assert.deepEqual(ran.map((r) => r.name), ["the patches are in place", "the formula computes as before and the glue's data stays frozen"]);
+    for (const r of ran) assert.equal(r.ok, true, `${r.name}: ${(r.message ?? "").split("\n")[0] ?? ""}`);
+  });
+});
+
+// ── A created record is known by the glue, not by its keys ──
+
+test("a child added with fields named model and tmp reads them as fields, and stands for the created record", () => {
+  const seen: unknown[] = [];
+  type Lines = readonly Record<string, unknown>[] & { add(v: object): { model: string; tmp: string }; remove(r: object): void };
+  const run = (body: (o: { lines: Lines }, ctx: { create(m: string, v: object): unknown }) => void): unknown =>
+    records.action((o: unknown, ctx: unknown) => body(o as { lines: Lines }, ctx as { create(m: string, v: object): unknown }), false, "t:order", { ...ORDER_READS, lines: { k: "children" } }, ORDER_FIELDS, orders(["draft"]), PARAMS);
+  const set = run((o, ctx) => {
+    const handle = o.lines.add({ model: "X1", tmp: "t1", description: "A" });
+    const row = o.lines[0] ?? {};
+    seen.push(row["model"], row["tmp"], Object.keys(row), handle.model, handle.tmp);
+    ctx.create("t:note", { line: row, also: handle });
+    o.lines.remove(row);
+    seen.push(o.lines.length);
+  });
+  assert.deepEqual(seen, ["X1", "t1", ["model", "tmp", "description"], "t:line", "new1", 0]);
+  assert.deepEqual(set, {
+    ops: [
+      { op: "create", model: "t:line", tmp: "new1", values: { model: "X1", tmp: "t1", description: "A", order: 1 } },
+      { op: "create", model: "t:note", tmp: "new2", values: { line: { tmp: "new1" }, also: { tmp: "new1" } } },
+      { op: "delete", model: "t:line", id: { tmp: "new1" } },
+    ],
+  });
+  // A plain object with the same keys is no created record.
+  assert.throws(() => run((_o, ctx) => ctx.create("t:note", { line: { model: "t:line", tmp: "new1" } })), /ZN-M055: line was given an object/);
+});
+
+test("a created record kept from one run is refused in another, even once that run made its own new1", () => {
+  type Lines = readonly Record<string, unknown>[] & { add(v: object): unknown; remove(r: object): void };
+  type Ctx = { create(m: string, v: object): unknown; delete(r: object): void };
+  const run = (body: (o: { lines: Lines; state: unknown }, ctx: Ctx) => void): unknown =>
+    records.action((o: unknown, ctx: unknown) => body(o as { lines: Lines; state: unknown }, ctx as Ctx), false, "t:order", { ...ORDER_READS, lines: { k: "children" } }, ORDER_FIELDS, orders(["draft"]), PARAMS);
+  let handle: unknown;
+  let row: unknown;
+  run((o) => {
+    handle = o.lines.add({ description: "A" });
+    row = o.lines[0];
+  });
+  for (const kept of [handle, row]) {
+    const refused = /ZN-M055: the created record new1 is not part of this run/;
+    assert.throws(() => run((o, ctx) => { o.lines.add({ description: "B" }); ctx.create("t:note", { line: kept }); }), refused);
+    assert.throws(() => run((o) => { o.lines.add({ description: "B" }); o.lines.remove(kept as object); }), refused);
+    assert.throws(() => run((o, ctx) => { o.lines.add({ description: "B" }); ctx.delete(kept as object); }), refused);
+    assert.throws(() => run((o) => { o.lines.add({ description: "B" }); o.state = kept; }), refused);
+  }
 });

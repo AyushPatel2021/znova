@@ -8,12 +8,13 @@
 mod compute;
 mod faults;
 mod hostile;
+mod realm;
 mod support;
 
 macro_rules! adapter {
     ($name:ident, $engine:expr) => {
         mod $name {
-            use crate::{compute, faults, hostile};
+            use crate::{compute, faults, hostile, realm};
 
             macro_rules! case {
                 ($module:ident :: $case:ident) => {
@@ -52,8 +53,24 @@ macro_rules! adapter {
             case!(hostile::caught_out_of_memory);
             case!(hostile::deadline_is_clamped);
             case!(hostile::long_error_text);
+            case!(realm::residues_change_nothing);
+            case!(realm::unguarded_patch_fails_the_load);
+            case!(realm::nothing_reachable_is_open);
+            case!(realm::ordinary_code_works);
         }
     };
 }
 
 adapter!(quickjs, zn_runtime::QuickJs);
+
+/// The SDK refuses a module file that binds a global logic sees, or assigns one by name (ZN-M136), from its own list
+/// (`packages/sdk/src/runtime-globals.json`): that list is exactly [`zn_runtime::GLOBALS`], which
+/// `faults::forbidden_globals` proves every engine exposes, so a global an engine gains fails one of the two.
+#[test]
+fn the_sdk_knows_every_global() {
+    let listed: Vec<String> = serde_json::from_str(include_str!(
+        "../../../../packages/sdk/src/runtime-globals.json"
+    ))
+    .expect("the SDK's list of runtime globals is a JSON list of names");
+    assert_eq!(listed, zn_runtime::GLOBALS);
+}

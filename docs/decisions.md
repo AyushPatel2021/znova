@@ -88,7 +88,7 @@ As built in `zn-runtime` (2026-11-21):
   `Promise`, `queueMicrotask`, `SharedArrayBuffer`, `Atomics`, `WeakRef`/`FinalizationRegistry`, Annex B
   `escape`/`unescape`, newer-than-ES2023 globals and engine-specific classes, plus our frozen `host`
   object (`host.read` is a stub that throws until actions get batch reads). The global object is frozen
-  after the module loads. Runtimes are built from bytecode without the parser entry point, so `eval` and
+  before the bundle loads, with every built-in ("The realm is frozen before the bundle" below). Runtimes are built from bytecode without the parser entry point, so `eval` and
   `new Function` throw. The conformance suite compares the list exactly.
 - **Call shape:** `fn(batch, params)`, where `batch` is `{ length, cols, valid }`: numbers are typed
   arrays (`Float64Array`, `Int32Array`, `BigInt64Array`), booleans `Uint8Array` 0/1, strings an array
@@ -103,8 +103,8 @@ As built in `zn-runtime` (2026-11-21):
   Proxy traps, `toJSON`, setters on prototypes). So the CPU deadline is armed for the whole time the host
   is inside the engine (building input, calling, reading the result, reading an error's `message` and
   `stack`), and once it fires every further instruction is interrupted. Input objects have no prototype
-  and are filled with defined properties, so no planted setter runs; `Object.freeze`/`isFrozen` are
-  taken before module code runs. `Limits::output_bytes` caps what is copied out (string and key bytes,
+  and are filled with defined properties, so no planted setter runs (a second line now: the realm is
+  frozen before module code runs, so no such setter can be planted). `Limits::output_bytes` caps what is copied out (string and key bytes,
   and an upper bound of the host memory a JSON result takes to parse: 3x its text plus its parsed
   values; all charged before copying; text must be valid UTF-8), error messages and stacks are capped
   as they are read (an unpaired surrogate becomes U+FFFD), and `Limits::max_cpu` caps the deadline a
@@ -114,11 +114,90 @@ As built in `zn-runtime` (2026-11-21):
   first (`JSON.stringify` of a 1.5-million-element array ran 0.75 s past a 10 ms deadline on the
   development laptop). That overrun is bounded only by the runtime's memory limit; the killable worker
   process is the hard limit. Details on `zn_runtime::Limits`.
-- **State between calls:** module-scope variables and changes a module makes to intrinsic prototypes
-  persist across calls within one (tenant, module version) runtime; keeping logic free of such state is
-  the author's responsibility (globals cannot be added: the global object is frozen). Prototypes are
-  not frozen, because that breaks ordinary code (assigning `error.message` throws once
-  `Error.prototype` is frozen).
+- **State between calls:** module-scope variables persist across calls within one (tenant, module
+  version) runtime; keeping logic free of such state is the author's responsibility. Built-ins and
+  globals cannot carry state: the realm is frozen before the bundle loads (next item).
+- **The realm is frozen before the bundle** (2026-12-17, status Next 18; reviews rev23 and rev23c of #23).
+  Before, the prototypes stayed open (freezing `Error.prototype` makes `this.name =` in an error subclass
+  throw) and the global object was frozen only after the module loaded, so a module's top level could
+  put a value or a setter on `Object.prototype` (read for a column a batch's `cols` or `valid` left out),
+  an index setter on `Array.prototype` (it ran for every push into a fresh list and every `values[i] =`
+  of a result column: a total became `999.00`), a `toJSON` on a prototype (the host reads a write set
+  with the engine's `JSON.stringify`), or replace a global the SDK glue reads. Now every runtime, before
+  the bundle (the SDK libraries and the module's own code, which share one module) is evaluated, runs
+  `crates/zn-runtime/src/quickjs/realm.js`: compiled once per process with the adapter's own compiler and
+  loaded from that bytecode, it removes nothing and adds nothing, and freezes every object reachable
+  from the global object or only through syntax (the generator, async function, iterator, iterator
+  helper and wrapped iterator prototypes): each object and function, its prototype chain, and every
+  value, getter and setter of its own properties, all the way down. Reading each descriptor also
+  realizes the methods QuickJS-ng defines lazily, so none appears unfrozen later. Then the host removes
+  the globals logic does not get, adds the frozen `host`, freezes the global object and checks that it
+  and `Object.prototype` are frozen. This mirrors the build sandbox's `sealGlobals`
+  (`packages/sdk/src/load.ts`, decisions 4), deeper: that one stops two levels down, this one walks everything.
+  Two kinds of member are prepared first. Assigning a property an object inherits from a frozen
+  prototype throws in strict code (the "override mistake"), so the data members of `Object.prototype`,
+  `constructor`, `name` and `message` of every error prototype, `toString` of `Error.prototype`, and
+  `constructor` and `toString` of `Function.prototype` become a frozen getter and setter pair: the getter
+  answers the built-in value; the setter defines the property on the object assigned to, as an ordinary
+  assignment would, and refuses with "<key> of a built-in prototype cannot be changed: the realm is
+  frozen" when the object is the prototype itself. Other prototypes keep plain data members (a getter
+  on `Array.prototype.push` would cost every call; assigning over an inherited array method is not
+  ordinary code), so assigning `constructor` on an object made from another built-in prototype
+  (`Object.create(Map.prototype).constructor = ...`) now throws, where before it made an own property.
+  And a native setter that writes engine state still works on a frozen object:
+  `Error.prepareStackTrace` (a function the engine calls for every error made, with call-site objects
+  nothing else reaches) and `Error.stackTraceLimit` become read-only data holding what they answered.
+  A patch from module code now fails like any other write to a frozen object (a `TypeError`; at the top
+  level, uncaught, the load fails with `logic.load`), and no error code was needed. The freeze runs under
+  its own deadline (`REALM_CPU`, 10 s: the host's fixed work, the same for every module and not driven
+  by its input, so it is not counted against the module), before the module's `Limits::load_cpu`
+  starts; running out of time there is `logic.unavailable`, running out of the runtime's memory
+  `logic.memory`. Kept runtimes (the RT-1 cache) stay frozen for every later call: nothing of it is
+  undone. Proven by the conformance cases in `tests/conformance/realm.rs`: 23 patches (a value, a defined
+  value and a setter on `Object.prototype`, an index setter on `Array.prototype`, `toJSON` on the
+  `Object`, `Array` and `BigInt` prototypes, a global assigned, defined, set through `Reflect` and added,
+  replaced statics, methods, the array iterator, `Map.prototype.get`, `Function.prototype.call`,
+  `String.prototype.padStart`, a swapped prototype, `Error.prepareStackTrace` and `stackTraceLimit`,
+  and the override setter of `Object.prototype` called on `Math` and through `Reflect.set` with
+  `Array.prototype` as the receiver) appended to the sales bundle, tried at load and again at call time, are each refused, and two formulas
+  (one over children) and two write sets (the glue's action recorder and a schedule pushing into its own
+  list) answer exactly what the unpatched bundle answers, call after call on the same runtime; a walk
+  from module code finds no object left open (`host` included), from the freeze's roots and from roots
+  of its own it reaches another way (a promise and its constructor, `Iterator` with `from` and `zip` and
+  what they make, a strict `arguments` object and its `callee` accessor, an error the engine throws, a
+  generator), so a root the freeze drops shows; and ordinary code (an error subclass
+  naming itself, `toString`, `valueOf`, `constructor` assigned on a plain object and a function, its own
+  constructors' and classes' prototypes, collections, arrays, generators, JSON, `BigInt`) works.
+  `zn test` over every module and the sales example's conformance pass unchanged.
+  The host reads a write set with the engine's `JSON.stringify`, which calls `toJSON` and getters. It
+  keeps doing so, with no second line that reads own data properties only: no built-in prototype can
+  gain a `toJSON` or a getter any more, and what is left (a getter or `toJSON` on an object the module
+  made itself) changes only what that module returns, which it could return directly; a reader of own
+  data in Rust would cost a property read per value through the engine for no power taken away.
+  Cost (`cargo run -p zn-runtime --release --example bench`, wall time; instructions under cachegrind):
+  the freeze is paid once per runtime built, never per call. On the development VM (2 cores, aarch64,
+  shared with another build), old and new binaries in turns: a runtime from bytecode 0.17 ms before and
+  2.6 ms after for a small module (1.2 million instructions and 20.3 million), 0.9 ms and 3.5 ms for the
+  sales bundle, the first call of a new tenant through the pool 0.27 ms and 3.3 ms; an idle runtime
+  holds 103 KiB before and 252 KiB after (every built-in method realized, and a shape of its own per
+  frozen object), the sales runtime about 427 KiB and 571 KiB, so the RT-1 cache keeps fewer runtimes
+  in the same budget. Calls cost the same (the 10k-row batches and the sales formulas, checks and
+  actions within noise), except that measuring memory, every 16th call, walks a larger heap: the
+  `zn-runtime/pool_call` bench rose from 24,430 to 25,515 instructions a call under cachegrind (+4.4 %;
+  the baseline moved from 24,298 to 25,829, measured by the PR's CI perf run, with this reason) and fell from 9.90 to 7.98 heap blocks a
+  call (the walk leaves free slots in QuickJS-ng's object arenas, so a call's input objects and its
+  JSON result no longer take a fresh arena each; baseline 10 to 8). The build itself is gated by the
+  `zn-runtime/instantiate` bench (a runtime from a small module's bytecode, realm included, 50
+  iterations a run): 20.2 million instructions and 279 heap blocks a build under cachegrind on the
+  development VM (aarch64); the baseline, 20,739,681 instructions and 279 blocks, is CI's measured
+  number (x86; first seeded from the VM's number times `pool_call`'s CI-to-VM ratio, then replaced). Cheaper walks were measured and
+  taken where they held: wrapping the walk in a function so its set and stack are freed (70 KiB less
+  per runtime), skipping `length` and `name` of built-in functions and using index loops (29.0 to 20.3
+  million instructions); reading members through `__lookupGetter__` instead of descriptors saved 6 %
+  more and was not worth the second way of reading. Rejected: freezing objects and leaving methods
+  unrealized (a method realized later is a fresh, open function whose `call` module code could
+  shadow), and walking in Rust over the raw engine API (a fourth `unsafe` block with manual reference
+  counts, for a once-per-runtime cost).
 - **Codes:** `ZN-L601`-`ZN-L608` (`logic.timeout`, `memory`, `error`, `contract`, `not_found`, `load`,
   `input`, `unavailable`). A runtime that hit the CPU or memory limit, or holds 90 % of its memory limit
   after a call (an out-of-memory error caught by the logic), is discarded, never reused. Memory is
@@ -135,12 +214,13 @@ As built in `zn-runtime` (2026-11-21):
   and clippy `undocumented_unsafe_blocks = "deny"`).
 - **Pool:** a fixed set of engine threads; each (tenant, module) always runs on the same thread, one
   runtime per (tenant, module version), rebuilt from bytecode on a new version (hot reload), dropped
-  after an idle time or least recently used when a thread is full. Installing trial-loads the module
+  after an idle time or least recently used when the kept runtimes' measured memory passes the pool's
+  budget ("Runtime cache by memory" below). Installing trial-loads the module
   first, so a version whose top-level code throws or loops never replaces the installed one. Each thread
   queues a bounded number of calls and answers more with `logic.unavailable` (busy); a panic fails only
-  its call. The config is checked: `threads x max_per_thread x memory_bytes` must fit
-  `memory_budget` (4 GiB by default), and the thread stack must be twice the engine's stack limit. Async
-  callers use `Pool::submit` with a reply callback.
+  its call. The config is checked: `threads x memory_bytes` must fit `memory_budget` (4 GiB by
+  default), the tenant share lies between one runtime's limit and the budget, and the thread stack must
+  be twice the engine's stack limit. Async callers use `Pool::submit` with a reply callback.
 - **One install per module version, one runtime per tenant** (2026-12-16, RT-3 of the 2026-12-14 review).
   Before, the first call of each (tenant, module) trial-loaded the bundle on the blocking pool and then
   built the runtime again on its engine thread (two builds per tenant and module), concurrent first calls
@@ -172,7 +252,8 @@ As built in `zn-runtime` (2026-11-21):
   never run outside a tenant's own runtime) and its trial's verdict (the trial evaluates top-level code
   with no tenant input, and logic has no clock or randomness). What stays per tenant: the runtime (its
   heap, module-scope variables, prototype changes, memory and limits), its engine thread (by hash of
-  tenant and module), its slot under `max_per_thread` and `idle`, and its queue share. A runtime that hit
+  tenant and module), its account in the runtime cache (its memory against the budget and its tenant's
+  share, and `idle`), and its queue share. A runtime that hit
   a limit is still discarded and the tenant's next call builds a fresh one from the same bytecode, with no
   new trial (`ZN-L601`, which the install's recompute pages rely on). `PoolStats` counts `builds`
   (runtimes built for calls), `trials` and `trials_shared`; the server exports them as
@@ -205,7 +286,66 @@ As built in `zn-runtime` (2026-11-21):
   them, at most the queue's length; order across tenants (least-loaded dispatch, a weighted pick) is
   the later design below. `Pool::stats` counts ran,
   abandoned, expired, late, tenant-busy and busy calls and the calls queued. Not here: least-loaded
-  dispatch and a runtime budget by use (audit 5.1), which need a measured design.
+  dispatch (audit 5.1, RT-2), which needs a measured design; the runtime budget by measured memory is
+  "Runtime cache by memory" below.
+- **Runtime cache by memory** (2026-12-17, RT-1 of the 2026-12-16 measured review). Before, the cache
+  was sized from the worst case: `max_per_thread = memory_budget / (threads x memory_bytes)`, 64 MiB a
+  runtime, so two cores kept 32 runtimes a thread (64 in all) in a 4 GiB budget while a runtime really
+  holds 105 KiB empty and 378 KB with the sales bundle; and the cap was per thread, so the hash split
+  left one thread over its 32 while the other had room. Now every kept runtime is accounted by its
+  measured memory against one budget for the whole pool (`PoolConfig::memory_budget`,
+  `ZN_LOGIC_MEMORY`, 4 GiB) in `pool/cache.rs`, shared by every thread under one mutex: its bytes,
+  whether a call runs on it, and its last use. The engine measures a runtime once as built and then
+  after a slow or failed call and every 16th call (measuring walks the heap); the pool reads that
+  number after every call (`LogicInstance::memory_held`, a field read), so a runtime that grows is
+  accounted again. A growth on calls too fast to measure (under 250 us and not the 16th) is caught by
+  the thread's tick: once a tick it re-measures every runtime called since its last measure
+  (`LogicInstance::remeasure`, off the call path) and the cache evicts what no longer fits, so such a
+  growth is under-counted for at most a tick (a re-measure that panics drops its runtime as a panic,
+  and the thread lives on); the per-runtime limit (`Limits::memory_bytes`, 64 MiB)
+  stays the cap of one runtime (review rev30). A runtime counts at least 64 KiB, so an
+  engine that reports nothing still keeps a bounded number. When a new or grown runtime passes the
+  budget, the least recently used idle runtimes go, whichever thread holds them: the cache drops the
+  account at once and hands the runtime to its thread's inbox, which the thread empties before its
+  next call and at least every tick (a quarter of the idle time, 5 ms to 1 s). So the memory itself is
+  freed within the longer of a tick and the call that thread is running (up to `ZN_LOGIC_DEADLINE_MS`,
+  10 s): until then real memory passes the budget by those bytes, at worst every other thread's
+  evictions held behind long calls, about twice the budget; the gauge `zn_logic_runtime_bytes_unfreed`
+  (`PoolStats::runtime_bytes_unfreed`) shows them. Every account carries an id, so a late inbox entry never drops a newer
+  runtime of the same key. A runtime running a call is never evicted; one thread runs one call at a
+  time and the config makes `threads x memory_bytes` fit the budget, so evicting every idle runtime
+  always makes room (the review's note that `max_per_thread`'s `.max(1)` could pass the budget is gone
+  with it; `PoolConfig::most_threads` and validate refuse a budget under one runtime per thread, with a
+  test at odd core counts). Fair share (rule 18): one tenant's kept runtimes hold at most
+  `tenant_memory` (`ZN_LOGIC_MEMORY_PER_TENANT`, an eighth of the budget, at least 64 MiB); past it,
+  that tenant's own least recently used idle runtimes go first, so it never pushes out others' beyond
+  its share. Not `zn-fair`: a share there refuses when full, while a cache must evict, and the share
+  is a byte count that changes after the acquire (a runtime that grows); the counters prove it
+  (`evicted_share` against `evicted_memory`). A tenant whose runtimes on several threads all run at
+  once may pass its share by those running runtimes only. Settings: `ZN_LOGIC_THREADS` (one per core
+  up to what the budget holds, `PoolConfig::threads_for`, so a larger budget allows more than the 64 of
+  4 GiB; 1 to 1,024 and at most the budget over 64 MiB), `ZN_LOGIC_MEMORY` (64 MiB to 1 TiB),
+  `ZN_LOGIC_MEMORY_PER_TENANT` (64 MiB to the budget), `ZN_LOGIC_IDLE_MS` (600,000, 1 s to a day),
+  refused out of range at start with `ZN-H430` naming the variable; the pool itself refuses them as
+  `ZN-L607`. Counted (rule 20): `PoolStats::runtimes` and `runtime_bytes` (gauges
+  `zn_logic_runtimes`, `zn_logic_runtime_bytes`), the unfreed bytes above, and evictions by reason
+  (`memory`, `share`, `idle`, `version`, `limit`, `panic`; `zn_logic_evictions_total{reason}`). Each
+  call takes the cache's lock twice (take and give back); the idle sweep now scans a thread's runtimes
+  once a tick, not after every call. The lock's contention across many threads is not measured yet (two
+  cores here): the next measured system review runs a many-threads case. Also unmeasured: the tick's
+  re-measure of a hot runtime of 20 to 60 MiB walks its heap on its engine thread with no deadline, so
+  that thread's queue waits for the walk; the same review measures it. A tenant's order of idle
+  runtimes with one entry keeps its tree node: a remove then an insert allocates nothing (measured with a
+  counting allocator, 0 allocations in 10,000 turns, for one entry and for eight). Measured (`cargo run -p zn-runtime --release --example cache <tenants> <rounds>`, the sales
+  bundle's formula compute on one row, default settings on two cores, the laptop at load 1 to 3;
+  before from a `main` archive): 100 tenants round robin, 3 rounds: 300 builds for 300 calls (1.00 a
+  call), p50 0.89 ms before; 100 builds (0.33, the first round only), p50 82 us after; 10 rounds: 1.00
+  a call and p50 0.88 ms before, 0.10 and p50 77 us after. 1,000 tenants, 10 rounds: 1.00 a call, p50
+  0.91 ms before; 0.10 a call, p50 78 us after, 1,000 runtimes holding 378 MB together (378 KB each).
+  64 tenants, 3 rounds: 136 builds for 192 calls before (the per-thread cap), 64 after. A warm call of
+  one tenant: p50 30.4 us before, 30.7 us after (the two locks; three runs each). The CI perf job
+  gates a cached call through the pool (`crates/zn-runtime/benches/pool_call.rs`, eight tenants in
+  turn, a build inside the loop fails the bench).
 - Measured on the development laptop under load (`cargo run -p zn-runtime --release --example bench`,
   ranges over runs at load average 3 to 6): runtime from bytecode 0.18-0.47 ms, idle runtime 103 KiB,
   first 10k-row batch on a cold runtime 1.2-2.6 ms, a no-op call through the bridge 1.4-3.7 us (the bare
@@ -1915,10 +2055,19 @@ only wake a worker sooner.
   the cache folder is one warning per build (`ZN-M123`) and the modules are built. A cache folder (or
   its stamp folder) that is a link, owned by another user or writable by its group or others is not
   used at all (`ZN-M123`, every module built): another user could plant a stamp naming a build that
-  never happened; a stamp file like that is a miss. A stamp whose module folder is gone, or one that
-  does not start like a stamp, and a temporary file of `writeStamp`'s own name pattern over an hour
-  old, are removed by the next build that uses the cache, only in a stamp folder this code made (it
-  writes a `CACHEDIR.TAG` when it creates it, which backup tools also skip); any other file is kept,
+  never happened; a stamp file like that is a miss. Both folders are looked at again after `writeStamp`
+  makes them, and a stamp is opened with `O_NOFOLLOW | O_NONBLOCK` and checked on the open file, so a
+  folder or stamp swapped for a link after the first look is not used, and a FIFO never blocks a build
+  (#17 review). A stamp whose module folder is gone, or one that does not start like a stamp or is not a
+  regular file, and a temporary file of `writeStamp`'s own name pattern over an hour old, are removed by
+  the next build that uses the cache, only in a stamp folder this code writes stamps to (it writes a
+  `CACHEDIR.TAG`, which backup tools also skip, with a stamp whenever the tag is missing, never over a
+  file or through a link: a build stopped between making the folder and tagging it would otherwise
+  leave stamps never pruned); any other file is kept. The tag is opened like a stamp (`O_NOFOLLOW |
+  O_NONBLOCK`, a regular file on the open descriptor) and only its signature's bytes are read; a tag
+  that is a link, a FIFO, another kind of file or a file without the signature prunes nothing, with
+  one warning naming it (`ZN-M123`, rev23 review). A temporary stamp is created with `wx`, so a file
+  planted at its name is never written through,
   and pruning reads only the first 64 KB of a stamp, the start that names its folder. `zn-build --rebuild` builds every module and still writes the stamps; the library default
   (`buildMany` without `cache`) is no cache. Measured on the 2-processor VM at load 5 to 7 (builders
   compiling beside), medians of 7 interleaved runs from git archive copies: the five examples with no
@@ -1968,7 +2117,32 @@ only wake a worker sooner.
 - **Names:** SQL reserved words (`order`, `user`, `group`) are valid model and field names, because
   every identifier is quoted. Refused: `__` (the separator of physical names), the system columns, the
   hidden Postgres columns (`xmin`, `xmax`, `cmin`, `cmax`, `ctid`, `tableoid`), an `_id`/`_ids` suffix,
-  and names over 63 bytes.
+  and names over 63 bytes, for fields and action arguments alike. The SDK refuses each of them at
+  authoring (`requireColumnName` in `model.ts`) and `zn check` again (`ZN-E120`, `ZN-E122`,
+  `ZN-E124`), so an author meets the refusal where the name is written; the
+  reserved lists and the length are written on both sides and a zn-engine test reads the SDK's
+  `model.ts` and fails when they differ (2026-12-17).
+  - **Record member names** (2026-12-17): a field of a model or an extension may not be named like a
+    member every record and action draft has in logic besides its fields and system columns: `set` (the
+    draft's `set({...})`) and `constructor` (the record's class), listed in both the SDK's
+    `RECORD_MEMBERS` and `zn check`'s `check::fields::RECORD_MEMBERS`, kept equal by a zn-engine test that
+    reads the SDK's list (the same test keeps `SYSTEM_COLUMNS` equal to the SDK's). The SDK refuses them at
+    authoring (`ZN-M146`), `zn check` reports them as `ZN-E122`; action arguments may use them, since no
+    record carries an argument. A test walks the row and draft prototypes (up to `Object.prototype`, the
+    `snake_case` names only, since nothing else is a valid field name) and fails on a member the reserved
+    lists leave out, so a new method on a record cannot reopen the hole. Reason: a field `set` made every
+    draft class of its model throw while it was built (the field's accessor and the method on one
+    prototype), so every action on the model failed. Moving the draft's methods off the field namespace
+    (a symbol, or `ctx.set(order, {...})`) was the other way: it frees two names nobody uses today, but it
+    changes the public authoring API of every action that calls `order.set({...})` and leaves `constructor`
+    to collide anyway; refusing two names at authoring is cheaper and says so where the author can act.
+    A record created in a run (the handle `ctx.create` and `children.add` return, and the row `add` puts
+    in the list) is known to the glue through a weak map, never by its own keys: the row holds the values
+    it was given, so a child field named `model` or `tmp` reads as the field, and a plain object with
+    those keys is not taken for a created record. The map keeps the run that made the record, since every
+    run numbers its labels from `new1`: a handle kept from another run is refused (`ZN-M055`, `ZN-M108`
+    for a mail), never matched by its label. `children.add` returns the handle (`Created`: `model`,
+    `tmp`), as its type always said.
 - **Views are Vue single files on our components** (owner, 2026-11-25; replaces "structure plus
   templates" of 2026-11-22, which kept the form skeleton in TypeScript and allowed only bindings in
   templates). Reason: one format for standard and custom layouts is easier to read, design and generate,
@@ -2103,6 +2277,88 @@ only wake a worker sooner.
       that runs the per-record function over the batch (`records.ts`, row classes from the field shapes,
       no Proxy). The glue is typed by the module's own template and its dependencies' built manifests,
       so a module builds after the modules it depends on.
+    - The glue's names are the bundle's own (2026-12-16, after the #20 review): the model, lib and logic
+      files share one module scope with the glue and the SDK libraries it inlines, whose bindings start
+      with `__zn` (`__znS`, the shapes and formula trees; the holders `__znRecords`, `__znRuntime`,
+      `__znDecimal`; the test module's `__znH`, `__znFile0`, `__znLoad`, `__znCase`). So a module file
+      may name no identifier that starts with `__zn` (a binding, a use or a property name; `shadow.ts`
+      walk, ZN-M135), and `__znS` is frozen all the way down as it is made (`records.ts` `frozenJson`:
+      the glue holds the data as JSON text in a string literal, parsed with the captured `JSON.parse`, so
+      a `"__proto__"` key in it is an own key, never a prototype). A record class and a compiled formula
+      are kept per shape and per tree object, so a tree changed after compiling would have run stale;
+      neither guard alone is enough (a test file shares the scope and is not checked; module code could
+      reach the data through a path we did not foresee), so both hold. Test files keep the right to read
+      `__znS`: they run only under `zn test`. Rejected: renaming the bindings to something unguessable
+      (a secret name is no boundary), and wrapping the glue in its own function scope (the libraries'
+      holders and the exports would still share the module scope with module code).
+    - Module code cannot replace what the bundle's libraries call (2026-12-16, rev23 review of #23). The
+      same module scope resolves the libraries' global names (`WeakMap`, `Object`, `BigInt`, ...), and a
+      function declaration in a module file is hoisted above them. So a module file may not bind a name
+      the logic runtime has as a global, or assign one by name, at any depth (ZN-M136; the list is
+      `packages/sdk/src/runtime-globals.json`, which a zn-runtime conformance test holds equal to
+      `zn_runtime::GLOBALS`, itself proven equal to the engine's globals). An assignment through the
+      global object (`globalThis.TypeError = ...`, `Object.defineProperty(globalThis, ...)`,
+      `Reflect.set`) is not refused by the build. Until 2026-12-17 a module's top level could then
+      replace a global or patch the built-ins' properties before any formula ran (QuickJS froze the
+      global object only after the module was evaluated); now the runtime freezes the realm before the
+      bundle loads (decisions 2.1 "The realm is frozen before the bundle"), which closes the residue
+      below and makes these captures the second line. So `records.ts` and `decimal.ts` take what they call when the library opens
+      the bundle, before module code runs: every static and constructor they use, file-wide
+      (`Object.freeze`, `hasOwn`, `defineProperty`, `entries`, `keys`, `Array.isArray`, `Number.*`,
+      `JSON.*`, `Reflect.get`, `BigInt`, `WeakMap`, `Map`, `Set`, `Proxy`, `String`, `Number`, `Error`,
+      `TypeError`, `RangeError`, the typed arrays); on every path (formulas, record classes, computes,
+      defaults, checks, batch checks, suggestions, actions and their write sets, mail options, and
+      `runtime.ts`'s `model`, `extend` and `definition`) also the instance methods, uncurried (`WeakMap`
+      get and set, `Map` get, set and has, `Set` add and has, `push`, `splice`, `indexOf`, `slice`,
+      `charCodeAt`, `RegExp` exec, `padStart`), `Reflect.apply` instead of a getter's `.call`, `String`
+      instead of a BigInt's `toString`, with index loops instead of iterators, no array destructuring
+      or spread of the glue's data or of what module code hands it (both call
+      `Array.prototype[Symbol.iterator]`, which a module could replace to rename a field of a row class
+      cached for every later formula: rev23c), no `map`, `filter`, `some`, `every`, `findIndex` or
+      `join`, error texts included (decimal's list of modes is joined when it loads), property
+      descriptors without a prototype (`{ __proto__: null, get }`, so defining a getter reads no `value`
+      or `set` from `Object.prototype`), own-key reads (`hasOwn`) of the formula trees, field shapes and
+      a draft's own state instead of `in` or a missing optional field, and a write set's values defined
+      as own properties (never assigned, so a setter on `Object.prototype` cannot drop a field and a
+      key named `__proto__` stays a key), each `Col` flag (`w`, `t`, `inv`) read only when the shape
+      owns it, and Proxy handlers without a prototype. A record's frame and row, and a draft's recorder and own
+      writes, are private class fields (`RecordBase`, `DraftBase` in `records.ts`), never properties: a
+      property was readable (`row.r.ops` was the write set, so module code pushed any op past `writes`
+      and `sends` with no patch at all), assigning it ran an `Object.prototype` setter (an accessor `f`
+      handed the record a forged frame and changed a formula), and a model field named `f`, `i`, `r` or
+      `o` collided with it (every record class of that model threw). What a relation read is kept in a
+      private field too, and records, drafts and the record classes' prototypes are frozen, so a record
+      owns no property and module code can add none (a `\u0000lines` defined first was read back as
+      the relation before). Records cannot be wrapped: a getter called on a Proxy of a record or on an
+      object made with `Object.create(record)` throws a bare TypeError (the private-field brand check). A module that patches any of 47 built-ins at its top level (the array, string, `Set`,
+      `Map` and `WeakMap` methods above, both iterators, `Object.keys`, `entries`, `freeze`, `hasOwn`,
+      `JSON.stringify`, `Function.prototype.call`, `BigInt.prototype.toString`,
+      `RegExp.prototype.test`, setters on `Object.prototype` for a field name, `to`, `cc`, `bcc`, `key`,
+      `at`, `id`, `f`, `i`, `r` and `o`, an accessor `f`, a value `w` or a draft's list changes) changes
+      neither a formula's result nor the frozenness of `__znS`, nor any compute, check or write set, nor
+      lets an action past the glue's `writes` (ZN-M055) or `sends` and mail checks (ZN-M108):
+      `packages/sdk/test/intrinsics.test.ts` runs every glue path under each patch alone, and a record
+      or draft owns no property at all, relations read or not.
+      Who checks what: the glue's ZN-M055 and ZN-M108 are the early answer, with the module's own line.
+      The host checks again what it applies: zn-server refuses an update of the action's own model that
+      sets a field its `writes` leaves out (`records/ops.rs`), zn-runtime checks each `send_mail` op's
+      addresses, key and `at` (`call/write_set.rs`), and the server refuses `send_mail` for now (no mail
+      host yet). A `children` `add` or `remove` is held to `writes` by the glue alone (the host sees a
+      create or delete of the child model, which `writes` does not cover), and `ctx.create` gets around
+      that anyway (creates of other models are not covered by `writes` yet, below).
+      Closed since 2026-12-17 (decisions 2.1 "The realm is frozen before the bundle"): the residue the captures
+      left open, a value or accessor on `Object.prototype` answering a read of a key a host-made
+      object does not own (the batch's `cols` and `valid`, `params.args`), an index setter on
+      `Array.prototype` running for every push and every `values[i] =` (a total became `999.00`), and a
+      `toJSON` on a prototype rewriting a write set or violations after the glue checked them (the host
+      reads them with the engine's `JSON.stringify`), can no longer be planted: zn-runtime freezes every
+      built-in before the bundle loads, and a conformance case patches each one and expects the answers
+      unchanged. The captures here stay as the second line. Rejected: a scope analysis to allow a global name in
+      an inner scope (a `var` hoists out of a block, and the rule is simpler to state as "never").
+      Reversed (2026-12-17): an earlier "capture only the formula path" left the glue's own refusals
+      (`writes`, `sends`, mail addresses and keys) and the runtime's registry behind built-ins any module
+      could replace, so every path now captures. `testing.ts` is left as it is: it runs only in
+      `zn test` bundles, where module test code is meant to do anything.
     - Typed registry: `zn-types <folder>` writes `<folder>/.gen/models.d.ts` (ignored by git) from the
       built manifests, so `f.ref("contacts:contact", ...)` and paths through it are typed without
       importing another module's file. Hidden folders are never modules.
@@ -2361,8 +2617,8 @@ only wake a worker sooner.
       shape the target's fields it leaves out (`Col.a`), a related record loaded by id only is a handle
       whose other fields throw, and an action's `children` or `ref_many` list its `uses` leaves out
       throws on any read. A `children` list still takes `add` and `remove` (they need no read); a
-      `ref_many` list takes `set`, and `add` and `remove` throw unless `set` ran first (they start from
-      the current list, which was not loaded). Reason: `undefined` from an undeclared
+      `ref_many` list takes `set` (of an array: anything else is ZN-M055), and `add` and `remove` throw
+      unless `set` ran first (they start from the current list, which was not loaded). Reason: `undefined` from an undeclared
       read passes a check and gives a compute a wrong value.
     - What one entry prefetches is bounded (rule 18, ZN-E236): a `depends` or `reads` list of a compute,
       logic check, action or schedule names at most 64 paths (`MAX_LOGIC_PATHS`), each at most 4 fields
@@ -3025,7 +3281,8 @@ only wake a worker sooner.
       of a row a page holds therefore waits at most the page lock wait plus that page's compute
       and write, inside the writers' 2 s while those stay under about 1.5 s (a 2,000-row page
       computed and wrote in a quarter of a second here, see Measured). Large pages weaken this: at
-      10,000 rows a page measured 1.10 s and once 1.5 s, so an edit there can still answer `409`. Postgres bounds each lock wait on
+      10,000 rows a page measured 1.10 s and once 1.5 s, so an edit there can still answer `409`
+      (until the page budget below halves such pages, after the first one). Postgres bounds each lock wait on
       its own, so a page that meets several held rows in turn keeps its earlier rows through each
       of those waits: the bound is per held row the page meets, and a page lock wait of 1 ms makes
       a page give up at the first one. This is the new fair-share concern
@@ -3174,6 +3431,106 @@ only wake a worker sooner.
       learns its ids from that keyset read, so using it adds a statement; merging the two needs
       zn-logic to build a batch from rows already read, a change to its public surface left for
       later (one statement less per page).
+    - **Page budget** (measured review 2026-12-16, MR-7; rule 18): only the compute call had a
+      deadline, while a page's locked read, batch read, write and commit were unbounded, and the
+      review measured a page holding 2,000 row locks for up to 1.55 s against the request writers'
+      2 s lock wait. Every page now has a time budget for how long it holds its rows, timed from
+      just before its locking read (its first row lock) to its commit, each try from its own read:
+      the operator setting `ZN_INSTALL_PAGE_BUDGET_MS` (`zn_install::PageBudget`), **500 ms by
+      default, or a quarter of `ZN_DB_LOCK_TIMEOUT_MS` when that is shorter, never under 1 ms
+      (`PageBudget::under`, as the page lock wait); 1 to 60,000**, out of range refused with
+      `ZN-M145` before anything connects (wrapped in `ZN-H430` from the environment); `zn migrate
+      --page-budget-ms` overrides it for one run, and the server's start and `zn tenant create`
+      read it too (all three through `zn_server::config::Config::install_options`, which also
+      hands the executor `ZN_DB_LOCK_TIMEOUT_MS` as `Options::writers_lock`).
+      - **Paced rows** (`zn_install::recompute::Pacer`). A page past the budget commits what it
+        did, and the next pages ask for half the rows it held (rounded down). A page held within
+        half the budget is calm, and after four calm pages in a row the rows double; a page
+        between half the budget and the budget (the budget included) keeps them and breaks the run.
+        The rows never grow above the pass's ceiling: `ZN_INSTALL_PAGE_ROWS`, halved for good by
+        each compute call past a logic limit ("A page past the deadline" above, unchanged: that
+        ceiling only shrinks, so its bound of log2(page rows) + 1 calls per pass holds). A page of
+        one row past the budget only counts and never holds the tenant: the budget paces pages, it
+        refuses no data, and every row is still recomputed. Reason for growing back (review of
+        PR #33): `held` includes stalls that have nothing to do with the page's size (a lock wait
+        on a user's row, itself up to 500 ms, the logic queue, an fsync, a noisy machine), so with
+        a size that only shrank about eleven such stalls would leave a million-row pass at one row
+        per page for hours; with the run of four calm pages a stall costs a few smaller pages. Half
+        the budget, not the budget, is the calm mark, so a doubled page still fits when its time
+        grows with its rows, and a size whose pages take between half the budget and the budget is
+        kept: the pages settle at a size that fits. Where the doubled size does not fit, at most
+        one page in five overruns, and it is still committed. Reason for commit over
+        retrying smaller: when the overrun is known (at the commit) the rows were already held that
+        long and the work is done; rolling it back would give no user their row sooner, would throw
+        the compute away, and would lock the same rows a second time for the retry. A check before
+        the write was rejected too: it saves only one page's write per halving and wastes that
+        page's compute. **Computing before locking** and re-checking versions under the lock was
+        rejected: the re-check needs a per-row condition in `Update` or a second locking read
+        comparing versions plus a loop recomputing the rows that moved (a query model change,
+        rejected above for the same reason), framework writes leave `version` alone, and rows read
+        through a path still could not be checked.
+      - **Statement bound** (review of PR #33). The budget alone bounds no page: until the commit
+        shows the overrun, a page's statements ran under the install pool's 600 s
+        (`zn_sql::db::INSTALL_STATEMENT`). A page of more than one row now opens with a
+        `statement_timeout` of the page lock wait plus the budget, at most `ZN_DB_LOCK_TIMEOUT_MS`
+        less 1 ms and never under 1 ms (`recompute::statement_ceiling`; 1 s with the defaults),
+        sent in the `BEGIN` text with the lock wait, so no statement more. The lock wait always
+        ends first (55P03, tried again at the same size as before), since the bound is at least
+        the lock wait. A statement past the bound (57014) drops the page's transaction, as a lock
+        wait does, and the next try asks for half the rows (`Paging::cancels`); calm pages grow
+        them back as above. A page of one row runs without the bound, under the install pool's
+        own, so no row is ever refused for its time. Bounded: each cancel halves, and the rows grow
+        only after four committed pages, so between two commits a pass meets at most log2(page
+        rows) cancels. Every statement of a page therefore ends before a user's edit of one of
+        its rows would answer `409`; the page as a whole can still hold them longer (several
+        statements, and the compute call, bounded by its own deadline), which the paced rows
+        correct from the next page on.
+      - **Not carried across tenants** (review of PR #33, should 3): each tenant's pass starts at
+        `ZN_INSTALL_PAGE_ROWS`. The size a pass learned reflects that tenant's rows and that
+        moment's load (a slow row, a busy editor), which say nothing about the next tenant, and the
+        grow-back would reach the configured size again within eight calm pages anyway; carrying
+        it would also make the walk's tenants depend on each other's order.
+      - Not range-checked against `ZN_DB_LOCK_TIMEOUT_MS` (unlike the page lock wait, which is a
+        hard wait): the budget is a pacing target, and the statement bound stays under that wait
+        whatever the budget. `Paging::overruns`, `growths` and `cancels` are logged per tenant and
+        printed by `zn migrate` and the page-size example; a halving logs a warning, a growth an
+        info line, a page of one row past the budget only counts, so a slow tenant cannot flood the
+        log.
+      - **Tests.** The holds are scripted (`zn_install::PageClock::Holds`, `Options::page_clock`):
+        a test switch behind the feature `test-clock`, which only zn-install's own dev-dependency
+        on itself enables, and which `tools/check_repo.py` refuses in any normal dependency (as
+        zn-sql's `meter`), so no server or CLI build carries a way to turn the budget off and no
+        assertion depends on elapsed time. `crates/zn-install/tests/budget.rs`: pages past the
+        budget go 8, 4, 2, 1 rows over 15 rows while the next tenant starts again at 8; pages at
+        the budget keep 8; two stalls then calm pages go 8, 4, 2, 2, 2, 2, 4, 4, 4, 4, 8 over 40
+        rows; an overrun followed by a compute halving keeps the ceiling of 2 (a failed try reads
+        no hold, so the committing try is timed from its own read); a trigger sleeping 50 ms per
+        written row cancels pages of 8, 4 and 2 rows at a 2 ms bound while pages of one row finish.
+        Unit tests: `Pacer` (within, at, past, halved from the rows held, one row stays, at most
+        log2 halvings, growth after four calm pages only, a page above half the budget breaking the
+        run, the ceiling never passed, a cancel halving and growing back), `statement_ceiling`, the
+        cancel mapping, both clocks, each setting at both limits and one past each (zn-install,
+        zn-server config, `zn migrate`), and the wiring of `Config::install_options`.
+      - **Measured** (`crates/zn-install/examples/recompute_pages.rs`, debug build, 200,000 rows at
+        10,000 per page, every row changed, two editors, two rounds on the shared 2-core VM, busier
+        than in the first round of PR #33). The budget out of the way (60,000 ms): 20 pages,
+        longest 1.40 to 1.57 s, editors' p99 1.04 to 1.26 s and slowest edit 1.27 to 1.42 s, wall
+        19.4 to 24.6 s. At the default 500 ms: 87 to 99 pages, 8 to 10 overruns and 6 to 8
+        growths (the pages settle near 2,500 rows, and a doubled page overruns now and then),
+        longest page 0.99 to 1.09 s (the first page, at 10,000 rows), no statement cancelled (each
+        stayed under the 1 s bound), editors' p99 67 to 87 ms and slowest edit 0.73 to 0.92 s,
+        wall 27.4 to 29.6 s; no lock timeout and every row recomputed in all four. The first
+        round, with the rows only shrinking, gave p99 204 to 211 ms against 508 to 510 ms on a
+        quieter machine.
+      - Round trips (rule 17): unchanged; the budget reads the clock once per committed page and
+        the statement bound rides in the `BEGIN` text. Section 12: SQL transactions (one per page,
+        committed whole, its size now follows how long it holds its rows, each statement bounded),
+        rate limiting in its fair-share sense (the window in which install work holds rows the
+        tenant's users edit is bounded per statement and paced per page), back-off (halve on
+        trouble, grow back on calm, the shape of a circuit breaker's half-open probe), monitoring
+        (`Paging::overruns`, `growths`, `cancels`); caching, indexes, queues, replicas, sharding and
+        the rest do not apply (no new read, store or service: the same statements on the tenant's
+        own rows).
   - **Tenants already up to date** (2026-12-15, R2): a run skips a tenant whose row in the control
     table `zn_tenant_sync` (`zn_sql::control::sync_table`) holds the run's key: the SHA-256
     (`zn_install::sync::key`) of the code (`zn_install::sync::code`: zn-install's version, the
@@ -3798,12 +4155,14 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   `set_password` and `revoke_sessions` drop the user, and a committed record-API update, delete or
   action write on the principal or role model drops the tenant (`AppState::principals_changed`); a
   read racing such a drop is not stored (a generation counter). A token the database refuses (unknown,
-  expired, an inactive user) drops only its own entry, with no generation move. Logout (a route with
+  expired, an inactive user) drops only its own entry, with no generation move, and is remembered as
+  unknown for a moment (SEC-2, "Unknown tokens" below). Logout (a route with
   no session and no rate limit) drops its entry before looking the session up, and moves the
   generation afterwards only when it ended a session or its database call failed; a logout that
-  ended nothing (unknown, expired, already ended) is again one map removal. So a flood of made-up
-  tokens, signed in with or signed out, costs one map removal each and never stops the cache for
-  anyone else (test: `zn-auth/tests/sessions.rs`). Bounded only by the TTL, also in this process:
+  ended nothing (unknown, expired, already ended) is again one map removal and one bounded unknown
+  entry. So a flood of made-up tokens, signed in with or signed out, costs one map removal each and
+  never stops the cache for anyone else (test: `zn-auth/tests/sessions.rs`); from the network, its
+  reads are bounded by the allowance below. Bounded only by the TTL, also in this process:
   changes that do not pass through those calls, namely a company deleted (its user links cascade in
   the database), writes to the principal or role model made by logic (computes, recomputes) and by
   jobs or schedules, and another process (a second server, the CLI's `zn tenant token
@@ -4189,6 +4548,128 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   back in during a broken upgrade. Reason: no default password, no unauthenticated endpoint,
   one access path (CLAUDE.md rule 9). The token can do more than set the password until zn-auth has
   a setup-only scope (follow-up in `docs/status.md`).
+- **Unknown tokens** (2026-12-16, SEC-2 of the 2026-12-14 system review; CLAUDE.md rules 17 to 19).
+  A well-formed session token that no cache entry answers costs one statement, so a client sending
+  random or dead tokens made the server read once per request, with no limit on the network
+  (`protect` and `POST /auth/logout`, the two lookups an HTTP client starts). Two parts:
+  - **A short memory of refusals.** A lookup that finds no live session (none, expired, revoked, or
+    its user no longer loads) stores the token's SHA-256 in its tenant's shard for
+    `unknown_cache_ttl` (`ZN_AUTH_UNKNOWN_TTL_MS`, 3 s, 0 to 5 s, zero keeps none), and the same
+    token is refused from memory meanwhile (`ZN-A502`, the same body and cleared cookie), by
+    `protect` and by sign-out; only from the instant of that read on, since a session past its
+    expiry was live before it (a lookup for an earlier instant reads again). Entries have one fixed size (`UNKNOWN_ENTRY_BYTES`, the digest, its
+    deadline and its place in the order of insertion): at most `ZN_AUTH_UNKNOWN_BYTES` (16 MiB, 64
+    KiB to 1 GiB) in all and `ZN_AUTH_UNKNOWN_TENANT_ENTRIES` (16,384, or what the budget holds if
+    less) per tenant, so a tenant's bytes are its count times the entry size; a tenant at either
+    bound drops its expired entries, then evicts its own oldest (one TTL for all, so the oldest
+    expires first), and stores nothing when it holds none (a full cache prunes expired entries
+    everywhere at most once a second, like the principals). **Fair share** (review of #18): when
+    the global bound is what blocks a put, a tenant below its fair share first takes the oldest
+    entry of the largest holder, if that holder is above the share; the share is the global bound
+    divided by the tenants holding entries (the storing tenant counted), at least one, at most the
+    per-tenant cap. A tenant at or below its share is never evicted for another, and one at or
+    above it makes room only in itself. The largest holder comes from a count per tenant kept
+    beside the global one (`O(log tenants)`, no scan of the shards). The same rule serves both
+    kinds of mark: the 3 s TTL alone would heal the unknown tokens' memory quickly, the live marks'
+    8 h would not (8 busy tenants at 16,384 each fill the default 16 MiB). A token stays
+    unknown only while nothing could have revived it: a sign-in drops its token's entry and stamps
+    the tenant once the session is committed (`Cache::issued`), and an unknown entry whose read
+    began before the stamp is not stored, so a token just issued is never shadowed (the read
+    either began after the commit and saw it, or its put meets the stamp or is dropped by it;
+    `cache/tests.rs`, `tests/unknown.rs`); a tenant forget (a user reactivated, roles changed)
+    drops them with the principals and refuses older puts the same way; a logout's forget drops its
+    token's; a user forget leaves them (no change to one user revives a token nobody holds). The
+    stamp moves only unknown puts, never a principal's. Another process issuing the same token
+    would need to draw the same 32 random bytes. Forgets are per process: a user reactivated (or
+    given back a role) through another process stays refused from memory in this one for up to
+    `unknown_cache_ttl` (3 s by default), since that forget reaches only the process that made it;
+    the next lookup after the TTL reads again and finds the session.
+  - **An allowance per client network.** A lookup that is not answered from memory, of a token not
+    marked live (below), takes one token of its client network's bucket first
+    (`ZN_AUTH_UNKNOWN_PER_MINUTE`, 60, 1 to 60,000; burst and refill per minute), at every level of
+    the sign-in limiter's hierarchy, which the server's unknown-host allowance uses too: an IPv4
+    address and its /24 (16 times), an IPv6 /64, its /56 (4 times) and its /48 (16 times). Only the
+    request that runs the token's read takes it (inside the read's single flight), so requests that
+    join that read take nothing (k concurrent requests of one token spend at most one). The runner
+    gives the token back when the read finds a live session or fails in the database (`ZN-A512`
+    spends nothing), and so does a runner dropped mid-read (its client went away: the taken token
+    gives itself back when dropped unsettled); only a read that found no session keeps it. A network with any level empty is
+    refused before the read: `429 ZN-A533` with `Retry-After`, nothing sent, and the flight is
+    landed so the next request starts a new read. The counted requests joined to that flight share
+    the `429`; a joined request that is not counted (an in-process caller, a live token) reads once
+    itself instead, so a refusal never reaches a caller the allowance does not cover. A request
+    keeps its cookie, a sign-out refused alike still
+    clears it (the browser asked to drop it; the session, unread, ends at its idle limit). A
+    refusal takes nothing. The map holds at most `unknown_networks` buckets
+    (`ZN_AUTH_UNKNOWN_NETWORKS`, 100,000, 4 to 1,000,000), the least recently used evicted first
+    (refused networks keep theirs fresh). Not counted: hits, refusals from memory, malformed tokens
+    (never read), a touch of a cached session (read live moments ago), a token marked live,
+    in-process callers (`Auth::authenticate`, `signed`, `logout`), and the sign-in's own sign-out
+    of the previous cookie, which the sign-in limiter already bounds. N lookups in flight hold at
+    most the burst.
+  - **The client address.** It is the address the server determined: a `ClientIp` extension, else
+    the socket's (`ConnectInfo`). zn-server sets `ClientIp` from the socket and trusts no forwarded
+    header, so every client behind one NAT, carrier-grade NAT, corporate proxy or reverse proxy
+    shares that address's buckets (and its /24 or /48 with the neighbours). One behaviour for a
+    missing address on every route that reads a session: a session cookie without a client address
+    is a wiring fault, `500 ZN-A511`, on `protect` and on sign-out, as a sign-in without one
+    always was, never a shared bucket; a sign-out without a cookie needs no address and answers as
+    before. A
+    trusted-proxy setting (take the client from a forwarded header only when the socket is a
+    listed proxy) is a follow-up in `docs/status.md`.
+  - **Live tokens skip the allowance** (review of #18). Without them an outsider on a shared address
+    could spend its allowance with random tokens and refuse the people behind it: a live session
+    whose principal entry expired or was evicted needs a read, and that read was counted like an
+    unknown token. A token a read just found live (and one a sign-in just issued) is marked in its
+    tenant's shard with its user for `live_cache_ttl` (`ZN_AUTH_LIVE_TTL_MS`, 28,800,000 ms, the
+    idle timeout; 0 to 604,800,000, seven days, the longest session; zero marks none), and each
+    read that finds it live marks it again; its lookups skip the allowance. A mark grants nothing:
+    every lookup still reads the session or finds its principal in the cache, as before. It is a
+    fixed-size entry like an unknown token's (`UNKNOWN_ENTRY_BYTES`), at most `ZN_AUTH_LIVE_BYTES`
+    (16 MiB, 64 KiB to 1 GiB) in all and `ZN_AUTH_LIVE_TENANT_ENTRIES` (16,384, or what the budget
+    holds if less) per tenant; a tenant at either bound drops its expired marks, then evicts its own
+    oldest, and stores nothing when it holds none; the fair share above keeps one tenant from
+    holding the whole budget. A mark goes with a
+    refusal of its token (the read that finds it dead stores an unknown entry in its place), a
+    logout of it, a user forget (`set_password`, `revoke_sessions`) and a tenant forget; a tenant
+    forget after a read began refuses that read's mark (a sign-in's stamp does not: it only stops
+    unknown puts). Precisely what a shared address still risks while an outsider keeps its bucket
+    empty: on this process, a token with no mark answers `429` until a token refills. That is a
+    session never read by this process within `live_cache_ttl`: used only through another process,
+    or since this process started, or idle longer than the TTL (with the default its session has
+    ended anyway), or evicted by the tenant's bound. A marked session, its cached requests and its
+    touches are served; sign-in has its own limiter and is unaffected.
+  Measured (`zn_testkit::measure`, `tests/unknown.rs`): 200 random tokens sent 200 statements and
+  still do in process; from one network they send 60 (the allowance) and the other 140 answer
+  `ZN-A533` with none; 50 requests of one dead token sent 50 and now send 1 (49 answered from
+  memory, the allowance spent once); a sign-out repeated with an ended token sends 1, then 0.
+  **Answers and timing:** an unknown token answers `401 ZN-A502` exactly as before, the body and the
+  cleared cookie byte for byte whether the refusal came from the database or from memory. Timing
+  differs in one way: a repeat within the TTL answers without a round trip. That tells only that
+  the same token was presented in the last seconds and found unknown, which only a holder of the
+  token can ask; it tells nothing about live sessions, since a live cached token is answered from
+  memory too, so the gap between a live and an unknown token narrows. `ZN-A533` answers every token
+  without a live mark alike, live or not; a marked token skips the allowance, which tells only the
+  holder of that token that this process read it live lately, something the holder already knows.
+  Trade-off: while a network is refused, a session of that network with no live mark whose entry
+  expired gets `429` until a token refills (the cases are listed under "Live tokens skip the
+  allowance"); the refill rate is an operator setting. Observed: the `zn_auth_unknown_held` and
+  `zn_auth_unknown_total` (hit, stored, discarded, refused, evicted) families, the same two for
+  live marks (`zn_auth_live_held`, `zn_auth_live_total`; a hit is a lookup that skipped the
+  allowance, counted only where it would otherwise have been counted), and `zn_auth_lookup_total` (spent, refused, evicted) with `zn_auth_lookup_networks`.
+  Per process, like the sign-in limiter (Valkey or tenant-affine routing later, section 12). The
+  bucket type is the sign-in limiter's (`limiter::Buckets`, LRU); the server's allowance for
+  unknown hosts (`crates/zn-server/src/tenant/lookups.rs`) keeps its own CLOCK map, and still
+  counts a request without an address against one `Local` network of its own, where zn-auth
+  answers `ZN-A511`; one shared network-bucket type for the three, with one behaviour for a
+  missing address, is a follow-up. Toolkit (section 12): caching (a negative cache, its staleness bound the TTL and the
+  issue stamp; a positive mark that grants nothing, dropped by every forget), rate limiting (token
+  buckets per network level, taken only by a read's runner and given back when it is dropped,
+  refused before any work, `Retry-After`), fair share (per-tenant caps, and a full global bound
+  makes room only from a tenant above its share),
+  limits (every bound a named setting with a test at it), monitoring (the families above), a
+  Bloom filter not needed (the exact bounded map is a few MiB); sharding, replication and queues do
+  not apply (a per-process guard in front of one read).
 
 ### 7.2 Egress (batch D)
 
@@ -4484,7 +4965,12 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   `42704`, answered as `ZN-S328` too). **PgBouncer**: a pooler in transaction mode does not forward
   startup options per client, so the readback refuses it; with PgBouncer 1.21 or later set the five in
   its `connect_query` (beside the prepared-statement requirement above). `transaction_timeout=0` is
-  sent explicitly where it is off, so a role or database default cannot switch it on.
+  sent explicitly where it is off, so a role or database default cannot switch it on. **`jit=off`**
+  (2026-12-17, measured review MR-3) rides with them and is read back in the same statement (refused
+  as `ZN-S326` too): our statements are keyset pages, point probes and bounded writes, and on a
+  2-million-row tenant the planner's cost passed `jit_above_cost` and spent 0.7 to 0.9 s of a 3 s list
+  read compiling the plan; no statement of ours runs long enough to repay a compile. With PgBouncer
+  set it in `connect_query` beside the five.
   **Lanes** of the request pool (`DbConfig::requests`): 2 shared point readers, 4 leased range
   scanners, 4 leased writers. A read the root filter picks by id (`t0.id = $n`, `= ANY($n)`) is a point
   read on the readers, pipelined and prepared; every other read (searches, lists, counts, groups,
@@ -4756,6 +5242,118 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
     Its number is the baseline later PRs are held to.
   - Left for PR 2: spans and their OTLP export, logic, egress and job metrics, the job, schedule,
     install and boot scopes, `/debug/top`, the open-loop latency bench with its ceilings and A/B.
+- **Listener limits** (2026-12-16, SEC-3 of the 2026-12-14 system review; CLAUDE.md rules 18 to 20).
+  Both listeners (`ZN_LISTEN`, `ZN_METRICS_ADDR`) serve HTTP/1.1 through zn-server's own accept loop
+  (`listener.rs`) on hyper's server connection instead of `axum::serve`, which offers no bound at all:
+  its connections were neither counted nor timed, and the request deadline (`harden::layer`) starts only
+  once a head is parsed. What is bounded now, each a setting with a checked range (`ZN-H430` outside it):
+  - Request heads: `ZN_HEADER_READ_TIMEOUT_MS` (10,000; 100 to 600,000). A new connection has that long
+    for its first complete head, a kept-alive one that long from the first byte of its next head; then
+    it is closed with no answer (slowloris). The body is read inside the request deadline, as before.
+  - Idle keep-alive: `ZN_IDLE_TIMEOUT_MS` (75,000; 100 to 3,600,000): a connection whose answer was sent
+    and whose next request has not begun is closed after that long. 75 s is above the 60 s idle timeout
+    common to proxies and load balancers, so a proxy in front drops an idle upstream connection before
+    this side does and never sends a request on one being closed; that is also why it is a setting apart
+    from the head timeout and not the same one.
+  - Connections: `ZN_MAX_CONNECTIONS` (4,096; 1 to 1,000,000) on the API listener,
+    `ZN_METRICS_MAX_CONNECTIONS` (16; 1 to 1,024) on the operator one. A connection is accepted only with
+    a slot (a `zn_fair::Fair` with one key, so no plain semaphore: rule 18's gate), held until it closes.
+    With every slot taken the loop accepts one connection more and holds it unserved while it makes
+    room: it asks the connection idle longest to close (hyper's graceful shutdown, which closes an idle
+    keep-alive connection at once), never one with a request in flight, a head on its way or a
+    pipelined request already in hyper's buffer, and serves the held one on the slot that frees. With none idle it waits for a slot or for a connection to go
+    idle; the next connections wait in the kernel's listen backlog, which refuses beyond it, and no task
+    is spawned above the cap. Eviction, because the idle timeout alone does not free slots fast enough:
+    a client with no token can open every slot with one cheap request each (`GET /health/live`) and
+    then hold them idle for the whole `ZN_IDLE_TIMEOUT_MS`, and the same goes for the operator listener.
+    Every other state of a slot is bounded within seconds: a head by the head timeout, a request by the
+    request deadline, its answer by the write timeout. The idle connections are a list in the order
+    they went idle, each entry the connection's head, read and request counts at that moment (requests
+    are counted as they reach the router, so a pipelined request parsed from the buffer with no read
+    counts too), so an entry whose connection read a byte since, started its next head or request, or
+    closed is skipped as stale; stale entries
+    are dropped once the list reaches twice the slots, so it stays bounded and costs O(1) per entry. A
+    connection that read a byte of its next head just as it was asked may still be closed: the client
+    sees a closed idle connection, which every HTTP client already retries; the connection's own
+    future is polled before the request to close, so a head already in its buffer is parsed first and
+    the connection is busy, not idle. The open-file limit must be above the cap plus the database
+    connections; at the limit an accept fails, is counted and
+    retried after 1 s, as `axum::serve` did.
+  - Head size: `ZN_MAX_HEAD_BYTES` (65,536; 8,192 to 1,048,576) and `ZN_MAX_HEADERS` (100; 1 to 1,000),
+    hyper's read buffer (`max_buf_size`, about 400 KiB by default) and header count, both listeners. A
+    larger head is answered `431` and closed. 8,192 is hyper's least buffer (it refuses a smaller one).
+    The header count is set only when it is not hyper's 100, which hyper keeps on the stack: any other
+    count costs a heap allocation per request. hyper's one `max_buf_size` also caps its write buffer
+    (an answer's bytes queued before it waits for the socket) and the chunk a body is read in, so both
+    are 64 KiB by default too; what that costs large answers and uploads is not measured yet (the bench
+    below sends a two-byte answer).
+  - Writes: `ZN_WRITE_TIMEOUT_MS` (30,000; 100 to 3,600,000), both listeners. A write the client does
+    not take (it stopped reading an answer larger than the socket buffers) fails as `TimedOut` after
+    that long without progress, which closes the connection and frees its slot; progress of any size
+    restarts the clock, so a slow reader that keeps reading is never cut. The deadline lives in the
+    socket wrapper beside the read count (one timer per connection, made at its first stalled write and
+    reused). Without it a signed-in client could hold a slot for ever, and shutdown would never end.
+    One limit: hyper starts reading the next head as soon as an answer's body has ended, while up to
+    `max_buf_size` (64 KiB by default) of that answer may still sit in its buffer, so the idle clock
+    (`ZN_IDLE_TIMEOUT_MS`) already runs over that tail. A reader slower than about 870 bytes a second
+    on it (64 KiB in 75 s) is closed as idle, and a connection asked to close at the cap flushes its
+    tail first, so the accept loop waits on it that long. Follow-up: start the idle wait only once the
+    socket is flushed.
+  - Shutdown grace: `ZN_SHUTDOWN_GRACE_MS` (15,000; 0 to 600,000), the API listener's. After the signal
+    its connections have that long to finish their request in flight; the ones still open then are
+    dropped and counted, and serving returns. The operator listener is stopped right after (its task
+    is aborted, which asks its connections to close). The orchestrator's stop timeout must be above
+    the grace plus the job worker's (`ZN_JOBS_GRACE`), or it kills the process first: Docker's default
+    of 10 s is below the 15 s default here, so set `stop_grace_period` (Kubernetes:
+    `terminationGracePeriodSeconds`, 30 s by default).
+  - Requests in flight per tenant: `ZN_IN_FLIGHT_PER_TENANT` (a quarter of `ZN_MAX_CONNECTIONS`, at
+    least 1; 1 to `ZN_MAX_CONNECTIONS`), out of `ZN_MAX_CONNECTIONS` slots in all (an HTTP/1.1
+    connection carries one request at a time, so the total is reached first through the connections;
+    only in-process callers can meet it here, `503 ZN-H442`). A record request above its tenant's share
+    answers `503 ZN-H441` with `Retry-After: 1` at once, never waiting, the usual JSON error answer, while
+    every other tenant is still admitted (`inflight.rs`; the share is a `Fair<TenantId>` taken with
+    `try_acquire`). The slot is given back once the answer is written to the socket, not when the
+    handler returns: it rides in the answer's body, which never reports its end while it holds the
+    slot (so hyper polls it once more when its buffer has room again, instead of dropping it with the
+    whole answer still queued), and at the body's end the connection holds it until hyper's buffer is
+    written (`listener::Delivery`, released at the socket's next flush, which hyper calls only with
+    its buffer empty) or the connection closes. Otherwise a tenant's signed-in clients could read big
+    answers slowly enough to pass the write timeout (a few bytes per interval) on more connections
+    than its share, each holding a connection slot for as long as it reads, until every slot of the
+    listener was theirs and nothing was idle to evict; now they hold at most the tenant's share. Where it sits:
+    after the tenant layer, the admission layer (a held tenant is refused as before, with no slot) and
+    the auth layer, before the handler. Behind the auth layer on purpose: a slot taken before it could be
+    spent by anyone who knows a tenant's host, so an outsider could hold a tenant's whole share with slow
+    sign-in bodies and shut its users out; behind it only the tenant's own signed-in users spend it.
+    Unsigned requests are bounded by the connection slots and the head timeout, the sign-in routes by
+    their hashing slots (`ZN_AUTH_HASH_PER_TENANT`) and the per-network allowances.
+  How the two clocks run: hyper arms its header read timer whenever it starts reading a head, at a
+  connection's start and again as soon as an answer is written, and closes the connection when it
+  fires. The listener gives hyper its own timer (`Clock`), whose wait is the head timeout on a new
+  connection and, on a kept-alive one, the idle timeout until a byte arrives (seen by the socket wrapper
+  as one relaxed atomic add per read), then the head timeout from that moment. hyper uses that timer for
+  nothing else on an HTTP/1 server; the unit tests pin the deadlines, the live tests (`tests/listener.rs`)
+  the closes over real sockets (`an_idle_connection_is_closed_and_a_next_head_has_the_header_timeout`
+  is the canary for a hyper bump that changes how it uses the timer). Shutdown is the one
+  `axum::serve` had, with a bound: the signal ends accepting, every connection is asked to close once
+  its request in flight is answered (an idle one closes at once), and serving returns when the last one
+  has closed or, past the shutdown grace, once the rest were dropped; dropping the operator's task asks
+  the same. Every request still carries
+  `ConnectInfo` (the client address of `zn_auth::http::ClientIp`). No upgrades are served (no route
+  needs one), and HTTP/2 stays off as before.
+  Metrics (rule 20): `zn_http_connections{listener}` (open), `zn_http_connection_slots{listener}` and
+  `zn_http_connections_total{listener,event}` with `accepted`, `full` (the loop found every slot taken and
+  waited), `failed` (accept errors), `header_timeout`, `idle`, `evicted` (an idle connection asked to
+  close at the cap), `write_timeout` and `dropped` (open past the shutdown grace); the request slots as
+  pool `requests_in_flight` of the `zn_fair_*` families (`bound="key"` counts the `ZN-H441` answers).
+  Nothing is logged per connection, so a flood of slow heads costs no log line. Cost (rule 20): the bench
+  `listener` (zn-server) measures instructions per kept-alive request over loopback through the socket
+  wrapper and the clock. Follow-up: a share of the connection slots per client network once the
+  trusted-proxy setting exists (until then every client behind a proxy is one network, so such a share
+  would starve them). Until then one client can still hold every slot without a byte: a connection
+  that never sends one is not idle (it is not in the eviction list), it is closed only by the head
+  timeout, so a client reconnecting about `ZN_MAX_CONNECTIONS / ZN_HEADER_READ_TIMEOUT_MS` times a
+  second (410 with the defaults) keeps every slot taken.
 
 ## 9. Repository
 
@@ -4778,6 +5376,16 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   branches, is kept as `znova-private` (its pull request refs cannot be deleted and still held an old work
   email address, so the public repository is a new repository with the same `main`, not the old one made
   public). Outside contributors need approval before any workflow runs on their pull request.
+  The rust job's Postgres (2026-12-17) is started in a step rather than as a service container: Docker Hub
+  refused GitHub's runners for over half an hour on 2026-12-16 (`toomanyrequests: too many failed login
+  attempts`), and a service pull has one registry and no retry, so every pull request failed before a line
+  ran. The image is pinned by digest, so its content is the same from any registry: the step tries Google's
+  Docker Hub mirror (`mirror.gcr.io`) first and Docker Hub second, three rounds with backoff and jitter, each
+  pull under a timeout. Rejected: Docker Hub credentials (an outside account and a secret for a public
+  repository's CI), a copy on ghcr.io (one more image to keep in step with the digest), and Postgres from
+  apt (a second way of installing it, unlike what developers run). `tools/check_repo.py` keeps every image
+  in compose files and workflows pinned by digest, one digest per image name, so CI tests the Postgres
+  developers run.
 - **Scheduled whole-system reviews, read-only and measured in turns** (owner, 2026-12-14). Agents building
   one feature at a time each see only their part, so problems between parts and slow drift from these rules
   go unseen. A review of the whole system runs at least every two weeks and after every 15 merged PRs. Read-only
@@ -4800,6 +5408,35 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   and restore are checked on a timer, not when someone remembers, because a gate that runs only on pull requests
   never sees a dependency that became vulnerable after it merged or a backup that stopped restoring. The list and
   the cadence are in CLAUDE.md "Routines"; the log is `docs/status.md` "Routines".
+- **Gates for rules 7 and 11** (CI-5, 2026-12-16). Rule 7 (all SQL from `zn-sql`) and rule 11 (no secrets in the
+  repository) had no gate. `tools/check_repo.py` `check_sql_text` reads every Rust string literal outside
+  `crates/zn-sql` and test code and refuses one that reads as a SQL statement; `tools/guard.sh` refuses
+  secret-shaped strings in every file in the index and in commit messages. Choices and reasons:
+  - **Shape, not keywords.** A leading keyword alone matches hundreds of messages and labels ("create",
+    "update the field", `DELETE /api/...`); a keyword followed by its statement's shape (`UPDATE x SET`,
+    `GRANT .. ON`) matched every SQL literal in the repository (663, all in `zn-sql` or test code) and no
+    message. Keywords match in any case, but prose shapes ("select one from the list", "grant {role} create
+    on {}") pass unless the text is upper case or carries a mark of code (`$1`, `;`, `=`, `::`, `*`; a
+    snake_case name is no mark, since messages name fields too). SQL put together at run time (`push_str`,
+    `+`, `format!` of parts) is caught piece by piece: an upper-case clause keyword followed by more text
+    (`" WHERE id = "`, `"ORDER BY a"`), while a bare keyword and an HTTP method with a path pass. A `.sql`
+    file outside zn-sql and test directories, and an `include_str!` or `include_bytes!` of one outside test
+    code, are refused too. Out of scope: lower-case pieces, SQL whose keyword comes from a variable, and an
+    included file under another extension or named through a constant; the gate catches the common slip, the
+    review the rest.
+  - **Test code is outside the rule**, as for the limits gate: tests, benches and examples drive the
+    database as its owner to set up and inspect, and none of it is shipped.
+  - **No allowlist.** There is nothing to allow: SQL outside `zn-sql` is always moved, and a false
+    positive refines `SQL_SHAPES`. A Postgres client crate outside `zn-sql` is refused by name
+    (`*postgres*`, sqlx, diesel, sea-orm, pq-sys, libpq) in every dependency table, dev included; deny.toml's
+    wrappers rule covers tokio-postgres and the crates built on it too, but only in CI, and not drivers
+    beside it (diesel's libpq) or the protocol crates alone.
+  - **Secrets: few patterns, high signal.** PEM private keys, GitHub, AWS key id, Slack, Anthropic and
+    OpenAI keys and URLs with an inline password, the forms that leak and that GitHub push protection and GitGuardian also
+    look for, caught before the push. Placeholders are named narrowly (a short list of fake passwords,
+    templates, the reserved example hosts and documentation address ranges), so a real host with any real
+    password fails. Hits print as file and line only, so the guard never copies a secret into a CI log,
+    and the self-test builds every trigger at run time, so this public repository never holds one.
 
 ## 10. Dependencies and supply chain
 
@@ -4870,7 +5507,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 
 | Concept | Use it when | In znova | Status |
 |---|---|---|---|
-| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b) |
+| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (#38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
 | Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
 | CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links | planned (client, files) |
 | Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)` (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). Composite and ordered indexes for multi-term sorts come with `order-index` | partly: leading columns built |
@@ -4881,7 +5518,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Pub/Sub | one event, many listeners | the Postgres change log (the transactional outbox) feeds caches, realtime, search and webhooks through consumer cursors; core NATS carries only the realtime fan-out (stack table, no JetStream). Decided (owner, 2026-12-05, Q5): one relay per cell (a leader by advisory lock) reads the change log across tenants through `zn_change_tenants` and per tenant through row-level security, and publishes `(model, ids, txid)` per tenant on core NATS (no JetStream, no field values); Postgres stays the log, so a lost message is caught up from the cursor | planned (the change-log work first, NATS later) |
 | Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers. The cursor tracks transactions in progress (`xmax` frontier and an `xip` pending set) so no long transaction stalls a consumer, and every cursor lives in Postgres (section 3, "Change log and history") | planned |
 | WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy | planned |
-| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); answer memory per process with a tenant at most half, `503 ZN-H452` and `Retry-After` when it stays full (built, section 3 "Bytes and memory in flight"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres. Planned: OpenAPI build slots per process and per tenant through `zn-fair` (D4, section 7.1) | partly |
+| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); answer memory per process with a tenant at most half, `503 ZN-H452` and `Retry-After` when it stays full (built, section 3 "Bytes and memory in flight"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"); session lookups that find no session per client network, `ZN-A533` (built, section 7.1 "Unknown tokens"). Record requests in flight per tenant, `503 ZN-H441`, and connection slots per listener with head and idle timeouts (built, section 8 "Listener limits"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres. Planned: OpenAPI build slots per process and per tenant through `zn-fair` (D4, section 7.1) | partly |
 | API gateway | one entry point for all services | `zn-server`: host routing, tenant admission, auth, records and actions; files, AI and MCP join behind it | partly |
 | Circuit breaker | one failing service breaks the rest | the database link: a failed reopen backs the lane off with jitter and callers fail fast (built, section 8 "Limits per lane"); per outbound origin in `zn-egress` (built, section 7.2 "Shared bounds"): open after 5 connection failures in a row, refuse at once for 30 s plus jitter, one trial call closes or reopens it, bounded entries; mail, webhooks, AI, object storage and module call definitions (D3, section 2.3 "External calls in a business flow", planned) get it by calling egress | built |
 | Replication | a server dies and data must survive | Postgres streaming replication and point-in-time recovery; files replicated by the object store; restore tested. Added (audit 3 R2, C3): per-tenant restore through the tenant move tool fed from a restored copy, a restore epoch that makes projections rebuild, and a restore drill in CI (section 8) | planned (operations) |
@@ -4892,6 +5529,6 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Saga pattern | one transaction across many services | a chain of jobs with the outbox and compensating steps, each idempotent, state in Postgres. Decided (D3, section 2.3 "External calls in a business flow"): reserve then confirm, where a committed state field is the lock, a schedule releases expired reservations and a late answer is compensated by another call | planned (needs the outbox; call definitions first) |
 | Object storage | images, video, large files | S3-compatible storage through `zn-egress` (Operator destination); Postgres keeps metadata and access | planned (the files work) |
 | Search index | full-text search over large data | Postgres pg_textsearch and pg_trgm, pgvector for meaning (stack table); an external engine only as a rebuildable projection | planned |
-| Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check. Egress's failed-name cache is a bounded exact map with a TTL for now (section 7.2), the Bloom filter its later form if it must remember more names than it can hold | planned |
+| Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, breached-password prefixes, cache negatives); never the only check. Egress's failed-name cache (section 7.2) and the unknown session tokens (section 7.1 "Unknown tokens") are bounded exact maps with a TTL for now, the Bloom filter their later form if they must remember more than they can hold | planned |
 | Idempotency key | a retried request must not act twice | job keys (built); a stable effect key per unit of an effect job, the same on every re-run, for the receiver's deduplication (built, section 2.3 "Effect jobs"); `Idempotency-Key` on API writes and actions (built, section 3 "Request keys"); on every webhook and mail send, and on every module call through its receiver key and `dedupe` (planned, D3, section 2.3 "External calls in a business flow") | partly: API writes, actions and effect jobs |
 | Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported on the operator listener (built, section 8 "Observability as built": HTTP requests, time, statements and round trips per route, errors per code, lanes, fair slots, tenants, logs, process; one request line per request with tenant and user ids, never as labels); the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1), exported as a metric with observability PR 2; alerts on budgets and traces with PR 2 | partly |
