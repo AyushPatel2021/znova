@@ -270,6 +270,8 @@ fn the_start_applies_unknown_hosts_per_minute() -> Result {
         let vars: HashMap<&str, String> = [
             ("ZN_DATABASE_URL", db.app_url().to_owned()),
             ("ZN_ADMIN_DATABASE_URL", db.owner_url().to_owned()),
+            // This start migrates as the owner (the test harness says so; the default is off).
+            ("ZN_MIGRATE_ON_START", "on".to_owned()),
             ("ZN_CONTROL_DATABASE_URL", control_url(&db)?),
             ("ZN_MODULE_PATH", modules.0.display().to_string()),
             ("ZN_APP_ROLE", app_role()?.ident().as_str().to_owned()),
@@ -289,17 +291,24 @@ fn the_start_applies_unknown_hosts_per_minute() -> Result {
         .collect();
         let config = Config::from_vars(|k| vars.get(k).cloned())?;
         assert_eq!(config.unknown_hosts, HostRate::per_minute(2));
-        let egress = zn_egress::Egress::new()?;
         let client = async {
-            // Wait for the listener: bounded attempts, no timing claim.
+            // Wait for the listener: bounded attempts, no timing claim; a fresh client per attempt,
+            // since refused connects while the start migrates would open one client's circuit
+            // breaker (zn-egress) for longer than this wait.
             let mut first = None;
             for _ in 0..600 {
+                let Ok(egress) = zn_egress::Egress::new() else {
+                    break;
+                };
                 if let Ok(status) = status_over_tcp(&egress, port, "u0.test").await {
                     first = Some(status);
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            let Ok(egress) = zn_egress::Egress::new() else {
+                return [first, None, None, None];
+            };
             [
                 first,
                 status_over_tcp(&egress, port, "u1.test").await.ok(),

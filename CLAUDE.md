@@ -343,8 +343,20 @@ pnpm build:modules [--frozen]                    rebuild every module in modules
                                                  --rebuild ignores the cache; ZN_NODE: the Node
                                                  binary (else `node` on PATH when it is the
                                                  .nvmrc version)
-cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL,
+cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_URL,
                                                  ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH,
+                                                 ZN_MIGRATE_ON_START off (decisions 5
+                                                 "Migrations run outside server startup": off
+                                                 needs no owner, never migrates, waits not
+                                                 ready, 503 ZN-H495, until zn migrate ran and
+                                                 while a run holds the migration lock,
+                                                 checking again up to ZN_SCHEMA_CHECK_MAX_MS
+                                                 30000 (1000..600000); on (dev): migrates at
+                                                 start with ZN_ADMIN_DATABASE_URL, required,
+                                                 ZN-H500, refused beside another instance,
+                                                 ZN-H496; with off a set
+                                                 ZN_ADMIN_DATABASE_URL refuses the start,
+                                                 ZN-H503; zn migrate needs it, ZN-C720),
                                                  ZN_ACROSS_ROLE zn_across (the NOLOGIN owner of
                                                  the cross-tenant functions; start refused,
                                                  ZN-H497, unless it is fit)

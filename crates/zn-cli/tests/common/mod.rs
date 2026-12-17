@@ -96,7 +96,11 @@ pub async fn server(env: &Env) -> Result<(AppState, Auth<Principals>)> {
     let config = Config::from_vars(|k| env.var(k))?;
     let control = Control::connect(&config.control_database_url).await?;
     let db = zn_sql::Db::connect(&zn_sql::DbConfig::new(config.database_url.clone())).await?;
-    let installed = zn_server::startup::install(&config, &control, &db).await?;
+    let owner = config
+        .admin_database_url
+        .clone()
+        .ok_or("ZN_ADMIN_DATABASE_URL is set in these tests")?;
+    let installed = zn_server::startup::install(&config, &owner, &control, &db).await?;
     let (registry, bundles, holds) = (installed.registry, installed.bundles, installed.holds);
     let (registry, runtime) = tokio::task::spawn_blocking(move || {
         zn_logic::Runtime::new(zn_runtime::PoolConfig::default(), &registry, &bundles)

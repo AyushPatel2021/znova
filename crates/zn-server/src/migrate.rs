@@ -1,19 +1,28 @@
-//! The one framework-migration runner (`docs/decisions.md` section 7.1).
+//! The one framework-migration runner (`docs/decisions.md` sections 5 and 7.1).
 //!
-//! At startup, on the owner connection, it takes the migration advisory lock, creates the
-//! `zn_migration` ledger if missing, and applies every entry of every list whose id is not recorded,
-//! list by list, in order. Lists come from each crate that owns framework tables: [`control`] here,
-//! then the `framework_migrations` of zn-auth, zn-install, zn-jobs, `zn_sql::across` (the
-//! cross-tenant listings, which read the job tables) and `zn_sql::wave` (the `zn_guard` function of
-//! a wave's verdicts). Ids are global and never reused, so each starts
-//! with its owner (`server-0001-tenants`, `auth-0001-credential`, `sql-0001-across`).
+//! `zn migrate` runs it, and a server start only with `ZN_MIGRATE_ON_START=on` ([`run_alone`],
+//! refused beside another instance, `ZN-H496`); a start that does not migrate only reads which of
+//! [`ids`] are applied. On the owner connection it takes the migration advisory lock (waiting at
+//! most `ZN_MIGRATION_LOCK_WAIT_MS`), creates the `zn_migration` ledger if missing, and applies every
+//! entry of every list whose id is not recorded, list by list, in order. The lists ([`lists`]) come
+//! from each crate that owns framework tables: [`control`] here, then the `framework_migrations` of
+//! zn-auth, zn-install, zn-jobs, `zn_sql::across` (the cross-tenant listings, which read the job
+//! tables), `zn_sql::wave` (the `zn_guard` function of a wave's verdicts) and request keys, and last
+//! [`control_reads`] here. Ids are global and never reused, so each starts with its owner
+//! (`server-0001-tenants`, `auth-0001-credential`, `sql-0001-across`).
 
 use std::fmt;
 
 use zn_sql::DbError;
+use zn_sql::Ident;
 use zn_sql::IdentError;
-use zn_sql::control::{self, LockWait, Migrator};
-use zn_sql::ddl::{AppRole, FrameworkMigration};
+use zn_sql::control::{
+    self, FLAG_TABLE, LEDGER_TABLE, LockWait, Migrator, RELEASE_TABLE, SERVER_APPLICATION,
+    SYNC_TABLE,
+};
+use zn_sql::ddl::{AppRole, DdlOp, FrameworkMigration};
+
+use crate::config::Config;
 
 /// `lock_timeout` of every DDL statement: the schema planner's (`zn_schema::LOCK_TIMEOUT_MS`), so both
 /// wait and fail the same way.
@@ -30,21 +39,45 @@ pub enum MigrateError {
     Ledger(DbError),
     /// A list could not be built (a framework bug).
     Build(String),
+    /// `ZN-H496`: a start that migrates (`ZN_MIGRATE_ON_START=on`) found other server instances
+    /// connected (this many connections), so it ran nothing.
+    Crowded { connections: i64 },
 }
 
 impl fmt::Display for MigrateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::Crowded { connections } = self {
+            return write!(
+                f,
+                "ZN-H496: ZN_MIGRATE_ON_START=on but another server instance is connected to this \
+                 database ({connections} connection(s) named {SERVER_APPLICATION}); a start that \
+                 migrates is for a single instance: stop the others, or set ZN_MIGRATE_ON_START=off \
+                 and run zn migrate before the rollout"
+            );
+        }
         f.write_str("ZN-H431: ")?;
         match self {
             Self::DuplicateId(id) => write!(f, "framework migration id {id:?} appears twice"),
             Self::Failed { id, error } => write!(f, "framework migration {id:?} failed: {error}"),
             Self::Ledger(e) => write!(f, "the migration ledger is unavailable: {e}"),
             Self::Build(e) => write!(f, "a framework migration list cannot be built: {e}"),
+            Self::Crowded { .. } => Ok(()),
         }
     }
 }
 
 impl std::error::Error for MigrateError {}
+
+impl MigrateError {
+    /// The stable code: `ZN-H496` for a crowded start, `ZN-H431` for everything else.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Crowded { .. } => "ZN-H496",
+            _ => "ZN-H431",
+        }
+    }
+}
 
 impl From<IdentError> for MigrateError {
     fn from(e: IdentError) -> Self {
@@ -175,6 +208,112 @@ async fn apply_locked(
     Ok(done)
 }
 
+/// The server's last list: `SELECT` on the migration ledger, the schema releases, the database
+/// flags and the tenants' finished install runs for `control_role`, so a start that does not migrate reads the installed schema version on
+/// the control connection (`zn_sql::control::Control::schema_version`). Last, since the install
+/// executor's list creates two of the tables (docs/decisions.md section 5 "Migrations run outside
+/// server startup").
+///
+/// # Errors
+/// Never in practice: the names are fixed.
+pub fn control_reads(control_role: &AppRole) -> Result<Vec<FrameworkMigration>, MigrateError> {
+    let ops = [LEDGER_TABLE, RELEASE_TABLE, FLAG_TABLE, SYNC_TABLE]
+        .into_iter()
+        .map(|table| {
+            Ok(DdlOp::GrantRead {
+                table: Ident::new(table)?,
+                role: control_role.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>, IdentError>>()?;
+    Ok(vec![FrameworkMigration {
+        id: "server-0002-control-reads",
+        ops,
+    }])
+}
+
+/// Every framework migration list, in the order they apply: the server's control tables, zn-auth,
+/// zn-install, zn-jobs, the cross-tenant listings, the wave guard, request keys, and the control
+/// role's reads. The one place they are built: the server's start, its schema check and the `zn`
+/// database commands all use it.
+///
+/// # Errors
+/// [`MigrateError::Build`] when a list cannot be built (a framework bug).
+pub fn lists(config: &Config) -> Result<Vec<Vec<FrameworkMigration>>, MigrateError> {
+    let build = |e: &dyn fmt::Display| MigrateError::Build(e.to_string());
+    Ok(vec![
+        control(&config.control_role)?,
+        zn_auth::framework_migrations(&config.app_role)?,
+        zn_install::framework_migrations(&config.app_role)?,
+        zn_jobs::framework_migrations(&config.app_role).map_err(|e| build(&e))?,
+        zn_sql::across::framework_migrations(&config.app_role, &config.across_role)
+            .map_err(|e| build(&e))?,
+        zn_sql::wave::framework_migrations(&config.app_role).map_err(|e| build(&e))?,
+        zn_sql::request_key::framework_migrations(&config.app_role)?,
+        control_reads(&config.control_role)?,
+    ])
+}
+
+/// The ids of `lists`, in order.
+#[must_use]
+pub fn ids(lists: &[Vec<FrameworkMigration>]) -> Vec<&'static str> {
+    lists.iter().flatten().map(|m| m.id).collect()
+}
+
+/// [`run_waiting`] for a start that migrates (`ZN_MIGRATE_ON_START=on`): under the migration lock,
+/// before any DDL, it refuses with [`MigrateError::Crowded`] when another server instance is
+/// connected (connections named [`SERVER_APPLICATION`]). On success the lock is still held
+/// ([`Alone`]): the caller opens its own named connections first and then unlocks, so of two
+/// instances starting together the second, which gets the lock only then, counts the first's.
+///
+/// # Errors
+/// As [`run_waiting`], and `ZN-H496`.
+pub async fn run_alone(
+    url: &str,
+    lists: &[Vec<FrameworkMigration>],
+    lock_wait: LockWait,
+) -> Result<(Alone, Vec<&'static str>), MigrateError> {
+    let m = Migrator::connect(url, LOCK_TIMEOUT_MS)
+        .await
+        .map_err(MigrateError::Ledger)?
+        .with_lock_wait(lock_wait);
+    m.lock().await.map_err(MigrateError::Ledger)?;
+    let result = match m.servers_connected().await {
+        Ok(0) => apply_locked(&m, lists, Retry::DEFAULT).await,
+        Ok(connections) => Err(MigrateError::Crowded { connections }),
+        Err(e) => Err(MigrateError::Ledger(e)),
+    };
+    match result {
+        Ok(ids) => Ok((Alone(m), ids)),
+        Err(e) => {
+            // The error is the answer; a failed unlock ends with the session anyway.
+            let _ = m.unlock().await;
+            Err(e)
+        }
+    }
+}
+
+/// The migration lock [`run_alone`] still holds, on the owner's connection: [`Alone::unlock`]
+/// releases it and closes the connection; dropping it closes the connection, which releases the
+/// lock as well.
+pub struct Alone(Migrator);
+
+impl fmt::Debug for Alone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Alone")
+    }
+}
+
+impl Alone {
+    /// Releases the migration lock and closes the owner's connection.
+    ///
+    /// # Errors
+    /// `ZN-H431` when the unlock cannot be sent.
+    pub async fn unlock(self) -> Result<(), MigrateError> {
+        self.0.unlock().await.map_err(MigrateError::Ledger)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,5 +379,53 @@ mod tests {
         for e in all {
             assert!(e.to_string().starts_with("ZN-H431: "), "{e}");
         }
+    }
+
+    #[test]
+    fn the_control_role_reads_the_schema_version_last_and_a_crowded_start_says_so() {
+        let role = zn_sql::Ident::new("zn_control")
+            .ok()
+            .and_then(|i| AppRole::new(i).ok());
+        let Some(role) = role else {
+            panic!("role name");
+        };
+        let list = control_reads(&role).map_err(|e| e.to_string());
+        let statements = list.map(|l| {
+            assert_eq!(l.len(), 1);
+            assert_eq!(l[0].id, "server-0002-control-reads");
+            l[0].ops
+                .iter()
+                .flat_map(zn_sql::ddl::DdlOp::statements)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            statements,
+            Ok(vec![
+                "GRANT SELECT ON \"zn_migration\" TO \"zn_control\"".to_owned(),
+                "GRANT SELECT ON \"zn_schema_release\" TO \"zn_control\"".to_owned(),
+                "GRANT SELECT ON \"zn_flag\" TO \"zn_control\"".to_owned(),
+                "GRANT SELECT ON \"zn_tenant_sync\" TO \"zn_control\"".to_owned(),
+            ])
+        );
+        let crowded = MigrateError::Crowded { connections: 3 }.to_string();
+        assert!(crowded.starts_with("ZN-H496: "), "{crowded}");
+        assert!(
+            crowded.contains("3 connection(s) named znova-server"),
+            "{crowded}"
+        );
+        assert!(!crowded.contains("ZN-H431"), "{crowded}");
+        assert_eq!(MigrateError::Crowded { connections: 1 }.code(), "ZN-H496");
+        assert_eq!(MigrateError::Build("x".into()).code(), "ZN-H431");
+        let lists = vec![
+            vec![FrameworkMigration {
+                id: "a",
+                ops: vec![],
+            }],
+            vec![FrameworkMigration {
+                id: "b",
+                ops: vec![],
+            }],
+        ];
+        assert_eq!(ids(&lists), ["a", "b"]);
     }
 }

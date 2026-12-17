@@ -396,9 +396,28 @@ impl Listener {
     /// Serves `router` on every connection (each request carries the peer as
     /// `ConnectInfo<SocketAddr>`) until `shutdown` completes, then lets the open connections finish
     /// their request in flight and returns once the last one has closed, or once the ones still open
-    /// past the shutdown grace were dropped.
+    /// past the shutdown grace were dropped. The socket closes as the shutdown begins, so a new
+    /// connection is refused while the others drain.
     pub async fn serve(self, router: Router, shutdown: impl Future<Output = ()>) {
+        let drain = self.accept(router, shutdown).await;
         let Self { tcp, shared } = self;
+        drop(tcp);
+        drain.finish(&shared).await;
+    }
+
+    /// [`Listener::serve`] that keeps the socket bound and returns the listener once its connections
+    /// drained, for the next router: a start waiting for `zn migrate` serves its waiting answers this
+    /// way, then the application on the same socket (connections arriving between the two wait in
+    /// the socket's backlog). The counters carry on.
+    pub async fn serve_until(self, router: Router, shutdown: impl Future<Output = ()>) -> Self {
+        let drain = self.accept(router, shutdown).await;
+        drain.finish(&self.shared).await;
+        self
+    }
+
+    /// The accept loop until `shutdown`; then every connection is asked to close.
+    async fn accept(&self, router: Router, shutdown: impl Future<Output = ()>) -> Drain {
+        let (tcp, shared) = (&self.tcp, &self.shared);
         // `stop` asks every connection to close, `drop` makes the ones left close at once; each holds
         // an `open` receiver until it has closed.
         let (stop, stopping) = watch::channel(false);
@@ -440,9 +459,9 @@ impl Listener {
                 }
             };
             shared.accepted.fetch_add(1, Ordering::Relaxed);
-            let slot = Open::new(&shared, slot);
+            let slot = Open::new(shared, slot);
             tokio::spawn(connection(
-                Arc::clone(&shared),
+                Arc::clone(shared),
                 stream,
                 peer,
                 router.clone(),
@@ -455,19 +474,8 @@ impl Listener {
             ));
         }
         stop.send_replace(true);
-        drop((tcp, open, stopping, killed));
-        if tokio::time::timeout(shared.limits.grace, closed.closed())
-            .await
-            .is_err()
-        {
-            let left = shared.open.load(Ordering::Relaxed);
-            tracing::warn!(
-                connections = left,
-                "connections still open past the shutdown grace are dropped"
-            );
-            kill.send_replace(true);
-            closed.closed().await;
-        }
+        drop((open, stopping, killed));
+        Drain { stop, kill, closed }
     }
 }
 
@@ -870,6 +878,34 @@ impl Delivery {
             .unwrap_or_else(PoisonError::into_inner)
             .push(Box::new(guard));
         self.0.holding.store(true, Ordering::Release);
+    }
+}
+
+/// The open connections of an ended accept loop, asked to close.
+struct Drain {
+    /// Kept until the connections closed, so none reads a closed channel as a signal.
+    stop: watch::Sender<bool>,
+    kill: watch::Sender<bool>,
+    closed: watch::Sender<()>,
+}
+
+impl Drain {
+    /// Waits for the last connection to close, at most the shutdown grace; then drops the ones left.
+    async fn finish(self, shared: &Shared) {
+        let Self { stop, kill, closed } = self;
+        if tokio::time::timeout(shared.limits.grace, closed.closed())
+            .await
+            .is_err()
+        {
+            let left = shared.open.load(Ordering::Relaxed);
+            tracing::warn!(
+                connections = left,
+                "connections still open past the shutdown grace are dropped"
+            );
+            kill.send_replace(true);
+            closed.closed().await;
+        }
+        drop(stop);
     }
 }
 

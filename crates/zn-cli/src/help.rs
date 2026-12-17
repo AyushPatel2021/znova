@@ -29,8 +29,10 @@ Database
   serve                               run the HTTP server
 
 Run `zn <command> --help` for the options of one command.
-Database commands read ZN_DATABASE_URL, ZN_ADMIN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and
-ZN_MODULE_PATH (and the optional settings of zn-server) from the environment.
+Database commands read ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH (and the
+optional settings of zn-server) from the environment; migrate, plan, tenant create and tenant
+release also ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it), which serve refuses
+unless ZN_MIGRATE_ON_START=on (ZN-H503).
 ";
 
 pub const NEW: &str = "\
@@ -136,8 +138,10 @@ pub const MIGRATE: &str = "\
 zn migrate [--confirm-risk <plan sha256>] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
            [--all-tenants] [--compute-ms N] [--page-budget-ms N] [--lock-wait-ms N]
 
-Applies the framework migrations, then installs or upgrades the modules on ZN_MODULE_PATH for every
-tenant through the install executor (the same library the server's start uses):
+The production runner (a Kubernetes Job before the rollout): applies the framework migrations, then
+installs or upgrades the modules on ZN_MODULE_PATH for every tenant through the install executor.
+Servers do not migrate (unless ZN_MIGRATE_ON_START=on): they wait, not ready with ZN-H495, until
+this ran. Needs ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it):
   --confirm-risk SHA  approve exactly the plan with this SHA-256 (from zn plan) when its risk is
                       above R1
   --contract          also run the contract steps now (no older release is still serving)
@@ -192,11 +196,20 @@ pub const SERVE: &str = "\
 zn serve
 
 Runs the HTTP server (zn-server) with its configuration from the environment: ZN_DATABASE_URL,
-ZN_ADMIN_DATABASE_URL, ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH, and optionally ZN_LISTEN,
-ZN_APP_ROLE, ZN_CONTROL_ROLE, ZN_DB_READERS, ZN_DB_WRITERS, ZN_REQUEST_TIMEOUT_MS,
-ZN_BODY_LIMIT_BYTES, ZN_TENANT_CACHE_SECONDS, ZN_LOG, ZN_JOBS (on or off: the job worker and
-schedules), ZN_JOBS_WRITERS, ZN_JOBS_GRACE. Stops on SIGTERM or Ctrl-C after the requests in flight
+ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH, and optionally ZN_LISTEN, ZN_APP_ROLE, ZN_CONTROL_ROLE,
+ZN_DB_READERS, ZN_DB_WRITERS, ZN_REQUEST_TIMEOUT_MS, ZN_BODY_LIMIT_BYTES, ZN_TENANT_CACHE_SECONDS,
+ZN_LOG, ZN_JOBS (on or off: the job worker and schedules), ZN_JOBS_WRITERS, ZN_JOBS_GRACE,
+ZN_MIGRATE_ON_START, ZN_SCHEMA_CHECK_MAX_MS. Stops on SIGTERM or Ctrl-C after the requests in flight
 finish, giving running jobs ZN_JOBS_GRACE seconds.
+By default (ZN_MIGRATE_ON_START=off) it holds no owner credentials and never migrates: run
+zn migrate first, and keep ZN_ADMIN_DATABASE_URL out of its environment (a set one refuses the
+start, ZN-H503). On a schema older than it needs, or while a migration run holds the lock, it
+listens, answers /health/live 200 and every other path 503 ZN-H495, and checks again (1 s, doubling
+up to ZN_SCHEMA_CHECK_MAX_MS, 30000) until zn migrate is done. ZN_MIGRATE_ON_START=on (development)
+migrates at start with ZN_ADMIN_DATABASE_URL (required, ZN-H500), refused while another server
+instance is connected (ZN-H496), then drops the URL and every owner connection before serving; the
+URL stays in the process environment, so off is the protection against code escaping the sandbox
+(one machine: zn migrate && exec env -u ZN_ADMIN_DATABASE_URL zn serve).
 ";
 
 pub const TENANT: &str = "\
@@ -232,8 +245,8 @@ There is no default password.
 release: an operator's release of the install hold of the tenant of that host (ZN-M089, ZN-M090,
 ZN-M130 or ZN-M160: its data could not be moved to the target), for when only a new release fixes it and that
 release would be refused while the tenant is held (ZN-M091). The tenant STAYS REFUSED on every
-channel (ZN-H426) until the next install run moves it (zn migrate with the fix, or a server's
-start); the release only lets that run past ZN-M091. It writes an audit record (the hold's code,
+channel (ZN-H426) until the next install run moves it (zn migrate with the fix, or a start with
+ZN_MIGRATE_ON_START=on); the release only lets that run past ZN-M091. It writes an audit record (the hold's code,
 text and time, the reason, $USER on this machine, the database role and when) in the same
 transaction, and logs a warning. It runs only between install runs (ZN-M134 while one holds the
 migration lock: try again once it ends; ZN-M134 too before zn migrate has applied the migration

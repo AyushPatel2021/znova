@@ -356,6 +356,7 @@ impl DbConfig {
             lock_cap: LOCK_CAP,
             answer_bytes: MAX_ANSWER_BYTES,
             answer_memory: ANSWER_MEMORY,
+            application_name: None,
         }
     }
 
@@ -379,6 +380,7 @@ impl DbConfig {
             lock_cap: LOCK_CAP,
             answer_bytes: MAX_ANSWER_BYTES,
             answer_memory: ANSWER_MEMORY,
+            application_name: None,
         }
     }
 
@@ -402,6 +404,7 @@ impl DbConfig {
             lock_cap: LOCK_CAP,
             answer_bytes: MAX_ANSWER_BYTES,
             answer_memory: ANSWER_MEMORY,
+            application_name: None,
         }
     }
 

@@ -412,3 +412,7 @@ mod tests {
         assert_eq!(skip_if(None), Step::Run);
     }
 }
+
+// Appended: other server instances, for a start that migrates.
+mod instances;
+pub use instances::SERVER_APPLICATION;

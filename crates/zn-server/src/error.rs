@@ -78,6 +78,11 @@ pub mod code {
     pub const TENANT_IN_FLIGHT: &str = "ZN-H441";
     /// `503` with `Retry-After`: every request slot of the process is in use (`inflight.rs`).
     pub const ALL_IN_FLIGHT: &str = "ZN-H442";
+    /// `503`: a start waiting for `zn migrate`: the installed schema is not one this release serves
+    /// (`schema.rs`).
+    pub const SCHEMA_BEHIND: &str = "ZN-H495";
+    /// `503`: a start waiting for `zn migrate` could not read the installed schema; it tries again.
+    pub const SCHEMA_UNREAD: &str = "ZN-H502";
 }
 
 impl ApiError {

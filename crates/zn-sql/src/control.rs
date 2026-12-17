@@ -31,8 +31,8 @@ pub mod migrator;
 pub use lock_wait::LockWait;
 
 pub use migrator::{
-    DEV, FLAG_TABLE, MIGRATION_LOCK, Migrator, RELEASE_TABLE, Release, ReleasePhase, SYNC_PAGE,
-    SYNC_TABLE, ledger, release_tables, sync_table,
+    DEV, FLAG_TABLE, MIGRATION_LOCK, Migrator, RELEASE_TABLE, Release, ReleasePhase,
+    SERVER_APPLICATION, SYNC_PAGE, SYNC_TABLE, ledger, release_tables, sync_table,
 };
 
 /// `zn_tenant (id, name, status, created_at)`.
@@ -319,8 +319,20 @@ impl Control {
     /// `ZN-S326` when the limits are invalid or the server does not apply them, `ZN-S320` when the
     /// string is invalid or the server cannot be reached.
     pub async fn connect_with(url: &str, limits: Limits) -> Result<Self, DbError> {
+        Self::open_named(url, limits, None).await
+    }
+
+    async fn open_named(
+        url: &str,
+        limits: Limits,
+        application: Option<&'static str>,
+    ) -> Result<Self, DbError> {
         limits.check("control")?;
-        let config = Bounded::new(&parse_config(url)?, limits, "control");
+        let mut endpoint = parse_config(url)?;
+        if let Some(name) = application {
+            endpoint.config.application_name(name);
+        }
+        let config = Bounded::new(&endpoint, limits, "control");
         let client = config.open().await?;
         Ok(Self {
             inner: Arc::new(Inner {
@@ -466,3 +478,22 @@ mod tests {
 
 // Appended at the end of the file: the job worker's page of suspended tenants.
 mod activity;
+
+// Appended: the installed schema version a server start reads without migrating.
+mod schema_version;
+pub use schema_version::{RELEASES_READ, SchemaVersion};
+
+impl Control {
+    /// [`Control::connect_with`] with `application` as the connection's `application_name`, over the
+    /// URL's own: a server names its control connection [`SERVER_APPLICATION`].
+    ///
+    /// # Errors
+    /// As [`Control::connect_with`].
+    pub async fn connect_named(
+        url: &str,
+        limits: Limits,
+        application: &'static str,
+    ) -> Result<Self, DbError> {
+        Self::open_named(url, limits, Some(application)).await
+    }
+}
