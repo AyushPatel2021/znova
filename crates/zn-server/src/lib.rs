@@ -9,12 +9,15 @@
 //! then the handlers, which turn the principal into a [`caller::Caller`] and go through
 //! `Compiler::scope` for every read and write. Health checks sit outside the tenant layer.
 //!
-//! Startup ([`serve`]): framework migrations on the owner connection, the control connection as the
-//! control role, a refusal to start when the application role can reach a control table, the pools'
-//! limits checked against each other and the request deadline (`ZN-S326`), the request pool as the
-//! application role, the modules on `ZN_MODULE_PATH` installed or upgraded through the install
-//! executor (`zn_install`, the only way modules reach the database) on its own short-lived pool, the
-//! installed modules into a registry, then serving until SIGTERM or Ctrl-C, letting requests in
+//! Startup ([`serve`]): by default no owner connection at all: the control connection as the control
+//! role reads the installed schema version in one statement and the start waits, not ready
+//! (`ZN-H495`), until `zn migrate` installed a schema this release serves ([`schema`]); with
+//! `ZN_MIGRATE_ON_START=on`, framework migrations and the module install (`zn_install`, the only way
+//! modules reach the database, on its own short-lived pool) run first as the owner, whose URL and
+//! connections are dropped before serving. Then a refusal to start when the application role can
+//! reach a control table, the pools' limits checked against each other and the request deadline
+//! (`ZN-S326`), the request pool as the application role, the installed modules into a registry,
+//! then serving until SIGTERM or Ctrl-C, letting requests in
 //! flight finish; both listeners run [`listener`]'s accept loop (connection slots, head and idle
 //! timeouts). The job worker ([`jobs`]) runs beside the listener over every tenant until the
 //! same signal, on its own pool. Every connection carries its lane's server-side bounds
@@ -38,6 +41,7 @@ pub mod migrate;
 pub mod observe;
 pub mod principal;
 pub mod records;
+pub mod schema;
 pub mod startup;
 pub mod state;
 pub mod tenant;
@@ -268,11 +272,17 @@ async fn shutdown_signal() {
     tracing::info!("shutting down: finishing requests in flight");
 }
 
-/// Runs the server until a shutdown signal.
+/// Runs the server until a shutdown signal. The owner URL is taken out of `config` first, so the
+/// served configuration never holds it. With `ZN_MIGRATE_ON_START=on` the start migrates as the owner
+/// (refused beside another instance, `ZN-H496`) and drops the URL and every owner connection before
+/// serving; otherwise it holds no owner credentials, serves only a schema this release can run
+/// against, and waits not ready (`ZN-H495`) until `zn migrate` ran ([`schema`]; docs/decisions.md
+/// section 5 "Migrations run outside server startup").
 ///
 /// # Errors
 /// [`StartError`] when startup fails or serving stops with an error.
 pub async fn serve(config: Config) -> Result<(), StartError> {
+    let (config, owner) = config.split_owner();
     // Read first, so a missing or bad token file refuses to start before any work.
     let token = config
         .observe
@@ -281,30 +291,137 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
         .map(metrics::Token::read)
         .transpose()
         .map_err(StartError::Config)?;
-    let lists = vec![
-        migrate::control(&config.control_role).map_err(StartError::Migrate)?,
-        zn_auth::framework_migrations(&config.app_role)
-            .map_err(|e| StartError::Migrate(e.into()))?,
-        zn_install::framework_migrations(&config.app_role)
-            .map_err(|e| StartError::Migrate(e.into()))?,
-        zn_jobs::framework_migrations(&config.app_role)
-            .map_err(|e| StartError::Migrate(migrate::MigrateError::Build(e.to_string())))?,
-        zn_sql::across::framework_migrations(&config.app_role, &config.across_role)
-            .map_err(|e| StartError::Migrate(migrate::MigrateError::Build(e.to_string())))?,
-        zn_sql::wave::framework_migrations(&config.app_role)
-            .map_err(|e| StartError::Migrate(migrate::MigrateError::Build(e.to_string())))?,
-        zn_sql::request_key::framework_migrations(&config.app_role)
-            .map_err(|e| StartError::Migrate(e.into()))?,
-    ];
-    let applied =
-        migrate::run_waiting(&config.admin_database_url, &lists, config.install.lock_wait)
-            .await
-            .map_err(StartError::Migrate)?;
+    let lists = migrate::lists(&config).map_err(StartError::Migrate)?;
+    if config.migrate_on_start {
+        let Some(owner) = owner else {
+            return Err(StartError::Config(config::ConfigError {
+                var: "ZN_ADMIN_DATABASE_URL",
+                reason: "ZN-H500: is required with ZN_MIGRATE_ON_START=on".to_owned(),
+            }));
+        };
+        let (control, db, installed) = Box::pin(migrated(&config, owner, &lists)).await?;
+        return Box::pin(run(config, control, db, installed, None, token)).await;
+    }
+    if owner.is_some() {
+        tracing::warn!(
+            "ZN_ADMIN_DATABASE_URL is set but unused (ZN_MIGRATE_ON_START=off): remove it from the \
+             serving process; only zn migrate needs it"
+        );
+    }
+    drop(owner);
+    let control = control_connection(&config).await?;
+    let modules = checked_modules(&config).await?;
+    let manifests: Vec<Manifest> = modules.iter().map(|m| m.manifest.clone()).collect();
+    let ids = migrate::ids(&lists);
+    let (served, listener) = match schema::check(&control, &ids, &manifests).await {
+        schema::Check::Ready(served) => (served, None),
+        first => match Box::pin(wait_for_schema(&config, &control, &ids, &manifests, first)).await?
+        {
+            Some((served, bound)) => (served, Some(bound)),
+            // The signal came first: nothing was started.
+            None => return Ok(()),
+        },
+    };
+    let db = Box::pin(checked_pool(&config, &control)).await?;
+    let installed = Box::pin(startup::attach(&control, &db, modules, served)).await?;
+    Box::pin(run(config, control, db, installed, listener, token)).await
+}
+
+/// A start whose schema does not fit yet (`first`): binds the API listener and serves the waiting
+/// router ([`schema::waiting`]) while it checks again, until the schema fits (what to serve and the
+/// listener, still bound) or a shutdown signal comes (`None`).
+async fn wait_for_schema(
+    config: &Config,
+    control: &Control,
+    ids: &[&str],
+    manifests: &[Manifest],
+    first: schema::Check,
+) -> Result<Option<(schema::Served, listener::Listener)>, StartError> {
+    let bound = bind(config.listen, config.listeners.api(), "")
+        .await
+        .map_err(StartError::Serve)?;
+    tracing::info!(listen = %config.listen, "listening, not ready until the database schema fits");
+    let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let router = schema::waiting(
+        config.request_timeout,
+        config.body_limit,
+        std::sync::Arc::clone(&failed),
+    );
+    let mut ready = None;
+    let waited = schema::wait(
+        control,
+        ids,
+        manifests,
+        config.schema_check_max,
+        &first,
+        &failed,
+    );
+    let bound = bound
+        .serve_until(router, async {
+            tokio::select! {
+                served = waited => ready = Some(served),
+                () = shutdown_signal() => {}
+            }
+        })
+        .await;
+    Ok(ready.map(|served| (served, bound)))
+}
+
+/// The start of `ZN_MIGRATE_ON_START=on`: the framework migrations as the owner (refused beside
+/// another instance), the control connection, the checked request pool, then the install executor
+/// on its own short-lived pool. `owner` is dropped on return, with every owner connection: the
+/// served process holds none.
+async fn migrated(
+    config: &Config,
+    owner: config::OwnerUrl,
+    lists: &[Vec<zn_sql::ddl::FrameworkMigration>],
+) -> Result<(Control, Db, startup::Installed), StartError> {
+    let applied = migrate::run_alone(owner.as_str(), lists, config.install.lock_wait)
+        .await
+        .map_err(StartError::Migrate)?;
     tracing::info!(count = applied.len(), "framework migrations up to date");
-    let control = Control::connect_with(&config.control_database_url, Limits::CONTROL)
+    let control = control_connection(config).await?;
+    let db = checked_pool(config, &control).await?;
+    // The executor's pages may take minutes: its own pool on the install bounds, closed once done.
+    let install_db = Db::connect(&config.install_pool())
         .await
         .map_err(StartError::Db)?;
-    check_isolation(&control, &config.app_role).await?;
+    startup::check_pool(&install_db, &config.app_role).await?;
+    let installed = startup::install(config, &owner, &control, &install_db).await?;
+    drop(install_db);
+    drop(owner);
+    Ok((control, db, installed))
+}
+
+/// The control connection as the control role, named like every connection of a server.
+async fn control_connection(config: &Config) -> Result<Control, StartError> {
+    Control::connect_named(
+        &config.control_database_url,
+        Limits::CONTROL,
+        zn_sql::control::SERVER_APPLICATION,
+    )
+    .await
+    .map_err(StartError::Db)
+}
+
+/// The modules on `ZN_MODULE_PATH`, each bundle checked as `zn migrate` checks it (its SHA-256, a
+/// trial load, its exports), off the async reactor since the trial load runs its code.
+async fn checked_modules(config: &Config) -> Result<Vec<zn_install::Module>, StartError> {
+    let modules = zn_install::load_path(&config.module_path).map_err(StartError::Install)?;
+    tokio::task::spawn_blocking(move || {
+        for module in &modules {
+            zn_install::bundle::check(module)?;
+        }
+        Ok(modules)
+    })
+    .await
+    .map_err(|e| StartError::Logic(e.to_string()))?
+    .map_err(StartError::Install)
+}
+
+/// The isolation checks, the pools' limits, and the request pool checked with the across role.
+async fn checked_pool(config: &Config, control: &Control) -> Result<Db, StartError> {
+    check_isolation(control, &config.app_role).await?;
     let requests = config.request_pool();
     requests
         .check_requests(config.request_timeout)
@@ -319,13 +436,19 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
         startup::check_pool(&db, &config.app_role),
         startup::check_across_role(&db, &config.across_role),
     )?;
-    // The executor's pages may take minutes: its own pool on the install bounds, closed once done.
-    let install_db = Db::connect(&config.install_pool())
-        .await
-        .map_err(StartError::Db)?;
-    startup::check_pool(&install_db, &config.app_role).await?;
-    let installed = startup::install(&config, &control, &install_db).await?;
-    drop(install_db);
+    Ok(db)
+}
+
+/// The rest of a start once the modules are known: logic compiled, the state, the job worker, then
+/// serving on `listener` (bound here when `None`) until a shutdown signal.
+async fn run(
+    config: Config,
+    control: Control,
+    db: Db,
+    installed: startup::Installed,
+    listener: Option<listener::Listener>,
+    token: Option<metrics::Token>,
+) -> Result<(), StartError> {
     let (registry, runtime) =
         compile_logic(config.logic, installed.registry, installed.bundles).await?;
     let state = AppState::with_logic(
@@ -363,11 +486,11 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     // service holding the reader): a cycle that lives exactly as long as the process.
     if let Some(source) = principal::Principals::new(state.clone()) {
         let auth = Auth::new(db, source, auth_config);
-        listen(config, state, auth, worker, token).await
+        listen(config, state, auth, worker, token, listener).await
     } else {
         tracing::warn!("no installed module declares a principal: nobody can sign in");
         let auth = Auth::new(db, NoUsers, auth_config);
-        listen(config, state, auth, worker, token).await
+        listen(config, state, auth, worker, token, listener).await
     }
 }
 
@@ -412,14 +535,16 @@ async fn compile_logic(
     .map_err(|e| StartError::Logic(e.to_string()))?
 }
 
-/// Serves `state` behind `auth`, with `worker` beside it, until a shutdown signal; the operator
-/// listener beside them when `ZN_METRICS_ADDR` is set, behind `token`.
+/// Serves `state` behind `auth` on `bound` (the API listener a start waiting for `zn migrate` already
+/// bound, else bound here), with `worker` beside it, until a shutdown signal; the operator listener
+/// beside them when `ZN_METRICS_ADDR` is set, behind `token`.
 async fn listen<S: PrincipalSource>(
     config: Config,
     state: AppState,
     auth: Result<Auth<S>, AuthError>,
     worker: Option<zn_jobs::Worker>,
     token: Option<metrics::Token>,
+    bound: Option<listener::Listener>,
 ) -> Result<(), StartError> {
     let auth = auth.map_err(StartError::Auth)?;
     state.set_passwords(std::sync::Arc::new(auth.clone()));
@@ -430,9 +555,12 @@ async fn listen<S: PrincipalSource>(
         config.observe.settings(),
         with_auth(&auth),
     );
-    let listener = bind(config.listen, config.listeners.api(), "")
-        .await
-        .map_err(StartError::Serve)?;
+    let listener = match bound {
+        Some(listener) => listener,
+        None => bind(config.listen, config.listeners.api(), "")
+            .await
+            .map_err(StartError::Serve)?,
+    };
     tracing::info!(listen = %config.listen, "serving");
     let operator = match config.observe.metrics {
         Some(addr) => {

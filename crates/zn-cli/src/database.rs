@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use zn_engine::registry::Registry;
 use zn_install::{Executor, Module, Options, Outcome, State, Tenants};
 use zn_schema::{Phase, Plan, PlanInput};
-use zn_server::config::Config;
+use zn_server::config::{Config, OwnerUrl};
 use zn_server::migrate;
 use zn_sql::control::{Control, Migrator};
 use zn_sql::ddl::FrameworkMigration;
@@ -46,24 +46,30 @@ pub fn config(env: &Env) -> Result<Config, CliError> {
     Ok(Config::from_vars(|k| env.var(k))?)
 }
 
-/// The framework migration lists, in the order the server applies them.
+/// The framework migration lists, in the order the server applies them
+/// ([`zn_server::migrate::lists`]).
 ///
 /// # Errors
 /// `ZN-H431` when a list cannot be built.
 pub fn lists(config: &Config) -> Result<Vec<Vec<FrameworkMigration>>, CliError> {
-    Ok(vec![
-        migrate::control(&config.control_role)?,
-        zn_auth::framework_migrations(&config.app_role).map_err(migrate::MigrateError::from)?,
-        zn_install::framework_migrations(&config.app_role).map_err(migrate::MigrateError::from)?,
-        zn_jobs::framework_migrations(&config.app_role)
-            .map_err(|e| migrate::MigrateError::Build(e.to_string()))?,
-        zn_sql::across::framework_migrations(&config.app_role, &config.across_role)
-            .map_err(|e| migrate::MigrateError::Build(e.to_string()))?,
-        zn_sql::wave::framework_migrations(&config.app_role)
-            .map_err(|e| migrate::MigrateError::Build(e.to_string()))?,
-        zn_sql::request_key::framework_migrations(&config.app_role)
-            .map_err(migrate::MigrateError::from)?,
-    ])
+    Ok(migrate::lists(config)?)
+}
+
+/// The owner's connection string, which `command` needs (`ZN_ADMIN_DATABASE_URL`).
+///
+/// # Errors
+/// `ZN-C720` when it is not set.
+pub fn owner<'a>(config: &'a Config, command: &str) -> Result<&'a str, CliError> {
+    config
+        .admin_database_url
+        .as_ref()
+        .map(OwnerUrl::as_str)
+        .ok_or_else(|| {
+            CliError::Owner(format!(
+                "zn {command} needs ZN_ADMIN_DATABASE_URL, the database owner: it runs the framework \
+                 migrations and the schema changes (the server itself no longer needs it)"
+            ))
+        })
 }
 
 /// The install executor's pool as the application role: one reader, two writers, on the install
@@ -100,9 +106,10 @@ pub async fn plan(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
     let a = args::parse(rest, PLAN_OPTS, "plan")?;
     a.at_most(0, "plan")?;
     let config = config(env)?;
+    let owner = owner(&config, "plan")?;
     let modules = target(&config)?;
     let lists = lists(&config)?;
-    let m = Migrator::connect(&config.admin_database_url, migrate::LOCK_TIMEOUT_MS).await?;
+    let m = Migrator::connect(owner, migrate::LOCK_TIMEOUT_MS).await?;
     let applied = match m.applied().await {
         Ok(ids) => ids,
         Err(e) if e.sqlstate() == Some(UNDEFINED_TABLE) => Vec::new(),
@@ -117,13 +124,9 @@ pub async fn plan(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
         (State::default(), false)
     } else {
         let db = pool(&config).await?;
-        Executor::new(
-            config.admin_database_url.clone(),
-            config.app_role.clone(),
-            db,
-        )
-        .installed()
-        .await?
+        Executor::new(owner, config.app_role.clone(), db)
+            .installed()
+            .await?
     };
     let manifests: Vec<_> = modules.iter().map(|m| m.manifest.clone()).collect();
     let catalog = state.catalog()?;
@@ -263,9 +266,9 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
     let compute = compute_ms(&a, &config)?;
     let page_budget = page_budget_ms(&a, &config)?;
     let lock_wait = lock_wait_ms(&a, &config)?;
+    let owner = owner(&config, "migrate")?;
     let modules = zn_install::load_path(&config.module_path)?;
-    let applied =
-        migrate::run_waiting(&config.admin_database_url, &lists(&config)?, lock_wait).await?;
+    let applied = migrate::run_waiting(owner, &lists(&config)?, lock_wait).await?;
     if applied.is_empty() {
         writeln!(io.out, "framework migrations: up to date")?;
     } else {
@@ -279,11 +282,7 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
     zn_server::check_isolation(&control, &config.app_role).await?;
     let db = pool(&config).await?;
     zn_server::startup::check_pool(&db, &config.app_role).await?;
-    let executor = Executor::new(
-        config.admin_database_url.clone(),
-        config.app_role.clone(),
-        db,
-    );
+    let executor = Executor::new(owner, config.app_role.clone(), db);
     if a.switch("mark-dev") {
         executor.mark_dev().await?;
         writeln!(io.out, "database flagged dev")?;

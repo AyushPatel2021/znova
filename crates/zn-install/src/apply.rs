@@ -151,12 +151,17 @@ pub(crate) struct Releases {
 
 /// The newest releases: the one in progress, if any, and the settled ones before it.
 pub(crate) async fn releases(m: &Migrator) -> Result<Releases, InstallError> {
-    let mut latest = m
+    let latest = m
         .latest_releases(3)
         .await
-        .map_err(InstallError::db("reading the schema release"))?
-        .into_iter()
-        .peekable();
+        .map_err(InstallError::db("reading the schema release"))?;
+    from_rows(latest)
+}
+
+/// The recorded releases of `latest` (the newest three, newest first), as [`releases`] reads them;
+/// also what a server start reads without migrating ([`crate::fit`]).
+pub(crate) fn from_rows(latest: Vec<Release>) -> Result<Releases, InstallError> {
+    let mut latest = latest.into_iter().peekable();
     let expanding = match latest.next_if(|r| r.phase == ReleasePhase::Expanding) {
         Some(r) => Some((r.id, r.plan_sha256, State::from_json(r.state)?)),
         None => None,
@@ -180,10 +185,10 @@ pub(crate) async fn releases(m: &Migrator) -> Result<Releases, InstallError> {
 
 /// How the target's module versions compare with the installed ones.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Versions {
-    removed: Vec<String>,
-    lower: Vec<String>,
-    higher: Vec<String>,
+pub(crate) struct Versions {
+    pub removed: Vec<String>,
+    pub lower: Vec<String>,
+    pub higher: Vec<String>,
 }
 
 fn semver(v: &str) -> Option<(u64, u64, u64)> {
@@ -195,7 +200,7 @@ fn semver(v: &str) -> Option<(u64, u64, u64)> {
     }
 }
 
-fn versions(installed: &[Manifest], target: &[Manifest]) -> Versions {
+pub(crate) fn versions(installed: &[Manifest], target: &[Manifest]) -> Versions {
     let mut out = Versions::default();
     for old in installed {
         let name = &old.module.name;

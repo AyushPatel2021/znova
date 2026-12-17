@@ -60,7 +60,7 @@ impl ReleasePhase {
         }
     }
 
-    fn parse(s: &str) -> Option<Self> {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         match s {
             "expanding" => Some(Self::Expanding),
             "expanded" => Some(Self::Expanded),

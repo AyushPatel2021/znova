@@ -251,3 +251,31 @@ fn migrate_refuses_a_page_budget_out_of_range_before_connecting() {
         "{err}"
     );
 }
+
+#[test]
+fn commands_that_change_the_schema_need_the_owner_before_connecting() {
+    let dir = Scratch::new("noowner");
+    // Nothing listens on these, and the owner is not set: refused before any connection.
+    let unreachable = "host=/nonexistent-zn-socket user=zn_app dbname=none";
+    let vars = vec![
+        ("ZN_DATABASE_URL", unreachable),
+        ("ZN_CONTROL_DATABASE_URL", unreachable),
+        ("ZN_MODULE_PATH", "modules"),
+        ("USER", "operator"),
+    ];
+    for (args, command) in [
+        (&["migrate"][..], "zn migrate"),
+        (&["plan"], "zn plan"),
+        (
+            &["tenant", "release", "acme.test", "--reason", "fixed"],
+            "zn tenant release",
+        ),
+    ] {
+        let (status, out, err) = zn(args, dir.path(), &vars);
+        assert_eq!((status, out.as_str()), (1, ""), "{args:?}: {err}");
+        assert!(
+            err.starts_with(&format!("ZN-C720: {command} needs ZN_ADMIN_DATABASE_URL")),
+            "{args:?}: {err}"
+        );
+    }
+}

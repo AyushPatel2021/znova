@@ -547,3 +547,17 @@ fn an_append_only_table_keeps_reads_and_inserts_for_the_application_role() {
 mod control;
 
 mod function;
+
+#[test]
+fn a_read_grant_lets_another_framework_role_read_a_control_table() {
+    let op = DdlOp::GrantRead {
+        table: id("zn_migration"),
+        role: AppRole::new(id("zn_control")).expect("a role"),
+    };
+    assert_eq!(
+        one(&op),
+        "GRANT SELECT ON \"zn_migration\" TO \"zn_control\""
+    );
+    assert!(op.in_transaction());
+    assert_eq!(op.lock(), Lock::ShareUpdateExclusive);
+}

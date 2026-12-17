@@ -406,8 +406,15 @@ Order of work:
       direction without nulls (9 buffers against 830 for a page of 7 on 200,000 rows).
     - Action ops one record at a time (MR-4; item 17's second bullet): waits for the owner (Waiting on the owner).
     - The serving process holds the database owner's URL (`ZN_ADMIN_DATABASE_URL`) for its whole life, so a
-      sandbox escape would reach owner rights (FORCE RLS off). Fix: the server stops needing it (decisions 5,
-      "migrate-out"); until then the URL comes from a file setting and leaves `Config` after startup.
+      sandbox escape would reach owner rights (FORCE RLS off). Fix (branch `feat/migrate-out`, pull request
+      open; decisions 5 "Migrations run outside server startup"): by default (`ZN_MIGRATE_ON_START=off`) the
+      server needs no owner URL and never migrates; it reads the installed schema version in one statement on
+      the control role (framework migration `server-0002-control-reads` grants the reads) and serves a schema
+      it can run against, else listens not ready (`503 ZN-H495`) and checks again with backoff
+      (`ZN_SCHEMA_CHECK_MAX_MS`) until `zn migrate` ran. `ZN_MIGRATE_ON_START=on` (a single machine) migrates
+      at start, refused beside another instance (`ZN-H496`, connections named `znova-server`), and drops the
+      URL and every owner connection before serving. `zn migrate`, `zn plan`, `zn tenant create|release`
+      need the owner URL (`ZN-C720`).
     - The status rows of merged work said "pull request open": brought up to date in the review's docs pull
       request; every merge updates its row from now on.
     - CI cancelled runs on `main` when a newer merge came: fixed in the CI pull request of the review (with the

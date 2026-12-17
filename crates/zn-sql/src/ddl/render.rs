@@ -82,6 +82,7 @@ pub(super) fn statements(op: &DdlOp) -> Vec<String> {
         DdlOp::AppendOnly { table, app_role } => {
             vec![format!("REVOKE UPDATE, DELETE ON {table} FROM {app_role}")]
         }
+        DdlOp::GrantRead { table, role } => vec![format!("GRANT SELECT ON {table} TO {role}")],
     }
 }
 

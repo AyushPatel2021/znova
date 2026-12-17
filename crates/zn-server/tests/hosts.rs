@@ -270,6 +270,8 @@ fn the_start_applies_unknown_hosts_per_minute() -> Result {
         let vars: HashMap<&str, String> = [
             ("ZN_DATABASE_URL", db.app_url().to_owned()),
             ("ZN_ADMIN_DATABASE_URL", db.owner_url().to_owned()),
+            // This start migrates as the owner (the test harness says so; the default is off).
+            ("ZN_MIGRATE_ON_START", "on".to_owned()),
             ("ZN_CONTROL_DATABASE_URL", control_url(&db)?),
             ("ZN_MODULE_PATH", modules.0.display().to_string()),
             ("ZN_APP_ROLE", app_role()?.ident().as_str().to_owned()),

@@ -10,8 +10,11 @@
 //!   answers `503` from then on so it is taken out of service.
 //! - [`check_across_role`]: the owner of the cross-tenant listing functions cannot be used to read
 //!   across tenants (`ZN-H497`).
-//! - [`install`]: the modules on `ZN_MODULE_PATH` are installed or upgraded through the install
-//!   executor for every tenant, and the registry is built from what is installed.
+//! - [`install`] (`ZN_MIGRATE_ON_START=on`): the modules on `ZN_MODULE_PATH` are installed or
+//!   upgraded through the install executor for every tenant, and the registry is built from what is
+//!   installed.
+//! - [`attach`] (`ZN_MIGRATE_ON_START=off`): the registry is built from the module path and the
+//!   installed release a schema check found to fit ([`crate::schema`]), with nothing applied.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -26,7 +29,8 @@ use zn_sql::{Db, DbError};
 
 use crate::StartError;
 use crate::admission::Holds;
-use crate::config::Config;
+use crate::config::{Config, OwnerUrl};
+use crate::schema::Served;
 use crate::state::AppState;
 
 /// How often [`watch_sessions`] probes the pool.
@@ -122,7 +126,7 @@ pub fn watch_sessions(state: AppState, every: Duration) -> JoinHandle<()> {
     })
 }
 
-/// What startup installed: the registry it serves, the checked logic bundle text of each module with
+/// What startup installed (or, without migrating, found installed): the registry it serves, the checked logic bundle text of each module with
 /// logic (module name to `dist/logic.js`), and the schema release this start recorded, if any.
 #[derive(Debug)]
 pub struct Installed {
@@ -145,14 +149,15 @@ pub struct Installed {
 /// # Errors
 /// The executor's `ZN-M` error, `ZN-H432`, `ZN-H436`, `ZN-H439`, or the database error listing
 /// tenants or reading the holds.
-pub async fn install(config: &Config, control: &Control, db: &Db) -> Result<Installed, StartError> {
+pub async fn install(
+    config: &Config,
+    owner: &OwnerUrl,
+    control: &Control,
+    db: &Db,
+) -> Result<Installed, StartError> {
     let modules = zn_install::load_path(&config.module_path).map_err(StartError::Install)?;
     let tenants = control.tenant_ids().await.map_err(StartError::Db)?;
-    let executor = Executor::new(
-        config.admin_database_url.clone(),
-        config.app_role.clone(),
-        db.clone(),
-    );
+    let executor = Executor::new(owner.as_str(), config.app_role.clone(), db.clone());
     let outcome = executor
         .run(&modules, &tenants, &config.install_options())
         .await
@@ -236,5 +241,86 @@ pub async fn check_across_role(db: &Db, across_role: &AppRole) -> Result<(), Sta
     Err(StartError::Across {
         role: across_role.ident().as_str().to_owned(),
         why,
+    })
+}
+
+/// The registry a start that does not migrate serves: `modules` (the module path's, their bundles
+/// checked) resolved through the installed catalog `served` found, with the holds of the tenants
+/// without a finished install run (the only ones that can be held: read one transaction each, so a
+/// database whose runs all finished reads none). Nothing is applied. As [`install`], a start with
+/// every tenant (at least one) held is refused (`ZN-H439`).
+///
+/// # Errors
+/// `ZN-H432`, `ZN-H436`, `ZN-H439`, the executor's `ZN-M` error reading the catalog or the holds, or
+/// the database error listing tenants.
+pub async fn attach(
+    control: &Control,
+    db: &Db,
+    modules: Vec<zn_install::Module>,
+    served: Served,
+) -> Result<Installed, StartError> {
+    let tenants = control.tenant_ids().await.map_err(StartError::Db)?;
+    let known: std::collections::HashSet<_> = tenants.iter().copied().collect();
+    let unsynced: Vec<_> = served
+        .unsynced
+        .iter()
+        .copied()
+        .filter(|t| known.contains(t))
+        .collect();
+    let held = zn_install::held(db, &unsynced)
+        .await
+        .map_err(StartError::Install)?;
+    if served.older {
+        tracing::warn!("a newer release of the modules is installed; serving against it");
+    }
+    let unfinished = unsynced.len() - held.len();
+    if unfinished > 0 {
+        tracing::warn!(
+            tenants = unfinished,
+            "tenants without a finished install run serve on the data steps they last finished; \
+             run zn migrate"
+        );
+    }
+    for h in &held {
+        tracing::error!(
+            tenant = h.tenant.0,
+            code = %h.code,
+            message = %h.message,
+            "tenant held: refused on every channel until an install run moves it"
+        );
+    }
+    let holds = Holds::new(held, tenants.len());
+    if holds.every_tenant() {
+        let mut codes: Vec<String> = tenants
+            .iter()
+            .filter_map(|&t| holds.get(t).map(|h| h.code.clone()))
+            .collect();
+        codes.dedup();
+        return Err(StartError::AllHeld {
+            tenants: tenants.len(),
+            codes,
+        });
+    }
+    let catalog = served.state.catalog().map_err(StartError::Install)?;
+    let mut manifests = Vec::with_capacity(modules.len());
+    let mut bundles = HashMap::new();
+    for module in modules {
+        if let Some(text) = module.bundle {
+            bundles.insert(module.manifest.module.name.clone(), text);
+        }
+        manifests.push(module.manifest);
+    }
+    let registry = crate::load_registry(&manifests, &catalog, served.dev)?;
+    tracing::info!(
+        modules = manifests.len(),
+        tenants = tenants.len(),
+        held = holds.len(),
+        "serving the installed modules"
+    );
+    Ok(Installed {
+        registry,
+        bundles,
+        release: None,
+        holds,
     })
 }

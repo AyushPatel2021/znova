@@ -44,6 +44,7 @@ pub async fn release(env: &Env, request: &ReleaseRequest) -> Result<Released, Cl
         &request.reason,
     )?;
     let config = config(env)?;
+    let owner = crate::database::owner(&config, "tenant release")?;
     let control = control(&config).await?;
     zn_server::check_isolation(&control, &config.app_role).await?;
     let host = request.host.as_str();
@@ -54,11 +55,7 @@ pub async fn release(env: &Env, request: &ReleaseRequest) -> Result<Released, Cl
     };
     let db = pool(&config).await?;
     zn_server::startup::check_pool(&db, &config.app_role).await?;
-    let executor = Executor::new(
-        config.admin_database_url.clone(),
-        config.app_role.clone(),
-        db,
-    );
+    let executor = Executor::new(owner, config.app_role.clone(), db);
     Ok(executor.release_hold(tenant, &release).await?)
 }
 

@@ -127,6 +127,10 @@ pub struct DbConfig {
     /// `ZN_ANSWER_MEMORY`), a tenant at most half (`db/memory.rs`): a read that cannot get its first
     /// permit within [`ANSWER_WAIT`] is refused with nothing sent (`ZN-S335`).
     pub answer_memory: u64,
+    /// The `application_name` of every connection, over the URL's own; `None` keeps the URL's, else
+    /// `znova`. A server sets [`crate::control::SERVER_APPLICATION`], so a start that migrates sees
+    /// other instances (docs/decisions.md section 5 "Migrations run outside server startup").
+    pub application_name: Option<&'static str>,
 }
 
 impl DbConfig {
@@ -152,6 +156,7 @@ impl std::fmt::Debug for DbConfig {
             .field("lock_cap", &self.lock_cap)
             .field("answer_bytes", &self.answer_bytes)
             .field("answer_memory", &self.answer_memory)
+            .field("application_name", &self.application_name)
             .finish()
     }
 }
@@ -663,7 +668,10 @@ impl Db {
     /// when the connection string is invalid or a connection fails.
     pub async fn connect(config: &DbConfig) -> Result<Self, DbError> {
         config.check()?;
-        let pg = parse_config(&config.url)?;
+        let mut pg = parse_config(&config.url)?;
+        if let Some(name) = config.application_name {
+            pg.config.application_name(name);
+        }
         let point = Opener::new(&pg, config.point, Lane::Point);
         let mut readers = Vec::with_capacity(config.readers);
         for _ in 0..config.readers {

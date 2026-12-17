@@ -30,6 +30,7 @@
 pub mod apply;
 pub mod bundle;
 pub mod error;
+pub mod fit;
 pub mod hold;
 pub mod pages;
 pub mod recompute;
@@ -58,6 +59,7 @@ use zn_sql::query::TenantId;
 
 pub use apply::{Retry, plan_sha256};
 pub use error::InstallError;
+pub use fit::{Behind, Fit, fit};
 pub use hold::{Hold, Release, Released, held};
 #[cfg(feature = "test-clock")]
 pub use pages::PageClock;

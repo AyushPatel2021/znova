@@ -1,0 +1,334 @@
+//! A start that does not migrate (`ZN_MIGRATE_ON_START=off`, the default; docs/decisions.md section 5
+//! "Migrations run outside server startup"): the server holds no owner credentials, reads the
+//! installed schema version in one statement on the control connection ([`check`]) and serves only a
+//! schema this release can run against ([`zn_install::fit`]). Until then it answers from a waiting
+//! router ([`waiting`]: `/health/live` `200`, everything else `503 ZN-H495`, or `ZN-H502` while the
+//! version cannot be read) and checks again with backoff ([`wait`]); it never takes the migration
+//! lock and never waits on DDL. The answers name no module and no migration (the readiness route is
+//! unauthenticated); the log says what is behind.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::http::StatusCode;
+use axum::middleware::from_fn_with_state;
+use axum::response::Response;
+use axum::routing::get;
+use zn_engine::manifest::Manifest;
+use zn_install::{Behind, Fit, State};
+use zn_sql::DbError;
+use zn_sql::control::Control;
+use zn_sql::query::TenantId;
+
+use crate::error::{ApiError, code, json as respond};
+use crate::{harden, health};
+
+/// SQLSTATE `undefined_table`: a database never migrated.
+const UNDEFINED_TABLE: &str = "42P01";
+/// SQLSTATE `insufficient_privilege`: the control role's reads are not granted yet.
+const NO_PRIVILEGE: &str = "42501";
+/// The first pause between two checks; it doubles up to `ZN_SCHEMA_CHECK_MAX_MS`.
+pub const FIRST_PAUSE: Duration = Duration::from_secs(1);
+
+/// What a start serves against once the schema fits.
+#[derive(Debug, Clone)]
+pub struct Served {
+    /// The installed state (the settled release's): its catalog resolves the registry.
+    pub state: State,
+    pub dev: bool,
+    /// The installed release is newer than this one (a rolling deploy).
+    pub older: bool,
+    /// The tenants without a finished install run: the only ones that can be held.
+    pub unsynced: Vec<TenantId>,
+}
+
+/// The outcome of one check.
+#[derive(Debug, Clone)]
+pub enum Check {
+    /// The schema fits: serve.
+    Ready(Served),
+    /// Not servable until `zn migrate` runs (`ZN-H495`), and why.
+    Behind(String),
+    /// The version could not be read (`ZN-H502`), and why; checked again.
+    Failed(String),
+}
+
+/// One check, one statement on `control`: which of `ids` (this binary's framework migrations) are
+/// applied, and how the installed release fits `target` (the module path's manifests). A database
+/// never migrated (`42P01`) or whose control role was not granted its reads yet (`42501`) is behind.
+pub async fn check(control: &Control, ids: &[&str], target: &[Manifest]) -> Check {
+    match control.schema_version(ids).await {
+        Ok(version) => judge(version, target),
+        Err(e) => unreadable(&e),
+    }
+}
+
+fn unreadable(e: &DbError) -> Check {
+    match e.sqlstate() {
+        Some(UNDEFINED_TABLE) => Check::Behind(format!("the framework tables do not exist ({e})")),
+        Some(NO_PRIVILEGE) => Check::Behind(format!(
+            "the control role cannot read the schema version ({e}); the framework migrations grant \
+             it to the ZN_CONTROL_ROLE they ran with"
+        )),
+        _ => Check::Failed(e.to_string()),
+    }
+}
+
+/// The decision of [`check`] on what it read.
+fn judge(version: zn_sql::control::SchemaVersion, target: &[Manifest]) -> Check {
+    if !version.missing.is_empty() {
+        return Check::Behind(Behind::Framework(version.missing).to_string());
+    }
+    match zn_install::fit(version.releases, target) {
+        Ok((Fit::Behind(b), _)) => Check::Behind(b.to_string()),
+        Ok((fit, state)) => Check::Ready(Served {
+            state,
+            dev: version.dev,
+            older: fit == Fit::Older,
+            unsynced: version.unsynced,
+        }),
+        Err(e) => Check::Failed(e.to_string()),
+    }
+}
+
+/// Logs `check` while waiting; marks `failed` for the waiting answers.
+fn note(check: &Check, failed: &AtomicBool) {
+    match check {
+        Check::Ready(_) => {}
+        Check::Behind(why) => {
+            failed.store(false, Ordering::Relaxed);
+            tracing::warn!(
+                code = code::SCHEMA_BEHIND,
+                "not ready: the database schema is not one this release serves: {why}; run zn migrate"
+            );
+        }
+        Check::Failed(why) => {
+            failed.store(true, Ordering::Relaxed);
+            tracing::warn!(
+                code = code::SCHEMA_UNREAD,
+                "not ready: the installed schema could not be read: {why}; trying again"
+            );
+        }
+    }
+}
+
+/// The pause before the check after one that waited `pause`: doubled, at most `max`.
+#[must_use]
+pub fn next_pause(pause: Duration, max: Duration) -> Duration {
+    pause.saturating_mul(2).min(max)
+}
+
+/// Checks again until the schema fits, after `first` (logged and marked in `failed`, as is every
+/// check after it), pausing [`FIRST_PAUSE`] then doubling up to `max`, each pause jittered (half of
+/// it fixed); returns what to serve against.
+pub async fn wait(
+    control: &Control,
+    ids: &[&str],
+    target: &[Manifest],
+    max: Duration,
+    first: &Check,
+    failed: &AtomicBool,
+) -> Served {
+    note(first, failed);
+    let mut pause = FIRST_PAUSE.min(max);
+    loop {
+        tokio::time::sleep(pause / 2 + zn_sql::db::jitter(pause / 2)).await;
+        let checked = check(control, ids, target).await;
+        if let Check::Ready(served) = checked {
+            tracing::info!("the database schema fits this release: starting");
+            return served;
+        }
+        note(&checked, failed);
+        pause = next_pause(pause, max);
+    }
+}
+
+/// The router of a start waiting for `zn migrate`: `/health/live` answers `200`; `/health/ready` and
+/// every other path `503 ZN-H495` (`ZN-H502` while `failed`), behind the same hardening, request
+/// deadline and body limit as the application.
+pub fn waiting(deadline: Duration, body_limit: usize, failed: Arc<AtomicBool>) -> Router {
+    Router::new()
+        .route("/health/live", get(health::live))
+        .fallback(move || {
+            let failed = failed.load(Ordering::Relaxed);
+            std::future::ready(not_ready(failed))
+        })
+        .layer(DefaultBodyLimit::max(body_limit))
+        .layer(from_fn_with_state(deadline, harden::layer))
+}
+
+/// The waiting answer: generic, so the unauthenticated readiness route names no module or migration.
+#[must_use]
+pub fn not_ready(failed: bool) -> Response {
+    let (code, message) = if failed {
+        (
+            code::SCHEMA_UNREAD,
+            "not ready: the installed database schema cannot be read yet",
+        )
+    } else {
+        (
+            code::SCHEMA_BEHIND,
+            "not ready: the database schema is not one this release serves; run zn migrate",
+        )
+    };
+    let body = ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code, message).body();
+    respond(StatusCode::SERVICE_UNAVAILABLE, &body)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::{Body, to_bytes};
+    use axum::extract::Request;
+    use serde_json::{Value as Json, json};
+    use tower::ServiceExt;
+    use zn_sql::control::{Release, ReleasePhase, SchemaVersion};
+
+    use super::*;
+
+    fn manifest(version: &str) -> Manifest {
+        serde_json::from_value(json!({
+            "format": 1,
+            "module": {"name": "shop", "version": version, "framework": "^0.1", "label": "Shop",
+                       "summary": "Shop"}
+        }))
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn version(missing: &[&str], target: Option<&[Manifest]>) -> SchemaVersion {
+        let releases = target.map_or_else(Vec::new, |t| {
+            let state = State {
+                target: t.to_vec(),
+                installed: t.to_vec(),
+                ..State::default()
+            };
+            vec![Release {
+                id: 1,
+                phase: ReleasePhase::Expanded,
+                plan_sha256: String::new(),
+                state: state.to_json().unwrap_or_else(|e| panic!("{e}")),
+            }]
+        });
+        SchemaVersion {
+            missing: missing.iter().map(|&m| m.to_owned()).collect(),
+            dev: true,
+            unsynced: vec![TenantId(3)],
+            releases,
+        }
+    }
+
+    #[test]
+    fn the_schema_is_judged_by_the_ledger_then_the_release() {
+        let v1 = [manifest("1.0.0")];
+        let v2 = [manifest("1.1.0")];
+        let behind = |c: Check| match c {
+            Check::Behind(why) => why,
+            other => panic!("{other:?}"),
+        };
+        let why = behind(judge(
+            version(&["server-0002-control-reads"], Some(&v1)),
+            &v1,
+        ));
+        assert!(why.contains("server-0002-control-reads"), "{why}");
+        assert!(behind(judge(version(&[], None), &v1)).contains("no module is installed"));
+        assert!(behind(judge(version(&[], Some(&v1)), &v2)).contains("not installed yet"));
+        match judge(version(&[], Some(&v1)), &v1) {
+            Check::Ready(s) => {
+                assert!(s.dev && !s.older);
+                assert_eq!(s.unsynced, [TenantId(3)]);
+                assert_eq!(s.state.target, v1);
+            }
+            other => panic!("{other:?}"),
+        }
+        match judge(version(&[], Some(&v2)), &v1) {
+            Check::Ready(s) => assert!(s.older, "a newer release installed"),
+            other => panic!("{other:?}"),
+        }
+        let mut bad = version(&[], Some(&v1));
+        bad.releases[0].state = json!({"nope": true});
+        assert!(matches!(judge(bad, &v1), Check::Failed(_)));
+    }
+
+    #[test]
+    fn unreadable_tables_are_behind_and_other_errors_failed() {
+        let query = |state: &str| DbError::Query {
+            sqlstate: Some(state.to_owned()),
+            constraint: None,
+            message: "x".to_owned(),
+        };
+        assert!(
+            matches!(unreadable(&query("42P01")), Check::Behind(w) if w.contains("do not exist"))
+        );
+        assert!(
+            matches!(unreadable(&query("42501")), Check::Behind(w) if w.contains("ZN_CONTROL_ROLE"))
+        );
+        assert!(matches!(unreadable(&query("57014")), Check::Failed(_)));
+        assert!(matches!(
+            unreadable(&DbError::Connect("down".to_owned())),
+            Check::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn the_pause_doubles_up_to_its_ceiling() {
+        let max = Duration::from_secs(30);
+        let mut pause = FIRST_PAUSE;
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            seen.push(pause.as_secs());
+            pause = next_pause(pause, max);
+        }
+        assert_eq!(seen, [1, 2, 4, 8, 16, 30, 30]);
+    }
+
+    #[test]
+    fn noting_a_check_switches_the_waiting_answer() {
+        let failed = AtomicBool::new(false);
+        note(&Check::Failed("down".to_owned()), &failed);
+        assert!(failed.load(Ordering::Relaxed));
+        note(&Check::Behind("x".to_owned()), &failed);
+        assert!(!failed.load(Ordering::Relaxed));
+    }
+
+    async fn answer(app: &Router, path: &str) -> (StatusCode, Json) {
+        let req = Request::get(path)
+            .body(Body::empty())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let res = app
+            .clone()
+            .oneshot(req)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), 1 << 16)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("{e}")),
+        )
+    }
+
+    #[test]
+    fn the_waiting_router_is_live_and_not_ready_everywhere_else() {
+        zn_sql::block_on(async {
+            let failed = Arc::new(AtomicBool::new(false));
+            let app = waiting(Duration::from_secs(5), 1024, Arc::clone(&failed));
+            assert_eq!(answer(&app, "/health/live").await.0, StatusCode::OK);
+            for path in ["/health/ready", "/api/v1/models/x/search", "/nowhere"] {
+                let (status, body) = answer(&app, path).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+                assert_eq!(body["code"], "ZN-H495", "{path}");
+                let message = body["message"].as_str().unwrap_or_default();
+                assert!(message.contains("run zn migrate"), "{message}");
+            }
+            failed.store(true, Ordering::Relaxed);
+            let (status, body) = answer(&app, "/health/ready").await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["code"], "ZN-H502");
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+}
