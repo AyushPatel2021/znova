@@ -47,8 +47,16 @@ export const Unit = model("base:unit", {
     decimals_range: { uses: (u) => [u.decimals], test: (u) => decimalsInRange(u.decimals), field: "decimals", message: "Decimals are from 0 to 6" },
     /** At most one base unit per category (decisions 4 "Base units"). */
     base_unique: { unique: ["base_of"], message: "The category already has a base unit" },
-    /** The base unit is what the other factors count in, so its own factor is 1. */
-    base_factor: { where: (u) => u.base.isNot(true).or(u.factor.is("1")), message: "A base unit has the factor 1" },
+    /**
+     * The base unit is what the other factors count in, so its own factor is 1. A logic check: the
+     * schema planner does not render `where` checks yet (ZN-M060).
+     */
+    base_factor: {
+      uses: (u) => [u.base, u.factor],
+      test: (u) => u.base !== true || (u.factor !== null && compare(u.factor, "1") === 0) || `A base unit has the factor 1, not ${u.factor ?? "none"}`,
+      field: "factor",
+      message: "A base unit has the factor 1",
+    },
   },
 
   access: {

@@ -555,22 +555,13 @@
           "message": "The category already has a base unit"
         },
         {
-          "kind": "check",
+          "kind": "logic",
           "name": "base_factor",
-          "filter": {
-            "or": [
-              [
-                "base",
-                "!=",
-                true
-              ],
-              [
-                "factor",
-                "=",
-                "1"
-              ]
-            ]
-          },
+          "function": "base$unit$check$base_factor",
+          "depends": [
+            "base",
+            "factor"
+          ],
           "message": "A base unit has the factor 1"
         }
       ]

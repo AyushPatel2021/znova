@@ -236,7 +236,8 @@ ZN_CONTROL_DATABASE_URL.
 
 Options
   --host <host>             the host name the tenant is served on (lowercase ASCII, no port)
-  --admin <login>           the administrator's login
+  --admin <login>           the administrator's login, trimmed and lower-cased as sign-in
+                            does (ZN-A510 for one sign-in refuses)
   --admin-name <text>       the user's display field when it is not the login (default: the login)
   --company <text>          the company's display field (default: the tenant name)
   --company-values <json>   more values of the company, in the record API's create form; a

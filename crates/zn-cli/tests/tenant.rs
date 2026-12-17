@@ -24,6 +24,8 @@ use zn_sql::query::{Insert, TenantId, Value};
 
 const HOST: &str = "example.test";
 const ADMIN: &str = "admin@example.test";
+/// `ADMIN` as an operator might type it: `zn tenant create` stores it as `ADMIN` (SDK-12).
+const TYPED: &str = " Admin@Example.TEST ";
 const EUR: &str = r#"{"currency": {"$key": "base.eur"}}"#;
 
 /// The ids and the token printed after the tenant line (`create`) or first (`token`).
@@ -57,7 +59,7 @@ fn create(values: &str) -> [&str; 11] {
         "--host",
         HOST,
         "--admin",
-        ADMIN,
+        TYPED,
         "--admin-name",
         "Example Admin",
         "--company-values",
@@ -264,7 +266,8 @@ async fn reissues(env: &Env, tenant: TenantId, user: i64, secret: &str) -> Resul
             "token",
             HOST,
             "--admin",
-            ADMIN,
+            // Any case finds the stored login.
+            "ADMIN@example.test",
             "--reset-password",
         ],
         env,

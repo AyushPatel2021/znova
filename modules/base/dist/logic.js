@@ -1911,8 +1911,16 @@ export const Unit = model("base:unit", {
     decimals_range: { uses: (u) => [u.decimals], test: (u) => decimalsInRange(u.decimals), field: "decimals", message: "Decimals are from 0 to 6" },
     /** At most one base unit per category (decisions 4 "Base units"). */
     base_unique: { unique: ["base_of"], message: "The category already has a base unit" },
-    /** The base unit is what the other factors count in, so its own factor is 1. */
-    base_factor: { where: (u) => u.base.isNot(true).or(u.factor.is("1")), message: "A base unit has the factor 1" },
+    /**
+     * The base unit is what the other factors count in, so its own factor is 1. A logic check: the
+     * schema planner does not render `where` checks yet (ZN-M060).
+     */
+    base_factor: {
+      uses: (u) => [u.base, u.factor],
+      test: (u) => u.base !== true || (u.factor !== null && compare(u.factor, "1") === 0) || `A base unit has the factor 1, not ${u.factor ?? "none"}`,
+      field: "factor",
+      message: "A base unit has the factor 1",
+    },
   },
 
   access: {
@@ -2038,7 +2046,7 @@ export const UserPreference = model("base:user_preference", {
     },
   },
 });
-const __znS = __znRecords.frozenJson("[{\"code\":{\"k\":\"string\"}},[\"currency\",\"name\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"code\",\"name\",\"symbol\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"direction\",\"name\"],{\"k\":\"ref\"},{\"base\":{\"k\":\"bool\"},\"category\":{\"k\":\"ref\",\"a\":[\"name\"]}},[\"active\",\"base_of\",\"decimals\",\"factor\",\"name\",\"symbol\"],{\"factor\":{\"k\":\"decimal\"}},[\"active\",\"base\",\"base_of\",\"category\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"base\",\"base_of\",\"category\",\"factor\",\"name\",\"symbol\"],{\"company\":{\"k\":\"ref\",\"a\":[\"country\",\"currency\",\"name\",\"parent\"]},\"companies\":{\"k\":\"ref_many\",\"a\":[\"country\",\"currency\",\"name\",\"parent\"]}},[\"active\",\"login\",\"name\",\"roles\",\"tz\"],{\"login\":{\"k\":\"string\"}},[\"active\",\"companies\",\"company\",\"name\",\"roles\",\"tz\"],{\"k\":\"ref\"}]");
+const __znS = __znRecords.frozenJson("[{\"code\":{\"k\":\"string\"}},[\"currency\",\"name\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"code\",\"name\",\"symbol\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"direction\",\"name\"],{\"k\":\"ref\"},{\"base\":{\"k\":\"bool\"},\"category\":{\"k\":\"ref\",\"a\":[\"name\"]}},[\"active\",\"base_of\",\"decimals\",\"factor\",\"name\",\"symbol\"],{\"factor\":{\"k\":\"decimal\"}},[\"active\",\"base\",\"base_of\",\"category\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"base\",\"base_of\",\"category\",\"factor\",\"name\",\"symbol\"],{\"base\":{\"k\":\"bool\"},\"factor\":{\"k\":\"decimal\"}},[\"active\",\"base_of\",\"category\",\"decimals\",\"name\",\"symbol\"],{\"company\":{\"k\":\"ref\",\"a\":[\"country\",\"currency\",\"name\",\"parent\"]},\"companies\":{\"k\":\"ref_many\",\"a\":[\"country\",\"currency\",\"name\",\"parent\"]}},[\"active\",\"login\",\"name\",\"roles\",\"tz\"],{\"login\":{\"k\":\"string\"}},[\"active\",\"companies\",\"company\",\"name\",\"roles\",\"tz\"],{\"k\":\"ref\"}]");
 export function base$country$check$code_format(batch, params) {
   const e = __znRuntime.definition("base:country")["checks"]["code_format"];
   return __znRecords.check((r, c) => e.test(r, c), "The ISO code is two capital letters", "code", __znS[0], batch, params, __znS[1]);
@@ -2067,15 +2075,19 @@ export function base$unit$check$decimals_range(batch, params) {
   const e = __znRuntime.definition("base:unit")["checks"]["decimals_range"];
   return __znRecords.check((r, c) => e.test(r, c), "Decimals are from 0 to 6", "decimals", __znS[13], batch, params, __znS[14]);
 }
+export function base$unit$check$base_factor(batch, params) {
+  const e = __znRuntime.definition("base:unit")["checks"]["base_factor"];
+  return __znRecords.check((r, c) => e.test(r, c), "A base unit has the factor 1", "factor", __znS[15], batch, params, __znS[16]);
+}
 export function base$user$check$company_allowed(batch, params) {
   const e = __znRuntime.definition("base:user")["checks"]["company_allowed"];
-  return __znRecords.check((r, c) => e.test(r, c), "The user's company is one of their companies", "company", __znS[15], batch, params, __znS[16]);
+  return __znRecords.check((r, c) => e.test(r, c), "The user's company is one of their companies", "company", __znS[17], batch, params, __znS[18]);
 }
 export function base$user$check$login_sign_in_form(batch, params) {
   const e = __znRuntime.definition("base:user")["checks"]["login_sign_in_form"];
-  return __znRecords.check((r, c) => e.test(r, c), "The login is lower case, without spaces at either end", "login", __znS[17], batch, params, __znS[18]);
+  return __znRecords.check((r, c) => e.test(r, c), "The login is lower case, without spaces at either end", "login", __znS[19], batch, params, __znS[20]);
 }
 export function base$user_preference$default$user(batch, params) {
   const e = __znRuntime.definition("base:user_preference")["defaults"]["user"];
-  return __znRecords.defaults((c) => e.get(c), "user", __znS[19], batch, params);
+  return __znRecords.defaults((c) => e.get(c), "user", __znS[21], batch, params);
 }

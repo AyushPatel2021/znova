@@ -3023,7 +3023,8 @@ only wake a worker sooner.
   is true and nothing otherwise, and the unique constraint `base_unique` on `base_of` is a plain unique
   index (`NULLS DISTINCT`, section 5), so any number of other units leave it empty and a second base
   unit of one category is refused by the database, race-free, at the write that makes it (409 `ZN-H416`).
-  `base_factor` (a database check) holds a base unit to the factor 1. Other units may also have the
+  `base_factor` (a logic check; the planner does not render `where` checks yet, `ZN-M060`) holds a base
+  unit to the factor 1. Other units may also have the
   factor 1 (an alias such as a piece beside the unit), which is why the flag is explicit and not "the
   unit with factor 1". Rejected: a logic check over the category's units (loads every unit of the
   category on each write and two concurrent writes could each pass), a `base` reference on the category
@@ -3032,6 +3033,18 @@ only wake a worker sooner.
   and swapping the base unit passes through a moment with none; quantities convert through the factors
   alone, so a category without a base unit converts correctly. Base's shipped data has exactly one per
   category, tested in `modules/data.test.ts`.
+- **Base 0.1.0 to 0.2.0 on an existing tenant** (SDK-12; `crates/zn-install/tests/base_upgrade.rs`
+  installs 0.1.0 with data, upgrades, and a second run changes nothing). The expand adds `base`
+  (constant default false, no rewrite) and `base_of` (nullable, its foreign key and index) and builds
+  the `base_unique` index concurrently while every `base_of` is still empty. The shipped data step
+  writes `base: true` on the six shipped base units (a field never shipped before, so no tenant edit is
+  overwritten), and the recompute of the new stored compute fills `base_of` for every unit, keyset paged
+  (section 5). Logic constraints added by an upgrade check no existing row (section 2.2): a stored
+  login not in the sign-in form stays as it is and still signs in (its credential holds the normalised
+  form); it is refused only when that user's login is written next. A tenant that had moved one of the
+  six shipped base units into another of their categories, or changed one's factor away from 1, is held
+  (`ZN-M090` from the index, `ZN-M089` from `base_factor`) like any shipped-data conflict, and released
+  once its data is fixed (section 5 "Shipped data").
 - **A company is never its own ancestor** (lead, 2026-12-17, SDK-12): needs the framework, not built yet.
   The module surface cannot express it without a cap: a logic check sees only the paths its `uses`
   declares, a fixed depth, and a stored compute of the ancestor path would recompute one level per
@@ -4371,7 +4384,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   rewrite would answer a different value than was sent). A writer sending `Ann@Example.test` gets 422
   `ZN-H422` with the form to use. Accepted: the sandbox's and Rust's Unicode case tables may differ on a
   character newer than either; such a pair still cannot both sign in (`ZN-A517` above). Existing rows are
-  checked from their next write (section 2.2, logic constraints added by an upgrade).
+  checked from their next write (section 2.2, logic constraints added by an upgrade). `zn tenant
+  create --admin` and `zn tenant token --admin` take the login through `normalize_login` first (an
+  invalid one answers `ZN-A510`), so an operator may type it in any case.
 - **Role records:** the install and upgrade executor keeps one role-model record per role an installed
   module declares, matched on the key, created when missing with the display field set to the role's
   label (unless the display is the key or there is none), never deleted (an undeclared key grants

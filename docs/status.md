@@ -414,8 +414,10 @@ Order of work:
     user reads their own record (rule `themselves`, decisions 7.1 "Users read themselves"). The fourth, a
     company never its own ancestor, needs a framework check form (decisions 4 "A company is never its own
     ancestor": a recursive check per write set); queued for a Rust builder with the contract change first.
-    Rust follow-ups: `zn tenant create --admin` and `zn tenant token --admin` pass the login as typed, so a
-    login with capitals is refused by the new check; they should normalise it first.
+    `zn tenant create` and `zn tenant token` normalise `--admin` the same way. The upgrade from 0.1.0 with
+    data is proven by `crates/zn-install/tests/base_upgrade.rs` (decisions 4 "Base 0.1.0 to 0.2.0 on an
+    existing tenant"). Follow-up: `zn check` passes a `where` check the planner then refuses (`ZN-M060`);
+    it should report it at check time.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`

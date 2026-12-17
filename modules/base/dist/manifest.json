@@ -555,22 +555,13 @@
           "message": "The category already has a base unit"
         },
         {
-          "kind": "check",
+          "kind": "logic",
           "name": "base_factor",
-          "filter": {
-            "or": [
-              [
-                "base",
-                "!=",
-                true
-              ],
-              [
-                "factor",
-                "=",
-                "1"
-              ]
-            ]
-          },
+          "function": "base$unit$check$base_factor",
+          "depends": [
+            "base",
+            "factor"
+          ],
           "message": "A base unit has the factor 1"
         }
       ]
@@ -1029,12 +1020,13 @@
   },
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "0a6e09a305b251311458e7197f8202ad9cbed53e9ce131f4acd745550a2baec6",
+    "sha256": "ca6866e5b377f671063a308ccbc121e1a977df287417a0f06c3a11588b17e421",
     "exports": [
       "base$country$check$code_format",
       "base$currency$check$code_format",
       "base$currency$check$decimals_range",
       "base$language$check$code_format",
+      "base$unit$check$base_factor",
       "base$unit$check$decimals_range",
       "base$unit$check$factor_positive",
       "base$unit$compute$base_of",
@@ -1088,19 +1080,19 @@
       },
       {
         "path": "models/unit_category.ts",
-        "line": 1922
+        "line": 1930
       },
       {
         "path": "models/user.ts",
-        "line": 1942
+        "line": 1950
       },
       {
         "path": "models/user_preference.ts",
-        "line": 2002
+        "line": 2010
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 2041
+        "line": 2049
       }
     ]
   }

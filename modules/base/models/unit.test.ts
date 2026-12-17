@@ -29,3 +29,12 @@ test("base_of holds the category of a base unit only, so the unique index allows
   // ... and any number of other units leave it empty (unique indexes keep NULLS DISTINCT).
   for (const base of [false, null]) assert.equal(baseOf({ base, category: { id: 3n } }), null, String(base));
 });
+
+test("a base unit has the factor 1; other units may have any factor above zero, 1 too", () => {
+  const factor = checkOf(Unit, "base_factor");
+  for (const f of ["1", "1.000000000000"]) assert.equal(factor({ base: true, factor: f }), true, f);
+  for (const base of [false, null]) for (const f of ["1", "12", null]) assert.equal(factor({ base, factor: f }), true, `${String(base)} ${String(f)}`);
+  assert.equal(factor({ base: true, factor: "1000" }), "A base unit has the factor 1, not 1000");
+  assert.equal(factor({ base: true, factor: "0.999999999999" }), "A base unit has the factor 1, not 0.999999999999");
+  assert.equal(factor({ base: true, factor: null }), "A base unit has the factor 1, not none");
+});
