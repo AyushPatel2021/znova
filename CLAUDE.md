@@ -435,9 +435,12 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  then 503 ZN-H441), ZN_WRITE_TIMEOUT_MS 30000
                                                  (100..3600000), ZN_MAX_HEAD_BYTES 65536
                                                  (8192..1048576; then 431), ZN_MAX_HEADERS 100
-                                                 (1..1000; then 431), ZN_SHUTDOWN_GRACE_MS
-                                                 15000 (0..600000; both listeners; at the cap
-                                                 the connection idle longest is closed))
+                                                 (1..1000; then 431; these three and the
+                                                 timeouts above on both listeners),
+                                                 ZN_SHUTDOWN_GRACE_MS 15000 (0..600000; the API
+                                                 listener's; the stop timeout of the
+                                                 orchestrator must be above it); at the cap the
+                                                 connection idle longest is closed)
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
 python3 tools/formula_vectors.py                 regenerate spec/vectors/formula.json (--stdout: print)
 python3 tools/bench.py check|update|measure      instructions and heap blocks per bench iteration under

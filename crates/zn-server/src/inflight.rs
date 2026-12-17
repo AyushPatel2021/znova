@@ -5,8 +5,11 @@
 //!
 //! A request takes its slot after the tenant layer resolved its tenant, the admission layer admitted
 //! it (a held tenant is refused as before and takes none) and the auth layer found its principal,
-//! and before its handler starts; it gives it back when the handler has answered (answers are written
-//! whole, never streamed from the handler). The slot is taken behind the auth layer on purpose: a
+//! and before its handler starts; it gives it back once its answer is written to the socket (the
+//! slot rides in the answer's body to its end, then [`crate::listener::Delivery`] holds it until
+//! hyper's buffer is written), or when the connection closes. A client that reads an answer slowly
+//! keeps its slot as long as it keeps the connection, so one tenant's slow readers fill its share,
+//! never every connection. The slot is taken behind the auth layer on purpose: a
 //! client that is not signed in to a tenant cannot spend that tenant's share, so an outsider cannot
 //! shut a tenant's users out by holding its share; unsigned requests are bounded by the connection
 //! slots and the header read timeout instead. The sign-in routes are bounded by their own slots
@@ -18,8 +21,11 @@
 //! connection slot). Both are the usual JSON error answer. [`InFlight::stats`] reports the slots
 //! and the refusals per bound (`metrics::InFlightShares`, pool `requests_in_flight`).
 
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
@@ -28,6 +34,7 @@ use zn_fair::{Busy, Fair, FairError, FairStats, Share};
 use zn_sql::query::TenantId;
 
 use crate::error::{ApiError, code};
+use crate::listener::Delivery;
 use crate::state::AppState;
 
 /// How long a refused request is told to wait.
@@ -103,8 +110,9 @@ fn refused(busy: Busy) -> ApiError {
     e
 }
 
-/// Middleware, behind the auth layer on the record routes: a slot of the request's tenant for the
-/// time its handler runs, or [`InFlight::admit`]'s refusal. Without slots set
+/// Middleware, behind the auth layer on the record routes: a slot of the request's tenant from
+/// before its handler runs until its answer is written ([`Held`]), or [`InFlight::admit`]'s
+/// refusal. Without slots set
 /// ([`AppState::set_in_flight`]; in-process tools, tests) or without a tenant it lets the request
 /// through.
 pub async fn layer(State(state): State<AppState>, req: Request, next: Next) -> Response {
@@ -114,11 +122,68 @@ pub async fn layer(State(state): State<AppState>, req: Request, next: Next) -> R
     };
     match slots.admit(tenant) {
         Ok(slot) => {
-            let answer = next.run(req).await;
-            drop(slot);
-            answer
+            let delivery = Delivery::current();
+            next.run(req).await.map(|body| {
+                Body::new(Held {
+                    body,
+                    slot: Some(slot),
+                    delivery,
+                })
+            })
         }
         Err(e) => e.into_response(),
+    }
+}
+
+/// An answer's body holding its request's slot: given back at the body's end, its error or its drop
+/// (to the connection's [`Delivery`] when there is one, which keeps it until the bytes are written).
+/// It never says it has ended while it holds the slot, so hyper polls it once more after the last
+/// bytes, when its buffer has room again, instead of dropping it with a whole answer still queued.
+struct Held {
+    body: Body,
+    slot: Option<Share<TenantId>>,
+    delivery: Option<Delivery>,
+}
+
+impl Held {
+    fn release(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            match &self.delivery {
+                Some(delivery) => delivery.hold(slot),
+                None => drop(slot),
+            }
+        }
+    }
+}
+
+impl HttpBody for Held {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, axum::Error>>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.body).poll_frame(cx);
+        if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
+            this.release();
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.slot.is_none() && self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -221,5 +286,46 @@ mod tests {
         );
         let total = refused(Busy::Total);
         assert_eq!((total.code, total.status.as_u16()), ("ZN-H442", 503));
+    }
+
+    #[test]
+    fn an_answer_holds_its_slot_until_its_body_ends_or_drops() {
+        let Ok(slots) = InFlight::new(InFlightLimits {
+            total: 2,
+            per_tenant: 1,
+        }) else {
+            panic!("slots");
+        };
+        let tenant = TenantId(1);
+        let held = |slots: &InFlight| {
+            slots.admit(tenant).map(|slot| Held {
+                body: Body::from("answer"),
+                slot: Some(slot),
+                delivery: None,
+            })
+        };
+        let Ok(mut body) = held(&slots) else {
+            panic!("admitted");
+        };
+        assert!(!body.is_end_stream(), "never ended while it holds the slot");
+        assert_eq!(body.size_hint().exact(), Some(6));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let first = Pin::new(&mut body).poll_frame(&mut cx);
+        assert!(matches!(first, Poll::Ready(Some(Ok(_)))));
+        assert_eq!(slots.stats().in_use, 1, "the last bytes are not its end");
+        assert!(held(&slots).is_err(), "the tenant's share is still taken");
+        let end = Pin::new(&mut body).poll_frame(&mut cx);
+        assert!(matches!(end, Poll::Ready(None)));
+        assert_eq!(slots.stats().in_use, 0, "given back at its end");
+        assert!(body.is_end_stream());
+        drop(body);
+        assert_eq!(slots.stats().in_use, 0, "given back once");
+        // A body dropped before its end (the connection closed) gives it back too.
+        let Ok(cut) = held(&slots) else {
+            panic!("admitted again");
+        };
+        assert_eq!(slots.stats().in_use, 1);
+        drop(cut);
+        assert_eq!(slots.stats().in_use, 0);
     }
 }

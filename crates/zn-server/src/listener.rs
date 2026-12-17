@@ -4,16 +4,19 @@
 //!
 //! - **Connections** (`ZN_MAX_CONNECTIONS`, `ZN_METRICS_MAX_CONNECTIONS`): a connection is served
 //!   only with a slot, held until it closes. With every slot taken the loop accepts one connection
-//!   more, holds it unserved and asks the connection idle longest to close (an idle keep-alive one,
-//!   never one with a request in flight or a head on its way); the held one is served on the slot that
-//!   frees. With none idle it waits for a slot or for a connection to go idle, while the next
+//!   more, holds it unserved and asks the connection idle longest to close (an idle keep-alive one:
+//!   its answer written, no byte read and no request begun since, so never one with a request in
+//!   flight, a head on its way or a pipelined request already read); the held one is served on the
+//!   slot that frees. With none idle it waits for a slot or for a connection to go idle, while the next
 //!   connections wait in the kernel's listen backlog (which refuses beyond it). No task is spawned above
 //!   the cap. The slots are a [`zn_fair::Fair`] with one key (rule 18's gate: every semaphore goes
 //!   through zn-fair); the tenant is not known before a request is read.
 //! - **Head size** (`ZN_MAX_HEAD_BYTES`, `ZN_MAX_HEADERS`): hyper's read buffer and header count; a
 //!   larger head is answered `431` and closed.
 //! - **Writes** (`ZN_WRITE_TIMEOUT_MS`): a write the client does not take (it stopped reading) fails
-//!   after that long without progress, which closes the connection.
+//!   after that long without progress, which closes the connection. [`Delivery`] holds a guard (the
+//!   tenant's request slot, `crate::inflight`) until the answer queued before it is written to the
+//!   socket, so a client that reads slowly keeps its tenant's slot as long as it keeps the connection.
 //! - **Request heads** (`ZN_HEADER_READ_TIMEOUT_MS`): a new connection has that long to send its first
 //!   complete request head, and a kept-alive one that long from the first byte of its next head; a
 //!   slow head (slowloris) is closed without an answer. The body is read inside the request deadline
@@ -212,6 +215,7 @@ struct IdleSince {
     conn: Weak<Conn>,
     heads: u64,
     reads: u64,
+    requests: u64,
 }
 
 impl IdleSince {
@@ -220,6 +224,7 @@ impl IdleSince {
         self.conn.upgrade().filter(|c| {
             c.heads.load(Ordering::Relaxed) == self.heads
                 && c.reads.load(Ordering::Relaxed) == self.reads
+                && c.requests.load(Ordering::Relaxed) == self.requests
         })
     }
 }
@@ -229,7 +234,8 @@ impl Shared {
         self.idle.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Notes that `conn` went idle at `heads` heads and `reads` reads. Stale entries are dropped once
+    /// Notes that `conn` went idle at `heads` heads and `reads` reads (and the requests it has begun
+    /// now: a pipelined request already read begins with no read). Stale entries are dropped once
     /// the list reaches twice the slots, so it stays within that (and costs O(1) per entry).
     fn went_idle(&self, conn: &Arc<Conn>, heads: u64, reads: u64) {
         {
@@ -244,6 +250,7 @@ impl Shared {
                 conn: Arc::downgrade(conn),
                 heads,
                 reads,
+                requests: conn.requests.load(Ordering::Relaxed),
             });
         }
         if self.wanting.load(Ordering::Relaxed) {
@@ -495,12 +502,7 @@ async fn connection(
         mut stopping,
         mut killed,
     } = signals;
-    let conn = Arc::new(Conn {
-        reads: AtomicU64::new(0),
-        heads: AtomicU64::new(0),
-        evict: Notify::new(),
-        shared: Arc::clone(&shared),
-    });
+    let conn = Conn::new(&shared);
     let io = TokioIo::new(Counted {
         inner: stream,
         conn: Arc::clone(&conn),
@@ -508,7 +510,9 @@ async fn connection(
         stalled: false,
         timed_out: false,
     });
+    let begun = Arc::clone(&conn);
     let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
+        begun.requests.fetch_add(1, Ordering::Relaxed);
         req.extensions_mut().insert(ConnectInfo(peer));
         router.clone().oneshot(req)
     });
@@ -522,32 +526,39 @@ async fn connection(
         builder.max_headers(usize::try_from(limits.headers).unwrap_or(usize::MAX));
     }
     let mut served = pin!(builder.serve_connection(io, service));
-    let mut closing = false;
-    loop {
-        tokio::select! {
-            ended = served.as_mut() => {
-                if let Err(e) = ended {
-                    tracing::trace!(error = %e, "a connection ended with an error");
+    // The request's [`Delivery`] is this connection, for every request it serves.
+    let driven = async {
+        let mut closing = false;
+        loop {
+            tokio::select! {
+                // The connection first: a head already in its buffer is parsed (the connection
+                // is busy) before a request to close can find it idle.
+                biased;
+                ended = served.as_mut() => {
+                    if let Err(e) = ended {
+                        tracing::trace!(error = %e, "a connection ended with an error");
+                    }
+                    break;
                 }
-                break;
-            }
-            asked = stopping.wait_for(|stop| *stop), if !closing => {
-                drop(asked);
-                closing = true;
-                served.as_mut().graceful_shutdown();
-            }
-            () = conn.evict.notified(), if !closing => {
-                closing = true;
-                served.as_mut().graceful_shutdown();
-            }
-            // A dropped sender (an aborted `serve`) is no order to drop: the branch is disabled.
-            Ok(now) = killed.wait_for(|kill| *kill) => {
-                drop(now);
-                shared.dropped.fetch_add(1, Ordering::Relaxed);
-                break;
+                asked = stopping.wait_for(|stop| *stop), if !closing => {
+                    drop(asked);
+                    closing = true;
+                    served.as_mut().graceful_shutdown();
+                }
+                () = conn.evict.notified(), if !closing => {
+                    closing = true;
+                    served.as_mut().graceful_shutdown();
+                }
+                // A dropped sender (an aborted `serve`) is no order to drop: the branch is disabled.
+                Ok(now) = killed.wait_for(|kill| *kill) => {
+                    drop(now);
+                    shared.dropped.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
             }
         }
-    }
+    };
+    DELIVERY.scope(Delivery(Arc::clone(&conn)), driven).await;
     drop((served, slot, open));
 }
 
@@ -557,9 +568,38 @@ struct Conn {
     reads: AtomicU64,
     /// Heads the clock was armed for.
     heads: AtomicU64,
+    /// Requests handed to the router.
+    requests: AtomicU64,
     /// Asks the connection to close (it was idle longest when every slot was taken).
     evict: Notify,
+    /// Guards held until the answer bytes queued before them are written ([`Delivery::hold`]).
+    held: Mutex<Vec<Box<dyn Send>>>,
+    /// Whether `held` has any, so a flush with none takes no lock.
+    holding: AtomicBool,
     shared: Arc<Shared>,
+}
+
+impl Conn {
+    fn new(shared: &Arc<Shared>) -> Arc<Self> {
+        Arc::new(Self {
+            reads: AtomicU64::new(0),
+            heads: AtomicU64::new(0),
+            requests: AtomicU64::new(0),
+            evict: Notify::new(),
+            held: Mutex::new(Vec::new()),
+            holding: AtomicBool::new(false),
+            shared: Arc::clone(shared),
+        })
+    }
+
+    /// Drops the guards held: everything queued before them was written.
+    fn written(&self) {
+        if self.holding.load(Ordering::Relaxed) && self.holding.swap(false, Ordering::Acquire) {
+            let held =
+                std::mem::take(&mut *self.held.lock().unwrap_or_else(PoisonError::into_inner));
+            drop(held);
+        }
+    }
 }
 
 /// The socket, counting the reads that return bytes and timing the writes that cannot progress.
@@ -659,9 +699,14 @@ impl AsyncWrite for Counted {
         self.inner.is_write_vectored()
     }
 
+    /// hyper flushes the socket only once its own buffer is written to it, so the guards held then
+    /// ([`Delivery::hold`]) have their answer bytes in the kernel.
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let polled = Pin::new(&mut this.inner).poll_flush(cx);
+        if matches!(polled, Poll::Ready(Ok(()))) {
+            this.conn.written();
+        }
         this.progress(cx, polled)
     }
 
@@ -790,6 +835,41 @@ impl Drop for Open {
     }
 }
 
+tokio::task_local! {
+    static DELIVERY: Delivery;
+}
+
+/// The connection a request came on, to hold a guard until the answer bytes queued before it are
+/// written to the socket. Cheap to clone.
+#[derive(Clone)]
+pub struct Delivery(Arc<Conn>);
+
+impl std::fmt::Debug for Delivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Delivery")
+    }
+}
+
+impl Delivery {
+    /// The connection of the request being served, inside [`Listener::serve`]; `None` elsewhere
+    /// (an in-process call, a test through the router).
+    #[must_use]
+    pub fn current() -> Option<Self> {
+        DELIVERY.try_with(Clone::clone).ok()
+    }
+
+    /// Keeps `guard` until hyper's buffer, with everything queued before now, is written to the
+    /// socket, or until the connection closes (a write timeout, the client gone, shutdown).
+    pub fn hold(&self, guard: impl Send + 'static) {
+        self.0
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Box::new(guard));
+        self.0.holding.store(true, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::time::Instant as At;
@@ -808,12 +888,7 @@ mod tests {
     async fn conn(limits: Limits) -> io::Result<Arc<Conn>> {
         let tcp = TcpListener::bind("127.0.0.1:0").await?;
         let listener = Listener::new(tcp, limits).map_err(io::Error::other)?;
-        Ok(Arc::new(Conn {
-            reads: AtomicU64::new(0),
-            heads: AtomicU64::new(0),
-            evict: Notify::new(),
-            shared: Arc::clone(&listener.shared),
-        }))
+        Ok(Conn::new(&listener.shared))
     }
 
     fn stats(conn: &Arc<Conn>) -> (u64, u64) {
@@ -984,14 +1059,7 @@ mod tests {
         let listener = Listener::new(tcp, limits(Duration::from_secs(5), Duration::from_secs(50)))
             .map_err(io::Error::other)?;
         let shared = &listener.shared;
-        let make = || {
-            Arc::new(Conn {
-                reads: AtomicU64::new(0),
-                heads: AtomicU64::new(0),
-                evict: Notify::new(),
-                shared: Arc::clone(shared),
-            })
-        };
+        let make = || Conn::new(shared);
         assert!(!shared.evict(), "nothing idle");
         let (older, newer, gone) = (make(), make(), make());
         // Each one's first head is no idle wait; the second is.
@@ -1044,12 +1112,7 @@ mod tests {
         let (stream, _) = server.await.map_err(io::Error::other)??;
         let mut counted = Counted {
             inner: stream,
-            conn: Arc::new(Conn {
-                reads: AtomicU64::new(0),
-                heads: AtomicU64::new(0),
-                evict: Notify::new(),
-                shared: Arc::clone(&shared),
-            }),
+            conn: Conn::new(&shared),
             stall: None,
             stalled: false,
             timed_out: false,
@@ -1094,5 +1157,43 @@ mod tests {
             assert!(gave_up(&io::Error::from(kind)));
         }
         assert!(!gave_up(&io::Error::other("no file descriptor left")));
+    }
+
+    #[tokio::test]
+    async fn a_pipelined_request_read_with_no_byte_is_not_idle() -> io::Result<()> {
+        let conn = conn(limits(Duration::from_secs(5), Duration::from_secs(50))).await?;
+        drop(HeadWait::new(&conn));
+        // The answer is written and the next head waited for: idle.
+        drop(HeadWait::new(&conn));
+        let shared = Arc::clone(&conn.shared);
+        // The next request was already in hyper's buffer: it begins with no read.
+        conn.requests.fetch_add(1, Ordering::Relaxed);
+        assert!(!shared.evict(), "busy, not idle");
+        assert!(pending(pin!(conn.evict.notified())));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_delivery_holds_its_guards_until_the_socket_is_flushed() -> io::Result<()> {
+        let conn = conn(limits(Duration::from_secs(5), Duration::from_secs(50))).await?;
+        let delivery = Delivery(Arc::clone(&conn));
+        assert!(Delivery::current().is_none(), "outside a served connection");
+        let inside = DELIVERY
+            .scope(delivery.clone(), async { Delivery::current().is_some() })
+            .await;
+        assert!(inside, "the connection's own, inside it");
+        let guard = Arc::new(());
+        delivery.hold(Arc::clone(&guard));
+        delivery.hold(Arc::clone(&guard));
+        assert_eq!(Arc::strong_count(&guard), 3, "held");
+        conn.written();
+        assert_eq!(Arc::strong_count(&guard), 1, "dropped once written");
+        conn.written();
+        // A connection that closes drops what it holds.
+        delivery.hold(Arc::clone(&guard));
+        drop((delivery, conn));
+        assert_eq!(Arc::strong_count(&guard), 1, "dropped with the connection");
+        assert_eq!(format!("{:?}", Delivery::current()), "None");
+        Ok(())
     }
 }

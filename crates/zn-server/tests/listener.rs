@@ -6,8 +6,8 @@
 //! served, behind the tenant, admission and auth layers. At the cap the connection idle longest is
 //! asked to close for a new one; a client that stops reading is closed by the write timeout; a head
 //! above its size or header count is answered `431`; shutdown drops what is left past its grace; a
-//! request cut by its deadline or by its client gives its slot back. The start applies the `ZN_*`
-//! settings.
+//! request cut by its deadline or by its client gives its slot back, and a client reading its answer
+//! slowly keeps its tenant's slot until the answer is written. The start applies the `ZN_*` settings.
 //! Fairness is proven by the counters, never by how long something took; the waits below are hang
 //! guards.
 
@@ -330,7 +330,7 @@ fn a_client_that_stops_reading_is_closed_by_the_write_timeout() -> Result {
         let (gate, stop) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let app = router(gate, Arc::new(AtomicU32::new(0)));
         let short = Limits {
-            write: Duration::from_secs(1),
+            write: Duration::from_secs(5),
             ..limits(Duration::from_mins(5), Duration::from_mins(5), 2)
         };
         let (addr, connections, task) = serve(short, app, Arc::clone(&stop)).await?;
@@ -357,7 +357,7 @@ fn a_client_that_stops_reading_is_closed_by_the_write_timeout() -> Result {
         reader
             .write_all(b"GET /big HTTP/1.1\r\nHost: t.test\r\n\r\n")
             .await?;
-        let (head, body) = drain(&mut reader).await?;
+        let (head, body) = drain(&mut reader, &[]).await?;
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert_eq!(body, BIG);
         assert_eq!(connections.stats().write_timeouts, 1);
@@ -368,22 +368,21 @@ fn a_client_that_stops_reading_is_closed_by_the_write_timeout() -> Result {
     })?
 }
 
-/// Reads one answer as it arrives, keeping only its head: the head and how many body bytes came
-/// (no copy of the body, so a reader of [`BIG`] never pauses long enough to look stalled).
-async fn drain(stream: &mut TcpStream) -> Result<(String, usize)> {
+/// Reads one answer as it arrives, after the `first` bytes already read, keeping only its head:
+/// the head and how many body bytes came (no copy of the body, so a reader of [`BIG`] never pauses
+/// long enough to look stalled).
+async fn drain(stream: &mut TcpStream, first: &[u8]) -> Result<(String, usize)> {
     let mut head = Vec::new();
     let mut chunk = vec![0_u8; 256 * 1024];
     let mut body = 0;
     let mut length = None;
+    let mut fresh = first.len();
+    chunk[..fresh].copy_from_slice(first);
     loop {
-        let n = tokio::time::timeout(GUARD, stream.read(&mut chunk)).await??;
-        if n == 0 {
-            return Err(format!("closed after {body} body bytes").into());
-        }
         if length.is_some() {
-            body += n;
+            body += fresh;
         } else {
-            head.extend_from_slice(&chunk[..n]);
+            head.extend_from_slice(&chunk[..fresh]);
             if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
                 body = head.len() - end - 4;
                 head.truncate(end);
@@ -404,6 +403,10 @@ async fn drain(stream: &mut TcpStream) -> Result<(String, usize)> {
             && body >= length
         {
             return Ok((String::from_utf8_lossy(&head).into_owned(), body));
+        }
+        fresh = tokio::time::timeout(GUARD, stream.read(&mut chunk)).await??;
+        if fresh == 0 {
+            return Err(format!("closed after {body} body bytes").into());
         }
     }
 }
@@ -810,6 +813,75 @@ fn the_start_applies_the_listener_settings() -> Result {
         ] {
             assert!(text.contains(series), "{series} in {text}");
         }
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_slow_reader_keeps_its_tenants_slot_until_its_answer_is_written() -> Result {
+    zn_sql::block_on(async {
+        // An answer far above what the socket buffers of both ends hold (tens of MiB).
+        let s = Server::with_pool(&|c| {
+            c.answer_bytes = 256 << 20;
+            c.answer_memory = 6 * (256 << 20);
+        })
+        .await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO demo_item (tenant_id, title, body, created_by)
+               SELECT {t}, 'item ' || g, repeat('x', 6000), 7 FROM generate_series(1, 10000) AS g"
+        ))
+        .await?;
+        s.state.set_in_flight(InFlight::new(InFlightLimits {
+            total: 8,
+            per_tenant: 1,
+        })?);
+        let slots = s.state.in_flight().ok_or("no request slots")?.clone();
+        let stop = Arc::new(Notify::new());
+        let long = Limits {
+            write: Duration::from_mins(5),
+            ..Limits::api()
+        };
+        let (addr, _, task) = serve(long, s.app.clone(), Arc::clone(&stop)).await?;
+        let egress = zn_egress::Egress::new()?;
+        let mut slow = connect(&egress, addr).await?;
+        let wide = r#"{"limit":10000,"fields":["body"]}"#;
+        slow.write_all(
+            format!(
+                "POST /api/v1/models/demo:item/search HTTP/1.1\r\nHost: {ACME}\r\n\
+                 x-test-user: {USER}\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\n\r\n{wide}",
+                wide.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+        // A little of the answer is read, so its handler has returned; the rest waits on the client.
+        let mut first = vec![0_u8; 1024];
+        let n = tokio::time::timeout(GUARD, slow.read(&mut first)).await??;
+        first.truncate(n);
+        assert!(first.starts_with(b"HTTP/1.1 200"), "{first:?}");
+        assert_eq!(slots.stats().in_use, 1, "held while its answer is written");
+        // ACME's next request is refused for its share; BETA is still served.
+        let refused = search(&s, ACME, "demo:tag").await?;
+        assert_eq!(refused.2["code"], "ZN-H441", "{:?}", refused.2);
+        let beta = search(&s, BETA, "demo:item").await?;
+        assert_eq!(beta.0, StatusCode::OK, "{:?}", beta.2);
+        // The client reads the rest: the whole answer, then the slot comes back.
+        let (head, body) = drain(&mut slow, &first).await?;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(body > 60_000_000, "{body}");
+        tokio::time::timeout(GUARD, async {
+            while slots.stats().in_use > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert_eq!(search(&s, ACME, "demo:tag").await?.0, StatusCode::OK);
+        assert_eq!(slots.stats().busy_key, 1, "refused once");
+        stop.notify_one();
+        drop(slow);
+        tokio::time::timeout(GUARD, task).await??;
         Ok(())
     })?
 }

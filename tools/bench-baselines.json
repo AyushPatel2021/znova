@@ -30,8 +30,8 @@
     "ir": 3416.0
   },
   "zn-server/listener": {
-    "blocks": null,
+    "blocks": 17.01,
     "iterations": 2000,
-    "ir": null
+    "ir": 15966.6
   }
 }

@@ -5057,42 +5057,61 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
     a slot (a `zn_fair::Fair` with one key, so no plain semaphore: rule 18's gate), held until it closes.
     With every slot taken the loop accepts one connection more and holds it unserved while it makes
     room: it asks the connection idle longest to close (hyper's graceful shutdown, which closes an idle
-    keep-alive connection at once), never one with a request in flight or a head on its way, and serves
-    the held one on the slot that frees. With none idle it waits for a slot or for a connection to go
+    keep-alive connection at once), never one with a request in flight, a head on its way or a
+    pipelined request already in hyper's buffer, and serves the held one on the slot that frees. With none idle it waits for a slot or for a connection to go
     idle; the next connections wait in the kernel's listen backlog, which refuses beyond it, and no task
     is spawned above the cap. Eviction, because the idle timeout alone does not free slots fast enough:
     a client with no token can open every slot with one cheap request each (`GET /health/live`) and
     then hold them idle for the whole `ZN_IDLE_TIMEOUT_MS`, and the same goes for the operator listener.
     Every other state of a slot is bounded within seconds: a head by the head timeout, a request by the
     request deadline, its answer by the write timeout. The idle connections are a list in the order
-    they went idle, each entry the connection's head and read counts at that moment, so an entry whose
-    connection read a byte since, started its next head or closed is skipped as stale; stale entries
+    they went idle, each entry the connection's head, read and request counts at that moment (requests
+    are counted as they reach the router, so a pipelined request parsed from the buffer with no read
+    counts too), so an entry whose connection read a byte since, started its next head or request, or
+    closed is skipped as stale; stale entries
     are dropped once the list reaches twice the slots, so it stays bounded and costs O(1) per entry. A
     connection that read a byte of its next head just as it was asked may still be closed: the client
-    sees a closed idle connection, which every HTTP client already retries. The open-file limit must
-    be above the cap plus the database connections; at the limit an accept fails, is counted and
+    sees a closed idle connection, which every HTTP client already retries; the connection's own
+    future is polled before the request to close, so a head already in its buffer is parsed first and
+    the connection is busy, not idle. The open-file limit must be above the cap plus the database
+    connections; at the limit an accept fails, is counted and
     retried after 1 s, as `axum::serve` did.
   - Head size: `ZN_MAX_HEAD_BYTES` (65,536; 8,192 to 1,048,576) and `ZN_MAX_HEADERS` (100; 1 to 1,000),
     hyper's read buffer (`max_buf_size`, about 400 KiB by default) and header count, both listeners. A
     larger head is answered `431` and closed. 8,192 is hyper's least buffer (it refuses a smaller one).
     The header count is set only when it is not hyper's 100, which hyper keeps on the stack: any other
-    count costs a heap allocation per request.
+    count costs a heap allocation per request. hyper's one `max_buf_size` also caps its write buffer
+    (an answer's bytes queued before it waits for the socket) and the chunk a body is read in, so both
+    are 64 KiB by default too; what that costs large answers and uploads is not measured yet (the bench
+    below sends a two-byte answer).
   - Writes: `ZN_WRITE_TIMEOUT_MS` (30,000; 100 to 3,600,000), both listeners. A write the client does
     not take (it stopped reading an answer larger than the socket buffers) fails as `TimedOut` after
     that long without progress, which closes the connection and frees its slot; progress of any size
     restarts the clock, so a slow reader that keeps reading is never cut. The deadline lives in the
     socket wrapper beside the read count (one timer per connection, made at its first stalled write and
     reused). Without it a signed-in client could hold a slot for ever, and shutdown would never end.
-  - Shutdown grace: `ZN_SHUTDOWN_GRACE_MS` (15,000; 0 to 600,000), both listeners. After the signal the
-    connections have that long to finish their request in flight; the ones still open then are dropped
-    and counted, and serving returns.
+  - Shutdown grace: `ZN_SHUTDOWN_GRACE_MS` (15,000; 0 to 600,000), the API listener's. After the signal
+    its connections have that long to finish their request in flight; the ones still open then are
+    dropped and counted, and serving returns. The operator listener is stopped right after (its task
+    is aborted, which asks its connections to close). The orchestrator's stop timeout must be above
+    the grace plus the job worker's (`ZN_JOBS_GRACE`), or it kills the process first: Docker's default
+    of 10 s is below the 15 s default here, so set `stop_grace_period` (Kubernetes:
+    `terminationGracePeriodSeconds`, 30 s by default).
   - Requests in flight per tenant: `ZN_IN_FLIGHT_PER_TENANT` (a quarter of `ZN_MAX_CONNECTIONS`, at
     least 1; 1 to `ZN_MAX_CONNECTIONS`), out of `ZN_MAX_CONNECTIONS` slots in all (an HTTP/1.1
     connection carries one request at a time, so the total is reached first through the connections;
     only in-process callers can meet it here, `503 ZN-H442`). A record request above its tenant's share
     answers `503 ZN-H441` with `Retry-After: 1` at once, never waiting, the usual JSON error answer, while
     every other tenant is still admitted (`inflight.rs`; the share is a `Fair<TenantId>` taken with
-    `try_acquire`, given back when the handler has answered: answers are written whole). Where it sits:
+    `try_acquire`). The slot is given back once the answer is written to the socket, not when the
+    handler returns: it rides in the answer's body, which never reports its end while it holds the
+    slot (so hyper polls it once more when its buffer has room again, instead of dropping it with the
+    whole answer still queued), and at the body's end the connection holds it until hyper's buffer is
+    written (`listener::Delivery`, released at the socket's next flush, which hyper calls only with
+    its buffer empty) or the connection closes. Otherwise a tenant's signed-in clients could read big
+    answers slowly enough to pass the write timeout (a few bytes per interval) on more connections
+    than its share, each holding a connection slot for as long as it reads, until every slot of the
+    listener was theirs and nothing was idle to evict; now they hold at most the tenant's share. Where it sits:
     after the tenant layer, the admission layer (a held tenant is refused as before, with no slot) and
     the auth layer, before the handler. Behind the auth layer on purpose: a slot taken before it could be
     spent by anyone who knows a tenant's host, so an outsider could hold a tenant's whole share with slow
@@ -5122,7 +5141,10 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   `listener` (zn-server) measures instructions per kept-alive request over loopback through the socket
   wrapper and the clock. Follow-up: a share of the connection slots per client network once the
   trusted-proxy setting exists (until then every client behind a proxy is one network, so such a share
-  would starve them).
+  would starve them). Until then one client can still hold every slot without a byte: a connection
+  that never sends one is not idle (it is not in the eviction list), it is closed only by the head
+  timeout, so a client reconnecting about `ZN_MAX_CONNECTIONS / ZN_HEADER_READ_TIMEOUT_MS` times a
+  second (410 with the defaults) keeps every slot taken.
 
 ## 9. Repository
 
