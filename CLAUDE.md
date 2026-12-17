@@ -194,7 +194,11 @@ Enforced now:
   whitespace or at the start of a line) or unquoted inside a tag that opens on the same line. A check whose grep cannot run (exit above 1)
   fails the guard, never reads as clean (self-tested with a broken grep).
 - `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
-  SHAs, image digests in compose files and workflows with one digest per image, no npx), and docs sync
+  SHAs, image digests in compose files and workflows with one digest per image, no npx; CI-7: pnpm itself
+  installed in workflows only by `npm ci --prefix tools/pnpm`, whose `package-lock.json` must resolve the
+  version and sha512 of `packageManager` with every entry from registry.npmjs.org, never by name, corepack,
+  yarn, the install script or `pnpm/action-setup`; every apt package a workflow installs pinned as
+  `name=version` with a literal version, no `dpkg -i`, npm and apt commands on one line), and docs sync
   (error codes registered, dependencies registered, crates and packages in `docs/structure.md`,
   `docs/status.md` touched when files are added or removed: per commit with `--staged`, and in CI over the
   pull request's commits with `--base origin/<base>`), and workflow safety for a public repository
@@ -369,7 +373,10 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_ANSWER_CELLS 250000, ZN_PAGE_MAX 10000,
                                                  ZN_RELATED_PAGE_MAX 1000,
                                                  ZN_COMPANIES_INLINE 1000,
-                                                 ZN_CURSOR_MAX_BYTES 65536;
+                                                 ZN_CURSOR_MAX_BYTES 65536,
+                                                 ZN_ORDER_TERMS 32 (1..256),
+                                                 ZN_GROUP_TERMS 8 (1..256; group_by
+                                                 and measures each; then 400 ZN-H412);
                                                  writes, decisions 8 "Waves":
                                                  ZN_LOCK_CAP 10000 (1 to 1000000);
                                                  install, decisions 5 "Recompute pages":

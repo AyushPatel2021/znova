@@ -44,7 +44,11 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version-file: .nvmrc
-      - name: pnpm (exact version, no install scripts)
-        run: npm install -g --ignore-scripts pnpm@12.20.0
+      # CI-7: npm ci checks every tarball, the platform binary included, against tools/pnpm/package-lock.json;
+      # tools/check_repo.py keeps that lockfile on the version and sha512 of packageManager in package.json.
+      - name: pnpm (npm ci from tools/pnpm, every tarball checked against its committed sha512)
+        run: |
+          npm ci --prefix tools/pnpm --ignore-scripts --no-audit --no-fund
+          echo "$GITHUB_WORKSPACE/tools/pnpm/node_modules/.bin" >> "$GITHUB_PATH"
       - name: pnpm audit (the lockfile against the advisory database; nothing is installed)
         run: pnpm audit

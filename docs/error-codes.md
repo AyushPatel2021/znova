@@ -302,7 +302,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-H409` | 422: a value does not fit its field (kind, length, enum key, decimal digits, date or instant form), or a value a stored compute returned is refused by the database (a check constraint, a numeric overflow). | Send the value in the field's form; decimals, dates and instants are strings. |
 | `ZN-H410` | 422: a required field is missing or null. | Send a value for it. |
 | `ZN-H411` | 422: a referenced record does not exist or the caller cannot read it. | Reference a record the caller can read. |
-| `ZN-H412` | 400: a list in the body is longer than allowed (1000 ids, 8 group terms). | Split the request. |
+| `ZN-H412` | 400: a list in the body is longer than allowed, refused whole, never cut: 1000 ids, `order` above `ZN_ORDER_TERMS` terms (32 by default), `group_by` or `measures` above `ZN_GROUP_TERMS` entries (8 by default); the pointer names the list. | Split the request; in `order`, drop a field's later terms and every term after `id` (they cannot change the order). The operator may raise the setting (1 to 256). |
 | `ZN-H413` | 413: the body is larger than `ZN_BODY_LIMIT_BYTES`. | Split the request. |
 | `ZN-H414` | 415: the body is not declared as JSON. | Send `Content-Type: application/json`. |
 | `ZN-H415` | 409: the record changed since the caller read it (version mismatch). | Read it again and repeat the change on the new version. |

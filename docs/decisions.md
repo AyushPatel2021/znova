@@ -1804,7 +1804,11 @@ only wake a worker sooner.
     carries `more` beside `record`. The keyset condition is `zn_sql::keyset` over the
     order the compiler gives (each term asc or desc with nulls last, ending in `id`; a link list by
     target, a group by its keys): for some term, the earlier ones equal and this one after the value
-    (`>` or `<`, or null, which sorts last; nothing is after a null). Only a column that may hold
+    (`>` or `<`, or null, which sorts last; nothing is after a null), written nested, `c1 after v1
+    OR (c1 = v1 AND (c2 after v2 OR (c2 = v2 AND ...)))`, so each term appears at most twice and the
+    condition grows linearly with the terms (2026-12-17: the sum of products it replaced repeated
+    the equality prefix per term, `k * (k + 1) / 2` parameters, 20,100 for 200 terms against 399
+    now; one predicate under three-valued logic, same plans and pages). Only a column that may hold
     nulls gets the `IS NULL` arm (a field that is not required, `created_by`, `updated_by`); when the
     leading column never holds nulls the whole condition is also bounded by `c1 >= v1` (`<=`
     descending), so an index on the order starts a deep page at the cursor (`zn-sql/tests/plans.rs`
@@ -1815,6 +1819,21 @@ only wake a worker sooner.
     up to the cursor; a cursor among the values filters from the tenant's first row, in index order
     and with no sort, until the split scan of `order-index` lands. The sort keys not selected are
     read with the rows (appended columns, never returned) so each cursor comes from the rows.
+  - Sort terms (2026-12-17): the compiler keeps only the terms that can change the order. A field's
+    first term decides, so its later copies are left out, and the order ends at `id` (unique, never
+    null: nothing after it breaks a tie); every term is still checked, so a typo after `id` is
+    refused at its own pointer. A compiled order is thus at most the model's sortable columns plus
+    `id`, whatever the request sends, and so is its cursor. A cursor names the compiled order, so a
+    cursor taken before this change of an order with repeats or with terms after `id` (sent, or a
+    declared default order with terms after `id`) no longer matches (`400 ZN-H457`, read the first
+    page again); other cursors keep working. The request itself is bounded by protection limits,
+    not data caps: `order` holds at most `ZN_ORDER_TERMS` terms (32, 1 to 256) and `group_by` and
+    `measures` each at most `ZN_GROUP_TERMS` (8, 1 to 256, the old fixed 8), refused whole with
+    `400 ZN-H412` at the list, never cut. Measured on 200,000 rows with an index on the order: the
+    nested and the old form give the same plan (`Index Cond: tenant_id = 1 AND a >= 90`, the rest a
+    filter, 830 buffers for a page of 7). A row comparison `(a, b, c, id) > (...)` is one index
+    condition (9 buffers) when every term has one direction and none holds nulls; it needs a row
+    comparison in `zn_sql::query::Cond` (a query model change), so it is left for its own change.
   - What keyset paging gives under concurrent change: each page is its own statement over the live
     table, so a walk is not one snapshot. While no row the walk covers changes, following `next` to
     the end returns every row exactly once, in order (the tests prove it on real sorts: descending,
@@ -5624,6 +5643,7 @@ Settled by this review:
 | Observability libraries (2026-12-13) | None: W3C trace context, the Prometheus text format and (PR 2) OTLP are small encoders in `zn-obs` (section 8 "Observability as built"); `opentelemetry*`, `tracing-opentelemetry`, `prometheus*` and `metrics*` are banned in `deny.toml`. Valgrind (cachegrind, DHAT) is a CI tool from the runner image's packages, never linked or shipped |
 | Outbound HTTP and TLS (batch D) | `hyper` 1.12 client connections (no pool, connector or proxy) plus `hyper-util` for the tokio adapter; `rustls` 0.23 with the `aws-lc-rs` provider (also rustls', object stores' and mail clients' default, post-quantum key exchange, and the AEAD and HMAC later crates need) through `tokio-rustls`; `rustls-platform-verifier` for the system roots. All only in `zn-egress` (section 7.2). Rejected: `reqwest` (banned: its DNS, pool, proxy and redirect handling would all be switched off), `webpki-roots` (licence not on the allowlist; the system roots are used), `hickory-resolver` (`lookup_host` plus our own checks suffice), `ring` (no release for 20 months). `rcgen` makes test certificates at test time, so no key is committed |
 | CI trust model (2026-12-15) | A skipped or failed `changes` job runs every code job (job-level `if` on `!cancelled()` and `!= 'false'`, never workflow-level `paths:`); only pushes to `main` save the cargo and pnpm caches, pull requests only restore; `docs/error-codes.md` always counts as code (compiled in). The daily scan (`scan.yml`) is read-only |
+| pnpm in CI (2026-12-17, CI-7) | `npm ci --prefix tools/pnpm` with a committed lockfile. pnpm 12 is a small wrapper whose optional `@pnpm/exe.<platform>` package holds the binary that runs; the `packageManager` sha512 covers only the wrapper, and `npm install -g pnpm@X` checks only what the registry reports. The lockfile pins every platform tarball by sha512, `tools/check_repo.py` keeps it on `packageManager`'s version and hash, and a bump is one `npm install --package-lock-only` there. Not corepack: Node 25 and later no longer ship it, and it would check the wrapper only. With install scripts skipped the wrapper starts Node once per call to find its platform binary, a few tens of milliseconds a call in CI. valgrind is pinned the same way (`name=version` with a literal version from noble's release pocket), since the bench gate's instruction counts depend on its version. The gate refuses pnpm by name, corepack, yarn, the install script, `pnpm/action-setup`, `dpkg -i` and npm or apt commands continued over lines; a download piped to a shell stays out of its reach |
 
 ## 11. Open items
 
