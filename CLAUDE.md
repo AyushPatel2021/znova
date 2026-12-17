@@ -329,7 +329,14 @@ pnpm build:modules [--frozen]                    rebuild every module in modules
                                                  (processors, at most 4; 1..64),
                                                  ZN_BUILD_CHECK_BATCH_FOLDERS 16 (1..64),
                                                  ZN_BUILD_CHECK_BATCH_BYTES 33554432
-                                                 (1..268435456), ZN_BUILD_CACHE
+                                                 (1..268435456),
+                                                 ZN_BUILD_COPY_BYTES 33554432
+                                                 (definitions per module folder, 1..1073741824;
+                                                 data/ and demo/ are not copied or counted),
+                                                 ZN_BUILD_SANDBOX_MS 60000 (1000..3600000),
+                                                 ZN_BUILD_SANDBOX_HEAP_MB 256 (64..4096),
+                                                 ZN_BUILD_RESULT_BYTES 16777216
+                                                 (1048576..268435456), ZN_BUILD_CACHE
                                                  ($XDG_CACHE_HOME/znova/zn-build, else
                                                  ~/.cache/znova/zn-build; off, or an
                                                  absolute path; ZN-M122; CI: off);

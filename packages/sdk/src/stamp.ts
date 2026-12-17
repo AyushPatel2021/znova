@@ -26,7 +26,8 @@ import { dirname, join } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-import { COPY_LIMIT_BYTES, SKIPPED } from "./copy.ts";
+import { leftOut } from "./copy.ts";
+import { COPY_BYTES, wholeSetting } from "./settings.ts";
 import { type BuildWarning, type Code, CODES } from "./errors.ts";
 import type { DefinitionLimits } from "./snapshot.ts";
 import { SPEC } from "./template.ts";
@@ -75,16 +76,16 @@ export function sha256Hex(data: Uint8Array | string): string {
 
 /**
  * SHA-256 of the module folder `dir` as `copy.ts` copies it: every folder and regular file in sorted walk
- * order (but `node_modules`, `dist` and `.git`), each file by its name and the SHA-256 of its bytes; so a
+ * order (but `node_modules`, `dist`, `.git` and the top-level `data/` and `demo/`), each file by its name and the SHA-256 of its bytes; so a
  * private copy and the folder it was copied from hash the same. `undefined` for a folder the copy refuses
- * (a link, a hard-linked or special file, over `COPY_LIMIT_BYTES`): such a folder is built, and refused there.
+ * (a link, a hard-linked or special file, over `limit`, default `ZN_BUILD_COPY_BYTES`): such a folder is built, and refused there.
  */
-export function treeHash(dir: string): string | undefined {
+export function treeHash(dir: string, limit: number = wholeSetting(COPY_BYTES)): string | undefined {
   const hash = createHash("sha256");
   let bytes = 0;
   const walk = (from: string, at: string): boolean => {
     for (const name of readdirSync(from).sort()) {
-      if (SKIPPED.has(name)) continue;
+      if (leftOut(name, at)) continue;
       const path = join(from, name);
       const shown = at === "" ? name : `${at}/${name}`;
       const stat = lstatSync(path);
@@ -93,7 +94,7 @@ export function treeHash(dir: string): string | undefined {
         if (!walk(path, shown)) return false;
       } else if (stat.isFile() && stat.nlink === 1) {
         bytes += stat.size;
-        if (bytes > COPY_LIMIT_BYTES) return false;
+        if (bytes > limit) return false;
         hash.update(`f\0${shown}\0${sha256Hex(readFileSync(path))}\0`, "utf8");
       } else {
         return false;

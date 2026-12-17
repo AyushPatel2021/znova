@@ -6,7 +6,7 @@ import process from "node:process";
 import { buildMany, type BuildResult } from "../build.ts";
 import { type BuildWarning, DefinitionError } from "../errors.ts";
 import type { Decisions } from "../lock.ts";
-import { cacheFolder, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, type Env, SANDBOXES, wholeSetting } from "../settings.ts";
+import { cacheFolder, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, COPY_BYTES, type Env, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "../settings.ts";
 
 export const HELP = `usage: zn-build <module-dir>... [--rename OLD=NEW]... [--retire KEY]... [--frozen] [--rebuild] [--module-path DIR]...
 
@@ -56,6 +56,13 @@ Modules are evaluated in up to ZN_BUILD_SANDBOXES sandboxes at once (default: th
 use, at most 4; 1 to 64). The check of today, always and never reads the folders in batches of at most
 ZN_BUILD_CHECK_BATCH_FOLDERS folders (default 16, 1 to 64) and ZN_BUILD_CHECK_BATCH_BYTES bytes of
 source (default 33554432, 1 to 268435456), one parser process each. A value out of range is ZN-M122.
+
+A module folder's definitions (everything but node_modules, dist, .git and the top-level data/ and
+demo/ folders, which hold shipped records that install reads from the folder and are never copied,
+counted or capped) may total ZN_BUILD_COPY_BYTES bytes (default 33554432, 1 to 1073741824; more is
+ZN-M037). One sandbox may run ZN_BUILD_SANDBOX_MS milliseconds (default 60000, 1000 to 3600000), hold
+ZN_BUILD_SANDBOX_HEAP_MB MiB of heap (default 256, 64 to 4096) and send ZN_BUILD_RESULT_BYTES bytes of
+result (default 16777216, 1048576 to 268435456); a value out of range is ZN-M122.
 
 Each definition may nest at most ZN_BUILD_DEFINITION_DEPTH objects and arrays deep (default 64, at
 most 1000) and hold at most ZN_BUILD_DEFINITION_NODES values (default 100000, a shared object counted
@@ -162,6 +169,10 @@ export async function main(argv: readonly string[], bounds: { readonly parser?: 
       sandboxes: wholeSetting(SANDBOXES, undefined, env),
       checkBatchBytes: wholeSetting(CHECK_BATCH_BYTES, undefined, env),
       checkBatchFolders: wholeSetting(CHECK_BATCH_FOLDERS, undefined, env),
+      copyBytes: wholeSetting(COPY_BYTES, undefined, env),
+      sandboxMs: wholeSetting(SANDBOX_MS, undefined, env),
+      sandboxHeapMb: wholeSetting(SANDBOX_HEAP_MB, undefined, env),
+      resultBytes: wholeSetting(RESULT_BYTES, undefined, env),
       onBuilt: report,
       onWarning: warn,
     });

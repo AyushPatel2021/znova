@@ -2567,6 +2567,14 @@ only wake a worker sooner.
       one, 0.7 s in one batch). Both are operator settings since T2 (rule 18: protection limits are
       settings): `ZN_BUILD_CHECK_BATCH_FOLDERS` (1 to 64) and `ZN_BUILD_CHECK_BATCH_BYTES` (1 byte to
       256 MB, below V8's longest string, since a batch is one JSON request), `ZN-M122` out of range.
+      The build's remaining fixed limits are settings too (2026-12-18, system review P2): the top-level
+      `data/` and `demo/` of a module folder (shipped records, which install reads from the folder and the
+      sandbox never loads) are not copied, hashed or counted, so shipped data has no cap and its changes do not
+      rebuild a module; the rest of the copy is `ZN_BUILD_COPY_BYTES` (32 MB, 1 to 1 GiB, `ZN-M037`), a sandbox's
+      time `ZN_BUILD_SANDBOX_MS` (60 s, 1 s to 1 h), heap `ZN_BUILD_SANDBOX_HEAP_MB` (256, 64 to 4096; the
+      address space grows with the excess over 256) and result `ZN_BUILD_RESULT_BYTES` (16 MB, 1 MB to 256 MB),
+      all `ZN-M122` out of range (no new codes: M122 fits). Rule 21: bounded pool and per-boundary limits
+      apply; round trips and AI/tenant concepts do not (a local build tool).
       Only the names and sizes of every folder's files are listed up front; a batch's files are read,
       hashed and sent when the batch starts and dropped once it is answered, so the parent holds one
       batch of sources at a time, never every folder's. A batch is stopped at `SHADOW_TIMEOUT_MS` = 30 s times its folders,

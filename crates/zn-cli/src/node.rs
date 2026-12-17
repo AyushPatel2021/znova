@@ -18,8 +18,8 @@ use crate::error::CliError;
 
 /// The variables Node.js sees: where it and nvm are, the log level, the module path (zn-build
 /// reads extended models' owners from it), zn-build's limits on each definition, its own bounds
-/// (sandboxes at once, parser batches) and its build cache folder (`ZN_BUILD_CACHE`, by default
-/// under `XDG_CACHE_HOME`, else `HOME`).
+/// (sandboxes at once, parser batches, the copy limit, the sandbox's time, heap and result) and its
+/// build cache folder (`ZN_BUILD_CACHE`, by default under `XDG_CACHE_HOME`, else `HOME`).
 pub const NODE_VARS: &[&str] = &[
     "PATH",
     "HOME",
@@ -33,6 +33,10 @@ pub const NODE_VARS: &[&str] = &[
     "ZN_BUILD_SANDBOXES",
     "ZN_BUILD_CHECK_BATCH_FOLDERS",
     "ZN_BUILD_CHECK_BATCH_BYTES",
+    "ZN_BUILD_COPY_BYTES",
+    "ZN_BUILD_SANDBOX_MS",
+    "ZN_BUILD_SANDBOX_HEAP_MB",
+    "ZN_BUILD_RESULT_BYTES",
     "ZN_BUILD_CACHE",
     "XDG_CACHE_HOME",
 ];
