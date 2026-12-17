@@ -316,7 +316,8 @@ Order of work:
     - Reads at scale: no index served a model's default order, so a 50-row list page took 0.6 to 3 s and one cold
       read reached the 8 s range timeout (503). One index per declared order, every term with its direction and
       nulls position, then `id`, measured 806 to 6 ms: folded into SQL-5 (#25). Then: cut the page of ids before
-      joining display names and children (`zn-sql` render read; the lines subquery ran 80k times for 50 rows), and
+      joining display names and children (`zn-sql` render read; the lines subquery ran 80k times for 50 rows;
+      pull request open, branch `perf/read-page-first`, decisions 3 "The page first": 7.8 s to 0.27 s), and
       `jit = off` in the lanes' startup options (JIT took 0.7 to 0.9 s of a 3 s read; pull request open, branch
       `perf/sql-jit-off`, read back with the five bounds).
     - Actions per record (rule 17): an action over 100 records sends 205 to 406 statements (`zn-server` records

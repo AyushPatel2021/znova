@@ -122,6 +122,7 @@ async fn a_key_at_its_cap_does_not_delay_another_key() {
             let now = flood_in.fetch_add(1, Ordering::SeqCst) + 1;
             flood_max.fetch_max(now, Ordering::SeqCst);
             release.notified().await;
+            // Counted out before the permit goes, so `flood_max` never sees a fourth holder.
             flood_in.fetch_sub(1, Ordering::SeqCst);
             drop(share);
             true
@@ -129,17 +130,23 @@ async fn a_key_at_its_cap_does_not_delay_another_key() {
     }
     // The flood holds its share and has nine callers waiting. Wait by time, not by a count of
     // yields: on a loaded runner the twelve spawned tasks may not all have queued after 10,000
-    // yields (CI saw eight waiters).
+    // yields (CI saw eight waiters). A holder counts itself in `flood_in` only after its acquire
+    // returns, so wait for that count too: three permits held can still read two holders (CI).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while tokio::time::Instant::now() < deadline {
         let s = fair.stats();
-        if s.in_use == 3 && s.waiters == 9 {
+        if s.in_use == 3 && s.waiters == 9 && flood_in.load(Ordering::SeqCst) == 3 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     let s = fair.stats();
     assert_eq!((s.in_use, s.waiters), (3, 9), "{s:?}");
+    assert_eq!(
+        flood_in.load(Ordering::SeqCst),
+        3,
+        "the flood took its share"
+    );
     // While the flood stays at its cap with callers queued before it, the other key runs 50 jobs,
     // each on the one permit left, with no wait at all.
     for _ in 0..50 {
@@ -156,16 +163,22 @@ async fn a_key_at_its_cap_does_not_delay_another_key() {
             "the flood kept its share"
         );
     }
-    // Let the flood finish, a round at a time (a holder may register for the release just after one).
-    for _ in 0..2_000 {
-        if fair.stats().in_use == 0 && fair.stats().waiters == 0 {
+    // Let the flood finish, a round at a time (a holder may register for the release just after one),
+    // until every task has ended: a task that took its permit after the last round still gets one.
+    for _ in 0..5_000 {
+        if flood.iter().all(tokio::task::JoinHandle::is_finished) {
             break;
         }
         release.notify_waiters();
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     for t in flood {
-        assert_eq!(t.await.ok(), Some(true));
+        let ended = tokio::time::timeout(Duration::from_secs(10), t).await;
+        assert_eq!(
+            ended.ok().and_then(Result::ok),
+            Some(true),
+            "a flood task never ended"
+        );
     }
     assert_eq!(flood_max.load(Ordering::SeqCst), 3, "never above its share");
     let s = fair.stats();
