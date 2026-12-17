@@ -6,7 +6,8 @@
 mod common;
 
 use common::{Result, Shop, T1, T2, database, dec, insert, int, rows, run, txt};
-use zn_install::record;
+use zn_install::release::{ModelId, PathColumnName, PathIndexName};
+use zn_install::{Module, record};
 use zn_sql::admin::Admin;
 use zn_sql::control::{Migrator, ReleasePhase};
 
@@ -178,5 +179,266 @@ async fn a_vanished_field_is_retired_and_keeps_its_values() -> Result {
     // A soft drop keeps the column, its values and its index until an approved purge.
     assert!(column_exists(&owner, "shop_item", "note").await?);
     assert!(exists(&owner, "shop_item__note__ix").await?);
+    Ok(())
+}
+
+// ── Indexes for declared paths (SQL-5) ──
+
+/// `people` and `shop` at `version`, its items sorted by `price` when `sorted` (a declared path no
+/// other index covers), loaded.
+fn shop_sorted(path: &common::ModulePath, version: Shop, sorted: bool) -> Result<Vec<Module>> {
+    let mut shop = common::shop(version);
+    if sorted {
+        shop["models"][0]["order"] = serde_json::json!([{"field": "price"}]);
+    }
+    path.write(&common::people(), None, Some(&common::empty_lock()))?;
+    path.write(
+        &shop,
+        Some(common::LOGIC),
+        Some(&common::shop_lock(version)),
+    )?;
+    path.load()
+}
+
+fn price_index() -> Vec<PathIndexName> {
+    let column = |c: &str| PathColumnName {
+        column: c.into(),
+        desc: false,
+    };
+    vec![PathIndexName {
+        model: ModelId {
+            module: "shop".into(),
+            model: 1,
+        },
+        columns: vec![column("price"), column("id")],
+    }]
+}
+
+#[tokio::test]
+async fn a_declared_sort_gets_its_index_once_and_loses_it_when_it_goes() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let first = run(&executor, &shop_sorted(&path, Shop::V1, true)?).await?;
+    assert!(exists(&owner, "shop_item__price__px").await?);
+    assert_eq!(first.state.path_indexes, Some(price_index()));
+    // Another target that keeps the sort plans nothing for it.
+    let second = run(&executor, &shop_sorted(&path, Shop::V2, true)?).await?;
+    assert!(second.release.is_some());
+    assert!(
+        !second
+            .plan
+            .steps
+            .iter()
+            .any(|s| s.reason.starts_with("declared path")),
+        "{:?}",
+        second.plan.steps
+    );
+    assert_eq!(second.state.path_indexes, Some(price_index()));
+    // The sort goes: dropped by the contract, which runs when asked for.
+    let modules = shop_sorted(&path, Shop::V3, false)?;
+    let third = run(&executor, &modules).await?;
+    assert_eq!(third.state.path_indexes, Some(vec![]));
+    assert!(
+        exists(&owner, "shop_item__price__px").await?,
+        "until contract"
+    );
+    let options = zn_install::Options {
+        contract: true,
+        ..zn_install::Options::default()
+    };
+    executor.run(&modules, &[T1, T2], &options).await?;
+    assert!(!exists(&owner, "shop_item__price__px").await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_release_recorded_before_path_indexes_contracts_and_then_gets_them() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let modules = shop_sorted(&path, Shop::V1, true)?;
+    run(&executor, &modules).await?;
+    recorded_before_path_indexes(&t, &modules).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    assert!(!exists(&owner, "shop_item__price__px").await?);
+    // Built concurrently on a table that holds rows, in both tenants.
+    priced(&t, &["1.00", "2.50", "2.50"]).await?;
+    let next = run(&executor, &shop_sorted(&path, Shop::V2, true)?).await?;
+    assert_eq!(
+        next.contracted,
+        Some(1),
+        "planned again without them, same hash"
+    );
+    assert!(exists(&owner, "shop_item__price__px").await?, "built now");
+    assert!(valid_px(&owner).await?);
+    assert_eq!(next.state.path_indexes, Some(price_index()));
+    assert_eq!(rows(t.db(), T1, "shop_item", &["price"]).await?.len(), 3);
+    Ok(())
+}
+
+async fn owner_script(t: &zn_testkit::TestDb, sql: &str) -> Result {
+    Admin::connect(t.owner_url()).await?.script(sql).await?;
+    Ok(())
+}
+
+/// Three items per tenant at `prices`, as `zn_app`.
+async fn priced(t: &zn_testkit::TestDb, prices: &[&str]) -> Result {
+    for tenant in [T1, T2] {
+        let all = prices
+            .iter()
+            .map(|p| vec![Some(txt("thing")), Some(dec(p)), Some(int(1))])
+            .collect();
+        insert(t.db(), tenant, "shop_item", &["name", "price", "qty"], all).await?;
+    }
+    Ok(())
+}
+
+/// Whether `shop_item__price__px` is a valid, non-unique `(tenant_id, price, id)` index.
+async fn valid_px(owner: &Admin) -> Result<bool> {
+    let check = "DO $zn$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_index i \
+         WHERE i.indexrelid = to_regclass('shop_item__price__px') AND i.indisvalid \
+         AND NOT i.indisunique AND i.indnatts = 3) THEN RAISE EXCEPTION 'not valid'; END IF; END $zn$";
+    Ok(owner.script(check).await.is_ok())
+}
+
+/// Turns release 1 into one recorded before path indexes: no `path_indexes` in its state, the hash
+/// of a plan without them, and the index never built.
+async fn recorded_before_path_indexes(t: &zn_testkit::TestDb, modules: &[Module]) -> Result {
+    let target: Vec<_> = modules.iter().map(|m| m.manifest.clone()).collect();
+    let before = zn_schema::plan(&zn_schema::PlanInput {
+        installed: &[],
+        catalog: &zn_engine::physical::Catalog::default(),
+        target: &target,
+        retired: &zn_install::source::retired(modules),
+        app_role: &common::app_role()?,
+        path_indexes: None,
+    })?;
+    assert!(
+        !before
+            .steps
+            .iter()
+            .any(|s| s.reason.starts_with("declared path"))
+    );
+    let sha = zn_install::plan_sha256(&before);
+    owner_script(
+        t,
+        &format!(
+            "DROP INDEX \"shop_item__price__px\"; UPDATE \"zn_schema_release\" SET \
+             \"state\" = \"state\" - 'path_indexes', \"plan_sha256\" = '{sha}' WHERE \"id\" = 1"
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_unchanged_target_on_a_database_from_before_gets_them_once() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let modules = shop_sorted(&path, Shop::V1, true)?;
+    run(&executor, &modules).await?;
+    recorded_before_path_indexes(&t, &modules).await?;
+    priced(&t, &["3.00", "1.00"]).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    assert!(!exists(&owner, "shop_item__price__px").await?);
+    // The same target again: only the path index is new, and it is built.
+    let same = run(&executor, &modules).await?;
+    assert!(same.release.is_some(), "the index is a change of its own");
+    assert!(valid_px(&owner).await?);
+    assert_eq!(same.state.path_indexes, Some(price_index()));
+    assert!(
+        same.plan
+            .steps
+            .iter()
+            .all(|s| s.reason.starts_with("declared path")),
+        "{:?}",
+        same.plan.steps
+    );
+    // And again: nothing to plan, record or send.
+    let again = run(&executor, &modules).await?;
+    assert_eq!((again.release, again.ran), (None, 0));
+    assert_eq!(again.plan.steps, []);
+    assert_eq!(again.state.path_indexes, Some(price_index()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interrupted_build_is_rebuilt_on_the_next_run() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    run(&executor, &shop_sorted(&path, Shop::V1, false)?).await?;
+    priced(&t, &["2.00", "2.00"]).await?;
+    // A build that died part way leaves an invalid index under the name: here a unique build
+    // over equal prices fails after the catalog entry is made.
+    let owner = Admin::connect(t.owner_url()).await?;
+    let died = owner
+        .script(
+            "CREATE UNIQUE INDEX CONCURRENTLY \"shop_item__price__px\" ON \"shop_item\" \
+             (\"tenant_id\", \"price\")",
+        )
+        .await;
+    assert!(died.is_err(), "the equal prices fail the build");
+    assert!(exists(&owner, "shop_item__price__px").await?, "left behind");
+    assert!(!valid_px(&owner).await?);
+    let next = run(&executor, &shop_sorted(&path, Shop::V2, true)?).await?;
+    assert!(valid_px(&owner).await?, "dropped and built again");
+    assert_eq!(next.state.path_indexes, Some(price_index()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_release_an_older_framework_left_expanding_is_finished_without_them() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let v1 = shop_sorted(&path, Shop::V1, true)?;
+    run(&executor, &v1).await?;
+    recorded_before_path_indexes(&t, &v1).await?;
+    // The older framework contracts release 1, records release 2 `expanding` toward V2 without
+    // path indexes, and stops before its first step (a rolling deploy across this change).
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.set_release_phase(1, ReleasePhase::Contracted).await?;
+    let settled = m.latest_releases(1).await?;
+    let state = zn_install::release::State::from_json(settled[0].state.clone())?;
+    assert_eq!(state.path_indexes, None);
+    let v2 = shop_sorted(&path, Shop::V2, true)?;
+    let target: Vec<_> = v2.iter().map(|m| m.manifest.clone()).collect();
+    let retired = zn_install::source::retired(&v2);
+    let older = zn_schema::plan(&zn_schema::PlanInput {
+        installed: &state.installed,
+        catalog: &state.catalog()?,
+        target: &target,
+        retired: &retired,
+        app_role: &common::app_role()?,
+        path_indexes: None,
+    })?;
+    let mut recorded = state.next(&target, &retired, &older.catalog);
+    recorded.path_indexes = None;
+    let sha = zn_install::plan_sha256(&older);
+    let id = m
+        .insert_release(ReleasePhase::Expanding, &sha, recorded.to_json()?)
+        .await?;
+    assert_eq!(id, 2);
+    // This framework finishes it as planned (no `ZN-M086`), still without path indexes.
+    let finished = run(&executor, &v2).await?;
+    assert_eq!(finished.release, Some(2));
+    assert_eq!(finished.state.path_indexes, None);
+    assert!(
+        !finished
+            .plan
+            .steps
+            .iter()
+            .any(|s| s.reason.starts_with("declared path")),
+        "{:?}",
+        finished.plan.steps
+    );
+    let owner = Admin::connect(t.owner_url()).await?;
+    assert!(!exists(&owner, "shop_item__price__px").await?);
+    // The next run contracts it, planned again without them (same hash), and builds the index.
+    let next = run(&executor, &v2).await?;
+    assert_eq!((next.contracted, next.release), (Some(2), Some(3)));
+    assert!(valid_px(&owner).await?);
+    assert_eq!(next.state.path_indexes, Some(price_index()));
+    // And then nothing is left to do.
+    let again = run(&executor, &v2).await?;
+    assert_eq!((again.release, again.ran), (None, 0));
     Ok(())
 }

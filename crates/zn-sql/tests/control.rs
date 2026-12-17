@@ -124,6 +124,7 @@ async fn migrations_are_recorded_and_a_failed_one_leaves_nothing() -> Result {
                 table: id("zn_probe"),
                 columns: vec![id("applied_at")],
                 unique: true,
+                desc_nulls_last: Vec::new(),
             }),
         ],
     };

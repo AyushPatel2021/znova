@@ -181,6 +181,10 @@ pub struct Index {
     pub table: Ident,
     pub columns: Vec<Ident>,
     pub unique: bool,
+    /// Columns of `columns` kept `DESC NULLS LAST` (the order a descending sort compiles to); the
+    /// others are `ASC NULLS LAST`, the Postgres default. A backward scan of an ascending column
+    /// yields `DESC NULLS FIRST`, which does not serve that sort.
+    pub desc_nulls_last: Vec<Ident>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -3,10 +3,12 @@
 #![cfg(test)]
 #![allow(dead_code, reason = "each test crate uses a different subset")]
 
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
 use zn_engine::manifest::Manifest;
 use zn_engine::physical::{Catalog, FieldKey, ModelKey};
-use zn_schema::{CatalogChange, Plan, PlanError, PlanInput, Retired, plan};
+use zn_schema::{CatalogChange, PathIndex, Plan, PlanError, PlanInput, Retired, plan};
 
 /// A manifest for `module` with these models and extensions (JSON, defaults omitted).
 pub fn manifest(module: &str, models: &Value, extensions: &Value) -> Manifest {
@@ -69,11 +71,32 @@ pub fn field_key(module: &str, model: u32, declared_by: &str, stable_id: u32) ->
     }
 }
 
+/// Plans from `installed` to `target`, with the path indexes a fresh plan of `installed` records
+/// (what the database holds when this planner installed it).
 pub fn run(
     installed: &[Manifest],
     catalog: &Catalog,
     target: &[Manifest],
     retired: &Retired,
+) -> Result<Plan, PlanError> {
+    // An installed set that does not plan (the refusal tests) holds none.
+    let held = if installed.is_empty() {
+        BTreeSet::new()
+    } else {
+        let none = BTreeSet::new();
+        run_with(&[], &Catalog::default(), installed, retired, Some(&none))
+            .map_or_else(|_| BTreeSet::new(), |p| paths_after(&p, &none))
+    };
+    run_with(installed, catalog, target, retired, Some(&held))
+}
+
+/// [`run`] with the path indexes the database holds given (`None`: plan none of them).
+pub fn run_with(
+    installed: &[Manifest],
+    catalog: &Catalog,
+    target: &[Manifest],
+    retired: &Retired,
+    path_indexes: Option<&BTreeSet<PathIndex>>,
 ) -> Result<Plan, PlanError> {
     plan(&PlanInput {
         installed,
@@ -81,7 +104,25 @@ pub fn run(
         target,
         retired,
         app_role: &app_role(),
+        path_indexes,
     })
+}
+
+/// The path indexes held once `plan` has run on a database holding `base`.
+pub fn paths_after(plan: &Plan, base: &BTreeSet<PathIndex>) -> BTreeSet<PathIndex> {
+    let mut held = base.clone();
+    for change in &plan.catalog {
+        match change {
+            CatalogChange::AddPathIndex(index) => {
+                held.insert(index.clone());
+            }
+            CatalogChange::DropPathIndex(index) => {
+                held.remove(index);
+            }
+            _ => {}
+        }
+    }
+    held
 }
 
 /// The application role plans grant to: zn-testkit's `ZN_TEST_PG_APP`, `zn_app` by default

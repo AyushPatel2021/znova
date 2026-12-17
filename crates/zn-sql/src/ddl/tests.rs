@@ -269,6 +269,7 @@ fn indexes_run_outside_transactions() {
         table: id("crm_lead"),
         columns: vec![id("tenant_id"), id("email")],
         unique: false,
+        desc_nulls_last: Vec::new(),
     };
     let plain = DdlOp::CreateIndex(index.clone());
     assert_eq!(
@@ -277,8 +278,15 @@ fn indexes_run_outside_transactions() {
     );
     index.unique = true;
     assert_eq!(
-        one(&DdlOp::CreateIndex(index)),
+        one(&DdlOp::CreateIndex(index.clone())),
         "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS \"crm_lead__email__ix\" ON \"crm_lead\" (\"tenant_id\", \"email\")"
+    );
+    index.unique = false;
+    index.columns.push(id("id"));
+    index.desc_nulls_last = vec![id("email")];
+    assert_eq!(
+        one(&DdlOp::CreateIndex(index)),
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"crm_lead__email__ix\" ON \"crm_lead\" (\"tenant_id\", \"email\" DESC NULLS LAST, \"id\")"
     );
     let drop = DdlOp::DropIndex {
         name: id("crm_lead__email__ix"),

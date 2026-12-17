@@ -163,6 +163,7 @@ impl Planner<'_> {
             table: site.table.clone(),
             columns: vec![tenant, col.clone()],
             unique: false,
+            desc_nulls_last: Vec::new(),
         });
         self.step(Stage::Index, site.table, op, &site.subject, reason);
     }

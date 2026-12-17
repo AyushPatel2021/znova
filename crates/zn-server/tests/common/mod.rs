@@ -157,6 +157,7 @@ pub async fn install_all(owner: &Admin, manifests: &[Manifest]) -> Result {
         target: manifests,
         retired: &Retired::default(),
         app_role: &app_role()?,
+        path_indexes: Some(&std::collections::BTreeSet::new()),
     })?;
     owner
         .script(&set_lock_timeout(plan.lock_timeout_ms))
