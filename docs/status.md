@@ -163,7 +163,11 @@ Order of work:
    114 s step that frees runner disk plus a 315 s test step. Follow-up (CI-7): measure whether the disk step is
    still needed and what the test step rebuilds. Measured 2026-12-17: the runner now starts with about 85 GB free
    of 145 GB, so the removal runs only below 30 GB free (MR-16, #31; the rust job measured 369 s against
-   423 to 453 s before); what the test step rebuilds stays open.
+   423 to 453 s before); what the test step rebuilds stays open. CI-7 (2026-12-17): pnpm is installed by
+   `npm ci` of `tools/pnpm`, so every tarball, the platform binary included, is checked against a hash in the
+   repository (the `packageManager` hash covers only pnpm's small wrapper package); valgrind is pinned to
+   noble's release version, since the bench gate's counts depend on it; `tools/check_repo.py` refuses pnpm
+   installed by name and an apt package without a version. Left: what the test step rebuilds.
    The rust job's Postgres comes from a step with two registries (Google's Docker Hub mirror, then Docker Hub)
    since Docker Hub refused GitHub's runners on 2026-12-16 (branch `ci/postgres-two-registries`).
 5. **Server, first group** (SV-1, SV-2, SV-3, SEC-1, SEC-2, SEC-3):
