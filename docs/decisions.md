@@ -189,7 +189,8 @@ As built in `zn-runtime` (2026-11-21):
   JSON result no longer take a fresh arena each; baseline 10 to 8). The build itself is gated by the
   `zn-runtime/instantiate` bench (a runtime from a small module's bytecode, realm included, 50
   iterations a run): 20.2 million instructions and 279 heap blocks a build under cachegrind on the
-  development VM; the baseline is CI's measured number. Cheaper walks were measured and
+  development VM (aarch64); the baseline, 20,739,681 instructions and 279 blocks, is CI's measured
+  number (x86; first seeded from the VM's number times `pool_call`'s CI-to-VM ratio, then replaced). Cheaper walks were measured and
   taken where they held: wrapping the walk in a function so its set and stack are freed (70 KiB less
   per runtime), skipping `length` and `name` of built-in functions and using index loops (29.0 to 20.3
   million instructions); reading members through `__lookupGetter__` instead of descriptors saved 6 %

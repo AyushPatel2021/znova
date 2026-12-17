@@ -12,7 +12,7 @@
   "zn-runtime/instantiate": {
     "blocks": 279.0,
     "iterations": 50,
-    "ir": 20511000.0
+    "ir": 20739681.3
   },
   "zn-runtime/pool_call": {
     "blocks": 8.0,
