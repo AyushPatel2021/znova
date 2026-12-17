@@ -403,7 +403,15 @@ test("ctx.after.mail refuses a mail the action's sends leaves out and a malforme
     [(_, ctx) => ctx.after.mail("t:quote_sent", { id: 4 }), /the record is a record of the batch/],
     // A plain object with a handle's keys is no created record; a handle another run made is not this run's.
     [(_, ctx) => ctx.after.mail("t:quote_sent", { model: "t:order", tmp: "new1" }), /the record is a record of the batch, one this run created, or an id/],
+    // Even once this run made its own new1.
     [(_, ctx) => ctx.after.mail("t:quote_sent", leaked), /the created record new1 is not part of this run/],
+    [
+      (_, ctx) => {
+        (ctx as unknown as { create(m: string, v: object): unknown }).create("t:order", {});
+        ctx.after.mail("t:quote_sent", leaked);
+      },
+      /the created record new1 is not part of this run/,
+    ],
     [(o, ctx) => ctx.after.mail("t:quote_sent", o, "quote:4"), /options is an object/],
     [(o, ctx) => ctx.after.mail("t:quote_sent", o, { subject: "Hi" }), /unknown option "subject"/],
     [(o, ctx) => ctx.after.mail("t:quote_sent", o, { to: "a@example.com" }), /to is a list of mail addresses/],

@@ -2056,7 +2056,9 @@ only wake a worker sooner.
     A record created in a run (the handle `ctx.create` and `children.add` return, and the row `add` puts
     in the list) is known to the glue through a weak map, never by its own keys: the row holds the values
     it was given, so a child field named `model` or `tmp` reads as the field, and a plain object with
-    those keys is not taken for a created record. `children.add` returns the handle (`Created`: `model`,
+    those keys is not taken for a created record. The map keeps the run that made the record, since every
+    run numbers its labels from `new1`: a handle kept from another run is refused (`ZN-M055`, `ZN-M108`
+    for a mail), never matched by its label. `children.add` returns the handle (`Created`: `model`,
     `tmp`), as its type always said.
 - **Views are Vue single files on our components** (owner, 2026-11-25; replaces "structure plus
   templates" of 2026-11-22, which kept the form skeleton in TypeScript and allowed only bindings in

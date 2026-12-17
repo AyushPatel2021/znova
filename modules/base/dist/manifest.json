@@ -947,7 +947,7 @@
   },
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "493964e04a75499ae31d66a4392ae4471b91dcb6690371fcc434741831e92b99",
+    "sha256": "6c8f284ea71a1eb070c3bb6067c4fe4191ebdb0bcdfefb6a30465361308a4dc6",
     "exports": [
       "base$country$check$code_format",
       "base$currency$check$code_format",
@@ -974,47 +974,47 @@
       },
       {
         "path": "lib/checks.ts",
-        "line": 1642
+        "line": 1658
       },
       {
         "path": "models/company.ts",
-        "line": 1651
+        "line": 1667
       },
       {
         "path": "models/country.ts",
-        "line": 1680
+        "line": 1696
       },
       {
         "path": "models/currency.ts",
-        "line": 1713
+        "line": 1729
       },
       {
         "path": "models/language.ts",
-        "line": 1752
+        "line": 1768
       },
       {
         "path": "models/role.ts",
-        "line": 1791
+        "line": 1807
       },
       {
         "path": "models/unit.ts",
-        "line": 1814
+        "line": 1830
       },
       {
         "path": "models/unit_category.ts",
-        "line": 1857
+        "line": 1873
       },
       {
         "path": "models/user.ts",
-        "line": 1877
+        "line": 1893
       },
       {
         "path": "models/user_preference.ts",
-        "line": 1927
+        "line": 1943
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 1966
+        "line": 1982
       }
     ]
   }

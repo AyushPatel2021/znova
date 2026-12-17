@@ -754,3 +754,23 @@ test("a child added with fields named model and tmp reads them as fields, and st
   // A plain object with the same keys is no created record.
   assert.throws(() => run((_o, ctx) => ctx.create("t:note", { line: { model: "t:line", tmp: "new1" } })), /ZN-M055: line was given an object/);
 });
+
+test("a created record kept from one run is refused in another, even once that run made its own new1", () => {
+  type Lines = readonly Record<string, unknown>[] & { add(v: object): unknown; remove(r: object): void };
+  type Ctx = { create(m: string, v: object): unknown; delete(r: object): void };
+  const run = (body: (o: { lines: Lines; state: unknown }, ctx: Ctx) => void): unknown =>
+    records.action((o: unknown, ctx: unknown) => body(o as { lines: Lines; state: unknown }, ctx as Ctx), false, "t:order", { ...ORDER_READS, lines: { k: "children" } }, ORDER_FIELDS, orders(["draft"]), PARAMS);
+  let handle: unknown;
+  let row: unknown;
+  run((o) => {
+    handle = o.lines.add({ description: "A" });
+    row = o.lines[0];
+  });
+  for (const kept of [handle, row]) {
+    const refused = /ZN-M055: the created record new1 is not part of this run/;
+    assert.throws(() => run((o, ctx) => { o.lines.add({ description: "B" }); ctx.create("t:note", { line: kept }); }), refused);
+    assert.throws(() => run((o) => { o.lines.add({ description: "B" }); o.lines.remove(kept as object); }), refused);
+    assert.throws(() => run((o, ctx) => { o.lines.add({ description: "B" }); ctx.delete(kept as object); }), refused);
+    assert.throws(() => run((o) => { o.lines.add({ description: "B" }); o.state = kept; }), refused);
+  }
+});
