@@ -387,7 +387,7 @@ Order of work:
       suffix at authoring, for fields and action arguments, as `zn check` does; a zn-engine test keeps the
       lists and the length equal.
 19. **P1 of the code review of 2026-12-17** (System reviews below; every item checked in the code by the lead).
-    - Logic input reads unbounded (RT-5; branch `fix/logic-input-budget`, pull request open; decisions 2.1
+    - Logic input reads unbounded (RT-5; branch `fix/logic-input-budget`, pull request #53; decisions 2.1
       "Input budget"): every logic load (`zn_logic::Loader`) now reads under one `zn_sql::ReadBudget` of the
       runtime's input limit, each row counted as it decodes at the bytes it adds to the batch and the read
       stopped at the row past it (`Tx::select_within`), the rows charged to the answer memory; over is
