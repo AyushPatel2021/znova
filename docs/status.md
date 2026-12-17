@@ -462,7 +462,7 @@ Order of work:
     - Holds are read only at start: `AppState::replace_holds` has no caller outside tests, so after
       `zn tenant release`, or a hold made by a `zn migrate` run while servers serve (the normal path since #56),
       a live server admits a held tenant or refuses a released one until restart (rule 19). Refresh them on a
-      bounded interval in one statement, or with the schema re-check.
+      bounded interval in one statement (the start's schema check runs only until the server is ready).
     - `Debug` of secrets: `Credential` (zn-auth, the password hash), `Leased` (zn-sql) and `Job`/`NewJob`
       (zn-jobs, payloads) derive `Debug`; redacting impls like `Token`'s, a canary test, and a `check_repo` gate
       on a derived `Debug` over a secret-named field.
@@ -472,18 +472,24 @@ Order of work:
       1,000,000 rows, a page of 7 at offset 300,000 reads 153 to 1,811 buffers in the nested form, growing with
       the page's depth, and 4 as a row comparison.
     - The tenant cache is never expired on a suspend or a removed host (bounded by `ZN_TENANT_CACHE_SECONDS`).
-    P2 (measured or checked in code): filter limits as settings (`ZN-H412` style, like `ZN_ORDER_TERMS`); three
-    reads without a limit that grow with data (`principal.rs` company list, `records/read.rs` exact scope,
-    `records/apply.rs`) and a renderer that requires a limit or a stated reason; the request-key meter read by
-    metrics and the gate matching it; rule 20 sandbox run and queue-wait time and job outcome counters and lag;
-    the readiness route's protection; the trusted-proxy setting; an audit table for password, session and
-    user or role writes; SDK-4 comments blanked in library text (measured: base `logic.js` 93,712 B, minus
-    25.6 % raw and 36 % gzip); `build.test.ts` split by feature (most of the TypeScript test time); CI tests in
-    parallel (285 s of the rust job runs test binaries one after another) and a freshness check on the
-    scheduled scan (it ran every one to two days); a per-compute source hash so a logic change recomputes only
-    what changed; job visits run side by side; shipped records and the write path's `existing` reads batched
-    (measured by each pull request's own budget); `tenant_activity` deleted (no caller); a field indexed and
-    unique gets one index; links in `data/` and `demo/` refused by install.
+    P2 (measured or checked in code):
+    - filter limits as settings (like `ZN_ORDER_TERMS`);
+    - three reads without a limit that grow with data (`principal.rs` company list, `records/read.rs` exact
+      scope, `records/apply.rs`), and a renderer that requires a limit or a stated reason;
+    - the request-key meter read by metrics, and the gate matching it;
+    - rule 20: sandbox run and queue-wait time, job outcome counters and lag;
+    - the readiness route's protection; the trusted-proxy setting;
+    - an audit table for password, session and user or role writes;
+    - SDK-4: comments blanked in library text (measured: base `logic.js` 93,712 B, minus 25.6 % raw and 36 %
+      gzip);
+    - `build.test.ts` split by feature (most of the TypeScript test time);
+    - CI: test binaries in parallel (285 s of the rust job runs them one after another), a freshness check on
+      the scheduled scan (it ran every one to two days), job timeouts of 15 minutes;
+    - a per-compute source hash, so a logic change recomputes only what changed;
+    - job visits run side by side;
+    - shipped records and the write path's `existing` reads batched (measured by each pull request's budget);
+    - `tenant_activity` deleted (no caller); a field indexed and unique gets one index; links in `data/` and
+      `demo/` refused by install.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
