@@ -453,8 +453,8 @@ Order of work:
     computed values now holds the tenant instead of stopping the run) and its release after the fix are proven
     by `crates/zn-install/tests/base_upgrade.rs` (decisions 4 "Base 0.1.0 to 0.2.0 on an existing tenant",
     section 5 "Shipped data"); the login check against sign-in over every scalar by
-    `crates/zn-cli/tests/login_forms.rs`. Review rev50's items are all in. Follow-ups: `zn check` passes a
-    `where` check the planner then refuses (`ZN-M060`) and should report it at check time; `base_of` gets both
+    `crates/zn-cli/tests/login_forms.rs`. Review rev50's items are all in. Follow-ups: `zn check` now refuses a
+    `where` check as the planner does (`ZN-E335`, SDK-13, done); `base_of` gets both
     the reference index and `base_unique` on `(tenant_id, base_of)` (zn-schema `field.rs`), so zn-schema should
     skip the reference index when a unique constraint leads with that column.
 

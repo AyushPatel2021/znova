@@ -137,6 +137,13 @@ fn sdk_manifests_pass_check() {
     let errors: Vec<_> = check(&manifests)
         .into_iter()
         .filter(|finding| finding.severity == Severity::Error)
+        // The examples show every part of the SDK and are never planned, so their `where` checks stay
+        // until the planner renders them; `zn check` refuses them for a module that is installed.
+        .filter(|finding| {
+            finding.code != zn_engine::check::code::CHECK_NOT_PLANNED
+                || !KNOWN_WHERE_CHECKS
+                    .contains(&(finding.module.as_str(), finding.pointer.as_str()))
+        })
         .collect();
     assert!(
         errors.is_empty(),
@@ -362,3 +369,12 @@ fn examples_cover_the_logic_contract() {
         "no example function default"
     );
 }
+
+/// The `where` checks the spec examples keep, which `zn check` refuses until the planner renders them
+/// (module, pointer); a new example with one fails `sdk_manifests_pass_check`.
+const KNOWN_WHERE_CHECKS: [(&str, &str); 4] = [
+    ("base", "/models/1/constraints/1"),
+    ("contacts", "/models/0/constraints/0"),
+    ("sales", "/models/0/constraints/1"),
+    ("sales", "/models/1/constraints/0"),
+];

@@ -3478,7 +3478,7 @@ only wake a worker sooner.
   code can insert). If another stored one appears in the same module or model at the same time, the plan
   is refused (`ZN-M010`) until the lockfile records the rename or the retirement. A reference whose target
   model is gone (retired, or renamed without updating the reference) is refused (`ZN-M003`). Check
-  constraints are refused (`ZN-M060`) until the filter compiler renders DDL checks.
+  constraints are refused (`ZN-M060`) until the filter compiler renders DDL checks. `zn check` refuses the same (`ZN-E335`, one predicate `Constraint::planner_renders` and one fix text in zn-engine, so the two never drift); only `check()` (the CLI) reports it, never the registry load every runtime path shares, which would refuse the spec examples; their contract test exempts it.
 - **Disabled files (owner, 2026-11-22): a debugging switch, never a drop.** `defineModule({ disabled:
   ["models/order_line.ts", "logic/order.ts"] })` switches module files off temporarily. Each entry names an
   existing file in a folder the build loads (`models/`, `logic/`; `views/` once views exist); a malformed,

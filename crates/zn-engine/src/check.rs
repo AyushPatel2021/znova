@@ -165,6 +165,9 @@ pub mod code {
     pub const UNINDEXED_PATH: &str = "ZN-E330";
     /// Warning: a declared filter matches substrings, which no index serves.
     pub const SUBSTRING_PATH: &str = "ZN-E331";
+    /// A `where` check constraint, which the schema planner refuses at install (`ZN-M060`); reported by
+    /// `check()` only, not by the registry load.
+    pub const CHECK_NOT_PLANNED: &str = "ZN-E335";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";
@@ -251,9 +254,16 @@ impl Finding {
 
 /// Validate `manifests` as one new installation (dependencies resolved among them, no installed
 /// physical names).
+///
+/// This is the author's path (`zn check`): besides everything [`run`] finds, it reports `ZN-E335` for a `where`
+/// check the schema planner refuses at install (`ZN-M060`). [`run`], which `Registry::load` shares with every
+/// runtime path, does not: it would refuse the spec examples, which keep `where` checks and are never planned.
 #[must_use]
 pub fn check(manifests: &[Manifest]) -> Vec<Finding> {
-    run(manifests, &Catalog::default()).1
+    let (registry, mut findings) = run(manifests, &Catalog::default());
+    models::unplanned(&registry, &mut findings);
+    findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
+    findings
 }
 
 /// Validate `manifests` against the physical names already installed, returning the registry built on

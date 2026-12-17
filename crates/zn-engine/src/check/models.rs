@@ -415,3 +415,31 @@ pub(super) fn walk<'a>(reg: &'a Registry, model: &'a Model, path: &str, viewer: 
     }
     Walk::Bad("empty path".to_owned())
 }
+
+/// A constraint the schema planner would refuse at install (`ZN-M060`) is refused by `zn check` too, so an
+/// author learns it at check time; one predicate, `Constraint::planner_renders`, serves both. Run by
+/// [`super::check`] only, never by the registry load every runtime path shares: a loaded module is
+/// refused by the planner with its own code, and the spec examples keep their `where` checks.
+pub(super) fn unplanned(reg: &Registry, findings: &mut Vec<Finding>) {
+    for model in reg.models() {
+        for (k, constraint) in model.constraints.iter().enumerate() {
+            let Constraint::Check { name, .. } = constraint else {
+                continue;
+            };
+            if !constraint.planner_renders() {
+                findings.push(
+                    Finding::error(
+                        code::CHECK_NOT_PLANNED,
+                        &model.origin.module,
+                        format!("{}/constraints/{k}", model.origin.pointer),
+                        format!(
+                            "check constraint {name:?} on {:?} cannot be planned yet (ZN-M060 at install)",
+                            model.id
+                        ),
+                    )
+                    .fix(crate::manifest::CHECK_UNPLANNED_FIX),
+                );
+            }
+        }
+    }
+}

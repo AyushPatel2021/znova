@@ -557,9 +557,15 @@ fn definitions_at_their_limits_are_clean() {
 /// With a principal declared, `company` must end in a ref to the company model it points to.
 #[test]
 fn a_mail_company_is_a_ref_to_the_company_model() {
-    let base = json(include_str!(
+    let mut base = json(include_str!(
         "../../../spec/examples/base/dist/manifest.json"
     ));
+    // The example keeps its `where` checks, which `zn check` refuses until the planner renders them.
+    for model in base["models"].as_array_mut().into_iter().flatten() {
+        if let Some(list) = model.get_mut("constraints").and_then(Json::as_array_mut) {
+            list.retain(|c| c["kind"] != "check");
+        }
+    }
     let install = |company: &str| {
         let mut m = with(&[set(quote(), "company", json!(company))], &[]);
         m[SALES]["module"]["depends"] = json!(["contacts", "base"]);

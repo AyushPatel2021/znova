@@ -144,8 +144,8 @@ const CASES: &[Case] = &[
     (code::CONSTRAINT_NAME, "contacts", "/models/1/constraints/0/name", |m| set(m, CONTACTS, "/models/1/constraints/0/name", json!("Bad"))),
     (code::UNIQUE_FIELDS, "sales", "/models/1/constraints/0/fields/0", |m| set(m, SALES, "/models/1/constraints/0/fields/0", json!("lines"))),
     (code::UNIQUE_FIELDS, "sales", "/models/1/constraints/0/fields", |m| set(m, SALES, "/models/1/constraints/0/fields", json!([]))),
-    (code::CHECK_SAME_ROW, "contacts", "/models/1/constraints/0/filter/0", |m| set(m, CONTACTS, "/models/1/constraints/0/filter/0", json!("employer.credit_limit"))),
-    (code::CHECK_SAME_ROW, "contacts", "/models/1/constraints/0/filter/2", |m| set(m, CONTACTS, "/models/1/constraints/0/filter", json!(["owner", "=", {"$ctx": "user"}]))),
+    (code::CHECK_SAME_ROW, "contacts", "/models/1/constraints/0/filter/0", |m| set(m, CONTACTS, "/models/1/constraints/0", credit_check(&json!(["employer.credit_limit", ">=", 0])))),
+    (code::CHECK_SAME_ROW, "contacts", "/models/1/constraints/0/filter/2", |m| set(m, CONTACTS, "/models/1/constraints/0", credit_check(&json!(["owner", "=", {"$ctx": "user"}])))),
     (code::EXTENSION_TARGET, "sales", "/extensions/0/target", |m| set(m, SALES, "/extensions/0/target", json!("contacts:people"))),
     (code::EXTENSION_NOT_VISIBLE, "invoicing", "/extensions/0/target", |m| set(m, INVOICING, "/extensions", json!([{"target": "sales:order", "fields": [{"name": "paid", "stable_id": 1, "label": "Paid", "help": "Paid", "type": {"kind": "bool"}}]}]))),
     (code::EXTENSION_OWN_MODEL, "sales", "/extensions/0/target", |m| { set(m, SALES, "/extensions/0/target", json!("sales:currency")); set(m, SALES, "/extensions/0/fields", json!([])); push(m, SALES, "/extensions/0/fields", json!({"name": "symbol", "stable_id": 1, "label": "Symbol", "help": "Sign", "type": {"kind": "string"}, "pii": false})); }),
@@ -189,8 +189,8 @@ const CASES: &[Case] = &[
     (code::VALUE_TYPE, "sales", "/rules/0/filter/2/0", |m| set(m, SALES, "/rules/0/filter", json!(["customer.tags", "in", ["vip"]]))),
     (code::VALUE_TYPE, "contacts", "/rules/1/filter/2", |m| rule_filter(m, json!(["birthday", "=", "2024-02-30"]))),
     (code::VALUE_TYPE, "contacts", "/rules/1/filter/2", |m| rule_filter(m, json!(["last_contacted", ">", "2024-01-10T25:00:00Z"]))),
-    (code::CHECK_SAME_ROW, "contacts", "/models/1/constraints/0/filter/0", |m| set(m, CONTACTS, "/models/1/constraints/0/filter", json!(["employees", "=", null]))),
-    (code::CHECK_SAME_ROW, "contacts", "/models/1/constraints/0/filter/0", |m| set(m, CONTACTS, "/models/1/constraints/0/filter", json!(["tags", "in", [1]]))),
+    (code::CHECK_SAME_ROW, "contacts", "/models/1/constraints/0/filter/0", |m| set(m, CONTACTS, "/models/1/constraints/0", credit_check(&json!(["employees", "=", null])))),
+    (code::CHECK_SAME_ROW, "contacts", "/models/1/constraints/0/filter/0", |m| set(m, CONTACTS, "/models/1/constraints/0", credit_check(&json!(["tags", "in", [1]])))),
     (code::UNKNOWN_TARGET, "contacts", "/models/1/fields/5/type/target", |m| set(m, CONTACTS, "/models/1/fields/5/type/target", json!("contacts:nobody"))),
     (code::TARGET_NOT_VISIBLE, "contacts", "/models/1/fields/5/type/target", |m| set(m, CONTACTS, "/models/1/fields/5/type", json!({"kind": "children", "target": "sales:order", "inverse": "customer"}))),
     (code::FOREIGN_ROLE_ACCESS, "invoicing", "/access/1/role", |m| push(m, INVOICING, "/access", json!({"model": "invoicing:invoice", "role": "contacts:user", "read": true}))),
@@ -266,14 +266,75 @@ const CASCADES: &[(usize, &str, &str, &str, &str)] = &[
     ),
 ];
 
+/// A `where` check constraint over the contacts' credit limit, replacing the fixture's first constraint.
+fn credit_check(filter: &Json) -> Json {
+    json!({"kind": "check", "name": "credit_positive", "filter": filter,
+           "message": "The credit limit cannot be negative"})
+}
+
 fn findings_of(mutate: fn(&mut Vec<Json>)) -> Vec<(&'static str, Severity, String, String)> {
     let mut m = all_json();
     mutate(&mut m);
     let manifests: Vec<_> = m.into_iter().map(manifest).collect();
     check(&manifests)
         .into_iter()
+        // The same-row cases mutate in a `where` check, also refused as not plannable yet; that refusal
+        // has its own test below.
+        .filter(|f| f.code != code::CHECK_NOT_PLANNED)
         .map(|f| (f.code, f.severity, f.module, f.pointer))
         .collect()
+}
+
+/// A `where` check is refused by `zn check`, as the planner refuses it at install (`ZN-M060`), with the
+/// planner's fix text; unique and logic constraints are not.
+#[test]
+fn a_where_check_is_refused_at_check_time() {
+    let mut m = all_json();
+    set(
+        &mut m,
+        CONTACTS,
+        "/models/1/constraints/0",
+        credit_check(&json!(["credit_limit", ">=", 0])),
+    );
+    let manifests: Vec<_> = m.into_iter().map(manifest).collect();
+    let found: Vec<_> = check(&manifests)
+        .into_iter()
+        .filter(|f| f.code == code::CHECK_NOT_PLANNED)
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let f = &found[0];
+    assert!(f.is_error());
+    assert_eq!(
+        (f.module.as_str(), f.pointer.as_str()),
+        ("contacts", "/models/1/constraints/0")
+    );
+    assert!(f.message.contains("ZN-M060"), "{}", f.message);
+    assert_eq!(
+        f.fix.as_deref(),
+        Some(zn_engine::manifest::CHECK_UNPLANNED_FIX)
+    );
+}
+
+#[test]
+fn only_a_where_check_is_unplanned() {
+    use zn_engine::manifest::Constraint;
+    let unique = Constraint::Unique {
+        name: "u".into(),
+        fields: vec![],
+        message: String::new(),
+    };
+    let logic = Constraint::Logic {
+        name: "l".into(),
+        function: "f".into(),
+        depends: vec![],
+        message: String::new(),
+    };
+    let check = Constraint::Check {
+        name: "c".into(),
+        filter: serde_json::from_value(json!(["a", "=", 1])).unwrap_or_else(|e| panic!("{e}")),
+        message: String::new(),
+    };
+    assert!(unique.planner_renders() && logic.planner_renders() && !check.planner_renders());
 }
 
 #[test]

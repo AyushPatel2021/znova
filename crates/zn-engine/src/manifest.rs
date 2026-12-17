@@ -326,6 +326,20 @@ pub enum Constraint {
     },
 }
 
+/// The fix text of a check constraint the planner cannot render (`ZN-M060` at install, `ZN-E335` in
+/// `zn check`): one text, so the two never drift.
+pub const CHECK_UNPLANNED_FIX: &str =
+    "enforce it in a constraint function in logic until the planner renders filter checks";
+
+impl Constraint {
+    /// Whether the schema planner can render this constraint today. A `where` check cannot until the
+    /// filter compiler renders DDL checks (decisions 5); `zn check` refuses what the planner refuses.
+    #[must_use]
+    pub const fn planner_renders(&self) -> bool {
+        !matches!(self, Self::Check { .. })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Role {
