@@ -347,7 +347,7 @@ Order of work:
       bundle"): every runtime freezes the realm before the bundle loads (`zn-runtime` `quickjs/realm.js`), each
       residue above (the `toJSON` one included) patched from module code is refused and the formulas and write
       sets answer unchanged (`tests/conformance/realm.rs`); the freeze costs about 2.5 ms and 150 KiB per
-      runtime built, nothing per call but a dearer memory measure (bench `pool_call` baseline 25,377
+      runtime built, nothing per call but a dearer memory measure (bench `pool_call` baseline 25,829
       instructions and 8 blocks).
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
