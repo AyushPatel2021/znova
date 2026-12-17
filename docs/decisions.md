@@ -463,8 +463,9 @@ Values in logic (contract, 2026-11-22). One table for every call that builds a b
   waiting) are unchanged. A debt (a turn's end ahead of the present) is kept only while ahead (pruned
   once a tick), forgiven when the thread was idle a whole tick (time nobody else wanted is no one's
   debt), and at most `queue` of them per thread: the present moves only when a turn starts ahead of it,
-  so tenants that each come once leave debts it never passes, and at the cap the debt nearest the
-  present goes (its tenant gains at most one turn's run time; review rev44). A thread that ends, closed
+  so tenants that each come once leave debts it never passes, and at the cap the half nearest the
+  present goes in one pass (amortized; each of those tenants gains at most one turn's run time; review
+  rev44). A thread that ends, closed
   or by a panic no catch held (a reply's drop), closes its lane and answers every queued call and count
   asked as gone (`logic.unavailable`), so callers never wait on a thread that is not there. Steady state allocates
   nothing per call (queues, order and debts keep their room; 16 spare queues are reused), and the

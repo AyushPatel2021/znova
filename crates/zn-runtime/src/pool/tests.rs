@@ -1209,11 +1209,17 @@ fn loaded_answers_while_the_queue_is_full() {
     );
     let counting = std::thread::scope(|s| {
         let counting = s.spawn(|| pool.loaded());
-        // Answered between two calls: once the held one ends.
+        let until = Instant::now() + Duration::from_secs(10);
+        while pool.lanes[0].lock().counts.is_empty() {
+            assert!(Instant::now() < until, "the count was never asked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Answered between two calls, ahead of the queue: right after the held call, before
+        // tenant 2's runtime is built (behind the queue it would count two).
         seen.gate.open();
         counting.join().expect("counted")
     });
-    assert!(matches!(counting, Ok(n) if n >= 1), "{counting:?}");
+    assert_eq!(counting, Ok(1));
     assert_eq!(code(&held), None);
     for rx in &queued {
         assert_eq!(code(rx), None);

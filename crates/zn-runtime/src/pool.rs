@@ -863,8 +863,10 @@ impl Lane {
             (state.turns.drain(), std::mem::take(&mut state.counts))
         };
         drop(counts);
-        for job in calls {
-            let _ = catch_unwind(AssertUnwindSafe(|| job.reply.send(Err(gone()))));
+        for Waiting { reply, queued, .. } in calls {
+            // The place goes back before the answer, so a caller woken by it finds it free.
+            drop(queued);
+            let _ = catch_unwind(AssertUnwindSafe(|| reply.send(Err(gone()))));
         }
     }
 }

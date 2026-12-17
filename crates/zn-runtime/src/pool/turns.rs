@@ -14,8 +14,8 @@
 //! tenant, both kept for reuse) and by the debts: the tenants whose last turn ended ahead of the
 //! present, dropped by [`Turns::prune`] once the present passes them, and never more than the thread's
 //! queue places (the operator's `queue`). The present moves only when a turn starts ahead of it, so
-//! tenants that each come once leave debts it never passes; at the cap the debt nearest the present
-//! goes, which gains its tenant at most one turn's run time. A thread idle for a whole tick forgives
+//! tenants that each come once leave debts it never passes; at the cap the half nearest the present
+//! goes in one pass, which gains each of those tenants at most one turn's run time. A thread idle for a whole tick forgives
 //! every debt ([`Turns::forgive`]): time nobody else wanted is no one's debt. Nothing here allocates per
 //! call once the thread has seen its tenants: the queues, the order and the debts keep their room.
 
@@ -125,13 +125,7 @@ impl<J> Turns<J> {
             self.enter(tenant, end);
         } else if end > self.now {
             if self.debts.len() >= self.max_debts && !self.debts.contains_key(&tenant) {
-                self.prune();
-                if self.debts.len() >= self.max_debts {
-                    let nearest = self.debts.iter().min_by_key(|(_, end)| **end);
-                    if let Some(nearest) = nearest.map(|(t, _)| *t) {
-                        self.debts.remove(&nearest);
-                    }
-                }
+                self.halve_debts();
             }
             self.debts.insert(tenant, end);
         }
@@ -169,6 +163,17 @@ impl<J> Turns<J> {
         self.running = None;
         self.len = 0;
         self.queues.drain().flat_map(|(_, q)| q).collect()
+    }
+
+    /// At the cap: keeps the half of the debts furthest ahead of the present, in one pass, so the
+    /// next half of the cap's inserts cost nothing (amortized, against a scan per call). The ones
+    /// dropped are the nearest: each tenant gains at most one turn's run time.
+    fn halve_debts(&mut self) {
+        let mut ends: Vec<u64> = self.debts.values().copied().collect();
+        let half = ends.len() / 2;
+        let (_, &mut keep_above, _) = ends.select_nth_unstable(half);
+        let now = self.now;
+        self.debts.retain(|_, end| *end > keep_above && *end > now);
     }
 
     fn enter(&mut self, tenant: i64, start: u64) {
@@ -398,19 +403,15 @@ mod tests {
     #[test]
     fn debts_stay_within_their_cap_dropping_the_nearest() {
         // 100 tenants come once each: all start at the present, which never moves, so every one
-        // would leave a debt; with a cap of 8 the debts nearest the present go first.
+        // would leave a debt; with a cap of 8 the half nearest the present goes at the cap.
         let mut turns = Turns::new(8);
         for tenant in 1..=100 {
             turns.push(tenant, u64::try_from(tenant).unwrap_or(0));
             assert_eq!(run_all(&mut turns), [tenant]);
             assert!(turns.debts.len() <= 8, "{}", turns.debts.len());
         }
-        let mut kept: Vec<i64> = turns.debts.keys().copied().collect();
-        kept.sort_unstable();
-        assert_eq!(
-            kept,
-            (93..=100).collect::<Vec<_>>(),
-            "the furthest ahead stay"
-        );
+        // Each cut keeps the half furthest ahead: the last tenants, the furthest ahead.
+        assert!(turns.debts.contains_key(&100));
+        assert!(turns.debts.keys().all(|t| *t > 90), "{:?}", turns.debts);
     }
 }
