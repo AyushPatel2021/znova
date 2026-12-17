@@ -82,8 +82,9 @@ impl PathIndex {
     /// `demo_item__ordered_at__0desc__number__px`). A column name is a field's or a system
     /// column's: it starts with a letter and never holds `__`, so every part between two `__` is a
     /// column or the mark, which starts with a digit, and two different keys never share a name.
-    /// One too long is cut and hashed whole (`physical::object_name`), so two keys could in
-    /// principle meet in the hash; that, and a name another relation holds, is refused (`ZN-M007`).
+    /// One too long is cut and ends in a 32-bit hash of the whole name (`zn_engine::physical`); a
+    /// cut name that meets another's after hashing is refused like any name another relation holds
+    /// (`ZN-M007`).
     ///
     /// # Errors
     /// The name is not a valid identifier.

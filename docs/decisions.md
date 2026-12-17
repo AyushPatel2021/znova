@@ -3249,8 +3249,9 @@ only wake a worker sooner.
     `demo_item__ordered_at__0desc__number__px`). A column name starts with a letter and never holds
     `__` (`ZN-E120`), so every part between two `__` is a column or the mark, which starts with a
     digit: two different keys never share a name, a field named `desc` included. A name too long is
-    cut and hashed whole, so two keys could in principle meet in the hash; that, and a name another
-    relation holds, is refused (`ZN-M007`), never silently shared.
+    cut and ends in a 32-bit hash of the whole name (`zn_engine::physical`); a cut name that meets
+    another's after hashing is refused like any name another relation holds (`ZN-M007`), never
+    silently shared.
   - *Direction*: the compiler orders every term `NULLS LAST` and ends with `id ASC`, so a descending
     term reads `column DESC NULLS LAST`. No ascending index serves that (a backward scan gives `NULLS
     FIRST, id DESC`, which is a top-N sort of every row), not the primary key, a unique, `index:
