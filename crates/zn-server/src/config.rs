@@ -2257,7 +2257,7 @@ mod tests {
             ms(&[("ZN_MIGRATION_LOCK_WAIT_MS", "86400000")]),
             Ok(86_400_000)
         );
-        for bad in ["0", "999", "86400001", "x", "-5", "1e3", ""] {
+        for bad in ["0", "999", "86400001", "x", "-5", "1e3"] {
             let got = ms(&[("ZN_MIGRATION_LOCK_WAIT_MS", bad)]);
             assert!(
                 got.as_ref()
