@@ -34,6 +34,13 @@ pub async fn database() -> Result<TestDb> {
             owner.script(&op.unit()).await?;
         }
     }
+    // `zn_guard`, which a job's completion calls to fail its transaction on a lost lease (the
+    // server applies it at start, `sql-0002-guard`).
+    for migration in zn_sql::wave::framework_migrations(&role)? {
+        for op in &migration.ops {
+            owner.script(&op.unit()).await?;
+        }
+    }
     Ok(t)
 }
 
@@ -169,7 +176,7 @@ impl Recorder {
     }
 }
 
-async fn write_run(tx: &Tx, job: &Job) -> std::result::Result<(), Failure> {
+pub async fn write_run(tx: &Tx, job: &Job) -> std::result::Result<(), Failure> {
     tx.insert(&Insert {
         tenant: job.tenant,
         table: ident("job_run"),

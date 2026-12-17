@@ -8,7 +8,7 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,10 @@ struct PerTenant {
     /// Holds of single jobs, before their tenant's.
     by_job: HashMap<i64, Duration>,
     state: Arc<Mutex<Counts>>,
+    /// Tenants and jobs whose runs wait until [`PerTenant::open`], before their hold.
+    gated_tenants: HashSet<i64>,
+    gated_jobs: HashSet<i64>,
+    gate: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 #[derive(Debug, Default)]
@@ -70,6 +74,8 @@ struct Counts {
     total_now: usize,
     total_most: usize,
     ended: HashMap<i64, Vec<Instant>>,
+    /// Every run that ended, `(tenant, job)`, in the order they ended.
+    order: Vec<(i64, i64)>,
 }
 
 impl PerTenant {
@@ -78,7 +84,15 @@ impl PerTenant {
             hold: hold.iter().map(|(t, d)| (t.0, *d)).collect(),
             by_job: HashMap::new(),
             state: Arc::default(),
+            gated_tenants: HashSet::new(),
+            gated_jobs: HashSet::new(),
+            gate: Arc::new(tokio::sync::watch::Sender::new(false)),
         }
+    }
+
+    /// Lets the gated runs go on, now and from now on.
+    fn open(&self) {
+        self.gate.send_replace(true);
     }
 
     fn counts<T>(&self, f: impl FnOnce(&Counts) -> T) -> T {
@@ -86,8 +100,8 @@ impl PerTenant {
     }
 }
 
-/// Counts a run down when it ends, also when it is cut.
-struct Leaving(Arc<Mutex<Counts>>, i64);
+/// Counts a run down when it ends, also when it is cut: its tenant and its job.
+struct Leaving(Arc<Mutex<Counts>>, i64, i64);
 
 impl Drop for Leaving {
     fn drop(&mut self) {
@@ -97,6 +111,7 @@ impl Drop for Leaving {
         }
         c.total_now -= 1;
         c.ended.entry(self.1).or_default().push(Instant::now());
+        c.order.push((self.1, self.2));
     }
 }
 
@@ -116,7 +131,11 @@ impl Handler for PerTenant {
                 c.total_now += 1;
                 c.total_most = c.total_most.max(c.total_now);
             }
-            let _leaving = Leaving(self.state.clone(), t);
+            let _leaving = Leaving(self.state.clone(), t, job.id);
+            if self.gated_tenants.contains(&t) || self.gated_jobs.contains(&job.id) {
+                let mut open = self.gate.subscribe();
+                drop(open.wait_for(|o| *o).await);
+            }
             let hold = self
                 .by_job
                 .get(&job.id)
@@ -181,10 +200,10 @@ async fn a_slow_tenant_never_delays_another() -> common::Result {
     let t = database().await?;
     // Three writers: three slots, a share of two per tenant.
     let slow = enqueue_in(t.db(), T1, 5).await?;
-    let handler = PerTenant::new(&[
-        (T1, Duration::from_secs(3)),
-        (T2, Duration::from_millis(10)),
-    ]);
+    // T1's jobs hold their slots until T2's job ended: if T2 could not run while T1 holds its
+    // share, the condition is never met (no duration is measured, rule of fairness.rs).
+    let mut handler = PerTenant::new(&[(T1, Duration::ZERO), (T2, Duration::from_millis(10))]);
+    handler.gated_tenants.insert(T1.0);
     let worker = Worker::new(
         t.db().clone(),
         Handlers::new().with("work", handler.clone()),
@@ -192,7 +211,6 @@ async fn a_slow_tenant_never_delays_another() -> common::Result {
         config(),
     )?;
     let listed = Listed(vec![T1, T2]);
-    let started = Instant::now();
     let mut quick_ids = Vec::new();
     let db = t.db().clone();
     let met = serve_until(&worker, &listed, Duration::from_secs(10), async || {
@@ -200,15 +218,21 @@ async fn a_slow_tenant_never_delays_another() -> common::Result {
         if quick_ids.is_empty() && handler.counts(|c| c.now.get(&T1.0).copied()) == Some(2) {
             quick_ids = enqueue_in(&db, T2, 1).await.unwrap_or_default();
         }
-        !quick_ids.is_empty() && handler.counts(|c| c.ended.contains_key(&T2.0))
+        let t2_ended = !quick_ids.is_empty() && handler.counts(|c| c.ended.contains_key(&T2.0));
+        if t2_ended {
+            handler.open();
+        }
+        t2_ended
     })
     .await?;
     assert!(met, "T2's job ran while T1's slow jobs held their share");
-    let t2_done = handler.counts(|c| c.ended.get(&T2.0).and_then(|e| e.first().copied()));
-    let waited = t2_done.map(|d| d.duration_since(started));
+    // By order, not by time: T2's job ended before any of T1's.
+    let order = handler.counts(|c| c.order.clone());
+    let t2_at = order.iter().position(|(t, _)| *t == T2.0);
+    let t1_first = order.iter().position(|(t, _)| *t == T1.0);
     assert!(
-        waited.is_some_and(|w| w < Duration::from_secs(3)),
-        "T2 finished before T1's first slow job could end: {waited:?}"
+        t2_at.is_some_and(|t2| t1_first.is_none_or(|t1| t2 < t1)),
+        "T2 finished before T1's first slow job: {order:?}"
     );
     let (most_t1, total_most) = handler.counts(|c| (c.most.get(&T1.0).copied(), c.total_most));
     assert_eq!(most_t1, Some(2), "T1 never above its share of two");
@@ -223,8 +247,14 @@ async fn the_writers_worth_of_jobs_run_at_once_across_tenants() -> common::Resul
     for tenant in [T1, T2, T3] {
         enqueue_in(t.db(), tenant, 1).await?;
     }
-    let hold = Duration::from_millis(800);
-    let handler = PerTenant::new(&[(T1, hold), (T2, hold), (T3, hold)]);
+    // Each run holds its slot until all three run at once (no duration is measured: without room
+    // for three, the condition is never met).
+    let mut handler = PerTenant::new(&[
+        (T1, Duration::ZERO),
+        (T2, Duration::ZERO),
+        (T3, Duration::ZERO),
+    ]);
+    handler.gated_tenants.extend([T1.0, T2.0, T3.0]);
     let worker = Worker::new(
         t.db().clone(),
         Handlers::new().with("work", handler.clone()),
@@ -233,11 +263,14 @@ async fn the_writers_worth_of_jobs_run_at_once_across_tenants() -> common::Resul
     )?;
     let listed = Listed(vec![T1, T2, T3]);
     let met = serve_until(&worker, &listed, Duration::from_secs(10), async || {
+        if handler.counts(|c| c.total_now) == 3 {
+            handler.open();
+        }
         handler.counts(|c| c.ended.len() == 3)
     })
     .await?;
     assert!(met, "all three ran");
-    // Measured overlap, not durations: all three were running at one moment.
+    // Counted overlap, not durations: all three were running at one moment.
     assert_eq!(handler.counts(|c| c.total_most), 3);
     Ok(())
 }
@@ -249,7 +282,9 @@ async fn a_tenant_alone_uses_its_whole_share_and_no_batch_is_awaited() -> common
     // second slot one after another while the slow one holds the first (no wait for a batch).
     let ids = enqueue_in(t.db(), T1, 5).await?;
     let mut handler = PerTenant::new(&[(T1, Duration::from_millis(50))]);
-    handler.by_job.insert(ids[0], Duration::from_secs(3));
+    // The slow job holds its slot until the four quick ones ended: a batch wait would never meet
+    // the condition (no duration is measured).
+    handler.gated_jobs.insert(ids[0]);
     let worker = Worker::new(
         t.db().clone(),
         Handlers::new().with("work", handler.clone()),
@@ -257,16 +292,20 @@ async fn a_tenant_alone_uses_its_whole_share_and_no_batch_is_awaited() -> common
         config(),
     )?;
     let listed = Listed(vec![T1]);
-    let started = Instant::now();
     let met = serve_until(&worker, &listed, Duration::from_secs(10), async || {
-        handler.counts(|c| c.ended.get(&T1.0).is_some_and(|e| e.len() >= 4))
+        let four = handler.counts(|c| c.ended.get(&T1.0).is_some_and(|e| e.len() >= 4));
+        if four {
+            handler.open();
+        }
+        four
     })
     .await?;
     assert!(met, "the quick jobs ran");
-    let fourth = handler.counts(|c| c.ended.get(&T1.0).and_then(|e| e.get(3).copied()));
-    assert!(
-        fourth.is_some_and(|at| at.duration_since(started) < Duration::from_secs(3)),
-        "four jobs ended before the slow one could"
+    let order: Vec<i64> = handler.counts(|c| c.order.iter().map(|(_, job)| *job).collect());
+    assert_eq!(
+        order.iter().take(4).copied().collect::<HashSet<_>>(),
+        ids[1..].iter().copied().collect::<HashSet<_>>(),
+        "the four quick jobs ended before the slow one: {order:?}"
     );
     assert_eq!(
         handler.counts(|c| c.most.get(&T1.0).copied()),
@@ -277,7 +316,7 @@ async fn a_tenant_alone_uses_its_whole_share_and_no_batch_is_awaited() -> common
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_job_cut_at_shutdown_is_ready_again_within_a_second() -> common::Result {
+async fn a_job_cut_at_shutdown_is_ready_again_once_the_worker_stopped() -> common::Result {
     let t = database().await?;
     let [id] = enqueue_in(t.db(), T1, 1).await?[..] else {
         return Err("one job".into());
@@ -298,15 +337,8 @@ async fn a_job_cut_at_shutdown_is_ready_again_within_a_second() -> common::Resul
     })
     .await?;
     assert!(met, "the job started");
-    let stopped = Instant::now();
-    let mut state = String::new();
-    while stopped.elapsed() < Duration::from_secs(1) {
-        state = row(t.db(), T1, id).await?.0;
-        if state == "ready" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // `serve` returns after the stop released the cut jobs: read once, no wait measured.
+    let state = row(t.db(), T1, id).await?.0;
     assert_eq!(
         state, "ready",
         "released at shutdown, not left to its 30 s lease"

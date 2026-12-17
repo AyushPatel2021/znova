@@ -350,8 +350,10 @@ mod tests {
         let sink = Memory::default();
         let thread = q.drain(Box::new(sink.clone()), notice).ok();
         assert!(q.close(Duration::from_secs(5)));
-        assert!(!q.push(b"late\n".to_vec()), "a closed queue refuses lines");
+        // The thread ends before the late line: `close` returns once the queue is idle, and a drain
+        // thread still finishing its last round would report the refused line as a drop.
         assert_eq!(thread.map(JoinHandle::join).map(|r| r.is_ok()), Some(true));
+        assert!(!q.push(b"late\n".to_vec()), "a closed queue refuses lines");
         assert_eq!(sink.text(), "a\n");
         assert!(format!("{q:?}").contains("dropped: 1"));
         Ok(())
