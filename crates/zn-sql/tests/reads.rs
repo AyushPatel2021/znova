@@ -395,3 +395,93 @@ async fn the_answer_budget_counts_what_the_statement_sends() -> Result {
     assert!(decoded(&q, &empty) <= q.cells());
     Ok(())
 }
+
+// ── The page first (decisions 3 "The page first") ──
+
+/// Items of tenant 1 by amount, highest first and NULL first, then id; a page of 2 after `offset`
+/// rows, with each item's group joined and the items of the same group nested.
+fn items_by_amount(offset: Option<u32>) -> Read {
+    Read {
+        root: Select {
+            tenant: TenantId(1),
+            from: table("demo_item", "t0"),
+            columns: vec![col("t0", "id")],
+            filter: Cond::True,
+            order: vec![
+                OrderBy {
+                    col: col("t0", "amount"),
+                    dir: Dir::Desc,
+                    nulls_first: true,
+                },
+                asc("t0", "id"),
+            ],
+            limit: Some(2),
+            offset,
+        },
+        refs: vec![RefJoin {
+            column: col("t0", "group"),
+            from: table("demo_group", "r1"),
+            filter: Cond::True,
+            display: Some(id("name")),
+            inner: false,
+        }],
+        nested: vec![Nested {
+            from: table("demo_item", "n1"),
+            columns: vec![col("n1", "id")],
+            join: (col("n1", "group"), col("t0", "group")),
+            filter: Cond::True,
+            refs: vec![],
+            order: vec![asc("n1", "id")],
+            cap: 10,
+        }],
+        count: None,
+        names: zn_sql::query::Names::default(),
+    }
+}
+
+/// A read whose page is cut before its joins answers the rows, in the order, a plain select of the
+/// root alone answers, with an offset, a descending sort and NULLs first; its joins and nested rows
+/// belong to those rows.
+#[tokio::test]
+async fn a_page_cut_first_is_the_page_of_the_root_alone() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    for offset in [None, Some(1), Some(2), Some(3)] {
+        let q = items_by_amount(offset);
+        let sql = zn_sql::render::scoped_read(&q)?.sql;
+        assert!(
+            sql.contains(r#"(SELECT "t0".* FROM"#),
+            "the cut form: {sql}"
+        );
+        let found = t.db().read(&q).await?;
+        let ids: Vec<Option<Value>> = found.rows.iter().map(|r| r.columns[0].clone()).collect();
+        let root = t.db().select(&q.root).await?;
+        assert_eq!(ids, common::firsts(root), "offset {offset:?}");
+    }
+    // Tenant 1: item 2 (NULL, group 2), item 1 (10.5, group 1), item 3 (3, group 2).
+    let page = t.db().read(&items_by_amount(Some(1))).await?;
+    let ids: Vec<Option<Value>> = page.rows.iter().map(|r| r.columns[0].clone()).collect();
+    assert_eq!(ids, vec![Some(Value::Int(1)), Some(Value::Int(3))]);
+    assert_eq!(
+        joins(&page),
+        vec![(Some(1), text("red")), (Some(2), text("blue"))]
+    );
+    let nested: Vec<Vec<Option<Value>>> = page
+        .rows
+        .iter()
+        .map(|r| {
+            r.nested[0]
+                .rows
+                .iter()
+                .map(|n| n.columns[0].clone())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        nested,
+        vec![
+            vec![Some(Value::Int(1))],
+            vec![Some(Value::Int(2)), Some(Value::Int(3))]
+        ]
+    );
+    Ok(())
+}

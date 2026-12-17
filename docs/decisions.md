@@ -2013,6 +2013,21 @@ only wake a worker sooner.
   inverse the server fills). Never the other record's id or any value (rule 9). No row to blame (it went
   away meanwhile): an empty list and the fix "try again". The happy path sends nothing more; the failure
   path one statement.
+- **The page first** (2026-12-17, P1 of the measured review of 2026-12-16). A screen's read cuts its page of
+  root rows before it joins anything: `FROM (SELECT "t0".* FROM <root> AS "t0" WHERE <tenant, filter> ORDER BY
+  ... LIMIT ... OFFSET ...) AS "t0"`, then the `ref` joins, the nested arrays and the select list over that
+  derived table under the root's own alias, and the order applied again over at most one page (a join may
+  reorder). Reason: with the join and the laterals in the same level as the sort, Postgres may build every
+  matching row's display names and child arrays before it sorts and cuts. Measured on a scratch database
+  (one tenant of 400,000 orders, 2,000,000 lines, 100,000 contacts; the scoped statement as rendered, one
+  display join, lines nested with their cap): an unindexed sort with a limit of 50 ran the lines lateral 400,000
+  times (7.8 s, 2.0 million buffers); cut first, 50 times (0.27 s, 13,000 buffers); with a filter keeping a
+  third of the orders, 3.0 s against 0.13 s; a limit of 1 the same. An indexed order is unchanged (1.2 ms both).
+  The cut applies only when it cannot change the answer: the read has a limit, every sort term is a root column
+  (the engine sorts on nothing else) and no root join is inner (an inner join drops rows, so it must run before
+  the limit). Otherwise the one-level form stays. The filter is written with only the root alias in scope (a
+  join's alias in it is `ZN-S309`), the parameters are the same in both forms, and the count lateral is
+  untouched. Round trips are unchanged (one statement); the budgets in `roundtrips.rs` hold.
 
 ## 4. Modules, views and UI
 
