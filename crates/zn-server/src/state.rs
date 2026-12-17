@@ -15,6 +15,7 @@ use zn_sql::control::Control;
 use zn_sql::query::TenantId;
 
 use crate::admission::Holds;
+use crate::inflight::InFlight;
 use crate::records::{Idempotency, KeyMeter, Reads};
 use crate::tenant::TenantCache;
 use crate::zones::Zones;
@@ -45,6 +46,8 @@ struct Inner {
     idempotency: OnceLock<Idempotency>,
     /// What keyed writes did, per tenant and route (rule 20).
     key_meter: KeyMeter,
+    /// The request slots per tenant ([`AppState::set_in_flight`]); none until set.
+    in_flight: OnceLock<InFlight>,
 }
 
 impl AppState {
@@ -95,6 +98,7 @@ impl AppState {
                 reads: OnceLock::new(),
                 idempotency: OnceLock::new(),
                 key_meter: KeyMeter::default(),
+                in_flight: OnceLock::new(),
             }),
         }
     }
@@ -235,6 +239,21 @@ impl AppState {
     #[must_use]
     pub fn key_meter(&self) -> &KeyMeter {
         &self.inner.key_meter
+    }
+
+    /// Sets the request slots per tenant ([`crate::inflight`]); only the first call counts (a later
+    /// one is logged and ignored). Until set, nothing is capped: the server's start sets them, an
+    /// in-process tool or a test that does not runs without.
+    pub fn set_in_flight(&self, slots: InFlight) {
+        if self.inner.in_flight.set(slots).is_err() {
+            tracing::warn!("the request slots were already set; the later ones are ignored");
+        }
+    }
+
+    /// The request slots, once set.
+    #[must_use]
+    pub fn in_flight(&self) -> Option<&InFlight> {
+        self.inner.in_flight.get()
     }
 }
 

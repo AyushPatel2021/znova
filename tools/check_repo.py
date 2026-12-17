@@ -46,6 +46,16 @@ TEST_ONLY_FEATURES = {"zn-sql": {"admin", "meter"}, "zn-install": {"test-clock"}
 TESTKIT = "zn-testkit"
 EGRESS_CODE = re.compile(r"\bTcpStream\s*::\s*connect\w*|\blookup_host\b|\bto_socket_addrs\b|\bTcpSocket\b"
                          r"|\bUdpSocket\b|\bhyper_util\s*::\s*client\b|\bhyper\s*::\s*client\b|\breqwest\b")
+# The same client modules reached in ways the path above cannot see: a braced group of the crate naming
+# `client` at any depth (`use hyper::{server, client::conn}`) or renaming the crate (`{self as h}`), a glob
+# of the crate (`use hyper::*`), and the crate renamed (`use hyper as h;`, anywhere in a group as in
+# `use {hyper as h};` or `use {std::io, hyper as h};`,
+# `extern crate hyper_util as u;`),
+# whose later paths no scan can follow. The group's braces are balanced, so nested groups count.
+EGRESS_GROUP = re.compile(r"\bhyper(?:_util)?\s*::\s*\{")
+EGRESS_GROUP_INNER = re.compile(r"\bclient\b|\bself\s+as\b")
+EGRESS_RENAME = re.compile(r"\bhyper(?:_util)?\s*::\s*\*|\b(?:use|crate)\s+(?:::\s*)?hyper(?:_util)?\s+as\b"
+                           r"|[{,]\s*(?:::\s*)?hyper(?:_util)?\s+as\b")
 # docs/decisions.md section 8 "Limits per lane": outside tests every database pool and connection states its
 # server-side bounds: `DbConfig::requests|jobs|install` (or a literal), `Control::connect_with`,
 # `Admin::connect_with`. `DbConfig::new`, `Control::connect` and `Admin::connect` are for tests: code in
@@ -313,7 +323,11 @@ def self_test() -> None:
         "crates/zn-a/src/net.rs": "use tokio::net::lookup_host;\nfn f() { TcpStream::connect(a) }\n"
                                   "use hyper_util::client::legacy;\nuse reqwest::Client;\n"
                                   "fn g() { (h, 1).to_socket_addrs() }\nfn h() { TcpStream\n    ::connect_timeout(a, t) }\n"
-                                  "use tokio::net::{TcpSocket, UdpSocket};\nuse hyper::client::conn;\n",
+                                  "use tokio::net::{TcpSocket, UdpSocket};\nuse hyper::client::conn;\n"
+                                  "use hyper::{server, client::conn};\nuse hyper_util::{rt::{TokioIo},\n client};\n"
+                                  "use hyper::{self as h};\nuse hyper::*;\nuse hyper as h2;\n"
+                                  "extern crate hyper_util as u;\nuse hyper::{server::conn::http1, rt};\n"
+                                  "use {hyper as h3, std::io};\nuse {std::io, hyper_util as u2};\n",
         "crates/zn-a/tests/helper.rs": "fn t() { std::net::TcpStream::connect(a) }\n",
         "crates/zn-c/Cargo.toml": '[package]\nname = "zn-c"\n\n[lints]\nworkspace = true\n\n[dependencies]\n'
                                   'zn-testkit = { path = "../zn-testkit" }\n'
@@ -380,6 +394,14 @@ def self_test() -> None:
                          "net.rs:6: outbound network (TcpStream ::connect_timeout)",
                          "net.rs:8: outbound network (TcpSocket)", "net.rs:8: outbound network (UdpSocket)",
                          "net.rs:9: outbound network (hyper::client)",
+                         "net.rs:10: outbound network (hyper group: client)",
+                         "net.rs:12: outbound network (hyper group: client)",
+                         "net.rs:13: outbound network (hyper group: self as)",
+                         "net.rs:14: outbound network (hyper renamed: hyper::*)",
+                         "net.rs:15: outbound network (hyper renamed: use hyper as)",
+                         "net.rs:16: outbound network (hyper renamed: crate hyper_util as)",
+                         "net.rs:18: outbound network (hyper renamed: {hyper as)",
+                         "net.rs:19: outbound network (hyper renamed: , hyper_util as)",
                          "zn-a/tests/helper.rs:1: outbound network",
                          "zn-c/Cargo.toml: zn-testkit only as a dev-dependency",
                          "zn-c/Cargo.toml: zn-sql feature 'meter' only in dev-dependencies",
@@ -411,7 +433,7 @@ def self_test() -> None:
                          f"sem.rs:7: {SEMAPHORE} (<Semaphore>::)", f"sem.rs:8: {SEMAPHORE} (<tokio::sync::Semaphore",
                          f"sem_use.rs:1: {SEMAPHORE} (Gate::new)", f"sem_use.rs:2: {SEMAPHORE} (r#Lock::const_new)"):
             assert expected in found, f"self-test: no error mentioning {expected!r} in:\n{found}"
-        for unexpected in ("nested.rs:4:", "quiet.rs", "zn-sql/src/db.rs", "zn-sql/src/tls.rs", "lane.rs", "fair.rs"):
+        for unexpected in ("net.rs:11:", "net.rs:17:", "nested.rs:4:", "quiet.rs", "zn-sql/src/db.rs", "zn-sql/src/tls.rs", "lane.rs", "fair.rs"):
             assert unexpected not in found, f"self-test: an error mentioning {unexpected!r} in:\n{found}"
         # An allowlist entry whose file holds no semaphore any more, or is gone, is stale.
         files = git("ls-files", cwd=root).splitlines()
@@ -465,7 +487,27 @@ def check_egress(files: list[str], cwd: Path) -> list[str]:
                 n = code.count("\n", 0, m.start()) + 1
                 errors.append(f"{f}:{n}: outbound network ({' '.join(m.group(0).split())}) is allowed only in "
                               f"{EGRESS_DIR} (CLAUDE.md rule 12)")
+            for n, what in egress_hidden(code):
+                errors.append(f"{f}:{n}: outbound network ({what}) is allowed only in {EGRESS_DIR} "
+                              f"(CLAUDE.md rule 12)")
     return errors
+
+
+def egress_hidden(code: str) -> list[tuple[int, str]]:
+    """The hyper client modules reached through a braced group, a glob or a renamed crate (`EGRESS_GROUP`,
+    `EGRESS_RENAME`): each with its line."""
+    found = []
+    for m in EGRESS_GROUP.finditer(code):
+        depth, end = 1, m.end()
+        while end < len(code) and depth:
+            depth += {"{": 1, "}": -1}.get(code[end], 0)
+            end += 1
+        inner = EGRESS_GROUP_INNER.search(code, m.end(), end)
+        if inner:
+            found.append((code.count("\n", 0, inner.start()) + 1, f"hyper group: {inner.group(0)}"))
+    for m in EGRESS_RENAME.finditer(code):
+        found.append((code.count("\n", 0, m.start()) + 1, f"hyper renamed: {' '.join(m.group(0).split())}"))
+    return found
 
 
 def check_test_only(files: list[str], cwd: Path) -> list[str]:

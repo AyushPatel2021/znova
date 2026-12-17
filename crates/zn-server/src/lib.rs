@@ -5,8 +5,9 @@
 //! `404` for an unknown host), the admission layer (`503` for a tenant held after its shipped data
 //! failed; [`admission`] is the one check every channel makes), then the auth layer (inserts the `zn_auth::Principal`; plugged in
 //! through `protect`, [`with_auth`] in production, with the sign-in routes under `/api/v1/auth`), then
-//! the handlers, which turn the principal into a [`caller::Caller`] and go through `Compiler::scope`
-//! for every read and write. Health checks sit outside the tenant layer.
+//! on the record routes the tenant's request slots ([`inflight`], `503 ZN-H441` above its share),
+//! then the handlers, which turn the principal into a [`caller::Caller`] and go through
+//! `Compiler::scope` for every read and write. Health checks sit outside the tenant layer.
 //!
 //! Startup ([`serve`]): framework migrations on the owner connection, the control connection as the
 //! control role, a refusal to start when the application role can reach a control table, the pools'
@@ -14,7 +15,8 @@
 //! application role, the modules on `ZN_MODULE_PATH` installed or upgraded through the install
 //! executor (`zn_install`, the only way modules reach the database) on its own short-lived pool, the
 //! installed modules into a registry, then serving until SIGTERM or Ctrl-C, letting requests in
-//! flight finish. The job worker ([`jobs`]) runs beside the listener over every tenant until the
+//! flight finish; both listeners run [`listener`]'s accept loop (connection slots, head and idle
+//! timeouts). The job worker ([`jobs`]) runs beside the listener over every tenant until the
 //! same signal, on its own pool. Every connection carries its lane's server-side bounds
 //! (`docs/decisions.md` section 8, "Limits per lane"); each API request runs in a span naming its
 //! route, so a database bound that bites is logged with the route, the lane and the SQLSTATE.
@@ -26,7 +28,9 @@ pub mod config;
 pub mod error;
 pub mod harden;
 pub mod health;
+pub mod inflight;
 pub mod jobs;
+pub mod listener;
 pub mod local;
 pub mod logging;
 pub mod metrics;
@@ -95,6 +99,7 @@ pub fn app_with(
         records::routes()
             .route_layer(from_fn(route_span))
             .route_layer(from_fn(observe::principal))
+            .route_layer(from_fn_with_state(state.clone(), inflight::layer))
             .with_state(state.clone()),
     )
     .layer(from_fn_with_state(state.clone(), admission::layer))
@@ -333,6 +338,14 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     // Before anything reads it: the defaults would be fixed by the first request otherwise.
     state.set_reads(config.reads);
     state.set_idempotency(config.idempotency);
+    state.set_in_flight(
+        inflight::InFlight::new(config.listeners.in_flight()).map_err(|e| {
+            StartError::Config(config::ConfigError {
+                var: "ZN_IN_FLIGHT_PER_TENANT",
+                reason: e.to_string(),
+            })
+        })?,
+    );
     state.tenants().set_unknown_hosts(config.unknown_hosts);
     state.tenants().set_bounds(config.host_bounds);
     // Before the listener: a restart under a flood of unknown hosts still serves every tenant.
@@ -416,26 +429,28 @@ async fn listen<S: PrincipalSource>(
         config.observe.settings(),
         with_auth(&auth),
     );
-    let listener = tokio::net::TcpListener::bind(config.listen)
+    let listener = bind(config.listen, config.listeners.api(), "")
         .await
-        .map_err(|e| StartError::Serve(format!("{}: {e}", config.listen)))?;
+        .map_err(StartError::Serve)?;
     tracing::info!(listen = %config.listen, "serving");
     let operator = match config.observe.metrics {
-        Some(addr) => Some(
-            operator(
-                addr,
-                metrics::Metrics::new(
-                    {
-                        let mut sources = metrics::sources(&state, worker.as_ref());
-                        sources.push(Box::new(metrics::Signin(auth.clone())));
-                        sources
-                    },
-                    token,
-                    config.observe.metrics_limits,
-                ),
-            )
-            .await?,
-        ),
+        Some(addr) => {
+            let bound = bind(addr, config.listeners.operator(), "ZN_METRICS_ADDR ")
+                .await
+                .map_err(StartError::Serve)?;
+            let mut sources = metrics::sources(&state, worker.as_ref());
+            sources.push(Box::new(metrics::Signin(auth.clone())));
+            sources.push(Box::new(metrics::Sockets {
+                listener: "api",
+                connections: listener.connections(),
+            }));
+            sources.push(Box::new(metrics::Sockets {
+                listener: "operator",
+                connections: bound.connections(),
+            }));
+            let metrics = metrics::Metrics::new(sources, token, config.observe.metrics_limits);
+            Some(operator(addr, bound, metrics))
+        }
         None => None,
     };
     // Started only once nothing can fail before serving, so every exit below aborts it.
@@ -444,16 +459,12 @@ async fn listen<S: PrincipalSource>(
     // too, since the sender is dropped with the shutdown future.
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let worker = worker.map(|w| jobs::spawn(w, state, stopping));
-    let served = axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        stop.send_replace(true);
-    })
-    .await
-    .map_err(|e| StartError::Serve(e.to_string()));
+    listener
+        .serve(router, async move {
+            shutdown_signal().await;
+            stop.send_replace(true);
+        })
+        .await;
     watch.abort();
     if let Some(operator) = operator {
         operator.abort();
@@ -463,7 +474,7 @@ async fn listen<S: PrincipalSource>(
     {
         tracing::error!(error = %e, "the job worker ended abnormally");
     }
-    served
+    Ok(())
 }
 
 /// The production `protect` hook for [`app`]: session authentication on every record route, and the
@@ -513,19 +524,26 @@ impl PrincipalSource for NoUsers {
     }
 }
 
-/// Binds the operator listener on `addr` and serves `metrics` there until aborted.
-async fn operator(
+/// Serves `metrics` on the operator `listener` (bound on `addr`) until aborted; aborting it asks its
+/// connections to close.
+fn operator(
     addr: SocketAddr,
+    listener: listener::Listener,
     metrics: metrics::Metrics,
-) -> Result<tokio::task::JoinHandle<()>, StartError> {
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| StartError::Serve(format!("ZN_METRICS_ADDR {addr}: {e}")))?;
+) -> tokio::task::JoinHandle<()> {
     tracing::info!(metrics = %addr, "serving metrics");
     let router = metrics::router(std::sync::Arc::new(metrics));
-    Ok(tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, router).await {
-            tracing::error!(error = %e, "the metrics listener stopped");
-        }
-    }))
+    tokio::spawn(listener.serve(router, std::future::pending()))
+}
+
+/// Binds `addr` within `limits`; an error names the address after `var` (`ZN-H433`).
+async fn bind(
+    addr: SocketAddr,
+    limits: listener::Limits,
+    var: &str,
+) -> Result<listener::Listener, String> {
+    let tcp = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("{var}{addr}: {e}"))?;
+    listener::Listener::new(tcp, limits).map_err(|e| format!("{var}{addr}: {e}"))
 }
