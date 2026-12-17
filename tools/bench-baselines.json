@@ -10,9 +10,9 @@
     "ir": 2459.6
   },
   "zn-runtime/pool_call": {
-    "blocks": 10.0,
+    "blocks": 8.0,
     "iterations": 10000,
-    "ir": 24298.4
+    "ir": 25377.4
   },
   "zn-server/host": {
     "blocks": 0.0,

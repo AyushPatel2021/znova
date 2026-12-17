@@ -328,8 +328,11 @@ Order of work:
     the batch's `cols` or `valid` leaves out, and an `Array.prototype` index setter runs for every push and
     `values[i] =` of a result column (rev23c made a total `999.00`). The lead builds it as its own PR; then the
     SDK's captures become a second line, and a test patches each residue above and expects the formula unchanged.
-    In progress (branch `fix/realm-freeze`): the realm walk (`zn-runtime` `quickjs/realm.js`) and its conformance
-    cases (`tests/conformance/realm.rs`) are in; cost numbers and the decisions text next.
+    Built in the pull request of branch `fix/realm-freeze` (decisions 2.1 "The realm is frozen before the
+    bundle"): every runtime freezes the realm before the bundle loads (`zn-runtime` `quickjs/realm.js`), each
+    residue above patched from module code is refused and the formulas and write sets answer unchanged
+    (`tests/conformance/realm.rs`); the freeze costs about 2.5 ms and 150 KiB per runtime built, nothing per
+    call but a dearer memory measure (bench `pool_call` baseline 25,377 instructions and 8 blocks).
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`

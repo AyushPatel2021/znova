@@ -103,22 +103,34 @@ function freezeRealm() {
   }
 
   // ── Walk and freeze ──
-  // Reading a descriptor also realizes a member the engine defines lazily, so nothing appears unfrozen later.
+  // Reading a descriptor also realizes a member the engine defines lazily, so nothing appears unfrozen
+  // later. `length` and `name` of a built-in function are always primitive data, so they are skipped;
+  // index loops instead of iterators, because the walk runs in every runtime built.
   const seen = new Set();
+  const visited = [];
   const stack = roots;
   while (stack.length > 0) {
     const at = stack.pop();
-    if (!isObject(at) || seen.has(at)) continue;
+    if (seen.has(at)) continue;
     seen.add(at);
-    stack.push(getPrototypeOf(at));
-    for (const key of ownKeys(at)) {
+    visited.push(at);
+    const proto = getPrototypeOf(at);
+    if (proto !== null) stack.push(proto);
+    const isFunction = typeof at === "function";
+    const keys = ownKeys(at);
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      if (isFunction && (key === "length" || key === "name")) continue;
       const found = getOwnPropertyDescriptor(at, key);
-      if (found === undefined) continue;
-      if (hasOwn(found, "value")) stack.push(found.value);
-      else stack.push(found.get, found.set);
+      if (hasOwn(found, "value")) {
+        if (isObject(found.value)) stack.push(found.value);
+      } else {
+        if (found.get !== undefined) stack.push(found.get);
+        if (found.set !== undefined) stack.push(found.set);
+      }
     }
   }
-  for (const at of seen) if (at !== globalThis) freeze(at);
+  for (let i = 0; i < visited.length; i += 1) if (visited[i] !== globalThis) freeze(visited[i]);
 }
 
 freezeRealm();
