@@ -407,7 +407,7 @@ Order of work:
     or slot, the zone lookup without single flight, a role run binding every company id, an audit record for
     password and session admin actions, the tenant cache never expired on a suspend, redacted `Debug` for tokens,
     hashes and payloads with a gate, and the trusted-proxy setting (with a start warning until it exists).
-20. **SDK-12: base module gaps** (lead, 2026-12-17; pull request open, branch `fix/base-gaps`; base 0.2.0).
+20. **SDK-12: base module gaps** (lead, 2026-12-17; pull request #50, branch `fix/base-gaps`; base 0.2.0).
     Three of four closed in the module: logins stored in the sign-in form, so `login_unique` refuses a case
     variant at the write (decisions 7.1 "Logins in the sign-in form"); at most one base unit per unit category
     (`base`, the computed `base_of` and its unique index, the factor 1 checked; decisions 4 "Base units"); a
