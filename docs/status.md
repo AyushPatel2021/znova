@@ -734,8 +734,9 @@ disagrees with the order above, the order above wins.
       record a filter matches runs as a job (C4b-C4d fan-out).
     - Input limits that are named constants, not yet operator settings: `MAX_IDS` (1,000 ids in one
       request), `MAX_FILTER_NODES` (200), `MAX_LIST_VALUES` (1,000), `MAX_FILTER_VALUES` (5,000),
-      `MAX_HOPS` (4): move them to `ZN_*` settings with route-limits' body caps (`group`'s `MAX_TERMS`
-      is `ZN_GROUP_TERMS` now, beside `ZN_ORDER_TERMS`). `MAX_LIMIT` (10,000, the renderer) is the ceiling of `ZN_PAGE_MAX`.
+      `MAX_HOPS` (4): move them to `ZN_*` settings with route-limits' body caps (`group`'s
+      `MAX_TERMS` is `ZN_GROUP_TERMS` now, beside `ZN_ORDER_TERMS`). `MAX_LIMIT` (10,000, the
+      renderer) is the ceiling of `ZN_PAGE_MAX`.
     - The principal reader still loads a user's companies whole (`principal.rs`, an unbounded
       `Select` of the user's own links, needed by `Ctx::for_user`): `bounded-selects` must not cap it.
     - Metrics (rule 20, with `obs`): pages cut to the answer budget, `ZN-H450` and `ZN-H457`, per
