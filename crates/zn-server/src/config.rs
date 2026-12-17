@@ -1201,6 +1201,18 @@ pub struct Listeners {
     /// `ZN_MAX_CONNECTIONS`): record requests of one tenant in flight at once; one more answers
     /// `503 ZN-H441` (`crate::inflight`).
     pub in_flight_per_tenant: u32,
+    /// `ZN_WRITE_TIMEOUT_MS` (30,000, 100 to 3,600,000): how long a write to a client may make no
+    /// progress (the client stopped reading) before the connection is closed. Both listeners.
+    pub write: Duration,
+    /// `ZN_MAX_HEAD_BYTES` (65,536, 8,192 to 1,048,576): the largest request head; a larger one is
+    /// answered `431`. Both listeners.
+    pub head_bytes: u32,
+    /// `ZN_MAX_HEADERS` (100, 1 to 1,000): the most header fields of a request head; more are
+    /// answered `431`. Both listeners.
+    pub headers: u32,
+    /// `ZN_SHUTDOWN_GRACE_MS` (15,000, 0 to 600,000): how long the API listener's connections may
+    /// take to finish their request in flight after the shutdown signal; the ones left are dropped.
+    pub grace: Duration,
 }
 
 impl Default for Listeners {
@@ -1213,6 +1225,10 @@ impl Default for Listeners {
             metrics_connections: crate::listener::OPERATOR_CONNECTIONS,
             in_flight_per_tenant: crate::inflight::InFlightLimits::quarter(api.connections)
                 .per_tenant,
+            write: api.write,
+            head_bytes: api.head_bytes,
+            headers: api.headers,
+            grace: api.grace,
         }
     }
 }
@@ -1225,6 +1241,10 @@ impl Listeners {
             header_read: self.header_read,
             idle: self.idle,
             connections: self.connections,
+            write: self.write,
+            head_bytes: self.head_bytes,
+            headers: self.headers,
+            grace: self.grace,
         }
     }
 
@@ -1248,12 +1268,15 @@ impl Listeners {
 }
 
 /// `ZN_HEADER_READ_TIMEOUT_MS`, `ZN_IDLE_TIMEOUT_MS`, `ZN_MAX_CONNECTIONS`,
-/// `ZN_METRICS_MAX_CONNECTIONS` and `ZN_IN_FLIGHT_PER_TENANT` ([`Config::listeners`]).
+/// `ZN_METRICS_MAX_CONNECTIONS`, `ZN_IN_FLIGHT_PER_TENANT`, `ZN_WRITE_TIMEOUT_MS`,
+/// `ZN_MAX_HEAD_BYTES`, `ZN_MAX_HEADERS` and `ZN_SHUTDOWN_GRACE_MS` ([`Config::listeners`]).
 fn listeners(get: &impl Fn(&str) -> Option<String>) -> Result<Listeners, ConfigError> {
     let d = Listeners::default();
     let millis = |var: &'static str, default: Duration, max: u64| {
         number(get, var, wide_ms(default), 100, max).map(Duration::from_millis)
     };
+    let grace = number(get, "ZN_SHUTDOWN_GRACE_MS", wide_ms(d.grace), 0, 600_000)
+        .map(Duration::from_millis)?;
     let count = |var: &'static str, default: u32, min: u32, max: u32| {
         number(get, var, u64::from(default), u64::from(min), u64::from(max))
             .and_then(|n| u32::try_from(n).map_err(|_| err(var, "too large")))
@@ -1266,6 +1289,15 @@ fn listeners(get: &impl Fn(&str) -> Option<String>) -> Result<Listeners, ConfigE
         connections,
         metrics_connections: count("ZN_METRICS_MAX_CONNECTIONS", d.metrics_connections, 1, 1024)?,
         in_flight_per_tenant: count("ZN_IN_FLIGHT_PER_TENANT", share, 1, connections)?,
+        write: millis("ZN_WRITE_TIMEOUT_MS", d.write, MAX_TIMEOUT_MS)?,
+        head_bytes: count(
+            "ZN_MAX_HEAD_BYTES",
+            d.head_bytes,
+            crate::listener::MIN_HEAD_BYTES,
+            1 << 20,
+        )?,
+        headers: count("ZN_MAX_HEADERS", d.headers, 1, 1000)?,
+        grace,
     })
 }
 
@@ -2546,6 +2578,10 @@ mod tests {
                 connections: 4096,
                 metrics_connections: 16,
                 in_flight_per_tenant: 1024,
+                write: Duration::from_secs(30),
+                head_bytes: 65536,
+                headers: 100,
+                grace: Duration::from_secs(15),
             })
         );
         let at_low = l(&[
@@ -2553,6 +2589,10 @@ mod tests {
             ("ZN_IDLE_TIMEOUT_MS", "100"),
             ("ZN_MAX_CONNECTIONS", "1"),
             ("ZN_METRICS_MAX_CONNECTIONS", "1"),
+            ("ZN_WRITE_TIMEOUT_MS", "100"),
+            ("ZN_MAX_HEAD_BYTES", "8192"),
+            ("ZN_MAX_HEADERS", "1"),
+            ("ZN_SHUTDOWN_GRACE_MS", "0"),
         ]);
         assert_eq!(
             at_low,
@@ -2562,6 +2602,10 @@ mod tests {
                 connections: 1,
                 metrics_connections: 1,
                 in_flight_per_tenant: 1,
+                write: Duration::from_millis(100),
+                head_bytes: 8192,
+                headers: 1,
+                grace: Duration::ZERO,
             })
         );
         let at_high = l(&[
@@ -2570,6 +2614,10 @@ mod tests {
             ("ZN_MAX_CONNECTIONS", "1000000"),
             ("ZN_METRICS_MAX_CONNECTIONS", "1024"),
             ("ZN_IN_FLIGHT_PER_TENANT", "1000000"),
+            ("ZN_WRITE_TIMEOUT_MS", "3600000"),
+            ("ZN_MAX_HEAD_BYTES", "1048576"),
+            ("ZN_MAX_HEADERS", "1000"),
+            ("ZN_SHUTDOWN_GRACE_MS", "600000"),
         ]);
         assert_eq!(
             at_high,
@@ -2579,6 +2627,10 @@ mod tests {
                 connections: 1_000_000,
                 metrics_connections: 1024,
                 in_flight_per_tenant: 1_000_000,
+                write: Duration::from_hours(1),
+                head_bytes: 1 << 20,
+                headers: 1000,
+                grace: Duration::from_mins(10),
             })
         );
         // The share follows the connections by default.
@@ -2586,6 +2638,13 @@ mod tests {
             l(&[("ZN_MAX_CONNECTIONS", "10")]).map(|l| l.in_flight_per_tenant),
             Ok(2)
         );
+    }
+
+    #[test]
+    fn listener_settings_out_of_range_are_refused_and_build_the_listeners() {
+        let l = |vars: &[(&'static str, &'static str)]| {
+            with(vars).map(|c| c.listeners).map_err(|e| e.to_string())
+        };
         for (var, bad, range) in [
             ("ZN_HEADER_READ_TIMEOUT_MS", "99", "100 to 600000"),
             ("ZN_HEADER_READ_TIMEOUT_MS", "600001", "100 to 600000"),
@@ -2598,6 +2657,14 @@ mod tests {
             ("ZN_IN_FLIGHT_PER_TENANT", "0", "1 to 4096"),
             ("ZN_IN_FLIGHT_PER_TENANT", "4097", "1 to 4096"),
             ("ZN_IN_FLIGHT_PER_TENANT", "x", "1 to 4096"),
+            ("ZN_WRITE_TIMEOUT_MS", "99", "100 to 3600000"),
+            ("ZN_WRITE_TIMEOUT_MS", "3600001", "100 to 3600000"),
+            ("ZN_MAX_HEAD_BYTES", "8191", "8192 to 1048576"),
+            ("ZN_MAX_HEAD_BYTES", "1048577", "8192 to 1048576"),
+            ("ZN_MAX_HEADERS", "0", "1 to 1000"),
+            ("ZN_MAX_HEADERS", "1001", "1 to 1000"),
+            ("ZN_SHUTDOWN_GRACE_MS", "-1", "0 to 600000"),
+            ("ZN_SHUTDOWN_GRACE_MS", "600001", "0 to 600000"),
         ] {
             assert_eq!(
                 l(&[(var, bad)]),
@@ -2627,6 +2694,14 @@ mod tests {
         assert_eq!(c.listeners.operator().connections, 3);
         assert_eq!(c.listeners.operator().header_read, c.listeners.header_read);
         assert_eq!(c.listeners.operator().idle, c.listeners.idle);
+        assert_eq!(
+            c.listeners.operator(),
+            crate::listener::Limits {
+                connections: 3,
+                ..c.listeners.api()
+            },
+            "every other limit is the API listener's"
+        );
         assert_eq!(
             c.listeners.in_flight(),
             crate::inflight::InFlightLimits {

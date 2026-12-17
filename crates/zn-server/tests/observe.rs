@@ -732,6 +732,7 @@ fn a_listener_reports_its_connections() -> Result {
                 header_read: Duration::from_millis(300),
                 idle: Duration::from_mins(5),
                 connections: 3,
+                ..Bounds::api()
             },
         )?;
         let addr = listener.local_addr()?;
@@ -784,6 +785,18 @@ fn a_listener_reports_its_connections() -> Result {
             ),
             (
                 "zn_http_connections_total{listener=\"api\",event=\"failed\"}",
+                0.0,
+            ),
+            (
+                "zn_http_connections_total{listener=\"api\",event=\"evicted\"}",
+                0.0,
+            ),
+            (
+                "zn_http_connections_total{listener=\"api\",event=\"write_timeout\"}",
+                0.0,
+            ),
+            (
+                "zn_http_connections_total{listener=\"api\",event=\"dropped\"}",
                 0.0,
             ),
         ] {

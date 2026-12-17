@@ -2,11 +2,18 @@
 //! listener (`ZN_LISTEN`) and the operator listener (`ZN_METRICS_ADDR`) both serve HTTP/1.1 through
 //! [`Listener::serve`], so no client holds a socket or a task without a bound.
 //!
-//! - **Connections** (`ZN_MAX_CONNECTIONS`, `ZN_METRICS_MAX_CONNECTIONS`): a connection is accepted
-//!   only with a slot, held until it closes. With every slot taken the loop stops accepting until one
-//!   frees: new connections wait in the kernel's listen backlog (which refuses beyond it), and no task
-//!   is spawned above the cap. The slots are a [`zn_fair::Fair`] with one key (rule 18's gate: every
-//!   semaphore goes through zn-fair); the tenant is not known before a request is read.
+//! - **Connections** (`ZN_MAX_CONNECTIONS`, `ZN_METRICS_MAX_CONNECTIONS`): a connection is served
+//!   only with a slot, held until it closes. With every slot taken the loop accepts one connection
+//!   more, holds it unserved and asks the connection idle longest to close (an idle keep-alive one,
+//!   never one with a request in flight or a head on its way); the held one is served on the slot that
+//!   frees. With none idle it waits for a slot or for a connection to go idle, while the next
+//!   connections wait in the kernel's listen backlog (which refuses beyond it). No task is spawned above
+//!   the cap. The slots are a [`zn_fair::Fair`] with one key (rule 18's gate: every semaphore goes
+//!   through zn-fair); the tenant is not known before a request is read.
+//! - **Head size** (`ZN_MAX_HEAD_BYTES`, `ZN_MAX_HEADERS`): hyper's read buffer and header count; a
+//!   larger head is answered `431` and closed.
+//! - **Writes** (`ZN_WRITE_TIMEOUT_MS`): a write the client does not take (it stopped reading) fails
+//!   after that long without progress, which closes the connection.
 //! - **Request heads** (`ZN_HEADER_READ_TIMEOUT_MS`): a new connection has that long to send its first
 //!   complete request head, and a kept-alive one that long from the first byte of its next head; a
 //!   slow head (slowloris) is closed without an answer. The body is read inside the request deadline
@@ -23,20 +30,22 @@
 //! head they leave unfinished has the idle timeout: either way a head never waits past the larger of
 //! the two.
 //!
-//! Shutdown is the one `axum::serve` had: the future given to [`Listener::serve`] ends accepting,
-//! every connection is asked to close once its request in flight is answered (an idle one closes at
-//! once), and `serve` returns when the last one has closed. Dropping the `serve` future (an aborted
-//! task) asks the connections the same.
+//! Shutdown is the one `axum::serve` had, with a bound: the future given to [`Listener::serve`] ends
+//! accepting, every connection is asked to close once its request in flight is answered (an idle one
+//! closes at once), and `serve` returns when the last one has closed or, past the shutdown grace
+//! (`ZN_SHUTDOWN_GRACE_MS`), once the rest were dropped and counted. Dropping the `serve` future (an
+//! aborted task) asks the connections to close the same way.
 //!
 //! [`Connections::stats`] reports the open connections and what the loop and the clocks did (rule 20;
 //! `metrics::Sockets`).
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -47,7 +56,7 @@ use hyper::rt::{Sleep, Timer};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tower::ServiceExt as _;
 use zn_fair::{Fair, FairError, Share};
 
@@ -61,6 +70,17 @@ pub const IDLE: Duration = Duration::from_secs(75);
 pub const CONNECTIONS: u32 = 4096;
 /// `ZN_METRICS_MAX_CONNECTIONS` by default: a few scrapers, one scrape at a time.
 pub const OPERATOR_CONNECTIONS: u32 = 16;
+/// `ZN_WRITE_TIMEOUT_MS` by default: 30 s without a byte taken by the client.
+pub const WRITE: Duration = Duration::from_secs(30);
+/// `ZN_MAX_HEAD_BYTES` by default: 64 KiB of request head.
+pub const HEAD_BYTES: u32 = 64 * 1024;
+/// The least `ZN_MAX_HEAD_BYTES` may be: hyper's smallest read buffer.
+pub const MIN_HEAD_BYTES: u32 = 8192;
+/// `ZN_MAX_HEADERS` by default: hyper's own default, kept on the stack (any other count costs a heap
+/// allocation per request, so it is set only when it differs).
+pub const HEADERS: u32 = 100;
+/// `ZN_SHUTDOWN_GRACE_MS` by default: 15 s for the requests in flight to finish after the signal.
+pub const GRACE: Duration = Duration::from_secs(15);
 
 /// How long the accept loop waits for a free slot before it waits again (it also ends at shutdown).
 const SLOT_WAIT: Duration = Duration::from_secs(3600);
@@ -78,6 +98,14 @@ pub struct Limits {
     pub idle: Duration,
     /// Connections open at once.
     pub connections: u32,
+    /// How long a write may make no progress before the connection is closed.
+    pub write: Duration,
+    /// The largest request head, in bytes (at least [`MIN_HEAD_BYTES`]).
+    pub head_bytes: u32,
+    /// The most header fields of a request head.
+    pub headers: u32,
+    /// How long the connections may take to close after the shutdown signal before they are dropped.
+    pub grace: Duration,
 }
 
 impl Limits {
@@ -88,6 +116,10 @@ impl Limits {
             header_read: HEADER_READ,
             idle: IDLE,
             connections: CONNECTIONS,
+            write: WRITE,
+            head_bytes: HEAD_BYTES,
+            headers: HEADERS,
+            grace: GRACE,
         }
     }
 
@@ -95,12 +127,37 @@ impl Limits {
     #[must_use]
     pub const fn operator() -> Self {
         Self {
-            header_read: HEADER_READ,
-            idle: IDLE,
             connections: OPERATOR_CONNECTIONS,
+            ..Self::api()
         }
     }
 }
+
+/// Limits a listener cannot be built with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitsError {
+    /// No connection slot (`connections` of 0).
+    NoSlots,
+    /// A head size below [`MIN_HEAD_BYTES`].
+    HeadBytes(u32),
+    /// No header field allowed (`headers` of 0).
+    NoHeaders,
+}
+
+impl std::fmt::Display for LimitsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoSlots => f.write_str("a listener needs at least one connection slot"),
+            Self::HeadBytes(n) => write!(
+                f,
+                "a request head of {n} bytes is below the least of {MIN_HEAD_BYTES}"
+            ),
+            Self::NoHeaders => f.write_str("a request head needs at least one header field"),
+        }
+    }
+}
+
+impl std::error::Error for LimitsError {}
 
 /// What a listener's connections are doing now, and what happened to them since start (rule 20).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -120,29 +177,114 @@ pub struct ListenerStats {
     pub header_timeouts: u64,
     /// Kept-alive connections closed idle.
     pub idle_closes: u64,
+    /// Idle connections asked to close to make room at the cap.
+    pub evicted: u64,
+    /// Connections closed because the client took none of an answer within the write timeout.
+    pub write_timeouts: u64,
+    /// Connections still open past the shutdown grace, dropped.
+    pub dropped: u64,
 }
 
 struct Shared {
     limits: Limits,
     slots: Fair<()>,
-    /// Connections open now (the slots in use also count the one the loop holds for the next).
+    /// Connections open now.
     open: AtomicU32,
     accepted: AtomicU64,
     full: AtomicU64,
     failed: AtomicU64,
     header_timeouts: AtomicU64,
     idle_closes: AtomicU64,
+    evicted: AtomicU64,
+    write_timeouts: AtomicU64,
+    dropped: AtomicU64,
+    /// The connections that went idle, oldest first (entries go stale once their connection reads a
+    /// byte, starts its next head or closes, and are skipped).
+    idle: Mutex<VecDeque<IdleSince>>,
+    /// Whether the accept loop waits for a connection to go idle, so one that does says so.
+    wanting: AtomicBool,
+    went_idle: Notify,
+}
+
+/// A connection that went idle: its head count and reads then, so a later look tells whether it
+/// still is.
+struct IdleSince {
+    conn: Weak<Conn>,
+    heads: u64,
+    reads: u64,
+}
+
+impl IdleSince {
+    /// The connection, if it has stayed idle since.
+    fn still(&self) -> Option<Arc<Conn>> {
+        self.conn.upgrade().filter(|c| {
+            c.heads.load(Ordering::Relaxed) == self.heads
+                && c.reads.load(Ordering::Relaxed) == self.reads
+        })
+    }
 }
 
 impl Shared {
-    /// A free slot, waiting for one while every slot is taken.
-    async fn slot(&self) -> Share<()> {
-        if let Ok(slot) = self.slots.try_acquire(&(), 1) {
-            return slot;
+    fn idle(&self) -> std::sync::MutexGuard<'_, VecDeque<IdleSince>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes that `conn` went idle at `heads` heads and `reads` reads. Stale entries are dropped once
+    /// the list reaches twice the slots, so it stays within that (and costs O(1) per entry).
+    fn went_idle(&self, conn: &Arc<Conn>, heads: u64, reads: u64) {
+        {
+            let mut idle = self.idle();
+            let bound = usize::try_from(self.limits.connections)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(2);
+            if idle.len() >= bound {
+                idle.retain(|e| e.still().is_some());
+            }
+            idle.push_back(IdleSince {
+                conn: Arc::downgrade(conn),
+                heads,
+                reads,
+            });
         }
-        self.full.fetch_add(1, Ordering::Relaxed);
+        if self.wanting.load(Ordering::Relaxed) {
+            self.went_idle.notify_one();
+        }
+    }
+
+    /// Asks the connection idle longest to close: whether there was one.
+    fn evict(&self) -> bool {
+        let found = {
+            let mut idle = self.idle();
+            std::iter::from_fn(|| idle.pop_front()).find_map(|e| e.still())
+        };
+        let Some(conn) = found else {
+            return false;
+        };
+        conn.evict.notify_one();
+        self.evicted.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// A slot for a connection accepted while every slot was taken: makes room by asking idle
+    /// connections to close, and waits for a slot or, with none idle, for one to go idle.
+    async fn room(&self) -> Share<()> {
         loop {
-            if let Ok(slot) = self.slots.acquire(&(), 1, SLOT_WAIT).await {
+            if let Ok(slot) = self.slots.try_acquire(&(), 1) {
+                self.wanting.store(false, Ordering::Relaxed);
+                return slot;
+            }
+            // Before looking, so a connection going idle from here on says so.
+            self.wanting.store(true, Ordering::Relaxed);
+            let got = if self.evict() {
+                self.slots.acquire(&(), 1, SLOT_WAIT).await.ok()
+            } else {
+                tokio::select! {
+                    slot = self.slots.acquire(&(), 1, SLOT_WAIT) => slot.ok(),
+                    () = self.went_idle.notified() => None,
+                }
+            };
+            if let Some(slot) = got {
+                self.wanting.store(false, Ordering::Relaxed);
                 return slot;
             }
         }
@@ -173,6 +315,9 @@ impl Connections {
             failed: s.failed.load(Ordering::Relaxed),
             header_timeouts: s.header_timeouts.load(Ordering::Relaxed),
             idle_closes: s.idle_closes.load(Ordering::Relaxed),
+            evicted: s.evicted.load(Ordering::Relaxed),
+            write_timeouts: s.write_timeouts.load(Ordering::Relaxed),
+            dropped: s.dropped.load(Ordering::Relaxed),
         }
     }
 }
@@ -196,9 +341,16 @@ impl Listener {
     /// `tcp` served within `limits`.
     ///
     /// # Errors
-    /// [`FairError::NoPermits`] for `limits.connections` of 0.
-    pub fn new(tcp: TcpListener, limits: Limits) -> Result<Self, FairError> {
-        let slots = Fair::new(limits.connections, limits.connections)?;
+    /// [`LimitsError`] for no connection slot, a head size below [`MIN_HEAD_BYTES`] or no header field.
+    pub fn new(tcp: TcpListener, limits: Limits) -> Result<Self, LimitsError> {
+        if limits.head_bytes < MIN_HEAD_BYTES {
+            return Err(LimitsError::HeadBytes(limits.head_bytes));
+        }
+        if limits.headers == 0 {
+            return Err(LimitsError::NoHeaders);
+        }
+        let slots = Fair::new(limits.connections, limits.connections)
+            .map_err(|_: FairError| LimitsError::NoSlots)?;
         Ok(Self {
             tcp,
             shared: Arc::new(Shared {
@@ -210,6 +362,12 @@ impl Listener {
                 failed: AtomicU64::new(0),
                 header_timeouts: AtomicU64::new(0),
                 idle_closes: AtomicU64::new(0),
+                evicted: AtomicU64::new(0),
+                write_timeouts: AtomicU64::new(0),
+                dropped: AtomicU64::new(0),
+                idle: Mutex::new(VecDeque::new()),
+                wanting: AtomicBool::new(false),
+                went_idle: Notify::new(),
             }),
         })
     }
@@ -230,38 +388,27 @@ impl Listener {
 
     /// Serves `router` on every connection (each request carries the peer as
     /// `ConnectInfo<SocketAddr>`) until `shutdown` completes, then lets the open connections finish
-    /// their request in flight and returns once the last one has closed.
+    /// their request in flight and returns once the last one has closed, or once the ones still open
+    /// past the shutdown grace were dropped.
     pub async fn serve(self, router: Router, shutdown: impl Future<Output = ()>) {
         let Self { tcp, shared } = self;
-        // `stop` asks every connection to close; each holds an `open` receiver until it has closed.
+        // `stop` asks every connection to close, `drop` makes the ones left close at once; each holds
+        // an `open` receiver until it has closed.
         let (stop, stopping) = watch::channel(false);
+        let (kill, killed) = watch::channel(false);
         let (closed, open) = watch::channel(());
         let mut shutdown = pin!(shutdown);
         loop {
-            let slot = tokio::select! {
-                biased;
-                () = &mut shutdown => break,
-                slot = shared.slot() => slot,
-            };
+            // A slot taken now, or after the connection is accepted (`room`): at the cap the loop
+            // holds one accepted connection unserved while it makes room for it.
+            let slot = shared.slots.try_acquire(&(), 1).ok();
             let accepted = tokio::select! {
                 biased;
                 () = &mut shutdown => break,
                 accepted = tcp.accept() => accepted,
             };
-            match accepted {
-                Ok((stream, peer)) => {
-                    shared.accepted.fetch_add(1, Ordering::Relaxed);
-                    let slot = Open::new(&shared, slot);
-                    tokio::spawn(connection(
-                        Arc::clone(&shared),
-                        stream,
-                        peer,
-                        router.clone(),
-                        slot,
-                        stopping.clone(),
-                        open.clone(),
-                    ));
-                }
+            let (stream, peer) = match accepted {
+                Ok(accepted) => accepted,
                 Err(e) => {
                     shared.failed.fetch_add(1, Ordering::Relaxed);
                     if !gave_up(&e) {
@@ -272,13 +419,56 @@ impl Listener {
                             () = tokio::time::sleep(ACCEPT_PAUSE) => {}
                         }
                     }
+                    continue;
                 }
-            }
+            };
+            let slot = if let Some(slot) = slot {
+                slot
+            } else {
+                shared.full.fetch_add(1, Ordering::Relaxed);
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => break,
+                    slot = shared.room() => slot,
+                }
+            };
+            shared.accepted.fetch_add(1, Ordering::Relaxed);
+            let slot = Open::new(&shared, slot);
+            tokio::spawn(connection(
+                Arc::clone(&shared),
+                stream,
+                peer,
+                router.clone(),
+                slot,
+                Signals {
+                    stopping: stopping.clone(),
+                    killed: killed.clone(),
+                },
+                open.clone(),
+            ));
         }
         stop.send_replace(true);
-        drop((tcp, open, stopping));
-        closed.closed().await;
+        drop((tcp, open, stopping, killed));
+        if tokio::time::timeout(shared.limits.grace, closed.closed())
+            .await
+            .is_err()
+        {
+            let left = shared.open.load(Ordering::Relaxed);
+            tracing::warn!(
+                connections = left,
+                "connections still open past the shutdown grace are dropped"
+            );
+            kill.send_replace(true);
+            closed.closed().await;
+        }
     }
+}
+
+/// What the accept loop tells every connection: close once the request in flight is answered
+/// (`stopping`), or close now (`killed`, past the shutdown grace).
+struct Signals {
+    stopping: watch::Receiver<bool>,
+    killed: watch::Receiver<bool>,
 }
 
 /// An accept error for a connection the client already gave up: nothing to wait for.
@@ -298,26 +488,39 @@ async fn connection(
     peer: SocketAddr,
     router: Router,
     slot: Open,
-    mut stopping: watch::Receiver<bool>,
+    signals: Signals,
     open: watch::Receiver<()>,
 ) {
+    let Signals {
+        mut stopping,
+        mut killed,
+    } = signals;
     let conn = Arc::new(Conn {
         reads: AtomicU64::new(0),
         heads: AtomicU64::new(0),
+        evict: Notify::new(),
         shared: Arc::clone(&shared),
     });
     let io = TokioIo::new(Counted {
         inner: stream,
         conn: Arc::clone(&conn),
+        stall: None,
+        stalled: false,
+        timed_out: false,
     });
     let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
         req.extensions_mut().insert(ConnectInfo(peer));
         router.clone().oneshot(req)
     });
+    let limits = shared.limits;
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
-        .timer(Clock(conn))
-        .header_read_timeout(shared.limits.header_read);
+        .timer(Clock(Arc::clone(&conn)))
+        .header_read_timeout(limits.header_read)
+        .max_buf_size(usize::try_from(limits.head_bytes).unwrap_or(usize::MAX));
+    if limits.headers != HEADERS {
+        builder.max_headers(usize::try_from(limits.headers).unwrap_or(usize::MAX));
+    }
     let mut served = pin!(builder.serve_connection(io, service));
     let mut closing = false;
     loop {
@@ -333,9 +536,19 @@ async fn connection(
                 closing = true;
                 served.as_mut().graceful_shutdown();
             }
+            () = conn.evict.notified(), if !closing => {
+                closing = true;
+                served.as_mut().graceful_shutdown();
+            }
+            // A dropped sender (an aborted `serve`) is no order to drop: the branch is disabled.
+            Ok(now) = killed.wait_for(|kill| *kill) => {
+                drop(now);
+                shared.dropped.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
         }
     }
-    drop((slot, open));
+    drop((served, slot, open));
 }
 
 /// What a connection's socket and its clock share.
@@ -344,13 +557,65 @@ struct Conn {
     reads: AtomicU64,
     /// Heads the clock was armed for.
     heads: AtomicU64,
+    /// Asks the connection to close (it was idle longest when every slot was taken).
+    evict: Notify,
     shared: Arc<Shared>,
 }
 
-/// The socket, counting the reads that return bytes.
+/// The socket, counting the reads that return bytes and timing the writes that cannot progress.
 struct Counted {
     inner: TcpStream,
     conn: Arc<Conn>,
+    /// The write deadline, made at the first write that could not progress and reused after.
+    stall: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Whether `stall` runs: a write has made no progress since it was set.
+    stalled: bool,
+    /// Whether the write timeout passed: every write fails from then on, counted once.
+    timed_out: bool,
+}
+
+impl Counted {
+    /// `polled`, a write that ends once the client takes bytes: ready as it is; pending, the write
+    /// timeout runs from the first pending poll since the last progress, and once it passes the
+    /// write fails as `TimedOut` (hyper then closes the connection).
+    fn progress<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        polled: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        if self.timed_out {
+            return Poll::Ready(Err(write_timed_out()));
+        }
+        if polled.is_ready() {
+            self.stalled = false;
+            return polled;
+        }
+        let deadline = tokio::time::Instant::now() + self.conn.shared.limits.write;
+        let stall = self
+            .stall
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
+        if !self.stalled {
+            self.stalled = true;
+            stall.as_mut().reset(deadline);
+        }
+        if stall.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        self.timed_out = true;
+        self.conn
+            .shared
+            .write_timeouts
+            .fetch_add(1, Ordering::Relaxed);
+        Poll::Ready(Err(write_timed_out()))
+    }
+}
+
+/// The error of a write the client did not take within the write timeout.
+fn write_timed_out() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "the client took no bytes within the write timeout",
+    )
 }
 
 impl AsyncRead for Counted {
@@ -375,7 +640,9 @@ impl AsyncWrite for Counted {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.progress(cx, polled)
     }
 
     fn poll_write_vectored(
@@ -383,7 +650,9 @@ impl AsyncWrite for Counted {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        this.progress(cx, polled)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -391,11 +660,15 @@ impl AsyncWrite for Counted {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.inner).poll_flush(cx);
+        this.progress(cx, polled)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.inner).poll_shutdown(cx);
+        this.progress(cx, polled)
     }
 }
 
@@ -445,11 +718,15 @@ impl HeadWait {
 
     fn arm(&mut self) {
         let limits = self.conn.shared.limits;
-        let first = self.conn.heads.fetch_add(1, Ordering::Relaxed) == 0;
-        let (idle_since, wait) = if first {
+        let before = self.conn.heads.fetch_add(1, Ordering::Relaxed);
+        let (idle_since, wait) = if before == 0 {
             (None, limits.header_read)
         } else {
-            (Some(self.conn.reads.load(Ordering::Relaxed)), limits.idle)
+            let reads = self.conn.reads.load(Ordering::Relaxed);
+            self.conn
+                .shared
+                .went_idle(&self.conn, before.wrapping_add(1), reads);
+            (Some(reads), limits.idle)
         };
         self.idle_since = idle_since;
         self.fired = false;
@@ -524,6 +801,7 @@ mod tests {
             header_read,
             idle,
             connections: 2,
+            ..Limits::api()
         }
     }
 
@@ -533,6 +811,7 @@ mod tests {
         Ok(Arc::new(Conn {
             reads: AtomicU64::new(0),
             heads: AtomicU64::new(0),
+            evict: Notify::new(),
             shared: Arc::clone(&listener.shared),
         }))
     }
@@ -562,11 +841,19 @@ mod tests {
                 header_read: Duration::from_secs(10),
                 idle: Duration::from_secs(75),
                 connections: 4096,
+                write: Duration::from_secs(30),
+                head_bytes: 65536,
+                headers: 100,
+                grace: Duration::from_secs(15),
             }
         );
-        assert_eq!(Limits::operator().connections, 16);
-        assert_eq!(Limits::operator().header_read, Limits::api().header_read);
-        assert_eq!(Limits::operator().idle, Limits::api().idle);
+        assert_eq!(
+            Limits::operator(),
+            Limits {
+                connections: 16,
+                ..Limits::api()
+            }
+        );
     }
 
     #[tokio::test]
@@ -651,16 +938,149 @@ mod tests {
     impl Sleep for Foreign {}
 
     #[tokio::test]
-    async fn a_listener_needs_a_slot() -> io::Result<()> {
+    async fn a_listener_needs_a_slot_a_head_buffer_and_a_header() -> io::Result<()> {
+        for (limits, want) in [
+            (
+                Limits {
+                    connections: 0,
+                    ..Limits::api()
+                },
+                LimitsError::NoSlots,
+            ),
+            (
+                Limits {
+                    head_bytes: MIN_HEAD_BYTES - 1,
+                    ..Limits::api()
+                },
+                LimitsError::HeadBytes(MIN_HEAD_BYTES - 1),
+            ),
+            (
+                Limits {
+                    headers: 0,
+                    ..Limits::api()
+                },
+                LimitsError::NoHeaders,
+            ),
+        ] {
+            let tcp = TcpListener::bind("127.0.0.1:0").await?;
+            let refused = Listener::new(tcp, limits).map(|_| ());
+            assert_eq!(refused, Err(want));
+            assert!(want.to_string().contains("least"), "{want}");
+        }
         let tcp = TcpListener::bind("127.0.0.1:0").await?;
-        let refused = Listener::new(
+        let least = Limits {
+            connections: 1,
+            head_bytes: MIN_HEAD_BYTES,
+            headers: 1,
+            ..Limits::api()
+        };
+        assert!(Listener::new(tcp, least).is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_idle_longest_is_evicted_and_stale_entries_are_skipped() -> io::Result<()> {
+        let tcp = TcpListener::bind("127.0.0.1:0").await?;
+        let listener = Listener::new(tcp, limits(Duration::from_secs(5), Duration::from_secs(50)))
+            .map_err(io::Error::other)?;
+        let shared = &listener.shared;
+        let make = || {
+            Arc::new(Conn {
+                reads: AtomicU64::new(0),
+                heads: AtomicU64::new(0),
+                evict: Notify::new(),
+                shared: Arc::clone(shared),
+            })
+        };
+        assert!(!shared.evict(), "nothing idle");
+        let (older, newer, gone) = (make(), make(), make());
+        // Each one's first head is no idle wait; the second is.
+        for c in [&gone, &older, &newer] {
+            drop(HeadWait::new(c));
+            drop(HeadWait::new(c));
+        }
+        drop(gone);
+        // `older` read a byte since: no longer idle, skipped like the closed one.
+        older.reads.fetch_add(1, Ordering::Relaxed);
+        assert!(shared.evict());
+        assert!(
+            !pending(pin!(newer.evict.notified())),
+            "the one still idle was asked to close"
+        );
+        assert!(pending(pin!(older.evict.notified())));
+        assert_eq!(Connections(Arc::clone(shared)).stats().evicted, 1);
+        assert!(!shared.evict(), "every entry was used or stale");
+        // The list stays within twice the slots: stale entries go when it reaches that.
+        for _ in 0..10 {
+            drop(HeadWait::new(&newer));
+        }
+        assert!(shared.idle().len() <= 4, "{}", shared.idle().len());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_write_that_cannot_progress_times_out_once_counted() -> io::Result<()> {
+        let tcp = TcpListener::bind("127.0.0.1:0").await?;
+        let listener = Listener::new(
             tcp,
             Limits {
-                connections: 0,
-                ..Limits::api()
+                write: Duration::from_millis(1),
+                ..limits(Duration::from_secs(5), Duration::from_secs(50))
             },
+        )
+        .map_err(io::Error::other)?;
+        let shared = Arc::clone(&listener.shared);
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { listener.tcp.accept().await });
+        let egress = zn_egress::Egress::new().map_err(io::Error::other)?;
+        let op = zn_egress::Destination::Operator(
+            zn_egress::Operator::new(&format!("http://{addr}")).map_err(io::Error::other)?,
         );
-        assert!(matches!(refused, Err(FairError::NoPermits)), "{refused:?}");
+        let client = egress
+            .connect_checked(&op, "127.0.0.1", addr.port(), Duration::from_secs(5))
+            .await
+            .map_err(io::Error::other)?
+            .into_stream();
+        let (stream, _) = server.await.map_err(io::Error::other)??;
+        let mut counted = Counted {
+            inner: stream,
+            conn: Arc::new(Conn {
+                reads: AtomicU64::new(0),
+                heads: AtomicU64::new(0),
+                evict: Notify::new(),
+                shared: Arc::clone(&shared),
+            }),
+            stall: None,
+            stalled: false,
+            timed_out: false,
+        };
+        // A ready poll is progress: nothing runs.
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(counted.progress(&mut cx, Poll::Ready(Ok(1))).is_ready());
+        assert!(!counted.stalled);
+        // The client reads nothing: writes fill the socket buffers, then stay pending until the
+        // deadline fails them.
+        let chunk = vec![0_u8; 64 * 1024];
+        let failed = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Err(e) = tokio::io::AsyncWriteExt::write(&mut counted, &chunk).await {
+                    return e;
+                }
+            }
+        })
+        .await?;
+        assert_eq!(failed.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(Connections(Arc::clone(&shared)).stats().write_timeouts, 1);
+        // Once timed out, every write fails at once, counted once.
+        let again = counted.progress(&mut cx, Poll::Ready(Ok(1)));
+        assert!(matches!(again, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(Connections(Arc::clone(&shared)).stats().write_timeouts, 1);
+        // Progress after a stall stops the clock.
+        counted.timed_out = false;
+        assert!(counted.stalled);
+        assert!(counted.progress(&mut cx, Poll::Ready(Ok(1))).is_ready());
+        assert!(!counted.stalled);
+        drop(client);
         Ok(())
     }
 

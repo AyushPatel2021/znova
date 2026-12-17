@@ -33,7 +33,8 @@
 //! - [`Undercounted`]: answers written longer than zn-sql counted them
 //!   (`crate::records::undercounted`; never expected).
 //! - [`Sockets`]: each listener's connections (`crate::listener::Connections::stats`: open, slots,
-//!   accepted, waits at the cap, accept errors, header timeouts, idle closes). Its slots are the
+//!   accepted, waits at the cap, accept errors, header timeouts, idle closes, evictions, write
+//!   timeouts, connections dropped past the shutdown grace). Its slots are the
 //!   `Fair::new` of `crates/zn-server/src/listener.rs`, reported through these families, not as a
 //!   pool. Pushed by `listen`, which binds both listeners.
 //! - [`InFlightShares`]: the request slots per tenant (`crate::inflight::InFlight::stats`; the
@@ -993,9 +994,12 @@ const CONNECTION_SLOTS: Family = Family {
 };
 const CONNECTION_EVENTS: Family = Family {
     name: "zn_http_connections_total",
-    help: "Connection events by kind (accepted; full: every slot was taken, so accepting waited; \
-           failed: an accept error; header_timeout: closed, a request head took longer than \
-           ZN_HEADER_READ_TIMEOUT_MS; idle: a kept-alive connection closed after ZN_IDLE_TIMEOUT_MS).",
+    help: "Connection events by kind (accepted; full: accepted while every slot was taken, so \
+           it waited for room; failed: an accept error; header_timeout: closed, a request head took \
+           longer than ZN_HEADER_READ_TIMEOUT_MS; idle: a kept-alive connection closed after \
+           ZN_IDLE_TIMEOUT_MS; evicted: an idle connection asked to close to make room at the cap; \
+           write_timeout: closed, the client took no bytes within ZN_WRITE_TIMEOUT_MS; dropped: \
+           still open past ZN_SHUTDOWN_GRACE_MS).",
 };
 
 /// One listener's connections (`crate::listener::Connections::stats`); `listener` is `api` or
@@ -1019,6 +1023,9 @@ impl Source for Sockets {
             ("failed", s.failed),
             ("header_timeout", s.header_timeouts),
             ("idle", s.idle_closes),
+            ("evicted", s.evicted),
+            ("write_timeout", s.write_timeouts),
+            ("dropped", s.dropped),
         ] {
             out.counter(
                 CONNECTION_EVENTS,
