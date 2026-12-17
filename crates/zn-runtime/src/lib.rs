@@ -51,7 +51,8 @@ pub use batch::{
 };
 pub use call::{
     Call, ColumnSpec, Expect, IdRef, Labels, Limits, MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY,
-    Output, Violation, WriteOp, WriteSet, is_address, violations_from_json, write_set_from_json,
+    Output, Violation, WriteOp, WriteSet, is_address, is_format, violations_from_json,
+    write_set_from_json,
 };
 pub use engine::{Bytecode, LogicEngine, LogicInstance, Source};
 pub use error::{
