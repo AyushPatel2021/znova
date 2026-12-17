@@ -12,7 +12,7 @@ use std::error::Error;
 
 use zn_engine::manifest::Manifest;
 use zn_engine::physical::Catalog;
-use zn_schema::{Phase, Plan, PlanInput, Retired};
+use zn_schema::{PathIndex, Phase, Plan, PlanInput, Retired};
 use zn_sql::admin::Admin;
 use zn_sql::ddl::{AppRole, DdlOp, set_lock_timeout};
 use zn_sql::query::{Col, Cond, Insert, Select, TableRef, TenantId, Value};
@@ -99,19 +99,29 @@ fn planned_ddl_runs_on_postgres() -> Result {
                  ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM {role}"
             ))
             .await?;
-        let plan =
-            |installed: &[Manifest], catalog: &Catalog, target: &[Manifest], retired: &Retired| {
-                zn_schema::plan(&PlanInput {
-                    installed,
-                    catalog,
-                    target,
-                    retired,
-                    app_role: &role,
-                })
-                .map_err(|e| e.to_string())
-            };
+        let plan = |installed: &[Manifest],
+                    catalog: &Catalog,
+                    target: &[Manifest],
+                    retired: &Retired,
+                    held: BTreeSet<PathIndex>| {
+            zn_schema::plan(&PlanInput {
+                installed,
+                catalog,
+                target,
+                retired,
+                app_role: &role,
+                path_indexes: Some(&held),
+            })
+            .map_err(|e| e.to_string())
+        };
         let installed = fixture("every_kind");
-        let install = plan(&[], &Catalog::default(), &installed, &Retired::default())?;
+        let install = plan(
+            &[],
+            &Catalog::default(),
+            &installed,
+            &Retired::default(),
+            BTreeSet::new(),
+        )?;
         apply(&owner, &install, Phase::Expand).await?;
         apply(&owner, &install, Phase::Contract).await?;
         let catalog = common::catalog_after(&install, &Catalog::default());
@@ -120,6 +130,7 @@ fn planned_ddl_runs_on_postgres() -> Result {
             &catalog,
             &fixture("upgrade"),
             &upgrade_retired(),
+            common::paths_after(&install, &BTreeSet::new()),
         )?;
         // Expand runs while the old release still serves; contract only after it stopped.
         apply(&owner, &upgrade, Phase::Expand).await?;

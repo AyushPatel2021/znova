@@ -694,6 +694,7 @@ fn by_state(state: &str, column: &str) -> Result<DdlOp, FunctionError> {
             table: id(f, JOB_TABLE)?,
             columns: ids(f, &[TENANT_COLUMN, column])?,
             unique: false,
+            desc_nulls_last: Vec::new(),
         },
         filter: IndexFilter::Equals {
             column: id(f, "state")?,
@@ -722,6 +723,7 @@ pub fn framework_migrations(
             table: id(f, SCHEDULE_TABLE)?,
             columns: ids(f, &["next_at"])?,
             unique: false,
+            desc_nulls_last: Vec::new(),
         }),
     ];
     ops.extend(functions(app_role, across_role)?);

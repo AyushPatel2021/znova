@@ -15,6 +15,7 @@ mod field;
 mod inventory;
 mod names;
 mod objects;
+mod path_index;
 mod plan;
 mod planner;
 mod record;
@@ -23,7 +24,8 @@ mod retire;
 pub use record::installed_after;
 
 pub use plan::{
-    CatalogChange, LOCK_TIMEOUT_MS, Phase, Plan, PlanError, PlanInput, Retired, Risk, Stage, Step,
+    CatalogChange, DESC_MARK, LOCK_TIMEOUT_MS, PathColumn, PathIndex, Phase, Plan, PlanError,
+    PlanInput, Retired, Risk, Stage, Step,
 };
 
 /// Plans the DDL that takes the database from `input.installed` to `input.target`.

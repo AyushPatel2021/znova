@@ -387,6 +387,7 @@ pub fn table(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
         table: id(TABLE)?,
         columns: vec![id(TENANT_COLUMN)?, id("expires_at")?],
         unique: false,
+        desc_nulls_last: Vec::new(),
     };
     Ok(vec![DdlOp::CreateTable(table), DdlOp::CreateIndex(expiry)])
 }

@@ -7,10 +7,12 @@
 //! next plan resolve names through it. Contract steps are planned again from the previous release and
 //! this one's target and retired ids, so no DDL is ever stored.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use zn_engine::manifest::Manifest;
 use zn_engine::physical::{Catalog, FieldKey, ModelKey};
-use zn_schema::{CatalogChange, Retired};
+use zn_schema::{CatalogChange, PathColumn, PathIndex, Retired};
 use zn_sql::Ident;
 
 use crate::error::InstallError;
@@ -24,6 +26,11 @@ pub struct State {
     pub retired_fields: Vec<FieldId>,
     pub tables: Vec<TableName>,
     pub columns: Vec<ColumnName>,
+    /// The indexes for declared paths the database holds (docs/decisions.md section 5 "Indexes for
+    /// declared paths"). `None` in a state recorded before they existed: that release plans again
+    /// without them, so its contract still hashes to the plan it recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_indexes: Option<Vec<PathIndexName>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -54,6 +61,47 @@ pub struct ColumnName {
     #[serde(flatten)]
     pub field: FieldId,
     pub column: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PathIndexName {
+    #[serde(flatten)]
+    pub model: ModelId,
+    /// After `tenant_id`, in order (`zn_schema::PathIndex`).
+    pub columns: Vec<PathColumnName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathColumnName {
+    pub column: String,
+    /// The column is kept `DESC NULLS LAST` (a descending term of a default order).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub desc: bool,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes skip predicates by reference"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl From<&PathIndex> for PathIndexName {
+    fn from(p: &PathIndex) -> Self {
+        Self {
+            model: (&p.model).into(),
+            columns: p
+                .columns
+                .iter()
+                .map(|c| PathColumnName {
+                    column: c.column.as_str().to_owned(),
+                    desc: c.desc,
+                })
+                .collect(),
+        }
+    }
 }
 
 impl From<&ModelKey> for ModelId {
@@ -116,6 +164,42 @@ impl State {
         Ok(catalog)
     }
 
+    /// The indexes for declared paths the database holds; empty in a state recorded before they
+    /// existed (see [`State::path_indexes`]).
+    ///
+    /// # Errors
+    /// `ZN-M079` when a recorded column is not a valid identifier, or an index has none.
+    pub fn held_path_indexes(&self) -> Result<BTreeSet<PathIndex>, InstallError> {
+        self.path_indexes
+            .iter()
+            .flatten()
+            .map(|p| {
+                if p.columns.is_empty() {
+                    return Err(InstallError::Record(format!(
+                        "a path index of {}:{} without columns",
+                        p.model.module, p.model.model
+                    )));
+                }
+                let columns = p
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        Ident::new(&c.column)
+                            .map(|column| PathColumn {
+                                column,
+                                desc: c.desc,
+                            })
+                            .map_err(|e| InstallError::Record(format!("{:?}: {e}", c.column)))
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok(PathIndex {
+                    model: (&p.model).into(),
+                    columns,
+                })
+            })
+            .collect()
+    }
+
     #[must_use]
     pub fn retired(&self) -> Retired {
         Retired {
@@ -125,8 +209,8 @@ impl State {
     }
 
     /// The state after a plan with `changes` went from this state to `target`: new tables and columns
-    /// are recorded (renames and retirements keep every physical name), `installed` becomes
-    /// `installed_after`.
+    /// are recorded (renames and retirements keep every physical name), path indexes added and
+    /// dropped (always recorded, also when there are none), `installed` becomes `installed_after`.
     #[must_use]
     pub fn next(&self, target: &[Manifest], retired: &Retired, changes: &[CatalogChange]) -> Self {
         let mut next = Self {
@@ -136,6 +220,7 @@ impl State {
             retired_fields: retired.fields.iter().map(Into::into).collect(),
             tables: self.tables.clone(),
             columns: self.columns.clone(),
+            path_indexes: Some(self.path_indexes.clone().unwrap_or_default()),
         };
         for change in changes {
             match change {
@@ -147,11 +232,24 @@ impl State {
                     field: field.into(),
                     column: column.as_str().to_owned(),
                 }),
+                CatalogChange::AddPathIndex(index) => {
+                    next.path_indexes.get_or_insert_default().push(index.into());
+                }
+                CatalogChange::DropPathIndex(index) => {
+                    let gone = PathIndexName::from(index);
+                    if let Some(held) = &mut next.path_indexes {
+                        held.retain(|p| *p != gone);
+                    }
+                }
                 CatalogChange::RenameModel { .. }
                 | CatalogChange::RenameField { .. }
                 | CatalogChange::RetireModel { .. }
                 | CatalogChange::RetireField { .. } => {}
             }
+        }
+        if let Some(held) = &mut next.path_indexes {
+            held.sort();
+            held.dedup();
         }
         next.tables.sort();
         next.tables.dedup();
@@ -241,5 +339,117 @@ mod tests {
             ..State::default()
         };
         assert_eq!(bad.catalog().err().map(|e| e.code()), Some("ZN-M079"));
+    }
+
+    // ── Indexes for declared paths (SQL-5) ──
+
+    fn path_index(column: &str) -> PathIndex {
+        PathIndex::filter(
+            ModelKey {
+                module: "demo".into(),
+                stable_id: 1,
+            },
+            ident(column),
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn path_indexes_are_recorded_added_and_dropped() {
+        let old = State::default();
+        assert_eq!(old.path_indexes, None, "a state from before them");
+        assert_eq!(old.held_path_indexes().ok(), Some(BTreeSet::new()));
+        let json = old.to_json().map_err(|e| e.to_string());
+        assert_eq!(
+            json.as_ref().map(|j| j.get("path_indexes").is_none()),
+            Ok(true),
+            "not written while unknown, so the state reads as it did"
+        );
+        let none = old.next(&[], &Retired::default(), &[]);
+        assert_eq!(
+            none.path_indexes,
+            Some(vec![]),
+            "recorded from now on, even empty"
+        );
+        let add = [
+            CatalogChange::AddPathIndex(path_index("state")),
+            CatalogChange::AddPathIndex(path_index("rank")),
+            CatalogChange::AddPathIndex(path_index("state")),
+        ];
+        let added = none.next(&[], &Retired::default(), &add);
+        let held = added.held_path_indexes().map_err(|e| e.to_string());
+        assert_eq!(
+            held,
+            Ok([path_index("rank"), path_index("state")]
+                .into_iter()
+                .collect())
+        );
+        let drop = [CatalogChange::DropPathIndex(path_index("state"))];
+        let dropped = added.next(&[], &Retired::default(), &drop);
+        assert_eq!(
+            dropped.held_path_indexes().ok(),
+            Some([path_index("rank")].into_iter().collect())
+        );
+        let json = dropped.to_json().map_err(|e| e.to_string());
+        let back = json.and_then(|j| State::from_json(j).map_err(|e| e.to_string()));
+        assert_eq!(back, Ok(dropped));
+        let held = |columns: Vec<PathColumnName>| State {
+            path_indexes: Some(vec![PathIndexName {
+                model: ModelId {
+                    module: "demo".into(),
+                    model: 1,
+                },
+                columns,
+            }]),
+            ..State::default()
+        };
+        let bad = held(vec![PathColumnName {
+            column: "Bad Name".into(),
+            desc: false,
+        }]);
+        assert_eq!(
+            bad.held_path_indexes().err().map(|e| e.code()),
+            Some("ZN-M079")
+        );
+        assert_eq!(
+            held(vec![]).held_path_indexes().err().map(|e| e.code()),
+            Some("ZN-M079")
+        );
+    }
+
+    #[test]
+    fn an_order_index_keeps_its_columns_and_directions() {
+        let order = PathIndex {
+            model: ModelKey {
+                module: "demo".into(),
+                stable_id: 1,
+            },
+            columns: [("ordered_at", true), ("number", false), ("id", false)]
+                .into_iter()
+                .map(|(c, desc)| PathColumn {
+                    column: ident(c),
+                    desc,
+                })
+                .collect(),
+        };
+        let state = State::default().next(
+            &[],
+            &Retired::default(),
+            &[CatalogChange::AddPathIndex(order.clone())],
+        );
+        let json = state.to_json().map_err(|e| e.to_string());
+        assert_eq!(
+            json.as_ref().map(|j| j["path_indexes"].clone()),
+            Ok(
+                serde_json::json!([{"module": "demo", "model": 1, "columns": [
+                    {"column": "ordered_at", "desc": true}, {"column": "number"}, {"column": "id"}
+                ]}])
+            )
+        );
+        let back = json.and_then(|j| State::from_json(j).map_err(|e| e.to_string()));
+        assert_eq!(
+            back.and_then(|s| s.held_path_indexes().map_err(|e| e.to_string())),
+            Ok([order].into_iter().collect())
+        );
     }
 }

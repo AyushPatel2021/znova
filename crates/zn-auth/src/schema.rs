@@ -171,6 +171,7 @@ fn credential(n: &Names, app_role: &AppRole) -> Result<FrameworkMigration, Ident
         table: t.clone(),
         columns: vec![n.tenant.clone(), n.user.clone()],
         unique: true,
+        desc_nulls_last: Vec::new(),
     };
     Ok(FrameworkMigration {
         id: "auth-0001-credential",
@@ -195,6 +196,7 @@ fn with_user_reference(
             table: t.clone(),
             columns: columns.clone(),
             unique: false,
+            desc_nulls_last: Vec::new(),
         }));
     }
     ops.push(DdlOp::AddForeignKey(ForeignKey {

@@ -6,7 +6,7 @@ use std::fmt;
 
 use zn_engine::check::{Finding, Severity};
 use zn_engine::manifest::Manifest;
-use zn_engine::physical::{Catalog, FieldKey, ModelKey};
+use zn_engine::physical::{Catalog, FieldKey, ModelKey, ObjectKind, object_name};
 use zn_sql::Ident;
 use zn_sql::ddl::{self, AppRole, DdlOp};
 
@@ -27,6 +27,104 @@ pub struct PlanInput<'a> {
     /// The application role (no superuser, no `BYPASSRLS`) granted DML on every table the plan
     /// creates, and use of its id sequence.
     pub app_role: &'a AppRole,
+    /// The indexes for declared paths the database holds ([`PathIndex`]; empty for a fresh
+    /// database). `None` plans none of them, as the planner did before they existed: only to plan a
+    /// release recorded then again, so its contract still hashes to the plan it recorded.
+    pub path_indexes: Option<&'a BTreeSet<PathIndex>>,
+}
+
+/// What follows a descending column in a [`PathIndex`] name. It starts with a digit, which no
+/// field name may (`ZN-E120`), so no column can be read as it.
+pub const DESC_MARK: &str = "0desc";
+
+/// The planner's index for a declared path or a default order no other index covers
+/// (`zn_engine::paths`, docs/decisions.md section 5 "Indexes for declared paths"), named
+/// `physical::ObjectKind::PathIndex`: `(tenant_id, columns...)`, a filter's `(column, id)` or an
+/// order's terms then `id`. Keyed by its columns, which keep their names across renames, each with
+/// its direction (`desc`: `DESC NULLS LAST`, as the compiler orders a descending term).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PathIndex {
+    pub model: ModelKey,
+    pub columns: Vec<PathColumn>,
+}
+
+/// One column of a [`PathIndex`] and whether it is descending.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PathColumn {
+    pub column: Ident,
+    pub desc: bool,
+}
+
+impl PathIndex {
+    /// The index of a filter on `column`: `(column, id)`, or `(id)` for `id` itself.
+    ///
+    /// # Errors
+    /// Never in practice: `id` is a valid identifier.
+    pub fn filter(model: ModelKey, column: Ident) -> Result<Self, zn_sql::IdentError> {
+        let id = Ident::new("id")?;
+        let mut columns = Vec::with_capacity(2);
+        let is_id = column == id;
+        columns.push(PathColumn {
+            column,
+            desc: false,
+        });
+        if !is_id {
+            columns.push(PathColumn {
+                column: id,
+                desc: false,
+            });
+        }
+        Ok(Self { model, columns })
+    }
+
+    /// `<table>__<columns>__px`: the columns joined by `__`, a descending one followed by
+    /// [`DESC_MARK`], a trailing ascending `id` left out (`demo_item__state__px`,
+    /// `demo_item__ordered_at__0desc__number__px`). A column name is a field's or a system
+    /// column's: it starts with a letter and never holds `__`, so every part between two `__` is a
+    /// column or the mark, which starts with a digit, and two different keys never share a name
+    /// (one too long is cut and hashed whole, `physical::object_name`). A name another relation
+    /// holds is refused (`ZN-M007`).
+    ///
+    /// # Errors
+    /// The name is not a valid identifier.
+    pub fn name(&self, table: &Ident) -> Result<Ident, zn_sql::IdentError> {
+        let shown = match self.columns.split_last() {
+            Some((last, rest))
+                if last.column.as_str() == "id" && !last.desc && !rest.is_empty() =>
+            {
+                rest
+            }
+            _ => self.columns.as_slice(),
+        };
+        let subject: Vec<String> = shown
+            .iter()
+            .map(|c| {
+                if c.desc {
+                    format!("{}__{DESC_MARK}", c.column.as_str())
+                } else {
+                    c.column.as_str().to_owned()
+                }
+            })
+            .collect();
+        object_name(table, &subject.join("__"), ObjectKind::PathIndex)
+    }
+
+    /// The columns as a reader sees them: `ordered_at desc, number, id`.
+    #[must_use]
+    pub fn shown(&self) -> String {
+        let terms: Vec<String> = self
+            .columns
+            .iter()
+            .map(|c| {
+                if c.desc {
+                    format!("{} desc", c.column.as_str())
+                } else {
+                    c.column.as_str().to_owned()
+                }
+            })
+            .collect();
+        terms.join(", ")
+    }
 }
 
 /// Stable ids explicitly retired, so their disappearance is intended rather than an unrecorded rename.
@@ -58,6 +156,10 @@ pub enum Phase {
 pub enum Stage {
     /// A table with its primary key, identity sequence and forced row-level security, in one op.
     CreateTable,
+    /// The planner's own index for a declared path on a column whose field lost its bound (a string
+    /// max raised above 600 or removed): dropped before any check is relaxed, or a long value would
+    /// make an insert fail while the old release still serves.
+    DropUnboundIndex,
     AddColumn,
     AlterColumn,
     Comment,
@@ -138,6 +240,10 @@ pub enum CatalogChange {
     RetireField {
         field: FieldKey,
     },
+    /// An index for a declared path was planned.
+    AddPathIndex(PathIndex),
+    /// An index for a declared path is no longer needed; it is dropped in the contract phase.
+    DropPathIndex(PathIndex),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
