@@ -529,9 +529,12 @@ interface CreatedHandle {
   readonly tmp: string;
 }
 
-/** A created record's handle and the run (its recorder) that created it. */
+/**
+ * A created record's handle and the run that created it (its recorder's `run` token, never the recorder:
+ * a handle module code keeps must not keep a past run's write set alive).
+ */
 interface CreatedEntry {
-  readonly rec: Recorder;
+  readonly run: object;
   readonly handle: CreatedHandle;
 }
 
@@ -548,6 +551,8 @@ const createdOf = new WeakMapOf<object, CreatedEntry>();
 class Recorder {
   readonly ops: WriteOp[] = [];
   readonly messages: string[] = [];
+  /** This run, as `createdOf` names it. */
+  readonly run: object = freeze({ __proto__: null });
   private labels = 0;
   /** Index of the update op of each batch record, by id. */
   private readonly updates = new MapOf<string, number>();
@@ -593,7 +598,7 @@ class Recorder {
     const tmp = `new${StringOf(this.labels)}`;
     push(this.ops, { op: "create", model, tmp, values });
     const handle: CreatedHandle = freeze({ model, tmp });
-    weakSet(createdOf, handle, { rec: this, handle });
+    weakSet(createdOf, handle, { run: this.run, handle });
     return handle;
   }
 
@@ -618,7 +623,7 @@ class Recorder {
     else if (typeof record === "object" && record !== null) {
       const entry = createdEntry(record);
       if (entry !== undefined) {
-        if (entry.rec !== this) return bad(`the created record ${entry.handle.tmp} is not part of this run`);
+        if (entry.run !== this.run) return bad(`the created record ${entry.handle.tmp} is not part of this run`);
         target = { tmp: entry.handle.tmp };
       } else if ("id" in record && typeof (record as { id: unknown }).id === "bigint") target = encode((record as { id: bigint }).id, undefined, "record", this);
     }
@@ -864,7 +869,7 @@ function childList(parent: DraftBase, name: string, col: Col, rows: readonly unk
       put(given, inverse, encode(recordId(parent), undefined, inverse, rec));
       const created = rec.create(target, given);
       const row = freeze({ ...(input as object) });
-      weakSet(createdOf, row, { rec, handle: created });
+      weakSet(createdOf, row, { run: rec.run, handle: created });
       push(changes.added, row);
       return created;
     },
@@ -1055,7 +1060,7 @@ function createdEntry(v: unknown): CreatedEntry | undefined {
 function createdHandle(v: unknown, rec: Recorder): CreatedHandle | undefined {
   const entry = createdEntry(v);
   if (entry === undefined) return undefined;
-  if (entry.rec !== rec) throw fail(CODE_WRITE, `the created record ${entry.handle.tmp} is not part of this run`);
+  if (entry.run !== rec.run) throw fail(CODE_WRITE, `the created record ${entry.handle.tmp} is not part of this run`);
   return entry.handle;
 }
 
