@@ -47,3 +47,6 @@ pub use render::{TENANT_POLICY_EXPR, TENANT_SETTING};
 pub use db::{
     Answer, Answers, End, Fixed, Item, MAX_WAVE_ITEMS, Outcome, Wave, WaveError, WaveStats,
 };
+
+// Appended: reads under one byte budget (RT-5).
+pub use db::ReadBudget;

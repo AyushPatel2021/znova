@@ -389,10 +389,18 @@ Order of work:
       suffix at authoring, for fields and action arguments, as `zn check` does; a zn-engine test keeps the
       lists and the length equal.
 19. **P1 of the code review of 2026-12-17** (System reviews below; every item checked in the code by the lead).
-    - Logic input reads unbounded (RT-5): `zn-logic` `load.rs` reads a write set's records and their relations
-      with no limit (`Tx::select` collects all) and the input byte limit is checked only in the engine, after the
-      batch is built. Fix: a byte budget while reading (the input limit, a code the install halves on like
-      `ZN-L602`), ids bound as one array.
+    - Logic input reads unbounded (RT-5; branch `fix/logic-input-budget`, pull request #53; decisions 2.1
+      "Input budget"): every logic load (`zn_logic::Loader`) now reads under one `zn_sql::ReadBudget` of the
+      runtime's input limit, each row counted as it decodes at the bytes it adds to the batch and the read
+      stopped at the row past it (`Tx::select_within`), the rows charged to the answer memory; over is
+      `ZN-L612 logic.input_budget` (the engine's own check too), `503 ZN-H423` on a request, and a recompute
+      page halves on it like `ZN-L602`, a page of one row holding its tenant at once (`ZN-M130`). After the
+      review of #53: a page whose answer memory refuses the load (`ZN-S335`) halves the same way; shipped
+      records over the limit hold their tenant (`ZN-M089`); the limit is the operator setting
+      `ZN_LOGIC_INPUT_BYTES` (32 MiB, 64 KiB to 64 MiB, `ZN-L613`); a caller's scope rides in the relation's
+      own statement, so hidden rows are never read and the second statement that filtered them is gone.
+      Tests: `zn-sql/tests/bounded.rs`, `zn-install/tests/input.rs`, `zn-server/tests/load.rs`, the
+      action test in `zn-server/tests/actions.rs`.
     - The migration lock is polled forever (`zn-sql` control migrator `lock`), against decisions 5 "never waiting
       without a timeout": a stuck holder hangs the server start, `zn tenant create` and `zn migrate`. Fixed in
       #52 (branch `fix/migration-lock-wait`): `ZN_MIGRATION_LOCK_WAIT_MS` (`zn_sql::control::LockWait`,

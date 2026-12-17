@@ -20,7 +20,7 @@ use serde_json::Value as Json;
 use zn_engine::compile::{Access, Compiler, Scope};
 use zn_engine::registry::{Model, Operation, Schedule};
 use zn_logic::LogicFault;
-use zn_logic::load::{Tree, load};
+use zn_logic::load::{Loader, Tree};
 use zn_runtime::{Batch, Call, Expect, LogicCode, LogicError, Output};
 use zn_sql::Tx;
 use zn_sql::query::{CmpOp, Cond, Dir, OrderBy, Select, Value};
@@ -120,9 +120,13 @@ pub async fn run(
             w.guard(model.handle(), &ids, matched, None);
             let sees = Sees { state, caller };
             let tree = Tree::of(schedule.reads.iter().map(String::as_str));
-            let batch = load(tx, registry, model, &ids, &tree, true, &sees)
-                .await
-                .map_err(fault)?;
+            let loader = Loader {
+                tx,
+                registry,
+                visible: &sees,
+                input_bytes: state.runtime().input_bytes(),
+            };
+            let batch = loader.load(model, &ids, &tree, true).await.map_err(fault)?;
             (batch, ids)
         }
         None if schedule.model.is_some() => {

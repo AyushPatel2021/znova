@@ -225,6 +225,18 @@ pub fn manifests() -> Result<(Vec<Manifest>, String)> {
 /// The installed examples with their data. `signed`: the real auth layer with the principal reader
 /// (and the auth service, to set passwords); else the `x-test-user` header layer.
 pub async fn shop(signed: bool) -> Result<(Server, Option<Auth<Principals>>)> {
+    let config = PoolConfig {
+        threads: 2,
+        ..PoolConfig::default()
+    };
+    shop_with(signed, config).await
+}
+
+/// [`shop`] with the logic runtime's `config` (its limits, such as the input limit).
+pub async fn shop_with(
+    signed: bool,
+    config: PoolConfig,
+) -> Result<(Server, Option<Auth<Principals>>)> {
     let db = TestDb::new("shop", "SELECT 1").await?;
     let owner = Admin::connect(db.owner_url()).await?;
     let app = app_role()?;
@@ -251,10 +263,6 @@ pub async fn shop(signed: bool) -> Result<(Server, Option<Auth<Principals>>)> {
     control.add_host(BETA, beta).await?;
     owner.script(&data(acme.0)).await?;
     let registry = zn_server::load_registry(&manifests, &Catalog::default(), false)?;
-    let config = PoolConfig {
-        threads: 2,
-        ..PoolConfig::default()
-    };
     let bundles = HashMap::from([("sales".to_owned(), bundle)]);
     let runtime = Arc::new(Runtime::new(config, &registry, &bundles)?);
     let state = AppState::with_logic(

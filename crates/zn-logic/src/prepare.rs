@@ -12,7 +12,7 @@ use zn_sql::Tx;
 
 use crate::effects::{returned, specs};
 use crate::error::LogicFault;
-use crate::load::{NewRow, Tree, load_new};
+use crate::load::{Loader, NewRow, Tree, Trusted};
 use crate::plan::{Group, Plan};
 use crate::runtime::Runtime;
 
@@ -68,7 +68,13 @@ pub async fn prepare(c: &Create<'_>, model: &Model, rows: &mut [NewRow]) -> Resu
     }
     for group in c.plan.computes(model.handle()) {
         let tree = Tree::of(group.depends.iter().map(String::as_str));
-        let batch = load_new(c.tx, c.registry, model, rows, &tree).await?;
+        let loader = Loader {
+            tx: c.tx,
+            registry: c.registry,
+            visible: &Trusted,
+            input_bytes: c.runtime.input_bytes(),
+        };
+        let batch = loader.new_rows(model, rows, &tree).await?;
         let result = columns(c, group, model, batch, json!({})).await?;
         for (i, row) in rows.iter_mut().enumerate() {
             for (name, value) in returned(group, model, &result, i)? {

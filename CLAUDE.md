@@ -455,7 +455,11 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_LOGIC_DEADLINE_MS 10000,
                                                  ZN_LOGIC_LOAD_BACKOFF_MS 30000
                                                  (1..3600000; the cap of a failed
-                                                 load's window, 1 s doubling);
+                                                 load's window, 1 s doubling),
+                                                 ZN_LOGIC_INPUT_BYTES 33554432
+                                                 (65536..67108864, ZN-L613; the
+                                                 largest batch a call carries,
+                                                 counted while read, then ZN-L612);
                                                  kept runtimes, decisions 2.1 "Runtime
                                                  cache by memory": ZN_LOGIC_MEMORY 4 GiB
                                                  (64 MiB..1 TiB, measured bytes of every

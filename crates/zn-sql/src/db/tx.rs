@@ -81,7 +81,7 @@ async fn fresh(lane: &Leased, begin: &str) -> Result<Pooled, DbError> {
 /// A connection lost inside an open transaction ended it: nothing of it was committed.
 /// So is a session the server terminated (`57P01` `admin_shutdown`, `57P02`, `57P03`), whose
 /// last answer may arrive before the connection reads as closed.
-fn ended<T>(r: Result<T, DbError>) -> Result<T, DbError> {
+pub(super) fn ended<T>(r: Result<T, DbError>) -> Result<T, DbError> {
     r.map_err(ended_error)
 }
 
@@ -176,7 +176,7 @@ impl Tx {
         self.tenant
     }
 
-    fn client(&self, tenant: TenantId) -> Result<&Client, DbError> {
+    pub(super) fn client(&self, tenant: TenantId) -> Result<&Client, DbError> {
         if tenant != self.tenant {
             return Err(DbError::TenantMismatch {
                 transaction: self.tenant.0,

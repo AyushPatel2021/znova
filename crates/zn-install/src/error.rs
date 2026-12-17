@@ -73,7 +73,8 @@ pub enum InstallError {
     DataRole(String),
     /// `ZN-M088`: shipped data files (`data/`, `demo/`) do not pass their checks; one line per finding.
     Data(Vec<String>),
-    /// `ZN-M089`: shipped records break logic constraints of their model once loaded.
+    /// `ZN-M089`: shipped records break logic constraints of their model once loaded, or a call on
+    /// them reads a batch over the logic input limit or its answer memory (`ZN-L612`).
     DataBroken { module: String, broken: Vec<String> },
     /// `ZN-M090`: the database refuses shipped records of `model` (a unique value the tenant already
     /// holds, a reference, a required or check constraint).
@@ -225,6 +226,13 @@ impl From<zn_logic::LogicFault> for InstallError {
                 function,
                 error,
             },
+            // Outside a recompute page (which names its function) and the shipped data (which
+            // holds the tenant): the model whose records the call read.
+            zn_logic::LogicFault::Budget { model, limit, read } => Self::Logic {
+                module: model,
+                function: "reading its records".to_owned(),
+                error: zn_logic::error::over_input(limit, read),
+            },
         }
     }
 }
@@ -346,7 +354,11 @@ impl InstallError {
                 Ok(())
             }
             Self::DataBroken { module, broken } => {
-                write!(f, "the shipped records of {module} break logic constraints")?;
+                write!(
+                    f,
+                    "the shipped records of {module} break logic constraints or read over the \
+                     logic input limit"
+                )?;
                 for line in broken {
                     write!(f, "\n{line}")?;
                 }
@@ -483,22 +495,30 @@ impl fmt::Display for PastLimit {
             last,
             error,
         } = self;
-        let (runs, ran) = if error.code == zn_runtime::LogicCode::Memory {
-            (
+        let (runs, ran) = match error.code {
+            zn_runtime::LogicCode::Memory => (
                 "runs out of the logic memory limit",
                 "ran out of the logic memory limit",
-            )
-        } else {
-            (
+            ),
+            zn_runtime::LogicCode::InputBudget => (
+                "reads a batch over the logic input limit or its answer memory",
+                "read a batch over the logic input limit or its answer memory",
+            ),
+            _ => (
                 "runs past the logic deadline",
                 "ran past the logic deadline",
-            )
+            ),
+        };
+        let fix = if error.code == zn_runtime::LogicCode::InputBudget {
+            "read less through its depends"
+        } else {
+            "make the compute lighter"
         };
         if *rows <= 1 {
             write!(
                 f,
                 "recomputing {module} {function} on {model} row {first}: the call {runs} even on \
-                 a page of one row ({error}); make the compute lighter, then run the install again"
+                 a page of one row ({error}); {fix}, then run the install again"
             )
         } else {
             write!(

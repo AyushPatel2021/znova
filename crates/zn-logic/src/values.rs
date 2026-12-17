@@ -268,5 +268,51 @@ pub(crate) fn holds_nul(value: &serde_json::Value) -> bool {
     }
 }
 
+// ── Batch bytes while reading (RT-5) ──
+
+/// Bytes `value` takes in a batch column of `encoding`, as the logic engine measures the batch
+/// (`zn_runtime::Batch::byte_size`): a string its UTF-8 bytes plus 16 (a JSON value its compact
+/// text), a fixed-width value its width, a null what its column's placeholder takes. The column's
+/// name and validity bitmap are not counted (the whole batch is measured once it is built).
+#[must_use]
+pub fn batch_bytes(encoding: Encoding, value: Option<&Value>) -> u64 {
+    const STR: u64 = 16;
+    let len = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    match encoding {
+        Encoding::Text | Encoding::Decimal => match value {
+            Some(Value::Text(s) | Value::Decimal(s)) => STR.saturating_add(len(s.len())),
+            _ => STR,
+        },
+        Encoding::JsonText => match value {
+            Some(Value::Json(j)) => STR.saturating_add(json_len(j)),
+            _ => STR,
+        },
+        Encoding::Bool => 1,
+        Encoding::Int64 | Encoding::EpochMillis => 8,
+        Encoding::Days => 4,
+        Encoding::Nested | Encoding::Unavailable => 0,
+    }
+}
+
+/// The bytes of `j` as compact JSON text, counted without building the text.
+fn json_len(j: &serde_json::Value) -> u64 {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Writing into a counter cannot fail, and a JSON value always serializes.
+    let _ = serde_json::to_writer(&mut count, j);
+    count.0
+}
+
 #[cfg(test)]
 mod tests;

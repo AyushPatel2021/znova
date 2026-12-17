@@ -216,3 +216,58 @@ fn decimals_compare_by_value() {
     assert!(!same(d("1").as_ref(), None));
     assert!(same(Some(&Value::Int(1)), Some(&Value::Int(1))));
 }
+
+#[test]
+fn batch_bytes_are_what_the_engine_measures_of_each_value() {
+    let cases: Vec<(Encoding, Vec<Option<Value>>)> = vec![
+        (
+            Encoding::Text,
+            vec![
+                Some(Value::Text("héllo".into())),
+                None,
+                Some(Value::Text(String::new())),
+            ],
+        ),
+        (
+            Encoding::Decimal,
+            vec![Some(Value::Decimal("-12.50".into())), None],
+        ),
+        (
+            Encoding::JsonText,
+            vec![Some(Value::Json(json!({"a": [1, "x\n"], "b": null}))), None],
+        ),
+        (Encoding::Bool, vec![Some(Value::Bool(true)), None]),
+        (Encoding::Int64, vec![Some(Value::Int(-7)), None]),
+        (
+            Encoding::Days,
+            vec![Some(Value::Date("2026-12-17".into())), None],
+        ),
+        (
+            Encoding::EpochMillis,
+            vec![Some(Value::Timestamp("2026-12-17T10:00:00Z".into())), None],
+        ),
+    ];
+    for (encoding, values) in cases {
+        let built = ok(column(encoding, &values));
+        let mut batch = zn_runtime::Batch::new(values.len());
+        ok(batch.push("c", built));
+        let counted: u64 = values
+            .iter()
+            .map(|v| batch_bytes(encoding, v.as_ref()))
+            .sum();
+        // The name and the validity bitmap are counted only once the batch is built.
+        let extra = 1 + zn_runtime::bitmap_len(values.len()) as u64;
+        assert_eq!(
+            counted + extra,
+            batch.byte_size() as u64,
+            "{encoding:?}: every value counted as the engine measures it"
+        );
+    }
+    assert_eq!(batch_bytes(Encoding::Nested, None), 0);
+    assert_eq!(batch_bytes(Encoding::Unavailable, Some(&Value::Int(1))), 0);
+    assert_eq!(
+        batch_bytes(Encoding::Text, Some(&Value::Int(1))),
+        16,
+        "a value that does not cross counts as a null (refused when the column is built)"
+    );
+}
