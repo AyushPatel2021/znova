@@ -55,12 +55,21 @@ pub fn hostile_getters<E: LogicEngine>(engine: &E) {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
-/// Setters planted on `Object.prototype` and `Array.prototype`, and a replaced `Object.freeze`, never run
-/// in host code: loading succeeds, input is built, the global object is still frozen.
+/// Setters planted on `Object.prototype` and `Array.prototype`, and a replaced `Object.freeze`, are refused
+/// by the frozen realm and never run in host code: loading succeeds, input is built, the global object is
+/// still frozen.
 pub fn prototype_setters<E: LogicEngine>(engine: &E) {
     let mut logic = engine
         .load(&source("setters.js"), &short())
         .expect("loads despite the traps");
+    assert_eq!(
+        ok(
+            &mut logic,
+            &Call::new("refused_patches", Batch::new(0), Expect::Json)
+        ),
+        Output::Json(json!(11)),
+        "every patch is refused"
+    );
     let names = Column::str_opt([Some("a".to_owned()), None, Some("c".to_owned())]);
     let input = Batch::new(1).with("name", Column::str_opt([Some("first".to_owned())]));
     let call = Call::new(

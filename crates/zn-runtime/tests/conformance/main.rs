@@ -8,12 +8,13 @@
 mod compute;
 mod faults;
 mod hostile;
+mod realm;
 mod support;
 
 macro_rules! adapter {
     ($name:ident, $engine:expr) => {
         mod $name {
-            use crate::{compute, faults, hostile};
+            use crate::{compute, faults, hostile, realm};
 
             macro_rules! case {
                 ($module:ident :: $case:ident) => {
@@ -52,6 +53,10 @@ macro_rules! adapter {
             case!(hostile::caught_out_of_memory);
             case!(hostile::deadline_is_clamped);
             case!(hostile::long_error_text);
+            case!(realm::residues_change_nothing);
+            case!(realm::unguarded_patch_fails_the_load);
+            case!(realm::nothing_reachable_is_open);
+            case!(realm::ordinary_code_works);
         }
     };
 }

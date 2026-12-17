@@ -344,6 +344,12 @@ Order of work:
       are private class fields and records are frozen (a draft's `r` was the write set, and a model field
       named `f`, `i`, `r` or `o` broke every record class of its model); `packages/sdk/test/intrinsics.test.ts` runs each path under 47 patches, one at a
       time. What is left is the three residues above (decisions 4).
+    - Built in the pull request of branch `fix/realm-freeze` (decisions 2.1 "The realm is frozen before the
+      bundle"): every runtime freezes the realm before the bundle loads (`zn-runtime` `quickjs/realm.js`), each
+      residue above (the `toJSON` one included) patched from module code is refused and the formulas and write
+      sets answer unchanged (`tests/conformance/realm.rs`); the freeze costs about 2.5 ms and 150 KiB per
+      runtime built, nothing per call but a dearer memory measure (bench `pool_call` baseline 25,829
+      instructions and 8 blocks; bench `instantiate` gates the runtime build itself).
     - Record member names: done (#38; decisions 4 "Names", "Record member names"). A model field named
       `set` made every draft class of its model throw ("Cannot redefine property: set"), so every action on
       the model failed. Field names of models and extensions may

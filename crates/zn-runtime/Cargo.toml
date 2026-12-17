@@ -30,3 +30,7 @@ zn-fair = { path = "../zn-fair" }
 [[bench]]
 name = "pool_call"
 harness = false
+
+[[bench]]
+name = "instantiate"
+harness = false
