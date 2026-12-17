@@ -534,7 +534,10 @@ impl Tx {
         }
         self.lane.waves.sent(requests.len());
         let pending = Pending::arm(&self.failed);
+        // One round trip for the meter however soon the first answer is read (MR-5).
+        let wave = meter::hold();
         let replies = together(requests, unanswered).await;
+        drop(wave);
         let judged = judge(client, items, replies, begin.is_some(), end);
         pending.settle(judged.result.is_ok());
         self.lane

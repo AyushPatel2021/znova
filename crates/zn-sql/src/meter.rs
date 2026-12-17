@@ -7,6 +7,12 @@
 //! same unit is still in flight rides the same wave (the client pipelines them), so three reads
 //! awaited together with `try_join!` are three statements, three syncs and one round trip.
 //!
+//! A wave's requests ([`hold`], MR-5) are sent without waiting for each other, so they are one round
+//! trip even when the first one's answer is read before the next is queued: on a loaded machine the
+//! client task can be preempted between two requests of one wave while the server answers the first,
+//! and counting by what is in flight alone then saw two round trips where nothing waited (the flaky
+//! job budget test).
+//!
 //! The same choke point feeds the observability context (`zn_obs::db::sent`), always on: the
 //! production numbers per request and per channel (docs/decisions.md section 8 "Observability").
 //!
@@ -48,6 +54,9 @@ mod on {
     pub(super) struct Meter {
         counts: Cell<Counts>,
         in_flight: Cell<u32>,
+        /// Waves being sent ([`super::hold`]), and whether a request of them was counted yet.
+        holding: Cell<u32>,
+        held: Cell<bool>,
     }
 
     tokio::task_local! {
@@ -68,8 +77,12 @@ mod on {
         METER
             .try_with(|m| {
                 let mut c = m.counts.get();
-                if m.in_flight.get() == 0 {
+                let holding = m.holding.get() > 0;
+                if m.in_flight.get() == 0 && !(holding && m.held.get()) {
                     c.round_trips += 1;
+                }
+                if holding {
+                    m.held.set(true);
                 }
                 c.statements += statements;
                 c.syncs += 1;
@@ -83,6 +96,22 @@ mod on {
     pub(super) fn end() {
         // Outside the measured task (a future dropped after its scope ended) there is nothing to end.
         let _ = METER.try_with(|m| m.in_flight.set(m.in_flight.get().saturating_sub(1)));
+    }
+
+    pub(super) fn hold() -> bool {
+        METER
+            .try_with(|m| m.holding.set(m.holding.get() + 1))
+            .is_ok()
+    }
+
+    pub(super) fn release() {
+        let _ = METER.try_with(|m| {
+            let left = m.holding.get().saturating_sub(1);
+            m.holding.set(left);
+            if left == 0 {
+                m.held.set(false);
+            }
+        });
     }
 }
 
@@ -127,6 +156,32 @@ pub(crate) fn prepare() -> Sent {
     }
 }
 
+/// One wave being sent ([`hold`]); dropping it ends the wave.
+pub(crate) struct Held {
+    #[cfg(feature = "meter")]
+    counted: bool,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        #[cfg(feature = "meter")]
+        if self.counted {
+            on::release();
+        }
+    }
+}
+
+/// Marks the requests started until the guard drops as one wave: one round trip (none when they
+/// join requests already in flight), however soon the first of them is answered. Only for requests
+/// sent without waiting for each other's answers (`db/wave.rs`).
+#[must_use]
+pub(crate) fn hold() -> Held {
+    Held {
+        #[cfg(feature = "meter")]
+        counted: on::hold(),
+    }
+}
+
 #[cfg(all(test, feature = "meter"))]
 mod tests {
     use super::*;
@@ -154,6 +209,47 @@ mod tests {
             c.to_string(),
             "4 statements, 4 syncs, 1 prepares, 3 round trips"
         );
+    }
+
+    #[tokio::test]
+    async fn a_wave_is_one_round_trip_even_when_its_first_request_is_answered_first() {
+        let ((), c) = measure(async {
+            {
+                let _wave = hold();
+                // Answered before the next one is queued: still the same wave.
+                drop(send(2));
+                drop(send(1));
+            }
+            // After the wave: a request alone is a round trip of its own.
+            drop(send(1));
+            // A wave that starts while a request is in flight joins it.
+            let open = send(1);
+            {
+                let _wave = hold();
+                drop(send(1));
+            }
+            drop(open);
+            // Nested waves count once.
+            let outer = hold();
+            {
+                let _inner = hold();
+                drop(send(1));
+            }
+            drop(send(1));
+            drop(outer);
+        })
+        .await;
+        assert_eq!(
+            c,
+            Counts {
+                statements: 8,
+                syncs: 7,
+                prepares: 0,
+                round_trips: 4,
+            }
+        );
+        // Outside a measure a wave is nothing.
+        drop(hold());
     }
 
     #[tokio::test]

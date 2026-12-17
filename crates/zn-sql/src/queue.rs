@@ -884,7 +884,7 @@ mod tests {
     #[test]
     fn each_release_binds_its_own_values_and_answers_a_count() {
         let st = |how: &Release<'_>| release_statement(TenantId(2), 5, "tok", how);
-        let head = vec![int(2), int(5), text("tok")];
+        let head = [int(2), int(5), text("tok")];
         let with = |more: Vec<Value>| bound(head.iter().cloned().chain(more).collect());
         let complete = st(&Release::Complete);
         assert_eq!(complete.sql, format!("{COMPLETE}{HELD}"));
