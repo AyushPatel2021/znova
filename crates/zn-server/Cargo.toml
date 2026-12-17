@@ -46,3 +46,7 @@ harness = false
 [[bench]]
 name = "host"
 harness = false
+
+[[bench]]
+name = "listener"
+harness = false

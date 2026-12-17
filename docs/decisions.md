@@ -4954,12 +4954,37 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   - Connections: `ZN_MAX_CONNECTIONS` (4,096; 1 to 1,000,000) on the API listener,
     `ZN_METRICS_MAX_CONNECTIONS` (16; 1 to 1,024) on the operator one. A connection is accepted only with
     a slot (a `zn_fair::Fair` with one key, so no plain semaphore: rule 18's gate), held until it closes.
-    With every slot taken the loop stops accepting until one frees: the next connections wait in the
-    kernel's listen backlog, which refuses beyond it, and no task is spawned above the cap. Waiting, not
-    closing at once, because a burst then queues for a moment instead of failing, and an attacker
-    holding slots loses them to the head and idle timeouts within seconds. The open-file limit must be
-    above the cap plus the database connections; at the limit an accept fails, is counted and retried
-    after 1 s, as `axum::serve` did.
+    With every slot taken the loop accepts one connection more and holds it unserved while it makes
+    room: it asks the connection idle longest to close (hyper's graceful shutdown, which closes an idle
+    keep-alive connection at once), never one with a request in flight or a head on its way, and serves
+    the held one on the slot that frees. With none idle it waits for a slot or for a connection to go
+    idle; the next connections wait in the kernel's listen backlog, which refuses beyond it, and no task
+    is spawned above the cap. Eviction, because the idle timeout alone does not free slots fast enough:
+    a client with no token can open every slot with one cheap request each (`GET /health/live`) and
+    then hold them idle for the whole `ZN_IDLE_TIMEOUT_MS`, and the same goes for the operator listener.
+    Every other state of a slot is bounded within seconds: a head by the head timeout, a request by the
+    request deadline, its answer by the write timeout. The idle connections are a list in the order
+    they went idle, each entry the connection's head and read counts at that moment, so an entry whose
+    connection read a byte since, started its next head or closed is skipped as stale; stale entries
+    are dropped once the list reaches twice the slots, so it stays bounded and costs O(1) per entry. A
+    connection that read a byte of its next head just as it was asked may still be closed: the client
+    sees a closed idle connection, which every HTTP client already retries. The open-file limit must
+    be above the cap plus the database connections; at the limit an accept fails, is counted and
+    retried after 1 s, as `axum::serve` did.
+  - Head size: `ZN_MAX_HEAD_BYTES` (65,536; 8,192 to 1,048,576) and `ZN_MAX_HEADERS` (100; 1 to 1,000),
+    hyper's read buffer (`max_buf_size`, about 400 KiB by default) and header count, both listeners. A
+    larger head is answered `431` and closed. 8,192 is hyper's least buffer (it refuses a smaller one).
+    The header count is set only when it is not hyper's 100, which hyper keeps on the stack: any other
+    count costs a heap allocation per request.
+  - Writes: `ZN_WRITE_TIMEOUT_MS` (30,000; 100 to 3,600,000), both listeners. A write the client does
+    not take (it stopped reading an answer larger than the socket buffers) fails as `TimedOut` after
+    that long without progress, which closes the connection and frees its slot; progress of any size
+    restarts the clock, so a slow reader that keeps reading is never cut. The deadline lives in the
+    socket wrapper beside the read count (one timer per connection, made at its first stalled write and
+    reused). Without it a signed-in client could hold a slot for ever, and shutdown would never end.
+  - Shutdown grace: `ZN_SHUTDOWN_GRACE_MS` (15,000; 0 to 600,000), both listeners. After the signal the
+    connections have that long to finish their request in flight; the ones still open then are dropped
+    and counted, and serving returns.
   - Requests in flight per tenant: `ZN_IN_FLIGHT_PER_TENANT` (a quarter of `ZN_MAX_CONNECTIONS`, at
     least 1; 1 to `ZN_MAX_CONNECTIONS`), out of `ZN_MAX_CONNECTIONS` slots in all (an HTTP/1.1
     connection carries one request at a time, so the total is reached first through the connections;
@@ -4979,19 +5004,24 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   connection and, on a kept-alive one, the idle timeout until a byte arrives (seen by the socket wrapper
   as one relaxed atomic add per read), then the head timeout from that moment. hyper uses that timer for
   nothing else on an HTTP/1 server; the unit tests pin the deadlines, the live tests (`tests/listener.rs`)
-  the closes over real sockets. Shutdown is unchanged: the signal ends accepting, every connection is
-  asked to close once its request in flight is answered (an idle one closes at once), and serving returns
-  when the last one has closed; dropping the operator's task asks the same. Every request still carries
+  the closes over real sockets (`an_idle_connection_is_closed_and_a_next_head_has_the_header_timeout`
+  is the canary for a hyper bump that changes how it uses the timer). Shutdown is the one
+  `axum::serve` had, with a bound: the signal ends accepting, every connection is asked to close once
+  its request in flight is answered (an idle one closes at once), and serving returns when the last one
+  has closed or, past the shutdown grace, once the rest were dropped; dropping the operator's task asks
+  the same. Every request still carries
   `ConnectInfo` (the client address of `zn_auth::http::ClientIp`). No upgrades are served (no route
   needs one), and HTTP/2 stays off as before.
   Metrics (rule 20): `zn_http_connections{listener}` (open), `zn_http_connection_slots{listener}` and
   `zn_http_connections_total{listener,event}` with `accepted`, `full` (the loop found every slot taken and
-  waited), `failed` (accept errors), `header_timeout` and `idle`; the request slots as pool
-  `requests_in_flight` of the `zn_fair_*` families (`bound="key"` counts the `ZN-H441` answers). Nothing
-  is logged per connection, so a flood of slow heads costs no log line. Follow-ups: a write timeout for a
-  client that stops reading its answer (today bounded only by the connection slots); a share of the
-  connection slots per client network once the trusted-proxy setting exists (until then every client
-  behind a proxy is one network, so such a share would starve them).
+  waited), `failed` (accept errors), `header_timeout`, `idle`, `evicted` (an idle connection asked to
+  close at the cap), `write_timeout` and `dropped` (open past the shutdown grace); the request slots as
+  pool `requests_in_flight` of the `zn_fair_*` families (`bound="key"` counts the `ZN-H441` answers).
+  Nothing is logged per connection, so a flood of slow heads costs no log line. Cost (rule 20): the bench
+  `listener` (zn-server) measures instructions per kept-alive request over loopback through the socket
+  wrapper and the clock. Follow-up: a share of the connection slots per client network once the
+  trusted-proxy setting exists (until then every client behind a proxy is one network, so such a share
+  would starve them).
 
 ## 9. Repository
 

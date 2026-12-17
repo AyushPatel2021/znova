@@ -28,5 +28,10 @@
     "blocks": 1.0,
     "iterations": 10000,
     "ir": 3416.0
+  },
+  "zn-server/listener": {
+    "blocks": null,
+    "iterations": 2000,
+    "ir": null
   }
 }
