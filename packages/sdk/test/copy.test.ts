@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { build } from "../src/build.ts";
 import { copyDefinitions, removeCopy } from "../src/copy.ts";
 import { addressSpace, ADDRESS_SPACE_BYTES, sandboxFlags } from "../src/sandbox.ts";
-import { COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, wholeSetting } from "../src/settings.ts";
+import { COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, type WholeSetting, wholeSetting } from "../src/settings.ts";
 import { treeHash } from "../src/stamp.ts";
 import { MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
@@ -71,12 +71,18 @@ test("a module whose data/ is larger than the old 32 MB copy limit builds", asyn
 
 test("the sandbox limits are settings: bounds accepted, one past refused with ZN-M122", () => {
   assert.deepEqual([COPY_BYTES.fallback, SANDBOX_MS.fallback, SANDBOX_HEAP_MB.fallback, RESULT_BYTES.fallback], [32 * MB, 60_000, 256, 16 * MB]);
-  for (const setting of [COPY_BYTES, SANDBOX_MS, SANDBOX_HEAP_MB, RESULT_BYTES]) {
+  const bounds: readonly [WholeSetting, number, number][] = [
+    [COPY_BYTES, 1, 1024 * MB],
+    [SANDBOX_MS, 1000, 3_600_000],
+    [SANDBOX_HEAP_MB, 64, 4096],
+    [RESULT_BYTES, MB, 256 * MB],
+  ];
+  for (const [setting, min, max] of bounds) {
     assert.equal(wholeSetting(setting, undefined, {}), setting.fallback, setting.name);
-    assert.equal(wholeSetting(setting, undefined, { [setting.name]: String(setting.min) }), setting.min, setting.name);
-    assert.equal(wholeSetting(setting, undefined, { [setting.name]: String(setting.max) }), setting.max, setting.name);
-    for (const bad of [String(setting.min - 1), String(setting.max + 1)]) {
-      assert.throws(() => wholeSetting(setting, undefined, { [setting.name]: bad }), new RegExp(`ZN-M122: ${setting.name} is "${bad}"`), setting.name);
+    assert.equal(wholeSetting(setting, undefined, { [setting.name]: String(min) }), min, `${setting.name} min`);
+    assert.equal(wholeSetting(setting, undefined, { [setting.name]: String(max) }), max, `${setting.name} max`);
+    for (const bad of [String(min - 1), String(max + 1)]) {
+      assert.throws(() => wholeSetting(setting, undefined, { [setting.name]: bad }), new RegExp(`ZN-M122: ${setting.name} is "${bad}"`), `${setting.name}=${bad}`);
     }
   }
   assert.deepEqual([COPY_BYTES.max, SANDBOX_MS.max, SANDBOX_HEAP_MB.max, RESULT_BYTES.max], [1024 * MB, 3_600_000, 4096, 256 * MB]);
@@ -112,5 +118,13 @@ test("a result over ZN_BUILD_RESULT_BYTES is stopped (ZN-M036); a larger setting
     const root = writeModule(join(dir, "m"), { "module.ts": module, "models/lead.ts": lead });
     await assert.rejects(() => build({ dir: root, resultBytes: MB }), /ZN-M036: .*printed more than 1 MB on its result channel/);
     assert.equal(existsSync((await build({ dir: root, resultBytes: 8 * MB })).manifestPath), true);
+  });
+});
+
+test("a sandbox out of memory at the configured heap names ZN_BUILD_SANDBOX_HEAP_MB (ZN-M036)", async () => {
+  await withScratch(async (dir) => {
+    const grow = `${lead}\nconst kept: string[][] = [];\nfor (;;) kept.push(new Array<string>(1_000_000).fill("x"));\n`;
+    const root = writeModule(join(dir, "m"), { "module.ts": MODULE_TS("crm"), "models/lead.ts": grow });
+    await assert.rejects(() => build({ dir: root, sandboxHeapMb: 64 }), /ZN-M036: .*out of memory at ZN_BUILD_SANDBOX_HEAP_MB=64 MiB/);
   });
 });

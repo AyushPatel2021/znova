@@ -189,7 +189,8 @@ function run(prlimit: string, copy: string, original: string, checked: CheckedFi
   const shownPaths = (text: string): string => text.replaceAll(copy, original);
   const failed = (why: string): DefinitionError => {
     const tail = stderr.trim() === "" ? "" : `:\n${shownPaths(stderr.trim().slice(-2000))}`;
-    return new DefinitionError(`evaluating ${original} ${why}${tail}`, undefined, CODES.evaluation);
+    const memory = /heap out of memory|Array buffer allocation failed/i.test(stderr) ? ` (out of memory at ZN_BUILD_SANDBOX_HEAP_MB=${caps.heapMb} MiB; raise it)` : "";
+    return new DefinitionError(`evaluating ${original} ${why}${memory}${tail}`, undefined, CODES.evaluation);
   };
   // Another folder of the build failed: this sandbox is stopped at once (its result is never read).
   const stop = (): void => {
