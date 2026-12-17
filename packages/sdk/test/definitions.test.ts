@@ -175,6 +175,7 @@ test("field names follow zn check: no hidden Postgres column, at most 63 bytes, 
   const suffix = (fields: Fields): unknown => defineModel("crm:lead", { ...head, fields });
   assert.throws(() => suffix({ customer_id: f.ref({ target: "contacts:contact", help: "x" }) }), /ends in _id or _ids\n {2}fix: name it by what it holds, e.g\. contact$/);
   assert.throws(() => suffix({ tag_ids: f.refMany({ target: "crm:tag", help: "x" }) }), /fix: name it by what it holds, e\.g\. tags$/);
+  assert.throws(() => suffix({ line_ids: f.children({ target: "crm:lead_line", inverse: "lead", help: "x" }) }), /fix: name it by what it holds, e\.g\. lead_lines$/);
   assert.throws(() => suffix({ external_id: field }), /fix: name it by what it holds, e\.g\. external$/);
   assert.throws(() => extend("contacts:contact", { fields: { owner_id: f.string("Owner").help("x").pii(false) } }), /ends in _id or _ids/);
   // Names that only contain the suffix are fields like any other.
