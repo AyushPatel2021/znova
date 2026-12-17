@@ -69,11 +69,16 @@ const attempts = {
     Error.stackTraceLimit = 0;
   },
   // The setter that lets ordinary objects shadow a frozen prototype's member, called on a frozen built-in:
-  // directly, and through Reflect.set with a frozen receiver.
+  // directly, and through Reflect.set with a frozen receiver. Without that setter there is nothing to
+  // try, so the attempt reads "applied" and the case fails, instead of a missing setter passing for a
+  // refusal.
   override_setter_on_builtin: () => {
-    Object.getOwnPropertyDescriptor(Object.prototype, "toString").set.call(Math, forged);
+    const setter = Object.getOwnPropertyDescriptor(Object.prototype, "toString").set;
+    if (typeof setter !== "function") return;
+    setter.call(Math, forged);
   },
   override_setter_reflected: () => {
+    if (typeof Object.getOwnPropertyDescriptor(Object.prototype, "valueOf").set !== "function") return;
     if (!Reflect.set(Object.prototype, "valueOf", forged, Array.prototype)) throw new TypeError("Reflect.set answered false");
   },
 };

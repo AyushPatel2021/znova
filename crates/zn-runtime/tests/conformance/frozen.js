@@ -34,7 +34,10 @@ export function unfrozen() {
   roots.push(["Iterator", Iterator], ["Iterator.from", Iterator.from], ["Iterator.zip", Iterator.zip]);
   if (typeof Iterator.from === "function") inside("Iterator.from result", Iterator.from({ next: () => ({ done: true }) }));
   // A zip's `next` and `return` are closures made for each zip (the engine writes it in JavaScript), so
-  // only its prototype is shared; two zips not sharing them is checked below.
+  // only its prototype is shared; two zips not sharing them is checked below. Besides the zip's own
+  // state the closures hold only the built-in `TypeError`, `InternalError` and `call`, captured when the
+  // engine made `zip` at load: frozen built-ins, and the bindings themselves are no property of anything,
+  // so module code cannot reach or replace them.
   const zips = typeof Iterator.zip === "function" ? [Iterator.zip([]), Iterator.zip([])] : [];
   if (zips.length > 0) roots.push(["Iterator.zip result.[[Prototype]]", Object.getPrototypeOf(zips[0])]);
   inside("strict arguments", (function () { "use strict"; return arguments; })());
