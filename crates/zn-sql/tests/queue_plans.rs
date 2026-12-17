@@ -67,10 +67,13 @@ async fn backlog() -> Result<(TestDb, Client)> {
     Ok((t, client))
 }
 
-/// `sql` with its parameters written in as literals: tenant 1, `limit`, a 30-second lease and
-/// `kinds` (the statements cast every parameter, so the literals take the same types).
-fn bound(sql: &str, limit: u32, kinds: &str) -> String {
-    sql.replace("$4", &format!("'{kinds}'"))
+/// `sql` with its parameters written in as literals: tenant 1, `limit`, a 30-second lease, `kinds`
+/// and, for the lease, as many effect jobs of `effects` (the statements cast every parameter, so
+/// the literals take the same types).
+fn bound(sql: &str, limit: u32, kinds: &str, effects: &str) -> String {
+    sql.replace("$6", &format!("'{effects}'"))
+        .replace("$5", &limit.to_string())
+        .replace("$4", &format!("'{kinds}'"))
         .replace("$3", "30")
         .replace(
             "$2",
@@ -126,35 +129,43 @@ async fn a_backlog_of_one_kind_never_slows_the_others() -> Result {
     // `_t` keeps the database until the end of the test.
     let (_t, c) = backlog().await?;
     let other = r#"["other"]"#;
+    let effect = r#"["test:effect"]"#;
     let mine = r#"["backlog"]"#;
     // The first run warms the catalog; the second is measured.
-    for sql in [bound(LEASE, 10, other), bound(BUSY_KINDS, 10, other)] {
+    for sql in [
+        bound(LEASE, 10, other, effect),
+        bound(BUSY_KINDS, 10, other, effect),
+    ] {
         buffers(&c, &sql).await?;
     }
-    let (lease, plan) = buffers(&c, &bound(LEASE, 10, other)).await?;
+    let (lease, plan) = buffers(&c, &bound(LEASE, 10, other, effect)).await?;
     assert!(
         lease < MOST,
         "a lease of another kind read {lease} buffers:\n{plan}"
     );
-    let (busy, plan) = buffers(&c, &bound(BUSY_KINDS, 10, other)).await?;
+    let (busy, plan) = buffers(&c, &bound(BUSY_KINDS, 10, other, effect)).await?;
     assert!(
         busy < MOST,
         "the busy check of another kind read {busy} buffers:\n{plan}"
     );
-    let (busy, plan) = buffers(&c, &bound(BUSY_KINDS, 10, mine)).await?;
+    let (busy, plan) = buffers(&c, &bound(BUSY_KINDS, 10, mine, effect)).await?;
     assert!(
         busy < MOST,
         "the busy check of the backlog kind read {busy} buffers:\n{plan}"
     );
-    // The backlog's own kind: the probe, then per leased job its row and the new row version's
-    // index entries (201 buffers for ten jobs), never the backlog.
+    // The backlog's own kind, as plain or as effect jobs (the lease's two sets): the probe, then
+    // per leased job its row and the new row version's index entries (201 buffers for ten jobs),
+    // never the backlog.
     for limit in [10, 40] {
-        let (lease, plan) = buffers(&c, &bound(LEASE, limit, mine)).await?;
-        let most = MOST + PER_LEASED * u64::from(limit);
-        assert!(
-            lease < most,
-            "a lease of {limit} backlog jobs read {lease} buffers, at most {most}:\n{plan}"
-        );
+        for (kinds, effects) in [(mine, effect), (other, mine)] {
+            let (lease, plan) = buffers(&c, &bound(LEASE, limit, kinds, effects)).await?;
+            let most = MOST + PER_LEASED * u64::from(limit);
+            assert!(
+                lease < most,
+                "a lease of {limit} backlog jobs ({kinds}, effects {effects}) read {lease} \
+                 buffers, at most {most}:\n{plan}"
+            );
+        }
     }
     Ok(())
 }

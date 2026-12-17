@@ -75,7 +75,7 @@ async fn a_lease_that_runs_out_lets_the_job_run_again_and_the_late_worker_rolls_
     let id = add(t.db(), T1, &job("work")).await?;
     // A worker that leases and then disappears (a crash): one-second lease, never completed.
     let tx = t.db().begin(T1).await?;
-    let lost = queue::lease(&tx, 1, Duration::from_secs(1), &["work".to_owned()]).await?;
+    let lost = plain(&tx, 1, Duration::from_secs(1), &["work".to_owned()]).await?;
     tx.commit().await?;
     let old = lost
         .first()
@@ -230,7 +230,7 @@ async fn a_lease_that_runs_out_on_the_last_attempt_buries_the_job() -> common::R
     let id = add(t.db(), T1, &once).await?;
     let tx = t.db().begin(T1).await?;
     assert_eq!(
-        queue::lease(&tx, 1, Duration::from_secs(1), &["work".to_owned()])
+        plain(&tx, 1, Duration::from_secs(1), &["work".to_owned()])
             .await?
             .len(),
         1
@@ -438,7 +438,7 @@ async fn a_lease_never_takes_more_than_its_limit() -> common::Result {
         let kinds = kinds.clone();
         async move {
             let tx = db.begin(T1).await?;
-            let rows = queue::lease(&tx, limit, Duration::from_secs(60), &kinds).await?;
+            let rows = plain(&tx, limit, Duration::from_secs(60), &kinds).await?;
             tx.commit().await?;
             Ok::<_, zn_sql::DbError>(rows)
         }
@@ -539,5 +539,166 @@ async fn one_statement_writes_many_schedule_states_the_last_of_a_name_wins() -> 
     tx.commit().await?;
     states.sort_by(|x, y| x.name.cmp(&y.name));
     assert_eq!(states, [st("a", 300, true), st("b", 400, false)]);
+    Ok(())
+}
+
+// ── One lease statement for plain and effect kinds, finishes with the commit (MR-5) ──
+
+/// Up to `limit` plain jobs of `kinds` (no effect kinds), as a worker without effect kinds leases.
+async fn plain(
+    tx: &zn_sql::Tx,
+    limit: u32,
+    lease: Duration,
+    kinds: &[String],
+) -> Result<Vec<queue::Leased>, zn_sql::DbError> {
+    let ask = queue::Ask {
+        limit,
+        kinds,
+        effect_limit: 0,
+        effect_kinds: &[],
+        lease,
+    };
+    Ok(queue::lease(tx, &ask).await?.jobs)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> common::Result {
+    let t = database().await?;
+    let mut work = Vec::new();
+    let mut mail = Vec::new();
+    for _ in 0..3 {
+        work.push(add(t.db(), T1, &job("work")).await?);
+        mail.push(add(t.db(), T1, &job("mail")).await?);
+    }
+    let lease = Duration::from_secs(60);
+    let (plain_kinds, effect_kinds) = (["work".to_owned()], ["mail".to_owned()]);
+    let tx = t.db().begin(T1).await?;
+    let got = queue::lease(
+        &tx,
+        &queue::Ask {
+            limit: 2,
+            kinds: &plain_kinds,
+            effect_limit: 1,
+            effect_kinds: &effect_kinds,
+            lease,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    // Each set in lease order (oldest first), within its own limit: an effect job never takes a
+    // plain job's place, nor the other way round.
+    let ids = |l: &[queue::Leased]| l.iter().map(|j| j.id).collect::<Vec<_>>();
+    assert_eq!(ids(&got.jobs), work[..2]);
+    assert_eq!(ids(&got.effects), mail[..1]);
+    assert_eq!(got.expired, 0);
+    assert!(got.jobs.iter().chain(&got.effects).all(|j| j.attempts == 1));
+    // Limits of 0 lease nothing (a stopping worker's visit, a tenant at its share).
+    let tx = t.db().begin(T1).await?;
+    let none = queue::lease(
+        &tx,
+        &queue::Ask {
+            limit: 0,
+            kinds: &plain_kinds,
+            effect_limit: 0,
+            effect_kinds: &effect_kinds,
+            lease,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    assert_eq!(none, queue::Leases::default());
+    // A kind both sets name is leased once, as a plain job; the effect set takes the rest.
+    let both = ["work".to_owned(), "mail".to_owned()];
+    let tx = t.db().begin(T1).await?;
+    let rest = queue::lease(
+        &tx,
+        &queue::Ask {
+            limit: 5,
+            kinds: &plain_kinds,
+            effect_limit: 5,
+            effect_kinds: &both,
+            lease,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    assert_eq!(ids(&rest.jobs), work[2..]);
+    assert_eq!(ids(&rest.effects), mail[1..]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lease_buries_expired_last_attempts_in_the_same_statement() -> common::Result {
+    let t = database().await?;
+    let mut once = job("work");
+    once.max_attempts = 1;
+    let id = add(t.db(), T1, &once).await?;
+    let kinds = ["work".to_owned()];
+    let tx = t.db().begin(T1).await?;
+    assert_eq!(
+        plain(&tx, 1, Duration::from_secs(1), &kinds).await?.len(),
+        1
+    );
+    tx.commit().await?;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // Even a lease that takes nothing buries it: the burial is part of every lease.
+    let tx = t.db().begin(T1).await?;
+    let got = queue::lease(
+        &tx,
+        &queue::Ask {
+            limit: 0,
+            kinds: &kinds,
+            effect_limit: 0,
+            effect_kinds: &[],
+            lease: Duration::from_secs(1),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    assert_eq!(got.expired, 1);
+    assert!(got.jobs.is_empty() && got.effects.is_empty());
+    let (state, attempts, error) = row(t.db(), T1, id).await?;
+    assert_eq!((state.as_str(), attempts), ("dead", 1));
+    assert!(error.is_some_and(|e| e.starts_with("ZN-J704: ")));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completion_with_its_commit_rolls_back_unless_the_lease_is_its_own() -> common::Result {
+    use zn_sql::query::{Insert, Value};
+    use zn_sql::{End, Ident, Item, Wave};
+    let t = database().await?;
+    let id = add(t.db(), T1, &job("work")).await?;
+    let tx = t.db().begin(T1).await?;
+    let leased = plain(&tx, 1, Duration::from_secs(60), &["work".to_owned()]).await?;
+    tx.commit().await?;
+    let token = leased.first().map(|l| l.token.clone()).ok_or("leased")?;
+    let finish = async |token: &str| {
+        let tx = t.db().begin(T1).await?;
+        tx.insert(&Insert {
+            tenant: T1,
+            table: Ident::new("job_run")?,
+            alias: Ident::new("job_run")?,
+            columns: vec![Ident::new("job")?],
+            computed: Vec::new(),
+            rows: vec![vec![Some(Value::Int(id))]],
+            returning: vec![],
+        })
+        .await?;
+        let mut wave = Wave::new();
+        wave.push(Item::Fixed(queue::complete_held(T1, id, token)));
+        Ok::<_, Box<dyn std::error::Error>>(tx.finish(wave, End::Commit).await)
+    };
+    // Another token: the completion raises its verdict and the COMMIT behind it rolls back.
+    let lost = finish("someone-else").await?;
+    let e = lost.err().ok_or("a lost lease committed")?;
+    assert_eq!((e.at, e.code()), (Some(0), "ZN-S330"), "{e}");
+    assert_eq!(e.outcome, zn_sql::Outcome::RolledBack);
+    assert!(runs(t.db(), T1).await?.is_empty(), "the work rolled back");
+    assert_eq!(row(t.db(), T1, id).await?.0, "running");
+    // Its own token: done and the work kept, in the same round trip.
+    finish(&token).await??;
+    assert_eq!(runs(t.db(), T1).await?, [id]);
+    assert_eq!(row(t.db(), T1, id).await?, ("done".into(), 1, None));
     Ok(())
 }

@@ -32,8 +32,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use zn_fair::{Fair, FairStats, Share};
 use zn_sql::query::TenantId;
-use zn_sql::queue::{self, Leased};
-use zn_sql::{Db, DbError, Opening, Tx, Waits};
+use zn_sql::query::Verdict;
+use zn_sql::queue::{self, Leased, Release};
+use zn_sql::{Db, DbError, End, Item, Opening, Tx, Waits, Wave, WaveError};
 
 use crate::error::{JobsError, code};
 use crate::handler::{Entry, Failure, Handlers, Runs};
@@ -416,10 +417,10 @@ impl Worker {
     }
 
     /// One visit of `tenant` on `slots`: the tick (when `tick`), then up to `effects` effect slots
-    /// (more by the jobs the tick enqueued, at most the tenant's share), then in one transaction the
-    /// burial of expired last attempts, a lease of at most one plain job per slot and, when it holds
-    /// effect slots, a lease of at most one effect job per effect slot, sent together with the plain
-    /// one (one round trip). Slots the leases did not use are given back.
+    /// (more by the jobs the tick enqueued, at most the tenant's share), then one transaction whose
+    /// `BEGIN` carries its one lease statement (one round trip): the burial of expired last attempts,
+    /// at most one plain job per slot and at most one effect job per effect slot (MR-5); its commit
+    /// is the second round trip. Slots the lease did not use are given back.
     pub(crate) async fn visit(
         &self,
         tenant: TenantId,
@@ -470,31 +471,30 @@ impl Worker {
         } else {
             u32::try_from(effect_slots.len()).unwrap_or(u32::MAX)
         };
-        // The burial and the lease are bounded; the commit is not (it runs to its answer in its
-        // own task, decisions 8), so a bound that fires never leaves leased rows unspawned.
+        let stopping = self.inner.stopping.load(Ordering::Acquire);
+        // Effect kinds limited by the effect slots (an effect job never takes a writer slot to
+        // perform), in the same statement as the plain ones (decisions 2.3 "Effect jobs").
+        let ask = queue::Ask {
+            limit: if stopping { 0 } else { limit },
+            kinds: &kinds,
+            effect_limit: if stopping { 0 } else { effect_limit },
+            effect_kinds: &effect_kinds,
+            lease: config.lease,
+        };
+        let mut wave = Wave::new();
+        let at = wave.push(Item::Fixed(queue::lease_item(tenant, &ask)));
+        // The `BEGIN` and the lease are bounded; the commit is not (it runs to its answer in its
+        // own task, decisions 8), so a bound that fires never leaves leased rows unspawned: before
+        // the commit is sent, dropping the transaction rolls the lease back.
         let lease = async {
-            let tx = self.inner.db.begin(tenant).await?;
-            let expired = queue::bury_expired(&tx).await?;
-            let stopping = self.inner.stopping.load(Ordering::Acquire);
-            let plain = async {
-                if stopping || limit == 0 || kinds.is_empty() {
-                    Ok(Vec::new())
-                } else {
-                    queue::lease(&tx, limit, config.lease, &kinds).await
-                }
-            };
-            // Effect kinds in their own lease, limited by the effect slots (an effect job never
-            // takes a writer slot to perform), pipelined with the plain one: one statement more,
-            // no round trip more (decisions 2.3 "Effect jobs").
-            let effect = async {
-                if stopping || effect_limit == 0 {
-                    Ok(Vec::new())
-                } else {
-                    queue::lease(&tx, effect_limit, config.lease, &effect_kinds).await
-                }
-            };
-            let (leased, effects) = tokio::try_join!(plain, effect)?;
-            Ok::<_, DbError>((tx, expired, leased, effects))
+            let (tx, answers) = self
+                .inner
+                .db
+                .open(tenant, Opening::default(), wave)
+                .await
+                .map_err(|e| e.error)?;
+            let leases = queue::leases_of(answers.get(at))?;
+            Ok::<_, DbError>((tx, leases))
         };
         let Ok(found) = tokio::time::timeout(config.visit, lease).await else {
             tracing::warn!(
@@ -512,8 +512,13 @@ impl Worker {
                 deadline: started,
             });
         };
-        let (tx, expired, leased, effects) = found?;
+        let (tx, leased) = found?;
         tx.commit().await?;
+        let queue::Leases {
+            expired,
+            jobs: leased,
+            effects,
+        } = leased;
         slots.truncate(leased.len());
         effect_slots.truncate(effects.len());
         Ok(Visit {
@@ -650,19 +655,27 @@ impl Worker {
         self.release(tenant, row, &failure).await
     }
 
-    /// Marks the job done in its own transaction and commits; a lost lease rolls everything back.
+    /// Marks the job done in its own transaction and commits, both in one round trip (MR-5): the
+    /// completion fails the transaction when the lease is no longer this worker's
+    /// ([`queue::complete_held`]), so the `COMMIT` behind it rolls everything back.
     async fn finish(&self, tx: Tx, row: &Leased) -> Result<Outcome, DbError> {
-        if queue::complete(&tx, row.id, &row.token).await? {
-            tx.commit().await?;
-            Ok(Outcome::Done)
-        } else {
-            tx.rollback().await?;
-            tracing::warn!(
-                code = code::LEASE_LOST,
-                job = row.id,
-                "the lease ran out first; the work rolled back"
-            );
-            Ok(Outcome::LeaseLost)
+        let mut wave = Wave::new();
+        let at = wave.push(Item::Fixed(queue::complete_held(
+            tx.tenant(),
+            row.id,
+            &row.token,
+        )));
+        match tx.finish(wave, End::Commit).await {
+            Ok(_) => Ok(Outcome::Done),
+            Err(e) if lost_lease(&e, at) => {
+                tracing::warn!(
+                    code = code::LEASE_LOST,
+                    job = row.id,
+                    "the lease ran out first; the work rolled back"
+                );
+                Ok(Outcome::LeaseLost)
+            }
+            Err(e) => Err(e.error),
         }
     }
 
@@ -680,15 +693,16 @@ impl Worker {
             Failure::Retry(m) | Failure::Never(m) => clipped(&format!("{}: {m}", code::FAILED)),
         };
         let retry = matches!(failure, Failure::Retry(_)) && row.attempts < row.max_attempts;
-        let tx = self.inner.db.begin(tenant).await?;
-        let released = if retry {
+        let how = if retry {
             let wait = self.inner.config.backoff(row.attempts).as_secs();
-            let wait = u32::try_from(wait).unwrap_or(u32::MAX);
-            queue::retry(&tx, row.id, &row.token, wait, &message).await?
+            Release::Retry {
+                delay_secs: u32::try_from(wait).unwrap_or(u32::MAX),
+                error: &message,
+            }
         } else {
-            queue::bury(&tx, row.id, &row.token, &message).await?
+            Release::Bury { error: &message }
         };
-        tx.commit().await?;
+        let released = self.release_write(tenant, row, &how).await?;
         let cause = match failure {
             Failure::Retry(m) | Failure::Never(m) => m.as_str(),
         };
@@ -716,16 +730,15 @@ impl Worker {
             "{}: the job was stopped at shutdown and released",
             code::TIMED_OUT
         );
-        let released = async {
-            let tx = self.inner.db.begin(tenant).await?;
-            let done = if row.attempts < row.max_attempts {
-                queue::retry(&tx, row.id, &row.token, 0, &message).await?
-            } else {
-                queue::bury(&tx, row.id, &row.token, &message).await?
-            };
-            tx.commit().await?;
-            Ok::<bool, DbError>(done)
+        let how = if row.attempts < row.max_attempts {
+            Release::Retry {
+                delay_secs: 0,
+                error: &message,
+            }
+        } else {
+            Release::Bury { error: &message }
         };
+        let released = self.release_write(tenant, row, &how);
         match tokio::time::timeout(self.inner.config.visit, released).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
@@ -937,6 +950,31 @@ impl Worker {
     pub(crate) fn cut_effects(&self) {
         self.inner.cut.send_replace(true);
     }
+
+    // ── One lease statement, finishes in the commit's round trip (MR-5) ──
+
+    /// Releases `row` as `how` in a transaction of its own: `BEGIN`, the release and `COMMIT` in
+    /// one round trip ([`Db::write`]); whether the lease was still its token's. A future dropped
+    /// with the `COMMIT` in flight leaves the outcome to the server, which the lease token keeps
+    /// safe either way (a second release of the same lease matches nothing).
+    pub(crate) async fn release_write(
+        &self,
+        tenant: TenantId,
+        row: &Leased,
+        how: &Release<'_>,
+    ) -> Result<bool, DbError> {
+        let mut wave = Wave::new();
+        let at = wave.push(Item::Fixed(queue::release_item(
+            tenant, row.id, &row.token, how,
+        )));
+        let answers = self
+            .inner
+            .db
+            .write(tenant, Opening::default(), wave, End::Commit)
+            .await
+            .map_err(|e| e.error)?;
+        queue::released(answers.get(at))
+    }
 }
 
 /// The fewest rows the due listing reads (its window of the oldest due schedule rows).
@@ -1091,6 +1129,19 @@ pub(crate) fn check_effects(config: &Config) -> Result<u32, JobsError> {
         });
     }
     Ok(share)
+}
+
+/// Whether a finish failed only because the job's completion at `at` found the lease gone: its
+/// `ZNV01` verdict ([`queue::complete_held`]), so the transaction rolled back.
+fn lost_lease(e: &WaveError, at: usize) -> bool {
+    e.at == Some(at)
+        && matches!(
+            e.error,
+            DbError::Verdict {
+                verdict: Verdict::Missing,
+                ..
+            }
+        )
 }
 
 #[cfg(test)]

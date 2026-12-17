@@ -11,9 +11,9 @@ mod tables;
 
 use serde_json::Value as Json;
 
-use crate::db::{Row, Tx};
+use crate::db::{Answer, Fixed, Row, Tx};
 use crate::error::DbError;
-use crate::query::{Statement, Value};
+use crate::query::{Statement, TenantId, Value};
 
 pub use tables::{lease_indexes, tables};
 
@@ -35,42 +35,77 @@ const ENQUEUE: &str = "INSERT INTO \"zn_job\" (\"tenant_id\", \"kind\", \"payloa
      \"run_as_role\", \"max_attempts\", \"run_at\", \"idempotency_key\") VALUES ($1::int8, $2::text, \
      $3::jsonb, $4::int8, $5::text, $6::int8, now() + make_interval(secs => $7::float8), $8::text) \
      ON CONFLICT (\"tenant_id\", \"idempotency_key\") DO NOTHING RETURNING \"id\"";
-/// A running job whose lease ran out on its last attempt will not be leased again.
-const BURY_EXPIRED: &str = "UPDATE \"zn_job\" SET \"state\" = 'dead', \"finished_at\" = now(), \
-     \"lease_until\" = NULL, \"lease_token\" = NULL, \
-     \"last_error\" = 'ZN-J704: the lease ran out on the last attempt' \
-     WHERE \"tenant_id\" = $1::int8 AND \"state\" = 'running' AND \"lease_until\" < now() \
-     AND \"attempts\" >= \"max_attempts\"";
-/// The lease reads two index-ordered branches, never one `OR` that sorts the tenant's whole due set
-/// (audit 3 T6): per kind the oldest ready jobs (`(tenant_id, kind, run_at, id) WHERE state =
-/// 'ready'`), and the running jobs whose lease ran out (`(tenant_id, lease_until) WHERE state =
-/// 'running'`), each at most `$2` rows; the oldest `$2` of them by `run_at` are leased. The candidates
-/// are a `MATERIALIZED` CTE, evaluated exactly once: as `UPDATE ... WHERE id IN (SELECT ... LIMIT n FOR
-/// UPDATE SKIP LOCKED)` the planner may run the subquery again for each row, and a rerun skips the
-/// rows the statement itself just updated, so one lease could take more than `$2` jobs. Rows come
-/// back in lease order (`run_at`, then `id`).
+/// One kind set's candidates for [`LEASE`], `$kinds` its kinds (a JSON array) and `$limit` its most
+/// rows. Two index-ordered branches, never one `OR` that sorts the tenant's whole due set (audit 3
+/// T6): per kind the oldest ready jobs (`(tenant_id, kind, run_at, id) WHERE state = 'ready'`), and
+/// the running jobs whose lease ran out with attempts left (`(tenant_id, lease_until) WHERE state =
+/// 'running'`), each at most `$limit` rows; the oldest `$limit` of them by `run_at` are leased. A
+/// limit of 0 reads nothing (the `Limit` node never starts its input).
+macro_rules! candidates {
+    ($kinds:literal, $limit:literal) => {
+        concat!(
+            "SELECT d.\"id\", d.\"run_at\" FROM (SELECT r.\"id\", r.\"run_at\" ",
+            "FROM unnest(ARRAY(SELECT jsonb_array_elements_text(",
+            $kinds,
+            "::jsonb))) AS k(\"kind\") CROSS JOIN LATERAL (SELECT q.\"id\", q.\"run_at\" ",
+            "FROM \"zn_job\" AS q WHERE q.\"tenant_id\" = $1::int8 AND q.\"state\" = 'ready' ",
+            "AND q.\"kind\" = k.\"kind\" AND q.\"run_at\" <= now() ORDER BY q.\"run_at\", q.\"id\" ",
+            "LIMIT ",
+            $limit,
+            "::int8 FOR UPDATE SKIP LOCKED) AS r UNION ALL SELECT e.\"id\", e.\"run_at\" ",
+            "FROM (SELECT x.\"id\", x.\"run_at\" FROM \"zn_job\" AS x WHERE x.\"tenant_id\" = $1::int8 ",
+            "AND x.\"state\" = 'running' AND x.\"lease_until\" < now() ",
+            "AND x.\"attempts\" < x.\"max_attempts\" ",
+            "AND x.\"kind\" IN (SELECT jsonb_array_elements_text(",
+            $kinds,
+            "::jsonb)) ORDER BY x.\"lease_until\" LIMIT ",
+            $limit,
+            "::int8 FOR UPDATE SKIP LOCKED) AS e) AS d ORDER BY d.\"run_at\", d.\"id\" LIMIT ",
+            $limit,
+            "::int8"
+        )
+    };
+}
+
+/// A visit's whole lease in one statement (MR-5, docs/decisions.md 2.3): the burial of the running
+/// jobs whose lease ran out on their last attempt (`b`, the rows the lease's expired branch never
+/// takes: `attempts >= max_attempts` against `<`), up to `$2` plain jobs of the kinds `$4` (`p`) and
+/// up to `$5` effect jobs of the kinds `$6` (`f`), each set with its own limit, so an effect job never
+/// takes a writer slot's place and the per-tenant caps stay those of two leases. A job both kind sets
+/// name is leased once, as a plain one. The candidates are `MATERIALIZED` CTEs, evaluated exactly
+/// once: as `UPDATE ... WHERE id IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED)` the planner may run
+/// the subquery again for each row, and a rerun skips the rows the statement itself just updated, so
+/// one lease could take more than its limit. Each lease counts an attempt, sets `lease_until` `$3`
+/// seconds after the transaction's start and a new token.
+///
+/// Rows: the burial count first on every row, then the leased job and whether it is an effect job;
+/// plain jobs first, each set in lease order (`run_at`, then `id`). A lease that took nothing
+/// answers one row with the count and no job.
 /// Public so the plan gate (`tests/queue_plans.rs`) explains exactly this text.
-pub const LEASE: &str = "WITH c AS MATERIALIZED (SELECT d.\"id\", d.\"run_at\" FROM (\
-     SELECT r.\"id\", r.\"run_at\" FROM unnest(ARRAY(SELECT jsonb_array_elements_text($4::jsonb))) \
-     AS k(\"kind\") CROSS JOIN LATERAL (SELECT q.\"id\", q.\"run_at\" FROM \"zn_job\" AS q \
-     WHERE q.\"tenant_id\" = $1::int8 AND q.\"state\" = 'ready' AND q.\"kind\" = k.\"kind\" \
-     AND q.\"run_at\" <= now() ORDER BY q.\"run_at\", q.\"id\" LIMIT $2::int8 \
-     FOR UPDATE SKIP LOCKED) AS r \
-     UNION ALL SELECT e.\"id\", e.\"run_at\" FROM (SELECT x.\"id\", x.\"run_at\" \
-     FROM \"zn_job\" AS x WHERE x.\"tenant_id\" = $1::int8 AND x.\"state\" = 'running' \
-     AND x.\"lease_until\" < now() AND x.\"attempts\" < x.\"max_attempts\" \
-     AND x.\"kind\" IN (SELECT jsonb_array_elements_text($4::jsonb)) \
-     ORDER BY x.\"lease_until\" LIMIT $2::int8 FOR UPDATE SKIP LOCKED) AS e\
-     ) AS d ORDER BY d.\"run_at\", d.\"id\" LIMIT $2::int8) \
-     , u AS (UPDATE \"zn_job\" AS j SET \"state\" = 'running', \"attempts\" = j.\"attempts\" + 1, \
-     \"lease_until\" = now() + make_interval(secs => $3::float8), \
-     \"lease_token\" = gen_random_uuid()::text \
-     FROM c WHERE j.\"tenant_id\" = $1::int8 AND j.\"id\" = c.\"id\" \
-     RETURNING j.\"id\", j.\"kind\", j.\"payload\", j.\"run_as_user\", j.\"run_as_role\", \
-     j.\"attempts\", j.\"max_attempts\", j.\"lease_token\") \
-     SELECT u.\"id\", u.\"kind\", u.\"payload\", u.\"run_as_user\", u.\"run_as_role\", \
-     u.\"attempts\", u.\"max_attempts\", u.\"lease_token\" FROM u JOIN c ON c.\"id\" = u.\"id\" \
-     ORDER BY c.\"run_at\", c.\"id\"";
+pub const LEASE: &str = concat!(
+    "WITH b AS (UPDATE \"zn_job\" SET \"state\" = 'dead', \"finished_at\" = now(), ",
+    "\"lease_until\" = NULL, \"lease_token\" = NULL, ",
+    "\"last_error\" = 'ZN-J704: the lease ran out on the last attempt' ",
+    "WHERE \"tenant_id\" = $1::int8 AND \"state\" = 'running' AND \"lease_until\" < now() ",
+    "AND \"attempts\" >= \"max_attempts\" RETURNING 1), ",
+    "p AS MATERIALIZED (",
+    candidates!("$4", "$2"),
+    "), f AS MATERIALIZED (",
+    candidates!("$6", "$5"),
+    "), c AS MATERIALIZED (SELECT p.\"id\", p.\"run_at\", false AS \"effect\" FROM p ",
+    "UNION ALL SELECT f.\"id\", f.\"run_at\", true FROM f WHERE f.\"id\" NOT IN (SELECT p.\"id\" FROM p)), ",
+    "u AS (UPDATE \"zn_job\" AS j SET \"state\" = 'running', \"attempts\" = j.\"attempts\" + 1, ",
+    "\"lease_until\" = now() + make_interval(secs => $3::float8), ",
+    "\"lease_token\" = gen_random_uuid()::text ",
+    "FROM c WHERE j.\"tenant_id\" = $1::int8 AND j.\"id\" = c.\"id\" ",
+    "RETURNING j.\"id\", j.\"kind\", j.\"payload\", j.\"run_as_user\", j.\"run_as_role\", ",
+    "j.\"attempts\", j.\"max_attempts\", j.\"lease_token\"), ",
+    "n AS (SELECT count(*) AS \"buried\" FROM b) ",
+    "SELECT n.\"buried\", u.\"id\", u.\"kind\", u.\"payload\", u.\"run_as_user\", u.\"run_as_role\", ",
+    "u.\"attempts\", u.\"max_attempts\", u.\"lease_token\", c.\"effect\" ",
+    "FROM n LEFT JOIN (u JOIN c ON c.\"id\" = u.\"id\") ON true ",
+    "ORDER BY c.\"effect\", c.\"run_at\", c.\"id\""
+);
 /// Matches only while the lease is the caller's: same token, still running.
 const HELD: &str = "WHERE \"tenant_id\" = $1::int8 AND \"id\" = $2::int8 AND \"state\" = 'running' \
      AND \"lease_token\" = $3::text";
@@ -258,68 +293,25 @@ pub async fn enqueue(tx: &Tx, job: &Enqueue) -> Result<Option<i64>, DbError> {
     Ok(rows.first().and_then(|r| cell_int(r, 0)))
 }
 
-/// Makes `dead` every running job whose lease ran out on its last attempt; how many.
-///
-/// # Errors
-/// As [`enqueue`].
-pub async fn bury_expired(tx: &Tx) -> Result<u64, DbError> {
-    let tenant = tx.tenant();
-    tx.count(
-        tenant,
-        Ok(statement(
-            BURY_EXPIRED.to_owned(),
-            bound(vec![int(tenant.0)]),
-        )),
-    )
-    .await
-}
-
-/// Leases up to `limit` due jobs of `kinds` for `lease`: ready ones whose time came, and running ones
-/// whose lease ran out with attempts left. Rows another transaction holds are skipped, never waited
-/// for; jobs of other kinds are left to the workers that handle them. The lease ends `lease` after
-/// the transaction's start (`now()`).
+/// One visit's lease ([`Ask`], [`LEASE`]) in the open transaction `tx`: the burial of the jobs whose
+/// lease ran out on their last attempt, then up to `limit` due jobs of `kinds` and up to
+/// `effect_limit` of `effect_kinds`, for `lease`: ready ones whose time came, and running ones whose
+/// lease ran out with attempts left. Rows another transaction holds are skipped, never waited for;
+/// jobs of other kinds are left to the workers that handle them. The lease ends `lease` after the
+/// transaction's start (`now()`). One statement; [`lease_item`] is the same as a wave item.
 ///
 /// # Errors
 /// As [`enqueue`]; `ZN-S322` for a row the queue cannot have written.
-pub async fn lease(
-    tx: &Tx,
-    limit: u32,
-    lease: std::time::Duration,
-    kinds: &[String],
-) -> Result<Vec<Leased>, DbError> {
+pub async fn lease(tx: &Tx, ask: &Ask<'_>) -> Result<Leases, DbError> {
     let tenant = tx.tenant();
-    let params = bound(vec![
-        int(tenant.0),
-        int(i64::from(limit)),
-        Value::Float(lease.as_secs_f64()),
-        Value::Json(Json::from(kinds.to_vec())),
-    ]);
-    let rows = tx
-        .rows(tenant, Ok(statement(LEASE.to_owned(), params)))
-        .await?;
-    rows.iter()
-        .map(|r| {
-            Ok(Leased {
-                id: decode("id", cell_int(r, 0))?,
-                kind: decode("kind", cell_text(r, 1))?,
-                payload: match r.get(2) {
-                    Some(Some(Value::Json(j))) => j.clone(),
-                    _ => return Err(DbError::Decode("the queue returned no payload".into())),
-                },
-                run_as_user: cell_int(r, 3),
-                run_as_role: cell_text(r, 4),
-                attempts: decode("attempt count", cell_int(r, 5))?,
-                max_attempts: decode("attempt limit", cell_int(r, 6))?,
-                token: decode("lease token", cell_text(r, 7))?,
-            })
-        })
-        .collect()
+    let rows = tx.rows(tenant, Ok(lease_statement(tenant, ask))).await?;
+    leases(&rows)
 }
 
-async fn release(tx: &Tx, set: &str, params: Vec<Option<Value>>) -> Result<bool, DbError> {
+async fn release(tx: &Tx, id: i64, token: &str, how: &Release<'_>) -> Result<bool, DbError> {
     let tenant = tx.tenant();
     let n = tx
-        .count(tenant, Ok(statement(format!("{set}{HELD}"), params)))
+        .count(tenant, Ok(release_statement(tenant, id, token, how)))
         .await?;
     Ok(n == 1)
 }
@@ -330,8 +322,7 @@ async fn release(tx: &Tx, set: &str, params: Vec<Option<Value>>) -> Result<bool,
 /// # Errors
 /// As [`enqueue`].
 pub async fn complete(tx: &Tx, id: i64, token: &str) -> Result<bool, DbError> {
-    let params = bound(vec![int(tx.tenant().0), int(id), text(token)]);
-    release(tx, COMPLETE, params).await
+    release(tx, id, token, &Release::Complete).await
 }
 
 /// Puts the job back, due in `delay_secs`, with `error`; `false` as for [`complete`].
@@ -345,14 +336,7 @@ pub async fn retry(
     delay_secs: u32,
     error: &str,
 ) -> Result<bool, DbError> {
-    let params = bound(vec![
-        int(tx.tenant().0),
-        int(id),
-        text(token),
-        int(i64::from(delay_secs)),
-        text(error),
-    ]);
-    release(tx, RETRY, params).await
+    release(tx, id, token, &Release::Retry { delay_secs, error }).await
 }
 
 /// Gives the job up (`dead`) with `error`; `false` as for [`complete`].
@@ -360,8 +344,7 @@ pub async fn retry(
 /// # Errors
 /// As [`enqueue`].
 pub async fn bury(tx: &Tx, id: i64, token: &str, error: &str) -> Result<bool, DbError> {
-    let params = bound(vec![int(tx.tenant().0), int(id), text(token), text(error)]);
-    release(tx, BURY, params).await
+    release(tx, id, token, &Release::Bury { error }).await
 }
 
 /// Takes the tenant's tick lock for the rest of the transaction without waiting: the database's now in
@@ -591,13 +574,7 @@ pub async fn later(
     token: &str,
     delay: std::time::Duration,
 ) -> Result<bool, DbError> {
-    let params = bound(vec![
-        int(tx.tenant().0),
-        int(id),
-        text(token),
-        Value::Float(delay.as_secs_f64()),
-    ]);
-    release(tx, LATER, params).await
+    release(tx, id, token, &Release::Later { delay }).await
 }
 
 /// The texts of the statements the install executor's data half sends through this module
@@ -607,4 +584,350 @@ pub async fn later(
 #[must_use]
 pub fn install_statements() -> [&'static str; 2] {
     [SCHEDULE_STATE, WAKE_MISSED]
+}
+
+// ── One lease statement and finishes in the commit's round trip (MR-5) ──
+
+/// What one visit leases ([`lease`], [`lease_item`]): up to `limit` jobs of `kinds` (the plain kinds,
+/// one per writer slot) and up to `effect_limit` jobs of `effect_kinds` (one per effect slot), each
+/// limit on its own. A limit of 0, or no kinds, leases nothing of that set; the burial runs anyway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ask<'a> {
+    pub limit: u32,
+    pub kinds: &'a [String],
+    pub effect_limit: u32,
+    pub effect_kinds: &'a [String],
+    /// How long each lease lasts from the transaction's start.
+    pub lease: std::time::Duration,
+}
+
+/// What one lease did: the jobs it buried (their lease ran out on their last attempt) and the jobs
+/// it leased, the plain ones and the effect ones apart, each in lease order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Leases {
+    pub expired: u64,
+    pub jobs: Vec<Leased>,
+    pub effects: Vec<Leased>,
+}
+
+/// How a leased job leaves its lease, guarded by its token ([`release_item`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Release<'a> {
+    /// `done` ([`complete`]).
+    Complete,
+    /// `ready` again `delay_secs` from now, with `error` ([`retry`]).
+    Retry { delay_secs: u32, error: &'a str },
+    /// `dead`, with `error` ([`bury`]).
+    Bury { error: &'a str },
+    /// `ready` again `delay` after now, the attempt given back ([`later`]).
+    Later { delay: std::time::Duration },
+}
+
+fn lease_statement(tenant: TenantId, ask: &Ask<'_>) -> Statement {
+    // No kinds, no rows: a limit of 0 also keeps the expired branch from reading the tenant's
+    // expired running rows of other kinds.
+    let limit = |n: u32, kinds: &[String]| int(if kinds.is_empty() { 0 } else { i64::from(n) });
+    let params = bound(vec![
+        int(tenant.0),
+        limit(ask.limit, ask.kinds),
+        Value::Float(ask.lease.as_secs_f64()),
+        Value::Json(Json::from(ask.kinds.to_vec())),
+        limit(ask.effect_limit, ask.effect_kinds),
+        Value::Json(Json::from(ask.effect_kinds.to_vec())),
+    ]);
+    statement(LEASE.to_owned(), params)
+}
+
+/// [`lease`] as a wave item: sent with the `BEGIN` of `zn_sql::Db::open`, the lease costs no round
+/// trip of its own. Its answer is read back with [`leases_of`].
+#[must_use]
+pub fn lease_item(tenant: TenantId, ask: &Ask<'_>) -> Fixed {
+    Fixed {
+        tenant,
+        statement: lease_statement(tenant, ask),
+        rows: true,
+        what: "job lease",
+    }
+}
+
+/// What a [`lease_item`] answered.
+///
+/// # Errors
+/// `ZN-S322` when the answer is not the lease's rows.
+pub fn leases_of(answer: Option<&Answer>) -> Result<Leases, DbError> {
+    match answer {
+        Some(Answer::Rows(rows)) => leases(rows),
+        _ => Err(DbError::Decode("the job lease answered no rows".into())),
+    }
+}
+
+/// The rows of [`LEASE`]: the burial count on each, then a job and its set, or no job at all.
+fn leases(rows: &[Row]) -> Result<Leases, DbError> {
+    let Some(first) = rows.first() else {
+        return Err(DbError::Decode("the job lease answered no row".into()));
+    };
+    let buried = decode("burial count", cell_int(first, 0))?;
+    let mut out = Leases {
+        expired: u64::try_from(buried)
+            .map_err(|_| DbError::Decode("the job lease buried a negative count".into()))?,
+        ..Leases::default()
+    };
+    for r in rows {
+        // The one row of a lease that took nothing carries only the count.
+        if matches!(r.get(1), Some(None)) && rows.len() == 1 {
+            break;
+        }
+        let job = Leased {
+            id: decode("id", cell_int(r, 1))?,
+            kind: decode("kind", cell_text(r, 2))?,
+            payload: match r.get(3) {
+                Some(Some(Value::Json(j))) => j.clone(),
+                _ => return Err(DbError::Decode("the queue returned no payload".into())),
+            },
+            run_as_user: cell_int(r, 4),
+            run_as_role: cell_text(r, 5),
+            attempts: decode("attempt count", cell_int(r, 6))?,
+            max_attempts: decode("attempt limit", cell_int(r, 7))?,
+            token: decode("lease token", cell_text(r, 8))?,
+        };
+        match r.get(9) {
+            Some(Some(Value::Bool(false))) => out.jobs.push(job),
+            Some(Some(Value::Bool(true))) => out.effects.push(job),
+            _ => return Err(DbError::Decode("the job lease returned no set".into())),
+        }
+    }
+    Ok(out)
+}
+
+fn release_statement(tenant: TenantId, id: i64, token: &str, how: &Release<'_>) -> Statement {
+    let mut values = vec![int(tenant.0), int(id), text(token)];
+    let set = match how {
+        Release::Complete => COMPLETE,
+        Release::Retry { delay_secs, error } => {
+            values.extend([int(i64::from(*delay_secs)), text(error)]);
+            RETRY
+        }
+        Release::Bury { error } => {
+            values.push(text(error));
+            BURY
+        }
+        Release::Later { delay } => {
+            values.push(Value::Float(delay.as_secs_f64()));
+            LATER
+        }
+    };
+    statement(format!("{set}{HELD}"), bound(values))
+}
+
+/// [`complete`], [`retry`], [`bury`] or [`later`] as a wave item answering how many rows it changed
+/// (1 while the lease is `token`'s, else 0; [`released`]), so the release and its `COMMIT` ride one
+/// round trip (`zn_sql::Tx::finish`, `zn_sql::Db::write`). The transaction commits either way.
+#[must_use]
+pub fn release_item(tenant: TenantId, id: i64, token: &str, how: &Release<'_>) -> Fixed {
+    Fixed {
+        tenant,
+        statement: release_statement(tenant, id, token, how),
+        rows: false,
+        what: "job release",
+    }
+}
+
+/// Whether a [`release_item`] found the lease still its token's.
+///
+/// # Errors
+/// `ZN-S322` when the answer is not a row count.
+pub fn released(answer: Option<&Answer>) -> Result<bool, DbError> {
+    match answer {
+        Some(Answer::Count(n)) => Ok(*n == 1),
+        _ => Err(DbError::Decode("the job release answered no count".into())),
+    }
+}
+
+/// [`complete`] as a wave item that fails its transaction unless the lease is still `token`'s:
+/// another count than one row raises `ZNV01` through `zn_guard` (`ZN-S330`, the job's id as the
+/// offending id), so a `COMMIT` in the same pipeline rolls the job's work back instead of keeping
+/// work whose lease another worker may hold. Needs `zn_guard` (`zn_sql::wave::framework_migrations`).
+#[must_use]
+pub fn complete_held(tenant: TenantId, id: i64, token: &str) -> Fixed {
+    let mut statement = release_statement(tenant, id, token, &Release::Complete);
+    statement.sql = format!(
+        "WITH u AS ({} RETURNING 1) SELECT zn_guard(CASE WHEN count(*) = 1 THEN '{{}}'::int8[] \
+         ELSE ARRAY[$2::int8] END, 'ZNV01', 0, 0) FROM u",
+        statement.sql
+    );
+    Fixed {
+        tenant,
+        statement,
+        rows: true,
+        what: "job completion",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job_row(buried: i64, id: i64, effect: bool) -> Row {
+        vec![
+            Some(Value::Int(buried)),
+            Some(Value::Int(id)),
+            Some(Value::Text("work".into())),
+            Some(Value::Json(serde_json::json!({ "n": id }))),
+            None,
+            Some(Value::Text("test:worker".into())),
+            Some(Value::Int(1)),
+            Some(Value::Int(5)),
+            Some(Value::Text(format!("token-{id}"))),
+            Some(Value::Bool(effect)),
+        ]
+    }
+
+    fn nothing(buried: i64) -> Row {
+        let mut row = vec![None; 10];
+        row[0] = Some(Value::Int(buried));
+        row
+    }
+
+    #[test]
+    fn a_lease_answer_splits_plain_and_effect_jobs_in_order() {
+        let rows = [
+            job_row(2, 7, false),
+            job_row(2, 9, false),
+            job_row(2, 8, true),
+        ];
+        let got = leases(&rows).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(got.expired, 2);
+        let ids = |l: &[Leased]| l.iter().map(|j| j.id).collect::<Vec<_>>();
+        assert_eq!(ids(&got.jobs), [7, 9]);
+        assert_eq!(ids(&got.effects), [8]);
+        let first = &got.jobs[0];
+        assert_eq!(first.token, "token-7");
+        assert_eq!(first.run_as_user, None);
+        assert_eq!(first.run_as_role.as_deref(), Some("test:worker"));
+        assert_eq!((first.attempts, first.max_attempts), (1, 5));
+        assert_eq!(first.payload, serde_json::json!({ "n": 7 }));
+    }
+
+    #[test]
+    fn a_lease_that_took_nothing_answers_only_its_burial_count() {
+        let got = leases(&[nothing(3)]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            got,
+            Leases {
+                expired: 3,
+                ..Leases::default()
+            }
+        );
+        assert_eq!(leases(&[nothing(0)]).ok(), Some(Leases::default()));
+    }
+
+    #[test]
+    fn a_malformed_lease_answer_is_a_decode_error() {
+        let bad = |rows: &[Row]| leases(rows).err().map(|e| e.code());
+        assert_eq!(bad(&[]), Some("ZN-S322"), "no row at all");
+        assert_eq!(bad(&[nothing(-1)]), Some("ZN-S322"), "a negative count");
+        let mut no_count = job_row(0, 1, false);
+        no_count[0] = None;
+        assert_eq!(bad(&[no_count]), Some("ZN-S322"));
+        let mut no_set = job_row(0, 1, false);
+        no_set[9] = None;
+        assert_eq!(bad(&[no_set]), Some("ZN-S322"));
+        let mut no_payload = job_row(0, 1, false);
+        no_payload[3] = None;
+        assert_eq!(bad(&[no_payload]), Some("ZN-S322"));
+        let mut no_token = job_row(0, 1, false);
+        no_token[8] = None;
+        assert_eq!(bad(&[no_token]), Some("ZN-S322"));
+        // A row without a job among leased ones is not the lease's shape.
+        assert_eq!(bad(&[job_row(0, 1, false), nothing(0)]), Some("ZN-S322"));
+        assert_eq!(leases_of(None).err().map(|e| e.code()), Some("ZN-S322"));
+        assert_eq!(
+            leases_of(Some(&Answer::Count(1))).err().map(|e| e.code()),
+            Some("ZN-S322")
+        );
+        assert_eq!(
+            leases_of(Some(&Answer::Rows(vec![nothing(1)])))
+                .ok()
+                .map(|l| l.expired),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_set_without_kinds_asks_for_no_rows() {
+        let kinds = ["work".to_owned()];
+        let ask = Ask {
+            limit: 3,
+            kinds: &kinds,
+            effect_limit: 4,
+            effect_kinds: &[],
+            lease: std::time::Duration::from_millis(1500),
+        };
+        let st = lease_statement(TenantId(9), &ask);
+        assert_eq!(st.sql, LEASE);
+        assert_eq!(
+            st.params,
+            bound(vec![
+                int(9),
+                int(3),
+                Value::Float(1.5),
+                Value::Json(serde_json::json!(["work"])),
+                int(0),
+                Value::Json(serde_json::json!([])),
+            ])
+        );
+        let item = lease_item(TenantId(9), &ask);
+        assert!(item.rows);
+        assert_eq!(item.statement, st);
+    }
+
+    #[test]
+    fn each_release_binds_its_own_values_and_answers_a_count() {
+        let st = |how: &Release<'_>| release_statement(TenantId(2), 5, "tok", how);
+        let head = vec![int(2), int(5), text("tok")];
+        let with = |more: Vec<Value>| bound(head.iter().cloned().chain(more).collect());
+        let complete = st(&Release::Complete);
+        assert_eq!(complete.sql, format!("{COMPLETE}{HELD}"));
+        assert_eq!(complete.params, with(vec![]));
+        let retry = st(&Release::Retry {
+            delay_secs: 30,
+            error: "ZN-J703: no",
+        });
+        assert_eq!(retry.sql, format!("{RETRY}{HELD}"));
+        assert_eq!(retry.params, with(vec![int(30), text("ZN-J703: no")]));
+        let bury = st(&Release::Bury { error: "gone" });
+        assert_eq!(bury.sql, format!("{BURY}{HELD}"));
+        assert_eq!(bury.params, with(vec![text("gone")]));
+        let later = st(&Release::Later {
+            delay: std::time::Duration::from_secs(2),
+        });
+        assert_eq!(later.sql, format!("{LATER}{HELD}"));
+        assert_eq!(later.params, with(vec![Value::Float(2.0)]));
+        let item = release_item(TenantId(2), 5, "tok", &Release::Complete);
+        assert!(!item.rows);
+        assert_eq!(item.statement, complete);
+        assert_eq!(released(Some(&Answer::Count(1))).ok(), Some(true));
+        assert_eq!(released(Some(&Answer::Count(0))).ok(), Some(false));
+        assert_eq!(released(None).err().map(|e| e.code()), Some("ZN-S322"));
+        assert_eq!(
+            released(Some(&Answer::Done)).err().map(|e| e.code()),
+            Some("ZN-S322")
+        );
+    }
+
+    #[test]
+    fn a_held_completion_guards_its_count_with_the_job_id() {
+        let item = complete_held(TenantId(2), 5, "tok");
+        assert!(item.rows);
+        assert_eq!(
+            item.statement.params,
+            bound(vec![int(2), int(5), text("tok")])
+        );
+        let sql = &item.statement.sql;
+        assert!(sql.starts_with(&format!("WITH u AS ({COMPLETE}{HELD} RETURNING 1) ")));
+        assert!(sql.ends_with(
+            "SELECT zn_guard(CASE WHEN count(*) = 1 THEN '{}'::int8[] ELSE ARRAY[$2::int8] END, \
+             'ZNV01', 0, 0) FROM u"
+        ));
+    }
 }

@@ -1,7 +1,7 @@
 //! Round-trip budgets of the worker (CLAUDE.md rule 17): a visit of a tenant with no job sends a
 //! fixed number of statements, and each job adds the same fixed number (its transaction: BEGIN with
-//! the tenant and the opening, the handler's write, the completion, COMMIT), whatever the number of
-//! jobs. The pass runs its jobs in its own task, so `measure` counts them. A tick sends the same
+//! the tenant and the opening, the handler's write, the completion with COMMIT in one round trip),
+//! whatever the number of jobs. The pass runs its jobs in its own task, so `measure` counts them. A tick sends the same
 //! statements for one schedule as for fifty: the firings are enqueued in one statement and the new
 //! states written in one.
 
@@ -14,16 +14,19 @@ use zn_sql::admin::Admin;
 use zn_sql::query::TenantId;
 use zn_testkit::{Budget, measure};
 
-/// A visit with nothing to run: the tick (no schedules) and the burial with the lease.
+/// A visit with nothing to run: the tick (no schedules; 5 statements in 4 round trips) and the
+/// lease's transaction, whose `BEGIN` with the tenant carries the one lease statement (the burial,
+/// the plain and the effect jobs) in one round trip, then COMMIT (4 in 2; MR-5, 5 in 4 before).
 const IDLE: Budget = Budget {
-    statements: 10,
-    round_trips: 8,
+    statements: 9,
+    round_trips: 6,
 };
 
-/// What one job adds to a visit: its statements, and its round trips when it runs alone.
+/// What one job adds to a visit: its statements, and its round trips when it runs alone (BEGIN,
+/// the handler's write, the completion and COMMIT together; MR-5, 4 round trips before).
 const PER_JOB: Budget = Budget {
     statements: 5,
-    round_trips: 4,
+    round_trips: 3,
 };
 
 fn plus(base: Budget, jobs: u32) -> Budget {
@@ -144,29 +147,25 @@ async fn overdue(owner: &Admin, tenant: TenantId) -> common::Result {
 /// claims, performs (no statement) and records it. The same for 1 unit and for 100: claim and record
 /// batch their units, never a statement per unit.
 ///
-/// `test:send`: the visit as [`IDLE`] (10 statements in 8 round trips; a worker with only effect
-/// kinds sends the effect lease in place of the plain one), the claim transaction 5 in 4 (BEGIN
-/// with the tenant and the opening, the handler's select and update, COMMIT), the perform none,
-/// the record transaction 5 in 4 (BEGIN, the handler's update, the completion, COMMIT).
+/// `test:send`: the visit as [`IDLE`] (9 statements in 6 round trips; the one lease statement
+/// leases plain and effect kinds alike), the claim transaction 5 in 4 (BEGIN with the tenant and
+/// the opening, the handler's select and update, COMMIT), the perform none, the record transaction
+/// 5 in 3 (BEGIN, the handler's update, the completion with COMMIT; MR-5, 20 in 16 before).
 const EFFECT_BUDGETS: &[(&str, Budget)] = &[(
     "test:send",
     Budget {
-        statements: 20,
-        round_trips: 16,
+        statements: 19,
+        round_trips: 13,
     },
 )];
 
-/// A visit of a worker with plain and effect kinds that holds effect slots: the effect lease is sent
-/// together with the plain one, so one statement more than [`IDLE`] and no round trip more
-/// (decisions 2.3 "Effect jobs").
-const IDLE_BOTH: Budget = Budget {
-    statements: IDLE.statements + 1,
-    round_trips: IDLE.round_trips,
-};
+/// A visit of a worker with plain and effect kinds that holds effect slots: one lease statement
+/// takes both sets, so exactly [`IDLE`] (decisions 2.3 "Effect jobs"; MR-5: two leases pipelined
+/// before, one statement more and, under load, a round trip more).
+const IDLE_BOTH: Budget = IDLE;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_worker_with_both_kinds_sends_its_effect_lease_in_the_same_round_trip() -> common::Result
-{
+async fn a_worker_with_both_kinds_sends_one_lease_statement() -> common::Result {
     let t = database().await?;
     let units = common::effect::Units::new(common::effect::Plan::default());
     let handlers = Handlers::new()
