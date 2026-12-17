@@ -15,6 +15,11 @@ use crate::physical::SYSTEM_COLUMNS;
 /// Columns Postgres adds to every table; a field cannot shadow them.
 const PG_SYSTEM_COLUMNS: [&str; 6] = ["xmin", "xmax", "cmin", "cmax", "ctid", "tableoid"];
 
+/// Members every record and action draft has in logic besides its fields and system columns (the
+/// draft's `set()` and the class `constructor`): a field of the same name would take the member's place.
+/// Mirrors the SDK's `RECORD_MEMBERS` (`model.ts`), which refuses them at authoring with `ZN-M146`.
+const RECORD_MEMBERS: [&str; 2] = ["set", "constructor"];
+
 /// Kinds that can hold personal data, so they must declare `pii`.
 fn needs_pii(kind: &FieldKind) -> bool {
     matches!(
@@ -332,4 +337,22 @@ fn default_problem(kind: &FieldKind, value: &Json) -> Option<String> {
         }
         _ => "remove the default; null is not a default".to_owned(),
     })
+}
+
+impl Local<'_> {
+    /// A field of a model or an extension may not take the name of a record member (`RECORD_MEMBERS`);
+    /// an action argument may, since no record carries it.
+    pub(super) fn record_member(&mut self, f: &Field, at: &str) {
+        if RECORD_MEMBERS.contains(&f.name.as_str()) {
+            self.error(
+                code::SYSTEM_COLUMN,
+                format!("{at}/name"),
+                format!(
+                    "{:?} is the name of a member every record and action draft has in logic",
+                    f.name
+                ),
+                format!("choose a name other than: {}", list(RECORD_MEMBERS)),
+            );
+        }
+    }
 }

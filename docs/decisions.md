@@ -2039,6 +2039,19 @@ only wake a worker sooner.
   every identifier is quoted. Refused: `__` (the separator of physical names), the system columns, the
   hidden Postgres columns (`xmin`, `xmax`, `cmin`, `cmax`, `ctid`, `tableoid`), an `_id`/`_ids` suffix,
   and names over 63 bytes.
+  - **Record member names** (2026-12-17): a field of a model or an extension may not be named like a
+    member every record and action draft has in logic besides its fields and system columns: `set` (the
+    draft's `set({...})`) and `constructor` (the record's class), listed once in the SDK's
+    `RECORD_MEMBERS` and in `zn check` (`check::fields::RECORD_MEMBERS`). The SDK refuses them at
+    authoring (`ZN-M146`), `zn check` reports them as `ZN-E122`; action arguments may use them, since no
+    record carries an argument. A test walks the row and draft prototypes (up to `Object.prototype`, the
+    `snake_case` names only, since nothing else is a valid field name) and fails on a member the reserved
+    lists leave out, so a new method on a record cannot reopen the hole. Reason: a field `set` made every
+    draft class of its model throw while it was built (the field's accessor and the method on one
+    prototype), so every action on the model failed. Moving the draft's methods off the field namespace
+    (a symbol, or `ctx.set(order, {...})`) was the other way: it frees two names nobody uses today, but it
+    changes the public authoring API of every action that calls `order.set({...})` and leaves `constructor`
+    to collide anyway; refusing two names at authoring is cheaper and says so where the author can act.
 - **Views are Vue single files on our components** (owner, 2026-11-25; replaces "structure plus
   templates" of 2026-11-22, which kept the form skeleton in TypeScript and allowed only bindings in
   templates). Reason: one format for standard and custom layouts is easier to read, design and generate,
