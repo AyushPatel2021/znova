@@ -41,9 +41,6 @@ use crate::error::{ApiError, code};
 use crate::harden::json_body;
 use crate::state::AppState;
 
-/// Most group-by fields and most measures one request may ask for.
-const MAX_TERMS: usize = 8;
-
 fn unusable(pointer: String, message: String) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, code::UNKNOWN_FIELD, message).at(pointer)
 }
@@ -127,16 +124,22 @@ fn measure<'a>(model: &'a Model, json: &Json, at: &str) -> Result<Measure<'a>, A
     Ok((agg, Some(col(c)?), Some(f)))
 }
 
-fn list<'a>(b: &'a body::Object, key: &str, required: bool) -> Result<&'a [Json], ApiError> {
+/// The list at `key` of at most `max` entries (`ZN_GROUP_TERMS`), refused above it, never cut.
+fn list<'a>(
+    b: &'a body::Object,
+    key: &str,
+    required: bool,
+    max: usize,
+) -> Result<&'a [Json], ApiError> {
     match b.get(key) {
         None | Some(Json::Null) if !required => Ok(&[]),
-        Some(Json::Array(items)) if items.len() <= MAX_TERMS => Ok(items),
-        Some(Json::Array(_)) => Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            code::LIST_TOO_LONG,
-            format!("at most {MAX_TERMS} entries"),
-        )
-        .at(format!("/{key}"))),
+        Some(Json::Array(items)) if items.len() <= max => Ok(items),
+        Some(Json::Array(_)) => {
+            Err(
+                body::too_many(&format!("/{key}"), max, &format!("{key} entries"))
+                    .fix("ask for fewer; the operator sets the most with ZN_GROUP_TERMS"),
+            )
+        }
         _ => Err(ApiError::shape(format!("/{key}"), "expected a list")),
     }
 }
@@ -170,8 +173,9 @@ pub async fn group(
         .at(at.to_owned())
         .fix("filter on it instead, or use another field"))
     };
+    let max = state.reads().group_terms;
     let mut group_by = Vec::new();
-    for (i, g) in list(b, "group_by", true)?.iter().enumerate() {
+    for (i, g) in list(b, "group_by", true, max)?.iter().enumerate() {
         let at = format!("/group_by/{i}");
         let f = column_field(model, g, &at)?;
         if matches!(f.kind, FieldKind::Json | FieldKind::File { .. }) {
@@ -183,7 +187,7 @@ pub async fn group(
         }
     }
     let mut measures = Vec::new();
-    for (i, m) in list(b, "measures", false)?.iter().enumerate() {
+    for (i, m) in list(b, "measures", false, max)?.iter().enumerate() {
         let at = format!("/measures/{i}");
         let (agg, column, field) = measure(model, m, &at)?;
         if let Some(f) = field {
@@ -344,6 +348,35 @@ mod tests {
         assert_eq!(
             total.bytes,
             br#"{"groups":[{"key":[],"values":[9]}],"next":null}"#.to_vec()
+        );
+    }
+
+    #[test]
+    fn group_lists_stop_at_their_setting() {
+        let b = serde_json::json!({"group_by": ["a", "b"], "measures": []});
+        let b = b.as_object().cloned().unwrap_or_default();
+        assert_eq!(
+            list(&b, "group_by", true, 2).map(<[Json]>::len).ok(),
+            Some(2)
+        );
+        let e = list(&b, "group_by", true, 1).err();
+        assert_eq!(
+            e.map(|e| (e.status, e.code, e.pointer, e.message)),
+            Some((
+                StatusCode::BAD_REQUEST,
+                code::LIST_TOO_LONG,
+                Some("/group_by".to_owned()),
+                "at most 1 group_by entries".to_owned()
+            ))
+        );
+        assert_eq!(
+            list(&b, "measures", false, 1).map(<[Json]>::len).ok(),
+            Some(0)
+        );
+        assert_eq!(list(&b, "none", false, 1).map(<[Json]>::len).ok(), Some(0));
+        assert_eq!(
+            list(&b, "none", true, 1).err().map(|e| e.code),
+            Some(code::BAD_SHAPE)
         );
     }
 

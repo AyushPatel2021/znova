@@ -251,10 +251,12 @@ pub async fn search(
         )
         .fix("drop offset: after continues where the last page ended"));
     }
+    // The terms' count (ZN_ORDER_TERMS) is refused before the filter is compiled.
+    let order = body::order(b, reads.order_terms)?;
     let scope = scope(&state, &caller, model, Operation::Read, b.get("filter"))?;
     let q = Query {
         fields: body::opt_names(b, "fields")?,
-        order: body::order(b)?,
+        order,
         filter: Cond::True,
         limit: body::opt_u32(b, "limit")?
             .unwrap_or(DEFAULT_LIMIT)

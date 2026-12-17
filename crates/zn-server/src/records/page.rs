@@ -21,6 +21,12 @@ pub(crate) const ANSWER_CELLS: &str = "ZN-H450";
 pub const PAGE_MAX: u32 = MAX_LIMIT;
 /// `ZN_RELATED_PAGE_MAX` by default.
 pub const RELATED_PAGE_MAX: u32 = 1000;
+/// `ZN_ORDER_TERMS` by default: most terms of one request's `order`.
+pub const ORDER_TERMS: usize = 32;
+/// `ZN_GROUP_TERMS` by default: most `group_by` fields, and most `measures`, of one group request.
+pub const GROUP_TERMS: usize = 8;
+/// The largest `ZN_ORDER_TERMS` and `ZN_GROUP_TERMS`.
+pub const MAX_TERMS_SETTING: usize = 256;
 
 /// The operator's read settings (`zn_server::config::Config`): protection limits on one answer,
 /// never caps on data.
@@ -38,6 +44,12 @@ pub struct Reads {
     /// `ZN_CURSOR_MAX_BYTES`: most bytes of one `after` cursor, checked before it is decoded
     /// (`400 ZN-H457` above it). 1,024 to 1,048,576.
     pub cursor_max_bytes: usize,
+    /// `ZN_ORDER_TERMS`: most terms one request's `order` may hold (`400 ZN-H412` above it, never
+    /// cut). 1 to [`MAX_TERMS_SETTING`].
+    pub order_terms: usize,
+    /// `ZN_GROUP_TERMS`: most `group_by` fields, and most `measures`, one group request may hold
+    /// (`400 ZN-H412` above it). 1 to [`MAX_TERMS_SETTING`].
+    pub group_terms: usize,
 }
 
 impl Default for Reads {
@@ -47,6 +59,8 @@ impl Default for Reads {
             related_max: RELATED_PAGE_MAX,
             companies_inline: zn_engine::compile::INLINE_COMPANIES,
             cursor_max_bytes: super::cursor::CURSOR_MAX_BYTES,
+            order_terms: ORDER_TERMS,
+            group_terms: GROUP_TERMS,
         }
     }
 }

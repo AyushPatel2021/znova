@@ -46,6 +46,21 @@ pub fn sent(statements: u32, prepare: bool) -> InFlight {
     }
 }
 
+/// Opens a wave (MR-5): the requests `zn_sql` sends together without waiting for each other's
+/// answers, held from before the first until the last answer is read. Inside a scope the wave is one
+/// round trip (none when it joins requests already in flight) however soon its first answer is read,
+/// the same rule as `zn_sql::meter::hold`; its requests count their statements and syncs through
+/// [`sent`]. Outside a scope it counts nothing (each request there is its own round trip).
+pub fn hold() -> InFlight {
+    let scoped = CTX.try_with(crate::context::Ctx::start_hold).ok();
+    if let Some((channel, true)) = scoped {
+        ROUND_TRIPS[channel.index()].fetch_add(1, Ordering::Relaxed);
+    }
+    InFlight {
+        scoped: scoped.is_some(),
+    }
+}
+
 /// The process-wide totals per channel, in [`Channel::LABELS`] order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Counts {
@@ -100,6 +115,50 @@ mod tests {
         let after = counts();
         assert!(after.statements[Channel::OTHER] >= before.statements[Channel::OTHER] + 3);
         assert!(after.round_trips[Channel::OTHER] > before.round_trips[Channel::OTHER]);
+    }
+
+    #[tokio::test]
+    async fn a_wave_is_one_round_trip_even_when_its_first_request_is_answered_first() {
+        let before = counts();
+        let ((), done) = scope(Begin::new(Channel::Schedule), async {
+            {
+                let _wave = hold();
+                // Answered before the next one is queued: still the same wave.
+                drop(sent(2, false));
+                drop(sent(1, false));
+            }
+            // After the wave: a request alone is a round trip of its own.
+            drop(sent(1, false));
+            // A wave that starts while a request is in flight joins it.
+            let open = sent(1, false);
+            {
+                let _wave = hold();
+                drop(sent(1, false));
+            }
+            drop(open);
+            // Waves one after another each wait on their own.
+            let first = hold();
+            drop(sent(1, false));
+            drop(first);
+            let second = hold();
+            drop(sent(1, false));
+            drop(second);
+        })
+        .await;
+        let s = done.stats;
+        assert_eq!(
+            (s.statements, s.syncs, s.prepares, s.round_trips),
+            (8, 7, 0, 5)
+        );
+        let after = counts();
+        let at = Channel::Schedule.index();
+        // Other tests run in parallel: the schedule channel is only used here.
+        assert_eq!(after.statements[at] - before.statements[at], 8);
+        assert_eq!(after.round_trips[at] - before.round_trips[at], 5);
+        // Outside a scope a wave counts nothing; its requests count as before.
+        let other = counts().round_trips[Channel::OTHER];
+        drop(hold());
+        assert!(counts().round_trips[Channel::OTHER] >= other);
     }
 
     #[tokio::test]
