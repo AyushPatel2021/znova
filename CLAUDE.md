@@ -262,8 +262,8 @@ Enforced now:
   `npx`/`pnpm dlx`, cooldown bypass and destructive git commands; it also reads through git's own options
   (`git -C dir`, `git -c k=v`, quoted or not), a command passed to `bash -c '...'` or `eval '...'`, lines joined
   by a backslash, combined short flags (`-nm`), `git add *`, `+refspec` pushes, `GIT_CONFIG_*` settings and
-  `core.hooksPath` set to anything but `.githooks` (reading it is fine). It guards the agents; CI is the
-  backstop.
+  `core.hooksPath` set to anything but `.githooks` (reading it is fine); a heredoc's body is data, like quoted
+  text, unless a shell or `eval` reads it. It guards the agents; CI is the backstop.
 - The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside
   the repo, where `rust-toolchain.toml` applies.
 - Rule 17 (CI): `zn_sql::meter` counts what each request sends and `zn_testkit::Budget` compares it
