@@ -258,3 +258,25 @@ fn release_needs_a_host_and_a_reason() {
     );
     assert_eq!(code(&["bad host", "--reason", "r"]), Some("ZN-C707"));
 }
+
+#[test]
+fn audit_texts_refuse_control_characters() {
+    assert!(super::release::plain("operator ($USER)", "ops on host-1 (é, 運用)").is_ok());
+    for bad in [
+        "ops\nforged line",
+        "ops\r",
+        "ops\u{1b}[2J",
+        "ops\t",
+        "ops\u{7f}",
+        "ops\u{85}",
+    ] {
+        let err = super::release::plain("operator ($USER)", bad).err();
+        let text = err.as_ref().map_or_else(String::new, ToString::to_string);
+        assert_eq!(err.map(|e| e.code()), Some("ZN-C711"), "{bad:?}");
+        assert!(
+            text.starts_with("ZN-C711: the operator ($USER) holds the control character U+"),
+            "{text}"
+        );
+        assert!(!text.contains("forged"), "the text is never echoed: {text}");
+    }
+}

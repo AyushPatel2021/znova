@@ -438,6 +438,7 @@ async fn releases_a_held_tenant(env: &Env, tenant: TenantId) -> Result {
         err.starts_with("ZN-M133: the operator ($USER) of a hold release has 0 characters"),
         "{err}"
     );
+    refuses_a_forged_operator(env, &release).await;
     let (status, out, err) = zn(&release, &ops).await;
     assert_eq!((status, err.as_str()), (0, ""), "{out}");
     assert!(out.contains(" as database role "), "{out}");
@@ -539,4 +540,18 @@ async fn audit(db: &zn_sql::Db, tenant: TenantId) -> Result<Vec<Vec<Option<Value
             offset: None,
         })
         .await?)
+}
+
+/// A control character in `$USER` could forge a line of the audit record: refused before anything
+/// connects (`ZN-C711`).
+async fn refuses_a_forged_operator(env: &Env, release: &[&str]) {
+    let mut vars: std::collections::BTreeMap<String, String> =
+        env.vars().map(|(k, v)| (k.clone(), v.clone())).collect();
+    vars.insert("USER".to_owned(), "ops\nreleased by nobody".to_owned());
+    let (status, _, err) = zn(release, &Env::new(env.cwd().to_path_buf(), vars)).await;
+    assert_eq!(status, 1);
+    assert!(
+        err.starts_with("ZN-C711: the operator ($USER) holds the control character U+000A"),
+        "{err}"
+    );
 }

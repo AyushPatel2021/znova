@@ -24,7 +24,8 @@ use crate::error::CliError;
 /// Releases the hold of `request.host`'s tenant.
 ///
 /// # Errors
-/// `ZN-M133` for an empty or too long reason or an unset `USER`, `ZN-C707` for a host without an active tenant,
+/// `ZN-M133` for an empty or too long reason or an unset `USER`, `ZN-C711` for a control character in
+/// either, `ZN-C707` for a host without an active tenant,
 /// `ZN-M132` for a tenant not held or already released, `ZN-M134` during an install run or before `zn migrate`, and the
 /// errors of configuration and the database.
 pub async fn release(env: &Env, request: &ReleaseRequest) -> Result<Released, CliError> {
@@ -36,6 +37,8 @@ pub async fn release(env: &Env, request: &ReleaseRequest) -> Result<Released, Cl
         }
         .into());
     };
+    plain("operator ($USER)", &user)?;
+    plain("reason (--reason)", &request.reason)?;
     let release = Release::new(
         &format!("{} on {}", user.trim(), hostname()),
         &request.reason,
@@ -85,4 +88,20 @@ pub fn write_released(
          server"
     )?;
     Ok(())
+}
+
+/// Refuses a control character (a newline, a carriage return, an escape, ...) in `text`, which goes
+/// into the audit record and the operator's output, so no line of either can be forged (rule 19). The
+/// text itself is never echoed, only the character's code point.
+///
+/// # Errors
+/// `ZN-C711`.
+pub(super) fn plain(what: &str, text: &str) -> Result<(), CliError> {
+    match text.chars().find(|c| c.is_control()) {
+        Some(c) => Err(CliError::Control(format!(
+            "the {what} holds the control character U+{:04X}; give it as plain text on one line",
+            u32::from(c)
+        ))),
+        None => Ok(()),
+    }
 }
