@@ -258,3 +258,31 @@ async fn every_effect_kind_has_a_budget_and_keeps_it_at_one_unit_and_at_a_hundre
     }
     Ok(())
 }
+
+/// What a failed job adds to a visit: its transaction (BEGIN with the tenant and the opening, the
+/// handler's write, ROLLBACK; 4 statements in 3 round trips), then its release in a transaction of
+/// its own sent as one wave (BEGIN, the retry guarded by the lease token, COMMIT; 4 in 1, MR-5:
+/// 4 in 3 before).
+const PER_FAILED_JOB: Budget = Budget {
+    statements: 8,
+    round_trips: 4,
+};
+
+#[tokio::test]
+async fn a_failed_job_is_released_in_one_round_trip() -> common::Result {
+    let t = database().await?;
+    let handlers = Handlers::new().with("work", Recorder::new(Act::Retry));
+    let worker = Worker::new(t.db().clone(), handlers, vec![], quick())?;
+    // Warm the statement caches with a release of the same kind.
+    add(t.db(), 1).await?;
+    worker.pass(T1).await?;
+    // The warm job is ready again at once (no backoff in `quick`); the measured pass takes it.
+    let (pass, sent) = measure(worker.pass(T1)).await;
+    assert_eq!(pass?.outcomes.len(), 1);
+    Budget {
+        statements: IDLE.statements + PER_FAILED_JOB.statements,
+        round_trips: IDLE.round_trips + PER_FAILED_JOB.round_trips,
+    }
+    .check("a visit with one failed job", sent)?;
+    Ok(())
+}

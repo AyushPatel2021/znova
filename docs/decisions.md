@@ -914,11 +914,15 @@ only wake a worker sooner.
     took a round trip more whenever the second was sent after the first answer (the budget test
     failed 4 runs in 50 under load in the 2026-12-16 review). A failed job's release (retry or bury)
     and an effect job's put-back are one `Db::write`: `BEGIN`, the release and `COMMIT`, 4 statements
-    in 1 round trip (4 in 3 before). Folding the lease's `COMMIT` into the same round trip
+    in 1 round trip (4 in 3 before; a visit with one failed job 17 in 10, `budget.rs`). Folding the lease's `COMMIT` into the same round trip
     (`Db::write`) would cost the bound's guarantee: a visit bound that fires after the `COMMIT` went
     out could leave leased rows unspawned until their lease ends, so the commit stays its own round
     trip, sent only after the lease answered. Jobs of one visit run side by side, so their round trips overlap: a visit with
-    two jobs waits no more often than with one. A tick sends the same count for one schedule as for
+    two jobs kept in step waits exactly as often as with one (19 statements in 9 round trips; the
+    test runs on one thread with a handler that gates both jobs after their `BEGIN` and their write,
+    so the count does not hang on the order the database answers in, and a worker that ran them one
+    after another would never pass the first gate; before MR-5 it asserted "no more than one job"
+    on a pool of threads and failed 1 run in 20 under load). A tick sends the same count for one schedule as for
     fifty: 6 statements in 5 round trips for new schedules (BEGIN with the tenant and the lock wait,
     the tick lock, the states, the new states, COMMIT) and 8 in 7 for due ones (also the busy kinds
     and the firings).
@@ -4896,6 +4900,19 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   metrics above come with the observability work. `zn_testkit::measure` scopes a future and
   `zn_testkit::Budget::check` compares exactly: above the budget a change must say why here and raise
   it, below it the budget comes down, so the committed numbers always state what the code sends.
+  A wave (`db/wave.rs`, MR-5, 2026-12-17) is itself in flight in the meter (`meter::hold`) from before
+  its first request until its last answer is read, so its requests always ride it: counting by the
+  requests alone, a task preempted between two requests of one wave on a loaded machine could read
+  the first answer before queuing the second and count two round trips where nothing waited. The
+  guard is per wave, so a wave of another job in the same measured task never hides that job's own
+  wait. No count moves on a run that was not preempted: every route budget of
+  `crates/zn-server/tests/roundtrips.rs` passes unchanged. Requests sent outside a wave
+  (`try_join!` of single statements) keep the request rule; on a pool of threads they can still read
+  a whole round trip in one poll, so a budget that depends on two independent chains overlapping
+  runs on one thread (`crates/zn-jobs/tests/budget.rs`, the two-job visit). A commit sent in its own
+  task (`Tx::commit`) gives the tenant's lane share back before its answer wakes the caller, so the
+  caller's next transactions (a visit's jobs) never wait for that task to be scheduled again (the
+  rule of "release guards before replies").
   `crates/zn-server/tests/roundtrips.rs` holds one budget per route the server declares (it reads the
   `.route(...)` calls) and fails on a route without one. One statement may hold the scopes of several
   models (a read's joins). The root's scope is compiled by the request handler, the joined models'
