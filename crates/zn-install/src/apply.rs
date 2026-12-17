@@ -4,7 +4,8 @@
 //! 1. The newest settled release is the installed state (none on a fresh database). A target equal to
 //!    its target plans nothing and records nothing. A release still `expanding` (a run that stopped
 //!    part way) is resumed only toward its own target (`ZN-M086`), since ops already in place are
-//!    skipped by name and a different target could bind to them. A target that drops an installed
+//!    skipped by name and a different target could bind to them; one an older framework recorded,
+//!    without path indexes, is finished without them. A target that drops an installed
 //!    module (`ZN-M084`) or lowers a version alongside raised ones (`ZN-M085`) is refused unless
 //!    [`Gate::downgrade`]; a target that only lowers versions is an older release starting during a
 //!    rolling deploy, which plans nothing.
@@ -21,10 +22,11 @@
 //!    part way resumes on the next run. When asked, the contract steps run and it becomes
 //!    `contracted`.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use zn_engine::manifest::Manifest;
-use zn_schema::{Phase, Plan, PlanInput, Retired, Risk, Step};
+use zn_schema::{CatalogChange, PathIndex, Phase, Plan, PlanInput, Retired, Risk, Step};
 use zn_sql::DbError;
 use zn_sql::control::{DEV, Migrator, Release, ReleasePhase};
 use zn_sql::ddl::AppRole;
@@ -237,7 +239,7 @@ pub(crate) async fn schema(
         out.older = true;
         return Ok(out);
     }
-    let plan = plan_for(&state, target, retired, app_role)?;
+    let (plan, older_expanding) = plan_toward(&r, target, retired, app_role)?;
     let sha = plan_sha256(&plan);
     if let Some((release, recorded, _)) = &r.expanding
         && *recorded != sha
@@ -248,7 +250,12 @@ pub(crate) async fn schema(
     }
     out.plan = plan.clone();
     out.plan_sha256.clone_from(&sha);
-    let changed = r.expanding.is_some() || r.settled.is_none() || state.target != target;
+    // An unchanged target still changes when its path indexes do: a database installed before them
+    // gets them on the next run (docs/decisions.md section 5 "Indexes for declared paths").
+    let changed = r.expanding.is_some()
+        || r.settled.is_none()
+        || state.target != target
+        || changes_path_indexes(&plan);
     if changed {
         if plan.has_disabled() && !dev {
             return Err(InstallError::DevBuild {
@@ -281,7 +288,7 @@ pub(crate) async fn schema(
         && (changed || gate.contract)
         && gate.held.is_empty()
     {
-        let previous = plan_for(&r.before, &state.target, &state.retired(), app_role)?;
+        let previous = plan_recorded(&r.before, &state, app_role)?;
         if plan_sha256(&previous) != release.plan_sha256 {
             return Err(InstallError::Record(format!(
                 "the contract of release {} planned again differs from the plan it recorded",
@@ -295,7 +302,9 @@ pub(crate) async fn schema(
     if !changed {
         return Ok(out);
     }
-    let next = state.next(target, retired, &plan.catalog);
+    let mut next = state.next(target, retired, &plan.catalog);
+    // As the older framework recorded it (none), so its contract plans again without them.
+    next.path_indexes = next.path_indexes.take().filter(|_| !older_expanding);
     let id = match r.expanding {
         Some((id, _, _)) => id,
         // Recorded first, so a run that stops part way can only be resumed toward this target.
@@ -326,11 +335,46 @@ fn empty_plan() -> Plan {
     }
 }
 
+fn changes_path_indexes(plan: &Plan) -> bool {
+    plan.catalog.iter().any(|c| {
+        matches!(
+            c,
+            CatalogChange::AddPathIndex(_) | CatalogChange::DropPathIndex(_)
+        )
+    })
+}
+
+/// The plan from `state` to `target`, with the path indexes the database holds.
+fn plan_next(
+    state: &State,
+    target: &[Manifest],
+    retired: &Retired,
+    app_role: &AppRole,
+) -> Result<Plan, InstallError> {
+    let held = state.held_path_indexes()?;
+    plan_for(state, target, retired, app_role, Some(&held))
+}
+
+/// The plan the release that recorded `state` made from `before`, planned again as it was recorded:
+/// with path indexes only when that release recorded them (docs/decisions.md section 5).
+fn plan_recorded(before: &State, state: &State, app_role: &AppRole) -> Result<Plan, InstallError> {
+    let held = before.held_path_indexes()?;
+    let path_indexes = state.path_indexes.is_some().then_some(&held);
+    plan_for(
+        before,
+        &state.target,
+        &state.retired(),
+        app_role,
+        path_indexes,
+    )
+}
+
 fn plan_for(
     state: &State,
     target: &[Manifest],
     retired: &Retired,
     app_role: &AppRole,
+    path_indexes: Option<&BTreeSet<PathIndex>>,
 ) -> Result<Plan, InstallError> {
     let catalog = state.catalog()?;
     zn_schema::plan(&PlanInput {
@@ -339,6 +383,7 @@ fn plan_for(
         target,
         retired,
         app_role,
+        path_indexes,
     })
     .map_err(InstallError::Plan)
 }
@@ -422,6 +467,28 @@ fn serves_as_is(
         });
     }
     Ok(false)
+}
+
+/// The plan from the installed state to `target`, and whether it finishes a release an older
+/// framework left `expanding`: that one recorded no path indexes, so it is planned without them, as
+/// it was, and its hash matches; the next run adds them (docs/decisions.md section 5 "Indexes for
+/// declared paths").
+fn plan_toward(
+    r: &Releases,
+    target: &[Manifest],
+    retired: &Retired,
+    app_role: &AppRole,
+) -> Result<(Plan, bool), InstallError> {
+    let older = r
+        .expanding
+        .as_ref()
+        .is_some_and(|(_, _, recorded)| recorded.path_indexes.is_none());
+    let plan = if older {
+        plan_for(&r.state, target, retired, app_role, None)?
+    } else {
+        plan_next(&r.state, target, retired, app_role)?
+    };
+    Ok((plan, older))
 }
 
 #[cfg(test)]

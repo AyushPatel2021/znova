@@ -93,6 +93,7 @@ impl Planner<'_> {
             table: table.clone(),
             columns: all,
             unique: true,
+            desc_nulls_last: Vec::new(),
         });
         self.step(Stage::Index, table, op, subject, "new unique constraint");
     }
