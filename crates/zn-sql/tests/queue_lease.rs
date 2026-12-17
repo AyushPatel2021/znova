@@ -1,5 +1,7 @@
-//! The lease's guard against a kind in both sets (MR-5, `zn_sql::queue::LEASE`: `f` leaves out what
-//! `p` took), run on the SQL itself. The Rust builder refuses such an ask with a `debug_assert`, so a
+//! A kind in both sets of the lease (MR-5, `zn_sql::queue::LEASE`), run on the SQL itself: each job
+//! is leased once, whatever the plan does. On Postgres 18 `f` never returns a row `p` locked in the
+//! same statement, so the `NOT IN` guard (`f` leaves out what `p` took) is a second line of defence;
+//! these tests pin the outcome either way. The Rust builder refuses such an ask with a `debug_assert`, so a
 //! release build is the only other way to reach the statement with one. The test connects as the
 //! owner with the tenant setting, as the plan gate does: row-level security is not under test here.
 mod common;
@@ -115,8 +117,8 @@ async fn a_kind_in_both_sets_is_leased_once_as_plain() -> Result {
     Ok(())
 }
 
-/// With a plain limit below the shared kind's jobs, `f` asks for the jobs `p` took as well: the
-/// guard leaves those out, and the shared kind's other jobs go as effect jobs.
+/// With a plain limit below the shared kind's jobs: each job once, the two oldest of the shared kind
+/// as plain, the rest as effect jobs.
 #[tokio::test]
 async fn a_kind_in_both_sets_is_leased_once_when_the_plain_limit_is_smaller() -> Result {
     let (_t, c) = queue_db(READY).await?;
@@ -127,6 +129,12 @@ async fn a_kind_in_both_sets_is_leased_once_when_the_plain_limit_is_smaller() ->
     assert!(
         plain.iter().all(|l| l.1 == "both"),
         "plain jobs: {leased:?}"
+    );
+    // Jobs 1 and 2 are the shared kind's oldest (5 and 4 seconds ago).
+    assert_eq!(
+        plain.iter().map(|l| l.0).collect::<Vec<_>>(),
+        [1, 2],
+        "{leased:?}"
     );
     Ok(())
 }
@@ -141,12 +149,12 @@ async fn an_expired_lease_of_a_kind_in_both_sets_is_leased_once() -> Result {
          now() - make_interval(secs => g), 'old' || g FROM generate_series(1, 3) AS g",
     )
     .await?;
-    for (plain, effect) in [(10, 10), (1, 10)] {
+    for (plain, effect, as_plain) in [(10, 10, 3), (1, 10, 1)] {
         let leased = lease(&c, plain, r#"["both"]"#, effect, r#"["both"]"#).await?;
         once(&leased, 3, 1);
         assert_eq!(
             leased.iter().filter(|l| !l.2).count(),
-            usize::try_from(plain.min(3))?,
+            as_plain,
             "plain {plain}: {leased:?}"
         );
     }
