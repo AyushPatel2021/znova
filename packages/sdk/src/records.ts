@@ -156,6 +156,7 @@ function fail(code: string, message: string): Error {
 // `i`, `r` or `o` would collide with it. The readers are taken in the static blocks and live only here.
 let frameOf!: (record: RecordBase) => Frame;
 let rowOf!: (record: RecordBase) => number;
+let relationsOf!: (record: RecordBase) => Record<string, unknown>;
 let recorderOf!: (draft: DraftBase) => Recorder;
 let writtenOf!: (draft: DraftBase) => Record<string, unknown>;
 
@@ -163,6 +164,8 @@ let writtenOf!: (draft: DraftBase) => Record<string, unknown>;
 class RecordBase {
   readonly #f: Frame;
   readonly #i: number;
+  /** The related records read through each relation, by field: kept here, so the record stays frozen. */
+  readonly #rel = { __proto__: null } as unknown as Record<string, unknown>;
   constructor(frame: Frame, i: number) {
     this.#f = frame;
     this.#i = i;
@@ -170,6 +173,7 @@ class RecordBase {
   static {
     frameOf = (record) => record.#f;
     rowOf = (record) => record.#i;
+    relationsOf = (record) => record.#rel;
   }
 }
 
@@ -273,10 +277,10 @@ function handle(at: object, id: bigint, Handle: HandleClass): { readonly id: big
 
 /** The rows of a nested batch owned by row `i`: one (or null) for a `ref`, a list otherwise. */
 function relation(name: string, shape: Shape, single: boolean, shared: boolean, absent: readonly string[]): (this: Base) => unknown {
-  const key = `\u0000${name}`;
   const Row = rowClass(shape, absent);
   return function (this: Base) {
-    if (hasOwn(this, key)) return (this as unknown as Record<string, unknown>)[key];
+    const known = relationsOf(this);
+    if (hasOwn(known, name)) return known[name];
     const i = rowOf(this);
     const nested = frameOf(this).cols[name] as Nested;
     const from = nested.offsets[i] ?? 0;
@@ -286,7 +290,7 @@ function relation(name: string, shape: Shape, single: boolean, shared: boolean, 
     // A record reached through a ref or ref_many is the same object for every row of the batch.
     for (let j = from; j < to; j += 1) push(rows, ids === undefined ? new Row(nested, j) : identity(nested, ids[j] ?? 0n, () => new Row(nested, j)));
     const value = single ? (rows[0] ?? null) : freeze(rows);
-    defineProperty(this, key, { __proto__: null, value, enumerable: false });
+    put(known, name, value);
     return value;
   };
 }
@@ -308,6 +312,8 @@ export function rowClass(shape: Shape, absent: readonly string[] = NONE): RowCla
     // Written out: a default derived constructor may spread its arguments through the array iterator.
     constructor(frame: Frame, i: number) {
       super(frame, i);
+      // Frozen: module code cannot add a property to a record (its state is in private fields).
+      freeze(this);
     }
   };
   const proto = Row.prototype as object;
@@ -743,6 +749,7 @@ function draftClass(reads: Shape, fields: Shape): DraftClass {
     // Written out, as in `rowClass`.
     constructor(frame: Frame, i: number, rec: Recorder) {
       super(frame, i, rec);
+      freeze(this);
     }
   };
   const proto = Draft.prototype as object;

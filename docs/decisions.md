@@ -2220,8 +2220,11 @@ only wake a worker sooner.
       property was readable (`row.r.ops` was the write set, so module code pushed any op past `writes`
       and `sends` with no patch at all), assigning it ran an `Object.prototype` setter (an accessor `f`
       handed the record a forged frame and changed a formula), and a model field named `f`, `i`, `r` or
-      `o` collided with it (every record class of that model threw). The record classes' prototypes are
-      frozen. A module that patches any of 47 built-ins at its top level (the array, string, `Set`,
+      `o` collided with it (every record class of that model threw). What a relation read is kept in a
+      private field too, and records, drafts and the record classes' prototypes are frozen, so a record
+      owns no property and module code can add none (a `\u0000lines` defined first was read back as
+      the relation before). Records cannot be wrapped: a getter called on a Proxy of a record or on an
+      object made with `Object.create(record)` throws a bare TypeError (the private-field brand check). A module that patches any of 47 built-ins at its top level (the array, string, `Set`,
       `Map` and `WeakMap` methods above, both iterators, `Object.keys`, `entries`, `freeze`, `hasOwn`,
       `JSON.stringify`, `Function.prototype.call`, `BigInt.prototype.toString`,
       `RegExp.prototype.test`, setters on `Object.prototype` for a field name, `to`, `cc`, `bcc`, `key`,
@@ -2229,7 +2232,7 @@ only wake a worker sooner.
       neither a formula's result nor the frozenness of `__znS`, nor any compute, check or write set, nor
       lets an action past the glue's `writes` (ZN-M055) or `sends` and mail checks (ZN-M108):
       `packages/sdk/test/intrinsics.test.ts` runs every glue path under each patch alone, and a record
-      owns no property at all.
+      or draft owns no property at all, relations read or not.
       Who checks what: the glue's ZN-M055 and ZN-M108 are the early answer, with the module's own line.
       The host checks again what it applies: zn-server refuses an update of the action's own model that
       sets a field its `writes` leaves out (`records/ops.rs`), zn-runtime checks each `send_mail` op's

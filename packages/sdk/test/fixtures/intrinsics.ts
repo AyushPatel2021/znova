@@ -102,12 +102,27 @@ const CALLS: Readonly<Record<string, () => unknown>> = {
   "action: ref_many set": () => act((r) => r.tags.set([3n, 4n])),
   "action: ref_many set takes an array (ZN-M055)": () => act((r) => r.tags.set(new Set([3n]))),
   // A record keeps its frame, row, recorder and writes in private fields: nothing module code can reach.
+  // Relations are read first: what a relation read is kept off the record too, and a record is frozen.
   "records and drafts own no property": () => ({
-    row: compute((r) => String(Object.getOwnPropertyNames(r).length), "label", { k: "string" }, shape(READS), batch()),
+    row: compute((r) => {
+      const row = r as Draft;
+      let added = "added";
+      try {
+        // Before the first read: where the relation cache once lived, on the record.
+        Object.defineProperty(row, "\u0000lines", { value: ["forged"] });
+      } catch {
+        added = "refused";
+      }
+      void row.lines;
+      void row.tags;
+      return `${String(Reflect.ownKeys(row).length)}:${String(Object.isFrozen(row))}:${added}:${String(row.lines.length)}`;
+    }, "label", { k: "string" }, shape(READS), batch()),
     draft: act((r) => {
+      void r.lines;
+      void r.tags;
       const slot = (r as unknown as { r?: { ops?: unknown[] } }).r;
       if (slot?.ops !== undefined) slot.ops.push({ op: "send_mail", mail: "crm:other", record: 1 });
-      r.note = String(Object.getOwnPropertyNames(r).length);
+      r.note = `${String(Reflect.ownKeys(r).length)}:${String(Object.isFrozen(r))}`;
     }),
   }),
   // Fields named like a record's former slots: they are fields like any other.

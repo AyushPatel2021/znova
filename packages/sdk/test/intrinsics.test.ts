@@ -49,8 +49,8 @@ test("without a patch, every glue path gives its result: the write set, the refu
   refused("action: ref_many set takes an array (ZN-M055)", "ZN-M055");
   // No slot on the instance: the draft's `r` is not the recorder, so nothing reaches the write set through it.
   assert.deepEqual(ok("records and drafts own no property"), {
-    row: { cols: { label: ["0", "0"] } },
-    draft: { ops: [{ op: "update", model: "crm:item", id: "1", values: { note: "0" } }, { op: "update", model: "crm:item", id: "2", values: { note: "0" } }] },
+    row: { cols: { label: ["0:true:refused:2", "0:true:refused:1"] } },
+    draft: { ops: [{ op: "update", model: "crm:item", id: "1", values: { note: "0:true" } }, { op: "update", model: "crm:item", id: "2", values: { note: "0:true" } }] },
   });
   assert.deepEqual(ok("fields named f and i"), { compute: { cols: { label: ["x:1.50", "y:2"] } }, formula: { cols: { total: ["3.00", "4.00"] } } });
   assert.deepEqual(ok("action fields named r and o"), { ops: [{ op: "update", model: "crm:item", id: "1", values: { o: "x!", r: "x!?" } }] });

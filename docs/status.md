@@ -332,9 +332,9 @@ Order of work:
     the result unchanged.
     - Done on the branch `fix/sdk-glue-intrinsics`: every glue path (actions and write sets, mail options,
       checks, batch checks, computes, suggestions, `runtime.ts`), not only formulas, calls only built-ins
-      captured at load and walks lists by index; a record's frame, row, recorder and writes are private class
-      fields (a draft's `r` was the write set, and a model field named `f`, `i`, `r` or `o` broke every record
-      class of its model); `packages/sdk/test/intrinsics.test.ts` runs each path under 47 patches, one at a
+      captured at load and walks lists by index; a record's frame, row, recorder, writes and related records
+      are private class fields and records are frozen (a draft's `r` was the write set, and a model field
+      named `f`, `i`, `r` or `o` broke every record class of its model); `packages/sdk/test/intrinsics.test.ts` runs each path under 47 patches, one at a
       time. What is left is the three residues above (decisions 4).
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
