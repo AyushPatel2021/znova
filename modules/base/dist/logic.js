@@ -1669,6 +1669,45 @@ export const MAX_DECIMALS = 6n;
 export function decimalsInRange(decimals               )                {
   return decimals === null || (decimals >= 0n && decimals <= MAX_DECIMALS) ? true : `${decimals} decimals is outside 0 to ${MAX_DECIMALS}`;
 }
+
+// ── Logins in the form sign-in uses (SDK-12) ──
+
+/**
+ * Characters with the Unicode White_Space property, the set sign-in trims from both ends of a login
+ * (`zn_auth::normalize_login`, Rust's `str::trim`). Spelled out rather than `String.prototype.trim`,
+ * which also trims U+FEFF and keeps U+0085, so the two would disagree on those.
+ */
+const EDGE_SPACE = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/gu;
+
+/** A control character (general category Cc), which sign-in refuses anywhere in a login. */
+const CONTROL = /\p{Cc}/u;
+
+/**
+ * A code point the engine's Unicode tables do not assign (Cn). Sign-in lower-cases with Rust's
+ * tables, which may be a version newer: a character the engine does not know may lower-case there and
+ * not here, so it is refused rather than guessed (`crates/zn-cli/tests/login_forms.rs` compares the
+ * two over every scalar).
+ */
+const UNASSIGNED = /\p{Cn}/u;
+
+/** `login` as sign-in looks it up: spaces trimmed from both ends, then lower case. */
+export function signInForm(login        )         {
+  return login.replace(EDGE_SPACE, "").toLowerCase();
+}
+
+/**
+ * `true` when `login` is stored in the form sign-in looks it up, else the message saying why not. A
+ * login kept in that form makes the unique index on it case-insensitive for sign-in: two logins
+ * differing only in case or surrounding spaces can never both be stored.
+ */
+export function loginInSignInForm(login               )                {
+  if (login === null) return true;
+  if (CONTROL.test(login)) return "The login holds a control character";
+  if (UNASSIGNED.test(login)) return "The login holds a character this version does not know yet";
+  const form = signInForm(login);
+  if (form === "") return "The login is empty";
+  return form === login ? true : `Write the login as ${JSON.stringify(form)}: logins are lower case, without spaces at either end`;
+}
                                       
 
 export const Company = model("base:company", {
@@ -1854,6 +1893,22 @@ export const Unit = model("base:unit", {
       .default("1"),
     decimals: f.int("Decimals").help("Digits after the decimal point quantities in this unit are rounded to").required().default(2),
     active: f.bool("Active").help("Offered when quantities are entered; inactive units stay on existing records").default(true),
+    base: f.bool("Base unit").help("Marks the unit the category's factors count in; it is the base unit while its factor is 1").default(false),
+    base_of: f.ref("base:unit_category", "Base unit of").help("The category this unit is the base unit of: marked base with the factor 1; each category has at most one").computed(),
+  },
+
+  computes: {
+    /**
+     * The category of its base unit and nothing for the others, so base_unique allows one base unit per
+     * category while any number of other units leave it empty (unique indexes keep NULLS DISTINCT). A
+     * unit marked base counts only while its factor is 1, so a category a tenant rebased (gram 1,
+     * kilogram 1000) simply has no base unit when a release marks kilogram, instead of a refused
+     * upgrade (decisions 4 "Base units").
+     */
+    base_of: {
+      uses: (u) => [u.base, u.category, u.factor],
+      get: (u) => (u.base === true && u.factor !== null && compare(u.factor, "1") === 0 ? u.category : null),
+    },
   },
 
   capabilities: { search: ["name", "symbol"] },
@@ -1869,6 +1924,8 @@ export const Unit = model("base:unit", {
     },
     /** Quantities are rounded to 0 to 6 decimals. */
     decimals_range: { uses: (u) => [u.decimals], test: (u) => decimalsInRange(u.decimals), field: "decimals", message: "Decimals are from 0 to 6" },
+    /** At most one base unit per category (decisions 4 "Base units"). */
+    base_unique: { unique: ["base_of"], message: "The category already has a base unit" },
   },
 
   access: {
@@ -1896,6 +1953,8 @@ export const UnitCategory = model("base:unit_category", {
   },
 });
                                       
+
+                                                     
 
 // The principal: the framework reads sign-in, roles, companies and time zone from these fields
 // (decisions 7.1). Only administrators write this model; what users change about themselves lives in
@@ -1931,6 +1990,12 @@ export const User = model("base:user", {
       field: "company",
       message: "The user's company is one of their companies",
     },
+    /**
+     * The login is stored as sign-in looks it up (trimmed, lower case), so login_unique refuses a login
+     * that differs from another only in case when it is written, not later when a password is set
+     * (ZN-A517). Decisions 7.1 "Logins in the sign-in form".
+     */
+    login_sign_in_form: { uses: (u) => [u.login], test: (u) => loginInSignInForm(u.login), field: "login", message: "The login is lower case, without spaces at either end" },
   },
 
   principal: { login: "login", active: "active", roles: "roles.key", company: "company", companies: "companies", tz: "tz" },
@@ -1942,6 +2007,8 @@ export const User = model("base:user", {
     rules: {
       /** Users read the users of the companies they are members of. */
       colleagues: { roles: ["user"], ops: ["read"], where: (u, me) => u.companies.in(me.companies) },
+      /** Users read their own user record, also when they belong to no company yet. */
+      themselves: { roles: ["user"], ops: ["read"], where: (u, me) => u.id.is(me.user) },
     },
   },
 });
@@ -1984,7 +2051,7 @@ export const UserPreference = model("base:user_preference", {
     },
   },
 });
-const __znS = __znRecords.frozenJson("[{\"code\":{\"k\":\"string\"}},[\"currency\",\"name\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"code\",\"name\",\"symbol\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"direction\",\"name\"],{\"factor\":{\"k\":\"decimal\"}},[\"active\",\"category\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"category\",\"factor\",\"name\",\"symbol\"],{\"company\":{\"k\":\"ref\",\"a\":[\"country\",\"currency\",\"name\",\"parent\"]},\"companies\":{\"k\":\"ref_many\",\"a\":[\"country\",\"currency\",\"name\",\"parent\"]}},[\"active\",\"login\",\"name\",\"roles\",\"tz\"],{\"k\":\"ref\"}]");
+const __znS = __znRecords.frozenJson("[{\"code\":{\"k\":\"string\"}},[\"currency\",\"name\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"code\",\"name\",\"symbol\"],{\"code\":{\"k\":\"string\"}},[\"active\",\"direction\",\"name\"],{\"k\":\"ref\"},{\"base\":{\"k\":\"bool\"},\"category\":{\"k\":\"ref\",\"a\":[\"name\"]},\"factor\":{\"k\":\"decimal\"}},[\"active\",\"base_of\",\"decimals\",\"name\",\"symbol\"],{\"factor\":{\"k\":\"decimal\"}},[\"active\",\"base\",\"base_of\",\"category\",\"decimals\",\"name\",\"symbol\"],{\"decimals\":{\"k\":\"int\"}},[\"active\",\"base\",\"base_of\",\"category\",\"factor\",\"name\",\"symbol\"],{\"company\":{\"k\":\"ref\",\"a\":[\"country\",\"currency\",\"name\",\"parent\"]},\"companies\":{\"k\":\"ref_many\",\"a\":[\"country\",\"currency\",\"name\",\"parent\"]}},[\"active\",\"login\",\"name\",\"roles\",\"tz\"],{\"login\":{\"k\":\"string\"}},[\"active\",\"companies\",\"company\",\"name\",\"roles\",\"tz\"],{\"k\":\"ref\"}]");
 export function base$country$check$code_format(batch, params) {
   const e = __znRuntime.definition("base:country")["checks"]["code_format"];
   return __znRecords.check((r, c) => e.test(r, c), "The ISO code is two capital letters", "code", __znS[0], batch, params, __znS[1]);
@@ -2001,19 +2068,27 @@ export function base$language$check$code_format(batch, params) {
   const e = __znRuntime.definition("base:language")["checks"]["code_format"];
   return __znRecords.check((r, c) => e.test(r, c), "The code is a BCP 47 language tag", "code", __znS[6], batch, params, __znS[7]);
 }
+export function base$unit$compute$base_of(batch) {
+  const e = __znRuntime.definition("base:unit")["computes"]["base_of"];
+  return __znRecords.compute((r) => e.get(r), "base_of", __znS[8], __znS[9], batch, __znS[10]);
+}
 export function base$unit$check$factor_positive(batch, params) {
   const e = __znRuntime.definition("base:unit")["checks"]["factor_positive"];
-  return __znRecords.check((r, c) => e.test(r, c), "The factor is above zero", "factor", __znS[8], batch, params, __znS[9]);
+  return __znRecords.check((r, c) => e.test(r, c), "The factor is above zero", "factor", __znS[11], batch, params, __znS[12]);
 }
 export function base$unit$check$decimals_range(batch, params) {
   const e = __znRuntime.definition("base:unit")["checks"]["decimals_range"];
-  return __znRecords.check((r, c) => e.test(r, c), "Decimals are from 0 to 6", "decimals", __znS[10], batch, params, __znS[11]);
+  return __znRecords.check((r, c) => e.test(r, c), "Decimals are from 0 to 6", "decimals", __znS[13], batch, params, __znS[14]);
 }
 export function base$user$check$company_allowed(batch, params) {
   const e = __znRuntime.definition("base:user")["checks"]["company_allowed"];
-  return __znRecords.check((r, c) => e.test(r, c), "The user's company is one of their companies", "company", __znS[12], batch, params, __znS[13]);
+  return __znRecords.check((r, c) => e.test(r, c), "The user's company is one of their companies", "company", __znS[15], batch, params, __znS[16]);
+}
+export function base$user$check$login_sign_in_form(batch, params) {
+  const e = __znRuntime.definition("base:user")["checks"]["login_sign_in_form"];
+  return __znRecords.check((r, c) => e.test(r, c), "The login is lower case, without spaces at either end", "login", __znS[17], batch, params, __znS[18]);
 }
 export function base$user_preference$default$user(batch, params) {
   const e = __znRuntime.definition("base:user_preference")["defaults"]["user"];
-  return __znRecords.defaults((c) => e.get(c), "user", __znS[14], batch, params);
+  return __znRecords.defaults((c) => e.get(c), "user", __znS[19], batch, params);
 }

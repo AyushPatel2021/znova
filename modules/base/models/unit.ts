@@ -20,6 +20,22 @@ export const Unit = model("base:unit", {
       .default("1"),
     decimals: f.int("Decimals").help("Digits after the decimal point quantities in this unit are rounded to").required().default(2),
     active: f.bool("Active").help("Offered when quantities are entered; inactive units stay on existing records").default(true),
+    base: f.bool("Base unit").help("Marks the unit the category's factors count in; it is the base unit while its factor is 1").default(false),
+    base_of: f.ref("base:unit_category", "Base unit of").help("The category this unit is the base unit of: marked base with the factor 1; each category has at most one").computed(),
+  },
+
+  computes: {
+    /**
+     * The category of its base unit and nothing for the others, so base_unique allows one base unit per
+     * category while any number of other units leave it empty (unique indexes keep NULLS DISTINCT). A
+     * unit marked base counts only while its factor is 1, so a category a tenant rebased (gram 1,
+     * kilogram 1000) simply has no base unit when a release marks kilogram, instead of a refused
+     * upgrade (decisions 4 "Base units").
+     */
+    base_of: {
+      uses: (u) => [u.base, u.category, u.factor],
+      get: (u) => (u.base === true && u.factor !== null && compare(u.factor, "1") === 0 ? u.category : null),
+    },
   },
 
   capabilities: { search: ["name", "symbol"] },
@@ -35,6 +51,8 @@ export const Unit = model("base:unit", {
     },
     /** Quantities are rounded to 0 to 6 decimals. */
     decimals_range: { uses: (u) => [u.decimals], test: (u) => decimalsInRange(u.decimals), field: "decimals", message: "Decimals are from 0 to 6" },
+    /** At most one base unit per category (decisions 4 "Base units"). */
+    base_unique: { unique: ["base_of"], message: "The category already has a base unit" },
   },
 
   access: {

@@ -1,5 +1,7 @@
 import { f, model } from "@znova/sdk";
 
+import { loginInSignInForm } from "../lib/checks.ts";
+
 // The principal: the framework reads sign-in, roles, companies and time zone from these fields
 // (decisions 7.1). Only administrators write this model; what users change about themselves lives in
 // base:user_preference. `company` and `tz` must stay here (the principal reads them), so a user cannot
@@ -34,6 +36,12 @@ export const User = model("base:user", {
       field: "company",
       message: "The user's company is one of their companies",
     },
+    /**
+     * The login is stored as sign-in looks it up (trimmed, lower case), so login_unique refuses a login
+     * that differs from another only in case when it is written, not later when a password is set
+     * (ZN-A517). Decisions 7.1 "Logins in the sign-in form".
+     */
+    login_sign_in_form: { uses: (u) => [u.login], test: (u) => loginInSignInForm(u.login), field: "login", message: "The login is lower case, without spaces at either end" },
   },
 
   principal: { login: "login", active: "active", roles: "roles.key", company: "company", companies: "companies", tz: "tz" },
@@ -45,6 +53,8 @@ export const User = model("base:user", {
     rules: {
       /** Users read the users of the companies they are members of. */
       colleagues: { roles: ["user"], ops: ["read"], where: (u, me) => u.companies.in(me.companies) },
+      /** Users read their own user record, also when they belong to no company yet. */
+      themselves: { roles: ["user"], ops: ["read"], where: (u, me) => u.id.is(me.user) },
     },
   },
 });

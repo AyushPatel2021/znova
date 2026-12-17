@@ -295,8 +295,8 @@ impl HoldNames {
 }
 
 /// `zn_tenant_hold` (tenant-scoped, `docs/decisions.md` 5 "Shipped data"): at most one row per
-/// tenant, keyed `(tenant_id)`, present while the tenant is held because its shipped data failed:
-/// `code` the install error's code (`ZN-M089`, `ZN-M090`), `message` its text, `held_at` when the
+/// tenant, keyed `(tenant_id)`, present while the tenant is held because its data could not move:
+/// `code` the install error's code (`ZN-M089`, `ZN-M090`, `ZN-M130`, `ZN-M160`), `message` its text, `held_at` when the
 /// last failing run recorded it. A run that moves the tenant to the target deletes the row.
 fn hold_table(app_role: &AppRole) -> Result<DdlOp, IdentError> {
     let n = HoldNames::new()?;

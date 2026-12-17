@@ -1,5 +1,5 @@
 //! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M110`,
-//! `ZN-M112` or `ZN-M130`-`ZN-M134` code (`docs/error-codes.md`).
+//! `ZN-M112`, `ZN-M130`-`ZN-M134`, `ZN-M145` or `ZN-M160` code (`docs/error-codes.md`).
 
 use std::fmt;
 
@@ -118,6 +118,12 @@ pub enum InstallError {
     /// --page-budget-ms`) is not a whole number of milliseconds from [`crate::PageBudget::MIN_MS`]
     /// to [`crate::PageBudget::MAX_MS`]; `given` is the value as written.
     PageBudget { given: String },
+    /// `ZN-M160`: the database refuses values computed for `model` (an integrity error, class
+    /// `23`: a unique, reference, required or check constraint the tenant's own data now breaks),
+    /// in the data step's compute cascade or in a recompute page (`rows`: its first and last id).
+    /// A retry never gets past it, so the tenant is held ([`crate::hold`]) and the run carries on
+    /// (SDK-12). Boxed like `PageLimit`, so every install error stays small.
+    ComputeRefused(Box<Refused>),
 }
 
 /// Why a hold cannot be released now (`ZN-M134`).
@@ -141,6 +147,15 @@ pub struct PastLimit {
     pub first: i64,
     pub last: i64,
     pub error: LogicError,
+}
+
+/// What a `ZN-M160` refused: values computed for `model`, in a recompute page of the rows `rows`
+/// (first and last id) or, with `None`, in the data step's compute cascade.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refused {
+    pub model: String,
+    pub rows: Option<(i64, i64)>,
+    pub error: DbError,
 }
 
 impl InstallError {
@@ -178,6 +193,7 @@ impl InstallError {
             Self::ReleaseText { .. } => "ZN-M133",
             Self::ReleaseNotNow { .. } => "ZN-M134",
             Self::PageBudget { .. } => "ZN-M145",
+            Self::ComputeRefused(_) => "ZN-M160",
         }
     }
 
@@ -297,7 +313,10 @@ impl fmt::Display for InstallError {
                 f,
                 "the data steps must run as a role row-level security filters: {m}"
             ),
-            Self::Data(_) | Self::DataBroken { .. } | Self::DataRefused { .. } => self.fmt_data(f),
+            Self::Data(_)
+            | Self::DataBroken { .. }
+            | Self::DataRefused { .. }
+            | Self::ComputeRefused(_) => self.fmt_data(f),
             Self::PageRows { .. }
             | Self::PageLock { .. }
             | Self::ComputeMs { .. }
@@ -312,7 +331,7 @@ impl fmt::Display for InstallError {
 }
 
 impl InstallError {
-    /// The text of the shipped-data errors (`ZN-M088`-`ZN-M090`).
+    /// The text of the data errors (`ZN-M088`-`ZN-M090`, `ZN-M160`).
     fn fmt_data(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Data(findings) => {
@@ -339,6 +358,18 @@ impl InstallError {
                  may already hold a unique value: change or delete it, then run again",
                 keys.join(", ")
             ),
+            Self::ComputeRefused(refused) => {
+                let Refused { model, rows, error } = &**refused;
+                write!(f, "the database refuses the values computed for {model}")?;
+                if let Some((first, last)) = rows {
+                    write!(f, " rows {first} to {last}")?;
+                }
+                write!(
+                    f,
+                    ": {error}; the tenant's own records break the constraint: change them, then \
+                     run again"
+                )
+            }
             _ => Ok(()),
         }
     }
@@ -570,6 +601,11 @@ mod tests {
             })),
             InstallError::ComputeMs { given: "0".into() },
             InstallError::PageBudget { given: "0".into() },
+            InstallError::ComputeRefused(Box::new(Refused {
+                model: "m".into(),
+                rows: Some((1, 2)),
+                error: zn_sql::DbError::Connect("x".into()),
+            })),
         ]
         .into_iter()
         .chain(release_errors())

@@ -58,7 +58,9 @@
         "category": 3,
         "factor": 4,
         "decimals": 5,
-        "active": 6
+        "active": 6,
+        "base": 7,
+        "base_of": 8
       },
       "retired_fields": []
     },

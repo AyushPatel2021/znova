@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "base",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "framework": "^0.1",
     "label": "Base",
     "summary": "Users, roles, companies, currencies, countries, languages and units of measure"
@@ -475,6 +475,36 @@
             "kind": "bool"
           },
           "default": true
+        },
+        {
+          "name": "base",
+          "stable_id": 7,
+          "label": "Base unit",
+          "help": "Marks the unit the category's factors count in; it is the base unit while its factor is 1",
+          "type": {
+            "kind": "bool"
+          },
+          "default": false
+        },
+        {
+          "name": "base_of",
+          "stable_id": 8,
+          "label": "Base unit of",
+          "help": "The category this unit is the base unit of: marked base with the factor 1; each category has at most one",
+          "type": {
+            "kind": "ref",
+            "target": "base:unit_category"
+          },
+          "readonly": true,
+          "compute": {
+            "function": "base$unit$compute$base_of",
+            "depends": [
+              "base",
+              "category",
+              "factor"
+            ],
+            "store": true
+          }
         }
       ],
       "order": [
@@ -516,6 +546,14 @@
             "decimals"
           ],
           "message": "Decimals are from 0 to 6"
+        },
+        {
+          "kind": "unique",
+          "name": "base_unique",
+          "fields": [
+            "base_of"
+          ],
+          "message": "The category already has a base unit"
         }
       ]
     },
@@ -668,6 +706,15 @@
             "companies"
           ],
           "message": "The user's company is one of their companies"
+        },
+        {
+          "kind": "logic",
+          "name": "login_sign_in_form",
+          "function": "base$user$check$login_sign_in_form",
+          "depends": [
+            "login"
+          ],
+          "message": "The login is lower case, without spaces at either end"
         }
       ]
     },
@@ -916,6 +963,23 @@
       }
     },
     {
+      "name": "themselves",
+      "model": "base:user",
+      "roles": [
+        "base:user"
+      ],
+      "filter": [
+        "id",
+        "=",
+        {
+          "$ctx": "user"
+        }
+      ],
+      "ops": {
+        "read": true
+      }
+    },
+    {
       "name": "own_preferences",
       "model": "base:user_preference",
       "roles": [
@@ -947,7 +1011,7 @@
   },
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "536f56c7e9721f604eb4ca488e09daa859ce5d8b5dbcccb25fa3113eb38fd49d",
+    "sha256": "190e405f0c841c0ec48615a65fa117ee2ba84fb305c4764a26ebeb7e7d6a6c59",
     "exports": [
       "base$country$check$code_format",
       "base$currency$check$code_format",
@@ -955,9 +1019,13 @@
       "base$language$check$code_format",
       "base$unit$check$decimals_range",
       "base$unit$check$factor_positive",
+      "base$unit$compute$base_of",
       "base$user$check$company_allowed",
+      "base$user$check$login_sign_in_form",
       "base$user_preference$default$user",
-      "decimalsInRange"
+      "decimalsInRange",
+      "loginInSignInForm",
+      "signInForm"
     ],
     "files": [
       {
@@ -978,43 +1046,43 @@
       },
       {
         "path": "models/company.ts",
-        "line": 1672
+        "line": 1711
       },
       {
         "path": "models/country.ts",
-        "line": 1701
+        "line": 1740
       },
       {
         "path": "models/currency.ts",
-        "line": 1734
-      },
-      {
-        "path": "models/language.ts",
         "line": 1773
       },
       {
-        "path": "models/role.ts",
+        "path": "models/language.ts",
         "line": 1812
       },
       {
+        "path": "models/role.ts",
+        "line": 1851
+      },
+      {
         "path": "models/unit.ts",
-        "line": 1835
+        "line": 1874
       },
       {
         "path": "models/unit_category.ts",
-        "line": 1878
+        "line": 1935
       },
       {
         "path": "models/user.ts",
-        "line": 1898
+        "line": 1955
       },
       {
         "path": "models/user_preference.ts",
-        "line": 1948
+        "line": 2015
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 1987
+        "line": 2054
       }
     ]
   }
