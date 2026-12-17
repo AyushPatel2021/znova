@@ -1,8 +1,9 @@
 //! The recompute page settings (docs/decisions.md section 5 "Recompute pages"): how many rows one page
 //! takes ([`PageRows`], `ZN_INSTALL_PAGE_ROWS`), how long a page waits for a row another
 //! transaction holds ([`PageLock`], `ZN_INSTALL_PAGE_LOCK_MS`) and how long a page's compute call
-//! may run ([`ComputeDeadline`], `ZN_INSTALL_COMPUTE_MS`). Each is made only through its checked
-//! constructors, so a value out of range never reaches the executor.
+//! may run ([`ComputeDeadline`], `ZN_INSTALL_COMPUTE_MS`), and how long a page may hold its rows
+//! before the next page is halved ([`PageBudget`], `ZN_INSTALL_PAGE_BUDGET_MS`). Each is made only
+//! through its checked constructors, so a value out of range never reaches the executor.
 
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -245,6 +246,106 @@ impl Default for ComputeDeadline {
     }
 }
 
+/// How long a recompute page may hold its rows locked, from the read that locks them to its
+/// commit, before the pages after it are made smaller: the operator setting
+/// `ZN_INSTALL_PAGE_BUDGET_MS`, which `zn migrate --page-budget-ms` overrides for one run. A page
+/// that commits past it has done its work and keeps it (rolling it back would give no row back
+/// sooner and would lock the rows a second time for the retry); the next page asks for half the
+/// rows it held, and the rows stay halved for the rest of that compute group's pass over the
+/// tenant, as after a compute call past its deadline. A page of one row past it changes nothing:
+/// every row is still recomputed. The budget is the target that keeps a user's edit of a row a page
+/// holds inside the request writers' `ZN_DB_LOCK_TIMEOUT_MS` (2 s by default) once the pages fit
+/// it, so unset it is a quarter of that wait ([`PageBudget::under`]), as the page lock wait is
+/// (docs/decisions.md section 5 "Recompute pages").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PageBudget(Duration);
+
+impl PageBudget {
+    /// The environment variable that sets it, in milliseconds.
+    pub const VAR: &'static str = "ZN_INSTALL_PAGE_BUDGET_MS";
+    /// The shortest budget, in milliseconds: every page of more than one row halves the next.
+    pub const MIN_MS: u64 = 1;
+    /// The longest budget, in milliseconds: a minute, as the page lock wait.
+    pub const MAX_MS: u64 = 60_000;
+    /// The default: a quarter of the request writers' default 2 s lock wait.
+    pub const DEFAULT: Self = Self(Duration::from_millis(500));
+
+    /// A budget of `ms` milliseconds.
+    ///
+    /// # Errors
+    /// `ZN-M145` when `ms` is not from [`PageBudget::MIN_MS`] to [`PageBudget::MAX_MS`].
+    pub fn new(ms: u64) -> Result<Self, InstallError> {
+        if (Self::MIN_MS..=Self::MAX_MS).contains(&ms) {
+            Ok(Self(Duration::from_millis(ms)))
+        } else {
+            Err(InstallError::PageBudget {
+                given: ms.to_string(),
+            })
+        }
+    }
+
+    /// The setting as written in the environment or on the command line: decimal digits only
+    /// (milliseconds), surrounding white space ignored.
+    ///
+    /// # Errors
+    /// `ZN-M145` when `text` is not a whole number from [`PageBudget::MIN_MS`] to
+    /// [`PageBudget::MAX_MS`]; the error quotes at most its first 32 characters.
+    pub fn parse(text: &str) -> Result<Self, InstallError> {
+        let refused = || InstallError::PageBudget {
+            given: quoted(text),
+        };
+        number(text)
+            .ok_or_else(refused)
+            .and_then(|n| Self::new(n).map_err(|_| refused()))
+    }
+
+    /// The setting from the environment through `get`; unset, the default under the request
+    /// writers' lock wait `writers` ([`PageBudget::under`]).
+    ///
+    /// # Errors
+    /// `ZN-M145`, as [`PageBudget::parse`].
+    pub fn from_vars(
+        get: impl Fn(&str) -> Option<String>,
+        writers: Duration,
+    ) -> Result<Self, InstallError> {
+        get(Self::VAR).map_or_else(|| Ok(Self::under(writers)), |text| Self::parse(&text))
+    }
+
+    /// The budget.
+    #[must_use]
+    pub const fn get(self) -> Duration {
+        self.0
+    }
+
+    /// The default under the request writers' lock wait `writers`: [`PageBudget::DEFAULT`], or a
+    /// quarter of `writers` when that is shorter, and never under [`PageBudget::MIN_MS`].
+    #[must_use]
+    pub fn under(writers: Duration) -> Self {
+        let quarter = (writers / 4).max(Duration::from_millis(Self::MIN_MS));
+        Self(quarter.min(Self::DEFAULT.0))
+    }
+}
+
+impl Default for PageBudget {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// What times a recompute page's hold against its [`PageBudget`], for tests only (the feature
+/// `test-clock`, which only this crate's own dev-dependency enables): the wall clock, or a script
+/// of holds, so a test decides which pages overrun without asserting anything about elapsed time.
+#[cfg(feature = "test-clock")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum PageClock {
+    /// The monotonic wall clock, as every build without the feature.
+    #[default]
+    Wall,
+    /// The committed pages of each compute group's pass over a tenant hold their rows for these
+    /// durations in turn, the last one for every page after it (none: zero).
+    Holds(Vec<Duration>),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,7 +355,8 @@ mod tests {
         match e {
             InstallError::PageRows { given }
             | InstallError::PageLock { given }
-            | InstallError::ComputeMs { given } => (code, given),
+            | InstallError::ComputeMs { given }
+            | InstallError::PageBudget { given } => (code, given),
             other => panic!("{other}"),
         }
     }
@@ -428,5 +530,89 @@ mod tests {
                     .to_owned()
             )
         );
+    }
+
+    #[test]
+    fn the_page_budget_holds_from_one_millisecond_to_a_minute() {
+        assert_eq!(PageBudget::DEFAULT.get(), Duration::from_millis(500));
+        assert_eq!(PageBudget::default(), PageBudget::DEFAULT);
+        assert_eq!(crate::Options::default().page_budget, PageBudget::DEFAULT);
+        for at in [1, 500, 60_000] {
+            assert_eq!(
+                PageBudget::new(at).map(PageBudget::get),
+                Ok(Duration::from_millis(at))
+            );
+        }
+        for past in [0, 60_001, u64::MAX] {
+            assert_eq!(
+                PageBudget::new(past).map_err(given),
+                Err(("ZN-M145", past.to_string()))
+            );
+        }
+        let ms = |text: &str| PageBudget::parse(text).map(PageBudget::get);
+        assert_eq!(ms(" 250 "), Ok(Duration::from_millis(250)));
+        assert_eq!(ms("1"), Ok(Duration::from_millis(1)));
+        assert_eq!(ms("60000"), Ok(Duration::from_secs(60)));
+        for bad in ["0", "60001", "", " ", "0.5", "500ms", "-1", "+5"] {
+            assert_eq!(
+                ms(bad).map_err(given),
+                Err(("ZN-M145", bad.to_owned())),
+                "{bad:?}"
+            );
+        }
+        let long = "9".repeat(40);
+        assert_eq!(
+            ms(&long).map_err(given),
+            Err(("ZN-M145", "9".repeat(32))),
+            "quoted cut"
+        );
+        let text = PageBudget::parse("0").map_err(|e| e.to_string());
+        assert_eq!(
+            text,
+            Err(
+                "ZN-M145: \"0\" ms for a recompute page's time budget: give a whole number from 1 \
+                 to 60000 (ZN_INSTALL_PAGE_BUDGET_MS, zn migrate --page-budget-ms)"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn the_page_budget_comes_from_the_environment_or_follows_the_writers_wait() {
+        let writers = Duration::from_millis(2000);
+        let unset = PageBudget::from_vars(|_| None, writers);
+        assert_eq!(unset, Ok(PageBudget::DEFAULT));
+        let shorter = PageBudget::from_vars(|_| None, Duration::from_millis(1000));
+        assert_eq!(shorter.map(PageBudget::get), Ok(Duration::from_millis(250)));
+        let var = |v: &'static str| {
+            PageBudget::from_vars(
+                move |k| (k == PageBudget::VAR).then(|| v.to_owned()),
+                writers,
+            )
+        };
+        assert_eq!(
+            var("60000").map(PageBudget::get),
+            Ok(Duration::from_secs(60))
+        );
+        assert_eq!(var("1").map(PageBudget::get), Ok(Duration::from_millis(1)));
+        assert_eq!(
+            var("60001").map_err(given),
+            Err(("ZN-M145", "60001".to_owned()))
+        );
+        assert_eq!(var("0").map_err(given), Err(("ZN-M145", "0".to_owned())));
+        let under = |ms| {
+            PageBudget::under(Duration::from_millis(ms))
+                .get()
+                .as_millis()
+        };
+        assert_eq!(
+            under(2000),
+            500,
+            "the default writers' wait gives the default"
+        );
+        assert_eq!(under(60_000), 500, "a longer writers' wait never raises it");
+        assert_eq!(under(1999), 499, "a shorter one gives a quarter");
+        assert_eq!(under(3), 1, "never under one millisecond");
+        assert_eq!(under(0), 1);
     }
 }
