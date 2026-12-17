@@ -657,7 +657,13 @@ def main() -> int:
         self_test_workflows()
         return 0
     root = Path(git("rev-parse", "--show-toplevel", cwd=Path.cwd()).strip())
-    base = sys.argv[sys.argv.index("--base") + 1] if "--base" in sys.argv else None
+    base = None
+    if "--base" in sys.argv:
+        at = sys.argv.index("--base") + 1
+        if at >= len(sys.argv) or sys.argv[at].startswith("--"):
+            print("usage: tools/check_repo.py [--staged | --base REV | --self-test]", file=sys.stderr)
+            return 2
+        base = sys.argv[at]
     errors = run(root, staged="--staged" in sys.argv, base=base)
     for e in errors:
         print(f"check_repo: {e}", file=sys.stderr)
@@ -1323,12 +1329,16 @@ def check_workflows(files: list[str], cwd: Path) -> list[str]:
             if block is not None:
                 if not line.strip() or len(line) - len(line.lstrip()) > block:
                     if "${{" in line:
-                        errors.append(f"{f}:{n}: an expression inside a run script; pass it through env:")
+                        errors.append(f"{f}:{n}: an expression inside a run script; pass it through env: "
+                                  "and use the variable")
                     continue
                 block = None
             code = line.split(" #", 1)[0]
-            if "pull_request_target" in code:
-                errors.append(f"{f}:{n}: pull_request_target is not allowed in a public repository")
+            if "pull_request_target" in code or re.search(r"\bworkflow_run\b", code):
+                errors.append(f"{f}:{n}: pull_request_target and workflow_run are not allowed in a public "
+                              "repository (they run with the base repository's token on a fork's changes)")
+            if re.search(r"secrets:\s*inherit\b|\(\s*secrets\s*\)", code):
+                errors.append(f"{f}:{n}: secrets passed whole (secrets: inherit, toJSON(secrets)); workflows here take no secrets")
             runs_on = re.match(r"^\s*runs-on:\s*(.*)$", code)
             if runs_on and not re.fullmatch(r"(ubuntu|windows|macos)-[\w.-]+", runs_on[1].strip()):
                 errors.append(f"{f}:{n}: runs-on must name a GitHub-hosted runner literally")
@@ -1338,7 +1348,8 @@ def check_workflows(files: list[str], cwd: Path) -> list[str]:
             run = WORKFLOW_RUN.match(code)
             if run:
                 if "${{" in run[2]:
-                    errors.append(f"{f}:{n}: an expression inside a run script; pass it through env:")
+                    errors.append(f"{f}:{n}: an expression inside a run script; pass it through env: "
+                                  "and use the variable")
                 if run[2].strip()[:1] in "|>":
                     block = len(run[1])
     return errors
@@ -1357,7 +1368,9 @@ def self_test_workflows() -> None:
         "on: [pull_request_target]\njobs:\n  a:\n    runs-on: self-hosted\n    steps:\n"
         "      - run: echo ${{ github.event.pull_request.title }}\n      - run: |\n          ok\n"
         "          echo ${{ github.head_ref }}\n      - env:\n          T: ${{ secrets.NPM_TOKEN }}\n"
-        "  b:\n    runs-on: ${{ vars.RUNNER }}\n"
+        "  b:\n    runs-on: ${{ vars.RUNNER }}\n    secrets: inherit\n"
+        "    env:\n      ALL: ${{ toJSON(secrets) }}\n"
+        "on:\n  workflow_run:\n"
     )
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1375,6 +1388,9 @@ def self_test_workflows() -> None:
             "bad.yml:9: an expression inside a run script",
             "bad.yml:11: secret NPM_TOKEN",
             "bad.yml:13: runs-on must name",
+            "bad.yml:14: secrets passed whole",
+            "bad.yml:16: secrets passed whole",
+            "bad.yml:18: pull_request_target and workflow_run",
         ]
         joined = "\n".join(found)
         for w in want:

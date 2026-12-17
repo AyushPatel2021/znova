@@ -4,10 +4,11 @@ on:
     branches: [main]
   pull_request:
 permissions: {}
-# A newer push to the same pull request cancels the older run; on main every commit runs to the end, so
-# each merge gets its own verdict and saves its caches.
+# A newer push to the same pull request cancels the older run. On main each commit is its own group (a
+# group keeps one pending run and drops older pending ones), so every merge runs to the end, gets its own
+# verdict and saves its caches.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
   CARGO_TERM_COLOR: always

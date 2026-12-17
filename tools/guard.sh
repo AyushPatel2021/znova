@@ -32,7 +32,7 @@ SECRETS+='|\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b
 SECRETS+='|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'
 SECRETS+='|\bxox[baprs]-[0-9A-Za-z-]{10,}'
 SECRETS+='|\bsk-ant-[A-Za-z0-9_-]{20,}|\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}'
-SECRETS+='|\bAIza[0-9A-Za-z_-]{35}\b|\bglpat-[0-9A-Za-z_-]{20,}|\bnpm_[A-Za-z0-9]{36}\b|\b[rs]k_live_[0-9A-Za-z]{24,}'
+SECRETS+='|\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])|\bglpat-[0-9A-Za-z_-]{20,}|\bnpm_[A-Za-z0-9]{36}\b|\b[rs]k_live_[0-9A-Za-z]{24,}'
 # User info stops at the first `/`: RFC 3986 allows no raw `/` there (a password holding one is written %2F,
 # which the password class matches), so `scheme://host/a:b@c` is a path, not a password.
 SECRETS+="|\\b[a-z][a-z0-9+.-]*://[^\\s/:@\"'\`<>]*:(?!$SECRET_FAKE)[^\\s/@\"'\`<>]+@(?!$SECRET_HOST)"
@@ -72,12 +72,13 @@ check_index() {
   [ "$rc" -le 1 ] || report "the file type check could not run (grep exit $rc)"
   [ -z "$hits" ] || report ".tsx, .jsx and .svelte files are not allowed (views and components are .vue files):"$'\n'"$hits"
 
-  # Attribute forms only: a quote after `=`, or an unquoted value right after `=` (`style=x`), at the start
-  # of a line or after whitespace; script code such as `const style = 1` passes.
+  # Attribute forms only: a quoted value after whitespace or at the start of a line, or an unquoted value
+  # inside a tag that opens on the same line (`<b onclick = go()>`); script code such as `const style = 1`
+  # or `let online=true` passes. An unquoted value on a continuation line of a tag is not seen.
   local rc=0
   hits="$(git grep --cached -P -n -I -e '\bv-html\b' -e '(?i)(:|v-bind:)inner-?html\b' \
-    -e '(?i)(^|\s)style(\s*=\s*["'"'"']|=[^\s"'"'"'=>])' \
-    -e '(?i)(^|\s)on[a-z]+(\s*=\s*["'"'"']|=[^\s"'"'"'=>])' -- '*.vue')" || rc=$?
+    -e '(?i)(^|\s)(style|on[a-z]+)\s*=\s*["'"'"']' \
+    -e '(?i)<[a-z][^>]*\s(style|on[a-z]+)\s*=\s*[^\s"'"'"'=>]' -- '*.vue')" || rc=$?
   [ "$rc" -le 1 ] || report "the .vue attribute check could not run (git grep exit $rc)"
   [ -z "$hits" ] || report ".vue files may not use v-html, innerHTML bindings, style=\"\" or on* attributes (CLAUDE.md rule 3):"$'\n'"$hits"
 
@@ -119,6 +120,8 @@ self_test() {
   printf '<template><b :innerHTML="x"/></template>\n' > "$tmp/G.vue"; git -C "$tmp" add .; expect 1 "an innerHTML binding"
   printf '<template><p style=color:red /></template>\n' > "$tmp/H.vue"; git -C "$tmp" add .; expect 1 "an unquoted style attribute"
   printf '<template><b onclick=go() /></template>\n' > "$tmp/I.vue"; git -C "$tmp" add .; expect 1 "an unquoted on* attribute"
+  printf '<template><b onclick = go() /></template>\n' > "$tmp/L.vue"; git -C "$tmp" add .; expect 1 "an unquoted on* attribute with spaces"
+  printf '<script setup lang="ts">\nlet online=true; let styles=1;\n</script>\n' > "$tmp/M.vue"; git -C "$tmp" add .; expect 0 "script code like online=true"
   printf '<template><b\nonclick="go()"\n/></template>\n' > "$tmp/J.vue"; git -C "$tmp" add .; expect 1 "an on* attribute at the start of a line"
   printf '<template><p\nstyle="color: red"\n/></template>\n' > "$tmp/K.vue"; git -C "$tmp" add .; expect 1 "a style attribute at the start of a line"
   printf '<template><b @click="go" :style="s"/></template>\n<script setup lang="ts">\nconst style = 1; const onSave = () => style;\n</script>\n<style scoped>b{}</style>\n' > "$tmp/D.vue"; git -C "$tmp" add .; expect 0 "Vue events, style bindings, script code and scoped styles"

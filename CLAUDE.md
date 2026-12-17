@@ -189,16 +189,17 @@ Enforced now:
   unless the password is a placeholder (`p`, `pw`, `pass`, `secret`,
   `x...`, `*...`, `{...}`, `$VAR`, `%s`) or the host is reserved (`example`, `example.com`, `.net`, `.org`,
   `*.example`, `*.test`, `*.invalid`, the documentation address ranges); reported as file and line only, never
-  the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes are caught quoted or
-  unquoted, after whitespace or at the start of a line. A check whose grep cannot run (exit above 1)
+  the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes are caught quoted (after
+  whitespace or at the start of a line) or unquoted inside a tag that opens on the same line. A check whose grep cannot run (exit above 1)
   fails the guard, never reads as clean (self-tested with a broken grep).
 - `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm settings, action
   SHAs, image digests in compose files and workflows with one digest per image, no npx), and docs sync
   (error codes registered, dependencies registered, crates and packages in `docs/structure.md`,
   `docs/status.md` touched when files are added or removed: per commit with `--staged`, and in CI over the
   pull request's commits with `--base origin/<base>`), and workflow safety for a public repository
-  (`check_workflows`: no `pull_request_target`, `runs-on` names a GitHub-hosted runner literally, a top-level
-  `permissions: {}`, no secret but `GITHUB_TOKEN`, no `${{ }}` expression inside a `run:` script), and rule 13
+  (`check_workflows`: no `pull_request_target` or `workflow_run`, `runs-on` names a GitHub-hosted runner
+  literally, a top-level `permissions: {}`, no secret but `GITHUB_TOKEN` and never all of them (`secrets:
+  inherit`, `toJSON(secrets)`), no `${{ }}` expression inside a `run:` script), and rule 13
   (`unsafe` only in `crates/zn-runtime/src/quickjs/raw.rs`, scanned across lines in every workspace member
   read from `Cargo.toml`; every other crate uses the workspace lints;
   zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`), and rule
@@ -238,7 +239,8 @@ Enforced now:
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
   that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
   never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
-  run of a pull request, never of `main`, so every merge gets its verdict. `rust`, `perf` and `cargo-deny`
+  run of a pull request, never of `main`, where each commit is its own concurrency group, so every merge
+  runs to the end and gets its verdict. `rust`, `perf` and `cargo-deny`
   wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only. CI sets
   `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and `ZN_BUILD_CACHE=off` (every module
   evaluated, never reused) and installs only rustfmt and clippy
@@ -258,8 +260,10 @@ Enforced now:
   warnings as errors, and tests against Postgres 18.
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes,
   `npx`/`pnpm dlx`, cooldown bypass and destructive git commands; it also reads through git's own options
-  (`git -C dir`, `git -c k=v`), a command passed to `bash -c '...'`, combined short flags (`-nm`), `+refspec`
-  pushes and `core.hooksPath` set to anything but `.githooks`. It guards the agents; CI is the backstop.
+  (`git -C dir`, `git -c k=v`, quoted or not), a command passed to `bash -c '...'` or `eval '...'`, lines joined
+  by a backslash, combined short flags (`-nm`), `git add *`, `+refspec` pushes, `GIT_CONFIG_*` settings and
+  `core.hooksPath` set to anything but `.githooks` (reading it is fine). It guards the agents; CI is the
+  backstop.
 - The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside
   the repo, where `rust-toolchain.toml` applies.
 - Rule 17 (CI): `zn_sql::meter` counts what each request sends and `zn_testkit::Budget` compares it
@@ -290,7 +294,9 @@ Enforced now:
   that compiles it in with `include_str!` or `include_bytes!` of a literal path), plus the members that depend
   on them directly (`tools/push_crates.py`, self-tested in CI on a made-up workspace and on this one); a
   change to the root Cargo files, the toolchain or the cargo or clippy config lints the whole workspace; a
-  push that changes nothing a member compiles skips it. It takes `/tmp/zn-cargo.lock` like the builders' cargo runs.
+  push that changes nothing a member compiles skips it. It takes `/tmp/zn-cargo.lock` like the builders' cargo runs,
+  so `git push` runs bare: a push inside `flock /tmp/zn-cargo.lock` is refused at once (it would wait for its own
+  lock), and any other wait stops after `ZN_PUSH_LOCK_WAIT_S` (1800 s, 1 to 86400; rule 18).
 
 Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
 audit (kept in the private research notes; status.md background item 6) and land in the PRs that fix them; rule 20's open-loop
