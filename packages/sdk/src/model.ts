@@ -27,6 +27,12 @@ export const SYSTEM_COLUMNS: readonly string[] = ["tenant_id", "id", "version", 
  */
 export const RECORD_MEMBERS: readonly string[] = ["set", "constructor"];
 
+/** Columns Postgres adds to every table; field names may not use them. Mirrors `check::fields::PG_SYSTEM_COLUMNS`. */
+export const PG_SYSTEM_COLUMNS: readonly string[] = ["xmin", "xmax", "cmin", "cmax", "ctid", "tableoid"];
+
+/** The longest field name, in bytes: a Postgres identifier. Mirrors `zn_sql::ident::MAX_IDENT_LEN`. */
+export const MAX_FIELD_NAME_BYTES = 63;
+
 export interface ModelDef<F extends Fields> {
   readonly label: string;
   readonly help: string;
@@ -195,7 +201,20 @@ function checkFields(model: string, fields: Fields, owned: boolean): void {
         CODES.recordMember,
       );
     }
+    if (PG_SYSTEM_COLUMNS.includes(name)) {
+      throw new DefinitionError(`field ${model}.${name} uses a hidden column name Postgres adds to every table`, `rename it; reserved: ${PG_SYSTEM_COLUMNS.join(", ")}`);
+    }
+    // snake_case is ASCII, so its length is its byte length.
+    if (name.length > MAX_FIELD_NAME_BYTES) {
+      throw new DefinitionError(`field ${model}.${name} is ${String(name.length)} bytes long`, `shorten the name to at most ${String(MAX_FIELD_NAME_BYTES)} characters`);
+    }
     const type = fields[name]?.type;
+    const suffix = /_ids?$/.exec(name);
+    if (suffix !== null) {
+      const held = type !== undefined && "target" in type ? type.target.slice(type.target.indexOf(":") + 1) : undefined;
+      const suggestion = held === undefined ? name.slice(0, suffix.index) : type?.kind === "ref" ? held : `${held}s`;
+      throw new DefinitionError(`field ${model}.${name} ends in _id or _ids`, `name it by what it holds, e.g. ${suggestion}`);
+    }
     if (owned && type?.kind === "money" && fields[type.currency]?.type.kind !== "ref") {
       throw new DefinitionError(`money field ${model}.${name} names currency ${JSON.stringify(type.currency)}, which is not a reference field of ${model}`);
     }

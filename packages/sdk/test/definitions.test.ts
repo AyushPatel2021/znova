@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { allow, and, check, cond, ctx, defineModel, defineModule, defineRole, defineSecurity, extendModel, f, type Fields, modelRef, not, rule, unique } from "../src/index.ts";
 import { extend, model } from "../src/index.ts";
 import type { Batch, Params } from "../src/logic-types.ts";
-import { RECORD_MEMBERS, SYSTEM_COLUMNS } from "../src/model.ts";
+import { MAX_FIELD_NAME_BYTES, PG_SYSTEM_COLUMNS, RECORD_MEMBERS, SYSTEM_COLUMNS } from "../src/model.ts";
 import * as records from "../src/records.ts";
 
 test("field builders write the manifest type and only the options that were set", () => {
@@ -160,4 +160,23 @@ test("the reserved names cover every member the record and draft prototypes defi
   assert.deepEqual(rowMembers, ["constructor", "id"]);
   assert.deepEqual(draftMembers, ["constructor", "id", "set"]);
   for (const name of [...rowMembers, ...draftMembers]) assert.ok(reserved.includes(name), `${name} is a member of records or drafts but field names may use it`);
+});
+
+test("field names follow zn check: no hidden Postgres column, at most 63 bytes, no _id or _ids suffix", () => {
+  const head = { label: "Lead", help: "A lead" };
+  const field = f.string({ help: "x", pii: false });
+  for (const name of PG_SYSTEM_COLUMNS) {
+    assert.throws(() => defineModel("crm:lead", { ...head, fields: { [name]: field } }), /uses a hidden column name Postgres adds to every table/);
+    assert.throws(() => extendModel("contacts:contact", { fields: { [name]: field } }), /uses a hidden column name Postgres/);
+  }
+  const longest = `a${"b".repeat(MAX_FIELD_NAME_BYTES - 1)}`;
+  assert.deepEqual(Object.keys(defineModel("crm:lead", { ...head, fields: { [longest]: field } }).fields), [longest]);
+  assert.throws(() => defineModel("crm:lead", { ...head, fields: { [`${longest}c`]: field } }), /is 64 bytes long\n {2}fix: shorten the name to at most 63 characters/);
+  const suffix = (fields: Fields): unknown => defineModel("crm:lead", { ...head, fields });
+  assert.throws(() => suffix({ customer_id: f.ref({ target: "contacts:contact", help: "x" }) }), /ends in _id or _ids\n {2}fix: name it by what it holds, e.g\. contact$/);
+  assert.throws(() => suffix({ tag_ids: f.refMany({ target: "crm:tag", help: "x" }) }), /fix: name it by what it holds, e\.g\. tags$/);
+  assert.throws(() => suffix({ external_id: field }), /fix: name it by what it holds, e\.g\. external$/);
+  assert.throws(() => extend("contacts:contact", { fields: { owner_id: f.string("Owner").help("x").pii(false) } }), /ends in _id or _ids/);
+  // Names that only contain the suffix are fields like any other.
+  assert.deepEqual(Object.keys((suffix({ idle: field, id_card: field, paid: field, ids_seen: field }) as { fields: Fields }).fields), ["idle", "id_card", "paid", "ids_seen"]);
 });

@@ -343,13 +343,16 @@ Order of work:
       are private class fields and records are frozen (a draft's `r` was the write set, and a model field
       named `f`, `i`, `r` or `o` broke every record class of its model); `packages/sdk/test/intrinsics.test.ts` runs each path under 47 patches, one at a
       time. What is left is the three residues above (decisions 4).
-    - Record member names: pull request open (branch `fix/sdk-draft-method-names`; decisions 4 "Names",
-      "Record member names"). A model field named `set` made every draft class of its model throw ("Cannot
+    - Record member names: done (#38; decisions 4 "Names", "Record member names"). A model field named `set` made every draft class of its model throw ("Cannot
       redefine property: set"), so every action on the model failed. Field names of models and extensions may
       not be `set` or `constructor` (the members records and drafts have besides fields and system columns):
       the SDK refuses them at authoring (`ZN-M146`, `RECORD_MEMBERS` in `model.ts`), `zn check` reports them
       as `ZN-E122`; action arguments may use them. A test walks the row and draft prototypes and fails on a
-      member the reserved lists leave out.
+      member the reserved lists leave out. A created record is known to the glue through a weak map bound
+      to its run, never by its own `model`/`tmp` keys.
+    - Field name rules on both sides: pull request open (branch `fix/sdk-pg-system-columns`; decisions 4
+      "Names"). The SDK now also refuses the hidden Postgres columns, names over 63 bytes and an `_id`/`_ids`
+      suffix at authoring, as `zn check` does; a zn-engine test keeps the lists and the length equal.
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
