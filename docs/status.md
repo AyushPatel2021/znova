@@ -93,7 +93,7 @@ restarted at #1, so a row that cites a commit hash is the way to tell the two ap
 | Batch B: `zn-server` (`zn-sql` `DeleteLinks`, `DdlOp::CreateControlTable`, `ddl::FrameworkMigration`, `zn_sql::control` with `migrator`; config, migration runner, tenant layer, record API, hardening, health, shutdown) | merged (#6, 10c1aaa); review follow-ups in background item 1 |
 | Batch C started: module logic contract (decisions 2.1, 2.2, 7.1) | merged (#12, reviewed twice): manifest `logic`, `principal`, `default_function`, model `actions`, constraint kind `logic`; `zn_engine::encoding`; registry and `zn check` codes `ZN-E176`-`ZN-E183`; SDK `bundle.ts` (logic bundle built in the sandbox), `logic.ts` (`action`, `logic`, principal), `logic-types.ts`, build codes `ZN-M038`-`ZN-M040`; examples: base declares the principal, sales has logic |
 | Contract: `module.ts` `disabled` (owner-approved debugging switch, decisions 5) | merged (#14, fe46833): SDK skips listed `models/`/`logic/` files, keeps their lockfile entries, `ZN-M041`/`ZN-M042`; manifest `module.disabled`; `zn check` `ZN-E184`-`ZN-E186`; planner keeps disabled models and extension fields with warning `ZN-M011` (first producer of `Plan.warnings`); `Plan::has_disabled`, `Registry::has_disabled` and `zn_schema::installed_after` for the install executor, which refuses a dev build on a non-dev database |
-| Contract Step 0: write-set `tmp` labels, action `params`, `@znova/sdk/decimal`, scanner import check | merged (#18, 9900ee4; branch `contract/write-sets-action-params`, decisions 2.1/2.2): `zn_runtime` `IdRef`, `WriteSet::labels`/`Labels::id`, string ids in write sets; manifest `actions[].params` (registry `Param`, `zn check` `ZN-E187`); SDK `action({ params })`, `Params.args`, `TmpRef`; `@znova/sdk/decimal` inlined by zn-build (`logic.files` entry `@znova/sdk/decimal`); `import()` found with the TypeScript scanner; sales example gains `cancel` (`reason`) and uses the library. HTTP `children` nested creates specified, not built |
+| Contract Step 0: write-set `tmp` labels, action `params`, `@znova/sdk/decimal`, scanner import check | merged (private #18, 9900ee4; branch `contract/write-sets-action-params`, decisions 2.1/2.2): `zn_runtime` `IdRef`, `WriteSet::labels`/`Labels::id`, string ids in write sets; manifest `actions[].params` (registry `Param`, `zn check` `ZN-E187`); SDK `action({ params })`, `Params.args`, `TmpRef`; `@znova/sdk/decimal` inlined by zn-build (`logic.files` entry `@znova/sdk/decimal`); `import()` found with the TypeScript scanner; sales example gains `cancel` (`reason`) and uses the library. HTTP `children` nested creates specified, not built |
 | Tooling: generated code map (`tools/code_map.py`), rust-analyzer LSP; CI on GitHub-hosted runners | merged (#11, e72e5e9); CI moved off the VM runner 2026-11-22 |
 | Decisions: views are structure plus templates, reports (Typst) and mail, no fixed line limit | merged (#13, b0fb008) |
 | Batch C: install/upgrade executor (`zn-install`) | merged (#19, 94aeaa7, reviewed three times): `crates/zn-install` (decisions 5 "The install executor", 7.1 install tables and role records): modules from `ZN_MODULE_PATH` (replaces `ZN_MANIFESTS`), bundle checks, the schema planned once per database (`zn_schema_release`, dev flag in `zn_flag`), per tenant role records, recomputes and `zn_module`; zn-server startup installs only through it, `load_registry` logs warnings and refuses a dev build (`ZN-H436`); `ZN-M070`-`ZN-M083`; the migration lock now polls (a blocking wait deadlocked with `CREATE INDEX CONCURRENTLY`); `installed_after` follows owner renames by stable key (Rust and SDK); removal and downgrade need `Options::downgrade` (`ZN-M084`/`M085`), a release is recorded `expanding` first and resumes only toward its own target (`ZN-M086`), dependent stored computes recompute in dependency order |
@@ -146,8 +146,8 @@ Order of work:
    was read, so a concurrent change is never overwritten.
 2. **T1: a build hint when a `get` is only arithmetic** (merged, #6). Arithmetic belongs in a `formula`, which
    runs in SQL with no sandbox call; the build says so.
-3. **R2: skip tenants that are already up to date** (owner approved the migration, 2026-12-15; PR #8, with RT-8, a
-   one-thread install pool, in review) at start and at deploy, with one statement instead of one per
+3. **R2: skip tenants that are already up to date** (owner approved the migration, 2026-12-15; merged, #8, 9aa462b, with RT-8, a
+   one-thread install pool) at start and at deploy, with one statement instead of one per
    tenant. Bounded parallel tenants under the migration lock is a proposal inside the same pull request (fair
    share, load cap).
 4. **CI-1, CI-2, CI-3** (merged, #7; with the daily advisory scan, routine RO1, in the same pull request). CI-1: a Rust build
@@ -358,7 +358,7 @@ Order of work:
     host turns a write set or violations into JSON (`from_js.rs`), after the glue's checks. The lead builds it as
     its own PR; then the SDK's captures become a second line, and a test patches each residue above and expects
     the result unchanged.
-    - Done on the branch `fix/sdk-glue-intrinsics`: every glue path (actions and write sets, mail options,
+    - Merged (#34, 954dc3f; branch `fix/sdk-glue-intrinsics`): every glue path (actions and write sets, mail options,
       checks, batch checks, computes, suggestions, `runtime.ts`), not only formulas, calls only built-ins
       captured at load and walks lists by index; a record's frame, row, recorder, writes and related records
       are private class fields and records are frozen (a draft's `r` was the write set, and a model field
@@ -414,7 +414,7 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   constants in numeric order in `check.rs`.
 - Streamed reads: a read route for deferred values; keep the scanner on a byte cut.
 - Recompute deadline (owner chose option B): merged (#19). Its follow-ups, the audited hold release
-  (`zn tenant release`) and halving on `logic.memory`, are in the pull request #21 (row
+  (`zn tenant release`) and halving on `logic.memory`, are merged (#21, eb6f219; row
   above).
 - Observability: wire `EgressShares` when the server gets an `Egress`; assert waves failed and open in the metrics;
   the log queue preallocates 1024 entries while `ZN_LOG_QUEUE` defaults to 8192, so align them.
@@ -481,7 +481,7 @@ disagrees with the order above, the order above wins.
    held tenants with their code; the job worker calls `zn_server::admission::tenant_admission`
    before acting for a tenant (merged, #30, 5f0027d); `zn tenant create` and `zn tenant token` do too: they read the tenant's
    hold and refuse it with `ZN-H426`; the in-process router refuses it through the admission layer); an explicit command to release a hold when only a new
-   release can fix the tenant's data (`zn tenant release`, pull request #21);
+   release can fix the tenant's data (`zn tenant release`, merged in #21);
    an `expanding` release that fails the same way every run has no way out but a hand edit: add an
    explicit abandon (`zn migrate --abandon <id>`: drop the objects it created that the settled catalog
    lacks, refuse when one holds data, mark the row abandoned; this also covers a first install that
@@ -797,7 +797,7 @@ disagrees with the order above, the order above wins.
     `Db::lanes` expose the counts now); charge the `refs` and `more` side tables; a byte budget for a
     wave's `Read` items.
     Observability PR 1 (`obs`, branch `feat/obs`; audit2 K, audit 6.1/6.2, owner answers 21-28,
-    decisions 8 "Observability"): in progress: the `zn-obs` crate (ids, context, database hook,
+    decisions 8 "Observability"): merged (private #63, f5bf81e): the `zn-obs` crate (ids, context, database hook,
     registry, Prometheus text, sources, log queue, process figures, benches); zn-server `observe.rs`
     (a scope per request, HTTP metrics, `zn-request-id`, `"request"` in error answers) and
     `metrics.rs` (the operator listener) built, live tests in `crates/zn-server/tests/observe.rs`;
