@@ -1,4 +1,12 @@
 //! Sort orders: the caller's terms, else the model's default, always ending in `id` so pages are stable.
+//!
+//! Only the terms that can change the order are kept (`docs/decisions.md` section 3 "Sort terms"): a
+//! field's first term decides, so its later copies are left out, and nothing after `id` (unique and
+//! never null) can break a tie, so the order ends there. Every term is still checked, so a typo or an
+//! unreadable field is refused wherever it stands. The compiled order is therefore at most the
+//! model's sortable columns long, whatever the caller sends, and so is a keyset cursor over it.
+
+use std::collections::HashSet;
 
 use zn_sql::Ident;
 use zn_sql::query::{Col, Dir, OrderBy};
@@ -13,7 +21,8 @@ use crate::registry::{Model, ModelRef, Operation};
 impl Compiler<'_> {
     /// Sort for a caller: `terms` (or the model's default order when empty) on the scope's model at
     /// [`super::ROOT_ALIAS`], each field readable by the scope's roles. Nulls sort last in both
-    /// directions, and the order always ends in `id`. A `ref` term of the default order is left out
+    /// directions, and the order always ends in `id`: a field's later copies and every term after
+    /// `id` are checked and left out (they cannot change the order). A `ref` term of the default order is left out
     /// for a caller who cannot read every record it points at; asked for explicitly, it is refused.
     ///
     /// # Errors
@@ -55,10 +64,16 @@ impl Compiler<'_> {
         // (`zn check` refuses references there, ZN-E175, so this only guards older manifests).
         let default = terms.is_empty();
         let terms = if default { &m.order } else { terms };
-        let mut out = Vec::with_capacity(terms.len() + 1);
+        let mut out: Vec<OrderBy> = Vec::with_capacity(terms.len().min(m.fields().len()) + 1);
+        let mut seen = HashSet::with_capacity(terms.len());
+        let mut ended = false;
         for (k, term) in terms.iter().enumerate() {
             let at = format!("/{k}/field");
             let name = term.field.as_str();
+            // A field's first term decides its place; its later copies cannot change the order.
+            if !seen.insert(name) {
+                continue;
+            }
             if name.contains('.') {
                 self.error(code::SORT_PATH, at, format!("cannot sort on the related path {name:?}"), Some("sort on a field of this model; store the related value with a compute to sort on it".to_owned()));
                 continue;
@@ -66,6 +81,11 @@ impl Compiler<'_> {
             let Some(column) = self.sort_column(m, name, &at, reader, default) else {
                 continue;
             };
+            // After `id` nothing breaks a tie; two names of one column count as one field.
+            if ended || out.iter().any(|o| o.col.column == column) {
+                continue;
+            }
+            ended = column == id;
             out.push(OrderBy {
                 col: Col {
                     alias: alias.clone(),
@@ -75,7 +95,7 @@ impl Compiler<'_> {
                 nulls_first: false,
             });
         }
-        if !out.iter().any(|o| o.col.column == id) {
+        if !ended {
             out.push(OrderBy {
                 col: Col { alias, column: id },
                 dir: Dir::Asc,
@@ -281,5 +301,72 @@ mod tests {
         };
         assert!(!c.sees_every_target_of(&scope, customer));
         assert!(c.errors.is_empty(), "the probe keeps its errors to itself");
+    }
+
+    #[test]
+    fn repeats_and_terms_after_id_are_left_out_but_still_checked() {
+        let reg = registry();
+        let Some(order) = reg.model("sales:order").map(Model::handle) else {
+            panic!("fixtures");
+        };
+        let ctx = Ctx {
+            user: Some(7),
+            company: 3,
+            companies: vec![3, 4],
+            tenant: 1,
+            today: Date::UNIX_EPOCH,
+            utc_offset_minutes: 0,
+            inline_companies: crate::compile::INLINE_COMPANIES,
+        };
+        let roles = reg.role_set(["sales:user"]);
+        let mut c = Compiler::new(&reg, &ctx);
+        let Ok(Access::Allow(scope)) = c.scope(order, &roles, Operation::Read, None) else {
+            panic!("the salesperson reads orders");
+        };
+        let term = |field: &str, desc: bool| OrderTerm {
+            field: field.to_owned(),
+            desc,
+        };
+        let columns = |o: Vec<OrderBy>| -> Vec<(String, bool)> {
+            o.iter()
+                .map(|t| (t.col.column.as_str().to_owned(), t.dir == Dir::Desc))
+                .collect()
+        };
+        let want = |names: &[(&str, bool)]| -> Result<Vec<(String, bool)>, usize> {
+            Ok(names.iter().map(|&(n, d)| (n.to_owned(), d)).collect())
+        };
+        // 200 terms over three fields, each repeated in both directions: the first copy decides.
+        let fields = ["state", "ordered_on", "number"];
+        let terms: Vec<OrderTerm> = (0..200).map(|i| term(fields[i % 3], i % 2 == 1)).collect();
+        assert_eq!(
+            c.order(&scope, &terms).map(columns).map_err(|e| e.len()),
+            want(&[
+                ("state", false),
+                ("ordered_on", true),
+                ("number", false),
+                ("id", false)
+            ])
+        );
+        // `id` ends the order wherever it stands, in its own direction.
+        let terms = [
+            term("number", false),
+            term("id", true),
+            term("state", false),
+            term("number", true),
+        ];
+        assert_eq!(
+            c.order(&scope, &terms).map(columns).map_err(|e| e.len()),
+            want(&[("number", false), ("id", true)])
+        );
+        // A term after `id` is checked all the same, at its own place.
+        let terms = [term("id", false), term("nope", false), term("nope", true)];
+        let errors = c.order(&scope, &terms).err().unwrap_or_default();
+        assert_eq!(
+            errors
+                .iter()
+                .map(|e| (e.code, e.pointer.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(code::UNKNOWN_FIELD, "/1/field")]
+        );
     }
 }
