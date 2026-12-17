@@ -333,8 +333,16 @@ Order of work:
     the SDK libraries load and before a bundle's module code is evaluated, as the build sandbox's `sealGlobals`
     does, a module can forge its own formula results: a value on `Object.prototype` answers a read of a column
     the batch's `cols` or `valid` leaves out, and an `Array.prototype` index setter runs for every push and
-    `values[i] =` of a result column (rev23c made a total `999.00`). The lead builds it as its own PR; then the
-    SDK's captures become a second line, and a test patches each residue above and expects the formula unchanged.
+    `values[i] =` of a result column (rev23c made a total `999.00`), and a `toJSON` on a prototype runs when the
+    host turns a write set or violations into JSON (`from_js.rs`), after the glue's checks. The lead builds it as
+    its own PR; then the SDK's captures become a second line, and a test patches each residue above and expects
+    the result unchanged.
+    - Done on the branch `fix/sdk-glue-intrinsics`: every glue path (actions and write sets, mail options,
+      checks, batch checks, computes, suggestions, `runtime.ts`), not only formulas, calls only built-ins
+      captured at load and walks lists by index; a record's frame, row, recorder, writes and related records
+      are private class fields and records are frozen (a draft's `r` was the write set, and a model field
+      named `f`, `i`, `r` or `o` broke every record class of its model); `packages/sdk/test/intrinsics.test.ts` runs each path under 47 patches, one at a
+      time. What is left is the three residues above (decisions 4).
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
