@@ -102,7 +102,9 @@ znova/
                                   roles: `manifest/mail.rs`, `registry/mail.rs` (ids, shape, expiry,
                                   model and roles: `ZN-E301`-`E303`), `check/mail.rs` (paths,
                                   subject slots, sends, mailboxes: `E300`, `E303`-`E306`),
-                                  `tests/mail.rs`
+                                  `tests/mail.rs`; `paths.rs`: declared filter, sort and login
+                                  paths and the index that covers each (`paths/tests.rs`), read by
+                                  `check/indexes.rs` (warnings `ZN-E330`, `E331`) and the planner
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -154,7 +156,10 @@ znova/
                                   session or a user with its companies and roles in one
                                   statement, `Db::principal`, text in `render/principal.rs`,
                                   unit tests in `principal/tests.rs`; decisions 7.1)
-    zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels
+    zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
+                                  `path_index.rs`: the `(tenant_id, column, id)` index of every declared
+                                  filter nothing else covers and one `(tenant_id, t1, ..., id)` index
+                                  per default order, each term in its direction (`tests/paths.rs`)
     zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`; the pool's caller deadline, abandoned-call skip and per-tenant queue share (`pool.rs` on `zn-fair`, scripted-engine tests in `pool/tests.rs`); one trial load per module bytecode, shared by installs at the same time (`pool/flight.rs`); the kept runtimes accounted by measured memory in one budget with a share per tenant (`pool/cache.rs`); the many-tenant cache probe (`examples/cache.rs`) the cached pool call bench (`benches/pool_call.rs`) and the runtime build bench (`benches/instantiate.rs`, a runtime from bytecode with its realm frozen); the realm freeze every runtime runs before the bundle (`src/quickjs/realm.js`, compiled once by `realm.rs`; conformance `tests/conformance/realm.rs`); turns between tenants by run time on each engine thread (`pool/turns.rs`, the thread's `Lane` in `pool.rs`)
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the
                                   round-trip budget tests, `fairness` (probes that assert their own
@@ -535,7 +540,9 @@ zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--rebuild] [--module-p
 next to `zn` (above its binary, or in the repository it was built in; never one in the module folder)
 on the Node.js pinned in the `.nvmrc` above it (`ZN_NODE`, else `node` on PATH at that version, else
 `$NVM_DIR`'s, `~/.nvm` by default), passing it only `PATH`, `HOME`, `NVM_DIR`, `ZN_NODE`, `ZN_LOG`,
-`ZN_MODULE_PATH`, `TMPDIR`, `ZN_BUILD_DEFINITION_DEPTH` and `ZN_BUILD_DEFINITION_NODES`; `zn check` runs no Node.js. `zn check` points each finding at the source file and line
+`ZN_MODULE_PATH`, `TMPDIR`, `XDG_CACHE_HOME`, `ZN_BUILD_DEFINITION_DEPTH`, `ZN_BUILD_DEFINITION_NODES`,
+`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`, `ZN_BUILD_CHECK_BATCH_BYTES` and `ZN_BUILD_CACHE` (as
+`zn help build` lists them); `zn check` runs no Node.js. `zn check` points each finding at the source file and line
 (`check/locate.rs`: the model, security or principal file, else the line in `dist/manifest.json`).
 `zn test` checks the bundle as an install does, has the SDK build a test module (`tests.ts`: the bundle,
 a `node:test`/`node:assert/strict` stand-in from `test-engine.ts`, each test file), and runs each case

@@ -95,6 +95,7 @@ fn ops(app: &AppRole) -> Vec<DdlOp> {
             table: id("zn_probe"),
             columns: vec![id("extra")],
             unique: false,
+            desc_nulls_last: Vec::new(),
         }),
     ]
 }
@@ -173,6 +174,7 @@ async fn an_index_name_held_by_another_relation_is_refused() -> Result {
         table: id("zn_probe"),
         columns: vec![id("name")],
         unique: false,
+        desc_nulls_last: Vec::new(),
     });
     let refused = m.apply_op(&index).await.err();
     assert_eq!(refused.as_ref().and_then(|e| e.sqlstate()), Some("42P07"));

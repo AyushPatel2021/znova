@@ -310,6 +310,7 @@ fn a_partial_index_is_built_concurrently_over_the_rows_it_keeps() {
         table: id("zn_job"),
         columns: vec![id("tenant_id"), id("run_at")],
         unique: false,
+        desc_nulls_last: Vec::new(),
     };
     let op = DdlOp::CreatePartialIndex(PartialIndex {
         index,

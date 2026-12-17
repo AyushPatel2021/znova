@@ -11,12 +11,14 @@ import sys
 
 # (pattern, reason). Patterns run on each shell segment, so `cd x && git add -A` is caught too.
 RULES = [
-    (r"\bgit\s+add\b.*\s(-A|--all|\.|:/)(\s|$)",
+    (r"\bgit\s+add\b.*\s(-A|--all|\.|:/|\*)(\s|$)",
      "stage explicit paths (git add <path>...) and review `git status --short` first; -A/./--all once "
      "committed nested agent worktrees"),
-    (r"--no-verify\b|\bgit\s+commit\b.*\s-n(\s|$)",
+    (r"--no-verify\b|\bgit\s+commit\b.*\s-[a-zA-Z]*n[a-zA-Z]*(\s|$)"
+     r"|(?i:(?<!--get )(?<!--get-all )(?<!--get-regexp )\bcore\.hookspath\b(?![\s=]+\.githooks(\s|$)))|\bGIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)\b",
      "never skip the hooks; fix what the guard or checks report"),
-    (r"\bgit\s+push\b.*\s(-f|--force|--force-with-lease)(\s|$|=)",
+    (r"\bgit\s+push\b.*\s(-[a-zA-Z]*f[a-zA-Z]*|--force|--force-with-lease|--force-if-includes)(\s|$|=)"
+     r"|\bgit\s+push\b.*\s\+\S",
      "no force pushes; add a new commit instead"),
     (r"(^|\s)(npx|pnpm\s+dlx|bunx)\s",
      "no npx / pnpm dlx: add the tool as an exact-pinned devDependency and run it through a script"),
@@ -30,16 +32,46 @@ RULES = [
      "destructive git operation: ask the owner first"),
 ]
 
-SEGMENTS = re.compile(r"&&|\|\||;|\|")
+SEGMENTS = re.compile(r"&&|\|\||;|\||\n")
 # Quoted text (commit messages, echo arguments) is data, not flags.
 QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+# A command handed to another shell as one quoted argument is checked as a command of its own.
+NESTED = re.compile(r"(?:\b(?:ba|z|da)?sh\s+-[a-z]*c|\beval)\s+(?:'([^']*)'|\"((?:\\.|[^\"\\])*)\")")
+# A quoted value of git's -c option is a setting, not data: `git -c "core.hooksPath=/dev/null" commit`.
+QUOTED_SETTING = re.compile(r"\bgit\b[^|;&]*\s-c\s*[\"']?\s*core\.hookspath\s*=(?!\s*\.githooks)", re.I)
+# git's own options before the subcommand (`git -C dir add -A`, `git -c k=v commit -n`).
+GIT_OPTIONS = re.compile(r"\bgit((?:\s+(?:-C|-c)\s*\S+|\s+--(?:git-dir|work-tree|namespace)(?:=|\s+)\S+)+)")
+
+
+# A heredoc's body is data (a commit message given with -F -), like quoted text, unless a shell reads it.
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n(.*?)\n\s*\2[ \t]*(?=\n|$)", re.S)
+# A shell or eval reads the heredoc: it is the command before `<<`, or a pipe on the same line leads to one.
+SHELL_HEREDOC = re.compile(r"\b(?:ba|z|da)?sh\b[^\n|;&]*$|\beval\b[^\n|;&]*$")
+SHELL_PIPE = re.compile(r"\|\s*(?:\S*/)?(?:(?:ba|z|da)?sh|eval|xargs)\b")
 
 
 def verdict(command: str) -> str | None:
-    for segment in SEGMENTS.split(QUOTED.sub("''", command)):
-        for pattern, reason in RULES:
-            if re.search(pattern, segment.strip()):
+    for doc in HEREDOC.finditer(command):
+        line = command[: doc.start()].rsplit("\n", 1)[-1]
+        if SHELL_HEREDOC.search(line) or SHELL_PIPE.search(doc[3]):
+            reason = verdict(doc[4])
+            if reason:
                 return reason
+    command = HEREDOC.sub("<<''", command)
+    # A backslash before a newline continues the command on the next line.
+    command = command.replace("\\\n", " ")
+    if QUOTED_SETTING.search(command):
+        return "never skip the hooks; fix what the guard or checks report"
+    for inner in NESTED.finditer(command):
+        reason = verdict(inner[1] if inner[1] is not None else inner[2])
+        if reason:
+            return reason
+    for segment in SEGMENTS.split(QUOTED.sub("''", command)):
+        segment = segment.strip()
+        for text in (segment, GIT_OPTIONS.sub("git", segment)):
+            for pattern, reason in RULES:
+                if re.search(pattern, text):
+                    return reason
     return None
 
 
@@ -47,9 +79,23 @@ def self_test() -> None:
     blocked = ["git add -A", "cd x && git add .", "git add --all", "git commit --no-verify -m x",
                "git commit -n -m x", "git push --force", "git push -f origin main", "npx foo",
                "pnpm dlx foo", "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update",
-               "git reset --hard HEAD~1", "git clean -fd", "gh pr merge 5", "gh pr merge 5 --squash --admin"]
+               "git reset --hard HEAD~1", "git clean -fd", "gh pr merge 5", "gh pr merge 5 --squash --admin",
+               "git -C . add -A", "git -C /x/y add .", "bash -c 'git add -A'", "sh -c \"git push --force\"",
+               "git push origin +main", "git push origin +HEAD:main", "git commit -nm x", "git commit -anm x",
+               "git add *", "git -c core.hooksPath=/dev/null commit -m x", "git config core.hooksPath /dev/null",
+               "git push -uf origin x", "git -c user.name=x commit -n -m y", "echo ok\ngit add -A",
+               "git -c \"core.hooksPath=/dev/null\" commit -m x", "git -c 'core.hooksPath=' commit -m x",
+               "git add \\\n  -A", "eval 'git add -A'", "cat <<EOF\nx\nEOF\ngit add -A", "bash <<'EOF'\ngit add -A\nEOF", "sh -s <<EOF\ngit push --force\nEOF",
+               "cat <<EOF | bash\ngit add -A\nEOF", "cat <<'X' | /bin/sh\ngit commit -nm y\nX", "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath git commit"]
     allowed = ["git add docs/status.md", "git add ./tools/guard.sh", "git commit -m 'no -n here'",
-               "git push", "git commit -m \"fix: -A and --force in text\"", "pnpm install", "cargo build", "git status --short", "echo npxs", "gh pr merge 5 --squash --delete-branch"]
+               "git push", "git commit -m \"fix: -A and --force in text\"", "pnpm install", "cargo build", "git status --short", "echo npxs", "gh pr merge 5 --squash --delete-branch",
+               "git -C /x/y log --oneline -3", "git -C . status --short", "git push -u origin feat/x",
+               "git commit -m 'core.hooksPath in a message'", "git merge --no-edit origin/main",
+               "git push -q origin HEAD", "bash -c 'git status'", "git commit -am 'x'",
+               "git config core.hooksPath .githooks", "git push -n origin x",
+               "git config --get core.hooksPath", "git commit -m 'about core.hooksPath and --no-verify'",
+               "git config --get-all core.hooksPath", "git config --get-regexp core.hooksPath",
+               "git commit -q -F - <<'EOF'\nci: core.hooksPath and git add -A in the message\nEOF\ngit log -1"]
     for cmd in blocked:
         assert verdict(cmd), f"should block: {cmd}"
     for cmd in allowed:
