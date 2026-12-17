@@ -394,9 +394,12 @@ Order of work:
     - The migration lock is polled forever (`zn-sql` control migrator `lock`), against decisions 5 "never waiting
       without a timeout": a stuck holder hangs the server start, `zn tenant create` and `zn migrate`. Fix: a
       ranged lock wait setting, a code, a test at the limit.
-    - Sort terms are uncapped and the keyset grows with their square (`zn-server` records body `order`, `zn-engine`
-      compile order keeps repeats and terms after `id`, `zn-sql` keyset repeats the equality prefix). Fix: drop
-      repeats, stop at `id`, a nested keyset form linear in the terms, and a named limit with a code and tests.
+    - Sort terms (branch `fix/order-terms`, pull request open; decisions 3 "Sort terms"): the compiler drops a
+      field's later terms and stops at `id` (every term still checked), `zn_sql::keyset` is nested and linear in
+      the terms (200 terms: 399 parameters, was 20,100; same plans and pages), and `ZN_ORDER_TERMS` (32) bounds
+      `order` and `ZN_GROUP_TERMS` (8, was a fixed 8) `group_by` and `measures`, refused with `400 ZN-H412`.
+      Left for its own change: a row comparison in the query model, one index condition for an order of one
+      direction without nulls (9 buffers against 830 for a page of 7 on 200,000 rows).
     - Action ops one record at a time (MR-4; item 17's second bullet): waits for the owner (Waiting on the owner).
     - The serving process holds the database owner's URL (`ZN_ADMIN_DATABASE_URL`) for its whole life, so a
       sandbox escape would reach owner rights (FORCE RLS off). Fix: the server stops needing it (decisions 5,
@@ -735,8 +738,9 @@ disagrees with the order above, the order above wins.
       record a filter matches runs as a job (C4b-C4d fan-out).
     - Input limits that are named constants, not yet operator settings: `MAX_IDS` (1,000 ids in one
       request), `MAX_FILTER_NODES` (200), `MAX_LIST_VALUES` (1,000), `MAX_FILTER_VALUES` (5,000),
-      `MAX_HOPS` (4), `group` `MAX_TERMS` (8): move them to `ZN_*` settings with route-limits' body
-      caps. `MAX_LIMIT` (10,000, the renderer) is the ceiling of `ZN_PAGE_MAX`.
+      `MAX_HOPS` (4): move them to `ZN_*` settings with route-limits' body caps (`group`'s
+      `MAX_TERMS` is `ZN_GROUP_TERMS` now, beside `ZN_ORDER_TERMS`). `MAX_LIMIT` (10,000, the
+      renderer) is the ceiling of `ZN_PAGE_MAX`.
     - The principal reader still loads a user's companies whole (`principal.rs`, an unbounded
       `Select` of the user's own links, needed by `Ctx::for_user`): `bounded-selects` must not cap it.
     - Metrics (rule 20, with `obs`): pages cut to the answer budget, `ZN-H450` and `ZN-H457`, per

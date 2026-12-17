@@ -526,3 +526,107 @@ fn a_read_answers_display_names_child_rows_and_the_cut() -> Result {
         Ok(())
     })?
 }
+
+/// `order` and the group lists stop at their operator settings (`ZN_ORDER_TERMS`,
+/// `ZN_GROUP_TERMS`): the setting passes, one more is `400 ZN-H412` at the list, never cut. A
+/// repeated field and the terms after `id` are left out of the order, and its pages still walk every
+/// record once.
+#[test]
+fn order_and_group_terms_stop_at_their_settings() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        // Before the first request: the settings are read once.
+        s.state.set_reads(zn_server::records::Reads {
+            order_terms: 4,
+            group_terms: 2,
+            ..zn_server::records::Reads::default()
+        });
+        assert_eq!(s.state.reads().order_terms, 4);
+        for (title, weight) in [("b", 3), ("a", 5), ("c", 5), ("d", 1)] {
+            s.create(
+                ACME,
+                USER,
+                "demo:item",
+                &json!({"title": title, "weight": weight}),
+            )
+            .await?;
+        }
+        let code = |b: &Json| b["code"].as_str().map(str::to_owned);
+        let term = |f: &str, desc: bool| json!({"field": f, "desc": desc});
+        // Four terms pass, with a repeat and a term after id; the pages walk weight desc, title.
+        let order = json!([
+            term("weight", true),
+            term("title", false),
+            term("weight", false),
+            term("id", false)
+        ]);
+        let mut seen = Vec::new();
+        let mut after = Json::Null;
+        loop {
+            let (status, page) = s
+                .post(
+                    ACME,
+                    USER,
+                    "demo:item",
+                    "search",
+                    &json!({
+                        "order": order, "fields": ["title"], "limit": 1, "after": after
+                    }),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            for r in page["records"].as_array().into_iter().flatten() {
+                seen.push(r["title"].as_str().unwrap_or_default().to_owned());
+            }
+            if page["next"].is_null() {
+                break;
+            }
+            after = page["next"].clone();
+        }
+        assert_eq!(seen, ["a", "c", "b", "d"]);
+        let five = json!([
+            term("weight", true),
+            term("id", false),
+            term("title", false),
+            term("title", true),
+            term("weight", false)
+        ]);
+        let (status, body) = s
+            .post(ACME, USER, "demo:item", "search", &json!({"order": five}))
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(code(&body).as_deref(), Some("ZN-H412"));
+        assert_eq!(body["pointer"], json!("/order"));
+        // Two group keys and two measures pass; a third of either is refused at its list.
+        let count = json!({"agg": "count"});
+        let (status, body) = s
+            .post(
+                ACME,
+                USER,
+                "demo:item",
+                "group",
+                &json!({
+                    "group_by": ["weight", "title"], "measures": [count, count]
+                }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["groups"].as_array().map(Vec::len), Some(4));
+        for (key, b) in [
+            (
+                "/group_by",
+                json!({"group_by": ["weight", "title", "state"]}),
+            ),
+            (
+                "/measures",
+                json!({"group_by": ["weight"], "measures": [count, count, count]}),
+            ),
+        ] {
+            let (status, body) = s.post(ACME, USER, "demo:item", "group", &b).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(code(&body).as_deref(), Some("ZN-H412"), "{key}");
+            assert_eq!(body["pointer"], json!(key));
+        }
+        Ok(())
+    })?
+}
