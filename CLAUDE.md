@@ -284,6 +284,13 @@ Enforced now:
   keeps; a new file, a listed file gone or a compiled text unlike the file fails. A change in another crate
   that changes what the data half writes raises `SYNC_VERSION` (decisions 5 "Tenants already up to
   date").
+- `.githooks/pre-push` (routine RO6: pushing before clippy finished turned CI red twice): `cargo clippy
+  --all-targets -- -D warnings` over the members the pushed commits change since they left `origin/main` (a
+  file outside `crates/`, such as `docs/error-codes.md` or a spec example's `dist/`, counts for every member
+  that compiles it in with `include_str!` or `include_bytes!` of a literal path), plus the members that depend
+  on them directly (`tools/push_crates.py`, self-tested in CI on a made-up workspace and on this one); a
+  change to the root Cargo files, the toolchain or the cargo or clippy config lints the whole workspace; a
+  push that changes nothing a member compiles skips it. It takes `/tmp/zn-cargo.lock` like the builders' cargo runs.
 
 Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
 audit (kept in the private research notes; status.md background item 6) and land in the PRs that fix them; rule 20's open-loop
