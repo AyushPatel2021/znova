@@ -92,11 +92,12 @@ pub fn pending<'a>(
 pub use zn_install::Retry;
 
 /// Applies the pending entries of `lists` on the owner connection at `url`; returns their ids. The
-/// migration lock another process holds is waited for at most [`LockWait::DEFAULT`]; the server and
-/// the CLI use [`run_waiting`] with the operator's setting.
+/// migration lock another process holds is waited for at most [`LockWait::DEFAULT`]. For tests,
+/// which have no operator setting; the server and the CLI call [`run_waiting`] with it.
 ///
 /// # Errors
 /// [`MigrateError`]; an entry that failed is named, and entries before it stay applied.
+#[doc(hidden)]
 pub async fn run(
     url: &str,
     lists: &[Vec<FrameworkMigration>],

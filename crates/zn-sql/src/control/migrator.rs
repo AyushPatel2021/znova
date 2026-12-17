@@ -165,9 +165,9 @@ impl Migrator {
             if waited >= log_at {
                 tracing::warn!(
                     waited_s = waited.as_secs(),
-                    "waiting for the framework migration lock held by another process (ZN-S395 \
-                     after {} s)",
-                    self.lock_wait.get().as_secs()
+                    limit_s = self.lock_wait.get().as_secs(),
+                    "waiting for the framework migration lock held by another process \
+                     (it gives up with ZN-S395 at the limit)"
                 );
                 log_at = waited + LOCK_LOG_EVERY;
             }

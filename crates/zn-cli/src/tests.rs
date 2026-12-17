@@ -194,6 +194,30 @@ fn migrate_refuses_a_compute_deadline_out_of_range_before_connecting() {
         assert_eq!((status, out.as_str()), (1, ""), "{bad}: {err}");
         assert!(err.starts_with("ZN-S396: "), "{bad}: {err}");
     }
+    // A good flag is accepted: the run gets past every refusal and fails only at the connection.
+    let (status, _, err) = zn(&["migrate", "--lock-wait-ms", "1000"], dir.path(), &vars);
+    assert_eq!(status, 1, "{err}");
+    assert!(
+        !err.starts_with("ZN-S396: ") && !err.starts_with("ZN-H430"),
+        "{err}"
+    );
+    // The flag overrides a good variable, and a bad variable is refused even with a good flag.
+    vars.push(("ZN_MIGRATION_LOCK_WAIT_MS", "5000"));
+    let (status, _, err) = zn(&["migrate", "--lock-wait-ms", "1000"], dir.path(), &vars);
+    assert_eq!(status, 1, "{err}");
+    assert!(
+        !err.starts_with("ZN-S396: ") && !err.starts_with("ZN-H430"),
+        "{err}"
+    );
+    vars.pop();
+    vars.push(("ZN_MIGRATION_LOCK_WAIT_MS", "0"));
+    let (status, _, err) = zn(&["migrate", "--lock-wait-ms", "1000"], dir.path(), &vars);
+    assert_eq!(status, 1, "{err}");
+    assert!(
+        err.starts_with("ZN-H430: ZN_MIGRATION_LOCK_WAIT_MS: ZN-S396: "),
+        "{err}"
+    );
+    vars.pop();
     vars.push(("ZN_INSTALL_COMPUTE_MS", "0"));
     let (status, _, err) = zn(&["migrate"], dir.path(), &vars);
     assert_eq!(status, 1, "{err}");
