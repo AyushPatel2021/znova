@@ -254,6 +254,10 @@ impl Finding {
 
 /// Validate `manifests` as one new installation (dependencies resolved among them, no installed
 /// physical names).
+///
+/// This is the author's path (`zn check`): besides everything [`run`] finds, it reports `ZN-E335` for a `where`
+/// check the schema planner refuses at install (`ZN-M060`). [`run`], which `Registry::load` shares with every
+/// runtime path, does not: it would refuse the spec examples, which keep `where` checks and are never planned.
 #[must_use]
 pub fn check(manifests: &[Manifest]) -> Vec<Finding> {
     let (registry, mut findings) = run(manifests, &Catalog::default());

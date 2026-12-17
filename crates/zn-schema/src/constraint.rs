@@ -29,18 +29,22 @@ impl Planner<'_> {
             for (index, constraint) in entry.model.constraints.iter().enumerate() {
                 let at = format!("{pointer}/constraints/{index}");
                 match constraint {
-                    // Checked by logic on write; nothing in the schema.
-                    Constraint::Logic { .. } => {}
-                    Constraint::Check { name, .. } => self.findings.push(code::error(
-                        code::CHECK_UNSUPPORTED,
-                        entry.module,
-                        &at,
-                        format!(
-                            "check constraint {name} on {} cannot be planned yet",
-                            entry.model.id
-                        ),
-                        Some(zn_engine::manifest::CHECK_UNPLANNED_FIX.into()),
-                    )),
+                    // The same predicate `zn check` uses (`ZN-E335`), so the two never drift.
+                    Constraint::Check { name, .. } if !constraint.planner_renders() => {
+                        self.findings.push(code::error(
+                            code::CHECK_UNSUPPORTED,
+                            entry.module,
+                            &at,
+                            format!(
+                                "check constraint {name} on {} cannot be planned yet",
+                                entry.model.id
+                            ),
+                            Some(zn_engine::manifest::CHECK_UNPLANNED_FIX.into()),
+                        ));
+                    }
+                    // Logic constraints are checked on write; nothing in the schema (a check the planner
+                    // renders would be planned here).
+                    Constraint::Logic { .. } | Constraint::Check { .. } => {}
                     Constraint::Unique { name, fields, .. } => {
                         let Some(columns) = self.unique_columns(&key, fields, entry.module, &at)
                         else {
