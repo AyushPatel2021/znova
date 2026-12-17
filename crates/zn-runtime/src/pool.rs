@@ -113,7 +113,7 @@ where
 }
 
 /// A call waiting on its engine thread.
-struct Queued {
+struct Waiting {
     key: ModuleKey,
     call: Call,
     deadline: Instant,
@@ -125,7 +125,7 @@ struct Queued {
 
 /// What an engine thread does next.
 enum Job {
-    Call(Queued),
+    Call(Waiting),
     Count(mpsc::Sender<usize>),
     /// Nothing came within a tick.
     Idle,
@@ -391,16 +391,14 @@ impl<E: LogicEngine> Pool<E> {
                 return reply.send(Err(busy()));
             }
         };
-        let job = Queued {
+        let job = Waiting {
             key,
             call,
             deadline,
             reply,
             queued,
         };
-        if let Err(job) = lane.push(job) {
-            job.reply.send(Err(gone()));
-        }
+        lane.push(job);
     }
 
     /// Runs a call and waits for it, at most [`PoolConfig::call_deadline`] plus [`ANSWER_GRACE`] (a
@@ -525,18 +523,21 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
     let mut slots: Slots<E::Instance> = HashMap::new();
     let tick = tick(shared.config.idle);
     let mut swept = Instant::now();
+    // How long the turn just ended ran; it ends under the same lock that takes the next job.
+    let mut ran = None;
     loop {
-        let job = lane.next(tick);
+        let job = lane.next(tick, ran.take());
         drop_evicted(&mut slots, shared.cache.inbox(thread));
         match job {
-            Job::Call(Queued {
+            Job::Call(Waiting {
                 key,
                 mut call,
                 deadline,
                 reply,
                 queued,
             }) => {
-                // The turn's length is its tenant's run time, skipped calls included (rule 18).
+                // The turn lasts as long as the thread spends on it, a skipped call too (decisions 2.1
+                // "Turns by run time").
                 let started = Instant::now();
                 // Off the queue: the place goes back to the tenant's share.
                 drop(queued);
@@ -569,7 +570,7 @@ fn worker<E: LogicEngine>(shared: &Shared<E>, thread: usize, lane: &Lane) {
                     // A panicking reply is the caller's bug; it must not take the thread down.
                     let _ = catch_unwind(AssertUnwindSafe(|| reply.send(result)));
                 }
-                lane.done(started.elapsed());
+                ran = Some(started.elapsed());
             }
             Job::Count(tx) => {
                 // The asker may have given up; then the count has no reader.
@@ -753,7 +754,7 @@ struct Lane {
 }
 
 struct LaneState {
-    turns: Turns<Queued>,
+    turns: Turns<Waiting>,
     counts: Vec<mpsc::Sender<usize>>,
     closed: bool,
 }
@@ -775,16 +776,17 @@ impl Lane {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Queues a call for its tenant's turn; the call back when the pool is closing.
-    fn push(&self, job: Queued) -> Result<(), Queued> {
+    /// Queues a call for its tenant's turn, or answers it `logic.unavailable` (gone) when the pool
+    /// is closing, outside the lock.
+    fn push(&self, job: Waiting) {
         let mut state = self.lock();
         if state.closed {
-            return Err(job);
+            drop(state);
+            return job.reply.send(Err(gone()));
         }
         state.turns.push(job.key.tenant, job);
         drop(state);
         self.wake.notify_one();
-        Ok(())
     }
 
     /// Asks the thread for its count of runtimes, answered between two calls.
@@ -799,11 +801,15 @@ impl Lane {
         Ok(())
     }
 
-    /// The thread's next job, waiting at most `tick` for one: a count asked, else the next turn's
-    /// call; once closing, the calls still queued and then [`Job::Closed`]. A whole tick with nothing
-    /// to do forgives every tenant's debt of run time.
-    fn next(&self, tick: Duration) -> Job {
-        let state = self.lock();
+    /// Ends the turn that ran for `ran`, if one did, then gives the thread's next job, waiting at
+    /// most `tick` for one: a count asked, else the next turn's call; once closing, the calls still
+    /// queued and then [`Job::Closed`]. A whole tick with nothing to do forgives every tenant's debt
+    /// of run time.
+    fn next(&self, tick: Duration, ran: Option<Duration>) -> Job {
+        let mut state = self.lock();
+        if let Some(ran) = ran {
+            state.turns.done(ran);
+        }
         let (mut state, waited) = if Self::ready(&state) {
             (state, false)
         } else {
@@ -830,11 +836,6 @@ impl Lane {
 
     fn ready(state: &LaneState) -> bool {
         state.closed || !state.counts.is_empty() || state.turns.len() > 0
-    }
-
-    /// Ends the running call's turn after `ran` of run time.
-    fn done(&self, ran: Duration) {
-        self.lock().turns.done(ran);
     }
 
     /// Drops the debts of run time the turns have passed (once a tick).

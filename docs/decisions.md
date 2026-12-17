@@ -463,7 +463,10 @@ Values in logic (contract, 2026-11-22). One table for every call that builds a b
   waiting) are unchanged. A debt (a turn's end ahead of the present) is kept only while ahead (pruned
   once a tick) and forgiven when the thread was idle a whole tick, so time nobody else wanted is no one's
   debt and memory stays bounded by the tenants with calls queued or recent debts. Steady state allocates
-  nothing per call (queues, order and debts keep their room; 16 spare queues are reused). Counts asked by
+  nothing per call (queues, order and debts keep their room; 16 spare queues are reused), and the
+  tenant maps use a multiply hash (tenant ids are the server's, never a caller's choice; with SipHash a
+  cached pool call cost 3.0 % more instructions, with it 0.6 %; heap blocks unchanged at 8, `pool_call`
+  bench under valgrind). A turn ends under the same lock that takes the next call. Counts asked by
   `Pool::loaded` are answered between two calls instead of behind the queue, so it is never busy. Not
   chosen: weights per tenant (no plan or tier exists yet; a weight divides `d` when one does), and a
   deadline-first order (it lets a tenant jump the line by asking for short deadlines).

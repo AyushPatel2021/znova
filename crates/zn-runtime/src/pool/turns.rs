@@ -19,6 +19,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::time::Duration;
 
 /// Spare queues kept for reuse, so a tenant that starts waiting again takes one instead of
@@ -28,13 +29,13 @@ const SPARE_QUEUES: usize = 16;
 /// The calls waiting on one engine thread, per tenant, and whose turn is next.
 pub(super) struct Turns<J> {
     /// The waiting calls of each tenant with any, oldest first.
-    queues: HashMap<i64, VecDeque<J>>,
+    queues: ByTenant<VecDeque<J>>,
     /// The waiting tenants not running now, earliest start first: (start, arrival, tenant). A tenant
     /// is here exactly once while it has calls queued and is not the one running.
     order: BinaryHeap<Reverse<(u64, u64, i64)>>,
     /// Where each tenant's next turn starts, for tenants not waiting whose last turn ended ahead of
     /// the present.
-    debts: HashMap<i64, u64>,
+    debts: ByTenant<u64>,
     /// The clock's present: the start of the turn taken last, in nanoseconds of run time.
     now: u64,
     /// The tenant whose turn runs now, and where that turn started.
@@ -49,9 +50,9 @@ pub(super) struct Turns<J> {
 impl<J> Turns<J> {
     pub(super) fn new() -> Self {
         Self {
-            queues: HashMap::new(),
+            queues: ByTenant::default(),
             order: BinaryHeap::new(),
-            debts: HashMap::new(),
+            debts: ByTenant::default(),
             now: 0,
             running: None,
             arrivals: 0,
@@ -139,6 +140,40 @@ impl<J> Turns<J> {
     fn enter(&mut self, tenant: i64, start: u64) {
         self.arrivals += 1;
         self.order.push(Reverse((start, self.arrivals, tenant)));
+    }
+}
+
+/// A map keyed by tenant id, hashed by [`Mix`].
+type ByTenant<V> = HashMap<i64, V, BuildHasherDefault<Mix>>;
+
+/// A multiply hash for tenant ids. They are assigned by the server, never chosen by a caller, so
+/// `SipHash`'s resistance to chosen keys buys nothing here, and it cost most of a turn's bookkeeping
+/// (measured: about 3 % of a cached pool call); collisions would only slow this thread's own maps,
+/// which hold at most its queued calls and recent debts.
+#[derive(Default)]
+struct Mix(u64);
+
+impl Mix {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for Mix {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.add(u64::from(*byte));
+        }
+    }
+
+    fn write_i64(&mut self, n: i64) {
+        self.add(n.cast_unsigned());
     }
 }
 

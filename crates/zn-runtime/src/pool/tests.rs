@@ -562,11 +562,19 @@ fn install_at_once(
             })
         })
         .collect();
-    // The first install to arrive leads the trial, held at the gate. Each other one either waits
-    // on that flight or, arriving after it ended, finds the version loaded; this helper does not
-    // tell the two apart, only that none runs a trial of its own (the waiting path itself is
-    // proven by the deadline and panic tests below).
+    // The first install to arrive leads the trial, held at the gate; the gate opens only once every
+    // other one waits on that flight. Opened earlier, a slow thread could arrive after a failed trial
+    // ended and run its own (a failure is not kept), which the counts below would read as a second
+    // trial (seen once on a loaded runner).
     builds_started(seen, 1);
+    let until = Instant::now() + Duration::from_secs(10);
+    while pool.shared.flights.waiters("m") < n - 1 {
+        assert!(
+            Instant::now() < until,
+            "the installs never all joined the flight"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     seen.build_gate.open();
     installs
         .into_iter()
@@ -1113,28 +1121,42 @@ fn one_call_of_a_tenant_never_waits_behind_another_tenants_backlog() {
 #[test]
 fn a_closing_lane_gives_its_queued_calls_and_refuses_new_ones() {
     let fair = zn_fair::Fair::new(4, 4).expect("fair");
-    let queued = |tenant: i64| super::Queued {
-        key: ModuleKey::new(tenant, "m"),
-        call: call("ok"),
-        deadline: later(),
-        reply: Box::new(|_: Result<Output, LogicError>| {}),
-        queued: fair.try_acquire(&tenant, 1).expect("place"),
+    let (answers, answered) = mpsc::channel();
+    let queued = |tenant: i64| {
+        let answers = answers.clone();
+        super::Waiting {
+            key: ModuleKey::new(tenant, "m"),
+            call: call("ok"),
+            deadline: later(),
+            reply: Box::new(move |r: Result<Output, LogicError>| {
+                // The test may have stopped listening; nothing to do then.
+                let _ = answers.send(r.err().map(|e| e.code));
+            }),
+            queued: fair.try_acquire(&tenant, 1).expect("place"),
+        }
     };
     let lane = super::Lane::new();
-    assert!(lane.push(queued(1)).is_ok());
+    lane.push(queued(1));
     let (tx, rx) = mpsc::channel();
     assert!(lane.count(tx).is_ok());
     lane.close();
-    assert!(lane.push(queued(2)).is_err(), "refused once closing");
+    lane.push(queued(2));
+    assert_eq!(
+        answered.try_recv(),
+        Ok(Some(LogicCode::Unavailable)),
+        "refused at once once closing"
+    );
     assert!(lane.count(mpsc::channel().0).is_err());
     let tick = Duration::from_secs(10);
     // The count asked first, then the call queued before the close, then the end, none waiting.
-    assert!(matches!(lane.next(tick), super::Job::Count(_)));
+    assert!(matches!(lane.next(tick, None), super::Job::Count(_)));
     drop(rx);
-    let super::Job::Call(job) = lane.next(tick) else {
+    let super::Job::Call(job) = lane.next(tick, None) else {
         panic!("the queued call");
     };
     assert_eq!(job.key.tenant, 1);
-    lane.done(Duration::from_millis(1));
-    assert!(matches!(lane.next(tick), super::Job::Closed));
+    assert!(matches!(
+        lane.next(tick, Some(Duration::from_millis(1))),
+        super::Job::Closed
+    ));
 }
