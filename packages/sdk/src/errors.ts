@@ -78,6 +78,8 @@ export const CODES = {
   reservedName: "ZN-M135",
   /** A module file binds a global of the logic runtime (`WeakMap`, `Object`, ...), or assigns one by name, which the bundle's libraries resolve through the scope module code shares. */
   runtimeGlobal: "ZN-M136",
+  /** A field is named like a member every record or action draft has (`set`, `constructor`), so its accessor and the member would collide. */
+  recordMember: "ZN-M146",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

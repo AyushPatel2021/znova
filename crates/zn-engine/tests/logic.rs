@@ -366,3 +366,21 @@ fn without_a_declaration_nobody_signs_in() {
         Registry::load(&common::all(), &Catalog::default()).unwrap_or_else(|e| panic!("{e:#?}"));
     assert!(reg.principal().is_none());
 }
+
+/// A field may not be named like a record member (`set`, `constructor`), but an action argument may:
+/// no record carries it, so nothing collides.
+#[test]
+fn an_argument_may_take_a_record_member_name() {
+    let mut m = installation();
+    let mut set = reason();
+    set["name"] = json!("set");
+    let mut constructor = reason();
+    constructor["name"] = json!("constructor");
+    params(&mut m, &[set, constructor]);
+    let manifests: Vec<_> = m.into_iter().map(manifest).collect();
+    let found: Vec<_> = check(&manifests)
+        .into_iter()
+        .filter(|f| f.code != code::NO_ACCESS)
+        .collect();
+    assert!(found.is_empty(), "{found:#?}");
+}
