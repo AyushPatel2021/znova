@@ -2052,6 +2052,7 @@ dependencies = [
  "aws-lc-rs",
  "tokio",
  "tracing",
+ "zn-egress",
  "zn-sql",
  "zn-testkit",
 ]

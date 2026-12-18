@@ -6,11 +6,14 @@
 //! key, bound to its tenant, name, data key version, canonical origins and canonical uses
 //! ([`binding`], [`rules`]). One cipher, AES-256-GCM-SIV through aws-lc-rs ([`cipher`]); random key
 //! bytes from aws-lc-rs too. Values are write-only: no path here returns one but the open that
-//! egress does at send time (a later slice).
+//! egress does at send time ([`attach`]).
 //!
 //! - [`keys`]: the key file, [`keys::keygen`], the [`keys::Wrapper`] trait and the data keys.
 //! - [`store`]: set, list and delete a tenant's secrets, and the start's key check ([`store::Keys`]).
 //! - [`limits`]: the settings (`ZN_KEY_FILE`, `ZN_KEY_VERSION`, `ZN_SECRET_*`).
+//!
+//! - [`attach`]: what a call job's claim fetches and what its perform hands egress; egress opens a
+//!   secret only when a hop's request is built, for one of its bound origins (slice 2).
 //!
 //! Nothing here derives `Debug` over key material, a value or a sealed value; every such type
 //! writes its own (CLAUDE.md rules 11 and 19).
@@ -23,6 +26,8 @@ pub mod keys;
 pub mod limits;
 pub mod rules;
 pub mod store;
+// ── egress attaches secrets | decisions 7.6 slice 2 ──
+pub mod attach;
 
 pub use cipher::Plain;
 pub use error::SecretError;
