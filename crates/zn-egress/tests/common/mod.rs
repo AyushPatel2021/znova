@@ -118,6 +118,8 @@ pub struct Hit {
     pub path: String,
     pub authorization: bool,
     pub x_api_key: bool,
+    /// The `authorization` value as received (the stored-secret tests check what was sent).
+    pub authorization_value: Option<String>,
 }
 
 /// Every request the server received, in order.
@@ -135,6 +137,11 @@ async fn route(
         path: path.clone(),
         authorization: req.headers().contains_key("authorization"),
         x_api_key: req.headers().contains_key("x-api-key"),
+        authorization_value: req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned),
     });
     Ok(match path.as_str() {
         "/json" => reply(200, json, full(r#"{"ok":true}"#)),
@@ -205,6 +212,8 @@ async fn route(
         "/to-metadata" => redirect(302, "https://169.254.169.254/latest/meta-data/"),
         "/to-mapped" => redirect(301, &format!("https://[::ffff:127.0.0.1]:{port}/json")),
         "/post-to-other-origin" => redirect(307, &format!("{scheme}://localhost:{port}/echo")),
+        // The same host and port over plain http: a downgrade.
+        "/to-http" => redirect(302, &format!("http://127.0.0.1:{port}/echo")),
         // 8 MiB in 64 KiB chunks made as they are sent, without a Content-Length.
         "/large" => reply(
             200,

@@ -35,7 +35,9 @@ impl Hop {
     /// 303, and 301 or 302 after a `POST`, continue as a body-less `GET` (a `HEAD` stays a `HEAD`);
     /// 307 and 308 repeat the method and body. Leaving the origin drops every sensitive header and
     /// the credential headers, and is refused (`ZN-G826`) when it would resend the body or leave an
-    /// operator endpoint, unless the request allows it.
+    /// operator endpoint, unless the request allows it. A stored secret's header is never dropped
+    /// silently: a redirect to another of its bound origins keeps it, one off them (another host,
+    /// port or scheme) is refused (`ZN-G871`) before anything is opened.
     pub(crate) fn redirected(
         self,
         status: u16,
@@ -65,6 +67,17 @@ impl Hop {
         };
         let mut headers = self.headers;
         if next.origin != self.target.origin {
+            let canonical = next.origin.canonical();
+            if let Some(secret) = headers
+                .iter()
+                .filter_map(|(_, value)| value.secret_value())
+                .find(|secret| !secret.allows(&canonical))
+            {
+                return Err(EgressError::SecretOffRedirect {
+                    name: secret.name().to_owned(),
+                    origin: origin.clone(),
+                });
+            }
             let refuse = |refusal| EgressError::RedirectRefused {
                 origin: origin.clone(),
                 refusal,
@@ -77,8 +90,10 @@ impl Hop {
             if body.is_some() && !self.redirects.body_across_origins {
                 return Err(refuse(RedirectRefusal::BodyAcrossOrigins));
             }
+            // A secret left here allows the next origin (checked above).
             headers.retain(|(name, value)| {
-                !value.is_sensitive() && !CREDENTIAL_HEADERS.contains(&name.as_str())
+                value.secret_value().is_some()
+                    || (!value.is_sensitive() && !CREDENTIAL_HEADERS.contains(&name.as_str()))
             });
         }
         let destination = self.destination.after_redirect(&next);
@@ -335,5 +350,72 @@ mod tests {
             refusal(allowing(post(), true, false), 307, "https://cdn.test/a"),
             leaves
         );
+    }
+
+    // ── stored secrets | decisions 7.6 slice 2 ──
+
+    struct Bound(&'static [&'static str]);
+
+    impl crate::Secret for Bound {
+        fn name(&self) -> &'static str {
+            "billing-api"
+        }
+        fn allows(&self, origin: &str) -> bool {
+            self.0.contains(&origin)
+        }
+        fn open(&self) -> Result<crate::Opened, crate::Refused> {
+            Ok(crate::Opened::new(b"v".to_vec()))
+        }
+    }
+
+    fn with_secret(url: &str, origins: &'static [&'static str]) -> Hop {
+        let secret = std::sync::Arc::new(Bound(origins));
+        // The body may follow to another origin: only the secret rule is under test here.
+        let mut h = allowing(hop(url, Method::Get, Destination::Public), true, false);
+        h.headers.push((
+            "authorization".to_owned(),
+            HeaderValue::secret(secret, "Bearer {{secret}}").unwrap(),
+        ));
+        h
+    }
+
+    #[test]
+    fn a_redirect_to_another_bound_origin_keeps_the_secret_only() {
+        let origins = &["https://a.test:443", "https://b.test:443"];
+        let next = with_secret("https://a.test/x", origins)
+            .redirected(302, Some(Ok("https://b.test/y")))
+            .unwrap();
+        // The plain credential headers and the sensitive one are dropped; the secret stays.
+        assert_eq!(names(&next), ["accept", "authorization"]);
+        assert!(next.headers[1].1.secret_value().is_some());
+        // The same origin keeps everything.
+        let next = with_secret("https://a.test/x", origins)
+            .redirected(302, Some(Ok("/y")))
+            .unwrap();
+        assert_eq!(names(&next).len(), 5);
+    }
+
+    #[test]
+    fn a_redirect_off_the_bound_origins_is_refused() {
+        let origins = &["https://a.test:443"];
+        for to in [
+            "https://b.test/y",
+            "https://a.test:8443/y",
+            // A downgrade: the host is bound, the scheme is not.
+            "http://a.test/y",
+            "http://a.test:443/y",
+        ] {
+            let e = with_secret("https://a.test/x", origins)
+                .redirected(302, Some(Ok(to)))
+                .err();
+            assert_eq!(
+                e,
+                Some(EgressError::SecretOffRedirect {
+                    name: "billing-api".to_owned(),
+                    origin: "https://a.test".to_owned(),
+                }),
+                "{to}"
+            );
+        }
     }
 }

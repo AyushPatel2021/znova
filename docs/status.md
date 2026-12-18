@@ -523,7 +523,7 @@ Order of work:
       fetch in `zn_sql::secret`, the start's key check (`Keys` in `AppState`), `zn secret keygen|set|list|delete`, `ZN-G840`-`G863`;
       proven live in zn-secret's `tests/store.rs`, zn-server's `tests/secrets.rs` and zn-cli's `tests/secret.rs`;
       the choices made while building it are in decisions 7.6 "As built, slice 1".
-      Slice 2: egress attaches a secret in call jobs (the claim's fetch composed into its transaction, the
+      Slice 2 (egress half in progress, branch `feat/secret-egress`): egress attaches a secret in call jobs (the claim's fetch composed into its transaction, the
       `uses` check, off-origin and off-redirect refusals, metrics of opens and refusals, a gauge of the key
       state `absent|wrong|ready` read from `Keys::state` on the operator listener), the general audit
       table (Next item 21) with an audit record per set and delete, the dedicated right to manage secrets

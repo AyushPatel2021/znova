@@ -17,6 +17,8 @@
 //!   and a circuit breaker per origin; [`Egress::stats`] reports them. A public destination that is
 //!   blocked, unknown, refusing or silent answers one `ZN-G821` that names nothing.
 //! - [`Egress::with_blocked`] adds the deployment's own blocked ranges.
+//! - [`HeaderValue::secret`] attaches a stored [`Secret`], opened per hop and only for its bound
+//!   origins, a redirect included; [`SecretStats`] counts opens and refusals.
 
 mod body;
 mod client;
@@ -36,6 +38,8 @@ mod breaker;
 mod budget;
 mod negative;
 mod settings;
+// ── stored secrets | decisions 7.6 slice 2 ──
+mod secret;
 
 pub use client::{Connected, Egress};
 pub use destination::{Destination, Operator};
@@ -50,5 +54,6 @@ pub use client::EgressStats;
 pub use error::{Bound, CidrProblem, RedirectRefusal};
 pub use negative::NegativeStats;
 pub use request::{Caller, Tenant};
+pub use secret::{Opened, PLACEHOLDER, Refused, Secret, SecretStats};
 pub use settings::Settings;
 pub use zn_fair::FairStats;

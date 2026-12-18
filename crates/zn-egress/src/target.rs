@@ -94,6 +94,14 @@ impl Origin {
     }
 }
 
+impl Origin {
+    /// `scheme://host:port` with the port always written: the form a stored secret's bound origins
+    /// take (docs/decisions.md 7.6 "Origins"), so a secret is compared on one spelling.
+    pub(crate) fn canonical(&self) -> String {
+        format!("{}://{}:{}", self.scheme.as_str(), self.host, self.port)
+    }
+}
+
 impl fmt::Display for Origin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}://{}", self.scheme.as_str(), self.host_header())

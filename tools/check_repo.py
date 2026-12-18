@@ -1561,6 +1561,7 @@ DEBUG_SECRET_ALLOWED = {
     "crates/zn-engine/src/manifest.rs:Field": "secret is the declared flag that a field is secret, not a value",
     "crates/zn-engine/src/registry.rs:Field": "secret is the declared flag that a field is secret, not a value",
     "crates/zn-server/src/config.rs:ObserveConfig": "metrics_token_file is the path of the token file, never its text",
+    "crates/zn-egress/src/client.rs:EgressStats": "secrets is SecretStats, counts of opens and refusals, never a value",
 }
 DERIVE_DEBUG = re.compile(r"#\s*\[\s*derive\s*\(([^)]*)\)\s*\]")
 ITEM_HEAD = re.compile(r"\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(struct|enum)\s+(?:r#)?(\w+)")

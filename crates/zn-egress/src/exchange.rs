@@ -14,6 +14,7 @@ use crate::budget::{Budget, Key};
 use crate::error::EgressError;
 use crate::limits::{Limits, MAX_HEAD, MAX_HEADERS};
 use crate::redirect::{self, Hop};
+use crate::request::Wire;
 
 /// Headers only this crate sets: the framing and connection headers, which a caller could otherwise
 /// use to smuggle a second request or reach another virtual host.
@@ -48,6 +49,8 @@ impl Answer {
 }
 
 /// Builds the wire request; refuses invalid and reserved headers before any connection is opened.
+/// A stored secret is checked against the hop's origin and opened here (`ZN-G870`, `ZN-G872` to
+/// `ZN-G876`), so it exists in plaintext only in the request about to be sent.
 pub(crate) fn build(hop: &Hop) -> Result<HttpRequest<Full>, EgressError> {
     let mut request = HttpRequest::builder()
         .method(hop.method.as_str())
@@ -63,9 +66,15 @@ pub(crate) fn build(hop: &Hop) -> Result<HttpRequest<Full>, EgressError> {
             return Err(EgressError::ReservedHeader { name: name.clone() });
         }
         let header = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid(name))?;
-        let mut wire =
-            hyper::header::HeaderValue::from_str(value.open()).map_err(|_| invalid(name))?;
-        wire.set_sensitive(value.is_sensitive());
+        let wire = match value.wire() {
+            Wire::Text(text) => {
+                let mut wire =
+                    hyper::header::HeaderValue::from_str(text).map_err(|_| invalid(name))?;
+                wire.set_sensitive(value.is_sensitive());
+                wire
+            }
+            Wire::Secret(secret) => secret.wire(&hop.target.origin.canonical())?,
+        };
         agent |= header == USER_AGENT;
         encoding |= header == ACCEPT_ENCODING;
         request = request.header(header, wire);
