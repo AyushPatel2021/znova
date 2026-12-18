@@ -33,15 +33,18 @@ are wrapped by the deployment's master key (decisions 7.6).
   (or `absent` where secrets are expected) on the operator listener.
 - **Back the key file up apart from the database.** Losing it loses every stored secret. A database backup
   together with the key file opens every secret in it.
-- Deleting a tenant deletes its data keys, which makes its secrets unreadable in the live database. Copies
-  of those secrets in older backups stay readable until the master key is rotated, so rotate it after
-  deleting a tenant whose secrets must be gone from backups too. Rotation comes with stored secrets slice
+- There is no `zn` command to delete a tenant yet. When it comes, deleting a tenant deletes its data keys,
+  which makes its secrets unreadable in the live database. Copies of those secrets in older backups stay
+  readable until the master key is rotated, so rotate it after deleting a tenant whose secrets must be gone
+  from backups too. Rotation comes with stored secrets slice
   3; until then, destroy or age out the backups that hold such a tenant.
 - Turn core dumps off for the server (systemd: `LimitCORE=0`) and use encrypted swap. Opened values are
   dropped right after use, but copies in HTTP header buffers and TLS buffers cannot be wiped, so a core
   file or a swapped page could hold one.
 - `zn secret set` reads the value from standard input and refuses a terminal (`ZN-G863`): pipe it from a
   file or a secret manager, so it never lands in the shell's history.
+- Every `zn secret` command but `keygen` needs `ZN_KEY_FILE` set to the same file on the machine where it
+  runs, as the server uses it.
 
 ## 3. Behind a load balancer
 
@@ -78,8 +81,10 @@ are wrapped by the deployment's master key (decisions 7.6).
 
 ## 7. Partition maintenance
 
-Some framework tables are split into one partition per calendar month in UTC (decisions 7.7). Rows of a
-month with no partition have nowhere to go, so the partitions are made ahead.
+Framework tables that grow by time (the audit log first, when it lands) are split into one partition per
+calendar month in UTC (decisions 7.7); no framework table is partitioned yet, so today `zn maintain` has
+nothing to make or drop, but schedule it now. Rows of a month with no partition have nowhere to go, so the
+partitions are made ahead.
 
 - Schedule `zn maintain` (a Kubernetes CronJob, a systemd timer or a compose service). Daily is plenty: every
   run makes the current month and the next `ZN_PARTITIONS_AHEAD` (3) months, so a missed day or week costs
@@ -91,8 +96,7 @@ month with no partition have nowhere to go, so the partitions are made ahead.
   step does not stop the others, and the next run tries it again, so alert on repeated failures rather
   than a single one.
 - Retention: only `zn maintain` drops old partitions, those wholly past each table's retention setting
-  (no framework table is partitioned yet; the audit log brings the first, with its own setting), oldest
-  first. An install run makes the months ahead and drops nothing.
+  (the audit log brings the first, with its own setting), oldest first. An install run makes the months ahead and drops nothing.
   Only tables znova made as partitions are ever dropped.
 - The server reads the partition headroom every `ZN_PARTITION_CHECK_MS` (60 s). While a table lacks the
   partition of this or next month, readiness answers `200` with `"status": "degraded"` (it stays in

@@ -32,9 +32,11 @@ empty "for later".
 znova/
   Cargo.toml  Cargo.lock  rust-toolchain.toml            ● Rust workspace, pinned toolchain
   package.json  pnpm-workspace.yaml  pnpm-lock.yaml       ● TS workspace (tooling + packages)
-  justfile  mise.toml  mise.lock  lefthook.yml            ● one entry point, pinned tools, hooks
-  rustfmt.toml  deny.toml  typos.toml  .oxlintrc.json  stylelint.config.js  eslint.config.js
-  CLAUDE.md  README.md  SECURITY.md  LICENSE  CHANGELOG.md
+  deny.toml  clippy.toml  .cargo/config.toml  .nvmrc  .npmrc ● cargo-deny, clippy, the 7-day cooldown, Node, pnpm
+  CLAUDE.md  README.md  SECURITY.md  LICENSE  DEPENDENCIES.md  ● rules, readme, security policy, licence, dependency register
+  justfile  mise.toml  mise.lock  lefthook.yml            ○ one entry point, pinned tools (not adopted yet)
+  rustfmt.toml  typos.toml  .oxlintrc.json  stylelint.config.js  eslint.config.js  ○ with the client
+  CHANGELOG.md                                            ○ with the first release
   config/banned-terms.b64                                 ● guard pattern (encoded)
   tools/guard.sh                                          ● repository guard (hooks + CI)
   tools/code_map.py                                       ● generated code map (docs/generated/code-map.md)
@@ -43,7 +45,7 @@ znova/
   tools/bench.py  tools/bench-baselines.json              ● instruction and allocation gates (valgrind, CI perf job)
   tools/push_crates.py                                    ● the crates the pre-push hook lints (RO6)
   tools/pnpm/                                             ● the pnpm CI installs (npm ci; lockfile pins every tarball)
-  .githooks/  .github/workflows/                          ● hooks; ci, scan (daily advisories), nightly, release
+  .githooks/  .github/workflows/                          ● hooks; ci, scan (daily advisories); ○ nightly, release
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
@@ -96,8 +98,20 @@ znova/
                                   loop on hyper's HTTP/1 server connection (connection slots, the
                                   head and idle timeouts, shutdown; decisions 8 "Listener limits");
                                   `inflight`: the record requests in flight per tenant behind the
-                                  auth layer (`503 ZN-H441`); `tests/listener.rs`
-    zn-cli/                     ● `zn`: new, build, check, test, plan, migrate, tenant, serve (planned:
+                                  auth layer (`503 ZN-H441`); `tests/listener.rs`;
+                                  `migrate`: the one framework-migration runner (`zn migrate`, or a
+                                  start with `ZN_MIGRATE_ON_START=on`); `schema`: a start that does
+                                  not migrate reads the installed version and waits not ready
+                                  (`ZN-H495`); `startup`: the control isolation check (`ZN-H434`),
+                                  the pool role; the master key loaded and checked at start in
+                                  `lib.rs` (decisions 7.6);
+                                  `proxy`: the client address behind `ZN_TRUSTED_PROXIES`
+                                  (decisions 8 "Trusted proxies"; `proxy/tests.rs`); `partitions`:
+                                  the partition headroom read every `ZN_PARTITION_CHECK_MS` for
+                                  readiness and `zn_partition_headroom_seconds` (decisions 7.7);
+                                  `zones`: users' time zones
+    zn-cli/                     ● `zn`: new, build, check, test, plan, migrate, tenant create|token|release,
+                                  secret keygen|set|list|delete, serve, maintain (planned:
                                   docs, import, mcp; migration tests in `zn test`)
     zn-engine/                  ● registry, manifest loader, access compiler, filter AST, capabilities,
                                   logic contract checks and `encoding` (how values cross into logic);
@@ -300,8 +314,8 @@ znova/
                                   mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
                                   `@znova/sdk/decimal` (exact decimal arithmetic on text or parsed values, inlined into bundles),
                                   `@znova/sdk/testing` (model test helpers, inlined into test modules)
-    client/                     ● @znova/client: shell, renderers, record store, registries, tokens
-    vite-plugin/                ● compiles the merged .vue templates (patches applied by zn-build) with Vue
+    client/                     ○ @znova/client: shell, renderers, record store, registries, tokens
+    vite-plugin/                ○ compiles the merged .vue templates (patches applied by zn-build) with Vue
     ui-driver/                  ○ `zn ui`: our own Chrome DevTools driver for screenshots and UI checks
 
   modules/                      ● first-party modules (anatomy in section 3, catalogue in section 5): base;
