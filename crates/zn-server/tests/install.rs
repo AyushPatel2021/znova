@@ -89,8 +89,11 @@ fn startup_installs_the_module_path_for_every_tenant() -> Result {
         let lists = vec![
             zn_server::migrate::control(&config.control_role)?,
             zn_install::framework_migrations(&config.app_role)?,
-            // The executor writes each tenant's schedule states into the queue's tables.
+            // The executor writes each tenant's schedule states into the queue's tables, and lists
+            // the held tenants through `zn_held_tenants`.
             zn_jobs::framework_migrations(&config.app_role)?,
+            zn_sql::across::framework_migrations(&config.app_role, &config.across_role)?,
+            zn_sql::across::held_migrations(&config.app_role, &config.across_role)?,
         ];
         zn_server::migrate::run(db.owner_url(), &lists).await?;
         let control = Control::connect(&config.control_database_url).await?;
@@ -156,8 +159,11 @@ fn startup_refuses_a_dev_build_on_a_database_not_flagged_dev() -> Result {
         let lists = vec![
             zn_server::migrate::control(&config.control_role)?,
             zn_install::framework_migrations(&config.app_role)?,
-            // The executor writes each tenant's schedule states into the queue's tables.
+            // The executor writes each tenant's schedule states into the queue's tables, and lists
+            // the held tenants through `zn_held_tenants`.
             zn_jobs::framework_migrations(&config.app_role)?,
+            zn_sql::across::framework_migrations(&config.app_role, &config.across_role)?,
+            zn_sql::across::held_migrations(&config.app_role, &config.across_role)?,
         ];
         zn_server::migrate::run(db.owner_url(), &lists).await?;
         let control = Control::connect(&config.control_database_url).await?;
@@ -293,8 +299,11 @@ fn a_tenant_whose_shipped_data_fails_is_held_while_the_others_serve() -> Result 
             zn_server::migrate::control(&config.control_role)?,
             zn_auth::framework_migrations(&config.app_role)?,
             zn_install::framework_migrations(&config.app_role)?,
-            // The executor writes each tenant's schedule states into the queue's tables.
+            // The executor writes each tenant's schedule states into the queue's tables, and lists
+            // the held tenants through `zn_held_tenants`.
             zn_jobs::framework_migrations(&config.app_role)?,
+            zn_sql::across::framework_migrations(&config.app_role, &config.across_role)?,
+            zn_sql::across::held_migrations(&config.app_role, &config.across_role)?,
         ];
         zn_server::migrate::run(db.owner_url(), &lists).await?;
         let control = Control::connect(&config.control_database_url).await?;
@@ -401,8 +410,11 @@ fn readiness_does_not_count_held_tenants() -> Result {
         let lists = vec![
             zn_server::migrate::control(&config.control_role)?,
             zn_install::framework_migrations(&config.app_role)?,
-            // The executor writes each tenant's schedule states into the queue's tables.
+            // The executor writes each tenant's schedule states into the queue's tables, and lists
+            // the held tenants through `zn_held_tenants`.
             zn_jobs::framework_migrations(&config.app_role)?,
+            zn_sql::across::framework_migrations(&config.app_role, &config.across_role)?,
+            zn_sql::across::held_migrations(&config.app_role, &config.across_role)?,
         ];
         zn_server::migrate::run(db.owner_url(), &lists).await?;
         let control = Control::connect(&config.control_database_url).await?;

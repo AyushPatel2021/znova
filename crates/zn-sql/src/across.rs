@@ -845,6 +845,39 @@ impl Db {
         };
         held_rows(&self.run_read(&st).await?)
     }
+
+    /// The held tenants `keep` accepts, in tenant order, listed through [`Db::held_tenants`] by
+    /// keyset pages of `page`: the one pager every reader of the holds uses (the server's view, the
+    /// install run). With `through`, only tenants up to it, and paging stops at the first page that
+    /// reaches past it, so a caller asking about a few low tenant ids reads no further. One
+    /// statement while a page is not full; a full page asks once more. `keep` lets a caller hold
+    /// only what it asked about, so its memory follows its question, never the number of holds.
+    ///
+    /// # Errors
+    /// As [`Db::held_tenants`].
+    pub async fn held_pages(
+        &self,
+        through: Option<TenantId>,
+        page: u32,
+        mut keep: impl FnMut(TenantId) -> bool,
+    ) -> Result<Vec<TenantId>, DbError> {
+        let mut found = Vec::new();
+        let mut after = None;
+        loop {
+            let rows = self.held_tenants(after, page).await?;
+            let full = rows.len() >= page as usize;
+            after = rows.last().copied();
+            let past = matches!((through, after), (Some(t), Some(a)) if a.0 >= t.0);
+            found.extend(
+                rows.into_iter()
+                    .filter(|t| through.is_none_or(|limit| t.0 <= limit.0))
+                    .filter(|t| keep(*t)),
+            );
+            if !full || past {
+                return Ok(found);
+            }
+        }
+    }
 }
 
 /// `zn_held_tenants`, executable by `app_role` only and owned by `across_role`, reading the tenant

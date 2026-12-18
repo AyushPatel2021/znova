@@ -4,7 +4,13 @@
 //!
 //! The whole run is bounded by [`Work::statement`] (`ZN_PARTITION_STATEMENT_MS`, set for the session
 //! and put back to none at the end), but for `CREATE INDEX CONCURRENTLY`, which takes as long as its
-//! partition needs and blocks no writer. In order:
+//! partition needs and blocks no writer. The steps that cannot run in a transaction (the build, a
+//! concurrent drop, `DETACH ... CONCURRENTLY` and `FINALIZE`) wait for their locks up to the
+//! concurrent lock wait (`ZN_INSTALL_CONCURRENT_LOCK_MS`), not the DDL `lock_timeout`: they wait
+//! for every older snapshot while holding only `SHARE UPDATE EXCLUSIVE` (a detach's end and
+//! `FINALIZE` take `ACCESS EXCLUSIVE` on the partition alone). Every step but the build still stops
+//! at the statement timeout, so its wait is the lesser of the two (`57014` past the statement
+//! timeout). In order:
 //!
 //! 1. for every declared table ([`crate::partition::TABLES`]) first, the partitions of the current
 //!    month and the next [`Ahead`] months that are missing are made, each in one transaction
@@ -703,9 +709,28 @@ impl Migrator {
         Ok(self.client.batch_execute(sql).await?)
     }
 
-    /// Runs `op` as its own unit (its statements in one transaction, or one statement alone).
+    /// Runs `op` as its own unit (its statements in one transaction, or one statement alone). An
+    /// op that cannot run in a transaction (a concurrent index build or drop, a concurrent detach,
+    /// its `FINALIZE`) waits for its locks up to the concurrent lock wait, each `SET` in a round
+    /// trip of its own, and the DDL `lock_timeout` is put back after it whether it succeeded or
+    /// not ([`Migrator::apply_op`]); the run's statement timeout still bounds it, but for the
+    /// build ([`Migrator::unbounded`]).
     async fn alone(&self, table: &str, step: &str, op: &DdlOp) -> Result<(), PartitionError> {
-        self.unit(table, step, &op.unit()).await
+        if op.in_transaction() {
+            return self.unit(table, step, &op.unit()).await;
+        }
+        let step_error = |error| PartitionError::Step {
+            table: table.to_owned(),
+            step: step.to_owned(),
+            error,
+        };
+        self.concurrent_lock_on(&format!("{table}: {step}"))
+            .await
+            .map_err(step_error)?;
+        let ran = self.unit(table, step, &op.unit()).await;
+        let restored = self.concurrent_lock_off().await.map_err(step_error);
+        ran?;
+        restored
     }
 
     /// Runs `sql` in one simple-protocol round trip, counted like a statement. A guard's refusal

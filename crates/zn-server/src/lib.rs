@@ -423,9 +423,14 @@ async fn migrated(
     owner: config::OwnerUrl,
     lists: &[Vec<zn_sql::ddl::FrameworkMigration>],
 ) -> Result<(Control, Db, startup::Installed), StartError> {
-    let (alone, applied) = migrate::run_alone(owner.as_str(), lists, config.install.lock_wait)
-        .await
-        .map_err(StartError::Migrate)?;
+    let (alone, applied) = migrate::run_alone(
+        owner.as_str(),
+        lists,
+        config.install.lock_wait,
+        config.install.concurrent_lock,
+    )
+    .await
+    .map_err(StartError::Migrate)?;
     tracing::info!(count = applied.len(), "framework migrations up to date");
     // Opened under the lock: a failure drops `alone`, whose session ends and frees the lock.
     let control = control_connection(config).await?;

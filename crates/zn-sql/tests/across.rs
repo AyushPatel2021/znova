@@ -1059,3 +1059,45 @@ async fn the_held_listing_gives_no_row_data_and_runs_for_the_app_role_only() -> 
     assert_eq!(code(refused).as_deref(), Some("42501"), "another role");
     Ok(())
 }
+
+/// The one pager over the held listing (`Db::held_pages`, decisions 5 "Holds read once for every
+/// tenant"): keyset pages in tenant order, a full page asking once more, no page past the highest
+/// tenant asked about, and only the tenants the caller keeps.
+#[tokio::test]
+async fn the_held_pager_pages_in_order_stops_past_the_highest_asked_and_keeps_what_is_asked()
+-> Result {
+    let (t, owner) = migrated().await?;
+    owner
+        .script(&format!(
+            "{}{}{}",
+            holds(1, 2, "ZN-M090"),
+            holds(4, 4, "ZN-M130"),
+            holds(9, 9, "ZN-M089"),
+        ))
+        .await?;
+    let db = t.db();
+    let page = |statements| Budget {
+        statements,
+        round_trips: statements,
+    };
+    let (all, sent) = measure(db.held_pages(None, 2, |_| true)).await;
+    assert_eq!(all?, vec![held(1), held(2), held(4), held(9)]);
+    page(3).check("two full pages of 2 and the empty one after", sent)?;
+    let (low, sent) = measure(db.held_pages(Some(held(3)), 2, |_| true)).await;
+    assert_eq!(
+        low?,
+        vec![held(1), held(2)],
+        "nothing past the highest asked"
+    );
+    page(2).check("the page reaching past 3 is the last", sent)?;
+    let (exact, sent) = measure(db.held_pages(Some(held(2)), 2, |_| true)).await;
+    assert_eq!(exact?, vec![held(1), held(2)]);
+    page(1).check("a page ending on the highest asked is the last", sent)?;
+    let (kept, sent) = measure(db.held_pages(Some(held(9)), 10, |t| t.0 % 2 == 0)).await;
+    assert_eq!(kept?, vec![held(2), held(4)], "only what the caller keeps");
+    page(1).check("one page while it is not full", sent)?;
+    let (refused, sent) = measure(db.held_pages(None, 0, |_| true)).await;
+    assert_eq!(refused.map_err(|e| e.code()), Err("ZN-S390"));
+    page(0).check("a refused page size sends nothing", sent)?;
+    Ok(())
+}

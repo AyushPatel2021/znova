@@ -108,7 +108,8 @@ async fn setup(server: &Server, rows: u64) -> Result {
     // A second setup on the same database applies only what is new.
     let applied = m.applied().await?;
     let mut migrations = zn_install::framework_migrations(&app_role()?)?;
-    migrations.extend(zn_jobs::framework_migrations(&app_role()?)?);
+    // The queue and the listings, the held tenants' one included (every run reads it).
+    migrations.extend(common::listings()?);
     for migration in migrations
         .iter()
         .filter(|f| !applied.iter().any(|a| a == f.id))

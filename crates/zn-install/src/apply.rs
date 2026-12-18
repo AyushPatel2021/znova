@@ -88,6 +88,26 @@ impl Retry {
         let half = delay / 2;
         half + zn_sql::db::jitter(delay.saturating_sub(half))
     }
+
+    /// The most tries of a step that cannot run in a transaction (a concurrent index build or drop,
+    /// a concurrent detach, its `FINALIZE`; docs/decisions.md 5 "Concurrent steps wait longer"):
+    /// each try may wait the whole concurrent lock wait (`ZN_INSTALL_CONCURRENT_LOCK_MS`), so a
+    /// snapshot stuck past it holds the migration lock at most twice that, never six times.
+    pub const CONCURRENT_ATTEMPTS: u32 = 2;
+
+    /// This policy for one step: at most [`Retry::CONCURRENT_ATTEMPTS`] tries when `concurrent`
+    /// (the step, or a framework entry holding one, cannot run in a transaction), else as it is.
+    #[must_use]
+    pub fn for_step(self, concurrent: bool) -> Self {
+        if concurrent {
+            Self {
+                attempts: self.attempts.min(Self::CONCURRENT_ATTEMPTS),
+                ..self
+            }
+        } else {
+            self
+        }
+    }
 }
 
 /// What the schema half did.
@@ -411,6 +431,7 @@ async fn run(m: &Migrator, plan: &Plan, phase: Phase, retry: Retry) -> Result<us
 }
 
 async fn apply(m: &Migrator, step: &Step, retry: Retry) -> Result<bool, InstallError> {
+    let retry = retry.for_step(!step.op.in_transaction());
     let mut tried = 0;
     loop {
         match m.apply_op(&step.op).await {
@@ -562,5 +583,32 @@ mod tests {
             ..Retry::DEFAULT
         };
         assert!(!once.again(0, &failed(Some("40P01"))));
+    }
+
+    #[test]
+    fn a_concurrent_step_is_tried_twice_at_most_and_any_other_as_the_policy_says() {
+        let busy = failed(Some("55P03"));
+        let tries = |r: Retry| {
+            let mut n = 1;
+            while n < 100 && r.again(n - 1, &busy) {
+                n += 1;
+            }
+            n
+        };
+        assert_eq!(tries(Retry::DEFAULT.for_step(false)), 6, "every other step");
+        assert_eq!(
+            tries(Retry::DEFAULT.for_step(true)),
+            2,
+            "a concurrent step: twice the concurrent lock wait at worst"
+        );
+        let once = Retry {
+            attempts: 1,
+            ..Retry::DEFAULT
+        };
+        assert_eq!(tries(once.for_step(true)), 1, "never more than asked");
+        assert_eq!(
+            Retry::DEFAULT.for_step(true).first_delay,
+            Retry::DEFAULT.first_delay
+        );
     }
 }

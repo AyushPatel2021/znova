@@ -28,7 +28,7 @@ use crate::query::{Statement, TenantId, Value};
 pub mod lock_wait;
 pub mod migrator;
 
-pub use lock_wait::LockWait;
+pub use lock_wait::{ConcurrentLock, LockWait};
 
 pub use migrator::{
     DEV, FLAG_TABLE, MIGRATION_LOCK, Migrator, RELEASE_TABLE, Release, ReleasePhase,
