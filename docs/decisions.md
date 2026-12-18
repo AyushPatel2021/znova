@@ -5985,16 +5985,25 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     trusting every address is refused at start. Reason: otherwise the sign-in limiter keys every sign-in of
     every tenant on the balancer's address and locks everyone or no one. Built (2026-12-18,
     `zn_server::proxy`): `ZN_TRUSTED_PROXIES` is a comma-separated list of addresses and networks (empty:
-    nobody; at most 1,024, a fixed bound on an operator-typed list; a `/0`, bits set past a prefix or a name
-    refuse the start with `ZN-H430`), an IPv4-mapped address counting as its IPv4 form. From a trusted peer
+    nobody; at most 1,024, a fixed bound on an operator-typed list; a network wider than an IPv4 /8 or an
+    IPv6 /16, bits set past a prefix or a name refuse the start with `ZN-H430`, so no few wide networks
+    together trust every address), an IPv4-mapped address counting as its IPv4 form. Every listed address
+    can set any client identity (a host inside a listed network writes the whole header itself), so the list
+    names the proxies only, never whole workload networks, and each proxy must append the address it saw
+    to the header or replace it, never pass a client's header through untouched (the operations guide says
+    so). From a trusted peer
     the walk goes right to left over every `X-Forwarded-For` line (last line first; bounded by
     `ZN_MAX_HEAD_BYTES`), skips trusted hops and takes the first entry that is not trusted (`1.2.3.4`,
     `1.2.3.4:port`, an IPv6 address, `[v6]` with an optional port); every hop trusted means a request from
     inside, the leftmost; no entry, the peer. An entry that is not an address (`unknown`, an obfuscated
-    name, bytes that are not text) stops the walk at the last trusted hop, never turning garbage into a
-    client identity. The result is the request's `ClientIp`, read by the sign-in limiter, the unknown-token
+    name, a zone id, leading zeros, bytes that are not text) stops the walk at the last trusted hop, never
+    turning garbage into a client identity, and so does a walk past `MAX_HOPS` (64) trusted hops, which
+    bounds the work a header from inside a listed network can ask for (at most 64 entries, each against at
+    most 1,024 networks; a real chain has a few). The result is the request's `ClientIp`, read by the sign-in limiter, the unknown-token
     allowance and the host lookup allowance; `zn_client_address_forwarded_total{result="ok|malformed"}`
-    counts it. No statement and no allocation per request beyond the header walk. PROXY protocol v2 and
+    counts it. No statement and no allocation per request (the walk splits the header in place). A bench
+    of the walk at the head limit is a follow-up: its baseline must be measured under valgrind before the
+    bench lands, never seeded by CI (rule 20). PROXY protocol v2 and
     the standard `Forwarded` header are follow-ups for when a deployment needs them (the listener would
     read PROXY v2 before HTTP). Tests: `crates/zn-server/src/proxy/tests.rs` (parsing, refusals, the walk)
     and `crates/zn-server/tests/proxies.rs` (two clients behind one proxy get their own host lookup
@@ -6253,7 +6262,8 @@ restated and exact; a page of 1 and of 100 records read with the same count.
   wrapper and the clock. Follow-up: a share of the connection slots per client network. The trusted-proxy
   setting exists now (section 8 "Trusted proxies"), but it names the client from a request header, after
   the connection is taken, so a share per network at accept time needs PROXY protocol v2 behind a proxy
-  (without it every client behind the proxy is one network, and such a share would starve them). Until then one client can still hold every slot without a byte: a connection
+  (without it every client behind the proxy is one network, and such a share would starve them).
+  Until then one client can still hold every slot without a byte: a connection
   that never sends one is not idle (it is not in the eviction list), it is closed only by the head
   timeout, so a client reconnecting about `ZN_MAX_CONNECTIONS / ZN_HEADER_READ_TIMEOUT_MS` times a
   second (410 with the defaults) keeps every slot taken.

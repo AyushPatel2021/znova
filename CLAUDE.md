@@ -497,7 +497,8 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN_TENANT_CACHE_WARM_MS 5000 (0..600000,
                                                  0: no warm-up before the listener);
                                                  ZN_TRUSTED_PROXIES (empty: nobody; addresses
-                                                 and networks, at most 1024, /0 refused: a
+                                                 and networks, at most 1024, wider than an
+                                                 IPv4 /8 or IPv6 /16 refused: a
                                                  peer listed takes the client from
                                                  X-Forwarded-For, decisions 8 "Trusted
                                                  proxies");
