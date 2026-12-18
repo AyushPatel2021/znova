@@ -139,6 +139,13 @@ pub struct Options {
     /// in builds with the feature `test-clock`, like `page_clock`.
     #[cfg(feature = "test-clock")]
     pub page_input_bytes: Option<std::num::NonZeroUsize>,
+    /// How many months after the current one get a partition of every partitioned framework
+    /// table at each run ([`zn_sql::partition::Ahead`]: `ZN_PARTITIONS_AHEAD`; docs/decisions.md
+    /// 7.7).
+    pub partitions_ahead: zn_sql::partition::Ahead,
+    /// The statement timeout of the partition step ([`zn_sql::partition::StatementLimit`]:
+    /// `ZN_PARTITION_STATEMENT_MS`; docs/decisions.md 7.7).
+    pub partition_statement: zn_sql::partition::StatementLimit,
 }
 
 impl Default for Options {
@@ -162,6 +169,8 @@ impl Default for Options {
             page_clock: PageClock::Wall,
             #[cfg(feature = "test-clock")]
             page_input_bytes: None,
+            partitions_ahead: zn_sql::partition::Ahead::DEFAULT,
+            partition_statement: zn_sql::partition::StatementLimit::DEFAULT,
         }
     }
 }
@@ -198,6 +207,9 @@ pub struct Outcome {
     pub skipped: usize,
     /// The registry of the target, resolved through the installed catalog.
     pub registry: Registry,
+    /// What the run's partition step did: pending detaches finished, partitions and indexes made,
+    /// and the steps that failed without failing the run (docs/decisions.md 7.7 "As built").
+    pub partitions: zn_sql::control::migrator::Report,
 }
 
 /// Applies module installs and upgrades: DDL on the owner connection, data as the application role.
@@ -205,6 +217,8 @@ pub struct Executor {
     owner_url: String,
     app_role: AppRole,
     db: Db,
+    /// The partitioned framework tables each run makes partitions for.
+    partitioned: &'static [zn_sql::partition::Table],
 }
 
 impl Executor {
@@ -216,6 +230,7 @@ impl Executor {
             owner_url: owner_url.into(),
             app_role,
             db,
+            partitioned: zn_sql::partition::TABLES,
         }
     }
 
@@ -320,6 +335,7 @@ impl Executor {
         };
         let holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
         let schema = apply::schema(m, target, retired, &self.app_role, &gate).await?;
+        let partitions = self.partitions(m, options).await?;
         let registry =
             Registry::load(target, &schema.state.catalog()?).map_err(InstallError::Manifests)?;
         let todo = if schema.older { &[][..] } else { &stale[..] };
@@ -375,6 +391,7 @@ impl Executor {
             holds: moved.holds,
             skipped: synced.len(),
             registry,
+            partitions,
         })
     }
 
@@ -665,6 +682,60 @@ pub enum Tenants {
     /// in step after something outside the executor wrote install state (an older binary that
     /// predates `zn_tenant_sync`, a restore) or to repair records changed by hand.
     All,
+}
+
+// ── Time partitions (docs/decisions.md 7.7) ──
+
+impl Executor {
+    /// The partitioned tables runs make partitions for, instead of
+    /// [`zn_sql::partition::TABLES`]: for tests, whose tables are their own.
+    #[must_use]
+    pub fn with_partitioned(mut self, tables: &'static [zn_sql::partition::Table]) -> Self {
+        self.partitioned = tables;
+        self
+    }
+
+    /// The run's partition step, under the migration lock: the current month and
+    /// [`Options::partitions_ahead`] months of every partitioned table made, then a pending detach
+    /// finished and the indexes made; nothing is dropped (`zn maintain` does that, past the
+    /// retention). No statement when no table is partitioned; three or four when nothing is
+    /// missing.
+    ///
+    /// Only a table left without the partition of the current or the next month fails the run (rows
+    /// would have nowhere to go); any other failed step is logged and kept in the report, and the
+    /// next run or `zn maintain` tries it again, so a maintenance hiccup never blocks a deploy
+    /// (docs/decisions.md 7.7 "As built").
+    async fn partitions(
+        &self,
+        m: &Migrator,
+        options: &Options,
+    ) -> Result<zn_sql::control::migrator::Report, InstallError> {
+        let work = zn_sql::control::migrator::Work {
+            tables: self.partitioned,
+            app_role: &self.app_role,
+            ahead: options.partitions_ahead,
+            now: zn_sql::partition::Month::now(),
+            keep: &[],
+            parent_lock: options.page_lock.get(),
+            statement: options.partition_statement,
+        };
+        let mut report = zn_sql::control::migrator::Report::default();
+        m.partitions(&work, &mut report)
+            .await
+            .map_err(|e| InstallError::Partitions(Box::new(e)))?;
+        if let Some(e) = report.fatal() {
+            return Err(InstallError::Partitions(Box::new(e)));
+        }
+        for e in &report.failed {
+            tracing::warn!(
+                code = e.code(),
+                error = %e,
+                "a partition step failed; the run goes on and the next run or zn maintain tries it \
+                 again"
+            );
+        }
+        Ok(report)
+    }
 }
 
 #[cfg(test)]

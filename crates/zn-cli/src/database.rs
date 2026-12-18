@@ -305,6 +305,9 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
     };
     let outcome = executor.run(&modules, &tenants, &options).await?;
     write_outcome(io.out, &outcome)?;
+    // A failed partition step that left the current and next months in place does not fail the
+    // run; it goes to stderr, and the next run or `zn maintain` tries it again (decisions 7.7).
+    crate::maintain::write_failures(io.err, &outcome.partitions)?;
     Ok(0)
 }
 
@@ -558,6 +561,7 @@ mod tests {
             holds: vec![hold],
             skipped: 0,
             registry: Registry::default(),
+            partitions: zn_sql::control::migrator::Report::default(),
         };
         let mut out = Vec::new();
         write_outcome(&mut out, &outcome)?;

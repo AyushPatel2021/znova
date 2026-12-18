@@ -53,3 +53,6 @@ pub use db::{
 
 // Appended: reads under one byte budget (RT-5).
 pub use db::ReadBudget;
+
+// Appended: time partitions (docs/decisions.md 7.7).
+pub mod partition;

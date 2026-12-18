@@ -307,6 +307,10 @@ Enforced now:
   push that changes nothing a member compiles skips it. It takes `/tmp/zn-cargo.lock` like the builders' cargo runs,
   so `git push` runs bare: a push inside `flock /tmp/zn-cargo.lock` is refused at once (it would wait for its own
   lock), and any other wait stops after `ZN_PUSH_LOCK_WAIT_S` (1800 s, 1 to 86400; rule 18).
+- `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, and the
+  self-test of every repository tool that is staged (`guard.sh`, `check_repo.py`, `hooks/pre_bash.py`,
+  `push_crates.py`, `code_map.py`, `bench.py`), as CI runs them: `--staged` never runs a self-test, and an
+  allowlist entry the self-test's fixtures did not use once turned CI red.
 
 Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
 audit (kept in the private research notes; status.md background item 6) and land in the PRs that fix them; rule 20's open-loop
@@ -511,6 +515,17 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  (1000..1000000),
                                                  ZN_TENANT_CACHE_WARM_MS 5000 (0..600000,
                                                  0: no warm-up before the listener);
+                                                 partitions, decisions 7.7:
+                                                 ZN_PARTITIONS_AHEAD 3 (1..24, ZN-M150;
+                                                 months made ahead by every install run and
+                                                 zn maintain), ZN_PARTITION_CHECK_MS 60000
+                                                 (1000..3600000, ZN-M159; jittered headroom
+                                                 read, one catalog statement; readiness 200
+                                                 "degraded" without this or next month's
+                                                 partition), ZN_PARTITION_STATEMENT_MS
+                                                 60000 (1000..3600000, ZN-M156; statement
+                                                 timeout of the partition step, concurrent
+                                                 index builds aside);
                                                  ZN_TRUSTED_PROXIES (empty: nobody; addresses
                                                  and networks, at most 1024, wider than an
                                                  IPv4 /8 or IPv6 /16 refused: a
@@ -551,7 +566,9 @@ python3 tools/bench.py check|update|measure      instructions and heap blocks pe
                                                  valgrind is not needed locally)
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
                                                  tenant create|token|release, secret
-                                                 keygen|set|list|delete, serve (zn help;
+                                                 keygen|set|list|delete, serve, maintain
+                                                 (time partitions ahead and past retention;
+                                                 owner connection; schedule it) (zn help;
                                                  docs/structure.md section 7)
 ```
 

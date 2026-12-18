@@ -52,6 +52,8 @@ struct Inner {
     in_flight: OnceLock<InFlight>,
     /// The refreshes of `holds` ([`crate::holds`]): counts, failures in a row, the view's age.
     hold_watch: Watch,
+    /// The partition headroom ([`crate::partitions`]).
+    headroom: crate::partitions::Headroom,
     /// The master key as the start's key check found it ([`AppState::set_keys`]); none until set.
     keys: OnceLock<zn_secret::Keys>,
     /// The peers whose forwarding header names the client ([`AppState::set_trusted_proxies`]); none
@@ -111,6 +113,7 @@ impl AppState {
                 key_meter: KeyMeter::default(),
                 in_flight: OnceLock::new(),
                 hold_watch: Watch::new(),
+                headroom: crate::partitions::Headroom::default(),
                 keys: OnceLock::new(),
                 trusted_proxies: OnceLock::new(),
                 proxy_counts: ProxyCounts::default(),
@@ -281,6 +284,18 @@ impl AppState {
     #[must_use]
     pub fn hold_stats(&self) -> HoldStats {
         self.inner.hold_watch.counts(self.holds().len())
+    }
+
+    /// The partition headroom view ([`crate::partitions::refresh`]).
+    #[must_use]
+    pub fn headroom(&self) -> &crate::partitions::Headroom {
+        &self.inner.headroom
+    }
+
+    /// The partition headroom per table and its reads, for the operator listener (rule 20).
+    #[must_use]
+    pub fn partition_stats(&self) -> crate::partitions::PartitionStats {
+        self.inner.headroom.stats()
     }
 
     // ── Stored secrets (docs/decisions.md 7.6) ──

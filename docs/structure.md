@@ -179,7 +179,15 @@ znova/
                                   ensure, set, delete, the keyset list without values, the batch
                                   fetch; `Control::secret_check` in `control/secret_check.rs`;
                                   decisions 7.6), unit tests in `secret/tests.rs`, live in
-                                  zn-secret's `tests/store.rs`
+                                  zn-secret's `tests/store.rs`;
+                                  `partition` (time partitions, decisions 7.7: the declared
+                                  `TABLES`, `Month`, the settings `Ahead`, `Keep`, `CheckEvery`
+                                  and `StatementLimit`, the partition mark, the parent and
+                                  partition DDL, `Db::partition_heads`; unit tests in
+                                  `partition/tests.rs`) and `control/migrator/partitions.rs`
+                                  (`Migrator::partitions`: make ahead for every table, then per
+                                  table finish a pending detach, indexes, expire, past failures),
+                                  live in `tests/partitions.rs`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
                                   `path_index.rs`: the `(tenant_id, column, id)` index of every declared
                                   filter nothing else covers and one `(tenant_id, t1, ..., id)` index
@@ -592,7 +600,23 @@ zn serve                                        the HTTP server (zn-server); by 
                                                 (development; ZN-H496 beside another
                                                 instance, ZN-H500 without the owner URL);
                                                 held tenants read again every
-                                                ZN_HOLDS_REFRESH_MS (5000; ZN-H504)
+                                                ZN_HOLDS_REFRESH_MS (5000; ZN-H504); the
+                                                partition headroom every
+                                                ZN_PARTITION_CHECK_MS (60000; ZN-M159):
+                                                readiness 200 "degraded" while a table lacks
+                                                this or next month's partition
+zn maintain                                     time partitions (decisions 7.7): the current
+                                                month and ZN_PARTITIONS_AHEAD (3, 1..24;
+                                                ZN-M150) months made, then per table a
+                                                pending detach finished, indexes made and
+                                                partitions past its retention detached and
+                                                dropped, oldest first; owner connection,
+                                                waits ZN_MIGRATION_LOCK_WAIT_MS, statements
+                                                bounded by ZN_PARTITION_STATEMENT_MS (60000;
+                                                ZN-M156); report on stderr (failed: and
+                                                short: lines too), stdout kept for audit
+                                                anchors; exit 1 after any failed step
+                                                (ZN-C721); schedule it
 zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document for a role set from
                                                 ZN_MODULE_PATH, as the route serves it (decisions
                                                 7.1 "The OpenAPI document")
@@ -602,9 +626,9 @@ zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--rebuild] [--module-p
 ```
 
 `zn` is `crates/zn-cli` (help text in `src/help.rs`, `zn help` and `zn <command> --help`; errors
-`ZN-C701`-`ZN-C711`, `ZN-C720`). Database commands read `ZN_DATABASE_URL`,
+`ZN-C701`-`ZN-C711`, `ZN-C720`, `ZN-C721`). Database commands read `ZN_DATABASE_URL`,
 `ZN_CONTROL_DATABASE_URL` and `ZN_MODULE_PATH` like zn-server; `zn migrate`, `zn plan`, `zn tenant
-create` and `zn tenant release` also `ZN_ADMIN_DATABASE_URL` (`ZN-C720` without it), which `zn
+create`, `zn tenant release` and `zn maintain` also `ZN_ADMIN_DATABASE_URL` (`ZN-C720` without it), which `zn
 serve` takes only with `ZN_MIGRATE_ON_START=on` and refuses otherwise (`ZN-H503`). The framework migration lists are built once, in
 `zn_server::migrate::lists`. `zn build` and `zn test` run the SDK
 next to `zn` (above its binary, or in the repository it was built in; never one in the module folder)

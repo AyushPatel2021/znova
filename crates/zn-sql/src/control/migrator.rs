@@ -416,3 +416,7 @@ mod tests {
 // Appended: other server instances, for a start that migrates.
 mod instances;
 pub use instances::SERVER_APPLICATION;
+
+// Appended: time partitions on the owner connection (docs/decisions.md 7.7).
+mod partitions;
+pub use partitions::{Report, Work};
