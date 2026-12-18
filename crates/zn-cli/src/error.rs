@@ -128,6 +128,7 @@ fn start_code(e: &StartError) -> &'static str {
         StartError::AllHeld { .. } => "ZN-H439",
         StartError::Across { .. } => "ZN-H497",
         StartError::Secret(e) => e.code(),
+        StartError::Suspended(_) => "ZN-H512",
     }
 }
 
