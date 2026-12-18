@@ -5363,7 +5363,7 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   format and verifies by that name, so we can move to a post-quantum signature (ML-DSA) or a hybrid
   without a migration. No algorithm is hard-coded as the only one.
 
-### 7.2 Derived `Debug` never prints a secret (2026-12-18)
+### 7.5 Derived `Debug` never prints a secret (2026-12-18)
 
 A derived `Debug` prints every field, so a type with a secret field writes `Debug` by hand, as `Token` does,
 and leaves the field out (`finish_non_exhaustive`). Done for `Credential` and `NewSession` (password hashes),
@@ -5372,6 +5372,119 @@ test over `{:?}` and `{:#?}`. `tools/check_repo.py` fails a derived `Debug` over
 `SECRET_FIELD` unless `file:Type` is in `DEBUG_SECRET_ALLOWED` with its reason: flags, counts, paths and column
 names that only look like secrets. A bare `key` is not matched (model and field keys are everywhere) and a tuple
 struct has no names to read; both stay a review item.
+
+### 7.6 Stored secrets: design (2026-12-18, lead under autopilot; built in its own pull request)
+
+Tenant secrets (API tokens for `call` destinations, AI provider keys, mail account passwords) were waiting on
+the master key question, answered by the owner on 2026-11-25: on self-host the master key is a key file
+(section 4 "Platform choices"). Section 2.3 "External calls in a business flow" (its "Credentials") already
+fixed the contract: a secret is bound to the origins it may be sent to, storing it or changing its origins is
+an admin action with an audit record, and egress attaches it only on a request to one of those origins. This
+section fixes how it is stored, opened and rotated (reviewed as rev65).
+
+- **Envelope encryption.** One master key (the key encryption key) per deployment, 32 random bytes. Each
+  tenant has its own data key, 32 random bytes, stored only wrapped by the master key. Each secret value is
+  sealed with its tenant's data key. Both seals use AES-256-GCM-SIV through aws-lc-rs's `RandomizedNonceKey`,
+  which makes the random 96-bit nonce itself: nonce-misuse resistant, so a repeated nonce leaks only
+  equality, never the key; with these small volumes the per-key limits never matter, and aws-lc-rs has no
+  XChaCha. Random bytes for keys come from `aws_lc_rs::rand`, never `getrandom` (wrapped to zn-auth and
+  rand). Symmetric only, so section 7.4 needs nothing more.
+- **Dependency (rule 15).** aws-lc-rs is already built (rustls), but `deny.toml` lets only rustls,
+  rustls-webpki and rcgen use it. The build PR adds a `zn-secret` crate, adds it to that wrappers list, adds
+  a workspace entry with `default-features = false` and only the features used, and a `DEPENDENCIES.md` row.
+  No other crate uses aws-lc-rs for this.
+- **Format.** Every wrapped key and sealed value starts with an algorithm id byte (1: AES-256-GCM-SIV), then
+  the nonce, ciphertext and tag, so a later algorithm (a FIPS-approved mode for a hosted deployment, or a
+  KMS) is added beside it, never in place of it, as section 7.4 does for signatures.
+- **Binding.** The associated data is a length-prefixed encoding that starts with a domain label per purpose
+  (`zn-secret/wrap`, `zn-secret/seal`, `zn-secret/check`), so no two encodings collide. A wrapped data key
+  binds the tenant id, the data key version and the master key version. A sealed value binds the tenant id,
+  the name, the data key version, **the canonical origins list** (sorted, deduplicated, each one
+  normalized) and **the canonical `uses` list** (sorted, deduplicated): changing a secret's origins or uses
+  re-seals it, and either list edited in the database without the key fails to open, so neither binding
+  (section 2.3's origins, nor the uses below) can be moved by a database-only attacker or a tampered backup. A ciphertext copied to another row, name or tenant fails to open; it is never decrypted
+  into the wrong place. A database writer that rolls a whole row back to an earlier consistent state (an
+  old value with its old origins) is out of scope for the cipher; only the audit chain catches it.
+- **Origins.** For HTTP an origin is scheme, host and port, as in section 2.3. Mail passwords travel over
+  SMTP or IMAP through `connect_checked`, never as an HTTP header; their origin is the same triple with the
+  `smtp`, `smtps`, `imap` or `imaps` scheme, and egress checks it on the connection the same way.
+- **Storage.** Two tenant tables in the framework schema, tenant-led keys, FORCE RLS like every other:
+  `zn_tenant_key (tenant_id, version, wrapped, master_version, created_at)` and `zn_secret (tenant_id, name,
+  origins, uses, sealed, key_version, set_at, set_by)`. Values are write-only: there is no read path, and
+  the record API, export, search, embeddings, AI tools, the change log and realtime never carry `sealed`
+  (rules 9, 10, 11); a read returns the name, origins, uses, when and by whom. Tenant export leaves values
+  out.
+- **Opening.** Only egress opens a secret, at send time. Rule 17 holds for batches: the claim step of a call
+  job fetches the sealed rows of every distinct secret name its units need, with their tenant's wrapped data
+  keys, in one statement, so a job of 1 unit and a job of 100 send the same count. The build PR composes
+  that read into the claim transaction's existing select where it can (no new statement); where it cannot,
+  each per-job total of section 2.3 grows by exactly 1 statement and 1 round trip, for 1 unit and 100, and
+  the budget tests are updated with that reason. The sealed bytes wait in memory until the perform; each is
+  opened just before its request, used once and dropped. No plaintext cache. A request whose origin is not
+  among the secret's origins is refused before any byte is sent (section 2.3).
+- **Who may use a secret.** An origin alone is not enough: any module's call to that origin, with a path a
+  user can edit, could drive the tenant's account there. So a secret also lists its `uses`, the modules or
+  call kinds allowed to name it; a call outside them is refused with a code. AI provider keys are used by the
+  platform, never shown to a model or a tool, and only on behalf of a user who has the right to use AI; an
+  AI-started call stays an action with its `ai:` level (rule 10).
+- **Key file.** `ZN_KEY_FILE` names a file read at start: exactly 32 bytes, a regular file or a symlink to
+  one (secret mounts are symlinks), whose target is owned by the server's user or root and not readable by
+  others; refused otherwise, with a code. `zn secret keygen` writes a correct file (no hand-written hex,
+  no trailing newline). The key never sits in the environment, a log or `Debug`.
+- **Memory.** Only the aws-lc-rs key objects are kept (their C context is cleansed when dropped), and the
+  buffer the key file was read into is zeroed by hand. Opened values are dropped right after use, but the
+  copies made into `http::HeaderValue` and the TLS buffers cannot be zeroed: this is best effort, said
+  plainly. The operations guide asks for core dumps off (`LimitCORE=0`) and encrypted swap.
+- **A wrong or missing key.** A key check value (the `zn-secret/check` label sealed under the master key)
+  lives in the control database, one row per master key version, outside the tenant tables (it holds no
+  tenant data, so rule 8 is untouched). The first instance to start inserts it if absent and then re-reads
+  it, so two instances first starting with different key files cannot both win: the loser finds a check it
+  cannot open. At start a key that does not open its version's check refuses every secret use with its own
+  code (from the kept range `ZN-G840`-`G869`) instead of failing per call. Without `ZN_KEY_FILE` the server
+  still starts; calls that need a secret, and `zn secret` commands, are refused with a code. Losing the key
+  file loses every stored secret, so the operations guide says to back it up apart from the database.
+- **Master key rotation**, in three phases so no instance ever meets a key it does not have: (a) every
+  instance is given the new key as accepted (a second key file) beside the current one and reports both
+  versions; (b) only then does `zn maintain` rewrap each tenant's data key under the new version, paged by
+  tenant, each row a conditional update on its old master version (a tenant created or a data key made
+  while it runs is wrapped under the new version); completion is proven by a count of rows
+  still on the old version, read through the reviewed cross-tenant set (decisions 7.1; tenant ids and counts
+  only) or the maintain connection, and phase (c) is refused until it is zero; (c) the old key is removed.
+  Nothing re-encrypts values.
+- **Data key rotation.** A tenant's data key is rotated by sealing each of its secrets again under a new
+  version, paged, each row a compare-and-set on `(key_version, set_at)`, so a page never writes an old value
+  back over one an admin just set. Old versions are kept until no secret uses them. Both rotations are
+  resumable and leave an audit record.
+- **Moves and deletes.** A tenant or cell move rewraps the data keys under the target's master key, never
+  through plaintext values. Deleting a tenant deletes its data keys, which crypto-shreds its secrets in the
+  live database; copies in backups stay openable until the master key is rotated, and the operations guide
+  says so. The restore drill (routine RO7) opens a secret after the restore.
+- **Later: a KMS.** Wrap and unwrap sit behind a trait, so a hosted deployment can use a KMS instead of the
+  key file. An unwrap there is a network call, so that mode needs a bounded data key cache (a timeout, a
+  limit and a fair share, rule 18), a deliberate exception to "no plaintext cache" decided when it is built.
+- **Limits** (rule 18, named settings with tests at the limit): the value size (`ZN_SECRET_MAX_BYTES`, 8
+  KiB), origins per secret (`ZN_SECRET_ORIGINS`, 16), uses per secret (`ZN_SECRET_USES`, 64) and the name's
+  length (`ZN_SECRET_NAME_BYTES`, 128). The number of secrets per tenant is not capped (data is never
+  capped; the list pages by name).
+- **Who manages them.** Setting, changing origins or uses, rotating and deleting need a dedicated right in
+  the role model, never implied by record rights; every such action writes an audit record (the audit table
+  this slice adds is the general one status Next item 21 lists, so password and session admin actions use it
+  too). `zn secret` commands are rate limited like sign-in.
+- **Metrics** (rule 20): secrets opened, refusals by code, and rewrap progress (rows left on the old master
+  version), per endpoint and job kind, never per tenant label.
+- **Design toolkit** (rule 21, section 12): cache: none, because a plaintext cache is a store of secrets in
+  memory and an open costs one AES operation, while the read is already composed into the claim; idempotent:
+  setting the same value and origins twice leaves one row and one current version; rate limit: `zn secret`
+  and the admin endpoints; backpressure and fair share: opening runs inside the call job's existing slots;
+  consistency: the compare-and-set rotations above; no new queue, index or shard.
+- **Tests the build PR brings:** a canary value never appears in a log line, `Debug`, an error, a panic, an
+  export, the change log, realtime or an answer; a sealed value moved to another tenant or name fails to
+  open; origins or uses edited in SQL make the open fail; a wrong key file, a loose mode and a bad length are refused
+  at start, and two instances racing first start with different keys end with one check value; an
+  off-origin request, an off-origin redirect and a call outside the secret's uses carry no secret; a held or
+  suspended tenant's calls open nothing; a job of 1 unit and a job of 100 send the same count; a master
+  rotation resumes after a stop and phase (c) is refused while rows remain; a data key rotation never
+  overwrites a value set meanwhile.
 
 ## 8. Operations
 
