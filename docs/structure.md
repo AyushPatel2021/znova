@@ -181,12 +181,13 @@ znova/
                                   decisions 7.6), unit tests in `secret/tests.rs`, live in
                                   zn-secret's `tests/store.rs`;
                                   `partition` (time partitions, decisions 7.7: the declared
-                                  `TABLES`, `Month`, the settings `Ahead`, `Keep` and
-                                  `CheckEvery`, the parent and partition DDL, `Db::partition_heads`;
-                                  unit tests in `partition/tests.rs`) and
-                                  `control/migrator/partitions.rs` (`Migrator::partitions`: finish
-                                  a pending detach, make ahead, indexes, expire), live in
-                                  `tests/partitions.rs`
+                                  `TABLES`, `Month`, the settings `Ahead`, `Keep`, `CheckEvery`
+                                  and `StatementLimit`, the partition mark, the parent and
+                                  partition DDL, `Db::partition_heads`; unit tests in
+                                  `partition/tests.rs`) and `control/migrator/partitions.rs`
+                                  (`Migrator::partitions`: make ahead for every table, then per
+                                  table finish a pending detach, indexes, expire, past failures),
+                                  live in `tests/partitions.rs`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
                                   `path_index.rs`: the `(tenant_id, column, id)` index of every declared
                                   filter nothing else covers and one `(tenant_id, t1, ..., id)` index
@@ -598,17 +599,20 @@ zn serve                                        the HTTP server (zn-server); by 
                                                 ZN_HOLDS_REFRESH_MS (5000; ZN-H504); the
                                                 partition headroom every
                                                 ZN_PARTITION_CHECK_MS (60000; ZN-M159):
-                                                readiness 200 "degraded" while a table has
-                                                no partition for next month
-zn maintain                                     time partitions (decisions 7.7): a pending
-                                                detach finished, the current month and
-                                                ZN_PARTITIONS_AHEAD (3, 1..24; ZN-M150)
-                                                months made, partitions past each table's
-                                                retention detached and dropped, oldest
-                                                first; owner connection, waits
-                                                ZN_MIGRATION_LOCK_WAIT_MS; report on stderr,
-                                                stdout kept for audit anchors; exit 1 on a
-                                                failure (ZN-C721); schedule it
+                                                readiness 200 "degraded" while a table lacks
+                                                this or next month's partition
+zn maintain                                     time partitions (decisions 7.7): the current
+                                                month and ZN_PARTITIONS_AHEAD (3, 1..24;
+                                                ZN-M150) months made, then per table a
+                                                pending detach finished, indexes made and
+                                                partitions past its retention detached and
+                                                dropped, oldest first; owner connection,
+                                                waits ZN_MIGRATION_LOCK_WAIT_MS, statements
+                                                bounded by ZN_PARTITION_STATEMENT_MS (60000;
+                                                ZN-M156); report on stderr (failed: and
+                                                short: lines too), stdout kept for audit
+                                                anchors; exit 1 after any failed step
+                                                (ZN-C721); schedule it
 zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document for a role set from
                                                 ZN_MODULE_PATH, as the route serves it (decisions
                                                 7.1 "The OpenAPI document")

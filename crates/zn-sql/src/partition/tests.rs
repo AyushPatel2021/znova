@@ -165,6 +165,31 @@ fn settings_are_read_at_their_limits_and_refused_one_past() {
     for bad in ["999", "3600001", "", "1e3"] {
         assert_eq!(code(CheckEvery::parse(bad)), "ZN-M159", "{bad:?}");
     }
+
+    assert_eq!(StatementLimit::from_vars(none), Ok(StatementLimit::DEFAULT));
+    assert_eq!(StatementLimit::DEFAULT.millis(), 60_000);
+    assert_eq!(
+        StatementLimit::parse(" 1000 ").map(StatementLimit::millis),
+        Ok(1000)
+    );
+    assert_eq!(
+        StatementLimit::parse("3600000").map(StatementLimit::millis),
+        Ok(3_600_000)
+    );
+    assert_eq!(
+        StatementLimit::new(1000).map(StatementLimit::millis),
+        Ok(1000)
+    );
+    assert_eq!(
+        StatementLimit::from_vars(|_| Some("2500".to_owned())).map(|s| s.get().as_millis()),
+        Ok(2500)
+    );
+    for bad in ["999", "3600001", "", "x"] {
+        assert_eq!(code(StatementLimit::parse(bad)), "ZN-M156", "{bad:?}");
+    }
+    for bad in [0, 999, 3_600_001] {
+        assert_eq!(code(StatementLimit::new(bad)), "ZN-M156", "{bad}");
+    }
 }
 
 #[test]
@@ -313,6 +338,15 @@ fn a_partition_is_made_and_attached_in_one_transaction() {
                 .to_owned(),
             "REVOKE ALL ON \"zn_t_log_p202612\" FROM PUBLIC".to_owned(),
             "REVOKE ALL ON \"zn_t_log_p202612\" FROM \"zn_app\"".to_owned(),
+            "DO $zn$BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_class AS c, \
+             pg_catalog.aclexplode(c.relacl) AS a WHERE c.oid = \
+             pg_catalog.to_regclass('\"zn_t_log_p202612\"') AND a.grantee <> c.relowner) THEN \
+             RAISE EXCEPTION '% grants rights to a role besides its owner (default privileges?); \
+             rows are reached only through the parent: remove the default privileges on tables of \
+             the owner, then run again', 'zn_t_log_p202612' USING ERRCODE = 'ZN153'; END IF; \
+             END$zn$"
+                .to_owned(),
+            "COMMENT ON TABLE \"zn_t_log_p202612\" IS 'znova time partition'".to_owned(),
             "ALTER TABLE \"zn_t_log_p202612\" ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY"
                 .to_owned(),
             format!(
@@ -331,6 +365,9 @@ fn a_partition_is_made_and_attached_in_one_transaction() {
         ]
     );
     assert!(op.unit().starts_with("BEGIN;\n") && op.unit().ends_with("COMMIT"));
+    // The mark and the guard's state go into literals as they are.
+    assert!(MARKER.bytes().all(|b| b.is_ascii_lowercase() || b == b' '));
+    assert!(SHAPE_STATE.bytes().all(|b| b.is_ascii_alphanumeric()) && SHAPE_STATE.len() == 5);
 }
 
 #[test]
@@ -385,11 +422,19 @@ fn indexes_detaches_and_drops_render_with_their_transaction_mode() {
     };
     let statements = drop.statements();
     assert_eq!(statements.len(), 2);
-    assert!(
-        statements[0].contains("to_regclass('\"zn_t_log_p202501\"') AND c.relispartition")
-            && statements[0].contains("RAISE EXCEPTION 'ZN-M153:"),
-        "{}",
-        statements[0]
+    let guard = &statements[0];
+    for part in [
+        "to_regclass('\"zn_t_log_p202501\"')",
+        "IF c.relispartition THEN RAISE EXCEPTION '% is still a partition",
+        "obj_description(c.oid, 'pg_class') IS DISTINCT FROM 'znova time partition'",
+        "USING ERRCODE = 'ZN153'",
+    ] {
+        assert!(guard.contains(part), "{part}: {guard}");
+    }
+    assert_eq!(
+        guard.matches("USING ERRCODE = 'ZN153'").count(),
+        2,
+        "{guard}"
     );
     assert_eq!(statements[1], "DROP TABLE IF EXISTS \"zn_t_log_p202501\"");
     assert!(drop.in_transaction());
@@ -399,21 +444,28 @@ fn indexes_detaches_and_drops_render_with_their_transaction_mode() {
 #[test]
 fn headroom_counts_to_the_end_of_the_newest_partition() {
     let now = month(2026, 12).start() + 86_400;
-    let head = |newest| Head {
+    let head = |newest, current, next| Head {
         table: "zn_t_log".to_owned(),
         newest,
+        current,
+        next,
     };
-    let dec = head(Some(month(2026, 12)));
+    let dec = head(Some(month(2026, 12)), true, false);
     assert_eq!(dec.headroom(now), month(2027, 1).start() - now);
-    assert!(dec.short(now), "only the current month");
-    let jan = head(Some(month(2027, 1)));
-    assert!(!jan.short(now), "the next month is made");
+    assert!(dec.short(), "only the current month");
+    let jan = head(Some(month(2027, 1)), true, true);
+    assert!(!jan.short(), "the current and the next month are made");
     assert_eq!(jan.headroom(now), month(2027, 2).start() - now);
-    let none = head(None);
-    assert!(none.short(now));
+    let gap = head(Some(month(2027, 3)), false, true);
+    assert!(
+        gap.short(),
+        "later months do not stand in for a missing current one"
+    );
+    let none = head(None, false, false);
+    assert!(none.short());
     assert_eq!(none.headroom(now), -86_400);
-    let old = head(Some(month(2026, 10)));
-    assert!(old.short(now));
+    let old = head(Some(month(2026, 10)), false, false);
+    assert!(old.short());
     assert!(old.headroom(now) < 0);
 }
 
@@ -423,8 +475,15 @@ fn head_rows_decode_and_refuse_other_shapes() {
         vec![
             Some(Value::Text("zn_t_log".to_owned())),
             Some(Value::Text("zn_t_log_p202703".to_owned())),
+            Some(Value::Bool(true)),
+            Some(Value::Bool(true)),
         ],
-        vec![Some(Value::Text("zn_t_other".to_owned())), None],
+        vec![
+            Some(Value::Text("zn_t_other".to_owned())),
+            None,
+            Some(Value::Bool(false)),
+            Some(Value::Bool(false)),
+        ],
     ];
     assert_eq!(
         heads_rows(rows),
@@ -432,26 +491,47 @@ fn head_rows_decode_and_refuse_other_shapes() {
             Head {
                 table: "zn_t_log".to_owned(),
                 newest: Some(month(2027, 3)),
+                current: true,
+                next: true,
             },
             Head {
                 table: "zn_t_other".to_owned(),
                 newest: None,
+                current: false,
+                next: false,
             },
         ])
     );
-    assert!(heads_rows(vec![vec![None, None]]).is_err());
+    let bool = |b| Some(Value::Bool(b));
+    assert!(heads_rows(vec![vec![None, None, bool(true), bool(true)]]).is_err());
     assert!(
         heads_rows(vec![vec![
             Some(Value::Text("t".to_owned())),
-            Some(Value::Int(1))
+            Some(Value::Int(1)),
+            bool(true),
+            bool(true),
         ]])
         .is_err()
     );
-    let st = heads_statement(&["zn_t_log"]);
+    assert!(
+        heads_rows(vec![vec![
+            Some(Value::Text("t".to_owned())),
+            None,
+            None,
+            bool(true)
+        ]])
+        .is_err(),
+        "a missing month flag"
+    );
+    let st = heads_statement(&["zn_t_log"], month(2026, 12));
     assert_eq!(st.sql, HEADS);
     assert_eq!(
         st.params,
-        vec![Some(Value::Json(serde_json::json!(["zn_t_log"])))]
+        vec![
+            Some(Value::Json(serde_json::json!(["zn_t_log"]))),
+            Some(Value::Text("_p202612".to_owned())),
+            Some(Value::Text("_p202701".to_owned())),
+        ]
     );
 }
 
@@ -474,12 +554,27 @@ fn every_error_names_its_code() {
         },
         PartitionError::Catalog(DbError::Connect("c".into())),
         PartitionError::CheckEvery { given: "x".into() },
+        PartitionError::Statement { given: "x".into() },
     ];
     let codes: Vec<&str> = all.iter().map(PartitionError::code).collect();
     assert_eq!(
         codes,
         [
-            "ZN-M150", "ZN-M151", "ZN-M152", "ZN-M153", "ZN-M154", "ZN-M155", "ZN-M159"
+            "ZN-M150", "ZN-M151", "ZN-M152", "ZN-M153", "ZN-M154", "ZN-M155", "ZN-M159", "ZN-M156"
+        ]
+    );
+    let tables: Vec<Option<&str>> = all.iter().map(PartitionError::table).collect();
+    assert_eq!(
+        tables,
+        [
+            None,
+            Some("t"),
+            None,
+            Some("t"),
+            Some("t"),
+            None,
+            None,
+            None
         ]
     );
     for e in all {

@@ -1,14 +1,14 @@
 //! `zn maintain`: a one-shot command the operator schedules (docs/decisions.md 7.7 slice 1, section 8
 //! "Partition maintenance"). On the owner connection (rule 19: with the planner and the install
 //! executor, the only owner paths) it waits for the migration lock like a migration
-//! (`ZN_MIGRATION_LOCK_WAIT_MS`), then for every partitioned framework table finishes a pending
-//! detach, makes the current month and `ZN_PARTITIONS_AHEAD` months ahead, and detaches and drops
-//! the partitions wholly past the table's retention, oldest first, one at a time
-//! ([`zn_sql::control::Migrator::partitions`]).
+//! (`ZN_MIGRATION_LOCK_WAIT_MS`), then makes the current month and `ZN_PARTITIONS_AHEAD` months
+//! ahead of every partitioned framework table, and then for each table finishes a pending detach,
+//! makes its indexes, and detaches and drops the partitions wholly past the table's retention,
+//! oldest first, one at a time ([`zn_sql::control::Migrator::partitions`]).
 //!
-//! What it did goes to stderr, one line per object; stdout stays empty (the audit anchors of 7.7
-//! slice 2 go there, as JSON lines). Any failure exits non-zero (`ZN-C721`, naming the partition
-//! error) after reporting what was done before it.
+//! What it did goes to stderr, one line per object and one per failed step; stdout stays empty (the
+//! audit anchors of 7.7 slice 2 go there, as JSON lines). A failed step does not stop the others;
+//! any failure exits non-zero (`ZN-C721`, naming the first partition error) after the report.
 
 use std::io::Write;
 
@@ -56,6 +56,8 @@ pub async fn run_with(
         ahead: config.partitions_ahead,
         now: Month::now(),
         keep: &keep,
+        parent_lock: config.install.lock.get(),
+        statement: config.partition_statement,
     };
     let mut report = Report::default();
     let result = m.partitions(&work, &mut report).await;
@@ -68,6 +70,13 @@ pub async fn run_with(
         return Err(CliError::Maintain(format!(
             "zn maintain stopped: {e}; the steps reported above stay done and the next run goes \
              on from there"
+        )));
+    }
+    if let Some(first) = report.failed.first() {
+        return Err(CliError::Maintain(format!(
+            "zn maintain: {} partition step(s) failed, each reported above (the first: {first}); \
+             the other steps ran, and the next run tries the failed ones again",
+            report.failed.len()
         )));
     }
     unlocked?;
@@ -83,12 +92,13 @@ fn keep(tables: &[Table], env: &Env) -> Result<Vec<(&'static str, KeepMonths)>, 
         .collect()
 }
 
-/// One stderr line per object the run touched, or one saying nothing was needed.
+/// One stderr line per object the run touched and per step that failed, or one saying nothing was
+/// needed.
 ///
 /// # Errors
 /// `ZN-C710`.
 pub fn write_report(out: &mut dyn Write, r: &Report) -> Result<(), CliError> {
-    if r.is_empty() {
+    if r.is_empty() && r.failed.is_empty() {
         writeln!(out, "partitions: up to date")?;
         return Ok(());
     }
@@ -102,6 +112,24 @@ pub fn write_report(out: &mut dyn Write, r: &Report) -> Result<(), CliError> {
         for name in names {
             writeln!(out, "{what} {name}")?;
         }
+    }
+    write_failures(out, r)
+}
+
+/// One line per failed partition step, and one per table left without the partition of the current
+/// or the next month; nothing when every step ran.
+///
+/// # Errors
+/// `ZN-C710`.
+pub fn write_failures(out: &mut dyn Write, r: &Report) -> Result<(), CliError> {
+    for e in &r.failed {
+        writeln!(out, "failed: {e}")?;
+    }
+    for table in &r.short {
+        writeln!(
+            out,
+            "short: {table} has no partition for the current or the next month"
+        )?;
     }
     Ok(())
 }
@@ -122,6 +150,7 @@ mod tests {
             indexed: vec!["t__ix_p202612".into()],
             detached: vec!["t_p202002".into()],
             dropped: vec!["t_p202001".into(), "t_p202002".into()],
+            ..Report::default()
         };
         let mut out = Vec::new();
         write_report(&mut out, &r)?;
@@ -130,6 +159,30 @@ mod tests {
             "finished the pending detach of t_p202001\nmade partition t_p202701\nmade index \
              t__ix_p202612\ndetached partition t_p202002\ndropped t_p202001\ndropped t_p202002\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_steps_and_short_tables_are_reported_even_when_nothing_changed() -> Result<(), CliError>
+    {
+        let r = Report {
+            failed: vec![zn_sql::partition::PartitionError::Shape {
+                table: "t".into(),
+                why: "w".into(),
+            }],
+            short: vec!["t".into()],
+            ..Report::default()
+        };
+        let mut out = Vec::new();
+        write_report(&mut out, &r)?;
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "failed: ZN-M153: partitioned table t: w\nshort: t has no partition for the current or \
+             the next month\n"
+        );
+        let mut out = Vec::new();
+        write_failures(&mut out, &Report::default())?;
+        assert!(out.is_empty(), "{out:?}");
         Ok(())
     }
 

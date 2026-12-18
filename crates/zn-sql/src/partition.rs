@@ -12,8 +12,9 @@
 //!   its retention setting); [`TABLES`] lists them, and the install run, `zn maintain` and the
 //!   server's headroom read all go over that one list.
 //! - [`Month`]: a calendar month in UTC, its bounds and its partition suffix.
-//! - [`Ahead`], [`Keep`] and [`CheckEvery`]: the named settings (`ZN_PARTITIONS_AHEAD`, the
-//!   retention variable of each table, `ZN_PARTITION_CHECK_MS`).
+//! - [`Ahead`], [`Keep`], [`CheckEvery`] and [`StatementLimit`]: the named settings
+//!   (`ZN_PARTITIONS_AHEAD`, the retention variable of each table, `ZN_PARTITION_CHECK_MS`,
+//!   `ZN_PARTITION_STATEMENT_MS`).
 //! - [`Partitioned`] and [`Partition`]: the DDL of a parent and of one month
 //!   ([`crate::ddl::DdlOp::CreatePartitioned`], [`crate::ddl::DdlOp::CreatePartition`]).
 //! - The work on the owner connection is [`crate::control::Migrator::partitions`]; the server's
@@ -46,6 +47,16 @@ pub const MAX_PARENT_NAME: usize = MAX_IDENT_LEN - SUFFIX_LEN;
 /// The `CHECK` a new partition carries until it is attached. Check names are per table and it is
 /// dropped in the transaction that made it, so one fixed name serves every partition.
 pub const BOUNDS: &str = "zn_partition_bounds";
+
+/// The comment every partition gets in the transaction that makes it. Only a table carrying it is
+/// ever dropped as a detached partition, so a plain table that merely holds such a name is never
+/// dropped (docs/decisions.md 7.7 "As built").
+pub const MARKER: &str = "znova time partition";
+
+/// The SQLSTATE of a partition guard's refusal (a table to drop that is still a partition or lacks
+/// [`MARKER`], a new partition granting rights to another role);
+/// [`crate::control::Migrator::partitions`] reads it as `ZN-M153`.
+pub const SHAPE_STATE: &str = "ZN153";
 
 /// An index of a partitioned table (besides its primary key): made `ON ONLY` the parent, then
 /// `CONCURRENTLY` on each partition and attached (docs/decisions.md section 3 "Indexes on partitioned
@@ -367,6 +378,72 @@ impl Default for CheckEvery {
     }
 }
 
+/// The statement timeout of a partition run on the owner connection: `ZN_PARTITION_STATEMENT_MS`,
+/// 60,000 by default, 1,000 to 3,600,000 (rule 18). It bounds the catalog reads, making a partition,
+/// attaching an index, finishing or starting a detach, and a drop; a step past it fails alone and
+/// the next run tries it again. A `CREATE INDEX CONCURRENTLY` runs without it: it takes as long as
+/// the partition needs and blocks no writer (docs/decisions.md 7.7 "As built").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StatementLimit(std::time::Duration);
+
+impl StatementLimit {
+    pub const VAR: &'static str = "ZN_PARTITION_STATEMENT_MS";
+    pub const MIN_MS: u64 = 1_000;
+    pub const MAX_MS: u64 = 3_600_000;
+    pub const DEFAULT: Self = Self(std::time::Duration::from_millis(60_000));
+
+    /// A limit of `ms` milliseconds.
+    ///
+    /// # Errors
+    /// `ZN-M156` outside [`StatementLimit::MIN_MS`] to [`StatementLimit::MAX_MS`].
+    pub fn new(ms: u64) -> Result<Self, PartitionError> {
+        if (Self::MIN_MS..=Self::MAX_MS).contains(&ms) {
+            Ok(Self(std::time::Duration::from_millis(ms)))
+        } else {
+            Err(PartitionError::Statement {
+                given: ms.to_string(),
+            })
+        }
+    }
+
+    /// The setting as written: decimal digits, surrounding white space ignored.
+    ///
+    /// # Errors
+    /// `ZN-M156`; the error quotes at most the first 32 characters.
+    pub fn parse(text: &str) -> Result<Self, PartitionError> {
+        let given: String = text.trim().chars().take(32).collect();
+        whole(text)
+            .filter(|ms| (Self::MIN_MS..=Self::MAX_MS).contains(ms))
+            .map(|ms| Self(std::time::Duration::from_millis(ms)))
+            .ok_or(PartitionError::Statement { given })
+    }
+
+    /// From the environment through `get` (unset: [`StatementLimit::DEFAULT`]).
+    ///
+    /// # Errors
+    /// `ZN-M156`.
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, PartitionError> {
+        get(Self::VAR).map_or(Ok(Self::DEFAULT), |text| Self::parse(&text))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> std::time::Duration {
+        self.0
+    }
+
+    /// In whole milliseconds, as `SET statement_timeout` takes it.
+    #[must_use]
+    pub fn millis(self) -> u64 {
+        u64::try_from(self.0.as_millis()).unwrap_or(Self::MAX_MS)
+    }
+}
+
+impl Default for StatementLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// A whole number written with decimal digits only, surrounding white space ignored.
 fn whole(text: &str) -> Option<u64> {
     let trimmed = text.trim();
@@ -393,8 +470,9 @@ pub enum PartitionError {
         max: u32,
     },
     /// `ZN-M153`: the database does not hold the table as declared: missing, not partitioned, with
-    /// a DEFAULT partition, a partition named outside `<table>_pYYYYMM`, or a plain table holding
-    /// the name of a partition to make.
+    /// a DEFAULT partition, a partition named outside `<table>_pYYYYMM`, a plain table holding the
+    /// name of a partition to make, a table to drop that is still a partition or lacks
+    /// [`MARKER`], or a new partition that grants rights to a role besides its owner.
     Shape { table: String, why: String },
     /// `ZN-M154`: a partition step failed (`step` names it); earlier steps stay done and the next
     /// run carries on from the catalog.
@@ -403,10 +481,13 @@ pub enum PartitionError {
         step: String,
         error: DbError,
     },
-    /// `ZN-M155`: the partition catalog could not be read, or answered in another shape.
+    /// `ZN-M155`: the partition catalog could not be read, or answered in another shape, or the
+    /// run's connection failed outside a step (setting its statement timeout).
     Catalog(DbError),
     /// `ZN-M159`: `ZN_PARTITION_CHECK_MS` is not a whole number from 1,000 to 3,600,000.
     CheckEvery { given: String },
+    /// `ZN-M156`: `ZN_PARTITION_STATEMENT_MS` is not a whole number from 1,000 to 3,600,000.
+    Statement { given: String },
 }
 
 impl PartitionError {
@@ -420,6 +501,22 @@ impl PartitionError {
             Self::Step { .. } => "ZN-M154",
             Self::Catalog(_) => "ZN-M155",
             Self::CheckEvery { .. } => "ZN-M159",
+            Self::Statement { .. } => "ZN-M156",
+        }
+    }
+
+    /// The table the error is about, when it is about one.
+    #[must_use]
+    pub fn table(&self) -> Option<&str> {
+        match self {
+            Self::Declaration { table, .. }
+            | Self::Shape { table, .. }
+            | Self::Step { table, .. } => Some(table),
+            Self::Ahead { .. }
+            | Self::Keep { .. }
+            | Self::Catalog(_)
+            | Self::CheckEvery { .. }
+            | Self::Statement { .. } => None,
         }
     }
 
@@ -468,13 +565,23 @@ impl fmt::Display for PartitionError {
             Self::Step { table, step, error } => {
                 write!(f, "partitioned table {table}: {step} failed: {error}")
             }
-            Self::Catalog(e) => write!(f, "the partition catalog could not be read: {e}"),
+            Self::Catalog(e) => write!(
+                f,
+                "the partition catalog could not be read or the connection failed: {e}"
+            ),
             Self::CheckEvery { given } => write!(
                 f,
                 "{} must be a whole number of milliseconds from {} to {}, not {given:?}",
                 CheckEvery::VAR,
                 CheckEvery::MIN_MS,
                 CheckEvery::MAX_MS
+            ),
+            Self::Statement { given } => write!(
+                f,
+                "{} must be a whole number of milliseconds from {} to {}, not {given:?}",
+                StatementLimit::VAR,
+                StatementLimit::MIN_MS,
+                StatementLimit::MAX_MS
             ),
         }
     }
@@ -728,6 +835,9 @@ pub struct Head {
     pub table: String,
     /// The newest attached partition's month; `None` when the table has none (or is missing).
     pub newest: Option<Month>,
+    /// Whether the partitions of the month read for and of the month after it are attached.
+    pub current: bool,
+    pub next: bool,
 }
 
 impl Head {
@@ -741,29 +851,36 @@ impl Head {
         end - now
     }
 
-    /// Under one month of headroom: no partition yet for the month after the one holding `now`, so
-    /// rows would have nowhere to go once that month begins.
+    /// Under one month of headroom: the partition of the month read for or of the month after it
+    /// is missing, so rows have nowhere to go now or once that month begins.
     #[must_use]
-    pub fn short(&self, now: i64) -> bool {
-        self.newest.is_none_or(|m| m <= Month::of_unix(now))
+    pub fn short(&self) -> bool {
+        !(self.current && self.next)
     }
 }
 
 /// The newest attached partition of each named table, one row per name: the greatest
-/// `<table>_pYYYYMM` among its partitions not being detached (the names sort by month). Reads only
-/// the catalogs (no tenant data, docs/decisions.md 7.7 "Headroom").
+/// `<table>_pYYYYMM` among its partitions not being detached (the names sort by month), and whether
+/// the partitions with the suffixes `$2` (the current month) and `$3` (the next) are among them.
+/// Reads only the catalogs (no tenant data, docs/decisions.md 7.7 "Headroom").
 pub(crate) const HEADS: &str = "SELECT t.name, max(c.relname::text) FILTER \
-     (WHERE c.relname::text ~ ('^' || t.name || '_p[0-9]{6}$')) \
+     (WHERE c.relname::text ~ ('^' || t.name || '_p[0-9]{6}$')), \
+     coalesce(bool_or(c.relname::text = t.name || $2::text), false), \
+     coalesce(bool_or(c.relname::text = t.name || $3::text), false) \
      FROM jsonb_array_elements_text($1::jsonb) AS t(name) \
      LEFT JOIN pg_catalog.pg_inherits AS i ON i.inhparent = to_regclass(quote_ident(t.name)) \
      AND NOT i.inhdetachpending \
      LEFT JOIN pg_catalog.pg_class AS c ON c.oid = i.inhrelid \
      GROUP BY t.name ORDER BY t.name";
 
-pub(crate) fn heads_statement(tables: &[&str]) -> Statement {
+pub(crate) fn heads_statement(tables: &[&str], month: Month) -> Statement {
     Statement {
         sql: HEADS.to_owned(),
-        params: vec![Some(Value::Json(serde_json::json!(tables)))],
+        params: vec![
+            Some(Value::Json(serde_json::json!(tables))),
+            Some(Value::Text(month.suffix())),
+            Some(Value::Text(month.plus(1).suffix())),
+        ],
     }
 }
 
@@ -779,18 +896,33 @@ pub(crate) fn heads_rows(rows: Vec<crate::Row>) -> Result<Vec<Head>, DbError> {
                 Some(None) => None,
                 _ => return Err(DbError::Decode("partition head: newest".to_owned())),
             };
-            Ok(Head { table, newest })
+            let (Some(Some(Value::Bool(current))), Some(Some(Value::Bool(next)))) =
+                (cells.next(), cells.next())
+            else {
+                return Err(DbError::Decode("partition head: months".to_owned()));
+            };
+            Ok(Head {
+                table,
+                newest,
+                current,
+                next,
+            })
         })
         .collect()
 }
 
 impl crate::Db {
-    /// The newest partition of each of `tables` ([`Head`], in name order), in one catalog statement
-    /// on a reader (no tenant setting, no tenant data; docs/decisions.md 7.7 "Headroom").
+    /// The newest partition of each of `tables` ([`Head`], in name order) and whether the
+    /// partitions of `month` and the month after it are attached, in one catalog statement on a
+    /// reader (no tenant setting, no tenant data; docs/decisions.md 7.7 "Headroom").
     ///
     /// # Errors
     /// `ZN-S320`, `ZN-S321`, `ZN-S322`.
-    pub async fn partition_heads(&self, tables: &[&str]) -> Result<Vec<Head>, DbError> {
-        heads_rows(self.run_read(&heads_statement(tables)).await?)
+    pub async fn partition_heads(
+        &self,
+        tables: &[&str],
+        month: Month,
+    ) -> Result<Vec<Head>, DbError> {
+        heads_rows(self.run_read(&heads_statement(tables, month)).await?)
     }
 }

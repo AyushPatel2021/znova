@@ -1,9 +1,9 @@
 //! `zn maintain` against the dev Postgres (docs/decisions.md 7.7 slice 1), over a test-only
 //! partitioned table (`zn_t_log`; no framework table is partitioned yet): it makes the current month
 //! and `ZN_PARTITIONS_AHEAD` months, reports on stderr only, a second run is up to date, partitions
-//! past the retention setting are detached and dropped oldest first, a failure exits 1 with
-//! `ZN-C721` after reporting what was done, and it needs the owner (`ZN-C720`) and refuses a bad
-//! retention setting before connecting (`ZN-M152`).
+//! past the retention setting are detached and dropped oldest first, a failed step is reported on
+//! stderr and exits 1 with `ZN-C721`, and it needs the owner (`ZN-C720`) and refuses a bad retention
+//! or statement setting before connecting (`ZN-M152`, `ZN-M156`).
 
 mod common;
 
@@ -135,41 +135,33 @@ fn maintain_makes_ahead_reports_on_stderr_and_drops_past_retention() -> Result {
             )
         );
 
-        // A DEFAULT partition stops it: exit 1, ZN-C721 naming the partition error.
+        // A DEFAULT partition holds the table back: the step is reported, then exit 1 with
+        // ZN-C721 naming it.
         owner
             .script("CREATE TABLE zn_t_log_default PARTITION OF zn_t_log DEFAULT")
             .await?;
         let (status, out, err) = maintain(&env).await;
         assert_eq!((status, out.as_str()), (1, ""));
         assert!(
-            err.starts_with("ZN-C721: zn maintain stopped: ZN-M153"),
+            err.starts_with(
+                "failed: ZN-M153: partitioned table zn_t_log: zn_t_log_default is a \
+                 DEFAULT partition"
+            ),
+            "{err}"
+        );
+        assert!(
+            err.contains("short: zn_t_log has no partition for the current or the next month\n"),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "ZN-C721: zn maintain: 1 partition step(s) failed, each reported above \
+                 (the first: ZN-M153"
+            ),
             "{err}"
         );
 
-        // Settings are refused before anything connects; the owner is required.
-        let bad = with(&env, &[("ZN_T_LOG_KEEP_MONTHS", "0")]);
-        let (status, _, err) = maintain(&bad).await;
-        assert_eq!(status, 1);
-        assert!(err.starts_with("ZN-M152: ZN_T_LOG_KEEP_MONTHS"), "{err}");
-        let ahead = with(&env, &[("ZN_PARTITIONS_AHEAD", "25")]);
-        let (status, _, err) = zn(&["maintain"], &ahead).await;
-        assert_eq!(status, 1);
-        assert!(
-            err.starts_with("ZN-H430: ZN_PARTITIONS_AHEAD: ZN-M150"),
-            "{err}"
-        );
-        let vars: BTreeMap<String, String> = env
-            .vars()
-            .filter(|(k, _)| k.as_str() != "ZN_ADMIN_DATABASE_URL")
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let no_owner = Env::new(env.cwd().to_path_buf(), vars);
-        let (status, _, err) = zn(&["maintain"], &no_owner).await;
-        assert_eq!(status, 1);
-        assert!(
-            err.starts_with("ZN-C720: zn maintain needs ZN_ADMIN_DATABASE_URL"),
-            "{err}"
-        );
+        refusals(&env).await?;
         // With no partitioned framework table yet, the command itself is up to date.
         owner.script("DROP TABLE zn_t_log").await?;
         let (status, out, err) = zn(&["maintain"], &env).await;
@@ -179,4 +171,39 @@ fn maintain_makes_ahead_reports_on_stderr_and_drops_past_retention() -> Result {
         );
         Ok(())
     })?
+}
+
+/// Settings are refused before anything connects; the owner is required.
+async fn refusals(env: &Env) -> Result {
+    let bad = with(env, &[("ZN_T_LOG_KEEP_MONTHS", "0")]);
+    let (status, _, err) = maintain(&bad).await;
+    assert_eq!(status, 1);
+    assert!(err.starts_with("ZN-M152: ZN_T_LOG_KEEP_MONTHS"), "{err}");
+    let statement = with(env, &[("ZN_PARTITION_STATEMENT_MS", "999")]);
+    let (status, _, err) = zn(&["maintain"], &statement).await;
+    assert_eq!(status, 1);
+    assert!(
+        err.starts_with("ZN-H430: ZN_PARTITION_STATEMENT_MS: ZN-M156"),
+        "{err}"
+    );
+    let ahead = with(env, &[("ZN_PARTITIONS_AHEAD", "25")]);
+    let (status, _, err) = zn(&["maintain"], &ahead).await;
+    assert_eq!(status, 1);
+    assert!(
+        err.starts_with("ZN-H430: ZN_PARTITIONS_AHEAD: ZN-M150"),
+        "{err}"
+    );
+    let vars: BTreeMap<String, String> = env
+        .vars()
+        .filter(|(k, _)| k.as_str() != "ZN_ADMIN_DATABASE_URL")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let no_owner = Env::new(env.cwd().to_path_buf(), vars);
+    let (status, _, err) = zn(&["maintain"], &no_owner).await;
+    assert_eq!(status, 1);
+    assert!(
+        err.starts_with("ZN-C720: zn maintain needs ZN_ADMIN_DATABASE_URL"),
+        "{err}"
+    );
+    Ok(())
 }

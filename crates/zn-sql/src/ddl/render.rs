@@ -523,10 +523,12 @@ fn partitioned(p: &crate::partition::Partitioned) -> Vec<String> {
     out
 }
 
-/// A plain table like the parent with a `CHECK` on its bounds, no rights for anyone but its owner,
+/// A plain table like the parent with a `CHECK` on its bounds, no rights for anyone but its owner
+/// (refused with `ZN153` when default privileges granted some to another role), the partition mark,
 /// forced row-level security, its primary key and indexes, attached, then the `CHECK` dropped.
 fn partition(p: &crate::partition::Partition) -> Vec<String> {
     let (name, parent, key, bounds) = (&p.name, &p.parent, &p.key, &p.bounds);
+    let state = crate::partition::SHAPE_STATE;
     let (from, to) = (quote(&p.from), quote(&p.to));
     let mut out = vec![
         format!(
@@ -535,6 +537,16 @@ fn partition(p: &crate::partition::Partition) -> Vec<String> {
         ),
         format!("REVOKE ALL ON {name} FROM PUBLIC"),
         format!("REVOKE ALL ON {name} FROM {}", p.app_role),
+        format!(
+            "DO {QUOTE_TAG}BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_class AS c, \
+             pg_catalog.aclexplode(c.relacl) AS a WHERE c.oid = pg_catalog.to_regclass('{name}') \
+             AND a.grantee <> c.relowner) THEN RAISE EXCEPTION '% grants rights to a role besides \
+             its owner (default privileges?); rows are reached only through the parent: remove \
+             the default privileges on tables of the owner, then run again', '{}' \
+             USING ERRCODE = '{state}'; END IF; END{QUOTE_TAG}",
+            name.as_str()
+        ),
+        format!("COMMENT ON TABLE {name} IS '{}'", crate::partition::MARKER),
         format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY"),
         format!(
             "CREATE POLICY \"{TENANT_POLICY}\" ON {name} USING ({TENANT_POLICY_EXPR}) WITH CHECK ({TENANT_POLICY_EXPR})"
@@ -570,16 +582,22 @@ fn index_on_parent(index: &Index) -> String {
     )
 }
 
-/// Refuses while `table` is still a partition (detach pending too), then drops it. The name goes
-/// into a literal as it is (an [`Ident`] holds only `[a-z0-9_]`).
+/// Refuses (`ZN153`) while `table` is still a partition (detach pending too) or when it lacks the
+/// partition mark ([`crate::partition::MARKER`]: a plain table that only holds such a name), then
+/// drops it. The name goes into a literal as it is (an [`Ident`] holds only `[a-z0-9_]`).
 fn drop_detached(table: &Ident) -> Vec<String> {
     let name = table.as_str();
+    let (marker, state) = (crate::partition::MARKER, crate::partition::SHAPE_STATE);
     vec![
         format!(
-            "DO {QUOTE_TAG}BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_class AS c \
-             WHERE c.oid = pg_catalog.to_regclass('\"{name}\"') AND c.relispartition) THEN \
-             RAISE EXCEPTION 'ZN-M153: % is still a partition; it is detached before it is dropped', \
-             '{name}'; END IF; END{QUOTE_TAG}"
+            "DO {QUOTE_TAG}DECLARE c pg_catalog.pg_class; BEGIN SELECT * INTO c FROM \
+             pg_catalog.pg_class AS r WHERE r.oid = pg_catalog.to_regclass('\"{name}\"'); \
+             IF c.relispartition THEN RAISE EXCEPTION '% is still a partition; it is detached \
+             before it is dropped', '{name}' USING ERRCODE = '{state}'; END IF; \
+             IF c.oid IS NOT NULL AND pg_catalog.obj_description(c.oid, 'pg_class') \
+             IS DISTINCT FROM '{marker}' THEN RAISE EXCEPTION '% is not a partition znova made \
+             (it lacks the partition mark); it is never dropped', '{name}' \
+             USING ERRCODE = '{state}'; END IF; END{QUOTE_TAG}"
         ),
         format!("DROP TABLE IF EXISTS {table}"),
     ]

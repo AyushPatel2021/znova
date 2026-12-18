@@ -243,6 +243,10 @@ pub struct Config {
     /// reads the partition headroom (jittered by a fifth; one catalog statement; docs/decisions.md
     /// 7.7 "Headroom").
     pub partition_check: zn_sql::partition::CheckEvery,
+    /// `ZN_PARTITION_STATEMENT_MS` (60,000, 1,000 to 3,600,000, else `ZN-M156`): the statement
+    /// timeout of the partition step of every install run and `zn maintain`, but for concurrent
+    /// index builds (docs/decisions.md 7.7 "As built").
+    pub partition_statement: zn_sql::partition::StatementLimit,
     /// Stored secrets (`zn_secret::Settings`; docs/decisions.md 7.6): `ZN_KEY_FILE` (unset: no
     /// secret can be stored or used, `ZN-G840`, but the server starts), `ZN_KEY_VERSION` (1, 1 to
     /// 2,147,483,647), `ZN_SECRET_MAX_BYTES` (8,192, 1 to 65,536), `ZN_SECRET_ORIGINS` (16, 1 to
@@ -363,6 +367,7 @@ impl fmt::Debug for Config {
             .field("tenant_refresh", &self.tenant_refresh)
             .field("partitions_ahead", &self.partitions_ahead)
             .field("partition_check", &self.partition_check)
+            .field("partition_statement", &self.partition_statement)
             .field("secrets", &self.secrets)
             .field("trusted_proxies", &self.trusted_proxies)
             .finish()
@@ -419,15 +424,7 @@ impl Config {
                 .filter(|v| !v.trim().is_empty())
                 .ok_or_else(|| err(var, "is required"))
         };
-        let listen = get("ZN_LISTEN")
-            .unwrap_or_else(|| "127.0.0.1:8080".to_owned())
-            .parse()
-            .map_err(|_| {
-                err(
-                    "ZN_LISTEN",
-                    "expected an address and port, e.g. 127.0.0.1:8080",
-                )
-            })?;
+        let listen = listen_addr(&get)?;
         let (app_role, control_role, across_role) = roles(&get)?;
         let log = log_level(&get)?;
         let jobs = jobs_switch(&get)?;
@@ -511,6 +508,7 @@ impl Config {
             tenant_refresh: tenant_refresh(&get)?,
             partitions_ahead: partitions_ahead(&get)?,
             partition_check: partition_check(&get)?,
+            partition_statement: partition_statement(&get)?,
             secrets: secrets(&get)?,
             trusted_proxies: trusted_proxies(&get)?,
         })
@@ -576,6 +574,7 @@ impl Config {
             lock_wait: self.install.lock_wait,
             writers_lock: self.write_lock,
             partitions_ahead: self.partitions_ahead,
+            partition_statement: self.partition_statement,
             ..zn_install::Options::default()
         }
     }
@@ -1614,6 +1613,27 @@ fn partition_check(
 ) -> Result<zn_sql::partition::CheckEvery, ConfigError> {
     use zn_sql::partition::CheckEvery;
     CheckEvery::from_vars(get).map_err(|e| err(CheckEvery::VAR, e.to_string()))
+}
+
+/// `ZN_LISTEN` ([`Config::listen`]), `127.0.0.1:8080` when unset.
+fn listen_addr(get: &impl Fn(&str) -> Option<String>) -> Result<SocketAddr, ConfigError> {
+    get("ZN_LISTEN")
+        .unwrap_or_else(|| "127.0.0.1:8080".to_owned())
+        .parse()
+        .map_err(|_| {
+            err(
+                "ZN_LISTEN",
+                "expected an address and port, e.g. 127.0.0.1:8080",
+            )
+        })
+}
+
+/// `ZN_PARTITION_STATEMENT_MS` ([`Config::partition_statement`]); its `ZN-M156` inside `ZN-H430`.
+fn partition_statement(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<zn_sql::partition::StatementLimit, ConfigError> {
+    use zn_sql::partition::StatementLimit;
+    StatementLimit::from_vars(get).map_err(|e| err(StatementLimit::VAR, e.to_string()))
 }
 
 #[cfg(test)]
@@ -3334,6 +3354,31 @@ mod tests {
             assert!(
                 got.as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_PARTITION_CHECK_MS: ZN-M159")),
+                "{bad:?}: {got:?}"
+            );
+        }
+        let statement = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| {
+                    (
+                        c.partition_statement.millis(),
+                        c.install_options().partition_statement.millis(),
+                    )
+                })
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(statement(&[]), Ok((60_000, 60_000)));
+        for (given, ms) in [("1000", 1000), ("3600000", 3_600_000)] {
+            assert_eq!(
+                statement(&[("ZN_PARTITION_STATEMENT_MS", given)]),
+                Ok((ms, ms))
+            );
+        }
+        for bad in ["999", "3600001", "x"] {
+            let got = statement(&[("ZN_PARTITION_STATEMENT_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_PARTITION_STATEMENT_MS: ZN-M156")),
                 "{bad:?}: {got:?}"
             );
         }

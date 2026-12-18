@@ -2,7 +2,9 @@
 //! partitions of the current month and `Options::partitions_ahead`
 //! months of each partitioned framework table (docs/decisions.md 7.7 slice 1), against Postgres 18:
 //! a fresh run makes them, a second run changes nothing, a run with more months ahead adds only the
-//! missing ones, and a table whose migration has not run refuses the run with `ZN-M153`. The table is
+//! missing ones, a failed step that leaves the current and next months in place is reported in the
+//! outcome without failing the run, and a table whose migration has not run (no partition for the
+//! current month can be made) refuses the run with `ZN-M153`. The table is
 //! a test-only one (`zn_t_log`); the partition work itself is proved in zn-sql's `tests/partitions.rs`.
 mod common;
 
@@ -84,6 +86,26 @@ async fn every_install_run_makes_the_partitions_ahead_and_a_second_run_changes_n
     let third = executor.run(&v1, &[T1, T2], &more).await?;
     assert_eq!(third.partitions.made, names(4, 5));
     assert!(executor.run(&v1, &[T1], &more).await?.partitions.is_empty());
+    // A stray table holding a later month's name: that step fails, the run does not.
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    let stray = LOG.partition_name(now.plus(6));
+    owner
+        .script(&format!("CREATE TABLE {stray} (x int)"))
+        .await?;
+    let further = Options {
+        partitions_ahead: Ahead::new(7)?,
+        ..Options::default()
+    };
+    let hiccup = executor.run(&v1, &[T1], &further).await?;
+    assert_eq!(hiccup.partitions.made, names(7, 7));
+    assert_eq!(hiccup.partitions.failed.len(), 1, "{:?}", hiccup.partitions);
+    assert_eq!(hiccup.partitions.failed[0].code(), "ZN-M153");
+    assert!(
+        hiccup.partitions.short.is_empty(),
+        "{:?}",
+        hiccup.partitions
+    );
+    owner.script(&format!("DROP TABLE {stray}")).await?;
     // A partitioned table whose migration has not run refuses the run with the partition code.
     let refused = executor
         .with_partitioned(&MISSING)

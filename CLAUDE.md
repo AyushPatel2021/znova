@@ -511,7 +511,11 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  zn maintain), ZN_PARTITION_CHECK_MS 60000
                                                  (1000..3600000, ZN-M159; jittered headroom
                                                  read, one catalog statement; readiness 200
-                                                 "degraded" without next month's partition);
+                                                 "degraded" without this or next month's
+                                                 partition), ZN_PARTITION_STATEMENT_MS
+                                                 60000 (1000..3600000, ZN-M156; statement
+                                                 timeout of the partition step, concurrent
+                                                 index builds aside);
                                                  ZN_TRUSTED_PROXIES (empty: nobody; addresses
                                                  and networks, at most 1024, wider than an
                                                  IPv4 /8 or IPv6 /16 refused: a

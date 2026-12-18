@@ -143,6 +143,9 @@ pub struct Options {
     /// table at each run ([`zn_sql::partition::Ahead`]: `ZN_PARTITIONS_AHEAD`; docs/decisions.md
     /// 7.7).
     pub partitions_ahead: zn_sql::partition::Ahead,
+    /// The statement timeout of the partition step ([`zn_sql::partition::StatementLimit`]:
+    /// `ZN_PARTITION_STATEMENT_MS`; docs/decisions.md 7.7).
+    pub partition_statement: zn_sql::partition::StatementLimit,
 }
 
 impl Default for Options {
@@ -167,6 +170,7 @@ impl Default for Options {
             #[cfg(feature = "test-clock")]
             page_input_bytes: None,
             partitions_ahead: zn_sql::partition::Ahead::DEFAULT,
+            partition_statement: zn_sql::partition::StatementLimit::DEFAULT,
         }
     }
 }
@@ -203,8 +207,8 @@ pub struct Outcome {
     pub skipped: usize,
     /// The registry of the target, resolved through the installed catalog.
     pub registry: Registry,
-    /// What the run's partition step did: pending detaches finished, partitions and indexes made
-    /// (docs/decisions.md 7.7).
+    /// What the run's partition step did: pending detaches finished, partitions and indexes made,
+    /// and the steps that failed without failing the run (docs/decisions.md 7.7 "As built").
     pub partitions: zn_sql::control::migrator::Report,
 }
 
@@ -691,10 +695,16 @@ impl Executor {
         self
     }
 
-    /// The run's partition step, under the migration lock: a pending detach finished, then the
-    /// current month and [`Options::partitions_ahead`] months of every partitioned table made, with
-    /// their indexes; nothing is dropped for retention (`zn maintain` does that). No statement when
-    /// no table is partitioned; one or two catalog statements when nothing is missing.
+    /// The run's partition step, under the migration lock: the current month and
+    /// [`Options::partitions_ahead`] months of every partitioned table made, then a pending detach
+    /// finished and the indexes made; nothing is dropped (`zn maintain` does that, past the
+    /// retention). No statement when no table is partitioned; three or four when nothing is
+    /// missing.
+    ///
+    /// Only a table left without the partition of the current or the next month fails the run (rows
+    /// would have nowhere to go); any other failed step is logged and kept in the report, and the
+    /// next run or `zn maintain` tries it again, so a maintenance hiccup never blocks a deploy
+    /// (docs/decisions.md 7.7 "As built").
     async fn partitions(
         &self,
         m: &Migrator,
@@ -706,11 +716,24 @@ impl Executor {
             ahead: options.partitions_ahead,
             now: zn_sql::partition::Month::now(),
             keep: &[],
+            parent_lock: options.page_lock.get(),
+            statement: options.partition_statement,
         };
         let mut report = zn_sql::control::migrator::Report::default();
         m.partitions(&work, &mut report)
             .await
             .map_err(|e| InstallError::Partitions(Box::new(e)))?;
+        if let Some(e) = report.fatal() {
+            return Err(InstallError::Partitions(Box::new(e)));
+        }
+        for e in &report.failed {
+            tracing::warn!(
+                code = e.code(),
+                error = %e,
+                "a partition step failed; the run goes on and the next run or zn maintain tries it \
+                 again"
+            );
+        }
         Ok(report)
     }
 }

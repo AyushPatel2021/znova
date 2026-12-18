@@ -6,7 +6,8 @@
 //!    partitions;
 //! 2. with no partition for next month readiness answers `200` with `"status": "degraded"` and the
 //!    table's headroom is reported; once next month is made the next read makes it ready again;
-//! 3. a table with no partition at all, or missing, is short too.
+//! 3. a table with no partition at all, or missing, is short too;
+//! 4. a read that fails or runs past its deadline keeps the last view and is counted as failed.
 mod common;
 
 use std::time::Duration;
@@ -30,6 +31,11 @@ const LOG: Table = Table {
 };
 const NONE: Table = Table {
     name: "zn_t_none",
+    ..LOG
+};
+/// A name Postgres refuses in a JSON text (a NUL), so the read itself fails.
+const BAD: Table = Table {
+    name: "zn_t_bad\u{0}",
     ..LOG
 };
 
@@ -125,6 +131,34 @@ fn under_a_month_of_headroom_readiness_is_degraded_and_one_statement_reads_it() 
             view.iter().map(|t| (t.table, t.short)).collect::<Vec<_>>(),
             [("zn_t_log", false), ("zn_t_none", true)]
         );
+        assert_eq!(ready(&s).await?, (StatusCode::OK, "degraded".to_owned()));
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_failed_or_late_read_keeps_the_last_view_and_counts_the_failure() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let view = read(&s, &[NONE], "a read of a missing table").await?;
+        assert!(view[0].short, "{view:?}");
+        let before = s.state.partition_stats();
+        assert_eq!((before.reads, before.failures), (1, 0));
+        // The database refuses the read: a table name Postgres cannot hold (NUL in its JSON).
+        let failed = partitions::refresh(&s.state, &[BAD], DEADLINE, unix_now()).await;
+        let Err(partitions::Failed::Db(e)) = failed else {
+            return Err(format!("the read should have failed: {failed:?}").into());
+        };
+        assert_eq!(e.sqlstate(), Some("22P05"), "{e}");
+        // No time at all: the read cannot answer within its deadline.
+        let late = partitions::refresh(&s.state, &[LOG], Duration::ZERO, unix_now()).await;
+        assert!(
+            matches!(late, Err(partitions::Failed::Timeout(d)) if d.is_zero()),
+            "{late:?}"
+        );
+        let after = s.state.partition_stats();
+        assert_eq!((after.reads, after.failures), (1, 2));
+        assert_eq!(after.tables, before.tables, "the last view stays");
         assert_eq!(ready(&s).await?, (StatusCode::OK, "degraded".to_owned()));
         Ok(())
     })?

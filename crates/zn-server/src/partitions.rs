@@ -6,8 +6,8 @@
 //! - [`refresh`]: one read within a deadline (the interval); the view is swapped in whole. A failed
 //!   read keeps the last view and is counted and logged (`ZN-M155`).
 //! - [`watch`]: the background loop, started only when some table is partitioned.
-//! - [`Headroom`]: the view. A table with no partition for the month after the current one is
-//!   short; readiness then answers `200` with `"status": "degraded"` (a shortage hits every
+//! - [`Headroom`]: the view. A table missing the partition of the current month or of the month
+//!   after it is short; readiness then answers `200` with `"status": "degraded"` (a shortage hits every
 //!   instance at once, so a `503` would take them all out of rotation together), and the gauge
 //!   `zn_partition_headroom_seconds{table}` (the fixed set of declared tables) alerts. `zn
 //!   maintain`, or the next install run, makes the missing months.
@@ -17,7 +17,7 @@ use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
-use zn_sql::partition::{Head, Table, unix_now};
+use zn_sql::partition::{Head, Month, Table, unix_now};
 
 use crate::state::AppState;
 
@@ -27,7 +27,7 @@ pub struct TableHeadroom {
     pub table: &'static str,
     /// Seconds from the read to the end of the newest partition (negative behind it).
     pub seconds: i64,
-    /// No partition yet for the month after the current one.
+    /// The partition of the current month or of the month after it is missing.
     pub short: bool,
 }
 
@@ -81,8 +81,8 @@ impl Headroom {
     }
 }
 
-/// The view of `heads` at `now` (seconds after the Unix epoch), in the order of `tables`; a table
-/// the read did not return has no partition.
+/// The view of `heads` read at `now` (seconds after the Unix epoch), in the order of `tables`; a
+/// table the read did not return has no partition.
 #[must_use]
 pub fn view(tables: &[Table], heads: &[Head], now: i64) -> Vec<TableHeadroom> {
     tables
@@ -95,11 +95,13 @@ pub fn view(tables: &[Table], heads: &[Head], now: i64) -> Vec<TableHeadroom> {
                 .unwrap_or(Head {
                     table: t.name.to_owned(),
                     newest: None,
+                    current: false,
+                    next: false,
                 });
             TableHeadroom {
                 table: t.name,
                 seconds: head.headroom(now),
-                short: head.short(now),
+                short: head.short(),
             }
         })
         .collect()
@@ -142,7 +144,8 @@ pub async fn refresh(
     now: i64,
 ) -> Result<Vec<TableHeadroom>, Failed> {
     let names: Vec<&str> = tables.iter().map(|t| t.name).collect();
-    let heads = match tokio::time::timeout(deadline, state.db().partition_heads(&names)).await {
+    let read = state.db().partition_heads(&names, Month::of_unix(now));
+    let heads = match tokio::time::timeout(deadline, read).await {
         Ok(Ok(heads)) => heads,
         Ok(Err(e)) => {
             state.headroom().failed();
@@ -184,7 +187,6 @@ pub fn watch(state: AppState, tables: &'static [Table], every: Duration) -> Join
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zn_sql::partition::Month;
 
     const T: Table = Table {
         name: "zn_t_log",
@@ -206,6 +208,8 @@ mod tests {
         let heads = [Head {
             table: "zn_t_log".to_owned(),
             newest: Month::new(2027, 2),
+            current: true,
+            next: true,
         }];
         let v = view(&[T, U], &heads, now);
         assert_eq!(v.len(), 2);

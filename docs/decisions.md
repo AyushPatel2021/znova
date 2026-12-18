@@ -5626,7 +5626,9 @@ from its first migration, that partitions are made ahead and that retention drop
 is hash-chained. Nothing partitioned is built yet, so the partitions come first. This section fixes how
 (reviewed as rev67).
 
-**Slice 1: time partitions** (zn-sql, zn-schema, zn-install, zn-cli, zn-server).
+**Slice 1: time partitions** (zn-sql, zn-install, zn-cli, zn-server). As built: a partitioned table and its
+partitions are zn-sql `DdlOp`s (`CreatePartitioned`, `CreatePartition` and the index, detach and drop ops)
+that framework migrations and the partition run use; the zn-schema planner does not plan them.
 - *DDL.* The planner gains a range-partitioned framework table (`PARTITION BY RANGE (at)`, the partition key
   in every unique key; no foreign key to or from a partitioned table) and its monthly partitions
   (`<table>_pYYYYMM`, bounds on the first day of a month in UTC). Indexes follow section 3 "Indexes on
@@ -5651,7 +5653,37 @@ is hash-chained. Nothing partitioned is built yet, so the partitions come first.
   "detach pending" if a lock wait or a crash stops it; only one may be pending per parent. So detaches run as
   single autocommit statements under the session-level migration lock, and every run first finishes any
   pending detach with `DETACH PARTITION ... FINALIZE` (tested by stopping one half way). A detached
-  partition is then dropped.
+  partition is then dropped. As built (rev71): a run makes the months ahead of every table first, and only
+  then, per table, finishes a pending detach, makes indexes and expires partitions, going on past a failed
+  step and reporting every one; `FINALIZE` waits for every older snapshot, so under steady long transactions
+  it may fail on run after run, and it must never keep next month from being made. A finished detach is
+  dropped only once past the run's retention (an install run has none and drops nothing; `zn maintain`
+  drops it later), in month order with the partitions it detaches. Every partition is marked when it is
+  made (`COMMENT ON TABLE ... IS 'znova time partition'`, in the same transaction), and the drop guard
+  refuses a table that is still a partition or lacks the mark (SQLSTATE `ZN153`, read as `ZN-M153`), so a
+  plain table that only holds a partition's name is never dropped. A new partition also asserts, in its
+  transaction, that its rights list holds only its owner: default privileges that grant it to another role
+  refuse it (`ZN-M153`) rather than being revoked silently.
+- *Indexes on a live parent (rev71).* `CREATE INDEX ON ONLY` the parent takes `SHARE`, which queues writers
+  behind it, so it runs with `SET LOCAL lock_timeout` at `ZN_INSTALL_PAGE_LOCK_MS` (500 ms) and at most four
+  tries 200 ms apart, doubling, jittered by half; then it gives up, reports it, and the next run tries again.
+  A writer waits at most the short lock wait, once per try of each new index. While a parent index is not
+  valid, every attached partition gets its index before expiry, the expiring ones included, so detaching
+  them never leaves the parent's index invalid.
+- *Statement timeout (rev71, rule 18).* The owner connection runs without a statement timeout (migrations
+  may backfill for long), so a partition run sets `ZN_PARTITION_STATEMENT_MS` (60,000, 1,000 to 3,600,000,
+  `ZN-M156`) for the session and puts none back at the end: it bounds the catalog reads, making a partition,
+  attaching an index, `FINALIZE`, `DETACH ... CONCURRENTLY` and the drops (a step past it fails alone).
+  `CREATE INDEX CONCURRENTLY` runs without it by design: it takes as long as its partition needs and blocks
+  no writer. No install setting fits (the page settings bound one recompute page, far shorter), so it is a
+  setting of its own. A run with nothing to do sends four statements: the `SET`, the two catalog reads and
+  the reset.
+- *Install runs fail only on a missing month (rev71).* An install run fails only when a table is left
+  without the partition of the current or the next month (rows would have nowhere to go). Every other failed
+  partition step (a detach that cannot finish, an index, an expiry) is logged, kept in
+  `Outcome.partitions` and written to stderr by `zn migrate`, and the run goes on: the schema step has
+  already committed, and a maintenance hiccup must not block deploys; the next run or `zn maintain` tries
+  again.
 - *Ahead and behind.* Every install run and `zn maintain` make the partitions for the current month and the
   next `ZN_PARTITIONS_AHEAD` (3, 1 to 24) months of every partitioned table, idempotently. Retention per table
   is a named setting (the audit log's below); `zn maintain` detaches and drops partitions wholly past it,
@@ -5664,8 +5696,8 @@ is hash-chained. Nothing partitioned is built yet, so the partitions come first.
   `ZN_PARTITION_CHECK_MS` (60,000, 1,000 to 3,600,000, jittered): one catalog statement on a reader of the
   tenant database (the catalogs live there, not in the control database; no tenant data). Under one month of
   headroom readiness reports degraded and `zn_partition_headroom_seconds{table}` (a fixed label set) alerts.
-  As built: "under one month of headroom" means no partition yet for the month after the current one (so
-  rows would have nowhere to go once it begins); the headroom is read from the newest partition's name,
+  As built: "under one month of headroom" means the partition of the current month or of the month after
+  it is missing (so rows have nowhere to go now or once next month begins; both are checked, rev71); the headroom is read from the newest partition's name,
   never from bound text a session setting formats. Degraded readiness answers `200` with `"status":
   "degraded"` (lead, 2026-12-18): a partition shortage hits every instance at once, so a `503` would take
   them all out of rotation together; the gauge alerts instead.
