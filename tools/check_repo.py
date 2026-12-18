@@ -1634,6 +1634,8 @@ def debug_secrets_self_test() -> None:
         "#[derive(Debug)]\nenum C { One, Two { id: u8, session_token: String } }\n"
         "#[derive(Debug)]\nstruct D { x: std::collections::HashMap<u8, u8>, r#secret: String }\n"
         "#[derive(Debug)]\nstruct Stale { api_key: String }\n"
+        "fn f() {\n    #[derive(Debug)]\n    struct N { cookie: String }\n}\n"
+        "#[derive(Clone, Debug)]\n/// A doc comment.\n// a plain comment\nstruct P { bearer: String }\n"
     )
     good = (
         "#[derive(Clone)]\nstruct A { password_hash: String }\n"
@@ -1647,6 +1649,7 @@ def debug_secrets_self_test() -> None:
         "#[derive(Debug)]\nstruct Allowed { tokens: f64 }\n"
         "#[cfg(test)]\nmod tests {\n    #[derive(Debug)]\n    struct T { payload: Json }\n}\n"
         "#[derive(DebugLike)]\nstruct E { payload: Json }\n"
+        "#[cfg_attr(test, derive(Debug))]\nstruct G { payload: Json }\n"
     )
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1666,7 +1669,8 @@ def debug_secrets_self_test() -> None:
                    "crates/zn-a/src/bad.rs:Stale": "x"}
         found = "\n".join(check_debug_secrets(files, root, allowed))
         for expected in ("bad.rs:2: " + DEBUG_SECRET + " (A.password_hash)", "bad.rs:10: " + DEBUG_SECRET + " (B.payload)",
-                         "bad.rs:13: " + DEBUG_SECRET + " (C.session_token)", "bad.rs:15: " + DEBUG_SECRET + " (D.secret)"):
+                         "bad.rs:13: " + DEBUG_SECRET + " (C.session_token)", "bad.rs:15: " + DEBUG_SECRET + " (D.secret)",
+                         "bad.rs:20: " + DEBUG_SECRET + " (N.cookie)", "bad.rs:25: " + DEBUG_SECRET + " (P.bearer)"):
             assert expected in found, f"self-test: no error mentioning {expected!r} in:\n{found}"
         for unexpected in ("good.rs", "tests.rs", "t.rs", "Stale"):
             assert unexpected not in found, f"self-test: an error mentioning {unexpected!r} in:\n{found}"
