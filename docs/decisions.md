@@ -5296,10 +5296,10 @@ storage, mail relays and every later caller go through it. Codes `ZN-G801`-`ZN-G
 - **Headers.** `host`, `content-length`, `content-type` (given with the body), `transfer-encoding`,
   the connection headers and `proxy-authorization` are set only by egress (`ZN-G810`), so a caller
   cannot smuggle a request or pick another virtual host. `HeaderValue::sensitive` marks a token: never
-  logged, hidden from `Debug`, dropped across origins. Stored secrets (the zn-secret slice, not built yet;
-  its master key is a key file, section 4 "Platform choices") join as another `HeaderValue`
-  constructor (a secret reference with a template such as `Bearer {{secret}}`, opened only at send
-  time), so callers do not change.
+  logged, hidden from `Debug`, dropped across origins. Stored secrets (its master key is a key file,
+  section 4 "Platform choices") are another `HeaderValue` constructor, `HeaderValue::secret` (a secret
+  reference with a template such as `Bearer {{secret}}`, opened only when a hop's request is built and only
+  for one of the secret's bound origins; built, section 7.6 "As built, slice 2"), so callers do not change.
 - **No proxy, no pool, HTTP/1.1.** No setting is read from the environment (no `HTTPS_PROXY`). Every
   request opens its own connection to its pinned address: a pool would reuse a connection made for an
   earlier resolution. HTTP/1.1 only (ALPN `http/1.1`); HTTP/2 and a pool keyed by checked address come
@@ -5395,7 +5395,8 @@ storage, mail relays and every later caller go through it. Codes `ZN-G801`-`ZN-G
   test): egress refuses a call while the task holds an open transaction (gate G1, a code of
   `ZN-G870`-`ZN-G879`), and only the crates and files `tools/check_repo.py` lists may depend on or name
   `zn_egress` (gate G3, aliases and renamed dependencies included). A tenant secret is sent only to the
-  origins it is bound to, checked on every hop, as a sensitive header value. Modules reach the network
+  origins it is bound to, checked on every hop, as a sensitive header value (built: section 7.6 "As built,
+  slice 2", `ZN-G870`-`G876`; G1 takes `ZN-G877`-`G879`). Modules reach the network
   only through call definitions run by the `zn.call` and `zn.call_as` effect kinds (section 2.3
   "External calls in a business flow").
 
@@ -5615,6 +5616,63 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
   in slice 2, counted from the audit records (shared across instances), with the dedicated right. The
   `Wrapper` trait is synchronous: the key file needs no I/O per call, and a KMS (a network call) brings
   its async form with its bounded cache.
+- **As built, slice 2** (2026-12-18, branch `feat/secret-egress`; the egress half, the admin half waits for
+  the audit table, section 7.7). The `zn.call` effect handler and its claim select do not exist yet (D3,
+  status Next item 14), so this slice builds what they plug into and proves it on its own; D3 wires it:
+  the claim's first wave carries `zn_secret::attach::fetch` for the distinct secret names of its units,
+  `Batch::read` takes its answer, and the perform builds `zn_egress::HeaderValue::secret(batch.attach(name,
+  use)?, template)` per request. Choices:
+  - *The read rides in the claim's first wave* beside its own select, not composed into that select:
+    the select is the model's compiled query, and folding a secret read into it would tie the secret
+    tables to every model's select shape for one statement. Pipelined, it costs **1 statement and 0
+    round trips**, the same for 1 name and 100, inside the design's allowance (one statement and one
+    round trip at most). `tests/attach.rs` counts it on a stand-in claim wave (a compiled query-model
+    select through `Db::open`, then `COMMIT`): 4 statements in 2 round trips alone, 5 in 2 with the fetch
+    of 1 name or of 100.
+  - *Where the open lives.* egress defines a `Secret` trait (name, `allows(origin)`, `open`) and zn-secret
+    implements it over a fetched, still sealed row (`attach::Attached`); egress never depends on zn-secret,
+    for the reason it does not depend on zn-sql (zn-sql's tests depend on egress; the reverse would be a
+    cycle). The open is called by egress only, when a hop's request is built: after the hop's own checks and
+    before its admission and connection, so every refusal comes before any byte or connection. The
+    plaintext lives in an `Opened` (wiped when dropped) and the one buffer the header is assembled in
+    (wiped right after); hyper's `HeaderValue` copy is marked sensitive and cannot be wiped (best effort,
+    "Memory" above). No plaintext cache: a hop opens again (a same-origin redirect opens twice).
+  - *Origins.* Egress hands `allows` the canonical `scheme://host:port` (the port always written), the
+    form the stored origins take, so one spelling is compared. The first hop off the bound origins is
+    `ZN-G870`. A redirect to another bound origin keeps the secret, even under the name `authorization`
+    (the bound list is the admin's explicit allow list, narrower than the general rule that drops
+    credentials across origins). A redirect off them is refused, `ZN-G871`, instead of dropping the
+    header silently and following: nothing reaches the other origin and the caller learns why. A
+    downgrade to `http` on a bound host is off them (bound HTTP origins are `https` only).
+  - *Uses are checked in the open*, then the key, then the seal: `ZN-G872` a use the row does not list,
+    `ZN-G873` no usable master key (`ZN-G840` or `ZN-G846` in the message), `ZN-G874` a seal that does not
+    open (the store's code, such as `ZN-G848`), so a use widened in SQL passes the list and still opens
+    nothing. One place for every refusal keeps them counted together. `ZN-G875` is a template without
+    `{{secret}}` exactly once in header text, `ZN-G876` a value that cannot travel in a header (a line
+    break, NUL or another control character; never shown). All are refusals (`is_refusal`).
+  - *Metrics* (rule 20): `EgressStats::secrets` (`SecretStats`: opened, and refused by reason), rendered by
+    the metrics source of the egress client as `zn_secret_opens_total` and `zn_secret_refusals_total{reason}`
+    (`off_origin`, `off_redirect`, `uses`, `key`, `sealed`, `value`); they appear on the operator listener
+    once the server holds an `Egress` (D3 step 2). The key state is there now: `zn_secret_key{state}` is 1
+    for `absent`, `wrong` or `ready` (`Keys::state` through `AppState::keys`), 0 for the others.
+  - *Limits* (rule 18): no new setting. A value is bounded by `ZN_SECRET_MAX_BYTES` when it is set, the names
+    of one fetch by the claim's own units, opens by egress's request shares; a template is code (a call
+    definition), checked for its placeholder.
+  - *The first-key race* (review rev68): two first sets for a new tenant both succeed with one data key; a
+    set whose ensure statement waits on another set's uncommitted first key and then sees neither row asks
+    once more in the same transaction: 6 statements in 3 round trips (one statement and one round trip more
+    than a set's 5 in 2), proven deterministically by holding the other key's transaction open until the
+    set waits on it (a condition read from `pg_locks`, never a time).
+  - *Tests*: zn-egress `tests/secrets.rs` (the value reaches its bound origin, asserted at the server; a
+    same-origin redirect keeps and reopens it; an origin outside, a redirect to another host and a
+    downgrade to http send nothing more; each open refusal sends nothing; stats per reason) and
+    `tests/secret_logs.rs` (the log canary, its happy line asserted); the redirect unit tests (another
+    bound origin keeps it, a downgrade is refused); zn-secret `tests/attach.rs` (the budget above, uses and
+    origins of real sealed rows, a widened use, no key, egress refusing a real secret off its origins, the
+    race); zn-server `tests/secrets.rs` (the key gauge in each state) and the metrics unit tests (refusals by
+    reason, no value or name in a scrape). Left for their callers: mail passwords over `connect_checked`
+    (with the first mail account that stores one), and a held tenant's call opening nothing (the worker
+    admits the tenant before the claim, tested with D3's handler).
 
 ### 7.7 Audit log and time partitions: design (2026-12-18, lead under autopilot; built in its own pull requests)
 

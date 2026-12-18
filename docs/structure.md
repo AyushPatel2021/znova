@@ -245,7 +245,10 @@ znova/
                                   flight in `budget.rs` (on `zn-fair`), the breaker per origin in
                                   `breaker.rs`; operator blocked ranges in `ranges.rs`
                                   (`with_blocked`); one `ZN-G821` for an unreachable public address;
-                                  `Egress::stats`
+                                  `Egress::stats`; stored secrets in `secret.rs` (the `Secret` trait,
+                                  `HeaderValue::secret`, opened per hop when the request is built and
+                                  only for a bound origin, a redirect included, `SecretStats`;
+                                  `tests/secrets.rs`, the log canary `tests/secret_logs.rs`)
     zn-fair/                    ● the fair semaphore: `Fair` (a global bound with a cap per key, a key at
                                   its cap never holds up another key, `Share` released on drop, `grow`,
                                   `Busy::Total|Key`, `stats`); job slots and egress's shares now, later
@@ -275,8 +278,9 @@ znova/
                                   `Plain`), `binding` (labelled length-prefixed associated data),
                                   `rules` (names, canonical origins and uses), `limits`
                                   (`ZN_KEY_VERSION`, `ZN_SECRET_*`), `store` (`Keys` and the start's
-                                  key check, set, list, delete, open; SQL in `zn_sql::secret`); the
-                                  only crate using aws-lc-rs for this
+                                  key check, set, list, delete, open; SQL in `zn_sql::secret`),
+                                  `attach` (the call claim's fetch, `Batch` and `Attached`, egress's
+                                  `Secret`; `tests/attach.rs`); the only crate using aws-lc-rs for this
     zn-mail/  zn-files/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/  zn-ai/   ○
 
   packages/                     TypeScript
