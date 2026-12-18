@@ -410,6 +410,8 @@ impl Migrator {
 
     /// Runs `op` as its own unit (its statements in one transaction, or one statement alone).
     async fn alone(&self, table: &str, step: &str, op: &DdlOp) -> Result<(), PartitionError> {
+        // One simple-protocol round trip, counted like a statement.
+        let _sent = crate::meter::send(1);
         if let Err(e) = self.client.batch_execute(&op.unit()).await {
             // A unit of several statements opened its own transaction, which the error left
             // aborted; outside a transaction this only warns.
