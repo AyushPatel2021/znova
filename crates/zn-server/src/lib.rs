@@ -449,15 +449,18 @@ async fn migrated(
     Ok((control, db, installed))
 }
 
-/// The control connection as the control role, named like every connection of a server.
+/// The control connection as the control role, named like every connection of a server, checked
+/// to run as `ZN_CONTROL_ROLE` alone (`ZN-H520`) before anything reads through it.
 async fn control_connection(config: &Config) -> Result<Control, StartError> {
-    Control::connect_named(
+    let control = Control::connect_named(
         &config.control_database_url,
         Limits::CONTROL,
         zn_sql::control::SERVER_APPLICATION,
     )
     .await
-    .map_err(StartError::Db)
+    .map_err(StartError::Db)?;
+    startup::check_control(&control, &config.control_role).await?;
+    Ok(control)
 }
 
 /// The modules on `ZN_MODULE_PATH`, each bundle checked as `zn migrate` checks it (its SHA-256, a
@@ -478,7 +481,6 @@ async fn checked_modules(config: &Config) -> Result<Vec<zn_install::Module>, Sta
 /// The isolation checks, the pools' limits, and the request pool checked with the across role
 /// (`newer`: a newer release migrated, [`startup::check_across_role`]).
 async fn checked_pool(config: &Config, control: &Control, newer: bool) -> Result<Db, StartError> {
-    startup::check_control(control, &config.control_role).await?;
     check_isolation(control, &config.app_role).await?;
     let requests = config.request_pool();
     requests

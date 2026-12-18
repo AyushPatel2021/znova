@@ -289,6 +289,7 @@ mod tests {
             (StartError::Manifests("x".into()), "ZN-H432"),
             (StartError::Exposed("x".into()), "ZN-H434"),
             (StartError::PoolRole("x".into()), "ZN-H435"),
+            (StartError::ControlRole("x".into()), "ZN-H520"),
             (StartError::DevBuild(vec!["m".into()]), "ZN-H436"),
             (StartError::Logic("x".into()), "ZN-H437"),
             (

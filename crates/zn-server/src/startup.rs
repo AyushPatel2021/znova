@@ -367,3 +367,50 @@ fn role_problem(role: &zn_sql::PoolRole, expected: &str, setting: &str) -> Optio
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::role_problem;
+    use zn_sql::PoolRole;
+
+    fn role(name: &str, session: &str) -> PoolRole {
+        PoolRole {
+            name: name.to_owned(),
+            superuser: false,
+            bypass_rls: false,
+            session: session.to_owned(),
+            escalation: None,
+        }
+    }
+
+    /// Every way a connection's role can fail to be the expected role alone names the setting or
+    /// the role, and the expected role alone passes.
+    #[test]
+    fn every_role_problem_is_named() {
+        let s = "ZN_CONTROL_ROLE";
+        assert_eq!(
+            role_problem(&role("zn_control", "zn_control"), "zn_control", s),
+            None
+        );
+        let switched = role_problem(&role("zn_control", "owner"), "zn_control", s);
+        assert!(switched.is_some_and(|m| m.contains("switches to") && m.contains(s)));
+        let other = role_problem(&role("zn_app", "zn_app"), "zn_control", s);
+        assert!(other.is_some_and(|m| m.contains("not ZN_CONTROL_ROLE \"zn_control\"")));
+        let mut superuser = role("zn_control", "zn_control");
+        superuser.superuser = true;
+        let m = role_problem(&superuser, "zn_control", s);
+        assert!(m.is_some_and(|m| m.ends_with("is a superuser")));
+        let mut bypass = role("zn_control", "zn_control");
+        bypass.bypass_rls = true;
+        let m = role_problem(&bypass, "zn_control", s);
+        assert!(m.is_some_and(|m| m.ends_with("has BYPASSRLS")));
+        let mut owns = role("zn_control", "zn_control");
+        owns.escalation = Some("zn_control".to_owned());
+        let m = role_problem(&owns, "zn_control", s);
+        assert!(m.is_some_and(|m| m.contains("owns the database or a table")));
+        let mut member = role("zn_control", "zn_control");
+        member.escalation = Some("owner".to_owned());
+        let m = role_problem(&member, "zn_control", s);
+        assert!(m.is_some_and(|m| m.contains("is a member of \"owner\"")));
+    }
+}
