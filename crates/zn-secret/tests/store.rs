@@ -497,7 +497,7 @@ async fn the_application_role_only_reads_and_adds_data_keys() -> Result {
 
 #[tokio::test]
 async fn the_upgrade_from_the_previous_release_keeps_the_secrets_and_runs_once() -> Result {
-    // The previous release: only `sql-0005-secrets`, with data written under it.
+    // A release before `sql-0006`: only `sql-0005-secrets`, with data written under it.
     let t = TestDb::new("secret", "SELECT 1").await?;
     let app = role("ZN_TEST_PG_APP", "zn_app")?;
     let owner = role("ZN_TEST_PG_OWNER", "znova")?;

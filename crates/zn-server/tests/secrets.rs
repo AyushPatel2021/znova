@@ -1,7 +1,10 @@
 //! Stored secrets at the server (docs/decisions.md 7.6) against Postgres 18:
 //!
-//! 1. `sql-0005-secrets` upgrades a database migrated by the release before it (the real lists in the
-//!    real order without it), with tenants in place; a second run applies nothing.
+//! 1. The secrets migrations (`sql-0005-secrets`, `sql-0006-secret-keys-append-only`,
+//!    `sql-0007-secret-check-append-only`) upgrade a database migrated by the release before them
+//!    (the real lists in the real order without them), with tenants in place; a second run applies
+//!    nothing. `sql-0007` alone upgrades the release before it with a check stored: the control role
+//!    could change it there and no longer can.
 //! 2. The start's key check on the control role's connection: a key file `zn secret keygen` wrote is
 //!    ready; a second key file for the same version is wrong (every secret use `ZN-G846`); a loose
 //!    mode, a bad length and a missing file refuse the start; no `ZN_KEY_FILE` starts without
@@ -116,7 +119,7 @@ fn the_secrets_migration_upgrades_a_database_with_tenants_in_place() -> Result {
         );
         // The control role stores and reads the check, never changes or removes it.
         let check = control.secret_check(1, b"stored check value").await?;
-        assert_eq!(check.0, 1);
+        assert_eq!(check, (1, b"stored check value".to_vec()));
         let as_control = zn_sql::admin::Admin::connect(&control_url(&s.db)?).await?;
         for statement in [
             "UPDATE zn_secret_check SET master_version = 9",
@@ -251,4 +254,53 @@ fn the_key_state_is_a_gauge_on_the_operator_listener() -> Result {
 /// The server start's key check: [`Keys::load`], then [`Keys::checked`] (stores the check).
 async fn start(settings: &Settings, control: &Control) -> std::result::Result<Keys, SecretError> {
     Keys::checked(Keys::load(settings)?, control).await
+}
+
+// ── The check append-only for the control role: the upgrade | review 2026-12-19 ──
+
+/// The release before `sql-0007` (every list but it), with a check stored by the control role, which
+/// may still update it there; then the current lists apply `sql-0007` alone, the check is kept, the
+/// control role's `UPDATE` and `DELETE` answer `42501`, and a second run applies nothing.
+#[test]
+fn the_check_migration_upgrades_the_release_before_it_with_a_check_stored() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let lists = zn_server::migrate::lists(&config(&s)?)?;
+        let previous: Vec<Vec<_>> = lists
+            .iter()
+            .map(|list| {
+                list.iter()
+                    .filter(|m| m.id != zn_sql::secret::CHECK_APPEND_ONLY_MIGRATION)
+                    .cloned()
+                    .collect()
+            })
+            .collect();
+        zn_server::migrate::run(s.db.owner_url(), &previous).await?;
+        let control = Control::connect(&control_url(&s.db)?).await?;
+        let stored = control.secret_check(1, b"the check before").await?;
+        assert_eq!(stored, (1, b"the check before".to_vec()));
+        let as_control = zn_sql::admin::Admin::connect(&control_url(&s.db)?).await?;
+        let change = "UPDATE zn_secret_check SET master_version = master_version";
+        as_control.script(change).await?;
+        let applied = zn_server::migrate::run(s.db.owner_url(), &lists).await?;
+        assert_eq!(applied, [zn_sql::secret::CHECK_APPEND_ONLY_MIGRATION]);
+        assert_eq!(control.stored_secret_check().await?, Some(stored));
+        for statement in [change, "DELETE FROM zn_secret_check"] {
+            let refused = as_control
+                .script(statement)
+                .await
+                .err()
+                .map(|e| e.to_string());
+            assert!(
+                refused.as_deref().is_some_and(|e| e.contains("42501")),
+                "{statement}: {refused:?}"
+            );
+        }
+        assert_eq!(
+            zn_server::migrate::run(s.db.owner_url(), &lists).await?,
+            Vec::<&str>::new(),
+            "a second run applies nothing"
+        );
+        Ok(())
+    })?
 }
