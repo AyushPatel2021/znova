@@ -87,10 +87,13 @@ fn check_name(kind: &str, name: &str) -> Result<(), CliError> {
         )));
     }
     // The rule `zn check` applies (ZN-E340), so `zn new` never writes a module it would refuse.
-    if kind == "module" && zn_engine::physical::module_reaches_framework(name) {
+    if kind == "module"
+        && let Some(prefix) = zn_engine::physical::reserved_module(name)
+    {
         return Err(CliError::Scaffold(format!(
-            "the module name {name:?} is reserved: zn and every name starting with zn_ belong to \
-             the framework's own tables (ZN-E340)"
+            "the module name {name:?} is reserved: its tables would start with {prefix:?}; zn, pg \
+             and every name starting with zn_ or pg_ belong to the framework's and Postgres' own \
+             tables (ZN-E340)"
         )));
     }
     Ok(())

@@ -62,6 +62,10 @@ fn new_module_refuses_bad_names() {
             "ZN-C706: the module name \"zn_tenant\" is reserved",
         ),
         (
+            &["new", "module", "pg"],
+            "ZN-C706: the module name \"pg\" is reserved",
+        ),
+        (
             &["new", "module", "ok", "--depends", "a,B"],
             "ZN-C706: module name \"B\"",
         ),
@@ -179,11 +183,12 @@ fn io_errors_name_their_path() {
     );
 }
 
-/// Names beside the framework's `zn_` prefix whose tables never reach it are free (`zn check` agrees).
+/// Names beside the reserved `zn_` and `pg_` prefixes whose tables never reach them are free (`zn check`
+/// agrees).
 #[test]
-fn new_module_takes_names_near_the_framework_prefix() -> Result<(), CliError> {
+fn new_module_takes_names_near_the_reserved_prefixes() -> Result<(), CliError> {
     let s = Scratch::new("nearzn");
-    for name in ["znx", "z_n", "zn1"] {
+    for name in ["znx", "z_n", "zn1", "pgx", "p_g"] {
         let written = new_module(s.path(), name, &[])?;
         assert!(!written.is_empty(), "{name}");
     }

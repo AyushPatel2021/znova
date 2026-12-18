@@ -135,16 +135,16 @@ impl Local<'_> {
                 "choose a module name of a few words",
             );
         }
-        if physical::module_reaches_framework(name) {
+        if let Some(prefix) = physical::reserved_module(name) {
+            let reserved = physical::RESERVED_PREFIXES.join(", ");
             self.error(
                 code::RESERVED_MODULE,
                 "/module/name",
                 format!(
-                    "module name {name:?} is reserved: its tables would start with {:?}, the \
-                     prefix of the framework's own tables",
-                    physical::FRAMEWORK_PREFIX
+                    "module name {name:?} is reserved: its tables would start with {prefix:?}, \
+                     and the prefixes {reserved} belong to the framework's and Postgres' own tables"
                 ),
-                "rename the module; zn and every name starting with zn_ belong to the framework",
+                "rename the module; zn, pg and every name starting with zn_ or pg_ are reserved",
             );
         }
         if !is_semver(&m.module.version) {
