@@ -178,6 +178,9 @@ pub enum StartError {
     /// `ZN-H512`: the suspended tenants could not be read at start ([`suspended::start`]); a CLI
     /// command that builds the server state is refused with it too.
     Suspended(suspended::Failed),
+    /// `ZN-H520`: the control connection (`ZN_CONTROL_DATABASE_URL`) runs as another role than
+    /// `ZN_CONTROL_ROLE`, or as one that could escape row-level security.
+    ControlRole(String),
 }
 
 impl fmt::Display for StartError {
@@ -230,6 +233,10 @@ impl fmt::Display for StartError {
             Self::Suspended(e) => write!(
                 f,
                 "{e}; refused, since a suspended tenant could not be told apart"
+            ),
+            Self::ControlRole(m) => write!(
+                f,
+                "ZN-H520: the control connection must run as the control role alone: {m}"
             ),
         }
     }
@@ -471,6 +478,7 @@ async fn checked_modules(config: &Config) -> Result<Vec<zn_install::Module>, Sta
 /// The isolation checks, the pools' limits, and the request pool checked with the across role
 /// (`newer`: a newer release migrated, [`startup::check_across_role`]).
 async fn checked_pool(config: &Config, control: &Control, newer: bool) -> Result<Db, StartError> {
+    startup::check_control(control, &config.control_role).await?;
     check_isolation(control, &config.app_role).await?;
     let requests = config.request_pool();
     requests

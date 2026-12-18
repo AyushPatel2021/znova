@@ -67,35 +67,7 @@ pub async fn check_isolation(control: &Control, app_role: &AppRole) -> Result<()
 /// `ZN-H435`, or the database error of the check.
 pub async fn check_pool(db: &Db, app_role: &AppRole) -> Result<(), StartError> {
     let role = db.role().await.map_err(StartError::Db)?;
-    let expected = app_role.ident().as_str();
-    let problem = if role.session != role.name {
-        Some(format!(
-            "it logs in as {:?} and switches to {:?}; connect as the application role itself",
-            role.session, role.name
-        ))
-    } else if role.name != expected {
-        Some(format!(
-            "it connects as {:?}, not ZN_APP_ROLE {expected:?}",
-            role.name
-        ))
-    } else if role.superuser {
-        Some(format!("{:?} is a superuser", role.name))
-    } else if role.bypass_rls {
-        Some(format!("{:?} has BYPASSRLS", role.name))
-    } else {
-        role.escalation.map(|other| {
-            if other == role.name {
-                format!("{other:?} owns the database or a table; let another role own them")
-            } else {
-                format!(
-                    "{:?} is a member of {other:?}, a superuser, BYPASSRLS or owning role it could \
-                     SET ROLE to; revoke that membership",
-                    role.name
-                )
-            }
-        })
-    };
-    match problem {
+    match role_problem(&role, app_role.ident().as_str(), "ZN_APP_ROLE") {
         Some(p) => Err(StartError::PoolRole(p)),
         None => Ok(()),
     }
@@ -345,4 +317,53 @@ pub async fn attach(
         release: None,
         holds,
     })
+}
+
+// ── The control connection's role | review 2026-12-19 ──
+
+/// Refuses a control connection (`ZN_CONTROL_DATABASE_URL`) that is not the control role alone: one
+/// that runs as another role, a superuser, a `BYPASSRLS` role, one that logged in as another role and
+/// switched, or one that owns the database or a table or is a member of such a role. Host lookups for
+/// unauthenticated traffic run on it, so an owner URL here would serve them as the owner (rule 19).
+/// The judgement is [`check_pool`]'s, against `control_role`.
+///
+/// # Errors
+/// `ZN-H520`, or the database error of the check.
+pub async fn check_control(control: &Control, control_role: &AppRole) -> Result<(), StartError> {
+    let role = control.role().await.map_err(StartError::Db)?;
+    match role_problem(&role, control_role.ident().as_str(), "ZN_CONTROL_ROLE") {
+        Some(p) => Err(StartError::ControlRole(p)),
+        None => Ok(()),
+    }
+}
+
+/// Why `role` is not `expected` (named by `setting`) alone, a role row-level security applies to.
+fn role_problem(role: &zn_sql::PoolRole, expected: &str, setting: &str) -> Option<String> {
+    if role.session != role.name {
+        Some(format!(
+            "it logs in as {:?} and switches to {:?}; connect as {setting} itself",
+            role.session, role.name
+        ))
+    } else if role.name != expected {
+        Some(format!(
+            "it connects as {:?}, not {setting} {expected:?}",
+            role.name
+        ))
+    } else if role.superuser {
+        Some(format!("{:?} is a superuser", role.name))
+    } else if role.bypass_rls {
+        Some(format!("{:?} has BYPASSRLS", role.name))
+    } else {
+        role.escalation.as_ref().map(|other| {
+            if *other == role.name {
+                format!("{other:?} owns the database or a table; let another role own them")
+            } else {
+                format!(
+                    "{:?} is a member of {other:?}, a superuser, BYPASSRLS or owning role it could \
+                     SET ROLE to; revoke that membership",
+                    role.name
+                )
+            }
+        })
+    }
 }

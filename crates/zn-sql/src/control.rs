@@ -367,6 +367,16 @@ impl Control {
             })
             .collect())
     }
+
+    /// The role the control connection runs as, and whether it could escape row-level security
+    /// (the same read as [`crate::Db::role`]), so a start refuses an owner or superuser URL.
+    ///
+    /// # Errors
+    /// `ZN-S320` connection lost twice, `ZN-S321`; `ZN-S322` when the answer has another shape.
+    pub async fn role(&self) -> Result<crate::db::PoolRole, DbError> {
+        let rows = self.read(&stmt(crate::db::ROLE, vec![])).await?;
+        crate::db::pool_role(&rows)
+    }
 }
 
 /// The ops that create `zn_tenant` and `zn_tenant_host` (with a cascading foreign key to the tenant),
