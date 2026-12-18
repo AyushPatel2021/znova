@@ -269,7 +269,8 @@ Enforced now:
   QuickJS against its bundle; the rust job has the pinned Node); shipped data is checked by
   `modules/data.test.ts`.
 - `cargo deny check` (CI): licences, bans, wrappers, feature bans (rquickjs `allocator`/`rust-alloc`), sources, advisories. CI also runs fmt, clippy with
-  warnings as errors, and tests against Postgres 18.
+  warnings as errors, each member's library checked alone (`cargo check -p <member> --lib`: features unify across
+  the workspace build, so a crate that builds only beside others fails), and tests against Postgres 18.
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes,
   `npx`/`pnpm dlx`, cooldown bypass and destructive git commands; it also reads through git's own options
   (`git -C dir`, `git -c k=v`, quoted or not), a command passed to `bash -c '...'` or `eval '...'`, lines joined
