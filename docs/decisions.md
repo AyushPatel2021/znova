@@ -5603,7 +5603,12 @@ is hash-chained. Nothing partitioned is built yet, so the partitions come first.
   lock on the parent, so a partition is made as a plain table `LIKE` the parent with a `CHECK` matching its
   bounds, its rights revoked and FORCE RLS with the policy set, then `ATTACH PARTITION` (a `SHARE UPDATE
   EXCLUSIVE` lock on the parent; the `CHECK` spares the scan), all in one transaction, so no role can write
-  into the plain table before it becomes a partition; then the `CHECK` is dropped.
+  into the plain table before it becomes a partition; then the `CHECK` is dropped. As built: the `CHECK` is
+  named `zn_partition_bounds` (check names are per table, so one name serves every partition) and is dropped
+  by the last statement of the same transaction, after the `ATTACH`, so a partition is made whole or not at
+  all. Every object of a partition is named after its parent's object plus the partition's `_pYYYYMM`
+  (its primary key and indexes are made in that transaction, empty, so `ATTACH` attaches them instead of
+  naming its own); a parent table, primary key or index name is therefore at most 55 bytes (`ZN-M151`).
 - *Rights and row-level security per partition.* Postgres checks rights and policies on the parent for a
   query through the parent, and on the partition for a query that names it. So every partition revokes all
   rights from the application role (rows are reached only through the parent, whatever default privileges
@@ -5626,6 +5631,11 @@ is hash-chained. Nothing partitioned is built yet, so the partitions come first.
   `ZN_PARTITION_CHECK_MS` (60,000, 1,000 to 3,600,000, jittered): one catalog statement on a reader of the
   tenant database (the catalogs live there, not in the control database; no tenant data). Under one month of
   headroom readiness reports degraded and `zn_partition_headroom_seconds{table}` (a fixed label set) alerts.
+  As built: "under one month of headroom" means no partition yet for the month after the current one (so
+  rows would have nowhere to go once it begins); the headroom is read from the newest partition's name,
+  never from bound text a session setting formats. Degraded readiness answers `200` with `"status":
+  "degraded"` (lead, 2026-12-18): a partition shortage hits every instance at once, so a `503` would take
+  them all out of rotation together; the gauge alerts instead.
 - *Codes.* `ZN-M150`-`ZN-M159` (partition DDL and refusals), `ZN-C721`-`ZN-C729` (`zn maintain`, `zn audit`).
 
 **Slice 2: the audit log** (zn-sql, zn-auth, zn-install, zn-server, zn-cli).
