@@ -540,6 +540,7 @@ async fn connection(
     });
     let limits = shared.limits;
     let mut builder = hyper::server::conn::http1::Builder::new();
+    // `pipeline_flush` stays off: the write window relies on it (`Counted::poll_flush`).
     builder
         .timer(Clock(Arc::clone(&conn)))
         .header_read_timeout(limits.header_read)
@@ -752,7 +753,11 @@ impl AsyncWrite for Counted {
     }
 
     /// hyper flushes the socket only once its own buffer is written to it, so the guards held then
-    /// ([`Delivery::hold`]) have their answer bytes in the kernel.
+    /// ([`Delivery::hold`]) have their answer bytes in the kernel, and a flush that ends closes the
+    /// write window (`u64::MAX`). That holds while the server leaves hyper's `pipeline_flush` off
+    /// (its default): with it on, hyper answers a flush ready with bytes still held whenever a
+    /// pipelined request is buffered (`Buffered::poll_flush`), so a trickler could close its window.
+    /// Never turn it on without moving the window's end elsewhere.
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let polled = Pin::new(&mut this.inner).poll_flush(cx);
@@ -1377,7 +1382,7 @@ mod tests {
     #[tokio::test]
     async fn a_reader_taking_less_than_the_floor_per_window_is_cut() -> io::Result<()> {
         let (mut counted, client) = counted(Limits {
-            write: Duration::from_millis(1),
+            write: Duration::from_secs(1),
             write_min_bytes: 1000,
             ..limits(Duration::from_secs(5), Duration::from_secs(50))
         })
@@ -1391,7 +1396,8 @@ mod tests {
             assert!(counted.stalled, "a byte is not the floor");
         }
         assert_eq!(counted.window, 3);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // A sleep only ever lasts at least this long, so the timeout has passed (no upper bound).
+        tokio::time::sleep(Duration::from_millis(1100)).await;
         // Past the timeout with the window open: the next blocked write fails, counted once.
         let cut = counted.progress(&mut cx, blocked(), 0);
         assert!(matches!(cut, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::TimedOut));
