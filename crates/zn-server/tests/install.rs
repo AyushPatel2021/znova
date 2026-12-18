@@ -388,8 +388,11 @@ fn a_tenant_whose_shipped_data_fails_is_held_while_the_others_serve() -> Result 
     })?
 }
 
+/// Readiness answers for the process, never for one tenant: a held tenant is refused on its own
+/// requests (`ZN-H426`), and a start with every tenant held is refused (`ZN-H439`, above), so the
+/// probe neither counts tenants nor tells a caller how many are held.
 #[test]
-fn readiness_fails_while_every_tenant_is_held() -> Result {
+fn readiness_does_not_count_held_tenants() -> Result {
     use axum::http::{Method, StatusCode};
     zn_sql::block_on(async {
         let db = TestDb::new("server", "SELECT 1").await?;
@@ -423,7 +426,7 @@ fn readiness_fails_while_every_tenant_is_held() -> Result {
             answer(&app, Method::GET, "x", "/health/ready").await?.0,
             StatusCode::OK
         );
-        // A refresh finds the only tenant held.
+        // The only tenant held (as a start would have refused): still ready, and no count anywhere.
         let hold = zn_install::Hold {
             tenant: acme,
             code: "ZN-M089".into(),
@@ -432,7 +435,7 @@ fn readiness_fails_while_every_tenant_is_held() -> Result {
         state.replace_holds(zn_server::admission::Holds::new(vec![hold], 1));
         assert_eq!(
             answer(&app, Method::GET, "x", "/health/ready").await?,
-            (StatusCode::SERVICE_UNAVAILABLE, Some("ZN-H420".to_owned()))
+            (StatusCode::OK, None)
         );
         Ok(())
     })?

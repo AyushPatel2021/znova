@@ -255,10 +255,11 @@ fn the_spawned_worker_runs_jobs_until_the_stop_signal() -> Result {
 }
 
 /// Rule 17: a poll of the due listing sends one statement when nothing is due, at one tenant and
-/// with 1,000 more tenants holding work that is not due yet, and two (the listing and the
-/// suspension check of its page) when tenants are due.
+/// with 1,000 more tenants holding work that is not due yet, and one when tenants are due: the
+/// admission check (suspended and held tenants) reads memory, so a suspended tenant costs no
+/// statement either and gets framework work only.
 #[test]
-fn a_poll_sends_one_statement_idle_and_two_with_due_tenants() -> Result {
+fn a_poll_sends_one_statement_idle_or_with_due_tenants() -> Result {
     zn_sql::block_on(async {
         let (s, worker) = setup().await?;
         // The first tick computes every schedule's next firing: nothing is due after it.
@@ -266,13 +267,13 @@ fn a_poll_sends_one_statement_idle_and_two_with_due_tenants() -> Result {
         worker.pass(s.beta).await?;
         let due =
             zn_server::jobs::due_listing(s.state.clone(), worker.db().clone(), worker.due_scan());
-        let idle = Budget {
+        let one = Budget {
             statements: 1,
             round_trips: 1,
         };
         let (page, sent) = measure(due.due(Resume::default(), DUE_PAGE)).await;
         assert_eq!(page?.tenants.len(), 0);
-        idle.check("an idle poll", sent)?;
+        one.check("an idle poll", sent)?;
         let owner = Admin::connect(s.db.owner_url()).await?;
         owner
             .script(
@@ -283,16 +284,22 @@ fn a_poll_sends_one_statement_idle_and_two_with_due_tenants() -> Result {
             .await?;
         let (page, sent) = measure(due.due(Resume::default(), DUE_PAGE)).await;
         assert_eq!(page?.tenants.len(), 0);
-        idle.check("an idle poll among 1,000 tenants", sent)?;
+        one.check("an idle poll among 1,000 tenants", sent)?;
         add(&s, &NewJob::new(SWEEP_KIND, json!({}), RunAs::Framework)).await?;
         let (page, sent) = measure(due.due(Resume::default(), DUE_PAGE)).await;
-        let listed: Vec<TenantId> = page?.tenants.iter().map(|t| t.tenant).collect();
+        let page = page?;
+        let listed: Vec<TenantId> = page.tenants.iter().map(|t| t.tenant).collect();
         assert_eq!(listed, vec![s.acme]);
-        Budget {
-            statements: 2,
-            round_trips: 2,
-        }
-        .check("a poll with a due tenant", sent)?;
+        assert_eq!(page.tenants[0].admit, zn_jobs::Admit::All);
+        one.check("a poll with a due tenant", sent)?;
+        // Suspended in the view a refresh swapped in: framework work only, still one statement.
+        s.state
+            .replace_suspended(zn_server::suspended::Suspended::new([s.acme]));
+        let (page, sent) = measure(due.due(Resume::default(), DUE_PAGE)).await;
+        let page = page?;
+        assert_eq!(page.tenants.len(), 1);
+        assert_eq!(page.tenants[0].admit, zn_jobs::Admit::FrameworkOnly);
+        one.check("a poll with a suspended due tenant", sent)?;
         Ok(())
     })?
 }
@@ -430,6 +437,59 @@ fn reloading_a_callers_user_keeps_its_statement_budget() -> Result {
             ..caller
         };
         RELOAD.check("a caller-carrying job's reload", reload)?;
+        Ok(())
+    })?
+}
+
+/// A stale suspended view fails closed for jobs: while the refreshes have failed for longer than
+/// their intervals, every tenant gets framework work only (a tenant suspended since could not be
+/// seen), and the first refresh that reads again gives module work back.
+#[test]
+fn a_stale_suspended_view_runs_framework_work_only_for_every_tenant() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        worker.pass(s.acme).await?;
+        add(&s, &NewJob::new(SWEEP_KIND, json!({}), RunAs::Framework)).await?;
+        let due =
+            zn_server::jobs::due_listing(s.state.clone(), worker.db().clone(), worker.due_scan());
+        let admits = |page: zn_jobs::DuePage| -> Vec<(TenantId, zn_jobs::Admit)> {
+            page.tenants.iter().map(|t| (t.tenant, t.admit)).collect()
+        };
+        assert_eq!(
+            admits(due.due(Resume::default(), DUE_PAGE).await?),
+            [(s.acme, zn_jobs::Admit::All)]
+        );
+        // The control role can no longer read the tenants: the refreshes fail.
+        let control = common::control_role()?;
+        let control = control.ident().as_str();
+        s.owner(&format!("REVOKE SELECT ON zn_tenant FROM \"{control}\""))
+            .await?;
+        let deadline = Duration::from_secs(10);
+        assert!(
+            zn_server::suspended::refresh(&s.state, deadline)
+                .await
+                .is_err()
+        );
+        s.state
+            .suspended_watch()
+            .set_interval(Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(
+            3 * u64::from(zn_server::holds::STALE_INTERVALS),
+        ))
+        .await;
+        assert!(s.state.suspended_watch().stale());
+        assert_eq!(
+            admits(due.due(Resume::default(), DUE_PAGE).await?),
+            [(s.acme, zn_jobs::Admit::FrameworkOnly)],
+            "nobody gets module work on a stale view"
+        );
+        s.owner(&format!("GRANT SELECT ON zn_tenant TO \"{control}\""))
+            .await?;
+        zn_server::suspended::refresh(&s.state, deadline).await?;
+        assert_eq!(
+            admits(due.due(Resume::default(), DUE_PAGE).await?),
+            [(s.acme, zn_jobs::Admit::All)]
+        );
         Ok(())
     })?
 }

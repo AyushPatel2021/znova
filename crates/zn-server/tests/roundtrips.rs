@@ -188,7 +188,9 @@ fn health_cases() -> Vec<Case> {
     };
     vec![
         get("the process is alive", LIVE, budget(0, 0), "/health/live"),
-        // One ping of the request pool and one of the control connection.
+        // One ping of the request pool and one of the control connection, by the first probe of a
+        // `ZN_READY_CACHE_MS` interval; the others read its verdict and send nothing
+        // ([`a_burst_of_probes_sends_one_ping_pair_per_interval`]).
         get("the database answers", READY, budget(2, 2), "/health/ready"),
     ]
 }
@@ -1158,6 +1160,63 @@ fn concurrent_first_requests_of_a_session_share_one_refresh() -> Result {
         if (refreshes, others) != (1, 7) {
             return Err(format!("{refreshes} refreshes, {others} shared or cached").into());
         }
+        Ok(())
+    })?
+}
+
+/// Readiness (rules 17 and 18, docs/decisions.md 8 "Readiness is cheap"): a burst of concurrent probes sends
+/// one ping pair, later probes within `ZN_READY_CACHE_MS` send nothing, and the first probe after the
+/// interval sends the next pair; counted with the meter, never timed. The bodies are generic: no
+/// tenant count, no command, no reason.
+#[test]
+fn a_burst_of_probes_sends_one_ping_pair_per_interval() -> Result {
+    use std::time::Duration;
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        s.state.ready().set_every(Duration::from_secs(3600));
+        let probe = || s.call(Method::GET, ACME, "/health/ready", None, None);
+        let (burst, sent) = measure(Box::pin(async {
+            let b = tokio::join!(
+                probe(),
+                probe(),
+                probe(),
+                probe(),
+                probe(),
+                probe(),
+                probe(),
+                probe()
+            );
+            [b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7]
+        }))
+        .await;
+        budget(2, 2).check("eight probes at once", sent)?;
+        for answer in burst {
+            assert_eq!(answer?, (StatusCode::OK, json!({"status": "ready"})));
+        }
+        let (again, sent) = measure(probe()).await;
+        assert_eq!(again?.0, StatusCode::OK);
+        budget(0, 0).check("a probe within the interval", sent)?;
+        // At the shortest interval: the first probe after it sends the next pair.
+        s.state.ready().set_every(Duration::from_millis(100));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let (after, sent) = measure(probe()).await;
+        assert_eq!(after?.0, StatusCode::OK);
+        budget(2, 2).check("the first probe after the interval", sent)?;
+        let counted = s.state.ready_stats();
+        assert_eq!((counted.probes, counted.pings), (10, 2));
+        // Not ready: the code and two words, nothing about why.
+        s.state.mark_unsafe();
+        let (down, sent) = measure(probe()).await;
+        budget(0, 0).check("a probe of an unsafe pool", sent)?;
+        let (status, mut body) = down?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        // The request id every error answer carries (observe), and nothing else.
+        assert!(
+            body["request"].as_str().is_some_and(|r| r.len() == 32),
+            "{body}"
+        );
+        body.as_object_mut().map(|o| o.remove("request"));
+        assert_eq!(body, json!({"code": "ZN-H420", "message": "not ready"}));
         Ok(())
     })?
 }

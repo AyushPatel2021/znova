@@ -279,7 +279,7 @@ impl Watch {
     }
 
     /// Counts a successful refresh; returns the failures in a row it ends.
-    fn succeeded(&self) -> u32 {
+    pub(crate) fn succeeded(&self) -> u32 {
         let ms = u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.read_at.store(ms, Ordering::Relaxed);
         self.refreshes.fetch_add(1, Ordering::Relaxed);
@@ -287,7 +287,7 @@ impl Watch {
     }
 
     /// Counts a failed refresh; returns the failures in a row now.
-    fn failed(&self) -> u32 {
+    pub(crate) fn failed(&self) -> u32 {
         self.failures.fetch_add(1, Ordering::Relaxed);
         self.failing
             .fetch_add(1, Ordering::Relaxed)

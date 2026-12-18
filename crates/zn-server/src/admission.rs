@@ -2,12 +2,17 @@
 //! layer here; the job worker, the CLI and every later channel through [`tenant_admission`]), so a
 //! tenant refused on one channel is refused on all of them (CLAUDE.md rule 9).
 //!
-//! Today a tenant is refused while it is held (`docs/decisions.md` 5 "Shipped data", "Recompute
+//! A tenant is refused while it is suspended (its status in the control table is not active;
+//! [`crate::suspended`] keeps the view, read at start and refreshed every `ZN_SUSPENDED_REFRESH_MS`,
+//! docs/decisions.md 7.1 "Suspended tenants listed while serving"), and while it is held
+//! (`docs/decisions.md` 5 "Shipped data", "Recompute
 //! pages"): the last install run could not move its data to the target (its shipped data did not
 //! load, or a row alone ran a compute past the logic deadline; `zn_install::hold`), so it stays where
 //! it was and nothing may act on it until an operator fixes the cause and an install run moves it to
-//! the target. Every other
-//! tenant is admitted. The holds are read at startup ([`crate::startup::install`],
+//! the target. Every other tenant is admitted. Both checks read memory only: no statement per
+//! request (CLAUDE.md rule 17). An HTTP caller asking for a suspended tenant gets `404 ZN-H404`, the
+//! answer of a host nobody serves (rule 19: suspension is never told apart from absence before
+//! sign-in); the job worker runs framework work only for a refused tenant. The holds are read at startup ([`crate::startup::install`],
 //! [`crate::startup::attach`]) and are a required part of [`AppState`]; they sit in a swappable cell
 //! ([`AppState::replace_holds`]) that [`crate::holds::watch`] refreshes while serving
 //! (`ZN_HOLDS_REFRESH_MS`), so a hold made or removed by an install run in another process reaches
@@ -91,6 +96,8 @@ pub enum Refused {
     /// `ZN-H426`: the tenant is held; `hold` carries the install error's code and text when they were
     /// read (an install run in this process, the operator's commands), else none ([`crate::holds`]).
     Held(Hold),
+    /// `ZN-H510`: the tenant is suspended ([`crate::suspended`]); an HTTP caller sees `404 ZN-H404`.
+    Suspended(TenantId),
 }
 
 impl Refused {
@@ -99,12 +106,14 @@ impl Refused {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Held(_) => code::TENANT_HELD,
+            Self::Suspended(_) => code::TENANT_SUSPENDED,
         }
     }
 
-    /// The answer for an HTTP channel: `503` with the code, never the install error's code or text
-    /// (the answer comes before sign-in; the operator reads them with `zn tenant token` or in the
-    /// install run's log).
+    /// The answer for an HTTP channel: for a held tenant `503` with the code, never the install
+    /// error's code or text (the answer comes before sign-in; the operator reads them with `zn tenant
+    /// token` or in the install run's log); for a suspended tenant exactly the answer of a host nobody
+    /// serves (`404 ZN-H404`), never its own code.
     #[must_use]
     pub fn api_error(&self) -> ApiError {
         match self {
@@ -114,15 +123,21 @@ impl Refused {
                 "this site is held: the last upgrade could not move its data; an operator must \
                  fix it and run the install again",
             ),
+            Self::Suspended(_) => crate::tenant::unknown_host_error(),
         }
     }
 }
 
-/// Whether `tenant` may be served now, on any channel.
+/// Whether `tenant` may be served now, on any channel: two lookups in memory, no statement.
 ///
 /// # Errors
-/// [`Refused::Held`] (`ZN-H426`) while the tenant is held.
+/// [`Refused::Suspended`] (`ZN-H510`) while the tenant is suspended, checked first so a suspended
+/// tenant that is also held still answers like a missing one; [`Refused::Held`] (`ZN-H426`) while it
+/// is held.
 pub fn tenant_admission(state: &AppState, tenant: TenantId) -> Result<(), Refused> {
+    if state.suspended().contains(tenant) {
+        return Err(Refused::Suspended(tenant));
+    }
     match state.holds().get(tenant) {
         Some(h) => Err(Refused::Held(h.clone())),
         None => Ok(()),
@@ -164,6 +179,12 @@ impl std::fmt::Display for Refused {
                 h.tenant.0,
                 h.code,
                 h.message
+            ),
+            Self::Suspended(t) => write!(
+                f,
+                "{}: tenant {} is suspended; make it active again to serve it",
+                self.code(),
+                t.0
             ),
         }
     }
@@ -221,5 +242,22 @@ mod tests {
             "{listed}"
         );
         assert!(!listed.contains("(: "), "{listed}");
+    }
+
+    #[test]
+    fn a_suspended_tenant_answers_exactly_like_an_unknown_host() {
+        let refused = Refused::Suspended(TenantId(7));
+        assert_eq!(refused.code(), "ZN-H510");
+        let e = refused.api_error();
+        let unknown = crate::tenant::unknown_host_error();
+        assert_eq!(
+            (e.status, e.code, e.body()),
+            (unknown.status, unknown.code, unknown.body()),
+            "nothing tells suspension from absence"
+        );
+        assert_eq!(
+            refused.to_string(),
+            "ZN-H510: tenant 7 is suspended; make it active again to serve it"
+        );
     }
 }

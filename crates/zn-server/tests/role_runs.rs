@@ -302,6 +302,9 @@ fn a_suspended_tenant_runs_its_sweep_but_no_module_schedule() -> Result {
             s.acme.0
         ))
         .await?;
+        // The worker reads suspension through the admission view, which one refresh brings in.
+        let change = zn_server::suspended::refresh(&s.state, Duration::from_secs(10)).await?;
+        assert_eq!(change.suspended, [s.acme]);
         let (stop, stopping) = tokio::sync::watch::channel(false);
         let running = zn_server::jobs::spawn(worker, s.state.clone(), stopping);
         let mut swept = String::new();

@@ -122,6 +122,8 @@ pub enum Source {
     Forwarded,
     /// A trusted peer's header held an entry that is not an address; the last trusted hop decided.
     Malformed,
+    /// The walk read [`MAX_HOPS`] trusted hops and stopped; the last of them decided.
+    TooLong,
 }
 
 impl TrustedProxies {
@@ -184,7 +186,7 @@ impl TrustedProxies {
                 last = ip;
                 hops += 1;
                 if hops == MAX_HOPS {
-                    return (last, Source::Malformed);
+                    return (last, Source::TooLong);
                 }
             }
         }
@@ -229,6 +231,7 @@ fn is_port(text: &str) -> bool {
 pub struct ProxyCounts {
     forwarded: AtomicU64,
     malformed: AtomicU64,
+    too_long: AtomicU64,
 }
 
 /// A snapshot of [`ProxyCounts`].
@@ -238,6 +241,8 @@ pub struct ProxyStats {
     pub forwarded: u64,
     /// Requests whose trusted proxy sent an entry that is not an address.
     pub malformed: u64,
+    /// Requests whose walk stopped after [`MAX_HOPS`] trusted hops.
+    pub too_long: u64,
 }
 
 impl ProxyCounts {
@@ -251,6 +256,9 @@ impl ProxyCounts {
             Source::Malformed => {
                 self.malformed.fetch_add(1, Ordering::Relaxed);
             }
+            Source::TooLong => {
+                self.too_long.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -260,6 +268,7 @@ impl ProxyCounts {
         ProxyStats {
             forwarded: self.forwarded.load(Ordering::Relaxed),
             malformed: self.malformed.load(Ordering::Relaxed),
+            too_long: self.too_long.load(Ordering::Relaxed),
         }
     }
 }

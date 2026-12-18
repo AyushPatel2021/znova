@@ -57,7 +57,14 @@ znova/
                                   module logic on its write path (`zn-logic`), nested `children`
                                   creates, the action endpoint and the password route, the principal
                                   reader and users' time zones, hardening, health, the admission
-                                  layer (`admission.rs`: the one tenant admission check of every channel, `503 ZN-H426` for a held tenant);
+                                  layer (`admission.rs`: the one tenant admission check of every channel, `503 ZN-H426` for a held tenant,
+                                  `404 ZN-H404` like an unknown host for a suspended one);
+                                  `suspended.rs`: the suspended tenants read at start and again
+                                  every `ZN_SUSPENDED_REFRESH_MS` on the control connection, one
+                                  statement through `zn_tenant__suspended__ix` (decisions 7.1
+                                  "Suspended tenants listed while serving", `ZN-H512`);
+                                  `tests/suspended.rs`; `health.rs`: readiness, one ping pair per
+                                  `ZN_READY_CACHE_MS` shared by every probe, generic bodies;
                                   `holds.rs`: the held tenants read at start and again every
                                   `ZN_HOLDS_REFRESH_MS` while serving, one statement through
                                   `zn_held_tenants` (decisions 7.1), a failed read keeping the

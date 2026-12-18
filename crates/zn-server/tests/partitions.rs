@@ -109,10 +109,10 @@ fn under_a_month_of_headroom_readiness_is_degraded_and_one_statement_reads_it() 
             .call(Method::GET, ACME, "/health/ready", None, None)
             .await?;
         assert_eq!(status, StatusCode::OK, "degraded is still in rotation");
-        assert_eq!(body["status"], "degraded");
         assert_eq!(
-            body["reason"],
-            "partition headroom under one month: run zn maintain"
+            body,
+            serde_json::json!({"status": "degraded"}),
+            "the reason and the command go to the log only"
         );
 
         // Next month made: ready at the next read, with a month or more of headroom.
