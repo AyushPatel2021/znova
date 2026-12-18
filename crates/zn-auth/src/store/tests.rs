@@ -216,3 +216,36 @@ async fn compare_and_swap_gives_up_after_its_tries() -> crate::test_db::Result {
     );
     Ok(())
 }
+
+#[test]
+fn debug_output_never_holds_a_password_hash() {
+    let canary = "canary-hash-text";
+    let credential = Credential {
+        id: 1,
+        user: 2,
+        login: "ada".to_owned(),
+        password_hash: canary.to_owned(),
+        auth_epoch: 3,
+        failed_count: 0,
+        failed_since: None,
+        locked_until: None,
+    };
+    let session = NewSession {
+        token_sha256: "digest",
+        network: None,
+        prefix: "10.0.0",
+        now: 1,
+        expires_at: 2,
+        rehash: Some(canary.to_owned()),
+    };
+    for text in [
+        format!("{credential:?}"),
+        format!("{credential:#?}"),
+        format!("{session:?}"),
+        format!("{session:#?}"),
+    ] {
+        assert!(!text.contains(canary), "{text}");
+    }
+    assert!(format!("{credential:?}").contains("ada"));
+    assert!(format!("{session:?}").contains("digest"));
+}

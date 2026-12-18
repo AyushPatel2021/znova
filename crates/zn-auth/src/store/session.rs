@@ -28,7 +28,7 @@ fn sessions(n: &Names) -> TableRef {
 }
 
 /// The fields of a new session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct NewSession<'a> {
     pub token_sha256: &'a str,
     /// The client prefix of the sign-in, and its failure row if any (deleted on success).
@@ -38,6 +38,19 @@ pub(crate) struct NewSession<'a> {
     pub expires_at: Micros,
     /// A fresh hash to store because the old one used weaker parameters.
     pub rehash: Option<String>,
+}
+
+/// Never prints `rehash`, a password hash (rules 11 and 19).
+impl std::fmt::Debug for NewSession<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewSession")
+            .field("token_sha256", &self.token_sha256)
+            .field("network", &self.network)
+            .field("prefix", &self.prefix)
+            .field("now", &self.now)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 /// After a successful sign-in, in one transaction: clears the backstop (and stores `rehash`) when

@@ -34,7 +34,7 @@ const UNIQUE_VIOLATION: &str = "23505";
 const FOREIGN_KEY_VIOLATION: &str = "23503";
 
 /// A credential as stored.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Credential {
     pub id: i64,
     pub user: i64,
@@ -45,6 +45,21 @@ pub(crate) struct Credential {
     pub failed_count: i64,
     pub failed_since: Option<Micros>,
     pub locked_until: Option<Micros>,
+}
+
+/// Never prints the password hash (rules 11 and 19).
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("id", &self.id)
+            .field("user", &self.user)
+            .field("login", &self.login)
+            .field("auth_epoch", &self.auth_epoch)
+            .field("failed_count", &self.failed_count)
+            .field("failed_since", &self.failed_since)
+            .field("locked_until", &self.locked_until)
+            .finish_non_exhaustive()
+    }
 }
 
 fn col(alias: &Ident, column: &Ident) -> Col {
