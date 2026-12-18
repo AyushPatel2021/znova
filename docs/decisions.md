@@ -4061,7 +4061,7 @@ only wake a worker sooner.
         its record. Append-only for the application role: the migration revokes `UPDATE` and
         `DELETE` from it (`DdlOp::AppendOnly`, new in zn-sql; tested: both answer `42501`), so the
         request path cannot rewrite or remove the record. One row per release, an operator action,
-        so it needs no partitions or retention until the general audit log absorbs it. The executor
+        so it needs no partitions or retention until the general audit log absorbs it (section 7.7). The executor
         also logs a warning with the same fields.
       - **Refusals**: a tenant not held, or whose hold is already released, `ZN-M132` (the second
         names who released it and when); a reason or operator empty or over
@@ -4465,7 +4465,7 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   gets `200` for a stale known host with one control statement. A refresh that fails answers the
   database error (`ApiError::db`, not cached) and the host stays stale, never served from the stale
   entry: the TTL is the documented bound on how long a removed host or a suspended tenant keeps
-  resolving, and serving stale on error would stretch it without a bound or need one more setting;
+  resolving while the host change log cannot be read ("Host changes" below), and serving stale on error would stretch it without a bound or need one more setting;
   the control connection shares the database server with the request pool, so a control outage that
   serving stale would bridge stops the requests anyway. The next refresh of that host takes no token
   either. A refresh that finds no tenant moves the host to the unknown ones, after which it needs a
@@ -4501,6 +4501,103 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   before, `zn_tenants_unknown`, `zn_tenants_host_lookups_total` by result,
   `zn_tenants_host_refreshes_total`, `zn_tenants_host_evictions_total` by kind,
   `zn_tenants_host_networks`).
+- **Host changes (lead, 2026-12-18; P1 of the measured review of 2026-12-18; CLAUDE.md rules 8, 17,
+  18, 19).** The TTL above was the only bound on how long a suspended tenant or a removed host kept
+  resolving: suspends and host edits happen in another process (the operator's SQL, `zn tenant`, an
+  older binary) and `TenantCache::expire` had no caller. Now the control tables record their own
+  changes and every serving process reads them on a short interval.
+  - *The log* (`zn_sql::control::changes`, migration `server-0003-tenant-changes`, before the control
+    role's reads, which stay last): a control table `zn_tenant_change (txid int8, host text,
+    at timestamptz)`, primary key `(txid, host)`, an index on `at`, and an index on
+    `zn_tenant_host (tenant_id)` (built concurrently; the trigger reads a tenant's hosts on a status
+    change and a deleted tenant's cascade finds them by it; the foreign key had none), granted to the control role like
+    the other control tables and to nobody else (the start's isolation check counts it). Written by
+    row triggers through one trigger function `zn_tenant_changed()` (plpgsql, invoker, the fixed
+    search path, the tables named through `TG_TABLE_SCHEMA`, `EXECUTE` granted to nobody: Postgres
+    checks no privilege when a trigger fires it): on `zn_tenant` a status change records every host of
+    the tenant (a rename records nothing), on `zn_tenant_host` an added, removed or changed row records
+    its host before and after; a deleted tenant's hosts go by the cascade and record themselves. The
+    writer's transaction id is `pg_current_xact_id()` as `int8`. Triggers, not the writers: the
+    operator edits the control tables by hand today (no suspend command exists), an older binary
+    writes hosts, and a cascade writes none of its own; a trigger sees all of them. `TRUNCATE` fires no
+    row trigger and is not covered (the TTL still bounds it); nor are writes made with
+    `session_replication_role = replica` (triggers do not fire) or loaded by `pg_restore` (the data
+    is loaded with triggers off), which the TTL bounds the same way. The triggers only insert.
+    *Retention* runs in the reader's statement instead (review of #66: a trigger that deleted old rows
+    made two overlapping writers wait for each other's deleted rows, and could deadlock them): the
+    first page of every read deletes, in the same statement (a data-modifying `WITH`, so no extra
+    round trip), at most `PRUNE_PAGE` (1,000) rows recorded more than `CHANGES_KEPT_SECONDS` ago
+    (7,200: twice the longest TTL, `ZN_TENANT_CACHE_SECONDS` at most 3,600, a unit test ties the two,
+    so a process that could not read the log for longer has refreshed every host it cached before
+    the change through its TTL anyway), oldest first through the index on `at`, by `ctid`, `FOR UPDATE
+    SKIP LOCKED`: a row another session holds is passed, never waited for, and no writer ever waits on
+    retention (tested: two overlapping writers that refuse any lock wait, with old rows present, and
+    a read while both are open). 1,000 a refresh of every process (every 2 s) is 30,000 a minute per
+    process, far beyond what operators write; a later page deletes nothing. Not a setting: it bounds
+    the work of one statement, never an answer. `at` is the writer's transaction start (`now()`), so a
+    writer's session open longer than the retention can have its rows deleted before a refresh reads
+    them; the TTL bounds that case too. New DDL for it:
+    `Returns::Trigger` (no arguments, plpgsql, volatile, invoker, nobody executes it; `ZN-S391`
+    otherwise) and `DdlOp::Trigger` (`CREATE OR REPLACE TRIGGER ... AFTER ... FOR EACH ROW`, built only
+    by `Trigger::after_row` over a trigger function and at least one event; `SHARE ROW EXCLUSIVE` on
+    its table for the moment it is created; idempotent, so the migrator runs it again on a retry).
+    Risk R0: a new table, a new function and two triggers on small control tables, expand only; a
+    binary of the release before runs beside it (its schema check reads the ledger as newer, its start
+    checks pass, and its host writes are recorded by the triggers; tested).
+  - *Exact under any commit order:* a sequence or a time stamp would skip a transaction that took its
+    number first and committed after a later one was read. A read is instead after a mark, the
+    `pg_snapshot` of the previous read: one statement returns its own snapshot and the rows whose
+    transaction is not visible in the previous one (`pg_visible_in_snapshot`), keyset by `(txid,
+    host)` from the previous snapshot's `xmin` (the primary key's range). A transaction still running
+    at one read is in that snapshot's in-progress list and read by the first read after it commits,
+    never twice; a long transaction elsewhere never holds the reads back (only its own rows wait for
+    its commit). Its cost: the keyset starts at the previous snapshot's `xmin`, which a long
+    transaction anywhere in the cluster holds back, so while one runs every refresh walks the primary
+    key from its `xmin` and skips the rows the mark already saw: O(changes since that transaction
+    began), at most the rows kept (the retention bounds it, operator actions, a few thousand at most),
+    never O(tenants). Later pages of one read pass the first page's snapshot as an upper bound, so they
+    read exactly what it saw. 1,000 hosts a page (`tenant::changes::PAGE`; at most 10,000 a call,
+    `ZN-S390`): one statement while fewer changed in an interval, a full page asks again. Where a read
+    stands (the first page's mark and the last change read) is kept after every page, so a read with
+    more pages than fit in one deadline, or one that failed part way, goes on from its last page at
+    the next refresh instead of starting again at page 1 (review of #66); the mark moves only when a
+    read ends, and a change committed meanwhile is read by the read after it (tested).
+  - *The refresh* (`zn_server::tenant::changes`): the first mark is read at start before the cache is
+    warmed (so a change committed while it warms is read by the first refresh), then every
+    `ZN_TENANT_REFRESH_MS` (2,000 ms, 100 to 600,000, `ZN-H506`, jittered by a fifth either way) the
+    changes are read on the control connection within a deadline of the interval, and only the hosts
+    named are expired (`TenantCache::expire_hosts`): a known host is marked stale (its next request
+    refreshes it without spending the network's allowance), an unknown one is forgotten (a tenant made
+    active again or a host just added is looked up at once). Nothing changed: one indexed statement,
+    nothing expired, never O(tenants) and nothing per request. With a zero TTL nothing is cached, so
+    nothing is read and no loop runs. Separate from the holds' refresh: another connection (the
+    control role's, not the request pool's), another failure rule (no readiness change) and another
+    natural interval, so a loop of its own with its own setting. The answer to a suspended tenant is
+    the one it always got, `404 ZN-H404` (an inactive host reads as unknown).
+  - *A lookup in flight across an expiry:* the lookup may have read the control tables before the
+    change committed. The cache keeps an epoch raised before every batch of expirations; a lookup
+    reads it before it is sent and its answer is stored under the shard lock checking it: when it
+    moved, a tenant is stored stale and an unknown host not at all, so no answer older than a change
+    the log named is kept fresh (the request itself is served the answer, as any request concurrent
+    with the change may be).
+  - *Failure:* a failed or late read (`ZN-H507`, logged) keeps the cache and the mark, so the next
+    refresh reads the same changes again; the TTL stays the bound while the log cannot be read. A
+    failed start read leaves no mark: the first refresh that works reads one and marks every cached
+    host stale once (O(hosts cached), once), since nothing cached before can be checked against it.
+    No readiness change: a stale cache serves for at most the TTL, which the operator chose.
+  - Budget (rule 17): one statement per refresh while at most a page changed, retention included;
+    one more per further page; nothing sent with the cache off. Counters (`HostStats`):
+    `zn_tenants_host_change_reads_total{result}`, `zn_tenants_host_change_failing`,
+    `zn_tenants_host_changed_total`, `zn_tenants_host_changes_pruned_total`. Tests:
+    `crates/zn-server/tests/tenant_changes.rs` (a suspend refused and a resume served after one
+    refresh, a removed and a moved host, a failing refresh serving from the cache, one statement per
+    refresh also with nothing changed and two from a full page, a read going on across refreshes, the
+    refresh with no mark expiring every cached host in one statement, the background loop, the
+    upgrade from the real lists with the control role's host insert and status update recorded, the
+    cache off), `crates/zn-sql/tests/host_changes.rs` (every trigger case, a transaction committing
+    after a later one read once, pages bounded by the first snapshot, the retention bounded per read
+    and passing locked rows, overlapping writers neither waiting nor deadlocking, the key walk, the
+    isolation check).
 - **Tenant-scoped framework tables** (`zn_credential`, `zn_session`, later `zn_audit` and others) follow
   the module rules: `tenant_id` leads every key, composite foreign keys, FORCE RLS, app-role grants.
 - **The caller** is a `zn_auth::Principal { tenant, user, roles, company, companies, tz }`, `tz` a
@@ -5502,6 +5599,169 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
   `Wrapper` trait is synchronous: the key file needs no I/O per call, and a KMS (a network call) brings
   its async form with its bounded cache.
 
+### 7.7 Audit log and time partitions: design (2026-12-18, lead under autopilot; built in its own pull requests)
+
+Rule 19 asks every admin action to leave an audit record. Today only the hold release has one
+(`zn_tenant_hold_release`, section 2.3 "Held tenants"), `zn tenant token --reset-password` writes stderr only,
+and section 7.6 and status Next item 21 wait on a general table. Section 3 "Time-partitioned framework tables"
+(owner, Q2) and section 8 "Partition maintenance" already fixed that the audit log is range-partitioned by time
+from its first migration, that partitions are made ahead and that retention drops them; section 7 fixed that it
+is hash-chained. Nothing partitioned is built yet, so the partitions come first. This section fixes how
+(reviewed as rev67).
+
+**Slice 1: time partitions** (zn-sql, zn-schema, zn-install, zn-cli, zn-server).
+- *DDL.* The planner gains a range-partitioned framework table (`PARTITION BY RANGE (at)`, the partition key
+  in every unique key; no foreign key to or from a partitioned table) and its monthly partitions
+  (`<table>_pYYYYMM`, bounds on the first day of a month in UTC). Indexes follow section 3 "Indexes on
+  partitioned tables" (`ON ONLY` the parent, `CONCURRENTLY` per partition, `ATTACH`). No DEFAULT partition
+  (section 8).
+- *Making a partition without blocking writers.* `CREATE TABLE ... PARTITION OF` takes an `ACCESS EXCLUSIVE`
+  lock on the parent, so a partition is made as a plain table `LIKE` the parent with a `CHECK` matching its
+  bounds, its rights revoked and FORCE RLS with the policy set, then `ATTACH PARTITION` (a `SHARE UPDATE
+  EXCLUSIVE` lock on the parent; the `CHECK` spares the scan), all in one transaction, so no role can write
+  into the plain table before it becomes a partition; then the `CHECK` is dropped.
+- *Rights and row-level security per partition.* Postgres checks rights and policies on the parent for a
+  query through the parent, and on the partition for a query that names it. So every partition revokes all
+  rights from the application role (rows are reached only through the parent, whatever default privileges
+  say) and carries FORCE RLS with the tenant policy as a backstop. The isolation check covers every
+  partition; a test proves a direct `UPDATE`, `DELETE` or `SELECT` on a partition answers `42501`.
+- *Detaching.* `DETACH PARTITION ... CONCURRENTLY` cannot run in a transaction block and leaves the partition
+  "detach pending" if a lock wait or a crash stops it; only one may be pending per parent. So detaches run as
+  single autocommit statements under the session-level migration lock, and every run first finishes any
+  pending detach with `DETACH PARTITION ... FINALIZE` (tested by stopping one half way). A detached
+  partition is then dropped.
+- *Ahead and behind.* Every install run and `zn maintain` make the partitions for the current month and the
+  next `ZN_PARTITIONS_AHEAD` (3, 1 to 24) months of every partitioned table, idempotently. Retention per table
+  is a named setting (the audit log's below); `zn maintain` detaches and drops partitions wholly past it,
+  oldest first, one at a time.
+- *`zn maintain`.* A one-shot command on the owner connection (rule 19: the planner, the install executor and
+  `zn maintain` are the only owner paths), scheduled by the operator (section 8). It waits for the migration
+  lock like a migration (`ZN_MIGRATION_LOCK_WAIT_MS`), writes its report (what it made, detached and dropped)
+  to stderr and the audit anchors below to stdout as JSON lines, and exits non-zero on any failure.
+- *Headroom.* The server reads the newest partition bound of each partitioned table every
+  `ZN_PARTITION_CHECK_MS` (60,000, 1,000 to 3,600,000, jittered): one catalog statement on a reader of the
+  tenant database (the catalogs live there, not in the control database; no tenant data). Under one month of
+  headroom readiness reports degraded and `zn_partition_headroom_seconds{table}` (a fixed label set) alerts.
+- *Codes.* `ZN-M150`-`ZN-M159` (partition DDL and refusals), `ZN-C721`-`ZN-C729` (`zn maintain`, `zn audit`).
+
+**Slice 2: the audit log** (zn-sql, zn-auth, zn-install, zn-server, zn-cli).
+- *Tables.* `zn_audit (tenant_id, at, seq, kind, actor, via, subject, body, prev_hash, hash)`, primary key
+  `(tenant_id, at, seq)`, partitioned monthly on `at`; `body` is `bytea`, never `jsonb` (which reorders and
+  normalizes, so the stored bytes would differ from the hashed ones). `zn_audit_head (tenant_id, seq, hash,
+  last_at)`, one row per tenant, with a low fillfactor (section 3 "Storage parameters"); it is made in the
+  tenant's create transaction, and the first migration makes it for every existing tenant.
+- *One way in.* The application role has `SELECT` on both tables (the head for verification, the log through
+  the one access path, below) and no other right on them. Records are appended only by
+  `zn_audit_append(body)`, a `SECURITY DEFINER` function owned by a role that is `NOLOGIN`, not a superuser,
+  without `BYPASSRLS` and not the tables' owner (`ZN_AUDIT_ROLE`, `zn_audit` by default; the start is refused,
+  with a code, unless it is fit, like `ZN_ACROSS_ROLE`), with a pinned `search_path` and `EXECUTE` the
+  application role's only grant on it; signature changes and older definers follow section 7.1's definer
+  rules. It takes only the body and derives `kind`, `actor`, `via` and `subject` from it (a body that does not
+  parse or lacks a field is refused with a code), so the columns can never disagree with what is hashed. It reads the tenant from `zn.tenant_id`, so FORCE RLS still scopes it to the calling tenant (it
+  is not one of the cross-tenant functions of section 7.1 and returns nothing but the new `seq`). It locks
+  the tenant's head row, raises if the head is missing (so no action commits without its record), sets `seq`
+  and `at` and computes the hash itself, so the application role cannot choose `at`, `seq` or a hash.
+- *Hash.* `hash = sha256('zn-audit/1' || int8send(tenant_id) || int8send(seq) || int8send(at in microseconds
+  since the Unix epoch) || int4send(octet_length(body)) || body || prev_hash)`, every piece `bytea` of fixed
+  or stated length, so no two inputs collide and no session setting (time zone, date style) changes it.
+  The first record's `prev_hash` is 32 zero bytes. `sha256` is built into Postgres (no dependency).
+  The hash is one immutable SQL function, `zn_audit_hash(...)`, used by the append, the backfill and
+  verification alike, so it has one definition.
+  `at = greatest(clock_timestamp(), last_at)`, so it never goes back; a forward jump past the partitions
+  made ahead fails the insert with a code (no DEFAULT partition), and one within them is reported by
+  verification as a record from the future.
+- *Body.* The exact canonical JSON bytes of every field of the record: `kind`, `actor`, `via`, `subject` and
+  the kind's detail. `kind` is a framework name (`password.set`, `password.reset`, `session.revoke`,
+  `user.create`, `user.roles`, `user.disable`, `secret.set`, `secret.origins`, `secret.uses`, `secret.delete`,
+  `secret.rotate`, `key.rewrap`, `tenant.hold_release`, `module.install`; a new kind is added in code with its
+  test). A body never holds a secret, a token or a password, even hashed (rules 11, 19; a canary test per
+  kind).
+- *Personal data.* A body holds ids and framework names only: `actor` a user id, `subject` a model and id or
+  a framework name, never an email, a login or a person's name. The one exception is `via` `cli:<operator>`,
+  the operator's login name on the machine, as the hold release already keeps it. The chain is never edited:
+  an erasure request removes or anonymizes the person's record elsewhere, which leaves the ids here
+  pseudonymous. The basis for keeping the log is the operator's legitimate interest in security records; the
+  default retention below is a common bookkeeping period, and operators set their own.
+- *Round trips and ordering* (rule 17). The action sends `zn_audit_append` as its own statement, pipelined
+  last in the action's own wave: one statement more, no round trip more, and the head lock is always the last
+  lock the transaction takes (never mixed into one statement's data-modifying CTEs, whose order Postgres
+  does not fix, so two admin actions of one tenant cannot deadlock on it). An admin transaction touches one
+  tenant only. Each audited action's budget test states its new count with that reason. No action without
+  its record and no record without its action.
+- *Verification* (`zn audit verify [--tenant <host>]`, on the application role under row-level security, a
+  tenant at a time, in one `REPEATABLE READ` snapshot that reads the head first and walks up to its `seq`, so
+  concurrent writers cause no false break). Set-based and paged by `(at, seq)`, `ZN_AUDIT_VERIFY_PAGE`
+  (10,000, 100 to 100,000) rows a statement: each row's hash recomputes from its own fields; each column
+  equals its field in the body (so an edited `kind`, `actor`, `via` or `subject` column breaks it); each
+  `prev_hash` equals the previous row's `hash` (`lag()` within the page, the boundary carried over); `seq`
+  rises by exactly one; the last row matches the head. After retention the walk starts from the first kept
+  row's stored `prev_hash`. A break is reported with its `seq`, `at` and a code, never the body. No hashing
+  in Rust.
+- *Anchors.* The chain catches an edited, removed or reordered row, not a database owner who rewrites a whole
+  tail. So `zn maintain` writes every tenant's head `(tenant id, seq, hash)` to stdout, one JSON line each, for
+  the operator to ship off the database host (the operations guide says so); `zn audit verify --anchor
+  <line>` checks the chain still passes through it. The tenants are paged through the reviewed cross-tenant
+  listing (section 7.1, tenant ids only) and each head is read under that tenant's row-level security, the
+  reads pipelined: O(tenants) only in `zn maintain`, never per request. Anchors are metadata (a tenant id and
+  how many records it has), no row data. An anchor older than retention is retired. A rewritten tail is
+  caught at the next anchor check; between anchors it is not, and this section says so.
+- *Restore.* A point-in-time restore rewinds the chains behind anchors already shipped. The restore runbook
+  bumps `restore_epoch` (section 3 "Change log and history"), anchors carry the epoch, and `zn maintain`
+  re-anchors after a restore; the restore drill (routine RO7) verifies every chain after the restore.
+- *Retention and deletes.* `ZN_AUDIT_KEEP_MONTHS` (84 by default, 1 to 1,200): partitions wholly older are
+  dropped by `zn maintain`. A tenant's rows go with the tenant on the owner path that deletes it (the install
+  executor), never through the application role.
+- *Reading* (rule 9). A read-only framework model, `zn.audit`, read through the one access path with a
+  dedicated right (`audit.read`) that no role has by default; without it every read answers like a missing
+  record. Filters on `kind`, `actor`, `subject` and time, each with its index (rule 18:
+  `(tenant_id, kind, at, seq)`, `(tenant_id, actor, at, seq)`, `(tenant_id, subject, at, seq)`, so keyset
+  ties need no sort); the list pages by `(at, seq)` keyset, never capped. AI reads it only as the calling user
+  with that right; there is no write path to expose (rule 10). The audit log is not a source of the change
+  log: appends are not record changes and reach no consumer.
+- *What writes it.* zn-auth's admin actions (password set and reset, session revoke of another user, user
+  create, roles and disable); the hold release (the same transaction as today, one statement more, its budget
+  restated); `zn tenant token --reset-password` (`via` `cli:<operator>`; the stderr warning stays); the
+  install executor once per tenant and run (`module.install` with the module versions, in the run's last
+  transaction of that tenant). Section 7.6's secret actions write it when that slice lands. Creating and
+  deleting a tenant leave no tenant chain to write to (it does not exist yet, or no longer), so they wait for a
+  control-side record, kept as a follow-up.
+- *The hold release table.* The first migration makes the monthly partitions from the oldest `released_at`
+  onward, then copies every `zn_tenant_hold_release` row into the chain in `released_at` order (seq 1 upward,
+  their original times), one tenant at a time under the migration lock, before any new record, with the hash
+  from `zn_audit_hash` like every append; retention then applies to them like
+  any record. A later release retires the old table (a soft drop, section 5).
+- *Moves and export.* Tenant export carries its chain and the importer verifies it; a tenant move makes the
+  target's partitions from the source's oldest month first and keeps the chain as it is (tenant ids survive a
+  move, and they are in the hash).
+- *Limits* (rule 18): `ZN_AUDIT_BODY_BYTES` (16,384, 1,024 to 1,048,576): a body over it refuses the action
+  with a code and rolls back, never truncated; every kind's inputs are bounded, and a test proves the largest
+  body of each kind fits under the default. The number of records is never capped.
+- *Metrics* (rule 20): `zn_audit_writes_total{kind}` (a fixed label set); verification breaks and anchors
+  written, from `zn audit verify` and `zn maintain`; never a tenant label.
+- *Codes.* `ZN-A560`-`ZN-A579` (audit writes, a missing head, the body limit, a forward clock jump,
+  verification breaks).
+
+**Design toolkit** (rule 21, section 12): partitioning by time (retention by dropping partitions, never a
+`DELETE`; each partition's indexes small); locking: one row lock per tenant orders its chain, always the last
+lock of a short admin transaction; consistency: the record and its action commit together; idempotency:
+making partitions, finishing a pending detach and the backfill can each run again; integrity: the hash
+chain, anchors shipped off the host and one definer as the only way in; cache: none; queue and shard: none
+new; a fair share: audit writes ride their action's slot.
+
+**Tests the build PRs bring.** Slice 1: partitions made ahead at install and by `zn maintain` without
+blocking a writer on the parent, a second run changes nothing; a pending detach is finished by the next run;
+an expired partition detached and dropped while a writer inserts into the current one; no DEFAULT partition;
+direct `SELECT`, `UPDATE` and `DELETE` on a partition answer `42501` and isolation holds on every partition;
+under a month of headroom readiness is degraded; the upgrade test. Slice 2: every audited action writes
+exactly one record in its own transaction (a refused action writes none; a missing head refuses the action);
+the application role cannot insert, update or delete a record or touch the head (`42501`); 100 concurrent
+admin actions of one tenant give seq 1 to 100 with no gap, fork or deadlock; an edited body, column or
+`prev_hash`, a removed row and a reordered pair each break verification at the right `seq`, and concurrent
+writers during a verify cause none; a rewritten tail fails `--anchor`; the hash is the same under another
+session time zone and date style; a body canary per kind never appears; an unreadable audit answers like a
+missing record; the backfill keeps every release and makes its old partitions; each action's statement budget
+restated and exact; a page of 1 and of 100 records read with the same count.
+
 ## 8. Operations
 
 - Packaging: one glibc binary (x86_64, aarch64) with the client embedded; hardened minimal container base.
@@ -6157,7 +6417,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 
 | Concept | Use it when | In znova | Status |
 |---|---|---|---|
-| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (private #38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
+| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (private #38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. The host cache (section 7.1 "Host lookups") is invalidated through the control tables' change log, read every `ZN_TENANT_REFRESH_MS` (section 7.1 "Host changes"), with its TTL the bound while the log cannot be read. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
 | Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
 | CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links | planned (client, files) |
 | Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)`, and every default order with one index of all its terms in their directions (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). The split scan for a nullable leading key and extended statistics come with `order-index` | partly: path and order indexes built |

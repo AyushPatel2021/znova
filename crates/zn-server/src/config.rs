@@ -229,6 +229,12 @@ pub struct Config {
     /// a hold an install run makes or removes reaches every channel within about this long
     /// (docs/decisions.md 7.1 "Held tenants listed across tenants").
     pub holds_refresh: Duration,
+    /// `ZN_TENANT_REFRESH_MS` (2,000, 100 to 600,000, else `ZN-H506`): how often the host change
+    /// log is read while serving (jittered by a fifth; each read within it, one statement while at
+    /// most 1,000 hosts changed), so a suspended tenant, one made active again or a removed host
+    /// reaches every request within about this long instead of `ZN_TENANT_CACHE_SECONDS`
+    /// (docs/decisions.md 7.1 "Host changes"). Not read with a zero TTL (nothing is cached).
+    pub tenant_refresh: Duration,
     /// Stored secrets (`zn_secret::Settings`; docs/decisions.md 7.6): `ZN_KEY_FILE` (unset: no
     /// secret can be stored or used, `ZN-G840`, but the server starts), `ZN_KEY_VERSION` (1, 1 to
     /// 2,147,483,647), `ZN_SECRET_MAX_BYTES` (8,192, 1 to 65,536), `ZN_SECRET_ORIGINS` (16, 1 to
@@ -341,6 +347,7 @@ impl fmt::Debug for Config {
             .field("migrate_on_start", &self.migrate_on_start)
             .field("schema_check_max", &self.schema_check_max)
             .field("holds_refresh", &self.holds_refresh)
+            .field("tenant_refresh", &self.tenant_refresh)
             .field("secrets", &self.secrets)
             .finish()
     }
@@ -485,6 +492,7 @@ impl Config {
             migrate_on_start: migrate_on_start(&get)?,
             schema_check_max: schema_check_max(&get)?,
             holds_refresh: holds_refresh(&get)?,
+            tenant_refresh: tenant_refresh(&get)?,
             secrets: secrets(&get)?,
         })
     }
@@ -1116,9 +1124,16 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
     })
 }
 
-/// `ZN_TENANT_CACHE_SECONDS` ([`Config::tenant_cache`]).
+/// `ZN_TENANT_CACHE_SECONDS` ([`Config::tenant_cache`]), at most [`MAX_TENANT_CACHE_SECONDS`].
 fn tenant_cache(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
-    number(get, "ZN_TENANT_CACHE_SECONDS", 30, 0, 3600).map(Duration::from_secs)
+    number(
+        get,
+        "ZN_TENANT_CACHE_SECONDS",
+        30,
+        0,
+        MAX_TENANT_CACHE_SECONDS,
+    )
+    .map(Duration::from_secs)
 }
 
 /// `ZN_UNKNOWN_HOSTS_PER_MINUTE` ([`Config::unknown_hosts`]).
@@ -1535,6 +1550,18 @@ fn holds_refresh(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, Conf
         .map(Duration::from_millis)
         .map_err(|e| err(e.var, format!("ZN-H504: {}", e.reason)))
 }
+
+/// `ZN_TENANT_REFRESH_MS`: 100 to 600,000, 2,000 when unset, else `ZN-H506`.
+fn tenant_refresh(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_TENANT_REFRESH_MS", 2_000, 100, 600_000)
+        .map(Duration::from_millis)
+        .map_err(|e| err(e.var, format!("ZN-H506: {}", e.reason)))
+}
+
+/// The longest `ZN_TENANT_CACHE_SECONDS`. The host change log keeps its rows twice as long
+/// (`zn_sql::control::changes::CHANGES_KEPT_SECONDS`, a test ties them), so a process that could not
+/// read the log for longer has refreshed every host it cached before a change through its TTL.
+pub const MAX_TENANT_CACHE_SECONDS: u64 = 3_600;
 
 /// The stored secrets' settings ([`zn_secret::Settings::from_vars`]); a setting out of range is
 /// `ZN-H430` naming it, with `ZN-G856` and the reason.
@@ -3190,6 +3217,43 @@ mod tests {
                 "{bad:?}: {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_tenant_refresh_is_read_and_bounded() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.tenant_refresh.as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(2_000));
+        assert_eq!(ms(&[("ZN_TENANT_REFRESH_MS", "100")]), Ok(100));
+        assert_eq!(ms(&[("ZN_TENANT_REFRESH_MS", "600000")]), Ok(600_000));
+        for bad in ["99", "600001", "0", "x", "-1"] {
+            let got = ms(&[("ZN_TENANT_REFRESH_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_TENANT_REFRESH_MS: ZN-H506")),
+                "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_change_log_keeps_its_rows_twice_the_longest_ttl() {
+        let secs = |v: &str| {
+            with(&[("ZN_TENANT_CACHE_SECONDS", v)])
+                .map(|c| c.tenant_cache.as_secs())
+                .map_err(|e| e.to_string())
+        };
+        let max = MAX_TENANT_CACHE_SECONDS.to_string();
+        assert_eq!(secs(&max), Ok(MAX_TENANT_CACHE_SECONDS));
+        assert!(secs(&(MAX_TENANT_CACHE_SECONDS + 1).to_string()).is_err());
+        // Raising the TTL's maximum without the retention would purge changes a cache still needs.
+        assert_eq!(
+            u64::from(zn_sql::control::changes::CHANGES_KEPT_SECONDS),
+            2 * MAX_TENANT_CACHE_SECONDS
+        );
     }
 
     #[test]

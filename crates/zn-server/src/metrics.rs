@@ -811,6 +811,22 @@ const HOST_REFRESHES: Family = Family {
     name: "zn_tenants_host_refreshes_total",
     help: "Host lookups that refreshed a known host past the cache's TTL without spending the network's allowance (also counted by result).",
 };
+const HOST_CHANGE_READS: Family = Family {
+    name: "zn_tenants_host_change_reads_total",
+    help: "Reads of the host change log every ZN_TENANT_REFRESH_MS, by result (failed: the cache kept until its TTL, ZN-H507).",
+};
+const HOST_CHANGE_FAILING: Family = Family {
+    name: "zn_tenants_host_change_failing",
+    help: "Failed reads of the host change log since the last success (cached hosts then resolve until their TTL).",
+};
+const HOST_CHANGED: Family = Family {
+    name: "zn_tenants_host_changed_total",
+    help: "Cached hosts expired because the host change log named them (a tenant suspended or made active again, a host added, removed or moved).",
+};
+const HOST_CHANGES_PRUNED: Family = Family {
+    name: "zn_tenants_host_changes_pruned_total",
+    help: "Rows of the host change log past their retention (twice the longest cache TTL) deleted by its reads.",
+};
 const TENANTS_HELD: Family = Family {
     name: "zn_tenants_held",
     help: "Tenants held because the last install run could not move their data (refreshed every ZN_HOLDS_REFRESH_MS).",
@@ -856,6 +872,19 @@ impl Source for Tenants {
             out.counter(HOST_EVICTIONS, &[("kind", kind)], n as f64);
         }
         out.gauge(HOST_NETWORKS, &[], h.networks as f64);
+        out.counter(
+            HOST_CHANGE_READS,
+            &[("result", "ok")],
+            h.change_reads as f64,
+        );
+        out.counter(
+            HOST_CHANGE_READS,
+            &[("result", "failed")],
+            h.change_failures as f64,
+        );
+        out.gauge(HOST_CHANGE_FAILING, &[], h.change_failing as f64);
+        out.counter(HOST_CHANGED, &[], h.changed as f64);
+        out.counter(HOST_CHANGES_PRUNED, &[], h.change_pruned as f64);
         let held: HoldStats = self.0.hold_stats();
         out.gauge(TENANTS_HELD, &[], held.held as f64);
         out.counter(HOLDS_REFRESHES, &[("result", "ok")], held.refreshes as f64);

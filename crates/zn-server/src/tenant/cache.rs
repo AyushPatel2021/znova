@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use zn_sql::query::TenantId;
 
+use super::changes::Watch;
 use super::clock::{Clock, Put};
 use super::lookups::{DEFAULT_NETWORKS, HostRate, Lookups};
 
@@ -106,6 +107,16 @@ pub struct HostStats {
     pub networks: u64,
     /// Lookup buckets evicted to make room for other networks.
     pub evicted_networks: u64,
+    /// Reads of the host change log that succeeded ([`super::changes`]).
+    pub change_reads: u64,
+    /// Reads of the host change log that failed (`ZN-H507`; the cache kept, the TTL the bound).
+    pub change_failures: u64,
+    /// Failed reads of the host change log since the last success.
+    pub change_failing: u64,
+    /// Cached hosts expired because the change log named them (or all, after a read with no mark).
+    pub changed: u64,
+    /// Rows of the change log past their retention that the reads deleted.
+    pub change_pruned: u64,
 }
 
 /// A known host's entry.
@@ -114,7 +125,7 @@ struct Hit {
     tenant: TenantId,
     /// When it was looked up.
     at: Instant,
-    /// Marked stale before its TTL ([`TenantCache::expire`]).
+    /// Marked stale before its TTL ([`TenantCache::expire_hosts`]).
     expired: bool,
 }
 
@@ -217,6 +228,11 @@ pub struct TenantCache {
     counters: Counters,
     /// The operator's bounds, once set ([`TenantCache::set_bounds`]).
     bounds: std::sync::OnceLock<HostBounds>,
+    /// Raised before every batch of expirations ([`TenantCache::expire_hosts`]): a lookup sent
+    /// before it and stored after cannot be trusted past it ([`TenantCache::resolve`]).
+    epoch: AtomicU64,
+    /// Where the change log was read up to, and the reads' counts ([`super::changes`]).
+    changes: Watch,
 }
 
 impl TenantCache {
@@ -252,6 +268,8 @@ impl TenantCache {
             lookups: Lookups::new(networks),
             counters: Counters::default(),
             bounds: std::sync::OnceLock::new(),
+            epoch: AtomicU64::new(0),
+            changes: Watch::default(),
         }
     }
 
@@ -308,23 +326,37 @@ impl TenantCache {
 
     /// Caches the answer for `host` looked up at `now`; a zero TTL keeps nothing.
     pub fn put(&self, host: &str, found: Option<TenantId>, now: Instant) {
-        self.store(host, found, now);
+        self.store(host, found, now, None);
     }
 
-    /// [`TenantCache::put`], answering what the map did (`None`: nothing kept).
-    fn store(&self, host: &str, found: Option<TenantId>, now: Instant) -> Option<Put> {
+    /// [`TenantCache::put`], answering what the map did (`None`: nothing kept). With `seen`, the
+    /// epoch read before the lookup was sent: when expirations came since, the answer may predate
+    /// a change the log named, so a tenant is kept stale (its next request refreshes it, taking no
+    /// token) and an unknown host is not kept at all. Read under the shard's lock, so an expiry
+    /// either sees the stored entry or the store sees its epoch.
+    fn store(
+        &self,
+        host: &str,
+        found: Option<TenantId>,
+        now: Instant,
+        seen: Option<u64>,
+    ) -> Option<Put> {
         if self.ttl.is_zero() {
             return None;
         }
         let (ttl, miss_ttl) = (self.ttl, self.miss_ttl());
         let mut shard = self.shard(host);
+        let moved = seen.is_some_and(|e| e != self.epoch.load(Ordering::SeqCst));
+        if moved && found.is_none() {
+            return None;
+        }
         let (put, evicted) = if let Some(tenant) = found {
             shard.misses.remove(host);
             let stale = |hit: &Hit| !hit.fresh(now, ttl);
             let hit = Hit {
                 tenant,
                 at: now,
-                expired: false,
+                expired: moved,
             };
             let put = shard.hits.put(host, hit, arc, stale);
             (put, &self.counters.evicted_known)
@@ -382,6 +414,11 @@ impl TenantCache {
             evicted_unknown: load(&self.counters.evicted_unknown),
             networks: wide(networks),
             evicted_networks,
+            change_reads: self.changes.reads(),
+            change_failures: self.changes.failures(),
+            change_failing: self.changes.failing(),
+            changed: self.changes.changed(),
+            change_pruned: self.changes.pruned(),
         }
     }
 
@@ -441,6 +478,7 @@ impl TenantCache {
                     .map_err(Refused::Limited)?,
             ),
         };
+        let seen = self.epoch.load(Ordering::SeqCst);
         let found = lookup().await;
         let now = Instant::now();
         match found {
@@ -461,7 +499,7 @@ impl TenantCache {
         *turn = Some((slot.publish(), answer));
         drop(turn);
         let found = found.map_err(Refused::Lookup)?;
-        self.put(host, found, now);
+        self.store(host, found, now, Some(seen));
         Ok(found)
     }
 
@@ -552,24 +590,73 @@ impl TenantCache {
             return WarmOne::Skipped;
         }
         drop(shard);
-        if self.store(host, Some(tenant), at) == Some(Put::Added) {
+        if self.store(host, Some(tenant), at, None) == Some(Put::Added) {
             WarmOne::Added
         } else {
             WarmOne::Kept
         }
     }
 
-    /// Marks the cached known `host` stale, as if past the TTL: its next request refreshes it,
-    /// without spending the network's allowance (after a host is removed, say). Answers whether
-    /// `host` was a cached known host.
-    #[doc(hidden)]
+    /// Marks the cached known `host` stale, as if past the TTL (the epoch raised first, as
+    /// [`TenantCache::expire_hosts`] does): its next request refreshes it without spending the
+    /// network's allowance. An unknown host is left alone. Answers whether `host` was a cached
+    /// known host.
     pub fn expire(&self, host: &str) -> bool {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         let mut shard = self.shard(host);
         shard
             .hits
             .get_mut(host)
             .map(|hit| hit.expired = true)
             .is_some()
+    }
+
+    // ── Host changes (decisions 7.1 "Host changes") ──
+
+    /// Marks each cached known host of `hosts` stale, as if past the TTL, and forgets each cached
+    /// unknown one, after raising the epoch once: the next request for a known host refreshes it
+    /// without spending the network's allowance, one for an unknown host looks it up (a tenant
+    /// made active again, a host just added). A lookup sent before and stored after keeps no fresh
+    /// answer ([`TenantCache::resolve`]). Answers how many were cached.
+    pub fn expire_hosts<'a>(&self, hosts: impl IntoIterator<Item = &'a str>) -> usize {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        let mut cached = 0;
+        for host in hosts {
+            let mut shard = self.shard(host);
+            let hit = shard.hits.get_mut(host).map(|hit| hit.expired = true);
+            let miss = hit.is_none() && shard.misses.remove(host).is_some();
+            if hit.is_some() || miss {
+                cached += 1;
+            }
+        }
+        cached
+    }
+
+    /// Marks every cached known host stale and forgets every unknown one (the epoch raised first),
+    /// for a change log read with no mark yet: what was cached before cannot be checked against it.
+    /// Answers how many hosts were cached. O(hosts cached), once.
+    pub fn expire_all(&self) -> usize {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        let mut cached = 0;
+        for shard in &self.shards {
+            let mut shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            cached += shard.hits.len() + shard.misses.len();
+            shard.hits.for_each_mut(|hit| hit.expired = true);
+            shard.misses.clear();
+        }
+        cached
+    }
+
+    /// How long a resolved host is trusted; zero: nothing is cached.
+    #[must_use]
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    /// Where the change log was read up to, and the reads' counts.
+    #[must_use]
+    pub fn changes(&self) -> &Watch {
+        &self.changes
     }
 }
 

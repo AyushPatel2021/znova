@@ -256,7 +256,8 @@ const HELD: &str = "SELECT \"tenant_id\" FROM \"zn_held_tenants\"($1::int8, $2::
 /// 12 the first reviewed signature not in place (missing, not owned by it, not `SECURITY DEFINER` or
 /// another search path), 13 the first other `SECURITY DEFINER` function outside the system schemas
 /// (`schema.name(types)`), 14 the first other function or relation (table, view, sequence, ...) it owns,
-/// 15 the first definer tolerated for a newer release (null unless `$4`).
+/// 15 every definer tolerated for a newer release, by name, as a JSON array (null unless `$4`, and
+/// when there is none).
 const ACROSS_ROLE: &str = "SELECT r.rolcanlogin, r.rolsuper, r.rolbypassrls, \
      (SELECT min(m.rolname)::text FROM pg_roles AS m \
       WHERE m.oid <> r.oid AND pg_has_role(r.oid, m.oid, 'MEMBER')), \
@@ -288,10 +289,11 @@ const ACROSS_ROLE: &str = "SELECT r.rolcanlogin, r.rolsuper, r.rolbypassrls, \
        UNION ALL \
        SELECT n.nspname || '.' || c.relname FROM pg_class AS c \
        JOIN pg_namespace AS n ON n.oid = c.relnamespace WHERE c.relowner = r.oid) AS o), \
-     (SELECT min(n.nspname || '.' || p.proname || '(' || oidvectortypes(p.proargtypes) || ')') \
+     (SELECT jsonb_agg(f.name ORDER BY f.name) FROM (SELECT n.nspname || '.' || p.proname || '(' \
+      || oidvectortypes(p.proargtypes) || ')' AS name \
       FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace \
       WHERE $4::bool AND p.proowner = r.oid AND p.prosecdef AND NOT p.oid = ANY (v.oids) \
-      AND n.nspname = current_schema() AND p.proconfig = ARRAY[$3::text]) \
+      AND n.nspname = current_schema() AND p.proconfig = ARRAY[$3::text]) AS f) \
      FROM pg_roles AS r \
      CROSS JOIN LATERAL (SELECT coalesce(array_agg(f.oid) FILTER (WHERE f.oid IS NOT NULL), \
       '{}'::oid[]) AS oids FROM (SELECT to_regprocedure(format('%I.%s', current_schema(), y.sig))::oid \
@@ -349,11 +351,11 @@ pub enum AcrossRole {
     Missing,
     /// It may own the cross-tenant functions.
     Fit,
-    /// Fit, and it owns this `SECURITY DEFINER` function (`schema.name(types)`, the first of them)
-    /// outside this binary's reviewed list, with the fixed search path: a newer release migrated
-    /// and added it (asked for with `newer`), so this release serves beside it
+    /// Fit, and it owns these `SECURITY DEFINER` functions (`schema.name(types)`, every one, by
+    /// name, at least one) outside this binary's reviewed list, with the fixed search path: a newer
+    /// release migrated and added them (asked for with `newer`), so this release serves beside them
     /// (docs/decisions.md 5 "Release N works against schema N-1 and N").
-    Newer(String),
+    Newer(Vec<String>),
     /// The first thing that makes it unfit.
     Unfit(Unfit),
 }
@@ -517,6 +519,22 @@ fn name(cell: Option<&Option<Value>>) -> Option<String> {
     }
 }
 
+/// A JSON array of names; `None` for null or an empty array.
+fn names(cell: Option<&Option<Value>>) -> Result<Option<Vec<String>>, DbError> {
+    let names = match cell {
+        Some(Some(Value::Json(serde_json::Value::Array(items)))) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>(),
+        Some(None) => Some(Vec::new()),
+        _ => None,
+    };
+    let names = names.ok_or_else(|| {
+        DbError::Decode("the tolerated definers are not a list of names".to_owned())
+    })?;
+    Ok((!names.is_empty()).then_some(names))
+}
+
 /// The columns of [`ACROSS_ROLE`].
 const ROLE_COLUMNS: usize = 16;
 
@@ -559,8 +577,8 @@ fn role_row(rows: &[Row]) -> Result<AcrossRole, DbError> {
         Unfit::OtherDefiner(function)
     } else if let Some(object) = name(row.get(14)) {
         Unfit::Owns(object)
-    } else if let Some(function) = name(row.get(15)) {
-        return Ok(AcrossRole::Newer(function));
+    } else if let Some(functions) = names(row.get(15))? {
+        return Ok(AcrossRole::Newer(functions));
     } else {
         return Ok(AcrossRole::Fit);
     };

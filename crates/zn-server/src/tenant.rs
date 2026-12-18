@@ -12,6 +12,9 @@ mod cache;
 mod clock;
 mod lookups;
 
+// Appended: the host change log read while serving.
+pub mod changes;
+
 use std::borrow::Cow;
 use std::time::Duration;
 

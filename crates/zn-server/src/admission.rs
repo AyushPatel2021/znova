@@ -147,6 +147,15 @@ pub async fn layer(State(state): State<AppState>, req: Request, next: Next) -> R
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            // A hold the listing found carries no code (`crate::holds::listed`): no empty "code:".
+            Self::Held(h) if h.code.is_empty() => write!(
+                f,
+                "{}: tenant {} is held: the last install run could not move its data to the \
+                 target ({}); fix what it names and run the install again",
+                self.code(),
+                h.tenant.0,
+                h.message
+            ),
             Self::Held(h) => write!(
                 f,
                 "{}: tenant {} is held: the last install run could not move its data to the \
@@ -205,5 +214,12 @@ mod tests {
         let text = Refused::Held(hold(4)).to_string();
         assert!(text.starts_with("ZN-H426: tenant 4 is held"), "{text}");
         assert!(text.contains("(ZN-M090: m)"), "{text}");
+        // A hold the listing found has no code: the message alone, never an empty "code:".
+        let listed = Refused::Held(crate::holds::listed(TenantId(4))).to_string();
+        assert!(
+            listed.contains(&format!("target ({}); fix", crate::holds::LISTED)),
+            "{listed}"
+        );
+        assert!(!listed.contains("(: "), "{listed}");
     }
 }

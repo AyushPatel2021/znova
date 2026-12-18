@@ -83,6 +83,7 @@ pub(super) fn statements(op: &DdlOp) -> Vec<String> {
             vec![format!("REVOKE UPDATE, DELETE ON {table} FROM {app_role}")]
         }
         DdlOp::GrantRead { table, role } => vec![format!("GRANT SELECT ON {table} TO {role}")],
+        DdlOp::Trigger(t) => vec![trigger(t)],
     }
 }
 
@@ -351,6 +352,7 @@ fn create_function(f: &Function) -> String {
         .collect();
     let returns = match &spec.returns {
         Returns::Scalar(ty) => ty.as_sql().to_owned(),
+        Returns::Trigger => "trigger".to_owned(),
         Returns::Table(columns) => {
             let columns: Vec<String> = columns
                 .iter()
@@ -463,5 +465,26 @@ fn drop_overloads(f: &Function) -> String {
          AND o.oid IS DISTINCT FROM pg_catalog.to_regprocedure(pg_catalog.format('%I.%s', \
          pg_catalog.current_schema(), '{signature}')) \
          LOOP EXECUTE pg_catalog.format('DROP FUNCTION %s', p); END LOOP; END{QUOTE_TAG}"
+    )
+}
+
+/// `CREATE OR REPLACE TRIGGER`, so the op can run again; its function was built with
+/// [`Returns::Trigger`] ([`super::Trigger::after_row`]).
+fn trigger(t: &super::Trigger) -> String {
+    let events: Vec<&str> = t
+        .events()
+        .iter()
+        .map(|e| match e {
+            super::TriggerEvent::Insert => "INSERT",
+            super::TriggerEvent::Update => "UPDATE",
+            super::TriggerEvent::Delete => "DELETE",
+        })
+        .collect();
+    format!(
+        "CREATE OR REPLACE TRIGGER {} AFTER {} ON {} FOR EACH ROW EXECUTE FUNCTION {}()",
+        t.name(),
+        events.join(" OR "),
+        t.table(),
+        t.function()
     )
 }

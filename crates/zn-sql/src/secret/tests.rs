@@ -189,7 +189,9 @@ fn the_migration_creates_tenant_led_tables_with_force_rls_and_a_control_check_ta
     let all = statements.join(";\n");
     for t in ["zn_tenant_key", "zn_secret"] {
         assert!(
-            all.contains(&format!("ALTER TABLE \"{t}\" FORCE ROW LEVEL SECURITY")),
+            all.contains(&format!(
+                "ALTER TABLE \"{t}\" ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY"
+            )),
             "{t}: {all}"
         );
         assert!(all.contains("TO \"zn_app\""), "{all}");

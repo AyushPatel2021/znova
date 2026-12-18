@@ -767,3 +767,86 @@ fn an_answer_goes_only_to_the_requests_queued_before_it() {
         assert!(cache.pending.lock().is_ok_and(|p| p.is_empty()));
     }
 }
+
+// ── Host changes (decisions 7.1 "Host changes") ──
+
+#[test]
+fn expiring_changed_hosts_makes_known_ones_stale_and_forgets_unknown_ones() {
+    let cache = TenantCache::new(Duration::from_secs(3600));
+    let t0 = Instant::now();
+    cache.put("acme.example", Some(TenantId(1)), t0);
+    cache.put("beta.example", Some(TenantId(2)), t0);
+    cache.put("gone.example", None, t0);
+    let named = ["acme.example", "gone.example", "never.example"];
+    assert_eq!(cache.expire_hosts(named), 2, "two of them were cached");
+    assert_eq!(
+        cache.peek("acme.example", t0),
+        Peek::Stale,
+        "refreshed without a token"
+    );
+    assert_eq!(
+        cache.peek("gone.example", t0),
+        Peek::Absent,
+        "looked up again"
+    );
+    assert_eq!(
+        cache.get("beta.example", t0),
+        Some(Some(TenantId(2))),
+        "not named"
+    );
+    assert!(cache.expire("beta.example"));
+    assert!(!cache.expire("never.example"));
+    cache.put("gone.example", None, t0);
+    assert!(!cache.expire("gone.example"), "one host: known hosts only");
+    assert_eq!(cache.peek("gone.example", t0), Peek::Fresh(None));
+    // Everything at once, for a read with no mark: every known host stale, every unknown one gone.
+    cache.put("acme.example", Some(TenantId(1)), t0);
+    cache.put("gone.example", None, t0);
+    assert_eq!(cache.expire_all(), 3);
+    assert_eq!(cache.peek("acme.example", t0), Peek::Stale);
+    assert_eq!(cache.peek("beta.example", t0), Peek::Stale);
+    assert_eq!(cache.peek("gone.example", t0), Peek::Absent);
+    assert_eq!(cache.stats().known, 2, "the known hosts stay, stale");
+    assert_eq!(cache.stats().unknown, 0);
+    assert_eq!(cache.ttl(), Duration::from_secs(3600));
+}
+
+#[test]
+fn a_lookup_sent_before_an_expiry_and_stored_after_it_keeps_no_fresh_answer() {
+    let rt = runtime();
+    let cache = TenantCache::new(Duration::from_secs(3600));
+    cache.set_unknown_hosts(HostRate::new(10, Duration::from_hours(24)));
+    // The lookup read the tenant before a suspend committed; the refresh expired the host while
+    // the answer was on its way: it is served to this request, but kept stale, never fresh.
+    let read_before = async || -> Result<Option<TenantId>, ()> {
+        cache.expire_hosts(["acme.example"]);
+        Ok(Some(TenantId(4)))
+    };
+    let answer = rt.block_on(cache.resolve("acme.example", None, read_before));
+    assert_eq!(answer, Ok(Some(TenantId(4))));
+    assert_eq!(cache.peek("acme.example", Instant::now()), Peek::Stale);
+    // An unknown host answered across an expiry is not kept at all (a tenant made active again).
+    let missing_before = async || -> Result<Option<TenantId>, ()> {
+        cache.expire_hosts(["other.example"]);
+        Ok(None)
+    };
+    let answer = rt.block_on(cache.resolve("new.example", None, missing_before));
+    assert_eq!(answer, Ok(None));
+    assert_eq!(cache.peek("new.example", Instant::now()), Peek::Absent);
+    // Without an expiry in between, answers are kept fresh as before.
+    let found = async || -> Result<Option<TenantId>, ()> { Ok(Some(TenantId(5))) };
+    let missing = async || -> Result<Option<TenantId>, ()> { Ok(None) };
+    assert_eq!(
+        rt.block_on(cache.resolve("acme.example", None, found)),
+        Ok(Some(TenantId(5)))
+    );
+    assert_eq!(
+        cache.peek("acme.example", Instant::now()),
+        Peek::Fresh(Some(TenantId(5)))
+    );
+    assert_eq!(
+        rt.block_on(cache.resolve("new.example", None, missing)),
+        Ok(None)
+    );
+    assert_eq!(cache.peek("new.example", Instant::now()), Peek::Fresh(None));
+}

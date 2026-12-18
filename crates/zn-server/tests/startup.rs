@@ -381,7 +381,9 @@ fn owned(role: &str, create: &str, object: &str) -> String {
 fn an_older_binary_serves_beside_a_newer_releases_definer() -> Result {
     zn_sql::block_on(async {
         let s = Server::new().await?;
-        with_listings(&s).await?;
+        // Every list this binary knows, from the one place they are built, applied as a start would.
+        let lists = zn_server::migrate::lists(&common::config(&s)?)?;
+        zn_server::migrate::run(s.db.owner_url(), &lists).await?;
         let fit = zn_sql::across::DEFAULT_ACROSS_ROLE;
         let across = AppRole::new(Ident::new(fit)?)?;
         let check = |newer: bool| {
@@ -401,20 +403,6 @@ fn an_older_binary_serves_beside_a_newer_releases_definer() -> Result {
             "FUNCTION zn_t_next(int8)",
         );
         s.owner(&newer_function).await?;
-        // What this test's database applied, the control role's reads last.
-        let (app, control_role) = (common::app_role()?, common::control_role()?);
-        let reads = zn_server::migrate::control_reads(&control_role)?;
-        zn_server::migrate::run(s.db.owner_url(), std::slice::from_ref(&reads)).await?;
-        let lists = [
-            zn_server::migrate::control(&control_role)?,
-            zn_sql::wave::framework_migrations(&app)?,
-            zn_sql::request_key::framework_migrations(&app)?,
-            zn_install::framework_migrations(&app)?,
-            zn_jobs::framework_migrations(&app)?,
-            zn_sql::across::framework_migrations(&app, &across)?,
-            zn_sql::across::held_migrations(&app, &across)?,
-            reads,
-        ];
         let ids = zn_server::migrate::ids(&lists);
         let control = Control::connect(&common::control_url(&s.db)?).await?;
         let known = control.schema_version(&ids).await?;

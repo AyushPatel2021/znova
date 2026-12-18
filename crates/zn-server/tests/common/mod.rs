@@ -507,3 +507,23 @@ impl Server {
             .map(|(s, _)| s)
     }
 }
+
+/// The configuration of `s`'s database, for `zn_server::migrate::lists`.
+pub fn config(s: &Server) -> Result<zn_server::config::Config> {
+    let vars: std::collections::HashMap<&str, String> = [
+        ("ZN_DATABASE_URL", s.db.app_url().to_owned()),
+        ("ZN_ADMIN_DATABASE_URL", s.db.owner_url().to_owned()),
+        ("ZN_CONTROL_DATABASE_URL", control_url(&s.db)?),
+        ("ZN_MODULE_PATH", env!("CARGO_MANIFEST_DIR").to_owned()),
+        ("ZN_APP_ROLE", app_role()?.ident().as_str().to_owned()),
+        (
+            "ZN_CONTROL_ROLE",
+            control_role()?.ident().as_str().to_owned(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    Ok(zn_server::config::Config::from_vars(|k| {
+        vars.get(k).cloned()
+    })?)
+}
