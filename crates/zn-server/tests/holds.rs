@@ -16,13 +16,11 @@
 //!    install executor's.
 mod common;
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use axum::http::{Method, StatusCode};
-use common::{ACME, BETA, Result, Server, USER, app_role, control_role, control_url};
+use common::{ACME, BETA, Result, Server, USER, app_role, control_role};
 use zn_server::admission::tenant_admission;
-use zn_server::config::Config;
 use zn_server::holds::{self, Change, STALE_INTERVALS};
 use zn_sql::ddl::{AppRole, FrameworkMigration};
 use zn_sql::query::TenantId;
@@ -290,30 +288,12 @@ fn more_held_tenants_than_one_page_all_come_back_in_two_statements() -> Result {
     })?
 }
 
-/// The configuration of `s`'s database, for `migrate::lists`.
-fn config(s: &Server) -> Result<Config> {
-    let vars: HashMap<&str, String> = [
-        ("ZN_DATABASE_URL", s.db.app_url().to_owned()),
-        ("ZN_ADMIN_DATABASE_URL", s.db.owner_url().to_owned()),
-        ("ZN_CONTROL_DATABASE_URL", control_url(&s.db)?),
-        ("ZN_MODULE_PATH", env!("CARGO_MANIFEST_DIR").to_owned()),
-        ("ZN_APP_ROLE", app_role()?.ident().as_str().to_owned()),
-        (
-            "ZN_CONTROL_ROLE",
-            control_role()?.ident().as_str().to_owned(),
-        ),
-    ]
-    .into_iter()
-    .collect();
-    Ok(Config::from_vars(|k| vars.get(k).cloned())?)
-}
-
 #[test]
 fn the_held_listing_upgrades_a_database_with_a_hold_in_place() -> Result {
     zn_sql::block_on(async {
         let s = Server::new().await?;
         // The release before: the real lists in the real order, without the held listing.
-        let lists = zn_server::migrate::lists(&config(&s)?)?;
+        let lists = zn_server::migrate::lists(&common::config(&s)?)?;
         let previous: Vec<Vec<_>> = lists
             .iter()
             .map(|list| {

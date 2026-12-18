@@ -486,8 +486,12 @@ Order of work:
       connection, after a `pg_snapshot` mark, so every committed change is read exactly once whatever the
       commit order, and expires only the hosts it names (nothing changed: one statement, nothing expired). A
       lookup in flight across an expiry keeps no fresh answer (an epoch). A failed read keeps the cache and
-      the mark (`ZN-H507`); the TTL stays the bound. Metrics `zn_tenants_host_change_reads_total`,
-      `zn_tenants_host_change_failing`, `zn_tenants_host_changed_total`. Also rev60's NITs on #60: the
+      the mark (`ZN-H507`); the TTL stays the bound. The triggers only insert; the first page of each read
+      deletes at most 1,000 rows past twice the longest TTL, `SKIP LOCKED`, in the same statement, so no
+      writer waits on retention; a read longer than one deadline goes on from its last page at the next
+      refresh; an index on `zn_tenant_host (tenant_id)` serves the trigger (review of #66). Metrics
+      `zn_tenants_host_change_reads_total`, `zn_tenants_host_change_failing`, `zn_tenants_host_changed_total`,
+      `zn_tenants_host_changes_pruned_total`. Also rev60's NITs on #60: the
       startup test builds its lists from `migrate::lists`, a hold without a code prints no empty code, and
       every definer tolerated for a newer release is logged. Tests: `crates/zn-server/tests/tenant_changes.rs`,
       `crates/zn-sql/tests/host_changes.rs`.

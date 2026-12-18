@@ -1116,9 +1116,16 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
     })
 }
 
-/// `ZN_TENANT_CACHE_SECONDS` ([`Config::tenant_cache`]).
+/// `ZN_TENANT_CACHE_SECONDS` ([`Config::tenant_cache`]), at most [`MAX_TENANT_CACHE_SECONDS`].
 fn tenant_cache(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
-    number(get, "ZN_TENANT_CACHE_SECONDS", 30, 0, 3600).map(Duration::from_secs)
+    number(
+        get,
+        "ZN_TENANT_CACHE_SECONDS",
+        30,
+        0,
+        MAX_TENANT_CACHE_SECONDS,
+    )
+    .map(Duration::from_secs)
 }
 
 /// `ZN_UNKNOWN_HOSTS_PER_MINUTE` ([`Config::unknown_hosts`]).
@@ -1542,6 +1549,11 @@ fn tenant_refresh(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, Con
         .map(Duration::from_millis)
         .map_err(|e| err(e.var, format!("ZN-H506: {}", e.reason)))
 }
+
+/// The longest `ZN_TENANT_CACHE_SECONDS`. The host change log keeps its rows twice as long
+/// (`zn_sql::control::changes::CHANGES_KEPT_SECONDS`, a test ties them), so a process that could not
+/// read the log for longer has refreshed every host it cached before a change through its TTL.
+pub const MAX_TENANT_CACHE_SECONDS: u64 = 3_600;
 
 #[cfg(test)]
 mod tests {
@@ -3208,5 +3220,22 @@ mod tests {
                 "{bad:?}: {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_change_log_keeps_its_rows_twice_the_longest_ttl() {
+        let secs = |v: &str| {
+            with(&[("ZN_TENANT_CACHE_SECONDS", v)])
+                .map(|c| c.tenant_cache.as_secs())
+                .map_err(|e| e.to_string())
+        };
+        let max = MAX_TENANT_CACHE_SECONDS.to_string();
+        assert_eq!(secs(&max), Ok(MAX_TENANT_CACHE_SECONDS));
+        assert!(secs(&(MAX_TENANT_CACHE_SECONDS + 1).to_string()).is_err());
+        // Raising the TTL's maximum without the retention would purge changes a cache still needs.
+        assert_eq!(
+            u64::from(zn_sql::control::changes::CHANGES_KEPT_SECONDS),
+            2 * MAX_TENANT_CACHE_SECONDS
+        );
     }
 }

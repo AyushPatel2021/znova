@@ -4508,7 +4508,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   changes and every serving process reads them on a short interval.
   - *The log* (`zn_sql::control::changes`, migration `server-0003-tenant-changes`, before the control
     role's reads, which stay last): a control table `zn_tenant_change (txid int8, host text,
-    at timestamptz)`, primary key `(txid, host)`, an index on `at`, granted to the control role like
+    at timestamptz)`, primary key `(txid, host)`, an index on `at`, and an index on
+    `zn_tenant_host (tenant_id)` (built concurrently; the trigger reads a tenant's hosts on a status
+    change and a deleted tenant's cascade finds them by it; the foreign key had none), granted to the control role like
     the other control tables and to nobody else (the start's isolation check counts it). Written by
     row triggers through one trigger function `zn_tenant_changed()` (plpgsql, invoker, the fixed
     search path, the tables named through `TG_TABLE_SCHEMA`, `EXECUTE` granted to nobody: Postgres
@@ -4518,10 +4520,23 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     writer's transaction id is `pg_current_xact_id()` as `int8`. Triggers, not the writers: the
     operator edits the control tables by hand today (no suspend command exists), an older binary
     writes hosts, and a cascade writes none of its own; a trigger sees all of them. `TRUNCATE` fires no
-    row trigger and is not covered (the TTL still bounds it). Each write also drops the rows older than
-    `CHANGES_KEPT_SECONDS` (7,200: twice the longest TTL, so a process that could not read the log
-    for longer has refreshed every host it cached before the change through its TTL anyway); writes
-    are operator actions, so the extra index probe per row costs nothing that matters. New DDL for it:
+    row trigger and is not covered (the TTL still bounds it); nor are writes made with
+    `session_replication_role = replica` (triggers do not fire) or loaded by `pg_restore` (the data
+    is loaded with triggers off), which the TTL bounds the same way. The triggers only insert.
+    *Retention* runs in the reader's statement instead (review of #66: a trigger that deleted old rows
+    made two overlapping writers wait for each other's deleted rows, and could deadlock them): the
+    first page of every read deletes, in the same statement (a data-modifying `WITH`, so no extra
+    round trip), at most `PRUNE_PAGE` (1,000) rows recorded more than `CHANGES_KEPT_SECONDS` ago
+    (7,200: twice the longest TTL, `ZN_TENANT_CACHE_SECONDS` at most 3,600, a unit test ties the two,
+    so a process that could not read the log for longer has refreshed every host it cached before
+    the change through its TTL anyway), oldest first through the index on `at`, by `ctid`, `FOR UPDATE
+    SKIP LOCKED`: a row another session holds is passed, never waited for, and no writer ever waits on
+    retention (tested: two overlapping writers that refuse any lock wait, with old rows present, and
+    a read while both are open). 1,000 a refresh of every process (every 2 s) is 30,000 a minute per
+    process, far beyond what operators write; a later page deletes nothing. Not a setting: it bounds
+    the work of one statement, never an answer. `at` is the writer's transaction start (`now()`), so a
+    writer's session open longer than the retention can have its rows deleted before a refresh reads
+    them; the TTL bounds that case too. New DDL for it:
     `Returns::Trigger` (no arguments, plpgsql, volatile, invoker, nobody executes it; `ZN-S391`
     otherwise) and `DdlOp::Trigger` (`CREATE OR REPLACE TRIGGER ... AFTER ... FOR EACH ROW`, built only
     by `Trigger::after_row` over a trigger function and at least one event; `SHARE ROW EXCLUSIVE` on
@@ -4536,9 +4551,17 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     host)` from the previous snapshot's `xmin` (the primary key's range). A transaction still running
     at one read is in that snapshot's in-progress list and read by the first read after it commits,
     never twice; a long transaction elsewhere never holds the reads back (only its own rows wait for
-    its commit). Later pages of one read pass the first page's snapshot as an upper bound, so they
+    its commit). Its cost: the keyset starts at the previous snapshot's `xmin`, which a long
+    transaction anywhere in the cluster holds back, so while one runs every refresh walks the primary
+    key from its `xmin` and skips the rows the mark already saw: O(changes since that transaction
+    began), at most the rows kept (the retention bounds it, operator actions, a few thousand at most),
+    never O(tenants). Later pages of one read pass the first page's snapshot as an upper bound, so they
     read exactly what it saw. 1,000 hosts a page (`tenant::changes::PAGE`; at most 10,000 a call,
-    `ZN-S390`): one statement while fewer changed in an interval, a full page asks again.
+    `ZN-S390`): one statement while fewer changed in an interval, a full page asks again. Where a read
+    stands (the first page's mark and the last change read) is kept after every page, so a read with
+    more pages than fit in one deadline, or one that failed part way, goes on from its last page at
+    the next refresh instead of starting again at page 1 (review of #66); the mark moves only when a
+    read ends, and a change committed meanwhile is read by the read after it (tested).
   - *The refresh* (`zn_server::tenant::changes`): the first mark is read at start before the cache is
     warmed (so a change committed while it warms is read by the first refresh), then every
     `ZN_TENANT_REFRESH_MS` (2,000 ms, 100 to 600,000, `ZN-H506`, jittered by a fifth either way) the
@@ -4562,14 +4585,19 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     failed start read leaves no mark: the first refresh that works reads one and marks every cached
     host stale once (O(hosts cached), once), since nothing cached before can be checked against it.
     No readiness change: a stale cache serves for at most the TTL, which the operator chose.
-  - Counters (`HostStats`): `zn_tenants_host_change_reads_total{result}`,
-    `zn_tenants_host_change_failing`, `zn_tenants_host_changed_total`. Tests:
+  - Budget (rule 17): one statement per refresh while at most a page changed, retention included;
+    one more per further page; nothing sent with the cache off. Counters (`HostStats`):
+    `zn_tenants_host_change_reads_total{result}`, `zn_tenants_host_change_failing`,
+    `zn_tenants_host_changed_total`, `zn_tenants_host_changes_pruned_total`. Tests:
     `crates/zn-server/tests/tenant_changes.rs` (a suspend refused and a resume served after one
     refresh, a removed and a moved host, a failing refresh serving from the cache, one statement per
-    refresh also with nothing changed and two from a full page, the background loop, the upgrade from
-    the real lists, the cache off), `crates/zn-sql/tests/host_changes.rs` (every trigger case, a
-    transaction committing after a later one read once, pages bounded by the first snapshot, the
-    retention, the key walk, the isolation check).
+    refresh also with nothing changed and two from a full page, a read going on across refreshes, the
+    refresh with no mark expiring every cached host in one statement, the background loop, the
+    upgrade from the real lists with the control role's host insert and status update recorded, the
+    cache off), `crates/zn-sql/tests/host_changes.rs` (every trigger case, a transaction committing
+    after a later one read once, pages bounded by the first snapshot, the retention bounded per read
+    and passing locked rows, overlapping writers neither waiting nor deadlocking, the key walk, the
+    isolation check).
 - **Tenant-scoped framework tables** (`zn_credential`, `zn_session`, later `zn_audit` and others) follow
   the module rules: `tenant_id` leads every key, composite foreign keys, FORCE RLS, app-role grants.
 - **The caller** is a `zn_auth::Principal { tenant, user, roles, company, companies, tz }`, `tz` a
@@ -6210,7 +6238,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 
 | Concept | Use it when | In znova | Status |
 |---|---|---|---|
-| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (private #38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
+| Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (private #38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log, and Valkey for hot records and cross-process state (stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. The host cache (section 7.1 "Host lookups") is invalidated through the control tables' change log, read every `ZN_TENANT_REFRESH_MS` (section 7.1 "Host changes"), with its TTL the bound while the log cannot be read. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
 | Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state that must move to Valkey when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
 | CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links | planned (client, files) |
 | Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)`, and every default order with one index of all its terms in their directions (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). The split scan for a nullable leading key and extended statistics come with `order-index` | partly: path and order indexes built |

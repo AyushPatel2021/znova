@@ -115,6 +115,8 @@ pub struct HostStats {
     pub change_failing: u64,
     /// Cached hosts expired because the change log named them (or all, after a read with no mark).
     pub changed: u64,
+    /// Rows of the change log past their retention that the reads deleted.
+    pub change_pruned: u64,
 }
 
 /// A known host's entry.
@@ -416,6 +418,7 @@ impl TenantCache {
             change_failures: self.changes.failures(),
             change_failing: self.changes.failing(),
             changed: self.changes.changed(),
+            change_pruned: self.changes.pruned(),
         }
     }
 

@@ -823,6 +823,10 @@ const HOST_CHANGED: Family = Family {
     name: "zn_tenants_host_changed_total",
     help: "Cached hosts expired because the host change log named them (a tenant suspended or made active again, a host added, removed or moved).",
 };
+const HOST_CHANGES_PRUNED: Family = Family {
+    name: "zn_tenants_host_changes_pruned_total",
+    help: "Rows of the host change log past their retention (twice the longest cache TTL) deleted by its reads.",
+};
 const TENANTS_HELD: Family = Family {
     name: "zn_tenants_held",
     help: "Tenants held because the last install run could not move their data (refreshed every ZN_HOLDS_REFRESH_MS).",
@@ -880,6 +884,7 @@ impl Source for Tenants {
         );
         out.gauge(HOST_CHANGE_FAILING, &[], h.change_failing as f64);
         out.counter(HOST_CHANGED, &[], h.changed as f64);
+        out.counter(HOST_CHANGES_PRUNED, &[], h.change_pruned as f64);
         let held: HoldStats = self.0.hold_stats();
         out.gauge(TENANTS_HELD, &[], held.held as f64);
         out.counter(HOLDS_REFRESHES, &[("result", "ok")], held.refreshes as f64);

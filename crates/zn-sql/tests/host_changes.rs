@@ -2,7 +2,8 @@
 //! record every host a write changes and nothing else; a change is read once its transaction
 //! committed, also when it committed after a later transaction was already read, and never again;
 //! the later pages of one read see exactly what its first page saw; old rows are dropped by the
-//! next write; a page outside its bounds is refused before anything is sent; the page walks the
+//! first page of a read, a bounded number at a time, passing rows another session holds; writers
+//! never wait on each other's changes, old rows or not; a page outside its bounds is refused before anything is sent; the page walks the
 //! primary key.
 mod common;
 
@@ -219,31 +220,120 @@ async fn the_later_pages_of_a_read_see_what_its_first_page_saw() -> Result {
     Ok(())
 }
 
+/// Fails unless the change log holds `n` rows whose host starts with `prefix`.
+async fn rows(owner: &Admin, prefix: &str, n: u32) -> Result {
+    owner
+        .script(&format!(
+            "DO $zn$ DECLARE k int8; BEGIN \
+             SELECT count(*) INTO k FROM zn_tenant_change WHERE host LIKE '{prefix}%'; \
+             IF k <> {n} THEN RAISE EXCEPTION '% rows of {prefix}, not {n}', k; END IF; END $zn$"
+        ))
+        .await?;
+    Ok(())
+}
+
 #[tokio::test]
-async fn a_write_drops_the_changes_kept_past_their_time() -> Result {
+async fn a_read_drops_the_changes_kept_past_their_time_and_skips_locked_ones() -> Result {
+    let (t, c) = migrated().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let kept = changes::CHANGES_KEPT_SECONDS;
+    let prune = changes::PRUNE_PAGE;
+    // More old rows than one read drops, one young row, and an old row another session holds.
+    owner
+        .script(&format!(
+            "INSERT INTO zn_tenant_change (txid, host, at) SELECT i, 'old' || i || '.example', \
+             now() - make_interval(secs => {kept} + 60) FROM generate_series(1, {prune} + 5) AS i; \
+             INSERT INTO zn_tenant_change (txid, host, at) VALUES \
+             (0, 'locked.example', now() - make_interval(secs => {kept} + 3600)), \
+             ({prune} + 10, 'young.example', now() - make_interval(secs => {kept} - 600))"
+        ))
+        .await?;
+    let holder = Admin::connect(t.owner_url()).await?;
+    holder
+        .script("BEGIN; SELECT 1 FROM zn_tenant_change WHERE host = 'locked.example' FOR UPDATE")
+        .await?;
+    // A first page drops at most PRUNE_PAGE, oldest first, passing the locked row without waiting.
+    let wait = std::time::Duration::from_secs(5);
+    let first = tokio::time::timeout(wait, c.host_changes(None, None, 1)).await??;
+    assert_eq!(first.pruned, u64::from(prune));
+    rows(&owner, "locked", 1).await?; // skipped, not waited for
+    rows(&owner, "old", 5).await?;
+    // A later page of a read drops nothing.
+    let after = zn_sql::control::HostChange {
+        txid: 0,
+        host: String::new(),
+    };
+    let next = NextPage {
+        upto: &first.mark,
+        after: &after,
+    };
+    let later = c.host_changes(Some(&first.mark), Some(next), 1).await?;
+    assert_eq!(later.pruned, 0);
+    rows(&owner, "old", 5).await?;
+    // The next read drops the rest; once the holder lets go, the locked row goes too.
+    let second = c.host_changes(Some(&first.mark), None, 1).await?;
+    assert_eq!(second.pruned, 5);
+    holder.script("COMMIT").await?;
+    let third = c.host_changes(Some(&second.mark), None, 1).await?;
+    assert_eq!(third.pruned, 1);
+    rows(&owner, "locked", 0).await?;
+    rows(&owner, "old", 0).await?;
+    rows(&owner, "young", 1).await?; // a young change is kept
+    let fourth = c.host_changes(Some(&third.mark), None, 1).await?;
+    assert_eq!(fourth.pruned, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn overlapping_writers_with_old_rows_present_neither_wait_nor_deadlock() -> Result {
     let (t, c) = migrated().await?;
     let tenant = c.create_tenant("Acme").await?;
     let owner = Admin::connect(t.owner_url()).await?;
     let kept = changes::CHANGES_KEPT_SECONDS;
+    // The mark first: its read is a first page, which would drop the old rows.
+    let m0 = mark(&c).await?;
     owner
         .script(&format!(
-            "INSERT INTO zn_tenant_change (txid, host, at) VALUES \
-             (1, 'old.example', now() - make_interval(secs => {kept} + 60)), \
-             (2, 'young.example', now() - make_interval(secs => {kept} - 600))"
+            "INSERT INTO zn_tenant_change (txid, host, at) SELECT i, 'old' || i || '.example', \
+             now() - make_interval(secs => {kept} + 60) FROM generate_series(1, 50) AS i"
         ))
         .await?;
-    c.add_host("new.example", tenant).await?;
-    owner
-        .script(
-            "DO $zn$ BEGIN \
-             IF EXISTS (SELECT 1 FROM zn_tenant_change WHERE host = 'old.example') THEN \
-             RAISE EXCEPTION 'an old change was kept'; END IF; \
-             IF NOT EXISTS (SELECT 1 FROM zn_tenant_change WHERE host = 'young.example') THEN \
-             RAISE EXCEPTION 'a young change was dropped'; END IF; \
-             IF NOT EXISTS (SELECT 1 FROM zn_tenant_change WHERE host = 'new.example') THEN \
-             RAISE EXCEPTION 'the change was not recorded'; END IF; END $zn$",
-        )
+    // Two writers overlap, each refusing to wait for any lock: a writer that deleted old rows
+    // would wait for the other's (or deadlock with it, each holding rows the other wants).
+    let (a, b) = (
+        Admin::connect(t.owner_url()).await?,
+        Admin::connect(t.owner_url()).await?,
+    );
+    for (w, host) in [(&a, "a.example"), (&b, "b.example")] {
+        w.script(&format!(
+            "BEGIN; SET LOCAL lock_timeout = '50ms'; SET LOCAL deadlock_timeout = '10ms'; \
+             INSERT INTO zn_tenant_host (host, tenant_id) VALUES ('{host}', {});",
+            tenant.0
+        ))
         .await?;
+    }
+    rows(&owner, "old", 50).await?; // writers leave old rows alone
+    // A read while both are open drops the old rows without waiting for either writer.
+    let wait = std::time::Duration::from_secs(5);
+    let page = tokio::time::timeout(wait, c.host_changes(Some(&m0), None, 100)).await??;
+    assert_eq!(page.pruned, 50);
+    assert!(page.hosts.is_empty(), "neither writer committed");
+    // Each writer writes again, in the other order, after the read.
+    for (w, host) in [(&b, "b2.example"), (&a, "a2.example")] {
+        w.script(&format!(
+            "INSERT INTO zn_tenant_host (host, tenant_id) VALUES ('{host}', {})",
+            tenant.0
+        ))
+        .await?;
+    }
+    a.script("COMMIT").await?;
+    b.script("COMMIT").await?;
+    let (mut hosts, _) = changed(&c, &page.mark, 100).await?;
+    hosts.sort();
+    assert_eq!(
+        hosts,
+        ["a.example", "a2.example", "b.example", "b2.example"]
+    );
     Ok(())
 }
 

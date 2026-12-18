@@ -15,7 +15,11 @@
 //!    lists of `migrate::lists` without it) with tenants in place: exactly that migration, a second
 //!    run applies nothing, the control role's writes are recorded, the application role still
 //!    reaches no control table, and a binary of the release before starts beside it;
-//! 7. with the cache off (a zero TTL) nothing is read and no watch runs.
+//! 7. with the cache off (a zero TTL) nothing is read and no watch runs;
+//! 8. with no mark (the start's read failed) a refresh reads one in one statement and expires every
+//!    cached host once;
+//! 9. a read longer than one refresh goes on from its last page at the next refresh instead of
+//!    starting again, one statement per page, and moves the mark only when it ends.
 mod common;
 
 use std::time::{Duration, Instant};
@@ -76,7 +80,11 @@ async fn refresh(s: &Server, what: &str) -> Result<Refreshed> {
 }
 
 fn named(named: usize, expired: usize) -> Refreshed {
-    Refreshed { named, expired }
+    Refreshed {
+        named,
+        expired,
+        ..Refreshed::default()
+    }
 }
 
 #[test]
@@ -306,6 +314,19 @@ fn the_change_log_upgrades_a_database_with_tenants_in_place() -> Result {
         let page = control.host_changes(Some(&mark), None, PAGE).await?;
         let hosts: Vec<&str> = page.hosts.iter().map(|c| c.host.as_str()).collect();
         assert_eq!(hosts, ["late.acme.test"]);
+        // A status change by the control role (as `zn tenant` and an operator's session write it)
+        // goes through the trigger too: every host of the tenant.
+        zn_sql::admin::Admin::connect(&control_url(&s.db)?)
+            .await?
+            .script(&format!(
+                "UPDATE zn_tenant SET status = 'suspended' WHERE id = {}",
+                s.acme.0
+            ))
+            .await?;
+        let page = control.host_changes(Some(&page.mark), None, PAGE).await?;
+        let mut hosts: Vec<&str> = page.hosts.iter().map(|c| c.host.as_str()).collect();
+        hosts.sort_unstable();
+        assert_eq!(hosts, [ACME, "late.acme.test"]);
         // The application role still reaches no control table, the change log included.
         zn_server::check_isolation(&control, &app_role()?).await?;
         // A binary of the release before: the schema is newer than it, and its start checks pass.
@@ -339,6 +360,86 @@ fn with_the_cache_off_nothing_is_read() -> Result {
         assert!(!off.tenants().changes().has_mark());
         assert_eq!(refresh_in(&off, "the cache off", 0).await?, named(0, 0));
         assert!(changes::watch(off, Duration::from_millis(50)).is_none());
+        Ok(())
+    })?
+}
+
+#[test]
+fn with_no_mark_a_refresh_reads_one_and_expires_every_cached_host() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        zn_server::migrate::run(
+            s.db.owner_url(),
+            &[zn_server::migrate::tenant_changes(&control_role()?)?],
+        )
+        .await?;
+        let control = control_role()?;
+        let control = control.ident().as_str();
+        // The start's read fails: no mark.
+        s.owner(&format!(
+            "REVOKE SELECT ON zn_tenant_change FROM \"{control}\""
+        ))
+        .await?;
+        changes::start(&s.state, DEADLINE).await;
+        assert!(!s.state.tenants().changes().has_mark());
+        assert_eq!(read(&s, ACME).await?, served());
+        assert_eq!(read(&s, BETA).await?, served());
+        assert_eq!(read(&s, "nobody.test").await?, unknown());
+        s.owner(&format!(
+            "GRANT SELECT ON zn_tenant_change TO \"{control}\""
+        ))
+        .await?;
+        // Nothing cached before can be checked against a mark: all of it goes, in one statement.
+        let done = refresh(&s, "the first mark").await?;
+        assert_eq!(done, named(0, 3), "acme, beta and the unknown host");
+        assert!(s.state.tenants().changes().has_mark());
+        assert_eq!(s.state.tenants().get(ACME, Instant::now()), None);
+        assert_eq!(read(&s, ACME).await?, served(), "looked up again");
+        assert_eq!(refresh(&s, "after the mark").await?, named(0, 0));
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_read_longer_than_one_refresh_goes_on_where_it_stopped() -> Result {
+    zn_sql::block_on(async {
+        let s = with_changes().await?;
+        let page = usize::try_from(PAGE)?;
+        let n = 2 * page + page / 2;
+        s.owner(&format!(
+            "INSERT INTO zn_tenant_host (host, tenant_id) \
+             SELECT 'r' || g || '.test', {} FROM generate_series(1, {n}) AS g",
+            s.acme.0
+        ))
+        .await?;
+        // One page per refresh (as a read that runs past its deadline would): each goes on after
+        // the last page read, never from the first, in one statement each.
+        for what in ["the first page", "the second page"] {
+            let (done, sent) = measure(changes::refresh_pages(&s.state, DEADLINE, 1)).await;
+            Budget {
+                statements: 1,
+                round_trips: 1,
+            }
+            .check(what, sent)?;
+            let done = done?;
+            assert_eq!((done.named, done.more), (page, true), "{what}");
+            assert!(s.state.tenants().changes().resuming());
+        }
+        // Committed while the read was under way: read after it ends, not by it.
+        s.owner(&format!(
+            "INSERT INTO zn_tenant_host (host, tenant_id) VALUES ('late.test', {})",
+            s.acme.0
+        ))
+        .await?;
+        let done = refresh(&s, "the last page").await?;
+        assert_eq!(
+            done,
+            named(n - 2 * page, 0),
+            "the rest, then the mark moves"
+        );
+        assert!(!s.state.tenants().changes().resuming());
+        assert_eq!(refresh(&s, "the change after it").await?, named(1, 0));
+        assert_eq!(refresh(&s, "nothing left").await?, named(0, 0));
         Ok(())
     })?
 }
