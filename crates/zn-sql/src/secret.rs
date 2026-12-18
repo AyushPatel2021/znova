@@ -10,8 +10,9 @@
 //!   pages the names by keyset and never selects `sealed` (values are write-only), and [`fetch`]
 //!   reads the sealed rows of a set of names with their data keys in one statement, for the claim
 //!   of a call job (a later slice): the same one statement for 1 name and 100.
-//! - `zn_secret_check (master_version, check_value, created_at)`: a control table, one key check
-//!   value per master key version ([`crate::control::Control::secret_check`]). It holds no tenant
+//! - `zn_secret_check (slot, master_version, check_value, created_at)`: a control table holding the
+//!   key check value of the one master key version in use ([`crate::control::Control::secret_check`];
+//!   its key `slot` may only be `current` until rotation keys it by version). It holds no tenant
 //!   data (CLAUDE.md rule 8 is untouched) and the application role cannot reach it.
 //!
 //! Both tenant tables have FORCE row-level security with the one tenant policy; `tenant_id` leads
@@ -25,8 +26,8 @@ use crate::IdentError;
 use crate::db::{Answer, Db, Fixed};
 use crate::ddl::{
     AppRole, Check, Column, ColumnType, CreateControlTable, CreateTable, DdlOp, DefaultExpr,
-    ForeignKey, FrameworkMigration, Index, NamedCheck, OnDelete, PrimaryKey, TENANT_COLUMN,
-    TableColumn,
+    ForeignKey, FrameworkMigration, Index, Literal, NamedCheck, OnDelete, PrimaryKey, SqlText,
+    TENANT_COLUMN, TableColumn,
 };
 use crate::error::DbError;
 use crate::ident::Ident;
@@ -40,14 +41,14 @@ pub const SECRET_TABLE: &str = "zn_secret";
 pub const CHECK_TABLE: &str = "zn_secret_check";
 /// The migration that creates the three.
 pub const MIGRATION: &str = "sql-0005-secrets";
+/// The one key of the check table's row (one master key version is checked until rotation).
+pub const CHECK_SLOT: &str = "current";
 /// The longest name the table holds.
 pub const NAME_BYTES_MAX: u32 = 255;
 /// The largest sealed value the table holds: a 64 KiB value and the format's 29 bytes.
 pub const SEALED_BYTES_MAX: u32 = 65_536 + 29;
 /// The longest `set_by` the table holds.
 pub const SET_BY_BYTES_MAX: u32 = 512;
-/// The most names one [`fetch`] reads (a claim's distinct secret names; far above any real job).
-pub const FETCH_NAMES_MAX: usize = 10_000;
 
 /// A tenant's data key as stored.
 #[derive(Clone, PartialEq, Eq)]
@@ -321,19 +322,13 @@ pub fn delete(tenant: TenantId, name: &str) -> Fixed {
     }
 }
 
-/// The statement that reads the sealed rows of `names` (distinct, at most [`FETCH_NAMES_MAX`]) with
-/// their data keys; a name with no secret is simply absent. Read its answer with [`fetched`].
-///
-/// # Errors
-/// `ZN-S322` above [`FETCH_NAMES_MAX`] names, before anything is sent.
-pub fn fetch(tenant: TenantId, names: &[String]) -> Result<Fixed, DbError> {
-    if names.len() > FETCH_NAMES_MAX {
-        return Err(DbError::Decode(format!(
-            "a secret fetch names {} secrets; at most {FETCH_NAMES_MAX}",
-            names.len()
-        )));
-    }
-    Ok(Fixed {
+/// The statement that reads the sealed rows of `names` (distinct) with their data keys; a name
+/// with no secret is simply absent. Read its answer with [`fetched`]. No cap here (CLAUDE.md rule
+/// 18): the caller bounds the names by its own unit (a call claim by its batch limits), and they
+/// travel as one JSON parameter, which Postgres bounds itself (docs/decisions.md 7.6 "As built").
+#[must_use]
+pub fn fetch(tenant: TenantId, names: &[String]) -> Fixed {
+    Fixed {
         tenant,
         statement: Statement {
             sql: FETCH.to_owned(),
@@ -341,7 +336,7 @@ pub fn fetch(tenant: TenantId, names: &[String]) -> Result<Fixed, DbError> {
         },
         rows: true,
         what: "secret fetch",
-    })
+    }
 }
 
 /// The rows a [`fetch`] answered, by name.
@@ -521,18 +516,39 @@ pub fn tables(app_role: &AppRole, control_role: &AppRole) -> Result<Vec<DdlOp>, 
         app_role: app_role.clone(),
     };
     let fk = object(SECRET_TABLE, "key_version", "fk")?;
+    // One row until rotation exists (slice 3 keys it by version): `slot` is its key and may only
+    // be `current`, so two first starts with different versions cannot both store a check.
+    // `SqlText::new` refuses only a NUL byte; the constant has none (a test reads the DDL).
+    let current = SqlText::new(CHECK_SLOT);
     let check = CreateControlTable {
         table: id(CHECK_TABLE)?,
         columns: vec![
+            TableColumn::Plain(Column {
+                name: id("slot")?,
+                ty: ColumnType::Text,
+                not_null: true,
+                default: current
+                    .clone()
+                    .map(|t| DefaultExpr::Value(Literal::Text(t))),
+            }),
             column("master_version", ColumnType::Bigint)?,
             column("check_value", ColumnType::Bytea)?,
             created_at("created_at")?,
         ],
         primary_key: PrimaryKey {
-            name: object(CHECK_TABLE, "master_version", "pk")?,
-            columns: vec![id("master_version")?],
+            name: object(CHECK_TABLE, "slot", "pk")?,
+            columns: vec![id("slot")?],
         },
-        checks: vec![octets(CHECK_TABLE, "check_value", 1, 1024)?],
+        checks: vec![
+            NamedCheck {
+                name: object(CHECK_TABLE, "slot", "ck")?,
+                check: Check::OneOf {
+                    column: id("slot")?,
+                    values: current.into_iter().collect(),
+                },
+            },
+            octets(CHECK_TABLE, "check_value", 1, 1024)?,
+        ],
         control_role: Some(control_role.clone()),
     };
     Ok(vec![

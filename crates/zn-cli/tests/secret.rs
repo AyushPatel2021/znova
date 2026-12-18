@@ -190,7 +190,7 @@ async fn stored(
     let at = wave.push(zn_sql::Item::Fixed(zn_sql::secret::fetch(
         tenant,
         &["billing-api".to_owned()],
-    )?));
+    )));
     let answers = pool
         .write(
             tenant,

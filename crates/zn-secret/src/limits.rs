@@ -25,9 +25,6 @@ pub const VALUE_BYTES_MAX: usize = 65_536;
 pub const ORIGINS_MAX: usize = 256;
 /// The most uses `ZN_SECRET_USES` may allow.
 pub const USES_MAX: usize = 1024;
-/// The longest origin or use the table holds (a host is at most 253 bytes).
-pub const ITEM_BYTES_MAX: usize = 300;
-
 /// What one secret may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {

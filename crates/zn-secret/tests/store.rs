@@ -98,7 +98,7 @@ async fn ready(t: &TestDb) -> Result<(Keys, Control)> {
 /// The sealed rows of `names`, read in one transaction.
 async fn fetch(db: &Db, tenant: TenantId, names: &[String]) -> Result<Vec<secret::Fetched>> {
     let mut wave = Wave::new();
-    let at = wave.push(Item::Fixed(secret::fetch(tenant, names)?));
+    let at = wave.push(Item::Fixed(secret::fetch(tenant, names)));
     let answers = db
         .write(tenant, Opening::default(), wave, End::Commit)
         .await?;
@@ -125,7 +125,7 @@ async fn set_list_and_delete_keep_their_budgets_and_never_show_the_value() -> Re
     let (done, again) = measure(store::set(&db, master, ACME, &s, "ops on host")).await;
     done?;
     let budget = Budget {
-        statements: 8,
+        statements: 5,
         round_trips: 2,
     };
     budget.check("secret set, first", first)?;
@@ -370,17 +370,20 @@ async fn two_first_starts_with_different_keys_keep_one_check_value() -> Result {
         Some(SecretError::WrongKey { version: 1 })
     );
     assert_eq!(format!("{wrong:?}"), "Keys::Wrong(1)");
-    let stored = a
+    let (_, stored) = a
         .secret_check(1, &MasterKey::from_bytes(winner, v1())?.check_value()?)
         .await?;
     MasterKey::from_bytes(winner, v1())?.verify_check(&stored)?;
-    // Another version is another row.
+    // Another version is refused until rotation exists: no second check row is left behind.
     let v2 = Version::new(2).ok_or("version")?;
     assert_eq!(
         Keys::check(MasterKey::from_bytes(loser, v2)?, &a)
-            .await?
-            .state(),
-        "ready"
+            .await
+            .err(),
+        Some(SecretError::CheckVersion {
+            stored: 1,
+            given: 2
+        })
     );
     assert_eq!(
         Keys::absent().master().err(),

@@ -23,7 +23,8 @@ pub enum SecretError {
         owner: u32,
         user: u32,
     },
-    /// `ZN-G844`: other users have a permission on the key file (its mode is shown).
+    /// `ZN-G844`: other users have a permission on the key file, or its group may write it (its
+    /// mode is shown).
     KeyFileMode { path: PathBuf, mode: u32 },
     /// `ZN-G845`: the key file does not hold exactly 32 bytes.
     KeyFileLength { path: PathBuf, bytes: u64 },
@@ -65,6 +66,12 @@ pub enum SecretError {
     /// `ZN-G861`: the database answered a secret statement with another shape than expected (a
     /// framework bug), or no check value came back.
     Shape(String),
+    /// `ZN-G862`: the control database holds the key check of another master key version: until
+    /// rotation exists, one version is checked, and a start with another one (often a mistyped
+    /// `ZN_KEY_VERSION`) is refused instead of leaving a second check row behind.
+    CheckVersion { stored: u32, given: u32 },
+    /// `ZN-G863`: `zn secret set` reads the value from standard input, which is a terminal.
+    Terminal,
     /// A database error, with its own `ZN-S` code.
     Db(DbError),
 }
@@ -96,6 +103,8 @@ impl SecretError {
             Self::NotFound { .. } => "ZN-G859",
             Self::MasterVersion { .. } => "ZN-G860",
             Self::Shape(_) => "ZN-G861",
+            Self::CheckVersion { .. } => "ZN-G862",
+            Self::Terminal => "ZN-G863",
             Self::Db(e) => e.code(),
         }
     }
@@ -132,7 +141,7 @@ impl fmt::Display for SecretError {
             Self::KeyFileMode { path, mode } => write!(
                 f,
                 "the key file {} has mode {mode:04o}: other users must have no permission on it \
-                 (chmod 600 or 400)",
+                 and its group no write (chmod 600, 400 or 640)",
                 path.display()
             ),
             Self::KeyFileLength { path, bytes } => write!(
@@ -188,6 +197,17 @@ impl fmt::Display for SecretError {
                  process has version {given}"
             ),
             Self::Shape(m) => write!(f, "a secret statement answered another shape: {m}"),
+            Self::CheckVersion { stored, given } => write!(
+                f,
+                "the control database checks master key version {stored}, but ZN_KEY_VERSION is \
+                 {given}: one version is checked until rotation exists; set ZN_KEY_VERSION={stored} \
+                 with its key file"
+            ),
+            Self::Terminal => f.write_str(
+                "the secret's value is read from standard input, which is a terminal: pipe it in \
+                 (zn secret set <host> <name> ... < file), so it never shows on the screen or in the \
+                 shell's history",
+            ),
             Self::Db(_) => Ok(()),
         }
     }
@@ -266,6 +286,11 @@ mod tests {
                 given: 1,
             },
             SecretError::Shape("x".into()),
+            SecretError::CheckVersion {
+                stored: 1,
+                given: 2,
+            },
+            SecretError::Terminal,
         ];
         let mut codes = Vec::new();
         for e in &all {
@@ -277,7 +302,7 @@ mod tests {
         unique.dedup();
         assert_eq!(unique, codes, "one code each, in order");
         assert_eq!(codes.first(), Some(&"ZN-G840"));
-        assert_eq!(codes.last(), Some(&"ZN-G861"));
+        assert_eq!(codes.last(), Some(&"ZN-G863"));
         let mode = SecretError::KeyFileMode {
             path: PathBuf::from("/k"),
             mode: 0o644,

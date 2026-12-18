@@ -85,9 +85,18 @@ fn a_loose_mode_a_bad_length_and_other_kinds_are_refused() -> Result<(), SecretE
     let ok = [7_u8; 32];
     assert!(MasterKey::load_for(&s.file("a", &ok, 0o600), v(1), user).is_ok());
     assert!(MasterKey::load_for(&s.file("b", &ok, 0o400), v(1), user).is_ok());
-    // The group may read (secret mounts often use a group); other users may do nothing.
+    // The group may read (secret mounts often use a group), never write; other users nothing.
     assert!(MasterKey::load_for(&s.file("c", &ok, 0o640), v(1), user).is_ok());
-    for (name, mode) in [("d", 0o644), ("e", 0o604), ("f", 0o602), ("g", 0o601)] {
+    assert!(MasterKey::load_for(&s.file("c4", &ok, 0o440), v(1), user).is_ok());
+    for (name, mode) in [
+        ("d", 0o644),
+        ("e", 0o604),
+        ("f", 0o602),
+        ("g", 0o601),
+        ("h", 0o660),
+        ("i", 0o620),
+        ("j", 0o670),
+    ] {
         let p = s.file(name, &ok, mode);
         assert_eq!(
             MasterKey::load_for(&p, v(1), user).err(),

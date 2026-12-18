@@ -4,11 +4,11 @@
 //!   the key file is loaded (a bad file refuses the start) and checked against its version's check
 //!   value on the control connection, inserted if absent and then re-read: a key that does not open
 //!   it refuses every secret use with `ZN-G846` instead of failing per call.
-//! - [`set`]: two writes in two round trips, for any value: the tenant's data key (version 1 made
-//!   when it has none, then the newest read back; a fresh candidate is wrapped beforehand, one AES
-//!   operation, so the first key costs no extra trip), then the sealed row upserted. Each write is
-//!   `BEGIN` with the tenant (2 statements), its statement and `COMMIT` sent together: 8 statements
-//!   in 2 round trips (`tests/store.rs` holds the budget).
+//! - [`set`]: one transaction in two round trips, for any value: `BEGIN` with the tenant (2
+//!   statements) and the tenant's data key (version 1 made when it has none, then the newest read
+//!   back; a fresh candidate is wrapped beforehand, one AES operation, so the first key costs no
+//!   extra trip), then the sealed row upserted with `COMMIT`: 5 statements in 2 round trips
+//!   (`tests/store.rs` holds the budget). A racing first key costs one statement more, once.
 //! - [`list`]: 1 statement in 1 round trip, a keyset page by name, never the value.
 //! - [`delete`]: one write, 4 statements in 1 round trip; an absent name is `ZN-G859`.
 //! - [`open`]: a fetched row opened with its data key (for egress at send time, a later slice, and
@@ -23,11 +23,11 @@ use std::sync::Arc;
 use zn_sql::control::Control;
 use zn_sql::query::TenantId;
 use zn_sql::secret::{self, Fetched, Page, SetSecret};
-use zn_sql::{Answer, Db, End, Item, Opening, Wave};
+use zn_sql::{Answer, Db, End, Item, Opening, Tx, Wave};
 
 use crate::cipher::Plain;
 use crate::error::SecretError;
-use crate::keys::{MasterKey, Wrapper, new_data_key};
+use crate::keys::{MasterKey, NewDataKey, Wrapper, new_data_key};
 use crate::limits::{Limits, Settings, Version};
 use crate::rules::{Name, Origins, Uses};
 
@@ -61,34 +61,63 @@ impl Keys {
         Self(State::Absent)
     }
 
-    /// The key of `settings` checked on `control` (see the module text).
+    /// The key of `settings` checked on `control` (see the module text): [`Keys::load`], then
+    /// [`Keys::checked`].
     ///
     /// # Errors
-    /// The key file's `ZN-G841` to `ZN-G845`, `ZN-G847`; the control connection's `ZN-S` errors
-    /// (`42P01` before `zn migrate`); `ZN-G861` when no check value comes back.
+    /// As [`Keys::load`] and [`Keys::checked`].
     pub async fn start(settings: &Settings, control: &Control) -> Result<Self, SecretError> {
-        let Some(path) = &settings.key_file else {
-            tracing::info!("ZN_KEY_FILE is not set: stored secrets are unavailable (ZN-G840)");
-            return Ok(Self::absent());
-        };
-        let key = MasterKey::load(path, settings.key_version)?;
-        Self::check(key, control).await
+        Self::checked(Self::load(settings)?, control).await
     }
 
-    /// `key` checked against its version's check value on `control`.
+    /// The key file of `settings`, loaded; `None` without `ZN_KEY_FILE`. No database: the server
+    /// loads it before it waits for the schema, so a bad file refuses the start at once.
     ///
     /// # Errors
-    /// As [`Keys::start`], without the key file's.
+    /// The key file's `ZN-G841` to `ZN-G845`, `ZN-G847`.
+    pub fn load(settings: &Settings) -> Result<Option<MasterKey>, SecretError> {
+        let Some(path) = &settings.key_file else {
+            tracing::info!("ZN_KEY_FILE is not set: stored secrets are unavailable (ZN-G840)");
+            return Ok(None);
+        };
+        MasterKey::load(path, settings.key_version).map(Some)
+    }
+
+    /// A key [`Keys::load`] gave, checked on `control`; no key is [`Keys::absent`].
+    ///
+    /// # Errors
+    /// As [`Keys::check`].
+    pub async fn checked(key: Option<MasterKey>, control: &Control) -> Result<Self, SecretError> {
+        match key {
+            Some(key) => Self::check(key, control).await,
+            None => Ok(Self::absent()),
+        }
+    }
+
+    /// `key` checked against the stored check value on `control` (inserted first if none is).
+    ///
+    /// # Errors
+    /// `ZN-G862` when the stored check is another version's; the control connection's `ZN-S`
+    /// errors (`42P01` before `zn migrate`); `ZN-G861` when no check value comes back; `ZN-G847`.
     pub async fn check(key: MasterKey, control: &Control) -> Result<Self, SecretError> {
         let version = key.version();
         let ours = key.check_value()?;
-        let stored = control
+        let (stored_version, stored) = control
             .secret_check(i64::from(version.get()), &ours)
             .await
             .map_err(|e| match e {
                 zn_sql::DbError::Decode(m) => SecretError::Shape(m),
                 other => SecretError::Db(other),
             })?;
+        if stored_version != i64::from(version.get()) {
+            let stored = u32::try_from(stored_version).map_err(|_| {
+                SecretError::Shape(format!("a stored master key version {stored_version}"))
+            })?;
+            return Err(SecretError::CheckVersion {
+                stored,
+                given: version.get(),
+            });
+        }
         match key.verify_check(&stored) {
             Ok(()) => {
                 tracing::info!(
@@ -206,8 +235,7 @@ async fn one(
     tenant: TenantId,
     item: zn_sql::Fixed,
 ) -> Result<Option<Answer>, SecretError> {
-    let mut wave = Wave::new();
-    let at = wave.push(Item::Fixed(item));
+    let (wave, at) = single(item);
     let answers = db
         .write(tenant, Opening::default(), wave, End::Commit)
         .await
@@ -216,7 +244,9 @@ async fn one(
 }
 
 /// Stores `secret` for `tenant`, sealed under the tenant's data key (made when it has none), set by
-/// `set_by`. Setting a name again replaces its value, origins and uses whole.
+/// `set_by`. Setting a name again replaces its value, origins and uses whole. One transaction in
+/// two round trips: `BEGIN` with the tenant and the data key (ensured), then the sealed row and
+/// `COMMIT`; a failure in between rolls it back, so no data key is kept without its secret.
 ///
 /// # Errors
 /// `ZN-G847`, `ZN-G848` or `ZN-G860` for a data key that does not unwrap, `ZN-G861`, the
@@ -229,16 +259,76 @@ pub async fn set(
     set_by: &str,
 ) -> Result<(), SecretError> {
     let candidate = new_data_key(master, tenant.0, Version::FIRST)?;
-    let master_version = i64::from(master.version().get());
-    let mut stored = None;
-    // A racing first key hides both rows from the statement's snapshot once; the second try sees
-    // the committed one.
-    for _ in 0..2 {
-        let item = secret::ensure_key(tenant, &candidate.wrapped, master_version);
-        stored = secret::ensured(one(db, tenant, item).await?.as_ref())?;
-        if stored.is_some() {
-            break;
+    let (wave, at) = single(ensure(master, tenant, &candidate));
+    let (tx, answers) = db
+        .open(tenant, Opening::default(), wave)
+        .await
+        .map_err(|e| SecretError::Db(e.error))?;
+    let row = match sealed(&tx, master, tenant, secret, &candidate, answers.get(at)).await {
+        Ok(row) => row,
+        Err(e) => {
+            // The rollback's own failure closes the connection, which rolls back too.
+            let _ = tx.rollback().await;
+            return Err(e);
         }
+    };
+    let (sealed, key_version) = row;
+    let row = SetSecret {
+        tenant,
+        name: secret.name.as_str(),
+        origins: &secret.origins.as_strings(),
+        uses: &secret.uses.as_strings(),
+        sealed: &sealed,
+        key_version,
+        set_by,
+    };
+    let (wave, at) = single(secret::set(&row));
+    let answers = tx
+        .finish(wave, End::Commit)
+        .await
+        .map_err(|e| SecretError::Db(e.error))?;
+    match answers.get(at) {
+        Some(Answer::Count(1)) => Ok(()),
+        other => Err(SecretError::Shape(format!(
+            "storing a secret answered {other:?}"
+        ))),
+    }
+}
+
+/// The statement that stores `candidate` as the tenant's first data key unless it has one, and
+/// returns the newest.
+fn ensure(master: &MasterKey, tenant: TenantId, candidate: &NewDataKey) -> zn_sql::Fixed {
+    secret::ensure_key(
+        tenant,
+        &candidate.wrapped,
+        i64::from(master.version().get()),
+    )
+}
+
+/// A wave of one statement, and its position.
+fn single(item: zn_sql::Fixed) -> (Wave<'static>, usize) {
+    let mut wave = Wave::new();
+    let at = wave.push(Item::Fixed(item));
+    (wave, at)
+}
+
+/// The value of `secret` sealed under the tenant's data key, which `first` (the answer of the
+/// ensure statement) returned, and that key's version. A racing first key hides both rows from the
+/// statement's snapshot once; one more statement in the same transaction (read committed) sees the
+/// committed one.
+async fn sealed(
+    tx: &Tx,
+    master: &MasterKey,
+    tenant: TenantId,
+    secret: &NewSecret,
+    candidate: &NewDataKey,
+    first: Option<&Answer>,
+) -> Result<(Vec<u8>, i64), SecretError> {
+    let mut stored = secret::ensured(first)?;
+    if stored.is_none() {
+        let (wave, at) = single(ensure(master, tenant, candidate));
+        let answers = tx.send(wave).await.map_err(|e| SecretError::Db(e.error))?;
+        stored = secret::ensured(answers.get(at))?;
     }
     let Some(stored) = stored else {
         return Err(SecretError::Shape(
@@ -264,21 +354,7 @@ pub async fn set(
         &secret.uses,
         secret.value.expose(),
     )?;
-    let row = SetSecret {
-        tenant,
-        name: secret.name.as_str(),
-        origins: &secret.origins.as_strings(),
-        uses: &secret.uses.as_strings(),
-        sealed: &sealed,
-        key_version: stored.version,
-        set_by,
-    };
-    match one(db, tenant, secret::set(&row)).await? {
-        Some(Answer::Count(1)) => Ok(()),
-        other => Err(SecretError::Shape(format!(
-            "storing a secret answered {other:?}"
-        ))),
-    }
+    Ok((sealed, stored.version))
 }
 
 /// One page of `tenant`'s secrets by name after `after`, at most `limit`: names, origins, uses,

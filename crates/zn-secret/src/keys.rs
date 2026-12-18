@@ -4,7 +4,7 @@
 //! - [`MasterKey::load`] reads `ZN_KEY_FILE`: a regular file or a symbolic link to one (secret
 //!   mounts are links), opened once and checked on the open file (so nothing is swapped in between):
 //!   still the file the path named, owned by the server's user or root, no permission for other
-//!   users, exactly 32 bytes. The buffer it was read into is wiped.
+//!   users and no write for the group, exactly 32 bytes. The buffer it was read into is wiped.
 //! - [`keygen`] writes a correct key file: 32 random bytes from aws-lc-rs, mode 0600, never over
 //!   an existing file.
 //! - [`Wrapper`] wraps and unwraps data keys and makes and verifies the key check value. The key
@@ -13,7 +13,7 @@
 //! - [`DataKey`] seals and opens a tenant's secret values.
 
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -24,8 +24,44 @@ use crate::error::SecretError;
 use crate::limits::Version;
 use crate::rules::{Name, Origins, Uses};
 
-/// Permission bits for other users: none may be set on the key file.
-const OTHERS: u32 = 0o007;
+/// Permission bits none may hold on the key file: any for other users, and write for the group (a
+/// group member who could write it could put a key of their own in place). The group may read it,
+/// for a secret mount shared through a group.
+const LOOSE: u32 = 0o027;
+
+/// `O_NONBLOCK` for the open of the key file, so a FIFO swapped in between the kind check and the
+/// open cannot block the start (the open file is checked again and refused, `ZN-G842`). The
+/// value is the kernel's generic one, used by every architecture listed; std has no constant for it
+/// and a C binding crate is not worth one flag (CLAUDE.md rule 15). Elsewhere the flag is left out
+/// and only the kind check before the open guards it.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+        target_arch = "powerpc64"
+    )
+))]
+const NONBLOCK: i32 = 0o4000;
+#[cfg(not(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+        target_arch = "powerpc64"
+    )
+)))]
+const NONBLOCK: i32 = 0;
 
 /// The effective user id of this process: the owner of `/proc/self` (Linux; the files of a
 /// process belong to its effective user). Read without `unsafe` (CLAUDE.md rule 13).
@@ -60,7 +96,8 @@ impl MasterKey {
     ///
     /// # Errors
     /// `ZN-G841` unreadable, `ZN-G842` not a regular file (or one behind a link), `ZN-G843`
-    /// another owner, `ZN-G844` a permission for others, `ZN-G845` not 32 bytes, `ZN-G847`.
+    /// another owner, `ZN-G844` a permission for others or group write, `ZN-G845` not 32 bytes,
+    /// `ZN-G847`.
     pub fn load(path: &Path, version: Version) -> Result<Self, SecretError> {
         Self::load_for(path, version, process_user()?)
     }
@@ -87,7 +124,11 @@ impl MasterKey {
         if !target.is_file() {
             return Err(kind());
         }
-        let mut file = File::open(path).map_err(|e| read(&e))?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(NONBLOCK)
+            .open(path)
+            .map_err(|e| read(&e))?;
         // The open file decides: still the same regular file, owner, mode and length.
         let meta = file.metadata().map_err(|e| read(&e))?;
         if !meta.is_file() || meta.dev() != target.dev() || meta.ino() != target.ino() {
@@ -100,7 +141,7 @@ impl MasterKey {
                 user,
             });
         }
-        if meta.mode() & OTHERS != 0 {
+        if meta.mode() & LOOSE != 0 {
             return Err(SecretError::KeyFileMode {
                 path: path.to_owned(),
                 mode: meta.mode() & 0o7777,

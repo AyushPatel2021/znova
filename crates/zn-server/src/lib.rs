@@ -308,6 +308,9 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
         .map(metrics::Token::read)
         .transpose()
         .map_err(StartError::Config)?;
+    // The master key file too, before the database: a bad one refuses the start at once, not after
+    // the schema wait (its check against the stored value comes once the schema fits).
+    let key = zn_secret::Keys::load(&config.secrets).map_err(StartError::Secret)?;
     let lists = migrate::lists(&config).map_err(StartError::Migrate)?;
     if config.migrate_on_start {
         let Some(owner) = owner else {
@@ -317,7 +320,7 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
             }));
         };
         let (control, db, installed) = Box::pin(migrated(&config, owner, &lists)).await?;
-        return Box::pin(run(config, control, db, installed, None, token)).await;
+        return Box::pin(run(config, control, db, installed, None, token, key)).await;
     }
     if owner.is_some() {
         // A server never gets owner rights by forgetting a setting (decisions 5).
@@ -344,7 +347,7 @@ pub async fn serve(config: Config) -> Result<(), StartError> {
     };
     let db = Box::pin(checked_pool(&config, &control, served.newer)).await?;
     let installed = Box::pin(startup::attach(&control, &db, modules, served)).await?;
-    Box::pin(run(config, control, db, installed, listener, token)).await
+    Box::pin(run(config, control, db, installed, listener, token, key)).await
 }
 
 /// A start whose schema does not fit yet (`first`): binds the API listener and serves the waiting
@@ -479,6 +482,7 @@ async fn run(
     installed: startup::Installed,
     listener: Option<listener::Listener>,
     token: Option<metrics::Token>,
+    key: Option<zn_secret::MasterKey>,
 ) -> Result<(), StartError> {
     let (registry, runtime) =
         compile_logic(config.logic, installed.registry, installed.bundles).await?;
@@ -506,9 +510,10 @@ async fn run(
     // The host change log's mark first, so a change committed while the cache warms is read by the
     // first refresh.
     tenant::changes::start(&state, config.tenant_refresh).await;
-    // The master key checked against its version's check value: a bad key file refuses the start,
-    // a wrong key refuses every secret use (`ZN-G846`), no key file leaves secrets off (`ZN-G840`).
-    let keys = zn_secret::Keys::start(&config.secrets, state.control())
+    // The master key (loaded first thing) checked against the stored check value: another
+    // version's check refuses the start (`ZN-G862`), a wrong key refuses every secret use
+    // (`ZN-G846`), no key file leaves secrets off (`ZN-G840`).
+    let keys = zn_secret::Keys::checked(key, state.control())
         .await
         .map_err(StartError::Secret)?;
     state.set_keys(keys);

@@ -2,7 +2,9 @@
 //! aws-lc-rs's `RandomizedNonceKey`, which draws the 96-bit nonce itself (nonce-misuse resistant).
 //!
 //! Every wrapped key and sealed value is `[algorithm id][nonce][ciphertext][tag]`; the id is
-//! [`AES_256_GCM_SIV`] (1). A later algorithm gets its own id beside it, never in its place.
+//! [`AES_256_GCM_SIV`] (1). A later algorithm gets its own id beside it, never in its place. The id
+//! is bound too: it leads the associated data the cipher authenticates, so a value relabelled with
+//! another id fails to open under that algorithm.
 //!
 //! Key bytes and opened values are wiped by hand ([`wipe`]) once used: the key objects themselves
 //! are aws-lc-rs's, whose C context is cleansed when dropped. This is best effort (copies the
@@ -120,7 +122,9 @@ impl Key {
         out.extend_from_slice(&[0; NONCE_BYTES]);
         out.extend_from_slice(plain);
         let body = out.get_mut(1 + NONCE_BYTES..).ok_or(SecretError::Crypto)?;
-        let sealed = self.0.seal_in_place_separate_tag(Aad::from(aad), body);
+        let sealed = self
+            .0
+            .seal_in_place_separate_tag(Aad::from(bound(AES_256_GCM_SIV, aad)), body);
         let Ok((nonce, tag)) = sealed else {
             // The buffer held the plaintext: wiped before it is given back to the allocator.
             wipe(&mut out);
@@ -153,12 +157,20 @@ impl Key {
         let mut buf = Plain::new(body.to_vec());
         let len = self
             .0
-            .open_in_place(nonce, Aad::from(aad), &mut buf.0)
+            .open_in_place(nonce, Aad::from(bound(id, aad)), &mut buf.0)
             .map_err(|_| SecretError::Open { what })?
             .len();
         buf.0.truncate(len);
         Ok(buf)
     }
+}
+
+/// The associated data the cipher authenticates: the algorithm id, then `aad`.
+fn bound(id: u8, aad: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + aad.len());
+    out.push(id);
+    out.extend_from_slice(aad);
+    out
 }
 
 impl fmt::Debug for Key {
@@ -233,6 +245,26 @@ mod tests {
         let empty = k.seal(b"", b"")?;
         assert_eq!(empty.len(), OVERHEAD);
         assert!(k.open(b"", &empty, "v")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn the_algorithm_id_is_bound_in_the_associated_data() -> Result<(), SecretError> {
+        let k = key()?;
+        let sealed = k.seal(b"aad", b"canary-value")?;
+        let (nonce, body) = sealed
+            .get(1..)
+            .ok_or(SecretError::Crypto)?
+            .split_at(NONCE_BYTES);
+        let open = |aad: Vec<u8>| -> Result<bool, SecretError> {
+            let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| SecretError::Crypto)?;
+            let mut buf = body.to_vec();
+            Ok(k.0.open_in_place(nonce, Aad::from(aad), &mut buf).is_ok())
+        };
+        // Only the id followed by the binding opens it: the binding alone, or another id, does not.
+        assert!(open(bound(AES_256_GCM_SIV, b"aad"))?);
+        assert!(!open(b"aad".to_vec())?);
+        assert!(!open(bound(2, b"aad"))?);
         Ok(())
     }
 

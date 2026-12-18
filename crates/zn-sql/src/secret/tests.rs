@@ -138,9 +138,9 @@ fn the_list_never_selects_the_value_and_pages_by_name() {
 }
 
 #[test]
-fn the_fetch_reads_every_name_in_one_statement_and_is_bounded() -> Result<(), DbError> {
+fn the_fetch_reads_every_name_in_one_statement() -> Result<(), DbError> {
     let names: Vec<String> = (0..100).map(|i| format!("s{i}")).collect();
-    let f = fetch(T, &names)?;
+    let f = fetch(T, &names);
     assert_eq!((f.rows, f.what), (true, "secret fetch"));
     assert_eq!(f.statement.params.len(), 2);
     let Some(Some(Value::Json(Json::Array(sent)))) = f.statement.params.get(1) else {
@@ -149,10 +149,6 @@ fn the_fetch_reads_every_name_in_one_statement_and_is_bounded() -> Result<(), Db
     assert_eq!(sent.len(), 100);
     assert!(FETCH.contains("ANY (ARRAY(SELECT jsonb_array_elements_text($2::jsonb)))"));
     assert!(FETCH.contains("k.\"version\" = s.\"key_version\""));
-    let at: Vec<String> = (0..FETCH_NAMES_MAX).map(|i| format!("s{i}")).collect();
-    assert!(fetch(T, &at).is_ok());
-    let over: Vec<String> = (0..=FETCH_NAMES_MAX).map(|i| format!("s{i}")).collect();
-    assert!(fetch(T, &over).is_err());
     let row: Row = vec![
         Some(Value::Text("api".into())),
         Some(Value::Json(json!(["https://a.example:443"]))),

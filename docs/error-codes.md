@@ -441,7 +441,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-G841` | Stored secrets: the key file cannot be opened or read (the I/O error's kind is shown), or the server's user cannot be read from `/proc/self` for the owner check. A set `ZN_KEY_FILE` that cannot be read refuses the start. | Check the path and that the server's user may read the file. |
 | `ZN-G842` | Stored secrets: the key file is not a regular file or a symbolic link to one (a folder, a device, a FIFO), or it changed between the checks and the open. | Point `ZN_KEY_FILE` at the key file itself, or at a link to it (secret mounts are links). |
 | `ZN-G843` | Stored secrets: the key file is owned by another user than the server's and root. | `chown` the key file to the server's user or to root. |
-| `ZN-G844` | Stored secrets: other users have a permission on the key file (its mode is shown). The group may read it; others may do nothing. | `chmod 600` (or `400`, or `640` for a group mount) the key file. |
+| `ZN-G844` | Stored secrets: other users have a permission on the key file, or its group may write it (its mode is shown). The group may read it; others may do nothing. | `chmod 600` (or `400`, or `640` for a group mount) the key file. |
 | `ZN-G845` | Stored secrets: the key file does not hold exactly 32 bytes (hex text, a trailing newline or a truncated file). | Write it with `zn secret keygen`: raw bytes, no hex, no newline. |
 | `ZN-G846` | Stored secrets: the master key does not open its version's check value in the control database: another key file was used first for this `ZN_KEY_VERSION` (two instances first started with different keys, or the wrong file). The server starts, but every secret use is refused with this code. | Give every instance the key file that was first used for this version, then restart. |
 | `ZN-G847` | Stored secrets: the cipher could not be set up or no random bytes could be drawn. | A broken build or system; report it. |
@@ -459,6 +459,8 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-G859` | Stored secrets: the tenant has no secret of this name (`zn secret delete`). | List the names with `zn secret list <host>`. |
 | `ZN-G860` | Stored secrets: the tenant's data key is wrapped under a master key version this process was not given (`ZN_KEY_VERSION`). | Set `ZN_KEY_VERSION` to the version the data keys were wrapped under; master key rotation comes later. |
 | `ZN-G861` | Stored secrets: the database answered a secret statement with another shape than expected, or no key check value came back after the insert (a framework bug). | Report it with the message. |
+| `ZN-G862` | Stored secrets: the control database holds the key check of another master key version. One version is checked until rotation exists, so a start with another `ZN_KEY_VERSION` (often a typo) is refused rather than leaving a second check row. | Set `ZN_KEY_VERSION` to the stored version with its key file. |
+| `ZN-G863` | Stored secrets: `zn secret set` reads the value from standard input, which is a terminal. | Pipe the value in (`zn secret set <host> <name> ... < file`). |
 
 `ZN-G828`-`ZN-G835` are reserved for egress streaming and the connection pool (AI's egress work, the AI design's egress section in the private notes); `ZN-G836`-`ZN-G839` for mail.
 
