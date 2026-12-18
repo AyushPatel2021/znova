@@ -277,6 +277,13 @@ pub struct Config {
     /// makes the view stale on its own (docs/decisions.md 7.1 "Suspended tenants listed while
     /// serving").
     pub suspended_read: Duration,
+    /// `ZN_READY_PING_MS` (`ZN_DB_POINT_STATEMENT_TIMEOUT_MS` plus 1,000, 100 to 600,000, else
+    /// `ZN-H515`): how long one readiness ping pair may take before it is a failed verdict. The
+    /// request pool's ping rides a reader connection behind the point reads, which may each run
+    /// up to their statement timeout, so a shorter deadline would fail every instance's probe
+    /// together under shared load (review 2026-12-19; docs/decisions.md 8 "Readiness is cheap").
+    /// The orchestrator's probe timeout must be above it.
+    pub ready_ping: Duration,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -392,6 +399,7 @@ impl fmt::Debug for Config {
             .field("suspended_refresh", &self.suspended_refresh)
             .field("ready_cache", &self.ready_cache)
             .field("suspended_read", &self.suspended_read)
+            .field("ready_ping", &self.ready_ping)
             .finish()
     }
 }
@@ -536,6 +544,7 @@ impl Config {
             suspended_refresh: suspended_refresh(&get)?,
             ready_cache: ready_cache(&get)?,
             suspended_read: suspended_read(&get)?,
+            ready_ping: ready_ping(&get)?,
         })
     }
 
@@ -1746,6 +1755,24 @@ fn suspended_read(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, Con
 fn read_fits(read_ms: u64, refresh_ms: u64) -> bool {
     let fifths = u64::from(crate::holds::STALE_INTERVALS) * 5 - 6;
     read_ms.saturating_mul(5) < refresh_ms.saturating_mul(fifths)
+}
+
+// ── The readiness ping deadline | review 2026-12-19 ──
+
+/// `ZN_READY_PING_MS`: 100 to 600,000; when unset `ZN_DB_POINT_STATEMENT_TIMEOUT_MS` plus 1,000
+/// (at most 600,000); else `ZN-H515`.
+fn ready_ping(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    let point = number(
+        get,
+        "ZN_DB_POINT_STATEMENT_TIMEOUT_MS",
+        2000,
+        1,
+        MAX_TIMEOUT_MS,
+    )?;
+    let default = point.saturating_add(1_000).min(600_000);
+    number(get, "ZN_READY_PING_MS", default, 100, 600_000)
+        .map(Duration::from_millis)
+        .map_err(|e| err(e.var, format!("ZN-H515: {}", e.reason)))
 }
 
 #[cfg(test)]
@@ -3750,5 +3777,38 @@ mod tests {
             bad.as_ref().is_err_and(|e| e.contains("ZN-H511")),
             "{bad:?}"
         );
+    }
+
+    #[test]
+    fn the_ready_ping_deadline_follows_the_point_timeout_and_is_bounded() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.ready_ping.as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            ms(&[]),
+            Ok(3_000),
+            "the default point timeout plus a second"
+        );
+        assert_eq!(
+            ms(&[("ZN_DB_POINT_STATEMENT_TIMEOUT_MS", "5000")]),
+            Ok(6_000)
+        );
+        assert_eq!(
+            ms(&[("ZN_DB_POINT_STATEMENT_TIMEOUT_MS", "3600000")]),
+            Ok(600_000),
+            "the derived default stays within the range"
+        );
+        assert_eq!(ms(&[("ZN_READY_PING_MS", "100")]), Ok(100));
+        assert_eq!(ms(&[("ZN_READY_PING_MS", "600000")]), Ok(600_000));
+        for bad in ["99", "600001", "0", "x", "-1"] {
+            let got = ms(&[("ZN_READY_PING_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_READY_PING_MS: ZN-H515")),
+                "{bad:?}: {got:?}"
+            );
+        }
     }
 }

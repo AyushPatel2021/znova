@@ -17,9 +17,11 @@
 //! shared with every host lookup, so they are shared too ([`Ready`]): every probe within
 //! `ZN_READY_CACHE_MS` (1 s) of the last ping pair reads its verdict, good or failed, and probes
 //! arriving while a pair is out wait for it instead of sending their own (single flight). A pair
-//! that has not answered within the same interval is a failed verdict (its bound, rule 18). A probe
-//! flood sends at most one pair per interval; the in-memory checks are read by every probe, so a
-//! stale view or an unsafe pool shows at once.
+//! that has not answered within `ZN_READY_PING_MS` (the point statement timeout plus 1 s) is a
+//! failed verdict (its bound, rule 18): the pool's ping rides a reader behind point reads that may
+//! each run up to their statement timeout, so a deadline below it would fail every instance's probe
+//! together under shared load. A probe flood sends at most one pair per interval; the in-memory
+//! checks are read by every probe, so a stale view or an unsafe pool shows at once.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -34,6 +36,9 @@ use crate::state::AppState;
 
 /// How long a ping verdict serves every probe when `ZN_READY_CACHE_MS` is not set.
 pub const DEFAULT_READY_CACHE: Duration = Duration::from_secs(1);
+/// How long a ping pair may take when `ZN_READY_PING_MS` is not set: the default point statement
+/// timeout (2 s) plus 1 s.
+pub const DEFAULT_READY_PING: Duration = Duration::from_secs(3);
 
 pub async fn live() -> Response {
     respond(StatusCode::OK, &json!({"status": "live"}))
@@ -49,6 +54,8 @@ pub struct Ready {
     last: tokio::sync::Mutex<Option<(Instant, Result<(), String>)>>,
     probes: AtomicU64,
     pings: AtomicU64,
+    /// `ZN_READY_PING_MS` in milliseconds.
+    deadline: AtomicU64,
 }
 
 impl Default for Ready {
@@ -58,6 +65,7 @@ impl Default for Ready {
             last: tokio::sync::Mutex::new(None),
             probes: AtomicU64::new(0),
             pings: AtomicU64::new(0),
+            deadline: AtomicU64::new(millis(DEFAULT_READY_PING)),
         }
     }
 }
@@ -108,9 +116,10 @@ impl Ready {
 
     /// The last verdict of `ping` while it is younger than the interval, else one new run of it,
     /// made by the first probe to ask while the others wait for it (single flight). A run that has
-    /// not answered within the interval is a failed verdict, so a hung connection never holds the
-    /// probes past it, and a failed verdict is shared like a good one: a burst sends one failed
-    /// pair, never one each in turn. A failure is logged once per run, with its reason.
+    /// not answered within the deadline (`ZN_READY_PING_MS`) is a failed verdict, so a hung
+    /// connection never holds the probes past it, and a failed verdict is shared like a good one: a
+    /// burst sends one failed pair, never one each in turn. A failure is logged once per run, with
+    /// its reason.
     async fn verdict(&self, ping: impl AsyncFnOnce() -> Result<(), String>) -> bool {
         let mut last = self.last.lock().await;
         let every = self.every();
@@ -120,11 +129,12 @@ impl Ready {
             return verdict.is_ok();
         }
         self.pings.fetch_add(1, Ordering::Relaxed);
-        let verdict = match tokio::time::timeout(every, ping()).await {
+        let deadline = self.deadline();
+        let verdict = match tokio::time::timeout(deadline, ping()).await {
             Ok(verdict) => verdict,
             Err(_) => Err(format!(
-                "the ping pair did not answer within ZN_READY_CACHE_MS ({} ms)",
-                every.as_millis()
+                "the ping pair did not answer within ZN_READY_PING_MS ({} ms)",
+                deadline.as_millis()
             )),
         };
         if let Err(e) = &verdict {
@@ -133,6 +143,16 @@ impl Ready {
         let ok = verdict.is_ok();
         *last = Some((Instant::now(), verdict));
         ok
+    }
+
+    /// Sets `ZN_READY_PING_MS` ([`crate::config::Config::ready_ping`]); the server's start does,
+    /// before the listener.
+    pub fn set_deadline(&self, deadline: Duration) {
+        self.deadline.store(millis(deadline), Ordering::Relaxed);
+    }
+
+    fn deadline(&self) -> Duration {
+        Duration::from_millis(self.deadline.load(Ordering::Relaxed))
     }
 }
 
@@ -226,10 +246,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_ping_that_never_answers_fails_at_the_interval_and_is_shared() {
+    async fn a_ping_that_never_answers_fails_at_its_deadline_and_is_shared() {
         let r = Ready::default();
-        // The shortest interval the setting allows; the hung ping is cut there (a lower bound).
+        // The shortest interval and deadline the settings allow; the hung ping is cut there.
         r.set_every(Duration::from_millis(100));
+        r.set_deadline(Duration::from_millis(100));
         let runs = AtomicU64::new(0);
         let hung = || r.verdict(counted(&runs, None));
         let burst = tokio::join!(hung(), hung(), hung());
@@ -243,5 +264,27 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(r.verdict(counted(&runs, Some(Ok(())))).await);
         assert_eq!(runs.load(Ordering::Relaxed), 2);
+    }
+
+    /// A pair slower than the interval but within the deadline is a good verdict: a ping queued
+    /// behind a point read still inside its statement timeout never fails the probe (review
+    /// 2026-12-19).
+    #[tokio::test]
+    async fn a_slow_ping_within_its_deadline_is_ready() {
+        let r = Ready::default();
+        r.set_every(Duration::from_millis(100));
+        r.set_deadline(Duration::from_secs(60));
+        let slow = async || {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(())
+        };
+        assert!(
+            r.verdict(slow).await,
+            "past the interval, within the deadline"
+        );
+        let d = Ready::default();
+        assert_eq!(d.deadline(), DEFAULT_READY_PING);
+        d.set_deadline(Duration::from_millis(250));
+        assert_eq!(d.deadline(), Duration::from_millis(250));
     }
 }
