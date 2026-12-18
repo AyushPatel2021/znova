@@ -628,7 +628,9 @@ Order of work:
     - The control connection's role is never checked: `zn serve` with a superuser `ZN_CONTROL_DATABASE_URL`
       started and answered ready, so host lookups for unauthenticated traffic ran as the owner (rule 19). A
       start and CLI check like `check_pool`: the control role itself, not superuser, `BYPASSRLS`, an owner or a
-      member of one, with a new `ZN-H` code and a test with the owner URL.
+      member of one, with a new `ZN-H` code and a test with the owner URL. Branch `fix/control-role`: done
+      (`ZN-H520`, `startup::check_control` at start and in the CLI's control connection; decisions 7.1 "The
+      control connection runs as the control role alone").
     - `zn serve` starts logging with `logging::init`, not `logging::start`: `ZN_LOG_FORMAT=json` is ignored,
       request lines carry a double prefix and the `ZN_LOG_QUEUE` bounds do not apply, while the help sends
       production to `zn serve`. Start it like zn-server's own main, with a test.
