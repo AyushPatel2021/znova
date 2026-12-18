@@ -284,6 +284,8 @@ def self_test() -> None:
         "crates/zn-egress/src/lib.rs": "use tokio::net::lookup_host;\nfn c() { TcpStream::connect(a); }\n",
         # Uses its DEBUG_SECRET_ALLOWED entry, which reads as stale in a member without the type.
         "crates/zn-egress/src/client.rs": "#[derive(Debug)]\npub struct EgressStats {\n    pub secrets: S,\n}\n",
+        "crates/zn-egress/src/secret.rs": "#[derive(Debug)]\npub struct SecretStats {\n    pub sealed: u64,\n}\n"
+                                          "#[derive(Debug)]\nstruct SecretMeter {\n    sealed: u64,\n}\n",
         "crates/zn-a/src/serve.rs": "// TcpStream::connect in a comment\nfn s() { let l = TcpListener::bind(a); "
                                     "let t = \"lookup_host reqwest\"; let my_lookup_hosts = 1; }\n",
         "crates/zn-a/src/pool.rs": "// DbConfig::new(u) in a comment\nfn p() { Db::connect(&DbConfig::requests(u)); "
@@ -1596,9 +1598,14 @@ def self_test_pnpm_pin() -> None:
 # so an attribute split over lines matches and nothing quoted does. A derive that names `Debug` (a path such as
 # `std::fmt::Debug` too) over such a field fails unless `file:Type` is listed in DEBUG_SECRET_ALLOWED with the
 # reason the field is not a secret. A stale entry (the file or the type is gone, or no field matches any more)
-# fails, when its member is in the workspace. A tuple struct has no field names to read and is out of scope.
+# fails, when its member is in the workspace. A tuple struct has no field names, so its own name is judged
+# (`MasterKey([u8; 32])`), never its field's type: `struct Holder(String)` over a secret passes, as does an enum's
+# tuple variant (`Secret(String)`; measured: every such variant today wraps an error), so name such types plainly.
 SECRET_FIELD = re.compile(r"password|passwd|secret|token|hash$|payload|cookie|authorization|credential"
-                          r"|api_?key|private_?key|signing_?key|session_?key|bearer", re.I)
+                          r"|api_?key|private_?key|signing_?key|session_?key|bearer"
+                          # Key material and what it seals, and connection strings that carry a password (review
+                          # 2026-12-18b); a bare `key` stays out: it names cache, record and primary keys everywhere.
+                          r"|plain|sealed|wrapped|master|(?:^|_)url$|dsn|ciphertext|seed", re.I)
 DEBUG_SECRET = "a derived Debug over a field that may hold a secret: write Debug by hand and redact it"
 DEBUG_SECRET_ALLOWED = {
     "crates/zn-auth/src/config.rs:AuthConfig": "hash is the Argon2 cost settings and the hash_* fields are limits, no hash value",
@@ -1609,6 +1616,9 @@ DEBUG_SECRET_ALLOWED = {
     "crates/zn-cli/src/tenant.rs:TokenRequest": "reset_password is the consent flag, not a password",
     "crates/zn-engine/src/manifest.rs:Field": "secret is the declared flag that a field is secret, not a value",
     "crates/zn-engine/src/registry.rs:Field": "secret is the declared flag that a field is secret, not a value",
+    "crates/zn-egress/src/secret.rs:SecretStats": "sealed counts sealed values that did not open, no value",
+    "crates/zn-egress/src/secret.rs:SecretMeter": "sealed is the counter behind SecretStats.sealed, no value",
+    "crates/zn-secret/src/error.rs:SecretError": "wrapped is the master key version a data key is wrapped under, a number",
     "crates/zn-server/src/config.rs:ObserveConfig": "metrics_token_file is the path of the token file, never its text",
     "crates/zn-egress/src/client.rs:EgressStats": "secrets is SecretStats, counts of opens and refusals, never a value",
 }
@@ -1619,7 +1629,8 @@ NAMED_FIELD = re.compile(r"(?<![:\w])(?:r#)?(\w+)\s*:(?!:)")
 
 def debug_secret_fields(code: str) -> list[tuple[int, str, str]]:
     """(offset, type name, field name) of every field matching SECRET_FIELD in a struct or enum whose derive list
-    names `Debug`, in `code` already blanked of comments and literals."""
+    names `Debug`, in `code` already blanked of comments and literals. A tuple struct has no field names, so its
+    own name speaks for its field: `struct MasterKey([u8; 32])` is reported as field `0`."""
     found = []
     for derive in DERIVE_DEBUG.finditer(code):
         if not re.search(r"(?:^|[,:\s])Debug\s*(?:,|$)", derive.group(1)):
@@ -1632,6 +1643,12 @@ def debug_secret_fields(code: str) -> list[tuple[int, str, str]]:
         while i < len(code) and not (angle == 0 and code[i] in "{;("):
             angle += (code[i] == "<") - (code[i] == ">" and code[i - 1] != "-")
             i += 1
+        if i < len(code) and code[i] == "(" and head.group(1) == "struct":
+            # CamelCase to snake_case keeping acronyms whole: `DSNKey` -> `dsn_key`, `DatabaseURL` -> `database_url`.
+            snake = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", head.group(2)).lower()
+            if SECRET_FIELD.search(snake):
+                found.append((head.start(2), head.group(2), "0"))
+            continue
         if i >= len(code) or code[i] != "{":
             continue
         end = closing(code, i)
@@ -1686,6 +1703,10 @@ def debug_secrets_self_test() -> None:
         "#[derive(Debug)]\nstruct Stale { api_key: String }\n"
         "fn f() {\n    #[derive(Debug)]\n    struct N { cookie: String }\n}\n"
         "#[derive(Clone, Debug)]\n/// A doc comment.\n// a plain comment\nstruct P { bearer: String }\n"
+        "#[derive(Debug)]\npub struct MasterKey([u8; 32]);\n"
+        "#[derive(Debug)]\nstruct Q { database_url: String, wrapped: Vec<u8> }\n"
+        "#[derive(Debug)]\npub(crate) struct DSNKey(String);\n#[derive(Clone, Debug)]\nstruct DatabaseURL<T>(pub T);\n"
+        "#[derive(Debug)]\nstruct APIKey(String);\n"
     )
     good = (
         "#[derive(Clone)]\nstruct A { password_hash: String }\n"
@@ -1693,6 +1714,7 @@ def debug_secrets_self_test() -> None:
         "// #[derive(Debug)] struct C { payload: Json }\n"
         'const S: &str = "#[derive(Debug)] struct D { payload: Json }";\n'
         "#[derive(Debug)]\nstruct Tuple(String);\n"
+        "#[derive(Debug)]\nstruct Counts { url_hits: u64, key: String }\n"
         "struct Manual { payload: Json }\n"
         "impl std::fmt::Debug for Manual {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n"
         "        f.debug_struct(\"Manual\").finish_non_exhaustive()\n    }\n}\n"
@@ -1720,7 +1742,10 @@ def debug_secrets_self_test() -> None:
         found = "\n".join(check_debug_secrets(files, root, allowed))
         for expected in ("bad.rs:2: " + DEBUG_SECRET + " (A.password_hash)", "bad.rs:10: " + DEBUG_SECRET + " (B.payload)",
                          "bad.rs:13: " + DEBUG_SECRET + " (C.session_token)", "bad.rs:15: " + DEBUG_SECRET + " (D.secret)",
-                         "bad.rs:20: " + DEBUG_SECRET + " (N.cookie)", "bad.rs:25: " + DEBUG_SECRET + " (P.bearer)"):
+                         "bad.rs:20: " + DEBUG_SECRET + " (N.cookie)", "bad.rs:25: " + DEBUG_SECRET + " (P.bearer)",
+                         "bad.rs:27: " + DEBUG_SECRET + " (MasterKey.0)", "bad.rs:29: " + DEBUG_SECRET + " (Q.database_url)",
+                         "bad.rs:29: " + DEBUG_SECRET + " (Q.wrapped)", "bad.rs:31: " + DEBUG_SECRET + " (DSNKey.0)",
+                         "bad.rs:33: " + DEBUG_SECRET + " (DatabaseURL.0)", "bad.rs:35: " + DEBUG_SECRET + " (APIKey.0)"):
             assert expected in found, f"self-test: no error mentioning {expected!r} in:\n{found}"
         for unexpected in ("good.rs", "tests.rs", "t.rs", "Stale"):
             assert unexpected not in found, f"self-test: an error mentioning {unexpected!r} in:\n{found}"
