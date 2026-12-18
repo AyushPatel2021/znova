@@ -125,15 +125,26 @@ impl Loaded {
 }
 
 /// The data files of `module`: `data/*.json` and `demo/*.json`, by kind and then name. Other entries
-/// of those folders are returned too, so the check names them.
+/// of those folders are returned too, so the check names them. Nothing is followed out of the module:
+/// the build no longer copies these folders into its sandbox, so this is where a link is caught.
 ///
 /// # Errors
-/// `ZN-M076` for a folder or file that cannot be read.
+/// `ZN-M076` for a folder or file that cannot be read, and for a `data/` or `demo/` folder, or an
+/// entry in one, that is a symbolic link or anything but a regular file or folder (the path only,
+/// never what it points to).
 pub fn read(module: &Module) -> Result<Vec<RawFile>, InstallError> {
     let mut out = Vec::new();
     for kind in [Kind::Data, Kind::Demo] {
         let dir = module.dir.join(kind.as_str());
-        if !dir.is_dir() {
+        let meta = match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(unreadable(&dir, &e)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(not_regular(&dir));
+        }
+        if !meta.is_dir() {
             continue;
         }
         let entries = std::fs::read_dir(&dir).map_err(|e| unreadable(&dir, &e))?;
@@ -147,7 +158,11 @@ pub fn read(module: &Module) -> Result<Vec<RawFile>, InstallError> {
             let name = path
                 .file_name()
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-            let text = if path.is_file() {
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| unreadable(&path, &e))?;
+            if !regular(&meta) {
+                return Err(not_regular(&path));
+            }
+            let text = if meta.is_file() {
                 std::fs::read_to_string(&path).map_err(|e| unreadable(&path, &e))?
             } else {
                 String::new()
@@ -215,4 +230,24 @@ pub async fn record_id(
         .await
         .map_err(InstallError::db(format!("reading {model}")))?;
     Ok((!found.is_empty()).then_some(record))
+}
+
+// ── Shipped data stays inside the module (review of 2026-12-18) ──
+
+/// A regular folder or file: never a symbolic link, a device, a socket or a pipe. A second hard link
+/// is allowed: it cannot reach a file its owner could not copy in, and snapshot tools (`cp -al`,
+/// `rsync --link-dest`, a deduplicated store) make them. Left open: the entry swapped for a link
+/// between this check and the read, which needs write access to the module folder, and so control of
+/// what installs anyway.
+fn regular(meta: &std::fs::Metadata) -> bool {
+    let kind = meta.file_type();
+    !kind.is_symlink() && (kind.is_dir() || kind.is_file())
+}
+
+fn not_regular(path: &Path) -> InstallError {
+    InstallError::Source {
+        path: path.display().to_string(),
+        message: "shipped data must be regular files inside the module: a link or a special file is refused"
+            .into(),
+    }
 }
