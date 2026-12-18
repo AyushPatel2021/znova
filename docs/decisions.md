@@ -4439,7 +4439,11 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     rev82, 2026-12-18): the interval was the deadline before, which cut a read of many pages at a short
     interval and tied two unrelated knobs. The worst-case lag of a suspension is the longest pause
     (1.2 x the interval) plus the read deadline, 2.4 s + 5 s = 7.4 s at the defaults; a read that
-    answers in milliseconds, as one page does, keeps it near the pause. 2 s matches the host change
+    answers in milliseconds, as one page does, keeps it near the pause. The deadline must stay below
+    10.8 x the refresh (`ZN-H514` at start; rev82 recheck): a failed read ages the view by the
+    longest pause plus the read, and past 12 intervals the view is stale, so a longer deadline would
+    let one slow read take readiness down and stop every tenant's module jobs instead of twelve
+    failures in a row (the default 5,000 ms needs a refresh of 463 ms or more). 2 s matches the host change
     log, so the `404` of host resolution and admission's refusal reach a process within about the same
     bound. A failure (`ZN-H512`, logged) keeps the last view, never admitting a suspended tenant on an
     error; the same staleness rule as the holds (the last refresh failed and the view is older than 12

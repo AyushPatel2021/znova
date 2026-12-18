@@ -175,7 +175,8 @@ pub enum StartError {
     /// The master key file (`ZN_KEY_FILE`) is unusable, or the key check could not be read, with
     /// stored secrets' own `ZN-G` code (docs/decisions.md 7.6); a wrong key does not stop the start.
     Secret(zn_secret::SecretError),
-    /// `ZN-H512`: the suspended tenants could not be read at start ([`suspended::start`]).
+    /// `ZN-H512`: the suspended tenants could not be read at start ([`suspended::start`]); a CLI
+    /// command that builds the server state is refused with it too.
     Suspended(suspended::Failed),
 }
 
@@ -190,8 +191,8 @@ impl fmt::Display for StartError {
             Self::Serve(m) => write!(f, "ZN-H433: cannot serve: {m}"),
             Self::Exposed(role) => write!(
                 f,
-                "ZN-H434: the application role {role:?} can reach a control relation (one of {}: \
-                 zn_sql::control::CONTROL_RELATIONS); revoke it",
+                "ZN-H434: the application role {role:?} can reach a control relation (one of {}); \
+                 revoke it",
                 zn_sql::control::CONTROL_RELATIONS.join(", ")
             ),
             Self::Db(e) => e.fmt(f),
@@ -226,7 +227,10 @@ impl fmt::Display for StartError {
                 "ZN-H497: ZN_ACROSS_ROLE {role:?} cannot own the cross-tenant functions: {why}"
             ),
             Self::Secret(e) => e.fmt(f),
-            Self::Suspended(e) => write!(f, "{e}; the start is refused"),
+            Self::Suspended(e) => write!(
+                f,
+                "{e}; refused, since a suspended tenant could not be told apart"
+            ),
         }
     }
 }

@@ -120,10 +120,12 @@ partitions are made ahead.
   in the server's log, never in the answer (decisions 8 "Readiness is cheap").
 - Probe as often as the orchestrator likes: every probe within `ZN_READY_CACHE_MS` (1 s) of the last check
   reads its verdict, good or failed, so a flood of probes costs at most one ping of each connection per
-  interval, and a check that does not answer within the same interval counts as failed.
+  interval, and a check that does not answer within the same interval counts as failed. So a short
+  `ZN_READY_CACHE_MS` also shortens that timeout: on a busy instance whose database answers slower than
+  it, probes turn not ready although the database is up; keep it above the pings' usual time under load.
 - A tenant suspended in the control table is refused on every channel within about
   `ZN_SUSPENDED_REFRESH_MS` (2 s; at worst 1.2 times it plus `ZN_SUSPENDED_READ_MS`, the deadline of
-  each read) and served again as soon after it is made active (decisions 7.1 "Suspended tenants listed while
-  serving"). Its callers get the answer of an address nobody serves. `zn_tenants_suspended` counts them;
+  each read, which must stay below 10.8 times the refresh) and served again as soon after it is made
+  active (decisions 7.1 "Suspended tenants listed while serving"). Its callers get the answer of an address nobody serves. `zn_tenants_suspended` counts them;
   alert on `zn_suspended_refresh_failing` staying above zero, which means the control connection cannot
   read the tenants (`ZN-H512` in the log).

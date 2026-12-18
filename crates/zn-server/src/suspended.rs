@@ -131,7 +131,8 @@ pub fn merge(previous: &Suspended, listed: Vec<TenantId>) -> (Suspended, Change)
     (now, Change { suspended, resumed })
 }
 
-/// Why a read kept the last view (`ZN-H512`).
+/// Why a read failed (`ZN-H512`): a refresh keeps the last view, a start or a CLI command is
+/// refused.
 #[derive(Debug)]
 pub enum Failed {
     /// The listing failed.
@@ -144,13 +145,10 @@ impl std::fmt::Display for Failed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let code = code::SUSPENDED_UNREAD;
         match self {
-            Self::Db(e) => write!(
-                f,
-                "{code}: the suspended tenants could not be read ({e}); the last view stays"
-            ),
+            Self::Db(e) => write!(f, "{code}: the suspended tenants could not be read ({e})"),
             Self::Timeout(d) => write!(
                 f,
-                "{code}: the suspended tenants were not read within {} ms; the last view stays",
+                "{code}: the suspended tenants were not read within {} ms",
                 d.as_millis()
             ),
         }
@@ -216,7 +214,7 @@ pub async fn refresh(state: &AppState, deadline: Duration) -> Result<Change, Fai
                 code = code::SUSPENDED_UNREAD,
                 failing,
                 error = %e,
-                "suspended tenants refresh failed"
+                "suspended tenants refresh failed; the last view stays"
             );
             if watch.stale() && !was_stale {
                 tracing::error!(
@@ -302,17 +300,17 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_names_its_code_and_keeps_the_view() {
+    fn a_failure_names_its_code_and_its_cause() {
         let late = Failed::Timeout(Duration::from_millis(2000)).to_string();
         assert_eq!(
             late,
-            "ZN-H512: the suspended tenants were not read within 2000 ms; the last view stays"
+            "ZN-H512: the suspended tenants were not read within 2000 ms"
         );
         let db = Failed::Db(DbError::Connect("refused".into())).to_string();
         assert!(
             db.starts_with("ZN-H512: the suspended tenants could not be read ("),
             "{db}"
         );
-        assert!(db.ends_with("); the last view stays"), "{db}");
+        assert!(db.ends_with("refused)"), "{db}");
     }
 }

@@ -264,7 +264,8 @@ fn a_start_that_cannot_read_the_suspended_tenants_is_refused() -> Result {
         let refused = zn_server::StartError::Suspended(e).to_string();
         assert!(
             refused.starts_with("ZN-H512: the suspended tenants could not be read (")
-                && refused.ends_with("; the last view stays; the start is refused"),
+                && refused
+                    .ends_with("); refused, since a suspended tenant could not be told apart"),
             "{refused}"
         );
         Ok(())

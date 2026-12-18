@@ -554,7 +554,9 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  read keeps the view, ZN-H512, at start
                                                  refuses it; failing and older than 12
                                                  intervals: not ready),
-                                                 ZN_SUSPENDED_READ_MS 5000 (100..600000,
+                                                 ZN_SUSPENDED_READ_MS 5000 (100..600000 and
+                                                 below 10.8 x ZN_SUSPENDED_REFRESH_MS, so one
+                                                 failed read never makes the view stale;
                                                  ZN-H514; the deadline of each read, at
                                                  start, by the CLI and in a refresh);
                                                  readiness, decisions 8 "Readiness is cheap":
