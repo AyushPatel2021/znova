@@ -115,11 +115,25 @@ fn an_untrusted_peer_is_its_own_client_whatever_it_forwards() -> Result {
         assert_eq!(result(&got), LOOKED_UP, "the proxy's own network");
         let got = search(&s, "d2.test", "10.0.0.5:40000", Some("_hidden")).await?;
         assert_eq!(result(&got), LIMITED, "the same proxy, already spent");
+        // With a trusted hop on the right of the garbage, that hop is the client: its own allowance,
+        // where the socket-only reading would have charged the spent proxy.
+        let got = search(
+            &s,
+            "d3.test",
+            "10.0.0.5:40000",
+            Some("198.51.100.9, garbage, 10.2.2.2"),
+        )
+        .await?;
+        assert_eq!(
+            result(&got),
+            LOOKED_UP,
+            "the trusted hop 10.2.2.2, not the peer"
+        );
         assert_eq!(
             s.state.proxy_stats(),
             ProxyStats {
                 forwarded: 0,
-                malformed: 2
+                malformed: 3
             }
         );
         Ok(())

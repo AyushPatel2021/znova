@@ -2,7 +2,9 @@ use std::net::IpAddr;
 
 use axum::http::{HeaderMap, HeaderValue};
 
-use super::{FORWARDED_FOR, MAX_TRUSTED, Net, ProxyCounts, ProxyStats, Source, TrustedProxies};
+use super::{
+    FORWARDED_FOR, MAX_HOPS, MAX_TRUSTED, Net, ProxyCounts, ProxyStats, Source, TrustedProxies,
+};
 
 fn ip(text: &str) -> IpAddr {
     text.parse().expect("a test address")
@@ -51,8 +53,12 @@ fn networks_are_read_and_matched() {
 #[test]
 fn bad_networks_are_refused() {
     for (text, why) in [
-        ("0.0.0.0/0", "trusts every address"),
-        ("::/0", "trusts every address"),
+        ("0.0.0.0/0", "wider than a /8"),
+        ("::/0", "wider than a /16"),
+        ("0.0.0.0/1", "wider than a /8"),
+        ("128.0.0.0/7", "wider than a /8"),
+        ("::ffff:0.0.0.0/1", "wider than a /8"),
+        ("2000::/3", "wider than a /16"),
         ("10.0.0.5/8", "bits set past its prefix"),
         ("10.0.0.0/33", "prefix must be"),
         ("2001:db8::/129", "prefix must be"),
@@ -79,8 +85,12 @@ fn the_list_is_parsed_blanks_skipped_and_bounded() {
     let over = format!("{at},192.0.2.1");
     let err = TrustedProxies::parse(&over).expect_err("past the limit");
     assert!(err.contains("at most 1024"), "{err}");
-    let err = TrustedProxies::parse("10.0.0.0/8,0.0.0.0/0").expect_err("every address");
-    assert!(err.contains("trusts every address"), "{err}");
+    let err = TrustedProxies::parse("10.0.0.0/8,0.0.0.0/1,128.0.0.0/1").expect_err("every address");
+    assert!(err.contains("wider than a /8"), "{err}");
+    assert!(
+        TrustedProxies::parse("10.0.0.0/8,2001::/16").is_ok(),
+        "the widest allowed"
+    );
 }
 
 #[test]
@@ -209,5 +219,61 @@ fn counts_follow_the_source() {
             forwarded: 2,
             malformed: 1
         }
+    );
+}
+
+#[test]
+fn the_walk_stops_after_the_most_trusted_hops() {
+    let p = proxies("10.0.0.0/8");
+    let peer = ip("10.0.0.5");
+    // The client right before the cap is still read.
+    let mut hops: Vec<String> = (0..MAX_HOPS - 1)
+        .map(|i| format!("10.0.{}.{}", i / 250, i % 250 + 1))
+        .collect();
+    let within = format!("198.51.100.7, {}", hops.join(", "));
+    assert_eq!(
+        p.client(peer, &headers(&[&within])),
+        (ip("198.51.100.7"), Source::Forwarded)
+    );
+    // One trusted hop more and the walk stops at the last hop it read, never past it.
+    hops.push("10.9.9.9".to_owned());
+    let past = format!("198.51.100.7, {}", hops.join(", "));
+    let (client, source) = p.client(peer, &headers(&[&past]));
+    assert_eq!(source, Source::Malformed);
+    assert_eq!(
+        client,
+        ip(hops.first().expect("a hop")),
+        "the last hop read, leftmost of the cap"
+    );
+    // A header of 100,000 trusted entries costs the same walk.
+    let flood = vec!["10.1.1.1"; 100_000].join(",");
+    assert_eq!(
+        p.client(peer, &headers(&[&flood])),
+        (ip("10.1.1.1"), Source::Malformed)
+    );
+}
+
+#[test]
+fn odd_entries_are_pinned() {
+    let p = proxies("10.0.0.0/8");
+    let peer = ip("10.0.0.5");
+    // Zone ids, leading zeros and inner blanks are not addresses.
+    for entry in [
+        "fe80::1%eth0",
+        "[fe80::1%eth0]:80",
+        "010.0.0.1",
+        "198.51.100.7 1",
+        "198.51.100.7\t1",
+    ] {
+        assert_eq!(
+            p.client(peer, &headers(&[entry])),
+            (peer, Source::Malformed),
+            "{entry:?}"
+        );
+    }
+    // Blanks and tabs around an entry are trimmed.
+    assert_eq!(
+        p.client(peer, &headers(&["\t198.51.100.7\t, 10.1.1.1 "])),
+        (ip("198.51.100.7"), Source::Forwarded)
     );
 }

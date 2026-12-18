@@ -5,8 +5,14 @@
 //! the entries right of the client were written by trusted hops, and whatever a client writes on the
 //! left is never read. From any other peer the header is ignored and the socket decides. An entry
 //! that is not an address stops the walk at the last trusted hop seen, so a broken proxy never turns
-//! garbage into a client identity. An empty list trusts nobody (the default), and a network that
-//! trusts every address (`/0`) is refused at start.
+//! garbage into a client identity. An empty list trusts nobody (the default). A network wider than an
+//! IPv4 /8 or an IPv6 /16 is refused at start: a proxy list never needs one, and a few of them together
+//! (`0.0.0.0/1,128.0.0.0/1`) would trust every address. At most [`MAX_HOPS`] trusted hops are walked.
+//!
+//! Every address in the list can set any client identity: a host inside a listed network that sends a
+//! request writes the whole header itself. So the list names the proxies only, never whole workload
+//! networks, and each proxy must append the address it saw to the header (or replace it), never pass a
+//! client's header through untouched.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +22,16 @@ use axum::http::HeaderMap;
 /// The most networks `ZN_TRUSTED_PROXIES` may list. A fixed bound, not an operator setting: the list
 /// is typed by the operator and checked once at start, and a deployment has a handful of proxies.
 pub const MAX_TRUSTED: usize = 1024;
+
+/// The most trusted hops one request's walk reads before it stops at the last one, as for an entry
+/// that is not an address. Bounds the work of a header written by a host inside a listed network
+/// (the head limit allows about 100,000 entries): at most this many entries, each against at most
+/// [`MAX_TRUSTED`] networks. A real chain has a few hops.
+pub const MAX_HOPS: usize = 64;
+
+/// The shortest prefix a trusted network may have, IPv4 and IPv6.
+const MIN_PREFIX_V4: u8 = 8;
+const MIN_PREFIX_V6: u8 = 16;
 
 /// The forwarding header read from a trusted peer.
 pub const FORWARDED_FOR: &str = "x-forwarded-for";
@@ -29,8 +45,9 @@ pub struct Net {
 
 impl Net {
     /// Reads `a.b.c.d`, `a.b.c.d/n`, an IPv6 address or `addr/n`. An IPv4-mapped IPv6 address counts as
-    /// its IPv4 form. Refused: not an address, a prefix out of range, a prefix of 0 (every address)
-    /// and bits set past the prefix (most likely a typo for another network).
+    /// its IPv4 form, its prefix read as an IPv4 prefix. Refused: not an address, a prefix out of
+    /// range, a network wider than a /8 (IPv4) or a /16 (IPv6), and bits set past the prefix (most
+    /// likely a typo for another network).
     ///
     /// # Errors
     /// Why `text` is not a trusted network.
@@ -51,8 +68,15 @@ impl Net {
                     format!("`{text}`: the prefix must be a number from 1 to {max}")
                 })?,
             };
-        if prefix == 0 {
-            return Err(format!("`{text}` trusts every address"));
+        let min = if addr.is_ipv4() {
+            MIN_PREFIX_V4
+        } else {
+            MIN_PREFIX_V6
+        };
+        if prefix < min {
+            return Err(format!(
+                "`{text}` is wider than a /{min}: list the proxies, not whole networks"
+            ));
         }
         if masked(addr, prefix) != addr {
             return Err(format!("`{text}` has address bits set past its prefix"));
@@ -140,6 +164,7 @@ impl TrustedProxies {
         }
         let mut last = peer;
         let mut seen = false;
+        let mut hops = 0;
         for line in headers.get_all(FORWARDED_FOR).iter().rev() {
             let Ok(line) = line.to_str() else {
                 return (last, Source::Malformed);
@@ -157,6 +182,10 @@ impl TrustedProxies {
                     return (ip, Source::Forwarded);
                 }
                 last = ip;
+                hops += 1;
+                if hops == MAX_HOPS {
+                    return (last, Source::Malformed);
+                }
             }
         }
         if seen {

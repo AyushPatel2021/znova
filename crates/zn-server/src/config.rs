@@ -3272,8 +3272,8 @@ mod tests {
         assert!(set.trusts("2001:db8::1".parse().expect("ip")));
         assert!(!set.trusts("192.0.2.1".parse().expect("ip")));
         for (bad, why) in [
-            ("0.0.0.0/0", "trusts every address"),
-            ("10.0.0.0/8,::/0", "trusts every address"),
+            ("0.0.0.0/0", "wider than a /8"),
+            ("10.0.0.0/8,::/0", "wider than a /16"),
             ("lb.internal", "not an address"),
         ] {
             let got = read(&[("ZN_TRUSTED_PROXIES", bad)]);
