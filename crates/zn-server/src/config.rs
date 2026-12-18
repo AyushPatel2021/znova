@@ -15,6 +15,7 @@ use zn_sql::query::MAX_ANSWER_CELLS;
 use zn_sql::render::MAX_LIMIT;
 use zn_sql::{DbConfig, Ident, Waits};
 
+use crate::proxy::TrustedProxies;
 use crate::records::{
     CURSOR_MAX_BYTES, GROUP_TERMS, Idempotency, MAX_TERMS_SETTING, ORDER_TERMS, PAGE_MAX,
     RELATED_PAGE_MAX, Reads, key,
@@ -241,6 +242,11 @@ pub struct Config {
     /// 256), `ZN_SECRET_USES` (64, 1 to 1,024), `ZN_SECRET_NAME_BYTES` (128, 1 to 255); out of
     /// range is `ZN-H430` with `ZN-G856`.
     pub secrets: zn_secret::Settings,
+    /// `ZN_TRUSTED_PROXIES` (empty: nobody), a comma-separated list of addresses and networks
+    /// (`10.0.0.0/8`, `2001:db8::/32`, at most 1,024; `/0` refused): a request from one of them takes
+    /// its client address from `X-Forwarded-For`, the rightmost entry that is not a trusted proxy,
+    /// for the sign-in and host lookup allowances (docs/decisions.md 8 "Trusted proxies").
+    pub trusted_proxies: TrustedProxies,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -349,6 +355,7 @@ impl fmt::Debug for Config {
             .field("holds_refresh", &self.holds_refresh)
             .field("tenant_refresh", &self.tenant_refresh)
             .field("secrets", &self.secrets)
+            .field("trusted_proxies", &self.trusted_proxies)
             .finish()
     }
 }
@@ -494,6 +501,7 @@ impl Config {
             holds_refresh: holds_refresh(&get)?,
             tenant_refresh: tenant_refresh(&get)?,
             secrets: secrets(&get)?,
+            trusted_proxies: trusted_proxies(&get)?,
         })
     }
 
@@ -1570,6 +1578,14 @@ fn secrets(get: &impl Fn(&str) -> Option<String>) -> Result<zn_secret::Settings,
         zn_secret::SecretError::Setting { var, reason } => err(var, format!("ZN-G856: {reason}")),
         other => err("ZN_KEY_FILE", other.to_string()),
     })
+}
+
+/// `ZN_TRUSTED_PROXIES` ([`Config::trusted_proxies`]): nobody when unset or blank.
+fn trusted_proxies(get: &impl Fn(&str) -> Option<String>) -> Result<TrustedProxies, ConfigError> {
+    get("ZN_TRUSTED_PROXIES").map_or_else(
+        || Ok(TrustedProxies::default()),
+        |v| TrustedProxies::parse(&v).map_err(|e| err("ZN_TRUSTED_PROXIES", e)),
+    )
 }
 
 #[cfg(test)]
@@ -3281,6 +3297,37 @@ mod tests {
                 got.as_ref()
                     .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}: ZN-G856: "))),
                 "{var}={bad}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_default_to_nobody_and_refuse_every_address() {
+        let read = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.trusted_proxies)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(read(&[]), Ok(crate::proxy::TrustedProxies::default()));
+        assert_eq!(
+            read(&[("ZN_TRUSTED_PROXIES", " ")]),
+            Ok(crate::proxy::TrustedProxies::default())
+        );
+        let set = read(&[("ZN_TRUSTED_PROXIES", "10.0.0.0/8, 2001:db8::1")]).expect("a list");
+        assert!(set.trusts("10.2.3.4".parse().expect("ip")));
+        assert!(set.trusts("2001:db8::1".parse().expect("ip")));
+        assert!(!set.trusts("192.0.2.1".parse().expect("ip")));
+        for (bad, why) in [
+            ("0.0.0.0/0", "wider than a /8"),
+            ("10.0.0.0/8,::/0", "wider than a /16"),
+            ("lb.internal", "not an address"),
+        ] {
+            let got = read(&[("ZN_TRUSTED_PROXIES", bad)]);
+            assert!(
+                got.as_ref().is_err_and(
+                    |e| e.starts_with("ZN-H430: ZN_TRUSTED_PROXIES:") && e.contains(why)
+                ),
+                "{bad:?}: {got:?}"
             );
         }
     }
