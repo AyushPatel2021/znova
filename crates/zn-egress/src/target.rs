@@ -94,6 +94,14 @@ impl Origin {
     }
 }
 
+impl Origin {
+    /// `scheme://host:port` with the port always written: the form a stored secret's bound origins
+    /// take (docs/decisions.md 7.6 "Origins"), so a secret is compared on one spelling.
+    pub(crate) fn canonical(&self) -> String {
+        format!("{}://{}:{}", self.scheme.as_str(), self.host, self.port)
+    }
+}
+
 impl fmt::Display for Origin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}://{}", self.scheme.as_str(), self.host_header())
@@ -299,5 +307,34 @@ mod tests {
             parse("https://a.test:8443/reset/canary-p?token=canary-q")
         );
         assert_eq!(debug, r#"Target { origin: "https://a.test:8443", .. }"#);
+    }
+
+    // ── stored secrets | decisions 7.6 slice 2 ──
+
+    /// The same spelling zn-secret's `Origin::parse` gives (its `origins_are_canonical`), for the
+    /// https cases: lower case, no trailing dot, the port always written, addresses as Rust prints
+    /// them. zn-secret's `tests/attach.rs` runs one list through both.
+    #[test]
+    fn canonical_origins_match_the_secret_store() {
+        let cases = [
+            ("https://API.Example.COM", "https://api.example.com:443"),
+            ("HTTPS://api.example.com/", "https://api.example.com:443"),
+            (
+                "https://api.example.com.:8443/x",
+                "https://api.example.com:8443",
+            ),
+            ("https://api.example.com:443", "https://api.example.com:443"),
+            ("https://192.0.2.10", "https://192.0.2.10:443"),
+            ("https://[2001:DB8::0:1]:444", "https://[2001:db8::1]:444"),
+            ("https://[2001:db8::1]", "https://[2001:db8::1]:443"),
+            (
+                "https://xn--bcher-kva.example",
+                "https://xn--bcher-kva.example:443",
+            ),
+            ("http://127.0.0.1/", "http://127.0.0.1:80"),
+        ];
+        for (given, want) in cases {
+            assert_eq!(parse(given).origin.canonical(), want, "{given}");
+        }
     }
 }

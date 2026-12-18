@@ -8,6 +8,8 @@
 //!    secrets (`ZN-G840`), which is also what a state answers before the check ran.
 //! 3. The application role cannot reach the check table, and the start's isolation check still
 //!    passes with it in place.
+//! 4. The key state is a gauge on the operator listener: `zn_secret_key{state}` is 1 for `absent`
+//!    before the check, then `ready` or `wrong`, and 0 for the others.
 mod common;
 
 use std::collections::HashMap;
@@ -167,6 +169,57 @@ fn the_start_checks_the_key_file_against_its_version() -> Result {
                 "{start:?}"
             );
         }
+        Ok(())
+    })?
+}
+
+// ── the key state on the operator listener | decisions 7.6 slice 2 ──
+
+/// The `zn_secret_key` series of what the operator listener renders for `s`, by state.
+fn key_gauge(s: &Server) -> Vec<(String, String)> {
+    let text = zn_server::metrics::Metrics::new(
+        zn_server::metrics::sources(&s.state, None),
+        None,
+        zn_server::metrics::Limits::default(),
+    )
+    .render();
+    text.lines()
+        .filter_map(|l| l.strip_prefix("zn_secret_key{state=\""))
+        .filter_map(|l| l.split_once("\"} "))
+        .map(|(state, value)| (state.to_owned(), value.to_owned()))
+        .collect()
+}
+
+fn one_of(state: &str) -> Vec<(String, String)> {
+    // In the order the scrape renders them (sorted by label).
+    ["absent", "ready", "wrong"]
+        .into_iter()
+        .map(|s| (s.to_owned(), if s == state { "1" } else { "0" }.to_owned()))
+        .collect()
+}
+
+#[test]
+fn the_key_state_is_a_gauge_on_the_operator_listener() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let lists = zn_server::migrate::lists(&config(&s)?)?;
+        zn_server::migrate::run(s.db.owner_url(), &lists).await?;
+        let control = Control::connect(&control_url(&s.db)?).await?;
+        let dir = Scratch::new("gauge")?;
+        let first = dir.0.join("first.key");
+        let second = dir.0.join("second.key");
+        zn_secret::keygen(&first)?;
+        zn_secret::keygen(&second)?;
+        // Before the start's check (and without a key file): absent.
+        assert_eq!(key_gauge(&s), one_of("absent"));
+        let ready = Keys::start(&settings(Some(first)), &control).await?;
+        s.state.set_keys(ready);
+        assert_eq!(key_gauge(&s), one_of("ready"));
+        // Another server given a key that does not open the stored check.
+        let wrong = Keys::start(&settings(Some(second)), &control).await?;
+        let w = Server::new().await?;
+        w.state.set_keys(wrong);
+        assert_eq!(key_gauge(&w), one_of("wrong"));
         Ok(())
     })?
 }

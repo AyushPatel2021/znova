@@ -40,6 +40,10 @@
 //!   timeouts, connections dropped past the shutdown grace). Its slots are the
 //!   `Fair::new` of `crates/zn-server/src/listener.rs`, reported through these families, not as a
 //!   pool. Pushed by `listen`, which binds both listeners.
+//! - [`SecretKeys`]: the master key as the start's check found it (`zn_secret::Keys::state` through
+//!   `AppState::keys`): `zn_secret_key{state}` is 1 for `absent`, `wrong` or `ready`, 0 for the
+//!   others. The opens and refusals of stored secrets are egress's (`EgressStats::secrets`, rendered
+//!   by [`EgressShares`] as `zn_secret_opens_total` and `zn_secret_refusals_total{reason}`).
 //! - [`InFlightShares`]: the request slots per tenant (`crate::inflight::InFlight::stats`; the
 //!   `Fair::new` of `crates/zn-server/src/inflight.rs` -> pool `requests_in_flight`, its `key`
 //!   refusals the `503 ZN-H441` answers).
@@ -616,6 +620,7 @@ impl Source for EgressShares {
         }
         out.counter(BREAKER_TRIPS, &[], b.trips as f64);
         out.counter(BREAKER_REFUSALS, &[], b.refusals as f64);
+        secret_samples(out, &s.secrets);
     }
 }
 
@@ -1019,6 +1024,7 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
     }
     out.push(Box::new(Undercounted));
     out.push(Box::new(InFlightShares(state.clone())));
+    out.push(Box::new(SecretKeys(state.clone())));
     out
 }
 
@@ -1139,6 +1145,53 @@ impl Source for InFlightShares {
         if let Some(slots) = self.0.in_flight() {
             let s: zn_fair::FairStats = slots.stats();
             fair_samples(out, "requests_in_flight", &s);
+        }
+    }
+}
+
+// ── stored secrets | decisions 7.6 slice 2 ──
+
+const SECRET_OPENS: Family = Family {
+    name: "zn_secret_opens_total",
+    help: "Stored secrets opened onto an outbound request (one per hop).",
+};
+const SECRET_REFUSALS: Family = Family {
+    name: "zn_secret_refusals_total",
+    help: "Outbound requests refused for a stored secret, by reason (off_origin ZN-G870, off_redirect \
+           ZN-G871, uses ZN-G872, key ZN-G873, sealed ZN-G874, value ZN-G876); nothing was sent.",
+};
+const SECRET_KEY: Family = Family {
+    name: "zn_secret_key",
+    help: "The master key as the start's check found it: 1 for its state (absent: no ZN_KEY_FILE; \
+           wrong: it does not open its check value, ZN-G846; ready), 0 for the others.",
+};
+
+/// The opens and refusals of stored secrets in `s` (`EgressStats::secrets`).
+// Exact below 2^53.
+#[allow(clippy::cast_precision_loss)]
+fn secret_samples(out: &mut Collect<'_>, s: &zn_egress::SecretStats) {
+    out.counter(SECRET_OPENS, &[], s.opened as f64);
+    for (reason, n) in [
+        ("off_origin", s.off_origin),
+        ("off_redirect", s.off_redirect),
+        ("uses", s.uses),
+        ("key", s.key),
+        ("sealed", s.sealed),
+        ("value", s.value),
+    ] {
+        out.counter(SECRET_REFUSALS, &[("reason", reason)], n as f64);
+    }
+}
+
+/// The master key's state (`zn_secret::Keys::state`), read at scrape time.
+pub struct SecretKeys(pub AppState);
+
+impl Source for SecretKeys {
+    fn collect(&self, out: &mut Collect<'_>) {
+        let now = self.0.keys().state();
+        for state in ["absent", "wrong", "ready"] {
+            let on = if state == now { 1.0 } else { 0.0 };
+            out.gauge(SECRET_KEY, &[("state", state)], on);
         }
     }
 }
@@ -1423,8 +1476,68 @@ mod tests {
             "zn_egress_failed_name_lookups_total{result=\"miss\"} 0",
             "zn_egress_breakers{state=\"open\"} 0",
             "zn_egress_breaker_refusals_total 0",
+            "zn_secret_opens_total 0",
+            "zn_secret_refusals_total{reason=\"off_origin\"} 0",
+            "zn_secret_refusals_total{reason=\"off_redirect\"} 0",
+            "zn_secret_refusals_total{reason=\"uses\"} 0",
+            "zn_secret_refusals_total{reason=\"key\"} 0",
+            "zn_secret_refusals_total{reason=\"sealed\"} 0",
+            "zn_secret_refusals_total{reason=\"value\"} 0",
         ] {
             assert!(text.contains(series), "{series}");
         }
+    }
+
+    struct Bound;
+
+    impl zn_egress::Secret for Bound {
+        fn name(&self) -> &'static str {
+            "billing-api"
+        }
+        fn allows(&self, origin: &str) -> bool {
+            origin == "https://api.example.com:443"
+        }
+        fn open(&self) -> Result<zn_egress::Opened, zn_egress::Refused> {
+            Ok(zn_egress::Opened::new(b"canary-metric-secret".to_vec()))
+        }
+    }
+
+    #[tokio::test]
+    async fn secret_refusals_render_by_reason_and_never_the_value() {
+        let Ok(egress) = zn_egress::Egress::new() else {
+            panic!("an egress client with the default settings");
+        };
+        let Ok(header) = zn_egress::HeaderValue::secret(Arc::new(Bound), "Bearer {{secret}}")
+        else {
+            panic!("a valid template");
+        };
+        // Another origin: refused before anything is opened or connected.
+        let Ok(operator) = zn_egress::Operator::new("http://127.0.0.1:9") else {
+            panic!("an operator origin");
+        };
+        let refused = egress
+            .send(
+                zn_egress::Request::get(
+                    "http://127.0.0.1:9/hook",
+                    zn_egress::Destination::Operator(operator),
+                    zn_egress::Caller::Tenant(zn_egress::Tenant(1)),
+                )
+                .header("authorization", header),
+            )
+            .await;
+        assert_eq!(refused.err().map(|e| e.code()), Some("ZN-G870"));
+        let m = Metrics::new(
+            vec![Box::new(EgressShares(egress))],
+            None,
+            Limits::default(),
+        );
+        let text = m.render();
+        assert!(
+            text.contains("zn_secret_refusals_total{reason=\"off_origin\"} 1"),
+            "{text}"
+        );
+        assert!(text.contains("zn_secret_opens_total 0"), "{text}");
+        assert!(!text.contains("canary-metric"), "{text}");
+        assert!(!text.contains("billing-api"), "{text}");
     }
 }

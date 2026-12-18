@@ -2,8 +2,12 @@
 
 use std::fmt;
 
+use std::sync::Arc;
+
 use crate::destination::Destination;
+use crate::error::EgressError;
 use crate::limits::Limits;
+use crate::secret::{Secret, SecretValue};
 use crate::target::Target;
 
 /// The request methods egress sends.
@@ -34,14 +38,22 @@ impl Method {
 enum Repr {
     Plain(String),
     Sensitive(String),
+    /// A stored secret in its template, opened per hop (docs/decisions.md 7.6 "Opening").
+    Secret(SecretValue),
+}
+
+/// What a header value puts on the wire: text as it is, or a secret opened for the hop.
+pub(crate) enum Wire<'a> {
+    Text(&'a str),
+    Secret(&'a SecretValue),
 }
 
 /// A request header value. A sensitive value (a token, a key) is never logged or shown by `Debug`,
 /// and is dropped when a redirect leaves the origin it was meant for.
 ///
-/// Stored secrets plug in here: a value built from a secret reference and a template such as
-/// `Bearer {{secret}}`, opened only when the request is sent, behaves like a sensitive value. It joins
-/// as another constructor once secret storage exists, so callers do not change.
+/// A stored secret is a value too ([`HeaderValue::secret`]): a secret reference and a template such
+/// as `Bearer {{secret}}`, opened only right before a hop's connection and only for one of the
+/// secret's bound origins; otherwise it behaves like a sensitive value.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HeaderValue(Repr);
 
@@ -59,13 +71,30 @@ impl HeaderValue {
     }
 
     pub(crate) fn is_sensitive(&self) -> bool {
-        matches!(self.0, Repr::Sensitive(_))
+        matches!(self.0, Repr::Sensitive(_) | Repr::Secret(_))
     }
 
-    /// The value to put on the wire, opened at send time.
-    pub(crate) fn open(&self) -> &str {
+    /// The stored secret this value carries, if it is one.
+    pub(crate) fn secret_value(&self) -> Option<&SecretValue> {
         match &self.0 {
-            Repr::Plain(v) | Repr::Sensitive(v) => v,
+            Repr::Secret(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// What to put on the wire; a secret is opened by the hop that sends it.
+    pub(crate) fn wire(&self) -> Wire<'_> {
+        match &self.0 {
+            Repr::Plain(v) | Repr::Sensitive(v) => Wire::Text(v),
+            Repr::Secret(s) => Wire::Secret(s),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open(&self) -> &str {
+        match self.wire() {
+            Wire::Text(v) => v,
+            Wire::Secret(_) => "",
         }
     }
 }
@@ -75,7 +104,22 @@ impl fmt::Debug for HeaderValue {
         match &self.0 {
             Repr::Plain(v) => write!(f, "{v:?}"),
             Repr::Sensitive(_) => f.write_str("<sensitive>"),
+            Repr::Secret(s) => write!(f, "{s:?}"),
         }
+    }
+}
+
+// ── Stored secrets | decisions 7.6 slice 2 ──
+impl HeaderValue {
+    /// The stored `secret` in `template`, which holds `{{secret}}` exactly once in header text
+    /// (`Bearer {{secret}}`). Opened only right before a hop's connection, and only when the hop's
+    /// origin is one of the secret's: the first hop off them is `ZN-G870`, a redirect off them
+    /// `ZN-G871`; a redirect to another of them keeps it. Never logged or shown by `Debug`.
+    ///
+    /// # Errors
+    /// `ZN-G875` for another template.
+    pub fn secret(secret: Arc<dyn Secret>, template: &str) -> Result<Self, EgressError> {
+        SecretValue::new(secret, template).map(|s| Self(Repr::Secret(s)))
     }
 }
 

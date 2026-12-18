@@ -86,6 +86,12 @@ impl Plain {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// The bytes moved out without a copy, for a holder that wipes them in turn (egress's `Opened`).
+    #[must_use]
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
 }
 
 impl Drop for Plain {
@@ -279,6 +285,7 @@ mod tests {
         let plain = Plain::new(b"canary".to_vec());
         assert_eq!(format!("{plain:?}"), "Plain(<6 bytes redacted>)");
         assert_eq!((plain.len(), plain.is_empty()), (6, false));
+        assert_eq!(Plain::new(b"moved".to_vec()).into_bytes(), b"moved");
         let mut buf = *b"canary";
         wipe(&mut buf);
         assert_eq!(buf, [0; 6]);

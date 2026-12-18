@@ -305,7 +305,8 @@ Order of work:
     `ZN-M140`-`M144` (`M140` assigned), `ZN-J722`-`J729` (`J722`-`J725` assigned)). Build order:
     (1) the contract, PR #14; (2) one `Egress` in the server from `ZN_EGRESS_*` settings, with the shares wired;
     (3) gates G1 (egress refuses a call inside an open transaction; jobs join a `zn_obs` scope first) and G3 (the
-    check_repo allowlist of crates and files that may use `zn_egress`); (4) the `zn.call` and `zn.call_as` kinds
+    check_repo allowlist of crates and files that may use `zn_egress`, which must list zn-secret's `attach.rs`
+    and zn-server's `metrics.rs`); (4) the `zn.call` and `zn.call_as` kinds
     (role-carrying framework kinds, `Handlers::with_role_effect`), the `zn_call` table, the `for_user` column
     (framework migration `jobs-0003-call-user`, `Check::NullUnless`) with `Ctx::role_run_for`, the claim's role
     check, the paged halving write-back (`Finish::Page(pages)`, the page's statement bound) and the
@@ -314,6 +315,11 @@ Order of work:
     test for 1 and 100 units, G2, the unknown-outcome tests and `Finish::Retry(floor)` in zn-jobs; (5) the server applies
     the `call` op with its host checks, the pinned values and the write-back guard, after C4d so the enqueue
     rides in the action's wave; (6) `auth` once tenant secrets, bound to their origins, land.
+    The egress half of the secrets is built (zn-secret slice 2, decisions 7.6 "As built, slice 2"): in (4) the
+    `zn.call` claim's first wave carries `zn_secret::attach::fetch` for the distinct secret names of its units
+    (budget: +1 statement, +0 round trips, the same for 1 and 100 units), reads it with `Batch::read`, and the
+    perform builds `zn_egress::HeaderValue::secret(batch.attach(name, use)?, template)`; egress does the rest
+    (origin check per hop, uses, open, `ZN-G870`-`G876`). Gate G1 takes `ZN-G877`-`G879`.
 15. **D4: the OpenAPI document** (decided; decisions 7.1 "The OpenAPI document"; codes `ZN-H474`-`H479`). Build
     order: (1) the prerequisites: one `Compiler::readable_fields(model, roles)` used by every channel, and read
     and search leaving out a `ref_many` or `children` field into an unreadable model; (2) the generator (the
@@ -529,17 +535,22 @@ Order of work:
     - job visits run side by side;
     - shipped records and the write path's `existing` reads batched (measured by each pull request's budget);
     - zn-secret (stored secrets for credentials and AI provider keys; decisions 7.6), in three slices. Slice 1
-      in review (branch `feat/zn-secret-store`): the `zn-secret` crate (key file `ZN_KEY_FILE` with
+      merged (#68, 1adeb79): the `zn-secret` crate (key file `ZN_KEY_FILE` with
       `ZN_KEY_VERSION`, AES-256-GCM-SIV through aws-lc-rs, the labelled binding, canonical origins and uses,
       the `Wrapper` trait with the key file as its one implementation), migration `sql-0005-secrets`
       (`zn_tenant_key`, `zn_secret`, the control table `zn_secret_check`), set, list, delete and the batch
       fetch in `zn_sql::secret`, the start's key check (`Keys` in `AppState`), `zn secret keygen|set|list|delete`, `ZN-G840`-`G863`;
       proven live in zn-secret's `tests/store.rs`, zn-server's `tests/secrets.rs` and zn-cli's `tests/secret.rs`;
       the choices made while building it are in decisions 7.6 "As built, slice 1".
-      Slice 2: egress attaches a secret in call jobs (the claim's fetch composed into its transaction, the
-      `uses` check, off-origin and off-redirect refusals, metrics of opens and refusals, a gauge of the key
-      state `absent|wrong|ready` read from `Keys::state` on the operator listener), the general audit
-      table (Next item 21) with an audit record per set and delete, the dedicated right to manage secrets
+      Slice 2, egress half: in review (branch `feat/secret-egress`): `HeaderValue::secret` in zn-egress (a
+      stored secret in a template, opened per hop right before the connection, once the hop holds its slots, refused off its bound origins
+      `ZN-G870` and on a redirect off them `ZN-G871`, a downgrade to http included, a redirect to another bound
+      origin keeps it; the open's refusals `ZN-G872` uses, `ZN-G873` no key, `ZN-G874` seal, `ZN-G875` template,
+      `ZN-G876` value; `EgressStats::secrets`), `zn_secret::attach` (the claim's fetch and `Batch`/`Attached`,
+      the `Secret` implementation), the metrics `zn_secret_opens_total`, `zn_secret_refusals_total{reason}` and
+      the gauge `zn_secret_key{state}`, the test of two first sets for a new tenant and of a lost first-key race
+      (rev68); the `zn.call` handler wires it in with D3 (Next item 14). Admin half after AUDIT-1: the general audit
+      table (AUDIT-1, decisions 7.7 slice 2) with an audit record per set and delete, the dedicated right to manage secrets
       and the admin endpoints with their rate limit. Slice 3: master key rotation (accepted second key,
       `zn maintain` rewrap, phase (c) refused while rows remain) and data key rotation;
     - `tenant_activity` deleted (no caller); a field indexed and unique gets one index. Done: install refuses a

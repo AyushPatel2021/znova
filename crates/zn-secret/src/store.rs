@@ -399,3 +399,12 @@ pub fn open(master: &MasterKey, tenant: TenantId, row: &Fetched) -> Result<Plain
     let uses = Uses::stored(row.uses.clone());
     key.open(&name, &origins, &uses, &row.sealed)
 }
+
+// ── tests of the attach path | decisions 7.6 slice 2 ──
+#[cfg(test)]
+impl Keys {
+    /// A ready key without the start's check, for unit tests that never touch a database.
+    pub(crate) fn ready(key: MasterKey) -> Self {
+        Self(State::Ready(Arc::new(key)))
+    }
+}

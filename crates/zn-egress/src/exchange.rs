@@ -14,6 +14,7 @@ use crate::budget::{Budget, Key};
 use crate::error::EgressError;
 use crate::limits::{Limits, MAX_HEAD, MAX_HEADERS};
 use crate::redirect::{self, Hop};
+use crate::request::Wire;
 
 /// Headers only this crate sets: the framing and connection headers, which a caller could otherwise
 /// use to smuggle a second request or reach another virtual host.
@@ -48,6 +49,8 @@ impl Answer {
 }
 
 /// Builds the wire request; refuses invalid and reserved headers before any connection is opened.
+/// A stored secret is only checked against the hop's origin here (`ZN-G870`): [`open_secrets`] adds
+/// it once the hop holds its slots, right before the connection.
 pub(crate) fn build(hop: &Hop) -> Result<HttpRequest<Full>, EgressError> {
     let mut request = HttpRequest::builder()
         .method(hop.method.as_str())
@@ -63,12 +66,25 @@ pub(crate) fn build(hop: &Hop) -> Result<HttpRequest<Full>, EgressError> {
             return Err(EgressError::ReservedHeader { name: name.clone() });
         }
         let header = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid(name))?;
-        let mut wire =
-            hyper::header::HeaderValue::from_str(value.open()).map_err(|_| invalid(name))?;
-        wire.set_sensitive(value.is_sensitive());
         agent |= header == USER_AGENT;
         encoding |= header == ACCEPT_ENCODING;
-        request = request.header(header, wire);
+        match value.wire() {
+            Wire::Text(text) => {
+                let mut wire =
+                    hyper::header::HeaderValue::from_str(text).map_err(|_| invalid(name))?;
+                wire.set_sensitive(value.is_sensitive());
+                request = request.header(header, wire);
+            }
+            Wire::Secret(secret) => {
+                let origin = hop.target.origin.canonical();
+                if !secret.allows(&origin) {
+                    return Err(EgressError::SecretOffOrigin {
+                        name: secret.name().to_owned(),
+                        origin,
+                    });
+                }
+            }
+        }
     }
     if !agent {
         request = request.header(USER_AGENT, "znova");
@@ -98,6 +114,25 @@ pub(crate) fn build(hop: &Hop) -> Result<HttpRequest<Full>, EgressError> {
             origin: hop.target.origin.to_string(),
             detail: e.to_string(),
         })
+}
+
+/// Opens the stored secrets of `hop` onto `request` (built by [`build`]), each checked against the
+/// hop's origin again: called once the hop holds its slots and passed its breaker, right before the
+/// connection, so a value is opened only for a request that goes out and never waits in a queue.
+/// Returns how many were opened. `ZN-G870`, `ZN-G872` to `ZN-G874`, `ZN-G876`.
+pub(crate) fn open_secrets(hop: &Hop, request: &mut HttpRequest<Full>) -> Result<u64, EgressError> {
+    let origin = hop.target.origin.canonical();
+    let mut opened = 0;
+    for (name, value) in &hop.headers {
+        let Some(secret) = value.secret_value() else {
+            continue;
+        };
+        let header = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| EgressError::InvalidHeader { name: name.clone() })?;
+        request.headers_mut().append(header, secret.wire(&origin)?);
+        opened += 1;
+    }
+    Ok(opened)
 }
 
 /// Sends `request` over `io` and reads the answer within `limits`. A redirect that will be followed
@@ -310,5 +345,57 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(e.code(), "ZN-G809");
+    }
+
+    // ── stored secrets | decisions 7.6 slice 2 ──
+
+    struct Counted(std::sync::atomic::AtomicUsize);
+
+    impl crate::Secret for Counted {
+        fn name(&self) -> &'static str {
+            "billing-api"
+        }
+        fn allows(&self, origin: &str) -> bool {
+            origin == "https://a.test:8443"
+        }
+        fn open(&self) -> Result<crate::Opened, crate::Refused> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::Opened::new(b"canary-x".to_vec()))
+        }
+    }
+
+    #[test]
+    fn a_secret_is_checked_at_build_and_opened_only_by_open_secrets() {
+        let secret = std::sync::Arc::new(Counted(std::sync::atomic::AtomicUsize::new(0)));
+        let h = hop(
+            vec![
+                (
+                    "authorization",
+                    HeaderValue::secret(secret.clone(), "Bearer {{secret}}").unwrap(),
+                ),
+                ("accept", HeaderValue::plain("application/json")),
+            ],
+            None,
+            Method::Get,
+        );
+        let mut r = build(&h).unwrap();
+        assert!(
+            !r.headers().contains_key("authorization"),
+            "not opened at build"
+        );
+        assert_eq!(secret.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(open_secrets(&h, &mut r).unwrap(), 1);
+        assert_eq!(r.headers()["authorization"], "Bearer canary-x");
+        assert!(r.headers()["authorization"].is_sensitive());
+        assert_eq!(secret.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A plain request opens nothing.
+        let plain = hop(vec![], None, Method::Get);
+        let mut r = build(&plain).unwrap();
+        assert_eq!(open_secrets(&plain, &mut r).unwrap(), 0);
+        // Another origin is refused at build, before anything is opened.
+        let mut off = h;
+        off.target = Target::parse("https://b.test/p").unwrap();
+        assert_eq!(build(&off).err().map(|e| e.code()), Some("ZN-G870"));
+        assert_eq!(secret.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

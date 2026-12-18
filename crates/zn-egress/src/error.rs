@@ -179,6 +179,22 @@ pub enum EgressError {
     },
     /// `ZN-G827`: an operator blocked range is invalid (`index` counts from 0).
     InvalidCidr { index: usize, problem: CidrProblem },
+    // ── stored secrets (docs/decisions.md 7.6 slice 2); nothing was sent ──
+    /// `ZN-G870`: a hop's origin is not one of the secret's bound origins.
+    SecretOffOrigin { name: String, origin: String },
+    /// `ZN-G871`: `origin` redirected off the secret's bound origins (another host, port or
+    /// scheme).
+    SecretOffRedirect { name: String, origin: String },
+    /// `ZN-G872`: the secret's uses do not list the module or call kind that names it.
+    SecretUse { name: String },
+    /// `ZN-G873`: no usable master key (`cause`: `ZN-G840` none, `ZN-G846` a wrong one).
+    SecretKey { name: String, cause: &'static str },
+    /// `ZN-G874`: the sealed value did not open (`cause`: the secret store's code).
+    SecretSealed { name: String, cause: &'static str },
+    /// `ZN-G875`: a secret header template without `{{secret}}` exactly once in header text.
+    SecretTemplate,
+    /// `ZN-G876`: the secret's value cannot travel in a header (a control character).
+    SecretValue { name: String },
 }
 
 impl EgressError {
@@ -212,6 +228,13 @@ impl EgressError {
             Self::BreakerOpen { .. } => "ZN-G825",
             Self::RedirectRefused { .. } => "ZN-G826",
             Self::InvalidCidr { .. } => "ZN-G827",
+            Self::SecretOffOrigin { .. } => "ZN-G870",
+            Self::SecretOffRedirect { .. } => "ZN-G871",
+            Self::SecretUse { .. } => "ZN-G872",
+            Self::SecretKey { .. } => "ZN-G873",
+            Self::SecretSealed { .. } => "ZN-G874",
+            Self::SecretTemplate => "ZN-G875",
+            Self::SecretValue { .. } => "ZN-G876",
         }
     }
 
@@ -231,6 +254,13 @@ impl EgressError {
                 | Self::Limits(_)
                 | Self::TlsSetup(_)
                 | Self::InvalidCidr { .. }
+                | Self::SecretOffOrigin { .. }
+                | Self::SecretOffRedirect { .. }
+                | Self::SecretUse { .. }
+                | Self::SecretKey { .. }
+                | Self::SecretSealed { .. }
+                | Self::SecretTemplate
+                | Self::SecretValue { .. }
         )
     }
 
@@ -319,6 +349,46 @@ impl EgressError {
                     problem.text()
                 )
             }
+            Self::SecretOffOrigin { .. }
+            | Self::SecretOffRedirect { .. }
+            | Self::SecretUse { .. }
+            | Self::SecretKey { .. }
+            | Self::SecretSealed { .. }
+            | Self::SecretTemplate
+            | Self::SecretValue { .. } => self.secret_detail(),
+        }
+    }
+}
+
+// ── stored secrets | decisions 7.6 slice 2 ──
+impl EgressError {
+    /// The text of a stored secret's refusal: its name and the origin at most, never its value.
+    fn secret_detail(&self) -> String {
+        match self {
+            Self::SecretOffOrigin { name, origin } => {
+                format!("the secret {name:?} is not bound to {origin}; nothing was sent")
+            }
+            Self::SecretOffRedirect { name, origin } => format!(
+                "{origin} redirected off the origins the secret {name:?} is bound to; nothing more \
+             was sent"
+            ),
+            Self::SecretUse { name } => {
+                format!("the secret {name:?} does not list this call among its uses")
+            }
+            Self::SecretKey { name, cause } => {
+                format!("the secret {name:?} cannot be opened: no usable master key ({cause})")
+            }
+            Self::SecretSealed { name, cause } => {
+                format!("the stored secret {name:?} did not open ({cause})")
+            }
+            Self::SecretTemplate => {
+                "a secret header template must hold {{secret}} exactly once in header text"
+                    .to_owned()
+            }
+            Self::SecretValue { name } => {
+                format!("the value of the secret {name:?} cannot travel in a header")
+            }
+            _ => String::new(),
         }
     }
 }
@@ -484,6 +554,35 @@ mod tests {
                 problem: CidrProblem::TooMany,
             },
         ]
+        .into_iter()
+        .chain(secrets())
+        .collect()
+    }
+
+    /// The stored secrets' refusals (docs/decisions.md 7.6 slice 2).
+    fn secrets() -> Vec<EgressError> {
+        let name = || "billing-api".to_owned();
+        vec![
+            EgressError::SecretOffOrigin {
+                name: name(),
+                origin: "https://a.test:443".to_owned(),
+            },
+            EgressError::SecretOffRedirect {
+                name: name(),
+                origin: "https://a.test:443".to_owned(),
+            },
+            EgressError::SecretUse { name: name() },
+            EgressError::SecretKey {
+                name: name(),
+                cause: "ZN-G846",
+            },
+            EgressError::SecretSealed {
+                name: name(),
+                cause: "ZN-G848",
+            },
+            EgressError::SecretTemplate,
+            EgressError::SecretValue { name: name() },
+        ]
     }
 
     #[test]
@@ -497,7 +596,7 @@ mod tests {
             codes.push(e.code());
         }
         codes.dedup();
-        assert_eq!(codes.len(), 27, "one code per variant");
+        assert_eq!(codes.len(), 34, "one code per variant");
     }
 
     #[test]
@@ -512,7 +611,8 @@ mod tests {
             [
                 "ZN-G801", "ZN-G801", "ZN-G801", "ZN-G801", "ZN-G801", "ZN-G802", "ZN-G803",
                 "ZN-G808", "ZN-G809", "ZN-G810", "ZN-G818", "ZN-G819", "ZN-G820", "ZN-G827",
-                "ZN-G827", "ZN-G827", "ZN-G827"
+                "ZN-G827", "ZN-G827", "ZN-G827", "ZN-G870", "ZN-G871", "ZN-G872", "ZN-G873",
+                "ZN-G874", "ZN-G875", "ZN-G876"
             ]
         );
     }

@@ -26,6 +26,7 @@ use crate::redirect::{Hop, is_redirect};
 use crate::request::{Request, Tenant};
 use crate::resolve::{Resolve, Resolver, SystemResolver};
 use crate::response::Response;
+use crate::secret::{SecretMeter, SecretStats};
 use crate::settings::Settings;
 use crate::target::{Host, Scheme, Target};
 use crate::tls;
@@ -38,6 +39,8 @@ pub struct Egress {
     budget: Arc<Budget>,
     breaker: Arc<Breaker>,
     settings: Arc<Settings>,
+    /// Opens and refusals of stored secrets.
+    secrets: Arc<SecretMeter>,
 }
 
 impl fmt::Debug for Egress {
@@ -59,6 +62,8 @@ pub struct EgressStats {
     pub tenants_at_origin: FairStats,
     pub body_kib: FairStats,
     pub breaker: BreakerStats,
+    /// Stored secrets opened onto requests and refused, by reason.
+    pub secrets: SecretStats,
 }
 
 /// A TCP connection opened by [`Egress::connect_checked`] to an address that passed the checks.
@@ -121,6 +126,7 @@ impl Egress {
                 settings.breaker_entries,
             )),
             settings: Arc::new(settings),
+            secrets: Arc::default(),
         })
     }
 
@@ -141,6 +147,14 @@ impl Egress {
     /// public destination that is blocked, does not resolve, refuses or does not answer in time is
     /// `ZN-G821` whatever the cause.
     pub async fn send(&self, request: Request) -> Result<Response, EgressError> {
+        let result = self.sent(request).await;
+        if let Err(e) = &result {
+            self.secrets.refused(e);
+        }
+        result
+    }
+
+    async fn sent(&self, request: Request) -> Result<Response, EgressError> {
         request.limits.check()?;
         let target = Target::parse(&request.url)?;
         let origin = target.origin.to_string();
@@ -284,9 +298,13 @@ impl Egress {
         call: Call<'_>,
     ) -> Result<Answer, EgressError> {
         hop.destination.admit(&hop.target)?;
-        let request = exchange::build(hop)?;
+        let mut request = exchange::build(hop)?;
         let pass = self.admit(call.tenant, origin)?;
         let _origin_slots = self.budget.origin(call.tenant, origin).await?;
+        // Stored secrets are opened only now, right before the connection. A refused open returns
+        // here: the pass is dropped unreported (our own refusal never counts against the breaker).
+        self.secrets
+            .opened(exchange::open_secrets(hop, &mut request)?);
         let result = self
             .exchange(hop, request, limits, follow, origin, call)
             .await;
@@ -625,6 +643,7 @@ impl Egress {
             tenants_at_origin: self.budget.tenants_at_origin_stats(),
             body_kib: self.budget.bytes_stats(),
             breaker: self.breaker.stats(),
+            secrets: self.secrets.stats(),
         }
     }
 }
@@ -827,5 +846,6 @@ mod tests {
         assert_eq!(stats.body_kib.per_key, 256 * 1024);
         assert_eq!(stats.breaker, BreakerStats::default());
         assert_eq!(stats.failed_names, NegativeStats::default());
+        assert_eq!(stats.secrets, SecretStats::default());
     }
 }
