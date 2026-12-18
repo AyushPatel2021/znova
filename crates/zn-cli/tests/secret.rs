@@ -103,34 +103,8 @@ fn keygen_set_list_delete_and_the_refusals() -> Result {
             "zn.call,contacts",
         ];
 
-        // Before any server start stored the key check, every command refuses and stores none:
-        // the first command run with some key file (here not the deployment's) never fixes it.
         let laptop = with(&ops, &[("ZN_KEY_FILE", &other.display().to_string())]);
-        for (args, env) in [
-            (&set[..], &laptop),
-            (&["secret", "list", HOST][..], &laptop),
-            (&["secret", "delete", HOST, "billing-api"][..], &ops),
-            (&set[..], &ops),
-        ] {
-            let (status, out, err) = zn(args, env, value.as_bytes()).await;
-            assert_eq!((status, out.as_str()), (1, ""), "{args:?}");
-            assert!(err.starts_with("ZN-G864"), "{args:?}: {err}");
-            assert!(err.contains("start the server once"), "{err}");
-            assert!(!err.contains(&value), "{err}");
-        }
-        assert_eq!(
-            control.stored_secret_check().await?,
-            None,
-            "no check stored"
-        );
-        // The server's start stores it (`zn_server` loads, then `Keys::checked`).
-        let settings = zn_secret::Settings {
-            key_file: Some(key.clone()),
-            ..zn_secret::Settings::default()
-        };
-        let started = zn_secret::Keys::checked(zn_secret::Keys::load(&settings)?, &control).await?;
-        assert_eq!(started.state(), "ready");
-        assert!(control.stored_secret_check().await?.is_some());
+        refused_until_a_start(&control, &key, &ops, &laptop, &set, &value).await?;
         let (status, out, err) = zn(&set, &ops, format!("{value}\n").as_bytes()).await;
         assert_eq!((status, err.as_str()), (0, ""), "{out}");
         assert_eq!(
@@ -240,4 +214,44 @@ async fn stored(
     Ok(zn_secret::store::open(keys.master()?, tenant, row)?
         .expose()
         .to_vec())
+}
+
+// ── the key check is the server start's | review 2026-12-18b ──
+/// Before any server start stored the key check, every command refuses (`ZN-G864`) and stores
+/// none, whatever key file it runs with (`laptop`'s is not the deployment's); then the start's path
+/// (`zn_server` loads the key, then `Keys::checked`) stores the check of `key`.
+async fn refused_until_a_start(
+    control: &zn_sql::control::Control,
+    key: &std::path::Path,
+    ops: &Env,
+    laptop: &Env,
+    set: &[&str],
+    value: &str,
+) -> Result {
+    for (args, env) in [
+        (set, laptop),
+        (&["secret", "list", HOST][..], laptop),
+        (&["secret", "delete", HOST, "billing-api"][..], ops),
+        (set, ops),
+    ] {
+        let (status, out, err) = zn(args, env, value.as_bytes()).await;
+        assert_eq!((status, out.as_str()), (1, ""), "{args:?}");
+        assert!(err.starts_with("ZN-G864"), "{args:?}: {err}");
+        assert!(err.contains("start the server once"), "{err}");
+        assert!(!err.contains(value), "{err}");
+    }
+    assert_eq!(
+        control.stored_secret_check().await?,
+        None,
+        "no check stored"
+    );
+    // The server's start stores it (`zn_server` loads, then `Keys::checked`).
+    let settings = zn_secret::Settings {
+        key_file: Some(key.to_path_buf()),
+        ..zn_secret::Settings::default()
+    };
+    let started = zn_secret::Keys::checked(zn_secret::Keys::load(&settings)?, control).await?;
+    assert_eq!(started.state(), "ready");
+    assert!(control.stored_secret_check().await?.is_some());
+    Ok(())
 }

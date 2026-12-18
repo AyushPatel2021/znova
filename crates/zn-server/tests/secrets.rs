@@ -70,23 +70,28 @@ fn the_secrets_migration_upgrades_a_database_with_tenants_in_place() -> Result {
     zn_sql::block_on(async {
         let s = Server::new().await?;
         let lists = zn_server::migrate::lists(&config(&s)?)?;
+        // The secrets migrations: the tables, then the data keys append-only (review 2026-12-18b).
+        let secrets = [
+            zn_sql::secret::MIGRATION,
+            zn_sql::secret::KEYS_APPEND_ONLY_MIGRATION,
+        ];
         let previous: Vec<Vec<_>> = lists
             .iter()
             .map(|list| {
                 list.iter()
-                    .filter(|m| m.id != zn_sql::secret::MIGRATION)
+                    .filter(|m| !secrets.contains(&m.id))
                     .cloned()
                     .collect()
             })
             .collect();
         assert_eq!(
             zn_server::migrate::ids(&lists).len(),
-            zn_server::migrate::ids(&previous).len() + 1,
-            "the secrets migration is in the lists once"
+            zn_server::migrate::ids(&previous).len() + 2,
+            "the secrets migrations are in the lists once each"
         );
         zn_server::migrate::run(s.db.owner_url(), &previous).await?;
         let applied = zn_server::migrate::run(s.db.owner_url(), &lists).await?;
-        assert_eq!(applied, [zn_sql::secret::MIGRATION]);
+        assert_eq!(applied, secrets);
         assert_eq!(zn_sql::secret::MIGRATION, "sql-0005-secrets");
         assert_eq!(
             zn_server::migrate::run(s.db.owner_url(), &lists).await?,

@@ -42,6 +42,10 @@ are wrapped by the deployment's master key (decisions 7.6).
   file or a swapped page could hold one.
 - `zn secret set` reads the value from standard input and refuses a terminal (`ZN-G863`): pipe it from a
   file or a secret manager, so it never lands in the shell's history.
+- The first server start with `ZN_KEY_FILE` stores the key's check value; that start fixes which key is the
+  deployment's. The `zn secret` commands only compare their key file with it and never store one, so
+  start the server once with the deployment's key file before the first `zn secret set` (until then they
+  refuse with `ZN-G864`). A command run with another key file is refused with `ZN-G846`.
 
 ## 3. Behind a load balancer
 

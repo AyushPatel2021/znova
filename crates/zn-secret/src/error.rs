@@ -202,6 +202,16 @@ impl fmt::Display for SecretError {
                  process has version {given}"
             ),
             Self::Shape(m) => write!(f, "a secret statement answered another shape: {m}"),
+            Self::CheckVersion { .. } | Self::Terminal | Self::NoCheck { .. } => self.fmt_check(f),
+            Self::Db(_) => Ok(()),
+        }
+    }
+}
+
+impl SecretError {
+    /// The messages of the key check and of `zn secret set`'s input, after the code.
+    fn fmt_check(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::CheckVersion { stored, given } => write!(
                 f,
                 "the control database checks master key version {stored}, but ZN_KEY_VERSION is \
@@ -220,7 +230,7 @@ impl fmt::Display for SecretError {
                  once with the deployment's key file (ZN_KEY_FILE) first: only its start stores \
                  the check"
             ),
-            Self::Db(_) => Ok(()),
+            _ => Ok(()),
         }
     }
 }

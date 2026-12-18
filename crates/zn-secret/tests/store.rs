@@ -478,7 +478,7 @@ async fn the_application_role_only_reads_and_adds_data_keys() -> Result {
     let row = rows.first().ok_or("no row")?;
     assert_eq!(store::open(master, ACME, row)?.expose(), value.as_bytes());
     store::delete(&db, ACME, &Name::new("api", &Limits::DEFAULT)?).await?;
-    assert!(store::list(&db, ACME, "", 10).await?.items.is_empty());
+    assert_eq!(store::list(&db, ACME, "", 10).await?.items.len(), 0);
     Ok(())
 }
 
