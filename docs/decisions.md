@@ -4465,7 +4465,7 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   gets `200` for a stale known host with one control statement. A refresh that fails answers the
   database error (`ApiError::db`, not cached) and the host stays stale, never served from the stale
   entry: the TTL is the documented bound on how long a removed host or a suspended tenant keeps
-  resolving, and serving stale on error would stretch it without a bound or need one more setting;
+  resolving while the host change log cannot be read ("Host changes" below), and serving stale on error would stretch it without a bound or need one more setting;
   the control connection shares the database server with the request pool, so a control outage that
   serving stale would bridge stops the requests anyway. The next refresh of that host takes no token
   either. A refresh that finds no tenant moves the host to the unknown ones, after which it needs a
@@ -4501,6 +4501,75 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   before, `zn_tenants_unknown`, `zn_tenants_host_lookups_total` by result,
   `zn_tenants_host_refreshes_total`, `zn_tenants_host_evictions_total` by kind,
   `zn_tenants_host_networks`).
+- **Host changes (lead, 2026-12-18; P1 of the measured review of 2026-12-18; CLAUDE.md rules 8, 17,
+  18, 19).** The TTL above was the only bound on how long a suspended tenant or a removed host kept
+  resolving: suspends and host edits happen in another process (the operator's SQL, `zn tenant`, an
+  older binary) and `TenantCache::expire` had no caller. Now the control tables record their own
+  changes and every serving process reads them on a short interval.
+  - *The log* (`zn_sql::control::changes`, migration `server-0003-tenant-changes`, the server's newest
+    list, after the control role's reads): a control table `zn_tenant_change (txid int8, host text,
+    at timestamptz)`, primary key `(txid, host)`, an index on `at`, granted to the control role like
+    the other control tables and to nobody else (the start's isolation check counts it). Written by
+    row triggers through one trigger function `zn_tenant_changed()` (plpgsql, invoker, the fixed
+    search path, the tables named through `TG_TABLE_SCHEMA`, `EXECUTE` granted to nobody: Postgres
+    checks no privilege when a trigger fires it): on `zn_tenant` a status change records every host of
+    the tenant (a rename records nothing), on `zn_tenant_host` an added, removed or changed row records
+    its host before and after; a deleted tenant's hosts go by the cascade and record themselves. The
+    writer's transaction id is `pg_current_xact_id()` as `int8`. Triggers, not the writers: the
+    operator edits the control tables by hand today (no suspend command exists), an older binary
+    writes hosts, and a cascade writes none of its own; a trigger sees all of them. `TRUNCATE` fires no
+    row trigger and is not covered (the TTL still bounds it). Each write also drops the rows older than
+    `CHANGES_KEPT_SECONDS` (7,200: twice the longest TTL, so a process that could not read the log
+    for longer has refreshed every host it cached before the change through its TTL anyway); writes
+    are operator actions, so the extra index probe per row costs nothing that matters. New DDL for it:
+    `Returns::Trigger` (no arguments, plpgsql, volatile, invoker, nobody executes it; `ZN-S391`
+    otherwise) and `DdlOp::Trigger` (`CREATE OR REPLACE TRIGGER ... AFTER ... FOR EACH ROW`, built only
+    by `Trigger::after_row` over a trigger function and at least one event; `SHARE ROW EXCLUSIVE` on
+    its table for the moment it is created; idempotent, so the migrator runs it again on a retry).
+    Risk R0: a new table, a new function and two triggers on small control tables, expand only; a
+    binary of the release before runs beside it (its schema check reads the ledger as newer, its start
+    checks pass, and its host writes are recorded by the triggers; tested).
+  - *Exact under any commit order:* a sequence or a time stamp would skip a transaction that took its
+    number first and committed after a later one was read. A read is instead after a mark, the
+    `pg_snapshot` of the previous read: one statement returns its own snapshot and the rows whose
+    transaction is not visible in the previous one (`pg_visible_in_snapshot`), keyset by `(txid,
+    host)` from the previous snapshot's `xmin` (the primary key's range). A transaction still running
+    at one read is in that snapshot's in-progress list and read by the first read after it commits,
+    never twice; a long transaction elsewhere never holds the reads back (only its own rows wait for
+    its commit). Later pages of one read pass the first page's snapshot as an upper bound, so they
+    read exactly what it saw. 1,000 hosts a page (`tenant::changes::PAGE`; at most 10,000 a call,
+    `ZN-S390`): one statement while fewer changed in an interval, a full page asks again.
+  - *The refresh* (`zn_server::tenant::changes`): the first mark is read at start before the cache is
+    warmed (so a change committed while it warms is read by the first refresh), then every
+    `ZN_TENANT_REFRESH_MS` (2,000 ms, 100 to 600,000, `ZN-H506`, jittered by a fifth either way) the
+    changes are read on the control connection within a deadline of the interval, and only the hosts
+    named are expired (`TenantCache::expire_hosts`): a known host is marked stale (its next request
+    refreshes it without spending the network's allowance), an unknown one is forgotten (a tenant made
+    active again or a host just added is looked up at once). Nothing changed: one indexed statement,
+    nothing expired, never O(tenants) and nothing per request. With a zero TTL nothing is cached, so
+    nothing is read and no loop runs. Separate from the holds' refresh: another connection (the
+    control role's, not the request pool's), another failure rule (no readiness change) and another
+    natural interval, so a loop of its own with its own setting. The answer to a suspended tenant is
+    the one it always got, `404 ZN-H404` (an inactive host reads as unknown).
+  - *A lookup in flight across an expiry:* the lookup may have read the control tables before the
+    change committed. The cache keeps an epoch raised before every batch of expirations; a lookup
+    reads it before it is sent and its answer is stored under the shard lock checking it: when it
+    moved, a tenant is stored stale and an unknown host not at all, so no answer older than a change
+    the log named is kept fresh (the request itself is served the answer, as any request concurrent
+    with the change may be).
+  - *Failure:* a failed or late read (`ZN-H507`, logged) keeps the cache and the mark, so the next
+    refresh reads the same changes again; the TTL stays the bound while the log cannot be read. A
+    failed start read leaves no mark: the first refresh that works reads one and marks every cached
+    host stale once (O(hosts cached), once), since nothing cached before can be checked against it.
+    No readiness change: a stale cache serves for at most the TTL, which the operator chose.
+  - Counters (`HostStats`): `zn_tenants_host_change_reads_total{result}`,
+    `zn_tenants_host_change_failing`, `zn_tenants_host_changed_total`. Tests:
+    `crates/zn-server/tests/tenant_changes.rs` (a suspend refused and a resume served after one
+    refresh, a removed and a moved host, a failing refresh serving from the cache, one statement per
+    refresh also with nothing changed and two from a full page, the background loop, the upgrade from
+    the real lists, the cache off), `crates/zn-sql/tests/host_changes.rs` (every trigger case, a
+    transaction committing after a later one read once, pages bounded by the first snapshot, the
+    retention, the key walk, the isolation check).
 - **Tenant-scoped framework tables** (`zn_credential`, `zn_session`, later `zn_audit` and others) follow
   the module rules: `tenant_id` leads every key, composite foreign keys, FORCE RLS, app-role grants.
 - **The caller** is a `zn_auth::Principal { tenant, user, roles, company, companies, tz }`, `tz` a

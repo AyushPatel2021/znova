@@ -594,9 +594,18 @@ impl TenantCache {
         }
     }
 
-    /// [`TenantCache::expire_hosts`] for one host.
+    /// Marks the cached known `host` stale, as if past the TTL (the epoch raised first, as
+    /// [`TenantCache::expire_hosts`] does): its next request refreshes it without spending the
+    /// network's allowance. An unknown host is left alone. Answers whether `host` was a cached
+    /// known host.
     pub fn expire(&self, host: &str) -> bool {
-        self.expire_hosts([host]) == 1
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        let mut shard = self.shard(host);
+        shard
+            .hits
+            .get_mut(host)
+            .map(|hit| hit.expired = true)
+            .is_some()
     }
 
     // ── Host changes (decisions 7.1 "Host changes") ──

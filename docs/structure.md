@@ -60,6 +60,10 @@ znova/
                                   `ZN_HOLDS_REFRESH_MS` while serving, one statement through
                                   `zn_held_tenants` (decisions 7.1), a failed read keeping the
                                   last view (`ZN-H505`); `tests/holds.rs`;
+                                  `tenant/changes.rs`: the host change log read every
+                                  `ZN_TENANT_REFRESH_MS` on the control connection, expiring
+                                  the cached hosts it names (decisions 7.1 "Host changes",
+                                  `ZN-H507`); `tests/tenant_changes.rs`;
                                   `local`: the router driven in-process for tools (`zn tenant create`, tests),
                                   as a fixed principal or behind the auth layer, no axum types in
                                   its surface; `logging`: the binaries' stderr logs (`zn-server`,
@@ -127,7 +131,9 @@ znova/
                                   `DbConfig::requests|jobs|install|check`), the per-tenant share,
                                   reconnect backoff and lane metrics in `db/lane.rs`), `control`
                                   (tenants, hosts; `control::migrator`: ledger, lock, the schema release, the tenants'
-                                  finished targets in `migrator/sync.rs`), `admin`, `queue`
+                                  finished targets in `migrator/sync.rs`; `control::changes`: the
+                                  host change log, its triggers and the page after a snapshot
+                                  mark, `tests/host_changes.rs`), `admin`, `queue`
                                   (the job queue's fixed statements and tables: leases with `SKIP
                                   LOCKED`, idempotent enqueue, the tick lock, purge), `meter`
                                   (statements, syncs and round trips per task; feature `meter`, tests only),

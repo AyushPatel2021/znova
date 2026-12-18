@@ -490,7 +490,7 @@ Order of work:
       `zn_tenants_host_change_failing`, `zn_tenants_host_changed_total`. Also rev60's NITs on #60: the
       startup test builds its lists from `migrate::lists`, a hold without a code prints no empty code, and
       every definer tolerated for a newer release is logged. Tests: `crates/zn-server/tests/tenant_changes.rs`,
-      `crates/zn-sql/tests/control.rs`.
+      `crates/zn-sql/tests/host_changes.rs`.
     P2 (measured or checked in code):
     - filter limits as settings (like `ZN_ORDER_TERMS`);
     - three reads without a limit that grow with data (`principal.rs` company list, `records/read.rs` exact
