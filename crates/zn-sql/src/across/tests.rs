@@ -398,3 +398,121 @@ fn the_migration_builds_the_indexes_then_the_functions() {
             .all(|op| matches!(op, DdlOp::Function(f) if f.is_definer()))
     );
 }
+
+// ── held tenants listed across tenants ──
+
+#[test]
+fn the_held_listing_bound_holds_at_its_maximum() {
+    assert_eq!(MAX_HELD_LIMIT, 10_000);
+    assert_eq!(bound("limit", MAX_HELD_LIMIT, MAX_HELD_LIMIT), Ok(()));
+    for asked in [0, MAX_HELD_LIMIT + 1] {
+        assert_eq!(
+            bound("limit", asked, MAX_HELD_LIMIT).map_err(|e| e.code()),
+            Err("ZN-S390")
+        );
+    }
+    // The body clamps to the same bound again.
+    assert!(
+        HELD_TENANTS_BODY.ends_with("LIMIT least(greatest($2, 1), 10000);"),
+        "{HELD_TENANTS_BODY}"
+    );
+}
+
+#[test]
+fn held_rows_are_tenants_with_a_code_number_or_none() {
+    let rows = vec![
+        vec![Some(int(3)), Some(int(90))],
+        vec![Some(int(5)), None],
+        vec![Some(int(8)), Some(int(0))],
+        vec![Some(int(9)), Some(int(999))],
+    ];
+    let held = held_rows(&rows).expect("the listing's shape");
+    assert_eq!(
+        held,
+        vec![
+            HeldTenant {
+                tenant: TenantId(3),
+                code: Some(90)
+            },
+            HeldTenant {
+                tenant: TenantId(5),
+                code: None
+            },
+            HeldTenant {
+                tenant: TenantId(8),
+                code: Some(0)
+            },
+            HeldTenant {
+                tenant: TenantId(9),
+                code: Some(999)
+            },
+        ]
+    );
+    let texts: Vec<Option<String>> = held.iter().map(HeldTenant::code_text).collect();
+    assert_eq!(texts[..2], [Some("ZN-M090".to_owned()), None]);
+    // Three digits at both ends of the range.
+    for (text, digits) in [(&texts[2], "000"), (&texts[3], "999")] {
+        assert_eq!(
+            text.as_deref().and_then(|t| t.strip_prefix("ZN-M")),
+            Some(digits)
+        );
+    }
+    assert_eq!(held_rows(&[]), Ok(vec![]));
+    for bad in [
+        vec![Some(int(3)), Some(int(1000))],
+        vec![Some(int(3)), Some(int(-1))],
+        vec![Some(int(3)), Some(Value::Text("ZN-M090".into()))],
+        vec![None, Some(int(90))],
+        vec![Some(int(3))],
+        vec![Some(int(3)), Some(int(90)), None],
+    ] {
+        let e = held_rows(&[bad.clone()]).expect_err("another shape");
+        assert_eq!(e.code(), "ZN-S322", "{bad:?}");
+    }
+}
+
+#[test]
+fn the_held_listing_is_a_definer_reading_the_tenant_and_the_code_only() {
+    let op = held_function(&role("zn_app"), &role("zn_across")).expect("constants are valid");
+    let DdlOp::Function(f) = &op else {
+        unreachable!("a function op")
+    };
+    assert!(f.is_definer());
+    assert_eq!(f.signature(), "\"zn_held_tenants\"(int8, int4)");
+    let statements = op.statements();
+    assert_eq!(
+        statements[1..5],
+        [
+            "REVOKE SELECT ON \"zn_tenant_hold\" FROM \"zn_across\"",
+            "GRANT SELECT (\"tenant_id\", \"code\") ON \"zn_tenant_hold\" TO \"zn_across\"",
+            "DROP POLICY IF EXISTS \"across\" ON \"zn_tenant_hold\"",
+            "CREATE POLICY \"across\" ON \"zn_tenant_hold\" AS PERMISSIVE FOR SELECT TO \
+             \"zn_across\" USING (true)",
+        ]
+    );
+    assert!(statements[5].starts_with(
+        "CREATE OR REPLACE FUNCTION \"zn_held_tenants\"(\"after\" int8, \"limit\" int4)\n \
+         RETURNS TABLE (\"tenant_id\" int8, \"code\" int4)\n \
+         LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp\nBEGIN ATOMIC\n"
+    ));
+    assert!(
+        statements
+            .iter()
+            .any(|s| s == "GRANT EXECUTE ON FUNCTION \"zn_held_tenants\"(int8, int4) TO \"zn_app\""),
+        "{statements:?}"
+    );
+    assert!(
+        statements
+            .iter()
+            .any(|s| s == "ALTER FUNCTION \"zn_held_tenants\"(int8, int4) OWNER TO \"zn_across\""),
+        "{statements:?}"
+    );
+    // Never the message, and ordered by the primary key it walks.
+    assert!(!HELD_TENANTS_BODY.contains("message"));
+    assert!(HELD_TENANTS_BODY.contains("ORDER BY h.tenant_id\n"));
+    let lists = held_migrations(&role("zn_app"), &role("zn_across")).expect("valid");
+    assert_eq!(lists.len(), 1);
+    assert_eq!(lists[0].id, "sql-0004-held-tenants");
+    assert_eq!(lists[0].ops, vec![op]);
+    assert!(lists[0].ops.iter().all(DdlOp::in_transaction));
+}

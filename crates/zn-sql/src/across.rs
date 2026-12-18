@@ -16,6 +16,12 @@
 //!   indexes not led by `tenant_id`, and takes their tenants round robin after its marker.
 //! - [`Db::queue_depth`] (`zn_queue_depth`): capped counts of ready and running jobs and of tenants
 //!   with ready jobs; no tenant id.
+//! - [`Db::held_tenants`] (`zn_held_tenants`): the held tenants (`zn_tenant_hold`, docs/decisions.md
+//!   5 "Shipped data") with the number of the `ZN-M` code that holds each, a keyset page in tenant
+//!   order over the table's primary key `(tenant_id)`, so the server refreshes its admission view of
+//!   every tenant in one statement (decisions 7.1 "Held tenants listed across tenants").
+//!   [`held_migrations`] creates it (`sql-0004-held-tenants`, after the install executor's list,
+//!   which creates the table).
 //! - [`framework_migrations`]: `sql-0001-across`, the indexes and the functions, owned by the across
 //!   role (`zn_across` by default: `NOLOGIN`, never `BYPASSRLS`, never a role the application role can
 //!   switch to; [`Db::across_role`] reads what the server checks at start, `ZN-H497`, including the
@@ -61,6 +67,31 @@ pub const MAX_DEPTH_CAP: u32 = 100_000;
 pub const JOB_COLUMNS: [&str; 4] = [TENANT_COLUMN, "state", "run_at", "lease_until"];
 /// The columns of `zn_job_schedule` the across role may read (as [`JOB_COLUMNS`]).
 pub const SCHEDULE_COLUMNS: [&str; 2] = [TENANT_COLUMN, "next_at"];
+
+/// The held tenants' listing.
+pub const HELD_TENANTS: &str = "zn_held_tenants";
+/// The migration that creates it ([`held_migrations`]).
+pub const HELD_MIGRATION: &str = "sql-0004-held-tenants";
+/// The install executor's hold table (`zn_install::schema::HOLD_TABLE`; a server test proves the two
+/// agree, since the function binds the table when it is created).
+pub const HOLD_TABLE: &str = "zn_tenant_hold";
+/// The columns of `zn_tenant_hold` the across role may read: the tenant and the code, never the
+/// message (the install error's text, which may name records).
+pub const HOLD_COLUMNS: [&str; 2] = [TENANT_COLUMN, "code"];
+/// The most held tenants one [`Db::held_tenants`] call returns.
+pub const MAX_HELD_LIMIT: u32 = 10_000;
+
+/// The body of `zn_held_tenants(after int8, "limit" int4)`: the held tenants after `after` (from the
+/// first when it is null) in tenant order, at most `limit` (clamped to `1..=MAX_HELD_LIMIT` again),
+/// each with the number of its `ZN-M` code; a code of another shape (the application role may write
+/// the table) answers null, so the function never returns text. The order and the bound follow the
+/// table's primary key `(tenant_id)`: one index range, never a sequential scan of the table.
+pub const HELD_TENANTS_BODY: &str = "SELECT h.tenant_id,
+       CASE WHEN h.code ~ '^ZN-M[0-9]{3}$' THEN substr(h.code, 5)::int4 END
+FROM zn_tenant_hold AS h
+WHERE h.tenant_id > coalesce($1, (-9223372036854775807 - 1))
+ORDER BY h.tenant_id
+LIMIT least(greatest($2, 1), 10000);";
 
 /// The body of `zn_due_tenants(ready_after int8, lease_after int8, schedule_after int8, "limit" int4,
 /// scan int4)`: three halves, each round robin by tenant with its own resume marker. `limit` and
@@ -210,6 +241,7 @@ SELECT (SELECT count(*) FROM (SELECT 1 FROM zn_job AS j WHERE j.state = 'ready'
 const DUE: &str = "SELECT \"tenant_id\", \"ready\", \"schedules\", \"resume\" \
      FROM \"zn_due_tenants\"($1::int8, $2::int8, $3::int8, $4::int4, $5::int4)";
 const DEPTH: &str = "SELECT \"ready\", \"running\", \"tenants\" FROM \"zn_queue_depth\"($1::int4)";
+const HELD: &str = "SELECT \"tenant_id\", \"code\" FROM \"zn_held_tenants\"($1::int8, $2::int4)";
 
 /// What the server checks about the across role at start (`ZN-H497`), read on the application pool
 /// as one statement (`$1` the role, `$2` the reviewed definers' identity signatures, `name(type,
@@ -287,6 +319,23 @@ pub struct Resume {
     pub leases: Option<TenantId>,
     /// The tenants with due schedules.
     pub schedules: Option<TenantId>,
+}
+
+/// A held tenant as [`Db::held_tenants`] lists it: the tenant and the number of the `ZN-M` code that
+/// holds it (`90` for `ZN-M090`), `None` when the row's code has another shape (the tenant is held
+/// all the same).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldTenant {
+    pub tenant: TenantId,
+    pub code: Option<u16>,
+}
+
+impl HeldTenant {
+    /// The code as the install executor wrote it (`ZN-M090`), or `None` for one of another shape.
+    #[must_use]
+    pub fn code_text(&self) -> Option<String> {
+        self.code.map(|n| format!("ZN-M{n:03}"))
+    }
 }
 
 /// [`Db::queue_depth`]: capped counts, no tenant id.
@@ -730,5 +779,98 @@ pub fn framework_migrations(
     Ok(vec![FrameworkMigration {
         id: "sql-0001-across",
         ops,
+    }])
+}
+
+// ── held tenants listed across tenants (decisions 7.1 "Held tenants listed across tenants") ──
+
+/// The rows of `zn_held_tenants`: a tenant id and the number of its code (null for a code of
+/// another shape).
+fn held_rows(rows: &[Row]) -> Result<Vec<HeldTenant>, DbError> {
+    rows.iter()
+        .map(|row| match row.as_slice() {
+            [Some(Value::Int(tenant)), code] => Ok(HeldTenant {
+                tenant: TenantId(*tenant),
+                code: match code {
+                    Some(Value::Int(n)) => Some(
+                        u16::try_from(*n)
+                            .ok()
+                            .filter(|n| *n <= 999)
+                            .ok_or_else(|| {
+                                DbError::Decode("a hold code number is out of range".to_owned())
+                            })?,
+                    ),
+                    None => None,
+                    Some(_) => {
+                        return Err(DbError::Decode(
+                            "a hold code number has another type".to_owned(),
+                        ));
+                    }
+                },
+            }),
+            _ => Err(DbError::Decode(
+                "a held tenant row has another shape".to_owned(),
+            )),
+        })
+        .collect()
+}
+
+impl Db {
+    /// The held tenants after `after` (`None`: from the first) in tenant order, at most `limit`,
+    /// each with the number of the code that holds it: a page; fewer than `limit` means the last.
+    /// One statement on a point reader (its statement timeout applies), whatever the number of
+    /// tenants; needs no tenant setting. Released holds are listed too: a released tenant stays
+    /// refused until an install run moves it (docs/decisions.md 5 "Releasing a hold").
+    ///
+    /// # Errors
+    /// `ZN-S390` (nothing sent) when `limit` is outside `1..=`[`MAX_HELD_LIMIT`]; `ZN-S320`,
+    /// `ZN-S321` (`42883` before `sql-0004-held-tenants` is applied); `ZN-S322` for an answer of
+    /// another shape.
+    pub async fn held_tenants(
+        &self,
+        after: Option<TenantId>,
+        limit: u32,
+    ) -> Result<Vec<HeldTenant>, DbError> {
+        bound("limit", limit, MAX_HELD_LIMIT)?;
+        let st = Statement {
+            sql: HELD.to_owned(),
+            params: vec![
+                after.map(|t| Value::Int(t.0)),
+                Some(Value::Int(i64::from(limit))),
+            ],
+        };
+        held_rows(&self.run_read(&st).await?)
+    }
+}
+
+/// `zn_held_tenants`, executable by `app_role` only and owned by `across_role`, reading the tenant
+/// and the code of `zn_tenant_hold` ([`HOLD_COLUMNS`]).
+///
+/// # Errors
+/// Never in practice: every name and the body are constants the tests prove valid.
+pub fn held_function(app_role: &AppRole, across_role: &AppRole) -> Result<DdlOp, FunctionError> {
+    definer(
+        HELD_TENANTS,
+        &[("after", SqlType::Int8), ("limit", SqlType::Int4)],
+        &[(TENANT_COLUMN, SqlType::Int8), ("code", SqlType::Int4)],
+        HELD_TENANTS_BODY,
+        vec![read(HELD_TENANTS, HOLD_TABLE, &HOLD_COLUMNS)?],
+        (app_role, across_role),
+    )
+}
+
+/// `sql-0004-held-tenants`: the held tenants' listing ([`held_function`]). It binds
+/// `zn_tenant_hold` when it is created, so it applies after the install executor's list, which
+/// creates the table; it needs no index of its own (the table's primary key is `(tenant_id)`).
+///
+/// # Errors
+/// Never in practice (see [`held_function`]).
+pub fn held_migrations(
+    app_role: &AppRole,
+    across_role: &AppRole,
+) -> Result<Vec<FrameworkMigration>, FunctionError> {
+    Ok(vec![FrameworkMigration {
+        id: HELD_MIGRATION,
+        ops: vec![held_function(app_role, across_role)?],
     }])
 }

@@ -15,7 +15,10 @@
 //! 6. a tenant holding a million ready jobs next to 1,000 tenants with one due job each: the first
 //!    page reaches the other tenants, reads buffers bounded by the steps it walks, by index only,
 //!    and each listing sends one statement at 1 tenant and at 1,000; at the maximum bounds the walk
-//!    answers within the reader's statement timeout.
+//!    answers within the reader's statement timeout;
+//! 7. the held tenants' listing answers every tenant's hold as its id and code number only (a code
+//!    of another shape as none, never text), in keyset pages over the primary key, one statement
+//!    whatever the number of tenants, to the application role only.
 mod common;
 
 use std::error::Error;
@@ -23,12 +26,15 @@ use std::error::Error;
 use common::id;
 use tokio_postgres::{Client, NoTls};
 use zn_sql::across::{
-    self, DEFAULT_ACROSS_ROLE, Due, DueTenant, MAX_DEPTH_CAP, MAX_DUE_LIMIT, MAX_DUE_SCAN,
-    READY_CAP, Resume,
+    self, DEFAULT_ACROSS_ROLE, Due, DueTenant, HeldTenant, MAX_DEPTH_CAP, MAX_DUE_LIMIT,
+    MAX_DUE_SCAN, MAX_HELD_LIMIT, READY_CAP, Resume,
 };
 use zn_sql::admin::Admin;
 use zn_sql::control::Migrator;
-use zn_sql::ddl::{AppRole, DEFINERS, DdlOp, FrameworkMigration, SqlType};
+use zn_sql::ddl::{
+    AppRole, Column, ColumnType, CreateTable, DEFINERS, DdlOp, FrameworkMigration, PrimaryKey,
+    SqlType, TableColumn,
+};
 use zn_sql::query::TenantId;
 use zn_sql::{Db, TENANT_SETTING};
 use zn_testkit::{Budget, TestDb, measure};
@@ -57,9 +63,45 @@ async fn migrated() -> Result<(TestDb, Admin)> {
     for entry in across::framework_migrations(&app, &across)? {
         m.apply(&entry).await?;
     }
+    m.apply(&FrameworkMigration {
+        id: "install-0004-hold",
+        ops: vec![hold_table(&app)?],
+    })
+    .await?;
+    for entry in across::held_migrations(&app, &across)? {
+        m.apply(&entry).await?;
+    }
     m.unlock().await?;
     let owner = Admin::connect(t.owner_url()).await?;
     Ok((t, owner))
+}
+
+/// `zn_tenant_hold` with the install executor's columns and key (`zn_install::schema`; zn-sql
+/// cannot depend on it, and the server's tests apply the real one): tenant-scoped, FORCE
+/// row-level security, DML granted to the application role.
+fn hold_table(app: &AppRole) -> Result<DdlOp> {
+    let plain = |name: &str, ty: ColumnType| {
+        TableColumn::Plain(Column {
+            name: id(name),
+            ty,
+            not_null: true,
+            default: None,
+        })
+    };
+    Ok(DdlOp::CreateTable(CreateTable {
+        table: id(across::HOLD_TABLE),
+        columns: vec![
+            plain("tenant_id", ColumnType::Bigint),
+            plain("code", ColumnType::Text),
+            plain("message", ColumnType::Text),
+        ],
+        primary_key: PrimaryKey {
+            name: id("zn_tenant_hold__tenant__pk"),
+            columns: vec![id("tenant_id")],
+        },
+        checks: vec![],
+        app_role: app.clone(),
+    }))
 }
 
 async fn raw(url: &str) -> Result<Client> {
@@ -233,7 +275,9 @@ fn across_role() -> Result<AppRole> {
 /// `table.column` for every column the listings' reads grant the across role, sorted.
 fn granted_columns() -> Result<Vec<String>> {
     let mut out = Vec::new();
-    for op in across::functions(&app_role()?, &across_role()?)? {
+    let mut ops = across::functions(&app_role()?, &across_role()?)?;
+    ops.push(across::held_function(&app_role()?, &across_role()?)?);
+    for op in ops {
         let DdlOp::Function(f) = op else {
             return Err("only functions".into());
         };
@@ -865,5 +909,158 @@ async fn old_signature_is_dropped(owner: &Admin, c: &Client, depth: &DdlOp) -> R
         .await?
         .get(0);
     assert_eq!(left, "integer", "the reviewed signature stays");
+    Ok(())
+}
+
+// ── held tenants listed across tenants (decisions 7.1 "Held tenants listed across tenants") ──
+
+fn held(tenant: i64, code: Option<u16>) -> HeldTenant {
+    HeldTenant {
+        tenant: TenantId(tenant),
+        code,
+    }
+}
+
+/// The hold rows of `tenants` with `code`, as the install executor writes them.
+fn holds(first: i64, last: i64, code: &str) -> String {
+    format!(
+        "INSERT INTO zn_tenant_hold (tenant_id, code, message) \
+         SELECT g, '{code}', 'the record named k-' || g || ' broke a check' \
+         FROM generate_series({first}::int8, {last}::int8) AS g;"
+    )
+}
+
+#[tokio::test]
+async fn the_held_listing_answers_ids_and_code_numbers_only_one_statement_a_page() -> Result {
+    let (t, owner) = migrated().await?;
+    owner
+        .script(&format!(
+            "{}{}{}",
+            holds(1, 1, "ZN-M090"),
+            holds(2, 2, "ZN-M130"),
+            holds(4, 4, "not a code: free text"),
+        ))
+        .await?;
+    let db = t.db();
+    let (all, sent) = measure(db.held_tenants(None, 100)).await;
+    assert_eq!(
+        all?,
+        vec![held(1, Some(90)), held(2, Some(130)), held(4, None)],
+        "every tenant's hold, the odd code as none and never its text"
+    );
+    let one = Budget {
+        statements: 1,
+        round_trips: 1,
+    };
+    one.check("held_tenants at 3 tenants", sent)?;
+    // Keyset pages: a full page means there may be more.
+    assert_eq!(
+        db.held_tenants(None, 2).await?,
+        vec![held(1, Some(90)), held(2, Some(130))]
+    );
+    assert_eq!(
+        db.held_tenants(Some(TenantId(2)), 2).await?,
+        vec![held(4, None)]
+    );
+    assert_eq!(db.held_tenants(Some(TenantId(4)), 2).await?, vec![]);
+    // A bound out of range is refused before anything is sent.
+    for limit in [0, MAX_HELD_LIMIT + 1] {
+        let (refused, sent) = measure(db.held_tenants(None, limit)).await;
+        assert_eq!(refused.map_err(|e| e.code()), Err("ZN-S390"));
+        Budget {
+            statements: 0,
+            round_trips: 0,
+        }
+        .check("a refused bound", sent)?;
+    }
+    // 10,000 more held tenants: the maximum page in one statement, the rest in the next.
+    owner
+        .script(&format!(
+            "{}ANALYZE zn_tenant_hold",
+            holds(10, 10_009, "ZN-M089")
+        ))
+        .await?;
+    let (page, sent) = measure(db.held_tenants(None, MAX_HELD_LIMIT)).await;
+    let page = page?;
+    one.check("held_tenants at 10,003 tenants", sent)?;
+    assert_eq!(page.len(), 10_000);
+    assert_eq!(page.first(), Some(&held(1, Some(90))));
+    assert_eq!(page.last(), Some(&held(10_006, Some(89))));
+    let rest = db
+        .held_tenants(page.last().map(|h| h.tenant), MAX_HELD_LIMIT)
+        .await?;
+    assert_eq!(rest.len(), 3);
+    assert_eq!(rest.last(), Some(&held(10_009, Some(89))));
+    // By the primary key, never a sequential scan of the table.
+    let c = raw(t.owner_url()).await?;
+    let plan: Vec<String> = c
+        .query(
+            "EXPLAIN SELECT h.tenant_id FROM zn_tenant_hold AS h \
+             WHERE h.tenant_id > -9223372036854775808 ORDER BY h.tenant_id LIMIT 10000",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(
+        plan.iter().all(|line| !line.contains("Seq Scan")),
+        "{plan:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_held_listing_gives_no_row_data_and_runs_for_the_app_role_only() -> Result {
+    let (t, owner) = migrated().await?;
+    owner
+        .script(&format!(
+            "{}{}",
+            holds(1, 1, "ZN-M090"),
+            holds(2, 2, "ZN-M160")
+        ))
+        .await?;
+    let c = raw(t.app_url()).await?;
+    let code = |r: std::result::Result<Vec<tokio_postgres::Row>, tokio_postgres::Error>| {
+        r.err().and_then(|e| e.code().map(|s| s.code().to_owned()))
+    };
+    let message = c
+        .query("SELECT message FROM zn_held_tenants(NULL, 10)", &[])
+        .await;
+    assert_eq!(code(message).as_deref(), Some("42703"), "no message");
+    let seen: i64 = c
+        .query_one("SELECT count(*) FROM zn_tenant_hold", &[])
+        .await?
+        .get(0);
+    assert_eq!(
+        seen, 0,
+        "without a tenant the application role reads no hold"
+    );
+    // With a tenant set: its own hold row only, while the listing answers every tenant's id.
+    c.batch_execute(&format!("BEGIN; SET LOCAL {TENANT_SETTING} = '1'"))
+        .await?;
+    let mine: i64 = c
+        .query_one("SELECT count(*) FROM zn_tenant_hold", &[])
+        .await?
+        .get(0);
+    let listed: i64 = c
+        .query_one("SELECT count(*) FROM zn_held_tenants(NULL, 10)", &[])
+        .await?
+        .get(0);
+    c.batch_execute("ROLLBACK").await?;
+    assert_eq!((mine, listed), (1, 2));
+    // Any other role is refused: one named after this test's database (roles are cluster-wide).
+    let peer = format!("{}_peer", t.name());
+    owner
+        .script(&format!("CREATE ROLE \"{peer}\" NOLOGIN"))
+        .await?;
+    let o = raw(t.owner_url()).await?;
+    o.batch_execute(&format!("SET ROLE \"{peer}\"")).await?;
+    let refused = o
+        .query("SELECT tenant_id FROM zn_held_tenants(NULL, 10)", &[])
+        .await;
+    o.batch_execute("RESET ROLE").await?;
+    owner.script(&format!("DROP ROLE \"{peer}\"")).await?;
+    assert_eq!(code(refused).as_deref(), Some("42501"), "another role");
     Ok(())
 }
