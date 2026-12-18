@@ -70,23 +70,28 @@ fn the_secrets_migration_upgrades_a_database_with_tenants_in_place() -> Result {
     zn_sql::block_on(async {
         let s = Server::new().await?;
         let lists = zn_server::migrate::lists(&config(&s)?)?;
+        // The secrets migrations: the tables, then the data keys append-only (review 2026-12-18b).
+        let secrets = [
+            zn_sql::secret::MIGRATION,
+            zn_sql::secret::KEYS_APPEND_ONLY_MIGRATION,
+        ];
         let previous: Vec<Vec<_>> = lists
             .iter()
             .map(|list| {
                 list.iter()
-                    .filter(|m| m.id != zn_sql::secret::MIGRATION)
+                    .filter(|m| !secrets.contains(&m.id))
                     .cloned()
                     .collect()
             })
             .collect();
         assert_eq!(
             zn_server::migrate::ids(&lists).len(),
-            zn_server::migrate::ids(&previous).len() + 1,
-            "the secrets migration is in the lists once"
+            zn_server::migrate::ids(&previous).len() + 2,
+            "the secrets migrations are in the lists once each"
         );
         zn_server::migrate::run(s.db.owner_url(), &previous).await?;
         let applied = zn_server::migrate::run(s.db.owner_url(), &lists).await?;
-        assert_eq!(applied, [zn_sql::secret::MIGRATION]);
+        assert_eq!(applied, secrets);
         assert_eq!(zn_sql::secret::MIGRATION, "sql-0005-secrets");
         assert_eq!(
             zn_server::migrate::run(s.db.owner_url(), &lists).await?,
@@ -124,22 +129,22 @@ fn the_start_checks_the_key_file_against_its_version() -> Result {
         zn_secret::keygen(&first)?;
         zn_secret::keygen(&second)?;
         // No key file: the start goes on without secrets; so does a state before the check.
-        let absent = Keys::start(&settings(None), &control).await?;
+        let absent = start(&settings(None), &control).await?;
         assert_eq!(absent.master().err(), Some(SecretError::KeyFileUnset));
         assert_eq!(s.state.keys().state(), "absent");
         // The first key of version 1 is stored and checks; restarting with it still does.
         assert_eq!(
-            Keys::start(&settings(Some(first.clone())), &control)
+            start(&settings(Some(first.clone())), &control)
                 .await?
                 .state(),
             "ready"
         );
-        let again = Keys::start(&settings(Some(first.clone())), &control).await?;
+        let again = start(&settings(Some(first.clone())), &control).await?;
         assert_eq!(again.state(), "ready");
         s.state.set_keys(again);
         assert_eq!(s.state.keys().state(), "ready");
         // Another key file for the same version starts, but refuses every secret use.
-        let wrong = Keys::start(&settings(Some(second)), &control).await?;
+        let wrong = start(&settings(Some(second)), &control).await?;
         assert_eq!(
             wrong.master().err(),
             Some(SecretError::WrongKey { version: 1 })
@@ -156,9 +161,7 @@ fn the_start_checks_the_key_file_against_its_version() -> Result {
             (short, "ZN-G845"),
             (dir.0.join("missing.key"), "ZN-G841"),
         ] {
-            let got = Keys::start(&settings(Some(path.clone())), &control)
-                .await
-                .err();
+            let got = start(&settings(Some(path.clone())), &control).await.err();
             assert_eq!(got.as_ref().map(SecretError::code), Some(code), "{path:?}");
             // As the server reports it.
             let start = got
@@ -212,14 +215,19 @@ fn the_key_state_is_a_gauge_on_the_operator_listener() -> Result {
         zn_secret::keygen(&second)?;
         // Before the start's check (and without a key file): absent.
         assert_eq!(key_gauge(&s), one_of("absent"));
-        let ready = Keys::start(&settings(Some(first)), &control).await?;
+        let ready = start(&settings(Some(first)), &control).await?;
         s.state.set_keys(ready);
         assert_eq!(key_gauge(&s), one_of("ready"));
         // Another server given a key that does not open the stored check.
-        let wrong = Keys::start(&settings(Some(second)), &control).await?;
+        let wrong = start(&settings(Some(second)), &control).await?;
         let w = Server::new().await?;
         w.state.set_keys(wrong);
         assert_eq!(key_gauge(&w), one_of("wrong"));
         Ok(())
     })?
+}
+
+/// The server start's key check: [`Keys::load`], then [`Keys::checked`] (stores the check).
+async fn start(settings: &Settings, control: &Control) -> std::result::Result<Keys, SecretError> {
+    Keys::checked(Keys::load(settings)?, control).await
 }

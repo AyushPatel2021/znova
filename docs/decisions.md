@@ -5263,6 +5263,24 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   limits (every bound a named setting with a test at it), monitoring (the families above), a
   Bloom filter not needed (the exact bounded map is a few MiB); sharding, replication and queues do
   not apply (a per-process guard in front of one read).
+- **The isolation list follows the migrations** (2026-12-18, branch `fix/secret-p1`; P1 of the code review
+  of 2026-12-18b). The start's check that the application role reaches no control table
+  (`Control::role_reaches_control_tables`; the start refuses with `ZN-H434`) named the control tables and
+  sequences by hand inside its statement, so a control table added later and forgotten there would pass
+  the start while `zn_app` could reach it. Chosen: the list stays a constant,
+  `zn_sql::control::CONTROL_RELATIONS` (every control table and identity sequence), and the statement
+  takes it as a JSON parameter (`to_regclass(quote_ident(n))` over `jsonb_array_elements_text`), so the
+  text and the list cannot drift; tests tie the list to the migrations both ways:
+  `zn_sql::control::control_relations(ops)` reads the tables of every `DdlOp::CreateControlTable` and their
+  identity sequences, and `control/isolation.rs` compares it with the constant over zn-sql's own control
+  lists, and zn-server's `migrate.rs` over every list the runner applies (`migrate::lists`) plus the
+  ledger, so a control table added to any crate's migrations without being listed fails CI. Deriving the
+  list at run time from `migrate::lists` was the other way: it would pass a list of names from zn-server
+  into zn-sql's statement on every start and make the server's start depend on building every
+  migration list, for the same guarantee the tests give at build time; rule 7 holds either way (the
+  statement stays in zn-sql). Live: `zn-sql/tests/control.rs` grants each listed relation to the
+  application role in turn and the check finds every one, sequences included. Toolkit (section 12): none
+  of its concepts apply (a start-time guard, one statement, no cache, queue or shard).
 
 ### 7.2 Egress (batch D)
 
@@ -5692,6 +5710,50 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
     (with the first mail account that stores one), and a held tenant's call opening nothing (the worker
     admits the tenant before the claim, tested with D3's handler).
 
+- **As built, P1 fixes** (2026-12-18, branch `fix/secret-p1`; P1 of the code review of 2026-12-18b, each
+  checked in the code by the lead). Three holes, closed:
+  - *Data keys append-only for the application role.* `sql-0005-secrets` created `zn_tenant_key` with the
+    plain tenant grants, so `zn_app` held `UPDATE` and `DELETE`: a sandbox escape or a leaked
+    `ZN_DATABASE_URL` could overwrite or remove every tenant's wrapped key, destroying every stored secret
+    at once (the values stay sealed under a key nobody has). The application path only reads keys and adds
+    one (`ensure_key` is `INSERT ... ON CONFLICT DO NOTHING`, which needs no `UPDATE`), so a new framework
+    migration, `sql-0006-secret-keys-append-only` (`zn_sql::secret::keys_append_only`), revokes both with
+    `DdlOp::AppendOnly`; `sql-0005` is applied and stays as it is. Section 5: one `REVOKE`, metadata only,
+    holding only `ACCESS SHARE` on the table (measured on Postgres 18 in review rev80; no reader or writer
+    waits; `DdlOp::lock` still classes it `ShareUpdateExclusive`, an upper bound), one transaction with its ledger row, idempotent,
+    R0; nothing to backfill or contract. The secret's foreign key to its data key (restricted) is checked by
+    Postgres as the key table's owner, so inserting a secret needs no more right on the key table. What
+    needs `UPDATE` or `DELETE` on data keys later runs on the owner connection of `zn maintain` (rule 19:
+    the planner, the install executor and `zn maintain` alone use owner connections): rewrapping under a
+    new master key (rotation phase b, its conditional updates), removing a deleted tenant's keys
+    (crypto-shredding) and removing a data key version no secret uses. `zn_secret` keeps `UPDATE` and
+    `DELETE` for the application role: a set replaces a value whole (an upsert, `ON CONFLICT DO UPDATE`,
+    which needs `UPDATE`), a delete is a user action, and a data key rotation re-seals rows in place by
+    compare-and-set. What a stolen application credential can do there is overwrite or delete a value
+    (one secret lost, as an admin's delete would), never read, forge or move one (no key; the binding of
+    tenant, name, origins and uses); the audit records of the admin half (AUDIT-1) are where such writes
+    show. Tests: zn-secret `tests/store.rs` (as `zn_app`, `UPDATE` and `DELETE` of a data key answer
+    `42501` and `INSERT` and `SELECT` still work; set, list, fetch, open and delete still work; the upgrade
+    from `sql-0005` alone with a secret stored, then the current lists twice: the first run applies
+    `sql-0006` only, the secret still opens, the second run applies nothing), zn-server `tests/secrets.rs`
+    (both migrations on a database with tenants, a second run applies nothing) and the unit test of the
+    rendered statement.
+  - *The `zn secret` commands never store the key check.* They called `Keys::start`, whose check inserts
+    the check value when none is stored, so the first command run anywhere with any key file (an
+    operator's laptop) fixed that key as the deployment's, and the real server then refused every secret
+    use (`ZN-G846`). Now only the server's start stores it (`Keys::check` through `Keys::checked`); the
+    commands use `Keys::start_verified` and `Keys::verify`, which read it through
+    `Control::stored_secret_check` (one statement, writes nothing) and refuse with `ZN-G864` while none is
+    stored, with the hint to start the server once with the deployment's key file; a stored check the key
+    does not open is `ZN-G846` and another version's `ZN-G862`, as at the start. The hint names only the
+    server start: `zn migrate` does not load the key file (it runs on the owner connection and never
+    opens a secret), and making it store the check would bring back the same hole for whoever runs it
+    with another file. Tests: zn-secret `tests/store.rs` (verify with none stored refuses and stores
+    nothing, then judges like the start; the application role cannot read the check) and zn-cli
+    `tests/secret.rs` (set, list and delete before any start refuse with `ZN-G864`, with the deployment's
+    key file and another one, and store nothing; the start's path then stores it; another key file is
+    `ZN-G846`).
+  - *The isolation list follows the migrations*: section 7.1, the bullet of that name.
 ### 7.7 Audit log and time partitions: design (2026-12-18, lead under autopilot; built in its own pull requests)
 
 Rule 19 asks every admin action to leave an audit record. Today only the hold release has one
