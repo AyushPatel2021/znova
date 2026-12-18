@@ -313,16 +313,25 @@ impl Due for Admitted {
 }
 
 /// What the worker runs for `tenant`: everything, or framework work only while the admission check
-/// refuses it, and for every tenant while the suspended view is stale (its refreshes failed for
-/// [`crate::holds::STALE_INTERVALS`] intervals): the worker fails closed, as it did when it read the
-/// control table itself and a failed read stopped the poll, instead of running module work for a
-/// tenant suspended since (docs/decisions.md 7.1 "Suspended tenants listed while serving").
+/// refuses it, and for every tenant while the suspended or the held view is stale (its refreshes
+/// failed for [`crate::holds::STALE_INTERVALS`] intervals): the worker fails closed, as it did when
+/// it read the control table itself and a failed read stopped the poll, instead of running module
+/// work for a tenant suspended or held since (docs/decisions.md 7.1 "Suspended tenants listed while
+/// serving" and "Held tenants listed across tenants").
 fn admitted(state: &AppState, tenant: TenantId) -> Admit {
     if state.suspended_watch().stale() {
         tracing::debug!(
             tenant = tenant.0,
             code = crate::error::code::SUSPENDED_UNREAD,
             "framework jobs only: the suspended tenants could not be read"
+        );
+        return Admit::FrameworkOnly;
+    }
+    if state.hold_watch().stale() {
+        tracing::debug!(
+            tenant = tenant.0,
+            code = crate::error::code::HOLDS_UNREAD,
+            "framework jobs only: the held tenants could not be read"
         );
         return Admit::FrameworkOnly;
     }
