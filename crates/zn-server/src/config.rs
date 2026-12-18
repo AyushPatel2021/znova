@@ -602,7 +602,7 @@ fn jobs_switch(get: &impl Fn(&str) -> Option<String>) -> Result<bool, ConfigErro
 }
 
 /// `ZN_PAGE_MAX`, `ZN_RELATED_PAGE_MAX`, `ZN_COMPANIES_INLINE`, `ZN_CURSOR_MAX_BYTES`,
-/// `ZN_ORDER_TERMS` and `ZN_GROUP_TERMS`.
+/// `ZN_ORDER_TERMS`, `ZN_GROUP_TERMS` and the `ZN_FILTER_*` limits.
 fn read_settings(get: &impl Fn(&str) -> Option<String>) -> Result<Reads, ConfigError> {
     Ok(Reads {
         page_max: page(number(
@@ -641,6 +641,7 @@ fn read_settings(get: &impl Fn(&str) -> Option<String>) -> Result<Reads, ConfigE
         )?,
         order_terms: terms(get, "ZN_ORDER_TERMS", ORDER_TERMS)?,
         group_terms: terms(get, "ZN_GROUP_TERMS", GROUP_TERMS)?,
+        filter: filter_limits(get)?,
     })
 }
 
@@ -1580,6 +1581,37 @@ fn secrets(get: &impl Fn(&str) -> Option<String>) -> Result<zn_secret::Settings,
     })
 }
 
+/// `ZN_FILTER_NODES` (200, 1 to 10,000), `ZN_FILTER_VALUES` (5,000, 1 to 30,000) and
+/// `ZN_FILTER_LIST_VALUES` (1,000, 1 to `ZN_FILTER_VALUES`): the caller filter limits.
+fn filter_limits(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<zn_engine::compile::FilterLimits, ConfigError> {
+    use zn_engine::compile::{FilterLimits, MAX_FILTER_NODES_SETTING, MAX_FILTER_VALUES_SETTING};
+    let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let d = FilterLimits::DEFAULT;
+    let read = |var: &'static str, default: usize, max: usize| {
+        usize_of(number(get, var, wide(default), 1, wide(max))?, var)
+    };
+    let nodes = read("ZN_FILTER_NODES", d.nodes, MAX_FILTER_NODES_SETTING)?;
+    let values = read("ZN_FILTER_VALUES", d.values, MAX_FILTER_VALUES_SETTING)?;
+    let list_values = read(
+        "ZN_FILTER_LIST_VALUES",
+        d.list_values.min(values),
+        MAX_FILTER_VALUES_SETTING,
+    )?;
+    if list_values > values {
+        return Err(err(
+            "ZN_FILTER_LIST_VALUES",
+            format!("must be at most ZN_FILTER_VALUES ({values})"),
+        ));
+    }
+    Ok(FilterLimits {
+        nodes,
+        list_values,
+        values,
+    })
+}
+
 /// `ZN_TRUSTED_PROXIES` ([`Config::trusted_proxies`]): nobody when unset or blank.
 fn trusted_proxies(get: &impl Fn(&str) -> Option<String>) -> Result<TrustedProxies, ConfigError> {
     get("ZN_TRUSTED_PROXIES").map_or_else(
@@ -1862,6 +1894,7 @@ mod tests {
                     cursor_max_bytes: 1024,
                     order_terms: 1,
                     group_terms: 1,
+                    filter: zn_engine::compile::FilterLimits::DEFAULT,
                 },
                 1000
             ))
@@ -3328,6 +3361,75 @@ mod tests {
                     |e| e.starts_with("ZN-H430: ZN_TRUSTED_PROXIES:") && e.contains(why)
                 ),
                 "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_limits_have_defaults_bounds_and_an_order() {
+        use zn_engine::compile::FilterLimits;
+        let read = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.reads.filter)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(read(&[]), Ok(FilterLimits::DEFAULT));
+        assert_eq!(
+            read(&[
+                ("ZN_FILTER_NODES", "1"),
+                ("ZN_FILTER_VALUES", "1"),
+                ("ZN_FILTER_LIST_VALUES", "1"),
+            ]),
+            Ok(FilterLimits {
+                nodes: 1,
+                list_values: 1,
+                values: 1
+            })
+        );
+        assert_eq!(
+            read(&[
+                ("ZN_FILTER_NODES", "10000"),
+                ("ZN_FILTER_VALUES", "30000"),
+                ("ZN_FILTER_LIST_VALUES", "30000"),
+            ]),
+            Ok(FilterLimits {
+                nodes: 10_000,
+                list_values: 30_000,
+                values: 30_000
+            })
+        );
+        // A lower total pulls the default list limit down with it.
+        assert_eq!(
+            read(&[("ZN_FILTER_VALUES", "500")]).map(|f| f.list_values),
+            Ok(500)
+        );
+        for (pairs, var) in [
+            (&[("ZN_FILTER_NODES", "0")][..], "ZN_FILTER_NODES"),
+            (&[("ZN_FILTER_NODES", "10001")][..], "ZN_FILTER_NODES"),
+            (&[("ZN_FILTER_VALUES", "0")][..], "ZN_FILTER_VALUES"),
+            (&[("ZN_FILTER_VALUES", "30001")][..], "ZN_FILTER_VALUES"),
+            (
+                &[("ZN_FILTER_LIST_VALUES", "0")][..],
+                "ZN_FILTER_LIST_VALUES",
+            ),
+            (
+                &[
+                    ("ZN_FILTER_VALUES", "100"),
+                    ("ZN_FILTER_LIST_VALUES", "101"),
+                ][..],
+                "ZN_FILTER_LIST_VALUES",
+            ),
+            // The list is checked against the default total when the total is not set.
+            (
+                &[("ZN_FILTER_LIST_VALUES", "5001")][..],
+                "ZN_FILTER_LIST_VALUES",
+            ),
+        ] {
+            let got = read(pairs);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{pairs:?}: {got:?}"
             );
         }
     }

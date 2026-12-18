@@ -18,6 +18,7 @@ pub(super) fn check_ctx() -> Ctx {
         today: Date::UNIX_EPOCH,
         utc_offset_minutes: 0,
         inline_companies: crate::compile::INLINE_COMPANIES,
+        filter_limits: crate::compile::FilterLimits::DEFAULT,
     }
 }
 
