@@ -617,7 +617,7 @@ fn chain(e: &dyn std::error::Error) -> String {
 /// or other relation outside the system schemas (an owner may `ALTER TABLE ... NO FORCE ROW LEVEL
 /// SECURITY`). `MEMBER` counts every membership, with or without `INHERIT` or `SET`, since `SET ROLE`
 /// at run time is enough.
-const ROLE: &str = "SELECT current_user::text, r.rolsuper, r.rolbypassrls, session_user::text, \
+pub(crate) const ROLE: &str = "SELECT current_user::text, r.rolsuper, r.rolbypassrls, session_user::text, \
      (SELECT min(m.rolname)::text FROM pg_roles AS m \
       WHERE pg_has_role(r.oid, m.oid, 'MEMBER') \
       AND (m.rolsuper OR m.rolbypassrls \
@@ -808,27 +808,7 @@ impl Db {
             params: vec![],
         };
         let rows = self.run_read(&st).await?;
-        match rows.first().map(Vec::as_slice) {
-            Some(
-                [
-                    Some(Value::Text(name)),
-                    Some(Value::Bool(superuser)),
-                    Some(Value::Bool(bypass)),
-                    Some(Value::Text(session)),
-                    escalation,
-                ],
-            ) => Ok(PoolRole {
-                name: name.clone(),
-                superuser: *superuser,
-                bypass_rls: *bypass,
-                session: session.clone(),
-                escalation: match escalation {
-                    Some(Value::Text(role)) => Some(role.clone()),
-                    _ => None,
-                },
-            }),
-            _ => Err(DbError::Decode("the pool role has no row".to_owned())),
-        }
+        pool_role(&rows)
     }
 
     /// The current offset from UTC, in seconds, of the IANA time zone `name` as the server's time-zone
@@ -1223,6 +1203,34 @@ pub(crate) async fn stream_raw(
     let sent = meter::send(1);
     let rows = client.query_typed_raw(&st.sql, refs).await?;
     Ok((rows, sent))
+}
+
+/// The [`PoolRole`] in the rows of [`ROLE`], read by a pool or by the control connection.
+///
+/// # Errors
+/// `ZN-S322` when the answer has another shape.
+pub(crate) fn pool_role(rows: &[Vec<Option<Value>>]) -> Result<PoolRole, DbError> {
+    match rows.first().map(Vec::as_slice) {
+        Some(
+            [
+                Some(Value::Text(name)),
+                Some(Value::Bool(superuser)),
+                Some(Value::Bool(bypass)),
+                Some(Value::Text(session)),
+                escalation,
+            ],
+        ) => Ok(PoolRole {
+            name: name.clone(),
+            superuser: *superuser,
+            bypass_rls: *bypass,
+            session: session.clone(),
+            escalation: match escalation {
+                Some(Value::Text(role)) => Some(role.clone()),
+                _ => None,
+            },
+        }),
+        _ => Err(DbError::Decode("the pool role has no row".to_owned())),
+    }
 }
 
 #[cfg(test)]

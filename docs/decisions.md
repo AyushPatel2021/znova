@@ -5421,6 +5421,12 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   Accepted for now: the counts are coarse, no row data or tenant id is exposed, and per-tenant ids would cost
   a counter row locked by every insert of a table (rule 17 and lock waits). Nothing may rely on ids being
   distinct across tenants, so the sequences stay free to change later; revisit with cells.
+- **The control connection runs as the control role alone** (review 2026-12-19): a start, and every CLI
+  command that opens the control connection, refuses `ZN_CONTROL_DATABASE_URL` unless it runs as
+  `ZN_CONTROL_ROLE` itself, logged in as it, neither superuser nor `BYPASSRLS`, owning nothing and a member of
+  no such role (`ZN-H520`; the request pool's own check, `ZN-H435`, with the same judgement). Before, a
+  superuser URL there started and answered ready, and host lookups for unauthenticated traffic ran as the
+  owner (rule 19). One statement at start (`Control::role`, the pool's role read), none per request.
 
 ### 7.2 Egress (batch D)
 
