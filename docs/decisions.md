@@ -5199,9 +5199,10 @@ storage, mail relays and every later caller go through it. Codes `ZN-G801`-`ZN-G
 - **Headers.** `host`, `content-length`, `content-type` (given with the body), `transfer-encoding`,
   the connection headers and `proxy-authorization` are set only by egress (`ZN-G810`), so a caller
   cannot smuggle a request or pick another virtual host. `HeaderValue::sensitive` marks a token: never
-  logged, hidden from `Debug`, dropped across origins. Stored secrets (the zn-secret slice, waiting on
-  owner question O2) join as another `HeaderValue` constructor (a secret reference with a template
-  such as `Bearer {{secret}}`, opened only at send time), so callers do not change.
+  logged, hidden from `Debug`, dropped across origins. Stored secrets (the zn-secret slice, not built yet;
+  its master key is a key file, section 4 "Platform choices") join as another `HeaderValue`
+  constructor (a secret reference with a template such as `Bearer {{secret}}`, opened only at send
+  time), so callers do not change.
 - **No proxy, no pool, HTTP/1.1.** No setting is read from the environment (no `HTTPS_PROXY`). Every
   request opens its own connection to its pinned address: a pool would reuse a connection made for an
   earlier resolution. HTTP/1.1 only (ALPN `http/1.1`); HTTP/2 and a pool keyed by checked address come
