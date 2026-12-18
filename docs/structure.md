@@ -582,6 +582,10 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
                                                 migration lock another process holds, 1000
                                                 to 86400000 (ZN_MIGRATION_LOCK_WAIT_MS,
                                                 600000; ZN-S396; past it ZN-S395);
+                                                concurrent index builds and drops wait for
+                                                their locks up to
+                                                ZN_INSTALL_CONCURRENT_LOCK_MS (600000;
+                                                ZN-S397), the other DDL steps 3000 ms;
                                                 --all-tenants: move the tenants already up to
                                                 date too (after an older binary or a restore);
                                                 prints each tenant's recompute pages, longest
@@ -645,7 +649,9 @@ zn maintain                                     time partitions (decisions 7.7):
                                                 dropped, oldest first; owner connection,
                                                 waits ZN_MIGRATION_LOCK_WAIT_MS, statements
                                                 bounded by ZN_PARTITION_STATEMENT_MS (60000;
-                                                ZN-M156); report on stderr (failed: and
+                                                ZN-M156), concurrent steps' lock waits by
+                                                ZN_INSTALL_CONCURRENT_LOCK_MS (600000;
+                                                ZN-S397); report on stderr (failed: and
                                                 short: lines too), stdout kept for audit
                                                 anchors; exit 1 after any failed step
                                                 (ZN-C721); schedule it
