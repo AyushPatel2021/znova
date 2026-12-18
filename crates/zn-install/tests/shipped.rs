@@ -866,3 +866,62 @@ async fn a_changed_data_file_moves_every_tenant_and_demo_files_only_when_they_lo
     }
     Ok(())
 }
+
+// ── Shipped data stays inside the module (review of 2026-12-18) ──
+
+/// Plants a link into a module folder (the module folder, the outside file).
+type Plant = fn(&Path, &Path) -> std::io::Result<()>;
+
+/// A link in `data/` or `demo/` (to a file outside the module, to a folder, or a second hard link of
+/// a file elsewhere), or a linked `data/` folder, is refused with `ZN-M076` naming the path, never
+/// what it points to; the outside file is never read.
+#[test]
+fn shipped_data_never_follows_a_link_out_of_the_module() -> Result {
+    let outside = std::env::temp_dir().join(format!("zn-install-outside-{}", std::process::id()));
+    std::fs::create_dir_all(&outside)?;
+    let canary = outside.join("canary.json");
+    std::fs::write(&canary, r#"{"canary-outside-text": true}"#)?;
+    let cases: [(&str, Plant); 4] = [
+        ("data/country.json", |dir, canary| {
+            std::fs::remove_file(dir.join("data/country.json"))?;
+            std::os::unix::fs::symlink(canary, dir.join("data/country.json"))
+        }),
+        ("demo/zone.json", |dir, canary| {
+            std::fs::remove_file(dir.join("demo/zone.json"))?;
+            std::fs::hard_link(canary, dir.join("demo/zone.json"))
+        }),
+        ("data/more", |dir, canary| {
+            std::os::unix::fs::symlink(canary.parent().unwrap_or(canary), dir.join("data/more"))
+        }),
+        ("demo", |dir, canary| {
+            std::fs::remove_dir_all(dir.join("demo"))?;
+            std::os::unix::fs::symlink(canary.parent().unwrap_or(canary), dir.join("demo"))
+        }),
+    ];
+    for (at, plant) in cases {
+        let path = common::ModulePath::new()?;
+        let modules = atlas_path(&path, &currencies("Euro", "Dollar", None))?;
+        let atlas = modules
+            .iter()
+            .find(|m| m.name() == "atlas")
+            .ok_or("no atlas")?;
+        // The module reads cleanly before the link is planted.
+        assert!(
+            zn_install::shipped::read(atlas).is_ok(),
+            "{at}: clean module refused"
+        );
+        plant(&atlas.dir, &canary)?;
+        let Err(e) = zn_install::shipped::read(atlas) else {
+            panic!("{at}: a link was followed");
+        };
+        let text = format!("{e} {e:?}");
+        assert_eq!(e.code(), "ZN-M076", "{at}: {text}");
+        assert!(text.contains(at), "{at}: the path is named: {text}");
+        assert!(
+            !text.contains("canary-outside-text"),
+            "{at}: the target's text leaked: {text}"
+        );
+    }
+    std::fs::remove_dir_all(&outside)?;
+    Ok(())
+}
