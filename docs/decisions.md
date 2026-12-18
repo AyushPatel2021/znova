@@ -4061,7 +4061,7 @@ only wake a worker sooner.
         its record. Append-only for the application role: the migration revokes `UPDATE` and
         `DELETE` from it (`DdlOp::AppendOnly`, new in zn-sql; tested: both answer `42501`), so the
         request path cannot rewrite or remove the record. One row per release, an operator action,
-        so it needs no partitions or retention until the general audit log absorbs it. The executor
+        so it needs no partitions or retention until the general audit log absorbs it (section 7.7). The executor
         also logs a warning with the same fields.
       - **Refusals**: a tenant not held, or whose hold is already released, `ZN-M132` (the second
         names who released it and when); a reason or operator empty or over
@@ -5485,6 +5485,114 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
   suspended tenant's calls open nothing; a job of 1 unit and a job of 100 send the same count; a master
   rotation resumes after a stop and phase (c) is refused while rows remain; a data key rotation never
   overwrites a value set meanwhile.
+
+### 7.7 Audit log and time partitions: design (2026-12-18, lead under autopilot; built in its own pull requests)
+
+Rule 19 asks every admin action to leave an audit record; today only the hold release has one
+(`zn_tenant_hold_release`, section 2.3 "Held tenants"), `zn tenant token --reset-password` writes stderr only,
+and sections 7.6 and status Next item 21 wait on a general table. Section 3 "Time-partitioned framework
+tables" (owner, Q2) and section 8 "Partition maintenance" already fixed that the audit log is range-partitioned
+by time from its first migration, partitions are made ahead and retention drops them, and section 7 that it is
+hash-chained. Nothing partitioned is built yet, so the partitions come first. This section fixes how.
+
+**Slice 1: time partitions** (zn-sql, zn-schema, zn-install, zn-cli, zn-server).
+- *DDL.* The planner gains a range-partitioned framework table (`PARTITION BY RANGE (at)`, the partition key
+  in every unique key), its monthly partitions (`<table>_pYYYYMM`, `FOR VALUES FROM (first day) TO (next
+  first day)`, UTC), indexes as section 3 "Indexes on partitioned tables" says (`ON ONLY` the parent, then
+  `CONCURRENTLY` per partition and `ATTACH`), detach (`DETACH PARTITION ... CONCURRENTLY`) and drop of a
+  detached partition. No DEFAULT partition (section 8). FORCE RLS and the tenant policy are set on the
+  parent and on every partition, and the isolation check covers partitions.
+- *Ahead and behind.* Every install run and `zn maintain` create the partitions for the current month and
+  the next `ZN_PARTITIONS_AHEAD` (3, 1 to 24) months of every partitioned table, idempotently. Retention per
+  table is a named setting (the audit log's below); `zn maintain` detaches and drops partitions wholly past
+  it, oldest first, one per statement, each under the migration lock and `lock_timeout` like any DDL.
+- *`zn maintain`.* A one-shot command on the owner connection (rule 19: the planner, the install executor and
+  `zn maintain` are the only owner paths), scheduled by the operator (section 8). It refuses beside a running
+  migration (the same lock, waiting `ZN_MIGRATION_LOCK_WAIT_MS`), prints what it created and dropped, and
+  exits non-zero on any failure. Its first jobs are partitions and the audit anchors below; the retention of
+  other tables joins it as they land.
+- *Headroom.* The server reads, every `ZN_PARTITION_CHECK_MS` (60,000, 1,000 to 3,600,000, jittered) on the
+  control connection, the newest partition bound of each partitioned table (one statement over the catalog, no tenant data); under
+  one month of headroom readiness reports degraded and the `zn_partition_headroom_seconds{table}` gauge (a
+  fixed label set) alerts.
+- *Codes.* `ZN-M150`-`ZN-M159` (partition DDL and refusals), `ZN-C721`-`ZN-C729` (`zn maintain`, `zn audit`).
+
+**Slice 2: the audit log** (zn-sql, zn-auth, zn-install, zn-server, zn-cli).
+- *Tables.* `zn_audit (tenant_id, at, seq, kind, actor, via, subject, body, prev_hash, hash)`, primary key
+  `(tenant_id, at, seq)`, partitioned monthly on `at`, append-only for the application role
+  (`DdlOp::AppendOnly`: `UPDATE` and `DELETE` answer `42501`), and `zn_audit_head (tenant_id, seq, hash,
+  last_at)`, one row per tenant. `kind` is a framework name (`password.set`, `password.reset`,
+  `session.revoke`, `user.create`, `user.roles`, `user.disable`, `secret.set`, `secret.origins`,
+  `secret.uses`, `secret.delete`, `secret.rotate`, `key.rewrap`, `tenant.hold_release`, `module.install`; a
+  new kind is added in code with its test), `actor` the user id (null for an operator), `via` how
+  (`ui`, `api`, `cli:<operator>`, `job:<kind>`, `ai:<run id>`), `subject` what it acted on (a model and id,
+  or a name), and `body` the exact canonical JSON bytes of every field of the record (kind, actor, via,
+  subject and the kind's detail), so what is hashed is what is stored. A body never holds a secret, a token
+  or a password, even hashed (rules 11, 19; canary tests per kind).
+- *The chain.* One chain per tenant. The audit statement updates the tenant's head row first
+  (`seq + 1`, `at = greatest(clock_timestamp(), last_at)`, so `at` never goes back even if the clock does)
+  and inserts the record with `prev_hash` the head's old hash and `hash = sha256('zn-audit/1' || seq ||
+  at || length(body) || body || prev_hash)` computed by Postgres (`sha256` is built in, no dependency). The
+  head row lock orders the writers of one tenant, so `seq` order is `at` order, with no gap and no fork. It is
+  held from the audit statement to commit, so the audit statement is the last of its transaction; admin
+  actions are rare and their transactions bounded (`ZN_DB_TRANSACTION_TIMEOUT_MS`), so the wait is bounded.
+- *Round trips* (rule 17). The audit statement rides in the action's own transaction and wave: one statement
+  more and no round trip more where the action already sends a wave, composed into the action's last
+  statement as a data-modifying CTE where it has one. Each audited action's budget test states its new count
+  with that reason. No audit write is ever a separate transaction: no action without its record and no record
+  without its action.
+- *Verification* (`zn audit verify [--tenant <host>]`, on the application role under row-level security, a
+  tenant at a time). Set-based and paged by `(at, seq)`, `ZN_AUDIT_VERIFY_PAGE` (10,000, 100 to 100,000)
+  rows a statement: each row's hash recomputes from its own fields and `prev_hash`; each `prev_hash` equals
+  the previous row's `hash` (`lag()` within the page, the page boundary carried); `seq` rises by exactly one;
+  the newest row matches the head. The first kept row after retention starts the walk from its stored
+  `prev_hash`. A break is reported with its `seq` and `at` and a code, never the body. No hashing in Rust.
+- *Anchors.* The chain catches an edited or removed row in the middle, not a database owner who rewrites a
+  whole tail. So `zn maintain` writes every tenant's head `(tenant id, seq, hash)` to its output as one
+  structured line each, which the operator ships off the database host (the operations guide says so);
+  `zn audit verify --anchor <line>` checks that the chain still passes through it. The tenants are paged
+  through the reviewed cross-tenant listing (section 7.1, tenant ids only) and each head is read under that
+  tenant's row-level security: O(tenants) only in `zn maintain`, never per request. A database writer rolling
+  back a whole tail to before an anchor is caught by the next anchor check; between anchors it is not, and
+  this section says so.
+- *Retention.* `ZN_AUDIT_KEEP_MONTHS` (84 months by default, 1 to 1,200): partitions wholly older are dropped
+  by `zn maintain`. Deleting a tenant deletes its rows with the tenant, like every tenant table.
+- *Reading* (rule 9). A read-only framework model, `zn.audit`, read through the one access path with a
+  dedicated right (`audit.read`) that no role has by default; without it every read answers like a missing
+  record. Filters on `kind`, `actor`, `subject` and time, each with its index (rule 18:
+  `(tenant_id, kind, at)`, `(tenant_id, actor, at)`, `(tenant_id, subject, at)`); the list pages by
+  `(at, seq)` keyset, never capped. AI reads it only as the calling user with that right; there is no write
+  path to expose (rule 10).
+- *What writes it now.* zn-auth's admin actions (password set and reset, session revoke of another user,
+  user create, roles and disable), the hold release (the same transaction as today, one statement more, its
+  budget restated), `zn tenant token --reset-password` (`via` `cli:<operator>`; the stderr warning stays) and
+  the install executor once per tenant and run (`module.install` with the module versions; one statement
+  inside the run's tenant transaction). Section 7.6's secret actions write it when that slice lands.
+- *The hold release table.* The first migration copies every `zn_tenant_hold_release` row into the chain in
+  `released_at` order (seq 1 upward, their original times, a one-time backfill under the migration lock
+  before any new record), and a later release retires the old table (a soft drop, section 5).
+- *Limits* (rule 18): `ZN_AUDIT_BODY_BYTES` (16,384, 1,024 to 1,048,576): a body over it refuses the action
+  with a code and rolls back, never truncated; the inputs of every kind are bounded, and a test proves the
+  largest body of each kind fits under the default. The number of records is never capped.
+- *Metrics* (rule 20): `zn_audit_writes_total{kind}` (a fixed label set), verification breaks and anchors
+  written, from `zn audit verify` and `zn maintain` output; never a tenant label.
+- *Codes.* `ZN-A560`-`ZN-A579` (audit writes, the body limit, verification breaks).
+
+**Design toolkit** (rule 21, section 12): partitioning by time (retention by dropping partitions, never a
+`DELETE`; each partition's indexes small); locking: one row lock per tenant orders its chain, held only by
+rare admin transactions; consistency: the record and its action commit together; idempotency: partition
+creation and the backfill run once; integrity: the hash chain plus anchors shipped off the host; cache:
+none; queue and shard: none new; a fair share: audit writes ride their action's slot.
+
+**Tests the build PRs bring.** Slice 1: partitions created ahead at install and by `zn maintain`, a second
+run changes nothing, an expired partition detached and dropped while a writer inserts into the current one
+without waiting, no DEFAULT partition, isolation on every partition, headroom under a month makes readiness
+degraded, the upgrade test. Slice 2: every audited action writes exactly one record in its own transaction
+(a refused action writes none); `UPDATE` and `DELETE` answer `42501`; 100 concurrent admin actions of one
+tenant give seq 1 to 100 with no gap or fork; an edited body, kind or `prev_hash`, a removed row and a
+reordered pair each break verification at the right `seq`; a rewritten tail fails `--anchor`; a body canary
+per kind never appears; an unreadable audit answers like a missing record; the backfill keeps every release;
+each action's statement budget restated and exact; a page of 1 and of 100 records read with the same count.
 
 ## 8. Operations
 

@@ -486,7 +486,9 @@ Order of work:
     - the request-key meter read by metrics, and the gate matching it;
     - rule 20: sandbox run and queue-wait time, job outcome counters and lag;
     - the readiness route's protection; the trusted-proxy setting;
-    - an audit table for password, session and user or role writes;
+    - an audit table for password, session and user or role writes: designed in decisions 7.7 (hash-chained
+      per tenant, monthly partitions, anchors from `zn maintain`); slice 1 time partitions and `zn maintain`,
+      slice 2 the audit log; build after zn-secret slice 1;
     - SDK-4: comments blanked in library text (measured: base `logic.js` 93,712 B, minus 25.6 % raw and 36 %
       gzip);
     - `build.test.ts` split by feature (most of the TypeScript test time);
