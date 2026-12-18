@@ -14,6 +14,7 @@ use common::shop::MIA;
 use common::{ACME, Result, Server, someone_waits_for_a_row};
 use serde_json::json;
 use zn_engine::compile::{Access, Compiler, Ctx, Date, ROOT_ALIAS};
+use zn_engine::filter::Filter;
 use zn_engine::registry::Operation;
 use zn_jobs::{NewJob, Outcome, RunAs, SWEEP_KIND};
 use zn_sql::query::{CmpOp, Col, Cond, Dir, OrderBy, Select, TableRef, TenantId, Update, Value};
@@ -105,22 +106,32 @@ fn a_tenants_run_never_touches_another_tenants_records() -> Result {
 /// A user id no row holds: the old listed form's stand-in for "no user".
 const NOBODY: i64 = i64::MAX;
 
-/// The ids of `model`'s rows in `tenant` that `ctx` and `roles` may read, lowest first, read as the
-/// application role (row-level security on), with the scope the compiler gives the caller.
+/// The ids of `model`'s rows in `tenant` that `ctx` and `roles` may read and `filter` matches,
+/// lowest first, read as the application role (row-level security on), with the condition the
+/// compiler gives: the caller's read scope, and `filter` compiled as module `contacts` declares it
+/// (a schedule's own filter, trusted).
 async fn readable(
     s: &Server,
     tenant: TenantId,
     ctx: &Ctx,
     roles: &[&str],
     model: &str,
+    filter: Option<&serde_json::Value>,
 ) -> Result<(Vec<i64>, Cond)> {
     let reg = s.state.registry();
     let m = reg.model(model).ok_or("no such model")?;
     let set = reg.role_set(roles.iter().copied());
-    let rows = match Compiler::new(reg, ctx).scope(m.handle(), &set, Operation::Read, None) {
+    let mut rows = match Compiler::new(reg, ctx).scope(m.handle(), &set, Operation::Read, None) {
         Ok(Access::Allow(scope)) => scope.rows,
         other => return Err(format!("{model} for {roles:?}: {other:?}").into()),
     };
+    if let Some(f) = filter {
+        let parsed = Filter::from_json(f).map_err(|e| format!("{f}: {e}"))?;
+        let own = Compiler::new(reg, ctx)
+            .filter(m.handle(), &parsed, "contacts")
+            .map_err(|e| format!("{f}: {e:?}"))?;
+        rows = Cond::And(vec![rows, own]);
+    }
     Ok((ids(s, tenant, &m.table, rows.clone()).await?, rows))
 }
 
@@ -179,7 +190,8 @@ fn binds_a_list(cond: &Cond) -> bool {
 /// 2.3 "Role runs in every company"): over seven companies in ACME and two in BETA, its scope binds
 /// no company array, and it reads exactly the rows the form it replaced read (every company id of
 /// the tenant bound as one array), for a role whose company rule is a `restrict` rule and for one
-/// with a grant rule too, never a row of BETA.
+/// with a grant rule too, and under a caller's `in`, `not_in`, `not`, `!=` and null conditions on a
+/// company reference and on another id column, never a row of BETA.
 #[test]
 fn a_role_run_reads_what_every_company_listed_read() -> Result {
     zn_sql::block_on(async {
@@ -191,7 +203,9 @@ fn a_role_run_reads_what_every_company_listed_read() -> Result {
             "INSERT INTO base_company (tenant_id, name)
                SELECT {a}, 'Branch ' || n FROM generate_series(1, 5) n;
              INSERT INTO contacts_contact (tenant_id, name, company)
-               SELECT tenant_id, 'At ' || name, id FROM base_company WHERE tenant_id IN ({a}, {b});"
+               SELECT tenant_id, 'At ' || name, id FROM base_company WHERE tenant_id IN ({a}, {b});
+             UPDATE contacts_contact SET version = coalesce(company, id + 1000)
+               WHERE tenant_id IN ({a}, {b});"
         ))
         .await?;
         let today = Date::new(2026, 1, 1).ok_or("a date")?;
@@ -203,14 +217,58 @@ fn a_role_run_reads_what_every_company_listed_read() -> Result {
                 .ok_or("a listed caller")?;
             let every = Ctx::role_run(tenant.0, today);
             for roles in [&["contacts:manager"][..], &["contacts:user"][..]] {
-                let (want, old) = readable(&s, tenant, &listed, roles, "contacts:contact").await?;
-                let (got, new) = readable(&s, tenant, &every, roles, "contacts:contact").await?;
+                let (want, old) =
+                    readable(&s, tenant, &listed, roles, "contacts:contact", None).await?;
+                let (got, new) =
+                    readable(&s, tenant, &every, roles, "contacts:contact", None).await?;
                 assert!(binds_a_list(&old), "the old form bound the array: {old:?}");
                 assert!(!binds_a_list(&new), "no company array: {new:?}");
                 assert_eq!(got, want, "{roles:?} in {tenant:?}");
                 // Every company's contact and the contacts without one, never the other tenant's.
                 assert!(got.len() > companies.len(), "{got:?} over {companies:?}");
             }
+            // A schedule filter's own conditions on `$ctx companies`: a reference to a company (`IS NOT NULL`
+            // / `IS NULL` now), and an int column that is no reference (`version`, set above to the
+            // company id where there is one and to no company's id elsewhere: the `EXISTS` /
+            // `NOT EXISTS` probe now), under `not`, beside `!=` and with nulls.
+            let all = json!({"$ctx": "companies"});
+            let filters = [
+                json!(["company", "in", all]),
+                json!(["company", "not_in", all]),
+                json!({"not": ["company", "in", all]}),
+                json!({"and": [["company", "!=", null], ["company", "not_in", all]]}),
+                json!({"or": [["company", "=", null], ["company", "in", all]]}),
+                json!(["version", "in", all]),
+                json!(["version", "not_in", all]),
+                json!({"not": ["version", "not_in", all]}),
+                json!({"and": [["version", "!=", 1], ["version", "in", all]]}),
+            ];
+            for filter in &filters {
+                let roles = &["contacts:manager"][..];
+                let (want, old) =
+                    readable(&s, tenant, &listed, roles, "contacts:contact", Some(filter)).await?;
+                let (got, new) =
+                    readable(&s, tenant, &every, roles, "contacts:contact", Some(filter)).await?;
+                assert!(binds_a_list(&old), "the old form bound the array: {old:?}");
+                assert!(!binds_a_list(&new), "no company array: {new:?}");
+                assert_eq!(got, want, "{filter} in {tenant:?}");
+            }
+            // The probe tells company ids from other values: some contacts match, not all.
+            let roles = &["contacts:manager"][..];
+            let (some, _) = readable(
+                &s,
+                tenant,
+                &every,
+                roles,
+                "contacts:contact",
+                Some(&filters[5]),
+            )
+            .await?;
+            let (each, _) = readable(&s, tenant, &every, roles, "contacts:contact", None).await?;
+            assert!(
+                !some.is_empty() && some.len() < each.len(),
+                "{some:?} of {each:?}"
+            );
             assert_eq!(companies.len(), if tenant == s.acme { 7 } else { 2 });
         }
         Ok(())

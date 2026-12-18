@@ -926,19 +926,27 @@ only wake a worker sooner.
     table (41 ms at 100,000 companies, measured), so a module references companies with a `ref`;
   - a registry with no principal (no company model) gives the empty set: `in` false, `not_in` true;
     the server runs no role run there.
-  `$ctx company` fails closed for a role run by the null-user rule (polarity-aware: false when
-  allowing, true under an odd number of `not`s, matching in a denying filter), the rule section 2.3
-  "External calls" set for `role_run_for`: the lowest company id it stood for before was a stand-in
-  nobody chose, needed a read, and no shipped rule names `$ctx company`. The logic params of a role
-  run carry `company: null` and `companies: []` (the SDK types `company` as `string | null`), as
-  under `role_run_for`; before, every company id went into each call. Users are unchanged: a
+  Three deliberate changes of behaviour come with it (lead, 2026-12-19):
+  - a role run's `$ctx company` has no value and fails closed by the null-user rule (polarity-aware:
+    false when allowing, true under an odd number of `not`s, matching in a denying filter), the rule
+    section 2.3 "External calls" set for `role_run_for`. Before, it was the lowest company id: a
+    stand-in nobody chose, which needed a read; no shipped rule names `$ctx company`;
+  - a role run's logic params are `company: null` and `companies: []`, as under `role_run_for`, and
+    the SDK's `Params.company` is `string | null` (a contract change of the logic params, section
+    2.1). Before, every company id went into each call;
+  - a tenant whose company table is empty now runs its schedules, and every company condition reads
+    nothing there. Before, its schedule jobs were buried: the refusal only kept a stand-in `$ctx
+    company` from widening `!=` and `not_in`, and there is no stand-in now.
+  Users are unchanged: a
   principal keeps its listed companies, bound inline up to `ZN_COMPANIES_INLINE`, then the membership
   `EXISTS`. Statements: a schedule page of one record sends 18 statements in 13 round trips, one of
   each fewer than before (`role_runs.rs` `SCHEDULE_PAGE`); a page of 100 sends 216 in 211, the
   function's writes costing two of each per record (pinned as `PAGE_OF_100`, a write path item of its
   own). Tests: the compiled forms and the closed `$ctx company` on base (`zn-engine` `modules.rs`), no
   `IN` array in a role run's scope and the same rows as the old array over seven companies in one
-  tenant and two in another (`zn-server` `role_runs.rs`), and the params (`records/apply.rs`).
+  tenant and two in another, through the role's rules and a schedule filter's `in`, `not_in`, `not`,
+  `!=` and null conditions on a company reference and on an int column that is no reference
+  (`zn-server` `role_runs.rs`), and the params (`records/apply.rs`).
 - **A page writes only what still matches** (2026-11-24; narrowed 2026-11-25): the first update or
   delete of each record the page read lands only on a row that still matches the page's condition
   (the role's read scope and the schedule's filter), re-checked in the write itself; a record changed
