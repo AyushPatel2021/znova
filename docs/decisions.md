@@ -4399,6 +4399,10 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     into an outage. A refreshed view counts no tenants (that would read every tenant), so it never
     judges "every tenant held": only a start refuses for that (`ZN-H439`); a serving process answers
     each held tenant `ZN-H426`.
+    The job worker fails closed instead (review 2026-12-19): while the held view is stale it runs
+    framework work only, for every tenant, as it does on a stale suspended view. A job has no caller
+    whose request fails on its own, so module work for a tenant held since would run unseen; the
+    framework's own work (sweeps, the change log) runs on. Proven in `tests/jobs.rs`.
   - *An older binary beside a newer schema* (section 5 "Release N works against schema N-1 and
     N"): the start's across role check refuses any `SECURITY DEFINER` outside the binary's
     `ddl::DEFINERS` (`ZN-H497`), so release N-1 would refuse a schema where release N added a
