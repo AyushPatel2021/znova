@@ -70,10 +70,12 @@ fn the_secrets_migration_upgrades_a_database_with_tenants_in_place() -> Result {
     zn_sql::block_on(async {
         let s = Server::new().await?;
         let lists = zn_server::migrate::lists(&config(&s)?)?;
-        // The secrets migrations: the tables, then the data keys append-only (review 2026-12-18b).
+        // The secrets migrations: the tables, then the data keys append-only (review 2026-12-18b),
+        // then the check append-only for the control role (review 2026-12-19).
         let secrets = [
             zn_sql::secret::MIGRATION,
             zn_sql::secret::KEYS_APPEND_ONLY_MIGRATION,
+            zn_sql::secret::CHECK_APPEND_ONLY_MIGRATION,
         ];
         let previous: Vec<Vec<_>> = lists
             .iter()
@@ -86,7 +88,7 @@ fn the_secrets_migration_upgrades_a_database_with_tenants_in_place() -> Result {
             .collect();
         assert_eq!(
             zn_server::migrate::ids(&lists).len(),
-            zn_server::migrate::ids(&previous).len() + 2,
+            zn_server::migrate::ids(&previous).len() + secrets.len(),
             "the secrets migrations are in the lists once each"
         );
         zn_server::migrate::run(s.db.owner_url(), &previous).await?;
@@ -112,6 +114,25 @@ fn the_secrets_migration_upgrades_a_database_with_tenants_in_place() -> Result {
             refused.as_deref().is_some_and(|e| e.contains("42501")),
             "{refused:?}"
         );
+        // The control role stores and reads the check, never changes or removes it.
+        let check = control.secret_check(1, b"stored check value").await?;
+        assert_eq!(check.0, 1);
+        let as_control = zn_sql::admin::Admin::connect(&control_url(&s.db)?).await?;
+        for statement in [
+            "UPDATE zn_secret_check SET master_version = 9",
+            "DELETE FROM zn_secret_check",
+        ] {
+            let refused = as_control
+                .script(statement)
+                .await
+                .err()
+                .map(|e| e.to_string());
+            assert!(
+                refused.as_deref().is_some_and(|e| e.contains("42501")),
+                "{statement}: {refused:?}"
+            );
+        }
+        assert_eq!(control.stored_secret_check().await?.map(|c| c.0), Some(1));
         Ok(())
     })?
 }

@@ -549,7 +549,13 @@ async fn the_upgrade_from_the_previous_release_keeps_the_secrets_and_runs_once()
     }
     assert_eq!(
         runs,
-        [vec![secret::KEYS_APPEND_ONLY_MIGRATION], Vec::<&str>::new()],
+        [
+            vec![
+                secret::KEYS_APPEND_ONLY_MIGRATION,
+                secret::CHECK_APPEND_ONLY_MIGRATION
+            ],
+            Vec::<&str>::new()
+        ],
         "the second run changes nothing"
     );
     let refused = Some("42501".to_owned());

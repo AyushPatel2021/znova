@@ -5971,6 +5971,17 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
     key file and another one, and store nothing; the start's path then stores it; another key file is
     `ZN-G846`).
   - *The isolation list follows the migrations*: section 7.1, the bullet of that name.
+  - *The check append-only for the control role* (review 2026-12-19, measured there): `sql-0005-secrets`
+    granted the control role `UPDATE` and `DELETE` on `zn_secret_check` with its control table grants,
+    though the start only stores the check once (`INSERT ... ON CONFLICT DO NOTHING`) and reads it. A leaked
+    control credential could wipe or overwrite it, so every later start answered `ZN-G846`, or a check
+    stored under another key let that key in. Migration `sql-0007-secret-check-append-only`
+    (`zn_sql::secret::check_append_only`) revokes both with `DdlOp::AppendOnly`, as `sql-0006` does for the
+    data keys: one `REVOKE`, metadata only, one transaction, idempotent, R0, nothing to backfill or contract.
+    Rotation (slice 3) will change the check on the owner connection. Tests: the rendered statement (zn-sql),
+    zn-server `tests/secrets.rs` (as the control role the check is stored and read, `UPDATE` and `DELETE`
+    answer `42501`; all three migrations on a database with tenants, a second run applies nothing) and the
+    zn-secret upgrade from `sql-0005` alone (the first run applies `sql-0006` and `sql-0007`).
 ### 7.7 Audit log and time partitions: design (2026-12-18, lead under autopilot; built in its own pull requests)
 
 Rule 19 asks every admin action to leave an audit record. Today only the hold release has one

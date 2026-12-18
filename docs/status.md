@@ -642,7 +642,7 @@ Order of work:
       production to `zn serve`. Start it like zn-server's own main, with a test. Done in branch
       `fix/serve-logging` (`zn_cli::serve_logs`; the binary's test proves a JSON line, drained before exit).
     Also small and sure (fold into the nearest pull request): the job worker treats a stale held view as
-    it treats a stale suspended one (framework work only; done in branch `fix/jobs-stale-holds`); the control role loses `UPDATE` and `DELETE` on
+    it treats a stale suspended one (framework work only; merged, #97); done in branch `fix/secret-check-append-only`: the control role loses `UPDATE` and `DELETE` on
     `zn_secret_check`; `zn secret` goes through `tenant_admission` (with rights1); `Db::secrets` refuses a limit
     above its maximum (done in branch `fix/secrets-page-bound`); the readiness ping gets a deadline above the point statement timeout.
     P2 and P3 queued in order: the write window kept open across pipelined answers, with a live test on small socket
