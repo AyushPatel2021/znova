@@ -504,7 +504,9 @@ Order of work:
     - the readiness route's protection; the trusted-proxy setting;
     - an audit table for password, session and user or role writes: designed in decisions 7.7 (hash-chained
       per tenant, monthly partitions, anchors from `zn maintain`); slice 1 time partitions and `zn maintain`,
-      slice 2 the audit log; build after zn-secret slice 1;
+      slice 2 the audit log; build after zn-secret slice 1; slice 1 in progress on `feat/time-partitions`
+      (zn-sql DDL, months, settings and the owner-side run written, not yet tested; install, `zn maintain`
+      and the server headroom next);
     - SDK-4: comments blanked in library text (measured: base `logic.js` 93,712 B, minus 25.6 % raw and 36 %
       gzip);
     - `build.test.ts` split by feature (most of the TypeScript test time);

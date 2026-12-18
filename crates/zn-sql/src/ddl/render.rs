@@ -84,6 +84,22 @@ pub(super) fn statements(op: &DdlOp) -> Vec<String> {
         }
         DdlOp::GrantRead { table, role } => vec![format!("GRANT SELECT ON {table} TO {role}")],
         DdlOp::Trigger(t) => vec![trigger(t)],
+        DdlOp::CreatePartitioned(p) => partitioned(p),
+        DdlOp::CreatePartition(p) => partition(p),
+        DdlOp::IndexOnParent(index) => vec![index_on_parent(index)],
+        DdlOp::AttachIndex {
+            index,
+            partition_index,
+        } => vec![format!(
+            "ALTER INDEX {index} ATTACH PARTITION {partition_index}"
+        )],
+        DdlOp::DetachPartition { parent, partition } => vec![format!(
+            "ALTER TABLE {parent} DETACH PARTITION {partition} CONCURRENTLY"
+        )],
+        DdlOp::FinalizeDetach { parent, partition } => vec![format!(
+            "ALTER TABLE {parent} DETACH PARTITION {partition} FINALIZE"
+        )],
+        DdlOp::DropDetached { table } => drop_detached(table),
     }
 }
 
@@ -487,4 +503,84 @@ fn trigger(t: &super::Trigger) -> String {
         t.table(),
         t.function()
     )
+}
+
+// ── Time partitions (docs/decisions.md 7.7) ──
+
+/// The parent, `PARTITION BY RANGE (key)`, with the row-level security and grants of a table.
+fn partitioned(p: &crate::partition::Partitioned) -> Vec<String> {
+    let c = &p.create;
+    let mut out = with_rls(
+        format!(
+            "{} PARTITION BY RANGE ({})",
+            create_table(&c.table, &c.columns, &c.primary_key, &c.checks),
+            p.key
+        ),
+        &c.table,
+        &c.app_role,
+    );
+    out.extend(sequence_grants(&c.columns, &c.app_role));
+    out
+}
+
+/// A plain table like the parent with a `CHECK` on its bounds, no rights for anyone but its owner,
+/// forced row-level security, its primary key and indexes, attached, then the `CHECK` dropped.
+fn partition(p: &crate::partition::Partition) -> Vec<String> {
+    let (name, parent, key, bounds) = (&p.name, &p.parent, &p.key, &p.bounds);
+    let (from, to) = (quote(&p.from), quote(&p.to));
+    let mut out = vec![
+        format!(
+            "CREATE TABLE {name} (LIKE {parent} INCLUDING DEFAULTS INCLUDING CONSTRAINTS, \
+             CONSTRAINT {bounds} CHECK ({key} >= {from}::timestamptz AND {key} < {to}::timestamptz))"
+        ),
+        format!("REVOKE ALL ON {name} FROM PUBLIC"),
+        format!("REVOKE ALL ON {name} FROM {}", p.app_role),
+        format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY"),
+        format!(
+            "CREATE POLICY \"{TENANT_POLICY}\" ON {name} USING ({TENANT_POLICY_EXPR}) WITH CHECK ({TENANT_POLICY_EXPR})"
+        ),
+        format!(
+            "ALTER TABLE {name} ADD CONSTRAINT {} PRIMARY KEY ({})",
+            p.primary_key.name,
+            list(&p.primary_key.columns)
+        ),
+    ];
+    out.extend(p.indexes.iter().map(|i| {
+        format!(
+            "CREATE {}INDEX {} ON {name} ({})",
+            if i.unique { "UNIQUE " } else { "" },
+            i.name,
+            list(&i.columns)
+        )
+    }));
+    out.push(format!(
+        "ALTER TABLE {parent} ATTACH PARTITION {name} FOR VALUES FROM ({from}) TO ({to})"
+    ));
+    out.push(format!("ALTER TABLE {name} DROP CONSTRAINT {bounds}"));
+    out
+}
+
+fn index_on_parent(index: &Index) -> String {
+    format!(
+        "CREATE {}INDEX IF NOT EXISTS {} ON ONLY {} ({})",
+        if index.unique { "UNIQUE " } else { "" },
+        index.name,
+        index.table,
+        list(&index.columns)
+    )
+}
+
+/// Refuses while `table` is still a partition (detach pending too), then drops it. The name goes
+/// into a literal as it is (an [`Ident`] holds only `[a-z0-9_]`).
+fn drop_detached(table: &Ident) -> Vec<String> {
+    let name = table.as_str();
+    vec![
+        format!(
+            "DO {QUOTE_TAG}BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_class AS c \
+             WHERE c.oid = pg_catalog.to_regclass('\"{name}\"') AND c.relispartition) THEN \
+             RAISE EXCEPTION 'ZN-M153: % is still a partition; it is detached before it is dropped', \
+             '{name}'; END IF; END{QUOTE_TAG}"
+        ),
+        format!("DROP TABLE IF EXISTS {table}"),
+    ]
 }

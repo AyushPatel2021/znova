@@ -271,6 +271,38 @@ pub enum DdlOp {
     /// table running a trigger function ([`Trigger`]), such as the one that records which hosts
     /// changed (`crate::control::changes`). Idempotent.
     Trigger(Trigger),
+    /// A parent table `PARTITION BY RANGE (key)` with row-level security and grants like
+    /// [`CreateTable`] ([`crate::partition::Partitioned`], docs/decisions.md 7.7).
+    CreatePartitioned(crate::partition::Partitioned),
+    /// One month of a partitioned table, made and attached without blocking writers on the parent
+    /// ([`crate::partition::Partition`]). One transaction.
+    CreatePartition(crate::partition::Partition),
+    /// `CREATE INDEX IF NOT EXISTS ... ON ONLY parent`: the parent's index, invalid until every
+    /// partition's index is attached (docs/decisions.md section 3 "Indexes on partitioned tables").
+    IndexOnParent(Index),
+    /// `ALTER INDEX index ATTACH PARTITION partition_index`: a partition's index, built
+    /// `CONCURRENTLY` ([`DdlOp::CreateIndex`]), joins its parent's.
+    AttachIndex {
+        index: Ident,
+        partition_index: Ident,
+    },
+    /// `ALTER TABLE parent DETACH PARTITION partition CONCURRENTLY`: never in a transaction block. A
+    /// lock wait or a crash part way leaves the partition detach pending, which
+    /// [`DdlOp::FinalizeDetach`] finishes.
+    DetachPartition {
+        parent: Ident,
+        partition: Ident,
+    },
+    /// `ALTER TABLE parent DETACH PARTITION partition FINALIZE`: finishes a pending detach. Run alone.
+    FinalizeDetach {
+        parent: Ident,
+        partition: Ident,
+    },
+    /// Drops a table that was a partition and is detached: refused (`ZN-M153`, nothing dropped)
+    /// while it is still a partition, detach pending included. One transaction.
+    DropDetached {
+        table: Ident,
+    },
 }
 
 impl DdlOp {
@@ -303,16 +335,30 @@ impl DdlOp {
     pub fn in_transaction(&self) -> bool {
         !matches!(
             self,
-            Self::CreateIndex(_) | Self::DropIndex { .. } | Self::CreatePartialIndex(_)
+            Self::CreateIndex(_)
+                | Self::DropIndex { .. }
+                | Self::CreatePartialIndex(_)
+                | Self::DetachPartition { .. }
+                | Self::FinalizeDetach { .. }
         )
     }
 
     #[must_use]
     pub fn lock(&self) -> Lock {
         match self {
-            Self::CreateTable(_) | Self::CreateControlTable(_) | Self::CreateLinkTable { .. } => {
-                Lock::NewObject
-            }
+            Self::CreateTable(_)
+            | Self::CreateControlTable(_)
+            | Self::CreateLinkTable { .. }
+            | Self::CreatePartitioned(_) => Lock::NewObject,
+            // ATTACH and DETACH ... CONCURRENTLY take SHARE UPDATE EXCLUSIVE on the parent.
+            Self::CreatePartition(_)
+            | Self::AttachIndex { .. }
+            | Self::DetachPartition { .. }
+            | Self::FinalizeDetach { .. } => Lock::ShareUpdateExclusive,
+            // An index built ON ONLY the parent holds SHARE on it briefly (no rows to read).
+            Self::IndexOnParent(_) => Lock::ShareRowExclusive,
+            // Only the detached table, which no query reaches through the parent any more.
+            Self::DropDetached { .. } => Lock::AccessExclusive,
             Self::CreateIndex(_)
             | Self::DropIndex { .. }
             | Self::ValidateConstraint { .. }
