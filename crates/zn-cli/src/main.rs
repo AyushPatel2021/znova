@@ -1,8 +1,12 @@
-//! `zn`: the znova command line. Logs go to stderr at `ZN_LOG` (`warn` by default, `info` for
-//! `zn serve`); command output goes to stdout.
+//! `zn`: the znova command line. Logs go to stderr at `ZN_LOG` (`warn` by default); `zn serve` logs
+//! like the server binary, at `info` by default through the log queue (`ZN_LOG_FORMAT`,
+//! `ZN_LOG_QUEUE`, `ZN_LOG_QUEUE_BYTES`), flushed before the process exits. Command output goes
+//! to stdout.
 
 use std::io::Write;
 use std::process::ExitCode;
+
+use zn_server::logging::{self, SHUTDOWN_FLUSH};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -15,12 +19,35 @@ fn main() -> ExitCode {
             return ExitCode::from(e.status());
         }
     };
-    let fallback = if args.first().is_some_and(|c| c == "serve") {
-        tracing::Level::INFO
+    // `zn serve` logs like the server binary (`zn_cli::serve_logs`). Bad settings fall back to
+    // plain lines: `zn serve` reads the same settings again (cheap, and the same answer) and
+    // reports the error with its code. A log queue that cannot start stops the process, as in the
+    // server binary: no silent switch to unbounded logging.
+    let logs = if let Ok(Some(config)) = zn_cli::serve_logs(&args, &env) {
+        let o = &config.observe;
+        match logging::start(
+            Some(&config.log),
+            tracing::Level::INFO,
+            o.format,
+            o.queue_lines,
+            o.queue_bytes,
+            Box::new(std::io::LineWriter::new(std::io::stderr())),
+        ) {
+            Ok(logs) => Some(logs),
+            Err(e) => {
+                let _ = writeln!(stderr, "{e}");
+                return ExitCode::FAILURE;
+            }
+        }
     } else {
-        tracing::Level::WARN
+        let fallback = if args.first().is_some_and(|c| c == "serve") {
+            tracing::Level::INFO
+        } else {
+            tracing::Level::WARN
+        };
+        logging::init(env.var("ZN_LOG").as_deref(), fallback);
+        None
     };
-    zn_server::logging::init(env.var("ZN_LOG").as_deref(), fallback);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -37,5 +64,14 @@ fn main() -> ExitCode {
     };
     let status = runtime.block_on(zn_cli::run(&args, &env, &mut io));
     let _ = stdout.flush();
+    if let Some(logs) = logs
+        && !logs.flush(SHUTDOWN_FLUSH)
+    {
+        let _ = writeln!(
+            stderr,
+            "ZN-V906: log lines still queued at exit were lost: the log writer did not drain them within {} s",
+            SHUTDOWN_FLUSH.as_secs()
+        );
+    }
     ExitCode::from(status)
 }

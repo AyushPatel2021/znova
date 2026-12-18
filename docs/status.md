@@ -632,12 +632,15 @@ Order of work:
     - The control connection's role is never checked: `zn serve` with a superuser `ZN_CONTROL_DATABASE_URL`
       started and answered ready, so host lookups for unauthenticated traffic ran as the owner (rule 19). A
       start and CLI check like `check_pool`: the control role itself, not superuser, `BYPASSRLS`, an owner or a
-      member of one, with a new `ZN-H` code and a test with the owner URL.
+      member of one, with a new `ZN-H` code and a test with the owner URL. Branch `fix/control-role`: done
+      (`ZN-H520`, `startup::check_control` at start and in the CLI's control connection; decisions 7.1 "The
+      control connection runs as the control role alone").
     - `zn serve` starts logging with `logging::init`, not `logging::start`: `ZN_LOG_FORMAT=json` is ignored,
       request lines carry a double prefix and the `ZN_LOG_QUEUE` bounds do not apply, while the help sends
-      production to `zn serve`. Start it like zn-server's own main, with a test.
-    Also small and sure (fold into the nearest pull request): the job worker treats a stale held view as it
-    treats a stale suspended one (framework work only); the control role loses `UPDATE` and `DELETE` on
+      production to `zn serve`. Start it like zn-server's own main, with a test. Done in branch
+      `fix/serve-logging` (`zn_cli::serve_logs`; the binary's test proves a JSON line, drained before exit).
+    Also small and sure (fold into the nearest pull request): the job worker treats a stale held view as
+    it treats a stale suspended one (framework work only; done in branch `fix/jobs-stale-holds`); the control role loses `UPDATE` and `DELETE` on
     `zn_secret_check`; `zn secret` goes through `tenant_admission` (with rights1); `Db::secrets` refuses a limit
     above its maximum; the readiness ping gets a deadline above the point statement timeout.
     P2 and P3 queued in order: the write window kept open across pipelined answers, with a live test on small socket

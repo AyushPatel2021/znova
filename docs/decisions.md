@@ -4446,6 +4446,10 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     into an outage. A refreshed view counts no tenants (that would read every tenant), so it never
     judges "every tenant held": only a start refuses for that (`ZN-H439`); a serving process answers
     each held tenant `ZN-H426`.
+    The job worker fails closed instead (review 2026-12-19): while the held view is stale it runs
+    framework work only, for every tenant, as it does on a stale suspended view. A job has no caller
+    whose request fails on its own, so module work for a tenant held since would run unseen; the
+    framework's own work (sweeps, the change log) runs on. Proven in `tests/jobs.rs`.
   - *An older binary beside a newer schema* (section 5 "Release N works against schema N-1 and
     N"): the start's across role check refuses any `SECURITY DEFINER` outside the binary's
     `ddl::DEFINERS` (`ZN-H497`), so release N-1 would refuse a schema where release N added a
@@ -5464,6 +5468,12 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   Accepted for now: the counts are coarse, no row data or tenant id is exposed, and per-tenant ids would cost
   a counter row locked by every insert of a table (rule 17 and lock waits). Nothing may rely on ids being
   distinct across tenants, so the sequences stay free to change later; revisit with cells.
+- **The control connection runs as the control role alone** (review 2026-12-19): a start, and every CLI
+  command that opens the control connection, refuses `ZN_CONTROL_DATABASE_URL` unless it runs as
+  `ZN_CONTROL_ROLE` itself, logged in as it, neither superuser nor `BYPASSRLS`, owning nothing and a member of
+  no such role (`ZN-H520`; the request pool's own check, `ZN-H435`, with the same judgement). Before, a
+  superuser URL there started and answered ready, and host lookups for unauthenticated traffic ran as the
+  owner (rule 19). One statement at start (`Control::role`, the pool's role read), none per request.
 
 ### 7.2 Egress (batch D)
 

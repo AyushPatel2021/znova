@@ -493,3 +493,66 @@ fn a_stale_suspended_view_runs_framework_work_only_for_every_tenant() -> Result 
         Ok(())
     })?
 }
+
+// ── A stale held view fails closed for jobs | review 2026-12-19 ──
+
+/// A stale held view fails closed for jobs like a stale suspended one: while the hold refreshes
+/// have failed for longer than their intervals, every tenant gets framework work only (a tenant
+/// held since could not be seen), and the first refresh that reads again gives module work back.
+#[test]
+fn a_stale_held_view_runs_framework_work_only_for_every_tenant() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        // The hold table and the held listing the hold refresh reads.
+        let app = common::app_role()?;
+        let across =
+            zn_sql::ddl::AppRole::new(zn_sql::Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
+        zn_server::migrate::run(
+            s.db.owner_url(),
+            &[
+                zn_install::framework_migrations(&app)?,
+                zn_sql::across::held_migrations(&app, &across)?,
+            ],
+        )
+        .await?;
+        let deadline = Duration::from_secs(10);
+        zn_server::holds::refresh(&s.state, deadline).await?;
+        worker.pass(s.acme).await?;
+        add(&s, &NewJob::new(SWEEP_KIND, json!({}), RunAs::Framework)).await?;
+        let due =
+            zn_server::jobs::due_listing(s.state.clone(), worker.db().clone(), worker.due_scan());
+        let admits = |page: zn_jobs::DuePage| -> Vec<(TenantId, zn_jobs::Admit)> {
+            page.tenants.iter().map(|t| (t.tenant, t.admit)).collect()
+        };
+        assert_eq!(
+            admits(due.due(Resume::default(), DUE_PAGE).await?),
+            [(s.acme, zn_jobs::Admit::All)]
+        );
+        // The application role can no longer list the held tenants: the refreshes fail.
+        let app = app.ident().as_str();
+        let function = "FUNCTION zn_held_tenants(int8, int4)";
+        s.owner(&format!("REVOKE EXECUTE ON {function} FROM \"{app}\""))
+            .await?;
+        assert!(zn_server::holds::refresh(&s.state, deadline).await.is_err());
+        s.state.hold_watch().set_interval(Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(
+            3 * u64::from(zn_server::holds::STALE_INTERVALS),
+        ))
+        .await;
+        assert!(s.state.hold_watch().stale());
+        assert!(!s.state.suspended_watch().stale(), "only the held view");
+        assert_eq!(
+            admits(due.due(Resume::default(), DUE_PAGE).await?),
+            [(s.acme, zn_jobs::Admit::FrameworkOnly)],
+            "nobody gets module work on a stale held view"
+        );
+        s.owner(&format!("GRANT EXECUTE ON {function} TO \"{app}\""))
+            .await?;
+        zn_server::holds::refresh(&s.state, deadline).await?;
+        assert_eq!(
+            admits(due.due(Resume::default(), DUE_PAGE).await?),
+            [(s.acme, zn_jobs::Admit::All)]
+        );
+        Ok(())
+    })?
+}

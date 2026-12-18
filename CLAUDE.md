@@ -387,7 +387,8 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  (+ optional, zn_server::config::Config; the
                                                  process: ZN_LISTEN 127.0.0.1:8080, ZN_APP_ROLE
                                                  zn_app, ZN_CONTROL_ROLE zn_control (three roles
-                                                 that must differ), ZN_LOG info (error, warn, info,
+                                                 that must differ; the control URL runs as it
+                                                 alone, else ZN-H520), ZN_LOG info (error, warn, info,
                                                  debug, trace), ZN_REQUEST_TIMEOUT_MS 10000
                                                  (100..600000; then ZN-H419), ZN_BODY_LIMIT_BYTES
                                                  1048576 (1024..67108864; then ZN-H413),
