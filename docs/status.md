@@ -518,10 +518,20 @@ Order of work:
     - a per-compute source hash, so a logic change recomputes only what changed;
     - job visits run side by side;
     - shipped records and the write path's `existing` reads batched (measured by each pull request's budget);
-    - the zn-secret slice (stored secrets for credentials and AI provider keys), unblocked: the master key
-      is a key file (owner, 2026-11-25); designed in decisions 7.6 (envelope encryption with AES-256-GCM-SIV,
-      values sealed to their origins and uses, write-only, opened only by egress with one read per call job;
-      zn-secret becomes an aws-lc-rs wrapper in deny.toml); build next;
+    - zn-secret (stored secrets for credentials and AI provider keys; decisions 7.6), in three slices. Slice 1
+      in review (branch `feat/zn-secret-store`): the `zn-secret` crate (key file `ZN_KEY_FILE` with
+      `ZN_KEY_VERSION`, AES-256-GCM-SIV through aws-lc-rs, the labelled binding, canonical origins and uses,
+      the `Wrapper` trait with the key file as its one implementation), migration `sql-0005-secrets`
+      (`zn_tenant_key`, `zn_secret`, the control table `zn_secret_check`), set, list, delete and the batch
+      fetch in `zn_sql::secret`, the start's key check (`Keys` in `AppState`), `zn secret keygen|set|list|delete`, `ZN-G840`-`G863`;
+      proven live in zn-secret's `tests/store.rs`, zn-server's `tests/secrets.rs` and zn-cli's `tests/secret.rs`;
+      the choices made while building it are in decisions 7.6 "As built, slice 1".
+      Slice 2: egress attaches a secret in call jobs (the claim's fetch composed into its transaction, the
+      `uses` check, off-origin and off-redirect refusals, metrics of opens and refusals, a gauge of the key
+      state `absent|wrong|ready` read from `Keys::state` on the operator listener), the general audit
+      table (Next item 21) with an audit record per set and delete, the dedicated right to manage secrets
+      and the admin endpoints with their rate limit. Slice 3: master key rotation (accepted second key,
+      `zn maintain` rewrap, phase (c) refused while rows remain) and data key rotation;
     - `tenant_activity` deleted (no caller); a field indexed and unique gets one index. Done: install refuses a
       symbolic link or special file in `data/` and `demo/` (`ZN-M076`; the old reader followed a link to a file outside
       the module and loaded it, proven by `tests/shipped.rs`; since #54 the build no longer copies those

@@ -13,6 +13,7 @@ members = [
   "crates/zn-egress",
   "crates/zn-fair",
   "crates/zn-obs",
+  "crates/zn-secret",
 ]
 
 [workspace.package]
@@ -50,6 +51,9 @@ rustls-platform-verifier = { version = "0.7.1", default-features = false }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 # The `Stream` trait only, to read a tokio-postgres `RowStream` row by row (zn-sql); already in the tree.
 futures-core = { version = "0.3.34", default-features = false }
+# Only through zn-secret (docs/decisions.md 7.6): AES-256-GCM-SIV and random key bytes. Already built for
+# rustls; `aws-lc-sys` is the one feature this needs.
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

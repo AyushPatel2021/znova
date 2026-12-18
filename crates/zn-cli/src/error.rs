@@ -58,6 +58,8 @@ pub enum CliError {
     /// plan`, `zn tenant create`, `zn tenant release`) runs without `ZN_ADMIN_DATABASE_URL`, the
     /// database owner; the server no longer needs it, these do (docs/decisions.md section 5).
     Owner(String),
+    /// Stored secrets, with their own `ZN-G` code (`zn secret`; docs/decisions.md 7.6).
+    Secret(zn_secret::SecretError),
 }
 
 impl CliError {
@@ -84,6 +86,7 @@ impl CliError {
             Self::Refused(e) => e.code(),
             Self::Control(_) => "ZN-C711",
             Self::Owner(_) => "ZN-C720",
+            Self::Secret(e) => e.code(),
         }
     }
 
@@ -117,6 +120,7 @@ fn start_code(e: &StartError) -> &'static str {
         StartError::Db(e) => e.code(),
         StartError::AllHeld { .. } => "ZN-H439",
         StartError::Across { .. } => "ZN-H497",
+        StartError::Secret(e) => e.code(),
     }
 }
 
@@ -143,6 +147,7 @@ impl fmt::Display for CliError {
             Self::Start(e) => e.fmt(f),
             Self::Auth(e) => e.fmt(f),
             Self::Refused(e) => e.fmt(f),
+            Self::Secret(e) => e.fmt(f),
         }
     }
 }
@@ -194,6 +199,12 @@ impl From<AuthError> for CliError {
 impl From<Refused> for CliError {
     fn from(e: Refused) -> Self {
         Self::Refused(e)
+    }
+}
+
+impl From<zn_secret::SecretError> for CliError {
+    fn from(e: zn_secret::SecretError) -> Self {
+        Self::Secret(e)
     }
 }
 
@@ -289,6 +300,13 @@ mod tests {
                     why: "it can log in".into(),
                 },
                 "ZN-H497",
+            ),
+            (
+                StartError::Secret(zn_secret::SecretError::KeyFileMode {
+                    path: "/k".into(),
+                    mode: 0o644,
+                }),
+                "ZN-G844",
             ),
         ] {
             let e = CliError::from(start);

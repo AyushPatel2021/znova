@@ -1,0 +1,32 @@
+//! Stored secrets: tenant API tokens, AI provider keys and mail passwords, kept encrypted
+//! (docs/decisions.md 7.6 "Stored secrets: design").
+//!
+//! Envelope encryption: one master key per deployment, read from `ZN_KEY_FILE` ([`keys`]); a data
+//! key per tenant, stored only wrapped by the master key; each value sealed with its tenant's data
+//! key, bound to its tenant, name, data key version, canonical origins and canonical uses
+//! ([`binding`], [`rules`]). One cipher, AES-256-GCM-SIV through aws-lc-rs ([`cipher`]); random key
+//! bytes from aws-lc-rs too. Values are write-only: no path here returns one but the open that
+//! egress does at send time (a later slice).
+//!
+//! - [`keys`]: the key file, [`keys::keygen`], the [`keys::Wrapper`] trait and the data keys.
+//! - [`store`]: set, list and delete a tenant's secrets, and the start's key check ([`store::Keys`]).
+//! - [`limits`]: the settings (`ZN_KEY_FILE`, `ZN_KEY_VERSION`, `ZN_SECRET_*`).
+//!
+//! Nothing here derives `Debug` over key material, a value or a sealed value; every such type
+//! writes its own (CLAUDE.md rules 11 and 19).
+#![forbid(unsafe_code)]
+
+pub mod binding;
+pub mod cipher;
+pub mod error;
+pub mod keys;
+pub mod limits;
+pub mod rules;
+pub mod store;
+
+pub use cipher::Plain;
+pub use error::SecretError;
+pub use keys::{DataKey, MasterKey, Wrapper, keygen};
+pub use limits::{Limits, Settings, Version};
+pub use rules::{Name, Origin, Origins, Uses};
+pub use store::{Keys, NewSecret};
