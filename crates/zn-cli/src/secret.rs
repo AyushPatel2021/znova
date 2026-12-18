@@ -10,7 +10,9 @@
 //! - `delete <host> <name>`.
 //!
 //! The database commands run as the server would serve the tenant: `ZN_KEY_FILE` loaded and checked
-//! against its version's check value (`ZN-G840` without it, `ZN-G846` with a wrong one), the
+//! against its version's check value (`ZN-G840` without it, `ZN-G846` with a wrong one), which they
+//! only read: only the server's start stores it, so with none stored yet they refuse (`ZN-G864`)
+//! and the first command run with some other key file never fixes that key as the deployment's; the
 //! application role isolated from the control tables, the host's tenant active (a suspended one is
 //! no tenant, `ZN-C707`) and not held (`ZN-H426`). They write as the application role, so FORCE
 //! row-level security applies. Who manages secrets: whoever holds the deployment's database and key
@@ -266,7 +268,8 @@ async fn open(env: &Env, host: &str) -> Result<(Keys, Db, TenantId), CliError> {
     let config = config(env)?;
     let control = control(&config).await?;
     zn_server::check_isolation(&control, &config.app_role).await?;
-    let keys = Keys::start(&config.secrets, &control).await?;
+    // Verified, never stored: an operator's key file must not become the deployment's.
+    let keys = Keys::start_verified(&config.secrets, &control).await?;
     keys.master()?;
     let Some(tenant) = control.tenant_for_host(host).await? else {
         return Err(CliError::Tenant(format!(

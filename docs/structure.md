@@ -589,8 +589,11 @@ zn secret list <host> [--after N] [--limit N] [--json]
                                                 origins, uses, when, by whom, never a value
 zn secret delete <host> <name>                  delete one (ZN-G859 when absent); set, list
                                                 and delete need ZN_KEY_FILE (ZN-G840,
-                                                ZN-G846 a wrong key) and an active tenant
-                                                not held (ZN-C707, ZN-H426)
+                                                ZN-G846 a wrong key; checked against the
+                                                check the server's start stored, never
+                                                storing one, ZN-G864 until a start did)
+                                                and an active tenant not held (ZN-C707,
+                                                ZN-H426)
 zn serve                                        the HTTP server (zn-server); by default no
                                                 owner and no migrating: not ready, 503
                                                 ZN-H495, until zn migrate ran and while a

@@ -72,6 +72,10 @@ pub enum SecretError {
     CheckVersion { stored: u32, given: u32 },
     /// `ZN-G863`: `zn secret set` reads the value from standard input, which is a terminal.
     Terminal,
+    /// `ZN-G864`: a `zn secret` command found no key check value in the control database. Only the
+    /// server's start stores it, so the deployment's key is fixed by the deployment, never by the
+    /// first command run with some other key file.
+    NoCheck { version: u32 },
     /// A database error, with its own `ZN-S` code.
     Db(DbError),
 }
@@ -105,6 +109,7 @@ impl SecretError {
             Self::Shape(_) => "ZN-G861",
             Self::CheckVersion { .. } => "ZN-G862",
             Self::Terminal => "ZN-G863",
+            Self::NoCheck { .. } => "ZN-G864",
             Self::Db(e) => e.code(),
         }
     }
@@ -208,6 +213,13 @@ impl fmt::Display for SecretError {
                  (zn secret set <host> <name> ... < file), so it never shows on the screen or in the \
                  shell's history",
             ),
+            Self::NoCheck { version } => write!(
+                f,
+                "the control database holds no key check value for master key version {version} \
+                 yet, so this key file cannot be verified as the deployment's; start the server \
+                 once with the deployment's key file (ZN_KEY_FILE) first: only its start stores \
+                 the check"
+            ),
             Self::Db(_) => Ok(()),
         }
     }
@@ -291,6 +303,7 @@ mod tests {
                 given: 2,
             },
             SecretError::Terminal,
+            SecretError::NoCheck { version: 1 },
         ];
         let mut codes = Vec::new();
         for e in &all {
@@ -302,7 +315,7 @@ mod tests {
         unique.dedup();
         assert_eq!(unique, codes, "one code each, in order");
         assert_eq!(codes.first(), Some(&"ZN-G840"));
-        assert_eq!(codes.last(), Some(&"ZN-G863"));
+        assert_eq!(codes.last(), Some(&"ZN-G864"));
         let mode = SecretError::KeyFileMode {
             path: PathBuf::from("/k"),
             mode: 0o644,

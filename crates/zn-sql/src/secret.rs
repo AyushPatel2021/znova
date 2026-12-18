@@ -4,6 +4,8 @@
 //!
 //! - `zn_tenant_key (tenant_id, version, wrapped, master_version, created_at)`: a tenant's data keys,
 //!   only wrapped. [`ensure_key`] inserts version 1 when the tenant has none and returns the newest.
+//!   Append-only for the application role since `sql-0006-secret-keys-append-only`
+//!   ([`keys_append_only`]): it reads and adds keys, never changes or removes one.
 //! - `zn_secret (tenant_id, name, origins, uses, sealed, key_version, set_at, set_by)`: the values,
 //!   sealed; `(tenant_id, key_version)` references the data key (composite, restricted: a data key
 //!   is kept while a secret uses it). [`set`] upserts one, [`delete`] removes one, [`Db::secrets`]
@@ -41,6 +43,9 @@ pub const SECRET_TABLE: &str = "zn_secret";
 pub const CHECK_TABLE: &str = "zn_secret_check";
 /// The migration that creates the three.
 pub const MIGRATION: &str = "sql-0005-secrets";
+/// The migration that makes the data keys append-only for the application role: it keeps reading
+/// and adding them, never changing or removing one (docs/decisions.md 7.6 "As built, P1 fixes").
+pub const KEYS_APPEND_ONLY_MIGRATION: &str = "sql-0006-secret-keys-append-only";
 /// The one key of the check table's row (one master key version is checked until rotation).
 pub const CHECK_SLOT: &str = "current";
 /// The longest name the table holds.
@@ -578,7 +583,8 @@ pub fn tables(app_role: &AppRole, control_role: &AppRole) -> Result<Vec<DdlOp>, 
     ])
 }
 
-/// zn-sql's secrets migration: `sql-0005-secrets`.
+/// zn-sql's secrets migrations, in order: `sql-0005-secrets` ([`tables`]), then
+/// `sql-0006-secret-keys-append-only` ([`keys_append_only`]).
 ///
 /// # Errors
 /// Never in practice (see [`tables`]).
@@ -586,9 +592,33 @@ pub fn framework_migrations(
     app_role: &AppRole,
     control_role: &AppRole,
 ) -> Result<Vec<FrameworkMigration>, IdentError> {
-    Ok(vec![FrameworkMigration {
-        id: MIGRATION,
-        ops: tables(app_role, control_role)?,
+    Ok(vec![
+        FrameworkMigration {
+            id: MIGRATION,
+            ops: tables(app_role, control_role)?,
+        },
+        FrameworkMigration {
+            id: KEYS_APPEND_ONLY_MIGRATION,
+            ops: keys_append_only(app_role)?,
+        },
+    ])
+}
+
+/// The ops of `sql-0006-secret-keys-append-only`: `UPDATE` and `DELETE` on `zn_tenant_key` revoked
+/// from `app_role`. The application path only adds a data key ([`ensure_key`]: `ON CONFLICT DO
+/// NOTHING`, which needs no `UPDATE`) and reads them, so a leaked application credential or a
+/// sandbox escape can no longer overwrite or remove a tenant's wrapped key, which would destroy
+/// every secret sealed under it. Rewrapping (master key rotation) and removing a data key (a tenant
+/// deleted, an old version no secret uses) run on the owner connection of `zn maintain`. `zn_secret`
+/// keeps both: a set replaces a value whole (an upsert), a delete removes one, and a data key
+/// rotation re-seals rows in place (docs/decisions.md 7.6 "As built, P1 fixes").
+///
+/// # Errors
+/// Never in practice: the name is a constant.
+pub fn keys_append_only(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
+    Ok(vec![DdlOp::AppendOnly {
+        table: id(KEY_TABLE)?,
+        app_role: app_role.clone(),
     }])
 }
 

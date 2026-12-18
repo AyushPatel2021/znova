@@ -2,8 +2,9 @@
 //! migrations applied: `keygen` writes once; without `ZN_KEY_FILE` every database command is
 //! `ZN-G840`; `set` reads the value from standard input and never prints it; `list` pages names
 //! without values; `delete` removes one and then finds none; a suspended or unknown host is
-//! `ZN-C707`; a held tenant is `ZN-H426`; another key file for the same version is `ZN-G846`; the
-//! canary value is in no output and no error.
+//! `ZN-C707`; a held tenant is `ZN-H426`; another key file for the same version is `ZN-G846`; before
+//! a server start stored the key check every command is `ZN-G864` and stores none; the canary value
+//! is in no output and no error.
 mod common;
 
 use std::collections::BTreeMap;
@@ -101,6 +102,35 @@ fn keygen_set_list_delete_and_the_refusals() -> Result {
             "--uses",
             "zn.call,contacts",
         ];
+
+        // Before any server start stored the key check, every command refuses and stores none:
+        // the first command run with some key file (here not the deployment's) never fixes it.
+        let laptop = with(&ops, &[("ZN_KEY_FILE", &other.display().to_string())]);
+        for (args, env) in [
+            (&set[..], &laptop),
+            (&["secret", "list", HOST][..], &laptop),
+            (&["secret", "delete", HOST, "billing-api"][..], &ops),
+            (&set[..], &ops),
+        ] {
+            let (status, out, err) = zn(args, env, value.as_bytes()).await;
+            assert_eq!((status, out.as_str()), (1, ""), "{args:?}");
+            assert!(err.starts_with("ZN-G864"), "{args:?}: {err}");
+            assert!(err.contains("start the server once"), "{err}");
+            assert!(!err.contains(&value), "{err}");
+        }
+        assert_eq!(
+            control.stored_secret_check().await?,
+            None,
+            "no check stored"
+        );
+        // The server's start stores it (`zn_server` loads, then `Keys::checked`).
+        let settings = zn_secret::Settings {
+            key_file: Some(key.clone()),
+            ..zn_secret::Settings::default()
+        };
+        let started = zn_secret::Keys::checked(zn_secret::Keys::load(&settings)?, &control).await?;
+        assert_eq!(started.state(), "ready");
+        assert!(control.stored_secret_check().await?.is_some());
         let (status, out, err) = zn(&set, &ops, format!("{value}\n").as_bytes()).await;
         assert_eq!((status, err.as_str()), (0, ""), "{out}");
         assert_eq!(
@@ -205,7 +235,7 @@ async fn stored(
         key_file: Some(key.to_path_buf()),
         ..zn_secret::Settings::default()
     };
-    let keys = zn_secret::Keys::start(&settings, &control).await?;
+    let keys = zn_secret::Keys::start_verified(&settings, &control).await?;
     let row = rows.first().ok_or("no stored row")?;
     Ok(zn_secret::store::open(keys.master()?, tenant, row)?
         .expose()

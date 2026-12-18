@@ -501,6 +501,15 @@ Order of work:
       startup test builds its lists from `migrate::lists`, a hold without a code prints no empty code, and
       every definer tolerated for a newer release is logged. Tests: `crates/zn-server/tests/tenant_changes.rs`,
       `crates/zn-sql/tests/host_changes.rs`.
+    - P1 of the code review of 2026-12-18b, secrets (to fold into a Next item 22; branch `fix/secret-p1`;
+      decisions 7.6 "As built, P1 fixes" and 7.1 "The isolation list follows the migrations"): `zn_tenant_key`
+      append-only for the application role (migration `sql-0006-secret-keys-append-only`, R0, `DdlOp::AppendOnly`;
+      `zn_secret` keeps `UPDATE` and `DELETE`, recorded why); the `zn secret` commands only verify the key check
+      (`Keys::start_verified`, `Control::stored_secret_check`), none stored is `ZN-G864`, only the server start
+      stores it; the start's isolation list is `zn_sql::control::CONTROL_RELATIONS`, passed to its statement as a
+      parameter and compared by tests with every control relation the migrations create (zn-sql's lists and
+      `zn_server::migrate::lists`). Tests: zn-secret `tests/store.rs` (rights, upgrade from the previous release
+      run twice, verify only), zn-cli `tests/secret.rs`, zn-sql `tests/control.rs` and `control/isolation.rs`.
     P2 (measured or checked in code):
     - filter limits as settings: done (`ZN_FILTER_NODES`, `ZN_FILTER_LIST_VALUES`, `ZN_FILTER_VALUES`);
     - the trusted-proxy walk bench (decisions 8 "Trusted proxies": a baseline measured under valgrind

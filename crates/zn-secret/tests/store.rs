@@ -410,3 +410,199 @@ async fn the_application_role_cannot_reach_the_check_table() -> Result {
     );
     Ok(())
 }
+
+// ── data keys append-only, verify-only key check | review 2026-12-18b ──
+
+/// The SQLSTATE of `script` run on `url`, or `None` when it succeeds.
+async fn sqlstate(url: &str, script: &str) -> Result<Option<String>> {
+    Ok(Admin::connect(url)
+        .await?
+        .script(script)
+        .await
+        .err()
+        .and_then(|e| e.sqlstate().map(str::to_owned)))
+}
+
+/// What the application role may do to `zn_tenant_key`, each statement on its own: `(update,
+/// delete, insert, select)` as SQLSTATEs (`None`: allowed).
+async fn key_rights(t: &TestDb) -> Result<[Option<String>; 4]> {
+    let tenant = "SELECT set_config('zn.tenant_id', '3', false);";
+    let url = t.app_url();
+    Ok([
+        sqlstate(
+            url,
+            &format!("{tenant} UPDATE zn_tenant_key SET master_version = 9"),
+        )
+        .await?,
+        sqlstate(url, &format!("{tenant} DELETE FROM zn_tenant_key")).await?,
+        sqlstate(
+            url,
+            &format!(
+                "{tenant} INSERT INTO zn_tenant_key (tenant_id, version, wrapped, master_version) \
+                 VALUES (3, 7, decode(repeat('ab', 61), 'hex'), 1) ON CONFLICT DO NOTHING"
+            ),
+        )
+        .await?,
+        sqlstate(url, &format!("{tenant} SELECT count(*) FROM zn_tenant_key")).await?,
+    ])
+}
+
+#[tokio::test]
+async fn the_application_role_only_reads_and_adds_data_keys() -> Result {
+    let t = migrated().await?;
+    let db = pool(&t).await?;
+    let (keys, _control) = ready(&t).await?;
+    let master = keys.master()?;
+    let refused = Some("42501".to_owned());
+    assert_eq!(
+        key_rights(&t).await?,
+        [refused.clone(), refused, None, None],
+        "UPDATE and DELETE refused, INSERT and SELECT kept"
+    );
+    // Set (an upsert of the value), list, fetch, open and delete all still work: the values table
+    // keeps UPDATE and DELETE.
+    let value = canary();
+    for v in ["first", value.as_str()] {
+        store::set(
+            &db,
+            master,
+            ACME,
+            &secret("api", &["https://api.example.com"], &["contacts"], v)?,
+            "ops",
+        )
+        .await?;
+    }
+    let page = store::list(&db, ACME, "", 10).await?;
+    assert_eq!(page.items.len(), 1);
+    let rows = fetch(&db, ACME, &["api".to_owned()]).await?;
+    let row = rows.first().ok_or("no row")?;
+    assert_eq!(store::open(master, ACME, row)?.expose(), value.as_bytes());
+    store::delete(&db, ACME, &Name::new("api", &Limits::DEFAULT)?).await?;
+    assert!(store::list(&db, ACME, "", 10).await?.items.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_upgrade_from_the_previous_release_keeps_the_secrets_and_runs_once() -> Result {
+    // The previous release: only `sql-0005-secrets`, with data written under it.
+    let t = TestDb::new("secret", "SELECT 1").await?;
+    let app = role("ZN_TEST_PG_APP", "zn_app")?;
+    let owner = role("ZN_TEST_PG_OWNER", "znova")?;
+    Admin::connect(t.owner_url())
+        .await?
+        .script(&format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM {0};\
+             ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM {0}",
+            app.ident().as_str()
+        ))
+        .await?;
+    let lists = secret::framework_migrations(&app, &owner)?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    m.apply(lists.first().ok_or("sql-0005")?).await?;
+    m.unlock().await?;
+    let db = pool(&t).await?;
+    let (keys, _control) = ready(&t).await?;
+    let master = keys.master()?;
+    let value = canary();
+    store::set(
+        &db,
+        master,
+        ACME,
+        &secret("api", &["https://api.example.com"], &["contacts"], &value)?,
+        "ops",
+    )
+    .await?;
+    let before = key_rights(&t).await?;
+    assert_eq!(
+        before[0], None,
+        "the previous release let zn_app update keys"
+    );
+
+    // The current release: what is not in the ledger, as the runner applies it; twice.
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        m.lock().await?;
+        let applied = m.applied().await?;
+        let mut ran = Vec::new();
+        for entry in lists.iter().filter(|e| !applied.iter().any(|a| a == e.id)) {
+            m.apply(entry).await?;
+            ran.push(entry.id);
+        }
+        m.unlock().await?;
+        runs.push(ran);
+    }
+    assert_eq!(
+        runs,
+        [vec![secret::KEYS_APPEND_ONLY_MIGRATION], Vec::<&str>::new()],
+        "the second run changes nothing"
+    );
+    let refused = Some("42501".to_owned());
+    assert_eq!(
+        key_rights(&t).await?,
+        [refused.clone(), refused, None, None]
+    );
+    // The secret written before the upgrade still opens, and a new one can be set.
+    let rows = fetch(&db, ACME, &["api".to_owned()]).await?;
+    let row = rows.first().ok_or("no row")?;
+    assert_eq!(store::open(master, ACME, row)?.expose(), value.as_bytes());
+    store::set(
+        &db,
+        master,
+        BETA,
+        &secret("other", &["https://api.example.com"], &["contacts"], "v")?,
+        "ops",
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn verify_only_never_stores_the_check_and_judges_like_the_start() -> Result {
+    let t = migrated().await?;
+    let control = Control::connect(t.owner_url()).await?;
+    let laptop = [0x33_u8; 32];
+    let deployment = [0x44_u8; 32];
+    // No check stored: refused with its code, and still none stored afterwards.
+    assert_eq!(
+        Keys::verify(MasterKey::from_bytes(laptop, v1())?, &control)
+            .await
+            .err(),
+        Some(SecretError::NoCheck { version: 1 })
+    );
+    assert_eq!(control.stored_secret_check().await?, None);
+    let no_file = Keys::start_verified(&zn_secret::Settings::default(), &control).await?;
+    assert_eq!(no_file.state(), "absent");
+    // The start stores the deployment's check; verify then accepts that key only.
+    let started = Keys::check(MasterKey::from_bytes(deployment, v1())?, &control).await?;
+    assert_eq!(started.state(), "ready");
+    let stored = control.stored_secret_check().await?;
+    let ready = Keys::verify(MasterKey::from_bytes(deployment, v1())?, &control).await?;
+    assert_eq!(ready.state(), "ready");
+    let wrong = Keys::verify(MasterKey::from_bytes(laptop, v1())?, &control).await?;
+    assert_eq!(
+        wrong.master().err(),
+        Some(SecretError::WrongKey { version: 1 })
+    );
+    let v2 = Version::new(2).ok_or("version")?;
+    assert_eq!(
+        Keys::verify(MasterKey::from_bytes(deployment, v2)?, &control)
+            .await
+            .err(),
+        Some(SecretError::CheckVersion {
+            stored: 1,
+            given: 2
+        })
+    );
+    assert_eq!(
+        control.stored_secret_check().await?,
+        stored,
+        "verifying changed nothing"
+    );
+    // The control connection of the application role cannot read the check either.
+    let as_app = Control::connect(t.app_url()).await?;
+    let refused = as_app.stored_secret_check().await.err();
+    assert_eq!(refused.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
+    Ok(())
+}
