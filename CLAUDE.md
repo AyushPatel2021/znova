@@ -229,8 +229,9 @@ Enforced now:
   `Semaphore as` in a crate's `src/` goes through `zn-fair` or is listed in `SEMAPHORE_ALLOWED` with
   its reason; today only zn-sql's `db/lane.rs` until it moves onto `zn-fair`; rule 18), and secrets in `Debug`
   (rules 11 and 19: a derived `Debug` over a named field matching `SECRET_FIELD`, such as password, token, secret,
-  payload or `*hash`, in a member's `src/` outside tests fails unless `file:Type` is in `DEBUG_SECRET_ALLOWED` with
-  its reason; write `Debug` by hand like zn-auth's `Token`), and private
+  payload, `*hash`, key material (plain, sealed, wrapped, master, ciphertext, seed) or a `url` or DSN, or a derived
+  `Debug` tuple struct whose own name matches (`MasterKey([u8; 32])`; its field's type is not judged), in a member's `src/` outside tests fails unless
+  `file:Type` is in `DEBUG_SECRET_ALLOWED` with its reason; write `Debug` by hand like zn-auth's `Token`), and private
   paths (routine RO6: no tracked text file names a path into the private notes folder, `check_private_paths`;
   a JSON pointer such as `/values/notes/0` is fine), and rule 7 (`check_sql_text`: outside `crates/zn-sql` and
   test code (tests/, benches/ and examples/ of a member, an inline `#[cfg(test)] mod` or a file of one), no Rust
