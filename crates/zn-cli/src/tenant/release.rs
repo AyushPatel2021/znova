@@ -96,7 +96,7 @@ pub fn write_released(
 ///
 /// # Errors
 /// `ZN-C711`.
-pub(super) fn plain(what: &str, text: &str) -> Result<(), CliError> {
+pub(crate) fn plain(what: &str, text: &str) -> Result<(), CliError> {
     match text.chars().find(|c| hidden(*c)) {
         Some(c) => Err(CliError::Control(format!(
             "the {what} holds the control or invisible character U+{:04X}; give it as plain text on one line",

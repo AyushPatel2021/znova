@@ -229,6 +229,12 @@ pub struct Config {
     /// a hold an install run makes or removes reaches every channel within about this long
     /// (docs/decisions.md 7.1 "Held tenants listed across tenants").
     pub holds_refresh: Duration,
+    /// Stored secrets (`zn_secret::Settings`; docs/decisions.md 7.6): `ZN_KEY_FILE` (unset: no
+    /// secret can be stored or used, `ZN-G840`, but the server starts), `ZN_KEY_VERSION` (1, 1 to
+    /// 2,147,483,647), `ZN_SECRET_MAX_BYTES` (8,192, 1 to 65,536), `ZN_SECRET_ORIGINS` (16, 1 to
+    /// 256), `ZN_SECRET_USES` (64, 1 to 1,024), `ZN_SECRET_NAME_BYTES` (128, 1 to 255); out of
+    /// range is `ZN-H430` with `ZN-G856`.
+    pub secrets: zn_secret::Settings,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -335,6 +341,7 @@ impl fmt::Debug for Config {
             .field("migrate_on_start", &self.migrate_on_start)
             .field("schema_check_max", &self.schema_check_max)
             .field("holds_refresh", &self.holds_refresh)
+            .field("secrets", &self.secrets)
             .finish()
     }
 }
@@ -478,6 +485,7 @@ impl Config {
             migrate_on_start: migrate_on_start(&get)?,
             schema_check_max: schema_check_max(&get)?,
             holds_refresh: holds_refresh(&get)?,
+            secrets: secrets(&get)?,
         })
     }
 
@@ -1526,6 +1534,15 @@ fn holds_refresh(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, Conf
     number(get, "ZN_HOLDS_REFRESH_MS", 5_000, 1_000, 600_000)
         .map(Duration::from_millis)
         .map_err(|e| err(e.var, format!("ZN-H504: {}", e.reason)))
+}
+
+/// The stored secrets' settings ([`zn_secret::Settings::from_vars`]); a setting out of range is
+/// `ZN-H430` naming it, with `ZN-G856` and the reason.
+fn secrets(get: &impl Fn(&str) -> Option<String>) -> Result<zn_secret::Settings, ConfigError> {
+    zn_secret::Settings::from_vars(get).map_err(|e| match e {
+        zn_secret::SecretError::Setting { var, reason } => err(var, format!("ZN-G856: {reason}")),
+        other => err("ZN_KEY_FILE", other.to_string()),
+    })
 }
 
 #[cfg(test)]
@@ -3171,6 +3188,35 @@ mod tests {
                 got.as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_HOLDS_REFRESH_MS: ZN-H504")),
                 "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_secrets_settings_are_read_and_refused_with_the_secret_code() {
+        let got = with(&[]).map(|c| c.secrets).map_err(|e| e.to_string());
+        assert_eq!(got, Ok(zn_secret::Settings::default()));
+        let set = with(&[
+            ("ZN_KEY_FILE", "/run/secrets/znova.key"),
+            ("ZN_SECRET_USES", "1024"),
+        ])
+        .map(|c| (c.secrets.key_file, c.secrets.limits.uses))
+        .map_err(|e| e.to_string());
+        assert_eq!(
+            set,
+            Ok((Some(PathBuf::from("/run/secrets/znova.key")), 1024))
+        );
+        for (var, bad) in [
+            ("ZN_SECRET_USES", "1025"),
+            ("ZN_SECRET_MAX_BYTES", "0"),
+            ("ZN_KEY_VERSION", "x"),
+            ("ZN_KEY_FILE", "relative.key"),
+        ] {
+            let got = with(&[(var, bad)]).map(|_| ()).map_err(|e| e.to_string());
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}: ZN-G856: "))),
+                "{var}={bad}: {got:?}"
             );
         }
     }

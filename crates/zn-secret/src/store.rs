@@ -4,12 +4,13 @@
 //!   the key file is loaded (a bad file refuses the start) and checked against its version's check
 //!   value on the control connection, inserted if absent and then re-read: a key that does not open
 //!   it refuses every secret use with `ZN-G846` instead of failing per call.
-//! - [`set`]: two statements in two round trips, for any value: the tenant's data key (version 1
-//!   made when it has none, then the newest read back; a fresh candidate is wrapped beforehand, one
-//!   AES operation, so the first key costs no extra trip), then the sealed row upserted. Each is
-//!   `BEGIN`, the statement and `COMMIT` sent together.
-//! - [`list`]: one statement, a keyset page by name, never the value.
-//! - [`delete`]: one statement in one round trip; an absent name is `ZN-G859`.
+//! - [`set`]: two writes in two round trips, for any value: the tenant's data key (version 1 made
+//!   when it has none, then the newest read back; a fresh candidate is wrapped beforehand, one AES
+//!   operation, so the first key costs no extra trip), then the sealed row upserted. Each write is
+//!   `BEGIN` with the tenant (2 statements), its statement and `COMMIT` sent together: 8 statements
+//!   in 2 round trips (`tests/store.rs` holds the budget).
+//! - [`list`]: 1 statement in 1 round trip, a keyset page by name, never the value.
+//! - [`delete`]: one write, 4 statements in 1 round trip; an absent name is `ZN-G859`.
 //! - [`open`]: a fetched row opened with its data key (for egress at send time, a later slice, and
 //!   the tests); the plaintext is wiped when dropped.
 //!

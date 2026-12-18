@@ -28,6 +28,14 @@ Database
                                       release can reach it
   serve                               run the HTTP server
 
+Secrets
+  secret keygen <path>                write a new master key file (ZN_KEY_FILE)
+  secret set <host> <name> --origins O,.. --uses U,..
+                                      store a tenant secret; the value comes on stdin
+  secret list <host> [--after NAME] [--limit N] [--json]
+                                      a page of the tenant's secrets, never their values
+  secret delete <host> <name>         delete a tenant secret
+
 Run `zn <command> --help` for the options of one command.
 Database commands read ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH (and the
 optional settings of zn-server) from the environment; migrate, plan, tenant create and tenant
@@ -270,6 +278,44 @@ Options
   --reason <text>           (release) why the hold is released, kept in the audit record
 ";
 
+/// `zn secret --help`.
+pub const SECRET: &str = "\
+zn secret keygen <path>
+zn secret set <host> <name> --origins <origin,...> --uses <use,...>   (the value on stdin)
+zn secret list <host> [--after <name>] [--limit <n>] [--json]
+zn secret delete <host> <name>
+
+Stored secrets (docs/decisions.md 7.6): API tokens, AI provider keys and mail passwords of a tenant,
+sealed with AES-256-GCM-SIV under the tenant's data key, itself wrapped by the deployment's master
+key. A value is bound to its tenant, name, origins and uses: a copy elsewhere, or origins or uses
+edited in the database, never opens. Values are write-only: nothing prints one.
+
+keygen: writes a new key file at <path>: 32 random bytes, mode 0600, never over an existing file
+(ZN-G857). Set ZN_KEY_FILE to it (an absolute path) and back it up apart from the database: losing
+it loses every stored secret. Every instance needs the same file.
+
+set: stores the secret <name> (a-z, 0-9, '_', '.', '-'; at most ZN_SECRET_NAME_BYTES, 128) of the
+tenant on <host>, replacing one of that name whole. The value is read from standard input, never
+from the arguments, without one trailing newline, at most ZN_SECRET_MAX_BYTES (8192) bytes:
+  zn secret set acme.example billing-api --origins https://api.example.com --uses zn.call < token.txt
+--origins: where it may be sent, comma-separated, 1 to ZN_SECRET_ORIGINS (16): scheme://host[:port]
+  with https, smtp, smtps, imap or imaps (ZN-G851, ZN-G852).
+--uses: the modules or call kinds that may name it, comma-separated, 1 to ZN_SECRET_USES (64)
+  (ZN-G853, ZN-G854).
+$USER on this machine is recorded as who set it.
+
+list: one page by name (--limit, 100 by default, 1 to 10000): name, origins, uses, when and by whom;
+a last line names the --after of the next page when there is one. --json prints one object
+{\"secrets\": [...], \"more\": bool, \"next\": name or null}.
+
+delete: removes the secret <name> (ZN-G859 when there is none).
+
+set, list and delete need ZN_KEY_FILE (ZN-G840 without it; ZN-G846 when it is not the key this
+ZN_KEY_VERSION was first used with; ZN-G841 to ZN-G845 for an unusable file), ZN_DATABASE_URL,
+ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH, like zn serve. The host's tenant must be active
+(ZN-C707) and not held (ZN-H426). They write as the application role, under row-level security.
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,10 +334,16 @@ mod tests {
             "tenant token",
             "tenant release",
             "serve",
+            "secret keygen",
+            "secret set",
+            "secret list",
+            "secret delete",
         ] {
             assert!(MAIN.contains(&format!("  {command}")), "{command}");
         }
-        for text in [NEW, BUILD, CHECK, TEST, PLAN, MIGRATE, SERVE, TENANT] {
+        for text in [
+            NEW, BUILD, CHECK, TEST, PLAN, MIGRATE, SERVE, TENANT, SECRET,
+        ] {
             assert!(text.starts_with("zn "), "{text}");
             assert!(text.ends_with('\n'));
         }

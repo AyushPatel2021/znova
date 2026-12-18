@@ -59,6 +59,7 @@ async fn pool(t: &TestDb) -> Result<Db> {
     c.readers = 1;
     c.scanners = 0;
     c.writers = 2;
+    c.waits.per_tenant = 1;
     Ok(Db::connect(&c).await?)
 }
 
@@ -124,7 +125,7 @@ async fn set_list_and_delete_keep_their_budgets_and_never_show_the_value() -> Re
     let (done, again) = measure(store::set(&db, master, ACME, &s, "ops on host")).await;
     done?;
     let budget = Budget {
-        statements: 6,
+        statements: 8,
         round_trips: 2,
     };
     budget.check("secret set, first", first)?;
@@ -179,18 +180,13 @@ async fn set_list_and_delete_keep_their_budgets_and_never_show_the_value() -> Re
     let (done, sent) = measure(store::delete(&db, ACME, &name)).await;
     done?;
     Budget {
-        statements: 3,
+        statements: 4,
         round_trips: 1,
     }
     .check("secret delete", sent)?;
     let gone = store::delete(&db, ACME, &name).await.err();
     assert_eq!(gone, Some(SecretError::NotFound { name: "api".into() }));
-    assert!(
-        !gone
-            .map(|e| e.to_string())
-            .unwrap_or_default()
-            .contains(&value)
-    );
+    assert!(!gone.is_some_and(|e| e.to_string().contains(&value)));
     assert_eq!(store::list(&db, ACME, "", 10).await?.items.len(), 1);
     Ok(())
 }
@@ -326,7 +322,7 @@ async fn the_fetch_of_one_name_and_of_a_hundred_sends_the_same_count() -> Result
     let (one, sent_one) = measure(fetch(&db, ACME, &names[..1])).await;
     let (all, sent_all) = measure(fetch(&db, ACME, &names)).await;
     let budget = Budget {
-        statements: 3,
+        statements: 4,
         round_trips: 1,
     };
     budget.check("secret fetch, 1 name", sent_one)?;

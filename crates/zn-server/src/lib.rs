@@ -159,6 +159,9 @@ pub enum StartError {
     /// `ZN-H497`: the across role (`ZN_ACROSS_ROLE`) is missing or could be used to read across
     /// tenants (why).
     Across { role: String, why: String },
+    /// The master key file (`ZN_KEY_FILE`) is unusable, or the key check could not be read, with
+    /// stored secrets' own `ZN-G` code (docs/decisions.md 7.6); a wrong key does not stop the start.
+    Secret(zn_secret::SecretError),
 }
 
 impl fmt::Display for StartError {
@@ -173,8 +176,8 @@ impl fmt::Display for StartError {
             Self::Exposed(role) => write!(
                 f,
                 "ZN-H434: the application role {role:?} can reach a control table \
-                 (zn_tenant, zn_tenant_host, zn_migration, zn_schema_release, zn_flag or \
-                 zn_tenant_sync) or an id sequence of one; revoke it"
+                 (zn_tenant, zn_tenant_host, zn_migration, zn_schema_release, zn_flag, \
+                 zn_tenant_sync or zn_secret_check) or an id sequence of one; revoke it"
             ),
             Self::Db(e) => e.fmt(f),
             Self::PoolRole(m) => write!(
@@ -207,6 +210,7 @@ impl fmt::Display for StartError {
                 f,
                 "ZN-H497: ZN_ACROSS_ROLE {role:?} cannot own the cross-tenant functions: {why}"
             ),
+            Self::Secret(e) => e.fmt(f),
         }
     }
 }
@@ -495,6 +499,12 @@ async fn run(
     );
     state.tenants().set_unknown_hosts(config.unknown_hosts);
     state.tenants().set_bounds(config.host_bounds);
+    // The master key checked against its version's check value: a bad key file refuses the start,
+    // a wrong key refuses every secret use (`ZN-G846`), no key file leaves secrets off (`ZN-G840`).
+    let keys = zn_secret::Keys::start(&config.secrets, state.control())
+        .await
+        .map_err(StartError::Secret)?;
+    state.set_keys(keys);
     // Before the listener: a restart under a flood of unknown hosts still serves every tenant.
     tenant::warm(&state, config.tenant_cache_warm).await;
     let auth_config = config.auth.clone();

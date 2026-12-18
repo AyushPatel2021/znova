@@ -560,6 +560,19 @@ zn tenant release <host> --reason TEXT          release the tenant's install hol
                                                 empty or over 2000 characters, ZN-M134 a run
                                                 is under way (never waits) or zn migrate has
                                                 not applied install-0006-hold-release
+zn secret keygen <path>                         a new master key file (32 random bytes,
+                                                mode 0600, never over a file; ZN-G857)
+zn secret set <host> <name> --origins O,.. --uses U,..
+                                                store a tenant secret, the value on stdin
+                                                (one trailing newline dropped; ZN-G850 to
+                                                ZN-G855), set_by $USER on this machine
+zn secret list <host> [--after N] [--limit N] [--json]
+                                                a keyset page by name (100, 1 to 10000):
+                                                origins, uses, when, by whom, never a value
+zn secret delete <host> <name>                  delete one (ZN-G859 when absent); set, list
+                                                and delete need ZN_KEY_FILE (ZN-G840,
+                                                ZN-G846 a wrong key) and an active tenant
+                                                not held (ZN-C707, ZN-H426)
 zn serve                                        the HTTP server (zn-server); by default no
                                                 owner and no migrating: not ready, 503
                                                 ZN-H495, until zn migrate ran and while a

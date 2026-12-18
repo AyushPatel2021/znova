@@ -1938,6 +1938,7 @@ dependencies = [
  "zn-logic",
  "zn-runtime",
  "zn-schema",
+ "zn-secret",
  "zn-server",
  "zn-sql",
  "zn-testkit",
@@ -2078,6 +2079,7 @@ dependencies = [
  "zn-obs",
  "zn-runtime",
  "zn-schema",
+ "zn-secret",
  "zn-sql",
  "zn-testkit",
 ]

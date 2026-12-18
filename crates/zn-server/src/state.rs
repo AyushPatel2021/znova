@@ -51,6 +51,8 @@ struct Inner {
     in_flight: OnceLock<InFlight>,
     /// The refreshes of `holds` ([`crate::holds`]): counts, failures in a row, the view's age.
     hold_watch: Watch,
+    /// The master key as the start's key check found it ([`AppState::set_keys`]); none until set.
+    keys: OnceLock<zn_secret::Keys>,
 }
 
 impl AppState {
@@ -103,6 +105,7 @@ impl AppState {
                 key_meter: KeyMeter::default(),
                 in_flight: OnceLock::new(),
                 hold_watch: Watch::new(),
+                keys: OnceLock::new(),
             }),
         }
     }
@@ -270,6 +273,26 @@ impl AppState {
     #[must_use]
     pub fn hold_stats(&self) -> HoldStats {
         self.inner.hold_watch.counts(self.holds().len())
+    }
+
+    // ── Stored secrets (docs/decisions.md 7.6) ──
+
+    /// Sets the master key the start checked; only the first call counts, before the first request.
+    pub fn set_keys(&self, keys: zn_secret::Keys) {
+        if self.inner.keys.set(keys).is_err() {
+            tracing::warn!("the master key was already set; the later one is ignored");
+        }
+    }
+
+    /// The master key as the start found it: absent until [`AppState::set_keys`], so every secret
+    /// use is refused (`ZN-G840`) until the start's check ran.
+    #[must_use]
+    pub fn keys(&self) -> zn_secret::Keys {
+        self.inner
+            .keys
+            .get()
+            .cloned()
+            .unwrap_or_else(zn_secret::Keys::absent)
     }
 }
 
