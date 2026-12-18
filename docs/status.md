@@ -617,11 +617,17 @@ Order of work:
     - Install reads each stale tenant's hold in its own transaction (`zn_install::hold::holds_among`, three round
       trips a tenant): 100,000 tenants on a release are about 300,000 round trips, some 36 s before any tenant
       moves. List the held tenants through `zn_held_tenants` in keyset pages and read only those rows.
+      Branch `fix/install-p1`, in review: listed once per run, one statement while fewer than 10,000 are held
+      (1 and 100 stale tenants with none held cost the same), only the held ones read; a run's walk is 18
+      statements in 14 round trips a tenant, was 22 in 17 (decisions 5 "Holds read once for every tenant").
     - Concurrent DDL (`CREATE INDEX CONCURRENTLY`, `DETACH ... CONCURRENTLY`, its `FINALIZE`) runs under the
       migrator's 3 s `lock_timeout`: a reader holding its snapshot 8 s, which the statement and transaction
       timeouts allow, fails the build with `55P03` after its whole scan and leaves the index invalid, and the
       retry rebuilds it up to six times. Run those steps with no lock timeout or a named long setting (their
-      locks never block reads and writes).
+      locks never block reads and writes). Same branch, in review: `ZN_INSTALL_CONCURRENT_LOCK_MS` (600000,
+      1000 to 86400000, `ZN-S397`) for every step that cannot run in a transaction, the DDL `lock_timeout` set
+      again after it in its own round trip; an 8 s snapshot is outwaited and the index ends valid; also
+      `Plan::psql_script`, the hashed script unchanged (decisions 5 "Concurrent steps wait longer").
     - A role run binds every company id inline (`principal.rs` `every_company`, `compile.rs`): at 100,000
       companies a page of 100 takes 46 ms, 44 of them planning a 589 KB array, against 0.2 ms. A role-run
       "every company" form compiled to a condition on the company table, with no read and no array.
