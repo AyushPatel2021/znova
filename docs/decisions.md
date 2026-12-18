@@ -5363,7 +5363,7 @@ ciphers only need their key sizes, which we already use. Where znova stands and 
   format and verifies by that name, so we can move to a post-quantum signature (ML-DSA) or a hybrid
   without a migration. No algorithm is hard-coded as the only one.
 
-### 7.2 Derived `Debug` never prints a secret (2026-12-18)
+### 7.5 Derived `Debug` never prints a secret (2026-12-18)
 
 A derived `Debug` prints every field, so a type with a secret field writes `Debug` by hand, as `Token` does,
 and leaves the field out (`finish_non_exhaustive`). Done for `Credential` and `NewSession` (password hashes),
@@ -5372,6 +5372,52 @@ test over `{:?}` and `{:#?}`. `tools/check_repo.py` fails a derived `Debug` over
 `SECRET_FIELD` unless `file:Type` is in `DEBUG_SECRET_ALLOWED` with its reason: flags, counts, paths and column
 names that only look like secrets. A bare `key` is not matched (model and field keys are everywhere) and a tuple
 struct has no names to read; both stay a review item.
+
+### 7.6 Stored secrets: design (2026-12-18, lead under autopilot; built in its own pull request)
+
+Tenant secrets (API tokens for `call` destinations, AI provider keys, mail account passwords) were waiting on
+the master key question, answered by the owner on 2026-11-25: on self-host the master key is a key file
+(section 4 "Platform choices"). Section 2.3 "External calls in a business flow" (its "Credentials") already fixed the contract: a secret is bound to the
+origins it may be sent to, storing it or changing its origins is an admin action with an audit record, and
+egress attaches it only on a request to one of those origins. This section fixes how it is stored and opened.
+
+- **Envelope encryption.** One master key (the key encryption key) per deployment, 32 random bytes read from
+  `ZN_KEY_FILE` at start (a regular file of exactly 32 bytes, owner-only permissions, refused otherwise; never
+  in the environment, a log or `Debug`). Each tenant has its own data key, 32 random bytes, stored only wrapped
+  by the master key. Each secret value is sealed with its tenant's data key. Both seals use AES-256-GCM-SIV
+  from aws-lc-rs (already shipped through rustls; no new dependency, used only through a new `zn-secret`
+  crate): nonce-misuse resistant, so a repeated random 96-bit nonce leaks only equality, never the key.
+  Symmetric only, so section 7.4 needs nothing more.
+- **Binding.** The associated data of a sealed value is the tenant id, the secret's name and the data key's
+  version; of a wrapped data key, the tenant id and the master key's version. A ciphertext copied to another
+  row, name or tenant fails to open; it is never decrypted into the wrong place.
+- **Storage.** Two tenant tables in the framework schema, tenant-led keys, FORCE RLS like every other:
+  `zn_tenant_key (tenant_id, version, wrapped, master_version, created_at)` and `zn_secret (tenant_id, name,
+  origins, sealed, key_version, set_at, set_by)`. Values are write-only: no read path, API, export, search,
+  embedding, AI tool or log ever returns one (rules 10, 11); reads return the name, origins, when and by whom.
+- **Opening.** Only egress opens a secret, at send time, inside the call: the secret row and its tenant's
+  wrapped data key come in one statement (rule 17: one statement per call, none per header), the data key is
+  unwrapped and the value opened in memory, used for the one request and dropped. No plaintext cache. A
+  request whose origin is not among the secret's origins is refused before any byte is sent (section 2.3).
+- **A wrong or missing key.** A key check value (a fixed label sealed under the master key) is stored at
+  first use; at start a different key file is detected and every secret use is refused with its own code
+  (from the kept range `ZN-G840`-`G869`) instead of failing per call. Without `ZN_KEY_FILE` the server still
+  starts; calls that need a secret, and `zn secret` commands, are refused with a code. Losing the key file
+  loses every stored secret, so the operations guide says to back it up apart from the database.
+- **Rotation.** A new master key rewraps every tenant's data key (`zn maintain`, paged by tenant, the old
+  key read from a second file until done; nothing re-encrypts values). A tenant's data key is rotated by
+  sealing each of its secrets again under a new version, paged; old versions are kept until no secret uses
+  them. Both are resumable and leave an audit record.
+- **Limits** (rule 18, named settings with tests at the limit): the value size (`ZN_SECRET_MAX_BYTES`, 8 KiB
+  by default), origins per secret, the name's length; the number of secrets per tenant is not capped (data
+  is never capped; the list pages by name).
+- **Who.** Setting, changing origins, rotating and deleting need a dedicated right in the role model, never
+  implied by record rights; every such action writes an audit record (the audit table this slice adds is
+  the general one status Next item 21 lists, so password and session admin actions use it too).
+- **Tests the build PR brings:** a canary value never appears in a log line, `Debug`, an error, a panic, an
+  export or an answer; a sealed value moved to another tenant or name fails to open; a wrong key file is
+  refused at start; an off-origin request and an off-origin redirect carry no secret; a held or suspended
+  tenant's calls open nothing; one statement per call; rotation resumes after a stop.
 
 ## 8. Operations
 
