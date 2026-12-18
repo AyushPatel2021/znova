@@ -553,10 +553,15 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN-H511; jittered, one statement; a failed
                                                  read keeps the view, ZN-H512, at start
                                                  refuses it; failing and older than 12
-                                                 intervals: not ready);
+                                                 intervals: not ready),
+                                                 ZN_SUSPENDED_READ_MS 5000 (100..600000,
+                                                 ZN-H514; the deadline of each read, at
+                                                 start, by the CLI and in a refresh);
                                                  readiness, decisions 8 "Readiness is cheap":
                                                  ZN_READY_CACHE_MS 1000 (100..60000, ZN-H513;
-                                                 one ping pair serves every probe);
+                                                 one ping pair serves every probe, a failed
+                                                 one too; a pair not answered within it
+                                                 fails);
                                                  listeners, decisions 8 "Listener limits":
                                                  ZN_HEADER_READ_TIMEOUT_MS 10000 (100..600000),
                                                  ZN_IDLE_TIMEOUT_MS 75000 (100..3600000; both

@@ -1164,7 +1164,7 @@ fn concurrent_first_requests_of_a_session_share_one_refresh() -> Result {
     })?
 }
 
-/// Readiness (rules 17 and 18, docs/decisions.md 8 "Readiness"): a burst of concurrent probes sends
+/// Readiness (rules 17 and 18, docs/decisions.md 8 "Readiness is cheap"): a burst of concurrent probes sends
 /// one ping pair, later probes within `ZN_READY_CACHE_MS` send nothing, and the first probe after the
 /// interval sends the next pair; counted with the meter, never timed. The bodies are generic: no
 /// tenant count, no command, no reason.

@@ -522,7 +522,7 @@ async fn run(
     state.tenants().set_bounds(config.host_bounds);
     state.ready().set_every(config.ready_cache);
     // Before the job worker and the listener: no channel admits a tenant on an unknown view.
-    suspended::start(&state, config.suspended_refresh)
+    suspended::start(&state, config.suspended_read)
         .await
         .map_err(StartError::Suspended)?;
     // The host change log's mark first, so a change committed while the cache warms is read by the
@@ -655,7 +655,11 @@ async fn listen<S: PrincipalSource>(
     let hosts = tenant::changes::watch(state.clone(), config.tenant_refresh);
     // The suspended tenants read again while serving, so every channel's admission check refuses a
     // tenant suspended in another process, and admits one made active again, within one refresh.
-    let suspensions = suspended::watch(state.clone(), config.suspended_refresh);
+    let suspensions = suspended::watch(
+        state.clone(),
+        config.suspended_refresh,
+        config.suspended_read,
+    );
     // The partition headroom, only when a framework table is partitioned (docs/decisions.md 7.7).
     let headroom = (!zn_sql::partition::TABLES.is_empty()).then(|| {
         partitions::watch(

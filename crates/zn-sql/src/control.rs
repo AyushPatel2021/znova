@@ -386,7 +386,7 @@ pub fn tenant_tables(control_role: Option<&ddl::AppRole>) -> Result<Vec<DdlOp>, 
         }))
     };
     let active = ddl::SqlText::new(ACTIVE).map(|t| DefaultExpr::Value(ddl::Literal::Text(t)));
-    let statuses = [ACTIVE, "suspended"]
+    let statuses = [ACTIVE, activity::SUSPENDED]
         .into_iter()
         .filter_map(ddl::SqlText::new)
         .collect();

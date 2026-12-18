@@ -10,7 +10,8 @@
 //! 3. a full page of suspended tenants asks once more: 10,000 in two statements;
 //! 4. the background watch picks a suspension up on its own;
 //! 5. `server-0004-suspended-index` builds the partial index the read uses, and a second run
-//!    applies nothing.
+//!    applies nothing;
+//! 6. a start whose read fails is refused (`ZN-H512`), never served with an empty view.
 mod common;
 
 use std::time::{Duration, Instant};
@@ -200,6 +201,17 @@ fn a_full_page_of_suspended_tenants_asks_once_more() -> Result {
         assert_eq!(change?.suspended.len(), MAX_SUSPENDED_LIMIT as usize);
         assert_eq!(s.state.suspended().len(), MAX_SUSPENDED_LIMIT as usize);
         assert_eq!(tenant_admission(&s.state, s.acme), Ok(()));
+        // One more, 10,001: a full page and a page of one, still two statements.
+        s.owner("INSERT INTO zn_tenant (name, status) VALUES ('one more', 'suspended')")
+            .await?;
+        let (change, sent) = measure(suspended::refresh(&s.state, DEADLINE)).await;
+        Budget {
+            statements: 2,
+            round_trips: 2,
+        }
+        .check("a full page and a page of one", sent)?;
+        assert_eq!(change?.suspended.len(), 1);
+        assert_eq!(s.state.suspended().len(), MAX_SUSPENDED_LIMIT as usize + 1);
         Ok(())
     })?
 }
@@ -208,7 +220,7 @@ fn a_full_page_of_suspended_tenants_asks_once_more() -> Result {
 fn the_background_watch_picks_up_a_suspension() -> Result {
     zn_sql::block_on(async {
         let s = with_suspensions().await?;
-        let watch = suspended::watch(s.state.clone(), Duration::from_millis(100));
+        let watch = suspended::watch(s.state.clone(), Duration::from_millis(100), DEADLINE);
         set_status(&s, "suspended").await?;
         let started = Instant::now();
         while tenant_admission(&s.state, s.acme).is_ok() && started.elapsed() < DEADLINE {
@@ -231,6 +243,30 @@ fn the_index_migration_applies_once() -> Result {
             zn_server::migrate::run(s.db.owner_url(), &[zn_server::migrate::suspended_index()?])
                 .await?;
         assert!(again.is_empty(), "{again:?}");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_start_that_cannot_read_the_suspended_tenants_is_refused() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let control = control_role()?;
+        let control = control.ident().as_str();
+        s.owner(&format!("REVOKE SELECT ON zn_tenant FROM \"{control}\""))
+            .await?;
+        let failed = suspended::start(&s.state, DEADLINE).await;
+        s.owner(&format!("GRANT SELECT ON zn_tenant TO \"{control}\""))
+            .await?;
+        let Err(e) = failed else {
+            return Err("the start read the suspended tenants without the grant".into());
+        };
+        let refused = zn_server::StartError::Suspended(e).to_string();
+        assert!(
+            refused.starts_with("ZN-H512: the suspended tenants could not be read (")
+                && refused.ends_with("; the last view stays; the start is refused"),
+            "{refused}"
+        );
         Ok(())
     })?
 }

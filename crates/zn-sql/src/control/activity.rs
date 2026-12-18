@@ -21,9 +21,11 @@ pub const SUSPENDED_INDEX: &str = "zn_tenant__suspended__ix";
 
 /// One keyset page of the suspended tenants after `$1` (from the first when null), by id, at most
 /// `$2`. The condition is the partial index's own filter, so the page is one range of
-/// [`SUSPENDED_INDEX`], whatever the number of active tenants.
+/// [`SUSPENDED_INDEX`], whatever the number of active tenants. A null `$1` starts at `i64::MIN`, never
+/// a tenant id (ids are positive), as the cross-tenant listings do: `$1 IS NULL OR id > $1` would cost
+/// the index range in a generic plan.
 const SUSPENDED_PAGE: &str = "SELECT \"id\" FROM \"zn_tenant\" WHERE \"status\" = 'suspended' \
-     AND ($1::int8 IS NULL OR \"id\" > $1::int8) ORDER BY \"id\" LIMIT $2::int8";
+     AND \"id\" > coalesce($1::int8, (-9223372036854775807 - 1)) ORDER BY \"id\" LIMIT $2::int8";
 
 impl Control {
     /// One page of the suspended tenants after `after` (`None`: from the first), in id order, at

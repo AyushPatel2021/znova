@@ -389,6 +389,8 @@ impl AppState {
     pub fn suspended_stats(&self) -> crate::suspended::SuspendedStats {
         let c = self.inner.suspended_watch.counts(self.suspended().len());
         crate::suspended::SuspendedStats {
+            // The shared `Watch` names its view size `held` (it was the holds' first); here it is
+            // the number of suspended tenants passed to `counts` above.
             suspended: c.held,
             refreshes: c.refreshes,
             failures: c.failures,

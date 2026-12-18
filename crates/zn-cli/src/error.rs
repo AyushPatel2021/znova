@@ -328,6 +328,12 @@ mod tests {
                 }),
                 "ZN-G844",
             ),
+            (
+                StartError::Suspended(zn_server::suspended::Failed::Timeout(
+                    std::time::Duration::from_secs(5),
+                )),
+                "ZN-H512",
+            ),
         ] {
             let e = CliError::from(start);
             assert_eq!(e.code(), code);

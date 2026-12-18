@@ -1,6 +1,6 @@
 //! Health checks for load balancers and orchestrators; they need no tenant and no sign-in, so their
 //! answers say only what any caller may know and their cost does not grow with the probes
-//! (docs/decisions.md 8 "Readiness"; CLAUDE.md rules 17 and 18).
+//! (docs/decisions.md 8 "Readiness is cheap"; CLAUDE.md rules 17 and 18).
 //!
 //! - `GET /health/live`: the process answers (`200 {"status": "live"}`).
 //! - `GET /health/ready`: `200 {"status": "ready"}` when one pooled reader and the control
@@ -15,10 +15,11 @@
 //!
 //! The pings are the only part that leaves the process, and the control connection is one client
 //! shared with every host lookup, so they are shared too ([`Ready`]): every probe within
-//! `ZN_READY_CACHE_MS` (1 s) of the last ping pair reads its verdict, and probes arriving while a
-//! pair is out wait for it instead of sending their own (single flight). A probe flood sends at most
-//! one pair per interval; the in-memory checks are read by every probe, so a stale view or an unsafe
-//! pool shows at once.
+//! `ZN_READY_CACHE_MS` (1 s) of the last ping pair reads its verdict, good or failed, and probes
+//! arriving while a pair is out wait for it instead of sending their own (single flight). A pair
+//! that has not answered within the same interval is a failed verdict (its bound, rule 18). A probe
+//! flood sends at most one pair per interval; the in-memory checks are read by every probe, so a
+//! stale view or an unsafe pool shows at once.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -95,20 +96,36 @@ impl Ready {
         }
     }
 
-    /// Whether the request pool and the control connection answer: the last pair's verdict while it
-    /// is younger than the interval, else one new pair, sent by the first probe to ask while the
-    /// others wait for it. A failed pair is logged once, with its reason.
+    /// Whether the request pool and the control connection answer ([`Ready::verdict`] of their
+    /// ping pair).
     async fn pinged(&self, state: &AppState) -> bool {
+        self.verdict(async || match state.db().ping().await {
+            Ok(()) => state.control().ping().await.map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        })
+        .await
+    }
+
+    /// The last verdict of `ping` while it is younger than the interval, else one new run of it,
+    /// made by the first probe to ask while the others wait for it (single flight). A run that has
+    /// not answered within the interval is a failed verdict, so a hung connection never holds the
+    /// probes past it, and a failed verdict is shared like a good one: a burst sends one failed
+    /// pair, never one each in turn. A failure is logged once per run, with its reason.
+    async fn verdict(&self, ping: impl AsyncFnOnce() -> Result<(), String>) -> bool {
         let mut last = self.last.lock().await;
+        let every = self.every();
         if let Some((at, verdict)) = last.as_ref()
-            && at.elapsed() < self.every()
+            && at.elapsed() < every
         {
             return verdict.is_ok();
         }
         self.pings.fetch_add(1, Ordering::Relaxed);
-        let verdict = match state.db().ping().await {
-            Ok(()) => state.control().ping().await.map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
+        let verdict = match tokio::time::timeout(every, ping()).await {
+            Ok(verdict) => verdict,
+            Err(_) => Err(format!(
+                "the ping pair did not answer within ZN_READY_CACHE_MS ({} ms)",
+                every.as_millis()
+            )),
         };
         if let Err(e) = &verdict {
             tracing::warn!(code = code::UNAVAILABLE, error = %e, "not ready: the database does not answer");
@@ -174,5 +191,57 @@ mod tests {
         r.set_every(Duration::MAX);
         assert_eq!(r.every(), Duration::from_millis(u64::MAX));
         assert_eq!(r.stats(), ReadyStats::default());
+    }
+
+    /// A ping that counts its runs and answers `answer`, or never when `None`.
+    fn counted(
+        runs: &AtomicU64,
+        answer: Option<Result<(), String>>,
+    ) -> impl AsyncFnOnce() -> Result<(), String> + '_ {
+        async move || {
+            runs.fetch_add(1, Ordering::Relaxed);
+            match answer {
+                Some(a) => a,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_burst_shares_one_failed_ping() {
+        let r = Ready::default();
+        r.set_every(Duration::from_secs(3600));
+        let runs = AtomicU64::new(0);
+        let failed = || r.verdict(counted(&runs, Some(Err("refused".to_owned()))));
+        let burst = tokio::join!(failed(), failed(), failed(), failed(), failed());
+        assert_eq!(burst, (false, false, false, false, false));
+        assert_eq!(
+            runs.load(Ordering::Relaxed),
+            1,
+            "one failed pair for the burst"
+        );
+        assert!(!failed().await, "the failure is cached for the interval");
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert_eq!(r.stats().pings, 1);
+    }
+
+    #[tokio::test]
+    async fn a_ping_that_never_answers_fails_at_the_interval_and_is_shared() {
+        let r = Ready::default();
+        // The shortest interval the setting allows; the hung ping is cut there (a lower bound).
+        r.set_every(Duration::from_millis(100));
+        let runs = AtomicU64::new(0);
+        let hung = || r.verdict(counted(&runs, None));
+        let burst = tokio::join!(hung(), hung(), hung());
+        assert_eq!(burst, (false, false, false));
+        assert_eq!(
+            runs.load(Ordering::Relaxed),
+            1,
+            "one hung pair for the burst"
+        );
+        // Past the interval a good pair is asked again and replaces the failed verdict.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(r.verdict(counted(&runs, Some(Ok(())))).await);
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
     }
 }

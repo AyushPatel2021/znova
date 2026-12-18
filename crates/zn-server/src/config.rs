@@ -262,12 +262,19 @@ pub struct Config {
     /// tenants are read again while serving (jittered by a fifth; each read within it, one statement
     /// while fewer than 10,000 are suspended), so a tenant suspended or made active again is refused
     /// or admitted on every channel within about this long (docs/decisions.md 7.1 "Suspended tenants
-    /// listed while serving").
+    /// listed while serving"). Each read has its own deadline, `ZN_SUSPENDED_READ_MS`.
     pub suspended_refresh: Duration,
     /// `ZN_READY_CACHE_MS` (1,000, 100 to 60,000, else `ZN-H513`): how long one readiness verdict
     /// (the request pool's and the control connection's ping) serves every probe, so a probe flood
-    /// sends at most one ping pair per interval (docs/decisions.md 8 "Readiness").
+    /// sends at most one ping pair per interval, and a pair that has not answered within it is a
+    /// failed verdict (docs/decisions.md 8 "Readiness is cheap").
     pub ready_cache: Duration,
+    /// `ZN_SUSPENDED_READ_MS` (5,000, 100 to 600,000, else `ZN-H514`): the deadline of one read of
+    /// the suspended tenants, every page of it, at start and in each refresh (the control
+    /// connection's statement timeout is 5 s); a tenant suspended in another process is refused
+    /// within the refresh pause (up to 1.2 times `ZN_SUSPENDED_REFRESH_MS`) plus this
+    /// (docs/decisions.md 7.1 "Suspended tenants listed while serving").
+    pub suspended_read: Duration,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -382,6 +389,7 @@ impl fmt::Debug for Config {
             .field("trusted_proxies", &self.trusted_proxies)
             .field("suspended_refresh", &self.suspended_refresh)
             .field("ready_cache", &self.ready_cache)
+            .field("suspended_read", &self.suspended_read)
             .finish()
     }
 }
@@ -525,6 +533,7 @@ impl Config {
             trusted_proxies: trusted_proxies(&get)?,
             suspended_refresh: suspended_refresh(&get)?,
             ready_cache: ready_cache(&get)?,
+            suspended_read: suspended_read(&get)?,
         })
     }
 
@@ -1694,6 +1703,13 @@ fn ready_cache(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, Config
     number(get, "ZN_READY_CACHE_MS", 1_000, 100, 60_000)
         .map(Duration::from_millis)
         .map_err(|e| err(e.var, format!("ZN-H513: {}", e.reason)))
+}
+
+/// `ZN_SUSPENDED_READ_MS`: 100 to 600,000, 5,000 when unset, else `ZN-H514`.
+fn suspended_read(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_SUSPENDED_READ_MS", 5_000, 100, 600_000)
+        .map(Duration::from_millis)
+        .map_err(|e| err(e.var, format!("ZN-H514: {}", e.reason)))
 }
 
 #[cfg(test)]
@@ -3609,6 +3625,26 @@ mod tests {
             assert!(
                 got.as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_READY_CACHE_MS: ZN-H513")),
+                "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_suspended_read_deadline_is_read_and_bounded() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.suspended_read.as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(5_000));
+        assert_eq!(ms(&[("ZN_SUSPENDED_READ_MS", "100")]), Ok(100));
+        assert_eq!(ms(&[("ZN_SUSPENDED_READ_MS", "600000")]), Ok(600_000));
+        for bad in ["99", "600001", "0", "x", "-1"] {
+            let got = ms(&[("ZN_SUSPENDED_READ_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_SUSPENDED_READ_MS: ZN-H514")),
                 "{bad:?}: {got:?}"
             );
         }

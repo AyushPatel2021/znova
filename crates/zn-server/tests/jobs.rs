@@ -440,3 +440,56 @@ fn reloading_a_callers_user_keeps_its_statement_budget() -> Result {
         Ok(())
     })?
 }
+
+/// A stale suspended view fails closed for jobs: while the refreshes have failed for longer than
+/// their intervals, every tenant gets framework work only (a tenant suspended since could not be
+/// seen), and the first refresh that reads again gives module work back.
+#[test]
+fn a_stale_suspended_view_runs_framework_work_only_for_every_tenant() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = setup().await?;
+        worker.pass(s.acme).await?;
+        add(&s, &NewJob::new(SWEEP_KIND, json!({}), RunAs::Framework)).await?;
+        let due =
+            zn_server::jobs::due_listing(s.state.clone(), worker.db().clone(), worker.due_scan());
+        let admits = |page: zn_jobs::DuePage| -> Vec<(TenantId, zn_jobs::Admit)> {
+            page.tenants.iter().map(|t| (t.tenant, t.admit)).collect()
+        };
+        assert_eq!(
+            admits(due.due(Resume::default(), DUE_PAGE).await?),
+            [(s.acme, zn_jobs::Admit::All)]
+        );
+        // The control role can no longer read the tenants: the refreshes fail.
+        let control = common::control_role()?;
+        let control = control.ident().as_str();
+        s.owner(&format!("REVOKE SELECT ON zn_tenant FROM \"{control}\""))
+            .await?;
+        let deadline = Duration::from_secs(10);
+        assert!(
+            zn_server::suspended::refresh(&s.state, deadline)
+                .await
+                .is_err()
+        );
+        s.state
+            .suspended_watch()
+            .set_interval(Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(
+            3 * u64::from(zn_server::holds::STALE_INTERVALS),
+        ))
+        .await;
+        assert!(s.state.suspended_watch().stale());
+        assert_eq!(
+            admits(due.due(Resume::default(), DUE_PAGE).await?),
+            [(s.acme, zn_jobs::Admit::FrameworkOnly)],
+            "nobody gets module work on a stale view"
+        );
+        s.owner(&format!("GRANT SELECT ON zn_tenant TO \"{control}\""))
+            .await?;
+        zn_server::suspended::refresh(&s.state, deadline).await?;
+        assert_eq!(
+            admits(due.due(Resume::default(), DUE_PAGE).await?),
+            [(s.acme, zn_jobs::Admit::All)]
+        );
+        Ok(())
+    })?
+}

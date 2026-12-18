@@ -119,9 +119,11 @@ partitions are made ahead.
   ready (a database error, a view of held or suspended tenants that could not be read, an unsafe pool) is
   in the server's log, never in the answer (decisions 8 "Readiness is cheap").
 - Probe as often as the orchestrator likes: every probe within `ZN_READY_CACHE_MS` (1 s) of the last check
-  reads its verdict, so a flood of probes costs at most one ping of each connection per interval.
-- A tenant suspended in the control table is refused on every channel within `ZN_SUSPENDED_REFRESH_MS`
-  (2 s) and served again as soon after it is made active (decisions 7.1 "Suspended tenants listed while
+  reads its verdict, good or failed, so a flood of probes costs at most one ping of each connection per
+  interval, and a check that does not answer within the same interval counts as failed.
+- A tenant suspended in the control table is refused on every channel within about
+  `ZN_SUSPENDED_REFRESH_MS` (2 s; at worst 1.2 times it plus `ZN_SUSPENDED_READ_MS`, the deadline of
+  each read) and served again as soon after it is made active (decisions 7.1 "Suspended tenants listed while
   serving"). Its callers get the answer of an address nobody serves. `zn_tenants_suspended` counts them;
   alert on `zn_suspended_refresh_failing` staying above zero, which means the control connection cannot
   read the tenants (`ZN-H512` in the log).

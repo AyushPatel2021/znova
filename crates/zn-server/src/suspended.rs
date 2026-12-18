@@ -12,12 +12,14 @@
 //!   tenant: one statement while fewer than 10,000 are suspended (a full page asks once more).
 //! - [`start`]: the first read, before the listener and the job worker; a start that cannot read it
 //!   is refused (`ZN-H512`), so nothing is ever served on an unknown view.
-//! - [`refresh`]: one read under a deadline (the interval), swapped in whole with
+//! - [`refresh`]: one read within `ZN_SUSPENDED_READ_MS` (5 s, every page of it), swapped in whole with
 //!   [`AppState::replace_suspended`]. A failed read (`ZN-H512`, logged) keeps the last view: it
 //!   never admits a suspended tenant on an error. As for the holds, a view whose refreshes failed
 //!   for [`crate::holds::STALE_INTERVALS`] intervals is stale, and readiness answers `503` until a
 //!   read succeeds.
-//! - [`watch`]: the background loop, started once nothing can fail before serving.
+//! - [`watch`]: the background loop, started once nothing can fail before serving. A suspension
+//!   reaches every channel within the pause (up to 1.2 intervals) plus the read deadline: 7.4 s at
+//!   the defaults in the worst case, about 2 s as a rule.
 //! - [`SuspendedStats`]: what the operator listener reads ([`crate::metrics::Tenants`]).
 
 use std::collections::HashSet;
@@ -230,17 +232,17 @@ pub async fn refresh(state: &AppState, deadline: Duration) -> Result<Change, Fai
     }
 }
 
-/// Refreshes the view of `state` every `every` (jittered by a fifth either way), each within
-/// `every`, until aborted; the view turns stale after [`crate::holds::STALE_INTERVALS`] of them
-/// without a success.
+/// Refreshes the view of `state` every `every` (jittered by a fifth either way), each read within
+/// `read` (`ZN_SUSPENDED_READ_MS`), until aborted; the view turns stale after
+/// [`crate::holds::STALE_INTERVALS`] intervals without a success.
 #[must_use]
-pub fn watch(state: AppState, every: Duration) -> JoinHandle<()> {
+pub fn watch(state: AppState, every: Duration, read: Duration) -> JoinHandle<()> {
     state.suspended_watch().set_interval(every);
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(crate::holds::pause(every)).await;
             // Counted and logged inside; the loop goes on either way.
-            let _ = refresh(&state, every).await;
+            let _ = refresh(&state, read).await;
         }
     })
 }

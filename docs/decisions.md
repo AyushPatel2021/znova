@@ -4434,11 +4434,33 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     and this read.
   - *The refresh*: read at start before the job worker and the listener (a failure refuses the
     start, `ZN-H512`: nothing is served on an unknown view), then every `ZN_SUSPENDED_REFRESH_MS`
-    (2,000 ms, 100 to 600,000, `ZN-H511`), jittered by a fifth, each within a deadline of the
-    interval. 2 s matches the host change log, so the `404` of host resolution and admission's refusal
-    reach a process within the same bound. A failure (`ZN-H512`, logged) keeps the last view, never
-    admitting a suspended tenant on an error; the same staleness rule as the holds (the last refresh
-    failed and the view is older than 12 intervals) takes readiness down until a read succeeds.
+    (2,000 ms, 100 to 600,000, `ZN-H511`), jittered by a fifth. Each read, the start's and every
+    refresh's, has its own deadline, `ZN_SUSPENDED_READ_MS` (5,000 ms, 100 to 600,000, `ZN-H514`;
+    rev82, 2026-12-18): the interval was the deadline before, which cut a read of many pages at a short
+    interval and tied two unrelated knobs. The worst-case lag of a suspension is the longest pause
+    (1.2 x the interval) plus the read deadline, 2.4 s + 5 s = 7.4 s at the defaults; a read that
+    answers in milliseconds, as one page does, keeps it near the pause. 2 s matches the host change
+    log, so the `404` of host resolution and admission's refusal reach a process within about the same
+    bound. A failure (`ZN-H512`, logged) keeps the last view, never admitting a suspended tenant on an
+    error; the same staleness rule as the holds (the last refresh failed and the view is older than 12
+    intervals) takes readiness down until a read succeeds, and the job worker runs framework work only,
+    for every tenant, while the view is stale (rev82: it fails closed, since a tenant suspended after
+    the last good read would otherwise run its module schedules).
+  - *The CLI reads it too* (rev82, 2026-12-18): `AppState::new` and `with_logic` start with an empty
+    view, so a tool building the state would admit a suspended tenant. `zn tenant create` and `zn
+    tenant token` run `suspended::start` on the state they build (one statement per command, refused
+    with `ZN-H512` on a failure), and `Local`'s doc says it refuses what the caller's view holds.
+    Chosen over a default view that refuses every tenant until read: that costs the same one statement
+    wherever a state serves, but every in-process tool and test building a state would have to read it
+    before its first call, a wider change for no fewer statements. The CLI's host lookup already
+    finds active tenants only; the view closes the window between that lookup and the admission check
+    and keeps one rule for every caller.
+  - *A cached host spends no allowance:* a suspended tenant whose host is still in the host cache
+    answers `404` from admission without the host lookup, so it does not spend the unknown-host
+    allowance (`ZN_UNKNOWN_HOSTS_PER_MINUTE`) until the next host change refresh (about 2 s) drops the
+    host, after which it is an unknown host like any other. Accepted: the window is one refresh, the
+    answer costs no statement, and the allowance guards the database lookups, which this path never
+    sends.
   - *Round trips* (rule 17): no statement per request or per job page (two lookups in memory); one
     statement per refresh while fewer than 10,000 tenants are suspended (a full page asks once more),
     0.5 a second per process at the default, whatever the number of tenants. The job worker's due
@@ -4459,9 +4481,11 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   - *Tests:* `crates/zn-server/tests/suspended.rs` (the start and each refresh one statement; a tenant
     suspended while its host is cached answers on a record route exactly what an unknown host answers
     after one refresh, and is served after the refresh that sees it active; a failing refresh keeps
-    the view, a stale view is not ready until a success; 10,000 suspended in two statements; the
-    background loop; the index migration once), `crates/zn-server/tests/role_runs.rs` and `jobs.rs`
-    (a suspended tenant runs its sweep but no module schedule, one statement per poll),
+    the view, a stale view is not ready until a success; 10,000 suspended in two statements and
+    10,001 in two; the background loop; the index migration once; a start that cannot read is
+    refused, `ZN-H512`), `crates/zn-server/tests/role_runs.rs` and `jobs.rs` (a suspended tenant runs
+    its sweep but no module schedule, one statement per poll; a stale view runs framework work only
+    for every tenant),
     `crates/zn-sql/tests/control.rs` (keyset pages, the active tenant left out, the limits, the
     application role refused).
 - **Three connections, three roles:** the owner (`ZN_ADMIN_DATABASE_URL`) only runs framework
@@ -4487,7 +4511,11 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   and the control connection), shared by every probe (srvp1, 2026-12-18; P1 of the whole-system review of
   2026-12-18): the verdict of the last pair serves every probe for `ZN_READY_CACHE_MS` (1,000 ms, 100 to
   60,000, `ZN-H513`), and probes arriving while a pair is out wait for it (single flight, an async lock),
-  so a probe flood sends at most one pair per interval, never queueing tenants' host lookups behind it on
+  so a probe flood sends at most one pair per interval. A failed verdict is shared and cached like a good
+  one, and the pair has the same interval as its timeout (rev82, 2026-12-18; derived, no second knob: a
+  pair slower than the verdict's lifetime would be stale on arrival), so a hung connection holds the
+  probes at most one interval and a burst shares one failed pair (unit tests in `health.rs` count the
+  pings of a failing and of a hung pair), never queueing tenants' host lookups behind it on
   the one control client (rules 17 and 18; `crates/zn-server/tests/roundtrips.rs` counts eight concurrent
   probes as one pair, a probe within the interval as none and the first after it as a pair). The in-memory
   checks (an unsafe pool, a stale view of the holds or of the suspended tenants) are read by every probe,
