@@ -186,26 +186,20 @@ impl Caller {
         Ok(principal)
     }
 
-    /// The caller of a job run as `role` in `tenant` (docs/decisions.md 2.3): no user (every
-    /// condition on `$ctx user` keeps rows out), exactly the role's rights (plus what it implies),
-    /// every company in `companies` (the lowest current), and `today` in UTC. `None` when there is no
-    /// company: a tenant without companies has no role runs (`Ctx::role_run` fails closed).
+    /// The caller of a job run as `role` in `tenant` (docs/decisions.md 2.3): no user and no current
+    /// company (every condition on `$ctx user` or `$ctx company` keeps rows out), exactly the role's
+    /// rights (plus what it implies), every company of the tenant without reading or listing one
+    /// (`Ctx::role_run`), and `today` in UTC. The job worker runs none where the registry declares
+    /// no principal (no company model, so no companies).
     #[must_use]
-    pub(crate) fn role(
-        registry: &Registry,
-        tenant: TenantId,
-        role: &str,
-        companies: Vec<i64>,
-        now: SystemTime,
-    ) -> Option<Self> {
-        let ctx = Ctx::role_run(tenant.0, companies, clock::date(now))?;
-        Some(Self {
+    pub(crate) fn role(registry: &Registry, tenant: TenantId, role: &str, now: SystemTime) -> Self {
+        Self {
             tenant,
             tz: Tz::Utc,
             user: None,
             roles: Arc::new(registry.role_set([role])),
-            ctx,
-        })
+            ctx: Ctx::role_run(tenant.0, clock::date(now)),
+        }
     }
 }
 
@@ -221,6 +215,8 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use axum::http::Request;
+
+    use zn_engine::compile::CompanyScope;
 
     use super::*;
 
@@ -285,9 +281,9 @@ mod tests {
                 c.ctx.user(),
                 c.ctx.company(),
                 c.ctx.tenant(),
-                c.ctx.companies().to_vec()
+                c.ctx.companies()
             ),
-            (Some(4), 2, 9, vec![2, 3])
+            (Some(4), Some(2), 9, CompanyScope::Listed(&[2, 3]))
         );
         assert_eq!(c.ctx.today().to_string(), "1970-01-04");
         assert_eq!(c.ctx.utc_offset_minutes(), 0);
@@ -325,28 +321,16 @@ mod tests {
     #[test]
     fn a_role_run_has_no_user_and_every_company() {
         let now = UNIX_EPOCH + Duration::from_secs(86_400 * 3 + 5);
-        let role = |companies| {
-            Caller::role(
-                &Registry::default(),
-                TenantId(9),
-                "demo:none",
-                companies,
-                now,
-            )
-        };
-        let Some(c) = role(vec![5, 3, 5]) else {
-            panic!("a role run with companies");
-        };
+        let c = Caller::role(&Registry::default(), TenantId(9), "demo:none", now);
         assert_eq!((c.user, c.ctx.user()), (None, None));
         assert_eq!(
-            (c.ctx.company(), c.ctx.companies().to_vec()),
-            (3, vec![3, 5])
+            (c.ctx.company(), c.ctx.companies()),
+            (None, CompanyScope::Every)
         );
         assert_eq!(
             (c.ctx.today().to_string(), c.tz()),
             ("1970-01-04".to_owned(), "UTC")
         );
         assert_eq!(c.tenant(), TenantId(9));
-        assert!(role(vec![]).is_none(), "no companies, no role run");
     }
 }

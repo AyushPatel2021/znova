@@ -216,6 +216,11 @@ impl<'a> Compiler<'a> {
                 if self.ctx.user.is_none() && names_user(&c.value) {
                     return no_user(negated);
                 }
+                // A run as a role has no current company: `$ctx company` fails closed like `$ctx
+                // user` (decisions 2.3), whatever the operator.
+                if self.ctx.company.is_none() && names_company(&c.value) {
+                    return no_user(negated);
+                }
                 cond
             }
         }
@@ -435,8 +440,9 @@ impl<'a> Compiler<'a> {
 
     /// Compile a filter declared by module `declared_by` whose match refuses something
     /// (`immutable_when`: matching rows cannot change), like [`Compiler::filter`] but with flipped
-    /// polarity: with no user a `$ctx user` condition compiles so that it matches (`TRUE` outside
-    /// any `not`), so a run as a role is refused wherever some user might be. Every deny-meaning
+    /// polarity: with no user a `$ctx user` condition (and with no current company a `$ctx company`
+    /// one) compiles so that it matches (`TRUE` outside any `not`), so a run as a role is refused
+    /// wherever some user might be. Every deny-meaning
     /// filter goes through here.
     ///
     /// # Errors
@@ -533,5 +539,16 @@ impl Compiler<'_> {
             format!("{:?} has no field {name:?}", model.id),
             Some(format!("use one of: {valid}")),
         );
+    }
+}
+
+// ── `$ctx company` of a run as a role (decisions 2.3: no company of its own) ──
+
+/// Whether a condition's value is, or lists, `$ctx company`.
+fn names_company(v: &FilterValue) -> bool {
+    match v {
+        FilterValue::Ctx(CtxKey::Company) => true,
+        FilterValue::List(items) => items.iter().any(names_company),
+        _ => false,
     }
 }

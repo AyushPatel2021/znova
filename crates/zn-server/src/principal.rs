@@ -17,11 +17,10 @@
 //! - `tz` is the declared field's value when the database's time-zone data knows it, else `UTC`.
 
 use zn_auth::{Principal, PrincipalSource};
-use zn_engine::compile::ROOT_ALIAS;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{self, Field, Model, RoleSet, Storage};
 use zn_sql::principal::{PrincipalRead, Start, UserRow, UserShape};
-use zn_sql::query::{Col, Cond, Dir, OrderBy, Select, TableRef, TenantId};
+use zn_sql::query::TenantId;
 use zn_sql::{Db, DbError, Ident};
 
 use crate::state::AppState;
@@ -96,13 +95,6 @@ fn ident(name: &str) -> Result<Ident, DbError> {
     Ident::new(name).map_err(|e| broken(&format!("{name}: {e}")))
 }
 
-fn col(alias: &Ident, column: &Ident) -> Col {
-    Col {
-        alias: alias.clone(),
-        column: column.clone(),
-    }
-}
-
 fn field<'a>(model: &'a Model, name: &str) -> Result<&'a Field, DbError> {
     model
         .field(name)
@@ -119,13 +111,6 @@ fn link<'a>(model: &'a Model, name: &str) -> Result<&'a Ident, DbError> {
     match &field(model, name)?.storage {
         Storage::Link(table) => Ok(table),
         _ => Err(broken(&format!("{}.{name} has no link table", model.id))),
-    }
-}
-
-fn int(v: Option<&Option<zn_sql::query::Value>>) -> Option<i64> {
-    match v {
-        Some(Some(zn_sql::query::Value::Int(i))) => Some(*i),
-        _ => None,
     }
 }
 
@@ -210,47 +195,4 @@ impl Principals {
         };
         principal(&self.state, db, tenant, user, row).await
     }
-}
-
-/// Every record id of the company model the installed principal declares, lowest first: the
-/// companies of a job run as a role (docs/decisions.md 2.3). A trusted framework read, like the rest
-/// of this file. Empty when no module declares a principal.
-///
-/// # Errors
-/// Database errors, or a declaration that no longer resolves.
-pub async fn every_company(
-    registry: &registry::Registry,
-    tx: &zn_sql::Tx,
-    tenant: TenantId,
-) -> Result<Vec<i64>, DbError> {
-    let Some(p) = registry.principal() else {
-        return Ok(Vec::new());
-    };
-    let company = registry
-        .get(p.model)
-        .and_then(|m| field(m, &p.companies).ok())
-        .and_then(|f| f.target)
-        .and_then(|t| registry.get(t))
-        .ok_or_else(|| broken("the company model"))?;
-    let c = ident(ROOT_ALIAS)?;
-    let id = ident("id")?;
-    let rows = tx
-        .select(&Select {
-            tenant,
-            from: TableRef {
-                table: company.table.clone(),
-                alias: c.clone(),
-            },
-            columns: vec![col(&c, &id)],
-            filter: Cond::True,
-            order: vec![OrderBy {
-                col: col(&c, &id),
-                dir: Dir::Asc,
-                nulls_first: false,
-            }],
-            limit: None,
-            offset: None,
-        })
-        .await?;
-    Ok(rows.iter().filter_map(|r| int(r.first())).collect())
 }

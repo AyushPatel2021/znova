@@ -239,8 +239,8 @@ mod tests {
         }
         let ctx = Ctx {
             user: Some(7),
-            company: 3,
-            companies: vec![3, 4],
+            company: Some(3),
+            companies: crate::compile::Companies::Listed(vec![3, 4]),
             tenant: 1,
             today: Date::UNIX_EPOCH,
             utc_offset_minutes: 0,
@@ -286,8 +286,8 @@ mod tests {
         }
         let ctx = Ctx {
             user: Some(7),
-            company: 3,
-            companies: vec![3, 4],
+            company: Some(3),
+            companies: crate::compile::Companies::Listed(vec![3, 4]),
             tenant: 1,
             today: Date::UNIX_EPOCH,
             utc_offset_minutes: 0,
@@ -314,8 +314,8 @@ mod tests {
         };
         let ctx = Ctx {
             user: Some(7),
-            company: 3,
-            companies: vec![3, 4],
+            company: Some(3),
+            companies: crate::compile::Companies::Listed(vec![3, 4]),
             tenant: 1,
             today: Date::UNIX_EPOCH,
             utc_offset_minutes: 0,
