@@ -6,14 +6,20 @@ python3 "$root/tools/check_repo.py" --staged
 # A repository tool that is staged runs its own self-test, as CI does: `--staged` alone never runs it, and an
 # allowlist entry the self-test's fixtures do not use once turned CI red (#74). Added, copied, modified or renamed
 # tools only (a deleted one has nothing to test). The self-test runs on the working tree, like the tool itself; its
-# passing output is hidden, a failure prints to stderr.
+# passing output is hidden, a failure prints to stderr. Git exports the repository's variables to a hook (GIT_DIR in a
+# worktree, GIT_INDEX_FILE and kin), which would point a self-test's own temporary repositories at this one, so the
+# self-tests run without them.
 staged="$(git diff --cached --name-only --diff-filter=ACMR)"
+# The list is check_repo.py's GIT_REPO_VARS; keep the two in step.
+clean=(env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_PREFIX -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY
+       -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_NAMESPACE -u GIT_CEILING_DIRECTORIES -u GIT_DISCOVERY_ACROSS_FILESYSTEM
+       -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT)
 for tool in tools/guard.sh tools/check_repo.py tools/hooks/pre_bash.py tools/push_crates.py tools/code_map.py \
             tools/bench.py; do
   if grep -qxF "$tool" <<<"$staged"; then
     case "$tool" in
-      *.sh) "$root/$tool" --self-test >/dev/null ;;
-      *) python3 "$root/$tool" --self-test >/dev/null ;;
+      *.sh) "${clean[@]}" "$root/$tool" --self-test >/dev/null ;;
+      *) "${clean[@]}" python3 "$root/$tool" --self-test >/dev/null ;;
     esac || { echo "pre-commit: $tool --self-test failed" >&2; exit 1; }
   fi
 done

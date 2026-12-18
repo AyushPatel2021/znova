@@ -10,6 +10,7 @@ Standard library only. Reads file contents from the git index, so it checks what
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -657,8 +658,22 @@ def check_limits(files: list[str], cwd: Path) -> list[str]:
     return errors
 
 
+# Git's variables that pick a repository, an index or settings; `.githooks/pre-commit` clears the same list.
+GIT_REPO_VARS = ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES",
+                 "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+
+
 def main() -> int:
     if "--self-test" in sys.argv:
+        # The self-tests build their own temporary repositories; a variable git exports to a hook (GIT_DIR in a
+        # worktree, GIT_INDEX_FILE) would point their git commands at this repository instead: once they
+        # committed a tree of fixtures over a branch and set `core.bare` in the shared config.
+        for name in GIT_REPO_VARS:
+            os.environ.pop(name, None)
+        hook = Path(__file__).resolve().parent.parent / ".githooks/pre-commit"
+        cleared = set(re.findall(r"-u (GIT_\w+)", hook.read_text())) if hook.exists() else set(GIT_REPO_VARS)
+        assert cleared == set(GIT_REPO_VARS), f"self-test: pre-commit clears {sorted(cleared)}, not GIT_REPO_VARS"
         self_test()
         self_test_workflows()
         self_test_pnpm_pin()
@@ -1314,13 +1329,16 @@ const D: &str = include_str!(concat!(env!("OUT_DIR"), "/c.sql"));
 # ── Public-repository workflow safety (CI review 2026-12-17) ──
 
 WORKFLOW_RUN = re.compile(r"^(\s*(?:- )?)run:\s*(.*)$")
+# The scopes a job may grant, all read only: a write scope or `id-token` would let a compromised step push,
+# release or mint a cloud token (review 2026-12-18b).
+JOB_PERMISSIONS = re.compile(r"(contents|actions):\s*read")
 
 
 def check_workflows(files: list[str], cwd: Path) -> list[str]:
     """Every workflow is safe for a public repository: no `pull_request_target` (it runs a fork's pull request
     with the base repository's token and secrets), only GitHub-hosted runners named literally (no
-    `self-hosted`, no expression that could pick one), a top-level `permissions: {}` (each job grants its own),
-    no secret but `GITHUB_TOKEN`, and no `${{ }}` expression inside a `run:` script (an event field there is
+    `self-hosted`, no expression that could pick one), a top-level `permissions: {}` (each job grants its own:
+    nothing, `{}`, or only `contents: read` and `actions: read`, one per line, `JOB_PERMISSIONS`), no secret but `GITHUB_TOKEN`, and no `${{ }}` expression inside a `run:` script (an event field there is
     shell injection; pass it through `env:`). Tools are installed pinned (`install_pins`, CI-7). Comment lines
     are skipped."""
     errors = []
@@ -1331,9 +1349,18 @@ def check_workflows(files: list[str], cwd: Path) -> list[str]:
         if not any(re.fullmatch(r"permissions:\s*\{\}\s*(#.*)?", line) for line in lines):
             errors.append(f"{f}: needs a top-level `permissions: {{}}`; each job grants what it needs")
         block = None
+        grants = None
         for n, line in enumerate(lines, 1):
             if line.lstrip().startswith("#"):
                 continue
+            if grants is not None:
+                if not line.strip():
+                    continue
+                if len(line) - len(line.lstrip()) > grants:
+                    if not JOB_PERMISSIONS.fullmatch(line.split(" #", 1)[0].strip()):
+                        errors.append(f"{f}:{n}: a job may grant only contents: read and actions: read")
+                    continue
+                grants = None
             if block is not None:
                 if not line.strip() or len(line) - len(line.lstrip()) > block:
                     if "${{" in line:
@@ -1348,6 +1375,13 @@ def check_workflows(files: list[str], cwd: Path) -> list[str]:
                               "repository (they run with the base repository's token on a fork's changes)")
             if re.search(r"secrets:\s*inherit\b|\(\s*secrets\s*\)", code):
                 errors.append(f"{f}:{n}: secrets passed whole (secrets: inherit, toJSON(secrets)); workflows here take no secrets")
+            job_permissions = re.match(r"""^(\s+)["']?permissions["']?\s*:\s*(.*)$""", code)
+            if job_permissions and block is None:
+                if job_permissions[2].strip() not in ("", "{}"):
+                    errors.append(f"{f}:{n}: job permissions are listed one scope per line; a job may grant "
+                                  "only contents: read and actions: read")
+                else:
+                    grants = len(job_permissions[1])
             runs_on = re.match(r"^\s*runs-on:\s*(.*)$", code)
             if runs_on and not re.fullmatch(r"(ubuntu|windows|macos)-[\w.-]+", runs_on[1].strip()):
                 errors.append(f"{f}:{n}: runs-on must name a GitHub-hosted runner literally")
@@ -1378,6 +1412,10 @@ def self_test_workflows() -> None:
         "      - run: sudo apt-get update -q && sudo apt-get install -y \"valgrind=1:3.22.0-0ubuntu3\" jq=1.7 | tee log\n"
         "      - run: sudo apt-get -y -q install jq=1.7.1-3build1 && npm test\n"
         "      # pull_request_target in a comment is fine\n"
+        "  b:\n    runs-on: ubuntu-24.04\n    permissions:\n      actions: read  # cache listing\n\n"
+        "      contents: read\n    steps:\n      - run: true\n"
+        "  c:\n    runs-on: ubuntu-24.04\n    permissions: {}\n  d:\n    permissions:  # read only\n"
+        "      contents: read\n"
     )
     bad = (
         "on: [pull_request_target]\njobs:\n  a:\n    runs-on: self-hosted\n    steps:\n"
@@ -1396,6 +1434,9 @@ def self_test_workflows() -> None:
         "            zstd\n"
         "          npm exec --yes \\\n"
         "      - uses: pnpm/action-setup@" + "b" * 40 + "\n"
+        "  c:\n    permissions: write-all\n  d:\n    permissions:\n      contents: write\n      actions: read\n"
+        "      id-token: write\n  e:\n    permissions: { contents: read }\n    steps:\n"
+        "  f:\n    \"permissions\":\n      contents: write\n"
     )
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1426,6 +1467,11 @@ def self_test_workflows() -> None:
             "bad.yml:26: an npm or apt command continued",
             "bad.yml:28: an npm or apt command continued",
             "bad.yml:29: pnpm/action-setup installs pnpm unpinned",
+            "bad.yml:31: job permissions are listed one scope per line",
+            "bad.yml:34: a job may grant only contents: read",
+            "bad.yml:36: a job may grant only contents: read",
+            "bad.yml:38: job permissions are listed one scope per line",
+            "bad.yml:42: a job may grant only contents: read",
         ]
         joined = "\n".join(found)
         for w in want:
