@@ -65,6 +65,7 @@ fn an_entry_that_loses_a_deadlock_is_tried_again() -> Result {
                 60_000,
                 retry,
                 zn_sql::control::LockWait::DEFAULT,
+                zn_sql::control::ConcurrentLock::DEFAULT,
             )
             .await
             .map(|ids| ids.len())
@@ -111,7 +112,13 @@ fn a_runner_gives_up_with_a_code_when_another_holds_the_migration_lock() -> Resu
             ops: vec![],
         }]];
         let started = Instant::now();
-        let refused = run_waiting(t.owner_url(), &lists, LockWait::new(LockWait::MIN_MS)?).await;
+        let refused = run_waiting(
+            t.owner_url(),
+            &lists,
+            LockWait::new(LockWait::MIN_MS)?,
+            zn_sql::control::ConcurrentLock::DEFAULT,
+        )
+        .await;
         // Lower bound only.
         assert!(started.elapsed() >= Duration::from_millis(LockWait::MIN_MS));
         let Err(MigrateError::Ledger(e)) = refused else {
@@ -120,7 +127,13 @@ fn a_runner_gives_up_with_a_code_when_another_holds_the_migration_lock() -> Resu
         assert_eq!(e.code(), "ZN-S395", "{e}");
         // Once released, the same call applies the entry.
         holder.unlock().await?;
-        let applied = run_waiting(t.owner_url(), &lists, LockWait::DEFAULT).await?;
+        let applied = run_waiting(
+            t.owner_url(),
+            &lists,
+            LockWait::DEFAULT,
+            zn_sql::control::ConcurrentLock::DEFAULT,
+        )
+        .await?;
         assert_eq!(applied, ["test-0001-never"]);
         Ok(())
     })?

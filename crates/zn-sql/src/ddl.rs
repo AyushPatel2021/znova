@@ -390,9 +390,16 @@ pub fn set_lock_timeout(millis: u32) -> String {
 /// it, and never with `-1` / `--single-transaction`: concurrent index builds cannot run in a transaction. psql autocommits, so concurrent index builds run; an op of several statements is wrapped in
 /// `BEGIN` / `COMMIT` to keep the executor contract. Each op is preceded by its note as a `--` comment
 /// line; line breaks in a note become spaces, so a note can never end its comment.
+///
+/// With `concurrent_lock_ms`, an op that cannot run in a transaction ([`DdlOp::in_transaction`]) is
+/// preceded by `SET lock_timeout` to it and followed by `SET lock_timeout` back to
+/// `lock_timeout_ms`, each its own statement (psql sends them one by one), as the executor runs it
+/// (decisions 5 "Concurrent steps wait longer"). Without it the script is the text a plan's SHA-256
+/// covers, which an operator setting must never change.
 #[must_use]
 pub fn script<'a>(
     lock_timeout_ms: u32,
+    concurrent_lock_ms: Option<u32>,
     ops: impl IntoIterator<Item = (&'a str, &'a DdlOp)>,
 ) -> String {
     let mut out = set_lock_timeout(lock_timeout_ms);
@@ -401,8 +408,17 @@ pub fn script<'a>(
         out.push_str("\n-- ");
         out.extend(note.chars().map(|c| if c.is_control() { ' ' } else { c }));
         out.push('\n');
+        let longer = concurrent_lock_ms.filter(|_| !op.in_transaction());
+        if let Some(ms) = longer {
+            out.push_str(&set_lock_timeout(ms));
+            out.push_str(";\n");
+        }
         out.push_str(&op.unit());
         out.push_str(";\n");
+        if longer.is_some() {
+            out.push_str(&set_lock_timeout(lock_timeout_ms));
+            out.push_str(";\n");
+        }
     }
     out
 }

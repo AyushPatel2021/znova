@@ -94,7 +94,13 @@ partitions are made ahead.
   run makes the current month and the next `ZN_PARTITIONS_AHEAD` (3) months, so a missed day or week costs
   nothing. It runs on the owner connection (`ZN_ADMIN_DATABASE_URL`, `ZN-C720` without it) and waits for
   the framework migration lock like `zn migrate` (`ZN_MIGRATION_LOCK_WAIT_MS`). Its statements stop at
-  `ZN_PARTITION_STATEMENT_MS` (60 s), concurrent index builds aside.
+  `ZN_PARTITION_STATEMENT_MS` (60 s), concurrent index builds aside. Its concurrent steps wait for every
+  older transaction, a long report included: an index build up to `ZN_INSTALL_CONCURRENT_LOCK_MS` (10
+  minutes, then `55P03`), like every migration's; a detach, its finish and the drop of an invalid index
+  up to the lesser of that and `ZN_PARTITION_STATEMENT_MS` (60 s at the defaults, then `57014`). While
+  they wait they hold only `SHARE UPDATE EXCLUSIVE`, which readers and writers pass; at its end a detach
+  takes `ACCESS EXCLUSIVE` on the expired partition alone. A step that failed is tried again by the next
+  run.
 - It reports on stderr, one line per object, a `failed:` line per step that failed and a `short:` line per
   table without this or next month's partition, and exits 1 (`ZN-C721`) after any failed step. A failed
   step does not stop the others, and the next run tries it again, so alert on repeated failures rather

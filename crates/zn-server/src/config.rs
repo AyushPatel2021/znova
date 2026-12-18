@@ -308,6 +308,12 @@ pub struct InstallPages {
     /// `ZN-S396`; past it the run stops with `ZN-S395` (docs/decisions.md section 5 "Never
     /// waiting without a timeout").
     pub lock_wait: zn_sql::control::LockWait,
+    /// `ZN_INSTALL_CONCURRENT_LOCK_MS` (600,000, 1,000 to 86,400,000;
+    /// [`zn_sql::control::ConcurrentLock`]): how long a DDL step that cannot run in a transaction (a
+    /// concurrent index build or drop, a concurrent detach, its `FINALIZE`) waits for its locks,
+    /// in a start that migrates, `zn migrate`, `zn tenant create` and `zn maintain`; out of range is
+    /// `ZN-S397` (docs/decisions.md section 5 "Concurrent steps wait longer").
+    pub concurrent_lock: zn_sql::control::ConcurrentLock,
 }
 
 /// The answer budget of the request pool (docs/decisions.md section 3 "Bytes and memory in
@@ -597,6 +603,7 @@ impl Config {
             compute: self.install.compute,
             page_budget: self.install.budget,
             lock_wait: self.install.lock_wait,
+            concurrent_lock: self.install.concurrent_lock,
             writers_lock: self.write_lock,
             partitions_ahead: self.partitions_ahead,
             partition_statement: self.partition_statement,
@@ -1130,8 +1137,9 @@ fn log_level(get: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigErro
 }
 
 /// `ZN_INSTALL_PAGE_ROWS`, `ZN_INSTALL_PAGE_LOCK_MS`, `ZN_INSTALL_COMPUTE_MS`,
-/// `ZN_INSTALL_PAGE_BUDGET_MS` and `ZN_MIGRATION_LOCK_WAIT_MS` ([`InstallPages`]); their `ZN-M110`,
-/// `ZN-M112`, `ZN-M131`, `ZN-M145` and `ZN-S396` inside `ZN-H430`. The page budget follows `ZN_DB_LOCK_TIMEOUT_MS` when unset. The page lock wait must stay below `ZN_DB_LOCK_TIMEOUT_MS`, read
+/// `ZN_INSTALL_PAGE_BUDGET_MS`, `ZN_MIGRATION_LOCK_WAIT_MS` and `ZN_INSTALL_CONCURRENT_LOCK_MS`
+/// ([`InstallPages`]); their `ZN-M110`, `ZN-M112`, `ZN-M131`, `ZN-M145`, `ZN-S396` and `ZN-S397`
+/// inside `ZN-H430`. The page budget follows `ZN_DB_LOCK_TIMEOUT_MS` when unset. The page lock wait must stay below `ZN_DB_LOCK_TIMEOUT_MS`, read
 /// here as the request writers read it.
 fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, ConfigError> {
     use zn_install::{ComputeDeadline, PageBudget, PageLock, PageRows};
@@ -1143,6 +1151,8 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
         .map_err(|e| err(PageBudget::VAR, e.to_string()))?;
     let lock_wait = zn_sql::control::LockWait::from_vars(get)
         .map_err(|e| err(zn_sql::control::LockWait::VAR, e.to_string()))?;
+    let concurrent_lock = zn_sql::control::ConcurrentLock::from_vars(get)
+        .map_err(|e| err(zn_sql::control::ConcurrentLock::VAR, e.to_string()))?;
     let Some(text) = get(PageLock::VAR) else {
         let lock = PageLock::under(Duration::from_millis(write_lock));
         return Ok(InstallPages {
@@ -1151,6 +1161,7 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
             compute,
             budget,
             lock_wait,
+            concurrent_lock,
         });
     };
     let lock = PageLock::parse(&text).map_err(|e| err(PageLock::VAR, e.to_string()))?;
@@ -1166,6 +1177,7 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
         compute,
         budget,
         lock_wait,
+        concurrent_lock,
     })
 }
 
@@ -3263,6 +3275,7 @@ mod tests {
             ("ZN_INSTALL_COMPUTE_MS", "700"),
             ("ZN_INSTALL_PAGE_BUDGET_MS", "90"),
             ("ZN_MIGRATION_LOCK_WAIT_MS", "4000"),
+            ("ZN_INSTALL_CONCURRENT_LOCK_MS", "120000"),
             ("ZN_DB_LOCK_TIMEOUT_MS", "1500"),
         ])
         .map(|c| c.install_options())
@@ -3274,6 +3287,8 @@ mod tests {
                 compute: zn_install::ComputeDeadline::new(700)?,
                 page_budget: zn_install::PageBudget::new(90)?,
                 lock_wait: zn_sql::control::LockWait::new(4000)
+                    .map_err(|e| zn_install::InstallError::Record(e.to_string()))?,
+                concurrent_lock: zn_sql::control::ConcurrentLock::new(120_000)
                     .map_err(|e| zn_install::InstallError::Record(e.to_string()))?,
                 writers_lock: Duration::from_millis(1500),
                 ..zn_install::Options::default()
@@ -3750,5 +3765,34 @@ mod tests {
             bad.as_ref().is_err_and(|e| e.contains("ZN-H511")),
             "{bad:?}"
         );
+    }
+
+    #[test]
+    fn the_concurrent_lock_wait_is_read_and_bounded() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.install.concurrent_lock.millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(600_000), "the default");
+        assert_eq!(ms(&[("ZN_INSTALL_CONCURRENT_LOCK_MS", "1000")]), Ok(1000));
+        assert_eq!(
+            ms(&[("ZN_INSTALL_CONCURRENT_LOCK_MS", "86400000")]),
+            Ok(86_400_000)
+        );
+        assert_eq!(
+            ms(&[("ZN_INSTALL_CONCURRENT_LOCK_MS", "")]),
+            Ok(600_000),
+            "empty is unset, as for every setting"
+        );
+        for bad in ["0", "999", "86400001", "x", "-5", "1e3"] {
+            let got = ms(&[("ZN_INSTALL_CONCURRENT_LOCK_MS", bad)]);
+            assert!(
+                got.as_ref().is_err_and(
+                    |e| e.starts_with("ZN-H430: ZN_INSTALL_CONCURRENT_LOCK_MS: ZN-S397")
+                ),
+                "{bad:?}: {got:?}"
+            );
+        }
     }
 }

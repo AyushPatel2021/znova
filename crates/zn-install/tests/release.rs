@@ -343,6 +343,8 @@ async fn a_database_with_a_hold_before_the_release_migration_upgrades_and_releas
         migrate(t.owner_url(), &every).await?,
         [zn_install::schema::HOLD_RELEASE_MIGRATION]
     );
+    // The held tenants' listing every run and `zn_install::held` read (the server's lists).
+    migrate(t.owner_url(), &common::listings()?).await?;
     assert_eq!(
         codes(&zn_install::held(t.db(), &[T1, T2]).await?),
         [(T1, "ZN-M090")]
@@ -376,4 +378,93 @@ async fn migrate(
     }
     m.unlock().await?;
     Ok(done)
+}
+
+/// Rule 17 for the holds a run reads (docs/decisions.md 5 "Holds read once for every tenant"): the
+/// held tenants are listed once for every tenant (`zn_held_tenants`, one statement while fewer than
+/// 10,000 are held), so 1 stale tenant and 100 cost the same with none held, where each tenant
+/// cost a transaction of 4 statements in 3 round trips before (400 and 300 for 100 tenants); only
+/// a held tenant among them is read, as itself.
+#[tokio::test]
+async fn the_holds_of_any_number_of_tenants_are_listed_in_one_statement() -> Result {
+    let (t, _executor) = database().await?;
+    let db = t.db();
+    let hundred: Vec<TenantId> = (1..=100).map(TenantId).collect();
+    let (nobody, sent_nobody) = zn_testkit::measure(zn_install::held(db, &[])).await;
+    assert_eq!(codes(&nobody?), []);
+    zn_testkit::Budget {
+        statements: 0,
+        round_trips: 0,
+    }
+    .check("the holds of no tenant", sent_nobody)?;
+    let one = zn_testkit::Budget {
+        statements: 1,
+        round_trips: 1,
+    };
+    let (single, sent_single) = zn_testkit::measure(zn_install::held(db, &[T1])).await;
+    assert_eq!(codes(&single?), []);
+    one.check("the holds of 1 stale tenant, none held", sent_single)?;
+    let (many, sent_many) = zn_testkit::measure(zn_install::held(db, &hundred)).await;
+    assert_eq!(codes(&many?), []);
+    one.check("the holds of 100 stale tenants, none held", sent_many)?;
+    assert_eq!(sent_many, sent_single, "100 tenants cost what 1 costs");
+
+    // Tenants 7 and 3 held, and tenant 200, which no caller asks about: in the callers' order, each
+    // read as itself, the others never read.
+    let row_of = |code: &str| vec![vec![Some(txt(code)), Some(txt(&format!("{code}: x")))]];
+    for (tenant, code) in [(7, "ZN-M090"), (3, "ZN-M130"), (200, "ZN-M089")] {
+        insert(
+            db,
+            TenantId(tenant),
+            "zn_tenant_hold",
+            &["code", "message"],
+            row_of(code),
+        )
+        .await?;
+    }
+    let (two, sent) = zn_testkit::measure(zn_install::held(db, &hundred)).await;
+    assert_eq!(
+        codes(&two?),
+        [(TenantId(3), "ZN-M130"), (TenantId(7), "ZN-M090")]
+    );
+    // Each held tenant's transaction: its tenant set with `BEGIN`, the read, `ROLLBACK`.
+    zn_testkit::Budget {
+        statements: 1 + 2 * 4,
+        round_trips: 1 + 2 * 3,
+    }
+    .check("the holds of 100 tenants, 2 of them held", sent)?;
+    let reversed: Vec<TenantId> = hundred.iter().rev().copied().collect();
+    assert_eq!(
+        codes(&zn_install::held(db, &reversed).await?),
+        [(TenantId(7), "ZN-M090"), (TenantId(3), "ZN-M130")],
+        "in the callers' order"
+    );
+    assert_eq!(
+        codes(&zn_install::held(db, &[TenantId(200), T1]).await?),
+        [(TenantId(200), "ZN-M089")]
+    );
+    Ok(())
+}
+
+/// Without `sql-0004-held-tenants` (the server's lists apply it before any run) the holds cannot
+/// be listed: `ZN-M080` naming the listing and the command that applies it, nothing guessed.
+#[tokio::test]
+async fn the_holds_without_the_held_listing_are_refused_naming_the_migration() -> Result {
+    let t = zn_testkit::TestDb::new("install", "SELECT 1").await?;
+    migrate(
+        t.owner_url(),
+        &zn_install::framework_migrations(&common::app_role()?)?,
+    )
+    .await?;
+    let refused = zn_install::held(t.db(), &[T1]).await.err();
+    let text = refused
+        .as_ref()
+        .map_or_else(String::new, ToString::to_string);
+    assert_eq!(refused.map(|e| e.code()), Some("ZN-M080"), "{text}");
+    assert!(
+        text.contains("listing the held tenants") && text.contains("run zn migrate"),
+        "{text}"
+    );
+    assert!(text.contains("42883"), "the function is missing: {text}");
+    Ok(())
 }

@@ -266,20 +266,13 @@ impl Plan {
         self.steps.iter().map(|s| s.risk).max().unwrap_or(Risk::R0)
     }
 
-    /// The steps of one phase as a `psql` script, each preceded by its note. Expand runs before the
-    /// new release starts and contract only after the old one stopped, so the two are never one
-    /// script. Apply with `psql -v ON_ERROR_STOP=1`, or a failed statement is skipped silently.
+    /// The steps of one phase as a script, each preceded by its note: the text a plan's SHA-256
+    /// covers. Expand runs before the new release starts and contract only after the old one
+    /// stopped, so the two are never one script. It leaves out the concurrent lock wait, an
+    /// operator setting that must never change a plan's hash; run [`Plan::psql_script`] instead.
     #[must_use]
     pub fn script(&self, phase: Phase) -> String {
-        let steps: Vec<&Step> = self.steps.iter().filter(|s| s.phase == phase).collect();
-        let notes: Vec<String> = steps.iter().map(|s| s.note()).collect();
-        ddl::script(
-            self.lock_timeout_ms,
-            notes
-                .iter()
-                .map(String::as_str)
-                .zip(steps.iter().map(|s| &s.op)),
-        )
+        self.render(phase, None)
     }
 
     /// Whether a target module is a dev build. The install executor refuses such a plan on a database
@@ -287,6 +280,31 @@ impl Plan {
     #[must_use]
     pub fn has_disabled(&self) -> bool {
         !self.disabled.is_empty()
+    }
+
+    /// [`Plan::script`] to run with `psql -v ON_ERROR_STOP=1` (or a failed statement is skipped
+    /// silently): each step that cannot run in a transaction waits for its locks up to `concurrent`
+    /// (`ZN_INSTALL_CONCURRENT_LOCK_MS`) and the plan's `lock_timeout` is set again after it, as the
+    /// install executor runs it (decisions 5 "Concurrent steps wait longer"). No framework path
+    /// calls it yet (`zn plan` prints the steps, not a script): it is the form an operator who
+    /// applies a plan by hand with `psql` must run, kept beside [`Plan::script`] and tested so the
+    /// two never drift and the hashed text never carries an operator setting.
+    #[must_use]
+    pub fn psql_script(&self, phase: Phase, concurrent: zn_sql::control::ConcurrentLock) -> String {
+        self.render(phase, Some(concurrent.millis()))
+    }
+
+    fn render(&self, phase: Phase, concurrent_lock_ms: Option<u32>) -> String {
+        let steps: Vec<&Step> = self.steps.iter().filter(|s| s.phase == phase).collect();
+        let notes: Vec<String> = steps.iter().map(|s| s.note()).collect();
+        ddl::script(
+            self.lock_timeout_ms,
+            concurrent_lock_ms,
+            notes
+                .iter()
+                .map(String::as_str)
+                .zip(steps.iter().map(|s| &s.op)),
+        )
     }
 }
 
