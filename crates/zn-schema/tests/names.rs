@@ -197,3 +197,98 @@ fn unchanged_references_to_a_retired_model_are_refused() {
     let err = upgrade(&before, &after, &retired).expect_err("references a retired model");
     assert_eq!(codes(&err), [code::UNKNOWN_TARGET, code::UNKNOWN_TARGET]);
 }
+
+/// The reserved relation spaces (`ZN-M161`), behind `zn check`'s `ZN-E340`: `zn_`, where module `zn`
+/// with `tenant_change` and module `zn_tenant` with `change` both render the framework's
+/// `zn_tenant_change`, and `pg_`, where module `pg` with `class` renders a table every unqualified
+/// statement misses for the catalog's `pg_class`.
+#[test]
+fn relations_in_the_reserved_spaces_are_refused() {
+    for (module, id, table) in [
+        ("zn", "zn:tenant_change", "zn_tenant_change"),
+        ("zn_tenant", "zn_tenant:change", "zn_tenant_change"),
+        ("pg", "pg:class", "pg_class"),
+    ] {
+        let target = vec![common::manifest(
+            module,
+            &json!([model(id, 1, &json!([text("name", 1)]), &json!({}))]),
+            &json!([]),
+        )];
+        let err = run(&[], &Catalog::default(), &target, &Retired::default()).expect_err("refused");
+        assert_eq!(codes(&err), [code::RESERVED_RELATION], "{module}");
+        assert_eq!(err.findings[0].module, module);
+        assert_eq!(err.findings[0].pointer, "/models/0");
+        assert!(
+            err.findings[0]
+                .message
+                .contains(&format!("model {id} would be named \"{table}\"")),
+            "{}",
+            err.findings[0].message
+        );
+    }
+
+    // A name the catalog hands a new model is checked too, whatever its module.
+    let mut catalog = Catalog::default();
+    catalog.insert_table(model_key("demo", 1), ident("zn_tenant"));
+    let target = demo(&json!([model("demo:item", 1, &json!([]), &json!({}))]));
+    let err = run(&[], &catalog, &target, &Retired::default()).expect_err("refused");
+    assert_eq!(codes(&err), [code::RESERVED_RELATION]);
+
+    // An installed table in the space (recorded unchecked) refuses the new link table and index built
+    // from it: every `take_relation` caller is guarded, not only the model table's.
+    let mut catalog = Catalog::default();
+    catalog.insert_table(model_key("demo", 1), ident("zn_item"));
+    let installed = demo(&json!([model("demo:item", 1, &json!([]), &json!({}))]));
+    let tags = field(
+        "tags",
+        1,
+        &json!({"kind": "ref_many", "target": "demo:item"}),
+        &json!({}),
+    );
+    let indexed = field(
+        "code",
+        2,
+        &json!({"kind": "string", "max": 20}),
+        &json!({"pii": false, "index": true}),
+    );
+    let target = demo(&json!([model(
+        "demo:item",
+        1,
+        &json!([tags, indexed]),
+        &json!({})
+    )]));
+    let err = run(&installed, &catalog, &target, &Retired::default()).expect_err("refused");
+    assert_eq!(
+        codes(&err),
+        [code::RESERVED_RELATION, code::RESERVED_RELATION],
+        "{:?}",
+        err.findings
+    );
+    let messages: Vec<_> = err.findings.iter().map(|f| f.message.as_str()).collect();
+    assert!(
+        messages.iter().any(|m| m.contains("\"zn_item__tags\""))
+            && messages.iter().any(|m| m.contains("\"zn_item__code__ix\"")),
+        "{messages:?}"
+    );
+
+    // Names beside the prefix whose tables never reach it plan as usual.
+    for (module, id, table) in [
+        ("znx", "znx:tenant_change", "znx_tenant_change"),
+        ("z_n", "z_n:tenant_change", "z_n_tenant_change"),
+    ] {
+        let tags = field(
+            "tags",
+            2,
+            &json!({"kind": "ref_many", "target": id}),
+            &json!({}),
+        );
+        let target = vec![common::manifest(
+            module,
+            &json!([model(id, 1, &json!([text("name", 1), tags]), &json!({}))]),
+            &json!([]),
+        )];
+        let plan = fresh(&target);
+        assert!(has(&plan, &format!("CREATE TABLE \"{table}\"")), "{module}");
+        assert!(has(&plan, &format!("\"{table}__tags\"")), "{module}");
+    }
+}

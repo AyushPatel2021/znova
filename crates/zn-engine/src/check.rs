@@ -168,6 +168,9 @@ pub mod code {
     /// A `where` check constraint, which the schema planner refuses at install (`ZN-M060`); reported by
     /// `check()` only, not by the registry load.
     pub const CHECK_NOT_PLANNED: &str = "ZN-E335";
+    // Reserved relation names (decisions 7.1 "Reserved module names").
+    /// A module named `zn`, `pg`, `zn_*` or `pg_*`, whose tables would start with a reserved prefix.
+    pub const RESERVED_MODULE: &str = "ZN-E340";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";

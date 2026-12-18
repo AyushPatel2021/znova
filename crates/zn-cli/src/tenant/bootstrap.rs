@@ -71,7 +71,9 @@ pub async fn create(env: &Env, request: &Request) -> Result<Created, CliError> {
     let shape = shape(&outcome.registry, request)?;
     // The run's own holds: the executor read this tenant's already.
     let holds = Holds::new(outcome.holds, 1);
-    let state = open.serving(outcome.registry, holds).await?;
+    let state = open
+        .serving(outcome.registry, holds, config.suspended_read)
+        .await?;
     tenant_admission(&state, tenant)?;
     let host = request.host.as_str();
     let api = Local::as_principal(state.clone(), host, caller(tenant, &shape.role, 0));
@@ -163,6 +165,7 @@ pub async fn token(env: &Env, request: &TokenRequest) -> Result<Created, CliErro
         Duration::ZERO,
         holds(&open.db, tenant).await?,
     );
+    suspended(&state, config.suspended_read).await?;
     // Sign-in below reaches the database directly, past the router's admission layer.
     tenant_admission(&state, tenant)?;
     let Some(user) = admin_user(&state, tenant, host, &shape, request).await? else {
@@ -243,9 +246,14 @@ impl Open {
         })
     }
 
-    /// The server state over `registry` with the modules' logic compiled and `holds`, as the server
-    /// serves it.
-    async fn serving(&self, registry: Registry, holds: Holds) -> Result<AppState, CliError> {
+    /// The server state over `registry` with the modules' logic compiled, `holds` and the suspended
+    /// tenants read within `read` (one statement), as the server serves it.
+    async fn serving(
+        &self,
+        registry: Registry,
+        holds: Holds,
+        read: Duration,
+    ) -> Result<AppState, CliError> {
         let bundles: HashMap<String, String> = self
             .modules
             .iter()
@@ -262,14 +270,16 @@ impl Open {
         .await
         .map_err(|e| CliError::Bootstrap(format!("the logic engine stopped: {e}")))?
         .map_err(|e| CliError::Bootstrap(format!("the module logic does not start: {e}")))?;
-        Ok(AppState::with_logic(
+        let state = AppState::with_logic(
             self.db.clone(),
             self.control.clone(),
             registry,
             Duration::ZERO,
             runtime,
             holds,
-        ))
+        );
+        suspended(&state, read).await?;
+        Ok(state)
     }
 }
 
@@ -628,6 +638,19 @@ async fn admin_user(
     )
     .await?;
     Ok(found.first().and_then(|r| r["id"].as_i64()))
+}
+
+/// Reads the suspended tenants into `state` within `read`, as a server start does, so the admission
+/// check of a CLI command refuses a suspended tenant like the server (one statement; decisions 7.1
+/// "Suspended tenants listed while serving").
+///
+/// # Errors
+/// `ZN-H512` when the read fails or does not answer within `read`.
+async fn suspended(state: &AppState, read: Duration) -> Result<(), CliError> {
+    zn_server::suspended::start(state, read)
+        .await
+        .map(drop)
+        .map_err(|e| zn_server::StartError::Suspended(e).into())
 }
 
 #[cfg(test)]

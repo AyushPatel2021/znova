@@ -582,15 +582,25 @@ Order of work:
       `tests/control.rs`.
     - Tenant admission refuses held tenants only; suspension is checked in host resolution and the job worker
       separately, so the next channel that relies on admission admits a suspended tenant (rule 9). Branch
-      `fix/server-p1`.
+      `fix/server-p1`, in review (#82): admission refuses a suspended tenant (`ZN-H510`, answered as `404 ZN-H404`)
+      from an in-memory view refreshed every `ZN_SUSPENDED_REFRESH_MS` through a partial index
+      (`server-0004-suspended-index`); the job worker reads it through admission, one statement per poll, and
+      fails closed while the view is stale; each read has its own deadline (`ZN_SUSPENDED_READ_MS`); the CLI
+      reads the view too (decisions 7.1 "Suspended tenants listed while serving").
     - Readiness sends two statements per probe (one on the single control connection shared with host
       lookups), unauthenticated and unlimited, and its body names the tenant count and a command. One cached
-      verdict for all probes, generic bodies. Same branch.
+      verdict for all probes, generic bodies. Same branch, in review (#82): one ping pair per `ZN_READY_CACHE_MS`
+      (single flight, a failed or hung pair shared and cut at the interval), generic bodies, the dead "every tenant held" branch gone; also the trusted-proxy walk
+      past `MAX_HOPS` counted as `too_long` (decisions 8 "Readiness is cheap").
     - `zn check` accepts the module names `zn` and `zn_*` (only `zn new` refuses `zn`), so a module table can
       collide with a framework table (`zn_tenant` plus `change` is `zn_tenant_change`) and block an install
       or a later framework migration. Refuse them in `zn check`; the planner reserves framework relations.
-    P2 queued in order (the review's reports, ranked): the `Debug` gate's holes (tuple structs, `key`,
-    `plain`, `sealed`, `wrapped`, `master`, URLs); job-level workflow permissions in `check_workflows` (done:
+      Done (#83): `ZN-E340` in `zn check` and `zn new`, `ZN-M161` in the
+      planner, for `zn_` and Postgres' `pg_` alike, the rule proven complete (decisions 7.1 "Reserved
+      module names").
+    P2 queued in order (the review's reports, ranked): the `Debug` gate's holes (done: tuple structs by
+    their name, `plain`, `sealed`, `wrapped`, `master`, `ciphertext`, URLs and DSNs; a bare `key` stays out, it flagged
+    30 cache, record and primary keys and nothing secret); job-level workflow permissions in `check_workflows` (done:
     a job grants only `contents: read` and `actions: read`); the scan schedule's age logged in Routines; partitioned tables must lead every key and index with
     `tenant_id` (with AUDIT-1); AUDIT-1 adds the audit records of `zn secret set` and `delete`, `zn tenant
     token --reset-password` and `zn maintain` drops; a `check_repo` gate for status rows that say "in review"

@@ -210,6 +210,8 @@ fn counts_follow_the_source() {
         Source::Forwarded,
         Source::Forwarded,
         Source::Malformed,
+        Source::TooLong,
+        Source::TooLong,
     ] {
         c.count(s);
     }
@@ -217,7 +219,8 @@ fn counts_follow_the_source() {
         c.snapshot(),
         ProxyStats {
             forwarded: 2,
-            malformed: 1
+            malformed: 1,
+            too_long: 2,
         }
     );
 }
@@ -239,7 +242,7 @@ fn the_walk_stops_after_the_most_trusted_hops() {
     hops.push("10.9.9.9".to_owned());
     let past = format!("198.51.100.7, {}", hops.join(", "));
     let (client, source) = p.client(peer, &headers(&[&past]));
-    assert_eq!(source, Source::Malformed);
+    assert_eq!(source, Source::TooLong, "a long chain, not a broken entry");
     assert_eq!(
         client,
         ip(hops.first().expect("a hop")),
@@ -249,7 +252,7 @@ fn the_walk_stops_after_the_most_trusted_hops() {
     let flood = vec!["10.1.1.1"; 100_000].join(",");
     assert_eq!(
         p.client(peer, &headers(&[&flood])),
-        (ip("10.1.1.1"), Source::Malformed)
+        (ip("10.1.1.1"), Source::TooLong)
     );
 }
 

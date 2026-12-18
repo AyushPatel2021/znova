@@ -211,7 +211,16 @@ fn a_server_without_the_owner_url_waits_for_zn_migrate_and_then_serves() -> Resu
         assert!(config.admin_database_url.is_none() && !config.migrate_on_start);
         // Everything but the control role's reads: the start cannot read the version yet.
         let lists = migrate::lists(&config)?;
-        migrate::run(db.owner_url(), &lists[..lists.len() - 1]).await?;
+        let without_reads: Vec<Vec<_>> = lists
+            .iter()
+            .map(|list| {
+                list.iter()
+                    .filter(|m| m.id != "server-0002-control-reads")
+                    .cloned()
+                    .collect()
+            })
+            .collect();
+        migrate::run(db.owner_url(), &without_reads).await?;
         let migrating = config.clone();
         let client = async {
             let waiting = until(port, "/health/ready", 503).await?;
@@ -504,8 +513,16 @@ fn an_upgrade_from_the_previous_release_applies_only_the_control_reads_once() ->
         // The previous release: every framework migration but the control role's reads, a module
         // installed and a tenant holding its install record.
         let lists = migrate::lists(&config)?;
-        let previous = &lists[..lists.len() - 1];
-        migrate::run(db.owner_url(), previous).await?;
+        let previous: Vec<Vec<_>> = lists
+            .iter()
+            .map(|list| {
+                list.iter()
+                    .filter(|m| m.id != "server-0002-control-reads")
+                    .cloned()
+                    .collect()
+            })
+            .collect();
+        migrate::run(db.owner_url(), &previous).await?;
         let acme = Control::connect(&config.control_database_url)
             .await?
             .create_tenant_with_host("Acme", "acme.test")

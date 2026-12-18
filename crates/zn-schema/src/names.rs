@@ -1,8 +1,8 @@
-//! Physical names: validity (`M001`), and who holds each one (`M006`, `M007`). Tables, link tables,
-//! indexes, primary keys and sequences share one Postgres namespace, so every planned name of those
-//! kinds is claimed here; columns are claimed per table.
+//! Physical names: validity (`M001`), and who holds each one (`M006`, `M007`; `M161` for the reserved
+//! `zn_` and `pg_` spaces). Tables, link tables, indexes, primary keys and sequences share one Postgres
+//! namespace, so every planned name of those kinds is claimed here; columns are claimed per table.
 
-use zn_engine::physical::{ObjectKind, SYSTEM_COLUMNS, object_name};
+use zn_engine::physical::{ObjectKind, SYSTEM_COLUMNS, object_name, reserved_relation};
 use zn_sql::ddl::SqlText;
 use zn_sql::{Ident, IdentError};
 
@@ -103,7 +103,7 @@ impl Planner<'_> {
     }
 
     /// Claims a table, index, primary key or sequence name; `false` after an `M007` finding when
-    /// another object holds it.
+    /// another object holds it, or an `M161` finding when it starts with a reserved prefix (`zn_`, `pg_`).
     pub fn take_relation(
         &mut self,
         name: &Ident,
@@ -111,6 +111,24 @@ impl Planner<'_> {
         module: &str,
         pointer: &str,
     ) -> bool {
+        // Defence in depth behind `zn check` (`ZN-E340`): every new module relation is claimed here.
+        if let Some(prefix) = reserved_relation(name.as_str()) {
+            self.findings.push(code::error(
+                code::RESERVED_RELATION,
+                module,
+                pointer,
+                format!(
+                    "{what} would be named {name}, in the reserved relation space {prefix}* (zn_: \
+                     the framework's own tables; pg_: Postgres' catalog, found first by an \
+                     unqualified name)"
+                ),
+                Some(
+                    "rename the module; zn, pg and names starting with zn_ or pg_ are reserved"
+                        .into(),
+                ),
+            ));
+            return false;
+        }
         if let Some(holder) = self.relations.get(name) {
             self.findings.push(code::error(
                 code::NAME_TAKEN,

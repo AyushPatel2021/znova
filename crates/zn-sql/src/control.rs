@@ -386,7 +386,7 @@ pub fn tenant_tables(control_role: Option<&ddl::AppRole>) -> Result<Vec<DdlOp>, 
         }))
     };
     let active = ddl::SqlText::new(ACTIVE).map(|t| DefaultExpr::Value(ddl::Literal::Text(t)));
-    let statuses = [ACTIVE, "suspended"]
+    let statuses = [ACTIVE, activity::SUSPENDED]
         .into_iter()
         .filter_map(ddl::SqlText::new)
         .collect();
@@ -477,8 +477,11 @@ mod tests {
     }
 }
 
-// Appended at the end of the file: the job worker's page of suspended tenants.
+// Appended at the end of the file: the suspended tenants the server's admission view reads.
 mod activity;
+pub use activity::{
+    MAX_SUSPENDED_LIMIT, SUSPENDED, SUSPENDED_INDEX, SUSPENDED_MIGRATION, suspended_index,
+};
 
 // Appended: the installed schema version a server start reads without migrating.
 mod schema_version;

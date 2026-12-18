@@ -38,6 +38,9 @@ pub const UNIQUE_CHANGED: &str = "ZN-M025";
 pub const CHECK_UNSUPPORTED: &str = "ZN-M060";
 /// Warning: an installed model or extension field is absent because its file is disabled; kept as is.
 pub const DISABLED_KEPT: &str = "ZN-M011";
+/// A module relation would start with a reserved prefix: `zn_` (the framework's tables) or `pg_`
+/// (Postgres' catalog); decisions 7.1 "Reserved module names".
+pub const RESERVED_RELATION: &str = "ZN-M161";
 
 pub(crate) fn error(
     code: &'static str,

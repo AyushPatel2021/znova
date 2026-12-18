@@ -258,6 +258,25 @@ pub struct Config {
     /// its client address from `X-Forwarded-For`, the rightmost entry that is not a trusted proxy,
     /// for the sign-in and host lookup allowances (docs/decisions.md 8 "Trusted proxies").
     pub trusted_proxies: TrustedProxies,
+    /// `ZN_SUSPENDED_REFRESH_MS` (2,000, 100 to 600,000, else `ZN-H511`): how often the suspended
+    /// tenants are read again while serving (jittered by a fifth; each read within it, one statement
+    /// while fewer than 10,000 are suspended), so a tenant suspended or made active again is refused
+    /// or admitted on every channel within about this long (docs/decisions.md 7.1 "Suspended tenants
+    /// listed while serving"). Each read has its own deadline, `ZN_SUSPENDED_READ_MS`.
+    pub suspended_refresh: Duration,
+    /// `ZN_READY_CACHE_MS` (1,000, 100 to 60,000, else `ZN-H513`): how long one readiness verdict
+    /// (the request pool's and the control connection's ping) serves every probe, so a probe flood
+    /// sends at most one ping pair per interval, and a pair that has not answered within it is a
+    /// failed verdict (docs/decisions.md 8 "Readiness is cheap").
+    pub ready_cache: Duration,
+    /// `ZN_SUSPENDED_READ_MS` (5,000, 100 to 600,000, else `ZN-H514`): the deadline of one read of
+    /// the suspended tenants, every page of it, at start and in each refresh (the control
+    /// connection's statement timeout is 5 s); a tenant suspended in another process is refused
+    /// within the refresh pause (up to 1.2 times `ZN_SUSPENDED_REFRESH_MS`) plus this. It must be
+    /// below 10.8 times `ZN_SUSPENDED_REFRESH_MS` (also `ZN-H514`), so one read that times out never
+    /// makes the view stale on its own (docs/decisions.md 7.1 "Suspended tenants listed while
+    /// serving").
+    pub suspended_read: Duration,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -370,6 +389,9 @@ impl fmt::Debug for Config {
             .field("partition_statement", &self.partition_statement)
             .field("secrets", &self.secrets)
             .field("trusted_proxies", &self.trusted_proxies)
+            .field("suspended_refresh", &self.suspended_refresh)
+            .field("ready_cache", &self.ready_cache)
+            .field("suspended_read", &self.suspended_read)
             .finish()
     }
 }
@@ -511,6 +533,9 @@ impl Config {
             partition_statement: partition_statement(&get)?,
             secrets: secrets(&get)?,
             trusted_proxies: trusted_proxies(&get)?,
+            suspended_refresh: suspended_refresh(&get)?,
+            ready_cache: ready_cache(&get)?,
+            suspended_read: suspended_read(&get)?,
         })
     }
 
@@ -1666,6 +1691,53 @@ fn partition_statement(
 ) -> Result<zn_sql::partition::StatementLimit, ConfigError> {
     use zn_sql::partition::StatementLimit;
     StatementLimit::from_vars(get).map_err(|e| err(StatementLimit::VAR, e.to_string()))
+}
+
+/// `ZN_SUSPENDED_REFRESH_MS`: 100 to 600,000, 2,000 when unset, else `ZN-H511`.
+fn suspended_refresh(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_SUSPENDED_REFRESH_MS", 2_000, 100, 600_000)
+        .map(Duration::from_millis)
+        .map_err(|e| err(e.var, format!("ZN-H511: {}", e.reason)))
+}
+
+/// `ZN_READY_CACHE_MS`: 100 to 60,000, 1,000 when unset, else `ZN-H513`.
+fn ready_cache(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_READY_CACHE_MS", 1_000, 100, 60_000)
+        .map(Duration::from_millis)
+        .map_err(|e| err(e.var, format!("ZN-H513: {}", e.reason)))
+}
+
+/// `ZN_SUSPENDED_READ_MS`: 100 to 600,000, 5,000 when unset, and below what keeps one failed read
+/// from making the view stale ([`read_fits`]), else `ZN-H514`.
+fn suspended_read(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    const VAR: &str = "ZN_SUSPENDED_READ_MS";
+    let read = number(get, VAR, 5_000, 100, 600_000)
+        .map_err(|e| err(e.var, format!("ZN-H514: {}", e.reason)))?;
+    let refresh = suspended_refresh(get)?;
+    let refresh_ms = u64::try_from(refresh.as_millis()).unwrap_or(u64::MAX);
+    if !read_fits(read, refresh_ms) {
+        return Err(err(
+            VAR,
+            format!(
+                "ZN-H514: {read} ms is not below 10.8 times ZN_SUSPENDED_REFRESH_MS ({refresh_ms} \
+                 ms): the longest pause (1.2 times the refresh) plus one read that times out must \
+                 stay within {} refresh intervals, or a single failed read makes the view stale \
+                 (readiness down, module jobs stopped); lower it or raise the refresh",
+                crate::holds::STALE_INTERVALS
+            ),
+        ));
+    }
+    Ok(Duration::from_millis(read))
+}
+
+/// Whether a read deadline of `read_ms` fits a refresh of `refresh_ms`: a view is stale when its
+/// last read failed and it is older than [`crate::holds::STALE_INTERVALS`] intervals, and one failed
+/// read ages it by the longest pause (1.2 intervals, the jitter's fifth) plus the read, so the read
+/// must be below `(STALE_INTERVALS - 1.2) x refresh` (10.8 times it, 21,600 ms at the default
+/// 2,000), compared in fifths so no rounding moves the bound.
+fn read_fits(read_ms: u64, refresh_ms: u64) -> bool {
+    let fifths = u64::from(crate::holds::STALE_INTERVALS) * 5 - 6;
+    read_ms.saturating_mul(5) < refresh_ms.saturating_mul(fifths)
 }
 
 #[cfg(test)]
@@ -3544,5 +3616,124 @@ mod tests {
                 "{pairs:?}: {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_suspended_refresh_is_read_and_bounded() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.suspended_refresh.as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(2_000));
+        // The shortest refresh needs a read deadline below 1,080 ms (the default 5,000 is not).
+        assert_eq!(
+            ms(&[
+                ("ZN_SUSPENDED_REFRESH_MS", "100"),
+                ("ZN_SUSPENDED_READ_MS", "1000")
+            ]),
+            Ok(100)
+        );
+        assert_eq!(ms(&[("ZN_SUSPENDED_REFRESH_MS", "600000")]), Ok(600_000));
+        for bad in ["99", "600001", "0", "x", "-1"] {
+            let got = ms(&[("ZN_SUSPENDED_REFRESH_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_SUSPENDED_REFRESH_MS: ZN-H511")),
+                "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_ready_cache_is_read_and_bounded() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.ready_cache.as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(1_000));
+        assert_eq!(ms(&[("ZN_READY_CACHE_MS", "100")]), Ok(100));
+        assert_eq!(ms(&[("ZN_READY_CACHE_MS", "60000")]), Ok(60_000));
+        for bad in ["99", "60001", "0", "x", "-1"] {
+            let got = ms(&[("ZN_READY_CACHE_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_READY_CACHE_MS: ZN-H513")),
+                "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_suspended_read_deadline_is_read_and_bounded() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.suspended_read.as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(5_000));
+        assert_eq!(ms(&[("ZN_SUSPENDED_READ_MS", "100")]), Ok(100));
+        // The longest deadline needs a refresh above 55,556 ms (600,000 / 10.8).
+        assert_eq!(
+            ms(&[
+                ("ZN_SUSPENDED_READ_MS", "600000"),
+                ("ZN_SUSPENDED_REFRESH_MS", "600000")
+            ]),
+            Ok(600_000)
+        );
+        for bad in ["99", "600001", "0", "x", "-1"] {
+            let got = ms(&[("ZN_SUSPENDED_READ_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_SUSPENDED_READ_MS: ZN-H514")),
+                "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_suspended_read_deadline_stays_below_what_makes_one_failure_stale() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.suspended_read.as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert!(read_fits(21_599, 2_000) && !read_fits(21_600, 2_000));
+        assert!(read_fits(1_079, 100) && !read_fits(1_080, 100));
+        assert!(
+            !read_fits(u64::MAX, u64::MAX),
+            "saturates instead of overflowing"
+        );
+        // At the shortest refresh: 1,079 ms is the last deadline taken, 1,080 is refused.
+        let at = |read: &str| {
+            ms(&[
+                ("ZN_SUSPENDED_REFRESH_MS", "100"),
+                ("ZN_SUSPENDED_READ_MS", read),
+            ])
+        };
+        assert_eq!(at("1079"), Ok(1_079));
+        // The default 5,000 ms deadline with a refresh of 416 ms or less is refused.
+        let default_read = |refresh: &str| ms(&[("ZN_SUSPENDED_REFRESH_MS", refresh)]);
+        assert_eq!(default_read("463"), Ok(5_000));
+        for (got, what) in [
+            (at("1080"), "the limit"),
+            (at("600000"), "far past it"),
+            (default_read("462"), "the default deadline past the limit"),
+            (default_read("416"), "the refresh the review named"),
+        ] {
+            assert!(
+                got.as_ref().is_err_and(|e| e
+                    .starts_with("ZN-H430: ZN_SUSPENDED_READ_MS: ZN-H514: ")
+                    && e.contains("is not below")),
+                "{what}: {got:?}"
+            );
+        }
+        // A bad refresh is reported as the refresh's own error, not the deadline's.
+        let bad = ms(&[("ZN_SUSPENDED_REFRESH_MS", "x")]);
+        assert!(
+            bad.as_ref().is_err_and(|e| e.contains("ZN-H511")),
+            "{bad:?}"
+        );
     }
 }

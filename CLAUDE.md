@@ -229,8 +229,9 @@ Enforced now:
   `Semaphore as` in a crate's `src/` goes through `zn-fair` or is listed in `SEMAPHORE_ALLOWED` with
   its reason; today only zn-sql's `db/lane.rs` until it moves onto `zn-fair`; rule 18), and secrets in `Debug`
   (rules 11 and 19: a derived `Debug` over a named field matching `SECRET_FIELD`, such as password, token, secret,
-  payload or `*hash`, in a member's `src/` outside tests fails unless `file:Type` is in `DEBUG_SECRET_ALLOWED` with
-  its reason; write `Debug` by hand like zn-auth's `Token`), and private
+  payload, `*hash`, key material (plain, sealed, wrapped, master, ciphertext, seed) or a `url` or DSN, or a derived
+  `Debug` tuple struct whose own name matches (`MasterKey([u8; 32])`; its field's type is not judged), in a member's `src/` outside tests fails unless
+  `file:Type` is in `DEBUG_SECRET_ALLOWED` with its reason; write `Debug` by hand like zn-auth's `Token`), and private
   paths (routine RO6: no tracked text file names a path into the private notes folder, `check_private_paths`;
   a JSON pointer such as `/values/notes/0` is fine), and rule 7 (`check_sql_text`: outside `crates/zn-sql` and
   test code (tests/, benches/ and examples/ of a member, an inline `#[cfg(test)] mod` or a file of one), no Rust
@@ -547,6 +548,23 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN-H506; jittered, one statement; a failed
                                                  read keeps the cache, ZN-H507, the TTL the
                                                  bound; off with a zero TTL);
+                                                 suspended tenants, decisions 7.1 "Suspended
+                                                 tenants listed while serving":
+                                                 ZN_SUSPENDED_REFRESH_MS 2000 (100..600000,
+                                                 ZN-H511; jittered, one statement; a failed
+                                                 read keeps the view, ZN-H512, at start
+                                                 refuses it; failing and older than 12
+                                                 intervals: not ready),
+                                                 ZN_SUSPENDED_READ_MS 5000 (100..600000 and
+                                                 below 10.8 x ZN_SUSPENDED_REFRESH_MS, so one
+                                                 failed read never makes the view stale;
+                                                 ZN-H514; the deadline of each read, at
+                                                 start, by the CLI and in a refresh);
+                                                 readiness, decisions 8 "Readiness is cheap":
+                                                 ZN_READY_CACHE_MS 1000 (100..60000, ZN-H513;
+                                                 one ping pair serves every probe, a failed
+                                                 one too; a pair not answered within it
+                                                 fails);
                                                  listeners, decisions 8 "Listener limits":
                                                  ZN_HEADER_READ_TIMEOUT_MS 10000 (100..600000),
                                                  ZN_IDLE_TIMEOUT_MS 75000 (100..3600000; both

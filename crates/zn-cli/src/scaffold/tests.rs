@@ -55,7 +55,15 @@ fn new_module_refuses_bad_names() {
         ),
         (
             &["new", "module", "zn"],
-            "ZN-C706: the module name zn is reserved",
+            "ZN-C706: the module name \"zn\" is reserved",
+        ),
+        (
+            &["new", "module", "zn_tenant"],
+            "ZN-C706: the module name \"zn_tenant\" is reserved",
+        ),
+        (
+            &["new", "module", "pg"],
+            "ZN-C706: the module name \"pg\" is reserved",
         ),
         (
             &["new", "module", "ok", "--depends", "a,B"],
@@ -173,4 +181,16 @@ fn io_errors_name_their_path() {
         text.starts_with("ZN-C710: /nonexistent/zn-cli/x: "),
         "{text}"
     );
+}
+
+/// Names beside the reserved `zn_` and `pg_` prefixes whose tables never reach them are free (`zn check`
+/// agrees).
+#[test]
+fn new_module_takes_names_near_the_reserved_prefixes() -> Result<(), CliError> {
+    let s = Scratch::new("nearzn");
+    for name in ["znx", "z_n", "zn1", "pgx", "p_g"] {
+        let written = new_module(s.path(), name, &[])?;
+        assert!(!written.is_empty(), "{name}");
+    }
+    Ok(())
 }

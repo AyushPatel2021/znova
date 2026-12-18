@@ -128,6 +128,7 @@ fn start_code(e: &StartError) -> &'static str {
         StartError::AllHeld { .. } => "ZN-H439",
         StartError::Across { .. } => "ZN-H497",
         StartError::Secret(e) => e.code(),
+        StartError::Suspended(_) => "ZN-H512",
     }
 }
 
@@ -326,6 +327,12 @@ mod tests {
                     mode: 0o644,
                 }),
                 "ZN-G844",
+            ),
+            (
+                StartError::Suspended(zn_server::suspended::Failed::Timeout(
+                    std::time::Duration::from_secs(5),
+                )),
+                "ZN-H512",
             ),
         ] {
             let e = CliError::from(start);

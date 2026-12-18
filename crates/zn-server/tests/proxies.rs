@@ -83,7 +83,8 @@ fn clients_behind_a_trusted_proxy_get_their_own_allowance() -> Result {
             s.state.proxy_stats(),
             ProxyStats {
                 forwarded: 5,
-                malformed: 0
+                malformed: 0,
+                too_long: 0,
             }
         );
         Ok(())
@@ -133,7 +134,8 @@ fn an_untrusted_peer_is_its_own_client_whatever_it_forwards() -> Result {
             s.state.proxy_stats(),
             ProxyStats {
                 forwarded: 0,
-                malformed: 3
+                malformed: 3,
+                too_long: 0,
             }
         );
         Ok(())

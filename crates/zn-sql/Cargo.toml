@@ -10,7 +10,9 @@ workspace = true
 
 [dependencies]
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+# `macros`: the partition step reads its three catalog answers with `tokio::join!` (lib code, so a
+# dependent built alone needs it too).
+tokio = { workspace = true, features = ["macros", "time"] }
 tokio-postgres = { workspace = true }
 # A warning per lane when the server cannot check for gone clients, and statement timeouts per lane.
 tracing = { workspace = true }
