@@ -1,7 +1,0 @@
-{
-  "extends": "../packages/sdk/tsconfig.json",
-  "compilerOptions": {
-    "noUnusedLocals": false
-  },
-  "include": ["examples", "../packages/sdk/types", "examples/.gen/*.d.ts"]
-}

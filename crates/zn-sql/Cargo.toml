@@ -1,41 +1,5 @@
 [package]
 name = "zn-sql"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-publish.workspace = true
 
 [lints]
 workspace = true
-
-[dependencies]
-serde_json = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
-tokio-postgres = { workspace = true }
-# A warning per lane when the server cannot check for gone clients, and statement timeouts per lane.
-tracing = { workspace = true }
-# TLS to Postgres (docs/decisions.md "Database TLS"); the same stack and provider as zn-egress.
-rustls = { workspace = true }
-rustls-platform-verifier = { workspace = true }
-tokio-rustls = { workspace = true }
-# Reads answered row by row (`db/read.rs`): the trait `RowStream` implements.
-futures-core = { workspace = true }
-# Answer memory per pool, a fair share per tenant (`db/memory.rs`).
-zn-fair = { path = "../zn-fair" }
-# Statements, round trips and database time per request and per channel (rule 20).
-zn-obs = { path = "../zn-obs" }
-
-[dev-dependencies]
-rcgen = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
-# The TLS proxy of tests/tls.rs reaches the database through it (CLAUDE.md rule 12).
-zn-egress = { path = "../zn-egress" }
-zn-testkit = { path = "../zn-testkit" }
-
-[features]
-# The owner-side `admin` module (databases, scripts, grants). Only zn-testkit enables it, and later the
-# migration runner; nothing on a request path does.
-admin = []
-# Counting statements, syncs and round trips per unit of work (`meter`). Only zn-testkit enables it,
-# for the round-trip budget tests; a release build never carries it.
-meter = []

@@ -1,8 +1,0 @@
-{
-  "name": "znova-ci-pnpm",
-  "private": true,
-  "description": "The pnpm CI installs with npm ci: package-lock.json pins every tarball by sha512, the platform binary included (CI-7). Same version as packageManager in the root package.json.",
-  "dependencies": {
-    "pnpm": "12.20.0"
-  }
-}

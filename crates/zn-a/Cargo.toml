@@ -1,0 +1,13 @@
+[package]
+name = "zn-a"
+
+[lints]
+workspace = true
+
+[dependencies]
+zn-sql = { path = "../zn-sql" }
+
+[dev-dependencies]
+zn-testkit = { path = "../zn-testkit" }
+zn-sql = { path = "../zn-sql", features = ["admin", "meter"] }
+zn-install = { path = "../zn-install", features = ["test-clock"] }

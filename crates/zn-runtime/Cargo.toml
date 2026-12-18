@@ -1,36 +1,9 @@
 [package]
 name = "zn-runtime"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-publish.workspace = true
 
-# The workspace lints, except `unsafe_code`: this is the one crate allowed `unsafe` (CLAUDE.md rule 13), so
-# it denies instead of forbids, and the only allow is in `src/quickjs/raw.rs`; every unsafe block needs a
-# SAFETY comment. tools/check_repo.py fails unless the rest equals the root `[workspace.lints]`.
 [lints.rust]
 unsafe_code = "deny"
-unused_must_use = "deny"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
-unwrap_used = "warn"
-expect_used = "warn"
-dbg_macro = "warn"
-todo = "warn"
-print_stdout = "warn"
 undocumented_unsafe_blocks = "deny"
-
-[dependencies]
-rquickjs = { workspace = true }
-serde_json = { workspace = true }
-zn-fair = { path = "../zn-fair" }
-
-# Instruction and allocation benches (tools/bench.py runs them under valgrind): `<bench> <iterations>`.
-[[bench]]
-name = "pool_call"
-harness = false
-
-[[bench]]
-name = "instantiate"
-harness = false

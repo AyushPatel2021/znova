@@ -1,0 +1,5 @@
+[package]
+name = "zn-t"
+
+[lints]
+workspace = true

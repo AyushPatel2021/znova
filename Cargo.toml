@@ -1,78 +1,11 @@
 [workspace]
-resolver = "3"
-members = [
-  "crates/zn-sql",
-  "crates/zn-engine",
-  "crates/zn-testkit",
-  "crates/zn-server",
-  "crates/zn-cli", "crates/zn-schema", "crates/zn-auth",
-  "crates/zn-runtime",
-  "crates/zn-install",
-  "crates/zn-logic",
-  "crates/zn-jobs",
-  "crates/zn-egress",
-  "crates/zn-fair",
-  "crates/zn-obs",
-  "crates/zn-secret",
-]
+members = ["crates/*", "tools/zn-t/"]
 
-[workspace.package]
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.100"
-publish = false
-
-# Every third-party crate is declared once, here. Adding one needs a reason in the PR.
 [workspace.dependencies]
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.154"
-tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync"] }
-tokio-postgres = { version = "0.7.18", default-features = false, features = ["runtime"] }
-argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"] }
-sha2 = { version = "0.11.1", default-features = false }
-base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
-getrandom = { version = "0.4.3", default-features = false }
-axum = { version = "0.8.9", default-features = false }
-tower = { version = "0.5.3", default-features = false }
-http-body = { version = "1.1.0", default-features = false }
-# Only through zn-runtime. Never enable `allocator` or `rust-alloc`: they silently disable the memory limit
-# (deny.toml bans them).
-rquickjs = { version = "=0.14.0", default-features = false, features = ["std", "array-buffer"] }
-tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
-# Only through zn-egress (CLAUDE.md rule 12): hyper's own client connection, with no pool and no connector, so
-# nothing resolves a name or reads a proxy setting behind zn-egress. hyper 1.13.0 is inside the cooldown.
-hyper = { version = "1.12.0", default-features = false }
-hyper-util = { version = "0.1.21", default-features = false }
-rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
-tokio-rustls = { version = "0.26.6", default-features = false }
-rustls-platform-verifier = { version = "0.7.1", default-features = false }
-# Test certificates for zn-egress's local TLS server (dev only).
-rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
-# The `Stream` trait only, to read a tokio-postgres `RowStream` row by row (zn-sql); already in the tree.
-futures-core = { version = "0.3.34", default-features = false }
-# Only through zn-secret (docs/decisions.md 7.6): AES-256-GCM-SIV and random key bytes. Already built for
-# rustls; `aws-lc-sys` is the one feature this needs.
-aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
+serde = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
-unused_must_use = "deny"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
-unwrap_used = "warn"
-expect_used = "warn"
-dbg_macro = "warn"
-todo = "warn"
-print_stdout = "warn"
-
-[profile.release]
-lto = "thin"
-codegen-units = 1
-
-# Argon2id is ~30x slower unoptimised; password tests and local servers would crawl.
-[profile.dev.package.argon2]
-opt-level = 3
-[profile.dev.package.blake2]
-opt-level = 3
