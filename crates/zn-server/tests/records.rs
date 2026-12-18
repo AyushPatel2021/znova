@@ -703,8 +703,8 @@ fn the_largest_filter_settings_run_on_every_route() -> Result {
     use zn_engine::compile::{MAX_FILTER_NODES_SETTING, MAX_FILTER_VALUES_SETTING};
     zn_sql::block_on(async {
         let mut s = Server::new().await?;
-        // A filter this large is about 700 KB of JSON: an operator raising these settings raises
-        // `ZN_BODY_LIMIT_BYTES` with them (the test router's own limit is 64 KiB).
+        // A filter this large is 480 KB of JSON: inside the server's default `ZN_BODY_LIMIT_BYTES`
+        // (1 MiB), but over the test router's own 64 KiB, so the router is built again with more.
         s.app = zn_server::app(
             s.state.clone(),
             std::time::Duration::from_secs(30),
