@@ -23,7 +23,8 @@ Tenant secrets (API tokens, AI provider keys, mail passwords) are sealed under p
 are wrapped by the deployment's master key (decisions 7.6).
 
 - Make it with `zn secret keygen <path>`, run as the user the server runs as (`sudo -u <service user> zn
-  secret keygen /etc/znova/master.key`). Never write a key file by hand. Point `ZN_KEY_FILE` at it with an
+  secret keygen /etc/znova/master.key`); it never writes over an existing file (`ZN-G857`). Never write a
+  key file by hand. Point `ZN_KEY_FILE` at it with an
   absolute path, and give every instance the same file. `ZN_KEY_VERSION` (1) names its version.
 - The file must belong to the server's user (or root). Its group may read it, as secret mounts need, but
   never write it, and others get no permission at all; anything else refuses the start (`ZN-G841` to
@@ -33,7 +34,8 @@ are wrapped by the deployment's master key (decisions 7.6).
   together with the key file opens every secret in it.
 - Deleting a tenant deletes its data keys, which makes its secrets unreadable in the live database. Copies
   of those secrets in older backups stay readable until the master key is rotated, so rotate it after
-  deleting a tenant whose secrets must be gone from backups too (rotation comes with stored secrets slice 3).
+  deleting a tenant whose secrets must be gone from backups too. Rotation comes with stored secrets slice
+  3; until then, destroy or age out the backups that hold such a tenant.
 - Turn core dumps off for the server (systemd: `LimitCORE=0`) and use encrypted swap. Opened values are
   dropped right after use, but copies in HTTP header buffers and TLS buffers cannot be wiped, so a core
   file or a swapped page could hold one.
