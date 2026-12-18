@@ -406,6 +406,7 @@ fn a_migration_waits_out_busy_tables_in_short_tries() -> Result {
             50,
             once,
             zn_sql::control::LockWait::DEFAULT,
+            zn_sql::control::ConcurrentLock::DEFAULT,
         )
         .await
         .err();
@@ -433,7 +434,8 @@ fn a_migration_waits_out_busy_tables_in_short_tries() -> Result {
                 &lists,
                 50,
                 patient,
-                zn_sql::control::LockWait::DEFAULT
+                zn_sql::control::LockWait::DEFAULT,
+                zn_sql::control::ConcurrentLock::DEFAULT,
             ),
             release
         );

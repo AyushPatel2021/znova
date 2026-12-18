@@ -65,6 +65,7 @@ fn an_entry_that_loses_a_deadlock_is_tried_again() -> Result {
                 60_000,
                 retry,
                 zn_sql::control::LockWait::DEFAULT,
+                zn_sql::control::ConcurrentLock::DEFAULT,
             )
             .await
             .map(|ids| ids.len())
