@@ -3780,7 +3780,12 @@ mod tests {
             ms(&[("ZN_INSTALL_CONCURRENT_LOCK_MS", "86400000")]),
             Ok(86_400_000)
         );
-        for bad in ["0", "999", "86400001", "x", "-5", "1e3", ""] {
+        assert_eq!(
+            ms(&[("ZN_INSTALL_CONCURRENT_LOCK_MS", "")]),
+            Ok(600_000),
+            "empty is unset, as for every setting"
+        );
+        for bad in ["0", "999", "86400001", "x", "-5", "1e3"] {
             let got = ms(&[("ZN_INSTALL_CONCURRENT_LOCK_MS", bad)]);
             assert!(
                 got.as_ref().is_err_and(
