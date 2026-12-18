@@ -45,6 +45,7 @@ pub mod metrics;
 pub mod migrate;
 pub mod observe;
 pub mod principal;
+pub mod proxy;
 pub mod records;
 pub mod schema;
 pub mod startup;
@@ -57,7 +58,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, MatchedPath, Request};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, MatchedPath, Request, State};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::Response;
 use axum::routing::get;
@@ -114,7 +115,7 @@ pub fn app_with(
     .layer(from_fn_with_state(state.clone(), admission::layer))
     .layer(from_fn(observe::tenant))
     .layer(from_fn_with_state(state.clone(), tenant::layer))
-    .layer(from_fn(client_ip));
+    .layer(from_fn_with_state(state.clone(), client_ip));
     Router::new()
         .route("/health/live", get(health::live))
         .route("/health/ready", get(health::ready))
@@ -496,6 +497,7 @@ async fn run(
             })
         })?,
     );
+    state.set_trusted_proxies(config.trusted_proxies.clone());
     state.tenants().set_unknown_hosts(config.unknown_hosts);
     state.tenants().set_bounds(config.host_bounds);
     // The host change log's mark first, so a change committed while the cache warms is read by the
@@ -652,11 +654,13 @@ pub fn with_auth<S: PrincipalSource>(auth: &Auth<S>) -> impl FnOnce(Router) -> R
     move |records| auth.protect(records).nest("/auth", auth.routes())
 }
 
-/// Puts the client address into the request as a [`ClientIp`], from the socket.
-// ponytail: behind a trusted proxy, its forwarding header decides instead (deployment setting).
-async fn client_ip(mut req: Request, next: Next) -> Response {
+/// Puts the client address into the request as a [`ClientIp`]: the socket's, or behind a trusted
+/// proxy the client its `X-Forwarded-For` names ([`proxy`], `ZN_TRUSTED_PROXIES`).
+async fn client_ip(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>().copied() {
-        req.extensions_mut().insert(ClientIp(addr.ip()));
+        let (ip, source) = state.trusted_proxies().client(addr.ip(), req.headers());
+        state.proxy_counts().count(source);
+        req.extensions_mut().insert(ClientIp(ip));
     }
     next.run(req).await
 }

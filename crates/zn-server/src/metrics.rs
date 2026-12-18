@@ -27,8 +27,9 @@
 //! - [`Answers`]: `Db::answers` of each pool, its answer memory (`Fair::new`:
 //!   `crates/zn-sql/src/db/memory.rs` -> pools `answers_requests` and `answers_jobs`, in 64 KiB
 //!   permits).
-//! - [`Tenants`]: the tenant cache, and the held tenants with their refreshes (`AppState::hold_stats`,
-//!   [`crate::holds`]).
+//! - [`Tenants`]: the tenant cache, the held tenants with their refreshes (`AppState::hold_stats`,
+//!   [`crate::holds`]) and the client addresses taken from trusted proxies (`AppState::proxy_stats`,
+//!   [`crate::proxy`]).
 //! - [`Logs`]: the log queue (dropped and waiting lines).
 //! - `zn_obs::process::Process`, `zn_obs::DbCounts` and [`Build`].
 //! - [`Undercounted`]: answers written longer than zn-sql counted them
@@ -75,6 +76,7 @@ use zn_sql::{Db, LaneStat, LaneStats, WaveStats};
 
 use crate::config::ConfigError;
 use crate::holds::HoldStats;
+use crate::proxy::ProxyStats;
 use crate::state::AppState;
 use crate::tenant::{HostStats, TenantCache};
 
@@ -843,6 +845,10 @@ const HOLDS_AGE: Family = Family {
     name: "zn_holds_age_seconds",
     help: "Time since the held tenants were last read (by the start or a refresh).",
 };
+const CLIENT_FORWARDED: Family = Family {
+    name: "zn_client_address_forwarded_total",
+    help: "Requests whose client address came from a trusted proxy's X-Forwarded-For, by result.",
+};
 
 /// The tenant cache, and the held tenants with their refreshes.
 pub struct Tenants(pub AppState);
@@ -895,6 +901,17 @@ impl Source for Tenants {
         );
         out.gauge(HOLDS_FAILING, &[], f64::from(held.failing));
         out.gauge(HOLDS_AGE, &[], held.age.as_secs_f64());
+        let proxied: ProxyStats = self.0.proxy_stats();
+        out.counter(
+            CLIENT_FORWARDED,
+            &[("result", "ok")],
+            proxied.forwarded as f64,
+        );
+        out.counter(
+            CLIENT_FORWARDED,
+            &[("result", "malformed")],
+            proxied.malformed as f64,
+        );
     }
 }
 

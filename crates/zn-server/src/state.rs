@@ -17,6 +17,7 @@ use zn_sql::query::TenantId;
 use crate::admission::Holds;
 use crate::holds::{HoldStats, Watch};
 use crate::inflight::InFlight;
+use crate::proxy::{ProxyCounts, ProxyStats, TrustedProxies};
 use crate::records::{Idempotency, KeyMeter, Reads};
 use crate::tenant::TenantCache;
 use crate::zones::Zones;
@@ -51,6 +52,11 @@ struct Inner {
     in_flight: OnceLock<InFlight>,
     /// The refreshes of `holds` ([`crate::holds`]): counts, failures in a row, the view's age.
     hold_watch: Watch,
+    /// The peers whose forwarding header names the client ([`AppState::set_trusted_proxies`]); none
+    /// until set.
+    trusted_proxies: OnceLock<TrustedProxies>,
+    /// How the requests' client addresses were found ([`crate::proxy`]).
+    proxy_counts: ProxyCounts,
 }
 
 impl AppState {
@@ -103,6 +109,8 @@ impl AppState {
                 key_meter: KeyMeter::default(),
                 in_flight: OnceLock::new(),
                 hold_watch: Watch::new(),
+                trusted_proxies: OnceLock::new(),
+                proxy_counts: ProxyCounts::default(),
             }),
         }
     }
@@ -270,6 +278,34 @@ impl AppState {
     #[must_use]
     pub fn hold_stats(&self) -> HoldStats {
         self.inner.hold_watch.counts(self.holds().len())
+    }
+
+    /// Sets `ZN_TRUSTED_PROXIES` ([`crate::proxy`]); call it before the first request, which would
+    /// otherwise fix the default (no proxy trusted). A second call is ignored with a warning.
+    pub fn set_trusted_proxies(&self, proxies: TrustedProxies) {
+        if self.inner.trusted_proxies.set(proxies).is_err() {
+            tracing::warn!("the trusted proxies were already set; the later ones are ignored");
+        }
+    }
+
+    /// The trusted proxies: none until set.
+    #[must_use]
+    pub fn trusted_proxies(&self) -> &TrustedProxies {
+        self.inner
+            .trusted_proxies
+            .get_or_init(TrustedProxies::default)
+    }
+
+    /// The counters behind [`AppState::proxy_stats`].
+    #[must_use]
+    pub(crate) fn proxy_counts(&self) -> &ProxyCounts {
+        &self.inner.proxy_counts
+    }
+
+    /// How the requests' client addresses were found, for the operator listener (rule 20).
+    #[must_use]
+    pub fn proxy_stats(&self) -> ProxyStats {
+        self.inner.proxy_counts.snapshot()
     }
 }
 
