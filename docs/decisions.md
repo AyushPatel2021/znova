@@ -4178,9 +4178,28 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
 
 ### 7.1 Framework tables, tenants and the caller (batch B contract)
 
-- **Framework-owned tables** use the `zn_` prefix in the same database; the module name `zn` is reserved,
-  so no module table can collide. They are created from code through `zn-sql::ddl` ops (a short,
-  versioned framework migration list), never from a module manifest.
+- **Framework-owned tables** use the `zn_` prefix in the same database; the module names `zn` and `zn_*`
+  are reserved, so no module table can collide. They are created from code through `zn-sql::ddl` ops (a
+  short, versioned framework migration list), never from a module manifest.
+  - **Reserved module names (2026-12-18, code review 2026-12-18b P1):** two relation prefixes are
+    reserved (`zn_engine::physical::RESERVED_PREFIXES`): `zn_`, the framework's tables, and `pg_`,
+    Postgres' catalog. Postgres lets a public table be named `pg_class`, but an unqualified name finds
+    the catalog's first, so every compiled statement would silently miss a module's `pg_class`,
+    `pg_stat_activity` or `pg_locks`. `zn check` refuses a module named `zn` or `pg`, or starting with
+    `zn_` or `pg_` (`ZN-E340`, one code: one rule, the message names the prefix), `zn new` calls the
+    same rule (`physical::reserved_module`, `ZN-C706`), and the schema planner refuses any new module
+    relation starting with a reserved prefix (`ZN-M161`, in `take_relation`, the one claim every table,
+    link table, index, key and sequence goes through; it also catches such a name handed to a new model
+    by the catalog, or built from an installed table). The rule is complete: every physical name of a
+    module starts with `<module>_` (a table is `<module>_<entity>`; link tables and objects start with
+    their table, and a shortened name keeps its first 54 bytes), and each prefix is two letters and `_`
+    (tested), so a one-letter module (`x_`) never reaches one and a longer one exactly when `<module>_`
+    starts with it: only `zn` or `pg`, or a name starting with `zn_` or `pg_`. `znx`, `zn1`, `z_n`,
+    `pgx` and `p_g` stay free. A physical test enumerates every snake_case module name up to four bytes
+    over `z`, `n`, `p`, `g`, `a`, `1` and `_` with short and long entities and checks the table, link
+    table, key and a shortened index against the rule. Reason: a module table named like a framework
+    table (`zn_tenant` plus `change` is `zn_tenant_change`) blocks the install or a later framework
+    migration, and the planner cannot see framework or catalog tables to report the collision.
 - **Control tables** (not tenant-scoped, no RLS, readable only by the server's control role):
   `zn_tenant (id, name, status, created_at)` and `zn_tenant_host (host primary key, tenant_id)`.
   They are created with the typed `zn_sql::ddl::DdlOp::CreateControlTable`: no `tenant_id`, no

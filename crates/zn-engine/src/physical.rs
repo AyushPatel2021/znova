@@ -198,6 +198,33 @@ impl Catalog {
     }
 }
 
+// ── Reserved relation names ──
+
+/// Relation name prefixes no module may reach: `zn_`, the framework's own tables (`zn_tenant`, `zn_job`;
+/// decisions 7.1 "Framework-owned tables"), and `pg_`, Postgres' catalog, which an unqualified name finds
+/// first (a module table `pg_class` would exist, but every compiled statement would read the catalog's).
+/// Each is two lowercase letters and `_`, which [`reserved_module`]'s proof relies on (tested below).
+pub const RESERVED_PREFIXES: [&str; 2] = ["zn_", "pg_"];
+
+/// The reserved prefix `name` starts with, if any.
+#[must_use]
+pub fn reserved_relation(name: &str) -> Option<&'static str> {
+    RESERVED_PREFIXES.into_iter().find(|p| name.starts_with(p))
+}
+
+/// The reserved prefix a table of `module` would start with, if any: for `zn`, `pg` and every name
+/// starting with `zn_` or `pg_`.
+///
+/// Every physical name of a module starts with `<module>_`: its tables ([`table`]), and every link table
+/// and object built from a table ([`link_table`], [`object_name`]), whose shortened form keeps the first
+/// 54 bytes. A prefix is two letters and `_`, so a one-letter module (`x_`, `_` in second place) never
+/// reaches one, and a longer module reaches one exactly when `<module>_` starts with it: only `zn` or
+/// `pg`, or a name starting with `zn_` or `pg_`. Exhaustively tested below for short names.
+#[must_use]
+pub fn reserved_module(module: &str) -> Option<&'static str> {
+    reserved_relation(&format!("{module}_"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,5 +335,91 @@ mod tests {
         catalog.insert_column(own.clone(), ident("stage"));
         assert_eq!(catalog.column(&own, "stage"), Ok(ident("stage")));
         assert_eq!(catalog.column(&ext, "quote"), Ok(ident("quote")));
+    }
+
+    // ── Reserved relation names ──
+
+    /// Every `snake_case` name up to `len` bytes over an alphabet that can spell each reserved prefix
+    /// and miss it.
+    fn snake_names(len: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut frontier = vec![String::new()];
+        for _ in 0..len {
+            let mut next = Vec::new();
+            for stem in &frontier {
+                for c in ['z', 'n', 'p', 'g', 'a', '1', '_'] {
+                    let name = format!("{stem}{c}");
+                    let first_ok = name.starts_with(|c: char| c.is_ascii_lowercase());
+                    if first_ok && !name.contains("__") {
+                        next.push(name);
+                    }
+                }
+            }
+            out.extend(next.iter().filter(|n| !n.ends_with('_')).cloned());
+            frontier = next;
+        }
+        out
+    }
+
+    #[test]
+    fn reserved_prefixes_are_two_letters_and_an_underscore() {
+        for prefix in RESERVED_PREFIXES {
+            let bytes = prefix.as_bytes();
+            assert_eq!(bytes.len(), 3, "{prefix}");
+            assert!(bytes[..2].iter().all(u8::is_ascii_lowercase), "{prefix}");
+            assert_eq!(bytes[2], b'_', "{prefix}");
+        }
+    }
+
+    #[test]
+    fn reserved_prefixes_are_reached_exactly_by_their_names() {
+        for (module, prefix) in [
+            ("zn", "zn_"),
+            ("zn_x", "zn_"),
+            ("zn_tenant", "zn_"),
+            ("pg", "pg_"),
+            ("pg_stat", "pg_"),
+        ] {
+            assert_eq!(reserved_module(module), Some(prefix), "{module}");
+        }
+        for free in [
+            "z", "n", "p", "znx", "z_n", "zzn", "zn1", "pgx", "p_g", "pz", "sales",
+        ] {
+            assert_eq!(reserved_module(free), None, "{free}");
+        }
+        assert_eq!(reserved_relation("zn_tenant_change"), Some("zn_"));
+        assert_eq!(reserved_relation("pg_class"), Some("pg_"));
+        assert_eq!(reserved_relation("znx_item"), None);
+        assert_eq!(reserved_relation("zn"), None);
+    }
+
+    /// The proof of [`reserved_module`]: for every module and entity name of the test alphabet, the
+    /// table, its link tables and its objects (shortened ones included) start with a reserved prefix
+    /// exactly when the rule says the module reaches it, and with that prefix.
+    #[test]
+    fn no_other_module_renders_a_reserved_relation() {
+        let modules = snake_names(4);
+        let entities = snake_names(2);
+        let long = "a".repeat(55);
+        for named in ["zn", "zn_z", "pg", "pg_g"] {
+            assert!(modules.iter().any(|m| m == named), "{named}");
+        }
+        for module in &modules {
+            let reaches = reserved_module(module);
+            for entity in entities.iter().chain([&long]) {
+                let Ok(t) = table(&format!("{module}:{entity}")) else {
+                    continue;
+                };
+                let derived = [
+                    link_table(&t, "tags").expect("link"),
+                    object_name(&t, "id", ObjectKind::PrimaryKey).expect("pk"),
+                    object_name(&t, &long, ObjectKind::PathIndex).expect("hashed"),
+                ];
+                assert_eq!(reserved_relation(t.as_str()), reaches, "{t}");
+                for name in derived {
+                    assert_eq!(reserved_relation(name.as_str()), reaches, "{name}");
+                }
+            }
+        }
     }
 }

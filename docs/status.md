@@ -589,6 +589,9 @@ Order of work:
     - `zn check` accepts the module names `zn` and `zn_*` (only `zn new` refuses `zn`), so a module table can
       collide with a framework table (`zn_tenant` plus `change` is `zn_tenant_change`) and block an install
       or a later framework migration. Refuse them in `zn check`; the planner reserves framework relations.
+      Done (#83): `ZN-E340` in `zn check` and `zn new`, `ZN-M161` in the
+      planner, for `zn_` and Postgres' `pg_` alike, the rule proven complete (decisions 7.1 "Reserved
+      module names").
     P2 queued in order (the review's reports, ranked): the `Debug` gate's holes (done: tuple structs by
     their name, `plain`, `sealed`, `wrapped`, `master`, `ciphertext`, URLs and DSNs; a bare `key` stays out, it flagged
     30 cache, record and primary keys and nothing secret); job-level workflow permissions in `check_workflows` (done:
