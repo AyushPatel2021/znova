@@ -390,9 +390,12 @@ async fn a_share_above_the_pools_is_refused() -> common::Result {
     Ok(())
 }
 
-/// A walk over a fixed set of tenants with ready jobs, like the listing's ready half: at most
-/// `limit` tenants after `after.ready`, wrapping round, and where it stopped.
-struct Walk(Vec<TenantId>);
+/// A walk over a fixed set of tenants with their ready jobs, like the listing's ready half: at most
+/// `limit` tenants after `after.ready`, wrapping round, and where it stopped. Each tenant reports
+/// its own ready count, as the listing does: the worker takes that many slots on a visit (up to the
+/// share), so a count of one for a tenant with two jobs would leave its second slot to the next lap
+/// of the walk and race the test's wait (it flaked in CI, review 2026-12-19).
+struct Walk(Vec<(TenantId, u32)>);
 
 impl Due for Walk {
     fn due(
@@ -402,9 +405,9 @@ impl Due for Walk {
     ) -> impl Future<Output = Result<DuePage, DbError>> + Send {
         let start = after
             .ready
-            .map_or(0, |a| self.0.partition_point(|t| t.0 <= a.0));
+            .map_or(0, |a| self.0.partition_point(|(t, _)| t.0 <= a.0));
         let take = usize::try_from(limit).unwrap_or(usize::MAX);
-        let page: Vec<TenantId> = self
+        let page: Vec<(TenantId, u32)> = self
             .0
             .iter()
             .skip(start)
@@ -413,15 +416,15 @@ impl Due for Walk {
             .copied()
             .collect();
         let resume = zn_jobs::Resume {
-            ready: page.last().copied(),
+            ready: page.last().map(|(t, _)| *t),
             ..zn_jobs::Resume::default()
         };
         let tenants = page
             .into_iter()
-            .map(|tenant| DueTenant {
+            .map(|(tenant, ready)| DueTenant {
                 tenant,
                 admit: Admit::All,
-                ready: 1,
+                ready,
                 schedules: 0,
             })
             .collect();
@@ -446,8 +449,8 @@ async fn a_tenant_at_its_share_never_pins_the_tenants_past_the_page() -> common:
         vec![],
         config(),
     )?;
-    let mut all = vec![T1];
-    all.extend(&others);
+    let mut all = vec![(T1, 2)];
+    all.extend(others.iter().map(|&o| (o, 1)));
     let walk = Walk(all);
     let met = serve_until(&worker, &walk, Duration::from_secs(25), async || {
         handler.counts(|c| others.iter().all(|o| c.ended.contains_key(&o.0)))
