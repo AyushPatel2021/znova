@@ -68,6 +68,7 @@ const ROLE_REACHES_CONTROL: &str = "SELECT EXISTS (SELECT 1 FROM pg_roles AS r, 
      AND c.oid IN (to_regclass('\"zn_tenant\"'), to_regclass('\"zn_tenant_host\"'), \
      to_regclass('\"zn_migration\"'), to_regclass('\"zn_schema_release\"'), \
      to_regclass('\"zn_flag\"'), to_regclass('\"zn_tenant_sync\"'), \
+     to_regclass('\"zn_secret_check\"'), \
      to_regclass('\"zn_tenant__id__seq\"'), \
      to_regclass('\"zn_schema_release__id__seq\"')) \
      AND CASE WHEN c.relkind = 'S' \
@@ -497,3 +498,6 @@ impl Control {
         Self::open_named(url, limits, Some(application)).await
     }
 }
+
+// Appended: the key check value of stored secrets (docs/decisions.md 7.6).
+mod secret_check;

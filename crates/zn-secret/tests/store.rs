@@ -1,0 +1,413 @@
+//! Stored secrets against Postgres 18, as `zn_app` under FORCE row-level security
+//! (docs/decisions.md 7.6): set, list and delete with their statement budgets; a canary value never
+//! in a list, a `Debug` or an error and never in the table as plaintext; a sealed value moved to
+//! another tenant or name, or whose origins or uses were edited in SQL, does not open; the fetch of
+//! 1 name and of 100 sends the same count; two first starts with different keys keep one check
+//! value; the application role cannot reach the check table.
+#![allow(clippy::unwrap_used)]
+
+use std::error::Error;
+
+use zn_secret::cipher::Plain;
+use zn_secret::store::{self, Keys};
+use zn_secret::{Limits, MasterKey, Name, NewSecret, SecretError, Version, Wrapper};
+use zn_sql::admin::Admin;
+use zn_sql::control::{Control, Migrator};
+use zn_sql::ddl::AppRole;
+use zn_sql::query::TenantId;
+use zn_sql::secret;
+use zn_sql::{Db, DbConfig, End, Ident, Item, Opening, Wave};
+use zn_testkit::{Budget, TestDb, measure};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+
+const ACME: TenantId = TenantId(1);
+const BETA: TenantId = TenantId(2);
+
+fn role(var: &str, default: &str) -> Result<AppRole> {
+    let name = std::env::var(var).unwrap_or_else(|_| default.to_owned());
+    Ok(AppRole::new(Ident::new(&name)?)?)
+}
+
+/// A database with `sql-0005-secrets` applied, where the owner's tables are not granted to
+/// `zn_app` by default (a deployment never sets default privileges); the owner serves as the
+/// control role.
+async fn migrated() -> Result<TestDb> {
+    let t = TestDb::new("secret", "SELECT 1").await?;
+    let app = role("ZN_TEST_PG_APP", "zn_app")?;
+    let owner = role("ZN_TEST_PG_OWNER", "znova")?;
+    Admin::connect(t.owner_url())
+        .await?
+        .script(&format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM {0};\
+             ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM {0}",
+            app.ident().as_str()
+        ))
+        .await?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    for entry in secret::framework_migrations(&app, &owner)? {
+        m.apply(&entry).await?;
+    }
+    m.unlock().await?;
+    Ok(t)
+}
+
+async fn pool(t: &TestDb) -> Result<Db> {
+    let mut c = DbConfig::requests(t.app_url());
+    c.readers = 1;
+    c.scanners = 0;
+    c.writers = 2;
+    Ok(Db::connect(&c).await?)
+}
+
+fn v1() -> Version {
+    Version::FIRST
+}
+
+/// A canary value drawn at run time, so no real secret is ever written anywhere.
+fn canary() -> String {
+    let mut bytes = [0_u8; 8];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = u8::try_from((std::process::id() as usize + i * 37) % 26).unwrap_or(0) + b'a';
+    }
+    format!("canary-{}", String::from_utf8_lossy(&bytes))
+}
+
+fn secret(name: &str, origins: &[&str], uses: &[&str], value: &str) -> Result<NewSecret> {
+    let origins: Vec<String> = origins.iter().map(|s| (*s).to_owned()).collect();
+    let uses: Vec<String> = uses.iter().map(|s| (*s).to_owned()).collect();
+    Ok(NewSecret::new(
+        &Limits::DEFAULT,
+        name,
+        &origins,
+        &uses,
+        Plain::new(value.as_bytes().to_vec()),
+    )?)
+}
+
+async fn ready(t: &TestDb) -> Result<(Keys, Control)> {
+    let control = Control::connect(t.owner_url()).await?;
+    let keys = Keys::check(MasterKey::random(v1())?, &control).await?;
+    assert_eq!(keys.state(), "ready");
+    Ok((keys, control))
+}
+
+/// The sealed rows of `names`, read in one transaction.
+async fn fetch(db: &Db, tenant: TenantId, names: &[String]) -> Result<Vec<secret::Fetched>> {
+    let mut wave = Wave::new();
+    let at = wave.push(Item::Fixed(secret::fetch(tenant, names)?));
+    let answers = db
+        .write(tenant, Opening::default(), wave, End::Commit)
+        .await?;
+    Ok(secret::fetched(answers.get(at))?)
+}
+
+#[tokio::test]
+async fn set_list_and_delete_keep_their_budgets_and_never_show_the_value() -> Result {
+    let t = migrated().await?;
+    let db = pool(&t).await?;
+    let (keys, _control) = ready(&t).await?;
+    let master = keys.master()?;
+    let value = canary();
+    let s = secret(
+        "api",
+        &["https://API.example.com", "https://b.example.com/"],
+        &["zn.call", "contacts"],
+        &value,
+    )?;
+    assert!(!format!("{s:?}").contains(&value), "{s:?}");
+    // The first set makes the tenant's data key; later ones find it. Both cost the same.
+    let (done, first) = measure(store::set(&db, master, ACME, &s, "ops on host")).await;
+    done?;
+    let (done, again) = measure(store::set(&db, master, ACME, &s, "ops on host")).await;
+    done?;
+    let budget = Budget {
+        statements: 6,
+        round_trips: 2,
+    };
+    budget.check("secret set, first", first)?;
+    budget.check("secret set, again", again)?;
+    store::set(
+        &db,
+        master,
+        ACME,
+        &secret("b-two", &["smtps://mail.example.com"], &["mail"], "x")?,
+        "ops",
+    )
+    .await?;
+    let (page, sent) = measure(store::list(&db, ACME, "", 10)).await;
+    let page = page?;
+    Budget {
+        statements: 1,
+        round_trips: 1,
+    }
+    .check("secret list", sent)?;
+    assert!(!page.more);
+    let names: Vec<&str> = page.items.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["api", "b-two"]);
+    assert_eq!(
+        page.items[0].origins,
+        ["https://api.example.com:443", "https://b.example.com:443"]
+    );
+    assert_eq!(page.items[0].uses, ["contacts", "zn.call"]);
+    assert_eq!(page.items[0].set_by, "ops on host");
+    assert!(!format!("{page:?}").contains(&value));
+    // Keyset paging by name.
+    let first_page = store::list(&db, ACME, "", 1).await?;
+    assert!(first_page.more);
+    assert_eq!(first_page.items.len(), 1);
+    let next = store::list(&db, ACME, &first_page.items[0].name, 1).await?;
+    assert_eq!(next.items[0].name, "b-two");
+    assert!(!next.more);
+    // The table never holds the plaintext.
+    let rows = fetch(&db, ACME, &["api".to_owned()]).await?;
+    assert_eq!(rows.len(), 1);
+    assert!(
+        !rows[0]
+            .sealed
+            .windows(value.len())
+            .any(|w| w == value.as_bytes())
+    );
+    assert_eq!(
+        store::open(master, ACME, &rows[0])?.expose(),
+        value.as_bytes()
+    );
+    // Delete: one write; a second delete finds nothing.
+    let name = Name::new("api", &Limits::DEFAULT)?;
+    let (done, sent) = measure(store::delete(&db, ACME, &name)).await;
+    done?;
+    Budget {
+        statements: 3,
+        round_trips: 1,
+    }
+    .check("secret delete", sent)?;
+    let gone = store::delete(&db, ACME, &name).await.err();
+    assert_eq!(gone, Some(SecretError::NotFound { name: "api".into() }));
+    assert!(
+        !gone
+            .map(|e| e.to_string())
+            .unwrap_or_default()
+            .contains(&value)
+    );
+    assert_eq!(store::list(&db, ACME, "", 10).await?.items.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tenants_are_apart_and_a_moved_value_never_opens() -> Result {
+    let t = migrated().await?;
+    let db = pool(&t).await?;
+    let (keys, _control) = ready(&t).await?;
+    let master = keys.master()?;
+    let o = ["https://api.example.com"];
+    store::set(
+        &db,
+        master,
+        ACME,
+        &secret("api", &o, &["contacts"], "acme-value")?,
+        "ops",
+    )
+    .await?;
+    store::set(
+        &db,
+        master,
+        BETA,
+        &secret("api", &o, &["contacts"], "beta-value")?,
+        "ops",
+    )
+    .await?;
+    store::set(
+        &db,
+        master,
+        BETA,
+        &secret("other", &o, &["contacts"], "beta-other")?,
+        "ops",
+    )
+    .await?;
+    // Each tenant sees its own only.
+    assert_eq!(store::list(&db, ACME, "", 10).await?.items.len(), 1);
+    assert_eq!(store::list(&db, BETA, "", 10).await?.items.len(), 2);
+    let acme = fetch(&db, ACME, &["api".to_owned(), "other".to_owned()]).await?;
+    assert_eq!(acme.len(), 1, "another tenant's name is not found");
+    assert_eq!(store::open(master, ACME, &acme[0])?.expose(), b"acme-value");
+    let other = Name::new("other", &Limits::DEFAULT)?;
+    assert_eq!(
+        store::delete(&db, ACME, &other).await.err(),
+        Some(SecretError::NotFound {
+            name: "other".into()
+        })
+    );
+    // A database writer copies Acme's sealed value into Beta's row, and Beta's into another name.
+    Admin::connect(t.owner_url())
+        .await?
+        .script(
+            "UPDATE zn_secret SET sealed = (SELECT sealed FROM zn_secret WHERE tenant_id = 1 AND name = 'api') \
+             WHERE tenant_id = 2 AND name = 'api';\
+             UPDATE zn_secret SET sealed = (SELECT sealed FROM zn_secret WHERE tenant_id = 2 AND name = 'api') \
+             WHERE tenant_id = 2 AND name = 'other'",
+        )
+        .await?;
+    let beta = fetch(&db, BETA, &["api".to_owned(), "other".to_owned()]).await?;
+    assert_eq!(beta.len(), 2);
+    for row in &beta {
+        assert_eq!(
+            store::open(master, BETA, row).err(),
+            Some(SecretError::Open {
+                what: "sealed value"
+            }),
+            "{}",
+            row.name
+        );
+    }
+    // A row presented as another tenant's does not open either (the data key binds the tenant).
+    assert!(store::open(master, BETA, &acme[0]).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn origins_or_uses_edited_in_sql_make_the_open_fail() -> Result {
+    let t = migrated().await?;
+    let db = pool(&t).await?;
+    let (keys, _control) = ready(&t).await?;
+    let master = keys.master()?;
+    for name in ["o", "u", "kept"] {
+        store::set(
+            &db,
+            master,
+            ACME,
+            &secret(name, &["https://api.example.com"], &["contacts"], "value")?,
+            "ops",
+        )
+        .await?;
+    }
+    Admin::connect(t.owner_url())
+        .await?
+        .script(
+            "UPDATE zn_secret SET origins = '[\"https://api.example.com:443\", \"https://evil.example:443\"]' \
+             WHERE name = 'o';\
+             UPDATE zn_secret SET uses = '[\"billing\", \"contacts\"]' WHERE name = 'u'",
+        )
+        .await?;
+    let rows = fetch(&db, ACME, &["o".into(), "u".into(), "kept".into()]).await?;
+    let opened: Vec<(String, bool)> = rows
+        .iter()
+        .map(|r| (r.name.clone(), store::open(master, ACME, r).is_ok()))
+        .collect();
+    assert_eq!(
+        opened,
+        [
+            ("kept".to_owned(), true),
+            ("o".to_owned(), false),
+            ("u".to_owned(), false)
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_fetch_of_one_name_and_of_a_hundred_sends_the_same_count() -> Result {
+    let t = migrated().await?;
+    let db = pool(&t).await?;
+    let (keys, _control) = ready(&t).await?;
+    let master = keys.master()?;
+    let names: Vec<String> = (0..100).map(|i| format!("s{i:03}")).collect();
+    for name in &names {
+        store::set(
+            &db,
+            master,
+            ACME,
+            &secret(name, &["https://a.example"], &["zn.call"], name)?,
+            "ops",
+        )
+        .await?;
+    }
+    let (one, sent_one) = measure(fetch(&db, ACME, &names[..1])).await;
+    let (all, sent_all) = measure(fetch(&db, ACME, &names)).await;
+    let budget = Budget {
+        statements: 3,
+        round_trips: 1,
+    };
+    budget.check("secret fetch, 1 name", sent_one)?;
+    budget.check("secret fetch, 100 names", sent_all)?;
+    assert_eq!(one?.len(), 1);
+    let all = all?;
+    assert_eq!(all.len(), 100);
+    for row in &all {
+        assert_eq!(
+            store::open(master, ACME, row)?.expose(),
+            row.name.as_bytes()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_first_starts_with_different_keys_keep_one_check_value() -> Result {
+    let t = migrated().await?;
+    let a = Control::connect(t.owner_url()).await?;
+    let b = Control::connect(t.owner_url()).await?;
+    let bytes_a = [0x11_u8; 32];
+    let bytes_b = [0x22_u8; 32];
+    let (ka, kb) = tokio::join!(
+        Keys::check(MasterKey::from_bytes(bytes_a, v1())?, &a),
+        Keys::check(MasterKey::from_bytes(bytes_b, v1())?, &b),
+    );
+    let mut states = [ka?.state(), kb?.state()];
+    states.sort_unstable();
+    assert_eq!(states, ["ready", "wrong"]);
+    // One value is stored; restarting either key gives the same verdict as before.
+    let winner = if Keys::check(MasterKey::from_bytes(bytes_a, v1())?, &a)
+        .await?
+        .state()
+        == "ready"
+    {
+        bytes_a
+    } else {
+        bytes_b
+    };
+    let loser = if winner == bytes_a { bytes_b } else { bytes_a };
+    let wrong = Keys::check(MasterKey::from_bytes(loser, v1())?, &a).await?;
+    assert_eq!(
+        wrong.master().err(),
+        Some(SecretError::WrongKey { version: 1 })
+    );
+    assert_eq!(format!("{wrong:?}"), "Keys::Wrong(1)");
+    let stored = a
+        .secret_check(1, &MasterKey::from_bytes(winner, v1())?.check_value()?)
+        .await?;
+    MasterKey::from_bytes(winner, v1())?.verify_check(&stored)?;
+    // Another version is another row.
+    let v2 = Version::new(2).ok_or("version")?;
+    assert_eq!(
+        Keys::check(MasterKey::from_bytes(loser, v2)?, &a)
+            .await?
+            .state(),
+        "ready"
+    );
+    assert_eq!(
+        Keys::absent().master().err(),
+        Some(SecretError::KeyFileUnset)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_application_role_cannot_reach_the_check_table() -> Result {
+    let t = migrated().await?;
+    let owner = Control::connect(t.owner_url()).await?;
+    let app = role("ZN_TEST_PG_APP", "zn_app")?;
+    assert!(!owner.role_reaches_control_tables(app.ident()).await?);
+    let as_app = Control::connect(t.app_url()).await?;
+    let refused = as_app
+        .secret_check(1, b"x")
+        .await
+        .err()
+        .map(|e| e.to_string());
+    assert!(
+        refused.as_deref().is_some_and(|e| e.contains("42501")),
+        "{refused:?}"
+    );
+    Ok(())
+}

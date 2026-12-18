@@ -167,7 +167,13 @@ znova/
                                   `tests/request_key.rs`; `principal` (the principal read: a
                                   session or a user with its companies and roles in one
                                   statement, `Db::principal`, text in `render/principal.rs`,
-                                  unit tests in `principal/tests.rs`; decisions 7.1)
+                                  unit tests in `principal/tests.rs`; decisions 7.1); `secret`
+                                  (`zn_tenant_key`, `zn_secret` and the control table
+                                  `zn_secret_check`, migration `sql-0005-secrets`: the data key
+                                  ensure, set, delete, the keyset list without values, the batch
+                                  fetch; `Control::secret_check` in `control/secret_check.rs`;
+                                  decisions 7.6), unit tests in `secret/tests.rs`, live in
+                                  zn-secret's `tests/store.rs`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
                                   `path_index.rs`: the `(tenant_id, column, id)` index of every declared
                                   filter nothing else covers and one `(tenant_id, t1, ..., id)` index
@@ -257,6 +263,14 @@ znova/
                                   token; unit tests in `cache/tests.rs`), the hash pool's per-tenant share on
                                   `zn-fair` (`password.rs`; `tests/fairness.rs`); later passkeys,
                                   OAuth 2.1 server, API keys
+    zn-secret/                  ● stored secrets (decisions 7.6): `keys` (the key file `ZN_KEY_FILE`
+                                  checked on the open file, `keygen`, the `Wrapper` trait, data keys),
+                                  `cipher` (AES-256-GCM-SIV through aws-lc-rs, the format, `wipe`,
+                                  `Plain`), `binding` (labelled length-prefixed associated data),
+                                  `rules` (names, canonical origins and uses), `limits`
+                                  (`ZN_KEY_VERSION`, `ZN_SECRET_*`), `store` (`Keys` and the start's
+                                  key check, set, list, delete, open; SQL in `zn_sql::secret`); the
+                                  only crate using aws-lc-rs for this
     zn-mail/  zn-files/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/  zn-ai/   ○
 
   packages/                     TypeScript

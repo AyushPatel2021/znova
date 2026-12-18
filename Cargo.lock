@@ -2045,6 +2045,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-secret"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "zn-sql",
+ "zn-testkit",
+]
+
+[[package]]
 name = "zn-server"
 version = "0.1.0"
 dependencies = [
