@@ -103,6 +103,15 @@ impl Caller {
             Tz::Utc => zn_auth::UTC,
         }
     }
+
+    /// Compiles the caller's filters under the operator's `limits` ([`Ctx::with_filter_limits`]).
+    #[must_use]
+    pub fn with_filter_limits(self, limits: zn_engine::compile::FilterLimits) -> Self {
+        Self {
+            ctx: self.ctx.with_filter_limits(limits),
+            ..self
+        }
+    }
 }
 
 fn not_signed_in() -> ApiError {
@@ -151,7 +160,10 @@ impl FromRequestParts<AppState> for Caller {
                 })?;
             // Above `ZN_COMPANIES_INLINE` companies, `$ctx companies` reads the caller's links
             // (no cap on a user's companies, docs/decisions.md 7.1).
-            Ok(caller.with_inline_companies(state.reads().companies_inline))
+            // `ZN_FILTER_*`: how large one caller filter may be (CLAUDE.md rule 18).
+            Ok(caller
+                .with_inline_companies(state.reads().companies_inline)
+                .with_filter_limits(state.reads().filter))
         }
     }
 }

@@ -1,0 +1,73 @@
+# Operations guide
+
+What an operator does to run znova safely. Every setting named here, with its default and bounds, is listed
+in CLAUDE.md "Commands"; the reasons sit in the `docs/decisions.md` section given with each item. Each pull
+request that adds something an operator has to do adds it here in the same change.
+
+## 1. Database roles and migrations
+
+- Three login roles, which must differ: the application role (`ZN_APP_ROLE`, `zn_app`), the control role
+  (`ZN_CONTROL_ROLE`, `zn_control`) and the owner, used only by the planner, the install executor and
+  `zn maintain` (CLAUDE.md rule 19). The cross-tenant functions are owned by a fourth role,
+  `ZN_ACROSS_ROLE` (`zn_across`), which must be `NOLOGIN`; the server refuses to start unless it is fit
+  (`ZN-H497`, decisions 7.1).
+- In production keep `ZN_MIGRATE_ON_START` off and leave `ZN_ADMIN_DATABASE_URL` out of the server's
+  environment (a server started with both is refused, `ZN-H503`). Run `zn migrate` with
+  `ZN_ADMIN_DATABASE_URL` as a release step before the new servers roll out. Until it has run, the servers
+  answer not ready (`503 ZN-H495`) instead of serving an old schema (decisions 5 "Migrations run outside
+  server startup").
+
+## 2. The master key file (stored secrets)
+
+Tenant secrets (API tokens, AI provider keys, mail passwords) are sealed under per-tenant data keys, which
+are wrapped by the deployment's master key (decisions 7.6).
+
+- Make it with `zn secret keygen <path>`, run as the user the server runs as (`sudo -u <service user> zn
+  secret keygen /etc/znova/master.key`); it never writes over an existing file (`ZN-G857`). Never write a
+  key file by hand. Point `ZN_KEY_FILE` at it with an
+  absolute path, and give every instance the same file. `ZN_KEY_VERSION` (1) names its version.
+- The file must belong to the server's user (or root). Its group may read it, as secret mounts need, but
+  never write it, and others get no permission at all; anything else refuses the start (`ZN-G841` to
+  `ZN-G845`). Without `ZN_KEY_FILE` the server starts and refuses every secret use (`ZN-G840`). With the
+  wrong key it starts and refuses every use (`ZN-G846`).
+- **Back the key file up apart from the database.** Losing it loses every stored secret. A database backup
+  together with the key file opens every secret in it.
+- Deleting a tenant deletes its data keys, which makes its secrets unreadable in the live database. Copies
+  of those secrets in older backups stay readable until the master key is rotated, so rotate it after
+  deleting a tenant whose secrets must be gone from backups too. Rotation comes with stored secrets slice
+  3; until then, destroy or age out the backups that hold such a tenant.
+- Turn core dumps off for the server (systemd: `LimitCORE=0`) and use encrypted swap. Opened values are
+  dropped right after use, but copies in HTTP header buffers and TLS buffers cannot be wiped, so a core
+  file or a swapped page could hold one.
+- `zn secret set` reads the value from standard input and refuses a terminal (`ZN-G863`): pipe it from a
+  file or a secret manager, so it never lands in the shell's history.
+
+## 3. Behind a load balancer
+
+- List your proxies, and only them, in `ZN_TRUSTED_PROXIES` (decisions 8 "Trusted proxies"). A listed
+  address can claim any client address, so never list whole workload networks. A network wider than an IPv4
+  /8 or an IPv6 /16 refuses the start.
+- Each listed proxy must append the address it saw to `X-Forwarded-For` or replace the header. It must never
+  pass a client's header through untouched, or a client could name its own address and dodge the sign-in
+  limiter.
+- Without a trusted proxy the socket peer is the client. Behind a balancer that is not listed, every
+  sign-in of every tenant would count against the balancer's address.
+
+## 4. The operator listener
+
+- `ZN_METRICS_ADDR` opens a second listener for `GET /metrics` only (unset: none). Off loopback it needs
+  `ZN_METRICS_TOKEN_FILE`, a file holding the bearer token the scraper sends (decisions 8 "Observability as
+  built"). Keep that listener off the public network.
+
+## 5. Shutdown
+
+- Set the orchestrator's stop timeout above `ZN_SHUTDOWN_GRACE_MS` (15 s), so requests in flight finish
+  before the process is killed.
+
+## 6. Raising request limits
+
+- Protection limits are settings, never fixed in code (CLAUDE.md rule 18). When one is raised, check what
+  else bounds the same request. For example, a caller filter at `ZN_FILTER_NODES` 10,000 and
+  `ZN_FILTER_VALUES` 30,000 with seven-digit numbers is 480 KB of JSON, inside the default
+  `ZN_BODY_LIMIT_BYTES` (1 MiB); with long text values in its lists it can pass it, and then the body
+  limit has to grow too (decisions 3).

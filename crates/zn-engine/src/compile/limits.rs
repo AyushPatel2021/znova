@@ -1,7 +1,7 @@
 //! What callers send: JSON filters parsed with pointers, and size caps so one request cannot build an
 //! unbounded statement.
 
-use super::{CompileError, MAX_FILTER_NODES, MAX_FILTER_VALUES, MAX_LIST_VALUES};
+use super::{CompileError, FilterLimits};
 use crate::check::code;
 use crate::filter::{Filter, FilterValue};
 
@@ -24,38 +24,43 @@ pub(crate) fn parse(json: &serde_json::Value) -> Result<Filter, Vec<CompileError
     })
 }
 
-#[derive(Default)]
 struct Count {
     nodes: usize,
     values: usize,
+    list_max: usize,
     errors: Vec<CompileError>,
 }
 
-/// Every cap `filter` breaks: too many nodes (`ZN-F214`), a list or the whole filter holding too many
-/// values (`ZN-F215`).
-pub(crate) fn check(filter: &Filter) -> Vec<CompileError> {
-    let mut count = Count::default();
+/// Every limit of `limits` that `filter` breaks: too many nodes (`ZN-F214`), a list or the whole
+/// filter holding too many values (`ZN-F215`).
+pub(crate) fn check(filter: &Filter, limits: &FilterLimits) -> Vec<CompileError> {
+    let mut count = Count {
+        nodes: 0,
+        values: 0,
+        list_max: limits.list_values,
+        errors: Vec::new(),
+    };
     walk(filter, "", &mut count);
-    if count.nodes > MAX_FILTER_NODES {
+    if count.nodes > limits.nodes {
         count.errors.push(CompileError {
             code: code::FILTER_SIZE,
             pointer: String::new(),
             message: format!(
-                "the filter has {} groups and conditions, more than {MAX_FILTER_NODES}",
-                count.nodes
+                "the filter has {} groups and conditions, more than {}",
+                count.nodes, limits.nodes
             ),
             fix: Some(
                 "simplify the filter, e.g. merge conditions on one field into an in list".into(),
             ),
         });
     }
-    if count.values > MAX_FILTER_VALUES {
+    if count.values > limits.values {
         count.errors.push(CompileError {
             code: code::LIST_SIZE,
             pointer: String::new(),
             message: format!(
-                "the filter's lists hold {} values, more than {MAX_FILTER_VALUES}",
-                count.values
+                "the filter's lists hold {} values, more than {}",
+                count.values, limits.values
             ),
             fix: Some("split the request into smaller ones".into()),
         });
@@ -80,13 +85,14 @@ fn walk(filter: &Filter, at: &str, count: &mut Count) {
         Filter::Cond(c) => {
             if let FilterValue::List(items) = &c.value {
                 count.values += items.len();
-                if items.len() > MAX_LIST_VALUES {
+                if items.len() > count.list_max {
                     count.errors.push(CompileError {
                         code: code::LIST_SIZE,
                         pointer: format!("{at}/2"),
                         message: format!(
-                            "the list holds {} values, more than {MAX_LIST_VALUES}",
-                            items.len()
+                            "the list holds {} values, more than {}",
+                            items.len(),
+                            count.list_max
                         ),
                         fix: Some("split the request into smaller ones".into()),
                     });

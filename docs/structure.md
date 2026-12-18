@@ -310,8 +310,8 @@ znova/
   recipes/                      ○ framework-upgrade codemods, one folder per release
   e2e/                          ○ Playwright journeys
   evals/                        ○ AI authoring and agent evals
-  docs/                         decisions.md, structure.md, guide/ (hand-written), generated/ (ignored:
-                                code-map.md, rebuilt at session start)
+  docs/                         decisions.md, structure.md, guide/ (hand-written: operations.md),
+                                generated/ (ignored: code-map.md, rebuilt at session start)
   deploy/                       ● landing/ (the znova.in coming-soon page); ○ Containerfile, self-host compose, cluster manifests
 ```
 
