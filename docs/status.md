@@ -478,7 +478,23 @@ Order of work:
     - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13): measured on
       1,000,000 rows, a page of 7 at offset 300,000 reads 153 to 1,811 buffers in the nested form, growing with
       the page's depth, and 4 as a row comparison.
-    - The tenant cache is never expired on a suspend or a removed host (bounded by `ZN_TENANT_CACHE_SECONDS`).
+    - The tenant cache is never expired on a suspend or a removed host: fixed (branch `fix/tenant-cache-suspend`;
+      decisions 7.1 "Host changes"). Triggers on `zn_tenant` (a status change) and `zn_tenant_host` (a host
+      added, removed or moved) write the control table `zn_tenant_change` (migration
+      `server-0003-tenant-changes`, R0, a new `DdlOp::Trigger` and trigger functions in zn-sql); a serving
+      process reads it every `ZN_TENANT_REFRESH_MS` (2 s, jittered, `ZN-H506`) in one statement on the control
+      connection, after a `pg_snapshot` mark, so every committed change is read exactly once whatever the
+      commit order, and expires only the hosts it names (nothing changed: one statement, nothing expired). A
+      lookup in flight across an expiry keeps no fresh answer (an epoch). A failed read keeps the cache and
+      the mark (`ZN-H507`); the TTL stays the bound. The triggers only insert; the first page of each read
+      deletes at most 1,000 rows past twice the longest TTL, `SKIP LOCKED`, in the same statement, so no
+      writer waits on retention; a read longer than one deadline goes on from its last page at the next
+      refresh; an index on `zn_tenant_host (tenant_id)` serves the trigger (review of #66). Metrics
+      `zn_tenants_host_change_reads_total`, `zn_tenants_host_change_failing`, `zn_tenants_host_changed_total`,
+      `zn_tenants_host_changes_pruned_total`. Also rev60's NITs on #60: the
+      startup test builds its lists from `migrate::lists`, a hold without a code prints no empty code, and
+      every definer tolerated for a newer release is logged. Tests: `crates/zn-server/tests/tenant_changes.rs`,
+      `crates/zn-sql/tests/host_changes.rs`.
     P2 (measured or checked in code):
     - filter limits as settings (like `ZN_ORDER_TERMS`);
     - three reads without a limit that grow with data (`principal.rs` company list, `records/read.rs` exact

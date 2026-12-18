@@ -502,6 +502,11 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  statement; a failed read keeps the last
                                                  view, ZN-H505; failing and older than 12
                                                  intervals: not ready);
+                                                 host changes, decisions 7.1 "Host changes":
+                                                 ZN_TENANT_REFRESH_MS 2000 (100..600000,
+                                                 ZN-H506; jittered, one statement; a failed
+                                                 read keeps the cache, ZN-H507, the TTL the
+                                                 bound; off with a zero TTL);
                                                  listeners, decisions 8 "Listener limits":
                                                  ZN_HEADER_READ_TIMEOUT_MS 10000 (100..600000),
                                                  ZN_IDLE_TIMEOUT_MS 75000 (100..3600000; both

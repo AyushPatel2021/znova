@@ -169,6 +169,20 @@ impl<K: Hash + Eq + Clone, V> Clock<K, V> {
             self.remove::<K>(&key);
         }
     }
+
+    /// Changes every value in place, marking none used.
+    pub(crate) fn for_each_mut(&mut self, mut f: impl FnMut(&mut V)) {
+        for slot in &mut self.slots {
+            f(&mut slot.value);
+        }
+    }
+
+    /// Drops every entry, keeping the bound.
+    pub(crate) fn clear(&mut self) {
+        self.slots.clear();
+        self.index.clear();
+        self.hand = 0;
+    }
 }
 
 #[cfg(test)]
@@ -258,5 +272,25 @@ mod tests {
         assert_eq!((m.len(), m.index.len()), (2, 2));
         // The index stays true after the evictions: every value is found under its key.
         assert_eq!(m.get_mut("f").copied(), Some(6));
+    }
+
+    #[test]
+    fn values_change_in_place_and_a_clear_keeps_the_bound() {
+        let mut m: Clock<Arc<str>, u32> = Clock::new(2);
+        let never = |_: &u32| false;
+        m.put("a", 1, arc, never);
+        m.put("b", 2, arc, never);
+        m.for_each_mut(|v| *v *= 10);
+        assert_eq!(m.get_mut("a").copied(), Some(10));
+        assert_eq!(m.get_mut("b").copied(), Some(20));
+        m.clear();
+        assert_eq!((m.len(), m.index.len(), m.get_mut("a")), (0, 0, None));
+        assert_eq!(m.put("c", 3, arc, never), Put::Added);
+        assert_eq!(m.put("d", 4, arc, never), Put::Added);
+        assert_eq!(
+            m.put("e", 5, arc, never),
+            Put::Evicted,
+            "the bound stays two"
+        );
     }
 }

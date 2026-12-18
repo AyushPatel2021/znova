@@ -86,6 +86,9 @@ pub mod code {
     /// Logged: a refresh of the held tenants failed and kept the last view (`holds.rs`); several in
     /// a row take readiness down.
     pub const HOLDS_UNREAD: &str = "ZN-H505";
+    /// Logged: a read of the host change log failed and kept the host cache as it was
+    /// (`tenant/changes.rs`); the TTL bounds what it serves.
+    pub const HOST_CHANGES_UNREAD: &str = "ZN-H507";
 }
 
 impl ApiError {

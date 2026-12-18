@@ -116,6 +116,11 @@ pub enum Returns {
     Scalar(SqlType),
     /// Rows of these columns (`RETURNS TABLE`), in order.
     Table(Vec<(Ident, SqlType)>),
+    /// `RETURNS trigger`: run only by the row triggers built on it ([`super::Trigger`]), never
+    /// called: no arguments, `plpgsql`, `VOLATILE`, `SECURITY INVOKER` and no role in the execute
+    /// list (`EXECUTE` stays revoked from `PUBLIC`; Postgres checks no privilege when a trigger
+    /// fires it).
+    Trigger,
 }
 
 /// How the body is written.
@@ -279,7 +284,7 @@ impl Function {
                 return Err(unrenderable("the result table has no column"));
             }
             Returns::Table(columns) => columns,
-            Returns::Scalar(_) => &[],
+            Returns::Scalar(_) | Returns::Trigger => &[],
         };
         if let Some((name, _)) = spec
             .args
@@ -292,7 +297,9 @@ impl Function {
                 name.as_str()
             )));
         }
-        if spec.execute.is_empty() {
+        if spec.returns == Returns::Trigger {
+            check_trigger(&spec).map_err(&unrenderable)?;
+        } else if spec.execute.is_empty() {
             return Err(unrenderable("no role may execute it"));
         }
         if let Security::Definer { owner, reads } = &spec.security {
@@ -356,7 +363,7 @@ fn check_definer(
     }
     let returned: Vec<(&str, SqlType)> = match &spec.returns {
         Returns::Table(columns) => columns.iter().map(|(n, t)| (n.as_str(), *t)).collect(),
-        Returns::Scalar(_) => vec![],
+        Returns::Scalar(_) | Returns::Trigger => vec![],
     };
     if returned.as_slice() != expected {
         let wanted: Vec<String> = expected
@@ -389,6 +396,26 @@ fn check_definer(
             "its owner {:?} is in the execute list",
             owner.ident().as_str()
         )));
+    }
+    Ok(())
+}
+
+/// What a trigger function ([`Returns::Trigger`]) must be: why it cannot, when it is not.
+fn check_trigger(spec: &FunctionSpec) -> Result<(), &'static str> {
+    if !spec.args.is_empty() {
+        return Err("a trigger function takes no arguments");
+    }
+    if spec.language != Language::Plpgsql {
+        return Err("a trigger function is plpgsql");
+    }
+    if spec.volatility != Volatility::Volatile {
+        return Err("a trigger function is VOLATILE");
+    }
+    if spec.security != Security::Invoker {
+        return Err("a trigger function runs as the writer (SECURITY INVOKER)");
+    }
+    if !spec.execute.is_empty() {
+        return Err("a trigger function is run by its triggers only: no role may execute it");
     }
     Ok(())
 }

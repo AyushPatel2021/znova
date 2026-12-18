@@ -483,11 +483,31 @@ fn the_held_listing_is_a_definer_reading_the_tenant_column_only() {
 #[test]
 fn a_definer_a_newer_release_added_is_tolerated_after_every_problem() {
     let mut newer = fit_row();
-    newer[15] = Some(text("public.zn_next(int8)"));
+    newer[15] = Some(Value::Json(serde_json::json!([
+        "public.zn_next(int8)",
+        "public.zn_other()"
+    ])));
     assert_eq!(
         role_row(std::slice::from_ref(&newer)),
-        Ok(AcrossRole::Newer("public.zn_next(int8)".into()))
+        Ok(AcrossRole::Newer(vec![
+            "public.zn_next(int8)".into(),
+            "public.zn_other()".into()
+        ])),
+        "every tolerated definer, not only the first"
     );
+    let mut empty = fit_row();
+    empty[15] = Some(Value::Json(serde_json::json!([])));
+    assert_eq!(role_row(&[empty]), Ok(AcrossRole::Fit));
+    let mut odd = fit_row();
+    odd[15] = Some(Value::Json(serde_json::json!([1])));
+    assert_eq!(
+        role_row(&[odd]).map_err(|e| e.code()),
+        Err("ZN-S322"),
+        "a name that is not text"
+    );
+    let mut odd = fit_row();
+    odd[15] = Some(text("public.zn_next(int8)"));
+    assert_eq!(role_row(&[odd]).map_err(|e| e.code()), Err("ZN-S322"));
     newer[14] = Some(text("public.zn_t_view"));
     assert_eq!(
         role_row(std::slice::from_ref(&newer)),
