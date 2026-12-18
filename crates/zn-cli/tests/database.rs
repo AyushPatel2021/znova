@@ -39,3 +39,35 @@ fn plan_then_migrate_then_nothing_is_pending() -> Result {
         Ok(())
     })?
 }
+
+// ── zn serve logs like the server binary | review 2026-12-19 ──
+
+/// `zn serve` logs through the server's log queue in `ZN_LOG_FORMAT`, like the server binary: with
+/// `json` the notice it logs before any database (no `ZN_KEY_FILE`) is one JSON object, and it is
+/// flushed before the process exits on the start error (the control URL's port refuses at once).
+#[test]
+fn serve_logs_in_the_configured_format_and_flushes_before_exit() -> Result {
+    let url =
+        |user: &str| format!("host=127.0.0.1 port=1 user={user} dbname=none connect_timeout=2");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zn"))
+        .arg("serve")
+        .env_clear()
+        .env("ZN_LOG_FORMAT", "json")
+        .env("ZN_DATABASE_URL", url("zn_app"))
+        .env("ZN_CONTROL_DATABASE_URL", url("zn_control"))
+        .env("ZN_MODULE_PATH", modules())
+        .output()?;
+    let err = String::from_utf8(out.stderr)?;
+    assert_ne!(out.status.code(), Some(0), "{err}");
+    let lines: Vec<Value> = err
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(Value::is_object)
+        .collect();
+    let notice = lines
+        .iter()
+        .find(|v| v["msg"].as_str().is_some_and(|m| m.contains("ZN-G840")))
+        .unwrap_or_else(|| panic!("no JSON line with the key file notice: {err}"));
+    assert_eq!(notice["level"], "INFO", "{err}");
+    Ok(())
+}
