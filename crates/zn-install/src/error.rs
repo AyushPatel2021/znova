@@ -125,6 +125,9 @@ pub enum InstallError {
     /// A retry never gets past it, so the tenant is held ([`crate::hold`]) and the run carries on
     /// (SDK-12). Boxed like `PageLimit`, so every install error stays small.
     ComputeRefused(Box<Refused>),
+    /// `ZN-M150`-`ZN-M155`: the run's partition step failed or was refused (docs/decisions.md 7.7);
+    /// the code is the partition error's. Boxed like `PageLimit`.
+    Partitions(Box<zn_sql::partition::PartitionError>),
 }
 
 /// Why a hold cannot be released now (`ZN-M134`).
@@ -195,6 +198,7 @@ impl InstallError {
             Self::ReleaseNotNow { .. } => "ZN-M134",
             Self::PageBudget { .. } => "ZN-M145",
             Self::ComputeRefused(_) => "ZN-M160",
+            Self::Partitions(e) => e.code(),
         }
     }
 
@@ -321,6 +325,7 @@ impl fmt::Display for InstallError {
                 f,
                 "the data steps must run as a role row-level security filters: {m}"
             ),
+            Self::Partitions(e) => partition_text(e, f),
             Self::Data(_)
             | Self::DataBroken { .. }
             | Self::DataRefused { .. }
@@ -528,6 +533,16 @@ impl fmt::Display for PastLimit {
             )
         }
     }
+}
+
+/// A partition error's text without its code, which [`InstallError`]'s display writes first.
+fn partition_text(
+    e: &zn_sql::partition::PartitionError,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    let text = e.to_string();
+    let code = format!("{}: ", e.code());
+    f.write_str(text.strip_prefix(&code).unwrap_or(&text))
 }
 
 #[cfg(test)]

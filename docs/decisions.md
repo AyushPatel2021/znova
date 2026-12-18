@@ -5978,7 +5978,7 @@ restated and exact; a page of 1 and of 100 records read with the same count.
   - *Partition maintenance* (owner, Q2): `zn maintain`, a one-shot command on the owner connection that the
     operator schedules (a Kubernetes CronJob in SaaS, a systemd timer or a compose service in self-host),
     creates time partitions ahead and detaches and drops expired ones; every install run also creates them
-    3 periods ahead (design, from the brief). When any table's headroom is under one period, readiness reports degraded (design, from the brief) and the
+    3 periods ahead (as built: section 7.7 slice 1). When any table's headroom is under one period, readiness reports degraded (`200`, section 7.7) and the
     partition headroom metric (no tenant label) alerts. A DEFAULT partition is not used: rows would land in
     it and attaching the real partition later scans and locks it. Reason: an install left alone longer than
     its headroom would otherwise reach a period with no partition, and every insert there fails.

@@ -52,6 +52,9 @@ pub mod state;
 pub mod tenant;
 pub mod zones;
 
+// Appended: the partition headroom while serving (docs/decisions.md 7.7).
+pub mod partitions;
+
 use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -619,6 +622,14 @@ async fn listen<S: PrincipalSource>(
     // The host change log read while serving, so a tenant suspended or made active again, or a host
     // removed, in another process reaches every request without waiting for the cache's TTL.
     let hosts = tenant::changes::watch(state.clone(), config.tenant_refresh);
+    // The partition headroom, only when a framework table is partitioned (docs/decisions.md 7.7).
+    let headroom = (!zn_sql::partition::TABLES.is_empty()).then(|| {
+        partitions::watch(
+            state.clone(),
+            zn_sql::partition::TABLES,
+            config.partition_check.get(),
+        )
+    });
     // One shutdown for both: the signal ends serving and the worker; serving failing ends the worker
     // too, since the sender is dropped with the shutdown future.
     let (stop, stopping) = tokio::sync::watch::channel(false);
@@ -633,6 +644,9 @@ async fn listen<S: PrincipalSource>(
     holds.abort();
     if let Some(hosts) = hosts {
         hosts.abort();
+    }
+    if let Some(headroom) = headroom {
+        headroom.abort();
     }
     if let Some(operator) = operator {
         operator.abort();

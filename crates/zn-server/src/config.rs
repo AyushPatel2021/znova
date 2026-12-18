@@ -235,6 +235,13 @@ pub struct Config {
     /// reaches every request within about this long instead of `ZN_TENANT_CACHE_SECONDS`
     /// (docs/decisions.md 7.1 "Host changes"). Not read with a zero TTL (nothing is cached).
     pub tenant_refresh: Duration,
+    /// `ZN_PARTITIONS_AHEAD` (3, 1 to 24, else `ZN-M150`): how many months after the current one
+    /// every install run and `zn maintain` make partitions for (docs/decisions.md 7.7).
+    pub partitions_ahead: zn_sql::partition::Ahead,
+    /// `ZN_PARTITION_CHECK_MS` (60,000, 1,000 to 3,600,000, else `ZN-M159`): how often the server
+    /// reads the partition headroom (jittered by a fifth; one catalog statement; docs/decisions.md
+    /// 7.7 "Headroom").
+    pub partition_check: zn_sql::partition::CheckEvery,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -342,6 +349,8 @@ impl fmt::Debug for Config {
             .field("schema_check_max", &self.schema_check_max)
             .field("holds_refresh", &self.holds_refresh)
             .field("tenant_refresh", &self.tenant_refresh)
+            .field("partitions_ahead", &self.partitions_ahead)
+            .field("partition_check", &self.partition_check)
             .finish()
     }
 }
@@ -486,6 +495,10 @@ impl Config {
             schema_check_max: schema_check_max(&get)?,
             holds_refresh: holds_refresh(&get)?,
             tenant_refresh: tenant_refresh(&get)?,
+            partitions_ahead: zn_sql::partition::Ahead::from_vars(&get)
+                .map_err(|e| err(zn_sql::partition::Ahead::VAR, e.to_string()))?,
+            partition_check: zn_sql::partition::CheckEvery::from_vars(&get)
+                .map_err(|e| err(zn_sql::partition::CheckEvery::VAR, e.to_string()))?,
         })
     }
 
@@ -548,6 +561,7 @@ impl Config {
             page_budget: self.install.budget,
             lock_wait: self.install.lock_wait,
             writers_lock: self.write_lock,
+            partitions_ahead: self.partitions_ahead,
             ..zn_install::Options::default()
         }
     }
@@ -3237,5 +3251,44 @@ mod tests {
             u64::from(zn_sql::control::changes::CHANGES_KEPT_SECONDS),
             2 * MAX_TENANT_CACHE_SECONDS
         );
+    }
+
+    #[test]
+    fn the_partition_settings_are_read_and_bounded() {
+        let read = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| {
+                    (
+                        c.partitions_ahead.get(),
+                        c.partition_check.get().as_millis(),
+                        c.install_options().partitions_ahead.get(),
+                    )
+                })
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(read(&[]), Ok((3, 60_000, 3)));
+        assert_eq!(read(&[("ZN_PARTITIONS_AHEAD", "1")]), Ok((1, 60_000, 1)));
+        assert_eq!(read(&[("ZN_PARTITIONS_AHEAD", "24")]), Ok((24, 60_000, 24)));
+        assert_eq!(read(&[("ZN_PARTITION_CHECK_MS", "1000")]), Ok((3, 1000, 3)));
+        assert_eq!(
+            read(&[("ZN_PARTITION_CHECK_MS", "3600000")]),
+            Ok((3, 3_600_000, 3))
+        );
+        for bad in ["0", "25", "x"] {
+            let got = read(&[("ZN_PARTITIONS_AHEAD", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_PARTITIONS_AHEAD: ZN-M150")),
+                "{bad:?}: {got:?}"
+            );
+        }
+        for bad in ["999", "3600001", "x"] {
+            let got = read(&[("ZN_PARTITION_CHECK_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_PARTITION_CHECK_MS: ZN-M159")),
+                "{bad:?}: {got:?}"
+            );
+        }
     }
 }

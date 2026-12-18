@@ -12,6 +12,7 @@
 //! - [`logic_test`]: `zn test`, the module's logic tests in `QuickJS` against its bundle.
 //! - [`database`]: `zn plan`, `zn migrate`, `zn serve`.
 //! - [`tenant`]: `zn tenant create`, a tenant with its first administrator.
+//! - [`maintain`]: `zn maintain`, time partitions made ahead and dropped past their retention.
 #![forbid(unsafe_code)]
 
 pub mod args;
@@ -25,6 +26,9 @@ pub mod modules;
 pub mod node;
 pub mod scaffold;
 pub mod tenant;
+
+// Appended: `zn maintain` (docs/decisions.md 7.7).
+pub mod maintain;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -140,6 +144,7 @@ async fn dispatch(args: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
         "migrate" => database::migrate(rest, env, io).await,
         "serve" => database::serve(rest, env).await,
         "tenant" => tenant::run(rest, env, io).await,
+        "maintain" => maintain::run(rest, env, io).await,
         other => Err(CliError::Usage(format!(
             "unknown command {other:?}; run zn help for the list"
         ))),
@@ -158,6 +163,7 @@ fn topic(command: &str) -> Result<&'static str, CliError> {
         "migrate" => help::MIGRATE,
         "serve" => help::SERVE,
         "tenant" => help::TENANT,
+        "maintain" => help::MAINTAIN,
         other => {
             return Err(CliError::Usage(format!(
                 "unknown command {other:?}; run zn help for the list"

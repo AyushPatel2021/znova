@@ -27,11 +27,13 @@ Database
                                       release the tenant's install hold (audited), so a fixed
                                       release can reach it
   serve                               run the HTTP server
+  maintain                            partitions made ahead and dropped past their retention
+                                      (schedule it: a CronJob, a systemd timer)
 
 Run `zn <command> --help` for the options of one command.
 Database commands read ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH (and the
-optional settings of zn-server) from the environment; migrate, plan, tenant create and tenant
-release also ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it), which serve refuses
+optional settings of zn-server) from the environment; migrate, plan, tenant create, tenant
+release and maintain also ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it), which serve refuses
 unless ZN_MIGRATE_ON_START=on (ZN-H503).
 ";
 
@@ -270,6 +272,25 @@ Options
   --reason <text>           (release) why the hold is released, kept in the audit record
 ";
 
+pub const MAINTAIN: &str = "\
+zn maintain
+
+A one-shot command the operator schedules (a Kubernetes CronJob, a systemd timer or a compose
+service; daily is plenty). On the owner connection (ZN_ADMIN_DATABASE_URL, ZN-C720 without it) it
+waits for the framework migration lock like zn migrate (ZN_MIGRATION_LOCK_WAIT_MS, 600000; then
+ZN-S395), then for every time-partitioned framework table:
+  1. finishes a detach a lock wait or a crash left pending, and drops that table;
+  2. makes the partitions of the current month and the next ZN_PARTITIONS_AHEAD months (3, 1 to
+     24; every install run makes them too), without blocking writers;
+  3. detaches the partitions wholly past the table's retention setting (such as
+     ZN_AUDIT_KEEP_MONTHS), oldest first and one at a time, and drops them.
+What it did goes to stderr, one line per object (\"partitions: up to date\" when nothing was
+needed); stdout is kept for the audit anchors. Exits 1 on any failure (ZN-C721 naming the step and
+its ZN-M15x code) after reporting the steps done before it; running it again goes on from there.
+While a table has no partition for next month, the server reports readiness degraded and
+zn_partition_headroom_seconds alerts.
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,10 +309,13 @@ mod tests {
             "tenant token",
             "tenant release",
             "serve",
+            "maintain",
         ] {
             assert!(MAIN.contains(&format!("  {command}")), "{command}");
         }
-        for text in [NEW, BUILD, CHECK, TEST, PLAN, MIGRATE, SERVE, TENANT] {
+        for text in [
+            NEW, BUILD, CHECK, TEST, PLAN, MIGRATE, SERVE, TENANT, MAINTAIN,
+        ] {
             assert!(text.starts_with("zn "), "{text}");
             assert!(text.ends_with('\n'));
         }

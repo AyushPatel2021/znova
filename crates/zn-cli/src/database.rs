@@ -558,6 +558,7 @@ mod tests {
             holds: vec![hold],
             skipped: 0,
             registry: Registry::default(),
+            partitions: zn_sql::control::migrator::Report::default(),
         };
         let mut out = Vec::new();
         write_outcome(&mut out, &outcome)?;

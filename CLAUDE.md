@@ -496,6 +496,13 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  (1000..1000000),
                                                  ZN_TENANT_CACHE_WARM_MS 5000 (0..600000,
                                                  0: no warm-up before the listener);
+                                                 partitions, decisions 7.7:
+                                                 ZN_PARTITIONS_AHEAD 3 (1..24, ZN-M150;
+                                                 months made ahead by every install run and
+                                                 zn maintain), ZN_PARTITION_CHECK_MS 60000
+                                                 (1000..3600000, ZN-M159; jittered headroom
+                                                 read, one catalog statement; readiness 200
+                                                 "degraded" without next month's partition);
                                                  holds, decisions 7.1 "Held tenants listed
                                                  across tenants": ZN_HOLDS_REFRESH_MS 5000
                                                  (1000..600000, ZN-H504; jittered, one
@@ -529,7 +536,9 @@ python3 tools/bench.py check|update|measure      instructions and heap blocks pe
                                                  valgrind vs tools/bench-baselines.json (CI perf job;
                                                  valgrind is not needed locally)
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
-                                                 tenant create|token|release, serve (zn help;
+                                                 tenant create|token|release, serve, maintain
+                                                 (time partitions ahead and past retention;
+                                                 owner connection; schedule it) (zn help;
                                                  docs/structure.md section 7)
 ```
 

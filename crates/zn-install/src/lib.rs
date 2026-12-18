@@ -139,6 +139,10 @@ pub struct Options {
     /// in builds with the feature `test-clock`, like `page_clock`.
     #[cfg(feature = "test-clock")]
     pub page_input_bytes: Option<std::num::NonZeroUsize>,
+    /// How many months after the current one get a partition of every partitioned framework
+    /// table at each run ([`zn_sql::partition::Ahead`]: `ZN_PARTITIONS_AHEAD`; docs/decisions.md
+    /// 7.7).
+    pub partitions_ahead: zn_sql::partition::Ahead,
 }
 
 impl Default for Options {
@@ -162,6 +166,7 @@ impl Default for Options {
             page_clock: PageClock::Wall,
             #[cfg(feature = "test-clock")]
             page_input_bytes: None,
+            partitions_ahead: zn_sql::partition::Ahead::DEFAULT,
         }
     }
 }
@@ -198,6 +203,9 @@ pub struct Outcome {
     pub skipped: usize,
     /// The registry of the target, resolved through the installed catalog.
     pub registry: Registry,
+    /// What the run's partition step did: pending detaches finished, partitions and indexes made
+    /// (docs/decisions.md 7.7).
+    pub partitions: zn_sql::control::migrator::Report,
 }
 
 /// Applies module installs and upgrades: DDL on the owner connection, data as the application role.
@@ -205,6 +213,8 @@ pub struct Executor {
     owner_url: String,
     app_role: AppRole,
     db: Db,
+    /// The partitioned framework tables each run makes partitions for.
+    partitioned: &'static [zn_sql::partition::Table],
 }
 
 impl Executor {
@@ -216,6 +226,7 @@ impl Executor {
             owner_url: owner_url.into(),
             app_role,
             db,
+            partitioned: zn_sql::partition::TABLES,
         }
     }
 
@@ -320,6 +331,7 @@ impl Executor {
         };
         let holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
         let schema = apply::schema(m, target, retired, &self.app_role, &gate).await?;
+        let partitions = self.partitions(m, options).await?;
         let registry =
             Registry::load(target, &schema.state.catalog()?).map_err(InstallError::Manifests)?;
         let todo = if schema.older { &[][..] } else { &stale[..] };
@@ -375,6 +387,7 @@ impl Executor {
             holds: moved.holds,
             skipped: synced.len(),
             registry,
+            partitions,
         })
     }
 
@@ -665,6 +678,41 @@ pub enum Tenants {
     /// in step after something outside the executor wrote install state (an older binary that
     /// predates `zn_tenant_sync`, a restore) or to repair records changed by hand.
     All,
+}
+
+// ── Time partitions (docs/decisions.md 7.7) ──
+
+impl Executor {
+    /// The partitioned tables runs make partitions for, instead of
+    /// [`zn_sql::partition::TABLES`]: for tests, whose tables are their own.
+    #[must_use]
+    pub fn with_partitioned(mut self, tables: &'static [zn_sql::partition::Table]) -> Self {
+        self.partitioned = tables;
+        self
+    }
+
+    /// The run's partition step, under the migration lock: a pending detach finished, then the
+    /// current month and [`Options::partitions_ahead`] months of every partitioned table made, with
+    /// their indexes; nothing is dropped for retention (`zn maintain` does that). No statement when
+    /// no table is partitioned; one or two catalog statements when nothing is missing.
+    async fn partitions(
+        &self,
+        m: &Migrator,
+        options: &Options,
+    ) -> Result<zn_sql::control::migrator::Report, InstallError> {
+        let work = zn_sql::control::migrator::Work {
+            tables: self.partitioned,
+            app_role: &self.app_role,
+            ahead: options.partitions_ahead,
+            now: zn_sql::partition::Month::now(),
+            keep: &[],
+        };
+        let mut report = zn_sql::control::migrator::Report::default();
+        m.partitions(&work, &mut report)
+            .await
+            .map_err(|e| InstallError::Partitions(Box::new(e)))?;
+        Ok(report)
+    }
 }
 
 #[cfg(test)]
