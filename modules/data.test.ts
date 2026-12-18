@@ -2,6 +2,7 @@
 // bad file (fixtures in a scratch folder, so a checker that passed everything would fail here).
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -87,7 +88,7 @@ const GOOD: Record<string, Body> = {
 };
 
 /** Findings for module `shop` holding GOOD with `change` applied (`null` removes a file; a path may leave `shop/`). */
-async function findings(change: Record<string, Body | null> = {}, variant: Variant = {}, links: Record<string, string> = {}): Promise<string[]> {
+async function findings(change: Record<string, Body | null> = {}, variant: Variant = {}, links: Record<string, string> = {}, extra: (shop: string) => void = () => {}): Promise<string[]> {
   const root = mkdtempSync(join(tmpdir(), "zn-data-test-"));
   try {
     for (const name of ["shop", "other"]) {
@@ -105,6 +106,7 @@ async function findings(change: Record<string, Body | null> = {}, variant: Varia
     }
     // Symbolic links (path inside shop/ -> target path inside shop/), made after the files.
     for (const [path, target] of Object.entries(links)) symlinkSync(join(root, "shop", target), join(root, "shop", path));
+    extra(join(root, "shop"));
     return await checkData(root);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -209,4 +211,19 @@ test("a symlinked data file is refused like a regular one is accepted", async ()
   assert.deepEqual(await findings(), []);
   const linked = await findings({ "data/color.json": null }, {}, { "data/color.json": "demo/shade.json" });
   assert.ok(linked.some((e) => /data\/color\.json: ZN-M076: a data file must be a regular file/.test(e)), linked.join("\n"));
+});
+
+test("a symlinked data folder and a non-regular entry are refused", async () => {
+  const folder = await findings({ "data/color.json": null, "data/shade.json": null }, {}, { data: "demo" });
+  assert.ok(folder.some((e) => /modules\/shop\/data: ZN-M076: a data folder must be a regular folder/.test(e)), folder.join("\n"));
+  const dangling = await findings({ "data/color.json": null, "data/shade.json": null }, {}, { data: "nowhere" });
+  assert.ok(dangling.some((e) => /modules\/shop\/data: ZN-M076/.test(e)), dangling.join("\n"));
+  const dir = await findings({}, {}, {}, (shop: string): void => {
+    mkdirSync(join(shop, "data", "x.json"), { recursive: true });
+  });
+  assert.ok(dir.some((e) => /data\/x\.json: ZN-M076/.test(e)), dir.join("\n"));
+  const fifo = await findings({}, {}, {}, (shop: string): void => {
+    execFileSync("mkfifo", [join(shop, "data", "y.json")], { encoding: "utf8" });
+  });
+  assert.ok(fifo.some((e) => /data\/y\.json: ZN-M076/.test(e)), fifo.join("\n"));
 });

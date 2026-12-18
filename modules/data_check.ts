@@ -99,7 +99,19 @@ export async function checkData(root: string): Promise<string[]> {
 
 function readFiles(root: string, module: string, kind: string, manifests: Map<string, ManifestJson>, errors: string[]): DataFile[] {
   const dir = join(root, module, kind);
-  if (!existsSync(dir)) return [];
+  // Like zn-install's reader: the folder itself is not followed (a link is refused, a missing one skipped).
+  let folder;
+  try {
+    folder = lstatSync(dir);
+  } catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return [];
+    throw error;
+  }
+  if (folder.isSymbolicLink()) {
+    errors.push(`modules/${module}/${kind}: ZN-M076: a data folder must be a regular folder, not a symbolic link`);
+    return [];
+  }
+  if (!folder.isDirectory()) return [];
   const manifest = manifests.get(module);
   const refused = refusedModels(manifests);
   const found: DataFile[] = [];
