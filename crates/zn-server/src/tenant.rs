@@ -86,12 +86,7 @@ fn normal(host: &str) -> Option<Cow<'_, str>> {
 }
 
 fn unknown_host() -> Response {
-    ApiError::new(
-        StatusCode::NOT_FOUND,
-        code::UNKNOWN_HOST,
-        "no site is served at this address",
-    )
-    .into_response()
+    unknown_host_error().into_response()
 }
 
 /// `429 ZN-H428` with the `Retry-After` delay rounded up to whole seconds, at least one (a zero
@@ -177,6 +172,17 @@ pub async fn warm(state: &AppState, deadline: Duration) {
             tracing::info!("host cache not warmed (ZN_TENANT_CACHE_WARM_MS or the TTL is 0)");
         }
     }
+}
+
+/// `404 ZN-H404`: no site at this address. Also the answer of the admission layer for a suspended
+/// tenant ([`crate::admission::Refused::Suspended`]), so a caller never tells a suspended tenant from
+/// a host nobody serves.
+pub(crate) fn unknown_host_error() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        code::UNKNOWN_HOST,
+        "no site is served at this address",
+    )
 }
 
 #[cfg(test)]

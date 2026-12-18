@@ -107,3 +107,17 @@ partitions are made ahead.
 - An install run fails only when it cannot make the partition of the current or the next month; any other
   partition step that fails is written to stderr by `zn migrate` and left for the next run, so maintenance
   never blocks a deploy.
+
+## 8. Readiness probes and suspended tenants
+
+- `GET /health/ready` needs no sign-in, so its answer is generic: `{"status": "ready"}`, `{"status":
+  "degraded"}` (it stays in rotation; section 7) or `503` with `ZN-H420` and "not ready". Why it is not
+  ready (a database error, a view of held or suspended tenants that could not be read, an unsafe pool) is
+  in the server's log, never in the answer (decisions 8 "Readiness is cheap").
+- Probe as often as the orchestrator likes: every probe within `ZN_READY_CACHE_MS` (1 s) of the last check
+  reads its verdict, so a flood of probes costs at most one ping of each connection per interval.
+- A tenant suspended in the control table is refused on every channel within `ZN_SUSPENDED_REFRESH_MS`
+  (2 s) and served again as soon after it is made active (decisions 7.1 "Suspended tenants listed while
+  serving"). Its callers get the answer of an address nobody serves. `zn_tenants_suspended` counts them;
+  alert on `zn_suspended_refresh_failing` staying above zero, which means the control connection cannot
+  read the tenants (`ZN-H512` in the log).

@@ -237,8 +237,9 @@ pub fn control_reads(control_role: &AppRole) -> Result<Vec<FrameworkMigration>, 
 /// Every framework migration list, in the order they apply: the server's control tables, zn-auth,
 /// zn-install, zn-jobs, the cross-tenant listings, the wave guard, request keys, the held tenants'
 /// listing (it binds zn-install's hold table), the host change log, stored secrets' tables and
-/// key check table, and the control role's reads (last). The one place they are built: the
-/// server's start, its schema check and the `zn` database commands all use it.
+/// key check table, the control role's reads, and the suspended tenants' index (appended after
+/// them). The one place they are built: the server's start, its schema check and the `zn` database
+/// commands all use it.
 ///
 /// # Errors
 /// [`MigrateError::Build`] when a list cannot be built (a framework bug).
@@ -258,6 +259,7 @@ pub fn lists(config: &Config) -> Result<Vec<Vec<FrameworkMigration>>, MigrateErr
         tenant_changes(&config.control_role)?,
         zn_sql::secret::framework_migrations(&config.app_role, &config.control_role)?,
         control_reads(&config.control_role)?,
+        suspended_index()?,
     ])
 }
 
@@ -334,6 +336,20 @@ pub fn tenant_changes(control_role: &AppRole) -> Result<Vec<FrameworkMigration>,
     Ok(vec![FrameworkMigration {
         id: control::changes::CHANGES_MIGRATION,
         ops,
+    }])
+}
+
+/// The partial index the suspended tenants' read uses (`zn_sql::control::suspended_index`,
+/// docs/decisions.md 7.1 "Suspended tenants listed while serving"), so a serving process's refresh
+/// reads the suspended tenants only, never every tenant. Expand only (risk R0): one index built
+/// concurrently, no table rewritten or blocked.
+///
+/// # Errors
+/// Never in practice: the names are fixed.
+pub fn suspended_index() -> Result<Vec<FrameworkMigration>, MigrateError> {
+    Ok(vec![FrameworkMigration {
+        id: control::SUSPENDED_MIGRATION,
+        ops: vec![control::suspended_index()?],
     }])
 }
 

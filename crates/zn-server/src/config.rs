@@ -258,6 +258,16 @@ pub struct Config {
     /// its client address from `X-Forwarded-For`, the rightmost entry that is not a trusted proxy,
     /// for the sign-in and host lookup allowances (docs/decisions.md 8 "Trusted proxies").
     pub trusted_proxies: TrustedProxies,
+    /// `ZN_SUSPENDED_REFRESH_MS` (2,000, 100 to 600,000, else `ZN-H511`): how often the suspended
+    /// tenants are read again while serving (jittered by a fifth; each read within it, one statement
+    /// while fewer than 10,000 are suspended), so a tenant suspended or made active again is refused
+    /// or admitted on every channel within about this long (docs/decisions.md 7.1 "Suspended tenants
+    /// listed while serving").
+    pub suspended_refresh: Duration,
+    /// `ZN_READY_CACHE_MS` (1,000, 100 to 60,000, else `ZN-H513`): how long one readiness verdict
+    /// (the request pool's and the control connection's ping) serves every probe, so a probe flood
+    /// sends at most one ping pair per interval (docs/decisions.md 8 "Readiness").
+    pub ready_cache: Duration,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -370,6 +380,8 @@ impl fmt::Debug for Config {
             .field("partition_statement", &self.partition_statement)
             .field("secrets", &self.secrets)
             .field("trusted_proxies", &self.trusted_proxies)
+            .field("suspended_refresh", &self.suspended_refresh)
+            .field("ready_cache", &self.ready_cache)
             .finish()
     }
 }
@@ -511,6 +523,8 @@ impl Config {
             partition_statement: partition_statement(&get)?,
             secrets: secrets(&get)?,
             trusted_proxies: trusted_proxies(&get)?,
+            suspended_refresh: suspended_refresh(&get)?,
+            ready_cache: ready_cache(&get)?,
         })
     }
 
@@ -1666,6 +1680,20 @@ fn partition_statement(
 ) -> Result<zn_sql::partition::StatementLimit, ConfigError> {
     use zn_sql::partition::StatementLimit;
     StatementLimit::from_vars(get).map_err(|e| err(StatementLimit::VAR, e.to_string()))
+}
+
+/// `ZN_SUSPENDED_REFRESH_MS`: 100 to 600,000, 2,000 when unset, else `ZN-H511`.
+fn suspended_refresh(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_SUSPENDED_REFRESH_MS", 2_000, 100, 600_000)
+        .map(Duration::from_millis)
+        .map_err(|e| err(e.var, format!("ZN-H511: {}", e.reason)))
+}
+
+/// `ZN_READY_CACHE_MS`: 100 to 60,000, 1,000 when unset, else `ZN-H513`.
+fn ready_cache(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    number(get, "ZN_READY_CACHE_MS", 1_000, 100, 60_000)
+        .map(Duration::from_millis)
+        .map_err(|e| err(e.var, format!("ZN-H513: {}", e.reason)))
 }
 
 #[cfg(test)]
@@ -3542,6 +3570,46 @@ mod tests {
                 got.as_ref()
                     .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
                 "{pairs:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_suspended_refresh_is_read_and_bounded() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.suspended_refresh.as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(2_000));
+        assert_eq!(ms(&[("ZN_SUSPENDED_REFRESH_MS", "100")]), Ok(100));
+        assert_eq!(ms(&[("ZN_SUSPENDED_REFRESH_MS", "600000")]), Ok(600_000));
+        for bad in ["99", "600001", "0", "x", "-1"] {
+            let got = ms(&[("ZN_SUSPENDED_REFRESH_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_SUSPENDED_REFRESH_MS: ZN-H511")),
+                "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_ready_cache_is_read_and_bounded() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.ready_cache.as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(1_000));
+        assert_eq!(ms(&[("ZN_READY_CACHE_MS", "100")]), Ok(100));
+        assert_eq!(ms(&[("ZN_READY_CACHE_MS", "60000")]), Ok(60_000));
+        for bad in ["99", "60001", "0", "x", "-1"] {
+            let got = ms(&[("ZN_READY_CACHE_MS", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_READY_CACHE_MS: ZN-H513")),
+                "{bad:?}: {got:?}"
             );
         }
     }

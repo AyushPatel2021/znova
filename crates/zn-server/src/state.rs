@@ -61,6 +61,12 @@ struct Inner {
     trusted_proxies: OnceLock<TrustedProxies>,
     /// How the requests' client addresses were found ([`crate::proxy`]).
     proxy_counts: ProxyCounts,
+    /// The suspended tenants ([`crate::suspended`]); swapped whole, empty until the start's read.
+    suspended: RwLock<Arc<crate::suspended::Suspended>>,
+    /// The reads of `suspended`: counts, failures in a row, the view's age.
+    suspended_watch: Watch,
+    /// The readiness verdict shared by every probe ([`crate::health`]).
+    ready: crate::health::Ready,
 }
 
 impl AppState {
@@ -117,6 +123,9 @@ impl AppState {
                 keys: OnceLock::new(),
                 trusted_proxies: OnceLock::new(),
                 proxy_counts: ProxyCounts::default(),
+                suspended: RwLock::new(Arc::new(crate::suspended::Suspended::none())),
+                suspended_watch: Watch::new(),
+                ready: crate::health::Ready::default(),
             }),
         }
     }
@@ -344,6 +353,60 @@ impl AppState {
     #[must_use]
     pub fn proxy_stats(&self) -> ProxyStats {
         self.inner.proxy_counts.snapshot()
+    }
+
+    // ── Suspended tenants and readiness (docs/decisions.md 7.1, 8) ──
+
+    /// The suspended tenants now; channels ask [`crate::admission::tenant_admission`] instead.
+    #[must_use]
+    pub fn suspended(&self) -> Arc<crate::suspended::Suspended> {
+        Arc::clone(
+            &self
+                .inner
+                .suspended
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Swaps in `suspended` (the start's read or a refresh); requests already admitted finish.
+    pub fn replace_suspended(&self, suspended: crate::suspended::Suspended) {
+        *self
+            .inner
+            .suspended
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(suspended);
+    }
+
+    /// The reads of the suspended tenants ([`crate::suspended::refresh`]).
+    #[must_use]
+    pub fn suspended_watch(&self) -> &Watch {
+        &self.inner.suspended_watch
+    }
+
+    /// The suspended tenants now and their reads, for the operator listener (rule 20).
+    #[must_use]
+    pub fn suspended_stats(&self) -> crate::suspended::SuspendedStats {
+        let c = self.inner.suspended_watch.counts(self.suspended().len());
+        crate::suspended::SuspendedStats {
+            suspended: c.held,
+            refreshes: c.refreshes,
+            failures: c.failures,
+            failing: c.failing,
+            age: c.age,
+        }
+    }
+
+    /// The readiness verdict every probe shares ([`crate::health::ready`]).
+    #[must_use]
+    pub fn ready(&self) -> &crate::health::Ready {
+        &self.inner.ready
+    }
+
+    /// What readiness probes did, for the operator listener (rule 20).
+    #[must_use]
+    pub fn ready_stats(&self) -> crate::health::ReadyStats {
+        self.inner.ready.stats()
     }
 }
 

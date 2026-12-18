@@ -479,8 +479,11 @@ mod tests {
     }
 }
 
-// Appended at the end of the file: the job worker's page of suspended tenants.
+// Appended at the end of the file: the suspended tenants the server's admission view reads.
 mod activity;
+pub use activity::{
+    MAX_SUSPENDED_LIMIT, SUSPENDED, SUSPENDED_INDEX, SUSPENDED_MIGRATION, suspended_index,
+};
 
 // Appended: the installed schema version a server start reads without migrating.
 mod schema_version;

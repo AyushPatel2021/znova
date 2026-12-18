@@ -543,6 +543,16 @@ cargo run -p zn-server                           HTTP server; env: ZN_DATABASE_U
                                                  ZN-H506; jittered, one statement; a failed
                                                  read keeps the cache, ZN-H507, the TTL the
                                                  bound; off with a zero TTL);
+                                                 suspended tenants, decisions 7.1 "Suspended
+                                                 tenants listed while serving":
+                                                 ZN_SUSPENDED_REFRESH_MS 2000 (100..600000,
+                                                 ZN-H511; jittered, one statement; a failed
+                                                 read keeps the view, ZN-H512, at start
+                                                 refuses it; failing and older than 12
+                                                 intervals: not ready);
+                                                 readiness, decisions 8 "Readiness is cheap":
+                                                 ZN_READY_CACHE_MS 1000 (100..60000, ZN-H513;
+                                                 one ping pair serves every probe);
                                                  listeners, decisions 8 "Listener limits":
                                                  ZN_HEADER_READ_TIMEOUT_MS 10000 (100..600000),
                                                  ZN_IDLE_TIMEOUT_MS 75000 (100..3600000; both

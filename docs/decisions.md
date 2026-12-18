@@ -916,7 +916,9 @@ only wake a worker sooner.
   moves on to its next firing) while a job of its kind is still `ready` or `running`, so a run slower
   than its interval never queues up behind itself. A suspended tenant (control status other than
   `active`) gets framework work only: its sweep keeps running, its module schedules neither tick nor
-  lease until it is active again. At shutdown the worker leases nothing more and gives running jobs
+  lease until it is active again. Since 2026-12-18 the worker reads suspension through
+  `tenant_admission` like every channel (section 7.1 "Suspended tenants listed while serving"), so a
+  poll of the due listing is one statement with due tenants or without. At shutdown the worker leases nothing more and gives running jobs
   `ZN_JOBS_GRACE` (10 s) to finish; those still running are cut and each released at once in a fresh
   transaction (`ready` again while attempts remain, else `dead`; the lease token makes it safe), so
   they run again without waiting for their leases (F3, 2026-12-06; a failed release is `ZN-J710`, and
@@ -4412,6 +4414,56 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     second run nothing), `crates/zn-server/tests/startup.rs` (the across role check with the fourth
     function in place; an older binary against a newer release's definer: refused while the schema
     is not newer, tolerated once it is, refused again with another search path).
+- **Suspended tenants listed while serving (srvp1, 2026-12-18; P1 of the whole-system review of
+  2026-12-18; CLAUDE.md rules 9, 17, 18, 19).** `tenant_admission`, the one check every channel calls,
+  refused only held tenants. Suspension was checked elsewhere: an inactive host reads as unknown in
+  host resolution, and the job worker asked the control table itself (`suspended_among`, one more
+  statement per due page). The next channel that relies on admission alone (the CLI, MCP, realtime)
+  would have admitted a suspended tenant. Admission now refuses a suspended tenant too
+  (`Refused::Suspended`, `ZN-H510`), checked before the hold so a tenant both suspended and held still
+  answers like a missing one.
+  - *The view* (`zn_server::suspended`): the ids of every suspended tenant, a `HashSet` in a swappable
+    cell of `AppState` like the holds, read on the control connection by
+    `Control::suspended_tenants(after, limit)`, a keyset page by id of `status = 'suspended'`, at most
+    10,000 a call (`MAX_SUSPENDED_LIMIT`, `ZN-S390` outside), through the partial index
+    `zn_tenant__suspended__ix ON zn_tenant (id) WHERE status = 'suspended'` (control migration
+    `server-0004-suspended-index`, risk R0, built concurrently, appended after the control role's
+    reads). A read costs the suspended tenants, never every tenant (rule 18). The page's condition is
+    the index's filter written as a constant, so the planner uses it; the status check constraint
+    allows `active` and `suspended` only, and a third status would have to join both the constraint
+    and this read.
+  - *The refresh*: read at start before the job worker and the listener (a failure refuses the
+    start, `ZN-H512`: nothing is served on an unknown view), then every `ZN_SUSPENDED_REFRESH_MS`
+    (2,000 ms, 100 to 600,000, `ZN-H511`), jittered by a fifth, each within a deadline of the
+    interval. 2 s matches the host change log, so the `404` of host resolution and admission's refusal
+    reach a process within the same bound. A failure (`ZN-H512`, logged) keeps the last view, never
+    admitting a suspended tenant on an error; the same staleness rule as the holds (the last refresh
+    failed and the view is older than 12 intervals) takes readiness down until a read succeeds.
+  - *Round trips* (rule 17): no statement per request or per job page (two lookups in memory); one
+    statement per refresh while fewer than 10,000 tenants are suspended (a full page asks once more),
+    0.5 a second per process at the default, whatever the number of tenants. The job worker's due
+    listing drops `suspended_among`: one statement per poll with due tenants instead of two
+    (`crates/zn-server/tests/jobs.rs`). Its freshness moves from exact at the poll to one refresh
+    (2 s), the bound HTTP already had through the host change log.
+  - *The answer* (rule 19): an HTTP caller gets exactly what a host nobody serves gets, `404 ZN-H404`
+    with the same body (`tenant::unknown_host_error`, shared), before sign-in and without a statement
+    either way, so suspension is never told apart from absence. The job worker runs framework work
+    only for the tenant; `ZN-H510` and the tenant id reach the log and an operator's channel only.
+  - *Rejected:* reading suspension through the host cache and its change log (it is keyed by host,
+    a tenant without a host records no change, and the job worker serves such tenants); a read per
+    request or per due page (rule 17); a read of every tenant per refresh without the index (O(tenants)
+    every 2 s per process); folding the read into the holds' refresh (another connection, another
+    interval, and a failure of one would hold back the other).
+  - *Measured* (rule 20): `zn_tenants_suspended`, `zn_suspended_refreshes_total{result="ok"|"failed"}`,
+    `zn_suspended_refresh_failing` and `zn_suspended_age_seconds`, read from `AppState::suspended_stats`.
+  - *Tests:* `crates/zn-server/tests/suspended.rs` (the start and each refresh one statement; a tenant
+    suspended while its host is cached answers on a record route exactly what an unknown host answers
+    after one refresh, and is served after the refresh that sees it active; a failing refresh keeps
+    the view, a stale view is not ready until a success; 10,000 suspended in two statements; the
+    background loop; the index migration once), `crates/zn-server/tests/role_runs.rs` and `jobs.rs`
+    (a suspended tenant runs its sweep but no module schedule, one statement per poll),
+    `crates/zn-sql/tests/control.rs` (keyset pages, the active tenant left out, the limits, the
+    application role refused).
 - **Three connections, three roles:** the owner (`ZN_ADMIN_DATABASE_URL`) only runs framework
   migrations and module installs, in `zn migrate` (a serving process holds none unless it migrates at
   start, `ZN_MIGRATE_ON_START=on`, and then drops it before serving; section 5); the control role (`ZN_CONTROL_DATABASE_URL`, `ZN_CONTROL_ROLE`, `zn_control` by
@@ -4432,7 +4484,20 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   Reason: a `SET ROLE` at run time, or an owner's `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY`,
   would escape row-level security as surely as a superuser URL.
 - **Readiness is cheap; the deep check runs in the background.** `/health/ready` is two pings (one reader
-  and the control connection). While a start that does not migrate waits for `zn migrate` it answers
+  and the control connection), shared by every probe (srvp1, 2026-12-18; P1 of the whole-system review of
+  2026-12-18): the verdict of the last pair serves every probe for `ZN_READY_CACHE_MS` (1,000 ms, 100 to
+  60,000, `ZN-H513`), and probes arriving while a pair is out wait for it (single flight, an async lock),
+  so a probe flood sends at most one pair per interval, never queueing tenants' host lookups behind it on
+  the one control client (rules 17 and 18; `crates/zn-server/tests/roundtrips.rs` counts eight concurrent
+  probes as one pair, a probe within the interval as none and the first after it as a pair). The in-memory
+  checks (an unsafe pool, a stale view of the holds or of the suspended tenants) are read by every probe,
+  so they show at once. The answers are generic, since a probe needs no sign-in: `{"status": "ready"}`,
+  `{"status": "degraded"}` (partition headroom, section 7.7), or `503` with
+  `{"code": "ZN-H420", "message": "not ready"}`; why (a database error, a stale view, the headroom and the
+  `zn maintain` that fixes it) goes to the log only. The readiness check no longer judges "every tenant
+  held": both start paths refuse it (`ZN-H439`) and a refresh counts no tenants, so the branch was dead,
+  and its answer told any caller how many tenants a process serves. Measured: `zn_ready_probes_total` and
+  `zn_ready_pings_total` (`AppState::ready_stats`). While a start that does not migrate waits for `zn migrate` it answers
   `503 ZN-H495` (`ZN-H502` while the schema version cannot be read) with no database work at all, the
   background check on its own backoff (section 5 "Migrations run outside server startup"). A background probe checks every 60 s that no idle pooled connection carries a
   session tenant (`ZN-S325`); if one ever does, the process reports not ready (`ZN-H420`) for good and
@@ -6163,8 +6228,8 @@ restated and exact; a page of 1 and of 100 records read with the same count.
     turning garbage into a client identity, and so does a walk past `MAX_HOPS` (64) trusted hops, which
     bounds the work a header from inside a listed network can ask for (at most 64 entries, each against at
     most 1,024 networks; a real chain has a few). The result is the request's `ClientIp`, read by the sign-in limiter, the unknown-token
-    allowance and the host lookup allowance; `zn_client_address_forwarded_total{result="ok|malformed"}`
-    counts it. No statement and no allocation per request (the walk splits the header in place). A bench
+    allowance and the host lookup allowance; `zn_client_address_forwarded_total{result="ok|malformed|too_long"}`
+    counts it (`too_long`: the walk stopped at `MAX_HOPS`, told apart from a broken entry, 2026-12-18). No statement and no allocation per request (the walk splits the header in place). A bench
     of the walk at the head limit is a follow-up: its baseline must be measured under valgrind before the
     bench lands, never seeded by CI (rule 20). PROXY protocol v2 and
     the standard `Forwarded` header are follow-ups for when a deployment needs them (the listener would

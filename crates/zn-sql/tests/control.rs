@@ -443,3 +443,45 @@ async fn trying_the_lock_takes_it_only_when_no_runner_holds_it_and_never_waits()
     first.unlock().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn suspended_tenants_are_listed_by_keyset_pages_through_their_index() -> Result {
+    let (t, m) = migrated().await?;
+    m.apply(&FrameworkMigration {
+        id: control::SUSPENDED_MIGRATION,
+        ops: vec![control::suspended_index()?],
+    })
+    .await?;
+    m.unlock().await?;
+    let c = Control::connect(t.owner_url()).await?;
+    assert_eq!(c.suspended_tenants(None, 10).await?, []);
+    let mut ids = Vec::new();
+    for name in ["A", "B", "C", "D"] {
+        ids.push(c.create_tenant(name).await?);
+    }
+    Admin::connect(t.owner_url())
+        .await?
+        .script(&format!(
+            "UPDATE zn_tenant SET status = 'suspended' WHERE id IN ({}, {}, {})",
+            ids[0].0, ids[2].0, ids[3].0
+        ))
+        .await?;
+    let all = c
+        .suspended_tenants(None, control::MAX_SUSPENDED_LIMIT)
+        .await?;
+    assert_eq!(all, [ids[0], ids[2], ids[3]], "the active one is left out");
+    let first = c.suspended_tenants(None, 2).await?;
+    assert_eq!(first, [ids[0], ids[2]]);
+    let second = c.suspended_tenants(first.last().copied(), 2).await?;
+    assert_eq!(second, [ids[3]]);
+    assert_eq!(c.suspended_tenants(Some(ids[3]), 2).await?, []);
+    for limit in [0, control::MAX_SUSPENDED_LIMIT + 1] {
+        let refused = c.suspended_tenants(None, limit).await.err();
+        assert_eq!(refused.as_ref().map(zn_sql::DbError::code), Some("ZN-S390"));
+    }
+    // The application role reads no control table.
+    let app = Control::connect(t.app_url()).await?;
+    let denied = app.suspended_tenants(None, 2).await.err();
+    assert_eq!(denied.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
+    Ok(())
+}

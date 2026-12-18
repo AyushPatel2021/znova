@@ -29,8 +29,10 @@
 //!   permits).
 //! - [`Tenants`]: the tenant cache, the held tenants with their refreshes (`AppState::hold_stats`,
 //!   [`crate::holds`]), the partition headroom per table (`AppState::partition_stats`,
-//!   [`crate::partitions`]) and the client addresses taken from trusted proxies
-//!   (`AppState::proxy_stats`, [`crate::proxy`]).
+//!   [`crate::partitions`]), the client addresses taken from trusted proxies
+//!   (`AppState::proxy_stats`, [`crate::proxy`]), the suspended tenants with their reads
+//!   (`AppState::suspended_stats`, [`crate::suspended`]) and the readiness probes with the ping pairs
+//!   they sent (`AppState::ready_stats`, the shared verdict [`crate::health::Ready`]).
 //! - [`Logs`]: the log queue (dropped and waiting lines).
 //! - `zn_obs::process::Process`, `zn_obs::DbCounts` and [`Build`].
 //! - [`Undercounted`]: answers written longer than zn-sql counted them
@@ -80,10 +82,12 @@ use zn_sql::db::AnswerStats;
 use zn_sql::{Db, LaneStat, LaneStats, WaveStats};
 
 use crate::config::ConfigError;
+use crate::health::ReadyStats;
 use crate::holds::HoldStats;
 use crate::partitions::PartitionStats;
 use crate::proxy::ProxyStats;
 use crate::state::AppState;
+use crate::suspended::SuspendedStats;
 use crate::tenant::{HostStats, TenantCache};
 
 /// The code of every refused scrape.
@@ -854,7 +858,7 @@ const HOLDS_AGE: Family = Family {
 };
 const CLIENT_FORWARDED: Family = Family {
     name: "zn_client_address_forwarded_total",
-    help: "Requests whose client address came from a trusted proxy's X-Forwarded-For, by result.",
+    help: "Requests whose client address came from a trusted proxy's X-Forwarded-For, by result (ok; malformed: an entry that is not an address; too_long: the walk stopped after 64 trusted hops).",
 };
 
 /// The tenant cache, and the held tenants with their refreshes.
@@ -933,8 +937,55 @@ impl Source for Tenants {
             &[("result", "malformed")],
             proxied.malformed as f64,
         );
+        out.counter(
+            CLIENT_FORWARDED,
+            &[("result", "too_long")],
+            proxied.too_long as f64,
+        );
+        let suspended: SuspendedStats = self.0.suspended_stats();
+        out.gauge(TENANTS_SUSPENDED, &[], suspended.suspended as f64);
+        out.counter(
+            SUSPENDED_REFRESHES,
+            &[("result", "ok")],
+            suspended.refreshes as f64,
+        );
+        out.counter(
+            SUSPENDED_REFRESHES,
+            &[("result", "failed")],
+            suspended.failures as f64,
+        );
+        out.gauge(SUSPENDED_FAILING, &[], f64::from(suspended.failing));
+        out.gauge(SUSPENDED_AGE, &[], suspended.age.as_secs_f64());
+        let ready: ReadyStats = self.0.ready_stats();
+        out.counter(READY_PROBES, &[], ready.probes as f64);
+        out.counter(READY_PINGS, &[], ready.pings as f64);
     }
 }
+
+const TENANTS_SUSPENDED: Family = Family {
+    name: "zn_tenants_suspended",
+    help: "Tenants suspended, refused on every channel (refreshed every ZN_SUSPENDED_REFRESH_MS).",
+};
+const SUSPENDED_REFRESHES: Family = Family {
+    name: "zn_suspended_refreshes_total",
+    help: "Reads of the suspended tenants (the start's and the refreshes'), by result (failed: the last view kept, ZN-H512).",
+};
+const SUSPENDED_FAILING: Family = Family {
+    name: "zn_suspended_refresh_failing",
+    help: "Failed refreshes of the suspended tenants since the last success (not ready once the view is also older than 12 intervals).",
+};
+const SUSPENDED_AGE: Family = Family {
+    name: "zn_suspended_age_seconds",
+    help: "Time since the suspended tenants were last read (by the start or a refresh).",
+};
+const READY_PROBES: Family = Family {
+    name: "zn_ready_probes_total",
+    help: "Readiness probes answered.",
+};
+const READY_PINGS: Family = Family {
+    name: "zn_ready_pings_total",
+    help: "Ping pairs (request pool and control connection) readiness probes sent: at most one per ZN_READY_CACHE_MS, whatever the probes.",
+};
 
 const PARTITION_HEADROOM: Family = Family {
     name: "zn_partition_headroom_seconds",

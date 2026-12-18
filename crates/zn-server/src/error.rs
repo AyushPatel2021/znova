@@ -89,6 +89,12 @@ pub mod code {
     /// Logged: a read of the host change log failed and kept the host cache as it was
     /// (`tenant/changes.rs`); the TTL bounds what it serves.
     pub const HOST_CHANGES_UNREAD: &str = "ZN-H507";
+    /// Refused by the admission check: the tenant is suspended (`admission.rs`); an HTTP caller gets
+    /// `404 ZN-H404`, exactly like a host nobody serves.
+    pub const TENANT_SUSPENDED: &str = "ZN-H510";
+    /// Logged: a read of the suspended tenants failed and kept the last view (`suspended.rs`);
+    /// several in a row take readiness down, and at start it refuses the start.
+    pub const SUSPENDED_UNREAD: &str = "ZN-H512";
 }
 
 impl ApiError {

@@ -13,8 +13,8 @@
 //!   framework only, which zn-jobs enforces) touches framework tables only; a schedule job is refused
 //!   unless it runs as the schedule's own role.
 //! - Every tenant goes through [`crate::admission::tenant_admission`], the check every channel calls:
-//!   a refused (held) tenant gets framework work only, like a suspended one: no module schedule ticks
-//!   and no module kind is leased for it until it is admitted again.
+//!   a refused (suspended or held) tenant gets framework work only: no module schedule ticks and no
+//!   module kind is leased for it until it is admitted again.
 
 use std::time::SystemTime;
 
@@ -276,8 +276,8 @@ impl ModuleSchedule {
     }
 }
 
-/// The tenants with due work as the worker serves them: suspended ones framework work only, and so is
-/// every tenant the admission check refuses (a held one).
+/// The tenants with due work as the worker serves them: framework work only for every tenant the
+/// admission check refuses (a suspended or held one).
 struct Admitted {
     state: AppState,
     /// The worker's pool, where the due listing runs.
@@ -287,30 +287,22 @@ struct Admitted {
 }
 
 /// Tenants with due work, one page of the cross-tenant listing (`zn_due_tenants`, on the worker's
-/// pool), with what the worker may run for each: framework work only for a suspended tenant (one
-/// control statement for the page) or one the admission check refuses. Two statements per round
-/// with due work, one when there is none; never a read of every tenant.
+/// pool), with what the worker may run for each: framework work only for a tenant the admission
+/// check refuses (suspended or held, both read from memory: docs/decisions.md 7.1 "Suspended tenants
+/// listed while serving"). One statement per round, with due work or without; never a read of every
+/// tenant.
 impl Due for Admitted {
     async fn due(&self, after: Resume, limit: u32) -> Result<DuePage, DbError> {
         let limit = limit.clamp(1, zn_sql::across::MAX_DUE_LIMIT);
         let due = self.db.due_tenants(after, limit, self.scan).await?;
-        let ids: Vec<TenantId> = due.tenants.iter().map(|d| d.tenant).collect();
-        let suspended = self.state.control().suspended_among(&ids).await?;
         let tenants = due
             .tenants
             .iter()
-            .map(|d| {
-                let listed = if suspended.contains(&d.tenant) {
-                    Admit::FrameworkOnly
-                } else {
-                    Admit::All
-                };
-                DueTenant {
-                    tenant: d.tenant,
-                    admit: admitted(&self.state, d.tenant, listed),
-                    ready: d.ready,
-                    schedules: d.schedules,
-                }
+            .map(|d| DueTenant {
+                tenant: d.tenant,
+                admit: admitted(&self.state, d.tenant),
+                ready: d.ready,
+                schedules: d.schedules,
             })
             .collect();
         Ok(DuePage {
@@ -320,11 +312,11 @@ impl Due for Admitted {
     }
 }
 
-/// What the worker runs for `tenant`, listed with `admit`: framework work only while the admission
-/// check refuses it.
-fn admitted(state: &AppState, tenant: TenantId, admit: Admit) -> Admit {
+/// What the worker runs for `tenant`: everything, or framework work only while the admission check
+/// refuses it.
+fn admitted(state: &AppState, tenant: TenantId) -> Admit {
     match crate::admission::tenant_admission(state, tenant) {
-        Ok(()) => admit,
+        Ok(()) => Admit::All,
         Err(refused) => {
             tracing::debug!(
                 tenant = tenant.0,
@@ -337,8 +329,8 @@ fn admitted(state: &AppState, tenant: TenantId, admit: Admit) -> Admit {
 }
 
 /// The due listing the spawned worker serves, on `db` with the window `scan`: public so the
-/// round-trip budget of a poll (rule 17: one statement idle, two with due tenants) is measured
-/// from the tests.
+/// round-trip budget of a poll (rule 17: one statement, idle or with due tenants) is measured from
+/// the tests.
 #[must_use]
 pub fn due_listing(state: AppState, db: zn_sql::Db, scan: u32) -> impl Due {
     Admitted { state, db, scan }

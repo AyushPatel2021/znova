@@ -575,10 +575,15 @@ Order of work:
       while the application role can reach it. Tie the list to the control migrations. Same branch.
     - Tenant admission refuses held tenants only; suspension is checked in host resolution and the job worker
       separately, so the next channel that relies on admission admits a suspended tenant (rule 9). Branch
-      `fix/server-p1`.
+      `fix/server-p1`, in review: admission refuses a suspended tenant (`ZN-H510`, answered as `404 ZN-H404`)
+      from an in-memory view refreshed every `ZN_SUSPENDED_REFRESH_MS` through a partial index
+      (`server-0004-suspended-index`); the job worker reads it through admission, one statement per poll
+      (decisions 7.1 "Suspended tenants listed while serving").
     - Readiness sends two statements per probe (one on the single control connection shared with host
       lookups), unauthenticated and unlimited, and its body names the tenant count and a command. One cached
-      verdict for all probes, generic bodies. Same branch.
+      verdict for all probes, generic bodies. Same branch, in review: one ping pair per `ZN_READY_CACHE_MS`
+      (single flight), generic bodies, the dead "every tenant held" branch gone; also the trusted-proxy walk
+      past `MAX_HOPS` counted as `too_long` (decisions 8 "Readiness is cheap").
     - `zn check` accepts the module names `zn` and `zn_*` (only `zn new` refuses `zn`), so a module table can
       collide with a framework table (`zn_tenant` plus `change` is `zn_tenant_change`) and block an install
       or a later framework migration. Refuse them in `zn check`; the planner reserves framework relations.

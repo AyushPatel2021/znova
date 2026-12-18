@@ -3,7 +3,8 @@
 //! Layers, outermost first: hardening (security headers, the request deadline, the body limit), then
 //! for `/api/v1` the client address ([`zn_auth::http::ClientIp`]), the tenant layer (host to tenant,
 //! `404` for an unknown host), the admission layer (`503` for a tenant held after its shipped data
-//! failed; [`admission`] is the one check every channel makes), then the auth layer (inserts the `zn_auth::Principal`; plugged in
+//! failed, `404` like an unknown host for a suspended one; [`admission`] is the one check every
+//! channel makes), then the auth layer (inserts the `zn_auth::Principal`; plugged in
 //! through `protect`, [`with_auth`] in production, with the sign-in routes under `/api/v1/auth`), then
 //! on the record routes the tenant's request slots ([`inflight`], `503 ZN-H441` above its share),
 //! then the handlers, which turn the principal into a [`caller::Caller`] and go through
@@ -23,7 +24,9 @@
 //! same signal, on its own pool; the held tenants are read again every `ZN_HOLDS_REFRESH_MS`
 //! ([`holds`]), one statement, so both see a hold an install run makes or removes while serving, and
 //! the host change log every `ZN_TENANT_REFRESH_MS` ([`tenant::changes`]), so a tenant suspended or a
-//! host removed in another process stops resolving without waiting for the host cache's TTL. Every
+//! host removed in another process stops resolving without waiting for the host cache's TTL, and the
+//! suspended tenants every `ZN_SUSPENDED_REFRESH_MS` ([`suspended`]), which the admission check of
+//! every channel reads. Every
 //! connection carries its lane's server-side bounds
 //! (`docs/decisions.md` section 8, "Limits per lane"); each API request runs in a span naming its
 //! route, so a database bound that bites is logged with the route, the lane and the SQLSTATE.
@@ -55,6 +58,9 @@ pub mod zones;
 
 // Appended: the partition headroom while serving (docs/decisions.md 7.7).
 pub mod partitions;
+
+// Appended: the suspended tenants the admission check reads (docs/decisions.md 7.1).
+pub mod suspended;
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -169,6 +175,8 @@ pub enum StartError {
     /// The master key file (`ZN_KEY_FILE`) is unusable, or the key check could not be read, with
     /// stored secrets' own `ZN-G` code (docs/decisions.md 7.6); a wrong key does not stop the start.
     Secret(zn_secret::SecretError),
+    /// `ZN-H512`: the suspended tenants could not be read at start ([`suspended::start`]).
+    Suspended(suspended::Failed),
 }
 
 impl fmt::Display for StartError {
@@ -219,6 +227,7 @@ impl fmt::Display for StartError {
                 "ZN-H497: ZN_ACROSS_ROLE {role:?} cannot own the cross-tenant functions: {why}"
             ),
             Self::Secret(e) => e.fmt(f),
+            Self::Suspended(e) => write!(f, "{e}; the start is refused"),
         }
     }
 }
@@ -512,6 +521,11 @@ async fn run(
     state.set_trusted_proxies(config.trusted_proxies.clone());
     state.tenants().set_unknown_hosts(config.unknown_hosts);
     state.tenants().set_bounds(config.host_bounds);
+    state.ready().set_every(config.ready_cache);
+    // Before the job worker and the listener: no channel admits a tenant on an unknown view.
+    suspended::start(&state, config.suspended_refresh)
+        .await
+        .map_err(StartError::Suspended)?;
     // The host change log's mark first, so a change committed while the cache warms is read by the
     // first refresh.
     tenant::changes::start(&state, config.tenant_refresh).await;
@@ -640,6 +654,9 @@ async fn listen<S: PrincipalSource>(
     // The host change log read while serving, so a tenant suspended or made active again, or a host
     // removed, in another process reaches every request without waiting for the cache's TTL.
     let hosts = tenant::changes::watch(state.clone(), config.tenant_refresh);
+    // The suspended tenants read again while serving, so every channel's admission check refuses a
+    // tenant suspended in another process, and admits one made active again, within one refresh.
+    let suspensions = suspended::watch(state.clone(), config.suspended_refresh);
     // The partition headroom, only when a framework table is partitioned (docs/decisions.md 7.7).
     let headroom = (!zn_sql::partition::TABLES.is_empty()).then(|| {
         partitions::watch(
@@ -660,6 +677,7 @@ async fn listen<S: PrincipalSource>(
         .await;
     watch.abort();
     holds.abort();
+    suspensions.abort();
     if let Some(hosts) = hosts {
         hosts.abort();
     }
