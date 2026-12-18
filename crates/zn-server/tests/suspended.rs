@@ -176,8 +176,8 @@ fn a_failing_refresh_keeps_the_view_and_a_stale_view_is_not_ready() -> Result {
         assert_eq!(change.resumed, [s.acme]);
         assert!(!s.state.suspended_watch().stale());
         assert_eq!(ready().await?.0, StatusCode::OK);
-        let stats = s.state.suspended_stats();
-        assert_eq!((stats.failures, stats.failing), (1, 0));
+        let counted = s.state.suspended_stats();
+        assert_eq!((counted.failures, counted.failing), (1, 0));
         Ok(())
     })?
 }

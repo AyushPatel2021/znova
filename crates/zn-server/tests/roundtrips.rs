@@ -1202,8 +1202,8 @@ fn a_burst_of_probes_sends_one_ping_pair_per_interval() -> Result {
         let (after, sent) = measure(probe()).await;
         assert_eq!(after?.0, StatusCode::OK);
         budget(2, 2).check("the first probe after the interval", sent)?;
-        let stats = s.state.ready_stats();
-        assert_eq!((stats.probes, stats.pings), (10, 2));
+        let counted = s.state.ready_stats();
+        assert_eq!((counted.probes, counted.pings), (10, 2));
         // Not ready: the code and two words, nothing about why.
         s.state.mark_unsafe();
         let (down, sent) = measure(probe()).await;
