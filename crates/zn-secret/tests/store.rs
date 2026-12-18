@@ -162,6 +162,19 @@ async fn set_list_and_delete_keep_their_budgets_and_never_show_the_value() -> Re
     let next = store::list(&db, ACME, &first_page.items[0].name, 1).await?;
     assert_eq!(next.items[0].name, "b-two");
     assert!(!next.more);
+    // A page outside its range is refused before anything is sent, never cut (rule 18).
+    for limit in [0, secret::MAX_SECRETS_LIMIT + 1] {
+        let (refused, sent) = measure(store::list(&db, ACME, "", limit)).await;
+        let code = refused.err().map(|e| e.code());
+        assert_eq!(code, Some("ZN-S390"), "limit {limit}");
+        Budget {
+            statements: 0,
+            round_trips: 0,
+        }
+        .check("secret list refused", sent)?;
+    }
+    let widest = store::list(&db, ACME, "", secret::MAX_SECRETS_LIMIT).await?;
+    assert_eq!(widest.items.len(), 2);
     // The table never holds the plaintext.
     let rows = fetch(&db, ACME, &["api".to_owned()]).await?;
     assert_eq!(rows.len(), 1);

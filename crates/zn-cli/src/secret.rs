@@ -43,7 +43,7 @@ const LIST_OPTS: &[Opt] = &[
 /// Names per page of `zn secret list` unless `--limit` says otherwise.
 pub const LIST_PAGE: u32 = 100;
 /// The most names `--limit` may ask for in one page (the list pages on; nothing is capped).
-pub const LIST_PAGE_MAX: u32 = 10_000;
+pub const LIST_PAGE_MAX: u32 = zn_sql::secret::MAX_SECRETS_LIMIT;
 
 /// What `zn secret set` stores.
 #[derive(Debug, Clone, PartialEq, Eq)]
