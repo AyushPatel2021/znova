@@ -637,7 +637,8 @@ Order of work:
       member of one, with a new `ZN-H` code and a test with the owner URL.
     - `zn serve` starts logging with `logging::init`, not `logging::start`: `ZN_LOG_FORMAT=json` is ignored,
       request lines carry a double prefix and the `ZN_LOG_QUEUE` bounds do not apply, while the help sends
-      production to `zn serve`. Start it like zn-server's own main, with a test.
+      production to `zn serve`. Start it like zn-server's own main, with a test. Done in branch
+      `fix/serve-logging` (`zn_cli::serve_logs`; the binary's test proves a JSON line, drained before exit).
     Also small and sure (fold into the nearest pull request): the job worker treats a stale held view as it
     treats a stale suspended one (framework work only); the control role loses `UPDATE` and `DELETE` on
     `zn_secret_check`; `zn secret` goes through `tenant_admission` (with rights1); `Db::secrets` refuses a limit

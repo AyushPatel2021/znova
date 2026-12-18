@@ -181,5 +181,24 @@ fn topic(command: &str) -> Result<&'static str, CliError> {
     })
 }
 
+// ── How zn logs | review 2026-12-19 ──
+
+/// The settings `zn serve` logs with, so it logs the way the server binary does: through the
+/// bounded log queue in `ZN_LOG_FORMAT` at `ZN_LOG` (`zn_server::logging::start`), flushed before
+/// the process exits. `None` for every other command, which writes plain text lines to stderr.
+///
+/// # Errors
+/// `ZN-H430` naming the first bad variable of `zn serve`'s settings. `main` does not report it:
+/// it logs plain lines and `zn serve` reports the same error with its code.
+pub fn serve_logs(
+    args: &[String],
+    env: &Env,
+) -> Result<Option<zn_server::config::Config>, CliError> {
+    if args.first().is_none_or(|c| c != "serve") {
+        return Ok(None);
+    }
+    database::config(env).map(Some)
+}
+
 #[cfg(test)]
 mod tests;

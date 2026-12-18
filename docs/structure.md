@@ -640,7 +640,9 @@ zn serve                                        the HTTP server (zn-server); by 
                                                 partition headroom every
                                                 ZN_PARTITION_CHECK_MS (60000; ZN-M159):
                                                 readiness 200 "degraded" while a table lacks
-                                                this or next month's partition
+                                                this or next month's partition; logs like
+                                                the zn-server binary (ZN_LOG_FORMAT, the
+                                                log queue, flushed at exit)
 zn maintain                                     time partitions (decisions 7.7): the current
                                                 month and ZN_PARTITIONS_AHEAD (3, 1..24;
                                                 ZN-M150) months made, then per table a
