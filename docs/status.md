@@ -463,9 +463,10 @@ Order of work:
       `zn tenant release`, or a hold made by a `zn migrate` run while servers serve (the normal path since #56),
       a live server admits a held tenant or refuses a released one until restart (rule 19). Refresh them on a
       bounded interval in one statement (the start's schema check runs only until the server is ready).
-    - `Debug` of secrets: `Credential` (zn-auth, the password hash), `Leased` (zn-sql) and `Job`/`NewJob`
-      (zn-jobs, payloads) derive `Debug`; redacting impls like `Token`'s, a canary test, and a `check_repo` gate
-      on a derived `Debug` over a secret-named field.
+    - `Debug` of secrets: done (branch `fix/redacted-debug`, decisions 7.2). `Credential`, `NewSession`
+      (zn-auth), `Enqueue`, `Leased` (zn-sql) and `Job`/`NewJob` (zn-jobs) write `Debug` by hand without the
+      secret, each with a canary test; `check_repo` fails a derived `Debug` over a secret-named field
+      (`DEBUG_SECRET_ALLOWED` lists the nine look-alikes with reasons).
     - `ZN-M051` is still a token scan: a `computes` object held in a variable, a destructured binding of a
       server function and a bracket call pass (run on the scanner itself). An AST allowlist (SDK-5).
     - Keyset as a row comparison when every term sorts one way and none is nullable (SQL-13): measured on

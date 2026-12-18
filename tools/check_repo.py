@@ -244,7 +244,8 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
     return (check_config(files, cwd) + check_docs(files, cwd, staged, base) + check_unsafe(files, cwd)
             + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd)
             + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd)
-            + check_private_paths(files, cwd) + check_sql_text(files, cwd) + check_workflows(files, cwd))
+            + check_private_paths(files, cwd) + check_sql_text(files, cwd) + check_workflows(files, cwd)
+            + check_debug_secrets(files, cwd))
 
 
 def self_test() -> None:
@@ -487,6 +488,7 @@ def self_test() -> None:
     stats_self_test()
     private_paths_self_test()
     sql_text_self_test()
+    debug_secrets_self_test()
     print("check_repo self-test passed")
 
 
@@ -1536,6 +1538,148 @@ def self_test_pnpm_pin() -> None:
             assert any(w in e for e in found), f"self-test: pnpm pin missed {w!r} for {args[:3]}: {found}"
         assert len(found) == len(want), f"self-test: unexpected pnpm pin errors for {args[:3]}: {found}"
     print("check_repo pnpm pin self-test passed")
+
+
+# CLAUDE.md rules 11 and 19, "secrets never reach logs, Debug output, errors or panics": a derived `Debug` prints
+# every field, so a struct or an enum variant with a named field that holds a secret (SECRET_FIELD) must write
+# `Debug` by hand and redact it (zn-auth's `Token` is the pattern). Scanned: every workspace member's src/ outside
+# test code (an inline `#[cfg(test)] mod`, or a file of one), over the whole file with comments and literals blanked,
+# so an attribute split over lines matches and nothing quoted does. A derive that names `Debug` (a path such as
+# `std::fmt::Debug` too) over such a field fails unless `file:Type` is listed in DEBUG_SECRET_ALLOWED with the
+# reason the field is not a secret. A stale entry (the file or the type is gone, or no field matches any more)
+# fails, when its member is in the workspace. A tuple struct has no field names to read and is out of scope.
+SECRET_FIELD = re.compile(r"password|passwd|secret|token|hash$|payload|cookie|authorization|credential"
+                          r"|api_?key|private_?key|signing_?key|session_?key|bearer", re.I)
+DEBUG_SECRET = "a derived Debug over a field that may hold a secret: write Debug by hand and redact it"
+DEBUG_SECRET_ALLOWED = {
+    "crates/zn-auth/src/config.rs:AuthConfig": "hash is the Argon2 cost settings and the hash_* fields are limits, no hash value",
+    "crates/zn-auth/src/limiter.rs:Bucket": "tokens is the count of a token bucket, not a credential",
+    "crates/zn-server/src/tenant/lookups.rs:Bucket": "tokens is the count of a token bucket, not a credential",
+    "crates/zn-auth/src/password.rs:Verdict": "rehash is a flag that a fresh hash is due, not the hash",
+    "crates/zn-auth/src/schema.rs:Names": "the identifiers of the auth tables' columns, never their values",
+    "crates/zn-cli/src/tenant.rs:TokenRequest": "reset_password is the consent flag, not a password",
+    "crates/zn-engine/src/manifest.rs:Field": "secret is the declared flag that a field is secret, not a value",
+    "crates/zn-engine/src/registry.rs:Field": "secret is the declared flag that a field is secret, not a value",
+    "crates/zn-server/src/config.rs:ObserveConfig": "metrics_token_file is the path of the token file, never its text",
+}
+DERIVE_DEBUG = re.compile(r"#\s*\[\s*derive\s*\(([^)]*)\)\s*\]")
+ITEM_HEAD = re.compile(r"\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(struct|enum)\s+(?:r#)?(\w+)")
+NAMED_FIELD = re.compile(r"(?<![:\w])(?:r#)?(\w+)\s*:(?!:)")
+
+
+def debug_secret_fields(code: str) -> list[tuple[int, str, str]]:
+    """(offset, type name, field name) of every field matching SECRET_FIELD in a struct or enum whose derive list
+    names `Debug`, in `code` already blanked of comments and literals."""
+    found = []
+    for derive in DERIVE_DEBUG.finditer(code):
+        if not re.search(r"(?:^|[,:\s])Debug\s*(?:,|$)", derive.group(1)):
+            continue
+        head = ITEM_HEAD.match(code, derive.end())
+        if head is None:
+            continue
+        # The body: the first `{` or `;` or `(` at angle depth 0 after the name (generics and bounds come first).
+        i, angle = head.end(), 0
+        while i < len(code) and not (angle == 0 and code[i] in "{;("):
+            angle += (code[i] == "<") - (code[i] == ">" and code[i - 1] != "-")
+            i += 1
+        if i >= len(code) or code[i] != "{":
+            continue
+        end = closing(code, i)
+        for field in NAMED_FIELD.finditer(code, i + 1, end):
+            if SECRET_FIELD.search(field.group(1)):
+                found.append((field.start(1), head.group(2), field.group(1)))
+    return found
+
+
+def check_debug_secrets(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
+    allowed = DEBUG_SECRET_ALLOWED if allowed is None else allowed
+    crates, _ = rust_crates(files, cwd)
+    sources = [f for f in files if f.endswith(".rs") and any(f.startswith(f"{d}/src/") for d in crates)]
+    blank = {f: blank_rust(code) for f, code in read_many(sources, cwd).items()}
+    test_mods = []  # `#[cfg(test)] mod name;`: name.rs and everything under name/ beside the declaring file
+    for f, code in blank.items():
+        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
+        test_mods += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
+    errors, used = [], set()
+    for f, code in blank.items():
+        if any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods):
+            continue
+        outside, open_at = without_test_mods(code)
+        if open_at is not None:
+            errors.append(f"{f}:{open_at}: a #[cfg(test)] mod whose braces never close, so the Debug gate cannot "
+                          "tell where it ends; the whole file is checked")
+        for at, name, field in debug_secret_fields(outside):
+            key = f"{f}:{name}"
+            if key in allowed:
+                used.add(key)
+                continue
+            n = outside.count("\n", 0, at) + 1
+            errors.append(f"{f}:{n}: {DEBUG_SECRET} ({name}.{field}), or list {key} in tools/check_repo.py "
+                          "DEBUG_SECRET_ALLOWED with the reason")
+    for key in sorted(set(allowed) - used):
+        if "/".join(key.split("/")[:2]) not in crates:  # a repository without that member (the gate's own fixtures)
+            continue
+        errors.append(f"{key}: a stale DEBUG_SECRET_ALLOWED entry in tools/check_repo.py: the type is gone, derives "
+                      "no Debug or has no such field any more; remove the entry")
+    return errors
+
+
+def debug_secrets_self_test() -> None:
+    import tempfile
+
+    bad = (
+        "#[derive(Debug, Clone)]\npub struct A { pub id: i64, pub password_hash: String }\n"
+        "#[derive(\n    Clone,\n    std::fmt::Debug,\n)]\n#[allow(dead_code)]\npub(crate) struct B<T: Ord> {\n"
+        "    ok: Vec<T>,\n    pub(crate) payload: Json,\n}\n"
+        "#[derive(Debug)]\nenum C { One, Two { id: u8, session_token: String } }\n"
+        "#[derive(Debug)]\nstruct D { x: std::collections::HashMap<u8, u8>, r#secret: String }\n"
+        "#[derive(Debug)]\nstruct Stale { api_key: String }\n"
+    )
+    good = (
+        "#[derive(Clone)]\nstruct A { password_hash: String }\n"
+        "#[derive(Debug)]\nstruct B { id: i64, name: String, key: String }\n"
+        "// #[derive(Debug)] struct C { payload: Json }\n"
+        'const S: &str = "#[derive(Debug)] struct D { payload: Json }";\n'
+        "#[derive(Debug)]\nstruct Tuple(String);\n"
+        "struct Manual { payload: Json }\n"
+        "impl std::fmt::Debug for Manual {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n"
+        "        f.debug_struct(\"Manual\").finish_non_exhaustive()\n    }\n}\n"
+        "#[derive(Debug)]\nstruct Allowed { tokens: f64 }\n"
+        "#[cfg(test)]\nmod tests {\n    #[derive(Debug)]\n    struct T { payload: Json }\n}\n"
+        "#[derive(DebugLike)]\nstruct E { payload: Json }\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
+        (root / "crates/zn-a/src").mkdir(parents=True)
+        (root / "crates/zn-a/Cargo.toml").write_text('[package]\nname = "zn-a"\n')
+        (root / "crates/zn-a/src/bad.rs").write_text(bad)
+        (root / "crates/zn-a/src/good.rs").write_text(good)
+        (root / "crates/zn-a/src/lib.rs").write_text("mod bad;\n#[cfg(test)]\nmod tests;\n")
+        (root / "crates/zn-a/src/tests.rs").write_text(bad)
+        (root / "crates/zn-a/tests").mkdir()
+        (root / "crates/zn-a/tests/t.rs").write_text(bad)
+        git("add", "Cargo.toml", "crates", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        allowed = {"crates/zn-a/src/good.rs:Allowed": "a token bucket count, not a credential",
+                   "crates/zn-a/src/bad.rs:Stale": "x"}
+        found = "\n".join(check_debug_secrets(files, root, allowed))
+        for expected in ("bad.rs:2: " + DEBUG_SECRET + " (A.password_hash)", "bad.rs:10: " + DEBUG_SECRET + " (B.payload)",
+                         "bad.rs:13: " + DEBUG_SECRET + " (C.session_token)", "bad.rs:15: " + DEBUG_SECRET + " (D.secret)"):
+            assert expected in found, f"self-test: no error mentioning {expected!r} in:\n{found}"
+        for unexpected in ("good.rs", "tests.rs", "t.rs", "Stale"):
+            assert unexpected not in found, f"self-test: an error mentioning {unexpected!r} in:\n{found}"
+        # An entry that matches nothing any more, or whose file is gone, is stale.
+        stale = "\n".join(check_debug_secrets(files, root, {"crates/zn-a/src/good.rs:B": "r", "crates/zn-a/src/x.rs:X": "r"}))
+        for expected in ("good.rs:B: a stale", "x.rs:X: a stale"):
+            assert expected in stale, f"self-test: no error mentioning {expected!r} in:\n{stale}"
+        # A test module whose braces never close fails closed.
+        (root / "crates/zn-a/src/open.rs").write_text("#[cfg(test)]\nmod t {\n#[derive(Debug)]\nstruct X { payload: u8 }\n")
+        git("add", "crates", cwd=root)
+        found = "\n".join(check_debug_secrets(git("ls-files", cwd=root).splitlines(), root, allowed))
+        assert "open.rs:1: a #[cfg(test)] mod whose braces never close" in found, found
+        assert "open.rs:4:" in found, found
 
 
 if __name__ == "__main__":
