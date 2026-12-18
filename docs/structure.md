@@ -246,7 +246,7 @@ znova/
                                   `breaker.rs`; operator blocked ranges in `ranges.rs`
                                   (`with_blocked`); one `ZN-G821` for an unreachable public address;
                                   `Egress::stats`; stored secrets in `secret.rs` (the `Secret` trait,
-                                  `HeaderValue::secret`, opened per hop when the request is built and
+                                  `HeaderValue::secret`, opened per hop right before the connection and
                                   only for a bound origin, a redirect included, `SecretStats`;
                                   `tests/secrets.rs`, the log canary `tests/secret_logs.rs`)
     zn-fair/                    ● the fair semaphore: `Fair` (a global bound with a cap per key, a key at

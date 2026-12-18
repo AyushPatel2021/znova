@@ -52,7 +52,7 @@ pub(crate) enum Wire<'a> {
 /// and is dropped when a redirect leaves the origin it was meant for.
 ///
 /// A stored secret is a value too ([`HeaderValue::secret`]): a secret reference and a template such
-/// as `Bearer {{secret}}`, opened only when a hop's request is built and only for one of the
+/// as `Bearer {{secret}}`, opened only right before a hop's connection and only for one of the
 /// secret's bound origins; otherwise it behaves like a sensitive value.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HeaderValue(Repr);
@@ -112,7 +112,7 @@ impl fmt::Debug for HeaderValue {
 // ── Stored secrets | decisions 7.6 slice 2 ──
 impl HeaderValue {
     /// The stored `secret` in `template`, which holds `{{secret}}` exactly once in header text
-    /// (`Bearer {{secret}}`). Opened only when a hop's request is built, and only when the hop's
+    /// (`Bearer {{secret}}`). Opened only right before a hop's connection, and only when the hop's
     /// origin is one of the secret's: the first hop off them is `ZN-G870`, a redirect off them
     /// `ZN-G871`; a redirect to another of them keeps it. Never logged or shown by `Debug`.
     ///

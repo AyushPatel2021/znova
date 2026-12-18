@@ -237,3 +237,47 @@ async fn request_debug_and_templates() {
     let e = HeaderValue::secret(dyn_secret, "Bearer").unwrap_err();
     assert_eq!(e.code(), "ZN-G875");
 }
+
+#[tokio::test]
+async fn a_request_that_never_gets_its_slot_opens_nothing() {
+    let tls = common::https().await;
+    let egress = Egress::with_settings(zn_egress::Settings {
+        requests_per_tenant_origin: 1,
+        request_wait: std::time::Duration::from_millis(1),
+        ..zn_egress::Settings::default()
+    })
+    .unwrap();
+    let origin = bound(&tls);
+    let request = |path: &str, secret: &Arc<Stored>| {
+        Request::get(
+            tls.server.https_url("127.0.0.1", path),
+            trusting(&origin, &tls.ca_pem),
+            Caller::Tenant(Tenant(7)),
+        )
+        .header("Authorization", bearer(secret))
+    };
+    // The first request holds the tenant's one slot at the origin while the server stalls.
+    let holding = Stored::new(&[&origin], Ok(CANARY));
+    let first = tokio::spawn({
+        let egress = egress.clone();
+        let r = request("/slow-head", &holding);
+        async move { egress.send(r).await }
+    });
+    let mut reached = false;
+    for _ in 0..10_000 {
+        if tls.server.hits().iter().any(|h| h.path == "/slow-head") {
+            reached = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert!(reached, "the first request reached the server");
+    // The second waits for the slot, is refused, and never opened its secret.
+    let waiting = Stored::new(&[&origin], Ok(CANARY));
+    let e = egress.send(request("/json", &waiting)).await.unwrap_err();
+    assert_eq!(e.code(), "ZN-G824");
+    assert_eq!(waiting.opens.load(Ordering::SeqCst), 0);
+    assert_eq!(holding.opens.load(Ordering::SeqCst), 1);
+    assert_eq!(egress.stats().secrets.opened, 1);
+    first.abort();
+}

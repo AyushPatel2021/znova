@@ -13,7 +13,7 @@
 //! - [`limits`]: the settings (`ZN_KEY_FILE`, `ZN_KEY_VERSION`, `ZN_SECRET_*`).
 //!
 //! - [`attach`]: what a call job's claim fetches and what its perform hands egress; egress opens a
-//!   secret only when a hop's request is built, for one of its bound origins (slice 2).
+//!   secret only right before a hop's connection, for one of its bound origins (slice 2).
 //!
 //! Nothing here derives `Debug` over key material, a value or a sealed value; every such type
 //! writes its own (CLAUDE.md rules 11 and 19).

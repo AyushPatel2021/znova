@@ -7,8 +7,8 @@
 //!   [`Batch::read`] turns the answer into a [`Batch`], which keeps the rows sealed.
 //! - **Perform.** [`Batch::attach`] gives one secret for one use (the module or call kind that
 //!   names it), which the handler puts in `zn_egress::HeaderValue::secret` with a template such as
-//!   `Bearer {{secret}}`. Nothing is opened here: egress opens it when a hop's request is built, only for one of the secret's
-//!   bound origins ([`Attached`]), so the plaintext exists only in the request about to be sent.
+//!   `Bearer {{secret}}`. Nothing is opened here: egress opens it right before a hop's connection, only for one of the
+//!   secret's bound origins ([`Attached`]), so the plaintext exists only in the request about to be sent.
 //! - **The open** ([`Attached`] as a `zn_egress::Secret`): a use the secret does not list is refused
 //!   (`ZN-G872`), then a missing or wrong master key (`ZN-G873` with `ZN-G840` or `ZN-G846`), then a
 //!   sealed value that does not open under its binding (`ZN-G874` with the store's code, such as
@@ -148,7 +148,7 @@ impl Secret for Attached {
         }
         let master = self.keys.master().map_err(|e| Refused::Key(e.code()))?;
         let plain = open(master, self.tenant, &self.row).map_err(|e| Refused::Sealed(e.code()))?;
-        Ok(Opened::new(plain.expose().to_vec()))
+        Ok(Opened::new(plain.into_bytes()))
     }
 }
 

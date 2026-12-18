@@ -298,15 +298,13 @@ impl Egress {
         call: Call<'_>,
     ) -> Result<Answer, EgressError> {
         hop.destination.admit(&hop.target)?;
-        let request = exchange::build(hop)?;
-        self.secrets.opened(
-            hop.headers
-                .iter()
-                .filter(|(_, value)| value.secret_value().is_some())
-                .count() as u64,
-        );
+        let mut request = exchange::build(hop)?;
         let pass = self.admit(call.tenant, origin)?;
         let _origin_slots = self.budget.origin(call.tenant, origin).await?;
+        // Stored secrets are opened only now, right before the connection. A refused open returns
+        // here: the pass is dropped unreported (our own refusal never counts against the breaker).
+        self.secrets
+            .opened(exchange::open_secrets(hop, &mut request)?);
         let result = self
             .exchange(hop, request, limits, follow, origin, call)
             .await;

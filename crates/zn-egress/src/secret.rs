@@ -1,6 +1,6 @@
 //! Stored secrets on the wire (docs/decisions.md 7.6 "Opening", 7.2 "Headers"): a header value made
-//! from a tenant secret and a template such as `Bearer {{secret}}`, opened only here, when the hop's
-//! request is built.
+//! from a tenant secret and a template such as `Bearer {{secret}}`, opened only here, right before
+//! the hop's connection, once the hop holds its slots.
 //!
 //! - [`Secret`] is what egress sees of a stored secret: its name, whether an origin is one of its
 //!   bound origins, and the open. zn-secret implements it over a fetched, still sealed row, so the
@@ -27,7 +27,7 @@ use crate::error::EgressError;
 /// The placeholder a template holds exactly once.
 pub const PLACEHOLDER: &str = "{{secret}}";
 
-/// A stored secret as egress sees it: opened only when a hop's request is built, and only for an
+/// A stored secret as egress sees it: opened only right before a hop's connection, and only for an
 /// origin it allows.
 pub trait Secret: Send + Sync {
     /// The secret's name (not secret itself: it names the secret in errors).

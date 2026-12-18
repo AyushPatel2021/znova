@@ -364,3 +364,51 @@ async fn a_set_that_loses_the_first_key_race_asks_once_more() -> Result {
     assert_eq!(rows[0].key.wrapped, other.wrapped);
     Ok(())
 }
+
+/// Records the origin egress asks about, and allows none.
+struct Recorder(std::sync::Mutex<Vec<String>>);
+
+impl Secret for Recorder {
+    fn name(&self) -> &'static str {
+        "probe"
+    }
+
+    fn allows(&self, origin: &str) -> bool {
+        self.0.lock().unwrap().push(origin.to_owned());
+        false
+    }
+
+    fn open(&self) -> std::result::Result<zn_egress::Opened, Refused> {
+        Err(Refused::Use)
+    }
+}
+
+#[tokio::test]
+async fn egress_and_the_store_spell_an_origin_the_same_way() -> Result {
+    let egress = Egress::new()?;
+    for given in [
+        "https://API.Example.COM",
+        "HTTPS://api.example.com/",
+        "https://api.example.com.:8443",
+        "https://api.example.com:443",
+        "https://192.0.2.10",
+        "https://[2001:DB8::0:1]:444",
+        "https://[2001:db8::1]",
+        "https://xn--bcher-kva.example",
+    ] {
+        let recorder = Arc::new(Recorder(std::sync::Mutex::new(Vec::new())));
+        let secret: Arc<dyn Secret> = recorder.clone();
+        let e = egress
+            .send(
+                Request::get(given, Destination::Public, Caller::Tenant(Tenant(1)))
+                    .header("Authorization", HeaderValue::secret(secret, "{{secret}}")?),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "ZN-G870", "{given}");
+        let asked = recorder.0.lock().unwrap().clone();
+        let stored = zn_secret::Origin::parse(given)?;
+        assert_eq!(asked, [stored.as_str()], "{given}");
+    }
+    Ok(())
+}

@@ -281,6 +281,8 @@ def self_test() -> None:
                                     "      B_IMAGE: 'localhost:5000/y:1@sha256:dd'\n",
         "crates/zn-egress/Cargo.toml": '[package]\nname = "zn-egress"\n\n[lints]\nworkspace = true\n',
         "crates/zn-egress/src/lib.rs": "use tokio::net::lookup_host;\nfn c() { TcpStream::connect(a); }\n",
+        # Uses its DEBUG_SECRET_ALLOWED entry, which reads as stale in a member without the type.
+        "crates/zn-egress/src/client.rs": "#[derive(Debug)]\npub struct EgressStats {\n    pub secrets: S,\n}\n",
         "crates/zn-a/src/serve.rs": "// TcpStream::connect in a comment\nfn s() { let l = TcpListener::bind(a); "
                                     "let t = \"lookup_host reqwest\"; let my_lookup_hosts = 1; }\n",
         "crates/zn-a/src/pool.rs": "// DbConfig::new(u) in a comment\nfn p() { Db::connect(&DbConfig::requests(u)); "

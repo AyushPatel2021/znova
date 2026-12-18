@@ -5311,7 +5311,7 @@ storage, mail relays and every later caller go through it. Codes `ZN-G801`-`ZN-G
   cannot smuggle a request or pick another virtual host. `HeaderValue::sensitive` marks a token: never
   logged, hidden from `Debug`, dropped across origins. Stored secrets (its master key is a key file,
   section 4 "Platform choices") are another `HeaderValue` constructor, `HeaderValue::secret` (a secret
-  reference with a template such as `Bearer {{secret}}`, opened only when a hop's request is built and only
+  reference with a template such as `Bearer {{secret}}`, opened only right before a hop's connection and only
   for one of the secret's bound origins; built, section 7.6 "As built, slice 2"), so callers do not change.
 - **No proxy, no pool, HTTP/1.1.** No setting is read from the environment (no `HTTPS_PROXY`). Every
   request opens its own connection to its pinned address: a pool would reuse a connection made for an
@@ -5645,13 +5645,18 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
   - *Where the open lives.* egress defines a `Secret` trait (name, `allows(origin)`, `open`) and zn-secret
     implements it over a fetched, still sealed row (`attach::Attached`); egress never depends on zn-secret,
     for the reason it does not depend on zn-sql (zn-sql's tests depend on egress; the reverse would be a
-    cycle). The open is called by egress only, when a hop's request is built: after the hop's own checks and
-    before its admission and connection, so every refusal comes before any byte or connection. The
-    plaintext lives in an `Opened` (wiped when dropped) and the one buffer the header is assembled in
-    (wiped right after); hyper's `HeaderValue` copy is marked sensitive and cannot be wiped (best effort,
-    "Memory" above). No plaintext cache: a hop opens again (a same-origin redirect opens twice).
+    cycle). Egress checks `allows` when it builds a hop's request, before the hop's breaker and slots
+    (`ZN-G870`), and opens the value only once the hop has passed its breaker and holds its slots, right
+    before the connection (review rev74): the plaintext never waits in a queue, and an open is counted only
+    for a request that goes out. A refused open drops the breaker's pass unreported, so our own refusal
+    never counts against the destination. Every refusal still comes before any byte or connection. The
+    plaintext lives in an `Opened` (wiped when dropped; zn-secret moves its `Plain` into it without a copy)
+    and the one buffer the header is assembled in (wiped right after); hyper's `HeaderValue` copy is marked
+    sensitive and cannot be wiped (best effort, "Memory" above). No plaintext cache: a hop opens again (a
+    same-origin redirect opens twice).
   - *Origins.* Egress hands `allows` the canonical `scheme://host:port` (the port always written), the
-    form the stored origins take, so one spelling is compared. The first hop off the bound origins is
+    form the stored origins take, so one spelling is compared; zn-secret's `tests/attach.rs` runs one list
+    of spellings (case, a trailing dot, a written default port, IPv4 and IPv6 forms) through both. The first hop off the bound origins is
     `ZN-G870`. A redirect to another bound origin keeps the secret, even under the name `authorization`
     (the bound list is the admin's explicit allow list, narrower than the general rule that drops
     credentials across origins). A redirect off them is refused, `ZN-G871`, instead of dropping the
@@ -5677,7 +5682,7 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
     than a set's 5 in 2), proven deterministically by holding the other key's transaction open until the
     set waits on it (a condition read from `pg_locks`, never a time).
   - *Tests*: zn-egress `tests/secrets.rs` (the value reaches its bound origin, asserted at the server; a
-    same-origin redirect keeps and reopens it; an origin outside, a redirect to another host and a
+    same-origin redirect keeps and reopens it; a request refused its slot never opens; an origin outside, a redirect to another host and a
     downgrade to http send nothing more; each open refusal sends nothing; stats per reason) and
     `tests/secret_logs.rs` (the log canary, its happy line asserted); the redirect unit tests (another
     bound origin keeps it, a downgrade is refused); zn-secret `tests/attach.rs` (the budget above, uses and
