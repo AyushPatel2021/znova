@@ -133,7 +133,8 @@ impl std::fmt::Display for Failed {
 impl std::error::Error for Failed {}
 
 /// One read of `tables` within `deadline`, at `now` (seconds after the Unix epoch), swapped in
-/// whole; a short table is logged as an error. One statement.
+/// whole; a short table is logged as an error. One statement; none for a zero `deadline`, which
+/// leaves no time to ask (a timer of zero can still lose the race to a fast read).
 ///
 /// # Errors
 /// [`Failed`] when the read failed or ran past `deadline`; the view is unchanged.
@@ -143,20 +144,15 @@ pub async fn refresh(
     deadline: Duration,
     now: i64,
 ) -> Result<Vec<TableHeadroom>, Failed> {
+    if deadline.is_zero() {
+        return Err(failed(state, Failed::Timeout(deadline)));
+    }
     let names: Vec<&str> = tables.iter().map(|t| t.name).collect();
     let read = state.db().partition_heads(&names, Month::of_unix(now));
     let heads = match tokio::time::timeout(deadline, read).await {
         Ok(Ok(heads)) => heads,
-        Ok(Err(e)) => {
-            state.headroom().failed();
-            tracing::warn!(code = "ZN-M155", error = %e, "partition headroom read failed");
-            return Err(Failed::Db(e));
-        }
-        Err(_) => {
-            state.headroom().failed();
-            tracing::warn!(code = "ZN-M155", "partition headroom read timed out");
-            return Err(Failed::Timeout(deadline));
-        }
+        Ok(Err(e)) => return Err(failed(state, Failed::Db(e))),
+        Err(_) => return Err(failed(state, Failed::Timeout(deadline))),
     };
     let view = view(tables, &heads, now);
     for t in view.iter().filter(|t| t.short) {
@@ -182,6 +178,20 @@ pub fn watch(state: AppState, tables: &'static [Table], every: Duration) -> Join
             tokio::time::sleep(crate::holds::pause(every)).await;
         }
     })
+}
+
+/// Counts a failed or late read and logs it; the last view stays.
+fn failed(state: &AppState, why: Failed) -> Failed {
+    state.headroom().failed();
+    match &why {
+        Failed::Db(e) => {
+            tracing::warn!(code = "ZN-M155", error = %e, "partition headroom read failed");
+        }
+        Failed::Timeout(_) => {
+            tracing::warn!(code = "ZN-M155", "partition headroom read timed out");
+        }
+    }
+    why
 }
 
 #[cfg(test)]
