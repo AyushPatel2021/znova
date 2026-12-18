@@ -5416,7 +5416,7 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   from the gaps between its own ids (tenant 1's first currencies took 1 to 155, tenant 2's 156 to 310).
   Accepted for now: the counts are coarse, no row data or tenant id is exposed, and per-tenant ids would cost
   a counter row locked by every insert of a table (rule 17 and lock waits). Nothing may rely on ids being
-  distinct across tenants (a cell or a range split may repeat them); revisit with cells.
+  distinct across tenants, so the sequences stay free to change later; revisit with cells.
 
 ### 7.2 Egress (batch D)
 
