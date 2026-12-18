@@ -485,7 +485,7 @@ Order of work:
     - `build.test.ts` split by feature (most of the TypeScript test time);
     - CI: test binaries in parallel (285 s of the rust job runs them one after another). Done: the scan also
       runs on every push to `main` (the schedule ran every one to two days), and the rust and perf jobs time
-      out at 20 minutes (were 30);
+      out at 20 and 25 minutes (were 30);
     - a per-compute source hash, so a logic change recomputes only what changed;
     - job visits run side by side;
     - shipped records and the write path's `existing` reads batched (measured by each pull request's budget);
