@@ -5399,10 +5399,10 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
 - **Binding.** The associated data is a length-prefixed encoding that starts with a domain label per purpose
   (`zn-secret/wrap`, `zn-secret/seal`, `zn-secret/check`), so no two encodings collide. A wrapped data key
   binds the tenant id, the data key version and the master key version. A sealed value binds the tenant id,
-  the name, the data key version and **the canonical origins list** (sorted, deduplicated, each one
-  normalized): changing a secret's origins re-seals it, and an origins list edited in the database without
-  the key fails to open, so the binding of section 2.3 cannot be moved by a database-only attacker or a
-  tampered backup. A ciphertext copied to another row, name or tenant fails to open; it is never decrypted
+  the name, the data key version, **the canonical origins list** (sorted, deduplicated, each one
+  normalized) and **the canonical `uses` list** (sorted, deduplicated): changing a secret's origins or uses
+  re-seals it, and either list edited in the database without the key fails to open, so neither binding
+  (section 2.3's origins, nor the uses below) can be moved by a database-only attacker or a tampered backup. A ciphertext copied to another row, name or tenant fails to open; it is never decrypted
   into the wrong place. A database writer that rolls a whole row back to an earlier consistent state (an
   old value with its old origins) is out of scope for the cipher; only the audit chain catches it.
 - **Origins.** For HTTP an origin is scheme, host and port, as in section 2.3. Mail passwords travel over
@@ -5446,7 +5446,8 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
 - **Master key rotation**, in three phases so no instance ever meets a key it does not have: (a) every
   instance is given the new key as accepted (a second key file) beside the current one and reports both
   versions; (b) only then does `zn maintain` rewrap each tenant's data key under the new version, paged by
-  tenant, each row a conditional update on its old master version; completion is proven by a count of rows
+  tenant, each row a conditional update on its old master version (a tenant created or a data key made
+  while it runs is wrapped under the new version); completion is proven by a count of rows
   still on the old version, read through the reviewed cross-tenant set (decisions 7.1; tenant ids and counts
   only) or the maintain connection, and phase (c) is refused until it is zero; (c) the old key is removed.
   Nothing re-encrypts values.
@@ -5478,7 +5479,7 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
   consistency: the compare-and-set rotations above; no new queue, index or shard.
 - **Tests the build PR brings:** a canary value never appears in a log line, `Debug`, an error, a panic, an
   export, the change log, realtime or an answer; a sealed value moved to another tenant or name fails to
-  open; origins edited in SQL make the open fail; a wrong key file, a loose mode and a bad length are refused
+  open; origins or uses edited in SQL make the open fail; a wrong key file, a loose mode and a bad length are refused
   at start, and two instances racing first start with different keys end with one check value; an
   off-origin request, an off-origin redirect and a call outside the secret's uses carry no secret; a held or
   suspended tenant's calls open nothing; a job of 1 unit and a job of 100 send the same count; a master
