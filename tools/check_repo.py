@@ -1,0 +1,1797 @@
+#!/usr/bin/env python3
+"""Repository consistency checks: pinned configuration and documentation that never goes stale.
+
+    tools/check_repo.py              check the staged index (pre-commit) or HEAD (CI)
+    tools/check_repo.py --staged     also require docs/status.md when files are added or removed
+    tools/check_repo.py --base REV   the same for the changes from REV to HEAD (CI, on a pull request)
+    tools/check_repo.py --self-test  prove each rule fails when it should
+
+Standard library only. Reads file contents from the git index, so it checks what is being committed.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+CODE = re.compile(r"\bZN-[A-Z]\d{3}\b")
+SHA_PIN = re.compile(r"^\s*-?\s*uses:\s*[\w.-]+/[\w./-]+@[0-9a-f]{40}\b")
+USES = re.compile(r"^\s*-?\s*uses:\s*(\S+)")
+EXACT = re.compile(r"^\d+\.\d+\.\d+$")
+# CLAUDE.md rule 13: unsafe code lives in this one file of the one crate allowed it.
+UNSAFE_FILE = "crates/zn-runtime/src/quickjs/raw.rs"
+UNSAFE_CRATE = "crates/zn-runtime/Cargo.toml"
+UNSAFE_CODE = re.compile(r"\bunsafe\s*(\{|\(|fn\b|impl\b|trait\b|extern\b)|\b(allow|expect)\s*\([^)]*\bunsafe_code\b"
+                         r"|\b(no_mangle|export_name|link_section)\b")
+# Comments (block comments nest, as in Rust) and string, raw-string and char literals: blanked (newlines
+# kept) by `blank_rust` before every source scan. This finds where each one starts.
+RUST_NOISE = re.compile(r"//|/\*|(?<!\w)[bc]?r(#*)\"|(?:(?<!\w)[bc])?\""
+                        r"|'(?:\\(?:u\{[0-9a-fA-F]{1,6}\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'")
+# zn-runtime's own lint table: the workspace lints with these overrides, nothing else.
+UNSAFE_CRATE_LINTS = {"rust": {"unsafe_code": "deny"}, "clippy": {"undocumented_unsafe_blocks": "deny"}}
+# CLAUDE.md rule 12: only zn-egress opens outbound connections or resolves names. Besides the four named
+# in the rule (TcpStream::connect, lookup_host, hyper_util::client, reqwest) this refuses their direct
+# equivalents: std's to_socket_addrs (a DNS lookup), tokio's TcpSocket and UdpSocket, and hyper's client
+# module. Listening (TcpListener) is not egress. The database connection is opened inside tokio-postgres,
+# behind zn-sql, not in our source: deny.toml keeps that crate to zn-sql, so no exemption is needed here.
+EGRESS_DIR = "crates/zn-egress/"
+# Test-only switches of zn-sql: the owner-side `admin` module and the round-trip `meter`; of zn-install: the
+# scripted page clock `test-clock`, which can turn the recompute page budget off (decisions 5 "Page budget";
+# only zn-install's own dev-dependency on itself sets it). Only zn-testkit turns them on in a normal
+# dependency, and zn-testkit itself is only ever a dev-dependency, so no build of a server, CLI or job runner
+# carries any of them.
+TEST_ONLY_FEATURES = {"zn-sql": {"admin", "meter"}, "zn-install": {"test-clock"}}
+TESTKIT = "zn-testkit"
+EGRESS_CODE = re.compile(r"\bTcpStream\s*::\s*connect\w*|\blookup_host\b|\bto_socket_addrs\b|\bTcpSocket\b"
+                         r"|\bUdpSocket\b|\bhyper_util\s*::\s*client\b|\bhyper\s*::\s*client\b|\breqwest\b")
+# The same client modules reached in ways the path above cannot see: a braced group of the crate naming
+# `client` at any depth (`use hyper::{server, client::conn}`) or renaming the crate (`{self as h}`), a glob
+# of the crate (`use hyper::*`), and the crate renamed (`use hyper as h;`, anywhere in a group as in
+# `use {hyper as h};` or `use {std::io, hyper as h};`,
+# `extern crate hyper_util as u;`),
+# whose later paths no scan can follow. The group's braces are balanced, so nested groups count.
+EGRESS_GROUP = re.compile(r"\bhyper(?:_util)?\s*::\s*\{")
+EGRESS_GROUP_INNER = re.compile(r"\bclient\b|\bself\s+as\b")
+EGRESS_RENAME = re.compile(r"\bhyper(?:_util)?\s*::\s*\*|\b(?:use|crate)\s+(?:::\s*)?hyper(?:_util)?\s+as\b"
+                           r"|[{,]\s*(?:::\s*)?hyper(?:_util)?\s+as\b")
+# docs/decisions.md section 8 "Limits per lane": outside tests every database pool and connection states its
+# server-side bounds: `DbConfig::requests|jobs|install` (or a literal), `Control::connect_with`,
+# `Admin::connect_with`. `DbConfig::new`, `Control::connect` and `Admin::connect` are for tests: code in
+# tests/, examples/ and benches/, zn-testkit, an inline `#[cfg(test)] mod`, or a file of one.
+# The path is matched, not the call, so `.map(DbConfig::new)`, `DbConfig::r#new(u)` and
+# `DbConfig::new::<>(u)` are caught; so is any qualified path on the type (`<DbConfig>::new`). Aliases
+# (`X as A`, `type A = X`, `type A<T = u8> = X`) are collected from every scanned file first. Qualified paths
+# may carry a path prefix and a trait (`<zn_sql::DbConfig as Default>::`). Out of scope: paths built by a macro,
+# and `Self::new` inside an `impl ... for DbConfig` (an extension trait on the foreign type).
+UNBOUNDED_TYPES = {"Control": "connect", "Admin": "connect", "DbConfig": "new"}
+CFG_TEST_MOD = re.compile(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*([;{])")
+ALIAS_AS = re.compile(r"\b(?:r#)?(\w+)\s+as\s+(?:r#)?(\w+)")
+ALIAS_TYPE = re.compile(r"\btype\s+(?:r#)?(\w+)\s*(?:<[^;{}]*?>)?\s*(?:where\b[^=;{}]*)?=\s*([^;{}]*);")
+LAST_SEGMENT = re.compile(r"(?:^|::)\s*(?:r#)?(\w+)\s*$")
+# A connection opened without a lane's limits: `open_owned` only where the bounded paths and the test-only
+# owner connection are built; tokio-postgres's own connect only in db.rs (tls.rs's TLS handshake
+# `.connect(self.name, socket)` is not a database connect and stays allowed).
+RAW_OPEN = re.compile(r"\bopen_owned\b")
+RAW_OPEN_FILES = {"crates/zn-sql/src/db.rs", "crates/zn-sql/src/db/limits.rs", "crates/zn-sql/src/admin.rs"}
+RAW_CONNECT = re.compile(r"\btokio_postgres\s*::\s*(?:connect(?:_raw)?\b|\{[^}]*\bconnect(?:_raw)?\b)"
+                         r"|(?:\.|::)\s*connect(?:_raw)?\s*\(\s*(?:&?\s*[\w.]+\s*,\s*)?(?:NoTls|connector)\b")
+RAW_CONNECT_FILES = {"crates/zn-sql/src/db.rs"}
+
+
+def git(*args: str, cwd: Path) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+def read(path: str, cwd: Path) -> str | None:
+    try:
+        return git("show", f":{path}", cwd=cwd)
+    except subprocess.CalledProcessError:
+        return None
+
+
+# A container image in a compose file or a workflow: an `image:` key, or a step's `*_IMAGE:` variable that a
+# `docker pull` reads (the rust job starts Postgres in a step, so it can retry and try a second registry), also as
+# a list item (`- image:`) and quoted. Each is pinned by digest, and one image name (its tag cut after the last
+# `/`, so a registry's port stays) carries one digest everywhere, so CI tests the Postgres developers run.
+IMAGE_LINE = re.compile(r"^\s*(?:-\s+)?(?:image|[A-Z][A-Z0-9_]*_IMAGE):\s*[\"']?(?P<ref>[^\s\"'#]+)")
+
+
+def check_config(files: list[str], cwd: Path) -> list[str]:
+    errors = []
+    cargo = read(".cargo/config.toml", cwd) or ""
+    if tomllib.loads(cargo).get("registry", {}).get("global-min-publish-age") != "7 days":
+        errors.append('.cargo/config.toml must set [registry] global-min-publish-age = "7 days"')
+    channel = tomllib.loads(read("rust-toolchain.toml", cwd) or "").get("toolchain", {}).get("channel", "")
+    if not EXACT.match(channel):
+        errors.append(f"rust-toolchain.toml channel must be an exact version, got {channel!r}")
+    nvmrc = (read(".nvmrc", cwd) or "").strip()
+    if not EXACT.match(nvmrc):
+        errors.append(f".nvmrc must be an exact Node version, got {nvmrc!r}")
+    workspace = read("pnpm-workspace.yaml", cwd)
+    if workspace is not None:
+        for line in ("minimumReleaseAge: 10080", "minimumReleaseAgeStrict: true", "strictDepBuilds: true",
+                     "blockExoticSubdeps: true", "trustPolicy: no-downgrade"):
+            if not re.search(rf"^{re.escape(line)}\b", workspace, re.M):
+                errors.append(f"pnpm-workspace.yaml must contain `{line}`")
+    npmrc = read(".npmrc", cwd)
+    if npmrc is not None and not re.search(r"^ignore-scripts=true$", npmrc, re.M):
+        errors.append(".npmrc must contain ignore-scripts=true")
+    errors += check_pnpm_pin(cwd)
+    digests: dict[str, set[str]] = {}
+    for f in files:
+        text = read(f, cwd) or ""
+        workflow = f.startswith(".github/workflows/")
+        if workflow:
+            for n, line in enumerate(text.splitlines(), 1):
+                if USES.match(line) and not SHA_PIN.match(line):
+                    errors.append(f"{f}:{n}: actions must be pinned to a full commit SHA")
+        if workflow or re.search(r"(^|/)compose[^/]*\.ya?ml$", f):
+            for n, line in enumerate(text.splitlines(), 1):
+                image = IMAGE_LINE.match(line)
+                if not image:
+                    continue
+                name, _, digest = image["ref"].partition("@sha256:")
+                if not digest:
+                    errors.append(f"{f}:{n}: images must be pinned by digest (@sha256:)")
+                    continue
+                digests.setdefault(re.sub(r":[^/]*$", "", name), set()).add(digest)
+        if f.endswith("package.json"):
+            scripts = json.loads(text).get("scripts", {})
+            for name, cmd in scripts.items():
+                if re.search(r"\b(npx|pnpm dlx)\b", cmd):
+                    errors.append(f"{f}: script {name!r} uses npx or pnpm dlx")
+    errors += [f"image {name} is pinned to {len(found)} digests (CI and dev/compose.yaml run one image)"
+               for name, found in sorted(digests.items()) if len(found) > 1]
+    return errors
+
+
+def declared_deps(files: list[str], cwd: Path) -> set[str]:
+    deps: set[str] = set()
+    for f in files:
+        if f.endswith("Cargo.toml"):
+            data = tomllib.loads(read(f, cwd) or "")
+            tables = [data.get("workspace", {}).get("dependencies", {})]
+            tables += [data.get(k, {}) for k in ("dependencies", "dev-dependencies", "build-dependencies")]
+            for table in tables:
+                for name, spec in table.items():
+                    local = isinstance(spec, dict) and ("path" in spec or spec.get("workspace"))
+                    if not local:
+                        deps.add(name)
+        elif f.endswith("package.json"):
+            data = json.loads(read(f, cwd) or "{}")
+            for key in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+                for name, spec in data.get(key, {}).items():
+                    if not str(spec).startswith("workspace:"):
+                        deps.add(name)
+    return deps
+
+
+def check_docs(files: list[str], cwd: Path, staged: bool, base: str | None = None) -> list[str]:
+    errors = []
+    codes_doc = read("docs/error-codes.md", cwd) or ""
+    documented = set(CODE.findall(codes_doc))
+    for f in files:
+        if f.startswith(("crates/", "packages/", "modules/")):
+            for code in sorted(set(CODE.findall(read(f, cwd) or "")) - documented):
+                errors.append(f"{f}: {code} is not listed in docs/error-codes.md")
+    register = read("DEPENDENCIES.md", cwd) or ""
+    listed = set(re.findall(r"^\|\s*([@\w./-]+)\s*\|", register, re.M))
+    for dep in sorted(declared_deps(files, cwd) - listed):
+        errors.append(f"dependency {dep!r} has no row in DEPENDENCIES.md")
+    structure = read("docs/structure.md", cwd) or ""
+    for top in ("crates", "packages"):
+        names = {f.split("/")[1] for f in files if f.startswith(f"{top}/") and f.count("/") >= 2}
+        for name in sorted(names):
+            if f"{name}/" not in structure:
+                errors.append(f"{top}/{name} is not described in docs/structure.md")
+    if staged or base:
+        since = ["--cached"] if staged else [f"{base}...HEAD"]
+        changed = git("diff", *since, "--name-status", "--no-renames", cwd=cwd).splitlines()
+        structural = [line for line in changed if line[:1] in "AD" and
+                      line.split("\t", 1)[1].startswith(("crates/", "packages/", "modules/"))]
+        touched = any(line.split("\t", 1)[1] == "docs/status.md" for line in changed)
+        if structural and not touched:
+            errors.append("files were added or removed under crates/, packages/ or modules/: "
+                          "update docs/status.md in the same change")
+    return errors
+
+
+def rust_crates(files: list[str], cwd: Path) -> tuple[set[str], list[str]]:
+    """Directories of every workspace member (`*` and `?` globs within one path segment) and every crate
+    under crates/, plus an error for each member that matches no Cargo.toml."""
+    manifests = {f.rsplit("/", 1)[0] for f in files if f.endswith("/Cargo.toml")}
+    crates = {d for d in manifests if re.fullmatch(r"crates/[^/]+", d)}
+    errors = []
+    for member in tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("members", []):
+        pattern = re.escape(member.rstrip("/")).replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
+        found = {d for d in manifests if re.fullmatch(pattern, d)}
+        if not found:
+            errors.append(f"Cargo.toml: workspace member {member!r} has no Cargo.toml")
+        crates |= found
+    return crates, errors
+
+
+def check_unsafe(files: list[str], cwd: Path) -> list[str]:
+    crates, errors = rust_crates(files, cwd)
+    for f in files:
+        if f.endswith(".rs") and f != UNSAFE_FILE and any(f.startswith(f"{d}/") for d in crates):
+            # The whole file with comments and literals blanked, so attributes and blocks split over lines
+            # match and nothing quoted does.
+            code = blank_rust(read(f, cwd) or "")
+            for m in UNSAFE_CODE.finditer(code):
+                n = code.count("\n", 0, m.start()) + 1
+                errors.append(f"{f}:{n}: unsafe code is allowed only in {UNSAFE_FILE}")
+    workspace = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("lints", {})
+    expected = {table: dict(lints) for table, lints in workspace.items()}
+    for table, overrides in UNSAFE_CRATE_LINTS.items():
+        expected[table] = {**expected.get(table, {}), **overrides}
+    for f in sorted(f"{d}/Cargo.toml" for d in crates):
+        lints = tomllib.loads(read(f, cwd) or "").get("lints", {})
+        if f == UNSAFE_CRATE:
+            if lints != expected:
+                errors.append(f"{f}: [lints] must equal the workspace lints except unsafe_code = \"deny\" "
+                              "and clippy undocumented_unsafe_blocks = \"deny\"")
+        elif lints != {"workspace": True}:
+            errors.append(f"{f}: needs [lints] workspace = true")
+    return errors
+
+
+def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
+    files = git("ls-files", cwd=cwd).splitlines()
+    return (check_config(files, cwd) + check_docs(files, cwd, staged, base) + check_unsafe(files, cwd)
+            + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd)
+            + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd)
+            + check_private_paths(files, cwd) + check_sql_text(files, cwd) + check_workflows(files, cwd)
+            + check_debug_secrets(files, cwd) + check_guide_settings(files, cwd))
+
+
+def self_test() -> None:
+    good = {
+        ".cargo/config.toml": '[registry]\nglobal-min-publish-age = "7 days"\n',
+        "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.0"\n',
+        ".nvmrc": "26.13.1\n",
+        "docs/error-codes.md": "| ZN-E101 | x |\n",
+        "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n  zn-testkit/\n  zn-sql/\n  zn-server/\n",
+        "DEPENDENCIES.md": "| serde | crates.io |\n",
+        "Cargo.toml": '[workspace]\nmembers = ["crates/*", "tools/zn-t/"]\n\n'
+                      '[workspace.dependencies]\nserde = "1"\n\n[workspace.lints.rust]\nunsafe_code = "forbid"\n'
+                      '\n[workspace.lints.clippy]\npedantic = { level = "warn", priority = -1 }\n',
+        "crates/zn-a/Cargo.toml": '[package]\nname = "zn-a"\n\n[lints]\nworkspace = true\n\n[dependencies]\n'
+                                  'zn-sql = { path = "../zn-sql" }\n\n[dev-dependencies]\n'
+                                  'zn-testkit = { path = "../zn-testkit" }\n'
+                                  'zn-sql = { path = "../zn-sql", features = ["admin", "meter"] }\n'
+                                  'zn-install = { path = "../zn-install", features = ["test-clock"] }\n',
+        "crates/zn-testkit/Cargo.toml": '[package]\nname = "zn-testkit"\n\n[lints]\nworkspace = true\n\n'
+                                        '[dependencies]\nzn-sql = { path = "../zn-sql", features = ["admin", "meter"] }\n',
+        "crates/zn-a/src/lib.rs": "// ZN-E101\n// an `unsafe { }` block in a comment is fine\n#![deny(unsafe_code)]\n"
+                                  "#[allow(\n    dead_code,\n)]\nfn x() {}\n/* unsafe { } and\n no_mangle */\n"
+                                  "fn y<'a>(a: &'a str) { let q = '\"'; let s = \"unsafe { } \\\" no_mangle\"; "
+                                  "let r = r#\"unsafe fn \"#; }\n",
+        "tools/zn-t/Cargo.toml": '[package]\nname = "zn-t"\n\n[lints]\nworkspace = true\n',
+        "tools/zn-t/src/main.rs": "fn main() {}\n",
+        "crates/zn-runtime/Cargo.toml": '[package]\nname = "zn-runtime"\n\n[lints.rust]\nunsafe_code = "deny"\n'
+                                        '\n[lints.clippy]\npedantic = { level = "warn", priority = -1 }\n'
+                                        'undocumented_unsafe_blocks = "deny"\n',
+        UNSAFE_FILE: "#![allow(unsafe_code)]\nfn f() { unsafe { g() } }\n",
+        ".github/workflows/ci.yml": "permissions: {}\nsteps:\n  - uses: actions/checkout@" + "a" * 40 + "\n    env:\n"
+                                    "      A_IMAGE: \"localhost:5000/x:1@sha256:cc\"\n"
+                                    "      B_IMAGE: 'localhost:5000/y:1@sha256:dd'\n",
+        "crates/zn-egress/Cargo.toml": '[package]\nname = "zn-egress"\n\n[lints]\nworkspace = true\n',
+        "crates/zn-egress/src/lib.rs": "use tokio::net::lookup_host;\nfn c() { TcpStream::connect(a); }\n",
+        # Uses its DEBUG_SECRET_ALLOWED entry, which reads as stale in a member without the type.
+        "crates/zn-egress/src/client.rs": "#[derive(Debug)]\npub struct EgressStats {\n    pub secrets: S,\n}\n",
+        "crates/zn-a/src/serve.rs": "// TcpStream::connect in a comment\nfn s() { let l = TcpListener::bind(a); "
+                                    "let t = \"lookup_host reqwest\"; let my_lookup_hosts = 1; }\n",
+        "crates/zn-a/src/pool.rs": "// DbConfig::new(u) in a comment\nfn p() { Db::connect(&DbConfig::requests(u)); "
+                                   "Control::connect_with(u, Limits::CONTROL); let s = \"Admin::connect(\"; }\n"
+                                   "#[cfg(test)]\nmod probe;\n#[cfg(test)]\nmod tests {\n    fn t() { DbConfig::new(u); "
+                                   "Admin::connect(u); }\n}\n",
+        "crates/zn-a/src/pool/probe.rs": "fn p() { Control::connect(u); }\n",
+        "crates/zn-a/src/quiet.rs": "/* outer /* inner */ DbConfig::new(u) */\ntype Buf = Vec<u8>;\n"
+                                    "fn q() { Buf::new(); let c = '{'; DbConfig::new_like(u); }\n"
+                                    "#[cfg(test)]\nmod tests {\n    /* } */ fn t() { DbConfig::new(u); }\n}\n",
+        "crates/zn-sql/Cargo.toml": '[package]\nname = "zn-sql"\n\n[lints]\nworkspace = true\n',
+        "crates/zn-sql/src/db.rs": "fn o() { cfg.connect(NoTls); tokio_postgres::connect(u, NoTls); }\n"
+                                   "pub(crate) fn open_owned() {}\n",
+        "crates/zn-sql/src/tls.rs": "fn h() { connector.connect(self.name, socket) }\n",
+        "crates/zn-sql/src/db/lane.rs": "fn l() { Arc::new(Semaphore::new(size)) }\n",
+        "crates/zn-a/src/fair.rs": "// Semaphore::new in a comment\nfn f() { Fair::new(4, 2); "
+                                   "let s = \"Semaphore::new(1)\"; }\n",
+        # The stats rule: the operator listener names the file of that fair share.
+        "crates/zn-server/src/metrics.rs": "//! Fair::new: crates/zn-a/src/fair.rs -> pool \"a\".\n",
+    }
+    bad = {
+        ".cargo/config.toml": "",
+        "rust-toolchain.toml": '[toolchain]\nchannel = "stable"\n',
+        "crates/zn-a/src/lib.rs": "// ZN-E999\n",
+        "Cargo.toml": '[workspace]\nmembers = ["crates/*", "tools/zn-t", "tools/gone"]\n\n'
+                      '[workspace.dependencies]\nrand = "1"\n'
+                      'sql = { path = "crates/zn-sql", package = "zn-sql", features = ["meter"] }\n',
+        "tools/zn-t/Cargo.toml": '[package]\nname = "zn-t"\n',
+        "tools/zn-t/src/main.rs": "#![allow(\n    clippy::all,\n    unsafe_code,\n)]\nfn main() {}\n",
+        ".github/workflows/ci.yml": "steps:\n  - uses: actions/checkout@v5\n    env:\n"
+                                    "      PG_IMAGE: pgvector/pgvector:0.8.7-pg18\n"
+                                    "      DB_IMAGE: redis@sha256:aa\n      CACHE_IMAGE: redis:8@sha256:bb\n"
+                                    "      Q_IMAGE: \"alpine:3\"\n  - image: busybox:1\n",
+        "dev/compose.yaml": "services:\n  db:\n    image: postgres:18\n",
+        "crates/zn-b/src/lib.rs": "",
+        "crates/zn-b/Cargo.toml": '[package]\nname = "zn-b"\n',
+        "crates/zn-a/src/sneaky.rs": "fn f() { unsafe { g() } }\n#[allow(unsafe_code)]\nfn h() {}\nfn k() {\n    unsafe\n"
+                                     "    {\n        g()\n    }\n}\n#[expect(\n    unsafe_code\n)]\nfn m() {}\n"
+                                     "fn n() { let u = \"http://x\"; unsafe { g() } }\n#[unsafe(no_mangle)]\n"
+                                     "fn p() { unsafe /* c */ { g() } }\n#[export_name = \"q\"]\n"
+                                     "fn t() { let c = cr\"\\\"; unsafe { g() } }\n",
+        "crates/zn-runtime/src/lib.rs": "unsafe impl Send for X {}\n",
+        "crates/zn-runtime/Cargo.toml": '[package]\nname = "zn-runtime"\n\n[lints.rust]\nunsafe_code = "allow"\n',
+        "crates/zn-a/src/net.rs": "use tokio::net::lookup_host;\nfn f() { TcpStream::connect(a) }\n"
+                                  "use hyper_util::client::legacy;\nuse reqwest::Client;\n"
+                                  "fn g() { (h, 1).to_socket_addrs() }\nfn h() { TcpStream\n    ::connect_timeout(a, t) }\n"
+                                  "use tokio::net::{TcpSocket, UdpSocket};\nuse hyper::client::conn;\n"
+                                  "use hyper::{server, client::conn};\nuse hyper_util::{rt::{TokioIo},\n client};\n"
+                                  "use hyper::{self as h};\nuse hyper::*;\nuse hyper as h2;\n"
+                                  "extern crate hyper_util as u;\nuse hyper::{server::conn::http1, rt};\n"
+                                  "use {hyper as h3, std::io};\nuse {std::io, hyper_util as u2};\n",
+        "crates/zn-a/tests/helper.rs": "fn t() { std::net::TcpStream::connect(a) }\n",
+        "crates/zn-c/Cargo.toml": '[package]\nname = "zn-c"\n\n[lints]\nworkspace = true\n\n[dependencies]\n'
+                                  'zn-testkit = { path = "../zn-testkit" }\n'
+                                  'db = { path = "../zn-sql", package = "zn-sql", features = ["meter"] }\n\n'
+                                  'zn-install = { path = "../zn-install", features = ["test-clock"] }\n\n'
+                                  "[target.'cfg(unix)'.build-dependencies]\n"
+                                  'zn-sql = { path = "../zn-sql", features = ["admin"] }\n',
+        "crates/zn-a/src/pools.rs": "fn a() { Db::connect(&DbConfig::new(u)) }\nfn b() { Control::connect(u) }\n"
+                                    "fn c() { zn_sql::admin::Admin\n    ::connect(u) }\n#[cfg(test)]\nfn d() { DbConfig::new(u) }\n",
+        "crates/zn-a/src/early.rs": "#[cfg(test)]\nmod early {\n    fn t() { DbConfig::new(u); }\n}\n"
+                                    "fn after() { DbConfig::new(u) }\n",
+        "crates/zn-a/src/alias.rs": "use zn_sql::control::Control as C;\nuse zn_sql::{DbConfig as Pool};\n"
+                                    "fn a() { C::connect(u) }\nfn b() { Pool::new(u) }\nfn c() { open_owned(&e) }\n",
+        "crates/zn-a/src/reexport.rs": "pub use zn_sql::DbConfig as Shared;\n",
+        "crates/zn-a/src/dodge.rs": "fn a() { let p = urls.map(DbConfig::new); }\n"
+                                    "fn b() { DbConfig::r#new(u); Control::r#connect(u); }\n"
+                                    "fn c() { <DbConfig>::new(u) }\ntype P = zn_sql::DbConfig;\nfn d() { P::new(u) }\n"
+                                    "fn e() { DbConfig::new::<>(u) }\nfn f() { Shared::new(u) }\n"
+                                    "type Q = Shared; fn g() { Q::new(u) }\n"
+                                    "fn h() { <zn_sql::DbConfig>::new(u) }\n"
+                                    "fn i() { <::zn_sql::DbConfig as From<String>>::from(u) }\n"
+                                    "type R<T = Vec<u8>> = DbConfig; fn j() { R::new(u) }\n",
+        "crates/zn-a/src/nested.rs": "#[cfg(test)]\nmod early {\n    /* /* */ { */\n    fn t() { DbConfig::new(u); }\n}\n"
+                                     "fn after() { DbConfig::new(u) }\n",
+        "crates/zn-a/src/unclosed.rs": "#[cfg(test)]\nmod t {\n    fn t() { DbConfig::new(u); }\n",
+        "crates/zn-a/src/sem.rs": "fn s() { Semaphore::new(4) }\nuse tokio::sync::Semaphore as Gate;\n"
+                                  "fn t() { tokio::sync::Semaphore\n    ::const_new(1) }\n"
+                                  "type Lock = tokio::sync::Semaphore;\nfn u() { Lock::new(2) }\n"
+                                  "fn v() { <Semaphore>::new(3) }\nfn w() { <tokio::sync::Semaphore as Default>::default() }\n",
+        "crates/zn-a/src/sem_use.rs": "fn x() { Gate::new(1) }\nfn y() { r#Lock::const_new(1) }\n",
+        "crates/zn-sql/src/control.rs": "fn c() { tokio_postgres::connect(u, NoTls) }\nfn d() { cfg.connect(NoTls) }\n"
+                                        "fn e() { cfg.connect_raw(s, connector.clone()) }\n"
+                                        "use tokio_postgres::{Config, connect};\nfn f() { let o = open_owned; }\n",
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+
+        def stage(contents: dict[str, str]) -> None:
+            for path, text in contents.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text)
+            git("add", "-A", cwd=root)
+
+        stage(good)
+        assert run(root, staged=False) == [], run(root, staged=False)
+        assert run(root, staged=True), "new crate files without docs/status.md must fail when staged"
+        # The same rule over a pull request's commits (CI): files added since the base without status.md.
+        commit = ("-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m")
+        (root / "docs/status.md").write_text("# Status\n")
+        git("add", "docs/status.md", cwd=root)
+        git(*commit, "base", cwd=root)
+        assert run(root, staged=False, base="HEAD") == [], run(root, staged=False, base="HEAD")
+        (root / "crates/zn-sql/src/extra.rs").write_text("")
+        git("add", "crates/zn-sql/src/extra.rs", cwd=root)
+        git(*commit, "add a file", cwd=root)
+        assert any("docs/status.md" in e for e in run(root, staged=False, base="HEAD~1")), \
+            "files added since the base without docs/status.md must fail"
+        git("rm", "-q", "crates/zn-sql/src/extra.rs", cwd=root)
+        git(*commit, "remove it again", cwd=root)
+        stage(bad)
+        found = "\n".join(run(root, staged=False))
+        for expected in ("global-min-publish-age", "exact version", "ZN-E999", "'rand'", "full commit SHA",
+                         "pinned by digest", "ci.yml:4: images must be pinned", "ci.yml:7: images must be pinned",
+                         "ci.yml:8: images must be pinned", "image redis is pinned to 2 digests", "crates/zn-b",
+                         "sneaky.rs:1: unsafe", "sneaky.rs:2: unsafe",
+                         "sneaky.rs:5: unsafe", "sneaky.rs:10: unsafe", "sneaky.rs:14: unsafe",
+                         "sneaky.rs:15: unsafe", "sneaky.rs:16: unsafe", "sneaky.rs:17: unsafe",
+                         "sneaky.rs:18: unsafe",
+                         "zn-t/src/main.rs:1: unsafe",
+                         "zn-t/Cargo.toml: needs [lints]", "member 'tools/gone'",
+                         "zn-runtime/src/lib.rs:1: unsafe", "zn-b/Cargo.toml: needs [lints]",
+                         "zn-runtime/Cargo.toml: [lints] must equal",
+                         "net.rs:1: outbound network (lookup_host)", "net.rs:2: outbound network (TcpStream::connect)",
+                         "net.rs:3: outbound network (hyper_util::client)", "net.rs:4: outbound network (reqwest)",
+                         "net.rs:5: outbound network (to_socket_addrs)",
+                         "net.rs:6: outbound network (TcpStream ::connect_timeout)",
+                         "net.rs:8: outbound network (TcpSocket)", "net.rs:8: outbound network (UdpSocket)",
+                         "net.rs:9: outbound network (hyper::client)",
+                         "net.rs:10: outbound network (hyper group: client)",
+                         "net.rs:12: outbound network (hyper group: client)",
+                         "net.rs:13: outbound network (hyper group: self as)",
+                         "net.rs:14: outbound network (hyper renamed: hyper::*)",
+                         "net.rs:15: outbound network (hyper renamed: use hyper as)",
+                         "net.rs:16: outbound network (hyper renamed: crate hyper_util as)",
+                         "net.rs:18: outbound network (hyper renamed: {hyper as)",
+                         "net.rs:19: outbound network (hyper renamed: , hyper_util as)",
+                         "zn-a/tests/helper.rs:1: outbound network",
+                         "zn-c/Cargo.toml: zn-testkit only as a dev-dependency",
+                         "zn-c/Cargo.toml: zn-sql feature 'meter' only in dev-dependencies",
+                         "zn-c/Cargo.toml: zn-sql feature 'admin' only in dev-dependencies",
+                         "zn-c/Cargo.toml: zn-install feature 'test-clock' only in dev-dependencies",
+                         "Cargo.toml: [workspace.dependencies] zn-sql feature 'meter' reaches normal builds",
+                         "pools.rs:1: a database pool without explicit limits (DbConfig::new)",
+                         "pools.rs:2: a database pool without explicit limits (Control::connect)",
+                         "pools.rs:3: a database pool without explicit limits (Admin ::connect)",
+                         "pools.rs:6: a database pool without explicit limits (DbConfig::new)",
+                         "early.rs:5: a database pool without explicit limits (DbConfig::new)",
+                         "alias.rs:3: a database pool without explicit limits (C::connect)",
+                         "alias.rs:4: a database pool without explicit limits (Pool::new)",
+                         "alias.rs:5: a database pool without explicit limits (open_owned)",
+                         f"dodge.rs:1: {LIMIT} (DbConfig::new)", f"dodge.rs:2: {LIMIT} (DbConfig::r#new)",
+                         f"dodge.rs:2: {LIMIT} (Control::r#connect)", f"dodge.rs:3: {LIMIT} (<DbConfig>::)",
+                         f"dodge.rs:5: {LIMIT} (P::new)", f"dodge.rs:6: {LIMIT} (DbConfig::new)",
+                         f"dodge.rs:7: {LIMIT} (Shared::new)", f"dodge.rs:8: {LIMIT} (Q::new)",
+                         f"dodge.rs:9: {LIMIT} (<zn_sql::DbConfig>::)",
+                         f"dodge.rs:10: {LIMIT} (<::zn_sql::DbConfig as From<String>>::)",
+                         f"dodge.rs:11: {LIMIT} (R::new)",
+                         f"nested.rs:6: {LIMIT} (DbConfig::new)",
+                         "unclosed.rs:1: a #[cfg(test)] mod whose braces never close",
+                         f"unclosed.rs:3: {LIMIT} (DbConfig::new)",
+                         f"control.rs:1: {LIMIT} (tokio_postgres::connect)", f"control.rs:2: {LIMIT}",
+                         f"control.rs:3: {LIMIT}", f"control.rs:4: {LIMIT}", f"control.rs:5: {LIMIT} (open_owned)",
+                         f"sem.rs:1: {SEMAPHORE}", f"sem.rs:2: {SEMAPHORE}", f"sem.rs:3: {SEMAPHORE}",
+                         f"sem.rs:5: {SEMAPHORE} (type Lock", f"sem.rs:6: {SEMAPHORE} (Lock::new)",
+                         f"sem.rs:7: {SEMAPHORE} (<Semaphore>::)", f"sem.rs:8: {SEMAPHORE} (<tokio::sync::Semaphore",
+                         f"sem_use.rs:1: {SEMAPHORE} (Gate::new)", f"sem_use.rs:2: {SEMAPHORE} (r#Lock::const_new)"):
+            assert expected in found, f"self-test: no error mentioning {expected!r} in:\n{found}"
+        for unexpected in ("net.rs:11:", "net.rs:17:", "nested.rs:4:", "quiet.rs", "zn-sql/src/db.rs", "zn-sql/src/tls.rs", "lane.rs", "fair.rs"):
+            assert unexpected not in found, f"self-test: an error mentioning {unexpected!r} in:\n{found}"
+        # An allowlist entry whose file holds no semaphore any more, or is gone, is stale.
+        files = git("ls-files", cwd=root).splitlines()
+        stale = "\n".join(check_semaphores(files, root, {"crates/zn-a/src/fair.rs": "r", "crates/zn-a/src/gone.rs": "r",
+                                                         "crates/zn-sql/src/db/lane.rs": "r"}))
+        for expected in ("crates/zn-a/src/fair.rs: a stale", "crates/zn-a/src/gone.rs: a stale"):
+            assert expected in stale, f"self-test: no error mentioning {expected!r} in:\n{stale}"
+        assert "lane.rs" not in stale, stale
+    with tempfile.TemporaryDirectory() as tmp:
+        # The formula vectors: the generator's output passes, one hand-edited vector fails.
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        generator = (Path(__file__).resolve().parent / "formula_vectors.py").read_text()
+        vectors = subprocess.run([sys.executable, "-I", "-", "--stdout"], input=generator, capture_output=True,
+                                 text=True, check=True).stdout
+        (root / "tools").mkdir()
+        (root / "spec" / "vectors").mkdir(parents=True)
+        (root / VECTOR_GENERATOR).write_text(generator)
+        (root / VECTOR_FILE).write_text(vectors)
+        git("add", VECTOR_GENERATOR, VECTOR_FILE, cwd=root)
+        assert check_vectors(git("ls-files", cwd=root).splitlines(), root) == []
+        edited = vectors.replace('"expect": "', '"expect": "1', 1)
+        assert edited != vectors
+        (root / VECTOR_FILE).write_text(edited)
+        git("add", VECTOR_FILE, cwd=root)
+        found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
+        assert found and VECTOR_FILE in found[0], found
+        git("rm", "-q", "--cached", VECTOR_FILE, cwd=root)
+        assert check_vectors(git("ls-files", cwd=root).splitlines(), root), "a missing vector file must fail"
+        (root / VECTOR_FILE).write_text(vectors)
+        git("add", VECTOR_FILE, cwd=root)
+        git("mv", VECTOR_GENERATOR, "tools/renamed.py", cwd=root)
+        found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
+        assert found and VECTOR_GENERATOR in found[0], "vectors without their generator must fail"
+    stats_self_test()
+    private_paths_self_test()
+    sql_text_self_test()
+    debug_secrets_self_test()
+    guide_settings_self_test()
+    print("check_repo self-test passed")
+
+
+LIMIT = "a database pool without explicit limits"
+
+
+def check_egress(files: list[str], cwd: Path) -> list[str]:
+    crates, _ = rust_crates(files, cwd)
+    errors = []
+    for f in files:
+        if f.endswith(".rs") and not f.startswith(EGRESS_DIR) and any(f.startswith(f"{d}/") for d in crates):
+            code = blank_rust(read(f, cwd) or "")
+            for m in EGRESS_CODE.finditer(code):
+                n = code.count("\n", 0, m.start()) + 1
+                errors.append(f"{f}:{n}: outbound network ({' '.join(m.group(0).split())}) is allowed only in "
+                              f"{EGRESS_DIR} (CLAUDE.md rule 12)")
+            for n, what in egress_hidden(code):
+                errors.append(f"{f}:{n}: outbound network ({what}) is allowed only in {EGRESS_DIR} "
+                              f"(CLAUDE.md rule 12)")
+    return errors
+
+
+def egress_hidden(code: str) -> list[tuple[int, str]]:
+    """The hyper client modules reached through a braced group, a glob or a renamed crate (`EGRESS_GROUP`,
+    `EGRESS_RENAME`): each with its line."""
+    found = []
+    for m in EGRESS_GROUP.finditer(code):
+        depth, end = 1, m.end()
+        while end < len(code) and depth:
+            depth += {"{": 1, "}": -1}.get(code[end], 0)
+            end += 1
+        inner = EGRESS_GROUP_INNER.search(code, m.end(), end)
+        if inner:
+            found.append((code.count("\n", 0, inner.start()) + 1, f"hyper group: {inner.group(0)}"))
+    for m in EGRESS_RENAME.finditer(code):
+        found.append((code.count("\n", 0, m.start()) + 1, f"hyper renamed: {' '.join(m.group(0).split())}"))
+    return found
+
+
+def check_test_only(files: list[str], cwd: Path) -> list[str]:
+    """zn-testkit only as a dev-dependency, and zn-sql's test-only features only in dev-dependencies (or in
+    zn-testkit's own dependencies)."""
+    crates, _ = rust_crates(files, cwd)
+    errors = []
+    for d in sorted(crates):
+        data = tomllib.loads(read(f"{d}/Cargo.toml", cwd) or "")
+        own = data.get("package", {}).get("name", "")
+        tables = [data.get("dependencies", {}), data.get("build-dependencies", {})]
+        for target in data.get("target", {}).values():
+            tables += [target.get("dependencies", {}), target.get("build-dependencies", {})]
+        for table in tables:
+            for key, spec in table.items():
+                name = spec.get("package", key) if isinstance(spec, dict) else key
+                if name == TESTKIT:
+                    errors.append(f"{d}/Cargo.toml: {TESTKIT} only as a dev-dependency")
+                features = set(spec.get("features", [])) if isinstance(spec, dict) else set()
+                for feature in sorted(features & TEST_ONLY_FEATURES.get(name, set())):
+                    if own != TESTKIT:
+                        errors.append(f"{d}/Cargo.toml: {name} feature {feature!r} only in dev-dependencies "
+                                      f"(or through {TESTKIT})")
+    # A feature set in [workspace.dependencies] reaches every member that inherits the entry, normal
+    # dependencies included, so the test-only ones are never set there.
+    shared = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("dependencies", {})
+    for key, spec in shared.items():
+        name = spec.get("package", key) if isinstance(spec, dict) else key
+        features = set(spec.get("features", [])) if isinstance(spec, dict) else set()
+        for feature in sorted(features & TEST_ONLY_FEATURES.get(name, set())):
+            errors.append(f"Cargo.toml: [workspace.dependencies] {name} feature {feature!r} reaches normal "
+                          "builds; set it only in a crate's dev-dependencies")
+    return errors
+
+
+def without_test_mods(code: str) -> tuple[str, int | None]:
+    """`code` with every inline `#[cfg(test)] mod name { ... }` blanked to its matching brace (newlines kept), so
+    nothing before or after one is skipped. Comments and literals are blanked already, so braces count true.
+    Fails closed: the second value is the line of a test module whose braces never close (nothing is blanked
+    for it), else None."""
+    out = list(code)
+    for m in CFG_TEST_MOD.finditer(code):
+        if m.group(2) != "{":
+            continue
+        depth, end = 0, None
+        for i in range(m.end() - 1, len(code)):
+            if code[i] == "{":
+                depth += 1
+            elif code[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        if end is None:
+            return code, code.count("\n", 0, m.start()) + 1
+        for i in range(m.start(), end):
+            if out[i] != "\n":
+                out[i] = " "
+    return "".join(out), None
+
+
+def unbounded_names(blank: dict[str, str]) -> dict[str, str]:
+    """Every name that stands for `Control`, `Admin` or `DbConfig` in any scanned file (`X as A`,
+    `type A = path::X;`, chains of them), mapped to the call that opens without limits."""
+    return alias_names(blank, UNBOUNDED_TYPES)
+
+
+def alias_names(blank: dict[str, str], base: dict[str, str]) -> dict[str, str]:
+    """`base` and every name that stands for one of its names in any of the `blank` files (`X as A`,
+    `type A = path::X;`, chains of them), each mapped to the value of the name it stands for."""
+    names = dict(base)
+    grew = True
+    while grew:
+        grew = False
+        for code in blank.values():
+            pairs = ALIAS_AS.findall(code)
+            for alias, target in ALIAS_TYPE.findall(code):
+                last = LAST_SEGMENT.search(target)
+                if last:
+                    pairs.append((last.group(1), alias))
+            for name, alias in pairs:
+                if name in names and alias not in names:
+                    names[alias] = names[name]
+                    grew = True
+    return names
+
+
+def check_limits(files: list[str], cwd: Path) -> list[str]:
+    """Outside tests, every database pool and connection is built with explicit limits (UNBOUNDED_TYPES and
+    their aliases, RAW_OPEN, RAW_CONNECT)."""
+    crates, _ = rust_crates(files, cwd)
+    sources = [f for f in files if f.endswith(".rs") and not f.startswith(f"crates/{TESTKIT}/")
+               and any(f.startswith(f"{d}/src/") for d in crates)]
+    blank = {f: blank_rust(read(f, cwd) or "") for f in sources}
+    patterns = []
+    for name, call in unbounded_names(blank).items():
+        n = re.escape(name)
+        patterns.append(re.compile(rf"\b(?:r#)?{n}\s*::\s*(?:r#)?{call}\b"
+                                   rf"|<\s*(?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*(?:r#)?{n}\b"
+                                   rf"(?:\s+as\s+[\w:\s<>,]*?)?\s*>\s*::"))
+    # Files of `#[cfg(test)] mod name;`: name.rs and everything under name/ beside the declaring file.
+    test_only = []
+    for f, code in blank.items():
+        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
+        test_only += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
+    errors = []
+    for f, code in blank.items():
+        if any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_only):
+            continue
+        code, open_at = without_test_mods(code)
+        if open_at is not None:
+            errors.append(f"{f}:{open_at}: a #[cfg(test)] mod whose braces never close, so the limits gate "
+                          "cannot tell where it ends; the whole file is checked")
+        own = list(patterns)
+        if f not in RAW_OPEN_FILES:
+            own.append(RAW_OPEN)
+        if f not in RAW_CONNECT_FILES:
+            own.append(RAW_CONNECT)
+        for pattern in own:
+            for m in pattern.finditer(code):
+                n = code.count("\n", 0, m.start()) + 1
+                name = " ".join(m.group(0).rstrip("(").split())
+                errors.append(f"{f}:{n}: a database pool without explicit limits ({name}); use DbConfig::requests, "
+                              "jobs or install, Control::connect_with or Admin::connect_with (docs/decisions.md "
+                              "section 8)")
+    return errors
+
+
+def main() -> int:
+    if "--self-test" in sys.argv:
+        # The self-tests build their own temporary repositories; a variable git exports to a hook (GIT_DIR in a
+        # worktree, GIT_INDEX_FILE) would point their git commands at this repository instead.
+        for name in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_PREFIX", "GIT_COMMON_DIR",
+                     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"):
+            os.environ.pop(name, None)
+        self_test()
+        self_test_workflows()
+        self_test_pnpm_pin()
+        return 0
+    root = Path(git("rev-parse", "--show-toplevel", cwd=Path.cwd()).strip())
+    base = None
+    if "--base" in sys.argv:
+        at = sys.argv.index("--base") + 1
+        if at >= len(sys.argv) or sys.argv[at].startswith("--"):
+            print("usage: tools/check_repo.py [--staged | --base REV | --self-test]", file=sys.stderr)
+            return 2
+        base = sys.argv[at]
+    errors = run(root, staged="--staged" in sys.argv, base=base)
+    for e in errors:
+        print(f"check_repo: {e}", file=sys.stderr)
+    return 1 if errors else 0
+
+
+def blank_rust(code: str) -> str:
+    """`code` with comments (nested block comments too) and string, raw-string, byte-string and char literals
+    each replaced by one space plus the newlines they held, so line numbers stay true. An unterminated one
+    runs to the end of the file (the compiler refuses that file anyway)."""
+    out, i = [], 0
+    for start, end, _, _ in rust_tokens(code):
+        out.append(code[i:start])
+        out.append(" " + "\n" * code.count("\n", start, end))
+        i = end
+    out.append(code[i:])
+    return "".join(out)
+
+
+# The formula vectors (docs/decisions.md 4 "Module authoring"): spec/vectors/formula.json is exactly what
+# tools/formula_vectors.py writes. Both are read from the index and the generator runs isolated on stdin, so what
+# is committed is what is checked.
+VECTOR_GENERATOR = "tools/formula_vectors.py"
+VECTOR_FILE = "spec/vectors/formula.json"
+
+
+def check_vectors(files: list[str], cwd: Path) -> list[str]:
+    if VECTOR_GENERATOR not in files:
+        # Renaming or removing the generator must not switch the gate off while the vectors stay.
+        return [f"{VECTOR_FILE} is tracked but {VECTOR_GENERATOR} is not: the vectors need their generator"] \
+            if VECTOR_FILE in files else []
+    generator = read(VECTOR_GENERATOR, cwd) or ""
+    run_it = subprocess.run([sys.executable, "-I", "-", "--stdout"], input=generator, capture_output=True, text=True,
+                            cwd=cwd, timeout=60)
+    if run_it.returncode != 0:
+        return [f"{VECTOR_GENERATOR} failed: {run_it.stderr.strip().splitlines()[-1:] or ['no output']}"]
+    committed = read(VECTOR_FILE, cwd) if VECTOR_FILE in files else None
+    if committed != run_it.stdout:
+        return [f"{VECTOR_FILE} is not what {VECTOR_GENERATOR} writes: run python3 {VECTOR_GENERATOR} and commit "
+                "the result (never edit the vectors by hand)"]
+    return []
+
+
+# Rule 20 and audit2 K (docs/decisions.md section 8 "Observability"): every method that reports a pool, cache or
+# share outside tests is read by the operator listener's file, and every file that builds a fair share
+# (`Fair::new`) outside tests is named there, so nothing goes unmeasured. A reporting method is any
+# `pub fn <name>(&self) -> <path::>XStats` and any `pub fn stats(&self ...)`. It counts as read when METRICS_FILE
+# names, in code (comments and strings blanked first, so a comment never satisfies it), the call `.<name>(` and
+# the returned `XStats` type, and names the method's own type (the impl's last path segment, without generics)
+# in code or in its comments (a `Fair` is reached through its holder's method; the file says which). A file with
+# a `Fair::new` is matched by its path, in code or comments.
+METRICS_FILE = "crates/zn-server/src/metrics.rs"
+STATS_FN = re.compile(r"\bpub\s+fn\s+(\w+)\s*(?:<[^>]*>)?\s*\(\s*&\s*self\b([^)]*)\)\s*"
+                      r"(?:->\s*(?:[\w]+::)*(\w+))?")
+# An item `impl` starts its line (an argument's or a return's `impl Trait` does not).
+IMPL_OF = re.compile(r"^[ \t]*(?:unsafe\s+)?impl\b\s*(?:<[^{]*?>)?\s*(?:[\w:]+(?:<[^{]*?>)?\s+for\s+)?"
+                     r"(?:[\w]+::)*(\w+)", re.M)
+FAIR_NEW = re.compile(r"\bFair\s*::\s*(?:<[^>]*>\s*::\s*)?new\b")
+
+
+def reporting(m: re.Match) -> str | None:
+    """The `Stats` type a matched method returns ("" for a `stats` method returning something else), or None
+    when the method reports nothing."""
+    name, args, returned = m.group(1), m.group(2), m.group(3) or ""
+    if returned.endswith("Stats") and not args.strip(" ,"):
+        return returned
+    return "" if name == "stats" else None
+
+
+def check_stats(files: list[str], cwd: Path) -> list[str]:
+    crates, _ = rust_crates(files, cwd)
+    sources = [f for f in files if f.endswith(".rs") and any(f.startswith(f"{d}/src/") for d in crates)]
+    blank = {f: blank_rust(read(f, cwd) or "") for f in sources}
+    test_only = []
+    for f, code in blank.items():
+        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
+        test_only += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
+    named = read(METRICS_FILE, cwd) or "" if METRICS_FILE in files else ""
+    named_code = blank_rust(named)
+    errors = []
+    for f, code in blank.items():
+        if any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_only):
+            continue
+        code, _ = without_test_mods(code)
+        for m in STATS_FN.finditer(code):
+            returned = reporting(m)
+            impls = list(IMPL_OF.finditer(code, 0, m.start()))
+            if returned is None or not impls:
+                continue
+            owner, method = impls[-1].group(1), m.group(1)
+            missing = [] if re.search(rf"\b{re.escape(owner)}\b", named) else [f"the type {owner}"]
+            if not re.search(rf"\.\s*{re.escape(method)}\s*\(", named_code):
+                missing.append(f"a call .{method}()")
+            if returned and not re.search(rf"\b{re.escape(returned)}\b", named_code):
+                missing.append(f"the type {returned} in code")
+            if missing:
+                n = code.count("\n", 0, m.start()) + 1
+                errors.append(f"{f}:{n}: {owner}::{method} reports stats but the metrics listener does not read it "
+                              f"(missing in {METRICS_FILE}: {', '.join(missing)}): add a Source for it there "
+                              f"(CLAUDE.md rule 20)")
+        if f != METRICS_FILE:
+            for m in FAIR_NEW.finditer(code):
+                if f not in named:
+                    n = code.count("\n", 0, m.start()) + 1
+                    errors.append(f"{f}:{n}: a fair share (Fair::new) the metrics listener does not name: give it "
+                                  f"a pool label in {METRICS_FILE} and name this file there (CLAUDE.md rule 20)")
+    return errors
+
+
+def stats_self_test() -> None:
+    """The stats rule: read methods and named files pass; an unread method, one named only in a comment, an
+    unnamed file fail; tests, comments and methods that report nothing are skipped."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        reader = ("//! Pool. Fair::new: crates/zn-a/src/lib.rs -> pool \"a\".\n"
+                  "fn read(p: &Pool<u8>, c: &Cache, d: &Db) {\n"
+                  "    let _: S = p.stats();\n    let _: CacheStats = c.stats();\n"
+                  "    let _: zn_x::WaveStats = d.waves();\n}\n")
+        tree = {
+            "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n',
+            "crates/zn-a/Cargo.toml": '[package]\nname = "zn-a"\n',
+            "crates/zn-a/src/lib.rs": "mod pool;\n#[cfg(test)]\nmod tests;\n"
+                                      "impl<K: Eq> Pool<K> {\n    pub fn stats(&self) -> S { S }\n}\n"
+                                      "// pub fn stats(&self) in a comment\n"
+                                      "fn f() { let s = Fair::new(2, 1); }\n"
+                                      "#[cfg(test)]\nmod inline {\n    impl Probe { pub fn stats(&self) {} }\n"
+                                      "    fn t() { Fair::new(1, 1); }\n}\n",
+            "crates/zn-a/src/pool.rs": "impl Show for Cache {\n    fn fmt(&self) {}\n}\n"
+                                       "impl Cache {\n    pub fn stats(&self) -> CacheStats { CacheStats }\n}\n"
+                                       "impl Db {\n    fn take(r: impl Reply) {}\n"
+                                       "    pub fn waves(&self) -> crate::WaveStats { todo() }\n"
+                                       "    pub fn name(&self) -> Name { Name }\n"
+                                       "    pub fn at(&self, i: usize) -> AtStats { todo() }\n}\n",
+            "crates/zn-a/src/tests.rs": "impl Mock { pub fn stats(&self) {} }\nfn t() { Fair::new(1, 1); }\n",
+            "crates/zn-server/Cargo.toml": '[package]\nname = "zn-server"\n',
+            METRICS_FILE: reader,
+        }
+        for path, text in tree.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(text)
+        git("add", *tree, cwd=root)
+        found = check_stats(git("ls-files", cwd=root).splitlines(), root)
+        assert found == [], f"self-test: the stats rule refused a read tree: {found}"
+        # Named only in comments: the calls and Stats types no longer count.
+        commented = "".join(f"// {line}\n" for line in reader.splitlines())
+        (root / METRICS_FILE).write_text(commented.replace("// //! Pool.", "//! Pool, Cache, Db."))
+        git("add", METRICS_FILE, cwd=root)
+        found = check_stats(git("ls-files", cwd=root).splitlines(), root)
+        for expected in ("lib.rs:5: Pool::stats", "pool.rs:5: Cache::stats", "the type CacheStats in code",
+                         "pool.rs:9: Db::waves", "a call .waves()", "the type WaveStats in code"):
+            assert any(expected in e for e in found), f"self-test: no error mentioning {expected!r} in:\n{found}"
+        assert len(found) == 3, f"self-test: unexpected stats errors: {found}"
+        (root / METRICS_FILE).write_text("//! Pool only.\nfn read(p: &Pool<u8>) {\n    let _: S = p.stats();\n}\n")
+        git("add", METRICS_FILE, cwd=root)
+        found = check_stats(git("ls-files", cwd=root).splitlines(), root)
+        for expected in ("pool.rs:5: Cache::stats", "the type Cache,", "pool.rs:9: Db::waves", "the type Db,",
+                         "lib.rs:8: a fair share"):
+            assert any(expected in e for e in found), f"self-test: no error mentioning {expected!r} in:\n{found}"
+        assert len(found) == 3, f"self-test: tests or comments were checked by the stats rule: {found}"
+
+
+# CLAUDE.md rule 18, "a fair share per tenant" (audit "proposed rule 4"): every semaphore in the crates' src/
+# goes through zn-fair, whose `Fair` bounds the total and each tenant, or is listed here with the reason it
+# may stay a plain semaphore for now. An alias of the type (`Semaphore as X`, `type X = Semaphore;`, in any
+# crate file) counts as a use, and so does every constructor or qualified path through the type or an alias
+# (`X::new`, `X::const_new`, `<X>::`, `<path::X as Trait>::`). An allowlist entry whose file is gone or holds
+# no semaphore any more is stale and fails.
+SEMAPHORE = "a plain semaphore: use zn_fair::Fair (a total and a share per tenant)"
+SEMAPHORE_ALLOWED = {
+    # C3's writer and scanner share per tenant, built before zn-fair; it moves onto zn-fair in its own PR
+    # (the contract brief, private research notes).
+    "crates/zn-sql/src/db/lane.rs": "the request lanes' share per tenant, until it moves onto zn-fair",
+}
+FAIR_DIR = "crates/zn-fair/"
+
+
+def check_semaphores(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
+    allowed = SEMAPHORE_ALLOWED if allowed is None else allowed
+    sources = [f for f in files if f.endswith(".rs") and f.startswith("crates/") and "/src/" in f]
+    blank = {f: blank_rust(read(f, cwd) or "") for f in sources}
+    names = alias_names(blank, {"Semaphore": "Semaphore"})
+    patterns = []
+    for name in names:
+        n = re.escape(name)
+        patterns.append(re.compile(rf"\b(?:r#)?{n}\s*::\s*(?:r#)?\w*new\w*"
+                                   rf"|<\s*(?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*(?:r#)?{n}\b"
+                                   rf"(?:\s+as\s+[\w:\s<>,]*?)?\s*>\s*::"))
+    errors, used = [], set()
+    for f, code in blank.items():
+        if f.startswith(FAIR_DIR):
+            continue
+        found = [m for p in patterns for m in p.finditer(code)]
+        found += [m for m in ALIAS_AS.finditer(code) if m.group(1) in names]
+        for m in ALIAS_TYPE.finditer(code):
+            last = LAST_SEGMENT.search(m.group(2))
+            if last and last.group(1) in names:
+                found.append(m)
+        if found:
+            used.add(f)
+        if f in allowed:
+            continue
+        for m in sorted(found, key=lambda m: m.start()):
+            n = code.count("\n", 0, m.start()) + 1
+            errors.append(f"{f}:{n}: {SEMAPHORE} ({' '.join(m.group(0).split())}), or list it in "
+                          "tools/check_repo.py SEMAPHORE_ALLOWED with the reason")
+    for f in sorted(set(allowed) - used):
+        errors.append(f"{f}: a stale SEMAPHORE_ALLOWED entry in tools/check_repo.py: the file is gone or holds no "
+                      "semaphore; remove the entry")
+    return errors
+
+
+
+
+# Routine RO6 (docs/status.md "Routines"; the lesson of the notes paths that reached a public file): the
+# private notes folder is not part of this repository, so no tracked text file may name a path inside it.
+# `notes/<anything>` is a path into it, with these exceptions: nothing after the slash (the folder named in
+# .gitignore); the word in prose ("release notes/changelog"); and a JSON pointer such as `/values/notes/0`,
+# which is any `.../notes/<rest>` inside a longer path whose rest has no file extension and does not start
+# with `handoff`. A path that starts with `~` or `/home/` or `/Users/` is always a path. The patterns are
+# written with `[/]` so this file does not match itself.
+PRIVATE_NOTES = re.compile(r"(?<![\w.\-])notes[/](?P<rest>[\w.\-/]+)")
+PRIVATE_HANDOFF = re.compile(r"(?<![\w.\-])notes[/]handoff\b")
+PRIVATE_PROSE = re.compile(r"\brelease notes[/](?=\w+(?!\S*\.\w))", re.I)
+
+
+def private_path_in(line: str) -> bool:
+    if PRIVATE_HANDOFF.search(line):  # the handoff folder is a path whatever precedes it
+        return True
+    line = PRIVATE_PROSE.sub("prose ", line)
+    for m in PRIVATE_NOTES.finditer(line):
+        rest = m.group("rest")
+        before = line[:m.start()]
+        token = re.split(r"[\s\"'`(\[=]", before)[-1]
+        if re.match(r"handoff\b", rest) or token.startswith(("~", "/home/", "/Users/")):
+            return True
+        if before.endswith("/"):  # inside a longer path: a pointer unless it names a file
+            if re.search(r"\.\w+$", rest.rstrip("/")):
+                return True
+        else:
+            return True
+    return False
+
+
+def private_paths(text: str) -> list[int]:
+    """Line numbers (1-based) naming a path into the private notes folder."""
+    return [n for n, line in enumerate(text.splitlines(), 1) if private_path_in(line)]
+
+
+def check_private_paths(files: list[str], cwd: Path) -> list[str]:
+    """One `git grep` over the index finds the lines that mention the folder at all (binary files skipped);
+    only those lines go through the patterns, so this costs one process, not one per file."""
+    run_ = subprocess.run(["git", "grep", "--cached", "-I", "-n", "-F", "notes/"], cwd=cwd, capture_output=True,
+                          text=True, errors="replace", check=False)
+    if run_.returncode not in (0, 1):
+        return [f"git grep failed: {run_.stderr.strip()}"]
+    errors = []
+    for hit in run_.stdout.splitlines():
+        path, _, rest = hit.partition(":")
+        number, _, line = rest.partition(":")
+        if path in files and private_path_in(line):
+            errors.append(f"{path}:{number}: a path into the private notes folder (rule RO6): name the decision "
+                          "section, never a notes path")
+    return errors
+
+
+def private_paths_self_test() -> None:
+    folder = "no" + "tes/"
+    for line in (f"see {folder}handoff/audit.md", f"`{folder}handoff/`", f'"{folder}plan.md"', f"(./{folder}x.json)",
+                 f"/home/u/znova/{folder}handoff/a.md", f"{folder}handoff", f"{folder}reviews/2026-12.md",
+                 f"{folder}plan", f"{folder}audit.py", f"~/Projects/x/{folder}plan.md", f"~/Projects/x/{folder}plan",
+                 f"/Users/u/x/{folder}a", f"see {folder}plan.md for it", f"a/b/{folder}handoff/x", f"release {folder}handoff/x.md", f"patch {folder}handoff",
+                 f"meeting {folder}plan.md", f"the study {folder}handoff/a.md", f"release {folder}plan.md"):
+        assert private_paths(line) == [1], line
+    for line in ('"/values/notes/0"', "rule('/values/notes/2/text', '/values/notes/0')", "/notes/", "/notes/\n",
+                 "a_notes/b.md", "the notes/ folder", "release notes/changelog", "Release notes/changelog",
+                 '{"values": {"notes": [1]}}', "/values/notes/title", "/values/notes/2/", "notes/"):
+        assert private_paths(line) == [], line
+    assert private_paths("ok\n" + folder + "handoff/x\nok") == [2]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "a.md").write_text(f"x {folder}handoff/y.md\n")
+        (root / "b.bin").write_bytes(b"\xff\x00" + folder.encode() + b"handoff")
+        (root / "c.json").write_text('{"p": "/values/notes/0"}\n')
+        git("add", "a.md", "b.bin", "c.json", cwd=root)
+        found = check_private_paths(["a.md", "b.bin", "c.json"], root)
+        assert len(found) == 1 and found[0].startswith("a.md:1:"), found
+
+
+# CLAUDE.md rule 7: all SQL comes from zn-sql, and no other crate holds a Postgres client. Outside crates/zn-sql and
+# outside test code (tests/, benches/ and examples/ of a member, an inline `#[cfg(test)] mod`, or a file of one), no
+# Rust string literal (plain, raw, byte or C, and the pieces of one `concat!` joined) may read as a SQL statement: a
+# leading keyword (after blanks, `(`, SQL comments or a `{placeholder}`) followed by the shape of that statement
+# (SQL_SHAPES: `SELECT .. FROM`, `INSERT INTO`, `UPDATE x SET`, `CREATE TABLE`, `GRANT .. ON`, `SET x TO`, a `$1`
+# placeholder, ...). Keywords match in any case, but a match not written in upper case also needs a mark of code
+# (SQL_MARK: `$1`, `;`, `=`, `::`, `*`), so a message such as "select the record_id from the menu" or "grant {role}
+# create on {} in its access section" passes. A piece of a statement built at run time (`push_str`, `+`) is caught by
+# SQL_FRAGMENT: an upper-case clause keyword followed by more text. No `.sql` file lives in a member outside zn-sql
+# and test directories, and no `include_str!` or `include_bytes!` outside test code names one (by its `.sql`
+# name; SQL kept under another extension or a name passed in a constant is out of scope). No member but zn-sql
+# names a Postgres driver or client crate in any of its dependency tables; an entry `x = { workspace = true }` is
+# read through `[workspace.dependencies]`, so a renamed tokio-postgres is found too (deny.toml's wrappers rule
+# covers tokio-postgres and the crates built on it as well, but only in CI).
+SQL_DIR = "crates/zn-sql/"
+SQL_TEST_DIRS = ("tests", "benches", "examples")
+SQL_ID = r"(?:[\w.\"$]|\{[^{}\s]*\})+"
+SQL_OBJECT = (r"(?:TABLE|INDEX|ROLE|SCHEMA|SEQUENCE|VIEW|MATERIALIZED\s+VIEW|FUNCTION|PROCEDURE|TRIGGER|TYPE|DOMAIN"
+              r"|POLICY|EXTENSION|DATABASE|USER|PUBLICATION|SUBSCRIPTION|AGGREGATE|COLLATION|OPERATOR|STATISTICS"
+              r"|TABLESPACE|SERVER|RULE|EVENT\s+TRIGGER|DEFAULT\s+PRIVILEGES|SYSTEM|COLUMN|CONSTRAINT)\b")
+SQL_KEYWORDS = (r"SELECT|INSERT|UPDATE|DELETE|MERGE|WITH|CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE|COPY|SET|BEGIN"
+                r"|START|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|LISTEN|UNLISTEN|NOTIFY|LOCK|DO|EXPLAIN")
+SQL_SHAPES = (
+    r"SELECT\b.*?\bFROM\b",
+    r"SELECT\s+(?:\*|\d|\(|'|[\w.]+\(|(?i:true|false|null)\b)",
+    r"INSERT\s+INTO\b",
+    rf"UPDATE\s+(?:ONLY\s+)?{SQL_ID}(?:\s+(?:AS\s+)?{SQL_ID})?\s+SET\b",
+    r"DELETE\s+FROM\b",
+    r"MERGE\s+INTO\b",
+    rf"WITH\s+(?:RECURSIVE\s+)?{SQL_ID}\s*(?:\([^)]*\)\s*)?AS\s+(?:NOT\s+)?(?:MATERIALIZED\s+)?\(",
+    rf"(?:CREATE(?:\s+OR\s+REPLACE)?(?:\s+(?:UNIQUE|TEMP|TEMPORARY|UNLOGGED|GLOBAL|LOCAL)\b|\s*\{{[^{{}}\s]*\}})*"
+    rf"|ALTER|DROP)(?:\s+|(?<=\}}))(?:IF\s+EXISTS\s+)?{SQL_OBJECT}",
+    r"DROP\s+(?:DEFAULT|NOT\s+NULL|IDENTITY)\b",
+    rf"TRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?{SQL_ID}\s*(?:[,;]|$|\b(?:CASCADE|RESTRICT|RESTART|CONTINUE)\b)",
+    r"GRANT\s.+?\s(?:ON|TO)\s",
+    r"REVOKE\s.+?\s(?:ON|FROM)\s",
+    rf"COPY\s+(?:{SQL_ID}|\().*?\b(?:FROM|TO)\b",
+    r"SET\s+(?:SESSION\s+|LOCAL\s+)?(?:ROLE\b|TRANSACTION\b|CONSTRAINTS\b|SESSION\s+AUTHORIZATION\b|[\w.]+\s*(?:=|TO\b))",
+    r"(?:BEGIN|START\s+TRANSACTION)\s*(?:;|$|\b(?:TRANSACTION|WORK|ISOLATION|READ|DEFERRABLE)\b)",
+    r"BEGIN\s+(?:ATOMIC|RETURN|IF|PERFORM|RAISE|FOR|EXECUTE|DECLARE)\b",
+    r"(?:COMMIT|ROLLBACK)\s*(?:;|$|\b(?:TRANSACTION|WORK|PREPARED|AND|TO)\b)",
+    rf"(?:RELEASE\s+)?SAVEPOINT\s+{SQL_ID}\s*(?:;|$)",
+    rf"(?:UN)?LISTEN\s+{SQL_ID}\s*(?:;|$)",
+    rf"NOTIFY\s+{SQL_ID}\s*(?:[,;]|$)",
+    rf"LOCK\s+(?:TABLE\s+)?{SQL_ID}\s+IN\b",
+    r"DO\s+(?:\$|\{)",
+    r"EXPLAIN\s+(?:\(|ANALYZE\b|SELECT\b|INSERT\b|UPDATE\b|DELETE\b)",
+    # A `$1` placeholder where SQL puts one (`= $1`, `($1`, `IN $1`, `$1::int8`), not a sum of money ("to $5").
+    rf"(?:{SQL_KEYWORDS})\b.*?(?:(?:[=(,<>]|\b(?:IN|LIMIT|OFFSET|ANY|ALL|VALUES|THEN|ELSE|AND|OR|NOT|IS|LIKE|BY))\s*\$\d"
+    r"|\$\d+::)",
+)
+SQL_LEAD = r"^\s*(?:--[^\n]*(?:\n|$)\s*|/\*.*?\*/\s*|\(\s*|\{[^{}]*\}\s*)*"
+SQL_UPPER = re.compile(SQL_LEAD + "(?:" + "|".join(SQL_SHAPES) + ")", re.S)
+SQL_ANY_CASE = re.compile(SQL_LEAD + "(?:" + "|".join(SQL_SHAPES) + ")", re.S | re.I)
+SQL_MARK = re.compile(r"\$\d|;|=|::|\*")
+# A piece of a statement put together at run time (`push_str`, `+`, `format!` of parts): an upper-case clause
+# keyword followed by more text. A bare word ("SELECT ", "SET") and an HTTP method with a path ("DELETE /api/..")
+# pass.
+SQL_FRAGMENT = re.compile(r"^\s*\(?\s*(?:SELECT|INSERT|UPDATE|DELETE|WHERE|FROM|JOIN|ORDER BY|GROUP BY|HAVING|LIMIT"
+                          r"|OFFSET|RETURNING|VALUES|ON CONFLICT|AND|OR|SET)\s+(?!/)\S")
+SQL_INCLUDE = re.compile(r"\binclude_(?:str|bytes)\s*!\s*[(\[{]")
+SQL_CONCAT = re.compile(r"\bconcat\s*!\s*[(\[{]")
+POSTGRES_CLIENT = re.compile(r"postgres|^(?:sqlx|diesel|sea-orm|pq-sys|libpq)(?:[-_]|$)")
+SQL = "SQL text outside zn-sql"
+
+
+def rust_tokens(code: str) -> list[tuple[int, int, str, str | None]]:
+    """Every comment (block comments nest, as in Rust) and string, raw-string, byte-string, C-string and char
+    literal of `code`, in order, as (start, end, kind, body): kind is "comment", "string" or "char", body the
+    text between a string's quotes as written (escapes not decoded), else None. An unterminated one runs to the
+    end of the file (the compiler refuses that file anyway). `blank_rust` and `rust_literals` both read this."""
+    tokens, i = [], 0
+    while (m := RUST_NOISE.search(code, i)) is not None:
+        token, j, kind, body = m.group(0), m.end(), "char", None
+        if token == "//":
+            kind, j = "comment", code.find("\n", j)
+            j = len(code) if j < 0 else j
+        elif token == "/*":
+            kind, depth = "comment", 1
+            while j < len(code) and depth:
+                if code.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif code.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+        elif m.group(1) is not None:
+            close = code.find('"' + m.group(1), j)
+            kind, body = "string", code[j:len(code) if close < 0 else close]
+            j = len(code) if close < 0 else close + 1 + len(m.group(1))
+        elif token.endswith('"'):
+            start = j
+            while j < len(code) and code[j] != '"':
+                j += 2 if code[j] == "\\" else 1
+            kind, body, j = "string", code[start:j], min(j + 1, len(code))
+        tokens.append((m.start(), j, kind, body))
+        i = j
+    return tokens
+
+
+def rust_literals(code: str) -> tuple[str, list[tuple[int, str]]]:
+    """`code` with comments and literals turned to spaces (newlines kept, so offsets and lines stay true) and the
+    first character of every string literal left as a quote, plus each string literal's offset and body (as
+    written, escapes not decoded). Char literals are blanked and not returned."""
+    out, found = list(code), []
+    for start, end, kind, body in rust_tokens(code):
+        for k in range(start, end):
+            if out[k] != "\n":
+                out[k] = " "
+        if kind == "string" and body is not None:
+            out[start] = '"'
+            found.append((start, body))
+    return "".join(out), found
+
+
+def sql_statement(body: str) -> str | None:
+    """The statement a literal's body reads as (one line, at most 60 characters), or None."""
+    text = re.sub(r"\\\n\s*", " ", body).replace("\\n", "\n").replace("\\t", " ").replace("\\r", " ")
+    text = text.replace('\\"', '"')
+    if SQL_UPPER.match(text) is None and SQL_FRAGMENT.match(text) is None:
+        if SQL_ANY_CASE.match(text) is None or not SQL_MARK.search(text):
+            return None
+    return " ".join(text.split())[:60]
+
+
+
+def read_many(paths: list[str], cwd: Path) -> dict[str, str]:
+    """The index's text of every path in one `git cat-file --batch` (one process, not one per file); a path not
+    in the index reads as empty."""
+    feed = "".join(f":{p}\n" for p in paths).encode()
+    out = subprocess.run(["git", "cat-file", "--batch"], cwd=cwd, input=feed, capture_output=True, check=True).stdout
+    texts, i = {}, 0
+    for p in paths:
+        end = out.index(b"\n", i)
+        header = out[i:end].split()
+        i = end + 1
+        if len(header) == 3 and header[1] == b"blob":
+            size = int(header[2])
+            texts[p] = out[i:i + size].decode(errors="replace")
+            i += size + 1
+        else:
+            texts[p] = ""
+    return texts
+
+
+def closing(code: str, open_at: int) -> int:
+    """The offset of the bracket that closes the one at `open_at` (literals and comments blanked first, so every
+    bracket counts true), or the end of `code`."""
+    depth = 0
+    for k in range(open_at, len(code)):
+        depth += code[k] in "([{"
+        depth -= code[k] in ")]}"
+        if depth == 0:
+            return k
+    return len(code)
+
+
+def check_sql_text(files: list[str], cwd: Path) -> list[str]:
+    crates, _ = rust_crates(files, cwd)
+    sources = [f for f in files if f.endswith(".rs") and not f.startswith(SQL_DIR)
+               and any(f.startswith(f"{d}/") for d in crates)]
+    scanned = {f: rust_literals(code) for f, code in read_many(sources, cwd).items()}
+    test_dirs = tuple(f"{d}/{t}/" for d in crates for t in SQL_TEST_DIRS)
+    test_mods = []  # `#[cfg(test)] mod name;`: name.rs and everything under name/ beside the declaring file
+    for f, (masked, _) in scanned.items():
+        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
+        test_mods += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(masked) if m.group(2) == ";"]
+    errors = []
+    for f, (masked, literals) in scanned.items():
+        if f.startswith(test_dirs) or any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods):
+            continue
+        outside, open_at = without_test_mods(masked)
+        if open_at is not None:
+            errors.append(f"{f}:{open_at}: a #[cfg(test)] mod whose braces never close, so the SQL text gate cannot "
+                          "tell where it ends; the whole file is checked")
+        literals = [(at, body) for at, body in literals if outside[at] == '"']
+        # The pieces of one `concat!` are read joined; each piece is then read on its own too, once.
+        groups = []
+        for m in SQL_CONCAT.finditer(outside):
+            end = closing(outside, m.end() - 1)
+            inside = [(at, body) for at, body in literals if m.end() <= at < end]
+            if inside:
+                groups.append((inside[0][0], "".join(body for _, body in inside)))
+        for m in SQL_INCLUDE.finditer(outside):
+            end = closing(outside, m.end() - 1)
+            if any(body.endswith(".sql") for at, body in literals if m.end() <= at < end):
+                n = masked.count("\n", 0, m.start()) + 1
+                errors.append(f"{f}:{n}: {SQL} (an included .sql file): build it in zn-sql (CLAUDE.md rule 7)")
+        reported = set()
+        for at, body in sorted(groups + literals, key=lambda piece: piece[0]):
+            statement = sql_statement(body)
+            if statement is None or at in reported:
+                continue
+            reported.add(at)
+            n = masked.count("\n", 0, at) + 1
+            errors.append(f"{f}:{n}: {SQL} ({statement}): build it in zn-sql (CLAUDE.md rule 7)")
+    for f in files:
+        if f.endswith(".sql") and not f.startswith((SQL_DIR, *test_dirs)) and any(f.startswith(f"{d}/") for d in crates):
+            errors.append(f"{f}: {SQL} (a .sql file): SQL files live in crates/zn-sql (CLAUDE.md rule 7)")
+    shared = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("dependencies", {})
+    for d in sorted(crates):
+        if f"{d}/" == SQL_DIR:
+            continue
+        data = tomllib.loads(read(f"{d}/Cargo.toml", cwd) or "")
+        kinds = ("dependencies", "dev-dependencies", "build-dependencies")
+        tables = [data.get(k, {}) for k in kinds]
+        for target in data.get("target", {}).values():
+            tables += [target.get(k, {}) for k in kinds]
+        for table in tables:
+            for key, spec in table.items():
+                if isinstance(spec, dict) and spec.get("workspace") and isinstance(shared.get(key), dict):
+                    spec = {**shared[key], **spec}
+                name = spec.get("package", key) if isinstance(spec, dict) else key
+                if POSTGRES_CLIENT.search(name):
+                    errors.append(f"{d}/Cargo.toml: {name} is a Postgres client: only zn-sql holds one "
+                                  "(CLAUDE.md rule 7)")
+    return errors
+
+
+def sql_text_self_test() -> None:
+    """The SQL text rule: every literal form and statement shape outside zn-sql fails; messages, comments, zn-sql
+    and test code pass; a Postgres client in any dependency table of another member fails."""
+    folder = '[workspace]\nmembers = ["crates/*"]\n'
+    bad_rs = r'''fn a() { db.run("SELECT id FROM t WHERE x = 1"); }
+fn b() { let q = r#"
+    UPDATE "t" SET "a" = $1"#; }
+fn c() { let q = b"INSERT INTO t (a) VALUES (1)"; }
+fn d() { let q = format!("DELETE FROM {table} WHERE id = {id}"); }
+fn e() { let q = concat!("SELECT a ", "FROM t"); }
+fn f() { let q = "\
+    CREATE UNIQUE INDEX CONCURRENTLY x ON t (a)"; }
+fn g() { let q = br"GRANT SELECT ON t TO zn_app"; let r = cr"REVOKE ALL ON t FROM PUBLIC"; }
+fn h() { let q = "\n-- a comment\nWITH x AS (SELECT 1) SELECT * FROM x"; }
+fn i() { let q = "select count(*) from zn_job"; }
+fn j() { let q = "SET LOCAL zn.tenant_id = '1'"; let r = "BEGIN"; let s = c"COMMIT"; }
+fn k() { let q = "(SELECT 1)"; let r = "DO $zn$ BEGIN NULL; END $zn$"; let s = "NOTIFY zn_jobs"; }
+fn l() { let q = "TRUNCATE zn_job"; let r = "ALTER TABLE {table} ADD COLUMN x int"; let s = "DROP ROLE IF EXISTS x"; }
+fn m() { let q = "LISTEN zn_jobs"; let r = "COPY t FROM STDIN"; let s = "CREATE {}INDEX x ON t (a)"; }
+fn n() { let q = "update zn_job set run_at = now()"; let r = "LOCK TABLE t IN ACCESS EXCLUSIVE MODE"; }
+fn o() { let q = "SAVEPOINT a"; let r = "ROLLBACK TO a"; let s = "EXPLAIN SELECT 1"; let t = "SELECT true"; }
+#[cfg(test)]
+fn p() { let q = "SELECT 1"; }
+'''
+    good_rs = r'''// SELECT id FROM t in a comment
+/* UPDATE t SET a = 1 */
+fn a() -> &'static str { "update the field" }
+fn b() { let m = ["select one from the list", "grant {role} create on {} in its access section", "Set-Cookie",
+    "set the password with it", "DELETE /api/v1/models/{model}/records/{id}", "create", "listen", "BEGIN with x",
+    "insert returned no id", "drop null from the list and add [path, \"=\", null] in an or", "delete an order",
+    "set pii: true if it can hold personal data", "with an offset", "show more", "release it once the run has ended",
+    "grant rights to a role of this module", "select the record_id from the menu", "do not load",
+    "update rows", "Lock waits ended by lock_timeout (55P03).", "select 2 items", "COMMIT the change later",
+    "set the price to $5 for each order", "DELETE /models/{model}/records/{id}", "SELECT ", "SET", "AND", "OR ",
+    "UPDATE /api/v1/models/{model}", "SET /flags", "POST /api/v1/records", "And then it ends", "Order by name"]; }
+fn c() { let q = '"'; let s = "a \" SELECT 1 FROM t"; }
+const README: &str = include_str!("readme.md");
+#[cfg(test)]
+mod probe;
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod probe2;
+#[cfg(test)]
+mod tests {
+    fn t() { db.run("SELECT 1 FROM zn_job"); }
+}
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+#[expect(dead_code, reason = "x")]
+mod more {
+    const Q: &str = include_str!("q.sql");
+    fn t() { db.run("SELECT 1 FROM zn_job"); }
+}
+'''
+    # Fragments put together at run time, a raw string holding its own `"#`, and SQL reached through includes.
+    frag_rs = '''fn a(q: &mut String) { q.push_str(" WHERE id = "); q.push_str("ORDER BY a"); *q += "AND b > 1"; }
+fn b() { let q = r##"SELECT "#a FROM t"##; }
+fn c(q: &mut String) { q.push_str("(SELECT a"); q.push_str(" RETURNING id"); q.push_str("ON CONFLICT DO NOTHING"); }
+'''
+    inc_rs = '''const A: &str = include_str!("q.sql");
+const B: &[u8] = include_bytes! ( "../sql/b.sql" );
+const C: &str = include_str!("readme.md");
+const D: &str = include_str!(concat!(env!("OUT_DIR"), "/c.sql"));
+'''
+    tree = {
+        "Cargo.toml": folder + '\n[workspace.dependencies]\npg = { package = "tokio-postgres", version = "0.7" }\n'
+                               'zn-sql = { path = "crates/zn-sql" }\nserde = "1"\n',
+        "crates/zn-sql/Cargo.toml": '[package]\nname = "zn-sql"\n\n[dependencies]\ntokio-postgres = "0.7"\n',
+        "crates/zn-sql/src/lib.rs": 'fn q() { "SELECT 1 FROM zn_job" }\n',
+        "crates/zn-a/Cargo.toml": '[package]\nname = "zn-a"\n\n[dependencies]\nzn-sql = { path = "../zn-sql" }\n'
+                                  'pg-stats = "1"\n',
+        "crates/zn-a/src/lib.rs": good_rs,
+        "crates/zn-a/src/probe.rs": 'fn p() { "DELETE FROM zn_job" }\n',
+        "crates/zn-a/tests/db.rs": 'fn t() { "TRUNCATE zn_job" }\n',
+        "crates/zn-a/benches/b.rs": 'fn t() { "INSERT INTO zn_job VALUES (1)" }\n',
+        "crates/zn-a/examples/e.rs": 'fn t() { "CREATE TABLE x (a int)" }\n',
+        "crates/zn-b/Cargo.toml": '[package]\nname = "zn-b"\n\n[dependencies]\ntokio-postgres = "0.7"\n'
+                                  'db = { package = "postgres", version = "0.19" }\n\n[dev-dependencies]\n'
+                                  'deadpool-postgres = "0.14"\n\n[build-dependencies]\nsqlx = "0.8"\n\n'
+                                  "[target.'cfg(unix)'.dependencies]\npostgres-types = \"0.2\"\n",
+        "crates/zn-b/src/lib.rs": bad_rs,
+        "crates/zn-b/src/open.rs": '#[cfg(test)]\nmod t {\n    fn t() { "SELECT 1 FROM zn_job" }\n',
+        "crates/zn-sql/src/q.sql": "SELECT 1;\n",
+        "crates/zn-a/src/probe2.rs": 'fn p() { "DELETE FROM zn_job" }\n',
+        "crates/zn-a/src/foo/mod.rs": "#[cfg(test)]\nmod x;\n",
+        "crates/zn-a/src/foo/x.rs": 'fn p() { "DELETE FROM zn_job" }\n',
+        "crates/zn-a/tests/fixture.sql": "SELECT 1;\n",
+        "crates/zn-b/src/frag.rs": frag_rs,
+        "crates/zn-b/src/inc.rs": inc_rs,
+        "crates/zn-b/src/tests.rs": 'fn t() { db.run("SELECT 1 FROM zn_job"); }\n',
+        "crates/zn-b/src/q.sql": "SELECT 1;\n",
+        "crates/zn-b/schema.sql": "CREATE TABLE t (a int);\n",
+        "crates/zn-c/Cargo.toml": '[package]\nname = "zn-c"\n\n[dependencies]\npg = { workspace = true }\n'
+                                  'zn-sql = { workspace = true }\nserde = { workspace = true }\n',
+        "crates/zn-c/src/lib.rs": "",
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        for path, text in tree.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(text)
+        git("add", *tree, cwd=root)
+        found = check_sql_text(git("ls-files", cwd=root).splitlines(), root)
+        joined = "\n".join(found)
+        lib = "crates/zn-b/src/lib.rs"
+        lines = {1: 1, 2: 1, 4: 1, 5: 1, 6: 2, 7: 1, 9: 2, 10: 1, 11: 1, 12: 3, 13: 3, 14: 3, 15: 3, 16: 2, 17: 4, 19: 1}
+        per_file = {lib: lines, "crates/zn-b/src/frag.rs": {1: 3, 2: 1, 3: 3},
+                    "crates/zn-b/src/inc.rs": {1: 1, 2: 1, 4: 1}, "crates/zn-b/src/tests.rs": {1: 1}}
+        for path, counts in per_file.items():
+            for n, count in counts.items():
+                got = sum(e.startswith(f"{path}:{n}: {SQL}") for e in found)
+                assert got == count, f"self-test: {count} SQL errors expected at {path}:{n}, got {got} in:\n{joined}"
+        for expected in ("open.rs:1: a #[cfg(test)] mod whose braces never close", "open.rs:3: SQL text",
+                         "zn-b/Cargo.toml: tokio-postgres is a Postgres client",
+                         "zn-b/Cargo.toml: postgres is a Postgres client",
+                         "zn-b/Cargo.toml: deadpool-postgres is a Postgres client",
+                         "zn-b/Cargo.toml: sqlx is a Postgres client",
+                         "zn-b/Cargo.toml: postgres-types is a Postgres client",
+                         "zn-c/Cargo.toml: tokio-postgres is a Postgres client",
+                         "crates/zn-b/src/q.sql: SQL text outside zn-sql (a .sql file)",
+                         "crates/zn-b/schema.sql: SQL text outside zn-sql (a .sql file)",
+                         "inc.rs:1: SQL text outside zn-sql (an included .sql file)"):
+            assert expected in joined, f"self-test: no error mentioning {expected!r} in:\n{joined}"
+        for unexpected in ("zn-a/", "zn-sql/", "zn-sql is a", "serde"):
+            assert unexpected not in joined, f"self-test: an error mentioning {unexpected!r} in:\n{joined}"
+        total = sum(sum(counts.values()) for counts in per_file.values()) + 10
+        assert len(found) == total, f"self-test: unexpected SQL errors:\n{joined}"
+
+
+
+# ── Public-repository workflow safety (CI review 2026-12-17) ──
+
+WORKFLOW_RUN = re.compile(r"^(\s*(?:- )?)run:\s*(.*)$")
+# The scopes a job may grant, all read only: a write scope or `id-token` would let a compromised step push,
+# release or mint a cloud token (review 2026-12-18b).
+JOB_PERMISSIONS = re.compile(r"(contents|actions):\s*read")
+
+
+def check_workflows(files: list[str], cwd: Path) -> list[str]:
+    """Every workflow is safe for a public repository: no `pull_request_target` (it runs a fork's pull request
+    with the base repository's token and secrets), only GitHub-hosted runners named literally (no
+    `self-hosted`, no expression that could pick one), a top-level `permissions: {}` (each job grants its own,
+    only `contents: read` and `actions: read`, one per line: `JOB_PERMISSIONS`), no secret but `GITHUB_TOKEN`, and no `${{ }}` expression inside a `run:` script (an event field there is
+    shell injection; pass it through `env:`). Tools are installed pinned (`install_pins`, CI-7). Comment lines
+    are skipped."""
+    errors = []
+    for f in files:
+        if not (f.startswith(".github/workflows/") and f.endswith((".yml", ".yaml"))):
+            continue
+        lines = (read(f, cwd) or "").splitlines()
+        if not any(re.fullmatch(r"permissions:\s*\{\}\s*(#.*)?", line) for line in lines):
+            errors.append(f"{f}: needs a top-level `permissions: {{}}`; each job grants what it needs")
+        block = None
+        grants = None
+        for n, line in enumerate(lines, 1):
+            if line.lstrip().startswith("#"):
+                continue
+            if grants is not None:
+                if not line.strip():
+                    continue
+                if len(line) - len(line.lstrip()) > grants:
+                    if not JOB_PERMISSIONS.fullmatch(line.split(" #", 1)[0].strip()):
+                        errors.append(f"{f}:{n}: a job may grant only contents: read and actions: read")
+                    continue
+                grants = None
+            if block is not None:
+                if not line.strip() or len(line) - len(line.lstrip()) > block:
+                    if "${{" in line:
+                        errors.append(f"{f}:{n}: an expression inside a run script; pass it through env: "
+                                  "and use the variable")
+                    errors += [f"{f}:{n}: {e}" for e in install_pins(line)]
+                    continue
+                block = None
+            code = line.split(" #", 1)[0]
+            if "pull_request_target" in code or re.search(r"\bworkflow_run\b", code):
+                errors.append(f"{f}:{n}: pull_request_target and workflow_run are not allowed in a public "
+                              "repository (they run with the base repository's token on a fork's changes)")
+            if re.search(r"secrets:\s*inherit\b|\(\s*secrets\s*\)", code):
+                errors.append(f"{f}:{n}: secrets passed whole (secrets: inherit, toJSON(secrets)); workflows here take no secrets")
+            job_permissions = re.match(r"^(\s+)permissions:\s*(.*)$", code)
+            if job_permissions and block is None:
+                if job_permissions[2].strip():
+                    errors.append(f"{f}:{n}: job permissions are listed one scope per line; a job may grant "
+                                  "only contents: read and actions: read")
+                else:
+                    grants = len(job_permissions[1])
+            runs_on = re.match(r"^\s*runs-on:\s*(.*)$", code)
+            if runs_on and not re.fullmatch(r"(ubuntu|windows|macos)-[\w.-]+", runs_on[1].strip()):
+                errors.append(f"{f}:{n}: runs-on must name a GitHub-hosted runner literally")
+            if re.match(r"^\s*(-\s+)?uses:\s*pnpm/action-setup\b", code):
+                errors.append(f"{f}:{n}: pnpm/action-setup installs pnpm unpinned; use `npm ci --prefix tools/pnpm`")
+            for secret in re.findall(r"secrets\.(\w+)", code):
+                if secret != "GITHUB_TOKEN":
+                    errors.append(f"{f}:{n}: secret {secret} used; workflows here take no secrets")
+            run = WORKFLOW_RUN.match(code)
+            if run:
+                errors += [f"{f}:{n}: {e}" for e in install_pins(run[2])]
+                if "${{" in run[2]:
+                    errors.append(f"{f}:{n}: an expression inside a run script; pass it through env: "
+                                  "and use the variable")
+                if run[2].strip()[:1] in "|>":
+                    block = len(run[1])
+    return errors
+
+
+def self_test_workflows() -> None:
+    import tempfile
+
+    good = (
+        "on: [push]\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    permissions:\n"
+        "      contents: read\n    steps:\n      - run: |\n          echo \"$BASE\"\n        env:\n"
+        "          BASE: ${{ github.base_ref }}\n      - if: github.event_name == 'push'\n        run: true\n"
+        "      - run: npm ci --prefix tools/pnpm --ignore-scripts\n"
+        "      - run: sudo apt-get update -q && sudo apt-get install -y \"valgrind=1:3.22.0-0ubuntu3\" jq=1.7 | tee log\n"
+        "      - run: sudo apt-get -y -q install jq=1.7.1-3build1 && npm test\n"
+        "      # pull_request_target in a comment is fine\n"
+        "  b:\n    runs-on: ubuntu-24.04\n    permissions:\n      actions: read  # cache listing\n\n"
+        "      contents: read\n    steps:\n      - run: true\n"
+    )
+    bad = (
+        "on: [pull_request_target]\njobs:\n  a:\n    runs-on: self-hosted\n    steps:\n"
+        "      - run: echo ${{ github.event.pull_request.title }}\n      - run: |\n          ok\n"
+        "          echo ${{ github.head_ref }}\n      - env:\n          T: ${{ secrets.NPM_TOKEN }}\n"
+        "  b:\n    runs-on: ${{ vars.RUNNER }}\n    secrets: inherit\n"
+        "    env:\n      ALL: ${{ toJSON(secrets) }}\n"
+        "on:\n  workflow_run:\n"
+        "      - run: npm install -g --ignore-scripts pnpm@12.20.0\n"
+        "      - run: |\n          sudo apt-get install -y -q valgrind \"jq=1.7\" && echo ok\n"
+        "          sudo apt-get -y install curl=8.5 \"jq=$JQ\" lz4=1.9.*\n"
+        "          npm i -g pnpm\n"
+        "          corepack enable pnpm\n"
+        "          sudo dpkg -i x.deb\n"
+        "          sudo apt-get install -y \\\n"
+        "            zstd\n"
+        "          npm exec --yes \\\n"
+        "      - uses: pnpm/action-setup@" + "b" * 40 + "\n"
+        "  c:\n    permissions: write-all\n  d:\n    permissions:\n      contents: write\n      actions: read\n"
+        "      id-token: write\n  e:\n    permissions: { contents: read }\n    steps:\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / ".github/workflows").mkdir(parents=True)
+        (root / ".github/workflows/good.yml").write_text(good)
+        (root / ".github/workflows/bad.yml").write_text(bad)
+        git("add", ".github", cwd=root)
+        found = check_workflows(git("ls-files", cwd=root).splitlines(), root)
+        want = [
+            "bad.yml: needs a top-level `permissions: {}`",
+            "bad.yml:1: pull_request_target",
+            "bad.yml:4: runs-on must name",
+            "bad.yml:6: an expression inside a run script",
+            "bad.yml:9: an expression inside a run script",
+            "bad.yml:11: secret NPM_TOKEN",
+            "bad.yml:13: runs-on must name",
+            "bad.yml:14: secrets passed whole",
+            "bad.yml:16: secrets passed whole",
+            "bad.yml:18: pull_request_target and workflow_run",
+            "bad.yml:19: pnpm installed by name",
+            "bad.yml:21: apt package valgrind without an exact version",
+            "bad.yml:22: apt package jq=$JQ without",
+            "bad.yml:22: apt package lz4=1.9.* without",
+            "bad.yml:23: pnpm installed by name",
+            "bad.yml:24: tool installed outside a pinned route (corepack)",
+            "bad.yml:25: tool installed outside a pinned route (dpkg -i)",
+            "bad.yml:26: an npm or apt command continued",
+            "bad.yml:28: an npm or apt command continued",
+            "bad.yml:29: pnpm/action-setup installs pnpm unpinned",
+            "bad.yml:31: job permissions are listed one scope per line",
+            "bad.yml:34: a job may grant only contents: read",
+            "bad.yml:36: a job may grant only contents: read",
+            "bad.yml:38: job permissions are listed one scope per line",
+        ]
+        joined = "\n".join(found)
+        for w in want:
+            assert w in joined, f"self-test: workflow check missed {w!r}:\n{joined}"
+        assert len(found) == len(want), f"self-test: unexpected workflow errors:\n{joined}"
+    print("check_repo workflow self-test passed")
+
+
+# ── Pinned tools in CI | CI-7 ──
+
+PNPM_SPEC = re.compile(r"pnpm@(\d+\.\d+\.\d+)\+sha512\.([0-9a-f]{128})")
+APT_INSTALL = re.compile(r"\b(?:apt|apt-get|aptitude)\b[^;&|]*?\binstall\b([^;&|]*)")
+APT_PIN = re.compile(r"[a-z0-9][a-z0-9+.:-]*=[0-9][0-9A-Za-z.+:~-]*")
+PNPM_ROUTE = re.compile(r"\bcorepack\b|get\.pnpm\.io|\byarn\b.*\bpnpm\b|\bdpkg\s+(-i|--install)\b")
+
+
+def install_pins(code: str) -> list[str]:
+    """Tools a workflow installs are pinned: pnpm only through `npm ci --prefix tools/pnpm` (its lockfile
+    pins every tarball, the platform binary included), never by name, corepack, yarn or the install script;
+    every apt package as `name=version` with a literal version (no variable, no wildcard); no `dpkg -i`; an
+    npm or apt command on one line (a `\\` continuation could hide either). `code` is one line of a run
+    script. Out of scope: a download piped to a shell, and a command built at run time."""
+    errors = []
+    if re.search(r"\bnpm\b.*\bpnpm\b", code) and not re.search(r"\bnpm\s+ci\s+--prefix\s+tools/pnpm\b", code):
+        errors.append("pnpm installed by name; use `npm ci --prefix tools/pnpm` (lockfile pins every tarball)")
+    route = PNPM_ROUTE.search(code)
+    if route:
+        errors.append(f"tool installed outside a pinned route ({route[0].strip()}); use `npm ci --prefix tools/pnpm` "
+                      "or apt name=version")
+    if re.search(r"\b(npm|apt|apt-get|aptitude)\b", code) and code.rstrip().endswith("\\"):
+        errors.append("an npm or apt command continued on the next line; keep it on one line so it is checked")
+    for args in APT_INSTALL.findall(code):
+        for word in args.split():
+            word = word.strip("\"'")
+            if word and word != "\\" and not word.startswith("-") and not APT_PIN.fullmatch(word):
+                errors.append(f"apt package {word} without an exact version (name=version, a literal version)")
+    return errors
+
+
+def check_pnpm_pin(cwd: Path) -> list[str]:
+    """The pnpm CI installs is the pnpm `packageManager` pins: package.json names an exact version with its
+    sha512, tools/pnpm/package.json depends on that version alone, and tools/pnpm/package-lock.json resolves
+    it to the same tarball hash, every entry from the npm registry with a sha512 integrity."""
+    import base64
+
+    root = read("package.json", cwd)
+    if root is None:
+        return []
+    spec = PNPM_SPEC.fullmatch(json.loads(root).get("packageManager", ""))
+    if not spec:
+        return ["package.json packageManager must be pnpm@X.Y.Z+sha512.<128 hex digits>"]
+    version, digest = spec[1], spec[2]
+    errors = []
+    tool = json.loads(read("tools/pnpm/package.json", cwd) or "{}")
+    if tool.get("dependencies") != {"pnpm": version} or any(
+            tool.get(k) for k in ("devDependencies", "optionalDependencies", "peerDependencies")):
+        errors.append(f"tools/pnpm/package.json must depend on pnpm {version} alone (packageManager)")
+    packages = json.loads(read("tools/pnpm/package-lock.json", cwd) or "{}").get("packages", {})
+    entry = packages.get("node_modules/pnpm", {})
+    integrity = str(entry.get("integrity", ""))
+    hashed = base64.b64decode(integrity[7:]).hex() if integrity.startswith("sha512-") else ""
+    if entry.get("version") != version or hashed != digest:
+        errors.append(f"tools/pnpm/package-lock.json must resolve pnpm {version} to packageManager's sha512 "
+                      "(run npm install --package-lock-only in tools/pnpm)")
+    for name, item in packages.items():
+        if name.startswith("node_modules/@pnpm/exe.") and item.get("version") != version:
+            errors.append(f"tools/pnpm/package-lock.json: {name} must be at {version} like pnpm itself")
+        if name and (not str(item.get("resolved", "")).startswith("https://registry.npmjs.org/")
+                     or not str(item.get("integrity", "")).startswith("sha512-")):
+            errors.append(f"tools/pnpm/package-lock.json: {name} must come from registry.npmjs.org with a sha512")
+    return errors
+
+
+def self_test_pnpm_pin() -> None:
+    import base64
+    import tempfile
+
+    digest = "ab" * 64
+    integrity = "sha512-" + base64.b64encode(bytes.fromhex(digest)).decode()
+
+    def tree(spec: str, dep: str, lock_version: str, lock_integrity: str, host: str,
+             exe_version: str = "1.2.3") -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools/pnpm").mkdir(parents=True)
+            (root / "package.json").write_text(json.dumps({"packageManager": spec}))
+            (root / "tools/pnpm/package.json").write_text(json.dumps({"dependencies": {"pnpm": dep}}))
+            entry = {"version": lock_version, "resolved": f"https://{host}/pnpm/-/pnpm-{lock_version}.tgz",
+                     "integrity": lock_integrity}
+            exe = {"version": exe_version, "resolved": "https://registry.npmjs.org/x.tgz", "integrity": integrity}
+            (root / "tools/pnpm/package-lock.json").write_text(
+                json.dumps({"packages": {"": {}, "node_modules/pnpm": entry, "node_modules/@pnpm/exe.linux-x64": exe}}))
+            git("init", "-q", cwd=root)
+            git("add", ".", cwd=root)
+            return check_pnpm_pin(root)
+
+    good = f"pnpm@1.2.3+sha512.{digest}"
+    assert tree(good, "1.2.3", "1.2.3", integrity, "registry.npmjs.org") == []
+    cases = [
+        (("pnpm@1.2.3", "1.2.3", "1.2.3", integrity, "registry.npmjs.org"), ["packageManager must be"]),
+        ((good, "1.2.4", "1.2.3", integrity, "registry.npmjs.org"), ["tools/pnpm/package.json must depend"]),
+        ((good, "1.2.3", "1.2.4", integrity, "registry.npmjs.org"), ["must resolve pnpm 1.2.3"]),
+        ((good, "1.2.3", "1.2.3", "sha512-" + base64.b64encode(bytes(64)).decode(), "registry.npmjs.org"),
+         ["must resolve pnpm 1.2.3"]),
+        ((good, "1.2.3", "1.2.3", "sha1-AAAA", "registry.npmjs.org"),
+         ["must resolve pnpm 1.2.3", "must come from registry.npmjs.org with a sha512"]),
+        ((good, "1.2.3", "1.2.3", integrity, "mirror.example"), ["must come from registry.npmjs.org"]),
+        ((good, "1.2.3", "1.2.3", integrity, "registry.npmjs.org", "1.2.4"), ["exe.linux-x64 must be at 1.2.3"]),
+    ]
+    for args, want in cases:
+        found = tree(*args)
+        for w in want:
+            assert any(w in e for e in found), f"self-test: pnpm pin missed {w!r} for {args[:3]}: {found}"
+        assert len(found) == len(want), f"self-test: unexpected pnpm pin errors for {args[:3]}: {found}"
+    print("check_repo pnpm pin self-test passed")
+
+
+# CLAUDE.md rules 11 and 19, "secrets never reach logs, Debug output, errors or panics": a derived `Debug` prints
+# every field, so a struct or an enum variant with a named field that holds a secret (SECRET_FIELD) must write
+# `Debug` by hand and redact it (zn-auth's `Token` is the pattern). Scanned: every workspace member's src/ outside
+# test code (an inline `#[cfg(test)] mod`, or a file of one), over the whole file with comments and literals blanked,
+# so an attribute split over lines matches and nothing quoted does. A derive that names `Debug` (a path such as
+# `std::fmt::Debug` too) over such a field fails unless `file:Type` is listed in DEBUG_SECRET_ALLOWED with the
+# reason the field is not a secret. A stale entry (the file or the type is gone, or no field matches any more)
+# fails, when its member is in the workspace. A tuple struct has no field names to read and is out of scope.
+SECRET_FIELD = re.compile(r"password|passwd|secret|token|hash$|payload|cookie|authorization|credential"
+                          r"|api_?key|private_?key|signing_?key|session_?key|bearer", re.I)
+DEBUG_SECRET = "a derived Debug over a field that may hold a secret: write Debug by hand and redact it"
+DEBUG_SECRET_ALLOWED = {
+    "crates/zn-auth/src/config.rs:AuthConfig": "hash is the Argon2 cost settings and the hash_* fields are limits, no hash value",
+    "crates/zn-auth/src/limiter.rs:Bucket": "tokens is the count of a token bucket, not a credential",
+    "crates/zn-server/src/tenant/lookups.rs:Bucket": "tokens is the count of a token bucket, not a credential",
+    "crates/zn-auth/src/password.rs:Verdict": "rehash is a flag that a fresh hash is due, not the hash",
+    "crates/zn-auth/src/schema.rs:Names": "the identifiers of the auth tables' columns, never their values",
+    "crates/zn-cli/src/tenant.rs:TokenRequest": "reset_password is the consent flag, not a password",
+    "crates/zn-engine/src/manifest.rs:Field": "secret is the declared flag that a field is secret, not a value",
+    "crates/zn-engine/src/registry.rs:Field": "secret is the declared flag that a field is secret, not a value",
+    "crates/zn-server/src/config.rs:ObserveConfig": "metrics_token_file is the path of the token file, never its text",
+    "crates/zn-egress/src/client.rs:EgressStats": "secrets is SecretStats, counts of opens and refusals, never a value",
+}
+DERIVE_DEBUG = re.compile(r"#\s*\[\s*derive\s*\(([^)]*)\)\s*\]")
+ITEM_HEAD = re.compile(r"\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(struct|enum)\s+(?:r#)?(\w+)")
+NAMED_FIELD = re.compile(r"(?<![:\w])(?:r#)?(\w+)\s*:(?!:)")
+
+
+def debug_secret_fields(code: str) -> list[tuple[int, str, str]]:
+    """(offset, type name, field name) of every field matching SECRET_FIELD in a struct or enum whose derive list
+    names `Debug`, in `code` already blanked of comments and literals."""
+    found = []
+    for derive in DERIVE_DEBUG.finditer(code):
+        if not re.search(r"(?:^|[,:\s])Debug\s*(?:,|$)", derive.group(1)):
+            continue
+        head = ITEM_HEAD.match(code, derive.end())
+        if head is None:
+            continue
+        # The body: the first `{` or `;` or `(` at angle depth 0 after the name (generics and bounds come first).
+        i, angle = head.end(), 0
+        while i < len(code) and not (angle == 0 and code[i] in "{;("):
+            angle += (code[i] == "<") - (code[i] == ">" and code[i - 1] != "-")
+            i += 1
+        if i >= len(code) or code[i] != "{":
+            continue
+        end = closing(code, i)
+        for field in NAMED_FIELD.finditer(code, i + 1, end):
+            if SECRET_FIELD.search(field.group(1)):
+                found.append((field.start(1), head.group(2), field.group(1)))
+    return found
+
+
+def check_debug_secrets(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
+    allowed = DEBUG_SECRET_ALLOWED if allowed is None else allowed
+    crates, _ = rust_crates(files, cwd)
+    sources = [f for f in files if f.endswith(".rs") and any(f.startswith(f"{d}/src/") for d in crates)]
+    blank = {f: blank_rust(code) for f, code in read_many(sources, cwd).items()}
+    test_mods = []  # `#[cfg(test)] mod name;`: name.rs and everything under name/ beside the declaring file
+    for f, code in blank.items():
+        base = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
+        test_mods += [f"{base}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
+    errors, used = [], set()
+    for f, code in blank.items():
+        if any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods):
+            continue
+        outside, open_at = without_test_mods(code)
+        if open_at is not None:
+            errors.append(f"{f}:{open_at}: a #[cfg(test)] mod whose braces never close, so the Debug gate cannot "
+                          "tell where it ends; the whole file is checked")
+        for at, name, field in debug_secret_fields(outside):
+            key = f"{f}:{name}"
+            if key in allowed:
+                used.add(key)
+                continue
+            n = outside.count("\n", 0, at) + 1
+            errors.append(f"{f}:{n}: {DEBUG_SECRET} ({name}.{field}), or list {key} in tools/check_repo.py "
+                          "DEBUG_SECRET_ALLOWED with the reason")
+    for key in sorted(set(allowed) - used):
+        if "/".join(key.split("/")[:2]) not in crates:  # a repository without that member (the gate's own fixtures)
+            continue
+        errors.append(f"{key}: a stale DEBUG_SECRET_ALLOWED entry in tools/check_repo.py: the type is gone, derives "
+                      "no Debug or has no such field any more; remove the entry")
+    return errors
+
+
+def debug_secrets_self_test() -> None:
+    import tempfile
+
+    bad = (
+        "#[derive(Debug, Clone)]\npub struct A { pub id: i64, pub password_hash: String }\n"
+        "#[derive(\n    Clone,\n    std::fmt::Debug,\n)]\n#[allow(dead_code)]\npub(crate) struct B<T: Ord> {\n"
+        "    ok: Vec<T>,\n    pub(crate) payload: Json,\n}\n"
+        "#[derive(Debug)]\nenum C { One, Two { id: u8, session_token: String } }\n"
+        "#[derive(Debug)]\nstruct D { x: std::collections::HashMap<u8, u8>, r#secret: String }\n"
+        "#[derive(Debug)]\nstruct Stale { api_key: String }\n"
+        "fn f() {\n    #[derive(Debug)]\n    struct N { cookie: String }\n}\n"
+        "#[derive(Clone, Debug)]\n/// A doc comment.\n// a plain comment\nstruct P { bearer: String }\n"
+    )
+    good = (
+        "#[derive(Clone)]\nstruct A { password_hash: String }\n"
+        "#[derive(Debug)]\nstruct B { id: i64, name: String, key: String }\n"
+        "// #[derive(Debug)] struct C { payload: Json }\n"
+        'const S: &str = "#[derive(Debug)] struct D { payload: Json }";\n'
+        "#[derive(Debug)]\nstruct Tuple(String);\n"
+        "struct Manual { payload: Json }\n"
+        "impl std::fmt::Debug for Manual {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n"
+        "        f.debug_struct(\"Manual\").finish_non_exhaustive()\n    }\n}\n"
+        "#[derive(Debug)]\nstruct Allowed { tokens: f64 }\n"
+        "#[cfg(test)]\nmod tests {\n    #[derive(Debug)]\n    struct T { payload: Json }\n}\n"
+        "#[derive(DebugLike)]\nstruct E { payload: Json }\n"
+        "#[cfg_attr(test, derive(Debug))]\nstruct G { payload: Json }\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
+        (root / "crates/zn-a/src").mkdir(parents=True)
+        (root / "crates/zn-a/Cargo.toml").write_text('[package]\nname = "zn-a"\n')
+        (root / "crates/zn-a/src/bad.rs").write_text(bad)
+        (root / "crates/zn-a/src/good.rs").write_text(good)
+        (root / "crates/zn-a/src/lib.rs").write_text("mod bad;\n#[cfg(test)]\nmod tests;\n")
+        (root / "crates/zn-a/src/tests.rs").write_text(bad)
+        (root / "crates/zn-a/tests").mkdir()
+        (root / "crates/zn-a/tests/t.rs").write_text(bad)
+        git("add", "Cargo.toml", "crates", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        allowed = {"crates/zn-a/src/good.rs:Allowed": "a token bucket count, not a credential",
+                   "crates/zn-a/src/bad.rs:Stale": "x"}
+        found = "\n".join(check_debug_secrets(files, root, allowed))
+        for expected in ("bad.rs:2: " + DEBUG_SECRET + " (A.password_hash)", "bad.rs:10: " + DEBUG_SECRET + " (B.payload)",
+                         "bad.rs:13: " + DEBUG_SECRET + " (C.session_token)", "bad.rs:15: " + DEBUG_SECRET + " (D.secret)",
+                         "bad.rs:20: " + DEBUG_SECRET + " (N.cookie)", "bad.rs:25: " + DEBUG_SECRET + " (P.bearer)"):
+            assert expected in found, f"self-test: no error mentioning {expected!r} in:\n{found}"
+        for unexpected in ("good.rs", "tests.rs", "t.rs", "Stale"):
+            assert unexpected not in found, f"self-test: an error mentioning {unexpected!r} in:\n{found}"
+        # An entry that matches nothing any more, or whose file is gone, is stale.
+        stale = "\n".join(check_debug_secrets(files, root, {"crates/zn-a/src/good.rs:B": "r", "crates/zn-a/src/x.rs:X": "r"}))
+        for expected in ("good.rs:B: a stale", "x.rs:X: a stale"):
+            assert expected in stale, f"self-test: no error mentioning {expected!r} in:\n{stale}"
+        # A test module whose braces never close fails closed.
+        (root / "crates/zn-a/src/open.rs").write_text("#[cfg(test)]\nmod t {\n#[derive(Debug)]\nstruct X { payload: u8 }\n")
+        git("add", "crates", cwd=root)
+        found = "\n".join(check_debug_secrets(git("ls-files", cwd=root).splitlines(), root, allowed))
+        assert "open.rs:1: a #[cfg(test)] mod whose braces never close" in found, found
+        assert "open.rs:4:" in found, found
+
+
+GUIDE_SETTING = re.compile(r"\bZN_[A-Z0-9_]*[A-Z0-9]\b|\bZN_[A-Z0-9_]*_(?=\*)")
+
+
+def unknown_settings(guide: str, commands: str) -> list[tuple[int, str]]:
+    """The `ZN_*` names a guide mentions that CLAUDE.md never names, with their line (1-based). A name written as a
+    prefix (`ZN_FILTER_*`) needs some name in CLAUDE.md that starts with it."""
+    known = set(re.findall(r"\bZN_[A-Z0-9_]*[A-Z0-9]\b", commands))
+    out = []
+    for n, line in enumerate(guide.splitlines(), 1):
+        for m in GUIDE_SETTING.finditer(line):
+            name = m.group(0)
+            ok = any(k.startswith(name) for k in known) if name.endswith("_") else name in known
+            if not ok:
+                out.append((n, name))
+    return out
+
+
+def commands_section(text: str) -> str | None:
+    """The body of CLAUDE.md's `## Commands` section (up to the next `## ` heading), or None without one."""
+    m = re.search(r"^## Commands[ \t]*$(.*?)(?=^## |\Z)", text, re.M | re.S)
+    return m.group(1) if m else None
+
+
+def check_guide_settings(files: list[str], cwd: Path) -> list[str]:
+    """Every setting an operator guide (`docs/guide/`, read from the index) names is one CLAUDE.md's `## Commands`
+    section documents, so the guide cannot send an operator to a setting that was renamed or never existed."""
+    guides = [f for f in files if f.startswith("docs/guide/") and f.endswith(".md")]
+    if not guides:
+        return []
+    texts = read_many(["CLAUDE.md", *guides], cwd)
+    commands = commands_section(texts["CLAUDE.md"])
+    if commands is None:
+        return ["CLAUDE.md: no `## Commands` section to check the settings of docs/guide/ against"]
+    return [f"{g}:{n}: {name} is not a setting CLAUDE.md's Commands name (a renamed or missing setting)"
+            for g in guides for n, name in unknown_settings(texts[g], commands)]
+
+
+def guide_settings_self_test() -> None:
+    commands = "ZN_LISTEN 127.0.0.1:8080, ZN_FILTER_NODES 200,\nZN_KEY_FILE (unset: ...)\n"
+    guide = ("Set `ZN_KEY_FILE` and `ZN_LISTEN`.\n"
+             "The `ZN_FILTER_*` limits, ZN_FILTER_NODES.\n"
+             "Not `ZN_KEY_PATH`, nor ZN_GONE_*, nor ZN_LISTEN_ADDR.\n")
+    found = unknown_settings(guide, commands)
+    assert found == [(3, "ZN_KEY_PATH"), (3, "ZN_GONE_"), (3, "ZN_LISTEN_ADDR")], found
+    assert unknown_settings("no settings here\n", commands) == []
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "docs/guide").mkdir(parents=True)
+        (root / "CLAUDE.md").write_text("# x\n## Gates\nZN_ONLY_IN_GATES\n## Commands\n```\nZN_LISTEN 1\n```\n## Working\n")
+        (root / "docs/guide/ops.md").write_text("Set `ZN_LISTEN`.\nAnd ZN_ONLY_IN_GATES.\n")
+        (root / "docs/other.md").write_text("ZN_NOT_A_GUIDE\n")
+        git("add", "CLAUDE.md", "docs", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        found = check_guide_settings(files, root)
+        assert found == ["docs/guide/ops.md:2: ZN_ONLY_IN_GATES is not a setting CLAUDE.md's Commands name "
+                         "(a renamed or missing setting)"], found
+        # The index is read, not the working tree.
+        (root / "docs/guide/ops.md").write_text("Set `ZN_LISTEN`.\n")
+        assert check_guide_settings(files, root) == found
+        # No Commands section fails loudly; a tree without guides has nothing to check.
+        (root / "CLAUDE.md").write_text("# x\n")
+        git("add", "CLAUDE.md", cwd=root)
+        found = check_guide_settings(files, root)
+        assert len(found) == 1 and "no `## Commands` section" in found[0], found
+        assert check_guide_settings(["CLAUDE.md", "docs/other.md"], root) == []
+
+
+if __name__ == "__main__":
+    sys.exit(main())
