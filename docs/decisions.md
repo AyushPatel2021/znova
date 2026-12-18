@@ -5504,8 +5504,9 @@ is hash-chained. Nothing partitioned is built yet, so the partitions come first.
   (section 8).
 - *Making a partition without blocking writers.* `CREATE TABLE ... PARTITION OF` takes an `ACCESS EXCLUSIVE`
   lock on the parent, so a partition is made as a plain table `LIKE` the parent with a `CHECK` matching its
-  bounds, then `ATTACH PARTITION` (a `SHARE UPDATE EXCLUSIVE` lock on the parent; the `CHECK` spares the scan),
-  then the `CHECK` is dropped.
+  bounds, its rights revoked and FORCE RLS with the policy set, then `ATTACH PARTITION` (a `SHARE UPDATE
+  EXCLUSIVE` lock on the parent; the `CHECK` spares the scan), all in one transaction, so no role can write
+  into the plain table before it becomes a partition; then the `CHECK` is dropped.
 - *Rights and row-level security per partition.* Postgres checks rights and policies on the parent for a
   query through the parent, and on the partition for a query that names it. So every partition revokes all
   rights from the application role (rows are reached only through the parent, whatever default privileges
@@ -5536,11 +5537,14 @@ is hash-chained. Nothing partitioned is built yet, so the partitions come first.
   normalizes, so the stored bytes would differ from the hashed ones). `zn_audit_head (tenant_id, seq, hash,
   last_at)`, one row per tenant, with a low fillfactor (section 3 "Storage parameters"); it is made in the
   tenant's create transaction, and the first migration makes it for every existing tenant.
-- *One way in.* The application role has no right on either table but `SELECT` on `zn_audit` (through the
-  one access path, below). Records are appended only by `zn_audit_append(kind, actor, via, subject, body)`, a
-  `SECURITY DEFINER` function owned by a `NOLOGIN` role (`ZN_AUDIT_ROLE`, `zn_audit` by default; the start is
-  refused, with a code, unless it is fit, like `ZN_ACROSS_ROLE`), with `EXECUTE` the application role's only
-  grant on it. It reads the tenant from `zn.tenant_id`, so FORCE RLS still scopes it to the calling tenant (it
+- *One way in.* The application role has `SELECT` on both tables (the head for verification, the log through
+  the one access path, below) and no other right on them. Records are appended only by
+  `zn_audit_append(body)`, a `SECURITY DEFINER` function owned by a role that is `NOLOGIN`, not a superuser,
+  without `BYPASSRLS` and not the tables' owner (`ZN_AUDIT_ROLE`, `zn_audit` by default; the start is refused,
+  with a code, unless it is fit, like `ZN_ACROSS_ROLE`), with a pinned `search_path` and `EXECUTE` the
+  application role's only grant on it; signature changes and older definers follow section 7.1's definer
+  rules. It takes only the body and derives `kind`, `actor`, `via` and `subject` from it (a body that does not
+  parse or lacks a field is refused with a code), so the columns can never disagree with what is hashed. It reads the tenant from `zn.tenant_id`, so FORCE RLS still scopes it to the calling tenant (it
   is not one of the cross-tenant functions of section 7.1 and returns nothing but the new `seq`). It locks
   the tenant's head row, raises if the head is missing (so no action commits without its record), sets `seq`
   and `at` and computes the hash itself, so the application role cannot choose `at`, `seq` or a hash.
@@ -5548,6 +5552,8 @@ is hash-chained. Nothing partitioned is built yet, so the partitions come first.
   since the Unix epoch) || int4send(octet_length(body)) || body || prev_hash)`, every piece `bytea` of fixed
   or stated length, so no two inputs collide and no session setting (time zone, date style) changes it.
   The first record's `prev_hash` is 32 zero bytes. `sha256` is built into Postgres (no dependency).
+  The hash is one immutable SQL function, `zn_audit_hash(...)`, used by the append, the backfill and
+  verification alike, so it has one definition.
   `at = greatest(clock_timestamp(), last_at)`, so it never goes back; a forward jump past the partitions
   made ahead fails the insert with a code (no DEFAULT partition), and one within them is reported by
   verification as a record from the future.
@@ -5608,7 +5614,8 @@ is hash-chained. Nothing partitioned is built yet, so the partitions come first.
   control-side record, kept as a follow-up.
 - *The hold release table.* The first migration makes the monthly partitions from the oldest `released_at`
   onward, then copies every `zn_tenant_hold_release` row into the chain in `released_at` order (seq 1 upward,
-  their original times) under the migration lock, before any new record; retention then applies to them like
+  their original times), one tenant at a time under the migration lock, before any new record, with the hash
+  from `zn_audit_hash` like every append; retention then applies to them like
   any record. A later release retires the old table (a soft drop, section 5).
 - *Moves and export.* Tenant export carries its chain and the importer verifies it; a tenant move makes the
   target's partitions from the source's oldest month first and keeps the chain as it is (tenant ids survive a
