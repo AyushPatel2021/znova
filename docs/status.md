@@ -503,6 +503,7 @@ Order of work:
       the master key file and its backup, core dumps off, encrypted swap, trusted proxies, the operator
       listener, shutdown, raising limits); the partition maintenance schedule (`zn maintain`) lands with
       the time partitions pull request and audit anchor shipping with AUDIT-1, each in its own change;
+      `check_repo` fails on a `ZN_*` name in a guide that CLAUDE.md does not name (`check_guide_settings`);
     - three reads without a limit that grow with data (`principal.rs` company list, `records/read.rs` exact
       scope, `records/apply.rs`), and a renderer that requires a limit or a stated reason;
     - the request-key meter read by metrics, and the gate matching it;
